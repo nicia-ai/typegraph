@@ -2978,6 +2978,12 @@ export function createCommonOperationBackend(
           });
         }
 
+        // The replacement's second release, after its row statements; see
+        // `buildAtomicNodeReplacementClaimReleaseWithSchemaFence`.
+        const releaseKeeping =
+          operationStrategy.buildAtomicNodeReplacementClaimReleaseKeepingWithSchemaFence?.bind(
+            operationStrategy,
+          );
         function acceptsAtomicNodeReplacementEntries(
           entries: readonly AtomicNodeReplacementEntry[],
         ): boolean {
@@ -3134,7 +3140,10 @@ export function createCommonOperationBackend(
                       input.schemaFence,
                       atomicSchemaFenceLockClause,
                     )
-                  : operationStrategy.buildAtomicNodeReplacementClaimReleaseKeepingWithSchemaFence(
+                  : requireDefined(
+                      releaseKeeping,
+                      "a replacement releasing claims requires the keeping release builder",
+                    )(
                       {
                         ...owners,
                         kept: claimEntries.filter((item) =>
@@ -3303,7 +3312,11 @@ export function createCommonOperationBackend(
               claimed: ATOMIC_RESOLVED_MUTATION_MAX_MEMBERS,
             }),
             projectionSupport,
-            releasedClaimFamilies: claimSupport.families,
+            // Without the keeping release the submission cannot release a
+            // concurrent update's claim, so it declares no released family
+            // and a kind with claims is not offered it.
+            releasedClaimFamilies:
+              releaseKeeping === undefined ? [] : claimSupport.families,
           },
         );
         return {

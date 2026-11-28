@@ -381,10 +381,12 @@ export type CommonOperationStrategy = Readonly<{
   /**
    * Releases every live claim of the listed owners except `kept` (the pass
    * after the row statements). A member of its own, so a strategy written
-   * before the keep list existed fails to compile rather than releasing the
-   * claims its submission just took.
+   * before the keep list existed cannot release the claims its submission just
+   * took through the first pass's builder. Optional: a strategy without it
+   * declares no released claim family, so a node kind with claims takes the
+   * portable replacement path instead of the atomic submission.
    */
-  buildAtomicNodeReplacementClaimReleaseKeepingWithSchemaFence: (
+  buildAtomicNodeReplacementClaimReleaseKeepingWithSchemaFence?: (
     input: Readonly<{
       graphId: string;
       kind: string;
