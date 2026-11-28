@@ -17,6 +17,9 @@ import { type FulltextStrategy } from "./fulltext-strategy";
  */
 export type SqlDialect = "sqlite" | "postgres";
 
+/** The operator a keyset cursor compares a numeric relevance key with. */
+export type RelevanceCursorKeyOperator = "=" | ">" | "<";
+
 /**
  * Strategy for compiling standard (non-recursive, non-set-op) queries.
  */
@@ -218,15 +221,22 @@ export interface DialectAdapter {
    * the database sees it.
    *
    * Every member takes the key's source, because a key is compared in the
-   * type its source computes on that engine. PostgreSQL compares a rank and
-   * a distance as `double precision` (`value`), whose output is the
-   * shortest text that reads back as the same value at the default
+   * type its source computes on that engine. PostgreSQL sorts a full-text
+   * rank in the type its strategy computes it in, the type the strategy's
+   * top-k cut ordered: a custom strategy's `numeric` or `bigint` rank holds
+   * values a double cannot tell apart. Its cursor compares the pair (the
+   * rank as a double, the rank as a `numeric` unless the rank is a float),
+   * an order that matches the rank's own for every numeric type: a float
+   * rank is told apart by its double, and any other rank is exact as a
+   * `numeric` and ordered by it wherever its doubles tie. PostgreSQL
+   * compares a distance as `double precision` (`value`); a float's text is
+   * the shortest text that reads back as the same value at the default
    * `extra_float_digits` of 1 or above (below it the key renders text the
-   * cursor refuses), and the fused hybrid score as the `numeric` it is
+   * cursor refuses). The fused hybrid score is the `numeric` it is
    * computed in, whose text is exact and whose range holds every score valid
    * fusion options produce (a double does not: weights near the largest
-   * double overflow it); in both, the text is bound as it is: an untyped
-   * parameter compared with the key takes the key's type. SQLite's keys are
+   * double overflow it). An untyped parameter compared with a key takes the
+   * key's type. SQLite's keys are
    * REAL: it renders them as their exact binary text
    * (`sqliteExactDoubleText`: an integral significand and a power of two,
    * computed with exact REAL arithmetic), an infinity as `Inf` / `-Inf`,
@@ -240,8 +250,9 @@ export interface DialectAdapter {
     /**
      * The value of a numeric relevance key that the statement sorts by and a
      * cursor carries and compares, in one SQL type per dialect and source.
-     * PostgreSQL casts a rank or distance to `double precision` and a fused
-     * score to `numeric`; SQLite's keys are REAL already.
+     * PostgreSQL keeps a full-text rank in its strategy's type, casts a
+     * distance to `double precision` and a fused score to `numeric`;
+     * SQLite's keys are REAL already.
      */
     value: (
       this: void,
@@ -263,13 +274,19 @@ export interface DialectAdapter {
       source: Exclude<RelevanceSortSource, "hybrid_node_id">,
     ) => string | number | undefined;
     /**
-     * The SQL operand of a value {@link bind} returned for a numeric key,
-     * as the cursor's comparison reads it: a bound parameter, or a literal
-     * where no driver binds the value (SQLite's infinities). The hybrid
-     * node-id key is text and never reaches this: the shared compiler binds
-     * it as a text parameter.
+     * The cursor's comparison of a numeric key's {@link value} with a value
+     * {@link bind} returned, in the order the statement sorts the key by.
+     * The bound value is a parameter, or a literal where no driver binds it
+     * (SQLite's infinities). The hybrid node-id key is text and never
+     * reaches this: the shared compiler compares it with a text parameter.
      */
-    operand: (this: void, bound: string | number) => SqlFragment;
+    compare: (
+      this: void,
+      expression: SqlFragment,
+      source: Exclude<RelevanceSortSource, "hybrid_node_id">,
+      operator: RelevanceCursorKeyOperator,
+      bound: string | number,
+    ) => SqlFragment;
   }>;
 
   /**

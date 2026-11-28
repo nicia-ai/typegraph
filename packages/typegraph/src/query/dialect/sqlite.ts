@@ -201,16 +201,17 @@ export const sqliteDialect: BuiltinDialectAdapter = {
     // SQLite offers is guaranteed to. An infinity (an L2 distance or a fused
     // score past the largest double) renders as `Inf` / `-Inf`. No driver
     // binds an infinite parameter, so that text stays the bound value and
-    // `operand` writes it as a literal SQLite reads as the infinity.
+    // `compare` writes it as a literal SQLite reads as the infinity.
     select: (expression) => sqliteExactDoubleText(expression),
     bind: (text) =>
       SQLITE_INFINITY_LITERALS.has(text) ? text : parseExactDoubleText(text),
-    operand: (bound) => {
+    compare: (expression, _source, operator, bound) => {
       const literal =
         typeof bound === "string" ?
           SQLITE_INFINITY_LITERALS.get(bound)
         : undefined;
-      return literal === undefined ? sql`${bound}` : sql.raw(literal);
+      const operand = literal === undefined ? sql`${bound}` : sql.raw(literal);
+      return sql`${expression} ${sql.raw(operator)} ${operand}`;
     },
   },
 

@@ -172,6 +172,40 @@ const POSTGRES_SPECIAL_DOUBLES: ReadonlySet<string> = new Set([
   "-Infinity",
 ]);
 
+/**
+ * The text of a float `expression`: exact only at `extra_float_digits` >= 1
+ * (the default), so below it the key renders text the cursor refuses, rather
+ * than a rounded value that would skip or repeat nearly tied rows.
+ */
+function exactFloatText(expression: SqlFragment): SqlFragment {
+  return sql`CASE WHEN current_setting('extra_float_digits')::integer >= 1 THEN CAST(${expression} AS TEXT) ELSE ${INEXACT_FLOAT_OUTPUT} END`;
+}
+
+/**
+ * Whether a full-text rank is a float (`real` or `double precision`), which
+ * its value as a double tells apart from every other value of its type.
+ */
+function isFloatRank(rank: SqlFragment): SqlFragment {
+  return sql`pg_typeof(${rank}) IN ('real'::regtype, 'double precision'::regtype)`;
+}
+
+/**
+ * The pair a cursor compares a full-text rank as, for `value` the rank
+ * itself or a bound value of it: the value as a double, then, unless the
+ * rank is a float, as a `numeric`. A custom strategy's rank may be any
+ * numeric type, and no one type both holds every such rank exactly and
+ * reads a float's text back as the same float (a float's `numeric` cast
+ * keeps 6 or 15 significant digits). The pair orders as the rank does: the
+ * double cast is monotonic, a float rank is told apart by its double, and
+ * any other rank is exact as a `numeric`, which orders it where doubles tie.
+ */
+function fulltextRankComparisonKey(
+  rank: SqlFragment,
+  value: SqlFragment,
+): SqlFragment {
+  return sql`ROW(CAST(${value} AS DOUBLE PRECISION), CASE WHEN ${isFloatRank(rank)} THEN CAST(0 AS NUMERIC) ELSE CAST(${value} AS NUMERIC) END)`;
+}
+
 export const postgresDialect: BuiltinDialectAdapter = {
   dateValue(value) {
     return sql`CAST(${value} AS ${sql.raw(SCALAR_SQL_TYPES.date)})`;
@@ -210,37 +244,73 @@ export const postgresDialect: BuiltinDialectAdapter = {
   },
 
   relevanceCursorKey: {
-    // A `real` ts_rank_cd and a `double precision` distance are compared as
-    // `double precision` (widening a `real` is exact), so their bound text
-    // has one type whose range `bind` can check before the database sees
-    // it. The fused score stays the `numeric` it is computed in: a double
-    // cannot hold every score valid fusion options produce, and would round
-    // apart scores `execute()` orders apart.
-    value: (expression, source) =>
-      source === "hybrid_score" ?
-        sql`CAST(${expression} AS NUMERIC)`
-      : sql`CAST(${expression} AS DOUBLE PRECISION)`,
-    // `numeric` text is exact. Float text is exact only at
-    // `extra_float_digits` >= 1 (the default): below it the key renders text
-    // the cursor refuses, rather than a rounded value that would skip or
-    // repeat nearly tied rows.
-    select: (expression, source) =>
-      source === "hybrid_score" ?
-        sql`CAST(${expression} AS TEXT)`
-      : sql`CASE WHEN current_setting('extra_float_digits')::integer >= 1 THEN CAST(${expression} AS TEXT) ELSE ${INEXACT_FLOAT_OUTPUT} END`,
-    // The text of a value of the key's type: any other text, or a value out
-    // of its range, would be a database error, not a refused cursor.
-    bind: (text, source) => {
-      if (source === "hybrid_score")
-        return isRepresentableNumericText(text) ? text : undefined;
-      return (
-          POSTGRES_SPECIAL_DOUBLES.has(text) ||
-            parseRepresentableDouble(text) !== undefined
-        ) ?
-          text
-        : undefined;
+    // A full-text rank sorts in the type its strategy computes it in, the
+    // type the strategy's top-k cut ordered: a custom strategy's `numeric` or
+    // `bigint` rank holds values a double cannot tell apart. A distance is
+    // compared as `double precision`, so its bound text has one type whose
+    // range `bind` can check before the database sees it. The fused score
+    // stays the `numeric` it is computed in: a double cannot hold every
+    // score valid fusion options produce, and would round apart scores
+    // `execute()` orders apart.
+    value: (expression, source) => {
+      switch (source) {
+        case "fulltext_rank": {
+          return expression;
+        }
+        case "vector_distance": {
+          return sql`CAST(${expression} AS DOUBLE PRECISION)`;
+        }
+        case "hybrid_score": {
+          return sql`CAST(${expression} AS NUMERIC)`;
+        }
+      }
     },
-    operand: (bound) => sql`${bound}`,
+    // `numeric` text is exact. A float rank renders as the text of its
+    // double (widening a `real` is exact), the value its comparison reads
+    // the bound text as (`fulltextRankComparisonKey`); any other rank as the
+    // text of its exact `numeric`.
+    select: (expression, source) => {
+      switch (source) {
+        case "fulltext_rank": {
+          return sql`CASE WHEN ${isFloatRank(expression)} THEN ${exactFloatText(sql`CAST(${expression} AS DOUBLE PRECISION)`)} ELSE CAST(CAST(${expression} AS NUMERIC) AS TEXT) END`;
+        }
+        case "vector_distance": {
+          return exactFloatText(expression);
+        }
+        case "hybrid_score": {
+          return sql`CAST(${expression} AS TEXT)`;
+        }
+      }
+    },
+    // The text of a value of the key's type: any other text, or a value out
+    // of its range, would be a database error, not a refused cursor. A
+    // full-text rank's text is read as both a double and a `numeric`.
+    bind: (text, source) => {
+      const isDouble =
+        POSTGRES_SPECIAL_DOUBLES.has(text) ||
+        parseRepresentableDouble(text) !== undefined;
+      switch (source) {
+        case "fulltext_rank": {
+          return (
+              isDouble &&
+                (POSTGRES_SPECIAL_DOUBLES.has(text) ||
+                  isRepresentableNumericText(text))
+            ) ?
+              text
+            : undefined;
+        }
+        case "vector_distance": {
+          return isDouble ? text : undefined;
+        }
+        case "hybrid_score": {
+          return isRepresentableNumericText(text) ? text : undefined;
+        }
+      }
+    },
+    compare: (expression, source, operator, bound) =>
+      source === "fulltext_rank" ?
+        sql`${fulltextRankComparisonKey(expression, expression)} ${sql.raw(operator)} ${fulltextRankComparisonKey(expression, sql`${bound}`)}`
+      : sql`${expression} ${sql.raw(operator)} ${bound}`,
   },
 
   // PostgreSQL's JSON renders a number as its own shortest exact text, so the

@@ -2260,9 +2260,14 @@ export function registerSearchPaginationIntegrationTests(
           encodeCursorJson({ ...json, vals: [value, ...vals.slice(1)] });
         // A key is compared in the type its source computes: a double for a
         // rank or distance on every engine and for SQLite's fused score, a
-        // NUMERIC for PostgreSQL's fused score.
+        // NUMERIC for PostgreSQL's fused score. PostgreSQL reads a full-text
+        // rank's text as both a double and a NUMERIC (a custom strategy's
+        // rank may be either), so its text must be both.
         const keyIsNumeric =
           kind === "hybrid" && store.backend.dialect === "postgres";
+        const keyReadsAsNumeric =
+          keyIsNumeric ||
+          (kind === "fulltext" && store.backend.dialect === "postgres");
         // Out of range for a NUMERIC (and so for a double): more integer or
         // fraction digits than it holds, and their negatives.
         const outsideEveryKey = [
@@ -2323,8 +2328,8 @@ export function registerSearchPaginationIntegrationTests(
         // A double that a NUMERIC cannot hold as written: a NUMERIC keeps
         // every written fraction digit (less the exponent), trailing zeros
         // and a zero's included, and holds at most 16383 of them. Refused
-        // where the key is a NUMERIC; a valid position (0 or 1) where it is
-        // a PostgreSQL double. SQLite carries a key only as its exact binary
+        // where the key reads as a NUMERIC; a valid position (0 or 1) where
+        // it is a PostgreSQL double. SQLite carries a key only as its exact binary
         // text, so it refuses every decimal text as text it never renders.
         const outsideNumericScale = [
           "0e-20000",
@@ -2345,7 +2350,7 @@ export function registerSearchPaginationIntegrationTests(
         expect({ kind, scaleOutcomes }).toEqual({
           kind,
           scaleOutcomes: outsideNumericScale.map(() =>
-            keyIsNumeric || store.backend.dialect === "sqlite" ?
+            keyReadsAsNumeric || store.backend.dialect === "sqlite" ?
               SEARCH_CURSOR_MISMATCH
             : "page",
           ),
@@ -2496,7 +2501,7 @@ export function registerSearchPaginationIntegrationTests(
     it("carries every finite double as a relevance key and as a batched numeric key back exactly", async () => {
       const { backend } = context.getStore();
       const dialect = getDialect(backend.dialect);
-      const { value, select, bind, operand } = dialect.relevanceCursorKey;
+      const { value, select, bind, compare } = dialect.relevanceCursorKey;
       const source = "vector_distance" as const;
       async function readRow(
         fragment: ReturnType<typeof sql>,
@@ -2519,7 +2524,7 @@ export function registerSearchPaginationIntegrationTests(
         const comparison =
           bound === undefined ? undefined : (
             await readRow(
-              sql`SELECT CASE WHEN ${value(sql`${double}`, source)} = ${operand(bound)} THEN 'equal' ELSE 'unequal' END AS outcome`,
+              sql`SELECT CASE WHEN ${compare(value(sql`${double}`, source), source, "=", bound)} THEN 'equal' ELSE 'unequal' END AS outcome`,
             )
           );
         const compared = comparison?.["outcome"];

@@ -6711,7 +6711,7 @@ exports[`compile-golden: query compiler ASTs > fulltext match > websearch match,
         LIMIT $9
       ) AS fts_inner
     )
-   SELECT cte_d.d_id AS "d_id", cte_d.d_kind AS "d_kind", cte_d.d_props AS "d_props", cte_d.d_version AS "d_version", cte_d.d_valid_from AS "d_valid_from", cte_d.d_valid_to AS "d_valid_to", cte_d.d_created_at AS "d_created_at", cte_d.d_updated_at AS "d_updated_at", cte_d.d_deleted_at AS "d_deleted_at" FROM cte_d INNER JOIN cte_fulltext ON cte_fulltext.node_id = cte_d.d_id AND cte_fulltext.node_kind = cte_d.d_kind ORDER BY CAST(cte_fulltext.rank AS DOUBLE PRECISION) DESC NULLS LAST, cte_d.d_id ASC NULLS LAST",
+   SELECT cte_d.d_id AS "d_id", cte_d.d_kind AS "d_kind", cte_d.d_props AS "d_props", cte_d.d_version AS "d_version", cte_d.d_valid_from AS "d_valid_from", cte_d.d_valid_to AS "d_valid_to", cte_d.d_created_at AS "d_created_at", cte_d.d_updated_at AS "d_updated_at", cte_d.d_deleted_at AS "d_deleted_at" FROM cte_d INNER JOIN cte_fulltext ON cte_fulltext.node_id = cte_d.d_id AND cte_fulltext.node_kind = cte_d.d_kind ORDER BY cte_fulltext.rank DESC NULLS LAST, cte_d.d_id ASC NULLS LAST",
 }
 `;
 
@@ -6816,7 +6816,7 @@ exports[`compile-golden: query compiler ASTs > fulltext match > websearch match,
         LIMIT $9
       ) AS fts_inner
     )
-   SELECT cte_d.d_id AS "d_id", cte_d.d_kind AS "d_kind", cte_d.d_props AS "d_props", cte_d.d_version AS "d_version", cte_d.d_valid_from AS "d_valid_from", cte_d.d_valid_to AS "d_valid_to", cte_d.d_created_at AS "d_created_at", cte_d.d_updated_at AS "d_updated_at", cte_d.d_deleted_at AS "d_deleted_at" FROM cte_d INNER JOIN cte_fulltext ON cte_fulltext.node_id = cte_d.d_id AND cte_fulltext.node_kind = cte_d.d_kind ORDER BY CAST(cte_fulltext.rank AS DOUBLE PRECISION) DESC NULLS LAST, cte_d.d_id ASC NULLS LAST",
+   SELECT cte_d.d_id AS "d_id", cte_d.d_kind AS "d_kind", cte_d.d_props AS "d_props", cte_d.d_version AS "d_version", cte_d.d_valid_from AS "d_valid_from", cte_d.d_valid_to AS "d_valid_to", cte_d.d_created_at AS "d_created_at", cte_d.d_updated_at AS "d_updated_at", cte_d.d_deleted_at AS "d_deleted_at" FROM cte_d INNER JOIN cte_fulltext ON cte_fulltext.node_id = cte_d.d_id AND cte_fulltext.node_kind = cte_d.d_kind ORDER BY cte_fulltext.rank DESC NULLS LAST, cte_d.d_id ASC NULLS LAST",
 }
 `;
 
@@ -6919,7 +6919,7 @@ exports[`compile-golden: query compiler ASTs > fulltext match > websearch match,
         LIMIT $7
       ) AS fts_inner
     )
-   SELECT cte_d.d_id AS "d_id", cte_d.d_kind AS "d_kind", cte_d.d_props AS "d_props", cte_d.d_version AS "d_version", cte_d.d_valid_from AS "d_valid_from", cte_d.d_valid_to AS "d_valid_to", cte_d.d_created_at AS "d_created_at", cte_d.d_updated_at AS "d_updated_at", cte_d.d_deleted_at AS "d_deleted_at" FROM cte_d INNER JOIN cte_fulltext ON cte_fulltext.node_id = cte_d.d_id AND cte_fulltext.node_kind = cte_d.d_kind ORDER BY CAST(cte_fulltext.rank AS DOUBLE PRECISION) DESC NULLS LAST, cte_d.d_id ASC NULLS LAST",
+   SELECT cte_d.d_id AS "d_id", cte_d.d_kind AS "d_kind", cte_d.d_props AS "d_props", cte_d.d_version AS "d_version", cte_d.d_valid_from AS "d_valid_from", cte_d.d_valid_to AS "d_valid_to", cte_d.d_created_at AS "d_created_at", cte_d.d_updated_at AS "d_updated_at", cte_d.d_deleted_at AS "d_deleted_at" FROM cte_d INNER JOIN cte_fulltext ON cte_fulltext.node_id = cte_d.d_id AND cte_fulltext.node_kind = cte_d.d_kind ORDER BY cte_fulltext.rank DESC NULLS LAST, cte_d.d_id ASC NULLS LAST",
 }
 `;
 
@@ -7020,7 +7020,7 @@ exports[`compile-golden: query compiler ASTs > fulltext match > websearch match,
         LIMIT $7
       ) AS fts_inner
     )
-   SELECT cte_d.d_id AS "d_id", cte_d.d_kind AS "d_kind", cte_d.d_props AS "d_props", cte_d.d_version AS "d_version", cte_d.d_valid_from AS "d_valid_from", cte_d.d_valid_to AS "d_valid_to", cte_d.d_created_at AS "d_created_at", cte_d.d_updated_at AS "d_updated_at", cte_d.d_deleted_at AS "d_deleted_at" FROM cte_d INNER JOIN cte_fulltext ON cte_fulltext.node_id = cte_d.d_id AND cte_fulltext.node_kind = cte_d.d_kind ORDER BY CAST(cte_fulltext.rank AS DOUBLE PRECISION) DESC NULLS LAST, cte_d.d_id ASC NULLS LAST",
+   SELECT cte_d.d_id AS "d_id", cte_d.d_kind AS "d_kind", cte_d.d_props AS "d_props", cte_d.d_version AS "d_version", cte_d.d_valid_from AS "d_valid_from", cte_d.d_valid_to AS "d_valid_to", cte_d.d_created_at AS "d_created_at", cte_d.d_updated_at AS "d_updated_at", cte_d.d_deleted_at AS "d_deleted_at" FROM cte_d INNER JOIN cte_fulltext ON cte_fulltext.node_id = cte_d.d_id AND cte_fulltext.node_kind = cte_d.d_kind ORDER BY cte_fulltext.rank DESC NULLS LAST, cte_d.d_id ASC NULLS LAST",
 }
 `;
 

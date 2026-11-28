@@ -285,10 +285,15 @@ const second = await results.paginate({ first: 20, after: first.nextCursor });
 The cursor carries the boundary row's relevance values as the database rendered them, with its
 `orderBy()` values and its identity, and the next page compares against them exactly, so rows
 with equal or nearly equal scores are not skipped or repeated at a page boundary. On PostgreSQL a
-rank or distance is carried as the text of its `double precision` value, and a fused hybrid score
-as the text of the `numeric` it is computed in: a double cannot hold every score that valid
-`fuseWith()` options produce (weights near `Number.MAX_VALUE` exceed it), and the statement sorts
-and compares each key in that same type. On SQLite every key is a REAL carried as its exact
+full-text rank is sorted in the type its strategy computes it in, the order its top-`k` cut took,
+so a custom strategy's `numeric` or `bigint` rank keeps distinctions a double would round away; a
+float rank is carried as the text of its `double precision` value and any other rank as the text
+of its exact `numeric`, and the cursor compares the rank as its double and then, unless it is a
+float, as that `numeric`, which orders it exactly as its own type does. A distance is carried as
+the text of its `double precision` value, and a fused hybrid score as the text of the `numeric` it
+is computed in: a double cannot hold every score that valid `fuseWith()` options produce (weights
+near `Number.MAX_VALUE` exceed it), and the statement sorts and compares each key in that same
+type. On SQLite every key is a REAL carried as its exact
 binary text, an integer significand and a power of two computed with exact REAL arithmetic,
 because SQLite promises no decimal rendering of a REAL that reads back as the same double. An
 infinity (an L2 distance or fused score past the largest double) is carried as `Inf` or `-Inf`,

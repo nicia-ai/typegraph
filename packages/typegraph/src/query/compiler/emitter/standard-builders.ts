@@ -22,7 +22,10 @@ import {
   type SelectiveField,
   type VectorSimilarityPredicate,
 } from "../../ast";
-import { type DialectAdapter } from "../../dialect/types";
+import {
+  type DialectAdapter,
+  type RelevanceCursorKeyOperator,
+} from "../../dialect/types";
 import {
   assertApproximateMetricSupported,
   resolveRepeatableApproximateSearch,
@@ -2201,35 +2204,45 @@ export function compileRelevanceComparison(
     case "eq":
     case "gt":
     case "lt": {
-      const operator =
+      const operator: RelevanceCursorKeyOperator =
         predicate.op === "eq" ? "="
         : predicate.op === "gt" ? ">"
         : "<";
-      return sql`${value} ${sql.raw(operator)} ${compileRelevanceCursorOperand(predicate.source, predicate.value, input.dialect)}`;
+      return compileRelevanceCursorComparison(
+        predicate.source,
+        value,
+        operator,
+        predicate.value,
+        input.dialect,
+      );
     }
   }
 }
 
 /**
- * The SQL operand of the value a cursor carries for one relevance key. A
- * numeric key is written as its dialect writes it
- * (`relevanceCursorKey.operand`: SQLite turns the infinities into literals).
- * The hybrid node-id tiebreak is text and is always bound as a text
- * parameter: an id such as `Inf` or `-Inf` is an id, not an infinity.
+ * The comparison of one relevance key's per-match `value` with the value a
+ * cursor carries for it. A numeric key is compared as its dialect compares
+ * it (`relevanceCursorKey.compare`: SQLite turns the infinities into
+ * literals; PostgreSQL compares a full-text rank as a pair that orders as
+ * the rank's own type does). The hybrid node-id tiebreak is text and is
+ * always bound as a text parameter: an id such as `Inf` or `-Inf` is an id,
+ * not an infinity.
  */
-function compileRelevanceCursorOperand(
+function compileRelevanceCursorComparison(
   source: RelevanceSortSource,
-  value: string | number,
+  value: SqlFragment,
+  operator: RelevanceCursorKeyOperator,
+  bound: string | number,
   dialect: DialectAdapter,
 ): SqlFragment {
   if (source !== "hybrid_node_id")
-    return dialect.relevanceCursorKey.operand(value);
-  if (typeof value !== "string")
+    return dialect.relevanceCursorKey.compare(value, source, operator, bound);
+  if (typeof bound !== "string")
     throw new CompilerInvariantError(
       "A cursor's hybrid node-id key reached the comparison as a non-text value",
       { phase: "relevance-cursor-key" },
     );
-  return sql`${value}`;
+  return sql`${value} ${sql.raw(operator)} ${bound}`;
 }
 
 /**
