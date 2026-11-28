@@ -6,6 +6,7 @@ import {
   type NodeRow,
 } from "../backend/types";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 
 type RowWithId = Readonly<{ id: string }>;
 
@@ -35,7 +36,7 @@ export async function getRowsByIds<Row extends RowWithId>(
   }
 
   const uniqueIds = [...new Set(ids)];
-  const rows = await Promise.all(uniqueIds.map((id) => policy.one(id)));
+  const rows = await settleAll(uniqueIds.map((id) => policy.one(id)));
   for (const row of rows) {
     if (row !== undefined) rowsById.set(row.id, row);
   }

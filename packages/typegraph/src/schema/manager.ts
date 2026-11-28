@@ -63,6 +63,7 @@ import {
   type StoreTransactionBackend,
 } from "../store/operation-scope";
 import { freezeDeep } from "../utils/object";
+import { settleAll } from "../utils/settle-all";
 import { isMissingTableError } from "../utils/sql-errors";
 import { canonicalEqual } from "./canonical";
 import {
@@ -1760,7 +1761,7 @@ async function assertDroppedKindsEmpty(
   currentVersion: number,
   dropped: readonly DroppedKind[],
 ): Promise<void> {
-  const counts = await Promise.all(
+  const counts = await settleAll(
     dropped.map(async (entry) => ({
       entity: entry.entity,
       kind: entry.kind,

@@ -27,6 +27,7 @@ import { chunk } from "../utils/array";
 import { compareCodePoints } from "../utils/compare";
 import { nowIso } from "../utils/date";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 import { identityAssertionSemanticKey } from "./assertion-key";
 import {
   decodeIdentityClassCursor,
@@ -1057,7 +1058,7 @@ export function createIdentityReadFacade<G extends GraphDef>(
           coordinate === undefined ||
           isCurrentClosureCoordinate(coordinate)
         ) {
-          const [firstVisible, secondVisible] = await Promise.all([
+          const [firstVisible, secondVisible] = await settleAll([
             loadCurrentVisibleMembers(
               call.backend,
               ctx.schema,

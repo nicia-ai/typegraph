@@ -43,6 +43,7 @@ import { createStore, type Store } from "../store/store";
 import type { StoreOptions } from "../store/types";
 import { sha256Hex } from "../utils/hash";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 import {
   computeBaseVersion,
   readActiveSchemaVersion,
@@ -707,7 +708,7 @@ async function assertRecordedAnchor<G extends GraphDef>(
   expectedBase: BaseVersion,
   message: string,
 ): Promise<void> {
-  const [origin, revision, activeVersion] = await Promise.all([
+  const [origin, revision, activeVersion] = await settleAll([
     readRevisionOrigin(session, store.revisionSchema, store.graphId),
     readRecordedClock(session, store.revisionSchema, store.graphId),
     readActiveSchemaVersion(session, store.graphId),

@@ -11,6 +11,7 @@ import { type KindRegistry } from "../registry/kind-registry";
 import { chunk } from "../utils/array";
 import { nowIso } from "../utils/date";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 import type {
   Backend,
   IdentitySnapshot,
@@ -221,7 +222,7 @@ export async function loadSnapshot(
   sameIdAcrossKinds: "fold" | "ignore" = "fold",
 ): Promise<IdentitySnapshot> {
   const currentInstant = nowIso();
-  const [nodes, assertions] = await Promise.all([
+  const [nodes, assertions] = await settleAll([
     loadNodeSnapshot(target, schema, graphId, coordinate),
     loadAssertions(target, schema, graphId, coordinate, currentInstant),
   ]);

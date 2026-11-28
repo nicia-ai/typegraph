@@ -20,6 +20,7 @@ import {
   type TransactionContext,
 } from "../store/types";
 import { compareStrings } from "../utils/compare";
+import { settleAll } from "../utils/settle-all";
 import { type NormalizedConfig } from "./config";
 import {
   keyToRef,
@@ -239,7 +240,7 @@ export async function runTransition<
     // `store.transaction` opened; the writes it makes through `tx` enter
     // their own.
     const { backend } = enterTransactionOperation(tx);
-    const rows = await Promise.all(
+    const rows = await settleAll(
       uniqueSources.map((source) =>
         backend.getNode(store.graphId, source.kind, source.id),
       ),

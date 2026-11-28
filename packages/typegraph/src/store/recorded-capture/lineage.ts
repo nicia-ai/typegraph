@@ -204,6 +204,7 @@ import {
 import { asCompiledRowsSql } from "../../query/sql-intent";
 import { groupBy } from "../../utils/array";
 import { compareCodePoints } from "../../utils/compare";
+import { settleAll } from "../../utils/settle-all";
 import type { OperationBackend } from "../operation-scope";
 import { type ReadSetDelta } from "../read-set";
 import {
@@ -982,7 +983,7 @@ function recordedRelationsSource<G extends GraphDef>(
   }
 
   async function revision(session: LineageSession): Promise<EngineRevision> {
-    const [origin, instant] = await Promise.all([
+    const [origin, instant] = await settleAll([
       resolveOrigin(),
       readRecordedClock(session, schema, graphId),
     ]);
@@ -1047,7 +1048,7 @@ function recordedRelationsSource<G extends GraphDef>(
     const requested = await provenSpanStart(session, since);
     if (requested === undefined) return UNBOUNDED_DELTA;
 
-    const [nodes, edges] = await Promise.all([
+    const [nodes, edges] = await settleAll([
       changedEntityKeys(session, schema.recordedNodesTable, graphId, requested),
       changedEntityKeys(session, schema.recordedEdgesTable, graphId, requested),
     ]);
@@ -1209,7 +1210,7 @@ function revisionJournalSource<G extends GraphDef>(
   const lineage: LineageMembers = Object.freeze({
     async revision(session: LineageSession): Promise<EngineRevision> {
       await assertRevisionChangesJournalReady(storeBackend(store));
-      const [origin, instant] = await Promise.all([
+      const [origin, instant] = await settleAll([
         store.allocationOwner().then((owner) => owner.origin),
         readRecordedClock(session, schema, graphId),
       ]);

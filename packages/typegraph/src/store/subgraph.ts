@@ -78,6 +78,7 @@ import { truncateToBytes } from "../utils/identifier";
 import { hasOwnKey, isPlainObject } from "../utils/object";
 import { kindQualifiedToken } from "../utils/path";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 import { isStatementCutShortError } from "../utils/sql-errors";
 import { type EdgeReadWindow, validateEdgeReadBounds } from "./neighbors";
 import {
@@ -1083,7 +1084,7 @@ async function executeSubgraphPlan<
     }
   }
 
-  const [nodeRows, edgeRows] = await Promise.all([
+  const [nodeRows, edgeRows] = await settleAll([
     fetchSubgraphNodes(readContext, membership, nodeProjectionPlan),
     fetchSubgraphEdges(readContext, membership, edgeProjectionPlan),
   ]);

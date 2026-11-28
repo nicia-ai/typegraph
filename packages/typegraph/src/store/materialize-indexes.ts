@@ -76,6 +76,7 @@ import { nowIso } from "../utils/date";
 import { delay } from "../utils/delay";
 import { sha256Hex } from "../utils/hash";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 import { isPostgresConcurrentDdlRaceError } from "../utils/sql-errors";
 import {
   ensureFocusedStatusTable,
@@ -1305,7 +1306,7 @@ async function preloadMaterializations(
     return map;
   }
   const getOne = requireDefined(backend.getIndexMaterialization);
-  const rows = await Promise.all(statusKeys.map((key) => getOne(key)));
+  const rows = await settleAll(statusKeys.map((key) => getOne(key)));
   for (const [index, row] of rows.entries()) {
     if (row !== undefined) map.set(requireDefined(statusKeys[index]), row);
   }
@@ -1466,12 +1467,13 @@ export async function materializeSystemIndexes(
   const targetTables = [
     ...new Set(candidates.map((candidate) => candidate.physicalTable)),
   ];
-  const [existingByStatusKey, physicalStates, existingTables] =
-    await Promise.all([
+  const [existingByStatusKey, physicalStates, existingTables] = await settleAll(
+    [
       preloadMaterializations(backend, statusKeys),
       preloadPhysicalIndexStates(catalog, statusKeys),
       preloadExistingTables(catalog, targetTables),
-    ]);
+    ],
+  );
   const { valid: physicallyPresent } = physicalStates;
   // Physical state is authoritative for system indexes: absent or INVALID
   // must rebuild even under a matching success row (dump/restore, manual

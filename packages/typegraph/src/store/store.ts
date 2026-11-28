@@ -295,6 +295,7 @@ import { nowIso, validityWindowContainsInstant } from "../utils/date";
 import { generateId } from "../utils/id";
 import { createDataKeyedBag, hasOwnKey } from "../utils/object";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 import {
   createGraphAlgorithms,
   type GraphAlgorithms,
@@ -1452,7 +1453,7 @@ async function assertEvolvedSchemaRequiredKindsEmpty(
   graphId: string,
   classification: ReturnType<typeof classifyModifications>,
 ): Promise<void> {
-  const populated = await Promise.all(
+  const populated = await settleAll(
     classification.requireEmpty.map(async (entry) => ({
       entry,
       hasRows: await schemaKindHasRows(backend, graphId, {
@@ -6111,7 +6112,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           idsByKind.set(reference.kind, ids);
         }
         const loadedByReference = new Map<string, IdentityNode<G>>();
-        await Promise.all(
+        await settleAll(
           [...idsByKind].map(async ([kind, idSet]) => {
             const ids = [...idSet];
             // Only a recorded pin needs the recorded relation. Valid-time
@@ -6142,7 +6143,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             );
             const rows =
               boundGetNodes === undefined ?
-                await Promise.all(
+                await settleAll(
                   ids.map((id) => backend.getNode(this.graphId, kind, id)),
                 )
               : await boundGetNodes.getNodes(this.graphId, kind, ids);
@@ -7918,7 +7919,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // Independent rows on independent primary keys — issue in parallel.
       // For typical cascades (one kind + a few edges) this drops the
       // schema-commit budget by 30-100ms on Postgres.
-      await Promise.all([
+      await settleAll([
         ...plan.removedNodeKinds.map((name) => queue(name, "node")),
         ...plan.removedEdgeKinds.map((name) => queue(name, "edge")),
       ]);

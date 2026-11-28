@@ -165,6 +165,7 @@ import {
 import { generateId } from "../../utils/id";
 import { createDataKeyedBag, hasOwnKey } from "../../utils/object";
 import { requireDefined } from "../../utils/presence";
+import { settleAll } from "../../utils/settle-all";
 import { encodeTupleKey, nodeRefKey } from "../../utils/tuple-key";
 import { acyclicRelationCountsRow } from "../acyclicity";
 import { type ClaimOwner, uniquenessProbeKinds } from "../claims/axis";
@@ -2685,7 +2686,7 @@ async function prepareAtomicBatchCreates<G extends GraphDef>(
     seen.add(key);
   }
 
-  return Promise.all(
+  return settleAll(
     drafts.map(async (draft) => {
       const claimPlan = planNodeCreateClaims(
         { graphId: ctx.graphId, registry: ctx.registry },
@@ -2925,7 +2926,7 @@ async function captureAtomicNodeClaimDiagnosticVerdicts(
   preparedCreates: readonly NodeCreatePrepared[],
   diagnose: (prepared: NodeCreatePrepared) => Promise<void>,
 ): Promise<readonly AtomicNodeClaimDiagnosticVerdict[]> {
-  return Promise.all(
+  return settleAll(
     preparedCreates.map(async (prepared) => {
       try {
         await diagnose(prepared);
@@ -2945,7 +2946,7 @@ async function runAtomicNodeClaimDiagnosticGroups<T>(
     groups,
     ATOMIC_NODE_CLAIM_DIAGNOSTIC_WINDOW_SIZE,
   )) {
-    await Promise.all(window.map(async (group) => read(group)));
+    await settleAll(window.map(async (group) => read(group)));
   }
 }
 
@@ -3140,7 +3141,7 @@ async function diagnoseAtomicNodeUniqueness<G extends GraphDef>(
     }
   });
 
-  return Promise.all(
+  return settleAll(
     preparedCreates.map(async (prepared, index) => {
       for (const entry of requireDefined(probeItems[index]).entries) {
         if (!isUniquenessClaimEntry(entry)) continue;
@@ -3208,7 +3209,7 @@ async function diagnoseAtomicNodeBatchNoRow<G extends GraphDef>(
       : window.map(() => ATOMIC_NODE_CLAIM_CLEAR);
     const [disjointnessVerdicts, uniquenessVerdicts] =
       hasSetOrientedDiagnosis ?
-        await Promise.all([
+        await settleAll([
           diagnoseAtomicNodeDisjointness(ctx, backend, window),
           diagnoseAtomicNodeUniqueness(ctx, backend, window),
         ])
@@ -7654,7 +7655,7 @@ async function findConnectedEdgesForNodeBatch<G extends GraphDef>(
   if (edgeKinds.length === 0) return;
 
   const endpoints = uniqueIds.map((id) => ({ kind, id }));
-  const [fromRows, toRows] = await Promise.all([
+  const [fromRows, toRows] = await settleAll([
     setRead({
       graphId: ctx.graphId,
       side: "from",

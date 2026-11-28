@@ -25,6 +25,7 @@ import {
 } from "../../registry/composition-relation";
 import { type KindRegistry } from "../../registry/kind-registry";
 import { compareStringTuples } from "../../utils/compare";
+import { settleAll } from "../../utils/settle-all";
 import { nodeRefKey } from "../../utils/tuple-key";
 import { membershipCountsRow } from "../claims/edge-claims";
 import {
@@ -277,7 +278,7 @@ async function readWholeSideEdges(
   }
 
   const edgeKindSet = new Set(edgeKinds);
-  const rowsPerNode = await Promise.all(
+  const rowsPerNode = await settleAll(
     frontier.map((node) =>
       backend.findEdgesConnectedTo({
         graphId: ctx.graphId,
@@ -339,7 +340,7 @@ export async function readCompositionEdgesAtRole(
     kind: node.kind,
     id: node.id,
   }));
-  const [fromSideRows, toSideRows] = await Promise.all([
+  const [fromSideRows, toSideRows] = await settleAll([
     fromSideEdgeKinds.length === 0 ?
       Promise.resolve<readonly EdgeRow[]>([])
     : setRead({
@@ -393,7 +394,7 @@ export function readCascadeMemberRows(
   backend: GraphReadBackend,
 ): CascadeMemberRowReader {
   return (members) =>
-    Promise.all(
+    settleAll(
       members.map((member) =>
         backend.getNode(ctx.graphId, member.kind, member.id),
       ),

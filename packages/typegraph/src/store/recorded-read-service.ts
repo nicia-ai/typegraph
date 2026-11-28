@@ -34,6 +34,7 @@ import { sql, type SqlFragment } from "../query/sql-fragment";
 import { asCompiledRowsSql, type CompiledRowsSql } from "../query/sql-intent";
 import { chunk } from "../utils/array";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 import { withRecordedRelationsPrecondition } from "../utils/sql-errors";
 import { type GraphAllocationOwnerRead } from "./allocation-owner";
 import {
@@ -498,7 +499,7 @@ export function createRecordedReadService(
     const orderBy = recordedPointReadOrderBy(binding, aliasSql);
     const chunkResults = await withRelationsPrecondition(
       backend,
-      Promise.all(
+      settleAll(
         chunk(uniqueIds, recordedPointReadIdChunk(backend)).map((idChunk) =>
           backend.execute<Record<string, unknown>>(
             asCompiledRowsSql(sql`

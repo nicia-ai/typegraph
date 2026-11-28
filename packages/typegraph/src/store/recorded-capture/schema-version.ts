@@ -8,6 +8,7 @@ import {
 import { type GraphBackend } from "../../backend/types";
 import { ConfigurationError } from "../../errors";
 import { type SqlSchema } from "../../query/compiler/schema";
+import { settleAll } from "../../utils/settle-all";
 
 type RecordedColumnKind = "revision" | "wall-time";
 
@@ -113,7 +114,7 @@ export async function assertCurrentRecordedSchema(
   const requirements = requiredRecordedColumns(schema, includeIdentity);
   const tables = [...new Set(requirements.map((entry) => entry.table))];
   const columnTypes = new Map(
-    await Promise.all(
+    await settleAll(
       tables.map(
         async (table) =>
           [table, await readColumnTypes(backend, table)] as const,

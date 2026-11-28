@@ -16,7 +16,9 @@ import {
   type FactNotHoldingReason,
 } from "../errors";
 import {
+  enterCall,
   enterTransactionOperation,
+  exitCall,
   type Operation,
 } from "../store/operation-scope";
 import { type TransactionContext } from "../store/types";
@@ -73,16 +75,42 @@ export async function believedFactsInOwnTransaction<
  * the schema-version fence and the per-graph write lock when that transaction
  * can write, so a write after the read keeps the canonical lock order, or
  * under the graph lock alone when it is read-only.
+ *
+ * One call of the transaction's session from before its fences until its
+ * last support read settles ({@link inOneCall}).
  */
-export async function believedFactsInCallerTransaction<
+export function believedFactsInCallerTransaction<
   G extends GraphDef,
   FactKind extends NodeKind<G>,
 >(
   scope: CapabilityScope,
   tx: TransactionContext<G>,
 ): Promise<readonly ProvenanceFactRef<G, FactKind>[]> {
-  await acquireCallerTransactionReadLocks(tx);
-  return readBelievedFacts<G, FactKind>(scope, enterTransactionOperation(tx));
+  return inOneCall(tx, async (operation) => {
+    await acquireCallerTransactionReadLocks(tx);
+    return readBelievedFacts<G, FactKind>(scope, operation);
+  });
+}
+
+/**
+ * Runs `run`, the whole of a read in a caller's transaction, as one call of
+ * that transaction's session: entered before `run`'s first statement, and
+ * counted as running until its last has settled, so a savepoint unit another
+ * call on the same transaction tries to open meanwhile is refused, and a
+ * call started inside another call's open unit is refused before any
+ * statement. The fences `run` takes are calls of their own; the support
+ * reads go through the returned operation's handle.
+ */
+async function inOneCall<G extends GraphDef, T>(
+  tx: TransactionContext<G>,
+  run: (operation: Operation) => Promise<T>,
+): Promise<T> {
+  const operation = enterCall(enterTransactionOperation(tx));
+  try {
+    return await run(operation);
+  } finally {
+    exitCall(operation);
+  }
 }
 
 async function readBelievedFacts<
@@ -136,15 +164,17 @@ export async function assertFactsHold<
   if (named.length === 0) return [];
   assertFactKinds(scope.config, named);
 
-  await acquireCapabilityWriteLocks(tx, ASSERT_HOLDS_OPERATION);
-  const graph = await loadSupportClosure(
-    enterTransactionOperation(tx).backend,
-    scope.registry,
-    scope.graphId,
-    scope.config,
-    named,
-    scope,
-  );
+  const graph = await inOneCall(tx, async (operation) => {
+    await acquireCapabilityWriteLocks(tx, ASSERT_HOLDS_OPERATION);
+    return loadSupportClosure(
+      operation.backend,
+      scope.registry,
+      scope.graphId,
+      scope.config,
+      named,
+      scope,
+    );
+  });
   return judgeNamedFacts<G, FactKind, JustificationKind>(
     scope.config,
     graph,

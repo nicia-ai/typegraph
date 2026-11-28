@@ -375,8 +375,14 @@ async function activeSchemaVersion(
   return Number(requireDefined(rows[0]).version);
 }
 
-/** Runs after a transaction-scoped backend member resolves, before its caller resumes. */
-type AfterMember = (args: readonly unknown[]) => void | Promise<void>;
+/**
+ * Runs after a transaction-scoped backend member resolves, before its caller
+ * resumes, with the member's arguments and the call's position in `trace`.
+ */
+type AfterMember = (
+  args: readonly unknown[],
+  index: number,
+) => void | Promise<void>;
 
 type GatedBackendOptions = Readonly<{
   /** Project `executeStatement` away from every transaction-scoped backend. */
@@ -417,6 +423,7 @@ export function gatedBackend(
       if (typeof member !== "function") continue;
       overrides[key] = async (...args: unknown[]) => {
         calls.push(key);
+        const index = trace.length;
         trace.push({
           member: key,
           rendered: inspect(args, { depth: 8, maxStringLength: Infinity }),
@@ -424,7 +431,7 @@ export function gatedBackend(
         const result: unknown = await (
           member as (...memberArguments: unknown[]) => Promise<unknown>
         ).apply(target, args);
-        await options.after?.[key]?.(args);
+        await options.after?.[key]?.(args, index);
         return result;
       };
     }

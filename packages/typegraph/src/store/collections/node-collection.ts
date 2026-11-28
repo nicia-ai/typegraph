@@ -36,6 +36,7 @@ import {
 import type { CompositionViaRef } from "../../registry/composition-relation";
 import { nowIso } from "../../utils/date";
 import { requireDefined } from "../../utils/presence";
+import { settleAll } from "../../utils/settle-all";
 import { getNodeRowsByIds } from "../node-fetch";
 import {
   enterCall,
@@ -1235,7 +1236,7 @@ export function createNodeCollection<
           BATCH_POINT_READ.id,
         );
         if (boundGetNodes === undefined) {
-          const rows = await Promise.all(
+          const rows = await settleAll(
             ids.map((id) => target.getNode(graphId, kind, id)),
           );
           for (const row of rows) {

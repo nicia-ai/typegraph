@@ -49,6 +49,7 @@ import { sql, type SqlFragment } from "../query/sql-fragment";
 import { type KindRegistry } from "../registry/kind-registry";
 import { compareCodePoints } from "../utils/compare";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 import { getEmbeddingFields } from "./embedding-sync";
 import { rowToNode } from "./row-mappers";
 import { type Node } from "./types";
@@ -462,7 +463,7 @@ async function fetchNodesForRows(
     idsByKind.set(row.kind, ids);
   }
   const map = new Map<string, Node>();
-  await Promise.all(
+  await settleAll(
     [...idsByKind].map(async ([kind, ids]) => {
       const kindMap = await fetchNodesByIds(
         backend,
@@ -558,7 +559,7 @@ export async function executeFulltextSearch<N = Node>(
   const offset = options.offset ?? 0;
   const singleKind = kinds.length === 1;
 
-  const perKindRows = await Promise.all(
+  const perKindRows = await settleAll(
     kinds.map(async (kind): Promise<readonly RankedSourceRow[]> => {
       const candidates = buildKindCandidates(ctx, kind, options.where);
       const language = effectiveFulltextLanguage(ctx, kind, options.language);
@@ -670,7 +671,7 @@ export async function executeVectorSearch<N = Node>(
   const singleKind = searchKinds.length === 1;
   const metric = options.metric ?? requireDefined(searchKinds[0]).slot.metric;
 
-  const perKindRows = await Promise.all(
+  const perKindRows = await settleAll(
     searchKinds.map(
       async ({ kind, slot }): Promise<readonly RankedSourceRow[]> => {
         const candidates = buildKindCandidates(ctx, kind, options.where);
@@ -1029,7 +1030,7 @@ export async function executeHybridSearch<N = Node>(
     });
   }
 
-  const vectorPromise = Promise.all(
+  const vectorPromise = settleAll(
     vectorKinds.map(
       async ({ kind, slot }): Promise<readonly RankedSourceRow[]> => {
         const candidates = candidatesByKind.get(kind);
@@ -1060,7 +1061,7 @@ export async function executeHybridSearch<N = Node>(
     ),
   ).then((perKind) => mergeVectorRows(perKind, vectorMetric).slice(0, vectorK));
 
-  const fulltextPromise = Promise.all(
+  const fulltextPromise = settleAll(
     fulltextKinds.map(async (kind): Promise<readonly RankedSourceRow[]> => {
       const candidates = candidatesByKind.get(kind);
       const language = effectiveFulltextLanguage(
@@ -1092,7 +1093,7 @@ export async function executeHybridSearch<N = Node>(
     }),
   ).then((perKind) => mergeFulltextRows(perKind).slice(0, fulltextK));
 
-  const [vectorRows, fulltextRows] = await Promise.all([
+  const [vectorRows, fulltextRows] = await settleAll([
     vectorPromise,
     fulltextPromise,
   ]);

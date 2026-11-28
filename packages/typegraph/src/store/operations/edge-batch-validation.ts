@@ -47,6 +47,7 @@ import {
   type NodeRow,
   type NodeRowLock,
 } from "../../backend/types";
+import { settleAll } from "../../utils/settle-all";
 import { encodeTupleKey } from "../../utils/tuple-key";
 import {
   axisCountsRow,
@@ -170,7 +171,7 @@ export function createEdgeBatchValidationBackend(
     if (lock !== "edgeEndpoint") {
       return lockNodeRows(backend, graphId, kind, ids, lock);
     }
-    const rows = await Promise.all(
+    const rows = await settleAll(
       ids.map((id) => endpointRowCached(graphId, kind, id)),
     );
     return rows.filter((row): row is NodeRow => row !== undefined);

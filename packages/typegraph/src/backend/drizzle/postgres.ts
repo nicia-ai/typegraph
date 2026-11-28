@@ -98,6 +98,7 @@ import {
 } from "../../query/sql-intent";
 import { resolveStampedValidityLowerBound } from "../../utils/date";
 import { requireDefined } from "../../utils/presence";
+import { settleAll } from "../../utils/settle-all";
 import {
   isInsufficientResourcesError,
   isMissingTableError,
@@ -3136,7 +3137,7 @@ function buildPostgresEngineProfileInternal(
           // before recorded-time history or Operational Identity landed
           // (bring-your-own-pool, no DDL re-run). Postgres fails an ANALYZE naming
           // a missing relation, so ANALYZE only the guarded tables that exist.
-          const tablePresence = await Promise.all(
+          const tablePresence = await settleAll(
             guardedAnalyzeTables.map(async (tableName) => ({
               tableName,
               exists: await guardedTableExists(tableName),

@@ -1025,6 +1025,28 @@ const LINT_BLOCKS = [
     },
   },
 
+  // A library fan-out settles every branch before it settles. `Promise.all`
+  // rejects on its first failure while the other branches' statements are
+  // still pending; inside a call counted as running on a transaction session
+  // that releases the call early, and a savepoint unit another call then opens
+  // takes its savepoint beside the pending statement. Whether a fan-out runs
+  // inside such a call is its caller's extent, which no rule can see, so the
+  // ban covers the whole library source. No other block sets this rule.
+  {
+    files: ["src/**/*.ts"],
+    rules: {
+      "no-restricted-properties": [
+        "error",
+        {
+          object: "Promise",
+          property: "all",
+          message:
+            "Use settleAll (src/utils/settle-all.ts): it settles every branch before it rejects, so a call counted as running on a transaction session stays in flight until its last statement settles.",
+        },
+      ],
+    },
+  },
+
   // Runtime symbols are private implementation ports. Privileged subsystems
   // use the storeBackend/transactionBackend accessors instead of importing the
   // symbols or their structural contracts directly.

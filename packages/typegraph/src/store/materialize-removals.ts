@@ -32,6 +32,7 @@ import type { SerializedSchema } from "../schema/types";
 import { nowIso } from "../utils/date";
 import { hasOwnKey } from "../utils/object";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 import { isMissingTableError } from "../utils/sql-errors";
 import {
   buildHardDeleteEdgeClaimsByEdgeKind,
@@ -424,7 +425,7 @@ async function reconcilePendingRemovals(
 
   if (reconciliations.length > 0) {
     const attemptedAt = nowIso();
-    await Promise.all(
+    await settleAll(
       reconciliations.map((entry) =>
         recordKindRemoval(
           buildPendingKindRemoval({
@@ -599,7 +600,7 @@ async function closeRecordedAndDeleteLiveRows(
     recordedSchema.tables.recordedEdges,
     ...(row.entity === "node" ? [recordedSchema.tables.recordedNodes] : []),
   ];
-  const recordedTablesExist = await Promise.all(
+  const recordedTablesExist = await settleAll(
     requiredRecordedTables.map((tableName) => target.tableExists(tableName)),
   );
   if (recordedTablesExist.some((exists) => !exists)) {

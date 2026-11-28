@@ -140,6 +140,7 @@ import {
 import { generateId } from "../../utils/id";
 import { hasOwnKey, readOwnProperty } from "../../utils/object";
 import { requireDefined } from "../../utils/presence";
+import { settleAll } from "../../utils/settle-all";
 import { encodeTupleKey, nodeRefKey } from "../../utils/tuple-key";
 import {
   type AcyclicityProbeContext,
@@ -1872,7 +1873,7 @@ async function readAtomicEdgeBatchEndpointRows<G extends GraphDef>(
     string,
     Awaited<ReturnType<GraphBackend["getNode"]>>
   >();
-  await Promise.all(
+  await settleAll(
     [...idsByKind].map(async ([kind, ids]) => {
       const orderedIds = [...ids];
       if (readNodes !== undefined) {
@@ -1883,7 +1884,7 @@ async function readAtomicEdgeBatchEndpointRows<G extends GraphDef>(
         }
         return;
       }
-      const rows = await Promise.all(
+      const rows = await settleAll(
         orderedIds.map((id) => backend.getNode(ctx.graphId, kind, id)),
       );
       for (const [index, id] of orderedIds.entries()) {
@@ -1978,7 +1979,7 @@ async function assertAtomicEdgeBatchCardinality<G extends GraphDef>(
     preparedCreates,
     ATOMIC_EDGE_SCALAR_DIAGNOSTIC_WINDOW_SIZE,
   )) {
-    const errors = await Promise.all(
+    const errors = await settleAll(
       window.map(async (prepared) => {
         try {
           await checkEdgeCardinalityConstraints(

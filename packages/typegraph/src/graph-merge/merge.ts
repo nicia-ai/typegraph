@@ -29,6 +29,7 @@ import { groupBy } from "../utils/array";
 import { nowIso } from "../utils/date";
 import { createDataKeyedBag, hasOwnKey } from "../utils/object";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 import {
   assertMergeTransactionPristine,
   withAdoptedMergeApplySavepoint,
@@ -772,7 +773,7 @@ async function generateAllCandidates<G extends GraphDef>(
   // Each kind's candidate generation is independent (results are concatenated, then
   // globally re-sorted below), so run them concurrently — under the base-source path
   // each kind's `bulkFindByConstraint` round-trip would otherwise serialise.
-  const perKind = await Promise.all(
+  const perKind = await settleAll(
     [...byKind].map(
       async ([kind, items]): Promise<
         Result<
@@ -3463,7 +3464,7 @@ export async function captureMergePlanTargetFence<G extends GraphDef>(
   target: Store<G>,
 ): Promise<MergePlanTargetFence> {
   assertPublicPlanCapability(target);
-  const [activeSchema, schemaHash, owner, revision] = await Promise.all([
+  const [activeSchema, schemaHash, owner, revision] = await settleAll([
     storeBackend(target).getActiveSchema(target.graphId),
     computeSchemaComponent(target),
     target.allocationOwner(),
@@ -5388,7 +5389,7 @@ async function planMergeIncrementalWithPruning<G extends GraphDef>(
   );
   if (isErr(prepared)) return err(prepared.error);
   const { store: forkStore, version: forkVersion } = prepared.data;
-  const [forkSchema, targetSchema] = await Promise.all([
+  const [forkSchema, targetSchema] = await settleAll([
     computeSchemaComponent(forkStore),
     computeSchemaComponent(target),
   ]);
@@ -6590,7 +6591,7 @@ async function assertRecordedForkPointAvailable<G extends GraphDef>(
       { details: { capability: "recordedForkPoint" } },
     );
   }
-  const [currentBase, origin, currentRecorded] = await Promise.all([
+  const [currentBase, origin, currentRecorded] = await settleAll([
     computeBaseVersion(target),
     target.allocationOwner().then((owner) => owner.origin),
     target.recordedNow(),
@@ -7403,7 +7404,7 @@ async function assertInheritedTargetUnchanged<G extends GraphDef>(
 ): Promise<void> {
   // Disjoint collections (nodes vs. edges) with no shared state — safe to run
   // concurrently.
-  await Promise.all([
+  await settleAll([
     assertInheritedNodesUnchanged(nodesApi, guard, plan),
     assertInheritedEdgesUnchanged(edgesApi, guard, plan),
   ]);
@@ -7517,7 +7518,7 @@ async function assertForkPointUnchanged<G extends GraphDef>(
       );
     } else {
       const { target, point } = precondition;
-      const [origin, recorded, version] = await Promise.all([
+      const [origin, recorded, version] = await settleAll([
         readRevisionOrigin(session, target.revisionSchema, target.graphId),
         readRecordedClock(session, target.revisionSchema, target.graphId),
         readActiveSchemaVersion(session, target.graphId),
@@ -7723,7 +7724,7 @@ export async function mergeIncremental<G extends GraphDef>(
   const { store: forkStore, version: forkVersion } = prepared.data;
 
   // Schema half of base@V stays a hard precondition; target CONTENT may advance.
-  const [forkSchema, targetSchema] = await Promise.all([
+  const [forkSchema, targetSchema] = await settleAll([
     computeSchemaComponent(forkStore),
     computeSchemaComponent(target),
   ]);

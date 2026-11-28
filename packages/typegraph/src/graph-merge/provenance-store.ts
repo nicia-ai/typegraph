@@ -143,6 +143,7 @@ import {
   storeSchemaWriteTransaction,
   type StoreTransactionBackend,
 } from "../store/operation-scope";
+import { settleAll } from "../utils/settle-all";
 import { encodeTupleKey } from "../utils/tuple-key";
 import { parseRowProps } from "./canonical-props";
 import { compareStrings } from "./node-key";
@@ -1132,7 +1133,7 @@ export async function persistProvenanceRecords(
   if (records.length === 0) {
     return 0;
   }
-  const identified = await Promise.all(
+  const identified = await settleAll(
     records.map(async (record) => ({
       id: await provenanceNodeId(targetGraphId, record),
       props: {

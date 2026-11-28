@@ -19,6 +19,7 @@ import { chunk } from "../utils/array";
 import { canonicalizeDatabaseTimestamp } from "../utils/date";
 import { generateId } from "../utils/id";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 import { spanningDifferentAssertion } from "./different-assertion";
 import { IDENTITY_ASSERTION_COLUMNS } from "./historical-sql";
 import {
@@ -1437,7 +1438,7 @@ export async function assertPair<G extends GraphDef>(
     if (current !== undefined) {
       return assertionResult(publicAssertion(current), "existing");
     }
-    await Promise.all([
+    await settleAll([
       requireLiveEndpoint(target, ctx.graphId, a),
       requireLiveEndpoint(target, ctx.graphId, b),
     ]);

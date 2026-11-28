@@ -1,5 +1,6 @@
 import type { StatementBackend } from "../store/operation-scope";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 import type { CandidateIdentityScope } from "./candidate-identity-closure";
 /**
  * State-diff engine: compute the per-fork delta (new / modified / deleted nodes
@@ -965,7 +966,7 @@ export async function diffAgainstBase<G extends GraphDef>(
         storeRuntime(baseStore).readCurrentIdentityAssertions("state")
       : Promise.resolve(scopedIdentity.baseState)
     : baseReader.readIdentity("state");
-  const [baseIdentity, forkIdentity] = await Promise.all([
+  const [baseIdentity, forkIdentity] = await settleAll([
     baseIdentityPromise,
     sameStore ? baseIdentityPromise : (
       storeRuntime(forkStore).readCurrentIdentityAssertions("archival")
