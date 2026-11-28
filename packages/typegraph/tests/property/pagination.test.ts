@@ -48,11 +48,11 @@ function createOrderSpec(
 /**
  * Creates a valid encoded cursor for testing.
  */
-function validCursor(direction: "f" | "b" = "f"): string {
+function validCursor(direction: "f" | "b" = "f", id = 1): string {
   return encodeCursor({
     v: 1,
     d: direction,
-    vals: [1],
+    vals: [id],
     cols: ["p.id"],
   });
 }
@@ -820,7 +820,7 @@ describe("Paginated Result Properties", () => {
       10,
       true,
       false,
-      "somecursor",
+      validCursor("f"),
       mockBuildContext,
     );
     expect(result2.hasNextPage).toBe(true);
@@ -834,7 +834,7 @@ describe("Paginated Result Properties", () => {
       10,
       false, // no more
       false,
-      "somecursor",
+      validCursor("f"),
       mockBuildContext,
     );
     expect(result3.hasNextPage).toBe(false);
@@ -854,7 +854,8 @@ describe("Paginated Result Properties", () => {
       10,
       true, // hasMore
       true, // backward
-      "somecursor",
+      // Positioned after both rows, as the page read before it.
+      validCursor("b", 3),
       mockBuildContext,
     );
     expect(result1.hasNextPage).toBe(true); // Has cursor means can go forward
@@ -890,7 +891,7 @@ describe("Paginated Result Properties", () => {
       10,
       true, // hasMore
       false,
-      "cursor",
+      validCursor("f"),
       mockBuildContext,
     );
 
