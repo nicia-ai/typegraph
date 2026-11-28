@@ -1047,7 +1047,10 @@ the entry point promises:
   session's write survives in every field the call does not name. Merge apply
   writes through `upsertByIdFromRecord()` and follows the same rule.
 - `bulkReplaceById()` states the whole row, so it re-reads only to plan its
-  claims from the row it replaces, and stores the row it was given.
+  claims from the row it replaces, and stores the row it was given. Where the
+  backend runs it as one atomic submission with no read first, the submission
+  gives back the node's previous claims again after its row write, so a claim
+  the other session took is released along with the rest.
 - A provenance reopen, and a `create()` landing on a tombstone, re-read the
   row and start again from it: a row another session brought back is left as
   it is (for `create()`, an already-exists error), and a row still deleted is

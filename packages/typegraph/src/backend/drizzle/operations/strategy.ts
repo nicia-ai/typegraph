@@ -373,6 +373,7 @@ export type CommonOperationStrategy = Readonly<{
       kind: string;
       ids: readonly string[];
       timestamp: string;
+      kept: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[];
     }>,
     schemaFence: SchemaWriteFenceParams,
     schemaLockClause: SQL,
@@ -1461,6 +1462,7 @@ function createCommonOperationStrategy(
         kind: string;
         ids: readonly string[];
         timestamp: string;
+        kept: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[];
       }>,
       schemaFence: SchemaWriteFenceParams,
       schemaLockClause: SQL,

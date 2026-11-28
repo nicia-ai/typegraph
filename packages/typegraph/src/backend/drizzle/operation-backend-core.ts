@@ -212,6 +212,8 @@ const ATOMIC_EDGE_CLAIM_FIXED_PARAM_COUNT = 3;
 const ATOMIC_EDGE_CONVERGENCE_PARAM_COUNT = 14;
 const ATOMIC_EDGE_CONVERGENCE_FIXED_PARAM_COUNT = 2;
 const ATOMIC_NODE_CLAIM_INPUT_PARAM_COUNT = 6;
+/** A replacement release's own binds: schema fence (2), graph, kind, timestamp. */
+const ATOMIC_NODE_RELEASE_FIXED_PARAM_COUNT = 5;
 const ATOMIC_NODE_INSERT_PARAM_COUNT = 9;
 const ATOMIC_NODE_WRITE_FIXED_PARAM_COUNT = 4;
 // The bundled fulltext lowering is the widest projection statement today.
@@ -339,7 +341,9 @@ function planOwnerClaimRelease(
   }));
   return {
     statements,
-    readFirst: constraints.filter((constraint) => weightOf(constraint) > budget),
+    readFirst: constraints.filter(
+      (constraint) => weightOf(constraint) > budget,
+    ),
   };
 }
 
@@ -3081,13 +3085,42 @@ export function createCommonOperationBackend(
               })),
             }),
           }));
-          const releaseChunkSize = Math.max(1, options.maxBindParameters - 5);
-          const releaseSlots: AtomicSqlProgram<
-            AtomicNodeProgramSlot,
-            unknown
-          >["slots"] =
-            input.releaseClaims ?
-              chunkArray(input.entries, releaseChunkSize).map((chunk) => ({
+          // Each release statement binds the graph, kind, timestamp and the
+          // schema fence once, one id per member, and every claim the member
+          // keeps; members are packed under the bind budget in input order.
+          const releaseChunks: AtomicNodeReplacementEntry[][] = [];
+          let releaseChunkBinds = 0;
+          for (const entry of input.entries) {
+            const entryBinds =
+              1 +
+              (entry.claims?.length ?? 0) * ATOMIC_NODE_CLAIM_INPUT_PARAM_COUNT;
+            const current = releaseChunks.at(-1);
+            if (
+              current === undefined ||
+              releaseChunkBinds + entryBinds >
+                options.maxBindParameters -
+                  ATOMIC_NODE_RELEASE_FIXED_PARAM_COUNT
+            ) {
+              releaseChunks.push([entry]);
+              releaseChunkBinds = entryBinds;
+            } else {
+              current.push(entry);
+              releaseChunkBinds += entryBinds;
+            }
+          }
+          // Two passes over the same owners. The first, before the claims,
+          // keeps nothing: it frees the keys one member gives up for another
+          // member of this submission to take. The second, after the row
+          // statements, keeps the claims this submission took: see
+          // `buildAtomicNodeReplacementClaimReleaseWithSchemaFence` for the
+          // concurrent update's claim only it can see.
+          function releaseSlotsFor(
+            pass: "beforeClaims" | "afterRows",
+          ): AtomicSqlProgram<AtomicNodeProgramSlot, unknown>["slots"] {
+            if (!input.releaseClaims) return [];
+            return releaseChunks.map((chunk) => {
+              const members = new Set<AtomicNodePostimageEntry>(chunk);
+              return {
                 statement: execution.compile(
                   operationStrategy.buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
                     {
@@ -3095,6 +3128,12 @@ export function createCommonOperationBackend(
                       kind: requireDefined(chunk[0]).params.kind,
                       ids: chunk.map((entry) => entry.params.id),
                       timestamp,
+                      kept:
+                        pass === "beforeClaims" ?
+                          []
+                        : claimEntries.filter((item) =>
+                            members.has(item.entry),
+                          ),
                     },
                     input.schemaFence,
                     atomicSchemaFenceLockClause,
@@ -3102,8 +3141,9 @@ export function createCommonOperationBackend(
                 ),
                 cardinality: "none" as const,
                 decode: () => ({ kind: "cleanup" as const }),
-              }))
-            : [];
+              };
+            });
+          }
           function claimGateForChunk(
             chunk: readonly AtomicNodeReplacementEntry[],
           ): SQL | undefined {
@@ -3174,9 +3214,10 @@ export function createCommonOperationBackend(
           }));
           const program = {
             slots: [
-              ...releaseSlots,
+              ...releaseSlotsFor("beforeClaims"),
               ...claimSlots,
               ...nodeSlots,
+              ...releaseSlotsFor("afterRows"),
               ...projectionSlots,
               ...projectionEvidenceSlots,
               ...assertionSlots,
@@ -5104,7 +5145,9 @@ export function createCommonOperationBackend(
       Math.floor(batchConfig.getEdgesChunkSize / 2),
     );
     for (const run of chunkArray(ordered, targetChunkSize)) {
-      await execution.execAll(lockOrder.buildLockEdgeClaimTargets(graphId, run));
+      await execution.execAll(
+        lockOrder.buildLockEdgeClaimTargets(graphId, run),
+      );
     }
   }
 

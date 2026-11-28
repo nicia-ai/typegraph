@@ -505,13 +505,25 @@ export function buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
   `;
 }
 
+const KEPT_CLAIM_ALIAS = "atomic_node_kept_claim";
+
 /**
- * Soft-releases every live claim owned by a blind-replacement member.
+ * Soft-releases every live claim owned by a blind-replacement member, except
+ * the claims `kept` names.
  *
  * Replacement has no preimage by contract, so it cannot diff old and new
- * claim keys. Releasing by exact owner before acquiring the postimage claims
- * makes omission and key changes complete without an extra read. The later
- * claim gate and terminal postimage assertion keep this cleanup in the same
+ * claim keys; releasing by exact owner makes omission and key changes complete
+ * without an extra read. The submission releases twice. Before its claims it
+ * keeps nothing, which frees a key one member gives up for another member of
+ * the same submission to take. After its row statements it keeps the claims
+ * it took, and that pass is what makes the release complete under PostgreSQL
+ * READ COMMITTED, where a statement reads from the snapshot it started with:
+ * the first pass can wait on a claim row a concurrent update of the same node
+ * is releasing, and when that update commits it rechecks only the rows it was
+ * already waiting on, so the claim the update took in their place was never in
+ * its snapshot. The row statement waits on that update's row lock, so the
+ * second pass starts from a snapshot that sees everything it committed. The
+ * claim gate and the terminal postimage assertion keep both passes in the same
  * all-or-nothing submission as the row replacement.
  */
 export function buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
@@ -521,13 +533,33 @@ export function buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
     kind: string;
     ids: readonly string[];
     timestamp: string;
+    kept: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[];
   }>,
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
 ): SQL {
   const { uniques } = tables;
+  const kept = sql.identifier(KEPT_CLAIM_ALIAS);
+  const keptColumn = (name: string): SQL =>
+    sql`${kept}.${quotedColumn({ name })}`;
+  const keptCte =
+    input.kept.length === 0 ?
+      sql.empty()
+    : sql`, ${claimInputCte(tables, input.kept, KEPT_CLAIM_ALIAS)}`;
+  const keepsClaim =
+    input.kept.length === 0 ?
+      sql.empty()
+    : sql`
+      AND NOT EXISTS (
+        SELECT 1 FROM ${kept}
+        WHERE ${keptColumn("node_id")} = ${uniques.nodeId}
+          AND ${keptColumn("axis")} = ${uniques.nodeKind}
+          AND ${keptColumn("constraint_name")} = ${uniques.constraintName}
+          AND ${keptColumn("key")} = ${uniques.key}
+      )
+    `;
   return sql`
-    WITH ${schemaFenceCte(tables, schemaFence, schemaLockClause)}
+    WITH ${schemaFenceCte(tables, schemaFence, schemaLockClause)}${keptCte}
     UPDATE ${uniques}
     SET ${quotedColumn(uniques.deletedAt)} = ${input.timestamp}
     WHERE EXISTS (SELECT 1 FROM ${sql.identifier(SCHEMA_FENCE_ALIAS)})
@@ -537,6 +569,6 @@ export function buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
       AND ${uniques.nodeId} IN (${sql.join(
         input.ids.map((id) => sql`${id}`),
         sql`, `,
-      )})
+      )})${keepsClaim}
   `;
 }
