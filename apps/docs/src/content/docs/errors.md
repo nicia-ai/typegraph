@@ -1911,6 +1911,18 @@ rather than silently sorting or matching differently:
 | `LIKE_PATTERN_TRAILING_ESCAPE` | A `like()` / `ilike()` pattern ends with an escape character that escapes nothing. `details.operator` and `details.pattern` carry the call. Remove the trailing `\`, or double it to match a literal backslash. |
 | `QUERY_FRAGMENT_REQUIREMENT_UNMET` | `pipe()` applies a fragment whose required alias the query does not bind as a node of the declared kind or a subclass of it. Typed code gets a compile error instead; a caller the compile-time check cannot reach gets this refusal. `details.alias`, `details.requiredKind` and `details.boundKinds` name the mismatch. See [Fragment Composition](/queries/compose). |
 
+#### Set update codes
+
+`updateWhere()` and `compareAndSet()` run as one rollback unit (see
+[`updateWhere()`](/schemas-stores#updatewhereparams)). They refuse with a
+`ConfigurationError` before their first statement when that unit cannot be
+had, or when the request cannot fit the statement:
+
+| `details.code` | Raised when |
+| --- | --- |
+| `SET_UPDATE_UNIT_UNAVAILABLE` | The call joins a transaction that cannot hold the savepoint the update runs behind. `details.state` names why: `"transaction-without-statement-execution"` (the transaction port exposes no `executeStatement`, or the backend's statement-execution verdict is unsupported), `"transaction-without-savepoints"` (a Cloudflare Durable Object storage transaction, whose engine rejects `SAVEPOINT`), or `"no-transaction"`. Nothing was sent. Run the update outside the transaction, where it opens its own transaction and needs no savepoint, or on a transaction whose port exposes statement execution. |
+| `SET_UPDATE_BIND_BUDGET_EXCEEDED` | The update's one statement binds more parameters than the backend's `capabilities.maxBindParameters`: the candidate query's parameters plus one per `compareAndSet()` expected value (`details.bindCount`, `details.bindBudget`). The count follows the selection's predicates, not the number of rows the update writes. Nothing was sent. |
+
 #### Operational Identity guard codes
 
 Operational Identity lifecycle failures use stable `details.code` values on
@@ -2472,7 +2484,8 @@ job to await every graph write before committing.
 ### `TransactionCallRefusedError`
 
 Thrown when a call inside a transaction would overlap another call's TypeGraph savepoint unit on the same
-transaction context. Node and edge `bulkHardDelete` and `applyMergePlanInTransaction` hold such a unit;
+transaction context. Node and edge `bulkHardDelete`, node `updateWhere` and `compareAndSet`, and
+`applyMergePlanInTransaction` hold such a unit;
 its rollback undoes every statement issued on the transaction since it opened, so an overlapping call
 could otherwise report success for a write that was then removed.
 
@@ -2481,7 +2494,7 @@ could otherwise report success for a write that was then removed.
 | `reason` | Refused call | When |
 | --- | --- | --- |
 | `"savepoint-open"` | any call, read or write (each stream page is its own call) | another call's unit is open on the context. Refused before the call issues any statement. |
-| `"siblings-in-flight"` | `bulkHardDelete`, adopted merge apply | other calls, reads included, are still running on the context. Refused before the call's first statement. |
+| `"siblings-in-flight"` | `bulkHardDelete`, `updateWhere`, `compareAndSet`, adopted merge apply | other calls, reads included, are still running on the context. Refused before the call's first statement. |
 
 A refused call that returns a promise rejects it; the refusal is never thrown synchronously.
 `applyMergePlanInTransaction` throws this error itself, not wrapped in a `MergeError`.

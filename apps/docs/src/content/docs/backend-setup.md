@@ -1841,6 +1841,14 @@ Durable Objects is `ctx.storage.transactionSync` and cannot span an
 [Cross-Store Transactions recipe](/recipes#cross-store-transactions-drizzle--typegraph)
 for the caller-owned (`withTransaction`) and graph-owned (`tx.sql`) shapes.
 
+The storage transaction rejects `SAVEPOINT` sent as SQL, so a call that runs
+as a savepoint unit inside a transaction cannot run inside `store.transaction()`
+here. `updateWhere()` and `compareAndSet()` called inside one are refused
+before their first statement with `ConfigurationError` (`details.code`
+`SET_UPDATE_UNIT_UNAVAILABLE`, `details.state`
+`"transaction-without-savepoints"`); called on the store itself, each opens its
+own storage transaction, which is its unit.
+
 ## Backend Capabilities
 
 Check what features a backend supports:
@@ -2980,6 +2988,7 @@ TypeGraph choosing separate query semantics per backend:
 | Filtered approximate search **guarantees** a full page | ✓ `sqlite-vec` / ✗ `libsql-native`                | ✗ (`pgvector` recovers, but is bounded)    | Only `sqlite-vec` guarantees it; the others can return **fewer than `limit`** rows under heavy filtering — see below      |
 | Per-query fulltext `language` override                 | ✗                                                 | ✓                                          | Throws on SQLite — FTS5's tokenizer is fixed at table-create time; `tsvector` accepts a regconfig per query               |
 | HNSW `efSearch` query tuning                           | ✗                                                 | ✓ transactional HNSW drivers               | Refused, never ignored: `UnsupportedBackendCapabilityError` with `details.capability` `vector.searchFrontierTuning` on **any** SQLite backend (vector and hybrid alike — neither `sqlite-vec`'s `vec0` KNN nor `libsql-native`'s DiskANN has a per-search frontier), and on transaction-less Postgres or a non-HNSW slot |
+| Set update (`updateWhere` / `compareAndSet`) inside a caller-visible transaction | ✓ standard connections / ✗ Durable Objects (✗ D1: no transactions) | ✓ transactional drivers / ✗ `neon-http` (no transactions) | Inside `store.transaction()` the update runs behind a savepoint. A Durable Object storage transaction rejects `SAVEPOINT`, so the update is refused there with `SET_UPDATE_UNIT_UNAVAILABLE` (`details.state` `"transaction-without-savepoints"`) before any statement; outside a transaction it runs in its own. A non-transactional driver refuses with `SET_UPDATE_TRANSACTIONS_REQUIRED` everywhere |
 | Bounded planner-statistics sampling                    | ✓ standard connections / ✗ D1 and Durable Objects | Native `ANALYZE` sampling                  | Restricted SQLite skips `analysis_limit` but still attempts scoped `ANALYZE`. Performance only — same results             |
 | TypeGraph Identity Profile                             | ✓ transactional drivers                           | ✓ transactional drivers                    | Enabled graphs fail fast on non-atomic drivers; identity-disabled graphs retain their ordinary path. Replay (`store.identity.replay` / `transitionsOf`) additionally requires `history: true` — refuses with `IDENTITY_REPLAY_REQUIRES_HISTORY` otherwise, on both dialects |
 | Constraint claim relations (`capabilities.constraintClaims`) | ✓                                           | ✓                                          | Identical relations and identical statements on both dialects. A third-party backend that omits them declares `constraintClaims` absent and keeps the per-graph lock as its only fence; under that lock every constrained write is probed before it lands, including "one whole per part" across every realizing edge kind |

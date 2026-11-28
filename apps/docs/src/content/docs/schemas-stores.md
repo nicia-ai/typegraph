@@ -1128,9 +1128,36 @@ Each `exists` entry is evaluated independently and ANDed with the other
 selectors. The patch is shallow: values replace top-level properties, explicit
 `null` is preserved, and `undefined` removes an optional property. TypeGraph
 validates every complete after-image and updates uniqueness, fulltext, vector,
-history, and revision state in the same transaction. If any row or sidecar is
-invalid, the whole update rolls back. Backends without transactional set-write
-and batched sidecar support reject the operation before writing.
+history, and revision state in the same transaction. Backends without
+transactional set-write and batched sidecar support reject the operation before
+writing.
+
+The update is one rollback unit, from its statement to its last sidecar write.
+The statement writes the rows and returns them, and TypeGraph then validates
+exactly the rows it returned: their schema, the uniqueness keys their stored
+properties derive, and the sidecar inputs. A trigger or another writer that
+changed what was written is judged by what was stored. A refusal or failure
+anywhere after the statement — an invalid row, a unique key another node holds,
+a key another writer takes between the update's claim check and its re-claim, a
+sidecar write that fails — rolls back the rows, claims, sidecars, recorded
+history, the receipt, and the revision clock together, and the error is
+rethrown. Outside a transaction the update opens its own, which is the unit.
+Inside `store.transaction()` or a transaction you hand TypeGraph, the unit is a
+savepoint the call owns: a caller that catches the error and commits keeps none
+of the update. While that savepoint is open, another call on the same
+transaction is refused with `TransactionCallRefusedError` (`"savepoint-open"`)
+before it sends anything, and an update started beside a call still running on
+the transaction is refused the same way (`"siblings-in-flight"`); see
+[Overlapping calls in one transaction](#overlapping-calls-in-one-transaction).
+A transaction that cannot hold a savepoint — a Cloudflare Durable Object
+storage transaction, or a transaction port without statement execution — is
+refused before the first statement with `SET_UPDATE_UNIT_UNAVAILABLE` rather
+than written to unprotected; call the update outside the transaction there.
+Refusals that depend only on the request (an invalid patch, a missing backend
+member, a statement over the backend's bound-parameter budget) are raised
+before the unit opens. Nothing but memory bounds the number of rows one update
+returns and rebuilds: the follow-up claim and sidecar statements are chunked by
+the backend's own batch budget.
 
 The selectors are evaluated once, against the snapshot of the one statement
 that also writes, and the write applies only to a row whose stored version is
@@ -2399,6 +2426,7 @@ writes keeps none of them:
 
 - node and edge `bulkHardDelete`
   (see [Batch methods and failures](#batch-methods-and-failures));
+- node `updateWhere` and `compareAndSet` (see [`updateWhere(params)`](#updatewhereparams));
 - `applyMergePlanInTransaction`, the adopted merge apply
   (see [Apply a plan with application writes](/graph-merge#apply-a-plan-with-application-writes)).
 
@@ -2411,8 +2439,9 @@ savepoint rolled back. TypeGraph refuses the overlap instead, with
 - a call started while another call's savepoint unit is open on the same transaction context is refused
   before it issues any statement (`details.reason: "savepoint-open"`). This includes a write that a hook
   starts through a captured `tx` while an adopted merge apply runs;
-- a `bulkHardDelete` or adopted merge apply started while other calls are still running on the same
-  transaction context is refused before its first statement (`details.reason: "siblings-in-flight"`).
+- a `bulkHardDelete`, `updateWhere`, `compareAndSet` or adopted merge apply started while other calls
+  are still running on the same transaction context is refused before its first statement
+  (`details.reason: "siblings-in-flight"`).
 
 A read is a call like any other, and the rule has no exemption for it. Every member a transaction
 context offers is a call: collection reads (`getById`, `find`, `count`, …), query terminals
