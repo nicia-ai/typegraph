@@ -27,13 +27,17 @@ import {
   CompilerInvariantError,
   UnsupportedBackendCapabilityError,
 } from "../../../src/errors";
+import {
+  oneStatementBatchExactDoubleColumn,
+  oneStatementBatchOrderColumn,
+  readOneStatementBatchKey,
+} from "../../../src/query/builder/one-statement-batch";
 import type { PaginatedResult } from "../../../src/query/builder/types";
 import {
   SEARCH_CURSOR_MISMATCH,
   searchCursorFingerprint,
 } from "../../../src/query/cursor";
 import { getDialect } from "../../../src/query/dialect";
-import { parseExactDoubleText } from "../../../src/query/dialect/exact-double-text";
 import { sql } from "../../../src/query/sql-fragment";
 import {
   asCompiledRowsSql,
@@ -97,6 +101,34 @@ const mixedSearchGraph = defineGraph({
   nodes: { SpMixed: { type: SearchMixed } },
   edges: {},
 });
+
+/**
+ * {@link SearchMixed} with a field each property run filters its own rows by.
+ */
+const SearchAdjacent = defineNode("SpAdjacent", {
+  schema: z.object({
+    title: searchable({ language: "english" }),
+    run: z.string(),
+    rank: z.union([z.string(), z.number()]),
+  }),
+});
+const adjacentSearchGraph = defineGraph({
+  id: "search_pagination_adjacent",
+  nodes: { SpAdjacent: { type: SearchAdjacent } },
+  edges: {},
+});
+
+/** The double adjacent to `double` toward `direction` (`Math.nextUp` / `nextDown`). */
+function adjacentDouble(double: number, direction: 1 | -1): number {
+  if (double === 0) return direction * Number.MIN_VALUE;
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, double);
+  const bits = view.getBigInt64(0);
+  // A double's bits order its magnitude, so a step away from zero adds one.
+  const awayFromZero = double > 0 === direction > 0;
+  view.setBigInt64(0, awayFromZero ? bits + 1n : bits - 1n);
+  return view.getFloat64(0);
+}
 
 /**
  * Doubles 15 significant digits render alike: a key that reached a cursor
@@ -1576,6 +1608,28 @@ export function registerSearchPaginationIntegrationTests(
       });
     });
 
+    it("pages a search and a plain query ordered by a field typed as a string or a number holding doubles that differ in the last bits, on every terminal", async (ctx) => {
+      storeWith(context, ctx, "fulltext");
+      const store = await context.createStore(mixedSearchGraph);
+      // The key's declared type is a union, so only the value the engine
+      // returns says it is a double; 15 significant digits render all three
+      // alike.
+      const outcomes = await walkMixedRanks(store, NEARLY_EQUAL_WEIGHTS);
+      expect(outcomes).toEqual(
+        outcomes.map((outcome) => ({
+          ...outcome,
+          executed:
+            outcome.direction === "asc" ?
+              ["m0", "m1", "m2"]
+            : ["m2", "m1", "m0"],
+          forward: outcome.executed,
+          backward: outcome.executed,
+          batched: outcome.executed,
+          stream: outcome.executed,
+        })),
+      );
+    });
+
     it("refuses a page that does not advance past its cursor instead of returning it, so stream() ends", async () => {
       const laneStore = context.getStore();
       const laneBackend = laneStore.backend;
@@ -2290,7 +2344,7 @@ export function registerSearchPaginationIntegrationTests(
       async function carried(double: number) {
         const key = value(sql`${double}`, source);
         const rendered = await readRow(
-          sql`WITH r AS (SELECT ${dialect.batchExactNumber(key)} AS k, 1 AS o) SELECT ${select(key, source)} AS key_text, ${dialect.orderedRowsJsonArray("r", ["k"], "o")} AS batch`,
+          sql`WITH r AS (SELECT ${key} AS ${sql.identifier(oneStatementBatchOrderColumn(0))}, ${dialect.batchExactDouble(key)} AS ${sql.identifier(oneStatementBatchExactDoubleColumn(0))}, 1 AS o) SELECT ${select(key, source)} AS key_text, ${dialect.orderedRowsJsonArray("r", [oneStatementBatchOrderColumn(0), oneStatementBatchExactDoubleColumn(0)], "o")} AS batch`,
         );
         const text = rendered["key_text"];
         const bound = typeof text === "string" ? bind(text, source) : undefined;
@@ -2305,13 +2359,14 @@ export function registerSearchPaginationIntegrationTests(
         const [batchRow] = (
           typeof envelope === "string" ?
             JSON.parse(envelope)
-          : envelope) as readonly Readonly<{ k: unknown }>[];
-        const batched = batchRow?.k;
-        const batchedDouble =
-          typeof batched === "string" ? parseExactDoubleText(batched) : batched;
+          : envelope) as readonly Readonly<Record<string, unknown>>[];
+        const batched =
+          batchRow === undefined ? undefined : (
+            readOneStatementBatchKey(batchRow, 0)
+          );
         return {
           compared,
-          batched: batchedDouble === double ? "equal" : batched,
+          batched: batched === double ? "equal" : batched,
         };
       }
       const boundaries = [
@@ -2353,6 +2408,89 @@ export function registerSearchPaginationIntegrationTests(
           },
         ),
         { numRuns: propertyRuns({ ci: 300, local: 200 }) },
+      );
+    });
+
+    it("pages a search and a plain query ordered by a field typed as a string or a number holding adjacent doubles exactly as execute() orders them, batched or not", async (ctx) => {
+      storeWith(context, ctx, "fulltext");
+      const store = await context.createStore(adjacentSearchGraph);
+      // A plain query's cursor over a field of unknown type carries the
+      // row's JSON value, which PostgreSQL compares with its own text of the
+      // number (`-5e-324` against the jsonb numeric's full decimal): the
+      // main defect the test of the value its ORDER BY sorts pins as
+      // fix5-mixed-key. A search's cursor carries the sorted text instead.
+      const plainArm = store.backend.dialect === "sqlite";
+      let run = 0;
+      await fc.assert(
+        fc.asyncProperty(
+          fc.record({
+            base: fc
+              .double({ noNaN: true, noDefaultInfinity: true })
+              .filter(
+                (double) =>
+                  Math.abs(double) < Number.MAX_VALUE && !Object.is(double, -0),
+              ),
+            ranks: fc.array(
+              fc.constantFrom("down", "base", "up", "text", "integer"),
+              { minLength: 2, maxLength: 6 },
+            ),
+            search: plainArm ? fc.boolean() : fc.constant(true),
+            order: fc.constantFrom<"asc" | "desc">("asc", "desc"),
+            terminal: fc.constantFrom<Exclude<Terminal, "stream">>(
+              "paginate",
+              "page",
+              "batchOnce",
+            ),
+            direction: fc.constantFrom<"forward" | "backward">(
+              "forward",
+              "backward",
+            ),
+            pageSize: fc.integer({ min: 1, max: 3 }),
+          }),
+          async (plan) => {
+            run += 1;
+            const runName = `run${run}`;
+            for (const [index, choice] of plan.ranks.entries()) {
+              const rank =
+                choice === "down" ? adjacentDouble(plan.base, -1)
+                : choice === "up" ? adjacentDouble(plan.base, 1)
+                : choice === "text" ? String(plan.base)
+                : choice === "integer" ? Math.trunc(plan.base) || 1
+                : plan.base;
+              await store.nodes.SpAdjacent.create(
+                { title: "climate report", run: runName, rank },
+                { id: `${runName}-${index}` },
+              );
+            }
+            const query = () => {
+              const from = store
+                .query()
+                .from("SpAdjacent", "m")
+                .whereNode("m", (m) => m.run.eq(runName));
+              const searched =
+                plan.search ?
+                  from.whereNode("m", (m) => m.$fulltext.matches("climate", 50))
+                : from;
+              return searched
+                .orderBy("m", "rank", plan.order)
+                .select((row) => ({ id: row.m.id }));
+            };
+            const walked = query as unknown as () => SearchQuery;
+            const searchStore = store as unknown as SearchStore;
+            const executed = await executedIds(walked());
+            expect(executed).toHaveLength(plan.ranks.length);
+            expect(
+              await walk(
+                searchStore,
+                walked,
+                plan.terminal,
+                plan.direction,
+                plan.pageSize,
+              ),
+            ).toEqual(executed);
+          },
+        ),
+        { numRuns: propertyRuns({ ci: 60, local: 40 }) },
       );
     });
 

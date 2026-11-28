@@ -214,8 +214,8 @@ export const sqliteDialect: BuiltinDialectAdapter = {
     },
   },
 
-  batchExactNumber: (expression) =>
-    sql`CASE WHEN typeof(${expression}) = 'real' THEN ${sqliteExactDoubleText(expression)} ELSE ${expression} END`,
+  batchExactDouble: (expression) =>
+    sql`CASE WHEN typeof(${expression}) = 'real' THEN ${sqliteExactDoubleText(expression)} END`,
 
   keyText(expression) {
     return sql`${expression} COLLATE BINARY`;

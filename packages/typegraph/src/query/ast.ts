@@ -613,12 +613,13 @@ export type ProjectedField = Readonly<{
   /** Override the CTE alias for this field (used for edge fields in node CTEs) */
   cteAlias?: string;
   /**
-   * Set on a hidden numeric keyset column of a `store.batchOnce()` page of a
-   * full-text, vector or hybrid query: the column is projected as
-   * `DialectAdapter.batchExactNumber` renders it, so the batch envelope
-   * carries it exactly.
+   * Set on the companion of a hidden keyset column of a `store.batchOnce()`
+   * page: the column is projected as `DialectAdapter.batchExactDouble`
+   * renders the source, the exact binary text of a REAL value and NULL for
+   * any other, so the batch envelope carries a double key exactly whatever
+   * the key's declared type.
    */
-  batchExactNumber?: true;
+  batchExactDouble?: true;
 }>;
 
 /**

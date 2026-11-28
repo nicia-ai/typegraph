@@ -792,9 +792,9 @@ export function registerCursorFieldContractIntegrationTests(
 
   describe("A batched page of a query without a search", () => {
     // A numeric orderBy() key reaches a batched page's cursor through the
-    // batch's JSON envelope. The SQLite libSQL ships (3.45.1) renders
-    // a REAL there with 15 significant digits, so keys that differ past them
-    // share one cursor value and the next page skips the rows between.
+    // batch's JSON envelope. The SQLite libSQL ships (3.45.1) renders a REAL
+    // there with 15 significant digits, so a key carried only as that JSON
+    // would put keys that differ past them at one cursor value.
     it("carries a numeric orderBy() key exactly, so rows whose keys differ in the last bits are each read once", async () => {
       const store = context.getStore();
       const prices = [0.29999999999999993, 0.3, 0.30000000000000004];
@@ -827,17 +827,11 @@ export function registerCursorFieldContractIntegrationTests(
         cursor = page.nextCursor;
         if (!page.hasNextPage || cursor === undefined) break;
       }
-      expectObservation({
-        lane: { driver: context.driver },
-        observed: { executed, read },
-        correct: { executed: ["b2", "b1", "b0"], read: ["b2", "b1", "b0"] },
-        defects: [
-          {
-            label: "known defect D17 (batched plain-page numeric key)",
-            on: { driver: ["libsql"] },
-            today: { executed: ["b2", "b1", "b0"], read: ["b2", "b0"] },
-          },
-        ],
+      // Each key travels with its exact binary text whenever it is a REAL
+      // (`DialectAdapter.batchExactDouble`), whatever its declared type.
+      expect({ executed, read }).toEqual({
+        executed: ["b2", "b1", "b0"],
+        read: ["b2", "b1", "b0"],
       });
     });
   });

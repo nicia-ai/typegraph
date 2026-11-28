@@ -668,7 +668,22 @@ function compileAggregateExprFromSource(
 function compileProjectedSource(
   field: {
     cteAlias?: string;
-    batchExactNumber?: true;
+    batchExactDouble?: true;
+    source: DatabaseExpression | FieldRef | AggregateExpr;
+  },
+  ast: QueryAst,
+  ctx: PredicateCompilerContext,
+  cteAliasOverride?: string,
+): SqlFragment {
+  const value = compileProjectedValue(field, ast, ctx, cteAliasOverride);
+  return field.batchExactDouble === true ?
+      ctx.dialect.batchExactDouble(value)
+    : value;
+}
+
+function compileProjectedValue(
+  field: {
+    cteAlias?: string;
     source: DatabaseExpression | FieldRef | AggregateExpr;
   },
   ast: QueryAst,
@@ -683,15 +698,12 @@ function compileProjectedSource(
   if (isAggregateExpr(field.source)) {
     return compileAggregateExprFromSource(field.source, dialect, cteAlias);
   }
-  const value = compileFieldValue(
+  return compileFieldValue(
     field.source,
     dialect,
     field.source.valueType,
     cteAlias ?? aliasCteName(field.source.alias),
   );
-  return field.batchExactNumber === true ?
-      dialect.batchExactNumber(value)
-    : value;
 }
 
 type BuildStandardProjectionInput = Readonly<{

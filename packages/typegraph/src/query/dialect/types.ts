@@ -273,19 +273,21 @@ export interface DialectAdapter {
   }>;
 
   /**
-   * The value a `store.batchOnce()` envelope carries a numeric keyset key of
-   * a full-text, vector or hybrid page as, so the page's cursor reads back
-   * exactly the double the statement computed, as a page read alone does.
-   * The SQLite libSQL ships (3.45.1) renders a REAL inside JSON with 15
-   * significant digits, which puts two nearly equal keys at one cursor
+   * The companion value a `store.batchOnce()` page carries beside each of its
+   * keyset keys, so the page's cursor reads back exactly the double the
+   * statement computed, as a page read alone does: the key's exact binary
+   * text (`sqliteExactDoubleText`) where the value the engine returns is a
+   * REAL, and NULL for any other value. It follows the runtime value, not
+   * the key's declared type: a property typed as a union of a string and a
+   * number, or of unknown type, holds a REAL as surely as one declared a
+   * number. The SQLite libSQL ships (3.45.1) renders a REAL inside JSON with
+   * 15 significant digits, which puts two nearly equal keys at one cursor
    * position, and no decimal text SQLite renders is guaranteed to read back
-   * as the same double, so SQLite carries a REAL as its exact binary text
-   * (`sqliteExactDoubleText`) and any other value unchanged. PostgreSQL's
-   * JSON renders a number as its own shortest exact text output, so it
-   * carries the value unchanged. The cursor reads a text back with
-   * `parseExactDoubleText`.
+   * as the same double. PostgreSQL's JSON renders a number as its own
+   * shortest exact text, so its companion is always NULL. The cursor reads a
+   * text back with `parseExactDoubleText`.
    */
-  readonly batchExactNumber: (
+  readonly batchExactDouble: (
     this: void,
     expression: SqlFragment,
   ) => SqlFragment;

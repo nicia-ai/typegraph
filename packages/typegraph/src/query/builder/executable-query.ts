@@ -62,7 +62,6 @@ import {
   validateKeysetCursor,
 } from "../cursor";
 import { getDialect } from "../dialect";
-import { parseExactDoubleText } from "../dialect/exact-double-text";
 import { type SqlDialect } from "../dialect/types";
 import {
   adjustOrderByForDirection,
@@ -91,8 +90,11 @@ import { buildRowQueryAst } from "./ast-builder";
 import { buildCompileOptions } from "./compile-options";
 import { getQueryBuilderInternalContext } from "./internal-context";
 import {
+  batchKeyCarriesExactDouble,
+  oneStatementBatchExactDoubleColumn,
   oneStatementBatchOrderColumn,
   oneStatementBatchSelectionOrder,
+  readOneStatementBatchKey,
 } from "./one-statement-batch";
 import {
   assertCompatibleSetOperationProvenance,
@@ -179,45 +181,6 @@ type QueryBatchItem<R> = Readonly<{
   }>[];
   mapRows: (rows: readonly Record<string, unknown>[]) => readonly R[];
 }>;
-
-/**
- * Whether a hidden keyset column of a `store.batchOnce()` item carries its
- * key as `DialectAdapter.batchExactNumber` renders it: a numeric field key
- * of a full-text, vector or hybrid page (the `cursor-keyed` shape). The one
- * decision the projection and the cursor that reads it back both make.
- */
-function carriesBatchExactNumber(
-  order: OrderSpec,
-  shape: "selection-ordered" | "cursor-keyed",
-): boolean {
-  return (
-    shape === "cursor-keyed" &&
-    order.field.__type === "field_ref" &&
-    order.field.valueType === "number"
-  );
-}
-
-/**
- * A hidden keyset column's value as the page's cursor carries it: the
- * double the exact binary text `batchExactNumber` rendered denotes
- * (`parseExactDoubleText`), where the column carries one, and the value
- * itself otherwise.
- */
-function readBatchKeyValue(
-  value: unknown,
-  order: OrderSpec,
-  shape: "selection-ordered" | "cursor-keyed",
-): unknown {
-  if (!carriesBatchExactNumber(order, shape) || typeof value !== "string")
-    return value;
-  const parsed = parseExactDoubleText(value);
-  if (parsed === undefined)
-    throw new CompilerInvariantError(
-      `A batched page's numeric keyset key came back as text that is not a double's exact binary text: ${value}`,
-      { phase: "relevance-cursor-key" },
-    );
-  return parsed;
-}
 
 export class ExecutableQuery<
   G extends GraphDef,
@@ -1075,17 +1038,21 @@ export class ExecutableQuery<
     }>[];
     mapRows: (rows: readonly Record<string, unknown>[]) => readonly R[];
   }> {
-    return this.#compileOneStatementBatchItem("selection-ordered");
+    return this.#compileOneStatementBatchItem("selection-ordered", false);
   }
 
   /**
    * The `store.batchOnce()` item of this query, compiled in `shape`. A page of
    * a search compiles in the `cursor-keyed` shape, whose hidden order columns
    * hold every field key of its keyset and whose relevance cursor-key columns
-   * hold the rest, so the batch can build the page's cursors.
+   * hold the rest, so the batch can build the page's cursors. A page
+   * (`carriesCursor`) also carries each hidden order column's exact-double
+   * companion (`oneStatementBatchExactDoubleColumn`), which its cursors read
+   * through `readOneStatementBatchKey`.
    */
   #compileOneStatementBatchItem(
     shape: "selection-ordered" | "cursor-keyed",
+    carriesCursor: boolean,
   ): QueryBatchItem<R> {
     if (
       getQueryBuilderInternalContext(this.#config).expectedSchemaVersion !==
@@ -1122,7 +1089,7 @@ export class ExecutableQuery<
           projection: {
             fields: [
               ...ast.projection.fields,
-              ...hiddenOrderSpecs.map((order, index) => {
+              ...hiddenOrderSpecs.flatMap((order, index) => {
                 // An edge alias's columns live in its traversal's node CTE,
                 // as they do for an edge field a select() projects.
                 const edgeTraversal =
@@ -1133,16 +1100,23 @@ export class ExecutableQuery<
                         requireCursorField(order.field).alias,
                     )
                   : undefined;
-                return {
+                const column = {
                   outputName: oneStatementBatchOrderColumn(index),
                   source: order.field,
                   ...(edgeTraversal === undefined ?
                     {}
                   : { cteAlias: `cte_${edgeTraversal.nodeAlias}` }),
-                  ...(carriesBatchExactNumber(order, shape) ?
-                    { batchExactNumber: true as const }
-                  : {}),
                 };
+                return carriesCursor && batchKeyCarriesExactDouble(order) ?
+                    [
+                      column,
+                      {
+                        ...column,
+                        outputName: oneStatementBatchExactDoubleColumn(index),
+                        batchExactDouble: true as const,
+                      },
+                    ]
+                  : [column];
               }),
             ],
           },
@@ -2024,10 +1998,13 @@ export class ExecutableQuery<
       execute: () => this.paginate(pageOptions),
       compileOneStatementBatchItem: () => {
         const batchShape = search ? "cursor-keyed" : "selection-ordered";
-        const item = pagedQuery.#compileOneStatementBatchItem(batchShape);
-        const cursorOutputNames = paginationOrderBy.map((_spec, index) =>
+        const item = pagedQuery.#compileOneStatementBatchItem(batchShape, true);
+        const cursorOutputNames = paginationOrderBy.flatMap((spec, index) => [
           oneStatementBatchOrderColumn(index),
-        );
+          ...(batchKeyCarriesExactDouble(spec) ?
+            [oneStatementBatchExactDoubleColumn(index)]
+          : []),
+        ]);
         const relevanceOutputNames =
           search ?
             [
@@ -2046,12 +2023,8 @@ export class ExecutableQuery<
           cursorDirection: "f" | "b",
         ): string =>
           this.#cursorFromValues(
-            paginationOrderBy.map((spec, index) =>
-              readBatchKeyValue(
-                row[oneStatementBatchOrderColumn(index)],
-                spec,
-                batchShape,
-              ),
+            paginationOrderBy.map((_spec, index) =>
+              readOneStatementBatchKey(row, index),
             ),
             row,
             cursorDirection,

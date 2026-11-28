@@ -225,6 +225,11 @@ The returned page has the same `PaginatedResult` shape as `paginate()`. A page r
 belong to the same graph and execution target, and the combined statement must fit the backend's
 bind-parameter budget.
 
+A batched page issues the cursors `paginate()` issues. Its rows travel through the database's
+JSON, which on libSQL renders a double with 15 significant digits, so each sort key also carries
+its exact binary text whenever the value the database returns is a double, whatever type the
+property declares (`z.number()`, a union with a string, or unknown).
+
 ### Pagination Parameters
 
 | Parameter | Type     | Description                                  |

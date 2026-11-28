@@ -243,7 +243,9 @@ export const postgresDialect: BuiltinDialectAdapter = {
     operand: (bound) => sql`${bound}`,
   },
 
-  batchExactNumber: (expression) => expression,
+  // PostgreSQL's JSON renders a number as its own shortest exact text, so the
+  // batch envelope carries every key exactly without a companion column.
+  batchExactDouble: () => sql`NULL`,
 
   keyText(expression) {
     return sql`${expression} COLLATE "default"`;
