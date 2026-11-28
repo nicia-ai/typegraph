@@ -5868,6 +5868,11 @@ type RemovalMaterializationBackend = Pick<GraphBackend, "ensureKindRemovalsTable
 // @public
 type RepeatableApproximateSearch = Readonly<{
     repeatable: true;
+    holds: "always";
+}> | Readonly<{
+    repeatable: true;
+    holds: "for-unchanged-plan";
+    holdConstant: string;
 }> | Readonly<{
     repeatable: false;
     reason: string;

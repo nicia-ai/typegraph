@@ -5511,7 +5511,7 @@ type ProjectedField = Readonly<{
     outputName: string;
     source: AggregateExpr | DatabaseExpression | FieldRef;
     cteAlias?: string;
-    batchExactNumber?: true;
+    batchExactDouble?: true;
 }>;
 
 // @public (undocumented)
@@ -6280,6 +6280,11 @@ type RemovalMaterializationBackend = Pick<GraphBackend, "ensureKindRemovalsTable
 // @public
 type RepeatableApproximateSearch = Readonly<{
     repeatable: true;
+    holds: "always";
+}> | Readonly<{
+    repeatable: true;
+    holds: "for-unchanged-plan";
+    holdConstant: string;
 }> | Readonly<{
     repeatable: false;
     reason: string;
