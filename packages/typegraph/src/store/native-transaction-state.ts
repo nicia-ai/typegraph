@@ -11,18 +11,24 @@
  * Which native transaction a session runs on is the engine's record
  * (`src/backend/native-transaction-handle.ts`), resolved along the
  * derivation chain of the transaction the session holds; nothing is looked up
- * from async context. State is shared only on the proof that record states:
- * a transaction whose backend recorded none (a hand-written backend, one bound
- * by another copy of this package, a caller-opened transaction on a
+ * from async context. Bindings share a state only on the proof that record
+ * states. A transaction whose backend recorded none (a hand-written backend,
+ * one bound by another copy of this package, a caller-opened transaction on a
  * connection-level handle such as better-sqlite3's database object or a
- * transaction object over it), or whose engine token has ended, gives every
- * session a state of its own.
+ * transaction object over it), or whose engine token has ended, resolves the
+ * state of its binding instead: every session over that transaction object or
+ * a derivation of it shares one, and no other binding does. That is the scope
+ * the savepoint-local state had before it moved here (keyed by the binding's
+ * derivation root), so a unit on one such session still restores what
+ * another session of the same binding wrote, and refuses its calls while it
+ * is open.
  *
  * Lifetime: the registry is keyed by the engine's identity of the native
  * transaction, which is never a connection (a per-transaction driver handle,
  * a per-BEGIN driver transaction object, or the engine's per-transaction token
- * on a connection-level handle), and holds it weakly. A state is therefore
- * dropped once the transaction's identity and its last session are, and a
+ * on a connection-level handle), or, without one, by the binding's derivation
+ * root, and holds either weakly. A state is therefore dropped once the
+ * transaction's identity (or the binding) and its last session are, and a
  * token's state is never handed out once its transaction has ended.
  *
  * What it holds is the transaction's savepoint bookkeeping: which root calls
@@ -32,6 +38,7 @@
  * the native transaction: whichever binding issues it, its rollback removes
  * every binding's writes since it opened.
  */
+import { backendDerivationRoot } from "../backend/derive-backend";
 import { resolveNativeTransactionHandle } from "../backend/native-transaction-handle";
 import type { Operation } from "./operation-scope";
 import {
@@ -82,22 +89,27 @@ function createNativeTransactionState(): NativeTransactionState {
   };
 }
 
-/** The engine's identity of a native transaction → its sessions' state. */
+/**
+ * The engine's identity of a native transaction, or the derivation root of a
+ * binding the engine recorded none for → its sessions' state.
+ */
 const nativeTransactionStates = new WeakMap<object, NativeTransactionState>();
 
 /**
  * The state of the native transaction `transaction` runs on, created by the
- * first session that asks; a state of its own when the engine recorded no
- * native transaction for `transaction` or any backend it derives from.
+ * first session that asks; the state of `transaction`'s binding (its
+ * derivation root) when the engine recorded no live native transaction for
+ * `transaction` or any backend it derives from.
  */
 export function resolveNativeTransactionState(
   transaction: object,
 ): NativeTransactionState {
-  const nativeTransaction = resolveNativeTransactionHandle(transaction);
-  if (nativeTransaction === undefined) return createNativeTransactionState();
-  const existing = nativeTransactionStates.get(nativeTransaction);
+  const key =
+    resolveNativeTransactionHandle(transaction) ??
+    backendDerivationRoot(transaction);
+  const existing = nativeTransactionStates.get(key);
   if (existing !== undefined) return existing;
   const created = createNativeTransactionState();
-  nativeTransactionStates.set(nativeTransaction, created);
+  nativeTransactionStates.set(key, created);
   return created;
 }
