@@ -6351,7 +6351,7 @@ type ResolvedSqlTableNames = Readonly<{
 }>;
 
 // @public
-type ResolvedStoreCore<G extends GraphDef> = StoreCore<G> & AddedStoreReads<G> & Required<Pick<StoreCore<GraphDef>, "pruneRecordedInstants">> & Readonly<{
+type ResolvedStoreCore<G extends GraphDef> = StoreCore<G> & AddedStoreReads<G> & Required<Pick<StoreCore<GraphDef>, "pruneRecordedInstants" | "repairUniquenessClaims">> & Readonly<{
     rotateAllocationOwner: (expectedOwner: GraphAllocationOwner) => Promise<GraphAllocationOwner>;
 }>;
 
@@ -6975,7 +6975,7 @@ type StoreCore<G extends GraphDef> = Readonly<{
     reembedVectorField: (kind: string, fieldPath: string, options?: ReembedVectorFieldOptions) => Promise<ReembedVectorFieldResult>;
     verifyContributions: () => Promise<readonly ContributionDiagnostic[]>;
     verifyConstraintFences: () => Promise<readonly ConstraintFenceViolation[]>;
-    repairUniquenessClaims: (options?: UniquenessClaimRepairOptions) => Promise<UniquenessClaimRepairResult>;
+    repairUniquenessClaims?: (options?: UniquenessClaimRepairOptions) => Promise<UniquenessClaimRepairResult>;
     repairContributions: () => Promise<ContributionRepairResult>;
     probeContributions: () => Promise<ContributionProbeResult>;
     rebuildContribution: (scope: ContributionRebuildScope, options?: RebuildContributionOptions) => Promise<ContributionRebuildResult>;

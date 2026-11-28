@@ -23,7 +23,6 @@
  * or, when it claimed the key first, refuses the repair with
  * `UniquenessError`, which rolls the whole run back.
  */
-import { type GraphBackend } from "../../backend/types";
 import { ConfigurationError } from "../../errors";
 import { compareStrings } from "../../utils/compare";
 import { claimOwnerKey } from "./axis";
@@ -67,11 +66,7 @@ export type UniquenessClaimRepairResult = Readonly<{
 }>;
 
 /** The members an applying run writes and locks through. */
-type RepairTarget = UniquenessClaimAuditContext["backend"] &
-  Pick<
-    GraphBackend,
-    "lockNodes" | "releaseUniquesByOwner" | "insertUnique" | "deleteUnique"
-  >;
+type RepairTarget = UniquenessClaimAuditContext["backend"];
 
 function sortedFindings(
   findings: readonly UniquenessClaimFinding[],
@@ -206,7 +201,7 @@ async function applyWork(
  * @throws UniquenessError when a concurrent write holds a key the run claims.
  */
 export async function applyUniquenessClaimRepair(
-  ctx: UniquenessClaimAuditContext & Readonly<{ backend: RepairTarget }>,
+  ctx: UniquenessClaimAuditContext,
 ): Promise<UniquenessClaimRepairResult> {
   const first = await planUniquenessClaimRepair(ctx);
   await lockHolders(ctx.backend, ctx.graphId, splitPlan(first).runnable);

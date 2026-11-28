@@ -305,6 +305,7 @@ import {
   readGraphAllocationOwnerSession,
   rotateGraphAllocationOwner,
 } from "./allocation-owner";
+import { type ConstraintFenceReason } from "./claims/backing";
 import {
   applyResolvedNodeClaims,
   type ResolvedNodeRelease,
@@ -1059,7 +1060,8 @@ export type StoreCore<G extends GraphDef> = Readonly<{
   ) => Promise<ReembedVectorFieldResult>;
   verifyContributions: () => Promise<readonly ContributionDiagnostic[]>;
   verifyConstraintFences: () => Promise<readonly ConstraintFenceViolation[]>;
-  repairUniquenessClaims: (
+  /** Re-keys stale and missing uniqueness claims; concrete Stores always provide it. */
+  repairUniquenessClaims?: (
     options?: UniquenessClaimRepairOptions,
   ) => Promise<UniquenessClaimRepairResult>;
   repairContributions: () => Promise<ContributionRepairResult>;
@@ -1199,7 +1201,12 @@ export type AddedStoreReads<G extends GraphDef> = AddedStoreReadsBoundary<G> &
 /** Lifecycle writes are required on concrete Stores, independently of the read boundary. */
 export type ResolvedStoreCore<G extends GraphDef> = StoreCore<G> &
   AddedStoreReads<G> &
-  Required<Pick<StoreCore<GraphDef>, "pruneRecordedInstants">> &
+  Required<
+    Pick<
+      StoreCore<GraphDef>,
+      "pruneRecordedInstants" | "repairUniquenessClaims"
+    >
+  > &
   Readonly<{
     rotateAllocationOwner: (
       expectedOwner: GraphAllocationOwner,
@@ -7428,7 +7435,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         backend: this.#baseBackend,
       });
     }
-    return runInWriteTransaction(
+    return runMaintenanceWriteFrame(
       {
         graphId: this.graphId,
         schemaVersion: this.#schemaMetadata.schemaVersion,
@@ -7445,10 +7452,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           graphId: this.graphId,
           backend: target,
         }),
-      {
-        didWrite: () => false,
-        fencesConstraintProbe: "nodeUniquenessClaim",
-      },
+      "nodeUniquenessClaim",
     );
   }
 
@@ -9582,6 +9586,31 @@ function identityMigrationRequiredError(
   );
 }
 
+/**
+ * THE managed write frame for revision-neutral maintenance: work that rewrites
+ * derived or sidecar rows under the schema fence (and, when it names a
+ * constraint, the graph's write fence) without writing a graph row, so it
+ * owes no write plan and advances no revision. Identity closure repair and
+ * uniqueness claim repair run through it.
+ */
+function runMaintenanceWriteFrame<T>(
+  writeContext: WriteTransactionContext,
+  // The pooled root, or the entry of the transaction the caller runs inside.
+  entry: OperationEntry,
+  body: (target: StatementBackend) => Promise<T>,
+  fencesConstraintProbe?: ConstraintFenceReason,
+): Promise<T> {
+  return runInWriteTransaction(
+    writeContext,
+    entry,
+    async (target) => body(target),
+    {
+      didWrite: () => false,
+      ...(fencesConstraintProbe === undefined ? {} : { fencesConstraintProbe }),
+    },
+  );
+}
+
 /** One fenced, revision-neutral entry for public and startup identity repair. */
 function rebuildIdentityClosureWithSchemaFence<G extends GraphDef>(
   identityContext: Omit<IdentityRebuildContext<G>, "backend">,
@@ -9590,12 +9619,8 @@ function rebuildIdentityClosureWithSchemaFence<G extends GraphDef>(
   // transaction the caller is recomputing inside.
   entry: OperationEntry,
 ): Promise<void> {
-  return runInWriteTransaction(
-    writeContext,
-    entry,
-    async (target) =>
-      rebuildIdentityClosureForContext({ ...identityContext, backend: target }),
-    { didWrite: () => false },
+  return runMaintenanceWriteFrame(writeContext, entry, async (target) =>
+    rebuildIdentityClosureForContext({ ...identityContext, backend: target }),
   );
 }
 

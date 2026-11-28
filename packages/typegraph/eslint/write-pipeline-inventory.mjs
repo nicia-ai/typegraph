@@ -257,6 +257,13 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
     ],
   },
   {
+    path: "src/store/claims/uniqueness-claim-repair.ts",
+    reason:
+      "The uniqueness claim repair re-keys the claim rows of holders that already exist and writes no node row, so there is no row write for a session to gate. It runs inside a write frame under the graph's write fence, after row-locking every holder it re-keys.",
+    permanent: true,
+    allowedMembers: ["insertUnique", "deleteUnique", "releaseUniquesByOwner"],
+  },
+  {
     path: "src/store/claims/edge-claims.ts",
     reason:
       "The edge cardinality claim sidecar (the edge_claims relation), called only by the session's edge create methods and the edge write steps.",

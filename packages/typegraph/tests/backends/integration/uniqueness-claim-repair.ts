@@ -19,11 +19,13 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
+  ConfigurationError,
   defineEdge,
   defineGraph,
   defineNode,
   type GraphBackend,
   type NodeId,
+  UniquenessError,
 } from "../../../src";
 import { computeUniqueKey } from "../../../src/constraints";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
@@ -193,11 +195,11 @@ async function writeOldFormClaim(
 
 /** A gate a test opens once, and the promise that waits on it. */
 function gate(): Readonly<{ open: () => void; opened: Promise<void> }> {
-  let open: () => void = () => {};
+  let resolveOpened: (() => void) | undefined;
   const opened = new Promise<void>((resolve) => {
-    open = resolve;
+    resolveOpened = resolve;
   });
-  return { open, opened };
+  return { open: () => resolveOpened?.(), opened };
 }
 
 /** Waits until some session of the server waits on a lock another holds. */
@@ -217,6 +219,19 @@ async function untilASessionWaits(
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   return waiting();
+}
+
+/**
+ * Whether a repair refusal is one of the two a concurrent write produces, both
+ * of which roll the run back: a create that took a key the run claims, or a
+ * write that changed what the run audited before it could lock it.
+ */
+function refusalLeavesClaims(reason: unknown): boolean {
+  if (reason instanceof UniquenessError) return true;
+  return (
+    reason instanceof ConfigurationError &&
+    reason.details["code"] === "UNIQUENESS_CLAIM_REPAIR_CONCURRENT_WRITE"
+  );
 }
 
 /** Cross-backend upgrade path for claims keyed in another form. */
@@ -603,50 +618,54 @@ export function registerUniquenessClaimRepairIntegrationTests(
         store.repairUniquenessClaims({ dryRun: false }),
         store.nodes.UcrFixed.create({ name: "racer" }, { id: "racer" }),
       ]);
-      const live = (
-        await claimRows(store.backend, graphId, FIXED_CONSTRAINT)
-      ).filter((row) => !row.released);
+      const rows = await claimRows(store.backend, graphId, FIXED_CONSTRAINT);
       const racer = await store.nodes.UcrFixed.getById(
         "racer" as NodeId<typeof UcrFixed>,
       );
-
-      if (racer === undefined) {
-        // The repair went first: the holder holds the value's key, and the
-        // create was refused by it.
-        expect({
-          repair: repair.status,
-          create:
-            create.status === "rejected" ?
-              (create.reason as Error).name
-            : "written",
-          live,
-        }).toEqual({
-          repair: "fulfilled",
-          create: "UniquenessError",
-          live: [{ key: SHAPE_KEY, node_id: "holder", released: false }],
-        });
-      } else {
-        // The create went first: the old claim let it in, and the repair
-        // either reported the duplicate or was refused by the racer's claim.
-        // Either way it changed no claim, and the report names both holders.
-        expect(live).toEqual([
-          { key: LITERAL_KEY, node_id: "holder", released: false },
-          { key: SHAPE_KEY, node_id: "racer", released: false },
-        ]);
-        expect(
+      const report = await store.verifyConstraintFences();
+      const observed = {
+        repair:
+          // A refusal by the racer's claim and a reported duplicate both leave
+          // every claim of the constraint as it was.
           repair.status === "rejected" ?
-            (repair.reason as Error).name
-          : repair.value.duplicates.map((violation) => violation.family),
-        ).toSatisfy(
-          (value) =>
-            value === "UniquenessError" ||
-            (Array.isArray(value) && value[0] === "nodeUniqueness"),
-        );
-        const report = await store.verifyConstraintFences();
-        expect(report.map((violation) => violation.family)).toContain(
-          "nodeUniqueness",
-        );
-      }
+            refusalLeavesClaims(repair.reason) ? "changed no claim"
+            : String(repair.reason)
+          : repair.value.duplicates.length > 0 ? "changed no claim"
+          : "repaired",
+        create:
+          create.status === "rejected" ?
+            (create.reason as Error).name
+          : "written",
+        live: rows.filter((row) => !row.released),
+        duplicateReported: report.some(
+          (violation) => violation.family === "nodeUniqueness",
+        ),
+      };
+
+      expect(observed).toEqual(
+        racer === undefined ?
+          // The repair went first: the holder holds the value's key, and the
+          // create was refused by it.
+          {
+            repair: "repaired",
+            create: "UniquenessError",
+            live: [{ key: SHAPE_KEY, node_id: "holder", released: false }],
+            duplicateReported: false,
+          }
+          // The create went first: the old claim let it in, and the repair
+          // either reported the duplicate or was refused by the racer's
+          // claim. Either way it changed no claim, and the audit reports both
+          // holders.
+        : {
+            repair: "changed no claim",
+            create: "written",
+            live: [
+              { key: LITERAL_KEY, node_id: "holder", released: false },
+              { key: SHAPE_KEY, node_id: "racer", released: false },
+            ],
+            duplicateReported: true,
+          },
+      );
     });
 
     it.skipIf(!context.serverLaneConcurrency)(
@@ -694,11 +713,10 @@ export function registerUniquenessClaimRepairIntegrationTests(
             { key: SHAPE_KEY, node_id: "racer", released: false },
           ],
         });
-        expect(
-          (await store.verifyConstraintFences()).map(
-            (violation) => violation.family,
-          ),
-        ).toContain("nodeUniqueness");
+        const report = await store.verifyConstraintFences();
+        expect(report.map((violation) => violation.family)).toContain(
+          "nodeUniqueness",
+        );
       },
     );
 

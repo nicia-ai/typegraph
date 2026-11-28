@@ -78,7 +78,7 @@ import { requireDefined } from "../../src/utils/presence";
 import { encodeTupleKey } from "../../src/utils/tuple-key";
 import { readEdgeClaimRows } from "../edge-claim-rows";
 import { createTestBackend } from "../test-utils";
-import { propertyRuns } from "./run-budget";
+import { propertyRuns, propertyTestTimeout } from "./run-budget";
 
 // ============================================================
 // Graph
@@ -1793,22 +1793,31 @@ function canonicalViolations(
 // ============================================================
 
 describe("constraint claims over random write sequences", () => {
-  it("accept exactly the writes the model admits and hold exactly the claims it owes", async () => {
-    await fc.assert(
-      fc.asyncProperty(commandsArb, async (commands) => {
-        const backend = createTestBackend();
-        const [store] = await createStoreWithSchema(claimGraph, backend);
-        const model = new ClaimModel();
-        await seed(store, model);
-        await assertAgreesWithModel(store, backend, model);
-        await fc.asyncModelRun(
-          () => ({ model, real: { store, backend } }),
-          commands,
-        );
-      }),
-      { numRuns: propertyRuns({ ci: 60, local: 120 }) },
-    );
-  });
+  // Its own budget: every step audits the whole graph, and the audit derives
+  // each holder's uniqueness key from its row, which put a local run at
+  // 14–15 s against the project's 15 s default.
+  it(
+    "accept exactly the writes the model admits and hold exactly the claims it owes",
+    {
+      timeout: propertyTestTimeout(30_000),
+    },
+    async () => {
+      await fc.assert(
+        fc.asyncProperty(commandsArb, async (commands) => {
+          const backend = createTestBackend();
+          const [store] = await createStoreWithSchema(claimGraph, backend);
+          const model = new ClaimModel();
+          await seed(store, model);
+          await assertAgreesWithModel(store, backend, model);
+          await fc.asyncModelRun(
+            () => ({ model, real: { store, backend } }),
+            commands,
+          );
+        }),
+        { numRuns: propertyRuns({ ci: 60, local: 120 }) },
+      );
+    },
+  );
 
   it("report exactly the violations planted past the store", async () => {
     await fc.assert(

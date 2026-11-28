@@ -4523,8 +4523,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     };
     readonly tableNames: {
         readonly kind: "reasoned";
-        readonly reason: "Physical names read by the compiler and schema-checked reads. The optional schema-version binding is required only by checked reads; its absence refuses that operation. Edge acyclicity adds three readers; the schema-commit tightening probe reads the proposed acyclic and composition relations through one of them.";
-        readonly accesses: 31;
+        readonly reason: "Physical names read by the compiler and schema-checked reads. The optional schema-version binding is required only by checked reads; its absence refuses that operation. Edge acyclicity adds three readers; the schema-commit tightening probe reads the proposed acyclic and composition relations through one of them. The uniqueness claim audit reads the claim relation's name once.";
+        readonly accesses: 32;
     };
     readonly fenceSql: {
         readonly kind: "reasoned";

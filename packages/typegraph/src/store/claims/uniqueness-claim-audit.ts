@@ -25,7 +25,7 @@
  * or without its claims, never claims whose row the audit has not read, so a
  * fresh claim is never mistaken for one whose holder is gone.
  */
-import { type GraphBackend, rowPropsToObject } from "../../backend/types";
+import { rowPropsToObject } from "../../backend/types";
 import { type GraphDef } from "../../core/define-graph";
 import { createSqlSchema } from "../../query/compiler/schema";
 import { sql } from "../../query/sql-fragment";
@@ -34,6 +34,7 @@ import { type KindRegistry } from "../../registry/kind-registry";
 import { groupBy } from "../../utils/array";
 import { compareStrings } from "../../utils/compare";
 import { encodeTupleKey } from "../../utils/tuple-key";
+import { type StatementBackend } from "../operation-scope";
 import { pageNodesByKind } from "../row-fetch";
 import {
   type ClaimOwner,
@@ -139,7 +140,8 @@ export type UniquenessClaimAuditContext = Readonly<{
   graph: GraphDef;
   registry: KindRegistry;
   graphId: string;
-  backend: Pick<GraphBackend, "execute" | "tableNames" | "findNodesByKind">;
+  /** The root backend, or the operation handle of the write that repairs. */
+  backend: StatementBackend;
 }>;
 
 type StoredClaimRow = Readonly<{
@@ -252,7 +254,8 @@ export async function planUniquenessClaimRepair(
         const owner: ClaimOwner = { concreteKind: kind, nodeId: row.id };
         const ownerKey = claimOwnerKey(owner);
         readOwners.add(ownerKey);
-        const live = row.deleted_at === undefined;
+        const deletedAt = row.deleted_at;
+        const live = deletedAt === undefined;
         const derivedKeys = new Map(
           nodeClaimEntries(
             ctx.registry,
@@ -326,9 +329,8 @@ export async function planUniquenessClaimRepair(
           // released one. When several such holders store one value, the
           // last deleted takes it, as a later delete's release would have.
           const releasedOwed =
-            !live &&
+            deletedAt !== undefined &&
             derivedKey !== undefined &&
-            row.deleted_at !== undefined &&
             held.some((claim) => claim.key !== derivedKey) &&
             !probeAxes.some((probeAxis) =>
               claimRows.has(
@@ -342,7 +344,6 @@ export async function planUniquenessClaimRepair(
               derivedKey,
             );
             const incumbent = releasedCandidates.get(valueIdentity);
-            const deletedAt = row.deleted_at;
             if (
               incumbent === undefined ||
               compareStrings(deletedAt, incumbent.deletedAt) > 0
