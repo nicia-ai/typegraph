@@ -43,6 +43,7 @@ import { buildKindRegistry } from "../../../src/registry";
 import { uniquenessClaimAxis } from "../../../src/store/claims/axis";
 import { requireDefined } from "../../../src/utils/presence";
 import { createGate } from "../../concurrency-utils";
+import { expectObservation } from "../../helpers/known-defect";
 import {
   type InspectableStore,
   type IntegrationTestContext,
@@ -937,5 +938,177 @@ export function registerSetUpdateUnitIntegrationTests(
         }
       },
     );
+  });
+
+  // Hazards main has, which a rollback unit around the set update does not
+  // close. Each is pinned at what it commits today; see the defect drafts
+  // named by each label.
+  describe("hazards outside the set update's unit (pinned)", () => {
+    const lane = { driver: context.driver };
+
+    it("a SQLite AFTER UPDATE trigger that rewrites the unique value after RETURNING leaves the stored value unclaimed", async (testContext) => {
+      const store = await context.createStore(unitGraph);
+      if (store.backend.dialect !== "sqlite") testContext.skip();
+      const account = await store.nodes.UnitAccount.create(
+        { email: "first@unit.example", plan: "free", bio: "giraffe" },
+        { id: "account" },
+      );
+      const executeDdl = requireDefined(store.backend.executeDdl);
+      const nodesTable = `"${requireDefined(store.backend.tableNames).nodes}"`;
+      await executeDdl(
+        `CREATE TRIGGER tg_unit_after AFTER UPDATE ON ${nodesTable}
+         WHEN NEW.graph_id = '${unitGraph.id}'
+           AND json_extract(NEW.props, '$.email') = 'second@unit.example'
+         BEGIN
+           UPDATE ${nodesTable}
+           SET props = json_set(props, '$.email', 'rewritten@unit.example')
+           WHERE graph_id = NEW.graph_id AND kind = NEW.kind AND id = NEW.id;
+         END`,
+      );
+      try {
+        const refusal = refusalCode(
+          await settle(
+            store.nodes.UnitAccount.updateWhere({
+              patch: { email: "second@unit.example" },
+              where: (candidate) => candidate.id.eq(account.id),
+            }),
+          ),
+        );
+        const state = await observeState(
+          store,
+          ["second@unit.example", "rewritten@unit.example"],
+          [],
+        );
+        const duplicate = refusalCode(
+          await settle(
+            store.nodes.UnitAccount.create({
+              email: "rewritten@unit.example",
+              plan: "free",
+              bio: "duplicate",
+            }),
+          ),
+        );
+        expectObservation({
+          lane,
+          observed: { refusal, state, duplicate },
+          correct: {
+            refusal: "resolved",
+            state: {
+              rows: [[account.id, "rewritten@unit.example", "free", 2]],
+              claims: {
+                "second@unit.example": undefined,
+                "rewritten@unit.example": account.id,
+              },
+              hits: {},
+            },
+            duplicate: "UniquenessError:UNIQUENESS_VIOLATION",
+          },
+          defects: [
+            {
+              label:
+                "set update claims the RETURNING value an AFTER trigger replaced",
+              on: { driver: ["better-sqlite3", "libsql"] },
+              today: {
+                refusal: "resolved",
+                state: {
+                  rows: [[account.id, "rewritten@unit.example", "free", 2]],
+                  claims: {
+                    "second@unit.example": account.id,
+                    "rewritten@unit.example": undefined,
+                  },
+                  hits: {},
+                },
+                duplicate: "resolved",
+              },
+            },
+          ],
+        });
+      } finally {
+        await executeDdl(`DROP TRIGGER tg_unit_after`);
+      }
+    });
+
+    it("a port that rejects ROLLBACK TO SAVEPOINT leaves the refused update committable", async () => {
+      const store = await context.createStore(unitGraph);
+      const moved = await store.nodes.UnitAccount.create(
+        { email: "old@unit.example", plan: "free", bio: "giraffe" },
+        { id: "moved" },
+      );
+      const holder = await store.nodes.UnitAccount.create(
+        { email: "taken@unit.example", plan: "free", bio: "otter" },
+        { id: "holder" },
+      );
+      const raced = createStore(
+        unitGraph,
+        decorateTransactions(store.backend, (target) => {
+          const blind = probeBlindUntilPurge(target, "taken@unit.example");
+          const executeStatement = requireDefined(target.executeStatement);
+          return deriveBackend(blind, {
+            executeStatement: (statement) =>
+              JSON.stringify(statement).includes("ROLLBACK TO SAVEPOINT") ?
+                Promise.reject(new Error("rollback refused by the port"))
+              : executeStatement(statement),
+          });
+        }),
+      );
+
+      const committed = await settle(
+        raced.transaction(async (tx) => {
+          await settle(
+            tx.nodes.UnitAccount.updateWhere({
+              patch: { email: "taken@unit.example" },
+              where: (candidate) => candidate.id.eq(moved.id),
+            }),
+          );
+        }),
+      );
+
+      expectObservation({
+        lane,
+        observed: {
+          committed: committed === "resolved" ? "resolved" : "refused",
+          state: await observeState(
+            store,
+            ["old@unit.example", "taken@unit.example"],
+            [],
+          ),
+        },
+        correct: {
+          committed: "refused",
+          state: {
+            rows: [
+              [holder.id, "taken@unit.example", "free", 1],
+              [moved.id, "old@unit.example", "free", 1],
+            ],
+            claims: {
+              "old@unit.example": moved.id,
+              "taken@unit.example": holder.id,
+            },
+            hits: {},
+          },
+        },
+        defects: [
+          {
+            label:
+              "a failed savepoint rollback leaves the transaction committable",
+            on: {},
+            today: {
+              committed: "resolved",
+              state: {
+                rows: [
+                  [holder.id, "taken@unit.example", "free", 1],
+                  [moved.id, "taken@unit.example", "free", 2],
+                ],
+                claims: {
+                  "old@unit.example": undefined,
+                  "taken@unit.example": holder.id,
+                },
+                hits: {},
+              },
+            },
+          },
+        ],
+      });
+    });
   });
 }

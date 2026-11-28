@@ -1126,8 +1126,10 @@ export function refuseNodeSetUpdateUnit(
  * the rows it wrote are known only once it returns them. What the Store
  * validates is exactly those rows — the schema, the uniqueness keys the key
  * owner derives from their stored props, the sidecar inputs — not a preview:
- * a trigger or a concurrent writer that changed what was written is judged
- * by what the statement actually stored. A refusal or failure after the
+ * a concurrent writer the statement wrote over, or a PostgreSQL BEFORE UPDATE
+ * trigger, is judged by the row the statement returned. A SQLite trigger that
+ * rewrites the row after RETURNING took its values is not seen (pinned in
+ * `set-update-unit.ts`). A refusal or failure after the
  * statement (that validation, the resolved-set uniqueness verdict, a key
  * another writer takes between the claim purge and the rebuild, a sidecar
  * write) throws out of {@link NodeSetUpdateRollbackUnit}, which rolls back

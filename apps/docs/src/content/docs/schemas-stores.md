@@ -1135,8 +1135,11 @@ writing.
 The update is one rollback unit, from its statement to its last sidecar write.
 The statement writes the rows and returns them, and TypeGraph then validates
 exactly the rows it returned: their schema, the uniqueness keys their stored
-properties derive, and the sidecar inputs. A trigger or another writer that
-changed what was written is judged by what was stored. A refusal or failure
+properties derive, and the sidecar inputs. Another writer whose change the
+statement wrote over, or a PostgreSQL `BEFORE UPDATE` trigger that rewrites the
+row, is judged by the row the statement returned. A SQLite trigger that rewrites
+the row after the statement takes its `RETURNING` values (an `AFTER UPDATE`
+trigger) is not seen: the update claims and indexes the returned value. A refusal or failure
 anywhere after the statement — an invalid row, a unique key another node holds,
 a key another writer takes between the update's claim check and its re-claim, a
 sidecar write that fails — rolls back the rows, claims, sidecars, recorded
