@@ -810,20 +810,22 @@ export async function runRecordedTransactionSavepoint<T>(
   // running on the session, or inside another root call's unit.
   openOperationUnit(entry);
   try {
-    return await withSavepointState(target, (restoreState) =>
-      runSessionSavepoint(
-        {
-          executeControl: (statement) =>
-            executeStatement(
-              asCompiledStatementSql(portableSql.raw(statement)),
-            ),
-          enterDriverScope: resolveDriverSavepointScope(control),
-          guardSavepoint: resolveSavepointGuard(control),
-        },
-        savepoint,
-        fn,
-        restoreState,
-      ),
+    return await withSavepointState(
+      operationEntrySession(entry)?.native,
+      (restoreState) =>
+        runSessionSavepoint(
+          {
+            executeControl: (statement) =>
+              executeStatement(
+                asCompiledStatementSql(portableSql.raw(statement)),
+              ),
+            enterDriverScope: resolveDriverSavepointScope(control),
+            guardSavepoint: resolveSavepointGuard(control),
+          },
+          savepoint,
+          fn,
+          restoreState,
+        ),
     );
   } finally {
     closeOperationUnit(entry);
@@ -1248,7 +1250,7 @@ export function createRecordedTransactionScope<
   // `registerSavepointState` checkpoints the scope into every savepoint that
   // is already open synchronously, before it returns.
   const unregisterCheckpoint = registerSavepointState(
-    target,
+    owner.native,
     captureCheckpoint,
   );
   joining = false;

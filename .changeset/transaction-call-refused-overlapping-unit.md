@@ -15,7 +15,7 @@ A read is a call, with no exemption: every member a transaction context offers (
 
 A write runs until everything it records is recorded, including its count in the transaction receipt and in every enclosing `tx.measure()` scope, so a unit's rollback can no longer remove the count of a row written before the unit opened. `applyMergePlanInTransaction` is admitted before it validates its artifact, and throws its refusal as the `TransactionCallRefusedError` itself rather than inside a `MergeError`.
 
-Calls are refused rather than queued: a queued call would deadlock when the unit's own callback awaits it. The writes and reads a unit's own call composes (merge apply's collection writes, collection reads and policy deletes) run as children of that call and are not refused. Calls awaited one after another are unaffected and issue exactly the statements they did before. Calls on two different transaction contexts over one native transaction are not covered yet.
+Calls are refused rather than queued: a queued call would deadlock when the unit's own callback awaits it. The writes and reads a unit's own call composes (merge apply's collection writes, collection reads and policy deletes) run as children of that call and are not refused. Calls awaited one after another are unaffected and issue exactly the statements they did before.
 
 `TransactionDoomedError` (`TRANSACTION_DOOMED`) is also exported from `@nicia-ai/typegraph/errors`, for a call that ran inside a transaction that is rolling back. No code path raises it in this release.
 

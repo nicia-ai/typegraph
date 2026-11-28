@@ -3677,16 +3677,32 @@ export class TransactionClosedError extends TypeGraphError {
 /**
  * Why a call on a transaction was refused before it issued any statement.
  *
- * - `"savepoint-open"`: another call on the same transaction session has a
+ * - `"savepoint-open"`: another call on the same native transaction has a
  *   TypeGraph savepoint unit open (a hard-delete batch, an adopted merge
- *   apply). A call started then would run inside that savepoint, and its
- *   writes would be lost if the unit rolled back.
+ *   apply), through this Store's binding of it or another Store's. A call
+ *   started then would run inside that savepoint, and its writes would be
+ *   lost if the unit rolled back.
  * - `"siblings-in-flight"`: the refused call was about to open such a unit
- *   while other calls it did not start were still running on the session.
- *   Their statements would land inside the savepoint.
+ *   while other calls it did not start, through any binding of the native
+ *   transaction, were still running on it. Their statements would land
+ *   inside the savepoint.
+ * - `"adopted-under-savepoint"`: the refused call adopts the native
+ *   transaction (`withTransaction`, `withRecordedTransaction`,
+ *   `withEvolvedTransaction`) while another call has a savepoint unit open on
+ *   it. The adoption is refused before its callback runs: everything it wrote
+ *   would be lost if the unit rolled back, after it had returned its receipt.
  */
 export type TransactionCallRefusalReason =
-  "savepoint-open" | "siblings-in-flight";
+  "savepoint-open" | "siblings-in-flight" | "adopted-under-savepoint";
+
+const TRANSACTION_CALL_REFUSAL_MESSAGES = {
+  "savepoint-open":
+    "A call was started while another call's savepoint unit is open on the same transaction. The call was refused before it issued any statement.",
+  "siblings-in-flight":
+    "A savepoint unit was about to open while other calls are still running on the same transaction. The call was refused before its savepoint.",
+  "adopted-under-savepoint":
+    "A transaction was adopted while another call's savepoint unit is open on it. The adoption was refused before its callback ran and before it issued any statement.",
+} as const satisfies Record<TransactionCallRefusalReason, string>;
 
 /** Details of a {@link TransactionCallRefusedError}. */
 export type TransactionCallRefusedErrorDetails = Readonly<{
@@ -3718,8 +3734,10 @@ export type TransactionCallRefusedErrorDetails = Readonly<{
  *
  * A `"savepoint-open"` refusal is raised before the refused call issues any
  * statement. A `"siblings-in-flight"` refusal of a bulk hard delete or an
- * adopted merge apply is also raised before its first statement. Await the calls in sequence
- * inside the transaction.
+ * adopted merge apply is also raised before its first statement, as is an
+ * `"adopted-under-savepoint"` refusal of an adoption. Await the calls in
+ * sequence inside the transaction, and adopt a transaction only while no
+ * TypeGraph call on it is running a savepoint unit.
  */
 export class TransactionCallRefusedError extends TypeGraphError {
   declare readonly details: TransactionCallRefusedErrorDetails;
@@ -3729,15 +3747,13 @@ export class TransactionCallRefusedError extends TypeGraphError {
     options?: { cause?: unknown },
   ) {
     super(
-      reason === "savepoint-open" ?
-        "A call was started while another call's savepoint unit is open on the same transaction. The call was refused before it issued any statement."
-      : "A savepoint unit was about to open while other calls are still running on the same transaction. The call was refused before its savepoint.",
+      TRANSACTION_CALL_REFUSAL_MESSAGES[reason],
       "TRANSACTION_CALL_REFUSED",
       {
         category: "user",
         details: { reason },
         suggestion:
-          "Await each call inside the transaction before starting the next one, and do not start a bulk hard delete or an adopted merge apply beside calls that are still running.",
+          "Await each call inside the transaction before starting the next one, do not start a bulk hard delete or an adopted merge apply beside calls that are still running, and do not adopt the transaction while such a call is running.",
         cause: options?.cause,
       },
     );

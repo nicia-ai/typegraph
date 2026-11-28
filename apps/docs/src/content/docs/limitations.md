@@ -785,16 +785,18 @@ handling it. See
 
 Node and edge `bulkHardDelete` and `applyMergePlanInTransaction` run their writes behind a TypeGraph
 savepoint. A savepoint's rollback undoes every statement issued on its transaction since the savepoint was
-taken, not only the statements of the call that took it. On one transaction context TypeGraph refuses a
-call that would overlap such a unit with `TransactionCallRefusedError` (see
+taken, not only the statements of the call that took it. TypeGraph refuses a call or an adoption that
+would overlap such a unit with `TransactionCallRefusedError`, across every transaction context it can
+prove runs on the same native transaction (see
 [Overlapping calls in one transaction](/schemas-stores#overlapping-calls-in-one-transaction)).
 
-The refusal does not yet reach across transaction contexts. When two contexts share one native
-transaction (two Stores adopting the same `sql` transaction, or a history Store's
-`withRecordedTransaction` beside a plain Store's `withTransaction`), a call on one context that overlaps
-a unit on the other runs, and the unit's rollback can undo its completed, successfully reported writes.
-Await every call on one context before starting a call on another. See issue #909 in the TypeGraph
-repository.
+Where it cannot prove that, the contexts are not checked against each other. A transaction you begin
+yourself on better-sqlite3 (`BEGIN` on the connection, then adopting its Drizzle handle) is identified
+only by its connection, so two adoptions of it are treated as two transactions: a call on one that
+overlaps a unit on the other runs, and the unit's rollback can undo its completed, successfully reported
+writes. The same holds for contexts adopted inside a savepoint you open yourself on node-postgres or
+postgres.js, whose savepoint object is not linked to the enclosing transaction. Await every call on one
+context before starting a call on another there. See issue #909 in the TypeGraph repository.
 
 A Store over a backend built on the application's own transaction (`createPostgresTransactionBackend(tx)`)
 takes a savepoint on that transaction for each write, and refuses a TypeGraph call that would overlap one,

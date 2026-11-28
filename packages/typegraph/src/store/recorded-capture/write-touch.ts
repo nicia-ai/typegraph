@@ -665,7 +665,7 @@ export function createMutationWitness(): Readonly<{
       target: OperationBackend,
       owner: TransactionSession,
     ): OperationBackend {
-      registerSavepointState(target, checkpoint);
+      registerSavepointState(owner.native, checkpoint);
       return deriveBackend(
         target,
         sessionSurfaceMembers(owner, {

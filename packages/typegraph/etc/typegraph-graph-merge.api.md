@@ -1047,6 +1047,9 @@ type CheckedReadScopeBoundary<G extends GraphDef> = Readonly<{
 }>;
 
 // @public
+type Checkpoint = () => () => void;
+
+// @public
 type CheckUniqueBatchParams = Readonly<{
     graphId: string;
     nodeKind: string;
@@ -6441,12 +6444,21 @@ export type NamespaceForkProof = Readonly<{
     copiedAt: string;
 }>;
 
-// @public
+// @public (undocumented)
 const NATIVE_TRANSACTION_STATE: unique symbol;
+
+// @public
+interface NativeTransactionCalls {
+    inFlight: number;
+    unitDepth: number;
+    unitRoot: object | undefined;
+}
 
 // @public
 type NativeTransactionState = Readonly<{
     [NATIVE_TRANSACTION_STATE]: true;
+    calls: NativeTransactionCalls;
+    savepoints: SavepointRegistry;
     engineSavepointLevels: object[];
     engineReadsInFlight: object[];
 }>;
@@ -8429,6 +8441,34 @@ type RuntimeNodeReferenceFor<T extends RuntimeNodeKind> = T extends RuntimeNodeK
 type RuntimeNodeTypeFor<T extends RuntimeNodeKind> = T extends RuntimeNodeKind<infer K, infer S> ? NodeType<K, S> : never;
 
 // @public (undocumented)
+type SavepointEffect = Readonly<{
+    publish: () => void;
+    discard: (cause: unknown) => void;
+}>;
+
+// @public
+interface SavepointRegistry {
+    // (undocumented)
+    readonly checkpoints: Set<Checkpoint>;
+    // (undocumented)
+    scope: SavepointScope | undefined;
+}
+
+// @public (undocumented)
+interface SavepointScope {
+    // (undocumented)
+    parent: SavepointScope | undefined;
+    // (undocumented)
+    pending: SavepointEffect[];
+    // (undocumented)
+    restores: (() => void)[];
+    // (undocumented)
+    rollback: Readonly<{
+        cause: unknown;
+    }> | undefined;
+}
+
+// @public (undocumented)
 type ScalarExpressionSubqueryRelation<T> = ExpressionSubqueryRelation<readonly [ExpressionProjectionEntry<T>]>;
 
 // @public (undocumented)
@@ -8702,9 +8742,6 @@ type SerializedUniqueConstraint = Readonly<{
     scope: UniquenessScope;
     collation: Collation;
 }>;
-
-// @public (undocumented)
-const SESSION_CALLS: unique symbol;
 
 // @public (undocumented)
 const SESSION_CONTROL: unique symbol;
@@ -9949,11 +9986,6 @@ type TransactionSession<Engine extends TransactionBackend = TransactionBackend> 
     [SESSION_TRANSACTION]: OperationScoped<Engine>;
 } & Readonly<{
     [SESSION_CONTROL]: OperationScoped<Engine>;
-    [SESSION_CALLS]: {
-        inFlight: number;
-        unitDepth: number;
-        unitRoot: Operation | undefined;
-    };
     heldGraphWriteLocks: Map<string, Promise<GraphWriteLock>>;
     managedWrite: ManagedWriteState;
     native: NativeTransactionState;

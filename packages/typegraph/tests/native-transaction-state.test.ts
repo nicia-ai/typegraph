@@ -309,11 +309,16 @@ describe("native transaction state", () => {
     );
   });
 
-  it("is a state of its own per binding when the engine recorded nothing", () => {
+  // The scope savepoint-local state had when it was keyed by the binding's
+  // derivation root: one binding's sessions share it, no two bindings do.
+  it("is the binding's state when the engine recorded nothing: shared by its sessions and derivations, by no other binding", () => {
     const unrecorded = boundBackend();
-    expect(resolveNativeTransactionState(unrecorded)).not.toBe(
-      resolveNativeTransactionState(unrecorded),
+    const state = resolveNativeTransactionState(unrecorded);
+    expect(resolveNativeTransactionState(unrecorded)).toBe(state);
+    expect(resolveNativeTransactionState(deriveBackend(unrecorded, {}))).toBe(
+      state,
     );
+    expect(resolveNativeTransactionState(boundBackend())).not.toBe(state);
   });
 
   it("is shared by the sessions of one engine transaction, and by no session of another", async () => {
@@ -330,21 +335,29 @@ describe("native transaction state", () => {
     expect(next).not.toBe(states);
   });
 
-  it("gives every session over a hand-written transaction backend a state of its own", async () => {
+  it("gives the sessions over a hand-written transaction backend the state of that binding, never another binding's", async () => {
     const backend = createTestBackend();
     await backend.transactionWithNative((target) => {
       // A transaction a custom backend built itself: a new object naming
       // only the members a session needs, not derived from the engine's
       // bound backend through `deriveBackend`. Nothing links it to the
-      // engine's record, so the Store has no evidence its sessions share a
-      // native transaction.
+      // engine's record, so the Store has no evidence it shares a native
+      // transaction with any other binding: its own sessions share the
+      // state of the binding.
       const handWritten: StoreTransactionBackend = {
+        dialect: target.dialect,
+        capabilities: target.capabilities,
+      };
+      const otherHandWritten: StoreTransactionBackend = {
         dialect: target.dialect,
         capabilities: target.capabilities,
       };
       const first = openTransactionSession(handWritten);
       const second = openTransactionSession(handWritten);
-      expect(first.native).not.toBe(second.native);
+      expect(first.native).toBe(second.native);
+      expect(first.native).not.toBe(
+        openTransactionSession(otherHandWritten).native,
+      );
       expect(first.native).not.toBe(openTransactionSession(target).native);
       return Promise.resolve();
     });

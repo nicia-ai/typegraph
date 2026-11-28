@@ -124,7 +124,6 @@ import {
   type OperationOutcomeFacts,
 } from "../types";
 import {
-  type ManagedWriteState,
   managedWriteState,
   type WriteTransactionFenceEvidence,
   type WriteTransactionSession,
@@ -227,9 +226,10 @@ export function memoizeLeasedSchemaFence(
 async function withTransactionSchemaFenceLease<T>(
   ctx: Pick<WriteTransactionContext, "graphId" | "schemaVersion">,
   target: OperationBackend,
-  state: ManagedWriteState,
+  transactionSession: TransactionSession,
   fn: () => Promise<T>,
 ): Promise<T> {
+  const state = transactionSession.managedWrite;
   const expectedVersion = ctx.schemaVersion;
   if (expectedVersion === undefined || !isFirstPartyFactory(target)) {
     return fn();
@@ -237,7 +237,7 @@ async function withTransactionSchemaFenceLease<T>(
 
   const leases = new Map<string, Promise<void>>();
   state.schemaFenceLeases = leases;
-  const unregister = registerSavepointState(target, () => {
+  const unregister = registerSavepointState(transactionSession.native, () => {
     const before = new Map(leases);
     return () => {
       leases.clear();
@@ -471,8 +471,9 @@ async function ensureAdoptedConstraintWriterSlot(
  * `session` is the transaction session the attempt opened: the write session
  * and the schema-fence leases are its own (`ManagedWriteState`), so every
  * operation entered from it reads them. `target` is what its operations hand
- * the mutations, which the savepoint checkpoint is registered on and whose
- * provenance decides whether the schema fence may be leased. `opener` is the
+ * the mutations, whose provenance decides whether the schema fence may be
+ * leased; the savepoint checkpoints are registered on the session's native
+ * transaction, which every unit on that transaction restores. `opener` is the
  * operation of the transaction's opener that this function's own statements
  * (the recovery probe, the revision advance) go through.
  */
@@ -491,7 +492,7 @@ export async function withWriteTransactionSession<T>(
     wrote: false,
   };
   state.writeSession = session;
-  const unregister = registerSavepointState(target, () => {
+  const unregister = registerSavepointState(transactionSession.native, () => {
     const { wrote, lock, aborted } = session;
     return () => {
       session.wrote = wrote;
@@ -502,7 +503,7 @@ export async function withWriteTransactionSession<T>(
   });
   try {
     const result = await (fenceEvidence === "reusable" ?
-      withTransactionSchemaFenceLease(ctx, target, state, fn)
+      withTransactionSchemaFenceLease(ctx, target, transactionSession, fn)
     : fn());
     if (session.aborted !== undefined) {
       // A caller with tx.sql may have rolled back a native savepoint after
