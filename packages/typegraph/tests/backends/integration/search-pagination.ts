@@ -1740,6 +1740,66 @@ export function registerSearchPaginationIntegrationTests(
       );
     });
 
+    it("refuses a page that does not advance past a cursor another terminal issued, whose values it spells differently", async () => {
+      const laneStore = context.getStore();
+      const laneBackend = laneStore.backend;
+      await seedRanked(laneStore);
+      let lastRows: readonly unknown[] = [];
+      let replaying = false;
+      const store = createStore(
+        integrationTestGraph,
+        deriveBackend(laneBackend, {
+          execute: async <T>(query: CompiledRowsSql): Promise<readonly T[]> => {
+            if (!replaying) lastRows = await laneBackend.execute<T>(query);
+            return lastRows as readonly T[];
+          },
+        }),
+      );
+      // A Boolean and a timestamp key: SQLite's batchOnce() carries the
+      // Boolean as 1, PostgreSQL's the timestamp with an offset, where
+      // paginate() spells them true and as a UTC instant.
+      const query = () =>
+        store
+          .query()
+          .from("Article", "a")
+          .orderBy("a", "published", "asc")
+          .orderBy("a", "meta.createdAt" as never, "asc")
+          .select((row) => ({ id: row.a.id }));
+      const outcomes = [];
+      for (const direction of ["forward", "backward"] as const) {
+        replaying = false;
+        const pageOptions =
+          direction === "forward" ? { first: 1 } : { last: 1 };
+        const [batched] = await store.batchOnce(
+          () => [query().page(pageOptions)] as const,
+        );
+        const cursor = requireCursor(
+          direction === "forward" ? batched.nextCursor : batched.prevCursor,
+        );
+        // The same page through paginate(), whose rows the replay returns.
+        const own = await query().paginate(pageOptions);
+        replaying = true;
+        const options =
+          direction === "forward" ?
+            { first: 1, after: cursor }
+          : { last: 1, before: cursor };
+        outcomes.push({
+          direction,
+          sameRow: batched.data[0]?.id === own.data[0]?.id,
+          paginate: await query()
+            .paginate(options)
+            .then(() => "page", invariantRefusal),
+        });
+      }
+      expect(outcomes).toEqual(
+        (["forward", "backward"] as const).map((direction) => ({
+          direction,
+          sameRow: true,
+          paginate: "CompilerInvariantError",
+        })),
+      );
+    });
+
     it("pages a search through a custom strategy whose engine form is exact, approximate or not, even when it declares no approximate repeatability", async (ctx) => {
       const laneStore = storeWith(context, ctx, "vector");
       const laneBackend = laneStore.backend;

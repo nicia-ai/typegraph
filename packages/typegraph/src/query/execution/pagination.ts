@@ -541,7 +541,9 @@ export function buildPaginatedResult<
  * The one owner of a page's cursors, and so of the guarantee that paging
  * advances: a page read past `cursor` whose furthest row (the last row
  * forward, the first backward) positions the row `cursor` positions
- * (`cursorsPositionSameRow`, whichever direction either was issued for)
+ * (`cursorsPositionSameRow`, whichever direction either was issued for,
+ * read through `cursorPosition`, the query's own canonical cursor
+ * validation, where the terminal passes it)
  * returned the cursor's own row again, and following its cursor would read the same page
  * forever (`stream()` would never end). That page is refused with a
  * `CompilerInvariantError` rather than returned.
@@ -553,6 +555,7 @@ export function buildPaginatedResultFromRows<R, Row>(
   isBackward: boolean,
   cursor: string | undefined,
   buildCursor: (row: Row, direction: "f" | "b") => string,
+  cursorPosition?: (cursor: string) => CursorData,
 ): PaginatedResult<R> {
   const firstRow = orderedRows[0];
   const lastRow = orderedRows.at(-1);
@@ -567,7 +570,7 @@ export function buildPaginatedResultFromRows<R, Row>(
   if (
     cursor !== undefined &&
     advancedTo !== undefined &&
-    cursorsPositionSameRow(advancedTo, cursor)
+    cursorsPositionSameRow(advancedTo, cursor, cursorPosition)
   )
     throw new CompilerInvariantError(
       "A cursor page did not advance: its furthest row is the row the cursor positions, so following its cursor would repeat the page forever",

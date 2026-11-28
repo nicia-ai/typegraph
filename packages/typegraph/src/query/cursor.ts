@@ -194,12 +194,20 @@ export function decodeCursor(cursor: string): CursorData {
  * search, whatever direction each was issued for. A page's `nextCursor` and
  * `prevCursor` for one row differ only in their direction tag, and either can
  * be passed as `after` or `before`, so the encoded text alone does not
- * identify the position. Both cursors must decode.
+ * identify the position. `position` reads a cursor's position: a query's
+ * own cursor validation, which returns each value in the canonical form its
+ * comparison binds (a Boolean SQLite's `batchOnce()` carried as `1`, a
+ * timestamp PostgreSQL's carried with an offset), so two terminals'
+ * spellings of one position compare equal. Without one, the decoded values
+ * are compared as they are spelled. Both cursors must decode.
  */
-export function cursorsPositionSameRow(left: string, right: string): boolean {
+export function cursorsPositionSameRow(
+  left: string,
+  right: string,
+  position: (cursor: string) => CursorData = decodeCursor,
+): boolean {
   return (
-    cursorPositionText(decodeCursor(left)) ===
-    cursorPositionText(decodeCursor(right))
+    cursorPositionText(position(left)) === cursorPositionText(position(right))
   );
 }
 

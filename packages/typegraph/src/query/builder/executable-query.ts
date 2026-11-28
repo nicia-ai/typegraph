@@ -1425,6 +1425,7 @@ export class ExecutableQuery<
             selectiveFields,
             cursorDirection,
           ),
+        (positioned) => this.#cursorPosition(positioned),
       );
     } catch (error) {
       if (error instanceof MissingSelectiveFieldError) {
@@ -1839,6 +1840,14 @@ export class ExecutableQuery<
    * Decodes `cursor` and refuses it unless it positions this keyset; its field
    * values come back in the form their position compares.
    */
+  /**
+   * The position a cursor of this query holds, as its validation reads it
+   * (canonical values): what the non-advance guard compares.
+   */
+  #cursorPosition(cursor: string): CursorData {
+    return requireDefined(this.#decodeCursorFor(cursor));
+  }
+
   #decodeCursorFor(cursor: string | undefined): CursorData | undefined {
     if (cursor === undefined) return undefined;
     return validateKeysetCursor(
@@ -1946,6 +1955,7 @@ export class ExecutableQuery<
           row,
           cursorDirection,
         ),
+      (positioned) => this.#cursorPosition(positioned),
     );
   }
 
@@ -2045,6 +2055,7 @@ export class ExecutableQuery<
               isBackward,
               cursor,
               (row, cursorDirection) => cursorFromRow(row, cursorDirection),
+              (positioned) => this.#cursorPosition(positioned),
             );
           },
         };
