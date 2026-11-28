@@ -95,6 +95,12 @@ const INVENTORY: readonly InventoryEntry[] = [
       "A caller-serialized root decorates its own write members and transaction openers with the per-backend serialized queue; deriving keeps every mark and proof the assembled root already carries.",
   },
   {
+    file: "backend/drizzle/engine/create-sql-backend.ts",
+    line: ": deriveBackend(",
+    reason:
+      "An engine built over a caller's transaction admits every member as a call of that transaction; deriving keeps every mark and proof the assembled root already carries, the native-transaction record among them.",
+  },
+  {
     file: "backend/derive-backend.ts",
     line: "return deriveBackend(base, overrides);",
     reason:

@@ -98,6 +98,8 @@ const NON_DERIVABLE_KEY_REASONS = {
     "ensureTable and catalog are captured by migrations and transaction handles",
   assembly:
     "opaque, bundled-only; a derived profile carries the base's assembly by reference",
+  transactionRoot:
+    "names the caller's transaction handle the dialect's members were built over; another handle would admit calls on a transaction they never run on",
 } satisfies Record<NonDerivableEngineProfileKey, string>;
 
 async function createRealPostgresProfile(): Promise<

@@ -25,8 +25,9 @@
  * dropped once the transaction's identity and its last session are, and a
  * token's state is never handed out once its transaction has ended.
  *
- * The one piece of state it holds so far is which handles of the transaction
- * have an engine savepoint unit open on them (`root-savepoint-units.ts`).
+ * It holds which handles of the transaction have an engine savepoint unit
+ * open on them, and which have a read of an engine built over them in flight
+ * (`root-savepoint-units.ts`).
  */
 import {
   type NativeHandle,
@@ -50,10 +51,20 @@ export type NativeTransactionState = Readonly<{
    * `root-savepoint-units.ts`.
    */
   engineSavepointLevels: object[];
+  /**
+   * The handles of this transaction on which a read of an engine built over
+   * that handle is in flight, one entry per read, from its call until its
+   * promise settles. Written only by `root-savepoint-units.ts`.
+   */
+  engineReadsInFlight: object[];
 }>;
 
 function createNativeTransactionState(): NativeTransactionState {
-  return { [NATIVE_TRANSACTION_STATE]: true, engineSavepointLevels: [] };
+  return {
+    [NATIVE_TRANSACTION_STATE]: true,
+    engineSavepointLevels: [],
+    engineReadsInFlight: [],
+  };
 }
 
 /** The engine's identity of a native transaction → its sessions' state. */

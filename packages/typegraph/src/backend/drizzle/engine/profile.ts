@@ -44,6 +44,7 @@ import type { CreateGraphTemplateMembersDeps } from "./members/graph-template-me
 import type { CreateIdentityMembersDeps } from "./members/identity-members";
 import type { CreateIndexMaterializationMembersDeps } from "./members/index-materialization-members";
 import type { CreateKindRemovalMembersDeps } from "./members/kind-removal-members";
+import type { RootCallAdmission } from "./root-call-admission";
 
 /** Resolved physical table names, uniform across dialects. */
 export type EngineTableNames = ResolvedSqlTableNames;
@@ -423,6 +424,12 @@ export type SqlEngineProfile<TTx> = Readonly<{
   indexMaterializationRuntime: IndexMaterializationRuntime;
   /** Deps for the kind-removals member group; see {@link KindRemovalRuntime}. */
   kindRemovalRuntime: KindRemovalRuntime;
+  /**
+   * On an engine built over a caller's transaction handle, the handle every
+   * member of the backend is admitted as a call on (`./root-call-admission`);
+   * `undefined` on one built over a connection or pool.
+   */
+  transactionRoot: RootCallAdmission | undefined;
   /** The `GraphBackend` member of the same name. */
   close: () => Promise<void>;
   /**

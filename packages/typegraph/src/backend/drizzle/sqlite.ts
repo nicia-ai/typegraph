@@ -2723,6 +2723,16 @@ export function buildSqliteEngineProfile(
       return Promise.resolve();
     },
     assembly: assembleEngine({ buildOperations, lateMembers }),
+    transactionRoot:
+      isSqliteTransactionHandle(db) ?
+        {
+          handle: sqliteNativeHandle(db),
+          handleOf: (transaction: unknown) =>
+            typeof transaction === "object" && transaction !== null ?
+              sqliteNativeHandle(transaction as AnySqliteDatabase)
+            : undefined,
+        }
+      : undefined,
   };
   return registerFirstPartyProfile(profile);
 }

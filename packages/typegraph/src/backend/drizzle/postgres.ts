@@ -1174,6 +1174,34 @@ function postgresNativeHandle(db: object): NativeHandle {
 }
 
 /**
+ * THE one opener of a transaction this engine runs with Drizzle's own
+ * `db.transaction()`. On a database it is a BEGIN of its own. On a
+ * transaction handle (a backend built over a caller's transaction, or a
+ * savepoint of one) it is a savepoint of that transaction, and runs as a unit
+ * of it (`runRootSavepointUnit`, `src/store/root-savepoint-units.ts`):
+ * refused, before its SAVEPOINT, while another call's unit is open on `db` or
+ * a read is in flight there, and recorded as running in `db`'s native
+ * transaction. `tests/root-savepoint-unit-ratchet.test.ts` holds every other
+ * Drizzle transaction opener in this package to a named exemption.
+ */
+function openPostgresEngineTransaction<T>(
+  db: AnyPgDatabase,
+  body: (tx: AnyPgTransaction) => Promise<T>,
+  config?: PgTransactionConfig,
+): Promise<T> {
+  if (!isPostgresTransactionHandle(db)) return db.transaction(body, config);
+  // A savepoint takes no transaction config: Drizzle's nested transaction
+  // has none to apply.
+  const handle = postgresNativeHandle(db);
+  return runRootSavepointUnit(handle, () =>
+    db.transaction((tx) => {
+      recordEngineSavepoint(tx, handle);
+      return body(tx);
+    }),
+  );
+}
+
+/**
  * Creates a TypeGraph backend for PostgreSQL databases.
  *
  * Works with any Drizzle PostgreSQL instance regardless of the underlying driver.
@@ -1618,7 +1646,7 @@ function buildPostgresEngineProfileInternal(
       await db.execute(statement);
       return;
     }
-    await db.transaction(async (transaction) => {
+    await openPostgresEngineTransaction(db, async (transaction) => {
       await transaction.execute(allocationPin);
       await transaction.execute(statement);
     });
@@ -1723,7 +1751,7 @@ function buildPostgresEngineProfileInternal(
       return;
     }
     await withConcurrentCreateRetry(async () => {
-      await db.transaction(async (tx) => {
+      await openPostgresEngineTransaction(db, async (tx) => {
         await tx.execute(
           toDrizzleSql(
             fencePlan.sql.acquireKeyed(extensionDdlLockKey(validated), 0),
@@ -2038,7 +2066,7 @@ function buildPostgresEngineProfileInternal(
       // reuses a rolled-back attempt's connection state (the attempt-factory
       // contract `runRetriedUnit` requires of `attempt`).
       const attempt = (): Promise<readonly Record<string, unknown>[]> =>
-        db.transaction(async (tx) => {
+        openPostgresEngineTransaction(db, async (tx) => {
           const txAdapter = createPostgresExecutionAdapter(tx, adapterOptions);
           await txAdapter.execute(
             fencePlan.sql.acquireKeyed(
@@ -2149,7 +2177,7 @@ function buildPostgresEngineProfileInternal(
         if (isPostgresTransactionHandle(db)) {
           // Savepoint rollback restores both the caller's session and GUC after a timeout.
           await withConcurrentCreateRetry(() =>
-            db.transaction(async (transaction: AnyPgTransaction) => {
+            openPostgresEngineTransaction(db, async (transaction) => {
               await bindSchemaWriteSessionToAllocation(transaction);
               await transaction.execute(sql.raw(ddl));
             }),
@@ -2311,30 +2339,15 @@ function buildPostgresEngineProfileInternal(
       config: PgTransactionConfig | undefined,
       body: (tx: AnyPgTransaction) => Promise<T>,
     ): Promise<T> {
-      // On a transaction-scoped backend `tx` is a savepoint on `db`: it runs
-      // in `db`'s native transaction, not one of its own.
-      const run = (tx: AnyPgTransaction): Promise<T> => {
-        if (isPostgresTransactionHandle(db)) {
-          recordEngineSavepoint(tx, postgresNativeHandle(db));
-        }
-        return body(tx);
-      };
-      const open = (): Promise<T> => {
-        if (capabilities.execution.commitOutcome !== "commit-reply") {
-          return db.transaction((tx) => run(tx), config);
-        }
-        return runMarkedPostgresTransaction(
-          db,
-          (markedBody) => db.transaction(markedBody, config),
-          (error) => isSerializationFailure(error, ctx.self()),
-          (tx) => run(tx),
-        );
-      };
-      // A savepoint on the caller's transaction is a unit of it: refused,
-      // before its SAVEPOINT, while another call's unit is open on `db`.
-      return isPostgresTransactionHandle(db) ?
-          runRootSavepointUnit(postgresNativeHandle(db), open)
-        : open();
+      if (capabilities.execution.commitOutcome !== "commit-reply") {
+        return openPostgresEngineTransaction(db, body, config);
+      }
+      return runMarkedPostgresTransaction(
+        db,
+        (markedBody) => openPostgresEngineTransaction(db, markedBody, config),
+        (error) => isSerializationFailure(error, ctx.self()),
+        body,
+      );
     }
 
     /**
@@ -2888,18 +2901,28 @@ function buildPostgresEngineProfileInternal(
                 // immediately: this proves the literal pinned session is active,
                 // without opening another transaction or changing application data.
                 // The scope issues nothing, so no driver scope is needed to
-                // attribute a failure inside it.
+                // attribute a failure inside it. The probe is a savepoint on
+                // the caller's transaction, so it is a unit of it, and its
+                // refusal is the call's own, never a dead-session verdict.
                 try {
-                  await runSessionSavepoint(
-                    {
-                      executeControl: (statement) =>
-                        externalTx.execute(sql.raw(statement)),
-                    },
-                    "typegraph_schema_adoption_probe",
+                  await runRootSavepointUnit(
+                    postgresNativeHandle(externalTx),
                     () =>
-                      Promise.resolve({ action: "release", value: undefined }),
+                      runSessionSavepoint(
+                        {
+                          executeControl: (statement) =>
+                            externalTx.execute(sql.raw(statement)),
+                        },
+                        "typegraph_schema_adoption_probe",
+                        () =>
+                          Promise.resolve({
+                            action: "release",
+                            value: undefined,
+                          }),
+                      ),
                   );
                 } catch (error) {
+                  if (error instanceof TransactionCallRefusedError) throw error;
                   throw new ConfigurationError(
                     "Schema adoption requires a live caller-owned PostgreSQL transaction on this session.",
                     { capability: "postgres.activeNativeTransaction" },
@@ -3320,6 +3343,16 @@ function buildPostgresEngineProfileInternal(
       // Drizzle doesn't expose a close method
       // Users manage connection lifecycle themselves
     },
+    transactionRoot:
+      transactionScoped ?
+        {
+          handle: postgresNativeHandle(db),
+          handleOf: (transaction: unknown) =>
+            typeof transaction === "object" && transaction !== null ?
+              postgresNativeHandle(transaction)
+            : undefined,
+        }
+      : undefined,
     assembly: assembleEngine({ buildOperations, lateMembers }),
   };
   // The caller controls a supplied transaction's lifetime. The factory can
@@ -3921,7 +3954,7 @@ function createPostgresOperationBackend(
       // transaction-scoped adapter (see `createTransactionBackend`).
       return runVectorSearchGucGroup(overrides, query);
     }
-    return db.transaction(async (tx) => {
+    return openPostgresEngineTransaction(db, async (tx) => {
       // Bind an equivalently-configured adapter to the tx client so the
       // SELECT keeps the driver result-shape normalization rather than a
       // bespoke execute. A Drizzle transaction carries no `$client`, so this
