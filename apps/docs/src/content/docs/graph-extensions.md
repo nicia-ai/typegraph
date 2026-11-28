@@ -473,9 +473,14 @@ outside it.
 Use `withEvolvedTransaction(nativeTx, plan, callback, { waitBudgetMs })` when
 the schema change, TypeGraph writes, and application SQL must share the
 caller's commit. Enter this boundary before other TypeGraph callbacks on the
-same native transaction. The callback receives an evolved transaction context,
-including its reads, collections, and supported composition operations. It
-does not receive a replacement root Store.
+same native transaction. It is refused with `TransactionCallRefusedError`
+(`details.reason: "adopted-under-savepoint"`) before the schema fence and before
+its callback runs while another TypeGraph call holds a savepoint unit open on
+that transaction (see
+[Overlapping calls in one transaction](/schemas-stores#overlapping-calls-in-one-transaction)).
+The callback receives an evolved transaction context, including its reads,
+collections, and supported composition operations. It does not receive a
+replacement root Store.
 
 ```ts
 const cachedStore = store;

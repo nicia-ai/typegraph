@@ -1303,9 +1303,17 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // `KeptUniqueClaim`. `./backend` exports both; every entrypoint that renders
   // `GraphBackend` without exporting them gains exactly those two names (+2
   // apiece), and removing them reproduces each previous fingerprint.
+  // Savepoint state on the native transaction: a session's running calls,
+  // its open unit and the savepoint registry moved onto
+  // `NativeTransactionState`, which every entrypoint rendering
+  // `TransactionSession` already rendered without exporting. It now renders
+  // its members' types too: `NativeTransactionCalls`, `SavepointRegistry`,
+  // `SavepointScope`, `SavepointEffect` and `Checkpoint` (+5 apiece at the
+  // twelve entrypoints whose fingerprint changed). The session's
+  // `SESSION_CALLS` key leaves the reports; it was not a counted name.
   ".": {
-    count: 1095,
-    sha256: "2bdb39f4a55d7eec33f133e8df65c24e6c2bef10260dba10bc89cf65dcec5853",
+    count: 1100,
+    sha256: "624f8e358f0ee50d50451d37bce7bd743c4ffae4315a3d46adee283adcda135b",
   },
   // `CommonOperationStrategy.buildOwnerClaimKeys` takes
   // `OwnerClaimKeysParams` (the owner release's read for a constraint whose
@@ -1364,8 +1372,8 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // `./postgres/pglite` and `./sqlite/local` 972→975, `./profiler`
   // 968→971, `./provenance` 981→984).
   "./adapters/drizzle/postgres/working-copy": {
-    count: 1012,
-    sha256: "afc817c80748452b1f8bd2e91cbacc921662c9171ef48f9a006605654c3755ba",
+    count: 1017,
+    sha256: "773e2b25e8149a9b09d74f57841b90ea27e591b6c1868a51cad67f3956185577",
   },
   "./adapters/drizzle/postgres/pglite": {
     count: 286,
@@ -1417,36 +1425,36 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // Exact apply receipts expose TransactionReceipt as a named export here:
   // measured forgotten-export debt drops from 874 to 873, with no new symbols.
   "./graph-merge": {
-    count: 995,
-    sha256: "6c162724efc8faa1ebf812d58fb9b43357b55675d80be7dc5e847396a105808f",
+    count: 1000,
+    sha256: "07a93009e747a924c1a6a1681d003f240ae66f120eae78ec76c30a9663965285",
   },
   "./identity": {
-    count: 964,
-    sha256: "75b879c0d971b5fd556bee593039cd80f163e273cd2ab84f8762896114ca83a9",
+    count: 969,
+    sha256: "9b36c5c5628c6759b5136d37a45c5fb9939a06bfce7c336eb38f2e5fc616f341",
   },
   "./indexes": {
     count: 31,
     sha256: "ade8e22b2fbc66f14bbc5eb4a01414c226200488b56a3096e425668a1a7fb356",
   },
   "./interchange": {
-    count: 991,
-    sha256: "ad539b67a0b8fc4295edf8897df7cdee5bd44dc1c237a8c61d7e200219090933",
+    count: 996,
+    sha256: "d4752475e231d58ec10908dc23ffb8ee048178a07f5487eff339f760395be411",
   },
   "./maintenance": {
-    count: 999,
-    sha256: "e2fa5f041c035d68874adfda5367d95eef499a55ff36e18004ff159f23db8a27",
+    count: 1004,
+    sha256: "449598ed08b00f813719eb84f7f515d01711fa4699da88e96b8c66cbc2deac86",
   },
   "./postgres/pglite": {
-    count: 997,
-    sha256: "825f05c3b49c1274e9ccf8dac630e7f42b7ace5cf7b39cbdbfc60d1ee39064ee",
+    count: 1002,
+    sha256: "2a2d1d6cc9432f7e0c93876de7fbaad6a2457fdc5e4aa2afec050c035c05c0d1",
   },
   "./profiler": {
-    count: 991,
-    sha256: "ad539b67a0b8fc4295edf8897df7cdee5bd44dc1c237a8c61d7e200219090933",
+    count: 996,
+    sha256: "d4752475e231d58ec10908dc23ffb8ee048178a07f5487eff339f760395be411",
   },
   "./provenance": {
-    count: 999,
-    sha256: "125ef8b9ab937478439d2328811be02928bf502451549cc22190cfe8a20c9bc9",
+    count: 1004,
+    sha256: "c894c32cd4041a9b1aeff2414eb6e4adb86c16ae69905abfadcd6300d7746997",
   },
   // Declared-alias fragments (#863): `QueryFragment`'s call signature and
   // brand, and `composeFragments`' signature, are typed by private helpers in
@@ -1474,16 +1482,16 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // signature does. +1, only on `./schema` — the sole entrypoint that
   // names `ensureSchema`.
   "./schema": {
-    count: 996,
-    sha256: "374466f8709c5bb18c7669fafc5646ec575b64e66b5189f945b2c697266cb4df",
+    count: 1001,
+    sha256: "961ce21ce021704e7373f63aab30225128b92d4e9bd23bcda65b6a28d0c8fbd0",
   },
   "./sqlite/local": {
-    count: 997,
-    sha256: "825f05c3b49c1274e9ccf8dac630e7f42b7ace5cf7b39cbdbfc60d1ee39064ee",
+    count: 1002,
+    sha256: "2a2d1d6cc9432f7e0c93876de7fbaad6a2457fdc5e4aa2afec050c035c05c0d1",
   },
   "./store": {
-    count: 721,
-    sha256: "8c7d9ff88740a661f2e8fd561f555d8a27db116b41e3fc4cff5fa9c6171ced85",
+    count: 726,
+    sha256: "45d44612ef5e2839cc8efd019eb883575bc49f127576c728ba83fccf15dc032d",
   },
 };
 

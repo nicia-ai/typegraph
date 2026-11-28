@@ -69,15 +69,6 @@ type Allowance = Readonly<{
  */
 const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
   // --- keyed by a transaction binding -----------------------------------
-  "store/savepoint-state.ts#checkpoints": {
-    keyedBy: "transaction-binding",
-    reason:
-      "Keyed by the binding's derivation root. Its owner is the native transaction, but keying it by the native transaction joins caller re-adoptions of one handle and changes known defect 'hazard 4a' (transaction-session-hazards.ts); that move is a deliberate behaviour change for its own change.",
-  },
-  "store/savepoint-state.ts#scopes": {
-    keyedBy: "transaction-binding",
-    reason: "As `checkpoints`: moves with it.",
-  },
   "store/claims/composition-windows.ts#openCompositionWindowVerdicts": {
     keyedBy: "transaction-binding",
     reason:
@@ -110,7 +101,7 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
   "store/native-transaction-state.ts#nativeTransactionStates": {
     keyedBy: "native-handle",
     reason:
-      "The state every session of one native transaction shares, keyed by the engine's per-bind record of that transaction (a per-transaction driver handle, a per-BEGIN driver transaction object, or the engine's per-transaction token on a connection-level handle while the driver confirms it is open; never the connection). It exists because each adoption binds a new transaction backend, so no binding-keyed registry can join the bindings of one transaction. It does not absorb `ACTIVE_ADOPTED_TRANSACTIONS`: that registry is consulted on the caller's raw handle before any adoption, and on a caller-opened better-sqlite3 transaction the engine records nothing to join on.",
+      "The state every session of one native transaction shares, keyed by the engine's per-bind record of that transaction (a per-transaction driver handle, a per-BEGIN driver transaction object, or the engine's per-transaction token on a connection-level handle while the driver confirms it is open; never the connection). It exists because each adoption binds a new transaction backend, so no binding-keyed registry can join the bindings of one transaction. Where the engine recorded no native transaction for a binding (a hand-written backend, a caller-begun transaction on a connection-level handle), the key is that binding's derivation root instead: the scope the two delisted root-keyed savepoint registries had, with no binding joined to another. It does not absorb `ACTIVE_ADOPTED_TRANSACTIONS`: that registry is consulted on the caller's raw handle before any adoption, and on a caller-opened better-sqlite3 transaction the engine records nothing to join on.",
   },
   // --- keyed by a transaction callback's runtime ------------------------
   "store/runtime-port.ts#transactionStoreOwners": {
@@ -220,9 +211,10 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "other",
     reason: "Cycle guard over Zod schemas.",
   },
-  "store/savepoint-state.ts#registerSavepointState": {
+  "store/savepoint-state.ts#checkpoints": {
     keyedBy: "other",
-    reason: "Checkpoint functions.",
+    reason:
+      "Checkpoint functions of one native transaction, held on its NativeTransactionState.",
   },
   "store/store.ts#nonEmpty": {
     keyedBy: "other",
@@ -252,7 +244,7 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
  * May only decrease: lower it when a registry moves onto state the
  * transaction carries explicitly.
  */
-const TRANSACTION_BINDING_KEYED_BASELINE = 4;
+const TRANSACTION_BINDING_KEYED_BASELINE = 2;
 
 /** `"transaction" in x` probes in the Store layers. May only decrease. */
 const TRANSACTION_MEMBER_PROBE_BASELINE = 5;

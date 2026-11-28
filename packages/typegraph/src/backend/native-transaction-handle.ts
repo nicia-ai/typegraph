@@ -36,9 +36,10 @@
  *    records it ({@link recordOpenedNativeTransaction}), and only until its
  *    span ends.
  *
- * Without proof a binding records nothing and the Store gives each of its
- * sessions a state of its own: wrongly sharing is the worse error, wrongly
- * splitting is what every binding had before this record existed.
+ * Without proof a binding records nothing and the Store gives its sessions the
+ * state of that binding alone: wrongly sharing across bindings is the worse
+ * error, and splitting them is what every binding had before this record
+ * existed.
  *
  * A savepoint a caller opens resolves the enclosing transaction only where
  * proof 2 or 4 covers it (libSQL and PGlite keep the pinned handle;
