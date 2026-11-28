@@ -550,7 +550,8 @@ function tracedStatementsMentioning(
       (statement) =>
         statement.text.includes(token) ||
         statement.params.some(
-          (parameter) => typeof parameter === "string" && parameter.includes(token),
+          (parameter) =>
+            typeof parameter === "string" && parameter.includes(token),
         ),
     )
     .map((statement) => statement.text);

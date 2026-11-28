@@ -40,7 +40,6 @@
  */
 import { backendDerivationRoot } from "../backend/derive-backend";
 import { resolveNativeTransactionHandle } from "../backend/native-transaction-handle";
-import type { Operation } from "./operation-scope";
 import {
   createSavepointRegistry,
   type SavepointRegistry,
@@ -68,8 +67,12 @@ export interface NativeTransactionCalls {
   inFlight: number;
   /** Savepoint units open on the transaction, nested ones included. */
   unitDepth: number;
-  /** The root call whose units are open, while `unitDepth` is above 0. */
-  unitRoot: Operation | undefined;
+  /**
+   * The root call whose units are open, while `unitDepth` is above 0: the
+   * root `Operation` itself, held only for its identity (the refusals compare
+   * it with `===`), so no operation can be read back out of the state.
+   */
+  unitRoot: object | undefined;
 }
 
 /** State every session of one native transaction shares. */

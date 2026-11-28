@@ -4701,7 +4701,7 @@ const NATIVE_TRANSACTION_STATE: unique symbol;
 interface NativeTransactionCalls {
     inFlight: number;
     unitDepth: number;
-    unitRoot: Operation | undefined;
+    unitRoot: object | undefined;
 }
 
 // @public
