@@ -127,7 +127,7 @@ export type UniquenessClaimPlan = Readonly<{
 }>;
 
 /** One row of the claim relation. */
-export type StoredUniquenessClaim = Readonly<{
+type StoredUniquenessClaim = Readonly<{
   axis: string;
   constraintName: string;
   key: string;
