@@ -1,24 +1,20 @@
 /**
- * Two uniqueness-key defects an import exposes, pinned as known defects.
- *
- * A uniqueness claim is keyed by the value a write states. Both defects are a
- * claim keyed from one form of a value and looked up or released from
- * another, and both are owned by the change that gives the uniqueness key one
- * owner; it flips these markers.
+ * Two uniqueness-key cases an import exposes, each once a known defect that
+ * the uniqueness-key owner fixed: a claim keyed from one form of a value and
+ * looked up or released from another.
  *
  *  - An object-valued unique property imported under
  *    `onUnknownProperty: "allow"` persists the document's object verbatim.
  *    PostgreSQL's JSONB returns an object's keys sorted (shorter first), not
  *    in schema order, so the exported object's key order differs from the
- *    order a create states, and the imported claim does not collide with a
- *    create of the same value: two rows hold one unique value. No date is
- *    involved, and it reproduces on main.
- *  - A claim over a date is taken from the `Date` a write states but released
- *    from the row's stored text, so a write that replaces a unique date
- *    (an import under `onConflict: "update"`, `update()`) or deletes the row
- *    leaves the old date reserved.
+ *    order a create states. The imported claim must still collide with a
+ *    create of the same value.
+ *  - A claim over a date is taken from the value a write stores and released
+ *    by its owner, so a write that replaces a unique date (an import under
+ *    `onConflict: "update"`, `update()`) or deletes the row gives the old
+ *    date back.
  */
-import { describe, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { asNodeId, defineGraph, defineNode } from "../../../src";
@@ -27,7 +23,6 @@ import {
   type GraphData,
   importGraph,
 } from "../../../src/interchange";
-import { expectObservation } from "../../helpers/known-defect";
 import { type IntegrationTestContext } from "./test-context";
 
 const Badge = defineNode("ClaimKeyBadge", {
@@ -116,20 +111,9 @@ export function registerImportClaimKeyDefectIntegrationTests(
       const duplicate = await outcome(() =>
         target.nodes.ClaimKeyBadge.create({ code: { zeta: "z", a: "a" } }),
       );
-      expectObservation({
-        lane: { dialect: target.backend.dialect },
-        observed: {
-          importErrors: imported.errors.length,
-          duplicate,
-        },
-        correct: { importErrors: 0, duplicate: "UniquenessError" },
-        defects: [
-          {
-            label: "import claim key: JSONB key order",
-            on: { dialect: ["postgres"] },
-            today: { importErrors: 0, duplicate: "written" },
-          },
-        ],
+      expect({ importErrors: imported.errors.length, duplicate }).toEqual({
+        importErrors: 0,
+        duplicate: "UniquenessError",
       });
     });
 
@@ -184,41 +168,11 @@ export function registerImportClaimKeyDefectIntegrationTests(
           }),
         ),
       };
-      expectObservation({
-        lane: { driver: context.driver },
-        observed,
-        correct: {
-          importErrors: 0,
-          afterImport: "written",
-          afterUpdate: "written",
-          afterDelete: "written",
-        },
-        // A delete keeps the deleted row's date reserved on better-sqlite3
-        // only; every lane keeps the date an import or update replaced.
-        defects: [
-          {
-            label: "date claim release (delete too)",
-            on: { driver: ["better-sqlite3"] },
-            today: {
-              importErrors: 0,
-              afterImport: "UniquenessError",
-              afterUpdate: "UniquenessError",
-              afterDelete: "UniquenessError",
-            },
-          },
-          {
-            label: "date claim release",
-            on: {
-              driver: ["libsql", "pglite", "node-postgres", "postgres-js"],
-            },
-            today: {
-              importErrors: 0,
-              afterImport: "UniquenessError",
-              afterUpdate: "UniquenessError",
-              afterDelete: "written",
-            },
-          },
-        ],
+      expect(observed).toEqual({
+        importErrors: 0,
+        afterImport: "written",
+        afterUpdate: "written",
+        afterDelete: "written",
       });
     });
   });
