@@ -9962,6 +9962,7 @@ type NativeHandle = Readonly<{
     kind: "connection";
     handle: object;
     connection: object;
+    detected: boolean;
 }>;
 
 // @public
