@@ -1,4 +1,17 @@
-import { backendDerivationRoot } from "../backend/derive-backend";
+/**
+ * Savepoint-local state: what a TypeGraph savepoint unit restores when it
+ * rolls back, and the success hooks it holds until it settles.
+ *
+ * The registry is the native transaction's, not a binding's: it lives on the
+ * {@link NativeTransactionState} every session of one native transaction
+ * shares (`native-transaction-state.ts`). A unit opened through any binding
+ * of that transaction (a second Store, an adoption, a backend constructed
+ * over the caller's handle) therefore restores the state every binding
+ * registered, and a success hook published on any of them joins the unit
+ * that is open on the transaction. A session the engine recorded no native
+ * transaction for has a state of its own, and so a registry of its own.
+ */
+import type { NativeTransactionState } from "./native-transaction-state";
 
 type Checkpoint = () => () => void;
 type SavepointEffect = Readonly<{
@@ -12,26 +25,34 @@ interface SavepointScope {
   rollback: Readonly<{ cause: unknown }> | undefined;
 }
 
-const checkpoints = new WeakMap<object, Set<Checkpoint>>();
-const scopes = new WeakMap<object, SavepointScope>();
+/**
+ * One native transaction's savepoint bookkeeping: the checkpoints its
+ * sessions registered and the innermost unit open on it. Built by
+ * {@link createSavepointRegistry} for each {@link NativeTransactionState} and
+ * written only by this module.
+ */
+export interface SavepointRegistry {
+  readonly checkpoints: Set<Checkpoint>;
+  scope: SavepointScope | undefined;
+}
 
-/** Registers transaction-local state that mirrors writes on this session. */
+/** A new, empty registry, for a new {@link NativeTransactionState}. */
+export function createSavepointRegistry(): SavepointRegistry {
+  return { checkpoints: new Set(), scope: undefined };
+}
+
+/** Registers transaction-local state that mirrors writes on this transaction. */
 export function registerSavepointState(
-  target: object,
+  native: NativeTransactionState,
   checkpoint: Checkpoint,
 ): () => void {
-  const session = backendDerivationRoot(target);
-  let registrations = checkpoints.get(session);
-  if (registrations === undefined) {
-    registrations = new Set();
-    checkpoints.set(session, registrations);
-  }
-  if (!registrations.has(checkpoint)) {
-    registrations.add(checkpoint);
+  const registry = native.savepoints;
+  if (!registry.checkpoints.has(checkpoint)) {
+    registry.checkpoints.add(checkpoint);
     // A measure created inside a savepoint starts with empty counts, which
     // every enclosing savepoint must also be able to restore.
     for (
-      let scope = scopes.get(session);
+      let scope = registry.scope;
       scope !== undefined;
       scope = scope.parent
     ) {
@@ -39,20 +60,17 @@ export function registerSavepointState(
     }
   }
   return () => {
-    registrations.delete(checkpoint);
+    registry.checkpoints.delete(checkpoint);
   };
 }
 
 /** Successes publish outside savepoints; rollback reports their original cause. */
 export function publishSavepointEffect(
-  target: object | undefined,
+  native: NativeTransactionState | undefined,
   publish: () => void,
   discard: (cause: unknown) => void,
 ): void {
-  const scope =
-    target === undefined ? undefined : (
-      scopes.get(backendDerivationRoot(target))
-    );
+  const scope = native?.savepoints.scope;
   if (scope !== undefined) {
     scope.pending.push({ publish, discard });
     return;
@@ -60,21 +78,30 @@ export function publishSavepointEffect(
   publish();
 }
 
-/** The one owner of savepoint-local state and success/error hook settlement. */
+/** A unit outside any session has no transaction-local state to restore. */
+function ignoreRestore(): void {
+  return;
+}
+
+/**
+ * The one owner of savepoint-local state and success/error hook settlement.
+ * `native` is the state of the transaction the unit's savepoint is taken on;
+ * `undefined` for a unit outside any session (the pooled root), which has no
+ * transaction-local state to restore and no hook to hold.
+ */
 export async function withSavepointState<T>(
-  target: object,
+  native: NativeTransactionState | undefined,
   run: (restore: (cause: unknown) => void) => Promise<T>,
 ): Promise<T> {
-  const session = backendDerivationRoot(target);
+  if (native === undefined) return run(ignoreRestore);
+  const registry = native.savepoints;
   const scope: SavepointScope = {
-    restores: [...(checkpoints.get(session) ?? [])].map((checkpoint) =>
-      checkpoint(),
-    ),
+    restores: [...registry.checkpoints].map((checkpoint) => checkpoint()),
     pending: [],
-    parent: scopes.get(session),
+    parent: registry.scope,
     rollback: undefined,
   };
-  scopes.set(session, scope);
+  registry.scope = scope;
   let failure: Readonly<{ cause: unknown }> | undefined;
   let result: T;
   try {
@@ -86,8 +113,7 @@ export async function withSavepointState<T>(
     failure = { cause: error };
     throw error;
   } finally {
-    if (scope.parent === undefined) scopes.delete(session);
-    else scopes.set(session, scope.parent);
+    registry.scope = scope.parent;
     const discarded = scope.rollback ?? failure;
     // Notify only after SQL recovery and after leaving this hook scope, as the
     // enclosing transaction's buffered runner does when its transaction ends.
@@ -97,7 +123,7 @@ export async function withSavepointState<T>(
   }
   if (scope.rollback === undefined) {
     for (const effect of scope.pending) {
-      publishSavepointEffect(target, effect.publish, effect.discard);
+      publishSavepointEffect(native, effect.publish, effect.discard);
     }
   }
   return result;

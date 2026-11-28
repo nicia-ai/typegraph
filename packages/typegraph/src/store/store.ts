@@ -4852,10 +4852,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           }: AttemptSession,
           nativeTransaction: TNativeTransaction | undefined,
         ): Promise<T> => {
-          const runHooks = this.#createBufferedHookRunner(pending, writeTarget);
+          const runHooks = this.#createBufferedHookRunner(pending, session);
           const runBulkHooks = this.#createBufferedBulkHookRunner(
             pending,
-            writeTarget,
+            session,
           );
           const invokeTransaction = (): Promise<T> =>
             runInTransactionContext(
@@ -5394,6 +5394,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * reopen exactly that hole for the one caller that uses it.
    */
   #attachMeasure(
+    session: TransactionSession,
     context: AdapterTransactionContext<G, TNativeTransaction>,
     buildSurface: (
       recorders: readonly TransactionReceiptRecorder[],
@@ -5444,9 +5445,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         writable: false,
       });
       bindScopedTransactionRuntime(scopedContext, context);
-      const scoped = this.#attachMeasure(scopedContext, buildSurface, chain);
+      const scoped = this.#attachMeasure(
+        session,
+        scopedContext,
+        buildSurface,
+        chain,
+      );
       const unregister = registerSavepointState(
-        surface.runtime.backend,
+        session.native,
         scopeRecorder.checkpoint,
       );
       try {
@@ -5755,11 +5761,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // transaction.
     const contextOperation = enterOperation(session);
     const txBackend = contextOperation.backend;
-    const runHooks = bufferedHooks ?? this.#immediateHookRunner(txBackend);
+    const runHooks = bufferedHooks ?? this.#immediateHookRunner(session);
     const runBulkHooks =
-      bufferedBulkHooks ?? this.#immediateBulkHookRunner(txBackend);
+      bufferedBulkHooks ?? this.#immediateBulkHookRunner(session);
     if (receiptRecorder !== undefined) {
-      registerSavepointState(txBackend, receiptRecorder.checkpoint);
+      registerSavepointState(session.native, receiptRecorder.checkpoint);
     }
     // No statistics auto-refresh inside a caller-provided transaction:
     // ANALYZE from another connection cannot see the uncommitted rows,
@@ -6042,9 +6048,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // to scope; the plain `transaction()` path stays free of a `measure` the
     // caller has no receiver for.
     return measurable && receiptRecorder !== undefined ?
-        this.#attachMeasure(withSql, (recorders) => buildSurface(recorders), [
-          receiptRecorder,
-        ])
+        this.#attachMeasure(
+          session,
+          withSql,
+          (recorders) => buildSurface(recorders),
+          [receiptRecorder],
+        )
       : withSql;
   }
 
@@ -8203,20 +8212,22 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
 
   // === Internal: Operation Contexts ===
 
-  #immediateHookRunner(target?: OperationBackend): OperationHookRunner {
+  #immediateHookRunner(session?: TransactionSession): OperationHookRunner {
     return <T>(
       ctx: OperationHookContext,
       fn: () => Promise<T>,
       didWrite?: (result: T) => boolean,
       operationFacts?: (result: T) => OperationOutcomeFacts | undefined,
-    ) => this.#withOperationHooks(ctx, fn, didWrite, operationFacts, target);
+    ) => this.#withOperationHooks(ctx, fn, didWrite, operationFacts, session);
   }
 
-  #immediateBulkHookRunner(target?: OperationBackend): BulkOperationHookRunner {
+  #immediateBulkHookRunner(
+    session?: TransactionSession,
+  ): BulkOperationHookRunner {
     return <T extends Readonly<{ affectedCount: number }>>(
       ctx: BulkOperationHookContext,
       fn: () => Promise<T>,
-    ) => this.#withBulkOperationHooks(ctx, fn, target);
+    ) => this.#withBulkOperationHooks(ctx, fn, session);
   }
 
   /** The one binding of the node window-end identity hook to this graph. */
@@ -8528,7 +8539,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     fn: () => Promise<T>,
     didWrite?: (result: T) => boolean,
     operationFacts?: (result: T) => OperationOutcomeFacts | undefined,
-    target?: OperationBackend,
+    session?: TransactionSession,
   ): Promise<T> {
     this.#hooks.onOperationStart?.(ctx);
     const startTime = Date.now();
@@ -8541,7 +8552,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         : didWrite(result) ? "written"
         : "unchanged";
       publishSavepointEffect(
-        target,
+        session?.native,
         () => this.#hooks.onOperationEnd?.(endContext, { durationMs, outcome }),
         (cause) => {
           this.#reportError(endContext, asError(cause));
@@ -8557,7 +8568,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   async #withBulkOperationHooks<T extends Readonly<{ affectedCount: number }>>(
     ctx: BulkOperationHookContext,
     fn: () => Promise<T>,
-    target?: OperationBackend,
+    session?: TransactionSession,
   ): Promise<T> {
     this.#hooks.onBulkOperationStart?.(ctx);
     const startTime = Date.now();
@@ -8565,7 +8576,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       const result = await fn();
       const durationMs = Date.now() - startTime;
       publishSavepointEffect(
-        target,
+        session?.native,
         () =>
           this.#hooks.onBulkOperationEnd?.(ctx, {
             affectedCount: result.affectedCount,
@@ -8609,7 +8620,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    */
   #createBufferedHookRunner(
     pending: PendingOperationOutcome[],
-    target: OperationBackend,
+    session: TransactionSession,
   ): OperationHookRunner {
     return async <T>(
       ctx: OperationHookContext,
@@ -8632,7 +8643,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             : "unchanged",
         } satisfies PendingOperationOutcome;
         publishSavepointEffect(
-          target,
+          session.native,
           () => {
             pending.push(outcome);
           },
@@ -8651,7 +8662,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   /** Buffered counterpart for set-based operations inside `transaction()`. */
   #createBufferedBulkHookRunner(
     pending: PendingOperationOutcome[],
-    target: OperationBackend,
+    session: TransactionSession,
   ): BulkOperationHookRunner {
     return async <T extends Readonly<{ affectedCount: number }>>(
       ctx: BulkOperationHookContext,
@@ -8668,7 +8679,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           durationMs: Date.now() - startTime,
         } satisfies PendingOperationOutcome;
         publishSavepointEffect(
-          target,
+          session.native,
           () => {
             pending.push(outcome);
           },

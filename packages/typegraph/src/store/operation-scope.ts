@@ -45,9 +45,9 @@
  * nothing else may appear.
  *
  * The backend brand is a phantom: a minted backend is the SAME object it was
- * minted from. That is deliberate. Store state not carried by a session is
- * keyed by the target object's identity (the savepoint-state registry), and
- * the layers above
+ * minted from. That is deliberate. Store state not carried by a session or
+ * its native transaction is keyed by the target object's identity (a merge
+ * apply's composition frames), and the layers above
  * discriminate a root from a transaction with `"transaction" in target`; a
  * derived object per operation would change both. An {@link Operation} is
  * therefore a separate small value that CARRIES the handle and its session,
@@ -84,6 +84,7 @@ import {
   TransactionCallRefusedError,
 } from "../errors";
 import {
+  type NativeTransactionCalls,
   type NativeTransactionState,
   resolveNativeTransactionState,
 } from "./native-transaction-state";
@@ -205,7 +206,6 @@ type EngineEvidence<Engine extends TransactionBackend> =
 const SESSION_TRANSACTION: unique symbol = Symbol("typegraph.session");
 const OPERATION_SESSION: unique symbol = Symbol("typegraph.operation");
 const SESSION_CONTROL: unique symbol = Symbol("typegraph.sessionControl");
-const SESSION_CALLS: unique symbol = Symbol("typegraph.sessionCalls");
 const OPERATION_ROOT: unique symbol = Symbol("typegraph.operationRoot");
 const OPERATION_PARENT: unique symbol = Symbol("typegraph.operationParent");
 const OPERATION_IN_FLIGHT: unique symbol = Symbol(
@@ -237,7 +237,9 @@ const OPERATION_IN_FLIGHT: unique symbol = Symbol(
  * (`Operation.control`).
  *
  * State about the native transaction alone, shared by every binding of it,
- * is on {@link TransactionSession.native}, not on the session.
+ * is on {@link TransactionSession.native}, not on the session: which root
+ * calls are running and which one holds a savepoint unit open, and the
+ * savepoint-local state a unit restores (`savepoint-state.ts`).
  */
 export type TransactionSession<
   Engine extends TransactionBackend = TransactionBackend,
@@ -258,19 +260,6 @@ export type TransactionSession<
      * statement surface.
      */
     [SESSION_CONTROL]: OperationScoped<Engine>;
-    /**
-     * Which calls of the session are running and whether one of them holds
-     * a savepoint unit open: what the refusals of {@link enterOperation} and
-     * {@link openOperationUnit} read. Written only by this module.
-     */
-    [SESSION_CALLS]: {
-      /** Root calls {@link enterCall} counted that {@link exitCall} has not released. */
-      inFlight: number;
-      /** Savepoint units open on the session, nested ones included. */
-      unitDepth: number;
-      /** The root call whose units are open, while `unitDepth` is above 0. */
-      unitRoot: Operation | undefined;
-    };
     /**
      * Graph write locks a still-running write frame on this session holds or
      * is still acquiring, by graph id: owned by `write-transaction.ts`.
@@ -373,7 +362,6 @@ export function openTransactionSession<
   return {
     [SESSION_TRANSACTION]: transaction,
     [SESSION_CONTROL]: transaction,
-    [SESSION_CALLS]: { inFlight: 0, unitDepth: 0, unitRoot: undefined },
     heldGraphWriteLocks: new Map<string, Promise<GraphWriteLock>>(),
     managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
     native: resolveNativeTransactionState(transaction),
@@ -532,13 +520,20 @@ export function openRootTransaction<T>(
  * call of its own.
  *
  * A call that starts while a call of another root holds a savepoint unit open
- * on the session ({@link openOperationUnit}) is refused here, before it can
- * issue any statement, with a {@link TransactionCallRefusedError}
- * (`"savepoint-open"`): its writes would run inside that savepoint and be
- * lost if the unit rolled back.
+ * on the session's native transaction ({@link openOperationUnit}) is refused
+ * here, before it can issue any statement, with a
+ * {@link TransactionCallRefusedError} (`"savepoint-open"`): its writes would
+ * run inside that savepoint and be lost if the unit rolled back. The unit is
+ * the native transaction's ({@link TransactionSession.native}), so the call is
+ * refused whichever binding of that transaction (this Store's session or
+ * another's) holds the unit.
  *
  * The operation is not counted as running: a call that brackets its extent
- * hands it to {@link enterCall}, so a unit opening beside it is refused.
+ * hands it to {@link enterCall}, so a unit opening beside it is refused. A
+ * read is checked here and never counted: a unit may open on any binding
+ * while a read is still running, and the read's remaining statements see the
+ * transaction as it then is. A read writes nothing a rollback could take back
+ * from it; a deferred read checks again at each page.
  */
 export function enterOperation<Engine extends TransactionBackend>(
   scope: TransactionSession<Engine>,
@@ -565,7 +560,7 @@ export function enterOperation(
       "A child operation must be entered on its parent's session.",
     );
   }
-  const refusal = callRefusal(scope[SESSION_CALLS], parent?.[OPERATION_ROOT]);
+  const refusal = callRefusal(scope.native.calls, parent?.[OPERATION_ROOT]);
   if (refusal !== undefined) throw new TransactionCallRefusedError(refusal);
   // This module is the mint: an operation of a session is built here and
   // nowhere else. Its root is set once the object exists, so a root call's
@@ -587,8 +582,9 @@ type MintedOperation = { -readonly [Key in keyof Operation]: Operation[Key] };
 
 /**
  * Counts `entry`, the operation a call just entered ({@link enterOperation}),
- * as running on its session until {@link exitCall} releases it, so a
- * savepoint unit another root call tries to open meanwhile is refused
+ * as running on its session's native transaction until {@link exitCall}
+ * releases it, so a savepoint unit another root call tries to open meanwhile,
+ * through any binding of that transaction, is refused
  * (`"siblings-in-flight"`), and returns it. For a call whose extent the
  * caller brackets: call {@link exitCall} in a `finally` once the call's work
  * has settled. A child (entered with a `parent`) is not counted: it runs
@@ -601,7 +597,7 @@ export function enterCall<Entry extends OperationEntry>(entry: Entry): Entry {
   const root = entry[OPERATION_ROOT];
   if (!root[OPERATION_IN_FLIGHT]) {
     root[OPERATION_IN_FLIGHT] = true;
-    entry[OPERATION_SESSION][SESSION_CALLS].inFlight += 1;
+    entry[OPERATION_SESSION].native.calls.inFlight += 1;
   }
   return entry;
 }
@@ -614,16 +610,16 @@ export function exitCall(entry: OperationEntry): void {
   const root = entry[OPERATION_ROOT];
   if (!root[OPERATION_IN_FLIGHT]) return;
   root[OPERATION_IN_FLIGHT] = false;
-  entry[OPERATION_SESSION][SESSION_CALLS].inFlight -= 1;
+  entry[OPERATION_SESSION].native.calls.inFlight -= 1;
 }
 
 /**
  * THE decision of whether an operation of root call `root` (`undefined` for
- * a new root call) may run on a session with `calls`: refused while a unit of
- * another root call is open.
+ * a new root call) may run on a native transaction with `calls`: refused while
+ * a unit of another root call is open on it.
  */
 function callRefusal(
-  calls: TransactionSession[typeof SESSION_CALLS],
+  calls: NativeTransactionCalls,
   root: Operation | undefined,
 ): TransactionCallRefusalReason | undefined {
   return calls.unitDepth > 0 && root !== calls.unitRoot ?
@@ -632,10 +628,11 @@ function callRefusal(
 }
 
 /**
- * Opens a savepoint unit of `entry`'s root call on its session, before the
- * unit's first statement. Refused with a {@link TransactionCallRefusedError}
- * while a unit of another root call is open (`"savepoint-open"`), and while a
- * root call other than `entry`'s own is running on the session
+ * Opens a savepoint unit of `entry`'s root call on its session's native
+ * transaction, before the unit's first statement. Refused with a
+ * {@link TransactionCallRefusedError} while a unit of another root call is
+ * open on that transaction (`"savepoint-open"`), and while a root call other
+ * than `entry`'s own is running on it through any of its bindings
  * (`"siblings-in-flight"`), whose statements would otherwise land inside the
  * savepoint. A unit the same root call already holds open nests. Pair with
  * {@link closeOperationUnit} in a `finally`. The pooled root has no session
@@ -643,7 +640,7 @@ function callRefusal(
  */
 export function openOperationUnit(entry: OperationEntry): void {
   if (!(OPERATION_SESSION in entry)) return;
-  const calls = entry[OPERATION_SESSION][SESSION_CALLS];
+  const calls = entry[OPERATION_SESSION].native.calls;
   const root = entry[OPERATION_ROOT];
   const refusal =
     callRefusal(calls, root) ??
@@ -680,7 +677,7 @@ export async function runOperationUnit<T>(
 /** Closes the unit {@link openOperationUnit} opened for `entry`. */
 export function closeOperationUnit(entry: OperationEntry): void {
   if (!(OPERATION_SESSION in entry)) return;
-  const calls = entry[OPERATION_SESSION][SESSION_CALLS];
+  const calls = entry[OPERATION_SESSION].native.calls;
   calls.unitDepth -= 1;
   if (calls.unitDepth === 0) calls.unitRoot = undefined;
 }
