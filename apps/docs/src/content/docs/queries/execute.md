@@ -342,6 +342,11 @@ among the candidates, so a write anywhere in the searched rows can move unchange
 page boundary: such a row can be skipped or read twice. Restart from the first page when a walk
 must reflect one state of the data.
 
+A query in the default `current` mode also reads each page at the time that page runs, so a row
+whose `validFrom` or `validTo` falls between two pages enters or leaves the candidates exactly as
+a write would, with no write at all. Read the walk at one instant with `.temporal("asOf", instant)`
+when rows carry validity windows that can open or close during it.
+
 **Refused cursors.** A search's cursor records the search it was issued for: each predicate's query
 text or embedding, `k`, minimum score, metric and approximate retrieval, and the hybrid fusion.
 `paginate()` and `page()` refuse a cursor issued for another search, for a query without a search,
