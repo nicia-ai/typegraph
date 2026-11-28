@@ -171,6 +171,21 @@ function interleaveAfterRead(
   };
 }
 
+/** The SQLite result code a write was refused with, found along its cause chain. */
+function sqliteCode(error: unknown): string | undefined {
+  const seen = new Set<unknown>();
+  for (
+    let current: unknown = error;
+    current instanceof Error && !seen.has(current);
+    current = current.cause
+  ) {
+    seen.add(current);
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && code.startsWith("SQLITE_")) return code;
+  }
+  return undefined;
+}
+
 async function outcome(write: () => Promise<unknown>): Promise<string> {
   try {
     await write();
@@ -194,12 +209,12 @@ describe("an update and a concurrent move on two SQLite connections", () => {
         connections.first,
         "row",
         async () => {
-          moved.outcome = await outcome(() =>
-            mover.update(
-              "row" as never,
-              { [shape.field]: shape.after } as never,
-            ),
-          );
+          moved.outcome = await mover
+            .update("row" as never, { [shape.field]: shape.after } as never)
+            .then(
+              () => "written",
+              (error: unknown) => sqliteCode(error) ?? String(error),
+            );
         },
       );
       const [store] = await createStoreWithSchema(graph, interleaver.backend);
@@ -239,7 +254,7 @@ describe("an update and a concurrent move on two SQLite connections", () => {
           } as never),
         ),
       }).toEqual({
-        mover: "SqliteError",
+        mover: "SQLITE_BUSY",
         updated: "written",
         name: "renamed",
         value: shape.text(shape.before),
