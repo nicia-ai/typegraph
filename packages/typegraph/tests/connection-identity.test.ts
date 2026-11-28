@@ -159,6 +159,33 @@ describe("one connection identity for the audit and the native record", () => {
     expect(recordedConnectionOf(secondDb)).toBe(resource);
   });
 
+  it("reads a declaration's resource getter once, so the audit and every bind name the one object it returned", () => {
+    // Each read of `resource` returns a new object: a factory that read it
+    // again for a later consumer would hand that consumer another connection.
+    const returned: object[] = [];
+    const declaration = {
+      mode: "shared" as const,
+      get resource(): object {
+        const fresh = { read: returned.length + 1 };
+        returned.push(fresh);
+        return fresh;
+      },
+    };
+    const db = createUnidentifiableSqliteDatabase();
+    const backend = createSqliteBackend(db, {
+      serializedResource: declaration,
+    });
+    const audited = auditedResource(backend);
+    backend.adoptTransaction(db);
+    backend.adoptTransaction(db);
+    const recorded = recordedConnectionOf(db);
+    expect({
+      reads: returned.length,
+      auditedTheOneRead: audited === returned[0],
+      recordedTheOneRead: recorded === returned[0],
+    }).toEqual({ reads: 1, auditedTheOneRead: true, recordedTheOneRead: true });
+  });
+
   it("names the detected client for a better-sqlite3 database and a transaction object over it", async () => {
     const db = createTestDatabase();
     const backend = createSqliteBackend(db);
