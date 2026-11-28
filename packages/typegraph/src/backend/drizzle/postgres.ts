@@ -194,6 +194,8 @@ import {
   type SavepointGuard,
 } from "../session-savepoint";
 import {
+  captureSerializedResourceDeclaration,
+  resolveConnectionIdentity,
   resolveDeclaredBackendResource,
   type SerializedResourceDeclaration,
 } from "../transaction-resource";
@@ -1154,11 +1156,25 @@ function isPostgresTransactionHandle(
  *   inside it, and keep no link from a caller's savepoint to its enclosing
  *   transaction;
  * - anything else is a connection or pool, on which the engine publishes no
- *   transaction: no proof.
+ *   transaction: no proof. It names the connection `resolveConnectionIdentity`
+ *   names for the serialized-resource audit (the detected client, else the
+ *   declared resource), or the handle itself when neither identifies one.
  */
-function postgresNativeHandle(db: object): NativeHandle {
+function postgresNativeHandle(
+  db: object,
+  serializedResource: SerializedResourceDeclaration | undefined,
+): NativeHandle {
   if (!isPostgresTransactionHandle(db)) {
-    return { kind: "connection", handle: db, connection: db };
+    const identity = resolveConnectionIdentity(
+      getSerializedPostgresClient(db as AnyPgDatabase),
+      serializedResource,
+    );
+    return {
+      kind: "connection",
+      handle: db,
+      connection: identity?.connection ?? db,
+      detected: identity?.source === "detected",
+    };
   }
   const pinned = getPinnedPgliteTransaction(db);
   return pinned === undefined ?
@@ -1191,8 +1207,9 @@ function openPostgresEngineTransaction<T>(
 ): Promise<T> {
   if (!isPostgresTransactionHandle(db)) return db.transaction(body, config);
   // A savepoint takes no transaction config: Drizzle's nested transaction
-  // has none to apply.
-  const handle = postgresNativeHandle(db);
+  // has none to apply. A transaction handle is classified by itself; only a
+  // connection's classification reads a serialized-resource declaration.
+  const handle = postgresNativeHandle(db, undefined);
   return runRootSavepointUnit(handle, () =>
     db.transaction((tx) => {
       recordEngineSavepoint(tx, handle);
@@ -1289,9 +1306,12 @@ function buildPostgresEngineProfileInternal(
   // work that could fail after a wrapper already observed an unmarked backend.
   // A `serializedResource` declaration that contradicts detection is refused
   // here too, before any object a caller could hold has been built.
+  const serializedResource = captureSerializedResourceDeclaration(
+    options.serializedResource,
+  );
   const resourceAudit = resolveDeclaredBackendResource(
     getSerializedPostgresClient(db),
-    options.serializedResource,
+    serializedResource,
   );
   const tables = options.tables ?? defaultTables;
   // Set only for tables built from a working-copy allocation's names: every
@@ -1490,7 +1510,7 @@ function buildPostgresEngineProfileInternal(
    */
   function rootStatementRefusalOnDb(): Error | undefined {
     return transactionScoped ?
-        rootStatementRefusal(postgresNativeHandle(db))
+        rootStatementRefusal(postgresNativeHandle(db, serializedResource))
       : undefined;
   }
   /** Throws {@link rootStatementRefusalOnDb}'s refusal, for a path that executes on `db` itself. */
@@ -2619,6 +2639,7 @@ function buildPostgresEngineProfileInternal(
             const { backend: txBackend, drainAndClose } =
               createTransactionBackend({
                 db: tx,
+                serializedResource,
                 connection: nestedTransactionConnection,
                 adapterOptions,
                 operationStrategy,
@@ -2690,6 +2711,7 @@ function buildPostgresEngineProfileInternal(
       const { backend, contributionReadGate, drainAndClose } =
         createTransactionBackend({
           db: tx,
+          serializedResource,
           connection,
           adapterOptions,
           operationStrategy,
@@ -2906,7 +2928,7 @@ function buildPostgresEngineProfileInternal(
                 // refusal is the call's own, never a dead-session verdict.
                 try {
                   await runRootSavepointUnit(
-                    postgresNativeHandle(externalTx),
+                    postgresNativeHandle(externalTx, serializedResource),
                     () =>
                       runSessionSavepoint(
                         {
@@ -3346,10 +3368,10 @@ function buildPostgresEngineProfileInternal(
     transactionRoot:
       transactionScoped ?
         {
-          handle: postgresNativeHandle(db),
+          handle: postgresNativeHandle(db, serializedResource),
           handleOf: (transaction: unknown) =>
             typeof transaction === "object" && transaction !== null ?
-              postgresNativeHandle(transaction)
+              postgresNativeHandle(transaction, serializedResource)
             : undefined,
         }
       : undefined,
@@ -3701,6 +3723,12 @@ type CreatePostgresTransactionBackendOptions = Readonly<{
    * and must share its queue. Absent: the client `db` itself is pinned to.
    */
   connection?: object | undefined;
+  /**
+   * The root backend's own `serializedResource` declaration, so the native
+   * transaction record names the connection the audit names
+   * (`resolveConnectionIdentity`).
+   */
+  serializedResource: SerializedResourceDeclaration | undefined;
   adapterOptions?: PostgresExecutionAdapterOptions;
   operationStrategy: ReturnType<typeof createPostgresOperationStrategy>;
   tableNames: ResolvedSqlTableNames;
@@ -4694,7 +4722,10 @@ function createTransactionBackend(
     registerDriverSavepointScope(backend, enterDriverScope);
   }
   registerSavepointGuard(backend, guardSavepoint);
-  recordNativeTransactionHandle(backend, postgresNativeHandle(options.db));
+  recordNativeTransactionHandle(
+    backend,
+    postgresNativeHandle(options.db, options.serializedResource),
+  );
 
   if (sessionAtomicBatchAdapter !== undefined) {
     registerAtomicSqlProgram(backend, sessionAtomicBatchAdapter);
