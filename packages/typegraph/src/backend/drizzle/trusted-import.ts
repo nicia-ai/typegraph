@@ -3,8 +3,8 @@ import { sql } from "../../query/sql-fragment";
 import { asCompiledStatementSql } from "../../query/sql-intent";
 import {
   resolveStampedValidityLowerBound,
-  storedJsonText,
 } from "../../utils/date";
+import { storedJsonText } from "../../utils/stored-rendering";
 import {
   requireFenceLockTables,
   requireWriteFence,

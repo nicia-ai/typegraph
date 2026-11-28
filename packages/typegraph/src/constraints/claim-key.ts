@@ -78,8 +78,9 @@ import {
   hasOverwriteCheck,
   unwrapTransparentWrappers,
 } from "../core/schema-wrappers";
-import { isPortableTimestamp, storedJsonText } from "../utils/date";
+import { isPortableTimestamp } from "../utils/date";
 import { isPlainObject } from "../utils/object";
+import { storedJsonText } from "../utils/stored-rendering";
 
 type WalkedSchemaDef = Readonly<{
   element?: z.ZodType;
@@ -114,7 +115,11 @@ export function uniqueKeyValueText(value: unknown): string {
   );
 }
 
-/** `storedJsonText` (a `Date` as its own instant), `""` for a function or symbol. */
+/**
+ * The stored JSON text (`storedJsonText`: no `Date` is serialised through a
+ * method of its own), or `""` where `JSON.stringify` answers `undefined` (a
+ * function or symbol).
+ */
 function jsonText(value: unknown): string {
   const text: unknown = storedJsonText(value);
   return typeof text === "string" ? text : "";

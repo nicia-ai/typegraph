@@ -138,14 +138,23 @@ property you omit that declares a `.default()` or `.catch()` takes that value
 rather than the stored one.
 
 Every write stores a `Date` you state the same way: as the ISO text of the
-instant it holds, read from the `Date` itself, never from a `toJSON()` or
-`toISOString()` the object carries (an own property or a subclass), so a
-`Date` cannot be stored, matched or compared as an instant other than its
-own. This holds for every node and edge write on the built-in backends, a
-uniqueness constraint, an endpoint match, `importGraph()` and
-`trustedImportGraph()` of an in-memory document, a `compareAndSet()`
-expectation, an index lookup, and a predicate or parameter compared with a
-date. `updateWhere()` and `compareAndSet()` accept a `Date` in their `patch`,
+instant it holds, read once from the `Date` itself, before anything is
+serialized. No method of the `Date` runs: not a `toJSON()`, `toISOString()`
+or `valueOf()` it carries (an own property or a subclass), so a `Date` cannot
+be stored, matched or compared as an instant other than its own, and a
+serializer that changes or throws has no effect. That one text is what the
+row, its uniqueness claims, history and search sidecars receive. This holds
+for every node and edge write on the built-in backends, a uniqueness
+constraint, an endpoint match, `importGraph()` and `trustedImportGraph()` of
+an in-memory document, a graph merge apply, a `compareAndSet()` expectation,
+an index lookup, and a predicate or parameter compared with a date. An invalid
+`Date` anywhere in the properties, such as under `z.any()`, is refused with a
+`ValidationError` before anything is written. An object that is not a `Date`
+and has its own `toJSON()` is stored as that `toJSON()` returns, as
+`JSON.stringify` writes it; TypeGraph does not look inside it. A uniqueness
+constraint keys a `Date` from its stored text too, so under a
+`z.union([z.date(), z.string()])` a `Date` and its ISO text are the same
+value. `updateWhere()` and `compareAndSet()` accept a `Date` in their `patch`,
 at any depth of a nested object or array, and store the same text `create()`
 and `update()` store. They refuse a `Date` at a position whose schema would
 read that text back as something else, such as under a union, a record or

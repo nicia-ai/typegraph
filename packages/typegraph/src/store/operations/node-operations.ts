@@ -127,6 +127,8 @@ import {
   unrecognizedOptionKeyIssues,
   unstorableDateIssue,
   validateNodeProps,
+  parseStoredNodeProps,
+  validateStoredNodeProps,
 } from "../../errors/validation";
 import { type IdentityFoldPlan } from "../../identity/service";
 import { type IdentityTarget } from "../../identity/sql-target";
@@ -161,13 +163,13 @@ import {
   nowIso,
   preservesImmutableLowerBound,
   resolveStampedValidityLowerBound,
-  storedJsonText,
   validateOptionalCanonicalIsoDate,
   validateStatedValidityLowerBound,
 } from "../../utils/date";
 import { generateId } from "../../utils/id";
 import { createDataKeyedBag, hasOwnKey } from "../../utils/object";
 import { requireDefined } from "../../utils/presence";
+import { storedJsonText } from "../../utils/stored-rendering";
 import { encodeTupleKey, nodeRefKey } from "../../utils/tuple-key";
 import { acyclicRelationCountsRow } from "../acyclicity";
 import { type ClaimOwner, uniquenessProbeKinds } from "../claims/axis";
@@ -1505,7 +1507,7 @@ export function createNodeBatchValidationSeams(
  * surface.
  */
 type NodeCreateInternalOptions = Readonly<{
-  /** `input.props` is already the output of `validateNodeProps`. */
+  /** `input.props` is already the output of `validateStoredNodeProps`. */
   propsPreValidated?: boolean;
 }>;
 
@@ -1543,7 +1545,7 @@ function draftNodeCreate<G extends GraphDef>(
   const validatedProps =
     options?.propsPreValidated === true ?
       input.props
-    : validateNodeProps(nodeKind.schema, input.props, {
+    : validateStoredNodeProps(nodeKind.schema, input.props, {
         kind,
         operation: "create",
       });
@@ -1839,7 +1841,7 @@ function computeNodeUpdate<G extends GraphDef>(
 ) {
   const registration = getNodeRegistration(ctx.graph, kind);
   const schema = registration.type.schema;
-  const validatedProps = validateNodeProps(
+  const validatedProps = validateStoredNodeProps(
     schema,
     { ...reviveStoredDateProps(schema, existingProps), ...inputProps },
     { kind, operation: "update", id },
@@ -2774,7 +2776,7 @@ export function prepareNodeReplacement<G extends GraphDef>(
   props: Record<string, unknown>,
 ): Record<string, unknown> {
   const schema = getNodeRegistration(ctx.graph, kind).type.schema;
-  return validateNodeProps(schema, props, { kind, operation: "update" });
+  return validateStoredNodeProps(schema, props, { kind, operation: "update" });
 }
 
 /**
@@ -4707,10 +4709,16 @@ function resolveExistingGetOrCreateLeg<G extends GraphDef>(
   };
 }
 
-/** One constraint match on an existing row, with the leg it resolved to. */
+/**
+ * One constraint match on an existing row, with the leg it resolved to.
+ * `updateProps` is the update a revising leg applies: the schema's output for
+ * the stated props (`parseStoredNodeProps`), not their stored rendering,
+ * because the update re-parses its input through the kind's schema, where
+ * `z.date()` refuses the stored text. The update stores its own rendering.
+ */
 type ExistingGetOrCreateMatch = Readonly<{
   existing: BackendNodeRow;
-  validatedProps: Record<string, unknown>;
+  updateProps: Record<string, unknown>;
   leg: ExistingGetOrCreateLeg;
 }>;
 
@@ -4729,7 +4737,7 @@ async function writeOwedExistingGetOrCreateLeg<G extends GraphDef>(
   entry: OperationEntry,
   match: ExistingGetOrCreateMatch,
 ): Promise<GetOrCreateResult> {
-  const { existing, validatedProps, leg } = match;
+  const { existing, updateProps, leg } = match;
   if (leg.leg === "found") {
     await runCompositionAttachmentWritePlan(
       ctx,
@@ -4748,7 +4756,7 @@ async function writeOwedExistingGetOrCreateLeg<G extends GraphDef>(
     {
       kind: existing.kind,
       id: existing.id as UpdateNodeInput["id"],
-      props: validatedProps,
+      props: updateProps,
     },
     entry,
     {
@@ -4941,7 +4949,7 @@ async function assertGetOrCreateBatchApplicable<G extends GraphDef>(
 
       const moves: DecidedAttachmentMove[] = [];
       const transitions: NodeClaimTransition[] = [];
-      for (const { existing, validatedProps, leg } of owed) {
+      for (const { existing, updateProps, leg } of owed) {
         const { kind, id } = existing;
         // Re-read under the lock: the row the leg was resolved from was read
         // lock-free.
@@ -4975,7 +4983,7 @@ async function assertGetOrCreateBatchApplicable<G extends GraphDef>(
         }
         if (leg.leg === "revise") {
           const { registration, validatedProps: nextProps } =
-            resolveNodeUpdateProps(ctx, current, validatedProps);
+            resolveNodeUpdateProps(ctx, current, updateProps);
           transitions.push(
             nodeClaimTransition(current, nextProps, registration.unique ?? []),
           );
@@ -8235,10 +8243,11 @@ export async function executeNodeGetOrCreateByConstraint<G extends GraphDef>(
 
   const registration = getNodeRegistration(ctx.graph, kind);
   const nodeKind = registration.type;
-  const validatedProps = validateNodeProps(nodeKind.schema, props, {
-    kind,
-    operation: "create",
-  });
+  const { stored: validatedProps, output } = parseStoredNodeProps(
+    nodeKind.schema,
+    props,
+    { kind, operation: "create" },
+  );
 
   const constraint = resolveConstraint(ctx.graph, kind, constraintName);
 
@@ -8298,7 +8307,7 @@ export async function executeNodeGetOrCreateByConstraint<G extends GraphDef>(
 
     return applyExistingGetOrCreateLeg(ctx, entry, {
       existing: existingRow,
-      validatedProps,
+      updateProps: output,
       leg: resolveExistingGetOrCreateLeg(ctx, existingRow, {
         ifExists,
         partOf,
@@ -8327,7 +8336,7 @@ export async function executeNodeFindByConstraint<G extends GraphDef>(
 ): Promise<Node | undefined> {
   const registration = getNodeRegistration(ctx.graph, kind);
   const nodeKind = registration.type;
-  const validatedProps = validateNodeProps(nodeKind.schema, props, {
+  const validatedProps = validateStoredNodeProps(nodeKind.schema, props, {
     kind,
     operation: "create",
   });
@@ -8377,23 +8386,29 @@ function validateAndComputeKeys(
   kind: string,
   constraint: UniqueConstraint,
   items: readonly Readonly<{ props: Record<string, unknown> }>[],
-): { validatedProps: Record<string, unknown>; key: string | undefined }[] {
+): {
+  validatedProps: Record<string, unknown>;
+  output: Record<string, unknown>;
+  key: string | undefined;
+}[] {
   const validated: {
     validatedProps: Record<string, unknown>;
+    output: Record<string, unknown>;
     key: string | undefined;
   }[] = [];
 
   for (const item of items) {
-    const validatedProps = validateNodeProps(nodeKind.schema, item.props, {
-      kind,
-      operation: "create",
-    });
+    const { stored: validatedProps, output } = parseStoredNodeProps(
+      nodeKind.schema,
+      item.props,
+      { kind, operation: "create" },
+    );
     const key = uniqueConstraintKey(
       constraint,
       nodeKind.schema,
       validatedProps,
     );
-    validated.push({ validatedProps, key });
+    validated.push({ validatedProps, output, key });
   }
 
   return validated;
@@ -8953,11 +8968,15 @@ export async function executeNodeBulkGetOrCreateByConstraint<
       candidates: readonly ClaimCandidate[];
       key: string;
       validatedProps: Record<string, unknown>;
+      output: Record<string, unknown>;
     }[] = [];
     const duplicateOf: { index: number; sourceIndex: number }[] = [];
     const seenKeys = new Map<string, number>();
 
-    for (const [index, { validatedProps, key }] of validated.entries()) {
+    for (const [
+      index,
+      { validatedProps, output, key },
+    ] of validated.entries()) {
       if (key === undefined) {
         toCreate.push({
           index,
@@ -8981,7 +9000,7 @@ export async function executeNodeBulkGetOrCreateByConstraint<
           input: createInputWithPartOf(kind, validatedProps, partOfAt(index)),
         });
       } else {
-        toFetch.push({ index, candidates, key, validatedProps });
+        toFetch.push({ index, candidates, key, validatedProps, output });
       }
     }
 
@@ -8994,7 +9013,7 @@ export async function executeNodeBulkGetOrCreateByConstraint<
     // (`resolveExistingGetOrCreateLeg`), shared with the single-item path.
     // A match whose node row is gone joins the creates.
     const matches: (ExistingGetOrCreateMatch & { index: number })[] = [];
-    for (const { index, candidates, key, validatedProps } of toFetch) {
+    for (const { index, candidates, key, validatedProps, output } of toFetch) {
       const existing = await resolveClaimedNode(
         ctx,
         target,
@@ -9012,7 +9031,7 @@ export async function executeNodeBulkGetOrCreateByConstraint<
       matches.push({
         index,
         existing,
-        validatedProps,
+        updateProps: output,
         leg: resolveExistingGetOrCreateLeg(ctx, existing, {
           ifExists,
           partOf: partOfAt(index),

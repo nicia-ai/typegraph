@@ -46,11 +46,12 @@
  * revives before parsing it through the kind's schema, and a graph merge's
  * planned writes, which carry the props the branch read.
  *
- * The opposite direction — a validated `Date` to the stored text — is
- * {@link encodeStoredDatesFor}, for a write that hands the backend JSON
- * rather than props for the backend to serialize (the set-update patch and
- * the `compareAndSet` expectation). Both encode a `Date` with the one encoder
- * every stored text comes from, `dateInstantText`.
+ * The opposite direction — a validated `Date` to the stored text — is the
+ * stored rendering (`storedRendering` in `utils/stored-rendering`), which
+ * every write applies once to its validated props.
+ * {@link encodeStoredDatesFor} applies it for a write that hands the backend
+ * JSON rather than props (the set-update patch and the `compareAndSet`
+ * expectation), and refuses a `Date` whose text would not read back as one.
  *
  * Reads are unchanged: they return the stored text.
  */
@@ -61,8 +62,9 @@ import {
   hasOverwriteCheck,
   unwrapTransparentWrappers,
 } from "../core/schema-wrappers";
-import { dateInstantText, isPortableTimestamp } from "../utils/date";
+import { isPortableTimestamp } from "../utils/date";
 import { isPlainObject } from "../utils/object";
+import { storedRendering } from "../utils/stored-rendering";
 
 type SchemaDef = Readonly<{ element?: z.ZodType }>;
 
@@ -130,39 +132,6 @@ export function reviveStoredDateProps(
   return reviveStoredDates(schema, props) as Record<string, unknown>;
 }
 
-/**
- * `value`, as validated by a kind's schema, with every `Date` it holds —
- * itself, an array element, or a plain-object value at any depth — replaced
- * by the text the store persists for it: the ISO text of the instant it
- * holds (`dateInstantText`), exactly what the backends write for a `Date` on
- * the single-row write paths (`storedJsonText`), so a set update's encoded
- * patch stores the same bytes. The inverse
- * of {@link reviveStoredDates} for every `Date` the store accepts (the
- * validation boundary refuses an invalid or unstorable `Date` first).
- *
- * Every other value is returned untouched — a `Map`, a class instance or a
- * non-finite number is left for the caller's JSON check to refuse — and
- * `value` itself is returned when it holds no `Date`.
- */
-function encodeStoredDates(value: unknown): unknown {
-  if (value instanceof Date) return dateInstantText(value);
-  if (Array.isArray(value)) {
-    const items = value as readonly unknown[];
-    const encoded = items.map((item) => encodeStoredDates(item));
-    return encoded.some((item, index) => item !== items[index]) ? encoded : (
-        value
-      );
-  }
-  if (!isPlainObject(value)) return value;
-  const entries = Object.entries(value).map(
-    ([key, element]) => [key, encodeStoredDates(element)] as const,
-  );
-  const changed = entries.some(([key, element]) => element !== value[key]);
-  // `Object.fromEntries` defines own data properties, so a `__proto__` key
-  // stays a property rather than reaching the setter.
-  return changed ? Object.fromEntries(entries) : value;
-}
-
 /** A value encoded for storage, or the first `Date` it would not read back. */
 export type StoredDateEncoding =
   | Readonly<{ kind: "encoded"; value: unknown }>
@@ -209,7 +178,8 @@ function findUnrevivedDate(
 
 /**
  * `value`, validated by `schema`, encoded for a write that hands the backend
- * JSON ({@link encodeStoredDates}) — but only when every `Date` it holds sits
+ * JSON — its stored rendering (`storedRendering`, the encoding every write
+ * stores) — but only when every `Date` it holds sits
  * where {@link reviveStoredDates} reads the stored text back as that `Date`.
  * Anywhere else (a union, a record, `z.any()`, an `.overwrite()`) the stored
  * text would be read back as a string, so the row would hold a value the
@@ -223,7 +193,7 @@ export function encodeStoredDatesFor(
   value: unknown,
   path: string,
 ): StoredDateEncoding {
-  const encoded = encodeStoredDates(value);
+  const encoded = storedRendering(value);
   if (encoded === value) return { kind: "encoded", value };
   const unrevived = findUnrevivedDate(
     value,

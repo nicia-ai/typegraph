@@ -108,6 +108,7 @@ import {
 } from "../errors";
 import {
   unstorableDateIssue,
+  unstorableDateIssueOf,
   zodIssuesToValidationIssues,
 } from "../errors/validation";
 import {
@@ -207,6 +208,7 @@ import {
 } from "../utils/date";
 import { createDataKeyedBag, hasOwnKey } from "../utils/object";
 import { requireDefined } from "../utils/presence";
+import { renderStoredValue } from "../utils/stored-rendering";
 import { encodeTupleKey, nodeRefKey } from "../utils/tuple-key";
 import {
   type IngestionImportTarget,
@@ -6123,14 +6125,18 @@ function importEdgeInsertWork(
 // ============================================================
 
 /**
- * The props an import strategy persists, refused when they hold a `Date` no
- * backend can store as a date (`unstorableDateIssue`, the decision the
- * store's own writes make). `persisted` is what the strategy writes — the
- * parsed props, or under `onUnknownProperty: "allow"` the original ones
- * verbatim — and `parsed` is the schema's reading of them, so a year-0000
- * `Date` stated in memory and one a coercing schema produces from text are
- * both refused. Once stored, such a value made every date predicate,
- * ordering or typed read of the property fail on PostgreSQL.
+ * The props an import strategy persists, in their stored rendering
+ * (`renderStoredValue`, the representation the store's own writes take from
+ * `validateStoredProps`): every `Date` in them is the ISO text of the
+ * instant it held, read once, and that text is what the row stores and what
+ * its uniqueness claims are keyed from. They are refused when they hold a
+ * `Date` no backend can store as a date, by the decision the store's own
+ * writes make. `persisted` is what the strategy writes — the parsed props,
+ * or under `onUnknownProperty: "allow"` the original ones verbatim — and
+ * `parsed` is the schema's reading of them, so a year-0000 `Date` stated in
+ * memory and one a coercing schema produces from text are both refused. Once
+ * stored, such a value made every date predicate, ordering or typed read of
+ * the property fail on PostgreSQL.
  */
 function storableImportProperties(
   persisted: Record<string, unknown>,
@@ -6138,9 +6144,17 @@ function storableImportProperties(
 ):
   | { success: true; data: Record<string, unknown> }
   | { success: false; error: string } {
-  const issue = unstorableDateIssue(persisted) ?? unstorableDateIssue(parsed);
-  if (issue === undefined) return { success: true, data: persisted };
-  return { success: false, error: `${issue.path}: ${issue.message}` };
+  const rendering = renderStoredValue(persisted);
+  const issue =
+    rendering.unstorableDate === undefined ?
+      parsed === persisted ?
+        undefined
+      : unstorableDateIssue(parsed)
+    : unstorableDateIssueOf(rendering.unstorableDate);
+  if (issue !== undefined) {
+    return { success: false, error: `${issue.path}: ${issue.message}` };
+  }
+  return { success: true, data: rendering.value as Record<string, unknown> };
 }
 
 export function validateImportProperties(
@@ -6156,8 +6170,9 @@ export function validateImportProperties(
     // ISO text the store wrote for its `Date`. Revive that text with the one
     // decision every re-validating write makes before parsing; any other
     // value, including non-canonical date text, is parsed (and refused) as
-    // stated. A revived `Date` serializes back to the same bytes, so every
-    // strategy below persists the document's text unchanged.
+    // stated. A revived `Date` renders back to the same text
+    // (`storableImportProperties`), so every strategy below persists the
+    // document's text unchanged.
     const properties = reviveStoredDateProps(schema, documentProperties);
 
     // Get the schema's known keys
@@ -6198,10 +6213,10 @@ export function validateImportProperties(
         case "allow": {
           // Validate the known fields, then return the ORIGINAL properties
           // verbatim — unknown keys preserved, known values byte-for-byte —
-          // except that a revived stored date stays the `Date`: it persists
-          // as the same text, and a uniqueness claim keyed off the text
-          // instead of the `Date` would not match the claim the store's own
-          // writes take, so a duplicate date would be accepted.
+          // in their stored rendering: a revived stored date, or a `Date`
+          // the in-memory document states, persists as the ISO text of its
+          // instant, and its uniqueness claim is keyed from that text, as the
+          // store's own writes key it.
           // Exported data already carries post-transform values, so
           // re-applying schema transforms here would corrupt every
           // export→import round trip whose transforms are not idempotent.

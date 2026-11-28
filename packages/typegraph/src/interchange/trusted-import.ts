@@ -29,9 +29,9 @@ import {
   describeDateOperand,
   isInvertedValidityWindow,
   isPortableTimestamp,
-  type PropsDateValue,
 } from "../utils/date";
 import { readOwnProperty } from "../utils/object";
+import { type PropsDateValue } from "../utils/stored-rendering";
 import { serializedStreamRefusal, withImportStreamLease } from "./import";
 import { exportStreamBackend } from "./stream-source";
 import type {

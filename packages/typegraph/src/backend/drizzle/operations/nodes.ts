@@ -10,8 +10,8 @@ import {
 } from "../../../query/sql-fragment";
 import {
   resolveStampedValidityLowerBound,
-  storedJsonText,
 } from "../../../utils/date";
+import { storedJsonText } from "../../../utils/stored-rendering";
 import type {
   AtomicNodeBatchEntry,
   AtomicNodeBatchResultMode,

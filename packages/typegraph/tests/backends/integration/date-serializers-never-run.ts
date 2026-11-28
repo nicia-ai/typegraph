@@ -1,0 +1,534 @@
+/**
+ * The store never runs a caller's `Date` serializer.
+ *
+ * `JSON.stringify` calls a value's own `toJSON()` before a replacer sees it,
+ * so a `Date` carrying its own `toJSON` (an own property or a subclass) had
+ * it run once per serialisation of the props: one that advanced the `Date` a
+ * year per call made a create store a date four years on and key its
+ * uniqueness claim from yet another instant, so a duplicate of the stored
+ * date was accepted; one that threw escaped from `create()`. Every write now
+ * replaces each `Date` in its validated props by the ISO text of its instant,
+ * read once from the `Date` itself, before anything is serialised.
+ *
+ * Each case asserts what survived: the stored row, the live claim, history,
+ * and that the caller's serializers ran zero times.
+ */
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+
+import {
+  asNodeId,
+  defineEdge,
+  defineGraph,
+  defineNode,
+  type GraphBackend,
+} from "../../../src";
+import { exportGraph, importGraph } from "../../../src/interchange";
+import { createSqlSchema } from "../../../src/query/compiler/schema";
+import { sql } from "../../../src/query/sql-fragment";
+import { asCompiledRowsSql } from "../../../src/query/sql-intent";
+import { compareStrings } from "../../../src/utils/compare";
+import { requireDefined } from "../../../src/utils/presence";
+import { type IntegrationTestContext } from "./test-context";
+
+const PUBLISHED = new Date("2024-01-02T03:04:05.678Z");
+const REVIEWED = new Date("2024-02-03T04:05:06.789Z");
+const LATER = new Date("2025-06-01T00:00:00.000Z");
+const STORED = PUBLISHED.toISOString();
+const CONSTRAINT = "serialized_date_doc_at";
+
+const SerializedDateDocument = defineNode("SerializedDateDoc", {
+  schema: z.object({
+    title: z.string(),
+    at: z.date(),
+    seenAt: z.date().optional(),
+    review: z.object({ at: z.date(), by: z.string() }).optional(),
+    revisions: z.array(z.date()).optional(),
+    extra: z.any().optional(),
+  }),
+});
+
+/** A date the schema also accepts as a string: its stored text reads back as one. */
+const SerializedUnionDocument = defineNode("SerializedUnionDoc", {
+  schema: z.object({ at: z.union([z.date(), z.string()]) }),
+});
+const UNION_CONSTRAINT = "serialized_union_doc_at";
+
+const serializedDateCites = defineEdge("serializedDateCites", {
+  schema: z.object({ at: z.date(), seenAt: z.date().optional() }),
+});
+
+function buildGraph(id: string) {
+  return defineGraph({
+    id,
+    nodes: {
+      SerializedDateDoc: {
+        type: SerializedDateDocument,
+        unique: [
+          {
+            name: CONSTRAINT,
+            fields: ["at"],
+            scope: "kind",
+            collation: "binary",
+          },
+        ],
+      },
+      SerializedUnionDoc: {
+        type: SerializedUnionDocument,
+        unique: [
+          {
+            name: UNION_CONSTRAINT,
+            fields: ["at"],
+            scope: "kind",
+            collation: "binary",
+          },
+        ],
+      },
+    },
+    edges: {
+      serializedDateCites: {
+        type: serializedDateCites,
+        from: [SerializedDateDocument],
+        to: [SerializedDateDocument],
+      },
+    },
+  });
+}
+
+/** How many times any caller serializer of a disguised `Date` ran. */
+interface SerializerCalls {
+  count: number;
+}
+
+/** The serializer methods a caller's `Date` can carry. */
+const SERIALIZERS = ["toJSON", "toISOString", "valueOf"] as const;
+
+/**
+ * A `Date` holding `instant` whose own `toJSON`, `toISOString` and `valueOf`
+ * each advance it by a year and count the call.
+ */
+function advancingDate(instant: Date, calls: SerializerCalls): Date {
+  const date = new Date(instant);
+  for (const name of SERIALIZERS) {
+    Object.defineProperty(date, name, {
+      value: () => {
+        calls.count += 1;
+        const year = Date.prototype.getUTCFullYear.call(date);
+        Date.prototype.setUTCFullYear.call(date, year + 1);
+        return Date.prototype.toISOString.call(date);
+      },
+    });
+  }
+  return date;
+}
+
+/** A `Date` subclass whose serializers advance it by a year and count. */
+function advancingSubclassDate(instant: Date, calls: SerializerCalls): Date {
+  class AdvancingDate extends Date {
+    private advance(): string {
+      calls.count += 1;
+      super.setUTCFullYear(super.getUTCFullYear() + 1);
+      return super.toISOString();
+    }
+    override toJSON(): string {
+      return this.advance();
+    }
+    override toISOString(): string {
+      return this.advance();
+    }
+    override valueOf(): number {
+      this.advance();
+      return super.getTime();
+    }
+  }
+  return new AdvancingDate(instant.getTime());
+}
+
+/** A `Date` holding `instant` whose own serializers count and throw. */
+function throwingDate(instant: Date, calls: SerializerCalls): Date {
+  const date = new Date(instant);
+  for (const name of SERIALIZERS) {
+    Object.defineProperty(date, name, {
+      value: () => {
+        calls.count += 1;
+        throw new Error(`caller ${name} ran`);
+      },
+    });
+  }
+  return date;
+}
+
+type LiveClaim = Readonly<{ key: string; node_id: string }>;
+
+/** Every live claim of the date constraint, read from the claim relation. */
+async function liveClaims(
+  backend: Pick<GraphBackend, "execute" | "tableNames">,
+  graphId: string,
+  constraintName: string = CONSTRAINT,
+): Promise<readonly LiveClaim[]> {
+  const schema = createSqlSchema(backend.tableNames);
+  const rows = await backend.execute<LiveClaim>(
+    asCompiledRowsSql(sql`
+      SELECT key, node_id
+      FROM ${sql.identifier(schema.tables.uniques)}
+      WHERE graph_id = ${graphId}
+        AND constraint_name = ${constraintName}
+        AND deleted_at IS NULL
+    `),
+  );
+  return rows
+    .map((row) => ({ key: row.key, node_id: row.node_id }))
+    .toSorted((left, right) => compareStrings(left.node_id, right.node_id));
+}
+
+/** Whether a write was refused, by error name, or completed. */
+async function outcome(write: () => Promise<unknown>): Promise<string> {
+  try {
+    await write();
+    return "written";
+  } catch (error) {
+    return error instanceof Error ? error.name : String(error);
+  }
+}
+
+/** The claim key a top-level date takes: its stored text, JSON-quoted. */
+function dateKey(date: Date): string {
+  return JSON.stringify(date.toISOString());
+}
+
+export function registerDateSerializerIntegrationTests(
+  context: IntegrationTestContext,
+): void {
+  describe.each([
+    ["an own toJSON that advances it", advancingDate],
+    ["a subclass whose toJSON advances it", advancingSubclassDate],
+    ["an own toJSON that throws", throwingDate],
+  ] as const)("a Date with %s", (label, disguise) => {
+    const graphId = (suffix: string) =>
+      `date_serializer_${label.replaceAll(/\W+/g, "_")}_${suffix}`;
+
+    it("create stores and claims the instant it held at validation, running none of its serializers", async () => {
+      const store = await context.createStore(buildGraph(graphId("create")));
+      const calls: SerializerCalls = { count: 0 };
+      const at = disguise(PUBLISHED, calls);
+      const created = await store.nodes.SerializedDateDoc.create(
+        {
+          title: "created",
+          at,
+          review: { at: disguise(PUBLISHED, calls), by: "editor" },
+          revisions: [disguise(PUBLISHED, calls), REVIEWED],
+        },
+        { id: "created" },
+      );
+      const read = await store.nodes.SerializedDateDoc.getById(
+        asNodeId("created"),
+      );
+      const duplicate = await outcome(() =>
+        store.nodes.SerializedDateDoc.create({
+          title: "duplicate",
+          at: new Date(PUBLISHED),
+        }),
+      );
+      const found = await store.nodes.SerializedDateDoc.findByConstraint(
+        CONSTRAINT,
+        { title: "probe", at: new Date(PUBLISHED) },
+      );
+      const matched = await store
+        .query()
+        .from("SerializedDateDoc", "d")
+        .whereNode("d", (d) => d.at.eq(new Date(PUBLISHED)))
+        .select((ctx) => ctx.d.id)
+        .execute();
+      expect({
+        calls: calls.count,
+        instantAfterWrite: Date.prototype.getTime.call(at),
+        created: [created.at, created.review, created.revisions],
+        stored: [read?.at, read?.review, read?.revisions],
+        claims: await liveClaims(store.backend, store.graphId),
+        duplicate,
+        found: found?.id,
+        matched,
+      }).toEqual({
+        calls: 0,
+        instantAfterWrite: PUBLISHED.getTime(),
+        created: [
+          STORED,
+          { at: STORED, by: "editor" },
+          [STORED, REVIEWED.toISOString()],
+        ],
+        stored: [
+          STORED,
+          { at: STORED, by: "editor" },
+          [STORED, REVIEWED.toISOString()],
+        ],
+        claims: [{ key: dateKey(PUBLISHED), node_id: "created" }],
+        duplicate: "UniquenessError",
+        found: "created",
+        matched: ["created"],
+      });
+    });
+
+    it("every other node and edge write stores the instant, running none of its serializers", async () => {
+      const store = await context.createStore(buildGraph(graphId("writes")));
+      const calls: SerializerCalls = { count: 0 };
+      const date = () => disguise(PUBLISHED, calls);
+      const target = await store.nodes.SerializedDateDoc.create(
+        { title: "target", at: LATER },
+        { id: "target" },
+      );
+      await store.nodes.SerializedDateDoc.update(target.id, {
+        seenAt: date(),
+      });
+      await store.nodes.SerializedDateDoc.upsertById("upserted", {
+        title: "upserted",
+        at: REVIEWED,
+        seenAt: date(),
+      });
+      await store.nodes.SerializedDateDoc.bulkCreate([
+        {
+          props: {
+            title: "bulk",
+            at: new Date("2023-01-01T00:00:00.000Z"),
+            seenAt: date(),
+          },
+          id: "bulk",
+        },
+      ]);
+      await store.nodes.SerializedDateDoc.bulkUpsertById([
+        {
+          id: "bulk-upserted",
+          props: {
+            title: "bulk-upserted",
+            at: new Date("2023-02-01T00:00:00.000Z"),
+            seenAt: date(),
+          },
+        },
+      ]);
+      const gotten =
+        await store.nodes.SerializedDateDoc.getOrCreateByConstraint(
+          CONSTRAINT,
+          { title: "got", at: date() },
+        );
+      await store.nodes.SerializedDateDoc.updateWhere({
+        where: (node) => node.id.eq("bulk"),
+        patch: { review: { at: date(), by: "set" } },
+      });
+      await store.nodes.SerializedDateDoc.compareAndSet(asNodeId("target"), {
+        expected: { title: "target" },
+        patch: { revisions: [date()] },
+      });
+      const edge = await store.edges.serializedDateCites.create(
+        target,
+        gotten.node,
+        { at: date() },
+      );
+      await store.edges.serializedDateCites.update(edge.id, {
+        seenAt: date(),
+      });
+      const read = async (id: string) =>
+        requireDefined(
+          await store.nodes.SerializedDateDoc.getById(asNodeId(id)),
+        );
+      const readEdge = requireDefined(
+        await store.edges.serializedDateCites.getById(edge.id),
+      );
+      const [updated, upserted, bulk, bulkUpserted] = await Promise.all([
+        read("target"),
+        read("upserted"),
+        read("bulk"),
+        read("bulk-upserted"),
+      ]);
+      const claims = await liveClaims(store.backend, store.graphId);
+      expect({
+        calls: calls.count,
+        updated: updated.seenAt,
+        upserted: upserted.seenAt,
+        bulk: bulk.seenAt,
+        bulkUpserted: bulkUpserted.seenAt,
+        gotten: [gotten.action, gotten.node.at],
+        setUpdated: bulk.review,
+        compareAndSet: updated.revisions,
+        edge: [readEdge.at, readEdge.seenAt],
+        claim: claims.find((claim) => claim.node_id === gotten.node.id)?.key,
+      }).toEqual({
+        calls: 0,
+        updated: STORED,
+        upserted: STORED,
+        bulk: STORED,
+        bulkUpserted: STORED,
+        gotten: ["created", STORED],
+        setUpdated: { at: STORED, by: "set" },
+        compareAndSet: [STORED],
+        edge: [STORED, STORED],
+        claim: dateKey(PUBLISHED),
+      });
+    });
+
+    it("importGraph of an in-memory document stores and claims the instant, under every unknown-property strategy", async () => {
+      for (const onUnknownProperty of ["error", "strip", "allow"] as const) {
+        const target = await context.createStore(
+          buildGraph(graphId(`import_${onUnknownProperty}`)),
+        );
+        const header = await exportGraph(target);
+        const calls: SerializerCalls = { count: 0 };
+        const result = await importGraph(
+          target,
+          {
+            ...header,
+            nodes: [
+              {
+                kind: "SerializedDateDoc",
+                id: "imported",
+                properties: {
+                  title: "imported",
+                  at: disguise(PUBLISHED, calls),
+                  revisions: [disguise(PUBLISHED, calls)],
+                },
+              },
+            ],
+            edges: [],
+          },
+          { onConflict: "error", onUnknownProperty },
+        );
+        const read = await target.nodes.SerializedDateDoc.getById(
+          asNodeId("imported"),
+        );
+        expect({
+          errors: result.errors,
+          calls: calls.count,
+          stored: [read?.at, read?.revisions],
+          claims: await liveClaims(target.backend, target.graphId),
+          duplicate: await outcome(() =>
+            target.nodes.SerializedDateDoc.create({
+              title: "duplicate",
+              at: new Date(PUBLISHED),
+            }),
+          ),
+        }).toEqual({
+          errors: [],
+          calls: 0,
+          stored: [STORED, [STORED]],
+          claims: [{ key: dateKey(PUBLISHED), node_id: "imported" }],
+          duplicate: "UniquenessError",
+        });
+      }
+    });
+
+    it("history records the instant, running none of its serializers", async () => {
+      const store = await context.createHistoryStore(
+        buildGraph(graphId("history")),
+      );
+      const calls: SerializerCalls = { count: 0 };
+      await store.nodes.SerializedDateDoc.create(
+        { title: "recorded", at: disguise(PUBLISHED, calls) },
+        { id: "recorded" },
+      );
+      await store.nodes.SerializedDateDoc.update(asNodeId("recorded"), {
+        seenAt: disguise(PUBLISHED, calls),
+      });
+      const recorded = await store
+        .asOfRecorded(requireDefined(await store.recordedNow()))
+        .nodes.SerializedDateDoc.getById(asNodeId("recorded"));
+      expect({
+        calls: calls.count,
+        recorded: [recorded?.at, recorded?.seenAt],
+      }).toEqual({ calls: 0, recorded: [STORED, STORED] });
+    });
+  });
+
+  describe("values the stored rendering does not replace", () => {
+    it("an invalid Date is refused with a ValidationError before anything is written", async () => {
+      const store = await context.createStore(
+        buildGraph("date_serializer_nan"),
+      );
+      const refused = await outcome(() =>
+        store.nodes.SerializedDateDoc.create({
+          title: "nan",
+          at: PUBLISHED,
+          extra: { when: new Date(Number.NaN) },
+        }),
+      );
+      const rows = await store.nodes.SerializedDateDoc.find();
+      expect({
+        refused,
+        rows: rows.length,
+        claims: await liveClaims(store.backend, store.graphId),
+      }).toEqual({ refused: "ValidationError", rows: 0, claims: [] });
+    });
+
+    it("a Date behind a getter is read once: the instant validated is the instant stored", async () => {
+      // `z.any()` passes the caller's object through, so its getter is the
+      // caller's code. Each read answers a later year; the first read is the
+      // only one, so the stored instant is the storable one that was decided
+      // on, not the year-10000 one a second read would return.
+      const store = await context.createStore(
+        buildGraph("date_serializer_getter"),
+      );
+      const reads = { count: 0 };
+      const extra = {
+        get when(): Date {
+          reads.count += 1;
+          return reads.count === 1 ?
+              new Date(PUBLISHED)
+            : new Date("+010000-01-01T00:00:00.000Z");
+        },
+      };
+      const created = await store.nodes.SerializedDateDoc.create({
+        title: "getter",
+        at: LATER,
+        extra,
+      });
+      const read = await store.nodes.SerializedDateDoc.getById(created.id);
+      const stored: unknown = read?.extra;
+      expect({ reads: reads.count, stored }).toEqual({
+        reads: 1,
+        stored: { when: STORED },
+      });
+    });
+
+    it("a Date the schema reads back as a string is keyed from its stored text, so its text is a duplicate", async () => {
+      // Under `z.union([z.date(), z.string()])` the stored text reads back as
+      // a string, so the row's claim is that text. A create keyed from the
+      // `Date` instead took a JSON-quoted key, and a create of the same
+      // instant's text, which stores the same bytes, was accepted.
+      const store = await context.createStore(
+        buildGraph("date_serializer_union_key"),
+      );
+      await store.nodes.SerializedUnionDoc.create(
+        { at: new Date(PUBLISHED) },
+        { id: "dated" },
+      );
+      expect({
+        claims: await liveClaims(
+          store.backend,
+          store.graphId,
+          UNION_CONSTRAINT,
+        ),
+        text: await outcome(() =>
+          store.nodes.SerializedUnionDoc.create({ at: STORED }),
+        ),
+      }).toEqual({
+        claims: [{ key: STORED, node_id: "dated" }],
+        text: "UniquenessError",
+      });
+    });
+
+    it("an object with its own toJSON that is not a Date is stored as its toJSON returns", async () => {
+      // Not a `Date`: the object's serialisation is the caller's, applied as
+      // `JSON.stringify` applies it.
+      const store = await context.createStore(
+        buildGraph("date_serializer_own_tojson"),
+      );
+      const created = await store.nodes.SerializedDateDoc.create({
+        title: "own",
+        at: PUBLISHED,
+        extra: {
+          internal: "dropped",
+          toJSON: () => ({ serialized: "by the caller" }),
+        },
+      });
+      const read = await store.nodes.SerializedDateDoc.getById(created.id);
+      expect(read?.extra).toEqual({ serialized: "by the caller" });
+    });
+  });
+}

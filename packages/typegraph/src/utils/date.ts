@@ -39,39 +39,17 @@ export function dateTimeValue(date: Date): number {
  * for one, as `toISOString` does.
  */
 export function dateInstantText(date: Date): string {
-  return Date.prototype.toISOString.call(new Date(dateTimeValue(date)));
+  return timeValueText(dateTimeValue(date));
 }
 
 /**
- * The JSON replacer behind {@link storedJsonText}. `JSON.stringify` calls a
- * value's own `toJSON` before a replacer sees it, so the replacer reads the
- * original from its holder: a `Date` there is written as the instant it
- * holds, and an invalid one as `null`, as `Date.prototype.toJSON` writes it.
+ * The UTC ISO text of a time value already read from a `Date`
+ * ({@link dateTimeValue}): the text {@link dateInstantText} gives, for a caller
+ * that must read the instant once and decide on it more than once. Throws
+ * `RangeError` for `NaN`.
  */
-function storedDateReplacer(
-  this: Readonly<Record<string, unknown>>,
-  key: string,
-  value: unknown,
-): unknown {
-  const original = this[key];
-  if (!(original instanceof Date)) return value;
-  if (Number.isFinite(dateTimeValue(original)))
-    return dateInstantText(original);
-  // eslint-disable-next-line unicorn/no-null -- JSON `null`, what `Date.prototype.toJSON` writes for an invalid `Date`
-  return null;
-}
-
-/**
- * `value` as the JSON text the store persists: `JSON.stringify`, except that
- * every `Date` it holds (itself, an array element, or a value at any depth) is
- * written as {@link dateInstantText} of the instant it holds, never through a
- * `toJSON` or `toISOString` the caller's object carries. This is where a
- * validated `Date` becomes stored text on every built-in backend write and in
- * every uniqueness key, so the props the schema returned are handed on
- * untouched until then.
- */
-export function storedJsonText(value: unknown): string {
-  return JSON.stringify(value, storedDateReplacer);
+export function timeValueText(time: number): string {
+  return Date.prototype.toISOString.call(new Date(time));
 }
 
 /**
@@ -317,48 +295,6 @@ export function isPortableTimestamp(value: string): boolean {
   return (
     typeof value === "string" && canonicalDateOperandText(value) !== undefined
   );
-}
-
-/** A value inside a props object, with its path from the props root. */
-export type PropsDateValue = Readonly<{ path: string; value: unknown }>;
-
-function propsPath(parent: string, key: string | number): string {
-  if (typeof key === "number") return `${parent}[${key}]`;
-  return parent === "" ? key : `${parent}.${key}`;
-}
-
-/**
- * The first `Date` a props value holds that no backend can store as a date
- * — one {@link canonicalDateOperandText} refuses — or `undefined`. The store
- * writes a `Date` as its `toISOString()` text wherever it appears in props,
- * so this walks every array element and plain-object value. PostgreSQL's
- * `timestamptz` cast refuses the text of a `Date` in year 0000, before the
- * common era (`-000001-…`) or after 9999 (`+010000-…`), so once stored, every
- * date predicate, ordering or typed read of that property failed there while
- * SQLite answered (and sorted the latter two out of chronological order).
- */
-export function findUnstorableDate(
-  value: unknown,
-  path = "",
-): PropsDateValue | undefined {
-  if (value instanceof Date) {
-    return canonicalDateOperandText(value) === undefined ?
-        { path, value }
-      : undefined;
-  }
-  if (Array.isArray(value)) {
-    for (const [index, element] of (value as readonly unknown[]).entries()) {
-      const found = findUnstorableDate(element, propsPath(path, index));
-      if (found !== undefined) return found;
-    }
-    return undefined;
-  }
-  if (typeof value !== "object" || value === null) return undefined;
-  for (const [key, element] of Object.entries(value)) {
-    const found = findUnstorableDate(element, propsPath(path, key));
-    if (found !== undefined) return found;
-  }
-  return undefined;
 }
 
 /** What {@link isCanonicalDateOperand} accepts, as a refusal names it. */

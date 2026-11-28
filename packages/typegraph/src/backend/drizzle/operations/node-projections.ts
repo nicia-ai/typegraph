@@ -10,8 +10,8 @@ import type {
 import { chunk as chunkArray } from "../../../utils/array";
 import {
   resolveStampedValidityLowerBound,
-  storedJsonText,
 } from "../../../utils/date";
+import { storedJsonText } from "../../../utils/stored-rendering";
 import { encodeTupleKey } from "../../../utils/tuple-key";
 import type {
   AtomicNodePostimageEntry,

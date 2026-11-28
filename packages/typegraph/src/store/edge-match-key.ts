@@ -9,8 +9,8 @@ import type { EdgeMatchIdentityStorage } from "../backend/types";
 import { isPortableEdgeMatchIdentityValue } from "../core/edge-match-identity-value";
 import type { EdgeMatchIdentity } from "../core/types";
 import { ConfigurationError, ValidationError } from "../errors";
-import { storedJsonText } from "../utils/date";
 import { createDataKeyedBag, readOwnProperty } from "../utils/object";
+import { storedJsonText } from "../utils/stored-rendering";
 import { encodeTupleKey } from "../utils/tuple-key";
 
 const ABSENT_PERSISTED_JSON_VALUE = "\u001D";

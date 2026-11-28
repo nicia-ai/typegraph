@@ -1,0 +1,174 @@
+/**
+ * THE stored rendering of a validated value: the one representation every
+ * write stores and every uniqueness key is derived from.
+ *
+ * A `z.date()` property is stored as the canonical ISO text of the instant
+ * its `Date` holds. That text must not come from serialising the `Date`:
+ * `JSON.stringify` calls a value's own `toJSON()` before any replacer sees it,
+ * and a caller's `Date` can carry its own `toJSON`, `toISOString` or `valueOf`
+ * (an own property, a subclass, a polyfill). A `toJSON` that advanced the
+ * `Date` by a year per call was run once per serialisation, so a create
+ * stored a date four years on, keyed its uniqueness claim from yet another
+ * instant, and a `toJSON` that threw escaped from `create()`.
+ *
+ * {@link renderStoredValue} therefore replaces every `Date` before anything is
+ * serialised: its time value is read once, through
+ * `Date.prototype.getTime.call(value)` (`dateTimeValue`), never through a
+ * method looked up on the value, and written as the canonical ISO text of
+ * that instant. The same walk decides whether each `Date` is storable, from
+ * that same read, so the instant the store refuses or accepts is the instant
+ * it writes. No caller code runs on a `Date`.
+ *
+ * The walk descends where `JSON.stringify` does: array elements, and the own
+ * enumerable string-keyed properties of an object. A non-plain object (a
+ * class instance) is rebuilt with the same prototype and its own properties
+ * rendered, so it serialises to the same JSON and a JSON check that refuses
+ * non-plain objects still refuses it. Every array and object is copied, each
+ * of its properties read exactly once, so a getter (the caller's code) cannot
+ * answer one value to the walk and another to a later serialisation.
+ *
+ * An object that is not a `Date` and carries a callable `toJSON` is the
+ * caller's serialisation, as `JSON.stringify` defines it: it is returned
+ * untouched and nothing inside it is walked, so it is stored as whatever its
+ * `toJSON` returns at each serialisation, and a `Date` inside it is not
+ * reached.
+ */
+import { canonicalDateOperandText, dateTimeValue, timeValueText } from "./date";
+import { isPlainObject } from "./object";
+
+/** A value inside a props object, with its path from the props root. */
+export type PropsDateValue = Readonly<{ path: string; value: unknown }>;
+
+/**
+ * A value in its stored rendering, and the first `Date` it held that no
+ * backend can store as a date (`undefined` when there is none).
+ */
+export type StoredRendering = Readonly<{
+  value: unknown;
+  unstorableDate: PropsDateValue | undefined;
+}>;
+
+function propsPath(parent: string, key: string | number): string {
+  if (typeof key === "number") return `${parent}[${key}]`;
+  return parent === "" ? key : `${parent}.${key}`;
+}
+
+/** Whether `value` is an object `JSON.stringify` serialises through `toJSON`. */
+function hasOwnSerialisation(value: object): boolean {
+  return typeof (value as { toJSON?: unknown }).toJSON === "function";
+}
+
+/**
+ * Mutable accumulator for one walk: the first unstorable `Date` met. Local to
+ * {@link renderStoredValue}; never escapes it.
+ */
+interface RenderState {
+  unstorableDate: PropsDateValue | undefined;
+}
+
+function renderDate(date: Date, path: string, state: RenderState): unknown {
+  const time = dateTimeValue(date);
+  if (!Number.isFinite(time)) {
+    state.unstorableDate ??= { path, value: date };
+    // eslint-disable-next-line unicorn/no-null -- JSON `null`, what `Date.prototype.toJSON` writes for an invalid `Date`
+    return null;
+  }
+  const text = timeValueText(time);
+  if (canonicalDateOperandText(text) === undefined) {
+    state.unstorableDate ??= { path, value: date };
+  }
+  return text;
+}
+
+function renderObject(
+  value: object,
+  path: string,
+  state: RenderState,
+): unknown {
+  // Each property is read once, here, and the rendering is always a copy: a
+  // getter is the caller's code, and any later read (a second walk, or
+  // `JSON.stringify` of the original) could answer a different value than the
+  // one decided on, a `Date` whose serializer then runs among them.
+  const entries = Object.entries(value).map(
+    ([key, element]) =>
+      [key, renderValue(element, propsPath(path, key), state)] as const,
+  );
+  // `Object.fromEntries` and `Object.defineProperties` define own data
+  // properties, so a `__proto__` key stays a property rather than reaching
+  // the setter, and no inherited setter runs.
+  if (isPlainObject(value)) return Object.fromEntries(entries);
+  const prototype = Object.getPrototypeOf(value) as object | null;
+  return Object.defineProperties(
+    Object.create(prototype) as object,
+    Object.fromEntries(
+      entries.map(([key, element]) => [
+        key,
+        {
+          value: element,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        },
+      ]),
+    ),
+  );
+}
+
+function renderValue(
+  value: unknown,
+  path: string,
+  state: RenderState,
+): unknown {
+  if (value instanceof Date) return renderDate(value, path, state);
+  if (Array.isArray(value)) {
+    // Copied, each element read once, for the reason `renderObject` gives.
+    return (value as readonly unknown[]).map((item, index) =>
+      renderValue(item, propsPath(path, index), state),
+    );
+  }
+  if (typeof value !== "object" || value === null) return value;
+  if (hasOwnSerialisation(value)) return value;
+  return renderObject(value, path, state);
+}
+
+/**
+ * `value` in its stored rendering (see the module comment), with the first
+ * `Date` in it that no backend can store as a date: an invalid one, or one
+ * outside the years 0001 to 9999 (`canonicalDateOperandText` refuses its
+ * text). An invalid `Date` renders as `null`, as `Date.prototype.toJSON`
+ * writes it; the store refuses both kinds before any statement. Arrays and
+ * objects are always copies; a primitive, and an object with its own
+ * serialisation, is returned as given.
+ */
+export function renderStoredValue(value: unknown): StoredRendering {
+  const state: RenderState = { unstorableDate: undefined };
+  const rendered = renderValue(value, "", state);
+  return { value: rendered, unstorableDate: state.unstorableDate };
+}
+
+/** {@link renderStoredValue}'s rendering alone. */
+export function storedRendering(value: unknown): unknown {
+  return renderStoredValue(value).value;
+}
+
+/**
+ * The first `Date` a props value holds that no backend can store as a date,
+ * or `undefined` — {@link renderStoredValue}'s decision. PostgreSQL's
+ * `timestamptz` cast refuses the text of a `Date` in year 0000, before the
+ * common era (`-000001-…`) or after 9999 (`+010000-…`), so once stored, every
+ * date predicate, ordering or typed read of that property failed there while
+ * SQLite answered (and sorted the latter two out of chronological order).
+ */
+export function findUnstorableDate(value: unknown): PropsDateValue | undefined {
+  return renderStoredValue(value).unstorableDate;
+}
+
+/**
+ * `value` as the JSON text the store persists: `JSON.stringify` of its
+ * stored rendering, so no `Date` in it is serialised through a method of its
+ * own. Every built-in backend props serialisation and every uniqueness key
+ * goes through this.
+ */
+export function storedJsonText(value: unknown): string {
+  return JSON.stringify(storedRendering(value));
+}

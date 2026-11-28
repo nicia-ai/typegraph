@@ -12,8 +12,8 @@ import {
 } from "../../../store/claims/edge-claims";
 import {
   resolveStampedValidityLowerBound,
-  storedJsonText,
 } from "../../../utils/date";
+import { storedJsonText } from "../../../utils/stored-rendering";
 import type {
   ClaimEdgeCardinalityParams,
   CompositionClaimScope,

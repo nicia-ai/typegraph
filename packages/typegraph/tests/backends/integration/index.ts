@@ -41,6 +41,7 @@ export { registerDateIndexExpressionIntegrationTests } from "./date-index-expres
 export { registerDatePredicateIntegrationTests } from "./date-predicates";
 export { registerDatePropertyMergeIntegrationTests } from "./date-property-merges";
 export { registerDatePropertyWriteIntegrationTests } from "./date-property-writes";
+export { registerDateSerializerIntegrationTests } from "./date-serializers-never-run";
 export { registerDurableEdgeMatchIdentityIntegrationTests } from "./durable-edge-match-identity";
 export { registerEdgeAcyclicityIntegrationTests } from "./edge-acyclicity";
 export { registerEdgeBulkHardDeleteIntegrationTests } from "./edge-bulk-hard-delete";

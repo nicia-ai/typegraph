@@ -5,9 +5,9 @@ import { compareCodePoints } from "../../../utils/compare";
 import {
   resolveStampedValidityLowerBound,
   resolveStatedValidityLowerBound,
-  storedJsonText,
 } from "../../../utils/date";
 import { requireDefined } from "../../../utils/presence";
+import { storedJsonText } from "../../../utils/stored-rendering";
 import type {
   AtomicEdgeConvergenceEntry,
   AtomicEdgeDeleteBatchInput,

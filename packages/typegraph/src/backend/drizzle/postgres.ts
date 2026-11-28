@@ -98,7 +98,6 @@ import {
 } from "../../query/sql-intent";
 import {
   resolveStampedValidityLowerBound,
-  storedJsonText,
 } from "../../utils/date";
 import { requireDefined } from "../../utils/presence";
 import {
@@ -108,6 +107,7 @@ import {
   isPostgresLockTimeout,
   isSerializationFailure,
 } from "../../utils/sql-errors";
+import { storedJsonText } from "../../utils/stored-rendering";
 import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../advisory-lock-namespaces";
 import {
   type AtomicEdgeConvergenceInput,
