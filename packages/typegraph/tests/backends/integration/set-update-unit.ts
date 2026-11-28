@@ -50,10 +50,12 @@ import {
 } from "./test-context";
 import {
   gatedBackend,
+  inCallerTransaction,
   type Refusal,
   refusalOf,
   SAVEPOINT_OPEN_REFUSAL,
   SIBLINGS_IN_FLIGHT_REFUSAL,
+  statementsMentioning,
 } from "./transaction-session-hazards";
 
 const SET_UPDATE_VERBS = ["updateWhere", "compareAndSet"] as const;
@@ -1120,5 +1122,134 @@ export function registerSetUpdateUnitIntegrationTests(
         ],
       });
     });
+  });
+  // Two transaction contexts adopted over one native transaction: a create
+  // through the second while the first context's set update holds its unit
+  // open would land inside that unit's savepoint, and its reported success
+  // would be erased by the unit's rollback. The unit is owned by the native
+  // transaction, so the create is refused before any statement. A caller-begun
+  // better-sqlite3 transaction carries no record of which native transaction
+  // a binding runs on, so each adoption owns its own state there: pinned.
+  describe("a set update's unit seen from a second transaction context", () => {
+    for (const callerBegun of [false, true]) {
+      const begun = callerBegun ? "a caller-begun" : "an engine-opened";
+      it
+        .runIf(!callerBegun || context.driver === "better-sqlite3")
+        .for(SET_UPDATE_VERBS)(
+        `%s on ${begun} transaction: a create through the second context is refused before any statement, and keeps no reported success the unit erases`,
+        async (verb) => {
+          const root = context.getBackend();
+          const reached = createGate();
+          const release = createGate();
+          let parked = false;
+          const gated = gatedBackend(root, {
+            adoptions: true,
+            after: {
+              [verb === "updateWhere" ? "updateNodeSet" : "compareAndSetNode"]:
+                async () => {
+                  if (parked) return;
+                  parked = true;
+                  reached.open();
+                  await release.opened;
+                },
+              // The update fails after its statement, so its unit rolls back.
+              hardDeleteUniquesByNodeIds: () =>
+                Promise.reject(new Error("injected failure after the update")),
+            },
+          });
+          const [store] = await createAdapterStoreWithSchema(
+            unitGraph,
+            gated.backend as AdapterBackend<unknown>,
+          );
+          const account = await store.nodes.UnitAccount.create(
+            { email: "first@unit.example", plan: "free", bio: "giraffe" },
+            { id: "account" },
+          );
+          const observed = await inCallerTransaction(
+            context,
+            root,
+            callerBegun,
+            async (native) => {
+              const first = store.withTransaction(native);
+              const second = store.withTransaction(native);
+              const update = settle(
+                moveAccount(
+                  first.nodes.UnitAccount,
+                  verb,
+                  account.id,
+                  "first@unit.example",
+                  { email: "second@unit.example" },
+                ),
+              );
+              await reached.opened;
+              const mark = gated.trace.length;
+              const sibling = await refusalOf(
+                second.nodes.UnitAccount.create(
+                  { email: "sibling@unit.example", plan: "free", bio: "otter" },
+                  { id: "sibling" },
+                ),
+              );
+              const siblingStatements = statementsMentioning(
+                gated.trace.slice(mark),
+                "sibling",
+              ).length;
+              release.open();
+              return {
+                update: refusalCode(await update),
+                sibling,
+                siblingStatements,
+              };
+            },
+          );
+          expectObservation({
+            lane: { driver: context.driver },
+            observed: {
+              ...observed,
+              state: await observeState(
+                store,
+                ["first@unit.example", "sibling@unit.example"],
+                [],
+              ),
+            },
+            correct: {
+              update: "Error:injected failure after the update",
+              sibling: SAVEPOINT_OPEN_REFUSAL,
+              siblingStatements: 0,
+              state: {
+                rows: [[account.id, "first@unit.example", "free", 1]],
+                claims: {
+                  "first@unit.example": account.id,
+                  "sibling@unit.example": undefined,
+                },
+                hits: {},
+              },
+            },
+            defects:
+              callerBegun ?
+                [
+                  {
+                    label:
+                      "an unproven second adoption writes inside another's unit",
+                    on: { driver: ["better-sqlite3"] },
+                    today: {
+                      update: "Error:injected failure after the update",
+                      sibling: { fulfilled: true },
+                      siblingStatements: 5,
+                      state: {
+                        rows: [[account.id, "first@unit.example", "free", 1]],
+                        claims: {
+                          "first@unit.example": account.id,
+                          "sibling@unit.example": undefined,
+                        },
+                        hits: {},
+                      },
+                    },
+                  },
+                ]
+              : [],
+          });
+        },
+      );
+    }
   });
 }

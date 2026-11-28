@@ -508,7 +508,7 @@ function gatedAdoptions(
  * The backend member calls in `trace` whose arguments mention `token`: the
  * statements a call identified by `token` (a label, a body, an id) issued.
  */
-function statementsMentioning(
+export function statementsMentioning(
   trace: readonly TracedCall[],
   token: string,
 ): readonly string[] {
@@ -604,7 +604,7 @@ async function runCallerStatement(
  * the caller begins with `BEGIN` on the connection, whose Drizzle handle
  * identifies the connection and not the transaction.
  */
-async function inCallerTransaction<T>(
+export async function inCallerTransaction<T>(
   context: IntegrationTestContext,
   backend: AdapterBackend<unknown>,
   callerBegun: boolean,
