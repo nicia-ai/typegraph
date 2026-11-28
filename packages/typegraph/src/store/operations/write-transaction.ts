@@ -64,7 +64,10 @@ import {
   batchRefusalSuffix,
   resolveBatchWriteVerdict,
 } from "../../backend/capabilities/batch-write-verdict";
-import { statementExecutionMembers } from "../../backend/capabilities/bind";
+import {
+  isStatementExecutionReachable,
+  statementExecutionMembers,
+} from "../../backend/capabilities/bind";
 import { type STATEMENT_EXECUTION } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
 import {
@@ -76,6 +79,7 @@ import {
   isFirstPartyFactory,
   resolveWriteFencePlan,
 } from "../../backend/capabilities/write-fence";
+import { isSavepointlessSession } from "../../backend/session-savepoint";
 import { engineSerializedWriterSlotStatement } from "../../backend/sqlite-writer-slot";
 import { type GraphBackend } from "../../backend/types";
 import {
@@ -707,6 +711,100 @@ export async function runFrameWritesAsUnit<T>(
     target,
     statementExecution,
     FRAME_WRITES_SAVEPOINT,
+    async () => ({ action: "release", value: await writes() }),
+  );
+}
+
+/**
+ * Why a write that must run as one rollback unit cannot have one where it
+ * was called:
+ *
+ * - `"no-transaction"`: the backend has no interactive transaction for the
+ *   write to open.
+ * - `"transaction-without-statement-execution"`: the write joins a
+ *   transaction whose port exposes no statement execution, so TypeGraph cannot
+ *   send it a savepoint.
+ * - `"transaction-without-savepoints"`: the write joins a transaction whose
+ *   engine refuses savepoints (a Cloudflare Durable Object storage
+ *   transaction).
+ */
+export type WriteUnitRefusalState =
+  | "no-transaction"
+  | "transaction-without-statement-execution"
+  | "transaction-without-savepoints";
+
+/**
+ * THE decision of whether a write entered on `backend` can run as one
+ * rollback unit ({@link runWritesAsRollbackUnit}): `undefined` when it can,
+ * otherwise the state that prevents it. A write that opens its own
+ * transaction needs no savepoint — that transaction is its unit — so only a
+ * write joining an existing transaction depends on the transaction port.
+ *
+ * Decided from what the call was handed, before it issues a statement, so a
+ * write the unit cannot protect is refused with nothing sent.
+ */
+export function resolveWriteUnitRefusal(
+  ctx: Pick<WriteTransactionContext, "statementExecution">,
+  backend: StatementBackend,
+): WriteUnitRefusalState | undefined {
+  const boundary = resolveWriteTransactionBoundary(backend);
+  if (boundary.mode === "opened") return undefined;
+  if (boundary.mode === "none") return "no-transaction";
+  if (!isStatementExecutionReachable(backend, ctx.statementExecution)) {
+    return "transaction-without-statement-execution";
+  }
+  if (isSavepointlessSession(backend)) return "transaction-without-savepoints";
+  return undefined;
+}
+
+/**
+ * Runs `writes` — every statement of a write from its first row write to its
+ * last sidecar write, validation included — as one rollback unit, so a
+ * failure or refusal anywhere inside it leaves the transaction exactly as the
+ * call found it: rows, claims, sidecars, recorded history, the receipt and
+ * the revision clock alike. The error is rethrown; nothing is compensated
+ * step by step.
+ *
+ * - A frame that opened its own transaction (`"opened"`) runs `writes`
+ *   directly: a throw rolls that transaction back, and no other call shares
+ *   its session.
+ * - A frame inside an existing transaction (`"existing"`) — a
+ *   `store.transaction()` callback or a caller's own — runs `writes` behind a
+ *   TypeGraph-owned savepoint ({@link runRecordedTransactionSavepoint}). The
+ *   savepoint is a unit of the frame's root call, exclusively owned: a unit
+ *   opened beside a sibling call still running on the session, and a call
+ *   started on the session while it is open, are refused before any statement.
+ * - Anything else cannot be protected and is refused through `refuse` with
+ *   the {@link WriteUnitRefusalState} that prevents it; it is never run
+ *   unprotected. Callers decide {@link resolveWriteUnitRefusal} at entry, so
+ *   this refusal fires only for a frame whose target lost what its entry
+ *   backend had.
+ *
+ * Unlike {@link runFrameWritesAsUnit}, which runs the writes unguarded on a
+ * target without statement execution, this never degrades.
+ */
+export async function runWritesAsRollbackUnit<T>(
+  ctx: Pick<WriteTransactionContext, "statementExecution">,
+  frame: OperationEntry,
+  target: StatementBackend,
+  transactionMode: WriteTransactionMode,
+  savepoint: string,
+  writes: () => Promise<T>,
+  refuse: (state: WriteUnitRefusalState) => never,
+): Promise<T> {
+  if (transactionMode === "opened") return writes();
+  if (transactionMode === "none") refuse("no-transaction");
+  const refusal = resolveWriteUnitRefusal(ctx, target);
+  if (refusal !== undefined) refuse(refusal);
+  const statementExecution = ctx.statementExecution;
+  if (statementExecution?.supported !== true) {
+    refuse("transaction-without-statement-execution");
+  }
+  return runRecordedTransactionSavepoint(
+    frame,
+    target,
+    statementExecution,
+    savepoint,
     async () => ({ action: "release", value: await writes() }),
   );
 }

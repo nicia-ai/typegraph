@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
-import { defineGraph, defineNode, type Node } from "../../../src";
+import { createStore, defineGraph, defineNode, type Node } from "../../../src";
+import { deriveBackend } from "../../../src/backend/derive-backend";
 import type { NodeAccessor } from "../../../src/query/builder/types";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
@@ -11,7 +12,16 @@ import {
 } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
 import { createGate } from "../../concurrency-utils";
+import {
+  decorateTransactions,
+  observeState,
+  refusalCode,
+  settle,
+  unitGraph,
+} from "./set-update-unit";
 import type { InspectableStore, IntegrationTestContext } from "./test-context";
+
+const SET_UPDATE_VERBS = ["updateWhere", "compareAndSet"] as const;
 
 const RaceDocument = defineNode("RaceDocument", {
   schema: z.object({ status: z.string(), title: z.string() }),
@@ -302,6 +312,196 @@ export function registerSetUpdateConcurrencyTests(
           title: "retitled",
           status: "published",
           version: 3,
+        });
+      },
+    );
+  });
+
+  // The set update's rollback unit against a second, independent session.
+  // Server PostgreSQL only: every in-process lane serializes its writers, so
+  // the interleavings below cannot happen there (`set-update-unit.ts` injects
+  // them on every lane instead).
+  describe("a set update's rollback unit against another session", () => {
+    it.runIf(context.serverLaneConcurrency).for(SET_UPDATE_VERBS)(
+      "%s: a key another session takes between the claim purge and the re-claim rolls the whole update back",
+      async (verb) => {
+        const store = await context.createStore(unitGraph);
+        const moved = await store.nodes.UnitAccount.create(
+          { email: "old@unit.example", plan: "free", bio: "giraffe" },
+          { id: "moved" },
+        );
+        const purged = createGate();
+        const release = createGate();
+        const paused = createStore(
+          unitGraph,
+          decorateTransactions(store.backend, (target) => {
+            const hardDelete = requireDefined(
+              target.hardDeleteUniquesByNodeIds,
+            );
+            return deriveBackend(target, {
+              hardDeleteUniquesByNodeIds: async (params) => {
+                await hardDelete(params);
+                purged.open();
+                await release.opened;
+              },
+            });
+          }),
+        );
+
+        const updating = paused.transactionWithReceipt(async (tx) =>
+          settle(
+            verb === "updateWhere" ?
+              tx.nodes.UnitAccount.updateWhere({
+                patch: { email: "taken@unit.example", plan: "team" },
+                where: (candidate) => candidate.id.eq(moved.id),
+              })
+            : tx.nodes.UnitAccount.compareAndSet(moved.id, {
+                expected: { email: "old@unit.example" },
+                patch: { email: "taken@unit.example", plan: "team" },
+              }),
+          ),
+        );
+        await purged.opened;
+        // The other session takes the key and commits while the update sits
+        // between its purge and its re-claim.
+        let holder: Readonly<{ id: string }>;
+        try {
+          holder = await store.nodes.UnitAccount.create(
+            { email: "taken@unit.example", plan: "free", bio: "otter" },
+            { id: "holder" },
+          );
+        } finally {
+          release.open();
+        }
+        const outcome = await updating;
+
+        expect({
+          refusal: refusalCode(outcome.result),
+          receiptTotal: outcome.receipt.writes.total,
+          state: await observeState(
+            store,
+            ["old@unit.example", "taken@unit.example"],
+            [],
+          ),
+          duplicate: refusalCode(
+            await settle(
+              store.nodes.UnitAccount.create({
+                email: "taken@unit.example",
+                plan: "free",
+                bio: "duplicate",
+              }),
+            ),
+          ),
+        }).toEqual({
+          refusal: "UniquenessError:UNIQUENESS_VIOLATION",
+          receiptTotal: 0,
+          state: {
+            rows: [
+              [holder.id, "taken@unit.example", "free", 1],
+              [moved.id, "old@unit.example", "free", 1],
+            ],
+            claims: {
+              "old@unit.example": moved.id,
+              "taken@unit.example": holder.id,
+            },
+            hits: {},
+          },
+          duplicate: "UniquenessError:UNIQUENESS_VIOLATION",
+        });
+      },
+    );
+
+    it.runIf(context.serverLaneConcurrency).for(SET_UPDATE_VERBS)(
+      "%s: another session's move of the same node leaves the claim describing the stored value",
+      async (verb) => {
+        const store = await context.createStore(unitGraph);
+        const account = await store.nodes.UnitAccount.create(
+          { email: "first@unit.example", plan: "free", bio: "giraffe" },
+          { id: "account" },
+        );
+        const reached = createGate();
+        const release = createGate();
+        // The other session moves the node, holds the move uncommitted, and
+        // commits it once the set update's statement is waiting for the row.
+        const moving = store.transaction(async (tx) => {
+          await tx.nodes.UnitAccount.update(account.id, {
+            email: "sibling@unit.example",
+          });
+          reached.open();
+          await release.opened;
+        });
+        await reached.opened;
+        const updating = store.transaction(async (tx) =>
+          settle(
+            verb === "updateWhere" ?
+              tx.nodes.UnitAccount.updateWhere({
+                patch: { plan: "team" },
+                where: (candidate) => candidate.email.eq("first@unit.example"),
+              })
+            : tx.nodes.UnitAccount.compareAndSet(account.id, {
+                expected: { plan: "free" },
+                patch: { plan: "team" },
+              }),
+          ),
+        );
+        try {
+          await vi.waitFor(
+            async () => {
+              const rows = await context.getBackend().execute<CountRow>(
+                asCompiledRowsSql(sql`
+                  SELECT count(*) AS count FROM pg_stat_activity
+                  WHERE datname = current_database()
+                    AND wait_event_type = 'Lock'
+                    AND query LIKE ${SET_UPDATE_TEXT}
+                `),
+              );
+              expect(Number(requireDefined(rows[0]).count)).toBe(1);
+            },
+            { timeout: 5000 },
+          );
+        } finally {
+          release.open();
+        }
+        await moving;
+        const refusal = refusalCode(await updating);
+
+        expect({
+          refusal,
+          state: await observeState(
+            store,
+            ["first@unit.example", "sibling@unit.example"],
+            [],
+          ),
+          duplicate: refusalCode(
+            await settle(
+              store.nodes.UnitAccount.create({
+                email: "sibling@unit.example",
+                plan: "free",
+                bio: "duplicate",
+              }),
+            ),
+          ),
+        }).toEqual({
+          refusal: "resolved",
+          state: {
+            // updateWhere selected the row by the value the move replaced, so
+            // its stale write is skipped; compareAndSet's expectation still
+            // holds on the moved row, so it applies on top of the move.
+            rows: [
+              [
+                account.id,
+                "sibling@unit.example",
+                verb === "updateWhere" ? "free" : "team",
+                verb === "updateWhere" ? 2 : 3,
+              ],
+            ],
+            claims: {
+              "first@unit.example": undefined,
+              "sibling@unit.example": account.id,
+            },
+            hits: {},
+          },
+          duplicate: "UniquenessError:UNIQUENESS_VIOLATION",
         });
       },
     );

@@ -1,0 +1,941 @@
+/**
+ * A set update (`updateWhere`, `compareAndSet`) runs as one exclusively owned
+ * rollback unit, from its UPDATE to its last sidecar write.
+ *
+ * The statement writes the rows and returns them; the Store then validates
+ * exactly those rows, drops their old claims, re-claims their keys and
+ * rebuilds their sidecars. A refusal or failure anywhere after the statement
+ * rolls the whole unit back — row, claims, sidecars, history, receipt — and
+ * is rethrown, so a caller that catches it inside `store.transaction()` and
+ * commits keeps none of it. Inside a transaction the unit is a savepoint the
+ * call owns exclusively: a sibling call started while it is open is refused
+ * with nothing sent, and the update is refused when it would open beside a
+ * sibling still running. A transaction that cannot hold a savepoint refuses
+ * the update before its first statement rather than running it unprotected.
+ *
+ * Each case asserts what survived: stored rows, live claims, fulltext
+ * entries, the receipt, and a follow-up create or get-or-create.
+ */
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+
+import {
+  createAdapterStoreWithSchema,
+  createStore,
+  defineGraph,
+  defineNode,
+  type GraphBackend,
+  searchable,
+  TypeGraphError,
+} from "../../../src";
+import {
+  deriveBackend,
+  projectGraphBackend,
+} from "../../../src/backend/derive-backend";
+import {
+  type AdapterBackend,
+  rowPropsToObject,
+  type TransactionBackend,
+  type UniqueRow,
+} from "../../../src/backend/types";
+import { computeUniqueKey } from "../../../src/constraints";
+import { buildKindRegistry } from "../../../src/registry";
+import { uniquenessClaimAxis } from "../../../src/store/claims/axis";
+import { requireDefined } from "../../../src/utils/presence";
+import { createGate } from "../../concurrency-utils";
+import {
+  type InspectableStore,
+  type IntegrationTestContext,
+} from "./test-context";
+import {
+  gatedBackend,
+  type Refusal,
+  refusalOf,
+  SAVEPOINT_OPEN_REFUSAL,
+  SIBLINGS_IN_FLIGHT_REFUSAL,
+} from "./transaction-session-hazards";
+
+const SET_UPDATE_VERBS = ["updateWhere", "compareAndSet"] as const;
+type SetUpdateVerb = (typeof SET_UPDATE_VERBS)[number];
+
+const UNIT_EMAIL_UNIQUE = {
+  name: "unit_account_email",
+  fields: ["email"],
+  scope: "kind",
+  collation: "binary",
+} as const;
+
+const UnitAccount = defineNode("UnitAccount", {
+  schema: z.object({
+    email: z.string(),
+    plan: z.enum(["free", "team"]),
+    bio: searchable({ language: "english" }),
+  }),
+});
+
+export const unitGraph = defineGraph({
+  id: "set_update_unit",
+  nodes: { UnitAccount: { type: UnitAccount, unique: [UNIT_EMAIL_UNIQUE] } },
+  edges: {},
+});
+
+const unitRegistry = buildKindRegistry(unitGraph);
+
+/** The claim row `email` keys under the account's unique constraint. */
+function emailClaimTarget(email: string) {
+  return {
+    graphId: unitGraph.id,
+    nodeKind: uniquenessClaimAxis(
+      "UnitAccount",
+      UNIT_EMAIL_UNIQUE.scope,
+      unitRegistry,
+    ),
+    constraintName: UNIT_EMAIL_UNIQUE.name,
+    key: computeUniqueKey(
+      { email },
+      UNIT_EMAIL_UNIQUE.fields,
+      UNIT_EMAIL_UNIQUE.collation,
+    ),
+  } as const;
+}
+
+/** The node id holding the live claim of `email`, read off the sidecar. */
+export async function emailClaimOwner(
+  backend: Pick<GraphBackend, "checkUnique">,
+  email: string,
+): Promise<string | undefined> {
+  const row = await backend.checkUnique({
+    ...emailClaimTarget(email),
+    includeDeleted: false,
+  });
+  return row?.node_id;
+}
+
+type UnitStore = InspectableStore<typeof unitGraph>;
+type UnitAccounts = UnitStore["nodes"]["UnitAccount"];
+
+/**
+ * Everything a set update can leave behind, read from outside any
+ * transaction: every stored account (id, email, plan, version), the live
+ * claim owner of each email in `emails`, and the fulltext hits of each term.
+ */
+export async function observeState(
+  store: UnitStore,
+  emails: readonly string[],
+  terms: readonly string[],
+) {
+  const rows = await store.nodes.UnitAccount.find();
+  const claims: Record<string, string | undefined> = {};
+  for (const email of emails) {
+    claims[email] = await emailClaimOwner(store.backend, email);
+  }
+  const hits: Record<string, readonly string[]> = {};
+  if (store.backend.capabilities.fulltext?.supported === true) {
+    for (const term of terms) {
+      const found = await store.search.fulltext("UnitAccount", {
+        query: term,
+        limit: 10,
+      });
+      hits[term] = found.map((hit) => hit.node.id).toSorted();
+    }
+  }
+  return {
+    rows: rows
+      .map((row) => [row.id, row.email, row.plan, row.meta.version] as const)
+      .toSorted((left, right) => left[0].localeCompare(right[0])),
+    claims,
+    hits,
+  };
+}
+
+/** A set update of the account `id` (stored with `from`) by `verb`. */
+function moveAccount(
+  accounts: UnitAccounts,
+  verb: SetUpdateVerb,
+  id: string,
+  from: string,
+  patch: Readonly<{ email?: string; plan?: "free" | "team"; bio?: string }>,
+): Promise<unknown> {
+  return verb === "updateWhere" ?
+      accounts.updateWhere({
+        patch,
+        where: (candidate) => candidate.id.eq(id),
+      })
+    : accounts.compareAndSet(
+        id as Parameters<UnitAccounts["compareAndSet"]>[0],
+        {
+          expected: { email: from },
+          patch,
+        },
+      );
+}
+
+/** A refusal as its class and code, or `"resolved"`. */
+export function refusalCode(outcome: unknown): string {
+  if (outcome === "resolved") return "resolved";
+  if (!(outcome instanceof Error)) return `value:${String(outcome)}`;
+  if (outcome instanceof TypeGraphError) {
+    const detailCode = outcome.details["code"];
+    return typeof detailCode === "string" ?
+        `${outcome.name}:${detailCode}`
+      : `${outcome.name}:${outcome.code}`;
+  }
+  return `${outcome.name}:${outcome.message}`;
+}
+
+/** What `call` threw, or `"resolved"`. */
+export function settle(call: Promise<unknown>): Promise<unknown> {
+  return call.then(
+    () => "resolved",
+    (error: unknown) => error,
+  );
+}
+
+/**
+ * `backend`, whose transaction targets are `decorate`'s derivation of the
+ * real one: how a case reaches into the statements a set update runs.
+ */
+export function decorateTransactions(
+  backend: GraphBackend,
+  decorate: (target: TransactionBackend) => TransactionBackend,
+): GraphBackend {
+  // Over a projection: the store's own backend object is frozen.
+  return deriveBackend(projectGraphBackend(backend), {
+    transaction: (run, options) =>
+      backend.transaction((target) => run(decorate(target)), options),
+  });
+}
+
+/** {@link decorateTransactions} for an adapter backend, as a history store needs. */
+function decorateAdapterTransactions<TNative>(
+  backend: AdapterBackend<TNative>,
+  decorate: (target: TransactionBackend) => TransactionBackend,
+): AdapterBackend<TNative> {
+  return deriveBackend(backend, {
+    transaction: (run, options) =>
+      backend.transaction((target) => run(decorate(target)), options),
+    transactionWithNative: (run, options) =>
+      backend.transactionWithNative(
+        (target, native) => run(decorate(target), native),
+        options,
+      ),
+  });
+}
+
+/**
+ * `target`, whose claim probes do not see the claim of `hiddenEmail` until the
+ * set update has dropped its rows' old claims: what the update observes when
+ * another writer takes that key after its probe found it free and before its
+ * re-claim (between the purge and the rebuild). The holder is a real,
+ * committed row and claim; only the probe's view of it is delayed.
+ */
+function probeBlindUntilPurge(
+  target: TransactionBackend,
+  hiddenEmail: string,
+): TransactionBackend {
+  const hiddenKey = emailClaimTarget(hiddenEmail).key;
+  let purged = false;
+  const checkUniqueBatch = requireDefined(target.checkUniqueBatch);
+  const hardDeleteUniquesByNodeIds = requireDefined(
+    target.hardDeleteUniquesByNodeIds,
+  );
+  function visible(rows: readonly UniqueRow[]): readonly UniqueRow[] {
+    return purged ? rows : rows.filter((row) => row.key !== hiddenKey);
+  }
+  return deriveBackend(target, {
+    checkUniqueBatch: async (params) => visible(await checkUniqueBatch(params)),
+    checkUnique: async (params) => {
+      const row = await target.checkUnique(params);
+      return row === undefined ? undefined : visible([row])[0];
+    },
+    hardDeleteUniquesByNodeIds: async (params) => {
+      await hardDeleteUniquesByNodeIds(params);
+      purged = true;
+    },
+  });
+}
+
+/**
+ * `target`, on which another writer moves the node `id` to `email` — its row
+ * and its claim, as an ordinary update commits them — immediately before the
+ * set update's statement runs: after every check the set update made before
+ * writing. On a design that probes and reserves before the statement, this is
+ * a sibling moving the node after the claim probe.
+ */
+function siblingMovesBeforeStatement(
+  target: TransactionBackend,
+  id: string,
+  email: string,
+): TransactionBackend {
+  let moved = false;
+  async function moveFirst(): Promise<void> {
+    if (moved) return;
+    moved = true;
+    const row = requireDefined(
+      await target.getNode(unitGraph.id, "UnitAccount", id),
+    );
+    const props = rowPropsToObject(row.props);
+    const previous = String(props["email"]);
+    await target.updateNode({
+      graphId: unitGraph.id,
+      kind: "UnitAccount",
+      id,
+      props: { ...props, email },
+      incrementVersion: true,
+    });
+    await target.insertUnique({
+      ...emailClaimTarget(email),
+      nodeId: id,
+      concreteKind: "UnitAccount",
+    });
+    await target.deleteUnique({
+      ...emailClaimTarget(previous),
+      concreteKind: "UnitAccount",
+      nodeId: id,
+    });
+  }
+  const updateNodeSet = requireDefined(target.updateNodeSet);
+  const compareAndSetNode = requireDefined(target.compareAndSetNode);
+  return deriveBackend(target, {
+    updateNodeSet: async (params) => {
+      await moveFirst();
+      return updateNodeSet(params);
+    },
+    compareAndSetNode: async (params) => {
+      await moveFirst();
+      return compareAndSetNode(params);
+    },
+  });
+}
+
+export function registerSetUpdateUnitIntegrationTests(
+  context: IntegrationTestContext,
+): void {
+  describe("a set update runs as one exclusively owned rollback unit", () => {
+    describe.for(SET_UPDATE_VERBS)("%s", (verb) => {
+      it("rolls back the row, claims, sidecars and receipt when a key another writer took between the purge and the re-claim refuses it", async () => {
+        const store = await context.createStore(unitGraph);
+        const moved = await store.nodes.UnitAccount.create(
+          { email: "old@unit.example", plan: "free", bio: "giraffe" },
+          { id: "moved" },
+        );
+        const holder = await store.nodes.UnitAccount.create(
+          { email: "taken@unit.example", plan: "free", bio: "otter" },
+          { id: "holder" },
+        );
+        const raced = createStore(
+          unitGraph,
+          decorateTransactions(store.backend, (target) =>
+            probeBlindUntilPurge(target, "taken@unit.example"),
+          ),
+        );
+
+        const outcome = await raced.transactionWithReceipt(async (tx) =>
+          settle(
+            moveAccount(
+              tx.nodes.UnitAccount,
+              verb,
+              moved.id,
+              "old@unit.example",
+              {
+                email: "taken@unit.example",
+                plan: "team",
+                bio: "zebra",
+              },
+            ),
+          ),
+        );
+
+        expect({
+          refusal: refusalCode(outcome.result),
+          receiptTotal: outcome.receipt.writes.total,
+          state: await observeState(
+            store,
+            ["old@unit.example", "taken@unit.example"],
+            ["giraffe", "zebra"],
+          ),
+          duplicate: refusalCode(
+            await settle(
+              store.nodes.UnitAccount.create({
+                email: "taken@unit.example",
+                plan: "free",
+                bio: "duplicate",
+              }),
+            ),
+          ),
+        }).toEqual({
+          refusal: "UniquenessError:UNIQUENESS_VIOLATION",
+          receiptTotal: 0,
+          state: {
+            // One row carries the taken value, and it holds the one claim.
+            rows: [
+              [holder.id, "taken@unit.example", "free", 1],
+              [moved.id, "old@unit.example", "free", 1],
+            ],
+            claims: {
+              "old@unit.example": moved.id,
+              "taken@unit.example": holder.id,
+            },
+            hits:
+              store.backend.capabilities.fulltext?.supported === true ?
+                { giraffe: [moved.id], zebra: [] }
+              : {},
+          },
+          duplicate: "UniquenessError:UNIQUENESS_VIOLATION",
+        });
+      });
+
+      it("leaves the recorded history of a history store unchanged when the re-claim refuses", async () => {
+        const store = await context.createHistoryStore(unitGraph);
+        const moved = await store.nodes.UnitAccount.create(
+          { email: "old@unit.example", plan: "free", bio: "giraffe" },
+          { id: "moved" },
+        );
+        await store.nodes.UnitAccount.create(
+          { email: "taken@unit.example", plan: "free", bio: "otter" },
+          { id: "holder" },
+        );
+        const [raced] = await createAdapterStoreWithSchema(
+          unitGraph,
+          decorateAdapterTransactions(context.getBackend(), (target) =>
+            probeBlindUntilPurge(target, "taken@unit.example"),
+          ),
+          { history: true },
+        );
+        const before = requireDefined(await store.recordedNow());
+
+        const thrown = await raced.transaction(async (tx) =>
+          settle(
+            moveAccount(
+              tx.nodes.UnitAccount,
+              verb,
+              moved.id,
+              "old@unit.example",
+              {
+                email: "taken@unit.example",
+                plan: "team",
+              },
+            ),
+          ),
+        );
+
+        const after = requireDefined(await store.recordedNow());
+        const recorded = requireDefined(
+          await store.asOfRecorded(after).nodes.UnitAccount.getById(moved.id),
+        );
+        expect({
+          refusal: refusalCode(thrown),
+          recordedAdvanced: after !== before,
+          recorded: [recorded.email, recorded.plan, recorded.meta.version],
+        }).toEqual({
+          refusal: "UniquenessError:UNIQUENESS_VIOLATION",
+          recordedAdvanced: false,
+          recorded: ["old@unit.example", "free", 1],
+        });
+      });
+
+      it("claims the value the row stores when another writer moved the node after every check made before the statement", async () => {
+        const store = await context.createStore(unitGraph);
+        const account = await store.nodes.UnitAccount.create(
+          { email: "first@unit.example", plan: "free", bio: "giraffe" },
+          { id: "account" },
+        );
+        const raced = createStore(
+          unitGraph,
+          decorateTransactions(store.backend, (target) =>
+            siblingMovesBeforeStatement(
+              target,
+              account.id,
+              "sibling@unit.example",
+            ),
+          ),
+        );
+
+        const outcome = await raced.transactionWithReceipt(async (tx) =>
+          settle(
+            verb === "updateWhere" ?
+              tx.nodes.UnitAccount.updateWhere({
+                patch: { plan: "team" },
+                where: (candidate) => candidate.id.eq(account.id),
+              })
+            : tx.nodes.UnitAccount.compareAndSet(account.id, {
+                expected: { plan: "free" },
+                patch: { plan: "team" },
+              }),
+          ),
+        );
+
+        const state = await observeState(
+          store,
+          ["first@unit.example", "sibling@unit.example"],
+          [],
+        );
+        expect({
+          refusal: refusalCode(outcome.result),
+          state,
+          duplicate: refusalCode(
+            await settle(
+              store.nodes.UnitAccount.create({
+                email: "sibling@unit.example",
+                plan: "free",
+                bio: "duplicate",
+              }),
+            ),
+          ),
+          freed: refusalCode(
+            await settle(
+              store.nodes.UnitAccount.create(
+                { email: "first@unit.example", plan: "free", bio: "reuse" },
+                { id: "reuse" },
+              ),
+            ),
+          ),
+        }).toEqual({
+          refusal: "resolved",
+          // The statement wrote the row the sibling left; the claims describe
+          // exactly what it stored.
+          state: {
+            rows: [[account.id, "sibling@unit.example", "team", 3]],
+            claims: {
+              "first@unit.example": undefined,
+              "sibling@unit.example": account.id,
+            },
+            hits: {},
+          },
+          duplicate: "UniquenessError:UNIQUENESS_VIOLATION",
+          freed: "resolved",
+        });
+      });
+
+      it("refuses a sibling call started while the update's unit is open, before any statement of the sibling", async () => {
+        const store = await context.createStore(unitGraph);
+        const account = await store.nodes.UnitAccount.create(
+          { email: "first@unit.example", plan: "free", bio: "giraffe" },
+          { id: "account" },
+        );
+        let sibling: (() => Promise<unknown>) | undefined;
+        let siblingOutcome: Refusal | undefined;
+        let siblingStatements: readonly string[] | undefined;
+        const gated = gatedBackend(store.backend, {
+          after: {
+            // Right after the update's own statement: its unit is open.
+            [verb === "updateWhere" ? "updateNodeSet" : "compareAndSetNode"]:
+              async () => {
+                const start = sibling;
+                if (start === undefined) return;
+                sibling = undefined;
+                const mark = gated.trace.length;
+                siblingOutcome = await refusalOf(start());
+                siblingStatements = gated.trace
+                  .slice(mark)
+                  .map((entry) => entry.member);
+              },
+          },
+        });
+        const gatedStore = createStore(unitGraph, gated.backend);
+
+        const outcome = await gatedStore.transactionWithReceipt(async (tx) => {
+          sibling = () =>
+            tx.nodes.UnitAccount.create(
+              { email: "sibling@unit.example", plan: "free", bio: "otter" },
+              { id: "sibling" },
+            );
+          return settle(
+            moveAccount(
+              tx.nodes.UnitAccount,
+              verb,
+              account.id,
+              "first@unit.example",
+              {
+                plan: "team",
+              },
+            ),
+          );
+        });
+
+        expect({
+          update: refusalCode(outcome.result),
+          sibling: siblingOutcome,
+          siblingStatements,
+          receiptTotal: outcome.receipt.writes.total,
+          state: await observeState(
+            store,
+            ["first@unit.example", "sibling@unit.example"],
+            [],
+          ),
+        }).toEqual({
+          update: "resolved",
+          sibling: SAVEPOINT_OPEN_REFUSAL,
+          siblingStatements: [],
+          receiptTotal: 1,
+          state: {
+            rows: [[account.id, "first@unit.example", "team", 2]],
+            claims: {
+              "first@unit.example": account.id,
+              "sibling@unit.example": undefined,
+            },
+            hits: {},
+          },
+        });
+      });
+
+      it("is refused before any statement when it starts beside a sibling call still running", async () => {
+        const store = await context.createStore(unitGraph);
+        const account = await store.nodes.UnitAccount.create(
+          { email: "first@unit.example", plan: "free", bio: "giraffe" },
+          { id: "account" },
+        );
+        const held = createGate();
+        const release = createGate();
+        let armed = false;
+        const gated = gatedBackend(store.backend, {
+          after: {
+            getNode: async () => {
+              if (!armed) return;
+              armed = false;
+              held.open();
+              await release.opened;
+            },
+          },
+        });
+        const gatedStore = createStore(unitGraph, gated.backend);
+
+        const observed = await gatedStore.transaction(async (tx) => {
+          armed = true;
+          const read = refusalOf(tx.nodes.UnitAccount.getById(account.id));
+          await held.opened;
+          const mark = gated.trace.length;
+          const update = await refusalOf(
+            moveAccount(
+              tx.nodes.UnitAccount,
+              verb,
+              account.id,
+              "first@unit.example",
+              {
+                plan: "team",
+              },
+            ),
+          );
+          const updateStatements = gated.trace
+            .slice(mark)
+            .map((entry) => entry.member);
+          release.open();
+          return { update, updateStatements, read: await read };
+        });
+
+        expect({
+          ...observed,
+          state: await observeState(store, ["first@unit.example"], []),
+        }).toEqual({
+          update: SIBLINGS_IN_FLIGHT_REFUSAL,
+          updateStatements: [],
+          read: { fulfilled: true },
+          state: {
+            rows: [[account.id, "first@unit.example", "free", 1]],
+            claims: { "first@unit.example": account.id },
+            hits: {},
+          },
+        });
+      });
+
+      it("rolls back the row and every sidecar when a sidecar write fails after the claims moved", async () => {
+        const store = await context.createStore(unitGraph);
+        const account = await store.nodes.UnitAccount.create(
+          { email: "first@unit.example", plan: "free", bio: "giraffe" },
+          { id: "account" },
+        );
+        const failing = createStore(
+          unitGraph,
+          decorateTransactions(store.backend, (target) =>
+            deriveBackend(target, {
+              upsertFulltextBatch: () =>
+                Promise.reject(new Error("fulltext write failed")),
+              upsertEmbeddingBatch: () =>
+                Promise.reject(new Error("fulltext write failed")),
+            }),
+          ),
+        );
+        // Without fulltext the update obliges no fulltext write: the failing
+        // member is never reached, and there is nothing to roll back.
+        const fulltext =
+          store.backend.capabilities.fulltext?.supported === true;
+
+        const outcome = await failing.transactionWithReceipt(async (tx) =>
+          settle(
+            moveAccount(
+              tx.nodes.UnitAccount,
+              verb,
+              account.id,
+              "first@unit.example",
+              {
+                email: "second@unit.example",
+                bio: "zebra",
+              },
+            ),
+          ),
+        );
+
+        expect({
+          refusal: refusalCode(outcome.result),
+          receiptTotal: outcome.receipt.writes.total,
+          state: await observeState(
+            store,
+            ["first@unit.example", "second@unit.example"],
+            ["giraffe", "zebra"],
+          ),
+        }).toEqual(
+          fulltext ?
+            {
+              refusal: "Error:fulltext write failed",
+              receiptTotal: 0,
+              state: {
+                rows: [[account.id, "first@unit.example", "free", 1]],
+                claims: {
+                  "first@unit.example": account.id,
+                  "second@unit.example": undefined,
+                },
+                hits: { giraffe: [account.id], zebra: [] },
+              },
+            }
+          : {
+              refusal: "resolved",
+              receiptTotal: 1,
+              state: {
+                rows: [[account.id, "second@unit.example", "free", 2]],
+                claims: {
+                  "first@unit.example": undefined,
+                  "second@unit.example": account.id,
+                },
+                hits: {},
+              },
+            },
+        );
+      });
+
+      it("refuses before any statement inside a transaction whose port exposes no statement execution, and runs whole outside it", async () => {
+        const store = await context.createStore(unitGraph);
+        const account = await store.nodes.UnitAccount.create(
+          { email: "first@unit.example", plan: "free", bio: "giraffe" },
+          { id: "account" },
+        );
+        const gated = gatedBackend(store.backend, {
+          withoutTransactionStatements: true,
+        });
+        const narrowed = createStore(unitGraph, gated.backend);
+
+        const inside = await narrowed.transaction(async (tx) => {
+          const mark = gated.trace.length;
+          const refusal = refusalCode(
+            await settle(
+              moveAccount(
+                tx.nodes.UnitAccount,
+                verb,
+                account.id,
+                "first@unit.example",
+                {
+                  plan: "team",
+                },
+              ),
+            ),
+          );
+          return {
+            refusal,
+            statements: gated.trace.slice(mark).map((entry) => entry.member),
+          };
+        });
+        const afterRefusal = await observeState(
+          store,
+          ["first@unit.example"],
+          [],
+        );
+        // Outside a transaction the update opens its own, which is its unit.
+        const outside = refusalCode(
+          await settle(
+            moveAccount(
+              narrowed.nodes.UnitAccount,
+              verb,
+              account.id,
+              "first@unit.example",
+              {
+                plan: "team",
+              },
+            ),
+          ),
+        );
+
+        expect({
+          inside,
+          afterRefusal,
+          outside,
+          afterOutside: await observeState(store, ["first@unit.example"], []),
+        }).toEqual({
+          inside: {
+            refusal: "ConfigurationError:SET_UPDATE_UNIT_UNAVAILABLE",
+            statements: [],
+          },
+          afterRefusal: {
+            rows: [[account.id, "first@unit.example", "free", 1]],
+            claims: { "first@unit.example": account.id },
+            hits: {},
+          },
+          outside: "resolved",
+          afterOutside: {
+            rows: [[account.id, "first@unit.example", "team", 2]],
+            claims: { "first@unit.example": account.id },
+            hits: {},
+          },
+        });
+      });
+
+      it("refuses a statement over the bound-parameter budget before anything is written or reserved", async () => {
+        const store = await context.createStore(unitGraph);
+        const moved = await store.nodes.UnitAccount.create(
+          { email: "old@unit.example", plan: "free", bio: "giraffe" },
+          { id: "moved" },
+        );
+        // The key the update moves onto is held by a soft-deleted node, which a
+        // get-or-create of that key resurrects under its original id.
+        const tombstoned = await store.nodes.UnitAccount.create(
+          { email: "resting@unit.example", plan: "free", bio: "otter" },
+          { id: "tombstoned" },
+        );
+        await store.nodes.UnitAccount.delete(tombstoned.id);
+        // The budget is the transaction target's: the statement runs there.
+        const budgeted = createStore(
+          unitGraph,
+          decorateTransactions(store.backend, (target) =>
+            deriveBackend(target, {
+              capabilities: { ...target.capabilities, maxBindParameters: 1 },
+            }),
+          ),
+        );
+
+        const outcome = await budgeted.transactionWithReceipt(async (tx) =>
+          settle(
+            moveAccount(
+              tx.nodes.UnitAccount,
+              verb,
+              moved.id,
+              "old@unit.example",
+              {
+                email: "resting@unit.example",
+              },
+            ),
+          ),
+        );
+        const state = await observeState(
+          store,
+          ["old@unit.example", "resting@unit.example"],
+          [],
+        );
+        const resurrected =
+          await store.nodes.UnitAccount.getOrCreateByConstraint(
+            UNIT_EMAIL_UNIQUE.name,
+            { email: "resting@unit.example", plan: "free", bio: "otter" },
+          );
+
+        expect({
+          refusal: refusalCode(outcome.result),
+          receiptTotal: outcome.receipt.writes.total,
+          state,
+          resurrected: [resurrected.action, resurrected.node.id],
+        }).toEqual({
+          refusal: "ConfigurationError:SET_UPDATE_BIND_BUDGET_EXCEEDED",
+          receiptTotal: 0,
+          state: {
+            rows: [[moved.id, "old@unit.example", "free", 1]],
+            claims: {
+              "old@unit.example": moved.id,
+              "resting@unit.example": undefined,
+            },
+            hits: {},
+          },
+          // As it does when no set update was attempted.
+          resurrected: ["resurrected", tombstoned.id],
+        });
+      });
+    });
+
+    // A BEFORE UPDATE trigger that rewrites the unique value: the statement
+    // returns what it stored, so the claims describe the stored value. SQLite
+    // triggers cannot assign NEW, so this is PostgreSQL's case.
+    it.for(SET_UPDATE_VERBS)(
+      "%s claims the unique value a BEFORE UPDATE trigger stored, so a duplicate of the stored value is refused",
+      async (verb, testContext) => {
+        const store = await context.createStore(unitGraph);
+        if (store.backend.dialect !== "postgres") testContext.skip();
+        const account = await store.nodes.UnitAccount.create(
+          { email: "first@unit.example", plan: "free", bio: "giraffe" },
+          { id: "account" },
+        );
+        const executeDdl = requireDefined(store.backend.executeDdl);
+        const nodesTable = `"${requireDefined(store.backend.tableNames).nodes}"`;
+        await executeDdl(
+          `CREATE FUNCTION tg_unit_rewrite_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+             NEW.props := jsonb_set(NEW.props::jsonb, '{email}', '"rewritten@unit.example"')::text;
+             RETURN NEW;
+           END $$`,
+        );
+        await executeDdl(
+          `CREATE TRIGGER tg_unit_rewrite BEFORE UPDATE ON ${nodesTable}
+           FOR EACH ROW WHEN (OLD.graph_id = '${unitGraph.id}')
+           EXECUTE FUNCTION tg_unit_rewrite_fn()`,
+        );
+        try {
+          const outcome = await store.transactionWithReceipt(async (tx) =>
+            settle(
+              moveAccount(
+                tx.nodes.UnitAccount,
+                verb,
+                account.id,
+                "first@unit.example",
+                {
+                  email: "second@unit.example",
+                },
+              ),
+            ),
+          );
+          const state = await observeState(
+            store,
+            [
+              "first@unit.example",
+              "second@unit.example",
+              "rewritten@unit.example",
+            ],
+            [],
+          );
+          const duplicate = refusalCode(
+            await settle(
+              store.nodes.UnitAccount.create({
+                email: "rewritten@unit.example",
+                plan: "free",
+                bio: "duplicate",
+              }),
+            ),
+          );
+          expect({
+            refusal: refusalCode(outcome.result),
+            state,
+            duplicate,
+          }).toEqual({
+            refusal: "resolved",
+            state: {
+              rows: [[account.id, "rewritten@unit.example", "free", 2]],
+              claims: {
+                "first@unit.example": undefined,
+                "second@unit.example": undefined,
+                "rewritten@unit.example": account.id,
+              },
+              hits: {},
+            },
+            duplicate: "UniquenessError:UNIQUENESS_VIOLATION",
+          });
+        } finally {
+          await executeDdl(`DROP TRIGGER tg_unit_rewrite ON ${nodesTable}`);
+          await executeDdl(`DROP FUNCTION tg_unit_rewrite_fn()`);
+        }
+      },
+    );
+  });
+}

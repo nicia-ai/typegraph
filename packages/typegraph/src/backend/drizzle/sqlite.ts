@@ -123,6 +123,7 @@ import {
   runWithSerializedQueue,
   type SerializedExecutionQueue,
 } from "../serialized-execution-queue";
+import { registerSavepointlessSession } from "../session-savepoint";
 import { engineSerializedWriterSlotStatement } from "../sqlite-writer-slot";
 import {
   type AdapterBackend,
@@ -2199,6 +2200,12 @@ export function buildSqliteEngineProfile(
         isFirstParty: txIsFirstParty,
         nativeTransaction,
       });
+      // A Durable Object storage transaction rejects SAVEPOINT sent as SQL,
+      // so a write that needs a rollback unit inside it is refused rather
+      // than sent one (`write-transaction.ts`'s `resolveWriteUnitRefusal`).
+      if (transactionMode === "do-sqlite") {
+        registerSavepointlessSession(txBackend);
+      }
       return gateFulltext(
         txBackend,
         ctx.contributionMaterializer.assertInitialized,

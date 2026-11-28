@@ -141,6 +141,28 @@ export async function runSessionSavepoint<T>(
 
 const DRIVER_SAVEPOINT_SCOPES = new WeakMap<object, DriverSavepointScope>();
 const SAVEPOINT_GUARDS = new WeakMap<object, SavepointGuard>();
+const SAVEPOINTLESS_SESSIONS = new WeakSet<object>();
+
+/**
+ * Registers the backend of a transaction session whose engine refuses
+ * `SAVEPOINT` statements: a Cloudflare Durable Object storage transaction,
+ * which runs every statement inside an ambient storage frame and rejects
+ * transaction control sent as SQL.
+ */
+export function registerSavepointlessSession(backend: object): void {
+  SAVEPOINTLESS_SESSIONS.add(backend);
+}
+
+/**
+ * Whether the session `target` executes on refuses `SAVEPOINT` statements,
+ * resolved along its derivation chain like {@link resolveSavepointGuard}.
+ */
+export function isSavepointlessSession(target: object): boolean {
+  for (const link of backendDerivationChain(target)) {
+    if (SAVEPOINTLESS_SESSIONS.has(link)) return true;
+  }
+  return false;
+}
 
 /**
  * Registers the savepoint guard of one transaction session's backend: the

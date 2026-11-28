@@ -221,6 +221,28 @@ export function statementExecutionMembers(
   return bindCore(port, verdict, STATEMENT_EXECUTION);
 }
 
+/**
+ * Whether `port` can serve the statement-execution core `verdict` resolved:
+ * the verdict is supported and the port has every core member. The
+ * non-throwing form of {@link statementExecutionMembers}, for a site that
+ * refuses an unreachable core with a typed error of its own before it issues
+ * a statement, instead of with the bundle's port-surface mismatch.
+ */
+export function isStatementExecutionReachable(
+  port: Readonly<
+    Partial<Pick<GraphBackend, (typeof STATEMENT_EXECUTION)["core"][number]>>
+  >,
+  verdict: BundleVerdictOf<typeof STATEMENT_EXECUTION> | undefined,
+): boolean {
+  return (
+    verdict?.supported === true &&
+    findMissingPortMember(
+      port,
+      verdict.members,
+    ) === undefined
+  );
+}
+
 export function recordedRevisionOriginsMembers(
   port: Readonly<
     Partial<

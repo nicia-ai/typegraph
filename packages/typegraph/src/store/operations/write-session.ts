@@ -130,12 +130,14 @@ import {
   applyResolvedNodeUpdateBatch,
   createNodeWriteContext,
   deleteEdgesById,
+  NODE_SET_UPDATE_SAVEPOINT,
   type NodeDeleteMode,
   type NodeDeletePolicy,
   type NodeHardDeleteBatchWork,
   type NodeSetUpdateResult,
   type NodeSetUpdateWork,
   type NodeUpdateTarget,
+  refuseNodeSetUpdateUnit,
 } from "./node-write-pipeline";
 import {
   applyWriteFences,
@@ -148,6 +150,11 @@ import {
   type NodeUpdateFences,
 } from "./write-fences";
 import { type WriteMemberKey } from "./write-members";
+import {
+  runWritesAsRollbackUnit,
+  type WriteTransactionContext,
+  type WriteTransactionMode,
+} from "./write-transaction";
 
 /**
  * The backend handle row work receives: a FACET COMPOSITION of the read
@@ -528,12 +535,16 @@ type _sessionNamesAreDisjointFromTheBan = Assert<
  * this composes take the raw union and probe optional members on it. `lock` is
  * the compile-time evidence that the per-graph write-lock discipline was
  * satisfied before any row work; the session performs no locking of its own.
+ * `transactionMode` is the boundary the executor opened the frame at, which a
+ * write that runs as one rollback unit (`reviseNodeSet`) takes its unit from.
  */
 export function createWriteSession(
-  ctx: WriteSessionContext,
+  ctx: WriteSessionContext &
+    Pick<WriteTransactionContext, "statementExecution">,
   target: StatementBackend,
   lock: GraphWriteLock,
   frame: OperationEntry,
+  transactionMode: WriteTransactionMode,
 ): WriteSession {
   const writeContext = createNodeWriteContext(
     ctx.graphId,
@@ -791,7 +802,17 @@ export function createWriteSession(
         fences,
         createWriteParamsDraft(),
       );
-      return applyNodeSetUpdate(writeContext, work, target);
+      return applyNodeSetUpdate(writeContext, work, target, (writes) =>
+        runWritesAsRollbackUnit(
+          ctx,
+          frame,
+          target,
+          transactionMode,
+          NODE_SET_UPDATE_SAVEPOINT,
+          writes,
+          (state) => refuseNodeSetUpdateUnit(work.kind, state),
+        ),
+      );
     },
 
     reviseResolvedNodes: (work) =>
