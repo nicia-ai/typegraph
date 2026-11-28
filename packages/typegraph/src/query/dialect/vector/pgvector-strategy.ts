@@ -123,7 +123,15 @@ const PGVECTOR_CAPABILITIES: VectorCapabilities = {
   },
   // An HNSW or IVFFlat scan is a deterministic walk of the index, and every
   // search form breaks distance ties by node id over the rows it returns.
-  repeatableApproximateSearch: { repeatable: true },
+  // Which rows a search reads still depends on the plan: the planner can
+  // take an exact scan instead of the index, and the index's own search
+  // settings change which candidates its walk reaches.
+  repeatableApproximateSearch: {
+    repeatable: true,
+    holds: "for-unchanged-plan",
+    holdConstant:
+      "the vector indexes on the searched table, its planner statistics (ANALYZE, including autovacuum's), and every session setting that chooses or tunes the plan: planner settings such as enable_indexscan, enable_seqscan, enable_bitmapscan and the cost settings, and the index search settings hnsw.ef_search, hnsw.iterative_scan, hnsw.max_scan_tuples, ivfflat.probes, ivfflat.iterative_scan and ivfflat.max_probes; read every page on sessions configured alike, with the same efSearch",
+  },
 };
 
 /**

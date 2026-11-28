@@ -116,7 +116,7 @@ const SQLITE_VEC_CAPABILITIES: VectorCapabilities = {
   },
   // vec0's KNN is a deterministic brute-force scan in C: an unchanged table
   // returns the same neighbors, ties included, on every execution.
-  repeatableApproximateSearch: { repeatable: true },
+  repeatableApproximateSearch: { repeatable: true, holds: "always" },
 };
 
 /** Whether a slot's declared index type maps to vec0's `MATCH … k =` KNN. */

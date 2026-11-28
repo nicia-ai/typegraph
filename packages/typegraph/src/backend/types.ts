@@ -163,11 +163,25 @@ export type VectorSearchFrontierTuning =
  * `vector.repeatableApproximateSearch`; its `execute()` still runs, and two
  * executions may return different neighbors.
  *
- * - **pgvector**: `repeatable: true`. An HNSW or IVFFlat scan is a
- *   deterministic walk of the index, and the cut breaks distance ties by node
- *   id over the rows the index returns.
- * - **sqlite-vec**: `repeatable: true`. vec0's KNN is a deterministic
- *   brute-force scan; tied neighbors at the `k` cut follow its storage order.
+ * A repeatable declaration states the condition it holds under (`holds`):
+ *
+ * - `"always"`: the engine form has one retrieval path, so every execution
+ *   over an unchanged database returns the same rows.
+ * - `"for-unchanged-plan"`: the rows depend on the plan the database picks
+ *   and the settings that tune it, so executions return the same rows only
+ *   while what `holdConstant` names stays as it was. A page walk that
+ *   changes one of them between pages can page a different candidate set
+ *   than its first page (and `execute()`) ranked, skipping and repeating
+ *   rows; nothing detects that.
+ *
+ * - **pgvector**: `repeatable: true`, `holds: "for-unchanged-plan"`. An HNSW
+ *   or IVFFlat index scan is a deterministic walk of the index, and the cut
+ *   breaks distance ties by node id over the rows it returns, but the
+ *   planner may instead take an exact scan, and the index's search settings
+ *   change which candidates the walk reaches.
+ * - **sqlite-vec**: `repeatable: true`, `holds: "always"`. vec0's KNN is a
+ *   deterministic brute-force scan; tied neighbors at the `k` cut follow its
+ *   storage order.
  * - **libSQL DiskANN**: `repeatable: false`. `vector_top_k` starts its graph
  *   search from a randomly chosen node.
  *
@@ -175,7 +189,16 @@ export type VectorSearchFrontierTuning =
  * is never refused.
  */
 export type RepeatableApproximateSearch =
-  | Readonly<{ repeatable: true }>
+  | Readonly<{ repeatable: true; holds: "always" }>
+  | Readonly<{
+      repeatable: true;
+      holds: "for-unchanged-plan";
+      /**
+       * What a caller paging an approximate search must hold constant
+       * between its pages for the walk to read one candidate set.
+       */
+      holdConstant: string;
+    }>
   | Readonly<{
       repeatable: false;
       /** Why the engine's approximate search is not repeatable. */
@@ -212,8 +235,8 @@ export type VectorCapabilities = Readonly<{
   searchFrontierTuning: VectorSearchFrontierTuning;
   /**
    * Whether an approximate search returns the same rows on every execution
-   * over an unchanged database, which cursor pagination of one requires. See
-   * {@link RepeatableApproximateSearch}.
+   * over an unchanged database, and under what condition, which cursor
+   * pagination of one requires. See {@link RepeatableApproximateSearch}.
    *
    * Optional so an existing strategy keeps compiling, but never assumed: a
    * strategy that does not state it resolves to `repeatable: false`

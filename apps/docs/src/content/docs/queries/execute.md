@@ -317,8 +317,14 @@ An approximate `similarTo(..., { approximate: true })` pages the candidates its 
 returns, including a short result where the backend's filtered approximate search can under-fill
 (`backend.capabilities.vector.filteredApproximateSearch.guaranteesFullPage` is `false`). That
 needs a search that returns the same candidates on every run, which
-`backend.capabilities.vector.repeatableApproximateSearch` declares. pgvector and sqlite-vec are
-repeatable (sqlite-vec's KNN takes tied neighbors in its storage order rather than by node id).
+`backend.capabilities.vector.repeatableApproximateSearch` declares. sqlite-vec is always
+repeatable (its KNN takes tied neighbors in its storage order rather than by node id). pgvector is
+repeatable for an unchanged plan (`holds: "for-unchanged-plan"`): the planner can switch between
+the index scan and an exact scan, and `hnsw.ef_search`, `ivfflat.probes` and the other index
+search settings change which candidates an index scan reads. Read every page of an approximate
+pgvector walk with the same vector indexes, planner statistics, planner and index search settings
+and `efSearch` (`holdConstant` lists them); a walk that changes one between pages can skip or
+repeat rows, and nothing detects it.
 libSQL's DiskANN is not: `vector_top_k` starts each search from a randomly chosen node, so two
 `execute()` calls of one approximate search can return different neighbors, and `paginate()`,
 `page()` and `stream()` refuse it with an `UnsupportedBackendCapabilityError` whose

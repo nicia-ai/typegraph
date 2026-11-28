@@ -552,8 +552,19 @@ there is no ANN structure to be bound to a metric.
 **Repeatability.** An approximate search returns the same rows on every
 execution over an unchanged database where
 `backend.capabilities.vector.repeatableApproximateSearch.repeatable` is
-`true`: pgvector's HNSW and IVFFlat scans and sqlite-vec's KNN are
-deterministic, and neighbors tied on distance at the `k` cut are taken in
+`true`, under the condition its `holds` states. sqlite-vec's KNN holds
+`"always"`: it is one deterministic scan. pgvector holds
+`"for-unchanged-plan"`: an HNSW or IVFFlat index scan is a deterministic
+walk, but the planner can take an exact scan instead, and the index's search
+settings change which candidates the walk reaches, so the rows repeat only
+while the vector indexes, the table's planner statistics and the session
+settings that choose or tune the plan (`enable_indexscan`,
+`enable_seqscan`, the cost settings, `hnsw.ef_search`,
+`hnsw.iterative_scan`, `ivfflat.probes` and the rest
+`holdConstant` lists) stay as they were. A page walk that changes one of
+them between pages, or reads its pages on sessions configured differently,
+can rank a different candidate set on a later page and skip or repeat rows;
+nothing detects it. Neighbors tied on distance at the `k` cut are taken in
 kind, then node-id order, in byte order (pgvector, over every tied neighbor its index scan returns,
 and every exact scan) or in the
 engine's storage order (sqlite-vec's KNN, whose cut takes no tiebreak). libSQL's DiskANN

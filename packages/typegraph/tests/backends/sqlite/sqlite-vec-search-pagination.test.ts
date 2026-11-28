@@ -78,7 +78,7 @@ describe("cursor pagination over sqlite-vec's KNN cut", () => {
     const store = await openStore();
     expect(
       backends[0]?.capabilities.vector?.repeatableApproximateSearch,
-    ).toEqual({ repeatable: true });
+    ).toEqual({ repeatable: true, holds: "always" });
     for (const id of "abcdefghijklmnopqrstuvwxyz") {
       await store.nodes.Doc.create({ embedding: [0.6, 0.8, 0, 0] }, { id });
     }
