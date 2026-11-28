@@ -48,11 +48,16 @@ const NATIVE_TRANSACTION_STATE: unique symbol = Symbol(
 /**
  * Which root calls are running on one native transaction, across all of its
  * sessions, and whether one of them holds a savepoint unit open. Written only
- * by `operation-scope.ts` (`enterCall`, `exitCall`, `openOperationUnit`,
- * `closeOperationUnit`), whose refusals read it.
+ * by `operation-scope.ts` (`enterCall`, `exitCall`, `enterReadCall`,
+ * `countReadCall`, `exitReadCall`, `openOperationUnit`, `closeOperationUnit`),
+ * whose refusals read it.
  */
 export interface NativeTransactionCalls {
-  /** Root calls `enterCall` counted that `exitCall` has not released. */
+  /**
+   * Root calls running on the transaction, reads included: those `enterCall`,
+   * `enterReadCall` or `countReadCall` counted that `exitCall` or
+   * `exitReadCall` has not released.
+   */
   inFlight: number;
   /** Savepoint units open on the transaction, nested ones included. */
   unitDepth: number;
