@@ -88,15 +88,40 @@ export async function expectFilteredHnswPlansUseIndex(
           return typeof line === "string" ? line : "";
         })
         .join("\n");
-      const candidateRead = planText.slice(
-        Math.max(0, planText.indexOf(`CTE ${INDEX_CANDIDATES_CTE}`)),
-      );
-      expect({ setting, indexScan: indexScan.test(candidateRead) }).toEqual({
+      // The named HNSW scan must sit inside the materialized wrapper's
+      // subtree: a plan without the wrapper, or with the scan elsewhere,
+      // fails.
+      const wrapperStart = planText.indexOf(`CTE ${INDEX_CANDIDATES_CTE}`);
+      const candidateRead =
+        wrapperStart === -1 ? "" : wrapperCteSubtree(planText, wrapperStart);
+      expect({
         setting,
+        wrapper: wrapperStart !== -1,
+        indexScan: indexScan.test(candidateRead),
+      }).toEqual({
+        setting,
+        wrapper: true,
         indexScan: true,
       });
     } finally {
       if (setting !== undefined) await session.query(`RESET ${setting}`);
     }
   }
+}
+
+/**
+ * The lines of the plan's `CTE …` node at `start` and of every node indented
+ * deeper beneath it: the wrapper's own subtree.
+ */
+function wrapperCteSubtree(planText: string, start: number): string {
+  const lines = planText.slice(start).split("\n");
+  const [header = "", ...rest] = lines;
+  const lineStart = planText.lastIndexOf("\n", start) + 1;
+  const depth = start - lineStart;
+  const body = rest.filter((_line, index) =>
+    rest
+      .slice(0, index + 1)
+      .every((line) => line.length - line.trimStart().length > depth),
+  );
+  return [header, ...body].join("\n");
 }
