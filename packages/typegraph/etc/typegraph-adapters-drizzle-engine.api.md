@@ -425,6 +425,12 @@ type CommonOperationStrategy = Readonly<{
         kind: string;
         ids: readonly string[];
         timestamp: string;
+    }>, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
+    buildAtomicNodeReplacementClaimReleaseKeepingWithSchemaFence: (input: Readonly<{
+        graphId: string;
+        kind: string;
+        ids: readonly string[];
+        timestamp: string;
         kept: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[];
     }>, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
     buildGetNode: (graphId: string, kind: string, id: string) => SQL;

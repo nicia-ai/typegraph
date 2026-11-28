@@ -3120,24 +3120,30 @@ export function createCommonOperationBackend(
             if (!input.releaseClaims) return [];
             return releaseChunks.map((chunk) => {
               const members = new Set<AtomicNodePostimageEntry>(chunk);
+              const owners = {
+                graphId: requireDefined(chunk[0]).params.graphId,
+                kind: requireDefined(chunk[0]).params.kind,
+                ids: chunk.map((entry) => entry.params.id),
+                timestamp,
+              };
               return {
                 statement: execution.compile(
-                  operationStrategy.buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
-                    {
-                      graphId: requireDefined(chunk[0]).params.graphId,
-                      kind: requireDefined(chunk[0]).params.kind,
-                      ids: chunk.map((entry) => entry.params.id),
-                      timestamp,
-                      kept:
-                        pass === "beforeClaims" ?
-                          []
-                        : claimEntries.filter((item) =>
-                            members.has(item.entry),
-                          ),
-                    },
-                    input.schemaFence,
-                    atomicSchemaFenceLockClause,
-                  ),
+                  pass === "beforeClaims" ?
+                    operationStrategy.buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
+                      owners,
+                      input.schemaFence,
+                      atomicSchemaFenceLockClause,
+                    )
+                  : operationStrategy.buildAtomicNodeReplacementClaimReleaseKeepingWithSchemaFence(
+                      {
+                        ...owners,
+                        kept: claimEntries.filter((item) =>
+                          members.has(item.entry),
+                        ),
+                      },
+                      input.schemaFence,
+                      atomicSchemaFenceLockClause,
+                    ),
                 ),
                 cardinality: "none" as const,
                 decode: () => ({ kind: "cleanup" as const }),

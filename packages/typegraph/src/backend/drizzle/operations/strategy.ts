@@ -367,7 +367,24 @@ export type CommonOperationStrategy = Readonly<{
     schemaFence: SchemaWriteFenceParams,
     schemaLockClause: SQL,
   ) => SQL;
+  /** Releases every live claim of the listed owners (the pass before claims). */
   buildAtomicNodeReplacementClaimReleaseWithSchemaFence: (
+    input: Readonly<{
+      graphId: string;
+      kind: string;
+      ids: readonly string[];
+      timestamp: string;
+    }>,
+    schemaFence: SchemaWriteFenceParams,
+    schemaLockClause: SQL,
+  ) => SQL;
+  /**
+   * Releases every live claim of the listed owners except `kept` (the pass
+   * after the row statements). A member of its own, so a strategy written
+   * before the keep list existed fails to compile rather than releasing the
+   * claims its submission just took.
+   */
+  buildAtomicNodeReplacementClaimReleaseKeepingWithSchemaFence: (
     input: Readonly<{
       graphId: string;
       kind: string;
@@ -1457,6 +1474,23 @@ function createCommonOperationStrategy(
       );
     },
     buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
+      input: Readonly<{
+        graphId: string;
+        kind: string;
+        ids: readonly string[];
+        timestamp: string;
+      }>,
+      schemaFence: SchemaWriteFenceParams,
+      schemaLockClause: SQL,
+    ): SQL {
+      return buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
+        tables,
+        { ...input, kept: [] },
+        schemaFence,
+        schemaLockClause,
+      );
+    },
+    buildAtomicNodeReplacementClaimReleaseKeepingWithSchemaFence(
       input: Readonly<{
         graphId: string;
         kind: string;
