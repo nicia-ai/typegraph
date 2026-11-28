@@ -124,10 +124,10 @@ import {
   ValidationError,
 } from "../../errors";
 import {
+  parseStoredNodeProps,
   unrecognizedOptionKeyIssues,
   unstorableDateIssue,
   validateNodeProps,
-  parseStoredNodeProps,
   validateStoredNodeProps,
 } from "../../errors/validation";
 import { type IdentityFoldPlan } from "../../identity/service";
