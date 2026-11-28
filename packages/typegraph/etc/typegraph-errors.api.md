@@ -1483,7 +1483,7 @@ type SystemColumnName = "graph_id" | "kind" | "id" | "from_kind" | "from_id" | "
 type TargetCardinality = Exclude<Cardinality, "unique">;
 
 // @public
-export type TransactionCallRefusalReason = "savepoint-open" | "siblings-in-flight";
+export type TransactionCallRefusalReason = "savepoint-open" | "siblings-in-flight" | "adopted-under-savepoint";
 
 // @public
 export class TransactionCallRefusedError extends TypeGraphError {

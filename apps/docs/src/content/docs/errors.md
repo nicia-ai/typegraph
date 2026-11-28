@@ -2472,7 +2472,8 @@ job to await every graph write before committing.
 ### `TransactionCallRefusedError`
 
 Thrown when a call inside a transaction would overlap another call's TypeGraph savepoint unit on the same
-transaction context. Node and edge `bulkHardDelete` and `applyMergePlanInTransaction` hold such a unit;
+native transaction, through the same transaction context or another one. Node and edge `bulkHardDelete`
+and `applyMergePlanInTransaction` hold such a unit;
 its rollback undoes every statement issued on the transaction since it opened, so an overlapping call
 could otherwise report success for a write that was then removed.
 
@@ -2480,8 +2481,9 @@ could otherwise report success for a write that was then removed.
 
 | `reason` | Refused call | When |
 | --- | --- | --- |
-| `"savepoint-open"` | any call, read or write (each stream page is its own call) | another call's unit is open on the context. Refused before the call issues any statement. |
-| `"siblings-in-flight"` | `bulkHardDelete`, adopted merge apply | other calls, reads included, are still running on the context. Refused before the call's first statement. |
+| `"savepoint-open"` | any call, read or write (each stream page is its own call) | another call's unit is open on the transaction. Refused before the call issues any statement. |
+| `"siblings-in-flight"` | `bulkHardDelete`, adopted merge apply | other calls, reads included, are still running on the transaction. Refused before the call's first statement. |
+| `"adopted-under-savepoint"` | `withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction` | another call's unit is open on the native transaction being adopted. Refused before the adoption's callback runs and before it issues any statement. |
 
 A refused call that returns a promise rejects it; the refusal is never thrown synchronously.
 `applyMergePlanInTransaction` throws this error itself, not wrapped in a `MergeError`.
@@ -2495,15 +2497,15 @@ await store.transaction(async (tx) => {
     ]);
   } catch (error) {
     if (error instanceof TransactionCallRefusedError) {
-      console.log(error.details.reason); // "savepoint-open" or "siblings-in-flight"
+      console.log(error.details.reason); // "savepoint-open", "siblings-in-flight" or "adopted-under-savepoint"
     }
     throw error;
   }
 });
 ```
 
-Await the calls one after another. The refusal is not a retryable conflict: re-running the same overlap
-is refused again. See
+Await the calls one after another, and adopt a transaction only once no call on it holds a unit open.
+The refusal is not a retryable conflict: re-running the same overlap is refused again. See
 [Overlapping calls in one transaction](/schemas-stores#overlapping-calls-in-one-transaction).
 
 ### `TransactionDoomedError`

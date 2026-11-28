@@ -2408,11 +2408,15 @@ still lose its write, its count in the transaction receipt and its recorded-hist
 savepoint rolled back. TypeGraph refuses the overlap instead, with
 [`TransactionCallRefusedError`](/errors#transactioncallrefusederror):
 
-- a call started while another call's savepoint unit is open on the same transaction context is refused
-  before it issues any statement (`details.reason: "savepoint-open"`). This includes a write that a hook
-  starts through a captured `tx` while an adopted merge apply runs;
+- a call started while another call's savepoint unit is open on the same transaction is refused before
+  it issues any statement (`details.reason: "savepoint-open"`). This includes a write that a hook starts
+  through a captured `tx` while an adopted merge apply runs;
 - a `bulkHardDelete` or adopted merge apply started while other calls are still running on the same
-  transaction context is refused before its first statement (`details.reason: "siblings-in-flight"`).
+  transaction is refused before its first statement (`details.reason: "siblings-in-flight"`);
+- an adoption of the transaction (`withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction`)
+  started while another call's unit is open on it is refused before its callback runs
+  (`details.reason: "adopted-under-savepoint"`). Everything the adoption wrote, its recorded history and
+  the receipt it returned would otherwise be lost to the unit's rollback.
 
 A read is a call like any other, and the rule has no exemption for it. Every member a transaction
 context offers is a call: collection reads (`getById`, `find`, `count`, …), query terminals
@@ -2453,9 +2457,12 @@ await store.transaction(async (tx) => {
 });
 ```
 
-The refusal covers calls on one transaction context. Two contexts over one native transaction (for
-example a history Store and a plain Store adopting the same `sql` transaction) are not checked against
-each other; see
+The rule holds across transaction contexts. The running calls and the open unit belong to the native
+transaction, not to a context, so two contexts over one native transaction (a history Store's
+`withRecordedTransaction` beside a plain Store's `withTransaction` on the same `sql` transaction, or
+two adoptions of it) are checked against each other: a call through one context while the other holds a
+unit open is refused, and a unit cannot open while the other context has a call running. TypeGraph joins
+two contexts only when it can prove they run on one native transaction; where it cannot, see
 [Limitations](/limitations#overlapping-calls-inside-one-transaction).
 
 #### Return values
