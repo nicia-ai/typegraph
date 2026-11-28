@@ -617,16 +617,18 @@ export function exitCall(entry: OperationEntry): void {
  * a call like any other: it is refused here, before any statement, while a
  * savepoint unit of another root call is open (`"savepoint-open"`, the
  * decision {@link enterOperation} makes), and a root read is counted as
- * running on its native transaction until {@link exitReadCall} releases it, so a unit
- * another call tries to open meanwhile is refused (`"siblings-in-flight"`).
+ * running on its native transaction until {@link exitReadCall} releases it,
+ * so a unit another call tries to open meanwhile, through any binding of the
+ * transaction, is refused (`"siblings-in-flight"`).
  *
  * No operation is minted: for a read whose statements go through the
  * session's transaction handle as it already holds it (a collection's point
  * and list reads), admission costs a counter update. A read that routes its
  * statements through an operation's handle enters one and is counted with
- * {@link countReadCall} instead, by the same decision. A read with a `parent` (merge apply's own
- * collection reads) is that call's child: checked against the parent's root,
- * and not counted, as it runs within its root call's extent. Call
+ * {@link countReadCall} instead, by the same decision. A read with a
+ * `parent` (merge apply's own collection reads) is that call's child:
+ * checked against the parent's root, and not counted, as it runs within its
+ * root call's extent. Call
  * {@link exitReadCall} with the same arguments in a `finally` once the read
  * has settled; a stream admits each page on its own.
  */
@@ -699,6 +701,27 @@ function callRefusal(
   return calls.unitDepth > 0 && root !== calls.unitRoot ?
       "savepoint-open"
     : undefined;
+}
+
+/**
+ * Admits `session`, just opened where a Store adopts a caller's native
+ * transaction (`withTransaction`, `withRecordedTransaction`,
+ * `withEvolvedTransaction`), and returns it. Refused with a
+ * {@link TransactionCallRefusedError} (`"adopted-under-savepoint"`) while any
+ * call holds a savepoint unit open on that native transaction, through any
+ * binding of it: an adoption is a new binding, never a call of the unit's
+ * root, and everything it wrote, the recorded version and the receipt it
+ * returns included, would be lost if the unit rolled back. Call it where the
+ * session opens, before the adoption issues any statement and before its
+ * callback runs.
+ */
+export function admitAdoptedSession<Engine extends TransactionBackend>(
+  session: TransactionSession<Engine>,
+): TransactionSession<Engine> {
+  if (session.native.calls.unitDepth > 0) {
+    throw new TransactionCallRefusedError("adopted-under-savepoint");
+  }
+  return session;
 }
 
 /**

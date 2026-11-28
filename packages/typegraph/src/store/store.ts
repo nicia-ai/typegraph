@@ -368,6 +368,7 @@ import {
 } from "./neighbors";
 import { readNodeByReference } from "./node-reference-read";
 import {
+  admitAdoptedSession,
   countReadCall,
   decorateOperation,
   enterCall,
@@ -5097,9 +5098,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // The caller already owns the boundary, so `externalTx` *is* the
     // bound handle — surface it as `tx.sql` for symmetry with the
     // graph-owned `transaction()` path.
-    // The Store joins the caller's transaction here: its session opens here.
+    // The Store joins the caller's transaction here: its session opens here,
+    // refused while another call holds a savepoint unit open on it.
     return this.#buildTransactionContext(
-      openTransactionSession(adopt(externalTx)),
+      admitAdoptedSession(openTransactionSession(adopt(externalTx))),
       externalTx,
     );
   }
@@ -5226,6 +5228,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       session,
       binding: { txBackend, scope, mutationWitness, executionScope },
     } = await openBoundTransactionSession(transaction, async (opened, held) => {
+      // Refused before the isolation check, the first statement, while
+      // another call holds a savepoint unit open on the native transaction.
+      admitAdoptedSession(opened);
       const txOperation = enterOperation(opened);
       const txBackend = txOperation.backend;
       if (this.#captureEnabled) {
@@ -6478,7 +6483,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // adoption, and the one operation the baseline check runs under. The
       // recorded transaction below receives that operation's handle.
       const baselineOperation = enterOperation(
-        openTransactionSession(adopt(externalTx)),
+        admitAdoptedSession(openTransactionSession(adopt(externalTx))),
       );
       const target = baselineOperation.backend;
       await lockSchemaVersionForStoreWrite(
@@ -6557,7 +6562,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // The probe runs before the schema-write adoption takes the fence, on an
     // ordinary adoption of its own: a binding of its own, with one operation.
     await assertRecordedCaptureTransactionIsolation(
-      enterOperation(openTransactionSession(ordinaryAdopt(externalTx))).backend,
+      enterOperation(
+        admitAdoptedSession(openTransactionSession(ordinaryAdopt(externalTx))),
+      ).backend,
     );
     const adopted = await adopt(externalTx, this.graphId, { waitBudgetMs });
     // The Store joins the caller's transaction as a schema writer here: the
@@ -6565,7 +6572,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // the preflight, provisioning and the commit run under. The recorded
     // transaction below receives that operation's handle.
     const adoptedOperation = enterOperation(
-      openTransactionSession(adopted.backend),
+      admitAdoptedSession(openTransactionSession(adopted.backend)),
     );
     const adoptedBackend = adoptedOperation.backend;
     const active = adopted.activeSchema;
