@@ -271,7 +271,7 @@ export const SIBLINGS_IN_FLIGHT_REFUSAL: TypedError = {
  * The refusal of an adoption of a native transaction while another call's
  * savepoint unit is open on it, through any binding.
  */
-export const ADOPTED_UNDER_SAVEPOINT_REFUSAL: TypedError = {
+const ADOPTED_UNDER_SAVEPOINT_REFUSAL: TypedError = {
   error: "TransactionCallRefusedError",
   code: "TRANSACTION_CALL_REFUSED",
   details: { reason: "adopted-under-savepoint" },
@@ -2133,6 +2133,158 @@ export function registerTransactionSessionHazardTests(
           });
         });
       });
+
+      it("refuses a history adoption's flush while another binding's unit is open, so no receipt reports history the unit rolls back", async () => {
+        await withTracedRoot(context, async (connection, backend) => {
+          const graph = buildGraph();
+          const [plain] = await createAdapterStoreWithSchema(graph, backend);
+          const [history] = await createAdapterStoreWithSchema(graph, backend, {
+            history: true,
+          });
+          const statements = savepointStatements(backend);
+          const adoptionSettled = createGate();
+          let unit: Promise<Status> = Promise.resolve("rejected");
+          let adopted:
+            | Readonly<{ receiptTotal: number; receiptRecorded: boolean }>
+            | TypedError
+            | string = "never settled";
+          let recordedStatements: readonly string[] = ["never observed"];
+          await statusOf(
+            backend.transactionWithNative(async (_target, native) => {
+              const plainTx = plain.withTransaction(native);
+              const mark = { at: 0 };
+              adopted = await history
+                .withRecordedTransaction(native, async (tx) => {
+                  await tx.nodes.HzItem.create(
+                    { label: "hz-flushed" },
+                    { id: "hz-flushed" },
+                  );
+                  mark.at = connection.statements().length;
+                  // Opens now, beside nothing running; it closes only once
+                  // the adoption, its flush included, has settled.
+                  unit = statusOf(
+                    runRecordedTransactionSavepoint(
+                      ...savepointUnitEntry(plainTx),
+                      statements,
+                      "hazard_flush_unit",
+                      async () => {
+                        await adoptionSettled.opened;
+                        throw new Error("the plain binding's unit fails");
+                      },
+                    ),
+                  );
+                })
+                .then(
+                  ({ receipt }) => ({
+                    receiptTotal: receipt.writes.total,
+                    receiptRecorded: receipt.recorded !== undefined,
+                  }),
+                  (error: unknown) => typedErrorOf(error),
+                )
+                .finally(() => {
+                  adoptionSettled.open();
+                });
+              recordedStatements = tracedStatementsMentioning(
+                connection.statements().slice(mark.at),
+                HAZARD_TABLES.recordedNodes,
+              );
+              await unit;
+              // An adopted callback that rejected rolls its caller back.
+              throw new Error("the caller rolls back");
+            }),
+          );
+          expect({
+            adopted,
+            recordedStatements,
+            unit: await unit,
+            live: await countRows(backend, "nodes", graph.id),
+            recorded: await countRows(backend, "recordedNodes", graph.id),
+          }).toEqual({
+            adopted: SAVEPOINT_OPEN_REFUSAL,
+            recordedStatements: [],
+            unit: "rejected",
+            live: 0,
+            recorded: 0,
+          });
+        });
+      });
+
+      // Forced at the isolation probe, the first statement of the preflight,
+      // which PostgreSQL sends through the ordinary adoption this gate
+      // decorates. libSQL refuses withEvolvedTransaction before any
+      // statement; better-sqlite3 sends its probe through no gated member.
+      it.runIf(POSTGRES_DRIVERS.includes(context.driver))(
+        "refuses another binding's unit while withEvolvedTransaction's preflight is running, and the evolution commits",
+        async () => {
+          await withTracedRoot(context, async (_connection, root) => {
+            const graph = buildGraph();
+            let startUnit: (() => void) | undefined;
+            const atPreflightStatement = () => {
+              const start = startUnit;
+              startUnit = undefined;
+              start?.();
+            };
+            const gated = gatedBackend(root, {
+              adoptions: true,
+              after: {
+                execute: atPreflightStatement,
+                executeRaw: atPreflightStatement,
+              },
+            });
+            const [plain] = await createAdapterStoreWithSchema(graph, root);
+            const [adopter] = await createAdapterStoreWithSchema(
+              graph,
+              gated.backend as AdapterBackend<unknown>,
+            );
+            const plan = await adopter.planEvolution(
+              defineGraphExtension({
+                nodes: {
+                  HzTag: { properties: { label: { type: "string" } } },
+                },
+              }),
+            );
+            if (plan.status !== "change") throw new Error("Expected a change.");
+            const statements = savepointStatements(root);
+            let unit: Promise<Refusal> = Promise.resolve("never started");
+            const evolved = await root.transactionWithNative(
+              async (_target, native) => {
+                const plainTx = plain.withTransaction(native);
+                startUnit = () => {
+                  unit = refusalOf(
+                    runRecordedTransactionSavepoint(
+                      ...savepointUnitEntry(plainTx),
+                      statements,
+                      "hazard_beside_evolution",
+                      () => Promise.resolve({ action: "release", value: 0 }),
+                    ),
+                  );
+                };
+                const outcome = await adopter.withEvolvedTransaction(
+                  native,
+                  plan,
+                  () => Promise.resolve("evolved"),
+                );
+                return {
+                  receiptVersion: outcome.receipt.schema.version,
+                  result: outcome.result,
+                };
+              },
+            );
+            expect({
+              unit: await unit,
+              evolved,
+              version: await activeSchemaVersion(root, graph.id),
+            }).toEqual({
+              unit: SIBLINGS_IN_FLIGHT_REFUSAL,
+              evolved: {
+                receiptVersion: plan.result.version,
+                result: "evolved",
+              },
+              version: plan.result.version,
+            });
+          });
+        },
+      );
 
       it("commits withRecordedTransaction adopted once another binding's unit has closed, with its row, recorded version and receipt", async () => {
         const graph = buildGraph();

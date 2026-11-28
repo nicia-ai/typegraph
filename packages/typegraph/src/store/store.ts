@@ -5231,72 +5231,78 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // Refused before the isolation check, the first statement, while
       // another call holds a savepoint unit open on the native transaction.
       admitAdoptedSession(opened);
-      const txOperation = enterOperation(opened);
-      const txBackend = txOperation.backend;
-      if (this.#captureEnabled) {
-        await assertRecordedCaptureTransactionIsolation(txBackend);
-        await lockSchemaVersionForStoreWrite(
-          {
-            graphId: this.graphId,
-            schemaVersion: this.#schemaMetadata.schemaVersion,
-          },
-          txOperation,
-        );
-      }
-      // A uniform `flush → RecordedFlushInstants` shape on both branches
-      // keeps the outcome-building path identical; the non-history branch has
-      // no recorded rows to close, so it flushes to an empty instant map.
-      // The capture surface decorates the session's holding; its flush is
-      // bound here to this operation.
-      const scope =
-        this.#captureEnabled ?
-          createRecordedTransactionScope(
+      // The binder's statements are the adoption's own call, running until
+      // the binder returns, so no unit opens beside them.
+      const txOperation = enterCall(enterOperation(opened));
+      try {
+        const txBackend = txOperation.backend;
+        if (this.#captureEnabled) {
+          await assertRecordedCaptureTransactionIsolation(txBackend);
+          await lockSchemaVersionForStoreWrite(
+            {
+              graphId: this.graphId,
+              schemaVersion: this.#schemaMetadata.schemaVersion,
+            },
             txOperation,
-            held,
-            this.#batchPointRead,
-            this.#sqlSchema(),
-            false,
-          )
-        : {
-            backend: held,
-            flush: (): Promise<RecordedFlushInstants> =>
-              Promise.resolve(EMPTY_RECORDED_FLUSH_INSTANTS),
-          };
-      if (this.#captureEnabled) {
-        // Through this operation, into the capture scope's lock memo, so
-        // the surface's writes find the graph lock already held.
-        await lockRecordedGraphWrite(
-          txBackend,
-          this.graphId,
-          recordedGraphLockMemoOf(txOperation),
-        );
+          );
+        }
+        // A uniform `flush → RecordedFlushInstants` shape on both branches
+        // keeps the outcome-building path identical; the non-history branch has
+        // no recorded rows to close, so it flushes to an empty instant map.
+        // The capture surface decorates the session's holding; its flush is
+        // bound here to this operation.
+        const scope =
+          this.#captureEnabled ?
+            createRecordedTransactionScope(
+              txOperation,
+              held,
+              this.#batchPointRead,
+              this.#sqlSchema(),
+              false,
+            )
+          : {
+              backend: held,
+              flush: (): Promise<RecordedFlushInstants> =>
+                Promise.resolve(EMPTY_RECORDED_FLUSH_INSTANTS),
+            };
+        if (this.#captureEnabled) {
+          // Through this operation, into the capture scope's lock memo, so
+          // the surface's writes find the graph lock already held.
+          await lockRecordedGraphWrite(
+            txBackend,
+            this.graphId,
+            recordedGraphLockMemoOf(txOperation),
+          );
+        }
+        // See the matching comment at the other engine-native receipt site
+        // (`runAttempt` above): the witness observes real per-member mutations
+        // on the adopted session, not write intents, so a delete of a missing
+        // row or a coalesced no-op upsert through this context leaves
+        // `receipt.recorded` undefined.
+        const mutationWitness =
+          this.#engineNativeHistory ? createMutationWitness() : undefined;
+        const writeTarget =
+          mutationWitness === undefined ?
+            scope.backend
+          : mutationWitness.wrap(scope.backend, opened);
+        if (mutationWitness !== undefined) {
+          // Same registration as the other engine-native receipt site: identity
+          // assertions bypass `wrap`'s overlay entirely, so the witness's sink
+          // needs its own binding to see one.
+          registerRecordedIdentityMutationWitness(opened, mutationWitness.sink);
+        }
+        const executionScope =
+          originalStore === undefined ? undefined : (
+            scopeBackendExecution(writeTarget, opened)
+          );
+        const contextBackend = executionScope?.backend ?? writeTarget;
+        return {
+          statements: contextBackend,
+          binding: { txBackend, scope, mutationWitness, executionScope },
+        };
+      } finally {
+        exitCall(txOperation);
       }
-      // See the matching comment at the other engine-native receipt site
-      // (`runAttempt` above): the witness observes real per-member mutations
-      // on the adopted session, not write intents, so a delete of a missing
-      // row or a coalesced no-op upsert through this context leaves
-      // `receipt.recorded` undefined.
-      const mutationWitness =
-        this.#engineNativeHistory ? createMutationWitness() : undefined;
-      const writeTarget =
-        mutationWitness === undefined ?
-          scope.backend
-        : mutationWitness.wrap(scope.backend, opened);
-      if (mutationWitness !== undefined) {
-        // Same registration as the other engine-native receipt site: identity
-        // assertions bypass `wrap`'s overlay entirely, so the witness's sink
-        // needs its own binding to see one.
-        registerRecordedIdentityMutationWitness(opened, mutationWitness.sink);
-      }
-      const executionScope =
-        originalStore === undefined ? undefined : (
-          scopeBackendExecution(writeTarget, opened)
-        );
-      const contextBackend = executionScope?.backend ?? writeTarget;
-      return {
-        statements: contextBackend,
-        binding: { txBackend, scope, mutationWitness, executionScope },
-      };
     });
     const receiptRecorder = createTransactionReceiptRecorder();
     const invoke = fn as (
@@ -5337,10 +5343,22 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // entity. Either way
       // `transactionOutcome` reads this store's instant out of the returned map
       // (undefined when nothing was captured or requested) into `receipt.recorded`.
-      const recordedByGraph =
-        mutationWitness?.mutated === true ?
-          await this.#engineRecordedFlushInstants(txBackend)
-        : await scope.flush();
+      //
+      // The flush is this adoption's own call on the native transaction:
+      // refused before its first statement while another call holds a
+      // savepoint unit open (its statements would be lost to that unit's
+      // rollback after the receipt reported them), and running until it has
+      // settled, so no unit opens beside it.
+      const flushCall = enterCall(enterOperation(session));
+      let recordedByGraph: RecordedFlushInstants;
+      try {
+        recordedByGraph =
+          mutationWitness?.mutated === true ?
+            await this.#engineRecordedFlushInstants(txBackend)
+          : await scope.flush();
+      } finally {
+        exitCall(flushCall);
+      }
       return transactionOutcome(
         result,
         receiptRecorder,
@@ -6482,21 +6500,29 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // The Store joins the caller's transaction here: the session for this
       // adoption, and the one operation the baseline check runs under. The
       // recorded transaction below receives that operation's handle.
-      const baselineOperation = enterOperation(
-        admitAdoptedSession(openTransactionSession(adopt(externalTx))),
+      // The fence and the baseline check are one call of the native
+      // transaction, running until they settle, so no unit opens beside them.
+      const baselineOperation = enterCall(
+        enterOperation(
+          admitAdoptedSession(openTransactionSession(adopt(externalTx))),
+        ),
       );
       const target = baselineOperation.backend;
-      await lockSchemaVersionForStoreWrite(
-        {
-          graphId: this.graphId,
-          schemaVersion: plan.baseline.version,
-        },
-        baselineOperation,
-      );
-      await assertEvolutionPlanBaseline(
-        plan,
-        await target.getActiveSchema(this.graphId),
-      );
+      try {
+        await lockSchemaVersionForStoreWrite(
+          {
+            graphId: this.graphId,
+            schemaVersion: plan.baseline.version,
+          },
+          baselineOperation,
+        );
+        await assertEvolutionPlanBaseline(
+          plan,
+          await target.getActiveSchema(this.graphId),
+        );
+      } finally {
+        exitCall(baselineOperation);
+      }
       const outcome = await candidate.#runAdoptedRecordedTransaction(
         target,
         externalTx,
@@ -6561,76 +6587,90 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     );
     // The probe runs before the schema-write adoption takes the fence, on an
     // ordinary adoption of its own: a binding of its own, with one operation.
-    await assertRecordedCaptureTransactionIsolation(
+    //
+    // Everything the adoption sends before its callback (the probe, the
+    // fence, the preflight, provisioning and the schema commit) is one call of
+    // the native transaction, running until the commit has settled: a unit
+    // another binding tries to open meanwhile is refused, so none can roll
+    // the schema write back after this adoption reported it.
+    const preflight = enterCall(
       enterOperation(
         admitAdoptedSession(openTransactionSession(ordinaryAdopt(externalTx))),
-      ).backend,
+      ),
     );
-    const adopted = await adopt(externalTx, this.graphId, { waitBudgetMs });
-    // The Store joins the caller's transaction as a schema writer here: the
-    // session for this adoption, and the one operation the baseline check,
-    // the preflight, provisioning and the commit run under. The recorded
-    // transaction below receives that operation's handle.
-    const adoptedOperation = enterOperation(
-      admitAdoptedSession(openTransactionSession(adopted.backend)),
-    );
-    const adoptedBackend = adoptedOperation.backend;
-    const active = adopted.activeSchema;
-    await assertEvolutionPlanBaseline(plan, active);
-    await this.#assertNoPendingRemovalFor(
-      payload.mergedGraph,
-      payload.baselineGraph,
-      adoptedBackend,
-    );
-    // Ordering — and the "ontology before identity" reasoning — is spelled
-    // once, at `composeSchemaCommitPreflight` in `../schema/manager`.
-    await composeSchemaCommitPreflight({
-      structural: (target) =>
-        assertEvolvedSchemaRequiredKindsEmpty(
-          target,
-          this.graphId,
-          requireDefined(payload.classification),
-        ),
-      edgeMatchIdentity: undefined,
-      tightening: requirements.schemaTightening,
-      identity:
-        requirements.identityAffectedKinds.length === 0 ?
-          undefined
-        : async (operation: Operation<SchemaCommitPreflightBackend>) => {
-            const storage = await inspectAdoptedIdentityStorage(
-              adoptedBackend,
-              this.#sqlSchema(),
-              {
-                graphId: this.graphId,
-                identityTableDdl: this.#baseBackend.identityTableDdl,
-              },
-            );
-            await candidate.identitySchemaPreflight(
-              operation,
-              storage.provisionInCommit,
-            );
-          },
-    })(adoptedOperation);
-    if (requirements.vectorSlots.length > 0) {
-      const provision = adoptedBackend.ensureVectorSlotContributions;
-      if (provision === undefined) {
-        throw new UnsupportedBackendCapabilityError(
-          "store.withEvolvedTransaction()",
-          "transactional vector provisioning",
-          { graphId: this.graphId },
+    const { adoptedBackend, committed } = await (async () => {
+      try {
+        await assertRecordedCaptureTransactionIsolation(preflight.backend);
+        const adopted = await adopt(externalTx, this.graphId, { waitBudgetMs });
+        // The Store joins the caller's transaction as a schema writer here: the
+        // session for this adoption, and the one operation the baseline check,
+        // the preflight, provisioning and the commit run under. The recorded
+        // transaction below receives that operation's handle.
+        const adoptedOperation = enterOperation(
+          admitAdoptedSession(openTransactionSession(adopted.backend)),
         );
+        const adoptedBackend = adoptedOperation.backend;
+        const active = adopted.activeSchema;
+        await assertEvolutionPlanBaseline(plan, active);
+        await this.#assertNoPendingRemovalFor(
+          payload.mergedGraph,
+          payload.baselineGraph,
+          adoptedBackend,
+        );
+        // Ordering — and the "ontology before identity" reasoning — is spelled
+        // once, at `composeSchemaCommitPreflight` in `../schema/manager`.
+        await composeSchemaCommitPreflight({
+          structural: (target) =>
+            assertEvolvedSchemaRequiredKindsEmpty(
+              target,
+              this.graphId,
+              requireDefined(payload.classification),
+            ),
+          edgeMatchIdentity: undefined,
+          tightening: requirements.schemaTightening,
+          identity:
+            requirements.identityAffectedKinds.length === 0 ?
+              undefined
+            : async (operation: Operation<SchemaCommitPreflightBackend>) => {
+                const storage = await inspectAdoptedIdentityStorage(
+                  adoptedBackend,
+                  this.#sqlSchema(),
+                  {
+                    graphId: this.graphId,
+                    identityTableDdl: this.#baseBackend.identityTableDdl,
+                  },
+                );
+                await candidate.identitySchemaPreflight(
+                  operation,
+                  storage.provisionInCommit,
+                );
+              },
+        })(adoptedOperation);
+        if (requirements.vectorSlots.length > 0) {
+          const provision = adoptedBackend.ensureVectorSlotContributions;
+          if (provision === undefined) {
+            throw new UnsupportedBackendCapabilityError(
+              "store.withEvolvedTransaction()",
+              "transactional vector provisioning",
+              { graphId: this.graphId },
+            );
+          }
+          await provision(requireDefined(payload.vectorSlots), {
+            onDrift: "throw",
+          });
+        }
+        const committed = await adoptedBackend.commitSchemaVersion({
+          graphId: this.graphId,
+          expected: { kind: "active", version: plan.baseline.version },
+          version: plan.result.version,
+          schemaHash: plan.result.hash,
+          schemaDoc: requireDefined(payload.schemaDocument),
+        });
+        return { adoptedBackend, committed };
+      } finally {
+        exitCall(preflight);
       }
-      await provision(requireDefined(payload.vectorSlots), {
-        onDrift: "throw",
-      });
-    }
-    const committed = await adoptedBackend.commitSchemaVersion({
-      graphId: this.graphId,
-      expected: { kind: "active", version: plan.baseline.version },
-      version: plan.result.version,
-      schemaHash: plan.result.hash,
-      schemaDoc: requireDefined(payload.schemaDocument),
-    });
+    })();
     const outcome = await candidate.#runAdoptedRecordedTransaction(
       adoptedBackend,
       externalTx,

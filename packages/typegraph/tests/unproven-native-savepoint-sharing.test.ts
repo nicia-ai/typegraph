@@ -31,7 +31,9 @@ import { tables } from "../src/backend/sqlite";
 import { TypeGraphError } from "../src/errors";
 import {
   enterOperation,
+  enterTransactionOperation,
   openTransactionSession,
+  operationEntrySession,
 } from "../src/store/operation-scope";
 import { runRecordedTransactionSavepoint } from "../src/store/recorded-capture";
 import { transactionBackend } from "../src/store/runtime-port";
@@ -100,6 +102,7 @@ it("a unit on a second session over a caller-begun better-sqlite3 adoption resto
   connection.exec("BEGIN");
   let unit = "never run";
   let inside = "never run";
+  let sharesState = false;
   const { receipt } = await store.withRecordedTransaction(
     connectionDb as never,
     async (tx: AdoptedTransaction) => {
@@ -108,6 +111,11 @@ it("a unit on a second session over a caller-begun better-sqlite3 adoption resto
       const sibling = enterOperation(
         openTransactionSession(transactionBackend(tx)),
       );
+      // One state: what a unit on the sibling restores is the registry the
+      // first session registered its receipt in, not only its call count.
+      sharesState =
+        operationEntrySession(sibling)?.native ===
+        operationEntrySession(enterTransactionOperation(tx))?.native;
       unit = await outcomeOf(
         runRecordedTransactionSavepoint(
           sibling,
@@ -126,11 +134,13 @@ it("a unit on a second session over a caller-begun better-sqlite3 adoption resto
   );
   connection.exec("COMMIT");
   expect({
+    sharesState,
     unit,
     inside,
     receiptTotal: receipt.writes.total,
     live: count(connection, "typegraph_nodes"),
   }).toEqual({
+    sharesState: true,
     unit: "Error: the sibling's unit fails",
     inside: "TRANSACTION_CALL_REFUSED:savepoint-open",
     receiptTotal: 1,
