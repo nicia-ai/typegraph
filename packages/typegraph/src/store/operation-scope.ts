@@ -84,6 +84,7 @@ import {
   TransactionCallRefusedError,
 } from "../errors";
 import {
+  assertNativeTransactionLive,
   type NativeTransactionCalls,
   type NativeTransactionState,
   resolveNativeTransactionState,
@@ -558,6 +559,7 @@ export function enterOperation(
       "A child operation must be entered on its parent's session.",
     );
   }
+  assertNativeTransactionLive(scope.native);
   const refusal = callRefusal(scope.native.calls, parent?.[OPERATION_ROOT]);
   if (refusal !== undefined) throw new TransactionCallRefusedError(refusal);
   // This module is the mint: an operation of a session is built here and
@@ -657,6 +659,7 @@ export function enterReadCall(
       "A child operation must be entered on its parent's session.",
     );
   }
+  assertNativeTransactionLive(scope.native);
   const calls = scope.native.calls;
   const refusal = callRefusal(calls, parent?.[OPERATION_ROOT]);
   if (refusal !== undefined) throw new TransactionCallRefusedError(refusal);
@@ -718,6 +721,7 @@ function callRefusal(
 export function admitAdoptedSession<Engine extends TransactionBackend>(
   session: TransactionSession<Engine>,
 ): TransactionSession<Engine> {
+  assertNativeTransactionLive(session.native);
   if (session.native.calls.unitDepth > 0) {
     throw new TransactionCallRefusedError("adopted-under-savepoint");
   }
@@ -737,6 +741,7 @@ export function admitAdoptedSession<Engine extends TransactionBackend>(
  */
 export function openOperationUnit(entry: OperationEntry): void {
   if (!(OPERATION_SESSION in entry)) return;
+  assertNativeTransactionLive(entry[OPERATION_SESSION].native);
   const calls = entry[OPERATION_SESSION].native.calls;
   const root = entry[OPERATION_ROOT];
   const refusal =

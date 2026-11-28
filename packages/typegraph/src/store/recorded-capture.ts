@@ -22,6 +22,7 @@ import {
   resolveSavepointGuard,
   runSessionSavepoint,
   type SavepointDecision,
+  SavepointRecoveryFailure,
 } from "../backend/session-savepoint";
 import {
   type DeleteEdgesBatchParams,
@@ -59,6 +60,7 @@ import {
   runInsertBatchReturning,
   runInsertNoReturn,
 } from "./insert-dispatch";
+import { doomNativeTransaction } from "./native-transaction-state";
 import {
   closeOperationUnit,
   enterOperation,
@@ -809,24 +811,31 @@ export async function runRecordedTransactionSavepoint<T>(
   // Refused before the savepoint statement: beside another root call still
   // running on the session, or inside another root call's unit.
   openOperationUnit(entry);
+  const native = operationEntrySession(entry)?.native;
   try {
-    return await withSavepointState(
-      operationEntrySession(entry)?.native,
-      (restoreState) =>
-        runSessionSavepoint(
-          {
-            executeControl: (statement) =>
-              executeStatement(
-                asCompiledStatementSql(portableSql.raw(statement)),
-              ),
-            enterDriverScope: resolveDriverSavepointScope(control),
-            guardSavepoint: resolveSavepointGuard(control),
-          },
-          savepoint,
-          fn,
-          restoreState,
-        ),
+    return await withSavepointState(native, (restoreState) =>
+      runSessionSavepoint(
+        {
+          executeControl: (statement) =>
+            executeStatement(
+              asCompiledStatementSql(portableSql.raw(statement)),
+            ),
+          enterDriverScope: resolveDriverSavepointScope(control),
+          guardSavepoint: resolveSavepointGuard(control),
+        },
+        savepoint,
+        fn,
+        restoreState,
+      ),
     );
+  } catch (error) {
+    // The savepoint could not be rolled back: statements of a call reported
+    // as failed may still be applied, so nothing TypeGraph wrote on this
+    // transaction may commit and no later call may run on it.
+    if (native !== undefined && error instanceof SavepointRecoveryFailure) {
+      doomNativeTransaction(native, error);
+    }
+    throw error;
   } finally {
     closeOperationUnit(entry);
   }

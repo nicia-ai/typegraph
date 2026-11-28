@@ -1029,100 +1029,8 @@ export function registerSetUpdateUnitIntegrationTests(
         await executeDdl(`DROP TRIGGER tg_unit_after`);
       }
     });
-
-    it("a port that rejects ROLLBACK TO SAVEPOINT leaves the refused update committable", async () => {
-      const store = await context.createStore(unitGraph);
-      const moved = await store.nodes.UnitAccount.create(
-        { email: "old@unit.example", plan: "free", bio: "giraffe" },
-        { id: "moved" },
-      );
-      const holder = await store.nodes.UnitAccount.create(
-        { email: "taken@unit.example", plan: "free", bio: "otter" },
-        { id: "holder" },
-      );
-      const raced = createStore(
-        unitGraph,
-        decorateTransactions(store.backend, (target) => {
-          const blind = probeBlindUntilPurge(target, "taken@unit.example");
-          const executeStatement = requireDefined(target.executeStatement);
-          return deriveBackend(blind, {
-            executeStatement: (statement) =>
-              JSON.stringify(statement).includes("ROLLBACK TO SAVEPOINT") ?
-                Promise.reject(new Error("rollback refused by the port"))
-              : executeStatement(statement),
-          });
-        }),
-      );
-
-      const committed = await settle(
-        raced.transaction(async (tx) => {
-          await settle(
-            tx.nodes.UnitAccount.updateWhere({
-              patch: { email: "taken@unit.example" },
-              where: (candidate) => candidate.id.eq(moved.id),
-            }),
-          );
-        }),
-      );
-
-      // The correct state, with the refused update undone.
-      const undone = {
-        rows: [
-          [holder.id, "taken@unit.example", "free", 1] as const,
-          [moved.id, "old@unit.example", "free", 1] as const,
-        ],
-        claims: {
-          "old@unit.example": moved.id,
-          "taken@unit.example": holder.id,
-        },
-        hits: {},
-      };
-      expectObservation({
-        lane,
-        observed: {
-          committed: committed === "resolved" ? "resolved" : "refused",
-          state: await observeState(
-            store,
-            ["old@unit.example", "taken@unit.example"],
-            [],
-          ),
-        },
-        correct: { committed: "refused", state: undone },
-        defects: [
-          {
-            label:
-              "a failed savepoint rollback leaves the transaction committable",
-            on: {
-              driver: ["better-sqlite3", "libsql", "pglite", "node-postgres"],
-            },
-            today: {
-              committed: "resolved",
-              state: {
-                rows: [
-                  [holder.id, "taken@unit.example", "free", 1],
-                  [moved.id, "taken@unit.example", "free", 2],
-                ],
-                claims: {
-                  "old@unit.example": undefined,
-                  "taken@unit.example": holder.id,
-                },
-                hits: {},
-              },
-            },
-          },
-          {
-            // postgres-js runs the unit inside its own driver savepoint scope,
-            // which rolls the unit's statements back when the scope throws;
-            // the transaction still commits after the failed recovery.
-            label:
-              "a failed savepoint rollback leaves the transaction committable",
-            on: { driver: ["postgres-js"] },
-            today: { committed: "resolved", state: undone },
-          },
-        ],
-      });
-    });
   });
+
   // Two transaction contexts adopted over one native transaction: a create
   // through the second while the first context's set update holds its unit
   // open would land inside that unit's savepoint, and its reported success
@@ -1251,5 +1159,108 @@ export function registerSetUpdateUnitIntegrationTests(
         },
       );
     }
+  });
+
+  // A unit whose savepoint cannot be rolled back has left statements of a
+  // call reported as failed applied. The savepoint owner dooms the native
+  // transaction: every later call on it, and the commit TypeGraph owns, raise
+  // TransactionDoomedError with the recovery failure as the cause, so a
+  // caller that caught the failure cannot commit what the unit left.
+  describe("a unit whose savepoint cannot be rolled back dooms its transaction", () => {
+    const UNIT_CALLS = ["updateWhere", "bulkHardDelete"] as const;
+
+    it.for(UNIT_CALLS)(
+      "%s: later calls and the commit raise TransactionDoomedError, and nothing of the unit commits",
+      async (unitCall) => {
+        const store = await context.createStore(unitGraph);
+        const moved = await store.nodes.UnitAccount.create(
+          { email: "old@unit.example", plan: "free", bio: "giraffe" },
+          { id: "moved" },
+        );
+        const holder = await store.nodes.UnitAccount.create(
+          { email: "taken@unit.example", plan: "free", bio: "otter" },
+          { id: "holder" },
+        );
+        const failing = createStore(
+          unitGraph,
+          decorateTransactions(store.backend, (target) => {
+            // The set update is refused after its statement (a key another
+            // writer took); the hard delete fails after its row delete.
+            const blind = probeBlindUntilPurge(target, "taken@unit.example");
+            const executeStatement = requireDefined(target.executeStatement);
+            const hardDeleteNodesBatch = requireDefined(
+              target.hardDeleteNodesBatch,
+            );
+            return deriveBackend(blind, {
+              executeStatement: (statement) =>
+                JSON.stringify(statement).includes("ROLLBACK TO SAVEPOINT") ?
+                  Promise.reject(new Error("rollback refused by the port"))
+                : executeStatement(statement),
+              hardDeleteNodesBatch: async (params) => {
+                await hardDeleteNodesBatch(params);
+                throw new Error("injected failure after the delete");
+              },
+            });
+          }),
+        );
+
+        let unitFailure: unknown;
+        let laterRead: unknown;
+        let laterWrite: unknown;
+        const committed = await settle(
+          failing.transaction(async (tx) => {
+            unitFailure = await settle(
+              unitCall === "updateWhere" ?
+                tx.nodes.UnitAccount.updateWhere({
+                  patch: { email: "taken@unit.example" },
+                  where: (candidate) => candidate.id.eq(moved.id),
+                })
+              : tx.nodes.UnitAccount.bulkHardDelete([moved.id]),
+            );
+            laterRead = await settle(tx.nodes.UnitAccount.getById(holder.id));
+            laterWrite = await settle(
+              tx.nodes.UnitAccount.create(
+                { email: "later@unit.example", plan: "free", bio: "otter" },
+                { id: "later" },
+              ),
+            );
+          }),
+        );
+
+        const doomedBy = (outcome: unknown) =>
+          outcome instanceof TypeGraphError &&
+          outcome.code === "TRANSACTION_DOOMED" &&
+          outcome.cause === unitFailure;
+        expect({
+          unitFailure:
+            unitFailure instanceof Error ? unitFailure.name : unitFailure,
+          laterRead: doomedBy(laterRead) ? "doomed" : laterRead,
+          laterWrite: doomedBy(laterWrite) ? "doomed" : laterWrite,
+          committed: doomedBy(committed) ? "doomed" : committed,
+          state: await observeState(
+            store,
+            ["old@unit.example", "taken@unit.example", "later@unit.example"],
+            [],
+          ),
+        }).toEqual({
+          unitFailure: "SavepointRecoveryFailure",
+          laterRead: "doomed",
+          laterWrite: "doomed",
+          committed: "doomed",
+          state: {
+            rows: [
+              [holder.id, "taken@unit.example", "free", 1],
+              [moved.id, "old@unit.example", "free", 1],
+            ],
+            claims: {
+              "old@unit.example": moved.id,
+              "taken@unit.example": holder.id,
+              "later@unit.example": undefined,
+            },
+            hits: {},
+          },
+        });
+      },
+    );
   });
 }

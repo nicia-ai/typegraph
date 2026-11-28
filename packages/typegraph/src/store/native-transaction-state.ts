@@ -36,10 +36,14 @@
  * by the refusals in `operation-scope.ts`), and the savepoint-local state a
  * unit restores (`savepoints`, `savepoint-state.ts`). A savepoint is a fact of
  * the native transaction: whichever binding issues it, its rollback removes
- * every binding's writes since it opened.
+ * every binding's writes since it opened. It also holds whether the
+ * transaction is doomed (`doom`): once a unit's savepoint could not be rolled
+ * back, no session of the transaction may run a call or commit through
+ * TypeGraph.
  */
 import { backendDerivationRoot } from "../backend/derive-backend";
 import { resolveNativeTransactionHandle } from "../backend/native-transaction-handle";
+import { TransactionDoomedError } from "../errors";
 import {
   createSavepointRegistry,
   type SavepointRegistry,
@@ -75,6 +79,20 @@ export interface NativeTransactionCalls {
   unitRoot: object | undefined;
 }
 
+/**
+ * Whether a native transaction can still commit what TypeGraph wrote on it.
+ * Written only by {@link doomNativeTransaction}; read by
+ * {@link assertNativeTransactionLive}.
+ */
+export interface NativeTransactionDoom {
+  /**
+   * What doomed the transaction, once something has: a TypeGraph-owned
+   * savepoint whose rollback failed, so statements of a call that was
+   * reported as failed may still be applied on the transaction.
+   */
+  failure: Readonly<{ cause: unknown }> | undefined;
+}
+
 /** State every session of one native transaction shares. */
 export type NativeTransactionState = Readonly<{
   [NATIVE_TRANSACTION_STATE]: true;
@@ -82,6 +100,8 @@ export type NativeTransactionState = Readonly<{
   calls: NativeTransactionCalls;
   /** The transaction's savepoint-local state (`savepoint-state.ts`). */
   savepoints: SavepointRegistry;
+  /** Whether the transaction is doomed, and by what. */
+  doom: NativeTransactionDoom;
 }>;
 
 function createNativeTransactionState(): NativeTransactionState {
@@ -89,7 +109,40 @@ function createNativeTransactionState(): NativeTransactionState {
     [NATIVE_TRANSACTION_STATE]: true,
     calls: { inFlight: 0, unitDepth: 0, unitRoot: undefined },
     savepoints: createSavepointRegistry(),
+    doom: { failure: undefined },
   };
+}
+
+/**
+ * Dooms the native transaction `native` belongs to, with `cause` as what
+ * doomed it: the recovery failure of a TypeGraph-owned savepoint unit
+ * (`runRecordedTransactionSavepoint`), after which the transaction may still
+ * hold statements of a call that was reported as failed. Every later call
+ * on the transaction, through any of its sessions, and every commit path
+ * TypeGraph owns then raise {@link TransactionDoomedError} with `cause`
+ * ({@link assertNativeTransactionLive}). The first cause is kept.
+ */
+export function doomNativeTransaction(
+  native: NativeTransactionState,
+  cause: unknown,
+): void {
+  native.doom.failure ??= { cause };
+}
+
+/**
+ * Raises {@link TransactionDoomedError}, with what doomed it as the cause,
+ * when the native transaction of `native` is doomed
+ * ({@link doomNativeTransaction}). Called where a call enters the
+ * transaction (`operation-scope.ts`) and on the commit path of a
+ * transaction TypeGraph owns, before its commit.
+ */
+export function assertNativeTransactionLive(
+  native: NativeTransactionState,
+): void {
+  const failure = native.doom.failure;
+  if (failure !== undefined) {
+    throw new TransactionDoomedError({ cause: failure.cause });
+  }
 }
 
 /**
