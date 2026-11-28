@@ -15,6 +15,13 @@
  * so it cannot take the shared integration suite's one backend factory; it
  * opens better-sqlite3, libSQL and PGlite itself, through each copy's own
  * adapter.
+ *
+ * The test reads the pinned commit from the local object store and never
+ * fetches it: provisioning runs before the runner starts
+ * (`scripts/previous-runtime-version.ts`, a CI step after install). A checkout
+ * without it fails every case under `CI`, where the suite must run, and is
+ * skipped elsewhere with the reason and the provisioning command in the suite
+ * title.
  */
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
@@ -36,6 +43,12 @@ import {
 } from "vitest";
 import { z } from "zod";
 
+import {
+  hasV1PortCommit,
+  repositoryRoot,
+  V1_PORT_COMMIT,
+  V1_PORT_PROVISION_COMMAND,
+} from "../scripts/previous-runtime-version";
 import type * as DdlModule from "../src/backend/drizzle/ddl";
 import type * as PostgresModule from "../src/backend/postgres";
 import type * as LibsqlModule from "../src/backend/sqlite/libsql";
@@ -45,12 +58,6 @@ import type * as CoreModule from "../src/core";
 import type * as ErrorsModule from "../src/errors";
 import type * as InterchangeModule from "../src/interchange";
 import type * as StoreModule from "../src/store";
-
-/**
- * The last commit of main whose Store runtime port is `store-runtime-v1`.
- * Pinned, so the other version stays the same code after this change lands.
- */
-const V1_PORT_COMMIT = "5d11f1c340c32ff9f2236e2162806b35318a362e";
 
 const PACKAGE_DIR = fileURLToPath(new URL("..", import.meta.url));
 const CURRENT_SRC = path.join(PACKAGE_DIR, "src");
@@ -97,32 +104,33 @@ async function loadCopy(sourceRoot: string): Promise<LibraryCopy> {
   };
 }
 
+const REPOSITORY_ROOT = repositoryRoot();
+const V1_PORT_COMMIT_PRESENT = hasV1PortCommit(REPOSITORY_ROOT);
+
+/**
+ * Why the suite does not run in this checkout, or `undefined` when it does.
+ * Under `CI` it always runs: a missing commit there fails it in `beforeAll`.
+ */
+const SKIP_REASON =
+  V1_PORT_COMMIT_PRESENT || process.env["CI"] !== undefined ?
+    undefined
+  : `skipped: commit ${V1_PORT_COMMIT} is not in this checkout; provision it with ${V1_PORT_PROVISION_COMMAND}`;
+
 /**
  * Extracts the package's `src` at {@link V1_PORT_COMMIT} into a temporary
  * directory whose `node_modules` is this package's, so the tree resolves the
- * same dependencies. A shallow checkout fetches the one commit first.
+ * same dependencies. Reads the local object store only.
  */
 function extractV1Source(directory: string): string {
-  const repositoryRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], {
-    cwd: PACKAGE_DIR,
-    encoding: "utf8",
-  }).trim();
-  try {
-    execFileSync("git", ["cat-file", "-e", `${V1_PORT_COMMIT}^{commit}`], {
-      cwd: repositoryRoot,
-      stdio: "ignore",
-    });
-  } catch {
-    execFileSync(
-      "git",
-      ["fetch", "--no-tags", "--depth=1", "origin", V1_PORT_COMMIT],
-      { cwd: repositoryRoot, stdio: "ignore" },
+  if (!V1_PORT_COMMIT_PRESENT) {
+    throw new Error(
+      `Commit ${V1_PORT_COMMIT} is not in this checkout, and this suite must run here. Provision it before the test runner starts: ${V1_PORT_PROVISION_COMMAND}.`,
     );
   }
   const archive = execFileSync(
     "git",
     ["archive", V1_PORT_COMMIT, "packages/typegraph/src"],
-    { cwd: repositoryRoot, maxBuffer: 256 * 1024 * 1024 },
+    { cwd: REPOSITORY_ROOT, maxBuffer: 256 * 1024 * 1024 },
   );
   execFileSync("tar", ["-x", "-C", directory], { input: archive });
   const packageDirectory = path.join(directory, "packages/typegraph");
@@ -361,142 +369,151 @@ let currentB: LibraryCopy;
 let v1A: LibraryCopy;
 let v1B: LibraryCopy;
 
-beforeAll(async () => {
-  scratchDirectory = mkdtempSync(path.join(tmpdir(), "typegraph-port-v1-"));
-  const v1Source = extractV1Source(scratchDirectory);
-  currentA = await loadCopy(CURRENT_SRC);
-  currentB = await loadCopy(CURRENT_SRC);
-  v1A = await loadCopy(v1Source);
-  v1B = await loadCopy(v1Source);
-}, 120_000);
+describe.skipIf(SKIP_REASON !== undefined)(
+  `the Store runtime port version${SKIP_REASON === undefined ? "" : ` (${SKIP_REASON})`}`,
+  () => {
+    beforeAll(async () => {
+      scratchDirectory = mkdtempSync(path.join(tmpdir(), "typegraph-port-v1-"));
+      const v1Source = extractV1Source(scratchDirectory);
+      currentA = await loadCopy(CURRENT_SRC);
+      currentB = await loadCopy(CURRENT_SRC);
+      v1A = await loadCopy(v1Source);
+      v1B = await loadCopy(v1Source);
+    }, 120_000);
 
-afterAll(() => {
-  rmSync(scratchDirectory, { recursive: true, force: true });
-});
-
-describe("the Store runtime port version", () => {
-  it("loads four distinct copies of the library", () => {
-    const importers = new Set(
-      [currentA, currentB, v1A, v1B].map(
-        (copy) => copy.interchange.importGraph,
-      ),
-    );
-    expect(importers.size).toBe(4);
-  });
-
-  describe.each(ENGINES)("on $name", (engine) => {
-    describe.each([
-      { identity: false, label: "identity disabled" },
-      { identity: true, label: "identity enabled" },
-    ])("$label", ({ identity }) => {
-      const suffix = `${engine.name.replaceAll(/\W/g, "_")}_${identity ? "identity" : "plain"}`;
-
-      it("refuses an importer of this version into a v1 Store before any statement", async () => {
-        const { store, record } = await openHistoryStore(
-          engine,
-          v1A,
-          `port_version_new_into_v1_${suffix}`,
-          identity,
-        );
-        const calls = record();
-
-        const refusal: unknown = await currentA.interchange
-          .importGraph(store, importPayload(currentA, identity), IMPORT_OPTIONS)
-          .then(
-            () => "imported" as const,
-            (error: unknown) => error,
-          );
-
-        // The import boundary refuses a target whose port it cannot read
-        // with its own typed error; the port's refusal is the cause.
-        expect(refusal).toBeInstanceOf(currentA.errors.ConfigurationError);
-        expect(refusal).toMatchObject({
-          details: { target: "unregistered-ingestion-target" },
-        });
-        expect(refusal instanceof Error ? refusal.cause : refusal).toEqual(
-          new TypeError(INCOMPATIBLE_STORE),
-        );
-        expect(calls).toEqual([]);
-        expect(await storedPersonIds(store)).toEqual([]);
-      });
-
-      it("refuses a v1 export stream over a Store of this version before any statement", async () => {
-        const { store, record } = await openHistoryStore(
-          engine,
-          currentA,
-          `port_version_v1_export_new_${suffix}`,
-          identity,
-        );
-        await seed(currentA, store, identity);
-        const calls = record();
-
-        await expect(exportChunks(v1A, store)).rejects.toThrow(
-          new TypeError(INCOMPATIBLE_STORE),
-        );
-        expect(calls).toEqual([]);
-        expect(await storedPersonIds(store)).toEqual(["a", "b"]);
-      });
-
-      for (const [versionLabel, storeCopy, otherCopy] of [
-        ["this version", () => currentA, () => currentB],
-        ["v1", () => v1A, () => v1B],
-      ] as const) {
-        it(`imports across two copies of ${versionLabel}`, async () => {
-          const { store } = await openHistoryStore(
-            engine,
-            storeCopy(),
-            `port_version_import_${versionLabel.replaceAll(" ", "_")}_${suffix}`,
-            identity,
-          );
-
-          const result = await otherCopy().interchange.importGraph(
-            store,
-            importPayload(otherCopy(), identity),
-            IMPORT_OPTIONS,
-          );
-
-          expect(result.errors).toEqual([]);
-          expect(result.nodes.created).toBe(2);
-          expect(result.identity).toEqual({
-            created: identity ? 1 : 0,
-            skipped: 0,
-          });
-          expect(await storedPersonIds(store)).toEqual(["a", "b"]);
-          const classMembers =
-            identity ?
-              await store.identity.membersOf({ kind: "Person", id: "a" })
-            : [];
-          expect(classMembers.map((member) => member.id).toSorted()).toEqual(
-            identity ? ["a", "b"] : [],
-          );
-        });
-
-        it(`streams an export across two copies of ${versionLabel}`, async () => {
-          const { store } = await openHistoryStore(
-            engine,
-            storeCopy(),
-            `port_version_export_${versionLabel.replaceAll(" ", "_")}_${suffix}`,
-            identity,
-          );
-          await seed(storeCopy(), store, identity);
-
-          const chunks = await exportChunks(otherCopy(), store);
-
-          const exportedIds = chunks
-            .flatMap((chunk) => (chunk.type === "nodes" ? chunk.nodes : []))
-            .map((node) => node.id)
-            .toSorted();
-          expect(exportedIds).toEqual(["a", "b"]);
-          const assertionIds = chunks
-            .flatMap((chunk) =>
-              chunk.type === "identity" ? chunk.assertions : [],
-            )
-            .map((assertion) => assertion.id);
-          expect(assertionIds).toEqual(
-            identity ? ["assertion-cross-copy"] : [],
-          );
-        });
+    afterAll(() => {
+      if (scratchDirectory !== "") {
+        rmSync(scratchDirectory, { recursive: true, force: true });
       }
     });
-  });
-});
+
+    it("loads four distinct copies of the library", () => {
+      const importers = new Set(
+        [currentA, currentB, v1A, v1B].map(
+          (copy) => copy.interchange.importGraph,
+        ),
+      );
+      expect(importers.size).toBe(4);
+    });
+
+    describe.each(ENGINES)("on $name", (engine) => {
+      describe.each([
+        { identity: false, label: "identity disabled" },
+        { identity: true, label: "identity enabled" },
+      ])("$label", ({ identity }) => {
+        const suffix = `${engine.name.replaceAll(/\W/g, "_")}_${identity ? "identity" : "plain"}`;
+
+        it("refuses an importer of this version into a v1 Store before any statement", async () => {
+          const { store, record } = await openHistoryStore(
+            engine,
+            v1A,
+            `port_version_new_into_v1_${suffix}`,
+            identity,
+          );
+          const calls = record();
+
+          const refusal: unknown = await currentA.interchange
+            .importGraph(
+              store,
+              importPayload(currentA, identity),
+              IMPORT_OPTIONS,
+            )
+            .then(
+              () => "imported" as const,
+              (error: unknown) => error,
+            );
+
+          // The import boundary refuses a target whose port it cannot read
+          // with its own typed error; the port's refusal is the cause.
+          expect(refusal).toBeInstanceOf(currentA.errors.ConfigurationError);
+          expect(refusal).toMatchObject({
+            details: { target: "unregistered-ingestion-target" },
+          });
+          expect(refusal instanceof Error ? refusal.cause : refusal).toEqual(
+            new TypeError(INCOMPATIBLE_STORE),
+          );
+          expect(calls).toEqual([]);
+          expect(await storedPersonIds(store)).toEqual([]);
+        });
+
+        it("refuses a v1 export stream over a Store of this version before any statement", async () => {
+          const { store, record } = await openHistoryStore(
+            engine,
+            currentA,
+            `port_version_v1_export_new_${suffix}`,
+            identity,
+          );
+          await seed(currentA, store, identity);
+          const calls = record();
+
+          await expect(exportChunks(v1A, store)).rejects.toThrow(
+            new TypeError(INCOMPATIBLE_STORE),
+          );
+          expect(calls).toEqual([]);
+          expect(await storedPersonIds(store)).toEqual(["a", "b"]);
+        });
+
+        for (const [versionLabel, storeCopy, otherCopy] of [
+          ["this version", () => currentA, () => currentB],
+          ["v1", () => v1A, () => v1B],
+        ] as const) {
+          it(`imports across two copies of ${versionLabel}`, async () => {
+            const { store } = await openHistoryStore(
+              engine,
+              storeCopy(),
+              `port_version_import_${versionLabel.replaceAll(" ", "_")}_${suffix}`,
+              identity,
+            );
+
+            const result = await otherCopy().interchange.importGraph(
+              store,
+              importPayload(otherCopy(), identity),
+              IMPORT_OPTIONS,
+            );
+
+            expect(result.errors).toEqual([]);
+            expect(result.nodes.created).toBe(2);
+            expect(result.identity).toEqual({
+              created: identity ? 1 : 0,
+              skipped: 0,
+            });
+            expect(await storedPersonIds(store)).toEqual(["a", "b"]);
+            const classMembers =
+              identity ?
+                await store.identity.membersOf({ kind: "Person", id: "a" })
+              : [];
+            expect(classMembers.map((member) => member.id).toSorted()).toEqual(
+              identity ? ["a", "b"] : [],
+            );
+          });
+
+          it(`streams an export across two copies of ${versionLabel}`, async () => {
+            const { store } = await openHistoryStore(
+              engine,
+              storeCopy(),
+              `port_version_export_${versionLabel.replaceAll(" ", "_")}_${suffix}`,
+              identity,
+            );
+            await seed(storeCopy(), store, identity);
+
+            const chunks = await exportChunks(otherCopy(), store);
+
+            const exportedIds = chunks
+              .flatMap((chunk) => (chunk.type === "nodes" ? chunk.nodes : []))
+              .map((node) => node.id)
+              .toSorted();
+            expect(exportedIds).toEqual(["a", "b"]);
+            const assertionIds = chunks
+              .flatMap((chunk) =>
+                chunk.type === "identity" ? chunk.assertions : [],
+              )
+              .map((assertion) => assertion.id);
+            expect(assertionIds).toEqual(
+              identity ? ["assertion-cross-copy"] : [],
+            );
+          });
+        }
+      });
+    });
+  },
+);
