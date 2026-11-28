@@ -26,7 +26,15 @@ import { describe, expect, it } from "vitest";
 
 const BACKEND_ROOT = path.resolve(import.meta.dirname, "../src/backend");
 
-type Site = Readonly<{ count: number; reason: string }>;
+type Site = Readonly<{
+  count: number;
+  reason: string;
+  /**
+   * The owner every occurrence must sit inside: a function of that name, or
+   * a call to it. Unset for a site that is exempt rather than routed.
+   */
+  routedBy?: string;
+}>;
 
 const OWNER =
   "the unit owner's own opener: a BEGIN on a database, and on a transaction handle inside runRootSavepointUnit";
@@ -40,11 +48,13 @@ const SAVEPOINT_SITES: Readonly<Record<string, Site>> = {
   "drizzle/postgres.ts#db.transaction": {
     count: 2,
     reason: `openPostgresEngineTransaction, ${OWNER}`,
+    routedBy: "openPostgresEngineTransaction",
   },
   "drizzle/sqlite.ts#db.transaction": {
     count: 2,
     reason:
       "the Drizzle-framed transaction openers, each inside runSqliteEngineTransaction(db, ...), which opens it through runRootSavepointUnit on a transaction object",
+    routedBy: "runSqliteEngineTransaction",
   },
   "drizzle/sqlite.ts#storage.transaction": {
     count: 1,
@@ -122,9 +132,35 @@ function isTextLiteral(node: ts.Node): node is ts.LiteralLikeNode {
   );
 }
 
-/** Every site under `src/backend`, counted by its {@link SAVEPOINT_SITES} key. */
-function scanSites(): Readonly<Record<string, number>> {
+/** Whether `node` sits inside a function named `owner` or a call to it. */
+function isInsideOwner(node: ts.Node, owner: string): boolean {
+  let current: ts.Node = node;
+  while (!ts.isSourceFile(current)) {
+    current = current.parent;
+    if (ts.isFunctionDeclaration(current) && current.name?.text === owner) {
+      return true;
+    }
+    if (
+      ts.isCallExpression(current) &&
+      ts.isIdentifier(current.expression) &&
+      current.expression.text === owner
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Every site under `src/backend`, counted by its {@link SAVEPOINT_SITES} key,
+ * and each occurrence of a routed site that is not inside its owner.
+ */
+function scanSites(): Readonly<{
+  counts: Readonly<Record<string, number>>;
+  unrouted: readonly string[];
+}> {
   const counts: Record<string, number> = {};
+  const unrouted: string[] = [];
   for (const file of sourceFiles(BACKEND_ROOT)) {
     const relative = path
       .relative(BACKEND_ROOT, file)
@@ -145,6 +181,13 @@ function scanSites(): Readonly<Record<string, number>> {
       ) {
         const key = `${relative}#${node.expression.expression.getText(source)}.${node.expression.name.text}`;
         counts[key] = (counts[key] ?? 0) + 1;
+        const owner = SAVEPOINT_SITES[key]?.routedBy;
+        if (owner !== undefined && !isInsideOwner(node, owner)) {
+          const { line } = source.getLineAndCharacterOfPosition(
+            node.getStart(),
+          );
+          unrouted.push(`${relative}:${String(line + 1)} outside ${owner}`);
+        }
       }
       if (isTextLiteral(node)) {
         const control = SAVEPOINT_CONTROL.exec(node.text);
@@ -157,7 +200,7 @@ function scanSites(): Readonly<Record<string, number>> {
     };
     visit(source);
   }
-  return counts;
+  return { counts, unrouted };
 }
 
 function requireMatch(group: string | undefined): string {
@@ -167,10 +210,14 @@ function requireMatch(group: string | undefined): string {
 
 describe("transactions and savepoints the backend layer opens", () => {
   it("lists every opener under src/backend with its reason, and only those", () => {
-    expect(scanSites()).toEqual(
+    expect(scanSites().counts).toEqual(
       Object.fromEntries(
         Object.entries(SAVEPOINT_SITES).map(([key, site]) => [key, site.count]),
       ),
     );
+  });
+
+  it("opens every routed site inside its owner", () => {
+    expect(scanSites().unrouted).toEqual([]);
   });
 });
