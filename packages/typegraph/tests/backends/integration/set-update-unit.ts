@@ -100,7 +100,7 @@ function emailClaimTarget(email: string) {
 }
 
 /** The node id holding the live claim of `email`, read off the sidecar. */
-export async function emailClaimOwner(
+async function emailClaimOwner(
   backend: Pick<GraphBackend, "checkUnique">,
   email: string,
 ): Promise<string | undefined> {
