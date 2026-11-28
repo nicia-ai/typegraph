@@ -354,20 +354,25 @@ export function validateHybridFusionOptions(
 export function snapshotHybridFusionOptions(
   options: HybridFusionOptions,
 ): HybridFusionOptions {
+  // Each option is read once: a getter may return another value when read
+  // again.
   const { method, k, weights } = options;
   const weightsSnapshot =
-    weights === undefined ? undefined : (
-      {
-        ...(weights.vector === undefined ? {} : { vector: weights.vector }),
-        ...(weights.fulltext === undefined ?
-          {}
-        : { fulltext: weights.fulltext }),
-      }
-    );
+    weights === undefined ? undefined : snapshotFusionWeights(weights);
   return {
     ...(method === undefined ? {} : { method }),
     ...(k === undefined ? {} : { k }),
     ...(weightsSnapshot === undefined ? {} : { weights: weightsSnapshot }),
+  };
+}
+
+function snapshotFusionWeights(
+  weights: NonNullable<HybridFusionOptions["weights"]>,
+): NonNullable<HybridFusionOptions["weights"]> {
+  const { vector, fulltext } = weights;
+  return {
+    ...(vector === undefined ? {} : { vector }),
+    ...(fulltext === undefined ? {} : { fulltext }),
   };
 }
 
