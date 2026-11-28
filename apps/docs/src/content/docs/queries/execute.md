@@ -308,7 +308,8 @@ search where the engine takes an order (pgvector, every exact scan), so a cut in
 the same rows on every execution, on every backend and through both APIs.
 
 A page whose rows do not advance past the cursor it was asked with (its last row forward, or its
-first row backward, is the row the cursor positions) is refused with a `CompilerInvariantError`
+first row backward, is the row the cursor positions, whichever direction the cursor was issued
+for) is refused with a `CompilerInvariantError`
 instead of being returned, so following cursors can never repeat a page forever and `stream()`
 always ends. A correct keyset never produces such a page; the refusal reports the defect.
 

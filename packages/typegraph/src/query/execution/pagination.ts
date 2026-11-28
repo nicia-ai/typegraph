@@ -32,6 +32,7 @@ import { requireCursorField } from "../cursor";
 import {
   buildCursorFromRow,
   type CursorData,
+  cursorsPositionSameRow,
   type CursorTextBinding,
   decodeCursor,
   type KeysetKey,
@@ -539,8 +540,9 @@ export function buildPaginatedResult<
  *
  * The one owner of a page's cursors, and so of the guarantee that paging
  * advances: a page read past `cursor` whose furthest row (the last row
- * forward, the first backward) encodes to `cursor` itself returned the
- * cursor's own row again, and following its cursor would read the same page
+ * forward, the first backward) positions the row `cursor` positions
+ * (`cursorsPositionSameRow`, whichever direction either was issued for)
+ * returned the cursor's own row again, and following its cursor would read the same page
  * forever (`stream()` would never end). That page is refused with a
  * `CompilerInvariantError` rather than returned.
  */
@@ -559,7 +561,14 @@ export function buildPaginatedResultFromRows<R, Row>(
   const nextCursor =
     lastRow === undefined ? undefined : buildCursor(lastRow, "f");
   const advancedTo = isBackward ? previousCursor : nextCursor;
-  if (cursor !== undefined && advancedTo === cursor)
+  // Compared by position, not text: a cursor issued for the other direction
+  // (a prevCursor passed as `after`) positions the same row under another
+  // direction tag.
+  if (
+    cursor !== undefined &&
+    advancedTo !== undefined &&
+    cursorsPositionSameRow(advancedTo, cursor)
+  )
     throw new CompilerInvariantError(
       "A cursor page did not advance: its furthest row is the row the cursor positions, so following its cursor would repeat the page forever",
       { phase: "keyset-pagination", direction: isBackward ? "b" : "f" },

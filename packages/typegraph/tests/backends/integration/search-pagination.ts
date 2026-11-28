@@ -1672,13 +1672,24 @@ export function registerSearchPaginationIntegrationTests(
       ];
       const outcomes = [];
       for (const [kind, query] of queries) {
-        for (const direction of ["forward", "backward"] as const) {
+        // `own`: the cursor a page in the same direction issued. `crossed`:
+        // the cursor the opposite direction issued for the same row (a
+        // backward page's prevCursor passed as `after`, a forward page's
+        // nextCursor as `before`), which carries the other direction tag
+        // but positions the same row.
+        for (const [direction, source] of [
+          ["forward", "own"],
+          ["backward", "own"],
+          ["forward", "crossed"],
+          ["backward", "crossed"],
+        ] as const) {
           replaying = false;
+          const issuedForward =
+            (direction === "forward") === (source === "own");
           const first = await query().paginate(
-            direction === "forward" ? { first: 1 } : { last: 1 },
+            issuedForward ? { first: 1 } : { last: 1 },
           );
-          const cursor =
-            direction === "forward" ? first.nextCursor : first.prevCursor;
+          const cursor = issuedForward ? first.nextCursor : first.prevCursor;
           replaying = true;
           const options =
             direction === "forward" ?
@@ -1687,6 +1698,7 @@ export function registerSearchPaginationIntegrationTests(
           outcomes.push({
             kind,
             direction,
+            source,
             paginate: await query()
               .paginate(options)
               .then(() => "page", invariantRefusal),
@@ -1713,18 +1725,15 @@ export function registerSearchPaginationIntegrationTests(
       }
       expect(outcomes).toEqual(
         queries.flatMap(([kind]) => [
-          {
-            kind,
-            direction: "forward",
-            paginate: "CompilerInvariantError",
-            page: "CompilerInvariantError",
-          },
-          {
-            kind,
-            direction: "backward",
-            paginate: "CompilerInvariantError",
-            page: "CompilerInvariantError",
-          },
+          ...(["own", "crossed"] as const).flatMap((source) =>
+            (["forward", "backward"] as const).map((direction) => ({
+              kind,
+              direction,
+              source,
+              paginate: "CompilerInvariantError",
+              page: "CompilerInvariantError",
+            })),
+          ),
           { kind, stream: "CompilerInvariantError", streamed: ["r1"] },
         ]),
       );

@@ -189,6 +189,24 @@ export function decodeCursor(cursor: string): CursorData {
   }
 }
 
+/**
+ * Whether two cursors position the same row: the same columns, values and
+ * search, whatever direction each was issued for. A page's `nextCursor` and
+ * `prevCursor` for one row differ only in their direction tag, and either can
+ * be passed as `after` or `before`, so the encoded text alone does not
+ * identify the position. Both cursors must decode.
+ */
+export function cursorsPositionSameRow(left: string, right: string): boolean {
+  return (
+    cursorPositionText(decodeCursor(left)) ===
+    cursorPositionText(decodeCursor(right))
+  );
+}
+
+function cursorPositionText(data: CursorData): string {
+  return JSON.stringify([data.cols, data.vals, data.s ?? ""]);
+}
+
 // ============================================================
 // Cursor Building
 // ============================================================
