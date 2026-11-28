@@ -25,10 +25,12 @@
  *   THAT handle. Adopting a unit's own savepoint handle, inside the unit, is
  *   the unit composing on its own handle and is not refused.
  * - **Every other callable member** is refused while a unit is open on the
- *   handle. It may open a unit of its own (a transaction opener, a schema
- *   write, extension DDL under a fence), which `runRootSavepointUnit`
- *   admits again when it does, so it is not held in flight itself: its own
- *   unit would otherwise be refused beside it.
+ *   handle or a read is in flight there, at its entry: it may open a unit
+ *   after statements of its own (a schema commit reads its preflight first),
+ *   and is refused before any of them. A unit it opens
+ *   (`runRootSavepointUnit`) is admitted again when it opens, so the member
+ *   is not held in flight itself: its own unit would otherwise be refused
+ *   beside it.
  * - **Not a call**: a value, a synchronous derivation that issues no
  *   statement, and `close` ({@link UNADMITTED_MEMBER_REASONS}).
  *

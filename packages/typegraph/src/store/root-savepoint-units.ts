@@ -81,17 +81,25 @@ export function rootStatementRefusal(
 }
 
 /**
- * Runs `call`, one member of an engine built over `handle`, as a call of the
- * handle's native transaction: rejected with
- * {@link rootStatementRefusal}'s refusal, before `call` runs, while another
- * call's unit is open on the handle. A member that opens a unit of its own
- * is admitted again by {@link runRootSavepointUnit} when it does.
+ * Runs `call`, one member of an engine built over `handle` that is not a
+ * read, as a call of the handle's native transaction: rejected, before
+ * `call` runs, while another call's unit is open on the handle
+ * (`"savepoint-open"`) or a read is in flight there
+ * (`"siblings-in-flight"`), as {@link runRootSavepointUnit} refuses a unit.
+ * Such a member may open a unit after statements of its own (a schema
+ * commit reads its preflight first), so it is refused at its entry, before
+ * any of them, rather than at its savepoint. A member that opens a unit is
+ * admitted again by {@link runRootSavepointUnit} when it does.
  */
 export function admitRootCall<T>(
   handle: NativeHandle,
   call: () => Promise<T>,
 ): Promise<T> {
-  const refusal = rootStatementRefusal(handle);
+  const refusal = engineSavepointRefusal(
+    resolveNativeTransactionStateOfHandle(handle),
+    handle,
+    true,
+  );
   return refusal === undefined ? call() : Promise.reject(refusal);
 }
 

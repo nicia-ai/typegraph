@@ -1032,7 +1032,7 @@ same transaction handle is refused before it issues any statement, with
 backend, not only Store calls: DDL (`executeDdl`, `ensureExtension`, the
 `ensure*` provisioning members), statistics, template instantiation, schema
 adoption and the catalog probes. A read on the handle is a call until its
-promise settles, and a call that would open a savepoint while one is still
+promise settles, and any call other than a read started while one is still
 running is refused with `details.reason: "siblings-in-flight"`. Await each
 call before starting the next, rather than running them under `Promise.all`. Statements the application
 issues on `tx` itself are not refused; one issued while a TypeGraph call's

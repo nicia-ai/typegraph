@@ -44,6 +44,7 @@ import type { AdapterBackend } from "../../../src/backend/types";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
+import { expectObservation } from "../../helpers/known-defect";
 import {
   prefixedTableNames,
   type TracedConnection,
@@ -395,6 +396,16 @@ function argumentsOf(path: string, fixture: RootMemberFixture) {
   )(fixture);
 }
 
+/** A read of a seeded node: one statement, and the one the in-flight cases hold. */
+function readOf(
+  overCaller: AdapterBackend<unknown>,
+  fixture: RootMemberFixture,
+): Promise<Invocation> {
+  return invocationOf(() =>
+    invokeMember(overCaller, "getNode", argumentsOf("getNode", fixture)),
+  );
+}
+
 /** A rows query of literal SQL text. */
 function rowsOf(text: string) {
   return asCompiledRowsSql(sql.raw(text));
@@ -657,6 +668,54 @@ export function registerTransactionRootAdmissionTests(
         expect(observed).toEqual(expected);
       });
 
+      it("refuses every call that starts while a read is in flight, before any statement", async () => {
+        const lane = await openLane();
+        const observed: Record<string, unknown> = {};
+        const expected: Record<string, unknown> = {};
+        try {
+          const readAlone = await inCallerTransaction(
+            lane,
+            async (overCaller, fixture) => {
+              lane.connection.reset();
+              await readOf(overCaller, fixture);
+              return lane.connection.statements().length;
+            },
+          );
+          for (const call of CALL_PATHS.filter(
+            (entry) => entry.kind === "call",
+          )) {
+            await inCallerTransaction(lane, async (overCaller, fixture) => {
+              if (!memberPathsOf(overCaller).includes(call.path)) return;
+              const args = argumentsOf(call.path, fixture);
+              lane.connection.reset();
+              const read = readOf(overCaller, fixture);
+              // Started in the same turn, while the read has not settled.
+              const invocation = invocationOf(() =>
+                invokeMember(overCaller, call.path, args),
+              );
+              const [settledRead, settledCall] = await Promise.all([
+                read,
+                invocation,
+              ]);
+              observed[call.path] = {
+                call: settledCall.outcome,
+                read: settledRead.outcome,
+                statementsBeyondTheRead:
+                  lane.connection.statements().length - readAlone,
+              };
+              expected[call.path] = {
+                call: SIBLINGS_IN_FLIGHT_REFUSAL,
+                read: { fulfilled: true },
+                statementsBeyondTheRead: 0,
+              };
+            });
+          }
+        } finally {
+          await lane.connection.close();
+        }
+        expect(observed).toEqual(expected);
+      });
+
       it("issues the same statements for each member called on its own", async () => {
         // A fixed graph id: the relation names a vector slot derives hash it.
         const lane = await openLane("transaction_root_admission_golden");
@@ -791,6 +850,116 @@ export function registerTransactionRootAdmissionTests(
           await lane.connection.close();
         }
       });
+
+      // A member that is not a read is admitted at its entry, and is not in
+      // flight afterwards: a unit another call opens while it runs is not
+      // refused, and the member's next statement on the handle is refused
+      // instead. Template instantiation started in the same turn as a unit.
+      it("a template instantiation a unit opens beside commits only what it reported", async () => {
+        const lane = await openLane();
+        try {
+          const instanceId = `${lane.graph.id}_beside`;
+          const fixture = lane.fixtureOf(undefined);
+          const templateId = `ra_template_beside_${lane.graph.id}`;
+          await requireDefined(lane.root.registerGraphTemplate)({
+            templateId,
+            schemaHash: fixture.schemaHash,
+            schemaDoc: fixture.schemaDoc,
+          });
+          let outcomes: Readonly<{ instantiation: Refusal; unit: Refusal }> = {
+            instantiation: "never called",
+            unit: "never called",
+          };
+          await lane.root.transactionWithNative(async (_target, native) => {
+            const overCaller = overCallerTransaction(native);
+            const instantiation = refusalOf(
+              requireDefined(overCaller.instantiateGraphTemplate)({
+                templateId,
+                templateSchemaHash: fixture.schemaHash,
+                graphId: instanceId,
+                schemaHash: fixture.schemaHash,
+              }),
+            );
+            const unit = refusalOf(
+              overCaller.transaction(() => Promise.resolve()),
+            );
+            outcomes = {
+              instantiation: await instantiation,
+              unit: await unit,
+            };
+          });
+          const instance = await lane.root.getActiveSchema(instanceId);
+          expectObservation({
+            lane: { driver: context.driver },
+            observed: {
+              ...outcomes,
+              instanceAfterCommit: instance !== undefined,
+            },
+            correct: {
+              instantiation: { fulfilled: true },
+              unit: { fulfilled: true },
+              instanceAfterCommit: true,
+            },
+            defects: [
+              {
+                label: "root call refused part way (libSQL)",
+                on: { driver: ["libsql"] },
+                // The instantiation's later statement is refused by the
+                // statement queue once the unit has opened, after its schema
+                // row was written: the call rejects and the caller's commit
+                // keeps the instance it reported as failed.
+                today: {
+                  instantiation: SAVEPOINT_OPEN_REFUSAL,
+                  unit: { fulfilled: true },
+                  instanceAfterCommit: true,
+                },
+              },
+            ],
+          });
+        } finally {
+          await lane.connection.close();
+        }
+      });
+
+      it.runIf(context.driver === "libsql")(
+        "commits a Store write over a libSQL transaction built without an execution profile",
+        async () => {
+          const lane = await openLane();
+          try {
+            let create: Refusal = "never called";
+            await lane.root.transactionWithNative(async (_target, native) => {
+              const store = createAdapterStore(
+                lane.graph,
+                createSqliteBackend(native as never, {
+                  tables: createSqliteTables(TABLE_NAMES),
+                }),
+              );
+              create = await refusalOf(
+                store.nodes.RaTeam.create({ name: "bare" }, { id: "bare" }),
+              );
+            });
+            expectObservation<Readonly<{ create: Refusal }>>({
+              lane: { driver: context.driver },
+              observed: { create },
+              correct: { create: { fulfilled: true } },
+              defects: [
+                {
+                  label: "bare libSQL transaction backend frames with BEGIN",
+                  on: { driver: ["libsql"] },
+                  // Without `executionProfile: { transactionMode: "drizzle" }`
+                  // the execution detector selects raw-SQL framing, and the
+                  // write's BEGIN fails inside the caller's transaction.
+                  today: {
+                    create: "Error: Failed query: BEGIN IMMEDIATE\nparams: ",
+                  },
+                },
+              ],
+            });
+          } finally {
+            await lane.connection.close();
+          }
+        },
+      );
 
       // Ported from the read-only-transaction work (a): a read-write
       // `store.transaction` opened beside a read-only one, in either order,

@@ -2478,15 +2478,16 @@ could otherwise report success for a write that was then removed. On a Store who
 the application's own transaction (`createPostgresTransactionBackend(tx)`), every write and every
 `store.transaction()` holds such a unit: a call on that transaction handle started while one is open is
 refused with `"savepoint-open"`, a read included, and so is any member of a backend built over the handle
-(DDL, `ensureExtension`, statistics, a catalog probe). A read there is a call until it settles: a write or
-`store.transaction()` started while one is running is refused with `"siblings-in-flight"`.
+(DDL, `ensureExtension`, statistics, a catalog probe). A read there is a call until it settles: any call
+other than a read (a write, `store.transaction()`, DDL) started while one is running is refused with
+`"siblings-in-flight"`.
 
 `details.reason` says which side was refused:
 
 | `reason` | Refused call | When |
 | --- | --- | --- |
 | `"savepoint-open"` | any call, read or write (each stream page is its own call) | another call's unit is open on the context. Refused before the call issues any statement. |
-| `"siblings-in-flight"` | `bulkHardDelete`, adopted merge apply; on a backend over the application's transaction, any call that opens a savepoint | other calls, reads included, are still running on the context (on that backend, a read on the same handle). Refused before the call's first statement. |
+| `"siblings-in-flight"` | `bulkHardDelete`, adopted merge apply; on a backend over the application's transaction, any call other than a read | other calls, reads included, are still running on the context (on that backend, a read on the same handle). Refused before the call's first statement. |
 
 A refused call that returns a promise rejects it; the refusal is never thrown synchronously. The one
 synchronous member, a backend's `adoptTransaction`, throws it.
