@@ -376,12 +376,25 @@ const STRING_HOLDING_TYPES: ReadonlySet<string> = new Set([
   "enum",
 ]);
 
-/** The type a branch has once its transparent wrappers and pipe input are peeled off. */
-function settledType(schema: z.ZodType): string {
+/**
+ * The type a branch has once its transparent wrappers, pipe input and lazy
+ * indirection are peeled off.
+ */
+function settledType(
+  schema: z.ZodType,
+  seen: ReadonlySet<z.ZodType> = new Set(),
+): string {
   const unwrapped = unwrapTransparentWrappers(schema);
-  if (unwrapped.type !== "pipe") return unwrapped.type;
-  const out = (unwrapped.def as WalkedSchemaDef).out;
-  return out === undefined ? "pipe" : settledType(out);
+  if (seen.has(unwrapped)) return unwrapped.type;
+  const def = unwrapped.def as WalkedSchemaDef;
+  const next = new Set([...seen, unwrapped]);
+  if (unwrapped.type === "pipe") {
+    return def.out === undefined ? "pipe" : settledType(def.out, next);
+  }
+  if (unwrapped.type === "lazy") {
+    return def.getter === undefined ? "lazy" : settledType(def.getter(), next);
+  }
+  return unwrapped.type;
 }
 
 /** The values a required `z.literal()` / `z.enum()` property admits, or undefined. */
@@ -441,42 +454,46 @@ function unionBranchesAgree(options: readonly z.ZodType[]): boolean {
   );
 }
 
+/**
+ * `visiting` holds every schema on the path from the root: a schema reached
+ * again on that path (a recursive `z.lazy()`, or an object whose getter
+ * property returns an enclosing schema) adds no position the path has not
+ * already judged, so it is judged stable there and decided where it started.
+ */
 function stableAt(
   schema: z.ZodType,
-  lazySeen: ReadonlySet<z.ZodType>,
+  visiting: ReadonlySet<z.ZodType>,
 ): boolean {
   const unwrapped = unwrapTransparentWrappers(schema);
+  if (visiting.has(unwrapped)) return true;
   if (hasOverwriteCheck(unwrapped)) return false;
   const def = unwrapped.def as StabilityDef;
   const schemaType: string = unwrapped.type;
   if (SCALAR_TYPES.has(schemaType) || VALUELESS_TYPES.has(schemaType)) {
     return true;
   }
+  const inner = new Set([...visiting, unwrapped]);
   switch (schemaType) {
     case "date": {
       return true;
     }
     case "lazy": {
-      if (lazySeen.has(unwrapped)) return true;
-      return (
-        def.getter !== undefined &&
-        stableAt(def.getter(), new Set([...lazySeen, unwrapped]))
-      );
+      return def.getter !== undefined && stableAt(def.getter(), inner);
     }
     case "pipe": {
       const out = def.out;
       return (
-        out !== undefined && out.type !== "transform" && stableAt(out, lazySeen)
+        out !== undefined && out.type !== "transform" && stableAt(out, inner)
       );
     }
     case "array": {
-      return def.element !== undefined && stableAt(def.element, lazySeen);
+      return def.element !== undefined && stableAt(def.element, inner);
     }
     case "union": {
       const options = def.options ?? [];
       return (
         unionBranchesAgree(options) &&
-        options.every((option) => stableAt(option, lazySeen))
+        options.every((option) => stableAt(option, inner))
       );
     }
     default: {
@@ -488,7 +505,7 @@ function stableAt(
         return false;
       }
       return Object.values(shape).every((property) =>
-        stableAt(property, lazySeen),
+        stableAt(property, inner),
       );
     }
   }
