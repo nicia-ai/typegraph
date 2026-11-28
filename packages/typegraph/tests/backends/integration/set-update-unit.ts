@@ -1063,6 +1063,18 @@ export function registerSetUpdateUnitIntegrationTests(
         }),
       );
 
+      // The correct state, with the refused update undone.
+      const undone = {
+        rows: [
+          [holder.id, "taken@unit.example", "free", 1] as const,
+          [moved.id, "old@unit.example", "free", 1] as const,
+        ],
+        claims: {
+          "old@unit.example": moved.id,
+          "taken@unit.example": holder.id,
+        },
+        hits: {},
+      };
       expectObservation({
         lane,
         observed: {
@@ -1073,25 +1085,14 @@ export function registerSetUpdateUnitIntegrationTests(
             [],
           ),
         },
-        correct: {
-          committed: "refused",
-          state: {
-            rows: [
-              [holder.id, "taken@unit.example", "free", 1],
-              [moved.id, "old@unit.example", "free", 1],
-            ],
-            claims: {
-              "old@unit.example": moved.id,
-              "taken@unit.example": holder.id,
-            },
-            hits: {},
-          },
-        },
+        correct: { committed: "refused", state: undone },
         defects: [
           {
             label:
               "a failed savepoint rollback leaves the transaction committable",
-            on: {},
+            on: {
+              driver: ["better-sqlite3", "libsql", "pglite", "node-postgres"],
+            },
             today: {
               committed: "resolved",
               state: {
@@ -1106,6 +1107,15 @@ export function registerSetUpdateUnitIntegrationTests(
                 hits: {},
               },
             },
+          },
+          {
+            // postgres-js runs the unit inside its own driver savepoint scope,
+            // which rolls the unit's statements back when the scope throws;
+            // the transaction still commits after the failed recovery.
+            label:
+              "a failed savepoint rollback leaves the transaction committable",
+            on: { driver: ["postgres-js"] },
+            today: { committed: "resolved", state: undone },
           },
         ],
       });
