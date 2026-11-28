@@ -427,9 +427,11 @@ export type SqlEngineProfile<TTx> = Readonly<{
   /**
    * On an engine built over a caller's transaction handle, the handle every
    * member of the backend is admitted as a call on (`./root-call-admission`);
-   * `undefined` on one built over a connection or pool.
+   * `undefined` on one built over a connection or pool. Optional, so a
+   * profile written before it existed still assembles (with no admission);
+   * both bundled builders set it.
    */
-  transactionRoot: RootCallAdmission | undefined;
+  transactionRoot?: RootCallAdmission | undefined;
   /** The `GraphBackend` member of the same name. */
   close: () => Promise<void>;
   /**

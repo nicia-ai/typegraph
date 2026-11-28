@@ -10584,7 +10584,7 @@ export type SqlEngineProfile<TTx> = Readonly<{
     baseSchemaRuntime: BaseSchemaRuntime;
     indexMaterializationRuntime: IndexMaterializationRuntime;
     kindRemovalRuntime: KindRemovalRuntime;
-    transactionRoot: RootCallAdmission | undefined;
+    transactionRoot?: RootCallAdmission | undefined;
     close: () => Promise<void>;
     assembly: EngineAssembly<TTx>;
 }>;
