@@ -7999,6 +7999,12 @@ type TypeGraphRecordedReadSource = Readonly<{
 }> & RecordedReadSource;
 
 // @public
+type UnauditedUniqueConstraint = Readonly<{
+    kind: string;
+    constraintName: string;
+}>;
+
+// @public
 type UnbrandParam<T> = T extends NodeId<NodeType> ? string : T extends EdgeId<AnyEdgeType> ? string : T extends readonly NodeId<NodeType>[] ? readonly string[] : T extends readonly EdgeId<AnyEdgeType>[] ? readonly string[] : T extends readonly (infer Item extends Record<string, unknown>)[] ? readonly UnbrandRecord<Item>[] : T;
 
 // @public
@@ -8246,6 +8252,8 @@ type UniquenessClaimRepairResult = Readonly<{
     repaired: readonly UniquenessClaimFinding[];
     duplicates: readonly UniquenessValueDuplicate[];
     blocked: readonly UniquenessClaimFinding[];
+    unowned: readonly UniquenessClaimStaleFinding[];
+    unaudited: readonly UnauditedUniqueConstraint[];
 }>;
 
 // @public

@@ -352,3 +352,164 @@ function walkUnwrapped(
 export function claimKeyValue(schema: z.ZodType, value: unknown): unknown {
   return walkValue(schema, value, new Set(), new Map());
 }
+
+type StabilityDef = WalkedSchemaDef &
+  Readonly<{
+    catchall?: z.ZodType;
+    shape?: Readonly<Record<string, z.ZodType>>;
+  }>;
+
+/** The scalar types every rendering of a value keys as the same text. */
+const SCALAR_TYPES: ReadonlySet<string> = new Set([
+  "string",
+  "number",
+  "boolean",
+  "bigint",
+  "literal",
+  "enum",
+]);
+
+/** The types a JSON string can be held by, so ISO text reads two ways beside a date. */
+const STRING_HOLDING_TYPES: ReadonlySet<string> = new Set([
+  "string",
+  "literal",
+  "enum",
+]);
+
+/** The type a branch has once its transparent wrappers and pipe input are peeled off. */
+function settledType(schema: z.ZodType): string {
+  const unwrapped = unwrapTransparentWrappers(schema);
+  if (unwrapped.type !== "pipe") return unwrapped.type;
+  const out = (unwrapped.def as WalkedSchemaDef).out;
+  return out === undefined ? "pipe" : settledType(out);
+}
+
+/** The values a required `z.literal()` / `z.enum()` property admits, or undefined. */
+function discriminatorValues(
+  schema: z.ZodType,
+): readonly unknown[] | undefined {
+  const def = schema.def as WalkedSchemaDef;
+  if (schema.type === "literal") return def.values;
+  if (schema.type === "enum") return Object.values(def.entries ?? {});
+  return undefined;
+}
+
+/** Whether two object branches share a discriminator with disjoint values. */
+function objectsAreDiscriminated(
+  left: Readonly<Record<string, z.ZodType>>,
+  right: Readonly<Record<string, z.ZodType>>,
+): boolean {
+  return Object.keys(left).some((key) => {
+    const leftProperty = left[key];
+    const rightProperty = right[key];
+    if (leftProperty === undefined || rightProperty === undefined) return false;
+    const leftValues = discriminatorValues(leftProperty);
+    const rightValues = discriminatorValues(rightProperty);
+    return (
+      leftValues !== undefined &&
+      rightValues !== undefined &&
+      leftValues.every((value) => !rightValues.includes(value))
+    );
+  });
+}
+
+/**
+ * Whether no two branches of a union can hold one value and render it
+ * differently ({@link walkUnion} canonicalises only when they agree): a date
+ * beside a branch that holds strings reads ISO text two ways, and two object
+ * branches no discriminator tells apart may order one object's keys two ways.
+ */
+function unionBranchesAgree(options: readonly z.ZodType[]): boolean {
+  const branches = options.filter(
+    (option) => !VALUELESS_TYPES.has(settledType(option)),
+  );
+  const types = branches.map((branch) => settledType(branch));
+  if (
+    types.includes("date") &&
+    types.some((type) => STRING_HOLDING_TYPES.has(type))
+  ) {
+    return false;
+  }
+  const shapes = branches.flatMap((branch) => {
+    const shape = objectSchemaShape(unwrapTransparentWrappers(branch));
+    return shape === undefined ? [] : [shape];
+  });
+  return shapes.every((shape, index) =>
+    shapes
+      .slice(index + 1)
+      .every((other) => objectsAreDiscriminated(shape, other)),
+  );
+}
+
+function stableAt(
+  schema: z.ZodType,
+  lazySeen: ReadonlySet<z.ZodType>,
+): boolean {
+  const unwrapped = unwrapTransparentWrappers(schema);
+  if (hasOverwriteCheck(unwrapped)) return false;
+  const def = unwrapped.def as StabilityDef;
+  const schemaType: string = unwrapped.type;
+  if (SCALAR_TYPES.has(schemaType) || VALUELESS_TYPES.has(schemaType)) {
+    return true;
+  }
+  switch (schemaType) {
+    case "date": {
+      return true;
+    }
+    case "lazy": {
+      if (lazySeen.has(unwrapped)) return true;
+      return (
+        def.getter !== undefined &&
+        stableAt(def.getter(), new Set([...lazySeen, unwrapped]))
+      );
+    }
+    case "pipe": {
+      const out = def.out;
+      return (
+        out !== undefined && out.type !== "transform" && stableAt(out, lazySeen)
+      );
+    }
+    case "array": {
+      return def.element !== undefined && stableAt(def.element, lazySeen);
+    }
+    case "union": {
+      const options = def.options ?? [];
+      return (
+        unionBranchesAgree(options) &&
+        options.every((option) => stableAt(option, lazySeen))
+      );
+    }
+    default: {
+      const shape = objectSchemaShape(unwrapped);
+      if (shape === undefined) return false;
+      // Undeclared keys keep the order they were given in, which PostgreSQL's
+      // `jsonb` does not preserve.
+      if (def.catchall !== undefined && def.catchall.type !== "never") {
+        return false;
+      }
+      return Object.values(shape).every((property) =>
+        stableAt(property, lazySeen),
+      );
+    }
+  }
+}
+
+/**
+ * Whether every value a schema holds renders to ONE key whichever rendering
+ * reaches the key owner: a write's parse output, or the row read back from
+ * storage. True for scalars, dates, and objects, arrays, lazies, pipes and
+ * unions built only of such positions, where {@link claimKeyValue} maps both
+ * renderings to one. False wherever the walk keys a value as given in a way
+ * the two renderings can differ: a transform or `.overwrite()`, a record,
+ * tuple, intersection, map or set, an object with undeclared keys
+ * (`z.looseObject()`, `.catchall()`), and a union two of whose branches can
+ * hold one value and read it differently.
+ *
+ * A caller that derives a holder's key from its stored row and compares it
+ * with the key a create claimed may only judge a constraint whose fields all
+ * pass: elsewhere a create's claim and the stored row's key legitimately
+ * differ.
+ */
+export function claimKeyIsRepresentationStable(schema: z.ZodType): boolean {
+  return stableAt(schema, new Set());
+}

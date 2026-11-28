@@ -119,6 +119,7 @@ export {
   type StoreViewWeightedShortestPathOptions,
   type TypedRecordedStoreViewEdgeCollection,
   type TypedStoreViewEdgeCollection,
+  type UnauditedUniqueConstraint,
   type UniqueIntrospection,
   type UniquenessClaimFinding,
   type UniquenessClaimMissingFinding,

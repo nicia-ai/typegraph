@@ -28,10 +28,12 @@ import { compareStrings } from "../../utils/compare";
 import { claimOwnerKey } from "./axis";
 import {
   planUniquenessClaimRepair,
+  type UnauditedUniqueConstraint,
   type UniquenessClaimAuditContext,
   type UniquenessClaimFinding,
   uniquenessClaimFindings,
   type UniquenessClaimPlan,
+  type UniquenessClaimStaleFinding,
   type UniquenessClaimWork,
   type UniquenessValueDuplicate,
 } from "./uniqueness-claim-audit";
@@ -63,14 +65,27 @@ export type UniquenessClaimRepairResult = Readonly<{
    * left as they are.
    */
   blocked: readonly UniquenessClaimFinding[];
+  /**
+   * Live claims whose holder row no longer exists. Reported and never
+   * released: no lock excludes a create that reuses the holder's id while a
+   * repair runs, and a release by owner would drop that create's claim.
+   */
+  unowned: readonly UniquenessClaimStaleFinding[];
+  /**
+   * Constraints the audit does not judge, because one of their fields can key
+   * a value two ways (a union whose branches read it differently, a record,
+   * an object with undeclared keys, a transform). Their claims are neither
+   * reported nor repaired.
+   */
+  unaudited: readonly UnauditedUniqueConstraint[];
 }>;
 
 /** The members an applying run writes and locks through. */
 type RepairTarget = UniquenessClaimAuditContext["backend"];
 
-function sortedFindings(
-  findings: readonly UniquenessClaimFinding[],
-): readonly UniquenessClaimFinding[] {
+function sortedFindings<F extends UniquenessClaimFinding>(
+  findings: readonly F[],
+): readonly F[] {
   return findings.toSorted((left, right) =>
     compareConstraintFenceViolations(left, right),
   );
@@ -82,7 +97,7 @@ function splitPlan(plan: UniquenessClaimPlan): Readonly<{
   blocked: readonly UniquenessClaimWork[];
 }> {
   const blockedGroups = new Set(
-    plan.duplicates.map((duplicate) => duplicate.group),
+    plan.duplicates.flatMap((duplicate) => duplicate.groups),
   );
   return {
     runnable: plan.work.filter((item) => !blockedGroups.has(item.group)),
@@ -111,6 +126,8 @@ function resultOf(
     blocked: sortedFindings(
       blocked.flatMap((item) => uniquenessClaimFindings(graphId, item)),
     ),
+    unowned: sortedFindings(plan.unowned),
+    unaudited: plan.unaudited,
   };
 }
 
@@ -129,7 +146,6 @@ async function lockHolders(
 ): Promise<void> {
   const idsByKind = new Map<string, Set<string>>();
   for (const item of work) {
-    if (item.holder === "absent") continue;
     const ids = idsByKind.get(item.owner.concreteKind) ?? new Set<string>();
     ids.add(item.owner.nodeId);
     idsByKind.set(item.owner.concreteKind, ids);

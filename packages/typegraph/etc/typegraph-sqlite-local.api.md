@@ -7950,6 +7950,12 @@ type TypeGraphRecordedReadSource = Readonly<{
 }> & RecordedReadSource;
 
 // @public
+type UnauditedUniqueConstraint = Readonly<{
+    kind: string;
+    constraintName: string;
+}>;
+
+// @public
 type UnboundLiveStoreOptions = LiveStoreOptions & Readonly<{
     recordedRead?: undefined;
 }>;
@@ -8202,6 +8208,8 @@ type UniquenessClaimRepairResult = Readonly<{
     repaired: readonly UniquenessClaimFinding[];
     duplicates: readonly UniquenessValueDuplicate[];
     blocked: readonly UniquenessClaimFinding[];
+    unowned: readonly UniquenessClaimStaleFinding[];
+    unaudited: readonly UnauditedUniqueConstraint[];
 }>;
 
 // @public

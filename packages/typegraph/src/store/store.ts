@@ -250,6 +250,7 @@ import {
   requireExternalRecordedReadSource,
   requireSqlSchema,
   type SqlSchema,
+  type SqlTableNames,
 } from "../query/compiler/schema";
 import { withPinnedReadInstant } from "../query/compiler/temporal";
 import { getDialect } from "../query/dialect";
@@ -7370,7 +7371,18 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       graphId: this.graphId,
       backend: this.#baseBackend,
       batchPointRead: this.#batchPointRead,
+      tableNames: this.#claimRelationNames(),
     });
+  }
+
+  /**
+   * The physical names the root backend declares, read once for the
+   * uniqueness claim audit and repair: an applying repair issues its
+   * statements through a transaction handle, which must not decide the layout
+   * differently from the dry run.
+   */
+  #claimRelationNames(): SqlTableNames | undefined {
+    return this.#baseBackend.tableNames;
   }
 
   /** The graph and registry whose declarations currently govern the database. */
@@ -7427,12 +7439,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       );
     }
     const { graph, registry } = await this.#activeConstraintDeclarations();
+    const tableNames = this.#claimRelationNames();
     if (dryRun) {
       return planUniquenessClaimRepairResult({
         graph,
         registry,
         graphId: this.graphId,
         backend: this.#baseBackend,
+        tableNames,
       });
     }
     return runMaintenanceWriteFrame(
@@ -7451,6 +7465,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           registry,
           graphId: this.graphId,
           backend: target,
+          tableNames,
         }),
       "nodeUniquenessClaim",
     );

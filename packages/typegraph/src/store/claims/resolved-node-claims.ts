@@ -65,6 +65,12 @@ export type ResolvedNodeRelease = Readonly<{
  * the conflict test — the persisted probe issues one read per member, and the
  * in-set test asks whether one claim's write lands in another claim's read set.
  */
+/** What two claims of one row are compared on: the axis written and the axes probed. */
+export type CompetingClaim = Readonly<{
+  entry: Readonly<{ axis: string }>;
+  probeKinds: readonly string[];
+}>;
+
 type ProposedClaim = Readonly<{
   owner: ClaimOwner;
   entry: UniquenessClaimEntry;
@@ -164,10 +170,14 @@ function claimRowKey(entry: UniquenessClaimEntry): string {
  * probe is what would have caught the narrower one's row had it been persisted,
  * and inside one set neither row is persisted yet — which is the whole reason
  * this test exists rather than leaving it to the relation.
+ *
+ * Shared with the uniqueness claim audit, which asks the same question of two
+ * stored holders of one value: whether a create of one would have been refused
+ * by the other.
  */
-function sameRowClaimsCompete(
-  left: ProposedClaim,
-  right: ProposedClaim,
+export function sameRowClaimsCompete(
+  left: CompetingClaim,
+  right: CompetingClaim,
 ): boolean {
   return (
     right.probeKinds.includes(left.entry.axis) ||

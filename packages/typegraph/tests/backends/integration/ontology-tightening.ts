@@ -41,6 +41,7 @@ import {
 } from "../../../src/store/claims/axis";
 import { compareStrings } from "../../../src/utils/compare";
 import { requireDefined } from "../../../src/utils/presence";
+import { expectObservation } from "../../helpers/known-defect";
 import { matchingObject } from "../../test-utils";
 import { type IntegrationTestContext } from "./test-context";
 
@@ -739,6 +740,69 @@ export function registerOntologyTighteningIntegrationTests(
     // MUTATION CHECK: dropping the
     // `nodeUniquenessComponent` probe makes the commit succeed and this
     // test fail.
+
+    // The preflight reads claim contention, so two holders of one value whose
+    // claims are keyed in two forms (one written by an earlier release) do
+    // not contend, and the merge commits. `verifyConstraintFences()` reports
+    // the duplicate afterwards, from the stored values.
+    it("refuses a subClassOf addition that merges two holders of one value whose claims are keyed in two forms", async () => {
+      const id = "ontology_tightening_uniqueness_merge_legacy_key";
+      const graphWith = (merged: boolean) =>
+        defineGraph({
+          id,
+          nodes: {
+            SiblingA: { type: SiblingA, unique: [SIBLING_EMAIL_UNIQUE] },
+            SiblingB: { type: SiblingB, unique: [SIBLING_EMAIL_UNIQUE] },
+          },
+          edges: {},
+          ontology: merged ? [subClassOf(SiblingA, SiblingB)] : [],
+        });
+
+      const store = await context.createStore(graphWith(false));
+      await store.nodes.SiblingA.create({ email: "dup@example.com" });
+      const nodeB = await store.nodes.SiblingB.create({
+        email: "dup@example.com",
+      });
+      const claimRow = {
+        graphId: id,
+        nodeKind: "SiblingB",
+        constraintName: "sibling_email_unique",
+        concreteKind: "SiblingB",
+        nodeId: nodeB.id,
+      };
+      await store.backend.deleteUnique({
+        ...claimRow,
+        key: computeUniqueKey(
+          { email: "dup@example.com" },
+          ["email"],
+          "binary",
+        ),
+      });
+      await store.backend.insertUnique({ ...claimRow, key: "legacy-form" });
+
+      const outcome = await createAdapterStoreWithSchema(
+        graphWith(true),
+        context.getBackend(),
+      ).then(
+        () => "committed",
+        (error: unknown) =>
+          error instanceof MigrationError ?
+            error.details.reason
+          : String(error),
+      );
+      expectObservation({
+        lane: { driver: context.driver },
+        observed: { outcome, activeVersion: await activeVersion(context, id) },
+        correct: { outcome: "ontology-tightening-violated", activeVersion: 1 },
+        defects: [
+          {
+            label: "claim-upgrade-path-defect-tightening-value-duplicates",
+            on: {},
+            today: { outcome: "committed", activeVersion: 2 },
+          },
+        ],
+      });
+    });
 
     it("refuses a re-pairing that merges two duplicate-holding kinds while each loses its old neighbour", async () => {
       const id = "ontology_tightening_uniqueness_repair";

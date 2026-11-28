@@ -154,6 +154,7 @@ export { defineSubgraphProject, indexSubgraph } from "./subgraph";
 // Store
 export type { ClaimOwner, ClaimTarget } from "./claims/axis";
 export type {
+  UnauditedUniqueConstraint,
   UniquenessClaimFinding,
   UniquenessClaimMissingFinding,
   UniquenessClaimStaleFinding,

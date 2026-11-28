@@ -25,9 +25,17 @@
  * or without its claims, never claims whose row the audit has not read, so a
  * fresh claim is never mistaken for one whose holder is gone.
  */
+import { type z } from "zod";
+
 import { rowPropsToObject } from "../../backend/types";
+import { claimKeyIsRepresentationStable } from "../../constraints/claim-key";
 import { type GraphDef } from "../../core/define-graph";
-import { createSqlSchema } from "../../query/compiler/schema";
+import { objectSchemaShape } from "../../core/kind-schema";
+import { type UniqueConstraint } from "../../core/types";
+import {
+  createSqlSchema,
+  type SqlTableNames,
+} from "../../query/compiler/schema";
 import { sql } from "../../query/sql-fragment";
 import { asCompiledRowsSql } from "../../query/sql-intent";
 import { type KindRegistry } from "../../registry/kind-registry";
@@ -41,9 +49,15 @@ import {
   claimOwnerKey,
   type ClaimTarget,
   DISJOINT_CONSTRAINT_NAME,
+  isSameClaimOwner,
   uniquenessProbeKinds,
 } from "./axis";
-import { isUniquenessClaimEntry, nodeClaimEntries } from "./node-claims";
+import {
+  isUniquenessClaimEntry,
+  nodeClaimEntries,
+  nodeClaimKeySchema,
+} from "./node-claims";
+import { sameRowClaimsCompete } from "./resolved-node-claims";
 
 /** Rows per claim-relation page. */
 const CLAIM_PAGE_SIZE = 1000;
@@ -99,7 +113,7 @@ export type UniquenessValueDuplicate = Readonly<{
 }>;
 
 /** The holder's state, as the planned work needs it. */
-type HolderState = "live" | "deleted" | "absent";
+type HolderState = "live" | "deleted";
 
 /**
  * The claim work one owner's constraint needs. `group` names the constraint
@@ -120,10 +134,25 @@ export type UniquenessClaimWork = Readonly<{
   missing: "live" | "released" | undefined;
 }>;
 
+/**
+ * A unique constraint whose keys the audit does not judge: one of its fields
+ * can key a value two ways ({@link claimKeyIsRepresentationStable}).
+ */
+export type UnauditedUniqueConstraint = Readonly<{
+  kind: string;
+  constraintName: string;
+}>;
+
 /** What the audit found and what a repair would do about it. */
 export type UniquenessClaimPlan = Readonly<{
   work: readonly UniquenessClaimWork[];
-  duplicates: readonly (UniquenessValueDuplicate & { group: string })[];
+  /** Each with the constraint groups it blocks. */
+  duplicates: readonly (UniquenessValueDuplicate & {
+    groups: readonly string[];
+  })[];
+  /** Live claims whose holder row is gone: reported, never released. */
+  unowned: readonly UniquenessClaimStaleFinding[];
+  unaudited: readonly UnauditedUniqueConstraint[];
 }>;
 
 /** One row of the claim relation. */
@@ -142,6 +171,13 @@ export type UniquenessClaimAuditContext = Readonly<{
   graphId: string;
   /** The root backend, or the operation handle of the write that repairs. */
   backend: StatementBackend;
+  /**
+   * The physical table names the ROOT backend declares, resolved once by the
+   * caller so a dry run and the applying run (whose statements go through a
+   * transaction handle) decide alike. `undefined` means the backend declares
+   * none, and may keep its claims in another layout: nothing is judged.
+   */
+  tableNames: SqlTableNames | undefined;
 }>;
 
 type StoredClaimRow = Readonly<{
@@ -169,10 +205,9 @@ function claimRowIdentity(
 /** Every uniqueness claim of the graph, live and released, in keyset pages. */
 async function readStoredClaims(
   ctx: UniquenessClaimAuditContext,
+  tableNames: SqlTableNames,
 ): Promise<readonly StoredUniquenessClaim[]> {
-  const table = sql.identifier(
-    createSqlSchema(ctx.backend.tableNames).tables.uniques,
-  );
+  const table = sql.identifier(createSqlSchema(tableNames).tables.uniques);
   const claims: StoredUniquenessClaim[] = [];
   let cursor: StoredUniquenessClaim | undefined;
   for (;;) {
@@ -207,27 +242,179 @@ async function readStoredClaims(
 }
 
 /** A soft-deleted holder competing to own a released claim nobody holds. */
-type ReleasedCandidate = Readonly<{ itemIndex: number; deletedAt: string }>;
+type ReleasedCandidate = Readonly<{
+  itemIndex: number;
+  deletedAt: string;
+  axis: string;
+  probeAxes: readonly string[];
+}>;
 
 /** Mutable while the audit builds it; frozen into {@link UniquenessClaimWork}. */
 type WorkDraft = {
   -readonly [K in keyof UniquenessClaimWork]: UniquenessClaimWork[K];
 };
 
+/** A live node storing a value under one constraint, as a create would claim it. */
+type LiveHolder = Readonly<{
+  owner: ClaimOwner;
+  axis: string;
+  probeAxes: readonly string[];
+  constraintName: string;
+  key: string;
+}>;
+
+/** Whether two holders of one value would refuse each other's create. */
+function holdersCompete(left: LiveHolder, right: LiveHolder): boolean {
+  return (
+    !isSameClaimOwner(left.owner, right.owner) &&
+    sameRowClaimsCompete(
+      { entry: { axis: left.axis }, probeKinds: left.probeAxes },
+      { entry: { axis: right.axis }, probeKinds: right.probeAxes },
+    )
+  );
+}
+
+/**
+ * The value duplicates among the live holders of one `(constraint, key)`: each
+ * set of two or more owners connected by competition. A duplicate names the
+ * widest-probing member's claim row and blocks the constraint at every
+ * member's axis.
+ */
+function valueDuplicates(
+  graphId: string,
+  holders: readonly LiveHolder[],
+): UniquenessClaimPlan["duplicates"] {
+  const component = holders.map((_, index) => index);
+  const root = (index: number): number => {
+    let current = index;
+    while (component[current] !== current)
+      current = component[current] ?? current;
+    return current;
+  };
+  for (const [leftIndex, left] of holders.entries()) {
+    for (const [offset, right] of holders.slice(leftIndex + 1).entries()) {
+      if (!holdersCompete(left, right)) continue;
+      component[root(leftIndex + 1 + offset)] = root(leftIndex);
+    }
+  }
+  const members = groupBy(holders.entries(), ([index]) => root(index));
+  return [...members.values()].flatMap((entries) => {
+    const group = entries.map(([, holder]) => holder);
+    const owners = [
+      ...new Map(
+        group.map((holder) => [claimOwnerKey(holder.owner), holder.owner]),
+      ).values(),
+    ];
+    if (owners.length < 2) return [];
+    const widest = group.toSorted(
+      (left, right) =>
+        right.probeAxes.length - left.probeAxes.length ||
+        compareStrings(left.axis, right.axis),
+    )[0];
+    if (widest === undefined) return [];
+    return [
+      {
+        family: "nodeUniqueness" as const,
+        target: {
+          relation: "uniques" as const,
+          graphId,
+          axis: widest.axis,
+          constraintName: widest.constraintName,
+          key: widest.key,
+        },
+        owners: owners.toSorted(
+          (left, right) =>
+            compareStrings(left.concreteKind, right.concreteKind) ||
+            compareStrings(left.nodeId, right.nodeId),
+        ),
+        groups: [
+          ...new Set(
+            group.map((holder) =>
+              constraintGroup(holder.constraintName, holder.axis),
+            ),
+          ),
+        ],
+      },
+    ];
+  });
+}
+
+/**
+ * The constraints of a kind whose keys the audit can judge: those whose every
+ * field keys each value one way whichever rendering reaches the key owner
+ * ({@link claimKeyIsRepresentationStable}). Elsewhere a create's claim and the
+ * key the stored row derives legitimately differ, so comparing them would
+ * call a valid claim stale.
+ */
+function judgedConstraints(
+  schema: z.ZodType,
+  constraints: readonly UniqueConstraint[],
+): Readonly<{
+  judged: readonly UniqueConstraint[];
+  unjudged: readonly UniqueConstraint[];
+}> {
+  const shape = objectSchemaShape(schema) ?? {};
+  const stable = (constraint: UniqueConstraint): boolean =>
+    constraint.fields.every((field) => {
+      const fieldSchema = shape[field];
+      return (
+        fieldSchema !== undefined && claimKeyIsRepresentationStable(fieldSchema)
+      );
+    });
+  return {
+    judged: constraints.filter((constraint) => stable(constraint)),
+    unjudged: constraints.filter((constraint) => !stable(constraint)),
+  };
+}
+
 /**
  * THE audit: every stale claim, every missing claim, and every value two live
  * holders store under one constraint, for every kind that declares a unique
- * constraint. A graph that declares none reads nothing.
+ * constraint whose keys it can judge. A graph that declares none reads
+ * nothing.
  */
 export async function planUniquenessClaimRepair(
   ctx: UniquenessClaimAuditContext,
 ): Promise<UniquenessClaimPlan> {
-  const constrainedKinds = Object.entries(ctx.graph.nodes)
+  const declaringKinds = Object.entries(ctx.graph.nodes)
     .filter(([, registration]) => (registration.unique ?? []).length > 0)
     .toSorted(([left], [right]) => compareStrings(left, right));
-  if (constrainedKinds.length === 0) return { work: [], duplicates: [] };
+  const unaudited: UnauditedUniqueConstraint[] = [];
+  const judgedByKind = new Map<string, readonly UniqueConstraint[]>();
+  for (const [kind, registration] of declaringKinds) {
+    const { judged, unjudged } = judgedConstraints(
+      nodeClaimKeySchema(ctx.registry, kind),
+      registration.unique ?? [],
+    );
+    unaudited.push(
+      ...unjudged.map((constraint) => ({
+        kind,
+        constraintName: constraint.name,
+      })),
+    );
+    if (judged.length > 0) judgedByKind.set(kind, judged);
+  }
+  if (judgedByKind.size === 0) {
+    return { work: [], duplicates: [], unowned: [], unaudited };
+  }
+  // The claim relation is read by its physical name. A backend that declares
+  // none may keep its claims in another layout, so nothing is judged there.
+  const { tableNames } = ctx;
+  if (tableNames === undefined) {
+    return {
+      work: [],
+      duplicates: [],
+      unowned: [],
+      unaudited: declaringKinds.flatMap(([kind, registration]) =>
+        (registration.unique ?? []).map((constraint) => ({
+          kind,
+          constraintName: constraint.name,
+        })),
+      ),
+    };
+  }
 
-  const claims = await readStoredClaims(ctx);
+  const claims = await readStoredClaims(ctx, tableNames);
   const claimsByOwner = groupBy(claims, (claim) => claimOwnerKey(claim.owner));
   const claimRows = new Set(
     claims.map((claim) =>
@@ -236,14 +423,10 @@ export async function planUniquenessClaimRepair(
   );
   const readOwners = new Set<string>();
   const work: WorkDraft[] = [];
-  const holdersByValue = new Map<
-    string,
-    { target: ClaimTarget; group: string; owners: ClaimOwner[] }
-  >();
+  const liveHolders: LiveHolder[] = [];
   const releasedCandidates = new Map<string, ReleasedCandidate>();
 
-  for (const [kind, registration] of constrainedKinds) {
-    const constraints = registration.unique ?? [];
+  for (const [kind, constraints] of judgedByKind) {
     const pages = pageNodesByKind(
       ctx.backend,
       { graphId: ctx.graphId, kind, excludeDeleted: false },
@@ -276,7 +459,6 @@ export async function planUniquenessClaimRepair(
             ctx.registry,
           );
           const axis = probeAxes[0] ?? kind;
-          const group = constraintGroup(constraint.name, axis);
           const derivedKey = derivedKeys.get(constraint.name);
           const held = owned.filter(
             (claim) => claim.constraintName === constraint.name,
@@ -286,25 +468,13 @@ export async function planUniquenessClaimRepair(
           );
           let missing: WorkDraft["missing"];
           if (live && derivedKey !== undefined) {
-            const target: ClaimTarget = {
-              relation: "uniques",
-              graphId: ctx.graphId,
+            liveHolders.push({
+              owner,
               axis,
+              probeAxes,
               constraintName: constraint.name,
               key: derivedKey,
-            };
-            const valueIdentity = claimRowIdentity(
-              axis,
-              constraint.name,
-              derivedKey,
-            );
-            const holders = holdersByValue.get(valueIdentity) ?? {
-              target,
-              group,
-              owners: [],
-            };
-            holders.owners.push(owner);
-            holdersByValue.set(valueIdentity, holders);
+            });
             const fenced = held.some(
               (claim) =>
                 !claim.released &&
@@ -313,16 +483,6 @@ export async function planUniquenessClaimRepair(
             );
             if (!fenced) missing = "live";
           }
-          const item: WorkDraft = {
-            owner,
-            constraintName: constraint.name,
-            group,
-            axis,
-            holder: live ? "live" : "deleted",
-            derivedKey,
-            stale,
-            missing,
-          };
           // A soft-deleted holder whose claims were keyed in another form,
           // and whose value's key no row holds: `getOrCreateByConstraint()`
           // would find it through a released claim of that key, had a delete
@@ -351,52 +511,74 @@ export async function planUniquenessClaimRepair(
               releasedCandidates.set(valueIdentity, {
                 itemIndex: work.length,
                 deletedAt,
+                axis,
+                probeAxes,
               });
             }
           }
-          work.push(item);
+          work.push({
+            owner,
+            constraintName: constraint.name,
+            group: constraintGroup(constraint.name, axis),
+            axis,
+            holder: live ? "live" : "deleted",
+            derivedKey,
+            stale,
+            missing,
+          });
         }
       }
     }
   }
 
+  // A live holder of the value takes its claim, so no soft-deleted holder of
+  // a competing row is owed a released one.
+  const liveByRow = groupBy(liveHolders, (holder) =>
+    encodeTupleKey([holder.constraintName, holder.key]),
+  );
   for (const candidate of releasedCandidates.values()) {
     const item = work[candidate.itemIndex];
-    if (item !== undefined) item.missing = "released";
+    if (item?.derivedKey === undefined) continue;
+    const competing = (
+      liveByRow.get(encodeTupleKey([item.constraintName, item.derivedKey])) ??
+      []
+    ).some((holder) =>
+      sameRowClaimsCompete(
+        { entry: { axis: holder.axis }, probeKinds: holder.probeAxes },
+        { entry: { axis: candidate.axis }, probeKinds: candidate.probeAxes },
+      ),
+    );
+    if (!competing) item.missing = "released";
   }
 
-  // Claims whose holder row no longer exists at all.
-  const constraintsByKind = new Map(
-    constrainedKinds.map(([kind, registration]) => [
-      kind,
-      registration.unique ?? [],
-    ]),
-  );
+  // Claims whose holder row no longer exists: reported, never released. No
+  // lock excludes a create that reuses the id while a repair runs, and a
+  // release by owner would drop that create's claim.
+  const unowned: UniquenessClaimStaleFinding[] = [];
   for (const [ownerKey, owned] of claimsByOwner) {
     if (readOwners.has(ownerKey)) continue;
     const owner = owned[0]?.owner;
     if (owner === undefined) continue;
-    const constraints = constraintsByKind.get(owner.concreteKind) ?? [];
-    for (const constraint of constraints) {
-      const stale = owned.filter(
-        (claim) => !claim.released && claim.constraintName === constraint.name,
-      );
-      if (stale.length === 0) continue;
-      const axis =
-        uniquenessProbeKinds(
-          owner.concreteKind,
-          constraint.scope,
-          ctx.registry,
-        )[0] ?? owner.concreteKind;
-      work.push({
+    const constraintNames = new Set(
+      (judgedByKind.get(owner.concreteKind) ?? []).map(
+        (constraint) => constraint.name,
+      ),
+    );
+    for (const claim of owned) {
+      if (claim.released || !constraintNames.has(claim.constraintName)) {
+        continue;
+      }
+      unowned.push({
+        family: "nodeUniquenessClaimStale",
+        target: {
+          relation: "uniques",
+          graphId: ctx.graphId,
+          axis: claim.axis,
+          constraintName: claim.constraintName,
+          key: claim.key,
+        },
         owner,
-        constraintName: constraint.name,
-        group: constraintGroup(constraint.name, axis),
-        axis,
-        holder: "absent",
-        derivedKey: undefined,
-        stale,
-        missing: undefined,
+        expectedKey: undefined,
       });
     }
   }
@@ -405,18 +587,11 @@ export async function planUniquenessClaimRepair(
     work: work.filter(
       (item) => item.stale.length > 0 || item.missing !== undefined,
     ),
-    duplicates: [...holdersByValue.values()]
-      .filter((holders) => holders.owners.length > 1)
-      .map((holders) => ({
-        family: "nodeUniqueness" as const,
-        target: holders.target,
-        group: holders.group,
-        owners: holders.owners.toSorted(
-          (left, right) =>
-            compareStrings(left.concreteKind, right.concreteKind) ||
-            compareStrings(left.nodeId, right.nodeId),
-        ),
-      })),
+    duplicates: [...liveByRow.values()].flatMap((holders) =>
+      valueDuplicates(ctx.graphId, holders),
+    ),
+    unowned,
+    unaudited,
   };
 }
 

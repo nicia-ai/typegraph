@@ -864,17 +864,19 @@ collides with the other:
 
 `store.verifyConstraintFences()` derives each holder's key again from the row
 it stores and compares it with the claims the holder holds. It reports three
-things for every kind that declares a unique constraint:
+things for every unique constraint whose keys it can judge (see below):
 
 - `nodeUniquenessClaimStale`: a live claim whose key is not the one its owner
   derives today (`target` is the stored row, `expectedKey` the derived key, or
-  `undefined` when the owner is soft-deleted, gone, or its `where` no longer
-  holds).
+  `undefined` when the owner is soft-deleted, its row is gone, or its
+  `where` no longer holds).
 - `nodeUniquenessClaimMissing`: a live holder with no live claim of the key it
   derives, or, with `released: true`, a soft-deleted holder whose released
   claim has another form, so `getOrCreateByConstraint()` cannot find it.
 - `nodeUniqueness`: two or more live nodes that store the same value under
-  one constraint, whatever claims they hold.
+  one constraint, whatever claims they hold. Two holders count when a create
+  of one would have been refused by the other, which includes one constraint
+  name declared at two scopes over one hierarchy.
 
 `store.repairUniquenessClaims()` repairs the first two in place. It is a dry
 run by default and returns the plan; `{ dryRun: false }` applies it:
@@ -889,6 +891,8 @@ for (const duplicate of plan.duplicates) {
 const applied = await store.repairUniquenessClaims({ dryRun: false });
 // applied.repaired: the claims re-keyed
 // applied.blocked: claims of a constraint with a duplicate, left unchanged
+// applied.unowned: live claims whose holder row is gone, left in place
+// applied.unaudited: constraints whose keys the audit does not judge
 ```
 
 The repair writes only claim rows. A live holder's stale claims are released
@@ -901,9 +905,28 @@ live edges keeps them. A constraint that carries a duplicate is reported in
 is yours. Resolve each duplicate and run the repair again; a run with nothing to
 do changes nothing.
 
+Some claims are reported and not repaired:
+
+- **Claims whose holder row is gone** are listed in `unowned` and left live: no
+  lock excludes a create that reuses the id while the repair runs, and a
+  release by owner would drop that create's claim.
+- **Constraints the audit cannot judge** are listed in `unaudited`, and
+  `verifyConstraintFences()` reports nothing for them. A field whose value
+  can key two ways is one: a union two of whose branches can hold one value
+  and read it differently (such as `z.union([z.date(), z.string()])`), a
+  `z.record()`, tuple, intersection, map or set, an object with undeclared
+  keys, or a `.transform()`. There a create's claim and the key its stored
+  row derives legitimately differ, so comparing them would call a valid
+  claim stale. These are the gaps listed above, which the procedure does not
+  cover.
+- **Every constraint is unaudited on a backend that declares no
+  `tableNames`**, because the claim relation is read by the name the backend
+  declares and such a backend may store claims in another layout.
+
 To establish uniqueness before writes resume after an upgrade, stop the
-graph's writers, run `repairUniquenessClaims()` until it reports no
-`duplicates` and `repaired` is empty, check that `verifyConstraintFences()`
+graph's writers and run `repairUniquenessClaims({ dryRun: false })`. Resolve
+each duplicate it reports and run it again, until a run reports no
+`duplicates` and an empty `repaired`. Check that `verifyConstraintFences()`
 reports no uniqueness family, and then start the writers.
 
 The repair is also safe while writers run, but cannot promise a clean graph
@@ -921,6 +944,11 @@ The audit and the repair read every node row of each constrained kind, live
 and soft-deleted, in pages, and hold every claim key and derived key in
 memory. They read the claim relation through `execute` against the
 backend's `tableNames`, as the acyclicity audit reads edges.
+
+The schema-tightening preflight does not use this audit: it reads claim
+contention only, so a merge of two uniqueness scopes commits when two holders
+of one value hold claims keyed in two forms. Run the repair, and resolve the
+duplicates it reports, before such a schema change.
 
 ## Provenance Writes Are Not Checked Against Premise State
 

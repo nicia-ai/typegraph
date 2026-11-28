@@ -44,7 +44,10 @@ import { subClassComponent } from "../../constraints";
 import { type GraphDef } from "../../core/define-graph";
 import { uniquenessScopeSpansSubclasses } from "../../core/unique-constraint-options";
 import { ConfigurationError } from "../../errors";
-import { createSqlSchema } from "../../query/compiler/schema";
+import {
+  createSqlSchema,
+  type SqlTableNames,
+} from "../../query/compiler/schema";
 import { getDialect } from "../../query/dialect";
 import { buildGraphEdgeKindFacts } from "../../registry/builders";
 import { expandEdgeEndpointAllowance } from "../../registry/edge-endpoint-allowance";
@@ -218,6 +221,11 @@ export type VerifyConstraintFencesContext = Readonly<{
    * bundle declares instead of reaching a member it lacks.
    */
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>;
+  /**
+   * The physical table names the backend declares, which the uniqueness claim
+   * audit reads the claim relation by (see {@link planUniquenessClaimRepair}).
+   */
+  tableNames: SqlTableNames | undefined;
 }>;
 
 /**
@@ -897,6 +905,7 @@ function withUniquenessClaimAudit(
       }),
     ),
     ...plan.work.flatMap((item) => uniquenessClaimFindings(graphId, item)),
+    ...plan.unowned,
   ];
 }
 
