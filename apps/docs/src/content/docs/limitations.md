@@ -796,6 +796,12 @@ a unit on the other runs, and the unit's rollback can undo its completed, succes
 Await every call on one context before starting a call on another. See issue #909 in the TypeGraph
 repository.
 
+Nor does it reach statements TypeGraph does not send. `tx.sql` hands out the native transaction handle, so
+a statement an application issues through it is never refused and never counted as running: issued while
+a `bulkHardDelete` or adopted merge apply on the same context holds its savepoint, it runs inside that
+savepoint and is rolled back with the unit although it reported success. Await every call that takes a
+unit before issuing statements through `tx.sql`.
+
 ## Graph Analytics Limits
 
 TypeGraph ships focused algorithms on `store.algorithms.*` — shortest path

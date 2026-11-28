@@ -2415,13 +2415,16 @@ savepoint rolled back. TypeGraph refuses the overlap instead, with
   transaction context is refused before its first statement (`details.reason: "siblings-in-flight"`).
 
 A read is a call like any other, and the rule has no exemption for it. Every member a transaction
-context offers is a call: collection reads (`getById`, `find`, `count`, …), query terminals
-(`execute`, `first`, `count`, `paginate`, …), `describe()`, `validateStore()`, `batchOnce()`,
-`neighbors()`, `subgraph()`, the identity facade's reads, `assertUnchangedSince()` and the read members
-of `tx.backend`. A read started while another call's unit is open is refused before its first statement,
-and a read is running from its call until its promise settles, so a unit that tries to open beside it is
-refused. A refused read rejects its promise; no member that returns a promise throws its refusal
-synchronously.
+context offers, except `tx.sql` (below), is a call: collection reads (`getById`, `find`, `count`, …),
+query terminals (`execute`, `first`, `count`, `paginate`, …), `describe()`, `validateStore()`,
+`batchOnce()`, `neighbors()`, `subgraph()`, the identity facade's reads, `assertUnchangedSince()` and
+the read members of `tx.backend`. So are `provenance.holding(tx)` and `provenance.assertHolds(tx, …)`,
+from before the locks they take until their last support read. A read started while another call's unit
+is open is refused before its first statement, and a read is running from its call until its promise
+settles, so a unit that tries to open beside it is refused. A read that runs several statements at once
+stays running until every one of them has settled, even when one fails, and then rejects with that
+statement's own failure. A refused read rejects its promise; no member that returns a promise throws its
+refusal synchronously.
 
 A stream is a call page by page: each page it fetches is its own call, running only while that page's
 statement does. A unit may therefore open between two pages, and the stream's next page is then refused
@@ -2452,6 +2455,13 @@ await store.transaction(async (tx) => {
   await tx.nodes.Person.bulkCreate(newPeople);
 });
 ```
+
+`tx.sql` is not covered. It hands out the native transaction handle, and TypeGraph cannot admit statements
+it does not send: a statement you issue through `tx.sql` is neither refused while another call's unit is
+open nor counted as running. An insert issued through `tx.sql` while a `bulkHardDelete` or adopted merge
+apply on the same context holds its savepoint runs inside that savepoint, reports success, and is rolled
+back with the unit. Await every call that takes a unit before issuing statements through `tx.sql`, and do
+not issue them from a hook while such a call is running.
 
 The refusal covers calls on one transaction context. Two contexts over one native transaction (for
 example a history Store and a plain Store adopting the same `sql` transaction) are not checked against
