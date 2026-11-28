@@ -54,9 +54,11 @@ import { claimSupport } from "../claims/backing";
 import { purgeEdgeClaims } from "../claims/edge-claims";
 import {
   alreadyAppliedRowWrite,
+  type ClaimsTheRowHolds,
   createUniquenessContext,
   hardDeleteClaimsByNodeIds,
   type NodeClaimContext,
+  nodeClaimEntries,
   type NodeClaimTransition,
   planNodeClaimTransition,
   releaseNodeClaims,
@@ -83,7 +85,11 @@ import {
   syncFulltext,
   syncFulltextBatchForKind,
 } from "../fulltext-sync";
-import type { OperationEntry, StatementBackend } from "../operation-scope";
+import {
+  type OperationEntry,
+  operationEntryBackend,
+  type StatementBackend,
+} from "../operation-scope";
 import { type GraphWriteLock } from "../recorded-capture/clock";
 import { reviveStoredDateProps } from "../stored-date-revival";
 import { type NodeDeletePlan } from "../types";
@@ -667,17 +673,30 @@ function parseRowProps(row: NodeRow): Record<string, unknown> {
  * one place the version is taken from: the write is handed it, so no caller
  * can bind a write to a row other than the one its plan was read off.
  *
- * Every store update increments the version by one, so a returned row whose
- * version is not exactly one past `existing.version` was written over a
- * newer row by a backend that ignored the predicate. That is refused rather
- * than accepted: the stale write is already in the transaction, and the
- * refusal aborts it.
+ * Whether the backend honored the binding is {@link assertRowVersionHonored}'s
+ * to decide, once the transition is complete.
  */
-async function rowVersionWrite(
+function rowVersionWrite(
   existing: NodeRow,
   write: (expectedVersion: number) => Promise<NodeRow>,
 ): Promise<NodeRow> {
-  const row = await write(existing.version);
+  return write(existing.version);
+}
+
+/**
+ * Refuses a row write a backend made without honoring
+ * {@link UpdateNodeParams.expectedVersion}. Every store update increments the
+ * version by one, so a returned row whose version is not exactly one past
+ * `existing.version` was written over a newer row (or by a backend that does
+ * not increment the version).
+ *
+ * Called AFTER the claim transition completes, never inside its gated write:
+ * the row has been written, and a refusal from inside the gate would make the
+ * transition give back the claims for the props the row now holds. Raised
+ * here, the row and its claims agree with each other, and the error rolls the
+ * write's transaction back unless the caller catches it.
+ */
+function assertRowVersionHonored(existing: NodeRow, row: NodeRow): void {
   if (row.version !== existing.version + 1) {
     throw new ConfigurationError(
       `The backend's updateNode wrote ${existing.kind} "${existing.id}" at version ${String(row.version)}, but the store planned the write from version ${String(existing.version)}: it did not apply UpdateNodeParams.expectedVersion, so the write may have replaced a newer row.`,
@@ -694,7 +713,38 @@ async function rowVersionWrite(
       },
     );
   }
-  return row;
+}
+
+/**
+ * The claims the node's row holds once its version-bound write missed, read
+ * from the frame's own transaction target rather than the handle the write
+ * ran through: the batched import leg writes through a validation overlay
+ * whose rows were read before the peer that moved this one committed. Keyed by
+ * the one key owner over the kind's whole claim list, so the compensation in
+ * `withNodeClaimTransition` keeps a claim the peer's committed row holds.
+ */
+function claimsTheRowHolds(
+  ctx: NodeWriteContext,
+  kind: string,
+  id: string,
+  uniqueConstraints: readonly UniqueConstraint[],
+): ClaimsTheRowHolds {
+  return async () => {
+    const current = await operationEntryBackend(ctx.operation).getNode(
+      ctx.graphId,
+      kind,
+      id,
+    );
+    if (current === undefined || current.deleted_at !== undefined) return [];
+    return nodeClaimEntries(
+      ctx.registry,
+      kind,
+      id,
+      parseRowProps(current),
+      uniqueConstraints,
+      "resurrect",
+    );
+  };
 }
 
 /**
@@ -849,7 +899,9 @@ export async function applyNodeUpdate(
           : { validTo: args.validTo }),
         }),
       ),
+    claimsTheRowHolds(ctx, kind, id, args.uniqueConstraints),
   );
+  assertRowVersionHonored(args.existing, row);
 
   const syncContext = nodeSyncContext(ctx, kind, id, backend);
   await syncEmbeddings(syncContext, args.schema, args.validatedProps);
@@ -1085,7 +1137,9 @@ export async function applyNodeResurrect(
           clearDeleted: true,
         }),
       ),
+    claimsTheRowHolds(ctx, kind, id, args.uniqueConstraints),
   );
+  assertRowVersionHonored(args.existing, row);
   const syncContext = nodeSyncContext(ctx, kind, id, backend);
   await syncEmbeddings(syncContext, args.schema, props);
   await syncFulltext(syncContext, args.schema, props);

@@ -899,8 +899,9 @@ export type UpdateNodeParams = Readonly<{
    * checks that the returned row's `version` is exactly one past it. A backend
    * MUST apply the predicate when it is present, on the same terms as
    * {@link expectedValidFrom}; a store write through a backend that ignores it
-   * is refused with a `ConfigurationError` after the statement, which aborts
-   * the write's transaction.
+   * is refused with a `ConfigurationError` once the write's claim transition
+   * completes, so the row and its claims agree; uncaught, it rolls the write's
+   * transaction back.
    */
   expectedVersion?: number;
   incrementVersion?: boolean;

@@ -42,12 +42,18 @@
  * of the stored value is admitted), the import cases fail with the row
  * overwritten instead of refused, the provenance reopen revives the superseded
  * props, and the ignoring backend is not refused. With only the predicate
- * removed from `buildUpdateNode` the same cases fail. The resolved-batch
- * `bulkUpsertById` and `bulkReplaceById` cases pass on main: that statement
- * already gates on the version, and they guard it. The create-on-tombstone
- * case passes on main (the create writes only its own props) and fails when
- * the resurrection gets one attempt: it guards the convergence, as the reopen
- * case does.
+ * removed from `buildUpdateNode` the same cases fail except the
+ * ignoring-backend ones, which strip the predicate themselves and guard the
+ * returned-version check (moving that check back inside the gated write fails
+ * the caught-refusal case). The resolved-batch `bulkUpsertById` and injected
+ * `bulkReplaceById` cases pass on main: that statement already gates on the
+ * version, and they guard it; the two-connection `bulkReplaceById` cases
+ * failed on both server drivers until the atomic replacement released a
+ * second time after its row statements. The create-on-tombstone and the
+ * resurrecting-upsert cases pass on main (no version fence to miss) and fail
+ * when the retry gives up or stops resurrecting; they guard the convergence,
+ * as the reopen case does. The lost-race cases ("leaves the winner's claim
+ * live") fail when compensation gives back every claimed key.
  */
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -61,6 +67,7 @@ import {
 } from "../../../src";
 import { deriveBackend } from "../../../src/backend/derive-backend";
 import {
+  type CheckUniqueBatchParams,
   type TransactionBackend,
   type UpdateNodeParams,
 } from "../../../src/backend/types";
@@ -75,6 +82,7 @@ import {
 } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
 import { createGate } from "../../concurrency-utils";
+import { expectObservation } from "../../helpers/known-defect";
 import { type IntegrationTestContext } from "./test-context";
 
 const RvEvent = defineNode("RvEvent", {
@@ -287,6 +295,16 @@ async function outcome(write: () => Promise<unknown>): Promise<string> {
 }
 
 const RENAMED = "renamed";
+
+/** A patch of the unrelated field, as `update` issues it. */
+function entryOutcome(store: RvStore, shape: UniqueShape): Promise<string> {
+  return outcome(() =>
+    collection(store, shape.kind).update(
+      ROW_ID as never,
+      { name: RENAMED } as never,
+    ),
+  );
+}
 
 const ENTRY_POINTS: readonly EntryPoint[] = [
   {
@@ -549,6 +567,59 @@ function createReadInterleaver(
 }
 
 /**
+ * A backend whose next in-transaction uniqueness probe of `key`, once armed,
+ * returns and then runs `intervene` on the same target: a peer that commits
+ * the same key move for the same node between a writer's probe and its claim.
+ * The probe saw the key free; the claim then finds it held by this very node.
+ */
+function createProbeInterleaver(
+  backend: GraphBackend,
+  key: string,
+  intervene: (target: GraphBackend | TransactionBackend) => Promise<void>,
+) {
+  const state = { armed: false };
+  async function afterProbe(
+    target: GraphBackend | TransactionBackend,
+    keys: readonly string[],
+  ): Promise<void> {
+    if (!state.armed || !keys.includes(key)) return;
+    state.armed = false;
+    await intervene(target);
+  }
+  function interleaved<B extends GraphBackend | TransactionBackend>(target: B) {
+    const checkUniqueBatch = target.checkUniqueBatch;
+    return deriveBackend(target, {
+      checkUnique: async (
+        params: Parameters<GraphBackend["checkUnique"]>[0],
+      ) => {
+        const row = await target.checkUnique(params);
+        await afterProbe(target, [params.key]);
+        return row;
+      },
+      ...(checkUniqueBatch === undefined ?
+        {}
+      : {
+          checkUniqueBatch: async (params: CheckUniqueBatchParams) => {
+            const rows = await checkUniqueBatch(params);
+            await afterProbe(target, params.keys);
+            return rows;
+          },
+        }),
+    } as never);
+  }
+  return {
+    backend: deriveBackend(backend, {
+      transaction: (fn, options) =>
+        backend.transaction((tx) => fn(interleaved(tx)), options),
+    }),
+    arm: () => {
+      state.armed = true;
+    },
+    fired: () => !state.armed,
+  };
+}
+
+/**
  * Rewrites the row's stored props while it stays deleted, with the version
  * increment every write makes: what a revive, an update and a delete by
  * another session leave behind. A tombstone holds no live claim, so there is
@@ -703,6 +774,142 @@ export function registerUpdateRowVersionIntegrationTests(
       });
     });
 
+    it("a refusal of a backend that ignores expectedVersion, caught inside a transaction that commits, leaves the row and its claims agreeing", async () => {
+      const shape = requireDefined(
+        SHAPES.find((candidate) => candidate.kind === "RvTag"),
+      );
+      const graphId = nextGraphId();
+      const interleaver = createReadInterleaver(
+        ignoringExpectedVersion(context.getBackend()),
+        moveIntervention(graphId, shape),
+      );
+      const [store] = await createStoreWithSchema(
+        buildGraph(graphId),
+        interleaver.backend,
+      );
+      await collection(store, shape.kind).create(
+        rowProps(shape, "row", shape.before) as never,
+        { id: ROW_ID },
+      );
+
+      interleaver.arm(0);
+      const caught: { name?: string } = {};
+      await store.transaction(async (tx) => {
+        const nodes = tx.nodes.RvTag as unknown as RvCollection;
+        try {
+          await nodes.update(ROW_ID as never, { code: "code-3" } as never);
+        } catch (error) {
+          caught.name = error instanceof Error ? error.name : String(error);
+        }
+      });
+
+      const nodes = collection(store, shape.kind);
+      const stored = requireDefined(await nodes.getById(ROW_ID as never));
+      expect({
+        caught: caught.name,
+        code: stored["code"],
+        claims: await liveClaims(interleaver.backend, graphId, "RvTag_code"),
+        duplicate: await outcome(() =>
+          nodes.create({ name: "duplicate", code: "code-3" } as never),
+        ),
+        vacated: await outcome(() =>
+          nodes.create({ name: "vacated", code: "code-2" } as never),
+        ),
+      }).toEqual({
+        caught: "ConfigurationError",
+        code: "code-3",
+        claims: [
+          {
+            constraint_name: "RvTag_code",
+            key: computeUniqueKey({ code: "code-3" }, ["code"], "binary"),
+            node_id: ROW_ID,
+          },
+        ],
+        duplicate: "UniquenessError",
+        vacated: "written",
+      });
+    });
+
+    // KNOWN DEFECT, pinned (main has it too): a row hard-deleted and recreated
+    // under the same id between the update's read and its write starts again
+    // at version 1, so a patch that read version 1 of the first incarnation
+    // still matches the second and writes the superseded unique value over it,
+    // with the second incarnation's claim left in place. The version
+    // identifies a row's writes, not its incarnation. Draft:
+    // fix-update-row-version-defect-incarnation-version.md.
+    it("a patch across a hard delete and recreate at the same version is not fenced (known defect)", async () => {
+      const shape = requireDefined(
+        SHAPES.find((candidate) => candidate.kind === "RvTag"),
+      );
+      const graphId = nextGraphId();
+      const interleaver = createReadInterleaver(
+        context.getBackend(),
+        async (target) => {
+          await target.hardDeleteNode({
+            graphId,
+            kind: shape.kind,
+            id: ROW_ID,
+          });
+          await target.insertNode({
+            graphId,
+            kind: shape.kind,
+            id: ROW_ID,
+            props: { name: "recreated", code: "code-2" },
+          });
+          await target.insertUnique({
+            graphId,
+            nodeKind: shape.kind,
+            constraintName: shape.constraintName,
+            key: keyOf(shape, shape.after),
+            concreteKind: shape.kind,
+            nodeId: ROW_ID,
+          });
+        },
+      );
+      const [store] = await createStoreWithSchema(
+        buildGraph(graphId),
+        interleaver.backend,
+      );
+      await collection(store, shape.kind).create(
+        rowProps(shape, "row", shape.before) as never,
+        { id: ROW_ID },
+      );
+
+      interleaver.arm(0);
+      const result = await entryOutcome(store, shape);
+
+      expect(interleaver.fired()).toBe(true);
+      expectObservation({
+        lane: { driver: context.driver },
+        observed: {
+          outcome: result,
+          ...(await survivingState(store, interleaver.backend, shape)),
+        },
+        correct: {
+          outcome: "written",
+          ...expectedState(shape, {
+            value: "after",
+            name: RENAMED,
+            outcome: "",
+          }),
+        },
+        defects: [
+          {
+            label: "incarnation-version",
+            on: {},
+            today: {
+              outcome: "written",
+              name: RENAMED,
+              value: "code-1",
+              claims: [claimOf(shape, shape.after)],
+              duplicate: "written",
+              vacated: "UniquenessError",
+            },
+          },
+        ],
+      });
+    });
+
     it("a provenance reopen across a concurrent write to the tombstone revives the props the row holds now", async () => {
       const graphId = nextGraphId();
       const interleaver = createReadInterleaver(
@@ -765,6 +972,91 @@ export function registerUpdateRowVersionIntegrationTests(
       });
     });
 
+    it("upsertById resurrecting a tombstone across a concurrent write to it resurrects with its own props", async () => {
+      const graphId = nextGraphId();
+      const interleaver = createReadInterleaver(
+        context.getBackend(),
+        tombstoneRewrite(graphId, { name: "rewritten", code: "code-2" }),
+      );
+      const [store] = await createStoreWithSchema(
+        buildGraph(graphId),
+        interleaver.backend,
+      );
+      const created = await store.nodes.RvTag.create(
+        { name: "row", code: "code-1" },
+        { id: ROW_ID },
+      );
+      await store.nodes.RvTag.delete(created.id);
+
+      interleaver.arm(0);
+      const resurrected = await outcome(() =>
+        store.nodes.RvTag.upsertById(ROW_ID, {
+          name: "upserted",
+          code: "code-3",
+        }),
+      );
+
+      expect(interleaver.fired()).toBe(true);
+      const stored = await store.nodes.RvTag.getById(created.id);
+      expect({
+        resurrected,
+        stored: { name: stored?.name, code: stored?.code },
+        claims: await liveClaims(interleaver.backend, graphId, "RvTag_code"),
+      }).toEqual({
+        resurrected: "written",
+        stored: { name: "upserted", code: "code-3" },
+        claims: [
+          {
+            constraint_name: "RvTag_code",
+            key: computeUniqueKey({ code: "code-3" }, ["code"], "binary"),
+            node_id: ROW_ID,
+          },
+        ],
+      });
+    });
+
+    it("bulkUpsertById resurrecting a tombstone across a concurrent write to it resurrects with its own props", async () => {
+      const graphId = nextGraphId();
+      const interleaver = createReadInterleaver(
+        context.getBackend(),
+        tombstoneRewrite(graphId, { name: "rewritten", code: "code-2" }),
+      );
+      const [store] = await createStoreWithSchema(
+        buildGraph(graphId),
+        interleaver.backend,
+      );
+      const created = await store.nodes.RvTag.create(
+        { name: "row", code: "code-1" },
+        { id: ROW_ID },
+      );
+      await store.nodes.RvTag.delete(created.id);
+
+      interleaver.arm(1);
+      const resurrected = await outcome(() =>
+        store.nodes.RvTag.bulkUpsertById([
+          { id: ROW_ID, props: { name: "upserted", code: "code-3" } },
+        ]),
+      );
+
+      expect(interleaver.fired()).toBe(true);
+      const stored = await store.nodes.RvTag.getById(created.id);
+      expect({
+        resurrected,
+        stored: { name: stored?.name, code: stored?.code },
+        claims: await liveClaims(interleaver.backend, graphId, "RvTag_code"),
+      }).toEqual({
+        resurrected: "written",
+        stored: { name: "upserted", code: "code-3" },
+        claims: [
+          {
+            constraint_name: "RvTag_code",
+            key: computeUniqueKey({ code: "code-3" }, ["code"], "binary"),
+            node_id: ROW_ID,
+          },
+        ],
+      });
+    });
+
     it("a create landing on a tombstone across a concurrent write to it resurrects with its own props", async () => {
       const graphId = nextGraphId();
       const interleaver = createReadInterleaver(
@@ -815,6 +1107,93 @@ export function registerUpdateRowVersionIntegrationTests(
         vacated: "written",
       });
     });
+
+    // Two writers move the same node to the same key. The loser probed the
+    // key while it was free, so it claims it; the winner commits the move
+    // first, so the loser's claim statement finds the key held by this node,
+    // and the loser's row write then misses on the version. Giving back what
+    // the loser claimed must not release the claim the winner's committed row
+    // holds.
+    const MOVES = [
+      {
+        name: "update",
+        expected: "written",
+        run: (store: RvStore, shape: UniqueShape) =>
+          outcome(() =>
+            collection(store, shape.kind).update(
+              ROW_ID as never,
+              { [shape.field]: shape.after } as never,
+            ),
+          ),
+      },
+      {
+        name: "importGraph onConflict update",
+        expected: "INTERCHANGE_NODE_UPDATE_TARGET_CHANGED",
+        run: async (store: RvStore, shape: UniqueShape) => {
+          const result = await importGraph(
+            store,
+            {
+              formatVersion: FORMAT_VERSION,
+              exportedAt: new Date().toISOString(),
+              source: { type: "external", description: "update row version" },
+              nodes: [
+                {
+                  kind: shape.kind,
+                  id: ROW_ID,
+                  properties: {
+                    name: "row",
+                    [shape.field]: shape.asJson(shape.after),
+                  },
+                },
+              ],
+              edges: [],
+            },
+            { onConflict: "update", onUnknownProperty: "error" },
+          );
+          return result.errors.length === 0 ?
+              "written"
+            : result.errors
+                .map((error) => error.error.split(":")[0] ?? error.error)
+                .join(", ");
+        },
+      },
+    ] as const;
+    for (const shape of SHAPES.filter((candidate) => candidate.importable)) {
+      for (const move of MOVES) {
+        it(`${move.name} that loses a race to the same move of ${shape.name} leaves the winner's claim live`, async () => {
+          const graphId = nextGraphId();
+          const interleaver = createProbeInterleaver(
+            context.getBackend(),
+            keyOf(shape, shape.after),
+            moveIntervention(graphId, shape),
+          );
+          const [store] = await createStoreWithSchema(
+            buildGraph(graphId),
+            interleaver.backend,
+          );
+          await collection(store, shape.kind).create(
+            rowProps(shape, "row", shape.before) as never,
+            { id: ROW_ID },
+          );
+
+          interleaver.arm();
+          const result = await move.run(store, shape);
+
+          expect(interleaver.fired()).toBe(true);
+          expect({
+            outcome: result,
+            ...(await survivingState(store, interleaver.backend, shape)),
+          }).toEqual({
+            outcome: move.expected,
+            ...expectedState(shape, {
+              value: "after",
+              name: "row",
+              outcome: "",
+            }),
+          });
+        });
+      }
+    }
 
     for (const shape of SHAPES) {
       for (const entry of ENTRY_POINTS.filter((candidate) =>

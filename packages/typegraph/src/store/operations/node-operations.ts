@@ -2185,16 +2185,20 @@ async function performNodeUpdateWithResurrectionRecovery<G extends GraphDef>(
   options?: NodeUpdateExecutionOptions,
   resolvedExisting?: BackendNodeRow,
 ): Promise<Node> {
+  // Whether the next attempt may resurrect. A retry that finds the row live
+  // converges as an ordinary update; one that finds it still deleted — a peer
+  // revived, wrote and deleted it again after this call read it, so the write
+  // missed on the version — resurrects it again when this call was allowed to.
+  const attemptState = { resurrects: options?.clearDeleted === true };
   for (let attempt = 1; attempt <= NODE_UPDATE_ATTEMPTS; attempt += 1) {
     try {
-      // Only the FIRST attempt may resurrect: reaching a retry means the row is
-      // live, and an ordinary update is what converges on it.
       return await performNodeUpdate(
         ctx,
         input,
         session,
         target,
         attempt === 1 ? options
+        : attemptState.resurrects ? { ...options, clearDeleted: true }
         : options?.replacementProps === undefined ? undefined
         : { replacementProps: options.replacementProps },
         attempt === 1 ? resolvedExisting : undefined,
@@ -2204,9 +2208,14 @@ async function performNodeUpdateWithResurrectionRecovery<G extends GraphDef>(
         throw nodeUpdateRaceError(input, error);
       }
       const current = await target.getNode(ctx.graphId, input.kind, input.id);
-      if (current === undefined || current.deleted_at !== undefined) {
+      if (current === undefined) {
         throw new NodeNotFoundError(input.kind, input.id);
       }
+      if (current.deleted_at !== undefined && !attemptState.resurrects) {
+        throw new NodeNotFoundError(input.kind, input.id);
+      }
+      attemptState.resurrects =
+        attemptState.resurrects && current.deleted_at !== undefined;
     }
   }
   // Unreachable: the loop either returns or throws on its last attempt.
@@ -2379,11 +2388,11 @@ async function prepareNodeUpdateSet<G extends GraphDef>(
  * Writes a set of node updates, every one of them prepared before the first
  * is written ({@link prepareNodeUpdateSet}), and CONVERGES as
  * {@link performNodeUpdateWithResurrectionRecovery} does for one: when an
- * entry's predicated UPDATE matched nothing and its row is still live, the
+ * entry's predicated UPDATE matched nothing and its row is still there, the
  * entries not yet written are prepared again — all of them, before the next
  * write — against the rows actually there, the moved entry as an ordinary
- * update (only a first attempt may resurrect), and the set carries on from
- * it. Each entry gets the one retry the single-row path gives it.
+ * update when its row is live, or as a resurrection again when it was one and
+ * its row is still deleted, and the set carries on from it. Each entry gets the one retry the single-row path gives it.
  */
 async function writeNodeUpdateSet<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
@@ -2394,19 +2403,22 @@ async function writeNodeUpdateSet<G extends GraphDef>(
   storedRows: ReadonlyMap<string, BackendNodeRow> | undefined,
 ): Promise<readonly Node[]> {
   const nodes: Node[] = [];
-  const retriedEntries = new Set<number>();
+  // Per retried entry, whether its retry still resurrects: only an entry
+  // allowed to, whose row a peer left deleted again after it was read.
+  const retriedEntries = new Map<number, boolean>();
   // `let` earns its place: once a row moved, the rows read before the first
   // write no longer describe the entries still to be written.
   let rows = storedRows;
   while (nodes.length < entries.length) {
     const written = nodes.length;
-    const remaining = entries
-      .slice(written)
-      .map((entry, offset) =>
-        retriedEntries.has(written + offset) ?
-          { ...entry, clearDeleted: false }
-        : entry,
-      );
+    const remaining = entries.slice(written).map((entry, offset) =>
+      retriedEntries.has(written + offset) ?
+        {
+          ...entry,
+          clearDeleted: retriedEntries.get(written + offset) === true,
+        }
+      : entry,
+    );
     const prepared = await prepareNodeUpdateSet(ctx, remaining, target, lock, {
       ...(rows === undefined ? {} : { storedRows: rows }),
     });
@@ -2445,10 +2457,17 @@ async function writeNodeUpdateSet<G extends GraphDef>(
       if (retriedEntries.has(movedIndex))
         throw nodeUpdateRaceError(moved, error);
       const current = await target.getNode(ctx.graphId, moved.kind, moved.id);
-      if (current === undefined || current.deleted_at !== undefined) {
+      const resurrects = requireDefined(entries[movedIndex]).clearDeleted;
+      if (
+        current === undefined ||
+        (current.deleted_at !== undefined && !resurrects)
+      ) {
         throw new NodeNotFoundError(moved.kind, moved.id);
       }
-      retriedEntries.add(movedIndex);
+      retriedEntries.set(
+        movedIndex,
+        resurrects && current.deleted_at !== undefined,
+      );
       rows = undefined;
     }
   }
