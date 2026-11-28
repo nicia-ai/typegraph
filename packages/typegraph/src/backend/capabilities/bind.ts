@@ -236,10 +236,7 @@ export function isStatementExecutionReachable(
 ): boolean {
   return (
     verdict?.supported === true &&
-    findMissingPortMember(
-      port,
-      verdict.members,
-    ) === undefined
+    findMissingPortMember(port, verdict.members) === undefined
   );
 }
 

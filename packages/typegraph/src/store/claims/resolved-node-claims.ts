@@ -322,7 +322,7 @@ function groupClaimsForProbe(
  * message with the bundle's own — an acceptable disposition for a call site
  * with no existing refusal to preserve, but not for this one.
  */
-function requireBatchProbe(
+export function requireBatchProbe(
   ctx: UniquenessContext,
 ): NonNullable<UniquenessContext["backend"]["checkUniqueBatch"]> {
   const bound = bindExtraIfReachable(

@@ -63,6 +63,7 @@ import {
   withNodeCreateClaimsBatch,
 } from "../claims/node-claims";
 import {
+  requireBatchProbe,
   resolvedNodeUniqueSidecarBatchIsReachable,
   validateResolvedNodeClaims,
 } from "../claims/resolved-node-claims";
@@ -1199,14 +1200,19 @@ export async function applyNodeSetUpdate(
   // shared seam (`issueClaimsBatched`) would otherwise degrade silently to
   // per-row inserts when the port lacks `insertUniqueBatch` — right for a
   // plain create, not for this refuse operation.
-  if (
-    uniqueConstraints.length > 0 &&
-    !resolvedNodeUniqueSidecarBatchIsReachable(uniquenessContext(ctx, backend))
-  ) {
-    throw new ConfigurationError(
-      "The transaction backend lacks batched uniqueness operations",
-      { code: "SET_UPDATE_UNIQUENESS_UNSUPPORTED", kind },
-    );
+  if (uniqueConstraints.length > 0) {
+    // The probe keeps its own pinned refusal code; it is bound first.
+    requireBatchProbe(uniquenessContext(ctx, backend));
+    if (
+      !resolvedNodeUniqueSidecarBatchIsReachable(
+        uniquenessContext(ctx, backend),
+      )
+    ) {
+      throw new ConfigurationError(
+        "The transaction backend lacks batched uniqueness operations",
+        { code: "SET_UPDATE_UNIQUENESS_UNSUPPORTED", kind },
+      );
+    }
   }
   if (getSearchableFields(schema).length > 0) {
     // A fulltext-off backend (`resolveBackendFulltext` returns `false`) gets
