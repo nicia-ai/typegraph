@@ -1,0 +1,914 @@
+/**
+ * Every public member of a backend built on a caller's transaction is a call
+ * of that transaction: refused before any statement while another call's
+ * savepoint unit is open on it, and, a read, in flight from its entry until
+ * its promise settles, so a unit another call tries to open meanwhile is
+ * refused.
+ *
+ * Each such backend (`createPostgresBackend(tx)`, `createSqliteBackend(tx)`
+ * over libSQL's transaction object) runs every transaction it opens as a
+ * savepoint on the caller's transaction, a unit of it
+ * (`src/store/root-savepoint-units.ts`). A member that ran while another
+ * call's unit was open would run inside that savepoint and be rolled back
+ * with it, after reporting success.
+ *
+ * The audit is a ratchet. It enumerates the members the backend actually
+ * exposes, its catalog probes and its command port included, and requires
+ * each to have a disposition here: a read, a call, a synchronous call, or not
+ * a call (with the reason). A new member without a disposition fails it, and
+ * so does a call member that runs beside another call's unit, or a read that
+ * lets a unit open beside it. The statements each member issues when it is
+ * the only call are pinned per driver as a golden, so the admission adds
+ * none.
+ *
+ * Statements are counted at the driver (`openTracedConnection`), below every
+ * backend: a member that reaches the caller's handle straight through Drizzle
+ * is counted as much as one that uses the statement queue.
+ */
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+
+import {
+  createAdapterStore,
+  createAdapterStoreWithSchema,
+  defineEdge,
+  defineGraph,
+  defineNode,
+  partOf,
+} from "../../../src";
+import { createPostgresTables } from "../../../src/backend/drizzle/schema/postgres";
+import { createSqliteTables } from "../../../src/backend/drizzle/schema/sqlite";
+import { createPostgresBackend } from "../../../src/backend/postgres";
+import { createSqliteBackend } from "../../../src/backend/sqlite";
+import type { AdapterBackend } from "../../../src/backend/types";
+import { sql } from "../../../src/query/sql-fragment";
+import { asCompiledRowsSql } from "../../../src/query/sql-intent";
+import { requireDefined } from "../../../src/utils/presence";
+import {
+  prefixedTableNames,
+  type TracedConnection,
+} from "../../helpers/traced-connection";
+import {
+  ROOT_MEMBER_ARGUMENTS,
+  type RootMemberFixture,
+} from "./root-member-arguments";
+import type {
+  IntegrationLaneDriver,
+  IntegrationTestContext,
+} from "./test-context";
+import {
+  type Refusal,
+  refusalOf,
+  SAVEPOINT_OPEN_REFUSAL,
+  SIBLINGS_IN_FLIGHT_REFUSAL,
+  typedErrorOf,
+} from "./transaction-session-hazards";
+
+const RaPerson = defineNode("RaPerson", {
+  schema: z.object({ name: z.string(), email: z.string() }),
+});
+const RaTeam = defineNode("RaTeam", { schema: z.object({ name: z.string() }) });
+const raKnows = defineEdge("raKnows", { schema: z.object({}) });
+const raMemberOf = defineEdge("raMemberOf", { schema: z.object({}) });
+
+let graphCounter = 0;
+
+function buildGraph(fixedId?: string) {
+  graphCounter += 1;
+  return defineGraph({
+    id: fixedId ?? `transaction_root_admission_${graphCounter}`,
+    nodes: {
+      RaPerson: {
+        type: RaPerson,
+        unique: [
+          {
+            name: "ra_person_email",
+            fields: ["email"],
+            scope: "kind",
+            collation: "binary",
+          },
+        ],
+        onDelete: "cascade",
+      },
+      RaTeam: { type: RaTeam, onDelete: "cascade" },
+    },
+    edges: {
+      raKnows: { type: raKnows, from: [RaPerson], to: [RaPerson] },
+      raMemberOf: {
+        type: raMemberOf,
+        from: [RaPerson],
+        to: [RaTeam],
+        cardinality: "one",
+      },
+    },
+    ontology: [partOf(RaPerson, RaTeam, { via: raMemberOf })],
+    identity: { sameIdAcrossKinds: "ignore" },
+  });
+}
+
+type RaGraph = ReturnType<typeof buildGraph>;
+
+const TABLE_NAMES = prefixedTableNames("tra");
+
+const CALLER_TRANSACTION_DRIVERS: ReadonlySet<IntegrationLaneDriver> = new Set([
+  "pglite",
+  "node-postgres",
+  "postgres-js",
+  "libsql",
+]);
+
+const POSTGRES_DRIVERS: ReadonlySet<IntegrationLaneDriver> = new Set([
+  "pglite",
+  "node-postgres",
+  "postgres-js",
+]);
+
+/**
+ * A member's disposition: a read (refused inside a unit, and in flight until
+ * it settles), a call (refused inside a unit), a call that is synchronous by
+ * contract (refused by throwing), or not a call.
+ */
+type Disposition =
+  | Readonly<{ call: "read" | "call" | "synchronous" }>
+  | Readonly<{ notACall: string }>;
+
+const READ = { call: "read" } as const;
+const CALL = { call: "call" } as const;
+const VALUE = { notACall: "a value the backend exposes; issues no statement" };
+const DERIVATION = {
+  notACall: "derives text synchronously; issues no statement",
+};
+
+/**
+ * Every member of a backend built on a caller's transaction, by its path
+ * (`catalog.*` and `commands.execute` are the members of the probe bag and
+ * the command port).
+ */
+const ROOT_MEMBERS: Readonly<Record<string, Disposition>> = {
+  dialect: VALUE,
+  capabilities: VALUE,
+  tableNames: VALUE,
+  fulltextStrategy: VALUE,
+  vectorStrategy: VALUE,
+  fenceSql: VALUE,
+  schemaProvisioning: VALUE,
+  "commands.session": VALUE,
+  "catalog.indexBehavior": VALUE,
+  compileSql: DERIVATION,
+  identityTableDdl: DERIVATION,
+  recordedTableDdl: DERIVATION,
+  close: {
+    notACall:
+      "ends this backend's own use of the caller's transaction; issues no statement on it",
+  },
+  adoptTransaction: { call: "synchronous" },
+  transaction: CALL,
+  transactionWithNative: CALL,
+  schemaWriteTransaction: CALL,
+  adoptSchemaWriteTransaction: CALL,
+  getNode: READ,
+  getNodes: READ,
+  lockNodes: READ,
+  findNodesByKind: READ,
+  findNodesAcrossKinds: READ,
+  countNodesByKind: READ,
+  getEdge: READ,
+  getEdges: READ,
+  countEdgesAtEndpoint: READ,
+  countEdgesByKind: READ,
+  edgeExistsBetween: READ,
+  findEdgesConnectedTo: READ,
+  findEdgesConnectedToNodes: READ,
+  findEdgesByKind: READ,
+  findActiveEdgesBySourceV1: READ,
+  findEdgesByMatchIdentity: READ,
+  findEdgesAcrossKinds: READ,
+  findEdgesByEndpointSet: READ,
+  findEdgesByHeterogeneousEndpointSet: READ,
+  checkUnique: READ,
+  checkUniqueBatch: READ,
+  vectorSearch: READ,
+  fulltextSearch: READ,
+  hybridSearch: READ,
+  getActiveSchema: READ,
+  getSchemaVersion: READ,
+  getIndexMaterialization: READ,
+  getIndexMaterializations: READ,
+  getContributionMaterialization: READ,
+  getReconciliationMarker: READ,
+  getAllKindRemovals: READ,
+  getPendingKindRemovals: READ,
+  probeContributions: READ,
+  verifyContributions: READ,
+  readConstraintFenceViolations: READ,
+  revisionChangesJournalReady: READ,
+  "catalog.tableExists": READ,
+  "catalog.tablesExist": READ,
+  "catalog.indexStates": READ,
+  "catalog.columnTypes": READ,
+  "catalog.dropInvalidIndex": READ,
+  execute: READ,
+  executeStatement: READ,
+  executeTemporaryStatement: READ,
+  insertNode: CALL,
+  insertNodeIfAbsent: CALL,
+  insertNodeIfAbsentWithSchemaFence: CALL,
+  insertNodeWithSchemaFence: CALL,
+  insertNodeNoReturn: CALL,
+  insertNodesBatch: CALL,
+  insertNodesBatchReturning: CALL,
+  updateNode: CALL,
+  upsertHeterogeneousNodes: CALL,
+  updateResolvedNodesBatch: CALL,
+  compareAndSetNode: CALL,
+  updateNodeSet: CALL,
+  deleteNode: CALL,
+  hardDeleteNode: CALL,
+  hardDeleteNodesBatch: CALL,
+  insertEdge: CALL,
+  insertEdgeNoReturn: CALL,
+  insertEdgesBatch: CALL,
+  insertEdgesBatchReturning: CALL,
+  insertEdgesDurableBatchReturning: CALL,
+  updateEdge: CALL,
+  deleteEdge: CALL,
+  deleteEdgesBatch: CALL,
+  hardDeleteEdge: CALL,
+  hardDeleteEdgesBatch: CALL,
+  "commands.execute": CALL,
+  insertUnique: CALL,
+  insertUniqueBatch: CALL,
+  deleteUnique: CALL,
+  releaseUniquesByOwner: CALL,
+  hardDeleteUniquesByNodeIds: CALL,
+  hardDeleteUniquesByConcreteKind: CALL,
+  claimEdgeCardinality: CALL,
+  claimEdgeCardinalityGuarded: CALL,
+  claimEdgeCardinalityBatch: CALL,
+  purgeEdgeClaims: CALL,
+  upsertEmbedding: CALL,
+  upsertEmbeddingBatch: CALL,
+  deleteEmbedding: CALL,
+  deleteEmbeddingBatch: CALL,
+  upsertFulltext: CALL,
+  upsertFulltextBatch: CALL,
+  deleteFulltext: CALL,
+  deleteFulltextBatch: CALL,
+  recordIndexMaterialization: CALL,
+  claimIndexMaterialization: CALL,
+  releaseIndexMaterializationClaim: CALL,
+  recordContributionMaterialization: CALL,
+  rebuildContribution: CALL,
+  repairContributions: CALL,
+  recordKindRemoval: CALL,
+  setReconciliationMarker: CALL,
+  refreshStatistics: CALL,
+  commitSchemaVersion: CALL,
+  commitSchemaVersionIfKindsEmpty: CALL,
+  commitSchemaVersionWithPreflight: CALL,
+  instantiateGraphTemplate: CALL,
+  registerGraphTemplate: CALL,
+  setActiveVersion: CALL,
+  setActiveVersionWithPreflight: CALL,
+  lockSchemaVersionForWrite: CALL,
+  lockSchemaVersionAndGraphWrite: CALL,
+  adoptBaseSchema: CALL,
+  assertBaseSchemaCurrent: CALL,
+  bootstrapTables: CALL,
+  ensureExtension: CALL,
+  ensureTrigramExtension: CALL,
+  ensureFulltextTable: CALL,
+  ensureIdentityTables: CALL,
+  ensureIndexMaterializationsTable: CALL,
+  ensureContributionMaterializationsTable: CALL,
+  ensureKindRemovalsTable: CALL,
+  ensureReconciliationMarkersTable: CALL,
+  ensureRevisionOriginsTable: CALL,
+  ensureRevisionChangesJournal: CALL,
+  ensureEdgeMatchIdentityStorage: CALL,
+  ensureRuntimeContributions: CALL,
+  ensureVectorSlotContribution: CALL,
+  ensureVectorSlotContributions: CALL,
+  deleteVectorSlotContribution: CALL,
+  deleteSchemaVectorSlotContribution: CALL,
+  createVectorIndex: CALL,
+  dropVectorIndex: CALL,
+  executeDdl: CALL,
+  executeSchemaDdl: CALL,
+  assertRuntimeContributionsInitialized: CALL,
+  assertVectorSlotInitialized: CALL,
+  assertVectorSlotsInitialized: CALL,
+  tableExists: CALL,
+  clearGraph: CALL,
+  clearGraphPreservingContributionMaterializations: CALL,
+};
+
+/** The members a value holds, its prototype chain's included. */
+function keysOf(value: object): readonly string[] {
+  const keys = new Set<string>();
+  let current: object | null = value;
+  while (current !== null && current !== Object.prototype) {
+    for (const key of Object.getOwnPropertyNames(current)) {
+      if (key !== "constructor") keys.add(key);
+    }
+    current = Object.getPrototypeOf(current) as object | null;
+  }
+  return [...keys];
+}
+
+/** The paths of every member `backend` exposes (see {@link ROOT_MEMBERS}). */
+function memberPathsOf(backend: object): readonly string[] {
+  return keysOf(backend).flatMap((key) => {
+    const value: unknown = Reflect.get(backend, key);
+    if (
+      (key === "catalog" || key === "commands") &&
+      typeof value === "object" &&
+      value !== null
+    ) {
+      return keysOf(value).map((member) => `${key}.${member}`);
+    }
+    return [key];
+  });
+}
+
+/** Calls the member at `path` on `backend` with `args`. */
+function invokeMember(
+  backend: object,
+  path: string,
+  args: readonly unknown[],
+): unknown {
+  const [head, tail] = path.split(".") as [string, string | undefined];
+  const holder: unknown =
+    tail === undefined ? backend : Reflect.get(backend, head);
+  const member: unknown = Reflect.get(holder as object, tail ?? head);
+  if (typeof member !== "function") {
+    throw new TypeError(`${path} is not callable`);
+  }
+  return Reflect.apply(member, holder, args) as unknown;
+}
+
+type CallPath = Readonly<{
+  path: string;
+  kind: "read" | "call" | "synchronous";
+}>;
+
+const CALL_PATHS: readonly CallPath[] = Object.entries(ROOT_MEMBERS).flatMap(
+  ([path, disposition]): CallPath[] =>
+    "call" in disposition ? [{ path, kind: disposition.call }] : [],
+);
+
+/** What one invocation did: how it settled, and whether synchronously. */
+type Invocation = Readonly<{ outcome: Refusal; threwSynchronously: boolean }>;
+
+async function invocationOf(call: () => unknown): Promise<Invocation> {
+  let returned: unknown;
+  try {
+    returned = call();
+  } catch (error) {
+    return { outcome: typedErrorOf(error), threwSynchronously: true };
+  }
+  return {
+    outcome: await refusalOf(Promise.resolve(returned)),
+    threwSynchronously: false,
+  };
+}
+
+/** A settled outcome as one golden line: `fulfilled`, or the failure's name and code. */
+function outcomeLine(invocation: Invocation): string {
+  const { outcome } = invocation;
+  if (typeof outcome === "string") return `rejected ${outcome.split(":")[0]}`;
+  if ("fulfilled" in outcome) return "fulfilled";
+  return `rejected ${outcome.error} ${outcome.code}${
+    invocation.threwSynchronously ? " (synchronously)" : ""
+  }`;
+}
+
+/** A seeded person's reference. */
+function person(id: string): never {
+  return { kind: "RaPerson", id } as never;
+}
+
+function argumentsOf(path: string, fixture: RootMemberFixture) {
+  return requireDefined(
+    ROOT_MEMBER_ARGUMENTS[path],
+    `no arguments for ${path}`,
+  )(fixture);
+}
+
+/** A rows query of literal SQL text. */
+function rowsOf(text: string) {
+  return asCompiledRowsSql(sql.raw(text));
+}
+
+/** Thrown to roll a caller's transaction back once a case has observed it. */
+class CallerRollback extends Error {}
+
+/** One statement's text, whitespace collapsed and per-run tokens replaced. */
+function canonical(text: string, graphId: string): string {
+  return text
+    .replaceAll(/\s+/gu, " ")
+    .trim()
+    .replaceAll(graphId, "<graph>")
+    .replaceAll(
+      /[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}/gu,
+      "<uuid>",
+    )
+    .replaceAll(/\b[\da-f]{32}\b/gu, "<hex>");
+}
+
+export function registerTransactionRootAdmissionTests(
+  context: IntegrationTestContext,
+): void {
+  function overCallerTransaction(native: unknown): AdapterBackend<unknown> {
+    return context.driver === "libsql" ?
+        (createSqliteBackend(native as never, {
+          tables: createSqliteTables(TABLE_NAMES),
+          executionProfile: { transactionMode: "drizzle" },
+        }) as AdapterBackend<unknown>)
+      : (createPostgresBackend(native as never, {
+          tables: createPostgresTables(TABLE_NAMES),
+        }) as AdapterBackend<unknown>);
+  }
+
+  type Lane = Readonly<{
+    connection: TracedConnection;
+    root: AdapterBackend<unknown>;
+    graph: RaGraph;
+    fixtureOf: (native: unknown) => RootMemberFixture;
+  }>;
+
+  /** A traced connection with the fixture graph committed on it. */
+  async function openLane(fixedGraphId?: string): Promise<Lane> {
+    const connection = await context.openTracedConnection([TABLE_NAMES]);
+    const root = requireDefined(connection.backends[0]);
+    const graph = buildGraph(fixedGraphId);
+    const [store] = await createAdapterStoreWithSchema(graph, root);
+    await store.nodes.RaPerson.create(
+      { name: "p1", email: "p1@example.test" },
+      { id: "p1" },
+    );
+    await store.nodes.RaPerson.create(
+      { name: "p2", email: "p2@example.test" },
+      { id: "p2" },
+    );
+    await store.nodes.RaTeam.create({ name: "t1" }, { id: "t1" });
+    await store.nodes.RaTeam.create({ name: "t2" }, { id: "t2" });
+    await store.edges.raKnows.create(
+      person("p1"),
+      person("p2"),
+      {},
+      {
+        id: "k1",
+      },
+    );
+    await store.edges.raMemberOf.create(
+      person("p1"),
+      { kind: "RaTeam", id: "t1" } as never,
+      {},
+      { id: "m1" },
+    );
+    const active = requireDefined(await root.getActiveSchema(graph.id));
+    const identityTableNames = {
+      identityAssertions: "tra_identity_assertions",
+      recordedIdentityAssertions: "tra_recorded_identity_assertions",
+      identityClosure: "tra_identity_closure",
+      identitySeparation: "tra_identity_separation",
+      identityTransitions: "tra_identity_transitions",
+      identityTransitionRetention: "tra_identity_transition_retention",
+    };
+    return {
+      connection,
+      root,
+      graph,
+      fixtureOf: (native) => ({
+        graphId: graph.id,
+        schemaVersion: active.version,
+        schemaHash: active.schema_hash,
+        schemaDoc: JSON.parse(active.schema_doc) as never,
+        identityTableNames,
+        nativeTransaction: native,
+      }),
+    };
+  }
+
+  /**
+   * Runs `observe` in a caller's transaction on `lane`, with a backend built
+   * on it, and rolls the transaction back afterwards.
+   */
+  async function inCallerTransaction<T>(
+    lane: Lane,
+    observe: (
+      overCaller: AdapterBackend<unknown>,
+      fixture: RootMemberFixture,
+    ) => Promise<T>,
+  ): Promise<T> {
+    let observed: { value: T } | undefined;
+    await lane.root
+      .transactionWithNative(async (_target, native) => {
+        observed = {
+          value: await observe(
+            overCallerTransaction(native),
+            lane.fixtureOf(native),
+          ),
+        };
+        throw new CallerRollback();
+      })
+      .catch((error: unknown) => {
+        if (!(error instanceof CallerRollback)) throw error;
+      });
+    return requireDefined(observed).value;
+  }
+
+  describe.runIf(CALLER_TRANSACTION_DRIVERS.has(context.driver))(
+    "transaction root admission: a backend built on a caller's transaction",
+    () => {
+      it("gives every member a disposition, and every disposition names a member", async () => {
+        const lane = await openLane();
+        try {
+          const paths = await inCallerTransaction(lane, (overCaller) =>
+            Promise.resolve(memberPathsOf(overCaller)),
+          );
+          const undisposed = paths.filter((path) => !(path in ROOT_MEMBERS));
+          const exposed = new Set(paths);
+          const absent = Object.keys(ROOT_MEMBERS).filter(
+            (path) => !exposed.has(path),
+          );
+          const withoutArguments = CALL_PATHS.filter(
+            (call) => !(call.path in ROOT_MEMBER_ARGUMENTS),
+          ).map((call) => call.path);
+          expect({ undisposed, withoutArguments }).toEqual({
+            undisposed: [],
+            withoutArguments: [],
+          });
+          // SQLite offers no PostgreSQL extension, vector, schema-write adoption,
+          // index-claim or heterogeneous-upsert member; PostgreSQL every member
+          // the table names.
+          expect(absent.toSorted()).toEqual(
+            context.driver === "libsql" ?
+              [
+                "adoptSchemaWriteTransaction",
+                "assertVectorSlotInitialized",
+                "assertVectorSlotsInitialized",
+                "claimIndexMaterialization",
+                "deleteEmbedding",
+                "deleteEmbeddingBatch",
+                "deleteVectorSlotContribution",
+                "ensureExtension",
+                "ensureTrigramExtension",
+                "ensureVectorSlotContribution",
+                "ensureVectorSlotContributions",
+                "fenceSql",
+                "hybridSearch",
+                "lockSchemaVersionAndGraphWrite",
+                "releaseIndexMaterializationClaim",
+                "upsertEmbedding",
+                "upsertEmbeddingBatch",
+                "upsertHeterogeneousNodes",
+                "vectorSearch",
+                "vectorStrategy",
+              ]
+            : [],
+          );
+        } finally {
+          await lane.connection.close();
+        }
+      });
+
+      it("refuses every member started inside another call's savepoint unit, before any statement", async () => {
+        const lane = await openLane();
+        const observed: Record<string, unknown> = {};
+        const expected: Record<string, unknown> = {};
+        try {
+          for (const call of CALL_PATHS) {
+            await inCallerTransaction(lane, async (overCaller, fixture) => {
+              if (!memberPathsOf(overCaller).includes(call.path)) return;
+              const store = createAdapterStore(lane.graph, overCaller);
+              await refusalOf(
+                store.transaction(async () => {
+                  const mark = lane.connection.statements().length;
+                  const invocation = await invocationOf(() =>
+                    invokeMember(
+                      overCaller,
+                      call.path,
+                      argumentsOf(call.path, fixture),
+                    ),
+                  );
+                  observed[call.path] = {
+                    ...invocation,
+                    statements: lane.connection
+                      .statements()
+                      .slice(mark)
+                      .map((statement) => statement.text),
+                  };
+                  throw new Error("the other call's unit rolls back");
+                }),
+              );
+              expected[call.path] = {
+                outcome: SAVEPOINT_OPEN_REFUSAL,
+                threwSynchronously: call.kind === "synchronous",
+                statements: [],
+              };
+            });
+          }
+        } finally {
+          await lane.connection.close();
+        }
+        expect(observed).toEqual(expected);
+      });
+
+      it("refuses a unit that tries to open while a read is in flight, and the read is not refused", async () => {
+        const lane = await openLane();
+        const observed: Record<string, unknown> = {};
+        const expected: Record<string, unknown> = {};
+        try {
+          for (const call of CALL_PATHS.filter(
+            (entry) => entry.kind === "read",
+          )) {
+            await inCallerTransaction(lane, async (overCaller, fixture) => {
+              if (!memberPathsOf(overCaller).includes(call.path)) return;
+              const read = invocationOf(() =>
+                invokeMember(
+                  overCaller,
+                  call.path,
+                  argumentsOf(call.path, fixture),
+                ),
+              );
+              // Started in the same turn, while the read has not settled.
+              const unit = refusalOf(
+                overCaller.transaction(() => Promise.resolve()),
+              );
+              const settled = await read;
+              observed[call.path] = {
+                unit: await unit,
+                readRefused:
+                  typeof settled.outcome === "object" &&
+                  "code" in settled.outcome &&
+                  settled.outcome.code === "TRANSACTION_CALL_REFUSED",
+              };
+              expected[call.path] = {
+                unit: SIBLINGS_IN_FLIGHT_REFUSAL,
+                readRefused: false,
+              };
+            });
+          }
+        } finally {
+          await lane.connection.close();
+        }
+        expect(observed).toEqual(expected);
+      });
+
+      it("issues the same statements for each member called on its own", async () => {
+        // A fixed graph id: the relation names a vector slot derives hash it.
+        const lane = await openLane("transaction_root_admission_golden");
+        const lines: string[] = [];
+        try {
+          for (const call of CALL_PATHS) {
+            await inCallerTransaction(lane, async (overCaller, fixture) => {
+              if (!memberPathsOf(overCaller).includes(call.path)) return;
+              const args = argumentsOf(call.path, fixture);
+              lane.connection.reset();
+              const invocation = await invocationOf(() =>
+                invokeMember(overCaller, call.path, args),
+              );
+              lines.push(
+                `### ${call.path}: ${outcomeLine(invocation)}`,
+                ...lane.connection
+                  .statements()
+                  .map((statement) => canonical(statement.text, lane.graph.id)),
+              );
+            });
+          }
+        } finally {
+          await lane.connection.close();
+        }
+        await expect(`${lines.join("\n")}\n`).toMatchFileSnapshot(
+          new URL(
+            `../../__snapshots__/transaction-root-admission/${context.driver}.sql`,
+            import.meta.url,
+          ).pathname,
+        );
+      });
+
+      // The maintainer's sequence: inside a Store call's savepoint unit, an
+      // overlapping create is refused; a call that would create an extension
+      // on the same backend must be too, or its extension must survive the
+      // unit's rollback. The caller commits.
+      it.runIf(POSTGRES_DRIVERS.has(context.driver))(
+        "refuses ensureExtension inside another call's unit, and the caller's commit keeps what the extension was",
+        async () => {
+          const lane = await openLane();
+          try {
+            const present = async () => {
+              const rows = await lane.root.execute<{ present: number }>(
+                rowsOf(
+                  "SELECT COUNT(*)::int AS present FROM pg_extension WHERE extname = 'pg_trgm'",
+                ),
+              );
+              return requireDefined(rows[0]).present;
+            };
+            const before = await present();
+            let outcomes: Readonly<Record<string, Refusal>> = {};
+            let statementsInside = -1;
+            await lane.root.transactionWithNative(async (_target, native) => {
+              const overCaller = overCallerTransaction(native);
+              const store = createAdapterStore(lane.graph, overCaller);
+              await refusalOf(
+                store.transaction(async (tx) => {
+                  await tx.nodes.RaTeam.create({ name: "u" }, { id: "u" });
+                  const mark = lane.connection.statements().length;
+                  outcomes = {
+                    create: await refusalOf(
+                      store.nodes.RaTeam.create({ name: "v" }, { id: "v" }),
+                    ),
+                    ensureExtension: await refusalOf(
+                      requireDefined(overCaller.ensureExtension)("pg_trgm"),
+                    ),
+                  };
+                  statementsInside = lane.connection.statements().length - mark;
+                  throw new Error("the other call's unit rolls back");
+                }),
+              );
+            });
+            expect({
+              outcomes,
+              statementsInside,
+              presentAfterCommit: await present(),
+            }).toEqual({
+              outcomes: {
+                create: SAVEPOINT_OPEN_REFUSAL,
+                ensureExtension: SAVEPOINT_OPEN_REFUSAL,
+              },
+              statementsInside: 0,
+              presentAfterCommit: before,
+            });
+          } finally {
+            await lane.connection.close();
+          }
+        },
+      );
+
+      it("refuses a template instantiation inside another call's unit, and the caller's commit holds no instance", async () => {
+        const lane = await openLane();
+        try {
+          const instanceId = `${lane.graph.id}_instance`;
+          const fixture = lane.fixtureOf(undefined);
+          await requireDefined(lane.root.registerGraphTemplate)({
+            templateId: `ra_template_${lane.graph.id}`,
+            schemaHash: fixture.schemaHash,
+            schemaDoc: fixture.schemaDoc,
+          });
+          let outcome: Refusal = "never called";
+          let statementsInside = -1;
+          await lane.root.transactionWithNative(async (_target, native) => {
+            const overCaller = overCallerTransaction(native);
+            const store = createAdapterStore(lane.graph, overCaller);
+            await refusalOf(
+              store.transaction(async () => {
+                const mark = lane.connection.statements().length;
+                outcome = await refusalOf(
+                  requireDefined(overCaller.instantiateGraphTemplate)({
+                    templateId: `ra_template_${lane.graph.id}`,
+                    templateSchemaHash: fixture.schemaHash,
+                    graphId: instanceId,
+                    schemaHash: fixture.schemaHash,
+                  }),
+                );
+                statementsInside = lane.connection.statements().length - mark;
+                throw new Error("the other call's unit rolls back");
+              }),
+            );
+          });
+          expect({
+            outcome,
+            statementsInside,
+            instance: await lane.root.getActiveSchema(instanceId),
+          }).toEqual({
+            outcome: SAVEPOINT_OPEN_REFUSAL,
+            statementsInside: 0,
+            instance: undefined,
+          });
+        } finally {
+          await lane.connection.close();
+        }
+      });
+
+      // Ported from the read-only-transaction work (a): a read-write
+      // `store.transaction` opened beside a read-only one, in either order,
+      // on a Store over a caller's transaction.
+      for (const order of ["read-only first", "read-write first"] as const) {
+        it(`refuses a store.transaction that opens beside another one on the caller's transaction (${order})`, async () => {
+          const lane = await openLane();
+          try {
+            let earlier: Refusal = "never called";
+            let later: Refusal = "never called";
+            let laterStatements = -1;
+            const [earlierMode, laterMode] =
+              order === "read-only first" ?
+                (["read_only", "read_write"] as const)
+              : (["read_write", "read_only"] as const);
+            await lane.root.transactionWithNative(async (_target, native) => {
+              const store = createAdapterStore(
+                lane.graph,
+                overCallerTransaction(native),
+              );
+              earlier = await refusalOf(
+                store.transaction(
+                  async (tx) => {
+                    await tx.nodes.RaTeam.find();
+                    const mark = lane.connection.statements().length;
+                    later = await refusalOf(
+                      store.transaction(
+                        async (inner) => {
+                          await inner.nodes.RaTeam.find();
+                          if (laterMode === "read_write") {
+                            await inner.nodes.RaTeam.create(
+                              { name: "late" },
+                              { id: "late" },
+                            );
+                          }
+                        },
+                        { accessMode: laterMode },
+                      ),
+                    );
+                    laterStatements =
+                      lane.connection.statements().length - mark;
+                  },
+                  { accessMode: earlierMode },
+                ),
+              );
+            });
+            const teams = await createAdapterStore(
+              lane.graph,
+              lane.root,
+            ).nodes.RaTeam.find();
+            expect({
+              earlier,
+              later,
+              laterStatements,
+              teams: teams.map((node) => node.id).toSorted(),
+            }).toEqual({
+              earlier: { fulfilled: true },
+              later: SAVEPOINT_OPEN_REFUSAL,
+              laterStatements: 0,
+              teams: ["t1", "t2"],
+            });
+          } finally {
+            await lane.connection.close();
+          }
+        });
+      }
+
+      // Ported from the transaction-local-settings work (b): two algorithms
+      // started together on a caller's transaction, each changing `work_mem`
+      // for itself. One of them is refused before its savepoint.
+      it.runIf(POSTGRES_DRIVERS.has(context.driver))(
+        "refuses one of two algorithms started together on a caller's transaction",
+        async () => {
+          const lane = await openLane();
+          try {
+            const observed = await inCallerTransaction(
+              lane,
+              async (overCaller) => {
+                const store = createAdapterStore(lane.graph, overCaller);
+                const outcomes = await Promise.all([
+                  refusalOf(
+                    store.algorithms.pageRank({
+                      edges: ["raKnows"],
+                      workingMemory: "48MB",
+                    }),
+                  ),
+                  refusalOf(
+                    store.algorithms.pageRank({
+                      edges: ["raKnows"],
+                      workingMemory: "64MB",
+                    }),
+                  ),
+                ]);
+                const rows = await overCaller.execute<{ work_mem: string }>(
+                  rowsOf("SELECT current_setting('work_mem') AS work_mem"),
+                );
+                return {
+                  outcomes: outcomes.map((outcome) =>
+                    typeof outcome === "object" && "code" in outcome ?
+                      outcome.code
+                    : outcome,
+                  ),
+                  workMem: requireDefined(rows[0]).work_mem,
+                };
+              },
+            );
+            expect(observed).toEqual({
+              outcomes: [{ fulfilled: true }, "TRANSACTION_CALL_REFUSED"],
+              // The fulfilled call's own `work_mem` outlives its savepoint
+              // (`RELEASE SAVEPOINT` keeps it); restoring it is not this
+              // case's subject.
+              workMem: "48MB",
+            });
+          } finally {
+            await lane.connection.close();
+          }
+        },
+      );
+    },
+  );
+}

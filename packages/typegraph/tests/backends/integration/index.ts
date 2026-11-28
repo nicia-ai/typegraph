@@ -157,6 +157,7 @@ export { registerTransactionBoundaryIntegrationTests } from "./transaction-bound
 export { registerTransactionCallAdmissionTests } from "./transaction-call-admission";
 export { registerTransactionCommitOutcomeIntegrationTests } from "./transaction-commit-outcome";
 export { registerTransactionReceiptIntegrationTests } from "./transaction-receipt";
+export { registerTransactionRootAdmissionTests } from "./transaction-root-admission";
 export { registerTransactionSessionHazardTests } from "./transaction-session-hazards";
 export { registerTransactionPortCallBudgetTests } from "./transaction-statement-budget";
 export { registerTraversalLimitPushdownIntegrationTests } from "./traversal-limit-pushdown";
