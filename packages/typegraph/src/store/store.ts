@@ -5430,6 +5430,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       const scopedContext = overlayPropertyDescriptors(context, {
         nodes: scopedNodes,
         edges: scopedEdges,
+        writeNodeUpsertBatch: surface.writeNodeUpsertBatch,
         ...(identity === undefined ? {} : { identity }),
         ...this.#edgeCollectionAccess(scopedEdges),
         ...this.#nodeCollectionAccess(scopedNodes),
@@ -5522,19 +5523,23 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   }
 
   /**
-   * `tx.writeNodeUpsertBatch` as a call of `session`: one operation, counted
-   * as running on the session until the envelope settles.
+   * `tx.writeNodeUpsertBatch` as a call of `session` (a child of `parent`,
+   * when the surface offering it composes writes inside that call): one
+   * operation, counted as running on the session until the envelope
+   * settles, its rows recorded into every receipt of `receiptRecorders`
+   * (the offering surface's chain) before then.
    */
   async #writeNodeUpsertBatchCall<
     const Entries extends readonly HeterogeneousNodeUpsertInput<G>[],
   >(
     session: TransactionSession,
     entries: Entries,
-    receiptRecorder: TransactionReceiptRecorder | undefined,
+    receiptRecorders: readonly TransactionReceiptRecorder[],
+    parent: Operation | undefined,
   ): Promise<HeterogeneousNodeUpsertResult<G, Entries>> {
-    const call = enterCall(enterOperation(session));
+    const call = enterCall(enterOperation(session, parent));
     try {
-      return await this.#writeNodeUpsertBatch(call, entries, receiptRecorder);
+      return await this.#writeNodeUpsertBatch(call, entries, receiptRecorders);
     } finally {
       exitCall(call);
     }
@@ -5546,11 +5551,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   >(
     operation: Operation,
     entries: Entries,
-    receiptRecorder: TransactionReceiptRecorder | undefined,
+    receiptRecorders: readonly TransactionReceiptRecorder[],
   ): Promise<HeterogeneousNodeUpsertResult<G, Entries>> {
     const txBackend = operation.backend;
     // The transaction's write gate first, as every collection write passes it.
-    receiptRecorder?.assertWritable("tx.writeNodeUpsertBatch()");
+    for (const recorder of receiptRecorders) {
+      recorder.assertWritable("tx.writeNodeUpsertBatch()");
+    }
     if (entries.length === 0)
       return [] as HeterogeneousNodeUpsertResult<G, Entries>;
     if (!this.#captureEnabled) {
@@ -5689,7 +5696,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         { code: "HETEROGENEOUS_NODE_BATCH_STALE_SCHEMA" },
       );
     }
-    for (const row of rows) receiptRecorder?.recordNode(row.kind, 1);
+    for (const row of rows) {
+      for (const recorder of receiptRecorders) recorder.recordNode(row.kind, 1);
+    }
     return rows.map((row) =>
       rowToNode(row),
     ) as unknown as HeterogeneousNodeUpsertResult<G, Entries>;
@@ -5928,6 +5937,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               identityWriteRecorder(receiptRecorders),
             ),
           }),
+        // Built with the surface, so a measure scope's batch records into the
+        // scope's own receipt chain rather than the transaction's alone.
+        writeNodeUpsertBatch: (entries) =>
+          this.#writeNodeUpsertBatchCall(
+            session,
+            entries,
+            receiptRecorders,
+            parent,
+          ),
       };
     };
 
@@ -5948,11 +5966,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const base = {
       nodes,
       edges,
-      writeNodeUpsertBatch: <
-        const Entries extends readonly HeterogeneousNodeUpsertInput<G>[],
-      >(
-        entries: Entries,
-      ) => this.#writeNodeUpsertBatchCall(session, entries, receiptRecorder),
+      writeNodeUpsertBatch: outerSurface.writeNodeUpsertBatch,
       ...this.#createTransactionReadSurface(txBackend, session, attempt),
       assertUnchangedSince: (
         anchor: EngineRevision,
@@ -9077,6 +9091,8 @@ type TransactionWriteSurface<G extends GraphDef> = Readonly<{
   nodes: GraphNodeCollections<G>;
   edges: GraphEdgeCollections<G>;
   identity?: IdentityFacade<G>;
+  /** The heterogeneous upsert envelope, recording into this surface's receipt chain. */
+  writeNodeUpsertBatch: RecordedHeterogeneousNodeWriteBatch<G>["writeNodeUpsertBatch"];
 }>;
 
 /**

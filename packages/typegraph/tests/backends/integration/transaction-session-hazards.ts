@@ -172,6 +172,28 @@ function statusOf(pending: Promise<unknown>): Promise<Status> {
   );
 }
 
+/**
+ * How a receipt-tracked transaction settled: its callback's result and its
+ * receipt's write total, or its typed rejection.
+ */
+function statusOrValue<T>(
+  pending: Promise<
+    Readonly<{
+      result: T;
+      receipt: Readonly<{ writes: Readonly<{ total: number }> }>;
+    }>
+  >,
+): Promise<
+  | Readonly<{ fulfilled: Readonly<{ result: T; transactionTotal: number }> }>
+  | Readonly<{ rejected: TypedError | string }>
+> {
+  return pending.then(
+    ({ result, receipt }) => ({
+      fulfilled: { result, transactionTotal: receipt.writes.total },
+    }),
+    (error: unknown) => ({ rejected: typedErrorOf(error) }),
+  );
+}
 /** A typed error as its name, code, identifying details and typed cause. */
 export type TypedError = Readonly<{
   error: string;
@@ -1316,42 +1338,73 @@ export function registerTransactionSessionHazardTests(
         const graph = buildGraph();
         const backend = context.getBackend();
         const statements = savepointStatements(backend);
-        let unit: Promise<Status> | undefined;
-        let pollUnit: (() => void) | undefined;
+        let afterStatement: (() => void) | undefined;
         const gated = gatedBackend(backend, {
           after: Object.fromEntries(
             GRAPH_BACKEND_PROJECTION_KEYS.map((key) => [
               key,
               () => {
-                pollUnit?.();
+                afterStatement?.();
               },
             ]),
           ),
         });
         const [store] = await createStoreWithSchema(graph, gated.backend);
+        const nestedCreate = (
+          tx: Parameters<Parameters<typeof store.transactionWithReceipt>[0]>[0],
+          id: string,
+        ) =>
+          tx.measure((outer) =>
+            outer.measure((inner) =>
+              inner.nodes.HzItem.create({ label: id }, { id }),
+            ),
+          );
+        // How many statements the create issues as the first write of its
+        // transaction, from one that rolls back.
+        let createStatements = 0;
+        await statusOf(
+          store.transactionWithReceipt(async (tx) => {
+            const mark = gated.trace.length;
+            await nestedCreate(tx, "c0");
+            createStatements = gated.trace.length - mark;
+            throw new Error("counting only");
+          }),
+        );
         const { result, receipt } = await store.transactionWithReceipt(
           async (tx) => {
             const [operation] = savepointUnitEntry(tx);
+            let unit: Promise<unknown> | undefined;
+            let bodyRan = false;
+            let createSettled = false;
+            let openedBeforeTheCreateSettled = false;
             const openUnit = () => {
-              unit = statusOf(
-                runRecordedTransactionSavepoint(
-                  operation,
-                  operation.backend,
-                  statements,
-                  "hazard_receipt_gap",
-                  () => {
-                    throw new Error("the sibling unit fails");
-                  },
-                ),
+              openedBeforeTheCreateSettled = !createSettled;
+              unit = runRecordedTransactionSavepoint(
+                operation,
+                operation.backend,
+                statements,
+                "hazard_receipt_gap",
+                () => {
+                  bodyRan = true;
+                  throw new Error("the sibling unit fails");
+                },
+              ).then(
+                () => "committed",
+                (error: unknown) =>
+                  error instanceof Error ? error.message : String(error),
               );
             };
-            // After each statement the create issues (nothing else runs on
-            // the session meanwhile), the sibling unit opens at the first
-            // microtask its session admits it, polled for a bounded number of
-            // microtasks: the create's next statement needs I/O.
-            pollUnit = () => {
+            // Once the create's last statement has resolved it needs no more
+            // I/O, so the unit is tried at every microtask from then until
+            // the create settles, and opens at the first its session admits.
+            let issued = 0;
+            afterStatement = () => {
+              // The unit's own statements are not the create's.
+              if (unit !== undefined) return;
+              issued += 1;
+              if (issued !== createStatements) return;
               void (async () => {
-                for (let poll = 0; poll < 1000 && unit === undefined; poll++) {
+                while (!createSettled) {
                   if (unitMayOpen(operation)) {
                     openUnit();
                     return;
@@ -1360,21 +1413,16 @@ export function registerTransactionSessionHazardTests(
                 }
               })();
             };
-            const middle = await tx.measure((outer) =>
-              outer.measure(async (inner) => {
-                const create = await statusOf(
-                  inner.nodes.HzItem.create({ label: "c1" }, { id: "c1" }),
-                );
-                // A driver whose create settles more than the poll's budget
-                // after its last statement: the unit opens once it has.
-                if (unit === undefined) openUnit();
-                return create;
-              }),
-            );
-            pollUnit = undefined;
+            const middle = await nestedCreate(tx, "c1").finally(() => {
+              createSettled = true;
+            });
+            afterStatement = undefined;
             return {
-              create: middle.result.result,
+              createStatements: createStatements > 0,
+              issued: issued === createStatements,
+              openedBeforeTheCreateSettled,
               unit: await (unit ?? Promise.resolve("never opened")),
+              bodyRan,
               innerTotal: middle.result.receipt.writes.total,
               outerTotal: middle.receipt.writes.total,
             };
@@ -1385,13 +1433,78 @@ export function registerTransactionSessionHazardTests(
           transactionTotal: receipt.writes.total,
           items: await ids(() => store.nodes.HzItem.find()),
         }).toEqual({
-          create: "fulfilled",
-          unit: "rejected",
+          createStatements: true,
+          issued: true,
+          // The unit opened inside the create's own settling, ran its body,
+          // and rolled back.
+          openedBeforeTheCreateSettled: true,
+          unit: "the sibling unit fails",
+          bodyRan: true,
           innerTotal: 1,
           outerTotal: 1,
           transactionTotal: 1,
           items: ["c1"],
         });
+      });
+    });
+
+    describe("a heterogeneous upsert batch in a measure scope", () => {
+      // A write a measure scope offers counts into that scope's receipt and
+      // every receipt enclosing it, `tx.writeNodeUpsertBatch` as much as a
+      // collection write.
+      it("counts its rows in every nested scope's receipt and the transaction's", async () => {
+        const graph = buildGraph();
+        const [store] = await createStoreWithSchema(
+          graph,
+          context.getBackend(),
+          {
+            history: true,
+          },
+        );
+        const outcome = await statusOrValue(
+          store.transactionWithReceipt(async (tx) => {
+            const middle = await tx.measure((outer) =>
+              outer.measure((inner) =>
+                inner.writeNodeUpsertBatch([
+                  {
+                    kind: "HzNote",
+                    id: asNodeId<typeof HzNote>("n1"),
+                    props: { body: "n1" },
+                  },
+                  {
+                    kind: "HzNote",
+                    id: asNodeId<typeof HzNote>("n2"),
+                    props: { body: "n2" },
+                  },
+                ]),
+              ),
+            );
+            return {
+              written: middle.result.result.length,
+              innerTotal: middle.result.receipt.writes.total,
+              outerTotal: middle.receipt.writes.total,
+            };
+          }),
+        );
+        expect(outcome).toEqual(
+          POSTGRES_DRIVERS.includes(context.driver) ?
+            {
+              fulfilled: {
+                result: { written: 2, innerTotal: 2, outerTotal: 2 },
+                transactionTotal: 2,
+              },
+            }
+            // The batch is one PostgreSQL statement program; SQLite refuses it.
+          : {
+              rejected: {
+                error: "UnsupportedBackendCapabilityError",
+                code: "UNSUPPORTED_BACKEND_CAPABILITY",
+                details: {
+                  capability: "exact-session heterogeneous node upsert program",
+                },
+              },
+            },
+        );
       });
     });
 
