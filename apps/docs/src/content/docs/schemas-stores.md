@@ -2458,8 +2458,10 @@ or `createSqliteBackend(tx)` over a Drizzle SQLite transaction whose driver fram
 Drizzle, such as libSQL's) takes a savepoint on that transaction for every write and every
 `store.transaction()`. Each such call is a unit of the application's transaction: a call on the same Store,
 or on another backend over the same transaction handle, started while one is open is refused before it
-issues any statement (`details.reason: "savepoint-open"`), a read included. Await each call on such a
-Store before starting the next.
+issues any statement (`details.reason: "savepoint-open"`), a read included; so is a direct call to any
+member of such a backend, DDL and `ensureExtension` among them. A read there is a call until it settles: a
+write or `store.transaction()` started beside one is refused (`details.reason: "siblings-in-flight"`).
+Await each call on such a Store before starting the next.
 
 The refusal covers calls on one transaction context. Two contexts over one native transaction (for
 example a history Store and a plain Store adopting the same `sql` transaction) are not checked against

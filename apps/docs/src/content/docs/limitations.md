@@ -797,7 +797,8 @@ Await every call on one context before starting a call on another. See issue #90
 repository.
 
 A Store over a backend built on the application's own transaction (`createPostgresTransactionBackend(tx)`)
-takes a savepoint on that transaction for each write, and refuses a TypeGraph call that would overlap one
+takes a savepoint on that transaction for each write, and refuses a TypeGraph call that would overlap one,
+any member of the backend included
 (see [Overlapping calls in one transaction](/schemas-stores#overlapping-calls-in-one-transaction)). The
 application's own statements on `tx` are not TypeGraph calls and are not refused. One issued while a
 TypeGraph call's savepoint is open runs inside it: if that call fails, its savepoint rolls back and takes

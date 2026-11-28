@@ -1311,9 +1311,12 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // `OwnerClaimKeysParams` (the owner release's read for a constraint whose
   // kept claims exceed one statement), which `./backend` exports: the engine
   // entrypoint, the only one rendering the strategy, gains that one name (+1).
+  // `SqlEngineProfile.transactionRoot` names `RootCallAdmission`, whose
+  // `handle` is a `NativeHandle`: the engine entrypoint, the only one
+  // rendering the profile, gains exactly those two names (+2).
   "./adapters/drizzle/engine": {
-    count: 355,
-    sha256: "a795a164fdcb9e79676a0848a7ea5f6bd0c2718830c61af03db280c5d7b427eb",
+    count: 357,
+    sha256: "0d1d60f60dbc3fed1bb84f7b6443cf9726433d8356081d11ca9b58fa4246178b",
   },
   // #956: the Drizzle index-table types its builders name
   // (`EdgeIndexTable`, `NodeIndexTable`, `NamedSqlWrapper`) are now exported

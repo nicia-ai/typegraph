@@ -95,7 +95,7 @@ const SYNCHRONOUS_ADOPTION_KEY = "adoptTransaction";
  * why. `tests/backends/integration/transaction-root-admission.ts` audits that
  * every other member of such an engine is admitted.
  */
-export const UNADMITTED_MEMBER_REASONS: Readonly<Record<string, string>> = {
+const UNADMITTED_MEMBER_REASONS: Readonly<Record<string, string>> = {
   compileSql: "compiles a fragment synchronously; issues no statement",
   identityTableDdl: "derives DDL text synchronously; issues no statement",
   recordedTableDdl: "derives DDL text synchronously; issues no statement",

@@ -5189,6 +5189,7 @@ const NATIVE_TRANSACTION_STATE: unique symbol;
 type NativeTransactionState = Readonly<{
     [NATIVE_TRANSACTION_STATE]: true;
     engineSavepointLevels: object[];
+    engineReadsInFlight: object[];
 }>;
 
 // @public
