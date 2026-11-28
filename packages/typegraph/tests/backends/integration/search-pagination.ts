@@ -27,6 +27,7 @@ import {
   CompilerInvariantError,
   UnsupportedBackendCapabilityError,
 } from "../../../src/errors";
+import type { HybridFusionOptions } from "../../../src/query/ast";
 import {
   oneStatementBatchExactDoubleColumn,
   oneStatementBatchOrderColumn,
@@ -1938,6 +1939,104 @@ export function registerSearchPaginationIntegrationTests(
         hybridExecute: executed,
         vector: vectorExecuted,
         vectorExecute: vectorExecuted,
+      });
+    });
+
+    it("reads fuseWith() options a class exposes through prototype getters, nested weights included, as it reads the same plain object", async (ctx) => {
+      const store = storeWith(context, ctx, "hybrid");
+      // The full-text leg ranks r1 first, the vector leg ranks r5 first, so
+      // only the weights decide the fused order.
+      for (const [index, [id, title, category]] of RANKED_ARTICLES.entries()) {
+        await store.nodes.Article.create(
+          {
+            title,
+            body: "notes",
+            category,
+            published: true,
+            embedding: embeddingAt(0.3 * (RANKED_ARTICLES.length - 1 - index)),
+          },
+          { id },
+        );
+      }
+      class Weights {
+        readonly #vector: number;
+        readonly #fulltext: number;
+        constructor(vector: number, fulltext: number) {
+          this.#vector = vector;
+          this.#fulltext = fulltext;
+        }
+        get vector(): number {
+          return this.#vector;
+        }
+        get fulltext(): number {
+          return this.#fulltext;
+        }
+      }
+      class Fusion {
+        readonly #k: number;
+        readonly #weights: Weights;
+        constructor(k: number, weights: Weights) {
+          this.#k = k;
+          this.#weights = weights;
+        }
+        get k(): number {
+          return this.#k;
+        }
+        get weights(): Weights {
+          return this.#weights;
+        }
+      }
+      const query = (fusion: HybridFusionOptions) =>
+        store
+          .query()
+          .from("Article", "a")
+          .whereNode("a", (a) =>
+            a.$fulltext
+              .matches("climate", 10)
+              .and(a.embedding.similarTo(QUERY_VECTOR, 10)),
+          )
+          .fuseWith(fusion)
+          .select((row) => ({ id: row.a.id }));
+      const outcomes = [];
+      for (const [vector, fulltext] of [
+        [1, 0],
+        [0, 1],
+      ] as const) {
+        const plain = query({ k: 1, weights: { vector, fulltext } });
+        const getters = query(new Fusion(1, new Weights(vector, fulltext)));
+        const plainFirst = await plain.paginate({ first: 2 });
+        const gettersFirst = await getters.paginate({ first: 2 });
+        outcomes.push({
+          weights: { vector, fulltext },
+          plain: await executedIds(plain),
+          getters: await executedIds(getters),
+          sameCursor: gettersFirst.nextCursor === plainFirst.nextCursor,
+        });
+      }
+      const refusal = (() => {
+        try {
+          query(new Fusion(-1, new Weights(1, 1)));
+          return "accepted";
+        } catch (error) {
+          return error instanceof ValidationError ? "ValidationError" : error;
+        }
+      })();
+      expect({ outcomes, refusal }).toEqual({
+        outcomes: [
+          {
+            weights: { vector: 1, fulltext: 0 },
+            plain: ["r5", "r4", "r3", "r2", "r1"],
+            getters: ["r5", "r4", "r3", "r2", "r1"],
+            sameCursor: true,
+          },
+          {
+            weights: { vector: 0, fulltext: 1 },
+            plain: ["r1", "r2", "r3", "r4", "r5"],
+            getters: ["r1", "r2", "r3", "r4", "r5"],
+            sameCursor: true,
+          },
+        ],
+        refusal: "ValidationError",
       });
     });
 

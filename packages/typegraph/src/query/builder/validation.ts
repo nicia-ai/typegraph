@@ -343,6 +343,34 @@ export function validateHybridFusionOptions(
   }
 }
 
+/**
+ * The fusion options a query keeps: each supported option read once, by
+ * property access, into a fresh plain object. Property access reads a value
+ * however the caller's object holds it (an own property, or a getter on a
+ * class's prototype, which a structured clone drops), and the copy keeps the
+ * query's options from following a caller object mutated later. Options this
+ * type does not name are not carried.
+ */
+export function snapshotHybridFusionOptions(
+  options: HybridFusionOptions,
+): HybridFusionOptions {
+  const { method, k, weights } = options;
+  const weightsSnapshot =
+    weights === undefined ? undefined : (
+      {
+        ...(weights.vector === undefined ? {} : { vector: weights.vector }),
+        ...(weights.fulltext === undefined ?
+          {}
+        : { fulltext: weights.fulltext }),
+      }
+    );
+  return {
+    ...(method === undefined ? {} : { method }),
+    ...(k === undefined ? {} : { k }),
+    ...(weightsSnapshot === undefined ? {} : { weights: weightsSnapshot }),
+  };
+}
+
 /** One owner for non-negative SQL result bounds on every builder. */
 export function validateQueryRange(
   value: number,
