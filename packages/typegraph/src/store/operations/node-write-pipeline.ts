@@ -1076,11 +1076,12 @@ export const NODE_SET_UPDATE_SAVEPOINT = "typegraph_set_update";
  * `writes` so that a throw anywhere inside them leaves the transaction as the
  * call found it, then rethrows. The write session supplies it from the
  * boundary the executor opened the frame at
- * (`write-transaction.ts`'s `runWritesAsRollbackUnit`).
+ * (`write-transaction.ts`'s `runWritesAsRollbackUnit`), and ends the unit
+ * with the frame's revision-clock advance when `writes` rewrote a row.
  */
-export type NodeSetUpdateRollbackUnit = <T>(
-  writes: () => Promise<T>,
-) => Promise<T>;
+export type NodeSetUpdateRollbackUnit = (
+  writes: () => Promise<NodeSetUpdateResult>,
+) => Promise<NodeSetUpdateResult>;
 
 /**
  * THE refusal of a set update that cannot run as one rollback unit where it

@@ -1108,13 +1108,30 @@ export function runInWriteTransaction<T>(
  * the graph write lock it works under, the boundary it runs at, and the entry
  * it runs under — the operation (or root) a write the frame composes is
  * handed, so that write joins this frame's session instead of opening its own.
+ * `revisionAdvance` is the frame's own revision-clock advance, for a write
+ * that runs as one rollback unit to take inside that unit
+ * ({@link FrameRevisionAdvance}).
  */
 export type WriteFrame<T> = (
   target: StatementBackend,
   lock: GraphWriteLock,
   transactionMode: WriteTransactionMode,
   frame: OperationEntry,
+  revisionAdvance: FrameRevisionAdvance | undefined,
 ) => Promise<T>;
+
+/**
+ * The revision-clock advance a write frame owes once its writes succeed:
+ * present only where the frame advances the clock itself (a revision-tracked
+ * store without history capture, outside a `store.transaction()` write
+ * session, which advances once at its commit instead). The frame runs it
+ * after its body returns, outside any savepoint the body took, so a failure
+ * there is not covered by the body's rollback unit. A body that runs its
+ * writes as one rollback unit calls it as the last step inside that unit
+ * instead, when it wrote: the frame then advances nothing after it, and a
+ * failed advance rolls back with the writes it would have stamped.
+ */
+export type FrameRevisionAdvance = () => Promise<void>;
 
 /**
  * Whether every ordinary write of this store takes the per-graph write fence:
@@ -1408,29 +1425,44 @@ function runInWriteTransactionAttempt<T>(
       }
       acquisition?.resolve(lock);
       if (session?.fenceEvidence === "reusable") session.lock = lock;
+      // History capture advances the same clock when it flushes its recorded
+      // after-images, and a `store.transaction()` write session advances it
+      // once at its commit. Live stores opt into revisions independently, so
+      // the frame advances only there and only after every row/sidecar write
+      // succeeded: after its body returns, or inside the body's rollback unit
+      // when the body takes the advance there ({@link FrameRevisionAdvance}).
+      let advancedInBody = false;
+      const revisionAdvance: FrameRevisionAdvance | undefined =
+        (
+          session === undefined &&
+          ctx.revisionTrackingEnabled &&
+          !ctx.historyEnabled
+        ) ?
+          async () => {
+            await advanceRevisionClock(
+              target,
+              ctx.revisionSchema,
+              ctx.graphId,
+              ownsWriteLock,
+            );
+            advancedInBody = true;
+          }
+        : undefined;
       const result = await (acquiresLock ?
-        fn(target, lock, transactionMode, frame).finally(() =>
+        fn(target, lock, transactionMode, frame, revisionAdvance).finally(() =>
           held?.delete(ctx.graphId),
         )
-      : fn(target, lock, transactionMode, frame));
+      : fn(target, lock, transactionMode, frame, revisionAdvance));
       if (session !== undefined) {
         session.wrote ||= options?.didWrite?.(result) ?? true;
         return result;
       }
-      // History capture advances the same clock when it flushes its recorded
-      // after-images. Live stores opt into revisions independently, so advance
-      // only there and only after every row/sidecar write succeeded.
       if (
-        ctx.revisionTrackingEnabled &&
-        !ctx.historyEnabled &&
+        revisionAdvance !== undefined &&
+        !advancedInBody &&
         (options?.didWrite?.(result) ?? true)
       ) {
-        await advanceRevisionClock(
-          target,
-          ctx.revisionSchema,
-          ctx.graphId,
-          ownsWriteLock,
-        );
+        await revisionAdvance();
       }
       return result;
     },

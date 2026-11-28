@@ -151,6 +151,7 @@ import {
 } from "./write-fences";
 import { type WriteMemberKey } from "./write-members";
 import {
+  type FrameRevisionAdvance,
   runWritesAsRollbackUnit,
   type WriteTransactionContext,
   type WriteTransactionMode,
@@ -536,7 +537,9 @@ type _sessionNamesAreDisjointFromTheBan = Assert<
  * the compile-time evidence that the per-graph write-lock discipline was
  * satisfied before any row work; the session performs no locking of its own.
  * `transactionMode` is the boundary the executor opened the frame at, which a
- * write that runs as one rollback unit (`reviseNodeSet`) takes its unit from.
+ * write that runs as one rollback unit (`reviseNodeSet`) takes its unit from,
+ * and `revisionAdvance` the frame's revision-clock advance, which such a
+ * write runs as the last step inside its unit.
  */
 export function createWriteSession(
   ctx: WriteSessionContext &
@@ -545,6 +548,7 @@ export function createWriteSession(
   lock: GraphWriteLock,
   frame: OperationEntry,
   transactionMode: WriteTransactionMode,
+  revisionAdvance: FrameRevisionAdvance | undefined,
 ): WriteSession {
   const writeContext = createNodeWriteContext(
     ctx.graphId,
@@ -809,7 +813,13 @@ export function createWriteSession(
           target,
           transactionMode,
           NODE_SET_UPDATE_SAVEPOINT,
-          writes,
+          async () => {
+            const result = await writes();
+            // The frame's clock advance is the unit's last step: a failure
+            // there rolls back the rows it would have stamped.
+            if (result.affectedCount > 0) await revisionAdvance?.();
+            return result;
+          },
           (state) => refuseNodeSetUpdateUnit(work.kind, state),
         ),
       );

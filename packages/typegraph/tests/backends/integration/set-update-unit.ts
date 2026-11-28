@@ -1161,6 +1161,126 @@ export function registerSetUpdateUnitIntegrationTests(
     }
   });
 
+  // On a revision-tracked store, a write the caller makes through a
+  // transaction it handed TypeGraph advances the revision clock in the write's
+  // own frame. A set update takes that advance inside its unit, so a clock
+  // write that fails rolls back the rows it would have stamped, and a caller
+  // that catches the failure and commits keeps none of the update. Other
+  // writes advance after their body (a plain create has no unit to take it
+  // in): pinned.
+  describe("a set update takes the revision-clock advance inside its unit", () => {
+    const CALLS = [...SET_UPDATE_VERBS, "create"] as const;
+
+    it.for(CALLS)(
+      "%s whose clock write fails inside an adopted transaction leaves nothing committed",
+      async (call) => {
+        const root = context.getBackend();
+        const failingClock = deriveBackend(root, {
+          adoptTransaction: (native: unknown) => {
+            const target = root.adoptTransaction(native);
+            const executeStatement = requireDefined(target.executeStatement);
+            return deriveBackend(target, {
+              executeStatement: (statement) =>
+                (
+                  JSON.stringify(statement).includes(
+                    "revision = excluded.revision",
+                  )
+                ) ?
+                  Promise.reject(new Error("clock refused"))
+                : executeStatement(statement),
+            });
+          },
+        });
+        const [store] = await createAdapterStoreWithSchema(
+          unitGraph,
+          failingClock,
+          { revisionTracking: true },
+        );
+        const account = await store.nodes.UnitAccount.create(
+          { email: "first@unit.example", plan: "free", bio: "giraffe" },
+          { id: "account" },
+        );
+        const before = await store.revisionNow();
+
+        const caught = await root.transactionWithNative(
+          async (_target, native) => {
+            const accounts = store.withTransaction(native).nodes.UnitAccount;
+            return refusalCode(
+              await settle(
+                call === "create" ?
+                  accounts.create(
+                    {
+                      email: "second@unit.example",
+                      plan: "free",
+                      bio: "otter",
+                    },
+                    { id: "second" },
+                  )
+                : moveAccount(
+                    accounts,
+                    call,
+                    account.id,
+                    "first@unit.example",
+                    { email: "second@unit.example" },
+                  ),
+              ),
+            );
+          },
+        );
+
+        expectObservation<unknown>({
+          lane: { driver: context.driver },
+          observed: {
+            caught,
+            revisionAdvanced: (await store.revisionNow()) !== before,
+            state: await observeState(
+              store,
+              ["first@unit.example", "second@unit.example"],
+              [],
+            ),
+          },
+          correct: {
+            caught: "Error:clock refused",
+            revisionAdvanced: false,
+            state: {
+              rows: [[account.id, "first@unit.example", "free", 1]],
+              claims: {
+                "first@unit.example": account.id,
+                "second@unit.example": undefined,
+              },
+              hits: {},
+            },
+          },
+          defects:
+            call === "create" ?
+              [
+                {
+                  label:
+                    "a write frame advances the revision clock outside the write's rollback unit",
+                  on: {},
+                  today: {
+                    caught: "Error:clock refused",
+                    revisionAdvanced: false,
+                    state: {
+                      rows: [
+                        [account.id, "first@unit.example", "free", 1],
+                        ["second", "second@unit.example", "free", 1],
+                      ],
+                      claims: {
+                        "first@unit.example": account.id,
+                        "second@unit.example": "second",
+                      },
+                      hits: {},
+                    },
+                  },
+                },
+              ]
+            : [],
+        });
+      },
+    );
+  });
+
   // A unit whose savepoint cannot be rolled back has left statements of a
   // call reported as failed applied. The savepoint owner dooms the native
   // transaction: every later call on it, and the commit TypeGraph owns, raise
