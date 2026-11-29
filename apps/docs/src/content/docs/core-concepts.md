@@ -153,12 +153,18 @@ constraint, an endpoint match, `importGraph()` and `trustedImportGraph()` of
 an in-memory document, a graph merge apply, a `compareAndSet()` expectation,
 an index lookup, and a predicate or parameter compared with a date. An invalid
 `Date` anywhere in the properties, such as under `z.any()`, is refused with a
-`ValidationError` before anything is written. An object that is not a `Date`
-and has its own `toJSON()` is stored as that `toJSON()` returns, as
-`JSON.stringify` writes it; TypeGraph does not look inside it. A uniqueness
-constraint keys a `Date` at a top-level field as its JSON-quoted ISO text,
-whatever the field's schema, as earlier releases did, so no existing claim's
-key changes. Where the schema reads the stored text back as a string
+`ValidationError` before anything is written. Only a `Date` is treated this
+way: every other value is stored and keyed exactly as `JSON.stringify` writes
+it, as before, so a boxed `Number` or `String` goes through its own
+`valueOf()` or `toString()`, and an object that has its own `toJSON()` is
+stored as that `toJSON()` returns; TypeGraph does not look inside it. A
+uniqueness constraint keys a `Date` at a top-level field as its JSON-quoted
+ISO text, whatever the field's schema, as earlier releases did, so no
+existing claim's key changes, with one intentional exception: a claim written
+from a `Date` whose own `toJSON()` or `toISOString()` answered something other
+than its instant (a subclass or an own override, at the field or nested inside
+its value) no longer matches, since the value is now keyed by its actual
+instant. Where the schema reads the stored text back as a string
 (`z.union([z.date(), z.string()])`, `z.any()`, `z.unknown()`), a create of
 that ISO text claims the unquoted text, so there a `Date` and its text are
 distinct values for uniqueness although they store the same bytes; this

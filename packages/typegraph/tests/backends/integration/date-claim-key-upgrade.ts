@@ -25,11 +25,23 @@
  * create keyed the quoted text while a key re-derived from the stored row
  * reads it unquoted. This release reproduces the create's key exactly; the
  * disagreement is the claim repair work's to resolve.
+ *
+ * A value that is not a `Date` is stored and keyed exactly as the earlier
+ * release stored and keyed it, through `JSON.stringify`'s own coercion: a
+ * boxed `Number` through its `valueOf`, a boxed `String` through its
+ * `toString`, an object through its `toJSON`. Those cases are seeded the same
+ * way and must be refused, and a fresh create must store the earlier
+ * release's JSON and claim its key.
  */
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { defineGraph, defineNode, type GraphBackend } from "../../../src";
+import {
+  asNodeId,
+  defineGraph,
+  defineNode,
+  type GraphBackend,
+} from "../../../src";
 import { computeUniqueKey } from "../../../src/constraints";
 import { asBranchId, branch, merge } from "../../../src/graph-merge";
 import { isErr, unwrap } from "../../../src/graph-merge/result";
@@ -37,6 +49,7 @@ import { exportGraph, importGraph } from "../../../src/interchange";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
+import { expectObservation } from "../../helpers/known-defect";
 import { mainUniqueFieldsKey } from "../../helpers/main-claim-key-oracle";
 import { type IntegrationTestContext } from "./test-context";
 
@@ -45,6 +58,46 @@ const OTHER = new Date("2024-05-06T07:08:09.012Z");
 const FRESH = new Date("2024-09-10T11:12:13.141Z");
 const CONSTRAINT = "upgrade_slot_at";
 const KIND = "UpgradeSlot";
+
+/**
+ * A non-Date value whose JSON is its own coercion, built fresh per call (a
+ * write may keep the value it was handed).
+ */
+type CoercedValue = Readonly<{ label: string; value: () => unknown }>;
+
+/** Defines `method` on `target` as an own, non-enumerable function. */
+function withOwnMethod<T extends object>(
+  target: T,
+  method: string,
+  implementation: () => unknown,
+): T {
+  return Object.defineProperty(target, method, { value: implementation });
+}
+
+const COERCED_VALUES: readonly CoercedValue[] = [
+  {
+    label: "a boxed Number whose valueOf rounds",
+    value: () =>
+      // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the value under test
+      withOwnMethod(new Number(12.345), "valueOf", () => 12.35),
+  },
+  {
+    label: "a boxed String whose toString trims",
+    value: () =>
+      // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the value under test
+      withOwnMethod(new String("hello "), "toString", () => "hello"),
+  },
+  {
+    label: "a boxed Boolean with its own valueOf",
+    value: () =>
+      // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the value under test
+      withOwnMethod(new Boolean(false), "valueOf", () => true),
+  },
+  {
+    label: "an object with its own toJSON",
+    value: () => ({ raw: "  ignored ", toJSON: () => ({ by: "toJSON" }) }),
+  },
+];
 
 /** One date-bearing schema shape, and the `at` input for an instant. */
 type Shape = Readonly<{
@@ -415,5 +468,243 @@ export function registerDateClaimKeyUpgradeIntegrationTests(
         });
       });
     });
+
+    describe.each([
+      [
+        "an own toJSON",
+        (instant: Date) =>
+          withOwnMethod(new Date(instant), "toJSON", () => OTHER.toISOString()),
+      ],
+      [
+        "a subclass overriding toISOString",
+        (instant: Date) => {
+          class OverridingDate extends Date {
+            override toISOString(): string {
+              return OTHER.toISOString();
+            }
+          }
+          return new OverridingDate(instant);
+        },
+      ],
+    ] as const)(
+      "the intentional exception: a Date with %s",
+      (label, overriding) => {
+        describe.each([
+          ["at the unique field", UNCHANGED_SHAPES[0]],
+          [
+            "nested inside the unique field's value",
+            UNCHANGED_SHAPES.find((shape) =>
+              shape.label.endsWith("nested in an object"),
+            ),
+          ],
+        ] as const)("%s", (position, base) => {
+          it("is stored and keyed by its instant, so the claim the earlier release wrote from the override no longer matches", async () => {
+            if (base === undefined) throw new Error("no nested shape");
+            const shape: Shape = {
+              label: base.label,
+              schema: base.schema,
+              input: (instant) => {
+                const value = base.input(instant);
+                return value instanceof Date ?
+                    overriding(value)
+                  : {
+                      ...(value as Record<string, unknown>),
+                      on: overriding(instant),
+                    };
+              },
+            };
+            const store = await context.createStore(
+              buildGraph(
+                `date_claim_upgrade_exception_${`${label}_${position}`.replaceAll(/\W+/g, "_")}`,
+                shape,
+              ),
+            );
+            const collection = store.nodes[KIND];
+            const legacy = { title: "legacy", at: shape.input(LEGACY) };
+            await seedLegacyCreate(store.backend, store.graphId, shape, legacy);
+            const created = await outcome(() =>
+              collection.create(
+                { title: "again", at: shape.input(LEGACY) },
+                { id: "again" },
+              ),
+            );
+            const plain = { title: "again", at: base.input(LEGACY) };
+            expect({
+              legacyKeyFromOverride:
+                legacyKey(shape, legacy) !== legacyKey(base, plain),
+              created,
+              againKey: await liveKey(store.backend, store.graphId, "again"),
+            }).toEqual({
+              legacyKeyFromOverride: true,
+              created: "written",
+              againKey: legacyKey(base, plain),
+            });
+          });
+        });
+      },
+    );
+
+    describe.each(COERCED_VALUES.map((value) => [value.label, value] as const))(
+      "%s is stored and keyed as JSON coerces it",
+      (label, coerced) => {
+        const shape: Shape = {
+          label,
+          schema: z.any(),
+          input: () => coerced.value(),
+        };
+        const props = (title: string) => ({ title, at: coerced.value() });
+
+        it("a repeat create is refused, and a fresh create stores the earlier release's JSON and claims its key", async () => {
+          const slug = label.replaceAll(/\W+/g, "_");
+          // Each write runs against its own store seeded with the legacy
+          // claim, so no write is refused by a row an earlier one wrote.
+          const refusal = async (
+            write: "create" | "bulkCreate" | "upsertById",
+          ): Promise<string> => {
+            const store = await context.createStore(
+              buildGraph(`date_claim_upgrade_coerced_${write}_${slug}`, shape),
+            );
+            await seedLegacyCreate(
+              store.backend,
+              store.graphId,
+              shape,
+              props("legacy"),
+            );
+            const collection = store.nodes[KIND];
+            return outcome(() => {
+              switch (write) {
+                case "create": {
+                  return collection.create(props("again"));
+                }
+                case "bulkCreate": {
+                  return collection.bulkCreate([{ props: props("again") }]);
+                }
+                case "upsertById": {
+                  return collection.upsertById("upserted", props("again"));
+                }
+              }
+            });
+          };
+          const created = await refusal("create");
+          const bulkCreated = await refusal("bulkCreate");
+          const upserted = await refusal("upsertById");
+          // A store holding no legacy claim, where the same value is created
+          // and its stored JSON and claim read back.
+          const freshStore = await context.createStore(
+            buildGraph(`date_claim_upgrade_coerced_fresh_${slug}`, shape),
+          );
+          await freshStore.nodes[KIND].create(props("fresh"), { id: "fresh" });
+          const fresh = await freshStore.nodes[KIND].getById(asNodeId("fresh"));
+          // eslint-disable-next-line unicorn/prefer-structured-clone -- the JSON the earlier release's backends stored
+          const legacyJson = JSON.parse(
+            JSON.stringify(createOutput(shape, props("fresh"))),
+          ) as Readonly<{ at: unknown }>;
+          expect({
+            created,
+            bulkCreated,
+            upserted,
+            stored: fresh?.at,
+            freshKey: await liveKey(
+              freshStore.backend,
+              freshStore.graphId,
+              "fresh",
+            ),
+          }).toEqual({
+            created: "UniquenessError",
+            bulkCreated: "UniquenessError",
+            upserted: "UniquenessError",
+            stored: legacyJson.at,
+            freshKey: legacyKey(shape, props("fresh")),
+          });
+        });
+      },
+    );
+
+    describe.each([
+      [
+        "a boxed Number",
+        (next: () => number) =>
+          // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the value under test
+          withOwnMethod(new Number(0), "valueOf", () => next()),
+        (call: number) => ({ stored: call, key: String(call) }),
+      ],
+      [
+        "a boxed String",
+        (next: () => number) =>
+          // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the value under test
+          withOwnMethod(new String(""), "toString", () => `call-${next()}`),
+        (call: number) => ({
+          stored: `call-${call}`,
+          key: JSON.stringify(`call-${call}`),
+        }),
+      ],
+      [
+        "an object with its own toJSON",
+        (next: () => number) => ({ toJSON: () => `call-${next()}` }),
+        (call: number) => ({
+          stored: `call-${call}`,
+          key: JSON.stringify(`call-${call}`),
+        }),
+      ],
+    ] as const)(
+      "%s whose coercion answers differently per call",
+      (label, build, answer) => {
+        it("is stored and keyed from different calls, as the earlier release did", async () => {
+          // `JSON.stringify` runs the value's coercion at each serialisation,
+          // and the earlier release serialised a create's value once for its
+          // key and once for its stored row (among others), so it stored one
+          // call's answer and keyed another's. This release returns the value
+          // untouched for `JSON.stringify` to coerce, exactly as before, so a
+          // legacy claim keeps matching; the disagreement is the earlier
+          // release's, pinned here.
+          const store = await context.createStore(
+            buildGraph(
+              `date_claim_upgrade_coercion_per_call_${label.replaceAll(/\W+/g, "_")}`,
+              { label, schema: z.any(), input: asDate },
+            ),
+          );
+          const calls = { count: 0 };
+          await store.nodes[KIND].create(
+            {
+              title: "per call",
+              at: build(() => {
+                calls.count += 1;
+                return calls.count;
+              }),
+            },
+            { id: "per-call" },
+          );
+          const row = await store.nodes[KIND].getById(asNodeId("per-call"));
+          const key = await liveKey(store.backend, store.graphId, "per-call");
+          // The call whose answer the row stores, and the one whose answer
+          // the claim holds. How many serialisations a create runs differs
+          // by backend, so only whether one call decided both is observed.
+          const callOf = (matches: (call: number) => boolean) =>
+            Array.from(
+              { length: calls.count },
+              (_unused, index) => index + 1,
+            ).find((call) => matches(call));
+          const storedCall = callOf((call) => answer(call).stored === row?.at);
+          const keyCall = callOf((call) => answer(call).key === key);
+          expect({
+            storedCall: storedCall !== undefined,
+            keyCall: keyCall !== undefined,
+          }).toEqual({ storedCall: true, keyCall: true });
+          expectObservation({
+            lane: { dialect: store.backend.dialect },
+            observed: { oneCallStoredAndKeyed: storedCall === keyCall },
+            correct: { oneCallStoredAndKeyed: true },
+            defects: [
+              {
+                label:
+                  "a non-Date value's coercion runs once per serialisation",
+                on: {},
+                today: { oneCallStoredAndKeyed: false },
+              },
+            ],
+          });
+        });
+      },
+    );
   });
 }
