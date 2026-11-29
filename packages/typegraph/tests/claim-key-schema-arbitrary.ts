@@ -240,7 +240,7 @@ export type GeneratedFieldValue = Readonly<{
 }>;
 
 /** The kind schema a generated field `f` is declared in. */
-export type GeneratedKindProps = z.ZodObject<{ f: z.ZodType }>;
+type GeneratedKindProps = z.ZodObject<{ f: z.ZodType }>;
 
 /** How a generated kind encloses its field. */
 export type GeneratedKind = Readonly<{
