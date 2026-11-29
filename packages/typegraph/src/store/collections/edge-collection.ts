@@ -60,6 +60,7 @@ import {
   type EdgeWriteMethodName,
   pinEdgeWriteIntent,
   type TransactionReceiptRecorder,
+  type WriteIntentArguments,
 } from "../transaction-receipt";
 import {
   type CreateEdgeInput,
@@ -79,6 +80,7 @@ import {
   assertClearValidToSupported,
   assertValidityEndMutation,
 } from "../validity-end";
+import { captureBulkInput } from "./bulk-input";
 import {
   findRepeatedUpsertIds,
   type UpsertDirtyCheck,
@@ -499,7 +501,7 @@ export function createEdgeCollection<
    */
   async function runWrite<T>(
     method: EdgeWriteMethodName,
-    args: readonly unknown[],
+    args: WriteIntentArguments,
     run: (call: OperationEntry) => Promise<T>,
   ): Promise<T> {
     const record = pinEdgeWriteIntent(receiptRecorders, kind, method, args);
@@ -942,7 +944,7 @@ export function createEdgeCollection<
     },
 
     async bulkCreate(
-      items: readonly Readonly<{
+      input: readonly Readonly<{
         from: NodeRef;
         to: NodeRef;
         props?: z.input<E["schema"]>;
@@ -951,6 +953,9 @@ export function createEdgeCollection<
         validTo?: string;
       }>[],
     ): Promise<Edge<E>[]> {
+      // One read of the input: its refusals, rows and receipt count all
+      // come from this capture (see `captureBulkInput`).
+      const items = captureBulkInput(input);
       const batchInputs = mapBulkEdgeInputs(kind, items);
       return runWrite("bulkCreate", [items], async (call) => {
         const results = await executeEdgeCreateBatch(batchInputs, call);
@@ -960,7 +965,7 @@ export function createEdgeCollection<
     },
 
     async bulkUpsertById(
-      items: readonly Readonly<{
+      input: readonly Readonly<{
         id: string;
         from: NodeRef;
         to: NodeRef;
@@ -970,6 +975,9 @@ export function createEdgeCollection<
         clearValidTo?: true;
       }>[],
     ): Promise<Edge<E>[]> {
+      // One read of the input: its refusals, rows and receipt count all
+      // come from this capture (see `captureBulkInput`).
+      const items = captureBulkInput(input);
       if (items.length === 0) return [];
 
       for (const item of items) {
@@ -1287,7 +1295,7 @@ export function createEdgeCollection<
     },
 
     async bulkInsert(
-      items: readonly Readonly<{
+      input: readonly Readonly<{
         from: NodeRef;
         to: NodeRef;
         props?: z.input<E["schema"]>;
@@ -1296,6 +1304,9 @@ export function createEdgeCollection<
         validTo?: string;
       }>[],
     ): Promise<void> {
+      // One read of the input: its refusals, rows and receipt count all
+      // come from this capture (see `captureBulkInput`).
+      const items = captureBulkInput(input);
       const batchInputs = mapBulkEdgeInputs(kind, items);
       return runWrite("bulkInsert", [items], async (call) => {
         await executeEdgeCreateNoReturnBatch(batchInputs, call);
@@ -1303,14 +1314,20 @@ export function createEdgeCollection<
       });
     },
 
-    async bulkDelete(ids: readonly string[]): Promise<void> {
+    async bulkDelete(idList: readonly string[]): Promise<void> {
+      // One read of the input: its refusals, rows and receipt count all
+      // come from this capture (see `captureBulkInput`).
+      const ids = captureBulkInput(idList);
       if (ids.length === 0) return;
       return runWrite("bulkDelete", [ids], async (call) => {
         await executeEdgeDeleteBatch(kind, ids, call);
       });
     },
 
-    async bulkHardDelete(ids: readonly string[]): Promise<void> {
+    async bulkHardDelete(idList: readonly string[]): Promise<void> {
+      // One read of the input: its refusals, rows and receipt count all
+      // come from this capture (see `captureBulkInput`).
+      const ids = captureBulkInput(idList);
       if (ids.length === 0) return;
       return runWrite("bulkHardDelete", [ids], async (call) => {
         await executeEdgeHardDeleteBatch(kind, ids, call);
@@ -1383,7 +1400,7 @@ export function createEdgeCollection<
     },
 
     async bulkGetOrCreateByEndpoints(
-      items: readonly Readonly<{
+      input: readonly Readonly<{
         from: NodeRef;
         to: NodeRef;
         props: z.input<E["schema"]>;
@@ -1397,6 +1414,9 @@ export function createEdgeCollection<
         "matchOn" | "ifExists"
       >,
     ): Promise<EdgeGetOrCreateByEndpointsResult<E>[]> {
+      // One read of the input: its refusals, rows and receipt count all
+      // come from this capture (see `captureBulkInput`).
+      const items = captureBulkInput(input);
       if (items.length === 0) return [];
 
       for (const item of items) {

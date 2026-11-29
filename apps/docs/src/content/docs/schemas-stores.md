@@ -2517,7 +2517,9 @@ affected:
 - Every successful completion of a write method on `tx.nodes.*` / `tx.edges.*`
   counts. The authoritative method list is `NodeWrites` / `EdgeWrites`.
 - Bulk methods count by input length; an empty bulk call (`bulkCreate([])`)
-  counts 0.
+  counts 0. The length is read once, when the call starts, and the call writes
+  exactly the items it read then: an item appended to the array during the call
+  is neither written nor counted.
 - Single-row methods count 1 on resolve — including `delete` of an absent id and
   `getOrCreate*` that found an existing row. Consumers that need "did anything
   actually change" semantics apply their own per-operation policy.

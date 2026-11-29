@@ -67,6 +67,7 @@ import {
   type NodeWriteMethodName,
   pinNodeWriteIntent,
   type TransactionReceiptRecorder,
+  type WriteIntentArguments,
 } from "../transaction-receipt";
 import {
   type CreateNodeInput,
@@ -91,6 +92,7 @@ import {
   assertClearValidToSupported,
   assertValidityEndMutation,
 } from "../validity-end";
+import { captureBulkInput } from "./bulk-input";
 import {
   findRepeatedUpsertIds,
   shouldCoalesceUpsert,
@@ -541,7 +543,7 @@ export function createNodeCollection<
    */
   async function runWrite<T>(
     method: NodeWriteMethodName,
-    args: readonly unknown[],
+    args: WriteIntentArguments,
     run: (call: OperationEntry) => Promise<T>,
   ): Promise<T> {
     const record = pinNodeWriteIntent(receiptRecorders, kind, method, args);
@@ -856,11 +858,14 @@ export function createNodeCollection<
       const Via extends CompositionViaRef | undefined =
         CompositionViaRef | undefined,
     >(
-      items: readonly Readonly<{
+      input: readonly Readonly<{
         id: NodeId<N>;
         options: NodeReparentOptions<Via>;
       }>[],
     ): Promise<readonly NodeReparentResult<Via>[]> {
+      // One read of the input: its refusals, rows and receipt count all
+      // come from this capture (see `captureBulkInput`).
+      const items = captureBulkInput(input);
       return runWrite("bulkReparent", [items], async (call) => {
         return (await executeNodeReparentBatch(
           kind,
@@ -1099,9 +1104,12 @@ export function createNodeCollection<
     },
 
     async bulkCreate(
-      items: readonly (Readonly<{ props: z.input<N["schema"]> }> &
+      input: readonly (Readonly<{ props: z.input<N["schema"]> }> &
         NodeCreateOptions)[],
     ): Promise<Node<N>[]> {
+      // One read of the input: its refusals, rows and receipt count all
+      // come from this capture (see `captureBulkInput`).
+      const items = captureBulkInput(input);
       const batchInputs = mapBulkNodeInputs(kind, items);
       return runWrite("bulkCreate", [items], async (call) => {
         const results = await executeNodeCreateBatch(batchInputs, call);
@@ -1111,11 +1119,14 @@ export function createNodeCollection<
     },
 
     async bulkReplaceById(
-      items: readonly Readonly<{
+      input: readonly Readonly<{
         id: string;
         props: z.input<N["schema"]>;
       }>[],
     ): Promise<Node<N>[]> {
+      // One read of the input: its refusals, rows and receipt count all
+      // come from this capture (see `captureBulkInput`).
+      const items = captureBulkInput(input);
       if (items.length === 0) return [];
       const seenIds = new Set<string>();
       for (const item of items) {
@@ -1199,7 +1210,7 @@ export function createNodeCollection<
     },
 
     async bulkUpsertById(
-      items: readonly Readonly<{
+      input: readonly Readonly<{
         id: string;
         props: z.input<N["schema"]>;
         validFrom?: string | null;
@@ -1208,6 +1219,9 @@ export function createNodeCollection<
         onImmutableLowerBound?: OnImmutableLowerBound;
       }>[],
     ): Promise<Node<N>[]> {
+      // One read of the input: its refusals, rows and receipt count all
+      // come from this capture (see `captureBulkInput`).
+      const items = captureBulkInput(input);
       if (items.length === 0) return [];
 
       for (const item of items) {
@@ -1496,13 +1510,16 @@ export function createNodeCollection<
     },
 
     async bulkInsert(
-      items: readonly Readonly<{
+      input: readonly Readonly<{
         props: z.input<N["schema"]>;
         id?: string;
         validFrom?: string | null;
         validTo?: string;
       }>[],
     ): Promise<void> {
+      // One read of the input: its refusals, rows and receipt count all
+      // come from this capture (see `captureBulkInput`).
+      const items = captureBulkInput(input);
       const batchInputs = mapBulkNodeInputs(kind, items);
 
       return runWrite("bulkInsert", [items], async (call) => {
@@ -1512,9 +1529,12 @@ export function createNodeCollection<
     },
 
     async bulkDelete(
-      ids: readonly NodeId<N>[],
+      idList: readonly NodeId<N>[],
       ...extraArguments: readonly unknown[]
     ): Promise<void> {
+      // One read of the input: its refusals, rows and receipt count all
+      // come from this capture (see `captureBulkInput`).
+      const ids = captureBulkInput(idList);
       refuseNodeDeleteArguments(extraArguments, { kind }, "bulkDelete");
       if (ids.length === 0) return;
       return runWrite("bulkDelete", [ids], async (call) => {
@@ -1523,9 +1543,12 @@ export function createNodeCollection<
     },
 
     async bulkHardDelete(
-      ids: readonly NodeId<N>[],
+      idList: readonly NodeId<N>[],
       ...extraArguments: readonly unknown[]
     ): Promise<void> {
+      // One read of the input: its refusals, rows and receipt count all
+      // come from this capture (see `captureBulkInput`).
+      const ids = captureBulkInput(idList);
       refuseNodeDeleteArguments(extraArguments, { kind }, "bulkHardDelete");
       if (ids.length === 0) return;
       return runWrite("bulkHardDelete", [ids], async (call) => {
@@ -1631,11 +1654,14 @@ export function createNodeCollection<
 
     async bulkGetOrCreateByConstraint(
       constraintName: string,
-      items: readonly NodeBulkGetOrCreateByConstraintItem<
+      input: readonly NodeBulkGetOrCreateByConstraintItem<
         z.input<N["schema"]>
       >[],
       options?: NodeBulkGetOrCreateByConstraintOptions,
     ): Promise<NodeGetOrCreateByConstraintResult<N>[]> {
+      // One read of the input: its refusals, rows and receipt count all
+      // come from this capture (see `captureBulkInput`).
+      const items = captureBulkInput(input);
       if (items.length === 0) return [];
 
       const mappedItems = items.map((item) => ({
