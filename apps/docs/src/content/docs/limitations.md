@@ -801,13 +801,6 @@ enclosing transaction, are treated as two transactions, so a call on one that ov
 other runs, and the unit's rollback can undo its completed, successfully reported writes. Await every
 call on one context before starting a call on another there.
 
-On a Store built over your transaction handle (`createPostgresBackend(tx)`), `store.transaction()`
-does not count the statements it sends after its callback (the capture flush and the recorded instants)
-as a call. A unit another context of the same transaction opens beside them is not refused, and its
-rollback can remove the history that `store.transaction()` has already reported in its receipt. Do not
-start a `bulkHardDelete` or adopted merge apply on another context until that `store.transaction()` has
-settled. See issue #909 in the TypeGraph repository.
-
 Nor does it reach statements TypeGraph does not send. `tx.sql` hands out the native transaction handle, so
 a statement an application issues through it is never refused and never counted as running: issued while
 a `bulkHardDelete` or adopted merge apply on the same context holds its savepoint, it runs inside that

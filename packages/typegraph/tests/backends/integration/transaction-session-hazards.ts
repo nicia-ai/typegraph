@@ -664,6 +664,23 @@ async function runCallerStatement(
 }
 
 /** Whether the better-sqlite3 connection under `native` reports a transaction open. */
+/**
+ * A backend built over the caller's transaction handle `native` on a lane of
+ * `driver`: `createPostgresBackend(tx)` on PostgreSQL, and on libSQL
+ * `createSqliteBackend(tx)` with the Drizzle transaction mode, which issues
+ * savepoints on the handle instead of framing it with `BEGIN`.
+ */
+function callerTransactionBackendOn(
+  driver: IntegrationLaneDriver,
+  native: unknown,
+): AdapterBackend<unknown> {
+  return driver === "libsql" ?
+      (createSqliteBackend(native as never, {
+        executionProfile: { transactionMode: "drizzle" },
+      }) as AdapterBackend<unknown>)
+    : (createPostgresBackend(native as never) as AdapterBackend<unknown>);
+}
+
 function callerInTransaction(native: unknown): boolean {
   return (native as Readonly<{ $client: BetterSqlite3 }>).$client.inTransaction;
 }
@@ -2235,11 +2252,7 @@ export function registerTransactionSessionHazardTests(
       function backendOverCallerTransaction(
         native: unknown,
       ): AdapterBackend<unknown> {
-        return context.driver === "libsql" ?
-            (createSqliteBackend(native as never, {
-              executionProfile: { transactionMode: "drizzle" },
-            }) as AdapterBackend<unknown>)
-          : (createPostgresBackend(native as never) as AdapterBackend<unknown>);
+        return callerTransactionBackendOn(context.driver, native);
       }
 
       /** Runs one statement of the caller's own on its transaction handle. */
@@ -3434,15 +3447,14 @@ export function registerTransactionSessionHazardTests(
     // A Store over the caller's transaction handle runs `store.transaction()`
     // in an engine savepoint, which the engine records as a savepoint of the
     // caller's native transaction: its sessions share the state an adoption
-    // of the same handle resolves. The calls its callback makes are counted
-    // there, but the statements the transaction sends itself once its
-    // callback has returned (the capture flush and the recorded instants) go
-    // through its own operation, which nothing counts: a unit another
-    // binding opens at one of them is not refused, and its rollback would
-    // take the flushed history with it after `transaction()` returned its
-    // receipt. Main checks no binding against another at all.
-    // Pinned as a known defect (draft: s5-fix-defect-store-transaction-own-statements).
-    describe.runIf(POSTGRES_DRIVERS.has(context.driver))(
+    // of the same handle resolves. The statements the transaction sends itself
+    // once its callback has returned (the capture flush and the recorded
+    // instants) are members of the engine built over the handle, each admitted
+    // and held as a call of that transaction until it settles
+    // (`root-savepoint-units.ts`): a unit another binding tries to open at one
+    // of them is refused, so its rollback can never take the flushed history
+    // with it after `transaction()` returned its receipt.
+    describe.runIf(CALLER_TRANSACTION_DRIVERS.includes(context.driver))(
       "store.transaction() on a Store over the caller's transaction handle",
       () => {
         it("counts the statements it sends after its callback as a call, so no other binding's unit opens beside them", async () => {
@@ -3458,7 +3470,7 @@ export function registerTransactionSessionHazardTests(
               );
               const samples: boolean[] = [];
               const gated = gatedBackend(
-                createPostgresBackend(native as never),
+                callerTransactionBackendOn(context.driver, native),
                 {
                   after: afterEveryMember(() => {
                     sample?.();
@@ -3490,27 +3502,11 @@ export function registerTransactionSessionHazardTests(
               };
             },
           );
-          expectOnLane(
-            context,
-            observed,
-            {
-              receiptTotal: 1,
-              sampled: true,
-              mayOpenBesideItsStatements: false,
-            },
-            [
-              {
-                label:
-                  "store.transaction()'s own statements on a Store over the caller's handle are not a call",
-                on: { driver: [...POSTGRES_DRIVERS] },
-                today: {
-                  receiptTotal: 1,
-                  sampled: true,
-                  mayOpenBesideItsStatements: true,
-                },
-              },
-            ],
-          );
+          expect(observed).toEqual({
+            receiptTotal: 1,
+            sampled: true,
+            mayOpenBesideItsStatements: false,
+          });
         });
       },
     );

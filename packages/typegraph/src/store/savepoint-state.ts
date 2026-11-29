@@ -9,10 +9,8 @@
  * over the caller's handle) therefore restores the state every binding
  * registered, and a success hook published on any of them joins the unit
  * that is open on the transaction. Which calls a unit is checked against is
- * `operation-scope.ts`'s decision, not this registry's: `store.transaction()`
- * on a Store over the caller's handle does not count the statements it sends
- * after its callback, so a unit another binding opens beside them is not
- * refused (a known defect). The sessions of a binding the engine
+ * `operation-scope.ts`'s decision, not this registry's. The sessions of a
+ * binding the engine
  * recorded no native transaction for share the state of that binding alone,
  * and so its registry: the scope this registry had when it was keyed by the
  * binding's derivation root.
