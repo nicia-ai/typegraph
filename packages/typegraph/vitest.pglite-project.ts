@@ -11,6 +11,7 @@ export const PGLITE_TEST_FILES = [
   "tests/atomic-mutation-program-pglite-routing.test.ts",
   "tests/atomic-node-batch-sql.test.ts",
   "tests/atomic-node-replacement-legacy-strategy-fallback.test.ts",
+  "tests/atomic-node-replacement-release-bind-budget.test.ts",
   "tests/atomic-resolved-update-batch-pglite.test.ts",
   "tests/atomic-transport-conformance.test.ts",
   "tests/base-schema-adoption.test.ts",

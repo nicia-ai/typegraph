@@ -214,6 +214,8 @@ const ATOMIC_EDGE_CONVERGENCE_FIXED_PARAM_COUNT = 2;
 const ATOMIC_NODE_CLAIM_INPUT_PARAM_COUNT = 6;
 /** A replacement release's own binds: schema fence (2), graph, kind, timestamp. */
 const ATOMIC_NODE_RELEASE_FIXED_PARAM_COUNT = 5;
+/** The owner-row lock's own binds in the first replacement release: graph, kind. */
+const ATOMIC_NODE_OWNER_LOCK_FIXED_PARAM_COUNT = 2;
 const ATOMIC_NODE_INSERT_PARAM_COUNT = 9;
 const ATOMIC_NODE_WRITE_FIXED_PARAM_COUNT = 4;
 // The bundled fulltext lowering is the widest projection statement today.
@@ -3093,19 +3095,30 @@ export function createCommonOperationBackend(
           }));
           // Each release statement binds the graph, kind, timestamp and the
           // schema fence once, one id per member, and every claim the member
-          // keeps; members are packed under the bind budget in input order.
+          // keeps. Where the first release locks the owners' rows
+          // (`ownerRowLock`) it binds the graph, the kind and every id once
+          // more. Members are packed under the bind budget in code-point order
+          // of id, so the chunks lock the owner rows in one order across the
+          // whole submission, the order every other node-row lock takes them
+          // in; releasing in that order changes nothing else.
+          const locksOwnerRows = nodeRowLocks.kind === "row-lock";
+          const releaseFixedBinds =
+            ATOMIC_NODE_RELEASE_FIXED_PARAM_COUNT +
+            (locksOwnerRows ? ATOMIC_NODE_OWNER_LOCK_FIXED_PARAM_COUNT : 0);
           const releaseChunks: AtomicNodeReplacementEntry[][] = [];
           let releaseChunkBinds = 0;
-          for (const entry of input.entries) {
+          for (const entry of input.entries.toSorted((left, right) =>
+            compareCodePoints(left.params.id, right.params.id),
+          )) {
             const entryBinds =
               1 +
+              (locksOwnerRows ? 1 : 0) +
               (entry.claims?.length ?? 0) * ATOMIC_NODE_CLAIM_INPUT_PARAM_COUNT;
             const current = releaseChunks.at(-1);
             if (
               current === undefined ||
               releaseChunkBinds + entryBinds >
-                options.maxBindParameters -
-                  ATOMIC_NODE_RELEASE_FIXED_PARAM_COUNT
+                options.maxBindParameters - releaseFixedBinds
             ) {
               releaseChunks.push([entry]);
               releaseChunkBinds = entryBinds;
@@ -3141,7 +3154,7 @@ export function createCommonOperationBackend(
                       // read does, so the two cannot each hold one while
                       // waiting on the other. Where the engine takes no row
                       // locks there is nothing to order.
-                      nodeRowLocks.kind === "row-lock" ?
+                      locksOwnerRows ?
                         { ...owners, ownerRowLock: nodeRowLockClauses.update }
                       : owners,
                       input.schemaFence,

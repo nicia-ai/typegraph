@@ -1207,7 +1207,7 @@ describe("Store with PostgreSQL Backend", () => {
     expect(updated.meta.version).toBe(2);
   });
 
-  it("falls back without a partial resolved batch after concurrent row updates", async (ctx) => {
+  it("plans a resolved batch from a concurrent writer's committed row, never writing a partial batch", async (ctx) => {
     requirePostgres(ctx);
     const batchStatements: string[] = [];
     const batchPool = new Pool({ connectionString: TEST_DATABASE_URL });
@@ -1303,15 +1303,20 @@ describe("Store with PostgreSQL Backend", () => {
       await writerUpdated.opened;
       releaseSnapshot.open();
 
-      // The batch statement has read both version-1 rows, then blocks on the
-      // second row's writer lock. It must not update the uncontended first row
-      // after the second row's eligibility moves.
+      // The batch has read both version-1 rows for its partition, then blocks
+      // at its planning read, which locks the rows it plans from
+      // (`lockNodeRowsById` with `"update"`), on the second row's writer lock.
+      // It must not update the uncontended first row while the second row
+      // moves.
       expect(await raceTimeout(batch, 200)).toBe(TIMEOUT_SENTINEL);
       releaseWriter.open();
       await writer;
 
+      // Once the writer commits, the planning read returns the writer's row,
+      // so the resolved batch is planned from it and lands whole on its first
+      // statement: no gate miss, no fallback, no partial write.
       const result = await batch;
-      expect(resolvedBatchResultSizes).toEqual([0]);
+      expect(resolvedBatchResultSizes).toEqual([2]);
       const resolvedBatchStatement = batchStatements.find((statement) =>
         statement.includes("expected_updates"),
       );

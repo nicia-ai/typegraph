@@ -1580,12 +1580,15 @@ export function registerUpdateRowVersionIntegrationTests(
         );
 
         expect(releases.fired()).toBe(true);
+        // The peer's write lands after this update commits: await it before
+        // reading what both left.
+        const settled = await peer.settled();
         const stored = await collection(store, shape.kind).getById(
           ROW_ID as never,
         );
         expect({
           outcome: result,
-          peer: await peer.settled(),
+          peer: settled,
           row: { name: stored?.["name"], code: stored?.["code"] },
           claims: await liveClaims(
             context.getBackend(),
@@ -1646,12 +1649,15 @@ export function registerUpdateRowVersionIntegrationTests(
         );
 
         expect(interleaver.fired()).toBe(true);
+        // The peer's write lands after this update commits: await it before
+        // reading what both left.
+        const settled = await peer.settled();
         const stored = await collection(store, shape.kind).getById(
           ROW_ID as never,
         );
         expect({
           outcome: result,
-          peer: await peer.settled(),
+          peer: settled,
           row: { name: stored?.["name"], code: stored?.["code"] },
           claims: await liveClaims(
             context.getBackend(),
