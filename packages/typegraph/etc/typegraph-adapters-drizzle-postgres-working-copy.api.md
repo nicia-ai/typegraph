@@ -7922,7 +7922,7 @@ type TransactionRuntime = Readonly<{
         operation: string;
         suggestion: string;
     }>) => Promise<void>;
-    refuseReadOnlyWriteFences: (refusal: Readonly<{
+    refuseReadOnlyWriteFences?: (refusal: Readonly<{
         operation: string;
         suggestion: string;
     }>) => void;

@@ -893,7 +893,9 @@ export function transactionReviveNode(
  * node-operation context, so the acquisition is the managed write path's and
  * not a second spelling of its order. In two steps: a read-only transaction
  * is refused here, synchronously, before any statement and before the caller
- * enters anything, naming `refusal.operation`; the returned function takes
+ * enters anything, naming `refusal.operation` (by every runtime this release
+ * builds; a runtime without `refuseReadOnlyWriteFences` refuses when the
+ * fences are taken); the returned function takes
  * the fences, so a caller can take them inside a call it enters afterwards.
  * Today's callers are provenance's retraction transitions and its
  * commit-time assert, which read under those fences before, or without, a
@@ -904,7 +906,7 @@ export function transactionWriteFences(
   refusal: Readonly<{ operation: string; suggestion: string }>,
 ): () => Promise<void> {
   const runtime = requireTransactionRuntime(transaction);
-  runtime.refuseReadOnlyWriteFences(refusal);
+  runtime.refuseReadOnlyWriteFences?.(refusal);
   return () => runtime.acquireWriteFences(refusal);
 }
 

@@ -3139,9 +3139,11 @@ export type TransactionRuntime = Readonly<{
    * `refusal.suggestion`, when the transaction was opened with
    * `accessMode: "read_only"`; otherwise returns. For a caller that takes
    * the fences inside a call it enters itself and must be refused before it
-   * enters anything — today, provenance's commit-time assert.
+   * enters anything — today, provenance's commit-time assert. Optional: a
+   * runtime without it still refuses in {@link acquireWriteFences}, after the
+   * caller's own call has been entered.
    */
-  refuseReadOnlyWriteFences: (
+  refuseReadOnlyWriteFences?: (
     refusal: Readonly<{ operation: string; suggestion: string }>,
   ) => void;
   /**
