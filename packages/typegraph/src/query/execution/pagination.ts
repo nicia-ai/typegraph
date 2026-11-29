@@ -28,7 +28,7 @@ import type {
   StreamOptions,
 } from "../builder/types";
 import { type RelevanceSortKey } from "../compiler/relevance-order";
-import { requireCursorField } from "../cursor";
+import { isCursorKeyRefusal, requireCursorField } from "../cursor";
 import {
   buildCursorFromRow,
   type CursorData,
@@ -536,6 +536,28 @@ export function buildPaginatedResult<
 }
 
 /**
+ * The forward cursor of a page's last row, built only for the advancement
+ * check of a page that does not return it; `undefined` where no cursor can
+ * carry the row's key (`isCursorKeyRefusal`), which the check then reads as
+ * advanced. Cursor validation refuses a cursor carrying such a key, so the
+ * row's key is not the key the cursor the page was read past carries; and
+ * the page returns no next cursor, so nothing follows it and no walk can
+ * repeat it (which also holds for a PostgreSQL session whose inexact float
+ * output refuses the cursor's own row).
+ */
+function advancementCursor<Row>(
+  row: Row,
+  buildCursor: (row: Row, direction: "f" | "b") => string,
+): string | undefined {
+  try {
+    return buildCursor(row, "f");
+  } catch (error) {
+    if (isCursorKeyRefusal(error)) return undefined;
+    throw error;
+  }
+}
+
+/**
  * Constructs a paginated result from rows and a caller-owned cursor encoder.
  *
  * The one owner of a page's cursors, and so of the guarantee that paging
@@ -574,8 +596,9 @@ export function buildPaginatedResultFromRows<R, Row>(
       buildCursor(firstRow, "b")
     : undefined;
   const nextCursor =
-    lastRow !== undefined && (returnsNextCursor || checksForwardAdvancement) ?
-      buildCursor(lastRow, "f")
+    lastRow === undefined ? undefined
+    : returnsNextCursor ? buildCursor(lastRow, "f")
+    : checksForwardAdvancement ? advancementCursor(lastRow, buildCursor)
     : undefined;
   const advancedTo = isBackward ? previousCursor : nextCursor;
   // Compared by position, not text: a cursor issued for the other direction

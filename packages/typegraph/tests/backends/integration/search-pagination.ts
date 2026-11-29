@@ -2876,6 +2876,93 @@ export function registerSearchPaginationIntegrationTests(
       });
     });
 
+    it("returns a last forward page past a cursor whose furthest row's key is past 2^53, checking its advance without issuing a cursor for it", async () => {
+      const store = await context.createStore(scoredSearchGraph);
+      // Ascending, 10 ** 17 + 16 is the last row: a page of two rows read
+      // past the first row's cursor returns a previous cursor for w1 and no
+      // next cursor, and must still check that it advanced past w0.
+      const large = 10 ** 17 + 16;
+      for (const [index, weight] of [1, 2, large].entries()) {
+        await store.nodes.SpScored.create(
+          { title: "climate report", embedding: embeddingAt(0.4), weight },
+          { id: `w${index}` },
+        );
+      }
+      const searchable =
+        store.backend.capabilities.fulltext?.supported === true;
+      const outcomes: Record<string, unknown> = {};
+      for (const search of searchable ? [false, true] : [false]) {
+        const query = () => {
+          const from = store.query().from("SpScored", "s");
+          const searched =
+            search ?
+              from.whereNode("s", (s) => s.$fulltext.matches("climate", 10))
+            : from;
+          return searched
+            .orderBy("s", "weight", "asc")
+            .select((row) => ({ id: row.s.id }));
+        };
+        const walked = query as unknown as () => SearchQuery;
+        const executed = await executedIds(walked());
+        expect(executed).toEqual(["w0", "w1", "w2"]);
+        for (const terminal of ["paginate", "page", "batchOnce"] as const) {
+          const searchStore = store as unknown as SearchStore;
+          outcomes[`${search ? "search" : "plain"} ${terminal}`] =
+            await readPage(searchStore, walked, terminal, { first: 1 })
+              .then((first) =>
+                readPage(searchStore, walked, terminal, {
+                  first: 2,
+                  after: requireCursor(first.nextCursor),
+                }).then((second) => [first, second] as const),
+              )
+              .then(
+                ([first, second]) => {
+                  const ids = [...first.data, ...second.data].map(
+                    (row) => row.id,
+                  );
+                  return (
+                      ids.join(",") === executed.join(",") &&
+                        second.nextCursor === undefined &&
+                        !second.hasNextPage &&
+                        second.prevCursor !== undefined
+                    ) ?
+                      "exact"
+                    : ids;
+                },
+                (error: unknown) => {
+                  if (error instanceof ConfigurationError)
+                    return error.details["code"];
+                  const cause = (error as { cause?: unknown }).cause;
+                  if (cause instanceof RangeError) return "RangeError";
+                  throw error;
+                },
+              );
+        }
+      }
+      const correct = Object.fromEntries(
+        Object.keys(outcomes).map((key) => [key, "exact"]),
+      );
+      expectObservation({
+        lane: { driver: context.driver },
+        observed: outcomes,
+        correct,
+        defects: [
+          {
+            label:
+              "known defect fix-search-pagination-fix7-libsql-unsafe-integer (libSQL's driver throws a RangeError reading a selected integer past Number.MAX_SAFE_INTEGER)",
+            on: { driver: ["libsql"] },
+            // A batched page reads its keys from the JSON envelope instead.
+            today: Object.fromEntries(
+              Object.keys(outcomes).map((key) => [
+                key,
+                key.includes("batchOnce") ? "exact" : "RangeError",
+              ]),
+            ),
+          },
+        ],
+      });
+    });
+
     it("pages a search and a plain query ordered by a field typed as a string or a number holding adjacent doubles exactly as execute() orders them, batched or not", async (ctx) => {
       storeWith(context, ctx, "fulltext");
       const store = await context.createStore(adjacentSearchGraph);

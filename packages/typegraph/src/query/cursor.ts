@@ -363,6 +363,27 @@ export function cursorCarriesFieldKeyExactly(
   return !(Number.isInteger(value) && Math.abs(value) < INT64_MAGNITUDE_BOUND);
 }
 
+/** The codes of the refusals to issue a cursor for a row's key. */
+const CURSOR_KEY_REFUSAL_CODES: ReadonlySet<unknown> = new Set([
+  "CURSOR_KEY_UNREPRESENTABLE",
+  "SEARCH_CURSOR_KEY_UNAVAILABLE",
+]);
+
+/**
+ * Whether `error` is the refusal to issue a cursor for a row whose key no
+ * cursor carries: `CURSOR_KEY_UNREPRESENTABLE`
+ * ({@link requireCursorFieldKeysCarriedExactly}) or
+ * `SEARCH_CURSOR_KEY_UNAVAILABLE` ({@link buildKeysetCursor}). Cursor
+ * validation refuses a cursor carrying such a key, so no cursor a page is
+ * read past positions that row.
+ */
+export function isCursorKeyRefusal(error: unknown): boolean {
+  return (
+    error instanceof ConfigurationError &&
+    CURSOR_KEY_REFUSAL_CODES.has(error.details["code"])
+  );
+}
+
 /**
  * Refuses, with a `ConfigurationError` whose `details.code` is
  * `CURSOR_KEY_UNREPRESENTABLE`, to issue a cursor for a row whose field key

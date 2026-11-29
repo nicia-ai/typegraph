@@ -246,9 +246,9 @@ JavaScript number equals. A cursor carrying the double would read that row again
 skip it going backward. Instead, the page that would issue such a cursor is refused with a
 `ConfigurationError` whose `details.code` is `CURSOR_KEY_UNREPRESENTABLE`, and a cursor carrying
 such a key is refused with a `ValidationError`. A page that returns no cursor positioned at such a
-row (a first page holding every row) is returned as usual. Store such integers as strings, or page
-by a key that holds none. PostgreSQL compares a number property as the double the row holds, and pages these
-keys exactly.
+row (a first page holding every row, or a last forward page ending on one) is returned as usual.
+Store such integers as strings, or page by a key that holds none. PostgreSQL compares a number
+property as the double the row holds, and pages these keys exactly.
 
 ### Pagination with Traversals
 
