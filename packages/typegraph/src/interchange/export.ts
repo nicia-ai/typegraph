@@ -28,7 +28,11 @@ import {
   operationEntryBackend,
   type StatementBackend,
 } from "../store/operation-scope";
-import { storeBackend, storeRuntime } from "../store/runtime-port";
+import {
+  assertOwnStore,
+  storeBackend,
+  storeRuntime,
+} from "../store/runtime-port";
 import { type Store } from "../store/store";
 import { compareStrings } from "../utils/compare";
 import { nowIso } from "../utils/date";
@@ -77,6 +81,7 @@ export async function exportGraph<G extends GraphDef>(
   store: Store<G>,
   options?: ExportOptionsInput,
 ): Promise<GraphData> {
+  assertOwnStore(store, "exportGraph");
   parseInterchangeOptions("exportGraph", ExportOptionsSchema, options ?? {});
   const nodes: InterchangeNode[] = [];
   const edges: InterchangeEdge[] = [];
@@ -199,6 +204,7 @@ export function exportGraphStream<G extends GraphDef>(
   options?: ExportStreamOptionsInput,
 ): AsyncIterable<GraphInterchangeChunk> {
   const backend = storeBackend(store);
+  assertOwnStore(store, "exportGraphStream");
   return markExportStreamBackend(
     exportGraphStreamFromBackend(store, backend, options),
     backend,

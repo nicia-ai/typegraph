@@ -129,7 +129,7 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
   "store/runtime-port.ts#ownStoreRuntimes": {
     keyedBy: "other",
     reason:
-      "The runtime ports this copy's Store constructor built, so a caller can tell a Store another copy of TypeGraph built (which reads that copy's private option keys) from one of its own.",
+      "The runtime ports this copy's Store constructor built, so interchange and durable operations can refuse a Store another copy of TypeGraph built (whose private state they cannot see) from one of its own.",
   },
   "store/runtime-port.ts#evolvedTransactionStores": {
     keyedBy: "callback-context",

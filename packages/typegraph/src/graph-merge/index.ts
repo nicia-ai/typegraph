@@ -19,6 +19,12 @@ export type {
 } from "../backend/types";
 export type { GraphAllocationOwner } from "../core/allocation-owner";
 export type { EdgeCycleWitness } from "../errors";
+// The error `operateStore` returns for a Store another copy of TypeGraph
+// built; also exported from `@nicia-ai/typegraph/errors`.
+export {
+  StoreFromAnotherCopyError,
+  type StoreFromAnotherCopyOperation,
+} from "../errors";
 export type { IngestionImportTarget } from "../interchange/ingestion-import-target";
 export type { CompiledOneStatementRead } from "../query";
 export type { BatchReadBuilder } from "../store";
