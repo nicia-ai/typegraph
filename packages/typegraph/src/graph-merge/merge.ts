@@ -23,6 +23,7 @@ import {
 import { lockStoreWriteFence } from "../store/operations/write-fence-prelude";
 import { storeWritersTakeGraphWriteFence } from "../store/operations/write-transaction";
 import { recordedAnchorOwner } from "../store/recorded-anchor-origin";
+import { settleRootCalls } from "../store/root-savepoint-units";
 import { resolveEvolvedTransactionStore } from "../store/runtime-port";
 import type { TransactionContext } from "../store/types";
 import { groupBy } from "../utils/array";
@@ -3465,12 +3466,15 @@ export async function captureMergePlanTargetFence<G extends GraphDef>(
   target: Store<G>,
 ): Promise<MergePlanTargetFence> {
   assertPublicPlanCapability(target);
-  const [activeSchema, schemaHash, owner, revision] = await settleAll([
-    () => storeBackend(target).getActiveSchema(target.graphId),
-    () => computeSchemaComponent(target),
-    () => target.allocationOwner(),
-    () => target.revisionNow(),
-  ]);
+  const [activeSchema, schemaHash, owner, revision] = await settleRootCalls(
+    storeBackend(target),
+    [
+      () => storeBackend(target).getActiveSchema(target.graphId),
+      () => computeSchemaComponent(target),
+      () => target.allocationOwner(),
+      () => target.revisionNow(),
+    ],
+  );
   return {
     graphId: target.graphId,
     schema: {
@@ -6594,11 +6598,14 @@ async function assertRecordedForkPointAvailable<G extends GraphDef>(
       { details: { capability: "recordedForkPoint" } },
     );
   }
-  const [currentBase, origin, currentRecorded] = await settleAll([
-    () => computeBaseVersion(target),
-    () => target.allocationOwner().then((owner) => owner.origin),
-    () => target.recordedNow(),
-  ]);
+  const [currentBase, origin, currentRecorded] = await settleRootCalls(
+    storeBackend(target),
+    [
+      () => computeBaseVersion(target),
+      () => target.allocationOwner().then((owner) => owner.origin),
+      () => target.recordedNow(),
+    ],
+  );
   const currentParts =
     currentRecorded === undefined ? undefined : (
       parseRecordedInstant(currentRecorded)

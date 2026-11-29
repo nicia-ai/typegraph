@@ -465,3 +465,23 @@ export function rootAdmitsConcurrentCalls(backend: object): boolean {
   );
 }
 
+/**
+ * {@link settleAll} over branches that call members of the root backend
+ * `backend`, where library code would fan them out for latency: on a backend
+ * that admits one call at a time ({@link rootAdmitsConcurrentCalls} is
+ * `false`) the branches run one after another, in order, and the first
+ * failure stops the rest from starting and is what it rejects with;
+ * elsewhere it is `settleAll`. The one owner of that choice: a fan-out of
+ * root calls goes through here, never through `settleAll` or `Promise.all`
+ * directly.
+ */
+export async function settleRootCalls<
+  const Branches extends readonly SettleBranch[],
+>(backend: object, branches: Branches): Promise<SettledValues<Branches>> {
+  if (rootAdmitsConcurrentCalls(backend)) return settleAll(branches);
+  const values: unknown[] = [];
+  for (const branch of branches) {
+    values.push(await branch());
+  }
+  return values as SettledValues<Branches>;
+}

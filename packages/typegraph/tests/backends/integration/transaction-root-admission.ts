@@ -1522,6 +1522,45 @@ export function registerTransactionRootAdmissionTests(
         }
       });
 
+      // A history or revision-tracking Store's lineage revision reads its
+      // allocation origin and its recorded clock. On a backend over the
+      // caller's transaction each is a member of that backend, so the two run
+      // one after another there (`settleRootCalls`): the first call on a new
+      // Store, which ensures the origin relation, is not refused by its own
+      // clock read.
+      for (const options of [
+        { history: true },
+        { revisionTracking: true },
+      ] as const) {
+        it(`reads the lineage revision of a new Store (${Object.keys(options).join()}) over the caller's transaction`, async () => {
+          const lane = await openLane();
+          try {
+            await createAdapterStoreWithSchema(lane.graph, lane.root, options);
+            const observed = await inCallerTransaction(lane, (overCaller) => {
+              const store = createAdapterStore(lane.graph, overCaller, options);
+              return requireDefined(store.lineageRevisionNow)
+                .call(store)
+                .then(
+                  (revision) => (revision === undefined ? "none" : "revision"),
+                  (error: unknown) => typedErrorOf(error),
+                );
+            });
+            // A PostgreSQL Store with revision tracking alone resolves no
+            // lineage source here, and answers without a call.
+            expect(observed).toEqual(
+              (
+                "revisionTracking" in options &&
+                  POSTGRES_DRIVERS.has(context.driver)
+              ) ?
+                "none"
+              : "revision",
+            );
+          } finally {
+            await lane.connection.close();
+          }
+        });
+      }
+
       // One Store call that issues several members of the backend at once
       // (a kind removal records each removed kind's pending marker) is still
       // one call: none of its own members may refuse another.

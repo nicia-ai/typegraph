@@ -207,6 +207,7 @@ import { compareCodePoints } from "../../utils/compare";
 import { settleAll } from "../../utils/settle-all";
 import type { OperationBackend } from "../operation-scope";
 import { type ReadSetDelta } from "../read-set";
+import { settleRootCalls } from "../root-savepoint-units";
 import {
   type STORE_RUNTIME,
   storeBackend,
@@ -983,7 +984,7 @@ function recordedRelationsSource<G extends GraphDef>(
   }
 
   async function revision(session: LineageSession): Promise<EngineRevision> {
-    const [origin, instant] = await settleAll([
+    const [origin, instant] = await settleRootCalls(storeBackend(store), [
       () => resolveOrigin(),
       () => readRecordedClock(session, schema, graphId),
     ]);
@@ -1222,7 +1223,7 @@ function revisionJournalSource<G extends GraphDef>(
   const lineage: LineageMembers = Object.freeze({
     async revision(session: LineageSession): Promise<EngineRevision> {
       await assertRevisionChangesJournalReady(storeBackend(store));
-      const [origin, instant] = await settleAll([
+      const [origin, instant] = await settleRootCalls(storeBackend(store), [
         () => store.allocationOwner().then((owner) => owner.origin),
         () => readRecordedClock(session, schema, graphId),
       ]);
