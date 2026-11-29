@@ -964,11 +964,14 @@ listed in `blocked` with a `reason`:
 - `unproven`: the repair cannot tie the claim to its holder's stored value
   (a live claim of a value the holder no longer stores), or cannot tell which
   of several soft-deleted holders a get-or-create would have resurrected. A
-  live holder that holds such an unexplained live claim is not given its
-  derived key either: the claim is evidence that another declaration of the
-  constraint keyed the value (another collation, another reading of the
-  field, a default the row does not store), so the derived key is not proven
-  to be the one that fences it. A soft-deleted holder is not given a
+  live holder that holds such an unexplained live claim, and no live claim
+  representing its stored value, is not given its derived key either: the claim is evidence that another
+  declaration of the constraint keyed the value (another collation, another
+  reading of the field, a default the row does not store), so the derived
+  key is not proven to be the one that fences it. A holder that also holds a
+  claim representing its stored value (its older-form key, for one) is given
+  its derived key, and the unexplained claim beside it is reported as a
+  leftover. A soft-deleted holder is not given a
   released claim where another node's released claim already holds its key,
   because which of the two created the value first is not in the rows. A
   live holder's claim of an old value is cleared by moving the holder's value
@@ -996,7 +999,9 @@ Some claims are reported and not repaired:
   `Infinity`, which JSON stores as `null`) or with an `.overwrite()` (which
   can return one), a wrapper carrying an `.overwrite()`, a default factory
   that throws (a factory is otherwise judged by the one value it returns
-  when the audit reads it),
+  when the audit reads it: an audit evaluates each field's default factory,
+  which is user code, at most once, and an applying repair once for both of
+  its audits),
   every object (its key follows the declared order of its fields, which the
   persisted schema hash does not record, so two Stores sharing one schema can
   key one object two ways, and an object default can carry undeclared keys
@@ -1013,15 +1018,21 @@ Some claims are reported and not repaired:
   declaration alone.** A kind with any field JSON Schema cannot express (a
   `z.date()`, a `z.bigint()`, a `z.custom()`, a `.transform()`) persists as
   one placeholder, so its schema hash does not record any field's type.
-  Two Stores can then share one active schema while one declares a unique
-  field `z.string()` and the other `z.date()`. Where a live claim
-  contradicts this Store's declaration (a date's quoted key under a string
-  declaration) the holder is blocked as `unproven`, as above. The reverse
-  cannot be seen: a string declaration's claim of ISO text is
+  Two Stores can then share one active schema over one graph while one
+  declares a unique field `z.string()` and the other `z.date()`. Where a
+  live claim contradicts this Store's declaration (a date's quoted key under
+  a string declaration) the holder is blocked as `unproven`, as above. The
+  reverse cannot be seen: a string declaration's claim of ISO text is
   byte-identical to the unquoted claim an earlier release took for a date,
-  so a Store declaring `z.date()` gives that holder the quoted key as well.
-  Run the repair only through a Store whose declarations are the ones every
-  writer of the graph uses.
+  and the stored rows are identical too. An applying run through the
+  `z.date()` Store over data the `z.string()` Store wrote therefore gives
+  each live string holder of ISO text a second live claim, the text wrapped
+  in literal quote characters, and each soft-deleted one a released claim of
+  the same form. After it, the string Store's create of that quoted text
+  (for example `"2024-03-04T05:06:07.000Z"` with its quote characters) is
+  refused with `UniquenessError`, although it is admitted without the
+  repair. Run the repair only from the Store whose declaration wrote the
+  data.
 - **Nothing is judged through a Store not bound to the persisted schema.**
   The repair plans from the persisted active schema's declarations. A raw
   `createStore()` over a graph with a persisted schema, a Store a later
