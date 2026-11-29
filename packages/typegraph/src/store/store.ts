@@ -284,9 +284,11 @@ import {
   requiresMigration as requiresMigrationImpl,
   type SchemaManagerOptions,
   type SchemaValidationResult,
+  storedSchemaHashMatches,
 } from "../schema/manager";
 import { type SchemaDiff } from "../schema/migration";
 import {
+  getGraphDefinitionHash,
   serializeSchema,
   serializeSchemaPreservingUnknownFields,
 } from "../schema/serializer";
@@ -312,8 +314,10 @@ import {
   type ResolvedNodeRelease,
   type ResolvedNodeUpsert,
 } from "./claims/resolved-node-claims";
+import { type UniquenessClaimDeclaration } from "./claims/uniqueness-claim-audit";
 import {
   applyUniquenessClaimRepair,
+  assertUniquenessClaimDeclaration,
   planUniquenessClaimRepairResult,
   type UniquenessClaimRepairOptions,
   type UniquenessClaimRepairResult,
@@ -1061,7 +1065,7 @@ export type StoreCore<G extends GraphDef> = Readonly<{
   ) => Promise<ReembedVectorFieldResult>;
   verifyContributions: () => Promise<readonly ContributionDiagnostic[]>;
   verifyConstraintFences: () => Promise<readonly ConstraintFenceViolation[]>;
-  /** Re-keys stale and missing uniqueness claims; concrete Stores always provide it. */
+  /** Writes the uniqueness claims that restore a fence; concrete Stores always provide it. */
   repairUniquenessClaims?: (
     options?: UniquenessClaimRepairOptions,
   ) => Promise<UniquenessClaimRepairResult>;
@@ -7348,11 +7352,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * It also reports every uniqueness claim that no longer fences the value its
    * holder stores (`nodeUniquenessClaimStale`, `nodeUniquenessClaimMissing`),
    * found by deriving each holder's key again from its stored row, and every
-   * value two live nodes store under one constraint (`nodeUniqueness`).
+   * value two live nodes store under one constraint (`nodeUniqueness`). Those
+   * claim families are judged only when this Store is bound to the persisted
+   * active schema, or the graph has none: claims another declaration keyed
+   * would otherwise read as stale.
    *
    * Reports; never repairs. Which of two live claimants keeps the axis is a
    * data-loss decision that belongs to the operator. Stale and missing claims
-   * are re-keyed by {@link repairUniquenessClaims}.
+   * are repaired, where the repair can prove what they represent, by
+   * {@link repairUniquenessClaims}.
    *
    * Declarations are resolved from the active persisted schema, not this
    * Store's construction-time graph snapshot. A Store left stale by another
@@ -7364,7 +7372,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    *   looked is indistinguishable from a clean database.
    */
   async verifyConstraintFences(): Promise<readonly ConstraintFenceViolation[]> {
-    const { graph, registry } = await this.#activeConstraintDeclarations();
+    const { graph, registry, declaration } =
+      await this.#activeConstraintDeclarations();
     return verifyConstraintFencesImpl({
       graph,
       registry,
@@ -7372,6 +7381,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       backend: this.#baseBackend,
       batchPointRead: this.#batchPointRead,
       tableNames: this.#claimRelationNames(),
+      declaration,
     });
   }
 
@@ -7385,39 +7395,81 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return this.#baseBackend.tableNames;
   }
 
-  /** The graph and registry whose declarations currently govern the database. */
+  /**
+   * The graph and registry whose declarations currently govern the database,
+   * and whether they are the persisted active schema's: this Store is bound
+   * to the active version and hash (as `refreshSchema()` judges it) and the
+   * caught-up declarations hash to that schema. A raw Store over a graph with
+   * a persisted schema is never bound, since its declarations were not
+   * reconciled with the persisted ones; a graph with none has nothing else
+   * to answer to.
+   */
   async #activeConstraintDeclarations(): Promise<
-    Readonly<{ graph: GraphDef; registry: KindRegistry }>
+    Readonly<{
+      graph: GraphDef;
+      registry: KindRegistry;
+      declaration: UniquenessClaimDeclaration;
+    }>
   > {
     const activeRow = await this.#baseBackend.getActiveSchema(this.graphId);
-    const graph =
-      activeRow === undefined ?
-        this.#graph
-      : this.#catchUpToStored(parseSerializedSchema(activeRow.schema_doc));
+    if (activeRow === undefined) {
+      return {
+        graph: this.#graph,
+        registry: this.#registry,
+        declaration: { status: "unpersisted" },
+      };
+    }
+    const graph = this.#catchUpToStored(
+      parseSerializedSchema(activeRow.schema_doc),
+    );
     const registry =
       graph === this.#graph ? this.#registry : buildKindRegistry(graph);
-    return { graph, registry };
+    const bound =
+      activeRow.version === this.#schemaMetadata.schemaVersion &&
+      (await activeSchemaHash(activeRow)) === this.#schemaMetadata.schemaHash &&
+      (await storedSchemaHashMatches(
+        activeRow,
+        await getGraphDefinitionHash(graph),
+      ));
+    return {
+      graph,
+      registry,
+      declaration: {
+        status: bound ? "active" : "mismatch",
+        schemaVersion: activeRow.version,
+      },
+    };
   }
 
   /**
-   * Re-keys the uniqueness claims `verifyConstraintFences()` reports as
-   * `nodeUniquenessClaimStale` or `nodeUniquenessClaimMissing`: a claim an
-   * earlier release keyed in another form than the one a create derives
-   * today, which fences no create of its holder's value. It writes only claim
-   * rows: no node row, edge, history row, validity window or revision changes.
+   * Writes the uniqueness claims that restore the fences
+   * `verifyConstraintFences()` reports missing (`nodeUniquenessClaimMissing`)
+   * and releases the stale live claims of soft-deleted holders
+   * (`nodeUniquenessClaimStale`), changing a claim only where it can prove
+   * which holder and which stored value the claim represents. It writes only
+   * claim rows, one row at a time: no node row, edge, history row, validity
+   * window or revision changes, and no live holder's claim is released.
    *
-   * - A live holder's stale claims are released and the claim of the key it
-   *   derives is taken, so a create of its value is refused again.
-   * - A soft-deleted holder whose released claim has another form gets a
-   *   released claim of the key it derives, so `getOrCreateByConstraint()`
-   *   resurrects it rather than creating a second node.
-   * - A constraint where two live nodes store one value is reported in
-   *   `duplicates`, and none of its claims change (`blocked`). Resolve each
-   *   duplicate, for example by hard-deleting one holder, and run again.
+   * - A live holder takes the claim of the key it derives, so a create of its
+   *   value is refused again.
+   * - A soft-deleted holder's live claim of its own value is released.
+   * - A soft-deleted holder whose released claim holds its value in an older
+   *   form gets a released claim of the key it derives, so
+   *   `getOrCreateByConstraint()` resurrects it rather than creating a second
+   *   node, unless another claim already answers that lookup.
+   * - Everything else is reported in `blocked` with its reason
+   *   (`duplicate`, `occupied`, `unproven`), and a value two live nodes
+   *   store in `duplicates`. Resolve each, for example by hard-deleting one
+   *   holder, and run again.
    *
-   * Dry run by default: `{ dryRun: false }` applies the plan. An applying run
-   * is one write transaction that takes the graph's write fence, row-locks
-   * the holders it re-keys and audits again before writing. A concurrent
+   * Dry run by default: `{ dryRun: false }` applies the plan, performing
+   * exactly the writes the dry run reports for the same state. The plan is
+   * made from the persisted active schema's declarations: `declaration`
+   * says whether this Store is bound to them, and on `mismatch` the dry run
+   * reports no plan and an applying run is refused. An applying run is one
+   * write transaction that takes the graph's write fence and the schema
+   * fence of the version it planned from, row-locks every node its writes
+   * depend on and audits again before writing. A concurrent
    * create of a repaired value is refused by the repaired claim, or, when it
    * claimed the key first, refuses the run with `UniquenessError`; a holder
    * a concurrent write changed refuses the run with `ConfigurationError`
@@ -7427,6 +7479,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    *
    * @throws {ConfigurationError} `CONSTRAINT_WRITE_FENCE_UNSUPPORTED` when an
    *   applying run's backend has no transactions.
+   * @throws {ConfigurationError} `UNIQUENESS_CLAIM_REPAIR_DECLARATION_MISMATCH`
+   *   when an applying run's Store is not bound to the persisted active schema.
    */
   async repairUniquenessClaims(
     options: UniquenessClaimRepairOptions = {},
@@ -7438,7 +7492,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         { option: "dryRun" },
       );
     }
-    const { graph, registry } = await this.#activeConstraintDeclarations();
+    const { graph, registry, declaration } =
+      await this.#activeConstraintDeclarations();
     const tableNames = this.#claimRelationNames();
     if (dryRun) {
       return planUniquenessClaimRepairResult({
@@ -7447,26 +7502,39 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         graphId: this.graphId,
         backend: this.#baseBackend,
         tableNames,
+        declaration,
       });
     }
+    assertUniquenessClaimDeclaration(this.graphId, declaration);
     return runMaintenanceWriteFrame(
       {
         graphId: this.graphId,
-        schemaVersion: this.#schemaMetadata.schemaVersion,
+        // The version the plan was judged against: the frame's schema fence
+        // holds it for the whole run.
+        schemaVersion:
+          declaration.status === "active" ?
+            declaration.schemaVersion
+          : undefined,
         historyEnabled: this.#captureEnabled,
         revisionTrackingEnabled: this.#revisionTrackingEnabled,
         revisionSchema: this.#sqlSchema(),
         statementExecution: this.#statementExecution,
       },
       this.#baseBackend,
-      async (target) =>
-        applyUniquenessClaimRepair({
-          graph,
-          registry,
-          graphId: this.graphId,
-          backend: target,
-          tableNames,
-        }),
+      async (target) => {
+        const active = await target.getActiveSchema(this.graphId);
+        return applyUniquenessClaimRepair(
+          {
+            graph,
+            registry,
+            graphId: this.graphId,
+            backend: target,
+            tableNames,
+            declaration,
+          },
+          active?.version,
+        );
+      },
       "nodeUniquenessClaim",
     );
   }

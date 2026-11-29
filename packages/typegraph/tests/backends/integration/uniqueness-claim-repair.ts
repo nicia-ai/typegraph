@@ -4,11 +4,9 @@
  * `store.repairUniquenessClaims()`, on every backend.
  *
  * Every fixture writes the claim rows an earlier release left behind directly
- * through the backend: an object value from a fixed-literal `.default()`
- * claimed in its literal's key order rather than the schema's, and a date
- * claimed under its unquoted ISO text, the form an earlier import wrote. Both
- * hold the value under a key no create derives, so neither fences a create of
- * the same value, and no update of the holder moves the fixed-literal key.
+ * through the backend: a date claimed under its unquoted ISO text, the form an
+ * earlier update or import took it under. That claim holds the value under a
+ * key no create derives, so it fences no create of the same value.
  *
  * Each case asserts what survived the repair: the node row (version, validity
  * window, timestamps), its edges, the claim rows (live and released), the
@@ -38,15 +36,10 @@ import { compareStrings } from "../../../src/utils/compare";
 import { requireDefined } from "../../../src/utils/presence";
 import { type IntegrationTestContext } from "./test-context";
 
-const UcrFixed = defineNode("UcrFixed", {
-  schema: z.object({
-    name: z.string(),
-    v: z
-      .object({ zeta: z.literal("z"), a: z.literal("a") })
-      .default({ a: "a", zeta: "z" }),
-  }),
-});
 const UcrDate = defineNode("UcrDate", {
+  schema: z.object({ name: z.string(), at: z.date() }),
+});
+const UcrStamp = defineNode("UcrStamp", {
   schema: z.object({ name: z.string(), at: z.date() }),
 });
 const UcrTag = defineNode("UcrTag", {
@@ -56,24 +49,13 @@ const ucrTagged = defineEdge("ucrTagged", {
   schema: z.object({ note: z.string() }),
 });
 
-const FIXED_CONSTRAINT = "UcrFixed_v";
 const DATE_CONSTRAINT = "UcrDate_at";
+const STAMP_CONSTRAINT = "UcrStamp_at";
 
 function buildGraph(id: string) {
   return defineGraph({
     id,
     nodes: {
-      UcrFixed: {
-        type: UcrFixed,
-        unique: [
-          {
-            name: FIXED_CONSTRAINT,
-            fields: ["v"],
-            scope: "kind",
-            collation: "binary",
-          },
-        ],
-      },
       UcrDate: {
         type: UcrDate,
         unique: [
@@ -85,10 +67,21 @@ function buildGraph(id: string) {
           },
         ],
       },
+      UcrStamp: {
+        type: UcrStamp,
+        unique: [
+          {
+            name: STAMP_CONSTRAINT,
+            fields: ["at"],
+            scope: "kind",
+            collation: "binary",
+          },
+        ],
+      },
       UcrTag: { type: UcrTag },
     },
     edges: {
-      ucrTagged: { type: ucrTagged, from: [UcrFixed], to: [UcrTag] },
+      ucrTagged: { type: ucrTagged, from: [UcrDate], to: [UcrTag] },
     },
   });
 }
@@ -164,18 +157,13 @@ function nextGraphId(): string {
 
 const AT = "2024-03-04T05:06:07.000Z";
 
-/** The key a create of the fixed-literal default claims: the shape's order. */
-const SHAPE_KEY = `{"zeta":"z","a":"a"}`;
-/** The key an earlier release claimed it under: the literal's order. */
-const LITERAL_KEY = computeUniqueKey(
-  { v: { a: "a", zeta: "z" } },
-  ["v"],
-  "binary",
-);
 /** The key a create of the date claims: its JSON-quoted ISO text. */
 const DATE_KEY = `"${AT}"`;
-/** The key an earlier import claimed it under: the unquoted ISO text. */
+/** The key an earlier release claimed it under: the unquoted ISO text. */
 const RAW_DATE_KEY = AT;
+
+/** What a run reports when the Store is bound to version 1 of the schema. */
+const ACTIVE = { status: "active", schemaVersion: 1 } as const;
 
 type ClaimRow = Readonly<{ key: string; node_id: string; released: boolean }>;
 
@@ -300,34 +288,42 @@ function refusalLeavesClaims(reason: unknown): boolean {
   );
 }
 
+function missingFinding(
+  graphId: string,
+  kind: string,
+  constraintName: string,
+  nodeId: string,
+  released: boolean,
+) {
+  return {
+    family: "nodeUniquenessClaimMissing",
+    target: {
+      relation: "uniques",
+      graphId,
+      axis: kind,
+      constraintName,
+      key: DATE_KEY,
+    },
+    owner: { concreteKind: kind, nodeId },
+    released,
+  };
+}
+
 /** Cross-backend upgrade path for claims keyed in another form. */
 export function registerUniquenessClaimRepairIntegrationTests(
   context: IntegrationTestContext,
 ): void {
   describe("uniqueness claim repair", () => {
-    it("re-keys a live holder's claims in place, leaving its row, edges and history as they were", async () => {
+    it("gives a live holder the claim a create derives, leaving its row, edges, history and older claim as they were", async () => {
       const store = await context.createHistoryStore(buildGraph(nextGraphId()));
       const graphId = store.graphId;
-      const holderId = "holder" as NodeId<typeof UcrFixed>;
-      const holder = await store.nodes.UcrFixed.create(
-        { name: "holder" },
-        { id: holderId },
-      );
-      const tag = await store.nodes.UcrTag.create({ label: "tag" });
-      const edge = await store.edges.ucrTagged.create(holder, tag, {
-        note: "kept",
-      });
       const dated = await store.nodes.UcrDate.create(
         { name: "dated", at: new Date(AT) },
         { id: "dated" },
       );
-      await writeOldFormClaim(store.backend, {
-        graphId,
-        kind: "UcrFixed",
-        nodeId: holder.id,
-        constraintName: FIXED_CONSTRAINT,
-        key: LITERAL_KEY,
-        released: false,
+      const tag = await store.nodes.UcrTag.create({ label: "tag" });
+      const edge = await store.edges.ucrTagged.create(dated, tag, {
+        note: "kept",
       });
       await writeOldFormClaim(store.backend, {
         graphId,
@@ -340,219 +336,201 @@ export function registerUniquenessClaimRepairIntegrationTests(
 
       const rowBefore = await store.backend.getNode(
         graphId,
-        "UcrFixed",
-        holder.id,
+        "UcrDate",
+        dated.id,
       );
       const edgeBefore = await store.backend.getEdge(graphId, edge.id);
       const clockBefore = await store.recordedNow();
 
+      // The older claim encodes the stored value, so it is not stale: it is
+      // the missing claim that leaves the value unfenced.
       const findings = [
-        {
-          family: "nodeUniquenessClaimMissing",
-          target: {
-            relation: "uniques",
-            graphId,
-            axis: "UcrDate",
-            constraintName: DATE_CONSTRAINT,
-            key: DATE_KEY,
-          },
-          owner: { concreteKind: "UcrDate", nodeId: "dated" },
-          released: false,
-        },
-        {
-          family: "nodeUniquenessClaimStale",
-          target: {
-            relation: "uniques",
-            graphId,
-            axis: "UcrDate",
-            constraintName: DATE_CONSTRAINT,
-            key: RAW_DATE_KEY,
-          },
-          owner: { concreteKind: "UcrDate", nodeId: "dated" },
-          expectedKey: DATE_KEY,
-        },
-        {
-          family: "nodeUniquenessClaimStale",
-          target: {
-            relation: "uniques",
-            graphId,
-            axis: "UcrFixed",
-            constraintName: FIXED_CONSTRAINT,
-            key: LITERAL_KEY,
-          },
-          owner: { concreteKind: "UcrFixed", nodeId: "holder" },
-          expectedKey: SHAPE_KEY,
-        },
-        {
-          family: "nodeUniquenessClaimMissing",
-          target: {
-            relation: "uniques",
-            graphId,
-            axis: "UcrFixed",
-            constraintName: FIXED_CONSTRAINT,
-            key: SHAPE_KEY,
-          },
-          owner: { concreteKind: "UcrFixed", nodeId: "holder" },
-          released: false,
-        },
+        missingFinding(graphId, "UcrDate", DATE_CONSTRAINT, "dated", false),
       ];
       expect(await store.verifyConstraintFences()).toEqual(findings);
 
       // Dry run by default: the plan, and nothing written.
-      expect(await store.repairUniquenessClaims()).toEqual({
-        dryRun: true,
+      const plan = {
+        declaration: ACTIVE,
         repaired: findings,
         duplicates: [],
         blocked: [],
         unowned: [],
         unaudited: [],
+      };
+      expect(await store.repairUniquenessClaims()).toEqual({
+        dryRun: true,
+        ...plan,
       });
-      expect(await claimRows(store.backend, graphId, FIXED_CONSTRAINT)).toEqual(
-        [{ key: LITERAL_KEY, node_id: "holder", released: false }],
-      );
+      expect(await claimRows(store.backend, graphId, DATE_CONSTRAINT)).toEqual([
+        { key: RAW_DATE_KEY, node_id: "dated", released: false },
+      ]);
 
       expect(await store.repairUniquenessClaims({ dryRun: false })).toEqual({
         dryRun: false,
-        repaired: findings,
-        duplicates: [],
-        blocked: [],
-        unowned: [],
-        unaudited: [],
+        ...plan,
       });
 
       expect({
-        fixed: await claimRows(store.backend, graphId, FIXED_CONSTRAINT),
         date: await claimRows(store.backend, graphId, DATE_CONSTRAINT),
-        row: await store.backend.getNode(graphId, "UcrFixed", holder.id),
+        row: await store.backend.getNode(graphId, "UcrDate", dated.id),
         edge: await store.backend.getEdge(graphId, edge.id),
         clock: await store.recordedNow(),
         report: await store.verifyConstraintFences(),
         again: await store.repairUniquenessClaims({ dryRun: false }),
       }).toEqual({
-        // The old-form claim is released, not left reserving its bytes.
-        fixed: [
-          { key: LITERAL_KEY, node_id: "holder", released: true },
-          { key: SHAPE_KEY, node_id: "holder", released: false },
-        ],
+        // The older claim is kept: it encodes the holder's own value, and the
+        // holder's next key change or delete releases it by owner.
         date: [
           { key: DATE_KEY, node_id: "dated", released: false },
-          { key: RAW_DATE_KEY, node_id: "dated", released: true },
+          { key: RAW_DATE_KEY, node_id: "dated", released: false },
         ],
         row: rowBefore,
         edge: edgeBefore,
         clock: clockBefore,
         report: [],
-        again: {
-          dryRun: false,
-          repaired: [],
-          duplicates: [],
-          blocked: [],
-          unowned: [],
-          unaudited: [],
-        },
+        again: { dryRun: false, ...plan, repaired: [] },
       });
-      // The old key reserves nothing: another owner can take those bytes.
+      // The claim fences a create of the value, and an update gives both back.
       expect(
         await outcome(() =>
-          store.backend.insertUnique({
-            graphId,
-            nodeKind: "UcrFixed",
-            constraintName: FIXED_CONSTRAINT,
-            key: LITERAL_KEY,
-            nodeId: "unrelated",
-            concreteKind: "UcrFixed",
-          }),
-        ),
-      ).toBe("written");
-      // The re-keyed claims fence a create of each value.
-      expect({
-        fixed: await outcome(() =>
-          store.nodes.UcrFixed.create({ name: "duplicate" }),
-        ),
-        date: await outcome(() =>
           store.nodes.UcrDate.create({ name: "duplicate", at: new Date(AT) }),
         ),
-      }).toEqual({ fixed: "UniquenessError", date: "UniquenessError" });
+      ).toBe("UniquenessError");
+      await store.nodes.UcrDate.update(dated.id, {
+        at: new Date("2025-01-02T03:04:05.000Z"),
+      });
+      expect(await claimRows(store.backend, graphId, DATE_CONSTRAINT)).toEqual([
+        { key: DATE_KEY, node_id: "dated", released: true },
+        {
+          key: `"2025-01-02T03:04:05.000Z"`,
+          node_id: "dated",
+          released: false,
+        },
+        { key: RAW_DATE_KEY, node_id: "dated", released: true },
+      ]);
     });
 
-    it("re-keys a soft-deleted holder's released claim so get-or-create resurrects it", async () => {
+    it("gives a soft-deleted holder whose released claim holds its value in the older form a released claim, so get-or-create resurrects it", async () => {
       const store = await context.createStore(buildGraph(nextGraphId()));
       const graphId = store.graphId;
-      const holderId = "holder" as NodeId<typeof UcrFixed>;
-      await store.nodes.UcrFixed.create({ name: "holder" }, { id: holderId });
-      await store.nodes.UcrFixed.delete(holderId);
+      const holderId = "holder" as NodeId<typeof UcrDate>;
+      await store.nodes.UcrDate.create(
+        { name: "holder", at: new Date(AT) },
+        { id: holderId },
+      );
+      await store.nodes.UcrDate.delete(holderId);
       await writeOldFormClaim(store.backend, {
         graphId,
-        kind: "UcrFixed",
+        kind: "UcrDate",
         nodeId: holderId,
-        constraintName: FIXED_CONSTRAINT,
-        key: LITERAL_KEY,
+        constraintName: DATE_CONSTRAINT,
+        key: RAW_DATE_KEY,
         released: true,
       });
 
-      const finding = {
-        family: "nodeUniquenessClaimMissing",
-        target: {
-          relation: "uniques",
-          graphId,
-          axis: "UcrFixed",
-          constraintName: FIXED_CONSTRAINT,
-          key: SHAPE_KEY,
-        },
-        owner: { concreteKind: "UcrFixed", nodeId: "holder" },
-        released: true,
-      };
+      const finding = missingFinding(
+        graphId,
+        "UcrDate",
+        DATE_CONSTRAINT,
+        "holder",
+        true,
+      );
       expect(await store.verifyConstraintFences()).toEqual([finding]);
       expect(await store.repairUniquenessClaims({ dryRun: false })).toEqual({
         dryRun: false,
+        declaration: ACTIVE,
         repaired: [finding],
         duplicates: [],
         blocked: [],
         unowned: [],
         unaudited: [],
       });
-      expect(await claimRows(store.backend, graphId, FIXED_CONSTRAINT)).toEqual(
-        [
-          { key: LITERAL_KEY, node_id: "holder", released: true },
-          { key: SHAPE_KEY, node_id: "holder", released: true },
-        ],
-      );
+      expect(await claimRows(store.backend, graphId, DATE_CONSTRAINT)).toEqual([
+        { key: DATE_KEY, node_id: "holder", released: true },
+        { key: RAW_DATE_KEY, node_id: "holder", released: true },
+      ]);
       expect(await store.verifyConstraintFences()).toEqual([]);
 
-      const result = await store.nodes.UcrFixed.getOrCreateByConstraint(
-        FIXED_CONSTRAINT,
-        { name: "again" },
+      const result = await store.nodes.UcrDate.getOrCreateByConstraint(
+        DATE_CONSTRAINT,
+        { name: "again", at: new Date(AT) },
       );
-      expect({
-        action: result.action,
-        id: result.node.id,
-        claims: await claimRows(store.backend, graphId, FIXED_CONSTRAINT),
-      }).toEqual({
+      expect({ action: result.action, id: result.node.id }).toEqual({
         action: "resurrected",
         id: "holder",
-        claims: [
-          { key: LITERAL_KEY, node_id: "holder", released: true },
-          { key: SHAPE_KEY, node_id: "holder", released: false },
-        ],
+      });
+    });
+
+    it("releases a soft-deleted holder's live claim of its own value and leaves its live claim of another value", async () => {
+      const store = await context.createStore(buildGraph(nextGraphId()));
+      const graphId = store.graphId;
+      const holderId = "holder" as NodeId<typeof UcrDate>;
+      await store.nodes.UcrDate.create(
+        { name: "holder", at: new Date(AT) },
+        { id: holderId },
+      );
+      await store.nodes.UcrDate.delete(holderId);
+      // An earlier release's delete named a key the create never took, so
+      // the create's claim stayed live; a claim of an older value stayed too.
+      await requireDefined(store.backend.hardDeleteUniquesByNodeIds)({
+        graphId,
+        concreteKind: "UcrDate",
+        nodeIds: [holderId],
+      });
+      const claimOf = (key: string) => ({
+        graphId,
+        nodeKind: "UcrDate",
+        constraintName: DATE_CONSTRAINT,
+        key,
+        nodeId: holderId,
+        concreteKind: "UcrDate",
+      });
+      const OTHER_KEY = `"2020-01-01T00:00:00.000Z"`;
+      await store.backend.insertUnique(claimOf(DATE_KEY));
+      await store.backend.insertUnique(claimOf(OTHER_KEY));
+
+      const stale = (key: string) => ({
+        family: "nodeUniquenessClaimStale",
+        target: {
+          relation: "uniques",
+          graphId,
+          axis: "UcrDate",
+          constraintName: DATE_CONSTRAINT,
+          key,
+        },
+        owner: { concreteKind: "UcrDate", nodeId: "holder" },
+        expectedKey: undefined,
+      });
+      expect(await store.repairUniquenessClaims({ dryRun: false })).toEqual({
+        dryRun: false,
+        declaration: ACTIVE,
+        repaired: [stale(DATE_KEY)],
+        duplicates: [],
+        blocked: [{ ...stale(OTHER_KEY), reason: "unproven" }],
+        unowned: [],
+        unaudited: [],
+      });
+      expect(await claimRows(store.backend, graphId, DATE_CONSTRAINT)).toEqual([
+        { key: OTHER_KEY, node_id: "holder", released: false },
+        { key: DATE_KEY, node_id: "holder", released: true },
+      ]);
+      const result = await store.nodes.UcrDate.getOrCreateByConstraint(
+        DATE_CONSTRAINT,
+        { name: "again", at: new Date(AT) },
+      );
+      expect({ action: result.action, id: result.node.id }).toEqual({
+        action: "resurrected",
+        id: "holder",
       });
     });
 
     it("reports a duplicate the old claim let in and changes no claim of its constraint until it is resolved", async () => {
       const store = await context.createStore(buildGraph(nextGraphId()));
       const graphId = store.graphId;
-      const holderId = "holder" as NodeId<typeof UcrFixed>;
-      await store.nodes.UcrFixed.create({ name: "holder" }, { id: holderId });
-      await writeOldFormClaim(store.backend, {
-        graphId,
-        kind: "UcrFixed",
-        nodeId: holderId,
-        constraintName: FIXED_CONSTRAINT,
-        key: LITERAL_KEY,
-        released: false,
-      });
       const dated = await store.nodes.UcrDate.create(
-        { name: "dated", at: new Date(AT) },
-        { id: "dated" },
+        { name: "holder", at: new Date(AT) },
+        { id: "holder" },
       );
       await writeOldFormClaim(store.backend, {
         graphId,
@@ -562,19 +540,31 @@ export function registerUniquenessClaimRepairIntegrationTests(
         key: RAW_DATE_KEY,
         released: false,
       });
+      const stamp = await store.nodes.UcrStamp.create(
+        { name: "stamp", at: new Date(AT) },
+        { id: "stamp" },
+      );
+      await writeOldFormClaim(store.backend, {
+        graphId,
+        kind: "UcrStamp",
+        nodeId: stamp.id,
+        constraintName: STAMP_CONSTRAINT,
+        key: RAW_DATE_KEY,
+        released: false,
+      });
       // The old-form claim fences nothing, so a create of the value is let in.
-      const duplicate = await store.nodes.UcrFixed.create(
-        { name: "duplicate" },
+      const duplicate = await store.nodes.UcrDate.create(
+        { name: "duplicate", at: new Date(AT) },
         { id: "duplicate" },
       );
-      const fixedBefore = await claimRows(
+      const dateBefore = await claimRows(
         store.backend,
         graphId,
-        FIXED_CONSTRAINT,
+        DATE_CONSTRAINT,
       );
-      expect(fixedBefore).toEqual([
-        { key: SHAPE_KEY, node_id: "duplicate", released: false },
-        { key: LITERAL_KEY, node_id: "holder", released: false },
+      expect(dateBefore).toEqual([
+        { key: DATE_KEY, node_id: "duplicate", released: false },
+        { key: RAW_DATE_KEY, node_id: "holder", released: false },
       ]);
 
       const duplicateViolation = {
@@ -582,101 +572,77 @@ export function registerUniquenessClaimRepairIntegrationTests(
         target: {
           relation: "uniques",
           graphId,
-          axis: "UcrFixed",
-          constraintName: FIXED_CONSTRAINT,
-          key: SHAPE_KEY,
+          axis: "UcrDate",
+          constraintName: DATE_CONSTRAINT,
+          key: DATE_KEY,
         },
         owners: [
-          { concreteKind: "UcrFixed", nodeId: "duplicate" },
-          { concreteKind: "UcrFixed", nodeId: "holder" },
+          { concreteKind: "UcrDate", nodeId: "duplicate" },
+          { concreteKind: "UcrDate", nodeId: "holder" },
         ],
       };
-      const staleFinding = {
-        family: "nodeUniquenessClaimStale",
-        target: { ...duplicateViolation.target, key: LITERAL_KEY },
-        owner: { concreteKind: "UcrFixed", nodeId: "holder" },
-        expectedKey: SHAPE_KEY,
-      };
-      const missingFinding = {
-        family: "nodeUniquenessClaimMissing",
-        target: duplicateViolation.target,
-        owner: { concreteKind: "UcrFixed", nodeId: "holder" },
-        released: false,
-      };
-      const holderFindings = [staleFinding, missingFinding];
-      const dateFindings = [
-        {
-          family: "nodeUniquenessClaimMissing",
-          target: {
-            relation: "uniques",
-            graphId,
-            axis: "UcrDate",
-            constraintName: DATE_CONSTRAINT,
-            key: DATE_KEY,
-          },
-          owner: { concreteKind: "UcrDate", nodeId: "dated" },
-          released: false,
-        },
-        {
-          family: "nodeUniquenessClaimStale",
-          target: {
-            relation: "uniques",
-            graphId,
-            axis: "UcrDate",
-            constraintName: DATE_CONSTRAINT,
-            key: RAW_DATE_KEY,
-          },
-          owner: { concreteKind: "UcrDate", nodeId: "dated" },
-          expectedKey: DATE_KEY,
-        },
-      ];
+      const holderMissing = missingFinding(
+        graphId,
+        "UcrDate",
+        DATE_CONSTRAINT,
+        "holder",
+        false,
+      );
+      const stampMissing = missingFinding(
+        graphId,
+        "UcrStamp",
+        STAMP_CONSTRAINT,
+        "stamp",
+        false,
+      );
       expect(await store.verifyConstraintFences()).toEqual([
-        ...dateFindings,
-        staleFinding,
         duplicateViolation,
-        missingFinding,
+        holderMissing,
+        stampMissing,
       ]);
 
       // The constraint carrying the duplicate is left alone; another is not.
       expect(await store.repairUniquenessClaims({ dryRun: false })).toEqual({
         dryRun: false,
-        repaired: dateFindings,
+        declaration: ACTIVE,
+        repaired: [stampMissing],
         duplicates: [duplicateViolation],
-        blocked: holderFindings,
+        blocked: [{ ...holderMissing, reason: "duplicate" }],
         unowned: [],
         unaudited: [],
       });
       expect({
-        fixed: await claimRows(store.backend, graphId, FIXED_CONSTRAINT),
         date: await claimRows(store.backend, graphId, DATE_CONSTRAINT),
+        stamp: await claimRows(store.backend, graphId, STAMP_CONSTRAINT),
       }).toEqual({
-        fixed: fixedBefore,
-        date: [
-          { key: DATE_KEY, node_id: "dated", released: false },
-          { key: RAW_DATE_KEY, node_id: "dated", released: true },
+        date: dateBefore,
+        stamp: [
+          { key: DATE_KEY, node_id: "stamp", released: false },
+          { key: RAW_DATE_KEY, node_id: "stamp", released: false },
         ],
       });
 
       // The operator resolves the duplicate; the next run repairs.
-      await store.nodes.UcrFixed.hardDelete(duplicate.id);
+      await store.nodes.UcrDate.hardDelete(duplicate.id);
       expect(await store.repairUniquenessClaims({ dryRun: false })).toEqual({
         dryRun: false,
-        repaired: holderFindings,
+        declaration: ACTIVE,
+        repaired: [holderMissing],
         duplicates: [],
         blocked: [],
         unowned: [],
         unaudited: [],
       });
       expect({
-        fixed: await claimRows(store.backend, graphId, FIXED_CONSTRAINT),
+        date: await claimRows(store.backend, graphId, DATE_CONSTRAINT),
         report: await store.verifyConstraintFences(),
         create: await outcome(() =>
-          store.nodes.UcrFixed.create({ name: "duplicate" }),
+          store.nodes.UcrDate.create({ name: "again", at: new Date(AT) }),
         ),
       }).toEqual({
-        fixed: [
-          { key: LITERAL_KEY, node_id: "holder", released: true },
-          { key: SHAPE_KEY, node_id: "holder", released: false },
+        date: [
+          { key: DATE_KEY, node_id: "holder", released: false },
+          { key: RAW_DATE_KEY, node_id: "holder", released: false },
         ],
         report: [],
         create: "UniquenessError",
@@ -686,24 +652,30 @@ export function registerUniquenessClaimRepairIntegrationTests(
     it("leaves one fence whichever of a repair and a concurrent create of the value goes first", async () => {
       const store = await context.createStore(buildGraph(nextGraphId()));
       const graphId = store.graphId;
-      const holderId = "holder" as NodeId<typeof UcrFixed>;
-      await store.nodes.UcrFixed.create({ name: "holder" }, { id: holderId });
+      const holderId = "holder" as NodeId<typeof UcrDate>;
+      await store.nodes.UcrDate.create(
+        { name: "holder", at: new Date(AT) },
+        { id: holderId },
+      );
       await writeOldFormClaim(store.backend, {
         graphId,
-        kind: "UcrFixed",
+        kind: "UcrDate",
         nodeId: holderId,
-        constraintName: FIXED_CONSTRAINT,
-        key: LITERAL_KEY,
+        constraintName: DATE_CONSTRAINT,
+        key: RAW_DATE_KEY,
         released: false,
       });
 
       const [repair, create] = await Promise.allSettled([
         store.repairUniquenessClaims({ dryRun: false }),
-        store.nodes.UcrFixed.create({ name: "racer" }, { id: "racer" }),
+        store.nodes.UcrDate.create(
+          { name: "racer", at: new Date(AT) },
+          { id: "racer" },
+        ),
       ]);
-      const rows = await claimRows(store.backend, graphId, FIXED_CONSTRAINT);
-      const racer = await store.nodes.UcrFixed.getById(
-        "racer" as NodeId<typeof UcrFixed>,
+      const rows = await claimRows(store.backend, graphId, DATE_CONSTRAINT);
+      const racer = await store.nodes.UcrDate.getById(
+        "racer" as NodeId<typeof UcrDate>,
       );
       const report = await store.verifyConstraintFences();
       const observed = {
@@ -732,7 +704,10 @@ export function registerUniquenessClaimRepairIntegrationTests(
           {
             repair: "repaired",
             create: "UniquenessError",
-            live: [{ key: SHAPE_KEY, node_id: "holder", released: false }],
+            live: [
+              { key: DATE_KEY, node_id: "holder", released: false },
+              { key: RAW_DATE_KEY, node_id: "holder", released: false },
+            ],
             duplicateReported: false,
           }
           // The create went first: the old claim let it in, and the repair
@@ -743,8 +718,8 @@ export function registerUniquenessClaimRepairIntegrationTests(
             repair: "changed no claim",
             create: "written",
             live: [
-              { key: LITERAL_KEY, node_id: "holder", released: false },
-              { key: SHAPE_KEY, node_id: "racer", released: false },
+              { key: RAW_DATE_KEY, node_id: "holder", released: false },
+              { key: DATE_KEY, node_id: "racer", released: false },
             ],
             duplicateReported: true,
           },
@@ -756,14 +731,17 @@ export function registerUniquenessClaimRepairIntegrationTests(
       async () => {
         const store = await context.createStore(buildGraph(nextGraphId()));
         const graphId = store.graphId;
-        const holderId = "holder" as NodeId<typeof UcrFixed>;
-        await store.nodes.UcrFixed.create({ name: "holder" }, { id: holderId });
+        const holderId = "holder" as NodeId<typeof UcrDate>;
+        await store.nodes.UcrDate.create(
+          { name: "holder", at: new Date(AT) },
+          { id: holderId },
+        );
         await writeOldFormClaim(store.backend, {
           graphId,
-          kind: "UcrFixed",
+          kind: "UcrDate",
           nodeId: holderId,
-          constraintName: FIXED_CONSTRAINT,
-          key: LITERAL_KEY,
+          constraintName: DATE_CONSTRAINT,
+          key: RAW_DATE_KEY,
           released: false,
         });
 
@@ -771,7 +749,10 @@ export function registerUniquenessClaimRepairIntegrationTests(
         const claimed = gate();
         // A create that has taken the value's key and not yet committed.
         const create = store.transaction(async (tx) => {
-          await tx.nodes.UcrFixed.create({ name: "racer" }, { id: "racer" });
+          await tx.nodes.UcrDate.create(
+            { name: "racer", at: new Date(AT) },
+            { id: "racer" },
+          );
           claimed.open();
           await held.opened;
         });
@@ -792,12 +773,12 @@ export function registerUniquenessClaimRepairIntegrationTests(
 
         expect({
           repair: await repair,
-          claims: await claimRows(store.backend, graphId, FIXED_CONSTRAINT),
+          claims: await claimRows(store.backend, graphId, DATE_CONSTRAINT),
         }).toEqual({
           repair: "UniquenessError",
           claims: [
-            { key: LITERAL_KEY, node_id: "holder", released: false },
-            { key: SHAPE_KEY, node_id: "racer", released: false },
+            { key: RAW_DATE_KEY, node_id: "holder", released: false },
+            { key: DATE_KEY, node_id: "racer", released: false },
           ],
         });
         const report = await store.verifyConstraintFences();
@@ -899,6 +880,7 @@ export function registerUniquenessClaimRepairIntegrationTests(
         report: [],
         repair: {
           dryRun: false,
+          declaration: ACTIVE,
           repaired: [],
           duplicates: [],
           blocked: [],
@@ -915,40 +897,41 @@ export function registerUniquenessClaimRepairIntegrationTests(
       const graphId = store.graphId;
       await store.backend.insertUnique({
         graphId,
-        nodeKind: "UcrFixed",
-        constraintName: FIXED_CONSTRAINT,
-        key: SHAPE_KEY,
+        nodeKind: "UcrDate",
+        constraintName: DATE_CONSTRAINT,
+        key: DATE_KEY,
         nodeId: "gone",
-        concreteKind: "UcrFixed",
+        concreteKind: "UcrDate",
       });
       const unowned = {
         family: "nodeUniquenessClaimStale",
         target: {
           relation: "uniques",
           graphId,
-          axis: "UcrFixed",
-          constraintName: FIXED_CONSTRAINT,
-          key: SHAPE_KEY,
+          axis: "UcrDate",
+          constraintName: DATE_CONSTRAINT,
+          key: DATE_KEY,
         },
-        owner: { concreteKind: "UcrFixed", nodeId: "gone" },
+        owner: { concreteKind: "UcrDate", nodeId: "gone" },
         expectedKey: undefined,
       };
 
       expect({
         report: await store.verifyConstraintFences(),
         repair: await store.repairUniquenessClaims({ dryRun: false }),
-        claims: await claimRows(store.backend, graphId, FIXED_CONSTRAINT),
+        claims: await claimRows(store.backend, graphId, DATE_CONSTRAINT),
       }).toEqual({
         report: [unowned],
         repair: {
           dryRun: false,
+          declaration: ACTIVE,
           repaired: [],
           duplicates: [],
           blocked: [],
           unowned: [unowned],
           unaudited: [],
         },
-        claims: [{ key: SHAPE_KEY, node_id: "gone", released: false }],
+        claims: [{ key: DATE_KEY, node_id: "gone", released: false }],
       });
     });
 
@@ -977,7 +960,10 @@ export function registerUniquenessClaimRepairIntegrationTests(
       expect({
         duplicates: repair.duplicates,
         repaired: repair.repaired,
-        blocked: repair.blocked.map((finding) => finding.owner.nodeId),
+        blocked: repair.blocked.map((finding) => [
+          finding.owner.nodeId,
+          finding.reason,
+        ]),
         claims: await claimRows(store.backend, graphId, SCOPED_CONSTRAINT),
       }).toEqual({
         duplicates: [
@@ -997,7 +983,7 @@ export function registerUniquenessClaimRepairIntegrationTests(
           },
         ],
         repaired: [],
-        blocked: ["base"],
+        blocked: [["base", "duplicate"]],
         claims: [{ key, node_id: "sub", released: false }],
       });
     });
@@ -1005,31 +991,34 @@ export function registerUniquenessClaimRepairIntegrationTests(
     it("gives a value's claim to its live holder rather than to a soft-deleted holder of it", async () => {
       const store = await context.createStore(buildGraph(nextGraphId()));
       const graphId = store.graphId;
-      await store.nodes.UcrFixed.create({ name: "live" }, { id: "a-live" });
+      await store.nodes.UcrDate.create(
+        { name: "live", at: new Date(AT) },
+        { id: "a-live" },
+      );
       // The live holder lost its claim; the soft-deleted holder's released
-      // claim has the literal's key order.
+      // claim holds the date unquoted.
       await requireDefined(store.backend.hardDeleteUniquesByNodeIds)({
         graphId,
-        concreteKind: "UcrFixed",
+        concreteKind: "UcrDate",
         nodeIds: ["a-live"],
       });
       await store.backend.insertNode({
         graphId,
-        kind: "UcrFixed",
+        kind: "UcrDate",
         id: "b-deleted",
-        props: { name: "deleted", v: { a: "a", zeta: "z" } },
+        props: { name: "deleted", at: AT },
       });
       await store.backend.deleteNode({
         graphId,
-        kind: "UcrFixed",
+        kind: "UcrDate",
         id: "b-deleted",
       });
       await writeOldFormClaim(store.backend, {
         graphId,
-        kind: "UcrFixed",
+        kind: "UcrDate",
         nodeId: "b-deleted",
-        constraintName: FIXED_CONSTRAINT,
-        key: LITERAL_KEY,
+        constraintName: DATE_CONSTRAINT,
+        key: RAW_DATE_KEY,
         released: true,
       });
 
@@ -1039,12 +1028,62 @@ export function registerUniquenessClaimRepairIntegrationTests(
           finding.family,
           finding.owner.nodeId,
         ]),
-        claims: await claimRows(store.backend, graphId, FIXED_CONSTRAINT),
+        claims: await claimRows(store.backend, graphId, DATE_CONSTRAINT),
       }).toEqual({
         repaired: [["nodeUniquenessClaimMissing", "a-live"]],
         claims: [
-          { key: SHAPE_KEY, node_id: "a-live", released: false },
-          { key: LITERAL_KEY, node_id: "b-deleted", released: true },
+          { key: DATE_KEY, node_id: "a-live", released: false },
+          { key: RAW_DATE_KEY, node_id: "b-deleted", released: true },
+        ],
+      });
+    });
+
+    it("reports a live holder's claim of a value it no longer stores, and leaves it", async () => {
+      const store = await context.createStore(buildGraph(nextGraphId()));
+      const graphId = store.graphId;
+      await store.nodes.UcrDate.create(
+        { name: "holder", at: new Date(AT) },
+        { id: "holder" },
+      );
+      const OTHER_KEY = `"2020-01-01T00:00:00.000Z"`;
+      await store.backend.insertUnique({
+        graphId,
+        nodeKind: "UcrDate",
+        constraintName: DATE_CONSTRAINT,
+        key: OTHER_KEY,
+        nodeId: "holder",
+        concreteKind: "UcrDate",
+      });
+      const stale = {
+        family: "nodeUniquenessClaimStale",
+        target: {
+          relation: "uniques",
+          graphId,
+          axis: "UcrDate",
+          constraintName: DATE_CONSTRAINT,
+          key: OTHER_KEY,
+        },
+        owner: { concreteKind: "UcrDate", nodeId: "holder" },
+        expectedKey: DATE_KEY,
+      };
+      expect({
+        report: await store.verifyConstraintFences(),
+        repair: await store.repairUniquenessClaims({ dryRun: false }),
+        claims: await claimRows(store.backend, graphId, DATE_CONSTRAINT),
+      }).toEqual({
+        report: [stale],
+        repair: {
+          dryRun: false,
+          declaration: ACTIVE,
+          repaired: [],
+          duplicates: [],
+          blocked: [{ ...stale, reason: "unproven" }],
+          unowned: [],
+          unaudited: [],
+        },
+        claims: [
+          { key: OTHER_KEY, node_id: "holder", released: false },
+          { key: DATE_KEY, node_id: "holder", released: false },
         ],
       });
     });

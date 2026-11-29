@@ -1298,14 +1298,16 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // `UniquenessClaimMissingFinding`), and `Store` gains
   // `repairUniquenessClaims` (`UniquenessClaimRepairOptions`,
   // `UniquenessClaimRepairResult`, `UniquenessValueDuplicate`,
-  // `UnauditedUniqueConstraint`). `./store` exports all seven; every other
-  // entrypoint that renders `Store` gains exactly those seven names (+7
-  // apiece), and `./errors`, which renders
+  // `UnauditedUniqueConstraint`), and the repair result names how it judged
+  // the declarations and why it left a finding (`UniquenessClaimDeclaration`,
+  // `UniquenessClaimBlockedFinding`, `UniquenessClaimBlockReason`). `./store`
+  // exports all ten; every other entrypoint that renders `Store` gains
+  // exactly those ten names (+10 apiece), and `./errors`, which renders
   // `ConstraintFenceViolation` but not `Store`, gains the three finding names
   // (+3).
   ".": {
-    count: 1100,
-    sha256: "3a40ef09a82760b44e587c0dfbd979932c830dbf8f790c6b6a9d67f134929e07",
+    count: 1103,
+    sha256: "cf038f59e279cb4462fb78d27e6dbf8a49cc5bf15dfd329c0788c7534c865b94",
   },
   // `CommonOperationStrategy.buildOwnerClaimKeys` takes
   // `OwnerClaimKeysParams` (the owner release's read for a constraint whose
@@ -1364,8 +1366,8 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // `./postgres/pglite` and `./sqlite/local` 972→975, `./profiler`
   // 968→971, `./provenance` 981→984).
   "./adapters/drizzle/postgres/working-copy": {
-    count: 1017,
-    sha256: "3013400c11f5a3bc86ba531ac8b1dedaf47514baf9a0a95eb3dfd6d3c87aab75",
+    count: 1020,
+    sha256: "9fa935fb0d633715d89743fd93f2728bce27c623696482cfb9769814d04c1ef3",
   },
   "./adapters/drizzle/postgres/pglite": {
     count: 286,
@@ -1417,36 +1419,36 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // Exact apply receipts expose TransactionReceipt as a named export here:
   // measured forgotten-export debt drops from 874 to 873, with no new symbols.
   "./graph-merge": {
-    count: 1000,
-    sha256: "b35665921f77af74d323ff9cdeef0308c54c09f519d5993102ce8cbb437d88ad",
+    count: 1003,
+    sha256: "77ef32ea68238bd3035a4a3bc1bbc3b0d6c296f57ddf6a68bc9ce761b28fb7fb",
   },
   "./identity": {
-    count: 969,
-    sha256: "9e40c09a7611e129a91c9fd711c6d744400f24752aaaeea7cb7de517ed445f37",
+    count: 972,
+    sha256: "863bd4778c3d5093e17f443c172049e4160ccaf9b315a360f604f2f280641968",
   },
   "./indexes": {
     count: 31,
     sha256: "ade8e22b2fbc66f14bbc5eb4a01414c226200488b56a3096e425668a1a7fb356",
   },
   "./interchange": {
-    count: 996,
-    sha256: "117a0b38cd882e574050069ad1da9964b81083d2c16bffbb147fea587c0211cc",
+    count: 999,
+    sha256: "5ac3d2604aa72ad7324dbc50966930e0945e421d77823bebde826389f0c61b36",
   },
   "./maintenance": {
-    count: 1004,
-    sha256: "6a25f05918d506f0a60bb37c34aabae236246e00e99d4f1059f585259dfc79e6",
+    count: 1007,
+    sha256: "dc87f98b60db6c248f92b74e392aa0c7e79af295d2f5b1563abcbd0f5a0c2e2d",
   },
   "./postgres/pglite": {
-    count: 1002,
-    sha256: "5bd5865c44b7d096f76e29c15a915a0edd62158777d5257385fd073f83e24ebc",
+    count: 1005,
+    sha256: "76daaab2e810640040946bcb6695dd97c38559969c63e1707df135e1d75fca92",
   },
   "./profiler": {
-    count: 996,
-    sha256: "117a0b38cd882e574050069ad1da9964b81083d2c16bffbb147fea587c0211cc",
+    count: 999,
+    sha256: "5ac3d2604aa72ad7324dbc50966930e0945e421d77823bebde826389f0c61b36",
   },
   "./provenance": {
-    count: 1004,
-    sha256: "6f002f71839ae579a5444c2a4117c4e4d695cc5c96db70ed70fbe56c29f34165",
+    count: 1007,
+    sha256: "cc7b4c4f24d1b550af84ef590f32a2cb1b9183a1cd44dd2d7de58f7320b28a26",
   },
   // Declared-alias fragments (#863): `QueryFragment`'s call signature and
   // brand, and `composeFragments`' signature, are typed by private helpers in
@@ -1474,12 +1476,12 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // signature does. +1, only on `./schema` — the sole entrypoint that
   // names `ensureSchema`.
   "./schema": {
-    count: 1001,
-    sha256: "511dacfcb7cfc401d6bf7822847217324d260193718dbebdecad0784ce2348db",
+    count: 1004,
+    sha256: "8e1ce24cbbc7e6403f3fb551c39ce644971b9f3f75e056b1d0a53e77052321ce",
   },
   "./sqlite/local": {
-    count: 1002,
-    sha256: "5bd5865c44b7d096f76e29c15a915a0edd62158777d5257385fd073f83e24ebc",
+    count: 1005,
+    sha256: "76daaab2e810640040946bcb6695dd97c38559969c63e1707df135e1d75fca92",
   },
   "./store": {
     count: 719,

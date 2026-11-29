@@ -8404,6 +8404,25 @@ export type UniqueIntrospection = Readonly<{
 }>;
 
 // @public
+export type UniquenessClaimBlockedFinding = UniquenessClaimFinding & Readonly<{
+    reason: UniquenessClaimBlockReason;
+}>;
+
+// @public
+export type UniquenessClaimBlockReason = "duplicate" | "occupied" | "unproven";
+
+// @public
+export type UniquenessClaimDeclaration = Readonly<{
+    status: "active";
+    schemaVersion: number;
+}> | Readonly<{
+    status: "unpersisted";
+}> | Readonly<{
+    status: "mismatch";
+    schemaVersion: number;
+}>;
+
+// @public
 export type UniquenessClaimFinding = UniquenessClaimStaleFinding | UniquenessClaimMissingFinding;
 
 // @public
@@ -8422,9 +8441,10 @@ export type UniquenessClaimRepairOptions = Readonly<{
 // @public
 export type UniquenessClaimRepairResult = Readonly<{
     dryRun: boolean;
+    declaration: UniquenessClaimDeclaration;
     repaired: readonly UniquenessClaimFinding[];
     duplicates: readonly UniquenessValueDuplicate[];
-    blocked: readonly UniquenessClaimFinding[];
+    blocked: readonly UniquenessClaimBlockedFinding[];
     unowned: readonly UniquenessClaimStaleFinding[];
     unaudited: readonly UnauditedUniqueConstraint[];
 }>;

@@ -802,6 +802,27 @@ export function registerOntologyTighteningIntegrationTests(
           },
         ],
       });
+
+      // Whichever way the tightening went, the audit names both holders of the
+      // value once their kinds share an axis: from their stored values, since
+      // their claims are keyed in two forms and do not contend.
+      const reportedHolders = async (): Promise<readonly string[]> => {
+        const [merged] = await createAdapterStoreWithSchema(
+          graphWith(true),
+          context.getBackend(),
+        );
+        const report = await merged.verifyConstraintFences();
+        return report.flatMap((violation) =>
+          violation.family === "nodeUniqueness" ?
+            violation.owners.map((owner) => owner.concreteKind)
+          : [],
+        );
+      };
+      expect(
+        outcome === "committed" ?
+          await reportedHolders()
+        : ["SiblingA", "SiblingB"],
+      ).toEqual(["SiblingA", "SiblingB"]);
     });
 
     it("refuses a re-pairing that merges two duplicate-holding kinds while each loses its old neighbour", async () => {

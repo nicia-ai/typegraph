@@ -1,40 +1,45 @@
 /**
- * The repair beside the uniqueness claim audit: re-keys stale and missing
- * claims in the claim relation, and touches nothing else.
+ * The repair beside the uniqueness claim audit: performs the claim writes the
+ * audit's plan proves safe, and touches nothing else.
  *
  * It writes only uniqueness claim rows, through the backend's own claim
- * members (`releaseUniquesByOwner`, `insertUnique`, `deleteUnique`). No node
- * row, edge, history row, validity window or revision is written, which is
- * what separates it from the repairs a store write can perform (an update off
- * and back, a delete and revival), each of which rewrites the holder.
+ * members (`insertUnique`, `deleteUnique`), each addressed to one exact row.
+ * No node row, edge, history row, validity window or revision is written,
+ * which is what separates it from the repairs a store write can perform (an
+ * update off and back, a delete and revival), each of which rewrites the
+ * holder.
  *
- * A constraint that carries a duplicate (two live holders of one value) is
- * left exactly as it is: choosing which holder keeps the value is the
- * operator's decision, and re-keying the other claims of that constraint
- * first would only move the refusal onto whichever write touches it next.
+ * What it writes is exactly the plan's `repair` entries
+ * (`./uniqueness-claim-audit.ts`): a dry run and an applying run report the
+ * same plan for the same state, and an entry the plan reports blocked is
+ * never attempted. A live holder's claims are never released: the repair
+ * only adds the claim a create derives.
  *
  * Concurrency. The applying run is one write transaction that takes the
- * graph's write fence, row-locks every holder it re-keys (`lockNodes`, the
- * lock a node delete takes), and then audits again: a holder a concurrent
- * write changed between the first audit and its lock makes the two audits
- * differ, and the run is refused with nothing written. Each claim it takes is
- * fenced by the claim relation's primary key, as a create's is, so a
- * concurrent create of the same value either is refused by the repaired claim
- * or, when it claimed the key first, refuses the repair with
- * `UniquenessError`, which rolls the whole run back.
+ * graph's write fence and the schema fence of the version it planned from,
+ * re-reads the active schema, row-locks every node the plan's writes depend
+ * on (`lockNodes`, the lock a node delete takes), and then audits again: a
+ * state a concurrent write changed between the first audit and its locks
+ * makes the two plans differ, and the run is refused with nothing written.
+ * Each claim it takes is fenced by the claim relation's primary key, as a
+ * create's is, so a concurrent create of the same value either is refused by
+ * the repaired claim or, when it claimed the key first, refuses the repair
+ * with `UniquenessError`, which rolls the whole run back.
  */
 import { ConfigurationError } from "../../errors";
 import { compareStrings } from "../../utils/compare";
-import { claimOwnerKey } from "./axis";
+import { type ClaimOwner } from "./axis";
 import {
+  type PlannedUniquenessClaimFinding,
   planUniquenessClaimRepair,
   type UnauditedUniqueConstraint,
   type UniquenessClaimAuditContext,
+  type UniquenessClaimBlockReason,
+  type UniquenessClaimDeclaration,
   type UniquenessClaimFinding,
-  uniquenessClaimFindings,
   type UniquenessClaimPlan,
   type UniquenessClaimStaleFinding,
-  type UniquenessClaimWork,
+  type UniquenessClaimWrite,
   type UniquenessValueDuplicate,
 } from "./uniqueness-claim-audit";
 import { compareConstraintFenceViolations } from "./verify";
@@ -47,11 +52,21 @@ export type UniquenessClaimRepairOptions = Readonly<{
   dryRun?: boolean;
 }>;
 
+/** A finding the repair leaves as it is, and why. */
+export type UniquenessClaimBlockedFinding = UniquenessClaimFinding &
+  Readonly<{ reason: UniquenessClaimBlockReason }>;
+
 /** What `store.repairUniquenessClaims()` found and did. */
 export type UniquenessClaimRepairResult = Readonly<{
   dryRun: boolean;
   /**
-   * The stale and missing claims re-keyed by this run, or, on a dry run, the
+   * Whether the Store's declarations are the persisted active schema's. On
+   * `mismatch` nothing is judged: every list is empty and an applying run
+   * is refused.
+   */
+  declaration: UniquenessClaimDeclaration;
+  /**
+   * The stale and missing claims this run re-keyed, or, on a dry run, the
    * ones an applying run would re-key.
    */
   repaired: readonly UniquenessClaimFinding[];
@@ -61,21 +76,21 @@ export type UniquenessClaimRepairResult = Readonly<{
    */
   duplicates: readonly UniquenessValueDuplicate[];
   /**
-   * The stale and missing claims of a constraint that carries a duplicate,
-   * left as they are.
+   * The stale and missing claims the run leaves as they are, each with its
+   * reason (`duplicate`, `occupied`, `unproven`).
    */
-  blocked: readonly UniquenessClaimFinding[];
+  blocked: readonly UniquenessClaimBlockedFinding[];
   /**
    * Live claims whose holder row no longer exists. Reported and never
    * released: no lock excludes a create that reuses the holder's id while a
-   * repair runs, and a release by owner would drop that create's claim.
+   * repair runs, and a release would drop that create's claim.
    */
   unowned: readonly UniquenessClaimStaleFinding[];
   /**
    * Constraints the audit does not judge, because one of their fields can key
-   * a value two ways (a union whose branches read it differently, a record,
-   * an object with undeclared keys, a transform). Their claims are neither
-   * reported nor repaired.
+   * a value two ways (an object, a union whose branches read it differently,
+   * a record, a transform, …). Their claims are neither reported nor
+   * repaired.
    */
   unaudited: readonly UnauditedUniqueConstraint[];
 }>;
@@ -91,40 +106,41 @@ function sortedFindings<F extends UniquenessClaimFinding>(
   );
 }
 
-/** The plan split into what runs and what a duplicate blocks. */
-function splitPlan(plan: UniquenessClaimPlan): Readonly<{
-  runnable: readonly UniquenessClaimWork[];
-  blocked: readonly UniquenessClaimWork[];
-}> {
-  const blockedGroups = new Set(
-    plan.duplicates.flatMap((duplicate) => duplicate.groups),
+/** The plan's writes, in the order the plan lists them. */
+function plannedWrites(
+  plan: UniquenessClaimPlan,
+): readonly UniquenessClaimWrite[] {
+  return plan.findings.flatMap((entry) =>
+    entry.outcome.kind === "repair" ? [entry.outcome.write] : [],
   );
-  return {
-    runnable: plan.work.filter((item) => !blockedGroups.has(item.group)),
-    blocked: plan.work.filter((item) => blockedGroups.has(item.group)),
-  };
+}
+
+function blockedFinding(
+  entry: PlannedUniquenessClaimFinding,
+): readonly UniquenessClaimBlockedFinding[] {
+  return entry.outcome.kind === "blocked" ?
+      [{ ...entry.finding, reason: entry.outcome.reason }]
+    : [];
 }
 
 function resultOf(
-  graphId: string,
   plan: UniquenessClaimPlan,
+  declaration: UniquenessClaimDeclaration,
   dryRun: boolean,
 ): UniquenessClaimRepairResult {
-  const { runnable, blocked } = splitPlan(plan);
   return {
     dryRun,
+    declaration,
     repaired: sortedFindings(
-      runnable.flatMap((item) => uniquenessClaimFindings(graphId, item)),
+      plan.findings.flatMap((entry) =>
+        entry.outcome.kind === "repair" ? [entry.finding] : [],
+      ),
     ),
-    duplicates: plan.duplicates
-      .map((duplicate): UniquenessValueDuplicate => ({
-        family: duplicate.family,
-        target: duplicate.target,
-        owners: duplicate.owners,
-      }))
-      .toSorted((left, right) => compareConstraintFenceViolations(left, right)),
+    duplicates: plan.duplicates.toSorted((left, right) =>
+      compareConstraintFenceViolations(left, right),
+    ),
     blocked: sortedFindings(
-      blocked.flatMap((item) => uniquenessClaimFindings(graphId, item)),
+      plan.findings.flatMap((entry) => blockedFinding(entry)),
     ),
     unowned: sortedFindings(plan.unowned),
     unaudited: plan.unaudited,
@@ -135,20 +151,20 @@ function resultOf(
 export async function planUniquenessClaimRepairResult(
   ctx: UniquenessClaimAuditContext,
 ): Promise<UniquenessClaimRepairResult> {
-  return resultOf(ctx.graphId, await planUniquenessClaimRepair(ctx), true);
+  return resultOf(await planUniquenessClaimRepair(ctx), ctx.declaration, true);
 }
 
-/** Locks every holder row the runnable work re-keys, kind by kind, in id order. */
-async function lockHolders(
+/** Locks every node the plan's writes depend on, kind by kind, in id order. */
+async function lockOwners(
   target: RepairTarget,
   graphId: string,
-  work: readonly UniquenessClaimWork[],
+  owners: readonly ClaimOwner[],
 ): Promise<void> {
   const idsByKind = new Map<string, Set<string>>();
-  for (const item of work) {
-    const ids = idsByKind.get(item.owner.concreteKind) ?? new Set<string>();
-    ids.add(item.owner.nodeId);
-    idsByKind.set(item.owner.concreteKind, ids);
+  for (const owner of owners) {
+    const ids = idsByKind.get(owner.concreteKind) ?? new Set<string>();
+    ids.add(owner.nodeId);
+    idsByKind.set(owner.concreteKind, ids);
   }
   const kinds = [...idsByKind.keys()].toSorted((left, right) =>
     compareStrings(left, right),
@@ -161,70 +177,102 @@ async function lockHolders(
   }
 }
 
-/** Applies the runnable work: every release first, then every claim. */
-async function applyWork(
+/** Performs the plan's writes: every release first, then every claim. */
+async function applyWrites(
   target: RepairTarget,
   graphId: string,
-  work: readonly UniquenessClaimWork[],
+  writes: readonly UniquenessClaimWrite[],
 ): Promise<void> {
-  const releasesByOwner = new Map<string, UniquenessClaimWork[]>();
-  for (const item of work) {
-    if (item.stale.length === 0) continue;
-    const ownerKey = claimOwnerKey(item.owner);
-    releasesByOwner.set(ownerKey, [
-      ...(releasesByOwner.get(ownerKey) ?? []),
-      item,
-    ]);
+  const rowOf = (write: UniquenessClaimWrite) => ({
+    graphId,
+    nodeKind: write.axis,
+    constraintName: write.constraintName,
+    key: write.key,
+    nodeId: write.owner.nodeId,
+    concreteKind: write.owner.concreteKind,
+  });
+  // Releases first: a soft-deleted holder's live claim can sit on the key a
+  // live holder is owed.
+  for (const write of writes) {
+    if (write.op === "release") await target.deleteUnique(rowOf(write));
   }
-  // Releases first: a stale claim of one owner can sit on the key another
-  // owner is owed.
-  for (const items of releasesByOwner.values()) {
-    const owner = items[0]?.owner;
-    if (owner === undefined) continue;
-    await target.releaseUniquesByOwner({
-      graphId,
-      concreteKind: owner.concreteKind,
-      nodeId: owner.nodeId,
-      constraintNames: items.map((item) => item.constraintName),
-      keep: items.flatMap((item) =>
-        item.holder === "live" && item.derivedKey !== undefined ?
-          [{ constraintName: item.constraintName, key: item.derivedKey }]
-        : [],
-      ),
-    });
-  }
-  for (const item of work) {
-    if (item.missing === undefined || item.derivedKey === undefined) continue;
-    const claim = {
-      graphId,
-      nodeKind: item.axis,
-      constraintName: item.constraintName,
-      key: item.derivedKey,
-      nodeId: item.owner.nodeId,
-      concreteKind: item.owner.concreteKind,
-    };
-    await target.insertUnique(claim);
-    if (item.missing === "released") await target.deleteUnique(claim);
+  for (const write of writes) {
+    if (write.op !== "take") continue;
+    await target.insertUnique(rowOf(write));
+    if (write.released) await target.deleteUnique(rowOf(write));
   }
 }
 
 /**
- * Audits, locks the holders the plan re-keys, audits again, and applies the
- * plan when the two audits agree. Runs on the write transaction's target.
+ * Refuses a repair whose declarations are not the persisted active schema's,
+ * before anything is written.
  *
+ * @throws ConfigurationError `UNIQUENESS_CLAIM_REPAIR_DECLARATION_MISMATCH`
+ */
+export function assertUniquenessClaimDeclaration(
+  graphId: string,
+  declaration: UniquenessClaimDeclaration,
+): void {
+  if (declaration.status !== "mismatch") return;
+  throw declarationMismatchError(graphId, declaration.schemaVersion);
+}
+
+function declarationMismatchError(
+  graphId: string,
+  schemaVersion: number | undefined,
+): ConfigurationError {
+  return new ConfigurationError(
+    "The uniqueness claim repair was refused: this Store's declarations are " +
+      `not the persisted active schema's (version ${String(schemaVersion)}), ` +
+      "so claims another declaration keyed would read as stale. Nothing was " +
+      "written.",
+    {
+      code: "UNIQUENESS_CLAIM_REPAIR_DECLARATION_MISMATCH",
+      graphId,
+      schemaVersion,
+    },
+    {
+      suggestion:
+        "Run the repair through a Store from createStoreWithSchema() for the " +
+        "current schema, or call refreshSchema() first.",
+    },
+  );
+}
+
+/**
+ * Audits, locks the nodes the plan's writes depend on, audits again, and
+ * performs the plan's writes when the two plans agree. Runs on the write
+ * transaction's target. `activeVersion` is the active schema version the
+ * target reads inside the transaction, which must still be the one the
+ * declaration was judged against.
+ *
+ * @throws ConfigurationError `UNIQUENESS_CLAIM_REPAIR_DECLARATION_MISMATCH`
+ *   when the declarations are not the persisted active schema's.
  * @throws ConfigurationError `UNIQUENESS_CLAIM_REPAIR_CONCURRENT_WRITE` when
  *   a write changed the audited state while the run took its locks.
  * @throws UniquenessError when a concurrent write holds a key the run claims.
  */
 export async function applyUniquenessClaimRepair(
   ctx: UniquenessClaimAuditContext,
+  activeVersion: number | undefined,
 ): Promise<UniquenessClaimRepairResult> {
+  assertUniquenessClaimDeclaration(ctx.graphId, ctx.declaration);
+  const plannedVersion =
+    ctx.declaration.status === "active" ?
+      ctx.declaration.schemaVersion
+    : undefined;
+  if (activeVersion !== plannedVersion) {
+    throw declarationMismatchError(ctx.graphId, activeVersion);
+  }
   const first = await planUniquenessClaimRepair(ctx);
-  await lockHolders(ctx.backend, ctx.graphId, splitPlan(first).runnable);
+  await lockOwners(ctx.backend, ctx.graphId, first.lockOwners);
   const second = await planUniquenessClaimRepair(ctx);
-  const planned = resultOf(ctx.graphId, first, false);
-  const locked = resultOf(ctx.graphId, second, false);
-  if (JSON.stringify(planned) !== JSON.stringify(locked)) {
+  const planned = resultOf(first, ctx.declaration, false);
+  const locked = resultOf(second, ctx.declaration, false);
+  const unchanged =
+    JSON.stringify([planned, first.lockOwners]) ===
+    JSON.stringify([locked, second.lockOwners]);
+  if (!unchanged) {
     throw new ConfigurationError(
       "The uniqueness claim repair was refused: a concurrent write changed " +
         "a holder or a claim it audited before it could lock them. Nothing " +
@@ -240,6 +288,6 @@ export async function applyUniquenessClaimRepair(
       },
     );
   }
-  await applyWork(ctx.backend, ctx.graphId, splitPlan(second).runnable);
+  await applyWrites(ctx.backend, ctx.graphId, plannedWrites(second));
   return locked;
 }

@@ -7,7 +7,7 @@
  *
  * MUTATION CHECK: dropping the `tableNames === undefined` gate in
  * `planUniquenessClaimRepair` makes this backend's audit read the default
- * table, report the stale claim and re-key it — both cases fail.
+ * table, report its claims and take the missing one — both cases fail.
  */
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -48,8 +48,7 @@ describe("uniqueness claim audit on a backend that declares no table names", () 
     const backend = createTestBackend();
     const store = createStore(graph, backend);
     const node = await store.nodes.Tagged.create({ tag: "x" });
-    // A claim in another form than a create derives, as an earlier release
-    // could leave it.
+    // A live claim no create derives in place of the one a create took.
     await backend.deleteUnique({
       graphId: graph.id,
       constraintName: "Tagged_tag",
@@ -75,6 +74,7 @@ describe("uniqueness claim audit on a backend that declares no table names", () 
       await unnamedStore.repairUniquenessClaims({ dryRun: false }),
     ).toEqual({
       dryRun: false,
+      declaration: { status: "unpersisted" },
       repaired: [],
       duplicates: [],
       blocked: [],

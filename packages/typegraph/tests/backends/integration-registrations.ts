@@ -174,6 +174,7 @@ import {
   registerTraversalLimitPushdownIntegrationTests,
   registerTrustedImportIntegrationTests,
   registerUniquenessClaimGateIntegrationTests,
+  registerUniquenessClaimRepairEvidenceIntegrationTests,
   registerUniquenessClaimRepairIntegrationTests,
   registerValidityEndClearingIntegrationTests,
   registerValidityLowerBoundIntegrationTests,
@@ -290,6 +291,10 @@ export const INTEGRATION_REGISTRATIONS: readonly IntegrationRegistration[] = [
   { register: registerTransactionCommitOutcomeIntegrationTests, weight: 1 },
   { register: registerConstraintFenceVerificationIntegrationTests, weight: 5 },
   { register: registerUniquenessClaimRepairIntegrationTests, weight: 2 },
+  {
+    register: registerUniquenessClaimRepairEvidenceIntegrationTests,
+    weight: 1,
+  },
   { register: registerOntologyTighteningIntegrationTests, weight: 10 },
   { register: registerUniquenessClaimGateIntegrationTests, weight: 12 },
   { register: registerEdgeCardinalityTighteningIntegrationTests, weight: 4 },

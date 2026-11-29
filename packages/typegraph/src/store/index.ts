@@ -155,12 +155,15 @@ export { defineSubgraphProject, indexSubgraph } from "./subgraph";
 export type { ClaimOwner, ClaimTarget } from "./claims/axis";
 export type {
   UnauditedUniqueConstraint,
+  UniquenessClaimBlockReason,
+  UniquenessClaimDeclaration,
   UniquenessClaimFinding,
   UniquenessClaimMissingFinding,
   UniquenessClaimStaleFinding,
   UniquenessValueDuplicate,
 } from "./claims/uniqueness-claim-audit";
 export type {
+  UniquenessClaimBlockedFinding,
   UniquenessClaimRepairOptions,
   UniquenessClaimRepairResult,
 } from "./claims/uniqueness-claim-repair";

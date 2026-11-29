@@ -89,8 +89,8 @@ import {
 } from "./edge-claims";
 import {
   planUniquenessClaimRepair,
+  type UniquenessClaimDeclaration,
   type UniquenessClaimFinding,
-  uniquenessClaimFindings,
   type UniquenessClaimPlan,
 } from "./uniqueness-claim-audit";
 
@@ -226,6 +226,11 @@ export type VerifyConstraintFencesContext = Readonly<{
    * audit reads the claim relation by (see {@link planUniquenessClaimRepair}).
    */
   tableNames: SqlTableNames | undefined;
+  /**
+   * Whether `graph` is the declaration that governs the database. The
+   * uniqueness claim audit judges nothing on `mismatch`.
+   */
+  declaration: UniquenessClaimDeclaration;
 }>;
 
 /**
@@ -810,7 +815,6 @@ export async function verifyConstraintFences(
   const claimBacked = withUniquenessClaimAudit(
     audited,
     await planUniquenessClaimRepair(context),
-    context.graphId,
   );
 
   const acyclicRelations = acyclicEdgeRelations(
@@ -874,7 +878,6 @@ export async function verifyConstraintFences(
 function withUniquenessClaimAudit(
   audited: readonly ConstraintFenceViolation[],
   plan: UniquenessClaimPlan,
-  graphId: string,
 ): readonly ConstraintFenceViolation[] {
   const duplicateByTarget = new Map(
     plan.duplicates.map((duplicate) => [
@@ -904,7 +907,7 @@ function withUniquenessClaimAudit(
         owners: duplicate.owners,
       }),
     ),
-    ...plan.work.flatMap((item) => uniquenessClaimFindings(graphId, item)),
+    ...plan.findings.map((entry) => entry.finding),
     ...plan.unowned,
   ];
 }
