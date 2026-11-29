@@ -4715,6 +4715,8 @@ type NativeTransactionState = Readonly<{
     engineSavepointLevels: object[];
     engineReadsInFlight: object[];
     engineCallsInFlight: object[];
+    storeCallsInFlight: object[];
+    bindingStatementsInFlight: object[];
     doom: {
         failure: Readonly<{
             cause: unknown;
