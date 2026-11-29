@@ -772,8 +772,24 @@ export function buildUpdateNode(
 
 /**
  * Builds one guarded set update for distinct, live node after-images.
- * The preimage version predicates are evaluated as one count gate, so either
- * every resolved row still matches or the statement updates none of them.
+ *
+ * Each member's preimage (the version and stored props it was planned from)
+ * is checked twice, from one bound `expected_preimages` relation:
+ *
+ * - on the UPDATE's own target row, so a row the statement waits for (another
+ *   writer holds it) is rechecked against its preimage when the wait ends.
+ *   Under PostgreSQL READ COMMITTED a predicate inside an uncorrelated
+ *   subquery is not re-evaluated by that recheck: a writer that changed the
+ *   props and kept the version would otherwise be overwritten;
+ * - as one count gate over the statement's snapshot, so a member that already
+ *   moved when the statement started makes it update none of them.
+ *
+ * A member the recheck excludes leaves the statement writing fewer rows than
+ * it was given. The batch stays all-or-nothing through the program's terminal
+ * postimage assertion ({@link buildAssertAtomicNodeMutationPostimages}), which
+ * compares the rows holding the postimage with the number expected and fails
+ * the whole submission when they differ, so no partial batch commits and the
+ * caller re-reads and plans again.
  */
 export function buildAtomicNodeResolvedUpdateBatch(
   tables: Tables,
@@ -796,9 +812,15 @@ export function buildAtomicNodeResolvedUpdateBatch(
     (postimage) =>
       sql`WHEN ${postimage.id} THEN ${castBoundValueForColumn(nodes.props, postimage.propsJson)}`,
   );
+  const expected = sql.identifier("expected_preimages");
+  const id = sql.identifier("id");
+  const expectedVersion = sql.identifier("expected_version");
+  const expectedProps = sql.identifier("expected_props");
+  // Bound once and joined by both checks below, so the target predicate
+  // costs no bind parameter the count gate did not already bind.
   const expectedRows = entries.map(
     (entry) =>
-      sql`(${nodes.id} = ${entry.id}${expectedNodeRowPredicate(nodes, entry)})`,
+      sql`(${castBoundValueForColumn(nodes.id, entry.id)}, ${castBoundValueForColumn(nodes.version, entry.expectedVersion)}, ${castBoundValueForColumn(nodes.props, entry.expectedProps)})`,
   );
 
   return sql`
@@ -809,6 +831,9 @@ export function buildAtomicNodeResolvedUpdateBatch(
         AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
         AND ${schemaVersions.isActive} = TRUE
       ${schemaLockClause}
+    ),
+    ${expected} (${sql.join([id, expectedVersion, expectedProps], sql`, `)}) AS (
+      VALUES ${sql.join(expectedRows, sql`, `)}
     )
     UPDATE ${nodes}
     SET ${quotedColumn(nodes.props)} = CASE ${nodes.id}
@@ -824,14 +849,24 @@ export function buildAtomicNodeResolvedUpdateBatch(
         entries.map((entry) => sql`${entry.id}`),
         sql`, `,
       )})
+      AND EXISTS (
+        SELECT 1
+        FROM ${expected}
+        WHERE ${expected}.${id} = ${nodes.id}
+          AND ${expected}.${expectedVersion} = ${nodes.version}
+          AND ${expected}.${expectedProps} = ${nodes.props}
+      )
       AND (
         SELECT COUNT(*)
         FROM ${nodes}
         CROSS JOIN "schema_fence"
+        JOIN ${expected}
+          ON ${nodes.id} = ${expected}.${id}
+         AND ${nodes.version} = ${expected}.${expectedVersion}
+         AND ${nodes.props} = ${expected}.${expectedProps}
         WHERE ${nodes.graphId} = ${first.graphId}
           AND ${nodes.kind} = ${first.kind}
           AND ${nodes.deletedAt} IS NULL
-          AND (${sql.join(expectedRows, sql` OR `)})
       ) = ${entries.length}
     RETURNING *
   `;
@@ -847,10 +882,10 @@ export function buildAtomicNodeResolvedUpdateBatch(
  * the write carries — the merged patch, the uniqueness claim transition — was
  * derived from, so a row that holds other props matches nothing.
  *
- * One owner for the single-row UPDATE and the atomic resolved batch, so no
- * write that states a read row can drift into checking less of it; the
- * portable resolved batch states the same two columns per member, joined from
- * its `expected_updates` rows.
+ * The single-row UPDATE's owner. Both resolved batches state the same two
+ * columns per member, joined from a bound relation (`expected_updates`,
+ * `expected_preimages`) on the UPDATE's own target row, so neither checks
+ * less of a read row than this does.
  */
 function expectedNodeRowPredicate(
   nodes: Tables["nodes"],
