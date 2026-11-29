@@ -9,6 +9,7 @@ import {
 import { recordedInstantOwner } from "../core/temporal";
 import { parseRecordedInstant } from "../core/temporal";
 import { IdentityEndpointValidityError } from "../errors";
+import { validateStoredNodeProps } from "../errors/validation";
 import type { EvolutionPlan } from "../schema/evolution-plan";
 import {
   enterTransactionOperation,
@@ -2436,11 +2437,23 @@ async function applyNodeRows<G extends GraphDef>(
       for (const [key, value] of Object.entries(item.props)) {
         if (value !== undefined) props[key] = value;
       }
-      // Revived as the store's own update revives the row it overwrites, so
-      // a uniqueness claim over a date is keyed as that write keys it.
+      // Revived as the store's own update revives the row it overwrites,
+      // then validated into the stored rendering that write stores, so the
+      // claim is keyed from the value the row holds: keyed from the revived
+      // props, a schema that rewrites its value on every parse (an
+      // `.overwrite()` on a wrapper) reserved a date the row never holds,
+      // beside the claim the row write took for the date it stored.
+      const schema = nodeSchemaFor(target, kind);
+      const revived = revivedPlannedProps(schema, props);
       afterImages.set(
         mergeKey(kind, item.id),
-        revivedPlannedProps(nodeSchemaFor(target, kind), props),
+        schema === undefined ? revived : (
+          validateStoredNodeProps(schema, revived, {
+            kind,
+            operation: "update",
+            id: item.id,
+          })
+        ),
       );
     }
   }

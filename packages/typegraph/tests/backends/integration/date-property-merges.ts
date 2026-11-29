@@ -32,6 +32,9 @@ import {
   planMerge,
 } from "../../../src/graph-merge";
 import { isErr, isOk, unwrap } from "../../../src/graph-merge/result";
+import { createSqlSchema } from "../../../src/query/compiler/schema";
+import { sql } from "../../../src/query/sql-fragment";
+import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import { expectObservation } from "../../helpers/known-defect";
 import { type IntegrationTestContext } from "./test-context";
 
@@ -180,6 +183,74 @@ export function registerDatePropertyMergeIntegrationTests(
         "applied",
       );
       expect(await storedDates(base)).toEqual(MERGED_DATES);
+    });
+
+    it("a merge of a unique date under a rewriting wrapper claims only the date the row holds", async () => {
+      // The row write re-parses the branch's stored date through the wrapper
+      // `.overwrite()`, so the merged row holds it a day later again (the
+      // re-parse the "merge re-parses a stored value" marker pins). The claim
+      // must be the one that row holds, and only that one: keyed from the
+      // revived props instead, the merge also reserved the branch's date,
+      // which no row holds.
+      const ShiftedUnique = defineNode("MergedShiftedUnique", {
+        schema: z.object({
+          title: z.string(),
+          at: z
+            .date()
+            .optional()
+            .overwrite((date) =>
+              date === undefined ? date : new Date(date.getTime() + DAY_MS),
+            ),
+        }),
+      });
+      const graph = defineGraph({
+        id: "date_merge_shifted_unique",
+        nodes: {
+          MergedShiftedUnique: {
+            type: ShiftedUnique,
+            unique: [
+              {
+                name: "shifted_unique_at",
+                fields: ["at"],
+                scope: "kind",
+                collation: "binary",
+              },
+            ],
+          },
+        },
+        edges: {},
+      });
+      const base = await context.createStore(graph, { revisionTracking: true });
+      const fork = unwrap(
+        await branch(base, () => context.createIsolatedBackend(), {
+          id: asBranchId("shifted-unique"),
+        }),
+      );
+      await fork.store.nodes.MergedShiftedUnique.create(
+        { title: "added", at: new Date(PUBLISHED) },
+        { id: "added" },
+      );
+      const merged = await merge(base, [fork]);
+      const schema = createSqlSchema(base.backend.tableNames);
+      const claims = await base.backend.execute<Readonly<{ key: string }>>(
+        asCompiledRowsSql(sql`
+          SELECT key FROM ${sql.identifier(schema.tables.uniques)}
+          WHERE graph_id = ${base.graphId}
+            AND node_id = ${"added"}
+            AND deleted_at IS NULL
+        `),
+      );
+      const row = await base.nodes.MergedShiftedUnique.getById(
+        asNodeId("added"),
+      );
+      const held = row?.at as unknown as string | undefined;
+      expect({
+        merged: isErr(merged) ? merged.error.message : "merged",
+        claims: claims.map((claim) => claim.key),
+      }).toEqual({
+        merged: "merged",
+        claims: [JSON.stringify(held)],
+      });
     });
 
     it("merge commits a branch's dated writes", async () => {
