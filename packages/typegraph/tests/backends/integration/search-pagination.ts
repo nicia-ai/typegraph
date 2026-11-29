@@ -18,6 +18,7 @@ import {
   defineGraph,
   defineNode,
   embedding,
+  expr,
   searchable,
   subClassOf,
   ValidationError,
@@ -876,6 +877,57 @@ export function registerSearchPaginationIntegrationTests(
       }).toEqual({ forward: wideExecuted, backward: wideExecuted });
     });
 
+    it("refuses a page of a query whose correlated subquery holds an approximate vector search the engine cannot repeat, as it refuses the search itself", async (ctx) => {
+      const store = storeWith(context, ctx, "vector");
+      await seedRanked(store);
+      // The subquery keeps the outer row only when it is among the k = 4
+      // approximate neighbours; each page re-runs that search.
+      const query = () =>
+        store
+          .query()
+          .from("Article", "a")
+          .where((expressions) =>
+            expressions.$exists((subquery, outer) =>
+              subquery
+                .from("Article", "x")
+                .whereNode("x", (x) =>
+                  x.embedding.similarTo(QUERY_VECTOR, 4, { approximate: true }),
+                )
+                .whereNode("x", (_x, inner) => expr.eq(inner.x.id, outer.a.id))
+                .project((inner) => ({ id: inner.x.id })),
+            ),
+          )
+          .orderBy("a", "category", "asc")
+          .select((row) => ({ id: row.a.id }));
+      const repeatability =
+        store.backend.capabilities.vector?.repeatableApproximateSearch;
+      const observed = await query()
+        .paginate({ first: 2 })
+        .then(
+          () => "paged",
+          (error: unknown) =>
+            error instanceof UnsupportedBackendCapabilityError ?
+              error.details["capability"]
+            : error,
+        );
+      expectObservation({
+        lane: { driver: context.driver },
+        observed,
+        correct:
+          repeatability?.repeatable === false ?
+            "vector.repeatableApproximateSearch"
+          : "paged",
+        defects: [
+          {
+            label:
+              "known defect fix-search-pagination-fix8-subquery-approximate-search (a correlated subquery's approximate vector search is compiled outside the cursor page's repeatability check)",
+            on: { driver: ["libsql"] },
+            today: "paged",
+          },
+        ],
+      });
+    });
+
     it("a fulltext search on a traversal's start alias pages each match row once", async (ctx) => {
       const store = storeWith(context, ctx, "fulltext");
       await seedRanked(store);
@@ -1255,6 +1307,56 @@ export function registerSearchPaginationIntegrationTests(
       expect([...first.data, ...second.data].map((row) => row.id)).toEqual(
         await executedIds(query()),
       );
+    });
+
+    it("refuses a search cursor issued by an identical query over another graph", async () => {
+      const first = await context.createStore(scoredSearchGraph);
+      const second = await context.createStore(
+        defineGraph({
+          id: "search_pagination_scored_other",
+          nodes: { SpScored: { type: SearchScored } },
+          edges: {},
+        }),
+      );
+      const searchable =
+        first.backend.capabilities.fulltext?.supported === true;
+      if (!searchable) return;
+      for (const store of [first, second]) {
+        for (const [index, weight] of [1, 2, 3].entries()) {
+          await store.nodes.SpScored.create(
+            { title: "climate report", embedding: embeddingAt(0.4), weight },
+            { id: `g${index}` },
+          );
+        }
+      }
+      const query = (store: typeof first) =>
+        store
+          .query()
+          .from("SpScored", "s")
+          .whereNode("s", (s) => s.$fulltext.matches("climate", 10))
+          .orderBy("s", "weight", "asc")
+          .select((row) => ({ id: row.s.id }));
+      const issued = await query(first).paginate({ first: 1 });
+      const observed = await query(second)
+        .paginate({ first: 1, after: requireCursor(issued.nextCursor) })
+        .then(
+          (page) => page.data.map((row) => row.id),
+          (error: unknown) =>
+            error instanceof ValidationError ? "ValidationError" : error,
+        );
+      expectObservation({
+        lane: { driver: context.driver },
+        observed,
+        correct: "ValidationError",
+        defects: [
+          {
+            label:
+              "known defect fix-search-pagination-fix8-cursor-graph-binding (a search cursor's fingerprint binds neither the graph nor the resolved metric, so another graph's identical query accepts it)",
+            on: {},
+            today: ["g1"],
+          },
+        ],
+      });
     });
 
     it("keeps a query without a search on the cursor it always issued, byte for byte", async () => {
