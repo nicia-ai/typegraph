@@ -44,7 +44,7 @@ import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-cap
 import type { MeasurableHistoryTransactionContext } from "../../../src/store/types";
 import { requireDefined } from "../../../src/utils/presence";
 import { createGate } from "../../concurrency-utils";
-import { savepointUnitEntry } from "../../helpers/savepoint-unit";
+import { savepointUnitEntry, unitMayOpen } from "../../helpers/savepoint-unit";
 import type { IntegrationTestContext } from "./test-context";
 import {
   gatedBackend,
@@ -914,6 +914,14 @@ async function firstConcurrentPair(
   return pair;
 }
 
+/** Whether a selector ran, and whether any of its runs found a unit could open. */
+function selectorAnswers(answers: readonly boolean[] | undefined) {
+  return {
+    selectorRan: (answers?.length ?? 0) > 0,
+    aUnitCouldOpen: answers?.includes(true) ?? false,
+  };
+}
+
 const INJECTED_FAILURE = "the injected statement failure";
 
 /**
@@ -1131,6 +1139,43 @@ export function registerTransactionCallAdmissionTests(
           ),
         ),
       );
+    });
+
+    it("runs a read's result selectors inside its call, so a unit a selector tries to open is refused", async () => {
+      const { store, harness } = await setUp(context);
+      // Whether a unit of another call could open, asked from inside the
+      // selector each time it runs once the read's statement has resolved.
+      const observed: Record<string, boolean[]> = {};
+      await store.transaction(async (tx) => {
+        const [operation] = savepointUnitEntry(tx);
+        let armedFor: string | undefined;
+        const selecting = () =>
+          items(loose(tx)).select((select) => {
+            if (armedFor !== undefined) {
+              (observed[armedFor] ??= []).push(unitMayOpen(operation));
+            }
+            return select.item.id;
+          });
+        const reads = {
+          execute: () => selecting().execute(),
+          batchOnce: () => tx.batchOnce(() => [selecting()] as const),
+        } as const;
+        for (const [name, read] of Object.entries(reads)) {
+          harness.control.set(() => {
+            armedFor = name;
+          });
+          await read();
+          harness.control.set(undefined);
+          armedFor = undefined;
+        }
+      });
+      expect({
+        execute: selectorAnswers(observed.execute),
+        batchOnce: selectorAnswers(observed.batchOnce),
+      }).toEqual({
+        execute: { selectorRan: true, aUnitCouldOpen: false },
+        batchOnce: { selectorRan: true, aUnitCouldOpen: false },
+      });
     });
 
     it("holds every read in flight from its first statement through its last, refusing a unit beside it at each", async () => {
