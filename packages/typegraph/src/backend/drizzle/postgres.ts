@@ -105,6 +105,7 @@ import {
 import {
   admitBindingStatement,
   admitRootSchemaWriteAdoption,
+  holdBindingMembers,
   rootStatementRefusal,
   runRootSavepointUnit,
 } from "../../store/root-savepoint-units";
@@ -2892,7 +2893,11 @@ function buildPostgresEngineProfileInternal(
           // the caller opened this transaction, its lifetime is not one
           // TypeGraph has audited, and it must not qualify for the
           // dialect-derivation fallback or the lazy schema-fence lease.
-          return bindTransactionBackend(externalTx, false).backend;
+          // Each member holds its admission from its first statement to its
+          // last (`holdBindingMembers`).
+          return holdBindingMembers(
+            bindTransactionBackend(externalTx, false).backend,
+          );
         },
 
         ...(capabilities.execution.interactiveTransactions ?

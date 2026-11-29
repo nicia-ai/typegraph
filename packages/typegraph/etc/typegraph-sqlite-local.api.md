@@ -4678,6 +4678,7 @@ type NativeTransactionState = Readonly<{
     engineReadsInFlight: object[];
     engineCallsInFlight: object[];
     storeCallsInFlight: object[];
+    schemaWriteAdoptingCalls: object[];
     bindingStatementsInFlight: object[];
     doom: {
         failure: Readonly<{

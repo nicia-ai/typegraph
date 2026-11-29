@@ -44,6 +44,7 @@ import {
 import type { AnySqliteDatabase } from "../../../src/backend/drizzle/execution/sqlite-execution";
 import { createPostgresTables } from "../../../src/backend/drizzle/schema/postgres";
 import { createSqliteTables } from "../../../src/backend/drizzle/schema/sqlite";
+import { resolveBoundTransactionHandle } from "../../../src/backend/native-transaction-handle";
 import { createPostgresBackend } from "../../../src/backend/postgres";
 import { createSqliteBackend } from "../../../src/backend/sqlite";
 import type { AdapterBackend } from "../../../src/backend/types";
@@ -55,6 +56,7 @@ import {
   instantiateGraphTemplate,
   registerGraphTemplate,
 } from "../../../src/schema/graph-templates";
+import { resolveNativeTransactionState } from "../../../src/store/native-transaction-state";
 import { requireDefined } from "../../../src/utils/presence";
 import { expectObservation } from "../../helpers/known-defect";
 import {
@@ -2048,6 +2050,103 @@ export function registerTransactionRootAdmissionTests(
               unit: SIBLINGS_IN_FLIGHT_REFUSAL,
               unitRan: false,
               statements: aloneStatements.length,
+            });
+          } finally {
+            await lane.connection.close();
+          }
+        },
+      );
+
+      // A member of a transaction backend bound over the caller's handle that
+      // issues several statements (a batch insert, one INSERT per chunk)
+      // holds its admission from its first statement to its last. A
+      // schema-write adoption started between them would open its probe
+      // savepoint on the handle, and the batch's next chunk would be refused
+      // inside it after the first chunk applied: a caller that catches that
+      // failure would commit part of a batch reported as failed. The adoption
+      // is refused instead, and the batch completes.
+      it.runIf(POSTGRES_DRIVERS.has(context.driver))(
+        "refuses a schema-write adoption started while an adopted backend's batch insert is between its chunks, and the batch completes",
+        async () => {
+          const lane = await openLane();
+          try {
+            // One more row than a PostgreSQL batch insert chunk holds
+            // (65535 bind parameters over 9 per row): at least two INSERT
+            // statements, more where the driver binds fewer parameters.
+            const rows = Array.from({ length: 7282 }, (_, index) => ({
+              graphId: lane.graph.id,
+              kind: "RaPerson",
+              id: `chunked-${String(index)}`,
+              props: { name: `chunked ${String(index)}`, email: "c@x.test" },
+            }));
+            let observed: Record<string, unknown> = {};
+            await lane.root
+              .transactionWithNative(async (_target, native) => {
+                const adopted = lane.root.adoptTransaction(native);
+                let adoption: Promise<Refusal> =
+                  Promise.resolve("never started");
+                lane.connection.reset();
+                // The batch's first chunk: the adoption starts while the
+                // batch is running, and its probe savepoint would be open
+                // when the second chunk is submitted.
+                const at = requireDefined(
+                  resolveBoundTransactionHandle(adopted),
+                );
+                const running =
+                  resolveNativeTransactionState(
+                    adopted,
+                  ).bindingStatementsInFlight;
+                let heldAtNextChunk: number | undefined;
+                lane.connection.interleave(1, () => {
+                  adoption = refusalOf(
+                    requireDefined(lane.root.adoptSchemaWriteTransaction)(
+                      native,
+                      lane.graph.id,
+                      { waitBudgetMs: 5000 },
+                    ),
+                  );
+                  // The next statement is the batch's next chunk: the batch
+                  // is held there as well as that chunk's statement.
+                  lane.connection.interleave(1, () => {
+                    heldAtNextChunk = running.filter(
+                      (entry) => entry === at,
+                    ).length;
+                  });
+                });
+                const batch = await refusalOf(
+                  requireDefined(adopted.insertNodesBatch)(rows),
+                );
+                const settledAdoption = await adoption;
+                const inserted = await adopted.execute<{
+                  count: number | string;
+                }>(
+                  rowsOf(
+                    "SELECT COUNT(*) AS count FROM tra_nodes WHERE id LIKE 'chunked-%'",
+                  ),
+                );
+                observed = {
+                  severalChunks:
+                    lane.connection
+                      .statements()
+                      .filter((statement) =>
+                        /^\s*insert into "?tra_nodes"?/iu.test(statement.text),
+                      ).length > 1,
+                  batch,
+                  adoption: settledAdoption,
+                  heldAtNextChunk,
+                  inserted: Number(requireDefined(inserted[0]).count),
+                };
+                throw new CallerRollback();
+              })
+              .catch((error: unknown) => {
+                if (!(error instanceof CallerRollback)) throw error;
+              });
+            expect(observed).toEqual({
+              severalChunks: true,
+              batch: { fulfilled: true },
+              adoption: SIBLINGS_IN_FLIGHT_REFUSAL,
+              heldAtNextChunk: 2,
+              inserted: rows.length,
             });
           } finally {
             await lane.connection.close();

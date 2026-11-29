@@ -382,6 +382,7 @@ import {
   type EntryScope,
   exitCall,
   exitReadCall,
+  markOwnSchemaWriteAdoption,
   openBoundTransactionSession,
   openRootTransaction,
   openTransactionSession,
@@ -6776,7 +6777,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const { adoptedBackend, committed } = await (async () => {
       try {
         await assertRecordedCaptureTransactionIsolation(preflight.backend);
-        const adopted = await adopt(externalTx, this.graphId, { waitBudgetMs });
+        // The adoption is `preflight`'s own work: it is refused beside any
+        // other call running on the handle, not beside this one.
+        const releaseOwnAdoption = markOwnSchemaWriteAdoption(preflight);
+        const adopted = await adopt(externalTx, this.graphId, {
+          waitBudgetMs,
+        }).finally(releaseOwnAdoption);
         // The Store joins the caller's transaction as a schema writer here: the
         // session for this adoption, and the one operation the baseline check,
         // the preflight, provisioning and the commit run under. The recorded

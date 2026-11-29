@@ -2503,7 +2503,12 @@ member of such a backend is refused inside a savepoint unit of a Store context a
 (`"savepoint-open"`) and, other than a read, while a call of that context is running
 (`"siblings-in-flight"`); a call or unit of that context is refused while such a member is running
 (`"siblings-in-flight"`); and a statement of a transaction backend returned by `adoptTransaction` is
-refused while such a backend's savepoint is open on its handle (`"savepoint-open"`).
+refused while such a backend's savepoint is open on its handle (`"savepoint-open"`). A member of a
+backend returned by `adoptTransaction` is running from its first statement to its last, a batch insert
+between two of its chunks included: `adoptSchemaWriteTransaction` of the same handle is refused while one
+is running, or while a call of a context adopted on the handle is, other than the `withEvolvedTransaction`
+call that runs the adoption (`"siblings-in-flight"`), so its probe savepoint never refuses the next
+statement of a member that has already applied its first.
 
 `details.reason` says which side was refused:
 

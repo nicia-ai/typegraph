@@ -77,6 +77,7 @@ import {
 import { refuseDoomedCommit } from "../../store/native-transaction-state";
 import {
   admitBindingStatement,
+  holdBindingMembers,
   rootStatementRefusal,
   runRootSavepointUnit,
 } from "../../store/root-savepoint-units";
@@ -2456,7 +2457,9 @@ export function buildSqliteEngineProfile(
           // the caller opened this transaction, its lifetime is not one
           // TypeGraph has audited, and it must not qualify for the
           // dialect-derivation fallback or the lazy schema-fence lease.
-          return bindTransactionBackend(externalTx, false);
+          // Each member holds its admission from its first statement to its
+          // last (`holdBindingMembers`).
+          return holdBindingMembers(bindTransactionBackend(externalTx, false));
         },
 
         ...(supportsSchemaWriteAdoption ?

@@ -45,11 +45,14 @@
  * refused: one issued while a unit is open runs inside its savepoint.
  */
 import { backendDerivationChain } from "../backend/derive-backend";
+// eslint-disable-next-line no-restricted-syntax -- decorates an adopted transaction backend's members with their in-flight hold; capabilities and session evidence are preserved
+import { deriveBackend } from "../backend/derive-backend";
 import {
   type NativeHandle,
   resolveBoundTransactionHandle,
 } from "../backend/native-transaction-handle";
 import { TransactionCallRefusedError } from "../errors";
+import { createDataKeyedBag } from "../utils/object";
 import {
   settleAll,
   type SettleBranch,
@@ -121,20 +124,22 @@ export type NativeTransactionStart =
  *    adoption and a Store call, read or unit are refused. Beside an engine
  *    read, an engine member other than a read, an engine unit, a
  *    schema-write adoption and a Store unit are. An engine member other than
- *    a read is also refused beside a running Store call or transaction
- *    backend statement there, since it may open a unit they would run
- *    inside. A Store unit is refused while another root call is running on
- *    the transaction.
+ *    a read and a schema-write adoption are also refused beside a running
+ *    Store call or transaction backend statement or member there, since the
+ *    member may open a unit they would run inside, and the adoption opens
+ *    its probe savepoint there, which would refuse their next statement
+ *    after their first applied. The one Store call beside it a schema-write
+ *    adoption is not refused by is the call running it as its own work
+ *    ({@link NativeTransactionState.schemaWriteAdoptingCalls}). A Store unit
+ *    is refused while another root call is running on the transaction.
  *
  * What a start cannot tell is which running call it belongs to, so these
  * are not checked: an engine unit against Store calls and transaction
  * backend statements at `at` (an engine member that opens one was refused at
  * its entry beside them, and an adoption's own hold or a transaction
- * backend's own member may be what opens it), a schema-write adoption
- * against them (a Store adoption's hold reaches it), and a transaction
- * backend's statement against an engine member in flight (a schema-write
- * adoption issues its own statements through one bound over the handle it
- * holds).
+ * backend's own member may be what opens it), and a transaction backend's
+ * statement against an engine member in flight (a schema-write adoption
+ * issues its own statements through one bound over the handle it holds).
  */
 export function nativeTransactionStartRefusal(
   state: NativeTransactionState,
@@ -175,16 +180,32 @@ export function nativeTransactionStartRefusal(
   const storeSiblings =
     calls.unitDepth === 0 &&
     calls.inFlight > (start.layer === "store" && start.rootInFlight ? 1 : 0);
+  const otherLayerBesideAdoption =
+    engineKind === "schema-write-adoption" &&
+    at !== undefined &&
+    (state.bindingStatementsInFlight.includes(at) ||
+      entriesAt(state.storeCallsInFlight, at) >
+        entriesAt(state.schemaWriteAdoptingCalls, at));
   return (
       siblingsInFlight(start, {
         engineCall,
         engineRead,
         otherLayer,
+        otherLayerBesideAdoption,
         storeSiblings,
       })
     ) ?
       new TransactionCallRefusedError("siblings-in-flight")
     : undefined;
+}
+
+/** How many entries of `inFlight` are `at`. */
+function entriesAt(inFlight: readonly object[], at: object): number {
+  let count = 0;
+  for (const entry of inFlight) {
+    if (entry === at) count += 1;
+  }
+  return count;
 }
 
 /** Rule 4 of {@link nativeTransactionStartRefusal}. */
@@ -194,10 +215,21 @@ function siblingsInFlight(
     engineCall: boolean;
     engineRead: boolean;
     otherLayer: boolean;
+    /**
+     * A Store call other than the one running the schema-write adoption
+     * that starts, or a transaction backend statement or member, at `at`.
+     */
+    otherLayerBesideAdoption: boolean;
     storeSiblings: boolean;
   }>,
 ): boolean {
-  const { engineCall, engineRead, otherLayer, storeSiblings } = running;
+  const {
+    engineCall,
+    engineRead,
+    otherLayer,
+    otherLayerBesideAdoption,
+    storeSiblings,
+  } = running;
   switch (start.layer) {
     case "binding": {
       return false;
@@ -216,7 +248,7 @@ function siblingsInFlight(
           return engineCall || engineRead || otherLayer;
         }
         case "schema-write-adoption": {
-          return engineCall || engineRead;
+          return engineCall || engineRead || otherLayerBesideAdoption;
         }
         case "unit": {
           return engineRead;
@@ -406,6 +438,93 @@ export function admitBindingStatement<T>(
   });
   if (refusal !== undefined) return Promise.reject(refusal);
   return inFlightAt(state.bindingStatementsInFlight, at, statement);
+}
+
+/**
+ * The function members of a transaction backend's nested operation ports,
+ * each of which issues statements as a member of the backend does.
+ */
+const BINDING_MEMBER_PORTS: ReadonlySet<PropertyKey> = new Set([
+  "commands",
+  "catalog",
+  "lineage",
+  "recordedTime",
+]);
+
+/**
+ * Holds `run`, one member of the transaction backend `backend`, as running
+ * at the caller's handle `backend` is bound over from its call until what it
+ * returns settles (at once, when it returns no promise or throws): a member
+ * that issues several statements holds its admission from its first to its
+ * last, so a start refused beside a running statement
+ * ({@link nativeTransactionStartRefusal}) is refused between two of them too.
+ * Each statement is still admitted on its own ({@link admitBindingStatement}).
+ */
+function holdBindingMember(backend: object, run: () => unknown): unknown {
+  const at = resolveBoundTransactionHandle(backend);
+  if (at === undefined) return run();
+  const inFlight =
+    resolveNativeTransactionState(backend).bindingStatementsInFlight;
+  inFlight.push(at);
+  const release = (): void => {
+    inFlight.splice(inFlight.lastIndexOf(at), 1);
+  };
+  let returned: unknown;
+  try {
+    returned = run();
+  } catch (error) {
+    release();
+    throw error;
+  }
+  if (!(returned instanceof Promise)) {
+    release();
+    return returned;
+  }
+  return returned.finally(release);
+}
+
+/** `port`, a nested operation port of `backend`, with its members held. */
+function holdBindingPort(backend: object, port: object): object {
+  const members = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
+  for (const key of Reflect.ownKeys(port)) {
+    const value: unknown = Reflect.get(port, key, port);
+    members[key] =
+      typeof value === "function" ?
+        (...args: readonly unknown[]) =>
+          holdBindingMember(backend, () => Reflect.apply(value, port, args))
+      : value;
+  }
+  return members;
+}
+
+/**
+ * `backend`, the transaction backend a backend's `adoptTransaction` returned
+ * over a caller's transaction handle, derived so each of its members, and
+ * each member of its nested operation ports, is held as running at that
+ * handle from its call until it settles ({@link holdBindingMember}): a batch
+ * insert between two of its chunks is still running, so a schema-write
+ * adoption that would open its probe savepoint there is refused rather than
+ * refusing the batch's next chunk after the first applied. Every bundled
+ * adapter's `adoptTransaction` returns its backend through here.
+ */
+export function holdBindingMembers<Backend extends object>(
+  backend: Backend,
+): Backend {
+  const overlay = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
+  for (const key of Reflect.ownKeys(backend)) {
+    const value: unknown = Reflect.get(backend, key, backend);
+    if (typeof value === "function") {
+      overlay[key] = (...args: readonly unknown[]) =>
+        holdBindingMember(backend, () => Reflect.apply(value, backend, args));
+    } else if (
+      BINDING_MEMBER_PORTS.has(key) &&
+      typeof value === "object" &&
+      value !== null
+    ) {
+      overlay[key] = holdBindingPort(backend, value);
+    }
+  }
+  return deriveBackend(backend, overlay as Backend);
 }
 
 /**

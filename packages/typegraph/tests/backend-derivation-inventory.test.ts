@@ -83,6 +83,12 @@ type InventoryEntry = Readonly<{
 
 const INVENTORY: readonly InventoryEntry[] = [
   {
+    file: "store/root-savepoint-units.ts",
+    line: "return deriveBackend(backend, overlay as Backend);",
+    reason:
+      "The transaction backend an adapter's adoptTransaction returns, with each member held as running at its bound handle from its call until it settles; deriving keeps its session, resource and native-transaction records.",
+  },
+  {
     file: "store/execution-lifetime.ts",
     line: "return deriveBackend(sourceBackend, guardedMembers as T);",
     reason:

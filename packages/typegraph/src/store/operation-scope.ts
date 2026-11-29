@@ -603,6 +603,31 @@ export function enterCall<Entry extends OperationEntry>(entry: Entry): Entry {
   return entry;
 }
 
+/**
+ * Marks the root call `entry` counts ({@link enterCall}) as running a
+ * schema-write adoption of its native transaction as its own work
+ * (`store.withEvolvedTransaction()`), until the returned release is called
+ * once the adoption settles (`NativeTransactionState.schemaWriteAdoptingCalls`):
+ * the adoption is refused beside every other Store call running at the handle
+ * the call's session is bound over (`nativeTransactionStartRefusal`), not
+ * beside the call that encloses it. Mark before the adoption is called.
+ */
+export function markOwnSchemaWriteAdoption(entry: Operation): () => void {
+  const session = entry[OPERATION_SESSION];
+  const at = session.boundHandle;
+  if (at === undefined) return noRelease;
+  const adopting = session.native.schemaWriteAdoptingCalls;
+  adopting.push(at);
+  return () => {
+    adopting.splice(adopting.lastIndexOf(at), 1);
+  };
+}
+
+/** The release of a mark that marked nothing. */
+function noRelease(): void {
+  // Nothing was marked.
+}
+
 /** Releases a call {@link enterCall} counted as running; idempotent. */
 export function exitCall(entry: OperationEntry): void {
   if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {

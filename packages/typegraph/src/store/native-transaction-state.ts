@@ -131,10 +131,19 @@ export type NativeTransactionState = Readonly<{
    */
   storeCallsInFlight: object[];
   /**
+   * The handles of {@link storeCallsInFlight} entries whose root call is
+   * running a schema-write adoption as its own work
+   * (`store.withEvolvedTransaction()`), one entry per such adoption, until it
+   * settles: the one Store call beside it the adoption does not refuse.
+   * Written only by `operation-scope.ts`.
+   */
+  schemaWriteAdoptingCalls: object[];
+  /**
    * The handles transaction backends of this transaction are bound over (an
    * adopted one, or one an engine opened), one entry per statement such a
-   * backend has submitted and not yet settled. Written only by
-   * `root-savepoint-units.ts`.
+   * backend has submitted and not yet settled, and one per member of an
+   * adopted one from its call until it settles, from its first statement to
+   * its last. Written only by `root-savepoint-units.ts`.
    */
   bindingStatementsInFlight: object[];
   /**
@@ -159,6 +168,7 @@ function createNativeTransactionState(): NativeTransactionState {
     engineReadsInFlight: [],
     engineCallsInFlight: [],
     storeCallsInFlight: [],
+    schemaWriteAdoptingCalls: [],
     bindingStatementsInFlight: [],
     doom: { failure: undefined },
   };
