@@ -3287,6 +3287,109 @@ export function registerTransactionSessionHazardTests(
             });
           }
         }
+        // A doom belongs to the transaction it was raised in, not to the
+        // connection that identifies it: once the caller rolls the doomed
+        // transaction back, a later transaction on the connection adopts,
+        // writes and commits normally.
+        it("after a doomed transaction is rolled back, a later transaction on the connection adopts, writes and commits normally", async () => {
+          const graph = buildGraph();
+          const root = context.getBackend();
+          let armed = false;
+          const gated = gatedBackend(root, {
+            adoptions: true,
+            after: {
+              // The adapter reports the unit's savepoint rollback as failed.
+              executeStatement: (_args, index) => {
+                const call = requireDefined(gated.trace[index]);
+                if (
+                  !armed ||
+                  !call.rendered.includes("ROLLBACK TO SAVEPOINT")
+                ) {
+                  return;
+                }
+                armed = false;
+                throw new Error("the adapter failed the savepoint rollback");
+              },
+            },
+          });
+          const [store] = await createAdapterStoreWithSchema(
+            graph,
+            gated.backend as AdapterBackend<unknown>,
+            { history: true },
+          );
+          await store.nodes.HzItem.create({ label: "s1" }, { id: "s1" });
+          const connectionDb = await root.transactionWithNative(
+            (_target, native) => Promise.resolve(native),
+          );
+          const statements = savepointStatements(root);
+
+          await runCallerStatement(connectionDb, "BEGIN");
+          let failure: unknown;
+          let laterCall: unknown = "never started";
+          // How a call on the doomed transaction ended.
+          const doomOf = (error: unknown): unknown =>
+            error instanceof TransactionDoomedError && error.cause === failure ?
+              "TransactionDoomedError(the unit's recovery failure)"
+            : typedErrorOf(error);
+          const doomed = await store
+            .withRecordedTransaction(connectionDb, async (tx) => {
+              armed = true;
+              failure = await runRecordedTransactionSavepoint(
+                ...savepointUnitEntry(tx),
+                statements,
+                "hazard_doomed_connection",
+                () => {
+                  throw new Error("the unit fails");
+                },
+              ).then(
+                () => "recovered",
+                (error: unknown) => error,
+              );
+              laterCall = await tx.nodes.HzItem.create(
+                { label: "after" },
+                { id: "after" },
+              ).then(
+                () => "ran",
+                (error: unknown) => doomOf(error),
+              );
+            })
+            .then(
+              () => "fulfilled",
+              (error: unknown) => doomOf(error),
+            );
+          // The owner rolls the doomed transaction back.
+          await runCallerStatement(connectionDb, "ROLLBACK");
+
+          await runCallerStatement(connectionDb, "BEGIN");
+          const laterOutcome = await store
+            .withRecordedTransaction(connectionDb, async (tx) => {
+              await tx.nodes.HzItem.create({ label: "later" }, { id: "later" });
+              await tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]);
+            })
+            .then(
+              ({ receipt }) => ({ receiptTotal: receipt.writes.total }),
+              (error: unknown) => typedErrorOf(error),
+            );
+          await runCallerStatement(connectionDb, "COMMIT");
+
+          expect({
+            failure: failure instanceof SavepointRecoveryFailure,
+            laterCall,
+            doomed,
+            laterOutcome,
+            live: await ids(() => store.nodes.HzItem.find()),
+            recorded: await countRows(root, "recordedNodes", graph.id),
+          }).toEqual({
+            failure: true,
+            laterCall: "TransactionDoomedError(the unit's recovery failure)",
+            doomed: "TransactionDoomedError(the unit's recovery failure)",
+            laterOutcome: { receiptTotal: 2 },
+            live: ["later"],
+            // One more history row than before the later transaction: the
+            // doomed one committed none.
+            recorded: 2,
+          });
+        });
       },
     );
 

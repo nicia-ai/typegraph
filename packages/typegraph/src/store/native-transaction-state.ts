@@ -50,7 +50,10 @@
  * TypeGraph.
  */
 import { backendDerivationRoot } from "../backend/derive-backend";
-import { resolveNativeTransactionHandle } from "../backend/native-transaction-handle";
+import {
+  isConnectionTransactionIdentity,
+  resolveNativeTransactionHandle,
+} from "../backend/native-transaction-handle";
 import { TransactionDoomedError } from "../errors";
 import {
   createSavepointRegistry,
@@ -167,11 +170,25 @@ const nativeTransactionStates = new WeakMap<object, NativeTransactionState>();
 export function resolveNativeTransactionState(
   transaction: object,
 ): NativeTransactionState {
-  const key =
-    resolveNativeTransactionHandle(transaction) ??
-    backendDerivationRoot(transaction);
+  const nativeTransaction = resolveNativeTransactionHandle(transaction);
+  const key = nativeTransaction ?? backendDerivationRoot(transaction);
+  // A detected connection or a binding's derivation root outlives each
+  // transaction run on it, and nothing reports which transaction a new
+  // session joins. A doom belongs to the transaction it was raised in: the
+  // sessions holding that state stay refused, and a new session gets a state
+  // of its own, so the next transaction on the connection is not refused for
+  // the last one's failure. A new adoption inside the doomed transaction is
+  // therefore not refused either; its owner still must roll it back.
+  const outlivesTransaction =
+    nativeTransaction === undefined ||
+    isConnectionTransactionIdentity(nativeTransaction);
   const existing = nativeTransactionStates.get(key);
-  if (existing !== undefined) return existing;
+  if (
+    existing !== undefined &&
+    !(outlivesTransaction && existing.doom.failure !== undefined)
+  ) {
+    return existing;
+  }
   const created = createNativeTransactionState();
   nativeTransactionStates.set(key, created);
   return created;

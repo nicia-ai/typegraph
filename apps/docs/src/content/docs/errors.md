@@ -2568,9 +2568,11 @@ Nothing TypeGraph wrote on the transaction may then commit. Once a transaction i
   live rows without the history that records them.
 
 Sessions of one native transaction share this state where the engine can prove they run on the same
-transaction. A caller-opened transaction on a connection-level handle that records no transaction
-(better-sqlite3's database object or a Drizzle transaction object over it) gives each adoption a state
-of its own, so a new adoption there is not refused. Rolling back is the owner's job either way.
+transaction. A transaction you begin yourself on a better-sqlite3 connection is identified by the
+connection, which outlives it: every context adopted before the doom is refused, but a context adopted
+after it gets state of its own, so the next transaction on the connection is not refused for this one's
+failure, and neither is a new adoption inside the doomed transaction. Rolling back is the owner's job
+either way.
 
 ```typescript
 try {

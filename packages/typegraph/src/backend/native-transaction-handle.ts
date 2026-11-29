@@ -257,13 +257,28 @@ export function recordNativeTransactionHandle(
 function identifyUnprovenConnectionHandle(
   handle: NativeHandle,
 ): object | undefined {
-  return (
-      handle.kind === "connection" &&
-        handle.detected &&
-        handle.isTransactionOpen?.() === true
-    ) ?
-      handle.connection
-    : undefined;
+  if (
+    handle.kind !== "connection" ||
+    !handle.detected ||
+    handle.isTransactionOpen?.() !== true
+  ) {
+    return undefined;
+  }
+  CONNECTION_IDENTITIES.add(handle.connection);
+  return handle.connection;
+}
+
+/** The detected connections proof 5 has identified a transaction by. */
+const CONNECTION_IDENTITIES = new WeakSet<object>();
+
+/**
+ * Whether `identity`, an identity {@link resolveNativeTransactionHandle}
+ * returned, is a connection (proof 5) rather than the engine's identity of
+ * one transaction: it outlives the transaction it identifies, so one
+ * transaction after another on that connection resolves it.
+ */
+export function isConnectionTransactionIdentity(identity: object): boolean {
+  return CONNECTION_IDENTITIES.has(identity);
 }
 
 /**
