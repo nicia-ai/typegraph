@@ -98,7 +98,7 @@ import {
   type CompiledRowsSql,
 } from "../../query/sql-intent";
 import {
-  admitRootCall,
+  admitRootSchemaWriteAdoption,
   rootStatementRefusal,
   runRootSavepointUnit,
 } from "../../store/root-savepoint-units";
@@ -2913,7 +2913,8 @@ function buildPostgresEngineProfileInternal(
 
                 // From the liveness probe until the active schema is read under
                 // the fence, the adoption is one call of the caller's
-                // transaction (`admitRootCall`): a unit another backend over
+                // transaction (`admitRootSchemaWriteAdoption`, refused as an
+                // adoption, as every adoption is): a unit another backend over
                 // the same handle tried to open in between would hold the fence
                 // inside its savepoint, and its rollback would release the fence
                 // under the privileged backend this returns. The probe is this
@@ -2922,7 +2923,7 @@ function buildPostgresEngineProfileInternal(
                   externalTx,
                   serializedResource,
                 );
-                return admitRootCall(adoptedHandle, async () => {
+                return admitRootSchemaWriteAdoption(adoptedHandle, async () => {
                   // SAVEPOINT refuses outside an explicit transaction. Release it
                   // immediately: this proves the literal pinned session is active,
                   // without opening another transaction or changing application data.

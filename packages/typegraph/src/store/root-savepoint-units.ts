@@ -155,6 +155,28 @@ export function admitRootCall<T>(
 }
 
 /**
+ * Runs `adopt`, a schema-write adoption of `handle` by a backend that is
+ * not built over it (a pooled root), as one call of the handle's native
+ * transaction from its liveness probe until it has read the active schema
+ * under its fence: refused, before `adopt` runs, as
+ * {@link checkRootSchemaWriteAdoption} refuses it, then in flight on the
+ * handle until its promise settles, as {@link admitRootCall} holds a member.
+ */
+export function admitRootSchemaWriteAdoption<T>(
+  handle: NativeHandle,
+  adopt: () => Promise<T>,
+): Promise<T> {
+  const state = resolveNativeTransactionStateOfHandle(handle);
+  const refusal = engineSavepointRefusal(
+    state,
+    handle.handle,
+    "schema-write-adoption",
+  );
+  if (refusal !== undefined) return Promise.reject(refusal);
+  return inFlightOn(state.engineCallsInFlight, handle, adopt);
+}
+
+/**
  * Runs `adopt`, a schema-write adoption of `handle`, after the check
  * {@link admitRootCall} makes for a member, without holding the handle: the
  * adoption holds the handle it adopts itself, over exactly the statements

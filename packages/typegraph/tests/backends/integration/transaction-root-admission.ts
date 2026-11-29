@@ -1744,6 +1744,57 @@ export function registerTransactionRootAdmissionTests(
         }
       });
 
+      // The same overlap gives one reason whichever backend's
+      // schema-write adoption is called: the pooled root's, which holds the
+      // handle itself, or the caller-transaction backend's admitted member.
+      it.runIf(POSTGRES_DRIVERS.has(context.driver))(
+        "refuses a schema-write adoption inside a unit of a backend on the same handle as an adoption, whichever backend adopts",
+        async () => {
+          const lane = await openLane();
+          try {
+            const observed: Record<string, unknown> = {};
+            await lane.root.transactionWithNative(async (_target, native) => {
+              const overCaller = overCallerTransaction(native);
+              const adopters = {
+                pooledRoot: lane.root,
+                callerTransaction: overCaller,
+              };
+              await refusalOf(
+                createAdapterStore(lane.graph, overCaller).transaction(
+                  async () => {
+                    for (const [name, adopter] of Object.entries(adopters)) {
+                      const mark = lane.connection.statements().length;
+                      const adopted = await refusalOf(
+                        requireDefined(adopter.adoptSchemaWriteTransaction)(
+                          native,
+                          lane.graph.id,
+                          { waitBudgetMs: 5000 },
+                        ),
+                      );
+                      observed[name] = {
+                        adopted,
+                        statements: lane.connection.statements().length - mark,
+                      };
+                    }
+                    throw new Error("the other call's unit rolls back");
+                  },
+                ),
+              );
+            });
+            const refused = {
+              adopted: ADOPTED_UNDER_SAVEPOINT_REFUSAL,
+              statements: 0,
+            };
+            expect(observed).toEqual({
+              pooledRoot: refused,
+              callerTransaction: refused,
+            });
+          } finally {
+            await lane.connection.close();
+          }
+        },
+      );
+
       // Schema-write adoption probes the caller's transaction with a
       // savepoint it releases, then takes the schema fence and reads the
       // active version. A unit another backend on the same handle opened in
