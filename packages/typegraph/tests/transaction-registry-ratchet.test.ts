@@ -126,6 +126,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     reason:
       "One identity token per Store runtime, so the owner maps compare tokens rather than hold a runtime whose members demand an operation.",
   },
+  "store/runtime-port.ts#ownStoreRuntimes": {
+    keyedBy: "other",
+    reason:
+      "The runtime ports this copy's Store constructor built, so a caller can tell a Store another copy of TypeGraph built (which reads that copy's private option keys) from one of its own.",
+  },
   "store/runtime-port.ts#evolvedTransactionStores": {
     keyedBy: "callback-context",
     reason: "The evolved callback's temporary view: per binding/view.",
