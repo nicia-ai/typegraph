@@ -875,6 +875,46 @@ collides with the other:
 
 ### Re-keying claims after an upgrade
 
+The upgrade procedure is offline: no writer runs from its first step to its
+last.
+
+1. Stop every writer of the graph.
+2. Through a Store from `createStoreWithSchema()`, run
+   `store.auditConstraintFences()`.
+3. Examine `violations`, and `unaudited`: every constraint listed there was
+   not judged at all, so an empty `violations` says nothing about it.
+4. Run a dry repair, `store.repairUniquenessClaims()`, and examine its
+   `duplicates`, `blocked` (each with its `reason`), `unowned` and
+   `attestationRequired`.
+5. Resolve or accept each entry: hard-delete one holder of each duplicate,
+   decide each blocked and unowned claim, check each unaudited constraint by
+   hand (the manual re-keying is described
+   [above](#uniqueness-claims-keyed-in-another-form)),
+   and for each constraint in `attestationRequired` either establish that
+   this Store's declaration wrote its data and pass it in
+   `attestDeclarationWrote`, or leave it blocked.
+6. Apply: `store.repairUniquenessClaims({ dryRun: false, … })`.
+7. Run `store.auditConstraintFences()` again and confirm that what remains
+   is what step 5 accepted.
+8. Only then start the writers.
+
+`verifyConstraintFences()` returns only `violations`. An empty list there
+does not cover a constraint the audit left unaudited, nor a mismatched
+declaration that judged nothing, so do not read it as "clean" during an
+upgrade; read `auditConstraintFences()` instead.
+
+These shapes are always unaudited, so no step above judges them (the full
+list is [below](#what-the-audit-does-not-judge)):
+
+- a kind whose object schema carries any check (`.refine()`,
+  `.superRefine()`, `.check()`, `.overwrite()`);
+- a field with a `.default()` at any depth;
+- a field carrying, at any depth or on any wrapper, a check not proven to
+  return the value it was handed: `.refine()`, `.superRefine()`,
+  `.check(fn)`, and every overwrite (`.trim()`, `.toLowerCase()`,
+  `.normalize()`, `.overwrite()`), the URL format included;
+- an object-valued key.
+
 `store.verifyConstraintFences()` derives each holder's key again from the row
 it stores and compares it with the claims the holder holds. It reports three
 things for every unique constraint whose keys it can judge (see below):
@@ -919,7 +959,18 @@ for (const duplicate of plan.duplicates) {
   // hard-deleting the other, then run the repair again.
   console.warn(duplicate.target.constraintName, duplicate.owners);
 }
-const applied = await store.repairUniquenessClaims({ dryRun: false });
+for (const needed of plan.attestationRequired) {
+  // Nothing persisted ties this constraint's data to this Store's
+  // declaration (needed.reason). Its findings are blocked as
+  // "declarationUnattested" unless you state the declaration wrote it.
+  console.warn(needed.kind, needed.constraintName, needed.reason);
+}
+const applied = await store.repairUniquenessClaims({
+  dryRun: false,
+  // Only constraints whose data you know this Store's declaration wrote.
+  attestDeclarationWrote: [{ kind: "Event", constraintName: "Event_at" }],
+});
+// applied.attestedByOperator: constraints written on your statement alone
 // applied.repaired: the claims written
 // applied.blocked: findings left unchanged, each with its reason
 // applied.unowned: live claims whose holder row is gone, left in place
@@ -980,12 +1031,19 @@ listed in `blocked` with a `reason`:
   surrogate). The claim column stores such a key with U+FFFD in its place,
   so a written claim would never match the key derived again, and every run
   would report it repaired.
+- `declarationUnattested`: the finding is otherwise repairable, but nothing
+  persisted establishes that this Store's declaration of the constraint is
+  the one that wrote its data, and the call did not state that it is (see
+  [below](#a-field-the-persisted-schema-does-not-describe)). The constraint
+  is listed in `attestationRequired` with its reason.
 
 Some claims are reported and not repaired:
 
 - **Claims whose holder row is gone** are listed in `unowned` and left live: no
   lock excludes a create that reuses the id while the repair runs, and a
   release would drop that create's claim.
+<a id="what-the-audit-does-not-judge"></a>
+
 - **Constraints the audit cannot judge** are listed in `unaudited`, and
   `verifyConstraintFences()` reports nothing for them. The audit judges a
   field only when every value it holds is proven to key a created value and
@@ -995,17 +1053,32 @@ Some claims are reported and not repaired:
   `.prefault()`, and unions of these except a date beside a string. It
   judges a constraint only when every field it reads passes, the field its
   `where` clause tests included (that field decides whether a claim is owed
-  at all), and when the kind's object schema carries no check. Unaudited are:
+  at all), when no schema node it walks carries a check that is not proven
+  to return the value it was handed, and when the kind's object schema
+  carries no such check. The checks proven not to rewrite, each because Zod's
+  check function only reads the value and records an issue, are the bounds
+  (`.min()`, `.max()`, `.gt()`, `.lt()`, `.positive()`, `.multipleOf()`),
+  the number and bigint formats (`.int()`, `z.int32()`), length and size
+  (`.length()`, `.min()` / `.max()` on a string or array), MIME type,
+  `z.describe()` / `z.meta()`, and every built-in string format except
+  `z.url()` (`.email()`, `.uuid()`, `.regex()`, `.startsWith()`,
+  `.lowercase()`, …, which test the string they are handed, a primitive no
+  check can change). Unaudited are:
   - a `.default()` at any depth, whether it states a value or calls a
     factory. Zod holds both behind one getter that calls the factory, so
     the two cannot be told apart without running user code, and one call of
     a factory says nothing about another: a nullable number's factory can
     return `Infinity` at a create (keyed as such, stored by JSON as `null`)
-    and `0` when the audit runs. The audit's judgement reads no default. A
-    managed Store that checks its declaration against the persisted schema
-    still hashes its schema, and that serialization evaluates a default as
-    persisting the schema does. A `.prefault()` parses its value through
-    the inner schema and is judged;
+    and `0` when the audit runs. The audit's judgement reads no default.
+    The hash cannot be computed without evaluating defaults, because the
+    serialized schema records each default's value. A Store from
+    `createStoreWithSchema()` checks its declaration against the persisted
+    schema by that hash; construction hashes the graph under another cache
+    slot, so the first audit or repair of a graph object in a process runs
+    each default factory once more for every kind declaring it, and later
+    audits of the same graph object run none. A raw `createStore()` over a
+    graph with no persisted schema hashes nothing. A `.prefault()` parses its
+    value through the inner schema and is judged;
   - every constraint of a kind whose object schema carries an `.overwrite()`,
     a `.refine()`, a `.superRefine()` or a `.check()`: each can rewrite the
     parsed values (an overwrite returns new ones, a refinement is handed the
@@ -1016,8 +1089,16 @@ Some claims are reported and not repaired:
     `.meta()`, `.strict()`, `.loose()` and `.catchall()` add no check
     and stay judged, and a `.transform()` or `z.preprocess()` on the object
     is refused by `defineNode`;
-  - a number with an `.overwrite()` (which can return a non-finite number),
-    and a wrapper carrying an `.overwrite()`;
+  - a field whose schema, or any wrapper, union branch or array element of
+    it, carries a check not proven above: a `.refine()`, `.superRefine()` or
+    `.check(fn)` (each is handed the value and can mutate it or replace it
+    through its context's `value`: a nullable number's `.check()` turning
+    `0` into `Infinity` makes a create read a `where` gate as set while JSON
+    stores `null`), every overwrite (`.trim()`, `.toLowerCase()`,
+    `.normalize()`, `.overwrite()`, whatever type it returns), a `z.url()`
+    (its check replaces the text with its trimmed or normalized form), a
+    `z.stringFormat()` of a format name Zod does not build, and a
+    `z.property()` check;
   - every object (its key follows the declared order of its fields, which
     the persisted schema hash does not record, so two Stores sharing one
     schema can key one object two ways);
@@ -1028,25 +1109,40 @@ Some claims are reported and not repaired:
 - **Every constraint is unaudited on a backend that declares no
   `tableNames`**, because the claim relation is read by the name the backend
   declares and such a backend may store claims in another layout.
-- **A field the persisted schema does not describe is judged by this Store's
-  declaration alone.** A kind with any field JSON Schema cannot express (a
-  `z.date()`, a `z.bigint()`, a `z.custom()`, a `.transform()`) persists as
-  one placeholder, so its schema hash does not record any field's type.
+<a id="a-field-the-persisted-schema-does-not-describe"></a>
+
+- **A constraint the persisted schema does not tie to one declaration is
+  repaired only on the operator's statement.** A kind with any field JSON
+  Schema cannot express (a `z.date()`, a `z.bigint()`, a `z.custom()`, a
+  `.transform()`) persists as one placeholder, so its schema hash records
+  no field's type (`reason: "persistedSchemaUndescribed"`), and a graph with
+  no persisted schema records none at all (`reason: "noPersistedSchema"`).
   Two Stores can then share one active schema over one graph while one
   declares a unique field `z.string()` and the other `z.date()`. Where a
   live claim contradicts this Store's declaration (a date's quoted key under
   a string declaration) the holder is blocked as `unproven`, as above. The
   reverse cannot be seen: a string declaration's claim of ISO text is
   byte-identical to the unquoted claim an earlier release took for a date,
-  and the stored rows are identical too. An applying run through the
-  `z.date()` Store over data the `z.string()` Store wrote therefore gives
-  each live string holder of ISO text a second live claim, the text wrapped
-  in literal quote characters, and each soft-deleted one a released claim of
-  the same form. After it, the string Store's create of that quoted text
-  (for example `"2024-03-04T05:06:07.000Z"` with its quote characters) is
-  refused with `UniquenessError`, although it is admitted without the
-  repair. Run the repair only from the Store whose declaration wrote the
-  data.
+  and the stored rows are identical too. So every finding of such a
+  constraint is blocked as `declarationUnattested`, and the constraint is
+  listed in `attestationRequired`, unless the call names it in
+  `attestDeclarationWrote`: the operator's statement that this Store's
+  declaration wrote the constraint's data. With the statement the repair
+  writes as for any other constraint and lists it in `attestedByOperator`,
+  because those claims rest on the statement, not on proof. A false
+  statement is the operator's: an applying run through the `z.date()`
+  Store over data the `z.string()` Store wrote gives each live string holder
+  of ISO text a second live claim, the text wrapped in literal quote
+  characters, and each soft-deleted one a released claim of the same form,
+  and the string Store's create of that quoted text (for example
+  `"2024-03-04T05:06:07.000Z"` with its quote characters) is then refused
+  with `UniquenessError`, although it is admitted without the repair. A
+  statement naming a constraint the graph does not declare is refused with
+  `ConfigurationError` (`UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNKNOWN`), and
+  one naming a constraint that needs none (the persisted schema describes
+  its kind, the audit does not judge it, or the Store is not bound to the
+  persisted schema) with `UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNNEEDED`,
+  both before anything is read or written.
 - **Nothing is judged through a Store not bound to the persisted schema.**
   The repair plans from the persisted active schema's declarations. A raw
   `createStore()` over a graph with a persisted schema, a Store a later
@@ -1054,15 +1150,13 @@ Some claims are reported and not repaired:
   reports `declaration: { status: "mismatch" }`, and an applying run through
   it is refused with `ConfigurationError`
   (`UNIQUENESS_CLAIM_REPAIR_DECLARATION_MISMATCH`) before it writes. A graph
-  with no persisted schema reports `unpersisted` and is repaired from the
-  Store's own declarations.
+  with no persisted schema reports `unpersisted` and is judged by the
+  Store's own declarations, which it repairs only on the operator's
+  statement (above).
 
-To establish uniqueness before writes resume after an upgrade, stop the
-graph's writers and run `repairUniquenessClaims({ dryRun: false })` through
-a Store from `createStoreWithSchema()`. Resolve each duplicate and blocked
-entry it reports and run it again, until a run reports no `duplicates` and an
-empty `repaired`. Check that `verifyConstraintFences()` reports no
-uniqueness family, and then start the writers.
+Follow the procedure [at the top of this section](#re-keying-claims-after-an-upgrade)
+to establish uniqueness before writes resume: the repair is meant to run with
+every writer stopped.
 
 The repair assumes no concurrent writers, and its result says so
 (`assumedNoConcurrentWriters: true`). Where writers do run, an applying run

@@ -10,7 +10,12 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { createStore, defineGraph, defineNode } from "../src";
+import {
+  createStore,
+  createStoreWithSchema,
+  defineGraph,
+  defineNode,
+} from "../src";
 import { createTestBackend } from "./test-utils";
 
 function tagConstraints(kind: string) {
@@ -88,5 +93,29 @@ describe("uniqueness claim audit default reads", () => {
         { kind: "Right", constraintName: "Right_tag_other" },
       ],
     });
+  });
+
+  // The judgement reads no default, but a managed Store checks its
+  // declaration against the persisted schema by hashing its graph, and that
+  // serialization (the one persisting a schema runs) evaluates every default.
+  // Construction hashes the graph under another cache slot, so the first
+  // audit of a graph object runs each factory once more per kind serializing
+  // it (here two kinds share one default), and none after it.
+  it("runs each default factory once per declaring kind, through the schema hash, on a managed Store's first audit, and never again", async () => {
+    const { graph, reads } = buildCountedGraph();
+    const [store] = await createStoreWithSchema(graph, createTestBackend());
+    const counted = async (run: () => Promise<unknown>): Promise<number> => {
+      reads.count = 0;
+      await run();
+      return reads.count;
+    };
+    expect({
+      firstAudit: await counted(() => store.auditConstraintFences()),
+      audit: await counted(() => store.auditConstraintFences()),
+      dryRun: await counted(() => store.repairUniquenessClaims()),
+      apply: await counted(() =>
+        store.repairUniquenessClaims({ dryRun: false }),
+      ),
+    }).toEqual({ firstAudit: 2, audit: 0, dryRun: 0, apply: 0 });
   });
 });
