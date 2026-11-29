@@ -1236,6 +1236,8 @@ describe("Store with PostgreSQL Backend", () => {
           (tx) =>
             fn(
               deriveBackend(tx, {
+                // Restated: the counted batch forwards its entries unchanged.
+                capabilities: tx.capabilities,
                 async getNodes(graphId, kind, ids) {
                   const rows = await requireDefined(tx.getNodes)(
                     graphId,

@@ -192,6 +192,8 @@ function backendRefusingGatedRowWrite(
         let armed = true;
         return run(
           deriveBackend(target, {
+            // Restated: the wrapper forwards the read-row precondition.
+            capabilities: target.capabilities,
             updateNode: async (params) => {
               if (armed && params.id === nodeId) {
                 armed = false;

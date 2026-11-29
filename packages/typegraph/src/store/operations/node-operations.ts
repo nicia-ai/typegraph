@@ -1468,7 +1468,10 @@ export function createNodeBatchValidationSeams(
    * collides at flush. This re-reads the row from the real target and moves
    * the caches from what was read to what it holds now, by the same owner a
    * landed update uses ({@link registerAppliedNodeUpdate}); a row that is gone
-   * or tombstoned holds no claim.
+   * or tombstoned holds no claim. The keys the row was read holding are then
+   * dropped from the cache, so their next probe reads the target: the same
+   * session that moved the row may have given such a key to another node,
+   * whose claim the release by owner does not mask.
    */
   async function reconcileRefusedNodeUpdate(
     kind: string,
@@ -1485,6 +1488,34 @@ export function createNodeBatchValidationSeams(
       isLiveNodeRowPresent(current) ? rowPropsToObject(current.props) : {},
       constraints,
     );
+    const constraintsByName = new Map(
+      constraints.map((constraint) => [constraint.name, constraint] as const),
+    );
+    for (const entry of nodeClaimEntries(
+      registry,
+      kind,
+      id,
+      readProps,
+      constraints,
+      "update",
+    )) {
+      const constraint = constraintsByName.get(entry.constraintName);
+      if (constraint === undefined) continue;
+      for (const kindToCheck of uniquenessProbeKinds(
+        kind,
+        constraint.scope,
+        registry,
+      )) {
+        uniqueCache.delete(
+          buildUniqueCacheKey(
+            graphId,
+            kindToCheck,
+            entry.constraintName,
+            entry.key,
+          ),
+        );
+      }
+    }
   }
 
   // Seed functions let batch preparation prime the caches from one
@@ -2120,9 +2151,17 @@ async function prepareNodeUpdate<G extends GraphDef>(
       resurrectionInstant === undefined ? existing.deleted_at : undefined,
   };
 
-  // A resurrecting upsert (clearDeleted) may target a tombstoned row; a plain
-  // update must prove the row live — see NodeUpdateTarget.
-  if (options?.clearDeleted) {
+  // A resurrecting upsert (clearDeleted) whose read found a tombstone takes the
+  // resurrecting leg. One whose read found the row LIVE (a peer resurrected it
+  // between the collection's probe and here) is an in-place update: its claim
+  // transition was planned for a live row, so the write must land only on a
+  // live row. The resurrecting leg's `deleted_at IS NOT NULL` would match a
+  // row the peer soft-deleted again before the UPDATE — a soft delete keeps
+  // the version and props and releases the claims — and bring it back holding
+  // a unique value no claim reserves. The in-place leg's `deleted_at IS NULL`
+  // misses it instead, and the recovery re-reads the tombstone and resurrects
+  // from it.
+  if (options?.clearDeleted === true && resurrectionInstant !== undefined) {
     // Keyed on the SAME condition the verdict was, because only that condition
     // produces a verdict to state. With `resurrectionInstant` defined this is
     // the DECISION, never an absence: omitting the key would let
@@ -2131,26 +2170,13 @@ async function prepareNodeUpdate<G extends GraphDef>(
     // do — the #413 hazard, one layer out. `null` is how `UpdateNodeParams`
     // spells "store no lower bound", which is what this decision resolves to for
     // a resurrection that ends at or before the instant it judged.
-    //
-    // With it UNDEFINED this read found the row live — a peer resurrected it
-    // between the collection's probe and here — so the verdict judged the row's
-    // stored bound and stamped nothing. There is no decision to state, and
-    // stating one anyway would write away a `validFrom` the guard just ACCEPTED
-    // as equal to that stored bound. The statement usually matches no row
-    // (`deleted_at IS NOT NULL`) and the recovery below re-reads, but a peer that
-    // re-tombstones before the UPDATE makes it match, so this leg carries the
-    // stated bound exactly as the in-place leg does.
-    const resurrectionLowerBound =
-      resurrectionInstant === undefined ?
-        validFrom !== undefined && { validFrom }
-        // eslint-disable-next-line unicorn/no-null -- `validFrom: null` means "store NULL"; omitting the key means "decide for me", and this path has already decided. See UpdateNodeParams.validFrom.
-      : { validFrom: resurrectionBound ?? null };
     return {
       work: {
         ...shared,
         existing,
         clearDeleted: true,
-        ...resurrectionLowerBound,
+        // eslint-disable-next-line unicorn/no-null -- `validFrom: null` means "store NULL"; omitting the key means "decide for me", and this path has already decided. See UpdateNodeParams.validFrom.
+        validFrom: resurrectionBound ?? null,
       },
       fences,
       claimTransition,
@@ -6063,6 +6089,12 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
     async (session, target, _overlaidSession, lock) => {
       const preparedCreates = await prepareBatchCreates(ctx, inputs, target);
       const partition = partitionCreates(preparedCreates);
+      // A resurrection is a node update planned from the tombstone it read:
+      // refused here, before the insert unit writes, on a target that cannot
+      // bind it to that row (`assertNodeUpdatePreconditionSupported`).
+      if (partition.resurrections.length > 0) {
+        assertNodeUpdatePreconditionSupported(target);
+      }
       const foldInserts = await prepareNodeCreatesFold(
         ctx,
         target,
@@ -6229,6 +6261,13 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
         options,
       );
       const partition = partitionCreates(preparedCreates);
+      // A resurrection, or an update paired with this create batch, is a node
+      // update planned from a read row: refused here, before the insert unit
+      // writes, on a target that cannot bind it to that row
+      // (`assertNodeUpdatePreconditionSupported`).
+      if (partition.resurrections.length > 0 || pairedUpdates.length > 0) {
+        assertNodeUpdatePreconditionSupported(target);
+      }
       const foldInserts = await prepareNodeCreatesFold(
         ctx,
         target,

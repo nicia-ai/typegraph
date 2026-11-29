@@ -48,6 +48,7 @@ import {
   readNodeDeleteOptions,
   refuseNodeDeleteArguments,
 } from "../operations/node-delete-expectation";
+import { assertNodeUpdatePreconditionSupported } from "../operations/node-row-precondition";
 import {
   runInWriteEntryTransaction,
   runOwnedMutationSetTransaction,
@@ -1322,6 +1323,12 @@ export function createNodeCollection<
           clearDeleted: entry.clearDeleted,
           ...(entry.existing === undefined ? {} : { existing: entry.existing }),
         }));
+        // The update partition is refused before the create partition writes
+        // on a backend that cannot bind a node update to the row it read, so
+        // a caller that catches the refusal commits no half of the batch.
+        if (updateEntries.length > 0) {
+          assertNodeUpdatePreconditionSupported(operationEntryBackend(frame));
+        }
         const mutationAttempt = await executeNodeResolvedMutationSet(
           createInputs,
           updateEntries,

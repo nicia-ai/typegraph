@@ -909,6 +909,11 @@ export function registerUpdateRowVersionIntegrationTests(
     for (const target of [
       { name: "the row it read", moves: "none" },
       { name: "a row that moved to another version", moves: "version" },
+      // Same props, next version: guards the version conjunct on its own.
+      {
+        name: "a row rewritten with the same props at the next version",
+        moves: "version-only",
+      },
       {
         name: "a row replaced in place at the same version",
         moves: "props",
@@ -926,6 +931,15 @@ export function registerUpdateRowVersionIntegrationTests(
           });
         }
         if (target.moves === "props") await replaceInPlace(backend, graphId);
+        if (target.moves === "version-only") {
+          await backend.updateNode({
+            graphId,
+            kind: "RvTag",
+            id: ROW_ID,
+            props: rowPropsToObject(read.props),
+            incrementVersion: true,
+          });
+        }
 
         const written = await refusal(() =>
           backend.updateNode({
@@ -963,6 +977,15 @@ export function registerUpdateRowVersionIntegrationTests(
           });
         }
         if (target.moves === "props") await replaceInPlace(backend, graphId);
+        if (target.moves === "version-only") {
+          await backend.updateNode({
+            graphId,
+            kind: "RvTag",
+            id: ROW_ID,
+            props: rowPropsToObject(read.props),
+            incrementVersion: true,
+          });
+        }
 
         const rows = await backend.transaction((tx) =>
           requireDefined(tx.updateResolvedNodesBatch)({
@@ -1350,6 +1373,88 @@ export function registerUpdateRowVersionIntegrationTests(
       });
     });
 
+    // The probe sees a tombstone, so the upsert resurrects; a peer revives the
+    // row before the planning read, which plans the claims of a live row (its
+    // unchanged key is not re-reserved), and soft-deletes it again before the
+    // write. A soft delete keeps the version and props and releases the
+    // claims, so a resurrecting write that matched would bring the row back
+    // holding a unique value no claim reserves.
+    it("upsertById resurrecting a tombstone a peer revived and deleted again around its planning read restores the row with its claim", async () => {
+      const graphId = nextGraphId();
+      const claim = {
+        graphId,
+        nodeKind: "RvTag",
+        constraintName: "RvTag_code",
+        key: computeUniqueKey({ code: "code-1" }, ["code"], "binary"),
+        concreteKind: "RvTag",
+        nodeId: ROW_ID,
+      };
+      const interleaver = createReadInterleaver(
+        context.getBackend(),
+        async (target) => {
+          await target.deleteNode({ graphId, kind: "RvTag", id: ROW_ID });
+          await target.deleteUnique(claim);
+        },
+      );
+      const probe = { armed: false };
+      const probed = deriveBackend(interleaver.backend, {
+        getNode: async (graphId_: string, kind: string, id: string) => {
+          const row = await interleaver.backend.getNode(graphId_, kind, id);
+          if (probe.armed && id === ROW_ID) {
+            probe.armed = false;
+            const peer = context.getBackend();
+            await peer.updateNode({
+              graphId,
+              kind: "RvTag",
+              id: ROW_ID,
+              props: { name: "row", code: "code-1" },
+              incrementVersion: true,
+              clearDeleted: true,
+            });
+            await peer.insertUnique(claim);
+            interleaver.arm(0);
+          }
+          return row;
+        },
+      });
+      const [store] = await createStoreWithSchema(buildGraph(graphId), probed);
+      const created = await store.nodes.RvTag.create(
+        { name: "row", code: "code-1" },
+        { id: ROW_ID },
+      );
+      await store.nodes.RvTag.delete(created.id);
+
+      probe.armed = true;
+      const upserted = await outcome(() =>
+        store.nodes.RvTag.upsertById(ROW_ID, { name: RENAMED, code: "code-1" }),
+      );
+
+      expect({ probed: !probe.armed, planned: interleaver.fired() }).toEqual({
+        probed: true,
+        planned: true,
+      });
+      const stored = await store.nodes.RvTag.getById(created.id);
+      expect({
+        upserted,
+        stored: { name: stored?.name, code: stored?.code },
+        claims: await liveClaims(probed, graphId, "RvTag_code"),
+        duplicate: await outcome(() =>
+          store.nodes.RvTag.create({ name: "duplicate", code: "code-1" }),
+        ),
+      }).toEqual({
+        upserted: "written",
+        stored: { name: RENAMED, code: "code-1" },
+        claims: [
+          {
+            constraint_name: "RvTag_code",
+            key: claim.key,
+            node_id: ROW_ID,
+          },
+        ],
+        duplicate: "UniquenessError",
+      });
+    });
+
     it("bulkUpsertById resurrecting a tombstone across a concurrent write to it resurrects with its own props", async () => {
       const graphId = nextGraphId();
       const interleaver = createReadInterleaver(
@@ -1591,6 +1696,97 @@ export function registerUpdateRowVersionIntegrationTests(
             node_id: ROW_ID,
           },
         ],
+      });
+      expect(await store.verifyConstraintFences()).toEqual([]);
+    });
+
+    // The same schedule, with the peer handing the value the row gave up to
+    // another node in the same commit: the slice must not read that value as
+    // free because the moved row released it.
+    it("importGraph refusing a moved row whose old value a peer gave to another node refuses a later create of that value per row", async () => {
+      const shape = requireDefined(
+        SHAPES.find((candidate) => candidate.kind === "RvTag"),
+      );
+      const graphId = nextGraphId();
+      const move = moveIntervention(graphId, shape);
+      const interleaver = createProbeInterleaver(
+        context.getBackend(),
+        keyOf(shape, shape.before),
+        async (target) => {
+          await move(target);
+          await target.insertNode({
+            graphId,
+            kind: shape.kind,
+            id: "other",
+            props: { name: "other", code: "code-1" },
+          });
+          await target.insertUnique({
+            graphId,
+            nodeKind: shape.kind,
+            constraintName: shape.constraintName,
+            key: keyOf(shape, shape.before),
+            concreteKind: shape.kind,
+            nodeId: "other",
+          });
+        },
+      );
+      const [store] = await createStoreWithSchema(
+        buildGraph(graphId),
+        interleaver.backend,
+      );
+      await collection(store, shape.kind).create(
+        rowProps(shape, "row", shape.before) as never,
+        { id: ROW_ID },
+      );
+
+      interleaver.arm();
+      const outcomeOf = await importGraph(
+        store,
+        {
+          formatVersion: FORMAT_VERSION,
+          exportedAt: new Date().toISOString(),
+          source: { type: "external", description: "update row version" },
+          nodes: [
+            {
+              kind: shape.kind,
+              id: ROW_ID,
+              properties: { name: RENAMED, code: "code-1" },
+            },
+            {
+              kind: shape.kind,
+              id: "gave-up",
+              properties: { name: "gave-up", code: "code-1" },
+            },
+          ],
+          edges: [],
+        },
+        { onConflict: "update", onUnknownProperty: "error" },
+      ).then(
+        (result) => ({
+          created: result.nodes.created,
+          errors: result.errors.map((entry) => ({
+            id: entry.id,
+            code: entry.error.split(":")[0] ?? entry.error,
+          })),
+        }),
+        (error: unknown) => ({
+          aborted: error instanceof Error ? error.name : String(error),
+        }),
+      );
+
+      expect(interleaver.fired()).toBe(true);
+      expect({
+        outcome: outcomeOf,
+        gaveUp: await store.nodes.RvTag.getById("gave-up" as never),
+      }).toEqual({
+        outcome: {
+          created: 0,
+          errors: [
+            { id: ROW_ID, code: "INTERCHANGE_NODE_UPDATE_TARGET_CHANGED" },
+            { id: "gave-up", code: 'Uniqueness violation on "RvTag"' },
+          ],
+        },
+        gaveUp: undefined,
       });
       expect(await store.verifyConstraintFences()).toEqual([]);
     });

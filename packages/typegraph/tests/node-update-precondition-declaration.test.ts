@@ -149,3 +149,77 @@ describe("capabilities.nodeUpdatePrecondition through a derived backend", () => 
     });
   });
 });
+
+/**
+ * A mixed batch through a backend that does not declare the precondition is
+ * refused before EITHER partition writes, so a caller that catches the
+ * refusal inside `store.transaction()` and commits commits no fresh row.
+ *
+ * REVERT CHECK: without the partition-time refusals (`bulkUpsertById` in
+ * `node-collection.ts`, the create batch's resurrection partition in
+ * `node-operations.ts`) the fresh row is committed.
+ */
+describe("a mixed batch through a backend that does not declare the precondition", () => {
+  for (const batch of [
+    {
+      name: "bulkUpsertById updating one row and creating another",
+      seed: "live",
+      run: (nodes: TagCollection) =>
+        nodes.bulkUpsertById([
+          { id: "tag", props: { name: "after" } },
+          { id: "fresh", props: { name: "fresh" } },
+        ]),
+    },
+    {
+      name: "bulkCreate resurrecting one row and creating another",
+      seed: "tombstone",
+      run: (nodes: TagCollection) =>
+        nodes.bulkCreate([
+          { id: "tag", props: { name: "after" } },
+          { id: "fresh", props: { name: "fresh" } },
+        ]),
+    },
+  ] as const) {
+    it(`refuses ${batch.name} before writing, and a caught refusal commits nothing`, async () => {
+      const base = bundled();
+      const [seedStore] = await createStoreWithSchema(graph, base);
+      await seedStore.nodes.Tag.create({ name: "before" }, { id: "tag" });
+      if (batch.seed === "tombstone")
+        await seedStore.nodes.Tag.delete("tag" as never);
+      const backend = derivedThroughTransactions(base, (target) =>
+        deriveBackend(target, {
+          updateNode: (params: UpdateNodeParams) =>
+            (target as GraphBackend).updateNode(params),
+        } as never),
+      );
+      const [store] = await createStoreWithSchema(graph, backend);
+
+      const caught: { code?: unknown } = {};
+      await store.transaction(async (tx) => {
+        try {
+          await batch.run(tx.nodes.Tag);
+        } catch (error) {
+          caught.code = (error as { details?: { code?: unknown } }).details
+            ?.code;
+        }
+      });
+
+      expect({
+        caught: caught.code,
+        fresh: await seedStore.nodes.Tag.getById("fresh" as never),
+      }).toEqual({
+        caught: "NODE_UPDATE_PRECONDITION_UNSUPPORTED",
+        fresh: undefined,
+      });
+    });
+  }
+});
+
+type TagCollection = Readonly<{
+  bulkUpsertById: (
+    items: readonly Readonly<{ id: string; props: { name: string } }>[],
+  ) => Promise<unknown>;
+  bulkCreate: (
+    items: readonly Readonly<{ id: string; props: { name: string } }>[],
+  ) => Promise<unknown>;
+}>;
