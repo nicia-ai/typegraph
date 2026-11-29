@@ -577,6 +577,18 @@ unchanged restates it by overriding `capabilities` as well (for example
 store refuses its node updates. One whose overlay replaces `lockNodes` keeps
 only the `"version-and-props"` level of it, unless it restates `capabilities`.
 
+The two levels are not interchangeable for every update. An update of a kind
+that declares a unique constraint plans its claims from the claims beside the
+row, which the `version` + `props` predicate does not cover, so the store runs
+it only where the transaction target it runs on declares `"held-read"`. On an
+interactive backend that declares `"version-and-props"` such an update (every
+update entry point, the resurrecting and upsert legs included, and
+`importGraph()` with `onConflict: "update"`) is refused before any statement
+with a `ConfigurationError` (`NODE_UPDATE_CLAIMS_REQUIRE_HELD_READ`, with the
+kind and the constraint in its details); on one without transactions with
+`CONSTRAINT_WRITE_FENCE_UNSUPPORTED`. Updates of a kind with no unique
+constraint run at either level.
+
 The types are exported from the authoring entrypoint only:
 
 ```typescript

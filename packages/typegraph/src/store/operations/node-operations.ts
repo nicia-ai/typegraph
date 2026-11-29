@@ -329,6 +329,8 @@ import { lockNodeRow, lockNodeRows, lockNodeRowsById } from "./node-row-locks";
 import {
   assertNodeUpdatePreconditionSupported,
   nodeRowPrecondition,
+  type NodeUpdateClaimReads,
+  nodeUpdateClaimReads,
 } from "./node-row-precondition";
 import {
   decideNodeDeleteBehavior,
@@ -577,6 +579,47 @@ function nodeFencesConstraintProbe<G extends GraphDef>(
     kind,
     getNodeRegistration(ctx.graph, kind).unique ?? [],
     operation,
+  );
+}
+
+/**
+ * Whether an update of any of `kinds` decides uniqueness claims
+ * ({@link NodeUpdateClaimReads}), for the update entry points' refusal
+ * ({@link assertNodeUpdatePreconditionSupported}): the first such kind, or
+ * `undefined`. A kind this graph does not define answers `undefined`, as
+ * {@link nodeFencesConstraintProbe} does, so the refusal never becomes the
+ * thing that reports an unknown kind.
+ */
+function nodeKindsClaimReads<G extends GraphDef>(
+  ctx: Pick<NodeOperationContext<G>, "graph" | "graphId" | "registry">,
+  kinds: Iterable<string>,
+): NodeUpdateClaimReads | undefined {
+  for (const kind of kinds) {
+    if (!hasOwnKey(ctx.graph.nodes, kind)) continue;
+    const reads = nodeUpdateClaimReads(
+      ctx.graphId,
+      ctx.registry,
+      kind,
+      getNodeRegistration(ctx.graph, kind).unique ?? [],
+    );
+    if (reads !== undefined) return reads;
+  }
+  return undefined;
+}
+
+/**
+ * The collection's partition-time refusal for an update of `kind` through
+ * `backend`: {@link assertNodeUpdatePreconditionSupported} with the kind's
+ * claim dependence, so a collection names no claim classification itself.
+ */
+export function assertNodeKindUpdateSupported<G extends GraphDef>(
+  ctx: Pick<NodeOperationContext<G>, "graph" | "graphId" | "registry">,
+  kind: string,
+  backend: StatementBackend,
+): void {
+  assertNodeUpdatePreconditionSupported(
+    backend,
+    nodeKindsClaimReads(ctx, [kind]),
   );
 }
 
@@ -2948,6 +2991,60 @@ export function prepareNodeReplacement<G extends GraphDef>(
 }
 
 /**
+ * The frame the portable `bulkReplaceById` runs in: its partition read, which
+ * locks every member row it finds for the update planned from it
+ * (`lockNodeRowsById` with `"update"`), runs as this frame's row work, after
+ * the frame has taken the fences.
+ *
+ * ## The one lock order
+ *
+ * Schema-version fence, then the per-graph write fence, then the identity
+ * lock, then node row locks — the order every managed write takes
+ * (`write-transaction.ts`, "Lock order"). An ordinary update takes the graph
+ * fence in its frame before its planning read locks its row; a replacement
+ * that locked its rows first and reached the graph fence only when its create
+ * or update batch opened its frame held a row while waiting for the fence
+ * that update held, and the update waited for the row: a deadlock. Here the
+ * fences come first, and the batches the row work runs join this frame's
+ * session and work under the graph fence token it acquired.
+ *
+ * The plan folds every fence a member's write can owe — a create, an update,
+ * and the restore a tombstone's resurrection owes — so the frame takes the
+ * graph fence exactly when one of the batches it runs would; identity
+ * participates whenever the graph has identity, since every member states its
+ * id.
+ */
+export function runNodeReplacementPartitionFrame<G extends GraphDef, T>(
+  ctx: NodeOperationContext<G>,
+  kind: string,
+  entry: OperationEntry,
+  rowWork: (frame: OperationEntry) => Promise<T>,
+): Promise<T> {
+  return runWritePlan(
+    nodeWritePlanContext(ctx),
+    nodeBatchWritePlan(
+      [
+        nodeRestoreNeedsConstraintFence(ctx.registry, kind),
+        nodeFencesConstraintProbe(ctx, kind, "create"),
+        nodeFencesConstraintProbe(ctx, kind, "update"),
+      ],
+      nodeRequiresIdentityLock(ctx),
+    ),
+    entry,
+    (_session, _target, _overlaidSession, _lock, _mode, frame) =>
+      rowWork(frame),
+    // The frame itself writes nothing: each batch its row work runs is a
+    // frame of its own and reports its own write, so this one must not
+    // advance the revision clock a second time.
+    { didWrite: frameWritesNothing },
+  );
+}
+
+function frameWritesNothing(): boolean {
+  return false;
+}
+
+/**
  * Attempts one read-free, schema-fenced replacement program.
  *
  * `unsupported` proves that no SQL ran; the collection then enters the full
@@ -2962,8 +3059,12 @@ export async function executeNodeReplacementBatch<G extends GraphDef>(
   const backend = operationEntryBackend(entry);
   // Every write this entry point makes is a node update planned from a read
   // row: refused before any statement on a backend that cannot bind it to
-  // that row (`assertNodeUpdatePreconditionSupported`).
-  assertNodeUpdatePreconditionSupported(backend);
+  // that row, or cannot hold the read its claim plan is decided from
+  // (`assertNodeUpdatePreconditionSupported`).
+  assertNodeUpdatePreconditionSupported(
+    backend,
+    nodeKindsClaimReads(ctx, [kind]),
+  );
   if (items.length === 0) return appliedResolvedMutationSet([]);
   const program = resolveAtomicNodeReplacementBatchProgram({
     backend,
@@ -6174,14 +6275,20 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
       nodeBatchCreateRequiresIdentityLock(ctx, inputs),
     ),
     entry,
-    async (session, target, _overlaidSession, lock) => {
+    async (session, target, _overlaidSession, lock, _mode, frame) => {
       const preparedCreates = await prepareBatchCreates(ctx, inputs, target);
       const partition = partitionCreates(preparedCreates);
       // A resurrection is a node update planned from the tombstone it read:
       // refused here, before the insert unit writes, on a target that cannot
       // bind it to that row (`assertNodeUpdatePreconditionSupported`).
       if (partition.resurrections.length > 0) {
-        assertNodeUpdatePreconditionSupported(target);
+        assertNodeUpdatePreconditionSupported(
+          operationEntryBackend(frame),
+          nodeKindsClaimReads(
+            ctx,
+            partition.resurrections.map((prepared) => prepared.kind),
+          ),
+        );
       }
       const foldInserts = await prepareNodeCreatesFold(
         ctx,
@@ -6341,7 +6448,7 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
       nodeRequiresIdentityLock(ctx),
     ),
     entry,
-    async (session, target, _overlaidSession, lock) => {
+    async (session, target, _overlaidSession, lock, _mode, frame) => {
       const preparedCreates = await prepareBatchCreates(
         ctx,
         inputs,
@@ -6354,7 +6461,13 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
       // writes, on a target that cannot bind it to that row
       // (`assertNodeUpdatePreconditionSupported`).
       if (partition.resurrections.length > 0 || pairedUpdates.length > 0) {
-        assertNodeUpdatePreconditionSupported(target);
+        assertNodeUpdatePreconditionSupported(
+          operationEntryBackend(frame),
+          nodeKindsClaimReads(ctx, [
+            ...partition.resurrections.map((prepared) => prepared.kind),
+            ...pairedUpdates.map((update) => update.input.kind),
+          ]),
+        );
       }
       const foldInserts = await prepareNodeCreatesFold(
         ctx,
@@ -6562,7 +6675,13 @@ export async function executeNodeUpdate<G extends GraphDef>(
   // before the frame opens: a stated `clearValidTo` a backend does not promise
   // to apply must be refused, never accepted and dropped, and no transaction is
   // needed to read a capability. Same placement as `executeNodeUpsertUpdate`'s.
-  assertNodeUpdatePreconditionSupported(backend);
+  // A kind with uniqueness claims is refused here too, on the transaction
+  // target itself when the caller runs inside `store.transaction()`, unless it
+  // holds the read (`assertNodeUpdatePreconditionSupported`).
+  assertNodeUpdatePreconditionSupported(
+    backend,
+    nodeKindsClaimReads(ctx, [input.kind]),
+  );
   if (input.clearValidTo === true) {
     assertClearValidToSupported(backend, "node");
   }
@@ -6970,7 +7089,10 @@ export async function executeNodeUpsertUpdate<G extends GraphDef>(
   }>,
 ): Promise<Node> {
   const backend = operationEntryBackend(entry);
-  assertNodeUpdatePreconditionSupported(backend);
+  assertNodeUpdatePreconditionSupported(
+    backend,
+    nodeKindsClaimReads(ctx, [input.kind]),
+  );
   if (input.clearValidTo === true) {
     assertClearValidToSupported(backend, "node");
   }
@@ -7146,7 +7268,11 @@ export async function executeNodeResolvedMutationSet<G extends GraphDef>(
       kind: entry.input.kind,
       id: entry.input.id,
       props: validatedProps,
-      ...nodeRowPrecondition(backend, existing),
+      ...nodeRowPrecondition(
+        backend,
+        existing,
+        nodeKindsClaimReads(ctx, [existing.kind]),
+      ),
       projections: resolveAtomicNodeProjections(
         getNodeRegistration(ctx.graph, entry.input.kind).type.schema,
         validatedProps,
@@ -7198,8 +7324,15 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
   const backend = operationEntryBackend(entry);
   // Every write this entry point makes is a node update planned from a read
   // row: refused before any statement on a backend that cannot bind it to
-  // that row (`assertNodeUpdatePreconditionSupported`).
-  assertNodeUpdatePreconditionSupported(backend);
+  // that row, or cannot hold the read a claimed kind's plan is decided from
+  // (`assertNodeUpdatePreconditionSupported`).
+  assertNodeUpdatePreconditionSupported(
+    backend,
+    nodeKindsClaimReads(
+      ctx,
+      entries.map((entry) => entry.input.kind),
+    ),
+  );
   if (entries.length === 0) return [];
   for (const entry of entries) {
     if (entry.input.clearValidTo === true) {
@@ -7228,7 +7361,7 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
       ) && nodeRequiresIdentityLock(ctx),
     ),
     entry,
-    async (session, target, _overlaidSession, lock) => {
+    async (session, target, _overlaidSession, lock, _mode, frame) => {
       // A restoring entry never takes the resolved batch statement below; the
       // row-by-row writer judges it, with every other entry, before its
       // first write (`prepareNodeUpdateSet`).
@@ -7284,7 +7417,11 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
             kind: entry.input.kind,
             id: entry.input.id,
             props,
-            ...nodeRowPrecondition(target, existing),
+            ...nodeRowPrecondition(
+              operationEntryBackend(frame),
+              existing,
+              nodeKindsClaimReads(ctx, [existing.kind]),
+            ),
           };
         });
         const registration = getNodeRegistration(ctx.graph, first.input.kind);
@@ -7393,7 +7530,11 @@ async function executeAtomicNodeResolvedUpdates<G extends GraphDef>(
         kind: entry.input.kind,
         id: entry.input.id,
         props: validatedProps,
-        ...nodeRowPrecondition(backend, row),
+        ...nodeRowPrecondition(
+          backend,
+          row,
+          nodeKindsClaimReads(ctx, [row.kind]),
+        ),
         projections: resolveAtomicNodeProjections(
           getNodeRegistration(ctx.graph, entry.input.kind).type.schema,
           validatedProps,
@@ -7760,8 +7901,12 @@ export async function executeNodeRevive<G extends GraphDef>(
   const backend = operationEntryBackend(entry);
   // Every write this entry point makes is a node update planned from a read
   // row: refused before any statement on a backend that cannot bind it to
-  // that row (`assertNodeUpdatePreconditionSupported`).
-  assertNodeUpdatePreconditionSupported(backend);
+  // that row, or cannot hold the read a claimed kind's plan is decided from
+  // (`assertNodeUpdatePreconditionSupported`).
+  assertNodeUpdatePreconditionSupported(
+    backend,
+    nodeKindsClaimReads(ctx, [kind]),
+  );
   const gate = await backend.getNode(ctx.graphId, kind, id);
   if (gate === undefined || !isTombstonedNodeRow(gate)) return;
 
@@ -9223,7 +9368,10 @@ export async function executeNodeBulkGetOrCreateByConstraint<
     // it to that row (`assertNodeUpdatePreconditionSupported`), so a found
     // leg's attachment written first cannot survive a caught refusal.
     if (owed.some((match) => match.leg.leg === "revise")) {
-      assertNodeUpdatePreconditionSupported(target);
+      assertNodeUpdatePreconditionSupported(
+        target,
+        nodeKindsClaimReads(ctx, [kind]),
+      );
     }
     if (
       getOrCreateBatchDecidesBeforeWriting(owed.length, createInputs.length)

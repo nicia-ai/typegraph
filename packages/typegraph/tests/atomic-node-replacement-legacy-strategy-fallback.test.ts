@@ -16,7 +16,7 @@
  *   portable path needs a schema write fence held across its read and its
  *   write, which such a backend has no session to hold: every replacement of
  *   the kind, whether or not it changes a claimed key, is refused with
- *   `SCHEMA_WRITE_FENCE_UNSUPPORTED` before it writes anything, and the row
+ *   `CONSTRAINT_WRITE_FENCE_UNSUPPORTED` before it writes anything, and the row
  *   and its claims stay as they were.
  *
  * A bundled factory builds its operation core with its own strategy (a
@@ -214,16 +214,16 @@ const EXPECTED: Readonly<
   },
   "atomic batches without interactive transactions (D1)": {
     execution: { interactive: false, atomicBatch: "root" },
-    keyChanging: "ConfigurationError: SCHEMA_WRITE_FENCE_UNSUPPORTED",
-    keyKeeping: "ConfigurationError: SCHEMA_WRITE_FENCE_UNSUPPORTED",
+    keyChanging: "ConfigurationError: CONSTRAINT_WRITE_FENCE_UNSUPPORTED",
+    keyKeeping: "ConfigurationError: CONSTRAINT_WRITE_FENCE_UNSUPPORTED",
     name: "row",
     code: "code-1",
     claims: [`tag:${keyOf("code-1")}`],
   },
   "atomic batches without interactive transactions (Neon HTTP)": {
     execution: { interactive: false, atomicBatch: "root" },
-    keyChanging: "ConfigurationError: SCHEMA_WRITE_FENCE_UNSUPPORTED",
-    keyKeeping: "ConfigurationError: SCHEMA_WRITE_FENCE_UNSUPPORTED",
+    keyChanging: "ConfigurationError: CONSTRAINT_WRITE_FENCE_UNSUPPORTED",
+    keyKeeping: "ConfigurationError: CONSTRAINT_WRITE_FENCE_UNSUPPORTED",
     name: "row",
     code: "code-1",
     claims: [`tag:${keyOf("code-1")}`],

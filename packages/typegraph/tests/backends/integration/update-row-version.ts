@@ -113,7 +113,6 @@ import {
   raceTimeout,
   TIMEOUT_SENTINEL,
 } from "../../concurrency-utils";
-import { expectObservation } from "../../helpers/known-defect";
 import { type IntegrationTestContext } from "./test-context";
 
 const RvEvent = defineNode("RvEvent", {
@@ -586,6 +585,10 @@ function createReadInterleaver(
   function interleaved<B extends GraphBackend | TransactionBackend>(target: B) {
     const getNodes = target.getNodes;
     return deriveBackend(target, {
+      // Forwards every read unchanged, `lockNodes` included, so it restates
+      // what the target declares (`nodeUpdatePrecondition`): the read it
+      // forwards is still held where the target holds it.
+      capabilities: target.capabilities,
       getNode: async (graphId: string, kind: string, id: string) => {
         const row = await target.getNode(graphId, kind, id);
         await afterRead(target, [id]);
@@ -1607,6 +1610,103 @@ export function registerUpdateRowVersionIntegrationTests(
       },
     );
 
+    // Lock order of the portable replacement. With revision tracking the
+    // atomic replacement does not serve `bulkReplaceById`, and its partition
+    // read locks the member rows for the updates planned from them. An
+    // ordinary update takes the graph write fence and then its row; the
+    // replacement takes the fences first too (`runReplacementPartition`).
+    // Here the replacement is paused right after its partition read, holding
+    // the row, while an update of the same node starts. REVERT CHECK: with the
+    // partition read run before the fences, the update takes the graph fence
+    // and waits for the row, the replacement then waits for the fence, and
+    // PostgreSQL aborts one of the two with a deadlock.
+    it.runIf(context.serverLaneConcurrency)(
+      "a portable bulkReplaceById and an update of the same node both land: the replacement takes the graph fence before the row (two connections)",
+      async () => {
+        const graphId = nextGraphId();
+        const base = context.getBackend();
+        const reached = createGate();
+        const release = createGate();
+        const pause = { armed: false };
+        const pausing = deriveBackend(base, {
+          transaction: (fn, options) =>
+            base.transaction(
+              (tx) =>
+                fn(
+                  deriveBackend(tx, {
+                    capabilities: tx.capabilities,
+                    lockNodes: async (
+                      ...args: Parameters<typeof tx.lockNodes>
+                    ) => {
+                      const rows = await tx.lockNodes(...args);
+                      if (pause.armed) {
+                        pause.armed = false;
+                        reached.open();
+                        await release.opened;
+                      }
+                      return rows;
+                    },
+                  }),
+                ),
+              options,
+            ),
+        });
+        const [replacer] = await createStoreWithSchema(
+          buildGraph(graphId),
+          pausing,
+          { revisionTracking: true },
+        );
+        const [updater] = await createStoreWithSchema(
+          buildGraph(graphId),
+          base,
+          { revisionTracking: true },
+        );
+        await updater.nodes.RvSource.create(
+          { label: "source" },
+          { id: ROW_ID },
+        );
+
+        pause.armed = true;
+        const replacing = outcome(() =>
+          replacer.nodes.RvSource.bulkReplaceById([
+            { id: ROW_ID, props: { label: "replaced" } },
+          ]),
+        );
+        await reached.opened;
+        const updating = outcome(() =>
+          updater.nodes.RvSource.update(ROW_ID as never, { label: "updated" }),
+        );
+        try {
+          await vi.waitFor(
+            async () => {
+              const rows = await base.execute<CountRow>(
+                asCompiledRowsSql(sql`
+                  SELECT count(*) AS count FROM pg_stat_activity
+                  WHERE datname = current_database()
+                    AND wait_event_type = 'Lock'
+                `),
+              );
+              expect(Number(requireDefined(rows[0]).count)).toBe(1);
+            },
+            { timeout: 5000 },
+          );
+        } finally {
+          release.open();
+        }
+        const results = {
+          replacing: await replacing,
+          updating: await updating,
+        };
+        const stored = await updater.nodes.RvSource.getById(ROW_ID as never);
+
+        expect({ ...results, label: stored?.label }).toEqual({
+          replacing: "written",
+          updating: "written",
+          label: "updated",
+        });
+      },
+    );
+
     // Two ordinary updates of one node: the second waits at its planning
     // read, holding nothing, and then plans from the row the first wrote.
     it.runIf(context.serverLaneConcurrency)(
@@ -1676,18 +1776,19 @@ export function registerUpdateRowVersionIntegrationTests(
       },
     );
 
-    // PINNED HAZARD (main has it; defect draft `atomic-batch-count-gate`). A
-    // node kind with no unique constraint updates through the atomic resolved
-    // batch, whose `version` and `props` conjunction sits in an uncorrelated
-    // count subquery. Under READ COMMITTED that count is judged once, from the
-    // statement's snapshot; when the outer UPDATE waits on another writer's
-    // row lock it rechecks only its own `WHERE` against the newer row. A
-    // writer that keeps the version (a direct `updateNode` without
-    // `incrementVersion`, or raw SQL; no store path issues one) is therefore
-    // overwritten with the props the batch merged from the row it read, and
-    // the terminal postimage assertion, keyed on that version, passes. A store
-    // writer always increments the version, so that assertion refuses the
-    // batch instead and nothing stale lands.
+    // A node kind with no unique constraint updates through the atomic
+    // resolved batch. Under READ COMMITTED, when its UPDATE waits on another
+    // writer's row lock it rechecks only its own `WHERE` against the newer
+    // row, so the preimage (`version` and `props`) is stated on the target
+    // row itself, not only in the statement's count gate. A writer that keeps
+    // the version (a direct `updateNode` without `incrementVersion`, or raw
+    // SQL) then excludes the row from the batch, the terminal postimage
+    // assertion refuses the incomplete batch, and the store re-reads and
+    // merges over the row that writer left.
+    //
+    // REVERT CHECK: with the target-row `EXISTS` removed from
+    // `buildAtomicNodeResolvedUpdateBatch` the batch overwrites the writer's
+    // props (`retracted: false`).
     it.runIf(context.serverLaneConcurrency)(
       "an atomic batch update waiting on a version-preserving writer of its row keeps that writer's props (two connections)",
       async () => {
@@ -1736,29 +1837,14 @@ export function registerUpdateRowVersionIntegrationTests(
         const contender = await operating;
         const stored = await store.nodes.RvSource.getById(ROW_ID as never);
 
-        expectObservation({
-          lane: { lane: "server-postgres" },
-          observed: {
-            holder,
-            contender,
-            props: { label: stored?.label, retracted: stored?.retracted },
-          },
-          correct: {
-            holder: "written",
-            contender: "written",
-            props: { label: "renamed", retracted: true },
-          },
-          defects: [
-            {
-              label: "atomic-batch-count-gate",
-              on: {},
-              today: {
-                holder: "written",
-                contender: "written",
-                props: { label: "renamed", retracted: false },
-              },
-            },
-          ],
+        expect({
+          holder,
+          contender,
+          props: { label: stored?.label, retracted: stored?.retracted },
+        }).toEqual({
+          holder: "written",
+          contender: "written",
+          props: { label: "renamed", retracted: true },
         });
       },
     );

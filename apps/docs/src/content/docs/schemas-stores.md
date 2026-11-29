@@ -1090,8 +1090,11 @@ refuses an update through one that does not with a `ConfigurationError`
 `update()` and `bulkReplaceById()` refuse before any statement; every other
 entry point (`upsertById()`, `bulkUpsertById()`, a `create()` that lands on a
 tombstone, a provenance reopen, an import or merge row) refuses once the read
-it makes to find the row finds one to update. See
-[Backend authoring](/backend-authoring).
+it makes to find the row finds one to update. An update of a kind with a
+unique constraint additionally needs `"held-read"`: at `"version-and-props"`
+it is refused before it writes (`NODE_UPDATE_CLAIMS_REQUIRE_HELD_READ` on an
+interactive backend, `CONSTRAINT_WRITE_FENCE_UNSUPPORTED` without
+transactions). See [Backend authoring](/backend-authoring).
 
 #### `compareAndSet(id, params)`
 

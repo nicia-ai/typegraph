@@ -388,6 +388,7 @@ import {
 } from "./operation-scope";
 import {
   applyIdentityWindowEnd,
+  assertNodeKindUpdateSupported,
   type EdgeOperationContext,
   edgeUpsertDirtyCheck,
   executeEdgeBulkGetOrCreateByEndpoints,
@@ -429,6 +430,7 @@ import {
   type NodeOperationContext,
   nodeUpsertDirtyCheck,
   prepareNodeReplacement,
+  runNodeReplacementPartitionFrame,
 } from "./operations";
 import { nodeKindOwesCompositionEdge } from "./operations/atomic-mutation-program";
 import { readIdentityParticipants } from "./operations/identity-participation";
@@ -3140,10 +3142,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         executeNodeUpsertUpdateBatch(ctx, entries, entry),
       executeResolvedMutationSet: (creates, updates, entry) =>
         executeNodeResolvedMutationSet(ctx, creates, updates, entry),
+      assertUpdateSupported: (kind, backend) => {
+        assertNodeKindUpdateSupported(ctx, kind, backend);
+      },
       prepareReplacement: (kind, props) =>
         prepareNodeReplacement(ctx, kind, props),
       executeReplacementBatch: (kind, items, entry) =>
         executeNodeReplacementBatch(ctx, kind, items, entry),
+      runReplacementPartition: (kind, entry, rowWork) =>
+        runNodeReplacementPartitionFrame(ctx, kind, entry, rowWork),
       // Present only when opted in; its absence is the coalesce off switch.
       ...(ctx.coalesceUnchangedUpsertsEnabled && {
         upsertDirtyCheck: (kind, id, existingProps, inputProps) =>

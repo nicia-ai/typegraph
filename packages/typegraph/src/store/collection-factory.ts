@@ -105,6 +105,23 @@ export type NodeOperations = Readonly<{
       Readonly<{ created: readonly Node[]; updated: readonly Node[] }>
     >
   >;
+  /**
+   * Refuses a node update of `kind` through `backend` before any statement
+   * when the backend cannot bind it to the row it read, or cannot hold the
+   * read a claimed kind's plan is decided from
+   * (`assertNodeUpdatePreconditionSupported`).
+   */
+  assertUpdateSupported: (kind: string, backend: StatementBackend) => void;
+  /**
+   * Runs the portable `bulkReplaceById`'s partition read and writes as one
+   * write plan's row work, so its fences precede its row locks
+   * (`runNodeReplacementPartitionFrame`).
+   */
+  runReplacementPartition: <T>(
+    kind: string,
+    entry: OperationEntry,
+    rowWork: (frame: OperationEntry) => Promise<T>,
+  ) => Promise<T>;
   prepareReplacement: (
     kind: string,
     props: Record<string, unknown>,

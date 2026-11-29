@@ -1340,6 +1340,9 @@ function createReadInterleaver(
   let armed = false;
   function interleaved<B extends GraphBackend | TransactionBackend>(target: B) {
     return deriveBackend(target, {
+      // Forwards `lockNodes` unchanged, so it restates what the target
+      // declares (`nodeUpdatePrecondition`).
+      capabilities: target.capabilities,
       getNode: async (graphId: string, kind: string, id: string) => {
         const row = await target.getNode(graphId, kind, id);
         if (armed) {

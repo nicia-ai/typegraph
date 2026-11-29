@@ -26,13 +26,65 @@ import {
   type NodeRow,
   rowPropsToJsonText,
 } from "../../backend/types";
+import { type UniqueConstraint } from "../../core/types";
 import { ConfigurationError } from "../../errors";
+import { type KindRegistry } from "../../registry/kind-registry";
+import {
+  type ConstraintFenceReason,
+  nodeWriteNeedsConstraintFence,
+} from "../constraints";
+import { type StatementBackend } from "../operation-scope";
+import {
+  constraintFenceRefusal,
+  resolveWriteTransactionMode,
+} from "./write-transaction";
 
 /** The read-row conjunction a node row write carries in its own `WHERE`. */
 export type NodeRowPrecondition = Readonly<{
   expectedVersion: number;
   expectedProps: string;
 }>;
+
+/**
+ * That a node update's decision reads uniqueness claims: the kind it writes
+ * declares a unique constraint, which the update can move (an update re-parses
+ * and rewrites the whole props object, so any declared constraint can be
+ * affected, whatever fields the patch names). `constraint` names the first
+ * declared one for the refusal; `fenceReason` is the class the transactionless
+ * refusal reports for it ({@link nodeWriteNeedsConstraintFence}).
+ */
+export type NodeUpdateClaimReads = Readonly<{
+  graphId: string;
+  kind: string;
+  constraint: string;
+  fenceReason: ConstraintFenceReason;
+}>;
+
+/**
+ * THE classification of {@link NodeUpdateClaimReads}: `undefined` for a kind
+ * that declares no unique constraint, whose updates read no claim.
+ */
+export function nodeUpdateClaimReads(
+  graphId: string,
+  registry: KindRegistry,
+  kind: string,
+  uniqueConstraints: readonly UniqueConstraint[],
+): NodeUpdateClaimReads | undefined {
+  const first = uniqueConstraints[0];
+  if (first === undefined) return undefined;
+  return {
+    graphId,
+    kind,
+    constraint: first.name,
+    fenceReason:
+      nodeWriteNeedsConstraintFence(
+        registry,
+        kind,
+        uniqueConstraints,
+        "update",
+      ) ?? "nodeUniquenessClaim",
+  };
+}
 
 /**
  * Refuses a node update through a backend that has not declared it applies
@@ -44,12 +96,34 @@ export type NodeRowPrecondition = Readonly<{
  * would commit that write. The update entry points call this on the backend
  * they were handed before they open their frame; {@link nodeRowPrecondition}
  * calls it again on the transaction target each write actually runs on.
+ *
+ * With `claimReads` (the update's kind declares a unique constraint) it is
+ * also THE one decision of whether that update may run on `backend` at all:
+ * its claim plan and probes are decided from state beside the row, which the
+ * row predicate does not cover. A peer can move the row onto the key the
+ * update is about to probe, then delete it and create it again with its
+ * original version and props: the probe sees the key held by this node, skips
+ * the claim, and the predicate passes on a row no claim reserves. Only a held
+ * read closes that, so such an update runs only where `backend` (the actual
+ * transaction target, at the frame-level call) declares `"held-read"`. A
+ * backend without transactions is refused with the constrained-write refusal
+ * it has always reported (`CONSTRAINT_WRITE_FENCE_UNSUPPORTED`,
+ * {@link constraintFenceRefusal}); an interactive one at
+ * `"version-and-props"` with `NODE_UPDATE_CLAIMS_REQUIRE_HELD_READ`. Updates
+ * of a kind with no unique constraint read no claim and keep running at
+ * `"version-and-props"`.
  */
 export function assertNodeUpdatePreconditionSupported(
-  backend: Readonly<{ capabilities: BackendCapabilities }>,
+  backend: StatementBackend,
+  claimReads?: NodeUpdateClaimReads,
 ): void {
   const declared = backend.capabilities.nodeUpdatePrecondition;
-  if (declared === "version-and-props" || declared === "held-read") return;
+  if (declared === "version-and-props" || declared === "held-read") {
+    if (claimReads !== undefined) {
+      assertClaimReadsHeld(backend, declared, claimReads);
+    }
+    return;
+  }
   throw new ConfigurationError(
     'This backend does not declare capabilities.nodeUpdatePrecondition ("version-and-props" or "held-read"), so a node update cannot be bound to the row it was planned from.',
     {
@@ -64,16 +138,49 @@ export function assertNodeUpdatePreconditionSupported(
   );
 }
 
+function assertClaimReadsHeld(
+  backend: StatementBackend,
+  declared: NonNullable<BackendCapabilities["nodeUpdatePrecondition"]>,
+  claimReads: NodeUpdateClaimReads,
+): void {
+  if (resolveWriteTransactionMode(backend) === "none") {
+    const refusal = constraintFenceRefusal(
+      { graphId: claimReads.graphId },
+      backend,
+      claimReads.fenceReason,
+    );
+    if (refusal !== undefined) throw refusal;
+  }
+  if (declared === "held-read") return;
+  throw new ConfigurationError(
+    `An update of ${claimReads.kind} decides its uniqueness claims (constraint "${claimReads.constraint}") from a read this backend does not hold: it declares capabilities.nodeUpdatePrecondition "${declared}", and an update whose claim plan is decided from state beside the row needs "held-read".`,
+    {
+      code: "NODE_UPDATE_CLAIMS_REQUIRE_HELD_READ",
+      operation: "updateNode",
+      capability: "nodeUpdatePrecondition",
+      declared,
+      graphId: claimReads.graphId,
+      kind: claimReads.kind,
+      constraint: claimReads.constraint,
+    },
+    {
+      suggestion:
+        'Make lockNodes(..., "update") hold every other writer off the row until the transaction ends and declare capabilities.nodeUpdatePrecondition: "held-read" (an overlay that replaces lockNodes restates it by overriding capabilities), or drop the unique constraint from this kind.',
+    },
+  );
+}
+
 /**
  * THE one owner of what a node row write states of `existing`, the row its
  * caller read and decided the write from. Refuses first on a backend that
  * cannot apply it, so no statement of the write runs on one.
  */
 export function nodeRowPrecondition(
-  backend: Readonly<{ capabilities: BackendCapabilities }>,
+  backend: StatementBackend,
   existing: NodeRow,
+  claimReads?: NodeUpdateClaimReads,
 ): NodeRowPrecondition {
-  assertNodeUpdatePreconditionSupported(backend);
+  assertNodeUpdatePreconditionSupported(backend, claimReads);
   return {
     expectedVersion: existing.version,
     expectedProps: rowPropsToJsonText(existing.props),

@@ -172,6 +172,10 @@ import {
 } from "../store/operations/node-operations";
 import { lockNodeRow, lockNodeRows } from "../store/operations/node-row-locks";
 import {
+  assertNodeUpdatePreconditionSupported,
+  nodeUpdateClaimReads,
+} from "../store/operations/node-row-precondition";
+import {
   type OverlaidSessionMint,
   runWritePlan,
 } from "../store/operations/write-executor";
@@ -714,6 +718,25 @@ async function importGraphData<G extends GraphDef>(
       constraintFenceRefusal({ graphId }, backend, owedLockOnlyReason)
     );
   if (lockOnlyRefusal !== undefined) throw lockOnlyRefusal;
+
+  // An `onConflict: "update"` import updates existing rows of the kinds it
+  // names, and an update of a kind with uniqueness claims runs only where the
+  // read it is planned from is held (`assertNodeUpdatePreconditionSupported`):
+  // refused here, before the first chunk, rather than per row once a chunk
+  // has committed. Per graph, for the reason the claim question above is.
+  if (options.onConflict === "update") {
+    for (const [kind, registration] of Object.entries(graph.nodes)) {
+      const claimReads = nodeUpdateClaimReads(
+        graphId,
+        registry,
+        kind,
+        registration.unique ?? [],
+      );
+      if (claimReads !== undefined) {
+        assertNodeUpdatePreconditionSupported(backend, claimReads);
+      }
+    }
+  }
 
   // Build lookup maps for schema validation
   const nodeSchemas = buildNodeSchemaMap(graph);

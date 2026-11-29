@@ -459,10 +459,12 @@ export type BackendCapabilities = Readonly<{
    *   those two columns alone (the merged patch). It does not close one
    *   derived from state beside the row (a uniqueness claim plan and its
    *   probes): a peer that moves the row's claims and then restores the
-   *   row's version and props in between is not seen. The bundled
-   *   transactionless backends declare this level, and the store runs no
-   *   node update with such a decision on them (a constrained write needs a
-   *   transaction, `CONSTRAINT_WRITE_FENCE_UNSUPPORTED`).
+   *   row's version and props in between is not seen. So the store runs no
+   *   update of a kind with a unique constraint at this level: it is refused
+   *   before any statement, with `NODE_UPDATE_CLAIMS_REQUIRE_HELD_READ` on
+   *   an interactive backend and `CONSTRAINT_WRITE_FENCE_UNSUPPORTED` on
+   *   one without transactions. The bundled transactionless backends declare
+   *   this level.
    * - `"held-read"`: the above, and the read is held to the write as well:
    *   inside one transaction, {@link GraphBackend.lockNodes} with `"update"`
    *   keeps every other session from writing the row until that transaction

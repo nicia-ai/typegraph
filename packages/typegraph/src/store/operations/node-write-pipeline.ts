@@ -97,6 +97,7 @@ import { hardDeleteEdgeRows, softDeleteEdgeRows } from "./edge-write-pipeline";
 import {
   assertRowVersionHonored,
   nodeRowPrecondition,
+  nodeUpdateClaimReads,
 } from "./node-row-precondition";
 
 type Backend = StatementBackend;
@@ -789,8 +790,18 @@ export async function applyNodeUpdate(
 ): Promise<NodeRow> {
   const { kind, id } = args.existing;
   // What the write states of the row the plan below is read off; refused here,
-  // before the plan's probes, on a backend that cannot apply it.
-  const precondition = nodeRowPrecondition(backend, args.existing);
+  // before the plan's probes, on a backend that cannot apply it, or that
+  // cannot hold the read a claim-dependent update is decided from.
+  const precondition = nodeRowPrecondition(
+    backend,
+    args.existing,
+    nodeUpdateClaimReads(
+      ctx.graphId,
+      ctx.registry,
+      kind,
+      args.uniqueConstraints,
+    ),
+  );
 
   // Read-only phase: decide the sidecar changes, refuse a conflict, write
   // nothing.
@@ -1052,7 +1063,16 @@ export async function applyNodeResurrect(
   backend: Backend,
 ): Promise<NodeRow> {
   const { kind, id } = args.existing;
-  const precondition = nodeRowPrecondition(backend, args.existing);
+  const precondition = nodeRowPrecondition(
+    backend,
+    args.existing,
+    nodeUpdateClaimReads(
+      ctx.graphId,
+      ctx.registry,
+      kind,
+      args.uniqueConstraints,
+    ),
+  );
   const props = parseRowProps(args.existing);
   // One unit, exactly as `applyNodeUpdate`, and for the same reason: the
   // resurrecting UPDATE carries `deleted_at IS NOT NULL`, so a peer that revived

@@ -2145,7 +2145,7 @@ backend:
 | ------- | ----------------------------------------- | ------------------------ |
 | PostgreSQL (`pg`, `postgres-js`, PGlite, Neon serverless) | The planning read is `lockNodes(…, "update")`, `SELECT … FOR NO KEY UPDATE`, inside the update's transaction and held until it commits: another session's update, move, soft delete or hard delete of the row waits for it. Sets of rows lock in id order. | `"held-read"` |
 | SQLite family (better-sqlite3, libSQL) | The update's write transaction is `BEGIN IMMEDIATE`, which takes the database's one writer slot before the planning read runs, also for a call made outside `store.transaction()` (the store opens that transaction for the call). Inside a transaction the caller began `DEFERRED`, SQLite refuses the write (`SQLITE_BUSY`) if another connection committed after the read's snapshot. | `"held-read"` |
-| Transactionless (D1, Neon HTTP) | Nothing holds the read. The write's `version` + `props` predicate is the only fence: it refuses a write whose row no longer holds what was read, which closes the merged patch, the only decision such a backend runs: a schema-managed store's portable update is refused there (`SCHEMA_WRITE_FENCE_UNSUPPORTED`), as is any update of a constrained kind (`CONSTRAINT_WRITE_FENCE_UNSUPPORTED`). It would not close a decision derived from the claims beside the row. | `"version-and-props"` |
+| Transactionless (D1, Neon HTTP) | Nothing holds the read. The write's `version` + `props` predicate is the only fence: it refuses a write whose row no longer holds what was read, which closes the merged patch, the only decision such a backend runs: a schema-managed store's portable update is refused there (`SCHEMA_WRITE_FENCE_UNSUPPORTED`), and any update of a kind with a unique constraint is refused before any statement (`CONSTRAINT_WRITE_FENCE_UNSUPPORTED`), because the predicate would not close a decision derived from the claims beside the row. | `"version-and-props"` |
 
 A kind with no unique constraint, no identity, history or revision tracking
 updates through the atomic resolved program where the backend has one (the
@@ -2154,7 +2154,23 @@ is the merged patch, which the program's own predicate compares. The atomic
 `bulkReplaceById()` submission reads nothing first; on PostgreSQL its first
 statement locks the node rows (`FOR NO KEY UPDATE`) before it releases any
 claim, so it and an ordinary update of the same node take the row before
-the claims, in one order.
+the claims, in one order. The atomic resolved update batch states each
+member's preimage on the UPDATE's own target row, so a member whose row
+another writer changed while the batch waited for it is excluded by the
+row recheck, and the program's terminal assertion then fails the whole
+submission rather than committing part of it.
+
+The portable `bulkReplaceById()` path (revision tracking or history, or a
+backend without the atomic replacement) locks the rows its partition read
+finds, and takes the schema-version and graph write fences before that
+read: every write takes them in one order — schema fence, graph write
+fence, identity lock, node rows — so it cannot deadlock against an
+ordinary update of the same node.
+
+A custom backend at `"version-and-props"` runs no update of a kind with a
+unique constraint: the store refuses it before any statement
+(`NODE_UPDATE_CLAIMS_REQUIRE_HELD_READ`), because only a held read closes a
+claim decision. See [Backend authoring](/backend-authoring).
 
 ### Validity-end clearing capability
 
