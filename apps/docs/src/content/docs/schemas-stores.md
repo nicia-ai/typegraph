@@ -1156,9 +1156,19 @@ A transaction that cannot hold a savepoint — a Cloudflare Durable Object
 storage transaction, or a transaction port without statement execution — is
 refused before the first statement with `SET_UPDATE_UNIT_UNAVAILABLE` rather
 than written to unprotected; call the update outside the transaction there.
-Refusals that depend only on the request (an invalid patch, a missing backend
-member, a statement over the backend's bound-parameter budget) are raised
-before the unit opens. Nothing but memory bounds the number of rows one update
+Refusals that depend only on the request and the transaction it runs on (an
+invalid patch, a backend member the transaction lacks, a statement over the
+bound-parameter budget the transaction advertises) are raised before the
+update takes its first lock or fence, with nothing sent. The budget is held
+against the parameters TypeGraph's statement binds: the selection's, the
+patch's, the `compareAndSet()` expectations' (an expectation of `null` or of
+absence binds none on SQLite) and the statement's own three. On a
+revision-tracked store, the revision clock advance a write makes on a
+transaction you hand TypeGraph is the unit's last step, so a clock write that
+fails rolls the update back with it. If the savepoint itself cannot be rolled
+back, the transaction is doomed: see
+[Overlapping calls in one transaction](#overlapping-calls-in-one-transaction).
+Nothing but memory bounds the number of rows one update
 returns and rebuilds: the follow-up claim and sidecar statements are chunked by
 the backend's own batch budget.
 
@@ -2499,6 +2509,14 @@ two adoptions of it) are checked against each other: a call through one context 
 unit open is refused, and a unit cannot open while the other context has a call running. TypeGraph joins
 two contexts only when it can prove they run on one native transaction; where it cannot, see
 [Limitations](/limitations#overlapping-calls-inside-one-transaction).
+
+A unit whose savepoint cannot be rolled back (the `ROLLBACK TO SAVEPOINT` itself fails) fails its
+call with `SavepointRecoveryFailure` and dooms the native transaction: statements of that call may
+still be applied on it. Every later call on the transaction, through any context over it, and the
+commit of a `store.transaction()` callback that caught the failure raise
+[`TransactionDoomedError`](/errors#transactiondoomederror) with the recovery failure as its `cause`,
+so the transaction rolls back rather than commit what the unit left. Roll back a transaction you
+commit yourself once a call on it has raised either error.
 
 #### Return values
 

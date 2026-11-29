@@ -84,7 +84,7 @@ export interface NativeTransactionCalls {
  * Written only by {@link doomNativeTransaction}; read by
  * {@link assertNativeTransactionLive}.
  */
-export interface NativeTransactionDoom {
+interface NativeTransactionDoom {
   /**
    * What doomed the transaction, once something has: a TypeGraph-owned
    * savepoint whose rollback failed, so statements of a call that was

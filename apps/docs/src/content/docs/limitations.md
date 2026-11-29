@@ -783,8 +783,9 @@ handling it. See
 
 ## Overlapping Calls Inside One Transaction
 
-Node and edge `bulkHardDelete` and `applyMergePlanInTransaction` run their writes behind a TypeGraph
-savepoint. A savepoint's rollback undoes every statement issued on its transaction since the savepoint was
+Node and edge `bulkHardDelete`, node `updateWhere` and `compareAndSet`, and
+`applyMergePlanInTransaction` run their writes behind a TypeGraph savepoint. A savepoint's rollback
+undoes every statement issued on its transaction since the savepoint was
 taken, not only the statements of the call that took it. TypeGraph refuses a call or an adoption that
 would overlap such a unit with `TransactionCallRefusedError`, across every transaction context it can
 prove runs on the same native transaction (see
@@ -796,7 +797,9 @@ only by its connection, so two adoptions of it are treated as two transactions: 
 overlaps a unit on the other runs, and the unit's rollback can undo its completed, successfully reported
 writes. The same holds for contexts adopted inside a savepoint you open yourself on node-postgres or
 postgres.js, whose savepoint object is not linked to the enclosing transaction. Await every call on one
-context before starting a call on another there. See issue #909 in the TypeGraph repository.
+context before starting a call on another there. A unit whose savepoint could not be rolled back dooms only the
+context that took it there, so roll the transaction back yourself once a call has raised
+`SavepointRecoveryFailure`. See issue #909 in the TypeGraph repository.
 
 ## Graph Analytics Limits
 

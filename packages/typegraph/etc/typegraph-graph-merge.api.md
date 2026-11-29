@@ -6455,10 +6455,18 @@ interface NativeTransactionCalls {
 }
 
 // @public
+interface NativeTransactionDoom {
+    failure: Readonly<{
+        cause: unknown;
+    }> | undefined;
+}
+
+// @public
 type NativeTransactionState = Readonly<{
     [NATIVE_TRANSACTION_STATE]: true;
     calls: NativeTransactionCalls;
     savepoints: SavepointRegistry;
+    doom: NativeTransactionDoom;
 }>;
 
 // @public

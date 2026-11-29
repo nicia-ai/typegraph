@@ -1921,7 +1921,7 @@ had, or when the request cannot fit the statement:
 | `details.code` | Raised when |
 | --- | --- |
 | `SET_UPDATE_UNIT_UNAVAILABLE` | The call joins a transaction that cannot hold the savepoint the update runs behind. `details.state` names why: `"transaction-without-statement-execution"` (the transaction port exposes no `executeStatement`, or the backend's statement-execution verdict is unsupported), `"transaction-without-savepoints"` (a Cloudflare Durable Object storage transaction, whose engine rejects `SAVEPOINT`), or `"no-transaction"`. Nothing was sent. Run the update outside the transaction, where it opens its own transaction and needs no savepoint, or on a transaction whose port exposes statement execution. |
-| `SET_UPDATE_BIND_BUDGET_EXCEEDED` | The update's one statement binds more parameters than the backend's `capabilities.maxBindParameters`: the candidate query's parameters plus one per `compareAndSet()` expected value (`details.bindCount`, `details.bindBudget`). The count follows the selection's predicates, not the number of rows the update writes. Nothing was sent. |
+| `SET_UPDATE_BIND_BUDGET_EXCEEDED` | The update's one statement binds more parameters than the `capabilities.maxBindParameters` of the transaction it runs on: the candidate query's parameters, the patch's, the `compareAndSet()` expectations' (an expectation of `null` or of absence binds none on SQLite) and the statement's own (`details.bindCount`, `details.bindBudget`). The count is that of TypeGraph's statement and follows the selection's predicates and the patch, not the number of rows the update writes. Nothing was sent. |
 
 #### Operational Identity guard codes
 
@@ -2525,7 +2525,20 @@ The refusal is not a retryable conflict: re-running the same overlap is refused 
 The error for a call that ran inside a transaction that is rolling back: its statements were issued and
 none of them will commit. Its `cause` is the failure that rolled the transaction back, and it never
 replaces that failure for the transaction's owner or its retry owner. It is exported from
-`@nicia-ai/typegraph/errors`; no code path raises it in this release.
+`@nicia-ai/typegraph/errors`.
+
+It is raised once a TypeGraph savepoint unit could not be rolled back: the unit's call fails with
+the recovery failure (`SavepointRecoveryFailure`), and the native transaction is doomed, since
+statements of a call reported as failed may still be applied on it. From then on every call on that
+transaction, through any transaction context over it, and the commit of a `store.transaction()`
+callback that caught the failure raise `TransactionDoomedError`, with the recovery failure as
+`cause` (`applyMergePlanInTransaction` raises a `MergeError` whose `cause` it is); the transaction
+then rolls back. The units are node `updateWhere` and `compareAndSet`,
+node and edge `bulkHardDelete`, `applyMergePlanInTransaction` and the savepoints an import takes. A
+transaction you commit yourself (`store.withTransaction()`) is not committed by TypeGraph: roll it
+back once a call on it has raised either error. A caller-begun transaction on a connection-level
+handle, such as better-sqlite3's database object, carries no record of which native transaction an
+adoption runs on, so there the doom is seen only through the adoption that took the unit.
 
 ### `TransactionConflictError`
 
