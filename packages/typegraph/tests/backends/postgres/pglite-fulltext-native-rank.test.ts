@@ -56,9 +56,15 @@ afterEach(async () => {
   for (const close of closers.splice(0)) await close();
 });
 
-async function seededStore(strategy: FulltextStrategy) {
-  const { backend } = await createLocalPgliteBackend({ fulltext: strategy });
+async function seededStore(
+  strategy: FulltextStrategy,
+  setup: readonly string[] = [],
+) {
+  const { backend, client } = await createLocalPgliteBackend({
+    fulltext: strategy,
+  });
   closers.push(() => backend.close());
+  for (const statement of setup) await client.exec(statement);
   const [store] = await createStoreWithSchema(graph, backend);
   for (const id of ["a", "b", "c"]) {
     await store.nodes.Note.create({ title: "climate report" }, { id });
@@ -133,6 +139,31 @@ describe("a custom full-text rank on PostgreSQL", () => {
         backward: await walkedBackwardIds(store),
       }).toEqual({
         executed: [["b"], ["b", "a"], ["b", "a", "c"]],
+        forward: ["b", "a", "c"],
+        backward: ["b", "a", "c"],
+      });
+    });
+  }
+});
+
+describe("a custom full-text rank whose type is a domain over a float on PostgreSQL", () => {
+  // 1.0000000000000002 is the double after 1, which a float's `numeric`
+  // cast (15 significant digits) rounds to 1.
+  for (const type of ["rank_double", "rank_nested_double"] as const) {
+    it(`${type}: every page compares the rank as the float its domain is over`, async () => {
+      const store = await seededStore(
+        rankingBy(type, { a: "1", b: "1.0000000000000002", c: "0.5" }),
+        [
+          "CREATE DOMAIN rank_double AS DOUBLE PRECISION",
+          "CREATE DOMAIN rank_nested_double AS rank_double",
+        ],
+      );
+      expect({
+        executed: await executedIds(store, 3),
+        forward: await walkedIds(store),
+        backward: await walkedBackwardIds(store),
+      }).toEqual({
+        executed: ["b", "a", "c"],
         forward: ["b", "a", "c"],
         backward: ["b", "a", "c"],
       });

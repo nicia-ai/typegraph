@@ -183,10 +183,14 @@ function exactFloatText(expression: SqlFragment): SqlFragment {
 
 /**
  * Whether a full-text rank is a float (`real` or `double precision`), which
- * its value as a double tells apart from every other value of its type.
+ * its value as a double tells apart from every other value of its type. A
+ * rank whose type is a domain is classified by the type the domain is over:
+ * `pg_typeof` names the domain itself, while unary `+` resolves its operand's
+ * domain (nested ones included) to the base type and returns that type, as
+ * it does for every numeric type.
  */
 function isFloatRank(rank: SqlFragment): SqlFragment {
-  return sql`pg_typeof(${rank}) IN ('real'::regtype, 'double precision'::regtype)`;
+  return sql`pg_typeof(+(${rank})) IN ('real'::regtype, 'double precision'::regtype)`;
 }
 
 /**

@@ -300,7 +300,9 @@ full-text rank is sorted in the type its strategy computes it in, the order its 
 so a custom strategy's `numeric` or `bigint` rank keeps distinctions a double would round away; a
 float rank is carried as the text of its `double precision` value and any other rank as the text
 of its exact `numeric`, and the cursor compares a float rank as its double and any other rank as
-its `numeric`, which orders it exactly as its own type does. A custom rank outside the double range
+its `numeric`, which orders it exactly as its own type does. A rank whose type is a domain is
+classified by the type the domain is over, so a domain over `double precision` pages as a float
+rank. A custom rank outside the double range
 cannot be carried, and issuing a cursor positioned at one is refused with
 `SEARCH_CURSOR_KEY_UNAVAILABLE`. A distance is carried as
 the text of its `double precision` value, and a fused hybrid score as the text of the `numeric` it
