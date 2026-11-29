@@ -196,10 +196,24 @@ export function doomNativeTransaction(
 export function assertNativeTransactionLive(
   native: NativeTransactionState,
 ): void {
+  const refusal = nativeTransactionDoomRefusal(native);
+  if (refusal !== undefined) throw refusal;
+}
+
+/**
+ * THE doom decision: the {@link TransactionDoomedError} a start on the native
+ * transaction of `native` is refused with once it is doomed (with what doomed
+ * it as the cause), `undefined` while it is live. Read by
+ * {@link assertNativeTransactionLive} and by the start predicate every
+ * binding of the transaction shares (`root-savepoint-units.ts`).
+ */
+export function nativeTransactionDoomRefusal(
+  native: NativeTransactionState,
+): TransactionDoomedError | undefined {
   const failure = native.doom.failure;
-  if (failure !== undefined) {
-    throw new TransactionDoomedError({ cause: failure.cause });
-  }
+  return failure === undefined ? undefined : (
+      new TransactionDoomedError({ cause: failure.cause })
+    );
 }
 
 /**

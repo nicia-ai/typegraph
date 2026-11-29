@@ -49,13 +49,14 @@ import {
   type NativeHandle,
   resolveBoundTransactionHandle,
 } from "../backend/native-transaction-handle";
-import { TransactionCallRefusedError, TransactionDoomedError } from "../errors";
+import { TransactionCallRefusedError } from "../errors";
 import {
   settleAll,
   type SettleBranch,
   type SettledValues,
 } from "../utils/settle-all";
 import {
+  nativeTransactionDoomRefusal,
   type NativeTransactionState,
   resolveNativeTransactionState,
   resolveNativeTransactionStateOfHandle,
@@ -144,10 +145,8 @@ export function nativeTransactionStartRefusal(
     start.layer === "store" ||
     (engineKind !== undefined && engineKind !== "statement")
   ) {
-    const failure = state.doom.failure;
-    if (failure !== undefined) {
-      return new TransactionDoomedError({ cause: failure.cause });
-    }
+    const doomed = nativeTransactionDoomRefusal(state);
+    if (doomed !== undefined) return doomed;
   }
   const adoption =
     engineKind === "adoption" ||
