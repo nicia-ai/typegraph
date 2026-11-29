@@ -1505,6 +1505,13 @@ export type TransactionConflictErrorDetails = Readonly<{
 }>;
 
 // @public
+export class TransactionDoomedError extends TypeGraphError {
+    constructor(options?: {
+        cause?: unknown;
+    });
+}
+
+// @public
 export class TransactionOutcomeUnknownError extends TypeGraphError {
     constructor(details: TransactionOutcomeUnknownErrorDetails, options?: {
         cause?: unknown;

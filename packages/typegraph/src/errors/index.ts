@@ -3674,6 +3674,29 @@ export class TransactionClosedError extends TypeGraphError {
   }
 }
 
+/**
+ * The error for a call that ran inside a transaction that is rolling back:
+ * its statements were issued, and none of them will commit. The failure that
+ * doomed the transaction is its `cause`. It never replaces that failure: the
+ * owner of the transaction, and a retry owner classifying it, still receive
+ * the original failure.
+ */
+export class TransactionDoomedError extends TypeGraphError {
+  constructor(options?: { cause?: unknown }) {
+    super(
+      "The call ran inside a transaction that is rolling back. None of its writes will commit.",
+      "TRANSACTION_DOOMED",
+      {
+        category: "user",
+        suggestion:
+          "Await every call inside the transaction callback, and inspect the cause for the failure that rolled the transaction back.",
+        cause: options?.cause,
+      },
+    );
+    this.name = "TransactionDoomedError";
+  }
+}
+
 // ============================================================
 // Utility Functions
 // ============================================================

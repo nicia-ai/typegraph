@@ -123,6 +123,7 @@ export {
   TransactionClosedError,
   TransactionConflictError,
   type TransactionConflictErrorDetails,
+  TransactionDoomedError,
   TransactionOutcomeUnknownError,
   type TransactionOutcomeUnknownErrorDetails,
   TransactionRolledBackError,
