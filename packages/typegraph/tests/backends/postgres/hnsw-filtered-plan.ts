@@ -73,31 +73,15 @@ export async function expectFilteredHnswPlansUseIndex(
       candidates,
     ),
   );
-  const indexScan = new RegExp(
-    String.raw`Index Scan using ${escapeRegExp(pgvectorIndexName(slot))} on ${escapeRegExp(table)}\b`,
-  );
   for (const setting of [undefined, "enable_incremental_sort"]) {
     if (setting !== undefined) await session.query(`SET ${setting} = off`);
     try {
       const plan = await session.query(`EXPLAIN (COSTS OFF) ${compiled.sql}`, [
         ...compiled.params,
       ]);
-      const planText = plan.rows
-        .map((row) => {
-          const line = row["QUERY PLAN"];
-          return typeof line === "string" ? line : "";
-        })
-        .join("\n");
-      // The named HNSW scan must sit inside the materialized wrapper's
-      // subtree: a plan without the wrapper, or with the scan elsewhere,
-      // fails.
-      const wrapperStart = planText.indexOf(`CTE ${INDEX_CANDIDATES_CTE}`);
-      const candidateRead =
-        wrapperStart === -1 ? "" : wrapperCteSubtree(planText, wrapperStart);
       expect({
         setting,
-        wrapper: wrapperStart !== -1,
-        indexScan: indexScan.test(candidateRead),
+        ...hnswCandidateRead(plan.rows, slot),
       }).toEqual({
         setting,
         wrapper: true,
@@ -107,6 +91,40 @@ export async function expectFilteredHnswPlansUseIndex(
       if (setting !== undefined) await session.query(`RESET ${setting}`);
     }
   }
+}
+
+/**
+ * Where an HNSW search's plan (`EXPLAIN` rows) reads its candidates: whether
+ * it has the materialized candidate wrapper (`INDEX_CANDIDATES_CTE`), and
+ * whether the scan of `slot`'s HNSW index, by name, sits inside that
+ * wrapper's subtree. Any other index scan (the primary key's), or the named
+ * scan outside the wrapper, reads as no index scan.
+ */
+export function hnswCandidateRead(
+  planRows: readonly Readonly<Record<string, unknown>>[],
+  slot: VectorSlot,
+): Readonly<{ wrapper: boolean; indexScan: boolean }> {
+  const table = pgvectorStrategy.tableName(
+    slot.graphId,
+    slot.nodeKind,
+    slot.fieldPath,
+  );
+  const indexScan = new RegExp(
+    String.raw`Index Scan using ${escapeRegExp(pgvectorIndexName(slot))} on ${escapeRegExp(table)}\b`,
+  );
+  const planText = planRows
+    .map((row) => {
+      const line = row["QUERY PLAN"];
+      return typeof line === "string" ? line : "";
+    })
+    .join("\n");
+  const wrapperStart = planText.indexOf(`CTE ${INDEX_CANDIDATES_CTE}`);
+  const candidateRead =
+    wrapperStart === -1 ? "" : wrapperCteSubtree(planText, wrapperStart);
+  return {
+    wrapper: wrapperStart !== -1,
+    indexScan: indexScan.test(candidateRead),
+  };
 }
 
 /**

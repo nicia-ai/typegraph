@@ -42,7 +42,10 @@ import {
   asForeignTransaction,
   ForeignPgTransaction,
 } from "../../helpers/foreign-drizzle-handles";
-import { expectFilteredHnswPlansUseIndex } from "./hnsw-filtered-plan";
+import {
+  expectFilteredHnswPlansUseIndex,
+  hnswCandidateRead,
+} from "./hnsw-filtered-plan";
 import { expectIvfflatPlansResort } from "./ivfflat-resort-plan";
 import {
   setupSharedPgliteEngine,
@@ -300,12 +303,13 @@ describe("pgvectorStrategy under PGlite (executed against bundled pgvector)", ()
         `EXPLAIN ${compiled.sql}`,
         [...compiled.params],
       );
-      const planText = plan.rows
-        .map((row) => row["QUERY PLAN"] ?? "")
-        .join("\n");
-      // The candidates are read from the ordered index scan, and the tie is
-      // broken over every tied row it returns.
-      expect(planText).toMatch(/Index Scan using \S+ on/);
+      // The candidates are read from the ordered scan of the HNSW index,
+      // inside the materialized candidate wrapper, and the tie is broken
+      // over every tied row it returns.
+      expect(hnswCandidateRead(plan.rows, s)).toEqual({
+        wrapper: true,
+        indexScan: true,
+      });
       const runs = new Set<string>();
       for (let run_ = 0; run_ < 10; run_ += 1) {
         const rows = await run(search);
