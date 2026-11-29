@@ -331,7 +331,10 @@ import {
   type RefreshSchemaOptions,
   withAdoptedTransactionScope,
 } from "./evolution";
-import { scopeBackendExecution } from "./execution-lifetime";
+import {
+  guardDoomedTransactionExecution,
+  scopeBackendExecution,
+} from "./execution-lifetime";
 import { assertFixedSchemaWorkingCopyAllows } from "./fixed-schema-working-copy";
 import { repopulateFulltextInTransaction } from "./fulltext-rebuild";
 import { getSearchableFields } from "./fulltext-sync";
@@ -358,6 +361,7 @@ import {
   type MaterializeRemovalsResult,
 } from "./materialize-removals";
 import { ensureFocusedStatusTable } from "./materialize-shared";
+import { assertNativeTransactionLive } from "./native-transaction-state";
 import {
   countNeighbors as countNeighborsImpl,
   createNeighborCountRead,
@@ -5309,6 +5313,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           }
         },
       );
+      // The caller owns this transaction, so TypeGraph cannot roll it back. A
+      // unit whose savepoint could not be rolled back doomed it: the adoption
+      // issues no flush or instant read on it, and rejects, even when the
+      // callback caught that failure and returned. The caller must roll back.
+      assertNativeTransactionLive(session.native);
       // Flush allocates the recorded commit instant for this transaction's graph
       // under TypeGraph-owned capture; under engine-native it is
       // `recordedTime.revisionNow` read on this SAME adopted session, still
@@ -5727,7 +5736,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // read fences, the immediate hook runners) hold for the life of the
     // transaction.
     const contextOperation = enterOperation(session);
-    const txBackend = contextOperation.backend;
+    // Those parts are refused once the native transaction is doomed, before
+    // they issue any statement, as a call that enters an operation is.
+    const txBackend = guardDoomedTransactionExecution(
+      contextOperation.backend,
+      session,
+    );
     const runHooks = bufferedHooks ?? this.#immediateHookRunner(txBackend);
     const runBulkHooks =
       bufferedBulkHooks ?? this.#immediateBulkHookRunner(txBackend);

@@ -22,6 +22,7 @@ import {
   resolveSavepointGuard,
   runSessionSavepoint,
   type SavepointDecision,
+  SavepointRecoveryFailure,
 } from "../backend/session-savepoint";
 import {
   type DeleteEdgesBatchParams,
@@ -59,6 +60,10 @@ import {
   runInsertBatchReturning,
   runInsertNoReturn,
 } from "./insert-dispatch";
+import {
+  assertNativeTransactionLive,
+  doomNativeTransaction,
+} from "./native-transaction-state";
 import {
   enterOperation,
   openBoundTransactionSession,
@@ -786,6 +791,14 @@ export function guardRecordedSessionLifetime(
  * This is deliberately the only supported savepoint seam for recorded writes.
  * Savepoints issued directly through an adopted backend remain outside the
  * capture contract because TypeGraph cannot observe their rollback boundary.
+ *
+ * A unit whose rollback leaves a capture scope it cannot restore (a scope that
+ * flushed inside the unit over writes it captured before the unit opened)
+ * fails with `SavepointRecoveryFailure` and dooms its native transaction
+ * (`doomNativeTransaction`): the transaction holds live writes without their
+ * history, so no later call may run on it and no commit TypeGraph owns may
+ * commit it. A failure of the SQL rollback itself does not doom it here. A
+ * unit on a doomed transaction is refused before its savepoint statement.
  */
 export async function runRecordedTransactionSavepoint<T>(
   entry: OperationEntry,
@@ -797,6 +810,8 @@ export async function runRecordedTransactionSavepoint<T>(
   savepoint: string,
   fn: () => Promise<SavepointDecision<T>>,
 ): Promise<T> {
+  const native = operationEntrySession(entry)?.native;
+  if (native !== undefined) assertNativeTransactionLive(native);
   const binding = recordedSessionBinding(entry);
   binding?.assertOpen();
   const control = recordedControlStatementTarget(entry, binding, target);
@@ -804,18 +819,53 @@ export async function runRecordedTransactionSavepoint<T>(
     control,
     statementExecution,
   );
-  return withSavepointState(target, (restoreState) =>
-    runSessionSavepoint(
-      {
-        executeControl: (statement) =>
-          executeStatement(asCompiledStatementSql(portableSql.raw(statement))),
-        enterDriverScope: resolveDriverSavepointScope(control),
-        guardSavepoint: resolveSavepointGuard(control),
-      },
-      savepoint,
-      fn,
-      restoreState,
-    ),
+  try {
+    return await withSavepointState(target, (restoreState) =>
+      runSessionSavepoint(
+        {
+          executeControl: (statement) =>
+            executeStatement(
+              asCompiledStatementSql(portableSql.raw(statement)),
+            ),
+          enterDriverScope: resolveDriverSavepointScope(control),
+          guardSavepoint: resolveSavepointGuard(control),
+        },
+        savepoint,
+        fn,
+        restoreState,
+      ),
+    );
+  } catch (error) {
+    // A capture scope could not be restored over the rollback: live writes it
+    // captured before the unit survive while their history rows do not, so
+    // nothing TypeGraph wrote on this transaction may commit and no later
+    // call may run on it. The one trigger this release wires; a recovery
+    // failure of the SQL rollback itself keeps its existing behaviour.
+    if (
+      native !== undefined &&
+      error instanceof SavepointRecoveryFailure &&
+      isCaptureRestoreFailure(error.errors[1])
+    ) {
+      doomNativeTransaction(native, error);
+    }
+    throw error;
+  }
+}
+
+/** Failures a capture scope raised restoring itself over a savepoint rollback. */
+const CAPTURE_RESTORE_FAILURES = new WeakSet<object>();
+
+function markCaptureRestoreFailure(error: unknown): void {
+  if (typeof error === "object" && error !== null) {
+    CAPTURE_RESTORE_FAILURES.add(error);
+  }
+}
+
+function isCaptureRestoreFailure(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    CAPTURE_RESTORE_FAILURES.has(error)
   );
 }
 
@@ -1229,7 +1279,14 @@ export function createRecordedTransactionScope<
     const captured = session.checkpoint();
     const locks = new Map(graphLocks);
     return () => {
-      if (!(flushed && joinedOpenSavepoint)) session.restore(captured);
+      if (!(flushed && joinedOpenSavepoint)) {
+        try {
+          session.restore(captured);
+        } catch (error) {
+          markCaptureRestoreFailure(error);
+          throw error;
+        }
+      }
       graphLocks.clear();
       for (const [graphId, lock] of locks) graphLocks.set(graphId, lock);
     };

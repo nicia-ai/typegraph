@@ -93,6 +93,7 @@ import {
 } from "../../utils/sql-errors";
 import { CONSTRAINT_FENCE_DECIDES_UNDER_LOCK_ONLY } from "../claims/backing";
 import { type ConstraintFenceReason } from "../constraints";
+import { assertNativeTransactionLive } from "../native-transaction-state";
 import {
   enterOperation,
   openRootTransaction,
@@ -504,6 +505,10 @@ export async function withWriteTransactionSession<T>(
     const result = await (fenceEvidence === "reusable" ?
       withTransactionSchemaFenceLease(ctx, target, state, fn)
     : fn());
+    // A unit whose savepoint could not be rolled back doomed the transaction:
+    // the callback may have caught that failure, but the transaction must not
+    // commit what the unit left applied.
+    assertNativeTransactionLive(transactionSession.native);
     if (session.aborted !== undefined) {
       // A caller with tx.sql may have rolled back a native savepoint after
       // catching the error. Check the pinned session itself: 25P02 means the

@@ -6447,6 +6447,11 @@ const NATIVE_TRANSACTION_STATE: unique symbol;
 // @public
 type NativeTransactionState = Readonly<{
     [NATIVE_TRANSACTION_STATE]: true;
+    doom: {
+        failure: Readonly<{
+            cause: unknown;
+        }> | undefined;
+    };
 }>;
 
 // @public
