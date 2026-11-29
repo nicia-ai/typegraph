@@ -2496,13 +2496,15 @@ doomed, so roll the transaction back yourself after that error.
 Nothing TypeGraph wrote on the transaction may then commit. Once a transaction is doomed:
 
 - Every later TypeGraph call on it, read or write, through any transaction context or adoption of the
-  same native transaction, is refused with this error before it issues any statement. A call that
+  same native transaction, or from another copy of the same release (its ES module or CommonJS build)
+  calling into the Store, is refused with this error before it issues any statement. A call that
   returns a promise rejects it. `withTransaction()`, which returns its context synchronously, throws
   it; the adapter may already have run its own connection probes (SQLite reads its bind limit) while
   building the adoption's backend.
 - A transaction TypeGraph owns rolls back even when the callback catches the failure and returns
   normally: `store.transaction()` and `store.transactionWithReceipt()` reject with this error, and a
-  call that opened its own transaction rejects with it too.
+  call that opened its own transaction rejects with it too, including a transaction another copy of
+  the same release opened through a history Store, which rolls back without flushing history.
 - A transaction the caller owns (`withTransaction`, `withRecordedTransaction`,
   `withEvolvedTransaction`) cannot be rolled back by TypeGraph. `withRecordedTransaction` and
   `withEvolvedTransaction` reject with this error instead of flushing history, and every later call is

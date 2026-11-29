@@ -1399,6 +1399,11 @@ export function createRecordedBackend(
         },
       );
       const result = await fn(session, scope.backend);
+      // This transaction is TypeGraph's to commit, whoever called the
+      // overlay's `transaction` member (another copy of TypeGraph among
+      // them): a unit whose savepoint could not be rolled back doomed it, so
+      // it rolls back, with no flush, even when `fn` caught that failure.
+      assertNativeTransactionLive(session.native);
       const instants = await scope.flush();
       observer?.(instants);
       await firePreCommitHook?.(operation);
