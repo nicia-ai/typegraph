@@ -2489,6 +2489,10 @@ rollback can fail:
 
 The transaction is doomed before the step's discarded operations are reported to `onError`, so a hook
 that calls back into the transaction is refused like any later call.
+
+A PostgreSQL atomic mutation program runs inside a savepoint of the backend's own, not one of these
+steps. If its rollback fails, the call raises `CompilerInvariantError` and the transaction is not
+doomed, so roll the transaction back yourself after that error.
 Nothing TypeGraph wrote on the transaction may then commit. Once a transaction is doomed:
 
 - Every later TypeGraph call on it, read or write, through any transaction context or adoption of the
