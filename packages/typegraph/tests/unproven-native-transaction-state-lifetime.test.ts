@@ -14,7 +14,10 @@
  * unreleased, and the later transaction's bulk hard delete is refused
  * `siblings-in-flight` by the first transaction's leaked calls; remove the
  * checkpoint release at the end of a `store.transaction()` attempt, and each
- * transaction leaves its receipt's checkpoint registered.
+ * transaction leaves its receipt's checkpoint registered; remove the capture
+ * scope's release from `runRecordedTransaction` or `runCapturedAutocommit`
+ * (`recorded-capture.ts`), and a history transaction or write that fails
+ * leaves its capture checkpoint registered for every later transaction.
  */
 import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
@@ -129,45 +132,66 @@ const BALANCED = {
   checkpoints: 0,
 };
 
-it("balances a reused unproven transaction object's state to zero when each of its transactions ends, so a later one's units still open", async () => {
-  const { backend, reused } = await reusingBackend();
-  const [store] = await createStoreWithSchema(graph, backend);
-  const state = resolveNativeTransactionState(reused);
+for (const history of [false, true]) {
+  it(`balances a reused unproven transaction object's state to zero when each of its transactions ends, so a later one's units still open${history ? " (history Store)" : ""}`, async () => {
+    const { backend, reused } = await reusingBackend();
+    const [store] = await createStoreWithSchema(graph, backend, { history });
+    const state = resolveNativeTransactionState(reused);
 
-  // A transaction that fails while a write and a unit are running.
-  const failed = await store
-    .transaction(async (tx) => {
-      await tx.nodes.Note.create({ label: "a" }, { id: "a" });
-      await Promise.allSettled([
-        tx.nodes.Note.create({ label: "b" }, { id: "b" }),
-        tx.nodes.Note.bulkHardDelete([asNodeId("a")]),
-      ]);
-      throw new Error("the first transaction fails");
-    })
-    .then(() => "fulfilled", String);
-  const afterFailure = balance(reused);
+    // A transaction that fails while a write and a unit are running.
+    const failed = await store
+      .transaction(async (tx) => {
+        await tx.nodes.Note.create({ label: "a" }, { id: "a" });
+        await Promise.allSettled([
+          tx.nodes.Note.create({ label: "b" }, { id: "b" }),
+          tx.nodes.Note.bulkHardDelete([asNodeId("a")]),
+        ]);
+        throw new Error("the first transaction fails");
+      })
+      .then(() => "fulfilled", String);
+    const afterFailure = balance(reused);
 
-  // A later transaction on the same object: its unit opens and commits.
-  await store.transaction(async (tx) => {
-    await tx.nodes.Note.create({ label: "c" }, { id: "c" });
-    await tx.nodes.Note.bulkHardDelete([asNodeId("c")]);
-    await tx.nodes.Note.create({ label: "d" }, { id: "d" });
+    // A later transaction on the same object: its unit opens and commits.
+    await store.transaction(async (tx) => {
+      await tx.nodes.Note.create({ label: "c" }, { id: "c" });
+      await tx.nodes.Note.bulkHardDelete([asNodeId("c")]);
+      await tx.nodes.Note.create({ label: "d" }, { id: "d" });
+    });
+    const afterSuccess = balance(reused);
+
+    const notes = await store.nodes.Note.find();
+    expect({
+      failed,
+      afterFailure,
+      afterSuccess,
+      sameState: resolveNativeTransactionState(reused) === state,
+      live: notes.map((note) => note.id),
+    }).toEqual({
+      failed: "Error: the first transaction fails",
+      afterFailure: BALANCED,
+      afterSuccess: BALANCED,
+      sameState: true,
+      live: ["d"],
+    });
   });
-  const afterSuccess = balance(reused);
+}
 
-  const notes = await store.nodes.Note.find();
-  expect({
-    failed,
-    afterFailure,
-    afterSuccess,
-    sameState: resolveNativeTransactionState(reused) === state,
-    live: notes.map((note) => note.id),
-  }).toEqual({
-    failed: "Error: the first transaction fails",
-    afterFailure: BALANCED,
-    afterSuccess: BALANCED,
-    sameState: true,
-    live: ["d"],
+it("balances a reused unproven transaction object's state when a history write outside a transaction fails inside its captured autocommit", async () => {
+  const { backend, reused } = await reusingBackend();
+  const [store] = await createStoreWithSchema(graph, backend, {
+    history: true,
+  });
+  await store.nodes.Note.create({ label: "a" }, { id: "a" });
+  const failed = await store.nodes.Note.create(
+    { label: "a" },
+    { id: "a" },
+  ).then(
+    () => "fulfilled",
+    () => "rejected",
+  );
+  expect({ failed, balance: balance(reused) }).toEqual({
+    failed: "rejected",
+    balance: BALANCED,
   });
 });
 

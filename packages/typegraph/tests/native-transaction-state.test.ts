@@ -364,47 +364,67 @@ describe("native transaction state", () => {
   });
 });
 
-/** A bind on `handle`, over `connection`, whose driver reports `open`. */
+/**
+ * A bind on `handle`, over `connection` (detected on the handle's client
+ * unless `detected` says otherwise), whose driver reports `open`.
+ */
 function bindOnOpenHandle(
   handle: object,
   connection: object,
   state: Readonly<{ open: boolean }>,
+  detected = true,
 ): object {
   const bound = boundBackend();
   recordNativeTransactionHandle(bound, {
     kind: "connection",
     handle,
     connection,
-    detected: true,
+    detected,
     isTransactionOpen: () => state.open,
   });
   return bound;
 }
 
-describe("native transaction record of an exact connection-level handle (proof 5)", () => {
-  it("records every bind handed one handle object while a transaction the engine did not open is open on it as that object", () => {
+describe("native transaction record of an open detected connection (proof 5)", () => {
+  it("records every bind handed one handle object while a transaction the engine did not open is open on its connection as that connection", () => {
     const connection = { connection: true };
     const handle = { drizzle: true };
     const state = { open: true };
     const first = bindOnOpenHandle(handle, connection, state);
     const second = bindOnOpenHandle(handle, connection, state);
-    expect(resolveNativeTransactionHandle(first)).toBe(handle);
-    expect(resolveNativeTransactionHandle(second)).toBe(handle);
+    expect(resolveNativeTransactionHandle(first)).toBe(connection);
+    expect(resolveNativeTransactionHandle(second)).toBe(connection);
   });
 
-  it("does not identify two handle objects over one connection with each other, nor either with the connection", () => {
-    const connection = { connection: true };
+  it("identifies two handle objects over one connection as that connection, and two connections as two", () => {
+    const connection = { connection: 1 };
+    const otherConnection = { connection: 2 };
     const state = { open: true };
-    const one = { drizzle: 1 };
-    const other = { drizzle: 2 };
     const onOne = resolveNativeTransactionHandle(
-      bindOnOpenHandle(one, connection, state),
+      bindOnOpenHandle({ drizzle: 1 }, connection, state),
     );
     const onOther = resolveNativeTransactionHandle(
-      bindOnOpenHandle(other, connection, state),
+      bindOnOpenHandle({ drizzle: 2 }, connection, state),
     );
-    expect({ onOne, onOther }).toEqual({ onOne: one, onOther: other });
-    expect(onOne).not.toBe(onOther);
+    const onOtherConnection = resolveNativeTransactionHandle(
+      bindOnOpenHandle({ drizzle: 3 }, otherConnection, state),
+    );
+    expect({ onOne, onOther, onOtherConnection }).toEqual({
+      onOne: connection,
+      onOther: connection,
+      onOtherConnection: otherConnection,
+    });
+    expect(onOne).toBe(onOther);
+    expect(onOne).not.toBe(onOtherConnection);
+  });
+
+  it("records nothing for a bind on an open connection a backend only declared", () => {
+    const connection = { connection: true };
+    expect(
+      resolveNativeTransactionHandle(
+        bindOnOpenHandle({ drizzle: true }, connection, { open: true }, false),
+      ),
+    ).toBeUndefined();
   });
 
   it("records nothing for a bind on a handle whose connection has no transaction open", () => {

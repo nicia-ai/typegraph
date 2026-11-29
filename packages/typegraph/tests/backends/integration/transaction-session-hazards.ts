@@ -32,7 +32,9 @@
  */
 import { inspect, isDeepStrictEqual } from "node:util";
 
+import type { Database as BetterSqlite3 } from "better-sqlite3";
 import { sql as drizzleSql } from "drizzle-orm";
+import { drizzle as drizzleBetterSqlite3 } from "drizzle-orm/better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
@@ -68,8 +70,10 @@ import {
 import { asBranchId } from "../../../src/graph-merge/types";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
+import type { NativeTransactionState } from "../../../src/store/native-transaction-state";
 import {
   closeOperationUnit,
+  enterTransactionOperation,
   openOperationUnit,
   type Operation,
   operationSession,
@@ -603,6 +607,39 @@ async function runCallerStatement(
     await runner.execute(query);
   }
 }
+
+/** Whether the better-sqlite3 connection under `native` reports a transaction open. */
+function callerInTransaction(native: unknown): boolean {
+  return (native as Readonly<{ $client: BetterSqlite3 }>).$client.inTransaction;
+}
+
+/** What a native transaction's state holds: its counted calls, unit and checkpoints. */
+type NativeStateBalance = Readonly<{
+  inFlight: number;
+  unitDepth: number;
+  unitRoot: boolean;
+  openScope: boolean;
+  checkpoints: number;
+}>;
+
+function nativeStateBalance(state: NativeTransactionState): NativeStateBalance {
+  return {
+    inFlight: state.calls.inFlight,
+    unitDepth: state.calls.unitDepth,
+    unitRoot: state.calls.unitRoot !== undefined,
+    openScope: state.savepoints.scope !== undefined,
+    checkpoints: state.savepoints.checkpoints.size,
+  };
+}
+
+/** A state no call, unit or checkpoint of any transaction holds anything in. */
+const BALANCED_NATIVE_STATE: NativeStateBalance = {
+  inFlight: 0,
+  unitDepth: 0,
+  unitRoot: false,
+  openScope: false,
+  checkpoints: 0,
+};
 
 /**
  * Runs `body` on a transaction of `backend`: one the engine opens
@@ -2795,9 +2832,8 @@ export function registerTransactionSessionHazardTests(
     // proven one transaction (every driver through `transactionWithNative`),
     // the second is refused before its callback and any statement but the
     // adapter's bind probe. A caller-begun better-sqlite3 transaction is
-    // identified by the exact handle object both adoptions are handed, so it
-    // is refused the same way; adoptions handed different handle objects over
-    // one connection are still not identified with each other.
+    // identified by its detected connection, so it is refused the same way
+    // (through two Drizzle wrappers of that connection too: below).
     describe("a second adoption of one caller transaction while the first holds a unit open", () => {
       for (const callerBegun of [false, true]) {
         const begun = callerBegun ? "a caller-begun" : "an engine-opened";
@@ -2894,6 +2930,156 @@ export function registerTransactionSessionHazardTests(
         );
       }
     });
+
+    // The same shape on a transaction the caller began on a better-sqlite3
+    // connection, the second adoption handed either the very Drizzle object
+    // the first was handed or another Drizzle wrapper over the same
+    // connection. A SQLite connection runs one transaction at a time, so both
+    // wrappers run on the caller's one transaction: the record identifies the
+    // detected connection, not the wrapper, and the second adoption is
+    // refused before any statement but the adapter's bind probe. That
+    // identity outlives the caller's transaction, so once it ends, committed
+    // or rolled back, after a refused overlap and a call that threw inside
+    // its unit, a later transaction on the connection finds nothing counted,
+    // no unit open and no checkpoint of the earlier one, and runs normally.
+    describe.runIf(context.driver === "better-sqlite3")(
+      "a caller-begun better-sqlite3 transaction adopted through one or two Drizzle wrappers of its connection",
+      () => {
+        for (const wrapper of ["the same", "another"] as const) {
+          for (const ending of ["COMMIT", "ROLLBACK"] as const) {
+            it(`second adoption through ${wrapper} Drizzle wrapper is refused before any statement but the bind probe; after ${ending} a later transaction runs normally`, async () => {
+              const graph = buildGraph();
+              const root = context.getBackend();
+              let release: (() => void) | undefined;
+              const reached = createGate();
+              let parked = false;
+              const gated = gatedBackend(root, {
+                adoptions: true,
+                after: {
+                  hardDeleteNodesBatch: async () => {
+                    if (parked) return;
+                    parked = true;
+                    reached.open();
+                    await new Promise<void>((resolve) => {
+                      release = resolve;
+                    });
+                    throw new Error("injected failure after the delete");
+                  },
+                },
+              });
+              const [store] = await createAdapterStoreWithSchema(
+                graph,
+                gated.backend as AdapterBackend<unknown>,
+                { history: true },
+              );
+              await store.nodes.HzItem.create({ label: "s1" }, { id: "s1" });
+              const connectionDb = await root.transactionWithNative(
+                (_target, native) => Promise.resolve(native),
+              );
+              const secondDb =
+                wrapper === "the same" ? connectionDb : (
+                  drizzleBetterSqlite3(
+                    (connectionDb as Readonly<{ $client: BetterSqlite3 }>)
+                      .$client,
+                  )
+                );
+              expect(secondDb === connectionDb).toBe(wrapper === "the same");
+
+              let earlier: NativeTransactionState | undefined;
+              await runCallerStatement(connectionDb, "BEGIN");
+              const first = statusOf(
+                store.withRecordedTransaction(connectionDb, (tx) => {
+                  earlier = operationSession(
+                    enterTransactionOperation(tx),
+                  ).native;
+                  return tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]);
+                }),
+              );
+              await reached.opened;
+              const mark = gated.trace.length;
+              let callbackRan = false;
+              const second = await store
+                .withRecordedTransaction(secondDb, async (tx) => {
+                  callbackRan = true;
+                  await tx.nodes.HzItem.create(
+                    { label: "hz-second" },
+                    { id: "hz-second" },
+                  );
+                })
+                .then(
+                  () => "fulfilled",
+                  (error: unknown) => typedErrorOf(error),
+                );
+              const secondStatements = statementsMentioning(
+                gated.trace.slice(mark),
+                "hz-second",
+              ).length;
+              requireDefined(release)();
+              const firstOutcome = await first;
+              await runCallerStatement(connectionDb, ending);
+              const afterEnd = {
+                inTransaction: callerInTransaction(connectionDb),
+                earlier: nativeStateBalance(requireDefined(earlier)),
+                live: await ids(() => store.nodes.HzItem.find()),
+              };
+
+              // A later caller transaction on the connection, adopted
+              // through the second wrapper: its unit opens and commits.
+              let later: NativeTransactionState | undefined;
+              let laterAtStart: NativeStateBalance | undefined;
+              await runCallerStatement(connectionDb, "BEGIN");
+              const laterOutcome = await store
+                .withRecordedTransaction(secondDb, async (tx) => {
+                  later = operationSession(
+                    enterTransactionOperation(tx),
+                  ).native;
+                  laterAtStart = nativeStateBalance(later);
+                  await tx.nodes.HzItem.create(
+                    { label: "later" },
+                    { id: "later" },
+                  );
+                  await tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]);
+                })
+                .then(
+                  ({ receipt }) => ({ receiptTotal: receipt.writes.total }),
+                  (error: unknown) => typedErrorOf(error),
+                );
+              await runCallerStatement(connectionDb, "COMMIT");
+
+              expect({
+                first: firstOutcome,
+                second,
+                callbackRan,
+                secondStatements,
+                afterEnd,
+                laterAtStart,
+                laterOutcome,
+                laterSharesState: later === earlier,
+                laterAfter: nativeStateBalance(requireDefined(later)),
+                liveAfterLater: await ids(() => store.nodes.HzItem.find()),
+              }).toEqual({
+                first: "rejected",
+                second: ADOPTED_UNDER_SAVEPOINT_REFUSAL,
+                callbackRan: false,
+                secondStatements: 0,
+                afterEnd: {
+                  inTransaction: false,
+                  earlier: BALANCED_NATIVE_STATE,
+                  live: ["s1"],
+                },
+                // Its callback runs uncounted, and the two checkpoints are
+                // the later adoption's own (its receipt's and its capture's).
+                laterAtStart: { ...BALANCED_NATIVE_STATE, checkpoints: 2 },
+                laterOutcome: { receiptTotal: 2 },
+                laterSharesState: true,
+                laterAfter: BALANCED_NATIVE_STATE,
+                liveAfterLater: ["later"],
+              });
+            });
+          }
+        }
+      },
+    );
 
     describe("a unit on a target without statement execution", () => {
       it("bulkHardDelete refuses before its first row write when only the transaction target lacks it", async () => {

@@ -1315,9 +1315,16 @@ async function runCapturedAutocommit<T>(
       schema,
       true,
     );
-    const result = await fn(scope.backend);
-    await scope.flush();
-    return result;
+    // A write or flush that fails leaves the scope unflushed: its checkpoint
+    // is withdrawn here, since the native transaction's state can outlive
+    // this transaction (`native-transaction-state.ts`).
+    try {
+      const result = await fn(scope.backend);
+      await scope.flush();
+      return result;
+    } finally {
+      scope.release();
+    }
   }, options);
 }
 
@@ -1375,11 +1382,18 @@ export function createRecordedBackend(
           return { statements: scope.backend, binding: { operation, scope } };
         },
       );
-      const result = await fn(session, scope.backend);
-      const instants = await scope.flush();
-      observer?.(instants);
-      await firePreCommitHook?.(operation);
-      return result;
+      // A callback or flush that fails leaves the scope unflushed: its
+      // checkpoint is withdrawn here, since the native transaction's state
+      // can outlive this transaction (`native-transaction-state.ts`).
+      try {
+        const result = await fn(session, scope.backend);
+        const instants = await scope.flush();
+        observer?.(instants);
+        await firePreCommitHook?.(operation);
+        return result;
+      } finally {
+        scope.release();
+      }
     }, backendOptions);
   }
 
