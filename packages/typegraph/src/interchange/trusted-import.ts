@@ -32,8 +32,9 @@ import {
 } from "../utils/date";
 import { readOwnProperty } from "../utils/object";
 import {
-  findUnstorableDate,
   type PropsDateValue,
+  renderStoredValue,
+  type StoredRendering,
 } from "../utils/stored-rendering";
 import { serializedStreamRefusal, withImportStreamLease } from "./import";
 import { exportStreamBackend } from "./stream-source";
@@ -331,14 +332,15 @@ function datedFieldResolver<G extends GraphDef>(
  * year-0000 instant made every later date predicate, ordering or typed read of
  * the property fail on PostgreSQL, and a short or zoned form compared with a
  * cutoff differently on SQLite (as text) and PostgreSQL (as an instant). A
- * `Date` at any other position is refused when no backend can store it
- * (`findUnstorableDate`), as every store write refuses it.
+ * `Date` at any other position is refused when no backend can store it, by
+ * the decision of the stored rendering the import writes (`rendering`), as
+ * every store write refuses it.
  */
 function findUnstorableDateProperty<Entity extends StreamedEntity>(
-  entities: readonly Entity[],
+  entities: readonly RenderedEntity<Entity>[],
   datedFields: (kind: string) => DatedFields,
 ): (PropsDateValue & Readonly<{ entity: Entity }>) | undefined {
-  for (const entity of entities) {
+  for (const { entity, rendering } of entities) {
     for (const [fieldName, info] of datedFields(entity.kind)) {
       const found = findUnstorableDateValue(
         readOwnProperty(entity.properties, fieldName),
@@ -351,7 +353,7 @@ function findUnstorableDateProperty<Entity extends StreamedEntity>(
     // as the stored rendering writes it, so it is refused by that rendering's
     // own decision, as every store write refuses it: an invalid one would
     // otherwise be stored as `null`.
-    const unstorable = findUnstorableDate(entity.properties);
+    const unstorable = rendering.unstorableDate;
     if (unstorable !== undefined) return { entity, ...unstorable };
   }
   return undefined;
@@ -369,12 +371,45 @@ function unstorableDatePropertyMessage(
   );
 }
 
-function nodeParams(graphId: string, node: InterchangeNode): InsertNodeParams {
+/**
+ * A streamed entity with its props' stored rendering (`renderStoredValue`):
+ * trusted import skips the store's validation, which renders every other
+ * write's props, so it renders each entity's props itself, once, and both
+ * refuses an unstorable `Date` and writes from that one rendering. The
+ * backend serialises the rendering as given, so no `Date` in a document is
+ * serialised through a method of its own.
+ */
+type RenderedEntity<Entity extends StreamedEntity> = Readonly<{
+  entity: Entity;
+  rendering: StoredRendering;
+}>;
+
+function renderEntities<Entity extends StreamedEntity>(
+  entities: readonly Entity[],
+): readonly RenderedEntity<Entity>[] {
+  return entities.map((entity) => ({
+    entity,
+    rendering: renderStoredValue(entity.properties),
+  }));
+}
+
+/** The stored rendering of an entity's props, as {@link renderEntities} took it. */
+function renderedProps(
+  rendered: RenderedEntity<StreamedEntity>,
+): Record<string, unknown> {
+  return rendered.rendering.value as Record<string, unknown>;
+}
+
+function nodeParams(
+  graphId: string,
+  rendered: RenderedEntity<InterchangeNode>,
+): InsertNodeParams {
+  const node = rendered.entity;
   return {
     graphId,
     kind: node.kind,
     id: node.id,
-    props: node.properties,
+    props: renderedProps(rendered),
     ...(node.validFrom === undefined ? {} : { validFrom: node.validFrom }),
     ...(node.validTo === undefined ? {} : { validTo: node.validTo }),
   };
@@ -382,9 +417,11 @@ function nodeParams(graphId: string, node: InterchangeNode): InsertNodeParams {
 
 function edgeParams(
   graphId: string,
-  edge: InterchangeEdge,
+  rendered: RenderedEntity<InterchangeEdge>,
   registration: EdgeRegistration,
 ): InsertEdgeParams {
+  const edge = rendered.entity;
+  const props = renderedProps(rendered);
   const matchIdentity = resolveEdgeMatchIdentityStorage(
     registration.matchIdentity,
     {
@@ -392,7 +429,7 @@ function edgeParams(
       fromId: edge.from.id,
       toKind: edge.to.kind,
       toId: edge.to.id,
-      props: edge.properties,
+      props,
     },
     { graphId, edgeKind: edge.kind },
   );
@@ -404,7 +441,7 @@ function edgeParams(
     fromId: edge.from.id,
     toKind: edge.to.kind,
     toId: edge.to.id,
-    props: edge.properties,
+    props,
     ...(matchIdentity === undefined ? {} : { matchIdentity }),
     ...(edge.validFrom === undefined ? {} : { validFrom: edge.validFrom }),
     ...(edge.validTo === undefined ? {} : { validTo: edge.validTo }),
@@ -481,8 +518,9 @@ async function consumeTrustedChunks<G extends GraphDef>(
             ),
           );
         }
+        const renderedNodes = renderEntities(chunk.nodes);
         const unstorableNode = findUnstorableDateProperty(
-          chunk.nodes,
+          renderedNodes,
           nodeDatedFields,
         );
         if (unstorableNode !== undefined) {
@@ -503,7 +541,7 @@ async function consumeTrustedChunks<G extends GraphDef>(
           );
         }
         await session.insertNodes(
-          chunk.nodes.map((node) => nodeParams(store.graphId, node)),
+          renderedNodes.map((node) => nodeParams(store.graphId, node)),
         );
         nodeCount += chunk.nodes.length;
         break;
@@ -537,8 +575,9 @@ async function consumeTrustedChunks<G extends GraphDef>(
             ),
           );
         }
+        const renderedEdges = renderEntities(chunk.edges);
         const unstorableEdge = findUnstorableDateProperty(
-          chunk.edges,
+          renderedEdges,
           edgeDatedFields,
         );
         if (unstorableEdge !== undefined) {
@@ -559,11 +598,11 @@ async function consumeTrustedChunks<G extends GraphDef>(
           );
         }
         await session.insertEdges(
-          chunk.edges.map((edge) =>
+          renderedEdges.map((edge) =>
             edgeParams(
               store.graphId,
               edge,
-              store.graph.edges[edge.kind] as EdgeRegistration,
+              store.graph.edges[edge.entity.kind] as EdgeRegistration,
             ),
           ),
         );

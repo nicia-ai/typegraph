@@ -10,7 +10,6 @@ import { isPortableEdgeMatchIdentityValue } from "../core/edge-match-identity-va
 import type { EdgeMatchIdentity } from "../core/types";
 import { ConfigurationError, ValidationError } from "../errors";
 import { createDataKeyedBag, readOwnProperty } from "../utils/object";
-import { storedJsonText } from "../utils/stored-rendering";
 import { encodeTupleKey } from "../utils/tuple-key";
 
 const ABSENT_PERSISTED_JSON_VALUE = "\u001D";
@@ -61,7 +60,8 @@ export function normalizePersistedEdgeMatchProps(
   props: Readonly<Record<string, unknown>>,
 ): Record<string, unknown> {
   try {
-    return JSON.parse(storedJsonText(props)) as Record<string, unknown>;
+    // eslint-disable-next-line unicorn/prefer-structured-clone -- intentionally applies JSON persistence semantics
+    return JSON.parse(JSON.stringify(props)) as Record<string, unknown>;
   } catch (error) {
     throw new ValidationError(
       "Edge properties used for endpoint matching must be persistable JSON.",
@@ -83,7 +83,8 @@ export function normalizePersistedEdgeMatchProps(
 /** Canonical representation of one persisted JSON value. */
 export function canonicalPersistedJsonValue(value: unknown): string {
   if (value === undefined) return ABSENT_PERSISTED_JSON_VALUE;
-  return canonicalizeJsonValue(JSON.parse(storedJsonText(value)));
+  // eslint-disable-next-line unicorn/prefer-structured-clone -- intentionally applies JSON persistence semantics
+  return canonicalizeJsonValue(JSON.parse(JSON.stringify(value)));
 }
 
 function canonicalizeJsonValue(value: unknown): string {

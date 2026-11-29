@@ -143,6 +143,7 @@ import {
 import { generateId } from "../../utils/id";
 import { hasOwnKey, readOwnProperty } from "../../utils/object";
 import { requireDefined } from "../../utils/presence";
+import { storedRendering } from "../../utils/stored-rendering";
 import { encodeTupleKey, nodeRefKey } from "../../utils/tuple-key";
 import {
   type AcyclicityProbeContext,
@@ -4663,7 +4664,12 @@ export async function executeEdgeFindByEndpoints<G extends GraphDef>(
   }>,
 ): Promise<Edge | undefined> {
   const matchOn = options?.matchOn ?? [];
-  const matchProps = normalizePersistedEdgeMatchProps(options?.props ?? {});
+  // The caller's props, unvalidated: rendered here (each `Date` as the text
+  // of its instant, read once) as a write stores them, so the match compares
+  // what a row holds and no `Date` is serialised through a method of its own.
+  const matchProps = normalizePersistedEdgeMatchProps(
+    storedRendering(options?.props ?? {}) as Record<string, unknown>,
+  );
 
   const registration = getEdgeRegistration(ctx.graph, kind);
   const edgeKind = registration.type;

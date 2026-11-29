@@ -96,9 +96,7 @@ import {
   asCompiledRowsSql,
   type CompiledRowsSql,
 } from "../../query/sql-intent";
-import {
-  resolveStampedValidityLowerBound,
-} from "../../utils/date";
+import { resolveStampedValidityLowerBound } from "../../utils/date";
 import { requireDefined } from "../../utils/presence";
 import {
   isInsufficientResourcesError,
@@ -107,7 +105,6 @@ import {
   isPostgresLockTimeout,
   isSerializationFailure,
 } from "../../utils/sql-errors";
-import { storedJsonText } from "../../utils/stored-rendering";
 import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../advisory-lock-namespaces";
 import {
   type AtomicEdgeConvergenceInput,
@@ -4436,7 +4433,7 @@ function createPostgresOperationBackend(
           const inputRows = sql.join(
             params.entries.map(
               (entry, index) =>
-                sql`(${params.schemaFence.graphId}, ${entry.kind}, ${entry.id}, ${storedJsonText(entry.props)}, ${storedJsonText(entry.updateProps)}, ${index})`,
+                sql`(${params.schemaFence.graphId}, ${entry.kind}, ${entry.id}, ${JSON.stringify(entry.props)}, ${JSON.stringify(entry.updateProps)}, ${index})`,
             ),
             sql`, `,
           );

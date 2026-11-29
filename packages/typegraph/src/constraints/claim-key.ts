@@ -80,7 +80,6 @@ import {
 } from "../core/schema-wrappers";
 import { isPortableTimestamp } from "../utils/date";
 import { isPlainObject } from "../utils/object";
-import { storedJsonText } from "../utils/stored-rendering";
 
 type WalkedSchemaDef = Readonly<{
   element?: z.ZodType;
@@ -106,6 +105,10 @@ type WalkMemo = Map<z.ZodType, Map<unknown, unknown>>;
  * The text one field value contributes to a unique key, before collation:
  * a string as itself, a number or boolean as its `toString()`, anything else
  * (a `Date`, an object, an array) as its JSON text.
+ *
+ * The value is a stored rendering or a row read back (or the walk's own
+ * `Date` revived from stored text, {@link claimKeyValue}), so no caller's
+ * `Date` is serialised here.
  */
 export function uniqueKeyValueText(value: unknown): string {
   return (
@@ -115,13 +118,9 @@ export function uniqueKeyValueText(value: unknown): string {
   );
 }
 
-/**
- * The stored JSON text (`storedJsonText`: no `Date` is serialised through a
- * method of its own), or `""` where `JSON.stringify` answers `undefined` (a
- * function or symbol).
- */
+/** `JSON.stringify`, which answers `undefined` for a function or symbol. */
 function jsonText(value: unknown): string {
-  const text: unknown = storedJsonText(value);
+  const text: unknown = JSON.stringify(value);
   return typeof text === "string" ? text : "";
 }
 

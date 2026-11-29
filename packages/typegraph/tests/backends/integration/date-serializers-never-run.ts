@@ -438,6 +438,33 @@ export function registerDateSerializerIntegrationTests(
         recorded: [recorded?.at, recorded?.seenAt],
       }).toEqual({ calls: 0, recorded: [STORED, STORED] });
     });
+
+    it("findByEndpoints matches the instant it holds, running none of its serializers", async () => {
+      // The match props are the caller's, which no validation renders, so the
+      // lookup renders them itself before comparing them with the stored row.
+      const store = await context.createStore(buildGraph(graphId("match")));
+      const from = await store.nodes.SerializedDateDoc.create(
+        { title: "from", at: LATER },
+        { id: "from" },
+      );
+      const to = await store.nodes.SerializedDateDoc.create(
+        { title: "to", at: REVIEWED },
+        { id: "to" },
+      );
+      const edge = await store.edges.serializedDateCites.create(from, to, {
+        at: PUBLISHED,
+      });
+      const calls: SerializerCalls = { count: 0 };
+      const found = await store.edges.serializedDateCites.findByEndpoints(
+        from,
+        to,
+        { matchOn: ["at"], props: { at: disguise(PUBLISHED, calls) } },
+      );
+      expect({ calls: calls.count, found: found?.id }).toEqual({
+        calls: 0,
+        found: edge.id,
+      });
+    });
   });
 
   describe("values the stored rendering does not replace", () => {

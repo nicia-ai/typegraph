@@ -17,7 +17,7 @@
  * method looked up on the value, and written as the canonical ISO text of
  * that instant. The same walk decides whether each `Date` is storable, from
  * that same read, so the instant the store refuses or accepts is the instant
- * it writes. No caller code runs on a `Date`.
+ * it writes. No method of the `Date` itself runs in the walk.
  *
  * The walk descends where `JSON.stringify` does: array elements, and the own
  * enumerable string-keyed properties of an object. A non-plain object (a
@@ -29,6 +29,16 @@
  *
  * A boxed `Number`, `String` or `Boolean` renders as the primitive it holds,
  * as `JSON.stringify` writes it, read without running a method of its own.
+ * Only an object that is neither an array nor plain (its prototype is
+ * `Object.prototype` or `null`) is brand-checked for one, so a plain object
+ * or array costs no check: a boxed primitive whose prototype was replaced by
+ * one of those is walked as the object it then is.
+ *
+ * A props object is rendered once per write. The store renders its validated
+ * props (`validateStoredProps` in `errors/validation`), and every backend
+ * serialises that rendering with `JSON.stringify` directly; a path that hands
+ * a backend props no store validation rendered (a trusted import) renders
+ * them first, once.
  *
  * An object that is not a `Date` (an array included) and carries a callable
  * `toJSON` is the
@@ -76,8 +86,9 @@ function hasOwnSerialisation(value: object): boolean {
 }
 
 /**
- * Mutable accumulator for one walk: the first unstorable `Date` met. Local to
- * {@link renderStoredValue}; never escapes it.
+ * Mutable accumulator for one walk: the first unstorable `Date` met, and
+ * every position a `Date` was rendered at. Local to {@link renderStoredValue};
+ * never escapes it.
  */
 interface RenderState {
   unstorableDate: PropsDateValue | undefined;
@@ -106,6 +117,7 @@ function renderDate(
 
 function renderObject(
   value: object,
+  plain: boolean,
   path: string,
   segments: readonly (string | number)[],
   state: RenderState,
@@ -124,7 +136,7 @@ function renderObject(
   // `Object.fromEntries` and `Object.defineProperties` define own data
   // properties, so a `__proto__` key stays a property rather than reaching
   // the setter, and no inherited setter runs.
-  if (isPlainObject(value)) return Object.fromEntries(entries);
+  if (plain) return Object.fromEntries(entries);
   const prototype = Object.getPrototypeOf(value) as object | null;
   return Object.defineProperties(
     Object.create(prototype) as object,
@@ -145,7 +157,10 @@ function renderObject(
 /**
  * The primitive a boxed `Number`, `String` or `Boolean` holds, read through
  * its prototype's own `valueOf` (`JSON.stringify` writes a boxed primitive
- * as the primitive), or `undefined` for any other object.
+ * as the primitive), or `undefined` for any other object. Called only for an
+ * object that is neither an array nor plain ({@link renderValue}), so the
+ * brand check below, which throws for every other object, never runs on the
+ * ordinary props value.
  */
 function boxedPrimitive(
   value: object,
@@ -178,8 +193,6 @@ function renderValue(
   // An array or object with its own `toJSON` is the caller's serialisation,
   // as `JSON.stringify` reads it, whatever else it is.
   if (hasOwnSerialisation(value)) return value;
-  const boxed = boxedPrimitive(value);
-  if (boxed !== undefined) return boxed.primitive;
   if (Array.isArray(value)) {
     // Copied, each element read once by index, for the reason
     // `renderObject` gives; no method of the array (an own or subclass
@@ -194,7 +207,13 @@ function renderValue(
       ),
     );
   }
-  return renderObject(value, path, segments, state);
+  // The structural test first: a plain object is never brand-checked.
+  if (isPlainObject(value)) {
+    return renderObject(value, true, path, segments, state);
+  }
+  const boxed = boxedPrimitive(value);
+  if (boxed !== undefined) return boxed.primitive;
+  return renderObject(value, false, path, segments, state);
 }
 
 /**
@@ -231,14 +250,4 @@ export function storedRendering(value: unknown): unknown {
  */
 export function findUnstorableDate(value: unknown): PropsDateValue | undefined {
   return renderStoredValue(value).unstorableDate;
-}
-
-/**
- * `value` as the JSON text the store persists: `JSON.stringify` of its
- * stored rendering, so no `Date` in it is serialised through a method of its
- * own. Every built-in backend props serialisation and every uniqueness key
- * goes through this.
- */
-export function storedJsonText(value: unknown): string {
-  return JSON.stringify(storedRendering(value));
 }
