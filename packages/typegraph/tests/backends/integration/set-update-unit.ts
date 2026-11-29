@@ -1500,6 +1500,65 @@ export function registerSetUpdateUnitIntegrationTests(
         },
       );
     }
+
+    // A port TypeGraph did not create compiles a statement of its own, which
+    // TypeGraph's count does not describe: its advertised budget is left to
+    // its own engine rather than refused on TypeGraph's count.
+    it.for(SET_UPDATE_VERBS)(
+      "%s on a custom transaction port is not refused on TypeGraph's statement count",
+      async (verb) => {
+        const store = await context.createStore(unitGraph);
+        const account = await store.nodes.UnitAccount.create(
+          { email: "first@unit.example", plan: "free", bio: "giraffe" },
+          { id: "account" },
+        );
+        const custom = createStore(
+          unitGraph,
+          deriveBackend(projectGraphBackend(store.backend), {
+            transaction: (run, options) =>
+              store.backend.transaction(
+                (target) =>
+                  run(
+                    // Not derived through `deriveBackend`: a wrapper of the
+                    // caller's own, so the target carries no first-party mark.
+                    new Proxy(target, {
+                      get(source, property, receiver): unknown {
+                        return property === "capabilities" ?
+                            { ...source.capabilities, maxBindParameters: 1 }
+                          : Reflect.get(source, property, receiver);
+                      },
+                    }),
+                  ),
+                options,
+              ),
+          }),
+        );
+        const outcome = await custom.transaction(async (tx) =>
+          refusalCode(
+            await settle(
+              moveAccount(
+                tx.nodes.UnitAccount,
+                verb,
+                account.id,
+                "first@unit.example",
+                { plan: "team" },
+              ),
+            ),
+          ),
+        );
+        expect({
+          outcome,
+          state: await observeState(store, ["first@unit.example"], []),
+        }).toEqual({
+          outcome: "resolved",
+          state: {
+            rows: [[account.id, "first@unit.example", "team", 2]],
+            claims: { "first@unit.example": account.id },
+            hits: {},
+          },
+        });
+      },
+    );
   });
 
   // A unit whose savepoint cannot be rolled back has left statements of a

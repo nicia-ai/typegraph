@@ -23,6 +23,7 @@ import {
   type BundleVerdictOf,
   type ClaimsVerdictThunk,
 } from "../../backend/capabilities/resolve";
+import { isFirstPartyFactory } from "../../backend/capabilities/write-fence";
 import { nodeSetUpdateBindParameterCount } from "../../backend/node-set-update-bindings";
 import {
   type EdgeRow,
@@ -1142,10 +1143,15 @@ export type NodeSetUpdateTargetContext = Pick<
  * parameters, the patch's, the expectations' (a `null` or absent expectation
  * binds none on SQLite), and the statement's own. It is held to the budget the
  * target advertises (`capabilities.maxBindParameters`), the port the
- * statement executes on. A custom port that implements the set-update members
- * itself compiles a statement of its own, which this count does not describe;
- * an engine refusal of that statement fails inside the unit and is rolled
- * back whole.
+ * statement executes on, on a bundled backend's target only: a custom port
+ * that implements the set-update members itself compiles a statement of its
+ * own, which this count does not describe, so it is not held to it; an engine
+ * refusal of that statement fails inside the unit and is rolled back whole.
+ *
+ * On a call made on the store, the frame's target exists only once the
+ * transaction is open, so these run right after its `BEGIN` (which on SQLite
+ * takes the writer lock) and before the frame's first fence; inside a
+ * transaction, before any statement of the call.
  */
 export function refuseNodeSetUpdateTarget(
   ctx: NodeSetUpdateTargetContext,
@@ -1248,7 +1254,11 @@ export function refuseNodeSetUpdateTarget(
     );
   }
   const bindBudget = backend.capabilities.maxBindParameters;
-  if (bindBudget === undefined) return executeStatement;
+  // The count describes TypeGraph's own statement, so it is held only on a
+  // bundled backend's target; a custom port compiles a statement of its own.
+  if (bindBudget === undefined || !isFirstPartyFactory(backend)) {
+    return executeStatement;
+  }
   const bindCount = nodeSetUpdateBindParameterCount(backend.dialect, {
     candidateIds: args.candidateIds,
     patch: args.patch,

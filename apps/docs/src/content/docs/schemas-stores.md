@@ -1159,8 +1159,11 @@ than written to unprotected; call the update outside the transaction there.
 Refusals that depend only on the request and the transaction it runs on (an
 invalid patch, a backend member the transaction lacks, a statement over the
 bound-parameter budget the transaction advertises) are raised before the
-update takes its first lock or fence, with nothing sent. The budget is held
-against the parameters TypeGraph's statement binds: the selection's, the
+update's first statement inside a transaction. Called on the store, the update
+refuses them right after it opens its own transaction (on SQLite that
+`BEGIN IMMEDIATE` takes the writer lock) and before its first fence. On a
+bundled backend the budget is held against the parameters TypeGraph's
+statement binds: the selection's, the
 patch's, the `compareAndSet()` expectations' (an expectation of `null` or of
 absence binds none on SQLite) and the statement's own three. On a
 revision-tracked store, the revision clock advance a write makes on a
