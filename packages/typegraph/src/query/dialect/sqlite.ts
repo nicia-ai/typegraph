@@ -148,15 +148,15 @@ const SQLITE_INTEGER_MAXIMUM = 2n ** 63n - 1n;
 
 /**
  * Whether `text` is the text SQLite renders a nonzero INTEGER as and reads
- * back, written as a literal, as that INTEGER: within a 64-bit integer,
- * excluding its minimum, whose literal SQLite reads as the negation of a
- * value past the maximum, a REAL. A zero renders as the exact double text
- * `0`, which compares equal to it.
+ * back, written as a literal, as that INTEGER: within a 64-bit integer, its
+ * minimum included (SQLite reads the negated literal
+ * `-9223372036854775808` as that INTEGER). A zero renders as the exact
+ * double text `0`, which compares equal to it.
  */
 function isSqliteIntegerLiteral(text: string): boolean {
   if (!SQLITE_INTEGER_TEXT.test(text)) return false;
   const value = BigInt(text);
-  return value > SQLITE_INTEGER_MINIMUM && value <= SQLITE_INTEGER_MAXIMUM;
+  return value >= SQLITE_INTEGER_MINIMUM && value <= SQLITE_INTEGER_MAXIMUM;
 }
 
 export const sqliteDialect: BuiltinDialectAdapter = {

@@ -30,18 +30,45 @@ const graph = defineGraph({
   edges: {},
 });
 
+/** A strategy ranking each note by `ranks[id]`, as an INTEGER literal. */
+function integerRanks(
+  ranks: Readonly<Record<string, string>>,
+): FulltextStrategy {
+  return {
+    ...fts5Strategy,
+    rankExpression: (tableName) => {
+      const nodeId = sql`${sql.identifier(tableName)}."node_id"`;
+      const cases = Object.entries(ranks).map(
+        ([id, rank]) => sql`WHEN ${sql.raw(`'${id}'`)} THEN ${sql.raw(rank)}`,
+      );
+      return sql`CASE ${nodeId} ${sql.join(cases, sql` `)} END`;
+    },
+  };
+}
+
 /**
- * Ranks: `b` 2^53 + 1, `a` 2^53 (one double), `c` 1. `a` sorts after `b` on
- * rank but before it on id, so a cursor that rounds `b`'s rank to `a`'s puts
- * `a` before the boundary and skips it.
+ * Each case's ranks, and the order they sort in. In each, `a` and `b` are
+ * one double but two integers, and `a` sorts after `b` on rank but before it
+ * on id, so a cursor that rounds `b`'s rank to `a`'s puts `a` before the
+ * boundary and skips it.
  */
-const integerRanks: FulltextStrategy = {
-  ...fts5Strategy,
-  rankExpression: (tableName) => {
-    const nodeId = sql`${sql.identifier(tableName)}."node_id"`;
-    return sql`CASE ${nodeId} WHEN 'a' THEN 9007199254740992 WHEN 'b' THEN 9007199254740993 ELSE 1 END`;
+const RANK_CASES = [
+  {
+    name: "past 2^53",
+    ranks: { a: "9007199254740992", b: "9007199254740993", c: "1" },
+    order: ["b", "a", "c"],
   },
-};
+  {
+    // The minimum 64-bit integer, which SQLite reads its literal as.
+    name: "at the minimum 64-bit integer",
+    ranks: {
+      a: "-9223372036854775808",
+      b: "-9223372036854775807",
+      c: "1",
+    },
+    order: ["c", "b", "a"],
+  },
+] as const;
 
 const closers: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -95,31 +122,20 @@ async function walked(store: NoteStore, direction: "forward" | "backward") {
 }
 
 describe("a custom INTEGER full-text rank on SQLite", () => {
-  for (const [driver, open] of [
-    [
-      "better-sqlite3",
-      () => {
-        const { backend } = createLocalSqliteBackend({
-          fulltext: integerRanks,
-        });
-        closers.push(() => backend.close());
-        return Promise.resolve(backend);
-      },
-    ],
-  ] as const) {
-    it(`${driver}: every page follows the rank the strategy computes, past 2^53`, async () => {
-      const store = await seed(await open());
+  for (const { name, ranks, order } of RANK_CASES) {
+    it(`better-sqlite3: every page follows the rank the strategy computes, ${name}`, async () => {
+      const { backend } = createLocalSqliteBackend({
+        fulltext: integerRanks(ranks),
+      });
+      closers.push(() => backend.close());
+      const store = await seed(backend);
       const rows = await search(store).execute();
       const executed = rows.map((row) => String(row.id));
       expect({
         executed,
         forward: await walked(store, "forward"),
         backward: await walked(store, "backward"),
-      }).toEqual({
-        executed: ["b", "a", "c"],
-        forward: ["b", "a", "c"],
-        backward: ["b", "a", "c"],
-      });
+      }).toEqual({ executed: order, forward: order, backward: order });
     });
   }
 });
