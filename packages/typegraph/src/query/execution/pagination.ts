@@ -546,7 +546,9 @@ export function buildPaginatedResult<
  * validation, where the terminal passes it)
  * returned the cursor's own row again, and following its cursor would read the same page
  * forever (`stream()` would never end). That page is refused with a
- * `CompilerInvariantError` rather than returned.
+ * `CompilerInvariantError` rather than returned. `buildCursor` runs only for
+ * a cursor the page returns or that check reads, so a refusal to encode a
+ * row's key fails only a page that needs its cursor.
  */
 export function buildPaginatedResultFromRows<R, Row>(
   data: readonly R[],
@@ -559,10 +561,22 @@ export function buildPaginatedResultFromRows<R, Row>(
 ): PaginatedResult<R> {
   const firstRow = orderedRows[0];
   const lastRow = orderedRows.at(-1);
+  // A cursor is built only where the page returns it or the advancement
+  // check reads it: building one can refuse (a key no cursor carries), and a
+  // page must not fail over a cursor it would discard. A page read past a
+  // cursor always returns its previous cursor, which a backward page's check
+  // reads; a forward page's check reads its next cursor.
+  const returnsNextCursor = hasMore || isBackward;
+  const returnsPreviousCursor = cursor !== undefined || (isBackward && hasMore);
+  const checksForwardAdvancement = cursor !== undefined && !isBackward;
   const previousCursor =
-    firstRow === undefined ? undefined : buildCursor(firstRow, "b");
+    firstRow !== undefined && returnsPreviousCursor ?
+      buildCursor(firstRow, "b")
+    : undefined;
   const nextCursor =
-    lastRow === undefined ? undefined : buildCursor(lastRow, "f");
+    lastRow !== undefined && (returnsNextCursor || checksForwardAdvancement) ?
+      buildCursor(lastRow, "f")
+    : undefined;
   const advancedTo = isBackward ? previousCursor : nextCursor;
   // Compared by position, not text: a cursor issued for the other direction
   // (a prevCursor passed as `after`) positions the same row under another
@@ -579,11 +593,8 @@ export function buildPaginatedResultFromRows<R, Row>(
 
   return {
     data,
-    nextCursor: hasMore || isBackward ? nextCursor : undefined,
-    prevCursor:
-      cursor !== undefined || (isBackward && hasMore) ?
-        previousCursor
-      : undefined,
+    nextCursor: returnsNextCursor ? nextCursor : undefined,
+    prevCursor: returnsPreviousCursor ? previousCursor : undefined,
     hasNextPage: isBackward ? cursor !== undefined : hasMore,
     hasPrevPage: isBackward ? hasMore : cursor !== undefined,
   };

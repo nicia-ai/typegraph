@@ -2698,6 +2698,82 @@ export function registerSearchPaginationIntegrationTests(
       });
     });
 
+    it("returns a page that needs no cursor for its row past 2^53, issuing only the cursors the page returns", async () => {
+      const store = await context.createStore(scoredSearchGraph);
+      // As above, SQLite holds 10 ** 17 + 16 as an integer no cursor carries.
+      // Descending, it is the first row: a forward first page issues no
+      // cursor, and a backward last page only the next cursor, for w0.
+      const large = 10 ** 17 + 16;
+      for (const [index, weight] of [1, large].entries()) {
+        await store.nodes.SpScored.create(
+          { title: "climate report", embedding: embeddingAt(0.4), weight },
+          { id: `w${index}` },
+        );
+      }
+      const searchable =
+        store.backend.capabilities.fulltext?.supported === true;
+      const outcomes: Record<string, unknown> = {};
+      for (const search of searchable ? [false, true] : [false]) {
+        const query = () => {
+          const from = store.query().from("SpScored", "s");
+          const searched =
+            search ?
+              from.whereNode("s", (s) => s.$fulltext.matches("climate", 10))
+            : from;
+          return searched
+            .orderBy("s", "weight", "desc")
+            .select((row) => ({ id: row.s.id }));
+        };
+        const walked = query as unknown as () => SearchQuery;
+        const executed = await executedIds(walked());
+        expect(executed).toEqual(["w1", "w0"]);
+        for (const terminal of TERMINALS) {
+          for (const direction of ["forward", "backward"] as const) {
+            outcomes[
+              `${search ? "search" : "plain"} ${terminal} ${direction}`
+            ] = await walk(
+              store as unknown as SearchStore,
+              walked,
+              terminal,
+              direction,
+              10,
+            ).then(
+              (ids) => (ids.join(",") === executed.join(",") ? "exact" : ids),
+              (error: unknown) => {
+                if (error instanceof ConfigurationError)
+                  return error.details["code"];
+                const cause = (error as { cause?: unknown }).cause;
+                if (cause instanceof RangeError) return "RangeError";
+                throw error;
+              },
+            );
+          }
+        }
+      }
+      const correct = Object.fromEntries(
+        Object.keys(outcomes).map((key) => [key, "exact"]),
+      );
+      expectObservation({
+        lane: { driver: context.driver },
+        observed: outcomes,
+        correct,
+        defects: [
+          {
+            label:
+              "known defect fix-search-pagination-fix7-libsql-unsafe-integer (libSQL's driver throws a RangeError reading a selected integer past Number.MAX_SAFE_INTEGER)",
+            on: { driver: ["libsql"] },
+            // A batched page reads its keys from the JSON envelope instead.
+            today: Object.fromEntries(
+              Object.keys(outcomes).map((key) => [
+                key,
+                key.includes("batchOnce") ? "exact" : "RangeError",
+              ]),
+            ),
+          },
+        ],
+      });
+    });
+
     it("pages a search and a plain query ordered by a field typed as a string or a number holding adjacent doubles exactly as execute() orders them, batched or not", async (ctx) => {
       storeWith(context, ctx, "fulltext");
       const store = await context.createStore(adjacentSearchGraph);
