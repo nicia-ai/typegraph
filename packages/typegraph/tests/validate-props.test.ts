@@ -19,7 +19,7 @@ class TaggedDate extends Date {
 }
 
 describe("validateProps", () => {
-  it("returns a Date subclass the schema requires as that subclass", () => {
+  it("control: returns a Date subclass the schema requires as that subclass", () => {
     const schema = z.object({ at: z.instanceof(TaggedDate) });
     const at = new TaggedDate("2024-01-02T03:04:05.678Z");
     const validated = validateProps(schema, { at }, CONTEXT);
@@ -27,7 +27,7 @@ describe("validateProps", () => {
     expect(validated.at.tag).toBe("tagged");
   });
 
-  it("returns a readonly object holding a Date still frozen", () => {
+  it("control: returns a readonly object holding a Date still frozen", () => {
     const schema = z.object({ at: z.date() }).readonly();
     const validated = validateProps(
       schema,

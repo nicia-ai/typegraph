@@ -371,7 +371,7 @@ export function registerStoredDateOverwriteMatrixIntegrationTests(
       expect(deviations).toEqual([]);
     });
 
-    it("an update that states a rewriting date stores what its schema makes of it", async () => {
+    it("control: an update that states a rewriting date stores what its schema makes of it", async () => {
       const store = await context.createStore(
         buildMatrixGraph("stored_date_overwrite_matrix_restated"),
       );

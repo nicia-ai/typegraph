@@ -605,7 +605,7 @@ export function registerDatePropertyWriteIntegrationTests(
       ]);
     });
 
-    it("still refuses date text a caller states, in the patch and the expectation", async () => {
+    it("control: still refuses date text a caller states, in the patch and the expectation", async () => {
       const store = await context.createStore(sourceGraph);
       const document = await store.nodes.DatedWriteDoc.create(
         fullDocument("a", PUBLISHED),
@@ -685,7 +685,7 @@ export function registerDatePropertyWriteIntegrationTests(
       },
     );
 
-    it("still refuses date text that is not the canonical stored form", async () => {
+    it("control: still refuses date text that is not the canonical stored form", async () => {
       const source = await seedSource(context);
       const document = await exportGraph(source);
       const target = await context.createStore(

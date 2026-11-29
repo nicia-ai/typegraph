@@ -138,11 +138,14 @@ property you omit that declares a `.default()` or `.catch()` takes that value
 rather than the stored one.
 
 Every write stores a `Date` you state the same way: as the ISO text of the
-instant it holds, read once from the `Date` itself, before anything is
-serialized. No method of the `Date` runs: not a `toJSON()`, `toISOString()`
-or `valueOf()` it carries (an own property or a subclass), so a `Date` cannot
-be stored, matched or compared as an instant other than its own, and a
-serializer that changes or throws has no effect. That one text is what the
+instant it holds, read once through the built-in `Date.prototype.getTime`,
+before anything is serialized. TypeGraph never calls the instance's own
+`getTime()`, `toJSON()`, `toISOString()` or `valueOf()` (an own property or a
+subclass), so a `Date` cannot be stored, matched or compared as an instant
+other than its own, and a serializer that changes or throws has no effect.
+Your schema's validation still runs on it: `z.date()` calls the input's own
+`getTime()` to check the date is valid, and TypeGraph reads the instant that
+call left, so the stored text and the uniqueness claim agree. That one text is what the
 row, its uniqueness claims, history and search sidecars receive. This holds
 for every node and edge write on the built-in backends, a uniqueness
 constraint, an endpoint match, `importGraph()` and `trustedImportGraph()` of

@@ -85,7 +85,7 @@ export function registerImportClaimKeyDefectIntegrationTests(
   context: IntegrationTestContext,
 ): void {
   describe("uniqueness keys an import takes", () => {
-    it("an object-valued unique property imported under allow collides with a create of the same value", async () => {
+    it("control: an object-valued unique property imported under allow collides with a create of the same value", async () => {
       const source = await context.createStore(
         buildGraph("claim_key_object_source"),
       );

@@ -100,13 +100,38 @@ function buildGraph(id: string) {
   });
 }
 
-/** How many times any caller serializer of a disguised `Date` ran. */
+/**
+ * How many times a disguised `Date`'s own methods ran: `count` for the
+ * serializers TypeGraph never calls, `validationReads` for its own `getTime`,
+ * which the schema's validation calls (`z.date()` checks
+ * `input.getTime()`), not TypeGraph.
+ */
 interface SerializerCalls {
   count: number;
+  validationReads: number;
 }
 
-/** The serializer methods a caller's `Date` can carry. */
-const SERIALIZERS = ["toJSON", "toISOString", "valueOf"] as const;
+function noCalls(): SerializerCalls {
+  return { count: 0, validationReads: 0 };
+}
+
+/**
+ * The methods a caller's `Date` can carry. TypeGraph calls none of them: it
+ * reads the instant once through `Date.prototype.getTime`, never the
+ * instance's own, and never calls `toJSON`. `getTime` is the one the schema's
+ * own validation calls (`z.date()`), so a disguise counts it separately and
+ * answers the instant the `Date` holds; a `getTime` that advances it is its
+ * own case below.
+ */
+const SERIALIZERS = ["toJSON", "toISOString", "valueOf", "getTime"] as const;
+
+/** The `getTime` a disguise carries: counted, answering the held instant. */
+function countedGetTime(date: Date, calls: SerializerCalls): () => number {
+  return () => {
+    calls.validationReads += 1;
+    return Date.prototype.getTime.call(date);
+  };
+}
 
 /**
  * A `Date` holding `instant` whose own `toJSON`, `toISOString` and `valueOf`
@@ -116,12 +141,15 @@ function advancingDate(instant: Date, calls: SerializerCalls): Date {
   const date = new Date(instant);
   for (const name of SERIALIZERS) {
     Object.defineProperty(date, name, {
-      value: () => {
-        calls.count += 1;
-        const year = Date.prototype.getUTCFullYear.call(date);
-        Date.prototype.setUTCFullYear.call(date, year + 1);
-        return Date.prototype.toISOString.call(date);
-      },
+      value:
+        name === "getTime" ?
+          countedGetTime(date, calls)
+        : () => {
+            calls.count += 1;
+            const year = Date.prototype.getUTCFullYear.call(date);
+            Date.prototype.setUTCFullYear.call(date, year + 1);
+            return Date.prototype.toISOString.call(date);
+          },
     });
   }
   return date;
@@ -145,19 +173,30 @@ function advancingSubclassDate(instant: Date, calls: SerializerCalls): Date {
       this.advance();
       return super.getTime();
     }
+    override getTime(): number {
+      calls.validationReads += 1;
+      return super.getTime();
+    }
   }
   return new AdvancingDate(instant.getTime());
 }
 
-/** A `Date` holding `instant` whose own serializers count and throw. */
+/**
+ * A `Date` holding `instant` whose own serializers count and throw. Its
+ * `getTime` does not throw: validation calls it, so one that threw would
+ * escape from the schema's parse before TypeGraph reads anything.
+ */
 function throwingDate(instant: Date, calls: SerializerCalls): Date {
   const date = new Date(instant);
   for (const name of SERIALIZERS) {
     Object.defineProperty(date, name, {
-      value: () => {
-        calls.count += 1;
-        throw new Error(`caller ${name} ran`);
-      },
+      value:
+        name === "getTime" ?
+          countedGetTime(date, calls)
+        : () => {
+            calls.count += 1;
+            throw new Error(`caller ${name} ran`);
+          },
     });
   }
   return date;
@@ -214,7 +253,7 @@ export function registerDateSerializerIntegrationTests(
 
     it("create stores and claims the instant it held at validation, running none of its serializers", async () => {
       const store = await context.createStore(buildGraph(graphId("create")));
-      const calls: SerializerCalls = { count: 0 };
+      const calls = noCalls();
       const at = disguise(PUBLISHED, calls);
       const created = await store.nodes.SerializedDateDoc.create(
         {
@@ -244,8 +283,18 @@ export function registerDateSerializerIntegrationTests(
         .whereNode("d", (d) => d.at.eq(new Date(PUBLISHED)))
         .select((ctx) => ctx.d.id)
         .execute();
+      // The reads of the `Date`s' own `getTime` that the kind's schema makes
+      // when it parses the same props, with TypeGraph not involved.
+      const parseCalls = noCalls();
+      SerializedDateDocument.schema.parse({
+        title: "created",
+        at: disguise(PUBLISHED, parseCalls),
+        review: { at: disguise(PUBLISHED, parseCalls), by: "editor" },
+        revisions: [disguise(PUBLISHED, parseCalls), REVIEWED],
+      });
       expect({
         calls: calls.count,
+        validationReads: calls.validationReads,
         instantAfterWrite: Date.prototype.getTime.call(at),
         created: [created.at, created.review, created.revisions],
         stored: [read?.at, read?.review, read?.revisions],
@@ -255,6 +304,7 @@ export function registerDateSerializerIntegrationTests(
         matched,
       }).toEqual({
         calls: 0,
+        validationReads: parseCalls.validationReads,
         instantAfterWrite: PUBLISHED.getTime(),
         created: [
           STORED,
@@ -275,7 +325,7 @@ export function registerDateSerializerIntegrationTests(
 
     it("every other node and edge write stores the instant, running none of its serializers", async () => {
       const store = await context.createStore(buildGraph(graphId("writes")));
-      const calls: SerializerCalls = { count: 0 };
+      const calls = noCalls();
       const date = () => disguise(PUBLISHED, calls);
       const target = await store.nodes.SerializedDateDoc.create(
         { title: "target", at: LATER },
@@ -375,7 +425,7 @@ export function registerDateSerializerIntegrationTests(
           buildGraph(graphId(`import_${onUnknownProperty}`)),
         );
         const header = await exportGraph(target);
-        const calls: SerializerCalls = { count: 0 };
+        const calls = noCalls();
         const result = await importGraph(
           target,
           {
@@ -423,7 +473,7 @@ export function registerDateSerializerIntegrationTests(
       const store = await context.createHistoryStore(
         buildGraph(graphId("history")),
       );
-      const calls: SerializerCalls = { count: 0 };
+      const calls = noCalls();
       await store.nodes.SerializedDateDoc.create(
         { title: "recorded", at: disguise(PUBLISHED, calls) },
         { id: "recorded" },
@@ -455,7 +505,7 @@ export function registerDateSerializerIntegrationTests(
       const edge = await store.edges.serializedDateCites.create(from, to, {
         at: PUBLISHED,
       });
-      const calls: SerializerCalls = { count: 0 };
+      const calls = noCalls();
       const found = await store.edges.serializedDateCites.findByEndpoints(
         from,
         to,
@@ -468,8 +518,51 @@ export function registerDateSerializerIntegrationTests(
     });
   });
 
+  it("a Date whose own getTime advances it is read by validation, never by TypeGraph: the stored value and the claim agree", async () => {
+    // `z.date()` calls the input's own `getTime()` once to check it is
+    // valid; TypeGraph then reads the instant once through
+    // `Date.prototype.getTime`. So the instant stored is the one the
+    // validation's call left, and the claim is keyed from that same instant.
+    const store = await context.createStore(
+      buildGraph("date_serializer_advancing_get_time"),
+    );
+    let reads = 0;
+    const at = new Date(PUBLISHED);
+    Object.defineProperty(at, "getTime", {
+      value: () => {
+        reads += 1;
+        const year = Date.prototype.getUTCFullYear.call(at);
+        Date.prototype.setUTCFullYear.call(at, year + 1);
+        return Date.prototype.getTime.call(at);
+      },
+    });
+    const created = await store.nodes.SerializedDateDoc.create(
+      { title: "advanced", at },
+      { id: "advanced" },
+    );
+    const advanced = new Date(PUBLISHED);
+    advanced.setUTCFullYear(advanced.getUTCFullYear() + reads);
+    const duplicate = await outcome(() =>
+      store.nodes.SerializedDateDoc.create({
+        title: "duplicate",
+        at: new Date(advanced),
+      }),
+    );
+    expect({
+      reads,
+      stored: created.at,
+      claims: await liveClaims(store.backend, store.graphId),
+      duplicate,
+    }).toEqual({
+      reads: 1,
+      stored: advanced.toISOString(),
+      claims: [{ key: dateKey(advanced), node_id: "advanced" }],
+      duplicate: "UniquenessError",
+    });
+  });
+
   describe("values the stored rendering does not replace", () => {
-    it("an invalid Date is refused with a ValidationError before anything is written", async () => {
+    it("control: an invalid Date is refused with a ValidationError before anything is written", async () => {
       const store = await context.createStore(
         buildGraph("date_serializer_nan"),
       );
@@ -565,7 +658,7 @@ export function registerDateSerializerIntegrationTests(
       const store = await context.createStore(
         buildGraph("date_serializer_json_values"),
       );
-      const calls: SerializerCalls = { count: 0 };
+      const calls = noCalls();
       const serialized = Object.assign([1, 2], {
         toJSON: () => ["by the caller"],
       });
@@ -672,7 +765,7 @@ export function registerDateSerializerIntegrationTests(
       });
     });
 
-    it("an object with its own toJSON that is not a Date is stored as its toJSON returns", async () => {
+    it("control: an object with its own toJSON that is not a Date is stored as its toJSON returns", async () => {
       // Not a `Date`: the object's serialisation is the caller's, applied as
       // `JSON.stringify` applies it.
       const store = await context.createStore(
