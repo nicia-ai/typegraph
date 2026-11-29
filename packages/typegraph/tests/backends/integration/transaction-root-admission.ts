@@ -41,6 +41,7 @@ import { createSqliteTables } from "../../../src/backend/drizzle/schema/sqlite";
 import { createPostgresBackend } from "../../../src/backend/postgres";
 import { createSqliteBackend } from "../../../src/backend/sqlite";
 import type { AdapterBackend } from "../../../src/backend/types";
+import { defineGraphExtension } from "../../../src/graph-extension";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
@@ -900,13 +901,26 @@ export function registerTransactionRootAdmissionTests(
             };
           });
           const instance = await lane.root.getActiveSchema(instanceId);
+          const markersOf = async (graphId: string) => {
+            const rows = await lane.root.execute<{ markers: number | string }>(
+              rowsOf(
+                `SELECT CAST(COUNT(*) AS INTEGER) AS markers FROM ${TABLE_NAMES.contributionMaterializations} WHERE graph_id = '${graphId}'`,
+              ),
+            );
+            return Number(requireDefined(rows[0]).markers);
+          };
+          const sourceMarkers = await markersOf(lane.graph.id);
           expect({
             ...outcomes,
             instanceAfterCommit: instance !== undefined,
+            sourceHasMarkers: sourceMarkers > 0,
+            instanceMarkers: await markersOf(instanceId),
           }).toEqual({
             instantiation: { fulfilled: true },
             unit: SIBLINGS_IN_FLIGHT_REFUSAL,
             instanceAfterCommit: true,
+            sourceHasMarkers: true,
+            instanceMarkers: sourceMarkers,
           });
         } finally {
           await lane.connection.close();
@@ -1018,6 +1032,162 @@ export function registerTransactionRootAdmissionTests(
           }
         });
       }
+
+      // A transaction backend adopted on the caller's handle before a unit of
+      // a backend over that handle opened is a binding of its own, not a Store
+      // session: its members are not checked against the unit. Start-ref
+      // behaviour, pinned.
+      it("refuses a member of a transaction backend adopted on the handle inside a unit of a backend over it", async () => {
+        const lane = await openLane();
+        try {
+          let insert: Refusal = "never called";
+          await lane.root.transactionWithNative(async (_target, native) => {
+            const adopted = requireDefined(lane.root.adoptTransaction)(
+              native,
+            );
+            const overCaller = overCallerTransaction(native);
+            const fixture = lane.fixtureOf(native);
+            await refusalOf(
+              overCaller.transaction(async () => {
+                insert = await invocationOf(() =>
+                  invokeMember(
+                    adopted,
+                    "insertNode",
+                    argumentsOf("insertNode", fixture),
+                  ),
+                ).then((invocation) => invocation.outcome);
+                throw new Error("the other call's unit rolls back");
+              }),
+            );
+          });
+          expectObservation<Readonly<{ insert: Refusal }>>({
+            lane: { driver: context.driver },
+            observed: { insert },
+            correct: { insert: SAVEPOINT_OPEN_REFUSAL },
+            defects: [
+              {
+                label: "adopted transaction backend bypasses engine units",
+                on: { driver: [...CALLER_TRANSACTION_DRIVERS] },
+                today: { insert: { fulfilled: true } },
+              },
+            ],
+          });
+        } finally {
+          await lane.connection.close();
+        }
+      });
+
+      // The reverse of the adopted-context case: a Store-level unit of a
+      // context adopted on the caller's handle (a bulk hard delete's
+      // savepoint) does not refuse a member of a backend over the same handle
+      // started inside it, which runs inside that savepoint. Start-ref
+      // behaviour, pinned. The member starts when the unit's first statement
+      // after its SAVEPOINT reaches the driver.
+      it("refuses a backend member started inside a Store unit of a context adopted on the same handle", async () => {
+        const lane = await openLane();
+        try {
+          const deleteThrough = (native: unknown) =>
+            createAdapterStore(lane.graph, lane.root)
+              .withTransaction(native)
+              .nodes.RaTeam.bulkHardDelete(["t2" as never]);
+          let alone: readonly string[] = [];
+          await lane.root
+            .transactionWithNative(async (_target, native) => {
+              lane.connection.reset();
+              await deleteThrough(native);
+              alone = lane.connection
+                .statements()
+                .map((statement) => statement.text);
+              throw new CallerRollback();
+            })
+            .catch((error: unknown) => {
+              if (!(error instanceof CallerRollback)) throw error;
+            });
+          const savepoint = alone.findIndex((text) =>
+            /^\s*savepoint\s/iu.test(text),
+          );
+          expect(savepoint).toBeGreaterThanOrEqual(0);
+          let member: Promise<Invocation> | undefined;
+          await lane.root
+            .transactionWithNative(async (_target, native) => {
+              const overCaller = overCallerTransaction(native);
+              const fixture = lane.fixtureOf(native);
+              lane.connection.reset();
+              lane.connection.interleave(savepoint + 2, () => {
+                member = invocationOf(() =>
+                  invokeMember(
+                    overCaller,
+                    "insertNode",
+                    argumentsOf("insertNode", fixture),
+                  ),
+                );
+              });
+              await deleteThrough(native);
+              await member;
+              throw new CallerRollback();
+            })
+            .catch((error: unknown) => {
+              if (!(error instanceof CallerRollback)) throw error;
+            });
+          const { outcome: insert } = await requireDefined(member);
+          expectObservation<Readonly<{ insert: Refusal }>>({
+            lane: { driver: context.driver },
+            observed: { insert },
+            correct: { insert: SAVEPOINT_OPEN_REFUSAL },
+            defects: [
+              {
+                label:
+                  "engine member runs inside an adopted context's Store unit",
+                on: { driver: [...CALLER_TRANSACTION_DRIVERS] },
+                today: { insert: { fulfilled: true } },
+              },
+            ],
+          });
+        } finally {
+          await lane.connection.close();
+        }
+      });
+
+      // One Store call that issues several members of the backend at once
+      // (a kind removal records each removed kind's pending marker) is still
+      // one call: none of its own members may refuse another.
+      it("removes two runtime kinds in one call on a Store over the caller's transaction", async () => {
+        const lane = await openLane();
+        try {
+          const observed = await inCallerTransaction(
+            lane,
+            async (overCaller) => {
+              const store = createAdapterStore(lane.graph, overCaller);
+              const evolved = await store.evolve(
+                defineGraphExtension({
+                  nodes: {
+                    RaGadget: { properties: { label: { type: "string" } } },
+                    RaGizmo: { properties: { label: { type: "string" } } },
+                  },
+                }),
+              );
+              const removal = await refusalOf(
+                evolved.removeKinds(["RaGadget", "RaGizmo"]),
+              );
+              // Read once the removal has settled, every member it issued
+              // included.
+              const pending = await requireDefined(
+                overCaller.getPendingKindRemovals,
+              )(lane.graph.id).then(
+                (entries) => entries.map((entry) => entry.kindName).toSorted(),
+                (error: unknown) => typedErrorOf(error),
+              );
+              return { removal, pending };
+            },
+          );
+          expect(observed).toEqual({
+            removal: { fulfilled: true },
+            pending: ["RaGadget", "RaGizmo"],
+          });
+        } finally {
+          await lane.connection.close();
+        }
+      });
 
       // A transaction a backend on a caller's transaction opens is a savepoint
       // of that transaction, which takes no transaction settings. A requested
@@ -1201,7 +1371,9 @@ export function registerTransactionRootAdmissionTests(
           await lane.connection.close();
         }
         expect(observed).toEqual(expected);
-      });
+        // Two caller transactions per member, every member of the backend:
+        // on a server driver under a loaded lane this outlasts the default.
+      }, 120_000);
 
       // A Store context adopted on the caller's transaction is another
       // binding of it: an operation through it while a unit of a backend

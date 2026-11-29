@@ -132,11 +132,11 @@ const ALL_DRIVERS: readonly IntegrationLaneDriver[] = [
   "node-postgres",
   "postgres-js",
 ];
-const POSTGRES_DRIVERS: readonly IntegrationLaneDriver[] = [
+const POSTGRES_DRIVERS: ReadonlySet<IntegrationLaneDriver> = new Set([
   "pglite",
   "node-postgres",
   "postgres-js",
-];
+]);
 
 /**
  * The drivers whose transaction handle a backend can be built over and open
@@ -2442,7 +2442,7 @@ export function registerTransactionSessionHazardTests(
       // which PostgreSQL sends through the ordinary adoption this gate
       // decorates. libSQL refuses withEvolvedTransaction before any
       // statement; better-sqlite3 sends its probe through no gated member.
-      it.runIf(POSTGRES_DRIVERS.includes(context.driver))(
+      it.runIf(POSTGRES_DRIVERS.has(context.driver))(
         "refuses another binding's unit while withEvolvedTransaction's preflight is running, and the evolution commits",
         async () => {
           await withTracedRoot(context, async (_connection, root) => {
