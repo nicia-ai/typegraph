@@ -583,7 +583,9 @@ row, which the `version` + `props` predicate does not cover, so the store runs
 it only where the transaction target it runs on declares `"held-read"`. On an
 interactive backend that declares `"version-and-props"` such an update (every
 update entry point, the resurrecting and upsert legs included, and
-`importGraph()` with `onConflict: "update"`) is refused before any statement
+`importGraph()` with `onConflict: "update"`; the atomic `bulkReplaceById()`
+submission, which reads nothing before it writes, is not such an update) is
+refused before any statement
 with a `ConfigurationError` (`NODE_UPDATE_CLAIMS_REQUIRE_HELD_READ`, with the
 kind and the constraint in its details); on one without transactions with
 `CONSTRAINT_WRITE_FENCE_UNSUPPORTED`. Updates of a kind with no unique

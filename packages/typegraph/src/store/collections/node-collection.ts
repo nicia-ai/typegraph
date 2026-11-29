@@ -1051,6 +1051,10 @@ export function createNodeCollection<
         await config.maybeRefreshStatisticsAfterBulk?.(attempt.value.length);
         return narrowNodes<N>(attempt.value);
       }
+      // The portable path plans its updates from the rows its partition
+      // reads: refused before any statement of it where that read cannot be
+      // held for a claimed kind (`assertUpdateSupported`).
+      assertUpdateSupported(kind, operationEntryBackend(entry));
       const results = await runResolvedMutationSetConverging(
         "node",
         backend,

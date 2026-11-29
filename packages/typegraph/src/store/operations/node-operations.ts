@@ -3059,12 +3059,12 @@ export async function executeNodeReplacementBatch<G extends GraphDef>(
   const backend = operationEntryBackend(entry);
   // Every write this entry point makes is a node update planned from a read
   // row: refused before any statement on a backend that cannot bind it to
-  // that row, or cannot hold the read its claim plan is decided from
-  // (`assertNodeUpdatePreconditionSupported`).
-  assertNodeUpdatePreconditionSupported(
-    backend,
-    nodeKindsClaimReads(ctx, [kind]),
-  );
+  // that row (`assertNodeUpdatePreconditionSupported`). The program reads
+  // nothing before it writes and decides its claims inside its one atomic
+  // submission, so a claimed kind needs no held read here; the portable
+  // fallback, which does read first, is refused for one by the collection
+  // (`assertUpdateSupported`) before its partition read.
+  assertNodeUpdatePreconditionSupported(backend);
   if (items.length === 0) return appliedResolvedMutationSet([]);
   const program = resolveAtomicNodeReplacementBatchProgram({
     backend,
