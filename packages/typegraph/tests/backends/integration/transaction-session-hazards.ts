@@ -2672,7 +2672,7 @@ export function registerTransactionSessionHazardTests(
                       "rolled back: TransactionDoomedError"
                     : typedErrorOf(error),
                 )
-            : await (backend)
+            : await backend
                 .transactionWithNative(async (_target, native) => {
                   await run(native);
                   // The owner rolls the doomed transaction back, as the
