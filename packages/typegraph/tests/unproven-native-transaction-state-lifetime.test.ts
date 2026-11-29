@@ -41,6 +41,7 @@ import {
   enterTransactionOperation,
   operationSession,
 } from "../src/store/operation-scope";
+import { requireDefined } from "../src/utils/presence";
 
 const Note = defineNode("Note", { schema: z.object({ label: z.string() }) });
 const graph = defineGraph({
@@ -170,7 +171,7 @@ it("balances a reused unproven transaction object's state to zero when each of i
   });
 });
 
-it("shares one state between successive adoptions of one caller-begun better-sqlite3 handle and balances it as each ends", async () => {
+it("shares one state between successive history adoptions of one caller-begun better-sqlite3 handle and balances it as each ends, a failed one included", async () => {
   const connection = new Database(":memory:");
   closers.push(() => {
     connection.close();
@@ -183,20 +184,32 @@ it("shares one state between successive adoptions of one caller-begun better-sql
       executionProfile: { isSync: true },
       tables,
     }),
+    { history: true },
   );
   const states: NativeTransactionState[] = [];
   const balances: ReturnType<typeof balanceOf>[] = [];
-  for (const label of ["first", "second"]) {
+  for (const label of ["first", "failed", "second"]) {
     connection.exec("BEGIN");
-    await store.withRecordedTransaction(connectionDb as never, async (tx) => {
+    const adopted = store.withRecordedTransaction(connectionDb, async (tx) => {
       states.push(operationSession(enterTransactionOperation(tx)).native);
       await tx.nodes.Note.create({ label }, { id: label });
+      if (label === "failed") throw new Error("the callback fails");
     });
-    connection.exec("COMMIT");
-    balances.push(balanceOf(states.at(-1) as NativeTransactionState));
+    await adopted.then(
+      () => {
+        connection.exec("COMMIT");
+      },
+      () => {
+        connection.exec("ROLLBACK");
+      },
+    );
+    balances.push(balanceOf(requireDefined(states.at(-1))));
   }
-  expect({ sameState: states[0] === states[1], balances }).toEqual({
+  expect({
+    sameState: states[0] === states[1] && states[1] === states[2],
+    balances,
+  }).toEqual({
     sameState: true,
-    balances: [BALANCED, BALANCED],
+    balances: [BALANCED, BALANCED, BALANCED],
   });
 });

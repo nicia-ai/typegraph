@@ -5239,6 +5239,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // capture, witness and execution-lifetime decoration built over the
     // transaction the session holds. The recorded graph lock is taken
     // through the same operation, into the capture surface's graph-lock memo.
+    // The capture scope's release, once the binder has built it: a binder
+    // that fails after that withdraws its checkpoint here.
+    let releaseCapture: (() => void) | undefined;
     const {
       session,
       binding: {
@@ -5298,7 +5301,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               backend: held,
               flush: (): Promise<RecordedFlushInstants> =>
                 Promise.resolve(EMPTY_RECORDED_FLUSH_INSTANTS),
+              release: (): void => undefined,
             };
+        releaseCapture = scope.release;
         if (this.#captureEnabled) {
           // Through this operation, into the capture scope's lock memo, so
           // the surface's writes find the graph lock already held.
@@ -5342,6 +5347,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         };
       } catch (error) {
         exitCall(txOperation);
+        releaseCapture?.();
         throw error;
       }
     });
@@ -5441,6 +5447,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       : finish());
     } finally {
       exitCall(txOperation);
+      scope.release();
       releaseSavepointState(session.native, receiptRecorder.checkpoint);
       mutationWitness?.release(session);
     }
