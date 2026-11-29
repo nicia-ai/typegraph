@@ -116,7 +116,7 @@ export async function assertCurrentRecordedSchema(
   const columnTypes = new Map(
     await settleAll(
       tables.map(
-        async (table) =>
+        (table) => async () =>
           [table, await readColumnTypes(backend, table)] as const,
       ),
     ),

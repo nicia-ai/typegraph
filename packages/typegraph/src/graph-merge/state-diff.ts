@@ -960,18 +960,21 @@ export async function diffAgainstBase<G extends GraphDef>(
   // their `endedBy` stamps without treating assertions that were already ended
   // at the base as branch retractions. A same-store diff reads one shared
   // state snapshot to preserve its identical-snapshot contract.
-  const baseIdentityPromise =
+  const readBaseIdentity = () =>
     baseReader === undefined ?
       scopedIdentity === undefined ?
         storeRuntime(baseStore).readCurrentIdentityAssertions("state")
       : Promise.resolve(scopedIdentity.baseState)
     : baseReader.readIdentity("state");
-  const [baseIdentity, forkIdentity] = await settleAll([
-    baseIdentityPromise,
-    sameStore ? baseIdentityPromise : (
-      storeRuntime(forkStore).readCurrentIdentityAssertions("archival")
-    ),
+  // A same-store diff reads the shared snapshot once, for both sides.
+  const [baseIdentity, forkOwnIdentity] = await settleAll([
+    () => readBaseIdentity(),
+    () =>
+      sameStore ? undefined : (
+        storeRuntime(forkStore).readCurrentIdentityAssertions("archival")
+      ),
   ]);
+  const forkIdentity = forkOwnIdentity ?? baseIdentity;
   const baseIdentityById = new Map(
     baseIdentity.map((assertion) => [assertion.id, assertion]),
   );

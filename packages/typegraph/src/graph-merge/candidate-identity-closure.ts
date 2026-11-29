@@ -142,20 +142,22 @@ export async function readCandidateIdentityClosure<G extends GraphDef>(
   }
 
   const [baseScope, cloneScope] = await settleAll([
-    readStateIdentityProjection(
-      store,
-      target,
-      input.references,
-      assertionIds,
-      true,
-    ),
-    readStateIdentityProjection(
-      store,
-      target,
-      input.references,
-      assertionIds,
-      false,
-    ),
+    () =>
+      readStateIdentityProjection(
+        store,
+        target,
+        input.references,
+        assertionIds,
+        true,
+      ),
+    () =>
+      readStateIdentityProjection(
+        store,
+        target,
+        input.references,
+        assertionIds,
+        false,
+      ),
   ]);
 
   return {

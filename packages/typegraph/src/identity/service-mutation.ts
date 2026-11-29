@@ -1439,8 +1439,8 @@ export async function assertPair<G extends GraphDef>(
       return assertionResult(publicAssertion(current), "existing");
     }
     await settleAll([
-      requireLiveEndpoint(target, ctx.graphId, a),
-      requireLiveEndpoint(target, ctx.graphId, b),
+      () => requireLiveEndpoint(target, ctx.graphId, a),
+      () => requireLiveEndpoint(target, ctx.graphId, b),
     ]);
     await validateCurrentRelation(
       ctx,

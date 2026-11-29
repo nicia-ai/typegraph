@@ -71,7 +71,7 @@ export async function runBucketedMaterialization<
 
   const results: TEntry[] = Array.from({ length: items.length });
   await settleAll(
-    [...buckets.values()].map(async (group) => {
+    [...buckets.values()].map((group) => async () => {
       for (const [index, item] of group) {
         results[index] = await runOne(item);
       }

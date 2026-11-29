@@ -775,103 +775,104 @@ async function generateAllCandidates<G extends GraphDef>(
   // each kind's `bulkFindByConstraint` round-trip would otherwise serialise.
   const perKind = await settleAll(
     [...byKind].map(
-      async ([kind, items]): Promise<
-        Result<
-          Readonly<{
-            edges: readonly CandidateEdge[];
-            warnings: readonly string[];
-            baseMembers: readonly BaseMember[];
-            diagnostics: readonly CandidateDiagnostic[];
-            diagnosticsTotal: number;
-          }>,
-          MergeError
-        >
-      > => {
-        const resolveConfig = options.resolve[kind];
-        if (resolveConfig === undefined) {
-          // No resolution config for this kind: merge by id only (no candidate
-          // edges, so every new node stays a singleton cluster).
-          return ok({
-            edges: [],
-            warnings: [],
-            baseMembers: [],
-            diagnostics: [],
-            diagnosticsTotal: 0,
-          });
-        }
+      ([kind, items]) =>
+        async (): Promise<
+          Result<
+            Readonly<{
+              edges: readonly CandidateEdge[];
+              warnings: readonly string[];
+              baseMembers: readonly BaseMember[];
+              diagnostics: readonly CandidateDiagnostic[];
+              diagnosticsTotal: number;
+            }>,
+            MergeError
+          >
+        > => {
+          const resolveConfig = options.resolve[kind];
+          if (resolveConfig === undefined) {
+            // No resolution config for this kind: merge by id only (no candidate
+            // edges, so every new node stays a singleton cluster).
+            return ok({
+              edges: [],
+              warnings: [],
+              baseMembers: [],
+              diagnostics: [],
+              diagnosticsTotal: 0,
+            });
+          }
 
-        const nodes = items.map((staged) => asNode(staged));
-        const uniqueConstraints = uniqueConstraintsFor(
-          introspectionKinds,
-          kind,
-        );
-        const blocks = blockNodes(
-          nodes,
-          resolveConfig,
-          uniqueConstraints,
-          target.graph.nodes[kind]?.type.schema,
-        );
-        const keylessConfig = keylessConfigFor(resolveConfig);
-        const scope: SourceScope = {
-          kind,
-          blocks,
-          nodes,
-          uniqueConstraints,
-          store: baseStore,
-          ...(resolveConfig.blockIndex === undefined ?
-            {}
-          : { blockIndex: resolveConfig.blockIndex }),
-          ...(keylessConfig === undefined ? {} : { keyless: keylessConfig }),
-        };
-
-        const pairs: CandidatePair[] = [];
-        const forcedEdges: CandidateEdge[] = [];
-        const kindBaseMembers: BaseMember[] = [];
-        for (const source of sources) {
-          const produced = await source.generate(scope);
-          pairs.push(...produced.pairs);
-          forcedEdges.push(...produced.forcedEdges);
-          kindBaseMembers.push(...produced.baseMembers);
-        }
-
-        // Base sources pull committed nodes into staged↔base pairs whose texts
-        // were not in the staged-only precompute; embed them now so vector/hybrid
-        // scoring can actually find them (otherwise the pair scores MIN_SCORE and
-        // the staged node duplicates instead of merging onto the committed entity).
-        const kindCtx =
-          embedder === undefined ? ctx : (
-            {
-              ...ctx,
-              embeddings: await embedMissingPairTexts(
-                ctx.embeddings,
-                pairs,
-                resolveConfig.similarity,
-                embedder,
-              ),
-            }
+          const nodes = items.map((staged) => asNode(staged));
+          const uniqueConstraints = uniqueConstraintsFor(
+            introspectionKinds,
+            kind,
           );
+          const blocks = blockNodes(
+            nodes,
+            resolveConfig,
+            uniqueConstraints,
+            target.graph.nodes[kind]?.type.schema,
+          );
+          const keylessConfig = keylessConfigFor(resolveConfig);
+          const scope: SourceScope = {
+            kind,
+            blocks,
+            nodes,
+            uniqueConstraints,
+            store: baseStore,
+            ...(resolveConfig.blockIndex === undefined ?
+              {}
+            : { blockIndex: resolveConfig.blockIndex }),
+            ...(keylessConfig === undefined ? {} : { keyless: keylessConfig }),
+          };
 
-        const scored = scoreCandidates(
-          { pairs, forcedEdges },
-          resolveConfig,
-          kindCtx,
-          options.onComparisonCeiling,
-          options.maxComparisonsPerKind,
-          options.candidateDiagnostics?.limit ?? 0,
-        );
-        if (isErr(scored)) {
-          return err(scored.error);
-        }
-        return ok({
-          edges: scored.data.edges,
-          warnings: scored.data.warnings.map(
-            (warning) => `[${kind}] ${warning.message}`,
-          ),
-          baseMembers: kindBaseMembers,
-          diagnostics: scored.data.diagnostics,
-          diagnosticsTotal: scored.data.diagnosticsTotal,
-        });
-      },
+          const pairs: CandidatePair[] = [];
+          const forcedEdges: CandidateEdge[] = [];
+          const kindBaseMembers: BaseMember[] = [];
+          for (const source of sources) {
+            const produced = await source.generate(scope);
+            pairs.push(...produced.pairs);
+            forcedEdges.push(...produced.forcedEdges);
+            kindBaseMembers.push(...produced.baseMembers);
+          }
+
+          // Base sources pull committed nodes into staged↔base pairs whose texts
+          // were not in the staged-only precompute; embed them now so vector/hybrid
+          // scoring can actually find them (otherwise the pair scores MIN_SCORE and
+          // the staged node duplicates instead of merging onto the committed entity).
+          const kindCtx =
+            embedder === undefined ? ctx : (
+              {
+                ...ctx,
+                embeddings: await embedMissingPairTexts(
+                  ctx.embeddings,
+                  pairs,
+                  resolveConfig.similarity,
+                  embedder,
+                ),
+              }
+            );
+
+          const scored = scoreCandidates(
+            { pairs, forcedEdges },
+            resolveConfig,
+            kindCtx,
+            options.onComparisonCeiling,
+            options.maxComparisonsPerKind,
+            options.candidateDiagnostics?.limit ?? 0,
+          );
+          if (isErr(scored)) {
+            return err(scored.error);
+          }
+          return ok({
+            edges: scored.data.edges,
+            warnings: scored.data.warnings.map(
+              (warning) => `[${kind}] ${warning.message}`,
+            ),
+            baseMembers: kindBaseMembers,
+            diagnostics: scored.data.diagnostics,
+            diagnosticsTotal: scored.data.diagnosticsTotal,
+          });
+        },
     ),
   );
 
@@ -3465,10 +3466,10 @@ export async function captureMergePlanTargetFence<G extends GraphDef>(
 ): Promise<MergePlanTargetFence> {
   assertPublicPlanCapability(target);
   const [activeSchema, schemaHash, owner, revision] = await settleAll([
-    storeBackend(target).getActiveSchema(target.graphId),
-    computeSchemaComponent(target),
-    target.allocationOwner(),
-    target.revisionNow(),
+    () => storeBackend(target).getActiveSchema(target.graphId),
+    () => computeSchemaComponent(target),
+    () => target.allocationOwner(),
+    () => target.revisionNow(),
   ]);
   return {
     graphId: target.graphId,
@@ -5390,8 +5391,8 @@ async function planMergeIncrementalWithPruning<G extends GraphDef>(
   if (isErr(prepared)) return err(prepared.error);
   const { store: forkStore, version: forkVersion } = prepared.data;
   const [forkSchema, targetSchema] = await settleAll([
-    computeSchemaComponent(forkStore),
-    computeSchemaComponent(target),
+    () => computeSchemaComponent(forkStore),
+    () => computeSchemaComponent(target),
   ]);
   if (forkSchema !== targetSchema) return err(incrementalSchemaError());
   const forkActiveSchema = await storeBackend(forkStore).getActiveSchema(
@@ -6592,9 +6593,9 @@ async function assertRecordedForkPointAvailable<G extends GraphDef>(
     );
   }
   const [currentBase, origin, currentRecorded] = await settleAll([
-    computeBaseVersion(target),
-    target.allocationOwner().then((owner) => owner.origin),
-    target.recordedNow(),
+    () => computeBaseVersion(target),
+    () => target.allocationOwner().then((owner) => owner.origin),
+    () => target.recordedNow(),
   ]);
   const currentParts =
     currentRecorded === undefined ? undefined : (
@@ -7405,8 +7406,8 @@ async function assertInheritedTargetUnchanged<G extends GraphDef>(
   // Disjoint collections (nodes vs. edges) with no shared state — safe to run
   // concurrently.
   await settleAll([
-    assertInheritedNodesUnchanged(nodesApi, guard, plan),
-    assertInheritedEdgesUnchanged(edgesApi, guard, plan),
+    () => assertInheritedNodesUnchanged(nodesApi, guard, plan),
+    () => assertInheritedEdgesUnchanged(edgesApi, guard, plan),
   ]);
 }
 
@@ -7519,9 +7520,10 @@ async function assertForkPointUnchanged<G extends GraphDef>(
     } else {
       const { target, point } = precondition;
       const [origin, recorded, version] = await settleAll([
-        readRevisionOrigin(session, target.revisionSchema, target.graphId),
-        readRecordedClock(session, target.revisionSchema, target.graphId),
-        readActiveSchemaVersion(session, target.graphId),
+        () =>
+          readRevisionOrigin(session, target.revisionSchema, target.graphId),
+        () => readRecordedClock(session, target.revisionSchema, target.graphId),
+        () => readActiveSchemaVersion(session, target.graphId),
       ]);
       const pointParts = parseRecordedInstant(point.recorded);
       const recordedParts =
@@ -7725,8 +7727,8 @@ export async function mergeIncremental<G extends GraphDef>(
 
   // Schema half of base@V stays a hard precondition; target CONTENT may advance.
   const [forkSchema, targetSchema] = await settleAll([
-    computeSchemaComponent(forkStore),
-    computeSchemaComponent(target),
+    () => computeSchemaComponent(forkStore),
+    () => computeSchemaComponent(target),
   ]);
   if (forkSchema !== targetSchema) {
     return err(incrementalSchemaError());

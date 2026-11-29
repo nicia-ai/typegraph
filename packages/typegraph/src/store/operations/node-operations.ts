@@ -2687,7 +2687,7 @@ async function prepareAtomicBatchCreates<G extends GraphDef>(
   }
 
   return settleAll(
-    drafts.map(async (draft) => {
+    drafts.map((draft) => async () => {
       const claimPlan = planNodeCreateClaims(
         { graphId: ctx.graphId, registry: ctx.registry },
         {
@@ -2927,7 +2927,7 @@ async function captureAtomicNodeClaimDiagnosticVerdicts(
   diagnose: (prepared: NodeCreatePrepared) => Promise<void>,
 ): Promise<readonly AtomicNodeClaimDiagnosticVerdict[]> {
   return settleAll(
-    preparedCreates.map(async (prepared) => {
+    preparedCreates.map((prepared) => async () => {
       try {
         await diagnose(prepared);
         return ATOMIC_NODE_CLAIM_CLEAR;
@@ -2946,7 +2946,7 @@ async function runAtomicNodeClaimDiagnosticGroups<T>(
     groups,
     ATOMIC_NODE_CLAIM_DIAGNOSTIC_WINDOW_SIZE,
   )) {
-    await settleAll(window.map(async (group) => read(group)));
+    await settleAll(window.map((group) => async () => read(group)));
   }
 }
 
@@ -3142,7 +3142,7 @@ async function diagnoseAtomicNodeUniqueness<G extends GraphDef>(
   });
 
   return settleAll(
-    preparedCreates.map(async (prepared, index) => {
+    preparedCreates.map((prepared, index) => async () => {
       for (const entry of requireDefined(probeItems[index]).entries) {
         if (!isUniquenessClaimEntry(entry)) continue;
         try {
@@ -3210,8 +3210,8 @@ async function diagnoseAtomicNodeBatchNoRow<G extends GraphDef>(
     const [disjointnessVerdicts, uniquenessVerdicts] =
       hasSetOrientedDiagnosis ?
         await settleAll([
-          diagnoseAtomicNodeDisjointness(ctx, backend, window),
-          diagnoseAtomicNodeUniqueness(ctx, backend, window),
+          () => diagnoseAtomicNodeDisjointness(ctx, backend, window),
+          () => diagnoseAtomicNodeUniqueness(ctx, backend, window),
         ])
       : [
           await diagnoseAtomicNodeDisjointness(ctx, backend, window),
@@ -7656,20 +7656,22 @@ async function findConnectedEdgesForNodeBatch<G extends GraphDef>(
 
   const endpoints = uniqueIds.map((id) => ({ kind, id }));
   const [fromRows, toRows] = await settleAll([
-    setRead({
-      graphId: ctx.graphId,
-      side: "from",
-      endpoints,
-      edgeKinds,
-      excludeDeleted: true,
-    }),
-    setRead({
-      graphId: ctx.graphId,
-      side: "to",
-      endpoints,
-      edgeKinds,
-      excludeDeleted: true,
-    }),
+    () =>
+      setRead({
+        graphId: ctx.graphId,
+        side: "from",
+        endpoints,
+        edgeKinds,
+        excludeDeleted: true,
+      }),
+    () =>
+      setRead({
+        graphId: ctx.graphId,
+        side: "to",
+        endpoints,
+        edgeKinds,
+        excludeDeleted: true,
+      }),
   ]);
   // The closed program deliberately checks every stored edge kind, while the
   // heterogeneous set port is licensed by the reconciled graph's kind set.

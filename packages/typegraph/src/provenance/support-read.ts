@@ -119,20 +119,23 @@ async function readRoles(
 ): Promise<ProvenanceRows> {
   const [justificationRows, factRowsByKind, premiseEdges, deriveEdges] =
     await settleAll([
-      findNodeRows(
-        backend,
-        graphId,
-        config.justificationKind,
-        CURRENT_ROLE_ROW,
-        asOf,
-      ),
-      settleAll(
-        config.factKinds.map((kind) =>
-          findNodeRows(backend, graphId, kind, FACT_ROW_AT_INSTANT, asOf),
+      () =>
+        findNodeRows(
+          backend,
+          graphId,
+          config.justificationKind,
+          CURRENT_ROLE_ROW,
+          asOf,
         ),
-      ),
-      findEdgeRows(backend, graphId, config.premiseOfKind, asOf),
-      findEdgeRows(backend, graphId, config.derivesKind, asOf),
+      () =>
+        settleAll(
+          config.factKinds.map(
+            (kind) => () =>
+              findNodeRows(backend, graphId, kind, FACT_ROW_AT_INSTANT, asOf),
+          ),
+        ),
+      () => findEdgeRows(backend, graphId, config.premiseOfKind, asOf),
+      () => findEdgeRows(backend, graphId, config.derivesKind, asOf),
     ]);
   const factRows = factRowsByKind.flat();
 
@@ -169,18 +172,21 @@ export async function loadSupportGraph(
   const roles = await readRoles(backend, graphId, config, asOf);
   const supportEdges = buildSupportEdges(config, roles);
   const [compositionDependencies, sourceRowsByKind] = await settleAll([
-    readCompositionExistenceDependencies(
-      backend,
-      registry,
-      graphId,
-      roles.facts,
-      batchPointRead,
-    ),
-    settleAll(
-      config.sourceKinds.map((kind) =>
-        findNodeRows(backend, graphId, kind, CURRENT_ROLE_ROW, asOf),
+    () =>
+      readCompositionExistenceDependencies(
+        backend,
+        registry,
+        graphId,
+        roles.facts,
+        batchPointRead,
       ),
-    ),
+    () =>
+      settleAll(
+        config.sourceKinds.map(
+          (kind) => () =>
+            findNodeRows(backend, graphId, kind, CURRENT_ROLE_ROW, asOf),
+        ),
+      ),
   ]);
   return {
     roles,

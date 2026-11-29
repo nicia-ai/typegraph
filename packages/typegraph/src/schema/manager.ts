@@ -1762,7 +1762,7 @@ async function assertDroppedKindsEmpty(
   dropped: readonly DroppedKind[],
 ): Promise<void> {
   const counts = await settleAll(
-    dropped.map(async (entry) => ({
+    dropped.map((entry) => async () => ({
       entity: entry.entity,
       kind: entry.kind,
       rows: "nonDeleted" as const,

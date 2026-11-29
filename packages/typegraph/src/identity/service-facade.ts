@@ -1059,18 +1059,20 @@ export function createIdentityReadFacade<G extends GraphDef>(
           isCurrentClosureCoordinate(coordinate)
         ) {
           const [firstVisible, secondVisible] = await settleAll([
-            loadCurrentVisibleMembers(
-              call.backend,
-              ctx.schema,
-              ctx.graphId,
-              first,
-            ),
-            loadCurrentVisibleMembers(
-              call.backend,
-              ctx.schema,
-              ctx.graphId,
-              second,
-            ),
+            () =>
+              loadCurrentVisibleMembers(
+                call.backend,
+                ctx.schema,
+                ctx.graphId,
+                first,
+              ),
+            () =>
+              loadCurrentVisibleMembers(
+                call.backend,
+                ctx.schema,
+                ctx.graphId,
+                second,
+              ),
           ]);
           if (firstVisible.length === 0 || secondVisible.length === 0)
             return false;

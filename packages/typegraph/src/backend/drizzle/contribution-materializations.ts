@@ -1043,7 +1043,7 @@ export function createContributionMaterializer(
     contributions: readonly StrategyTableContribution[],
   ): Promise<readonly ResolvedContribution[]> {
     return settleAll(
-      contributions.map(async (contribution) => {
+      contributions.map((contribution) => async () => {
         const markerId = markerGraphId(graphId, contribution);
         const key = contributionKey(markerId, contribution);
         const cacheRevision = currentCacheRevision(key);
@@ -1257,7 +1257,7 @@ export function createContributionMaterializer(
           options?.force !== true &&
           options?.bypassCache !== true &&
           (await settleAll(
-            deploymentContributions.map(async (contribution) => {
+            deploymentContributions.map((contribution) => async () => {
               const signature = await resolveContributionSignature(
                 contributionKey(graphId, contribution),
                 contribution,

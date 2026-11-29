@@ -1306,7 +1306,7 @@ async function preloadMaterializations(
     return map;
   }
   const getOne = requireDefined(backend.getIndexMaterialization);
-  const rows = await settleAll(statusKeys.map((key) => getOne(key)));
+  const rows = await settleAll(statusKeys.map((key) => () => getOne(key)));
   for (const [index, row] of rows.entries()) {
     if (row !== undefined) map.set(requireDefined(statusKeys[index]), row);
   }
@@ -1469,9 +1469,9 @@ export async function materializeSystemIndexes(
   ];
   const [existingByStatusKey, physicalStates, existingTables] = await settleAll(
     [
-      preloadMaterializations(backend, statusKeys),
-      preloadPhysicalIndexStates(catalog, statusKeys),
-      preloadExistingTables(catalog, targetTables),
+      () => preloadMaterializations(backend, statusKeys),
+      () => preloadPhysicalIndexStates(catalog, statusKeys),
+      () => preloadExistingTables(catalog, targetTables),
     ],
   );
   const { valid: physicallyPresent } = physicalStates;

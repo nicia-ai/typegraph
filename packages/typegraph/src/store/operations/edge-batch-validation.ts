@@ -172,7 +172,7 @@ export function createEdgeBatchValidationBackend(
       return lockNodeRows(backend, graphId, kind, ids, lock);
     }
     const rows = await settleAll(
-      ids.map((id) => endpointRowCached(graphId, kind, id)),
+      ids.map((id) => () => endpointRowCached(graphId, kind, id)),
     );
     return rows.filter((row): row is NodeRow => row !== undefined);
   }

@@ -984,8 +984,8 @@ function recordedRelationsSource<G extends GraphDef>(
 
   async function revision(session: LineageSession): Promise<EngineRevision> {
     const [origin, instant] = await settleAll([
-      resolveOrigin(),
-      readRecordedClock(session, schema, graphId),
+      () => resolveOrigin(),
+      () => readRecordedClock(session, schema, graphId),
     ]);
     return encodeRecordedLineageRevision(origin, instant);
   }
@@ -1049,8 +1049,20 @@ function recordedRelationsSource<G extends GraphDef>(
     if (requested === undefined) return UNBOUNDED_DELTA;
 
     const [nodes, edges] = await settleAll([
-      changedEntityKeys(session, schema.recordedNodesTable, graphId, requested),
-      changedEntityKeys(session, schema.recordedEdgesTable, graphId, requested),
+      () =>
+        changedEntityKeys(
+          session,
+          schema.recordedNodesTable,
+          graphId,
+          requested,
+        ),
+      () =>
+        changedEntityKeys(
+          session,
+          schema.recordedEdgesTable,
+          graphId,
+          requested,
+        ),
     ]);
     return { kind: "keys", nodes, edges };
   }
@@ -1211,8 +1223,8 @@ function revisionJournalSource<G extends GraphDef>(
     async revision(session: LineageSession): Promise<EngineRevision> {
       await assertRevisionChangesJournalReady(storeBackend(store));
       const [origin, instant] = await settleAll([
-        store.allocationOwner().then((owner) => owner.origin),
-        readRecordedClock(session, schema, graphId),
+        () => store.allocationOwner().then((owner) => owner.origin),
+        () => readRecordedClock(session, schema, graphId),
       ]);
       return encodeRecordedLineageRevision(origin, instant);
     },

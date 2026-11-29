@@ -521,7 +521,7 @@ async function resolveAllocationIndexNames(
   const entries = await settleAll(
     declarations
       .filter((declaration) => declaration.entity !== "vector")
-      .map(async (declaration) => {
+      .map((declaration) => async () => {
         const identity = relationalIndexIdentity(declaration);
         const digest = await sha256Hex(identity, 12);
         return [identity, `${prefix}gix_${digest}`] as const;

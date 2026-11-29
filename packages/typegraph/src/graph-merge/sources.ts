@@ -635,7 +635,7 @@ export const baseUniqueSource: CandidateSource = {
     // kind + constraint, rather than letting an opaque throw be masked as the generic
     // "Merge failed while staging or committing" wrapper downstream.
     const matchesByConstraint = await settleAll(
-      constraints.map(async (constraint) => {
+      constraints.map((constraint) => async () => {
         try {
           return await collection.bulkFindByConstraint(constraint.name, items);
         } catch (error) {

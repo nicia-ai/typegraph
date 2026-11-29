@@ -1838,8 +1838,8 @@ export async function commitSchemaVersionIfKindsEmpty(
   probes: readonly SchemaKindEmptinessProbe[],
 ): Promise<CommitSchemaVersionIfKindsEmptyResult> {
   const [existing, active] = await settleAll([
-    backend.getSchemaVersion(params.graphId, params.version),
-    backend.getActiveSchema(params.graphId),
+    () => backend.getSchemaVersion(params.graphId, params.version),
+    () => backend.getActiveSchema(params.graphId),
   ]);
 
   // Preserve commitSchemaVersion's conflict and idempotency precedence. A

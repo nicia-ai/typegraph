@@ -241,8 +241,9 @@ export async function runTransition<
     // their own.
     const { backend } = enterTransactionOperation(tx);
     const rows = await settleAll(
-      uniqueSources.map((source) =>
-        backend.getNode(store.graphId, source.kind, source.id),
+      uniqueSources.map(
+        (source) => () =>
+          backend.getNode(store.graphId, source.kind, source.id),
       ),
     );
     const sourceRows = uniqueSources.map((source, index): SourceRow => {

@@ -36,8 +36,16 @@ import {
   field,
   partOf,
 } from "../../../src";
+import {
+  deriveBackend,
+  projectBackendWithout,
+} from "../../../src/backend/derive-backend";
 import { GRAPH_BACKEND_PROJECTION_KEYS } from "../../../src/backend/graph-backend-keys";
-import type { EngineRevision, GraphBackend } from "../../../src/backend/types";
+import type {
+  EngineRevision,
+  GraphBackend,
+  TransactionBackend,
+} from "../../../src/backend/types";
 import { defineNodeIndex } from "../../../src/indexes";
 import { createRetractionCapability } from "../../../src/provenance";
 import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
@@ -1244,6 +1252,77 @@ export function registerTransactionCallAdmissionTests(
           ]),
         ),
       );
+    });
+
+    it("holds a fan-out in flight when one of its branches throws synchronously beside a pending one", async () => {
+      // Point reads only (no `getNodes`), so `getByIds` fans out one `getNode`
+      // per id. The first is held pending; the second throws synchronously,
+      // as a backend member breaking its promise contract does.
+      const held = createGate();
+      const release = createGate();
+      const thrown = new Error("the synchronous backend failure");
+      let armed = false;
+      let invoked = 0;
+      function pointReads(raw: TransactionBackend): TransactionBackend {
+        const target = projectBackendWithout(raw, [
+          "getNodes",
+        ]) as unknown as TransactionBackend;
+        return deriveBackend(target, {
+          getNode: (graphId, kind, id) => {
+            if (!armed) return target.getNode(graphId, kind, id);
+            invoked += 1;
+            if (invoked === 1) {
+              held.open();
+              return release.opened.then(() =>
+                target.getNode(graphId, kind, id),
+              );
+            }
+            throw thrown;
+          },
+        });
+      }
+      const root = projectBackendWithout(context.getBackend(), [
+        "getNodes",
+      ]) as unknown as GraphBackend;
+      const backend = deriveBackend(root, {
+        transaction: (callback, options) =>
+          root.transaction((raw) => callback(pointReads(raw)), options),
+      });
+      const [store] = await createStoreWithSchema(buildGraph(), backend, {
+        history: true,
+      });
+      await store.nodes.AdItem.bulkCreate([
+        { props: { label: "s1", group: "g" }, id: "s1" },
+        { props: { label: "s2", group: "g" }, id: "s2" },
+        { props: { label: "s3", group: "g" }, id: "s3" },
+      ]);
+      const observed = await store.transaction(async (tx) => {
+        armed = true;
+        let readSettled = false;
+        const read = refusalOf(
+          started(() => tx.nodes.AdItem.getByIds([S1.id, S2.id])),
+        ).finally(() => {
+          readSettled = true;
+        });
+        await held.opened;
+        // Every continuation of the synchronous throw has run by the next
+        // macrotask: a fan-out that let its admission go with it has.
+        await new Promise((resolve) => setImmediate(resolve));
+        armed = false;
+        const settledBeforeItsPendingRead = readSettled;
+        const unit = await refusalOf(
+          tx.nodes.AdItem.bulkHardDelete([asNodeId<typeof AdItem>("s3")]),
+        );
+        release.open();
+        return { settledBeforeItsPendingRead, unit, read: await read };
+      });
+      expect(observed).toEqual({
+        settledBeforeItsPendingRead: false,
+        unit: SIBLINGS_IN_FLIGHT_REFUSAL,
+        read: String(thrown),
+      });
+      // The refused delete removed nothing.
+      expect(await store.nodes.AdItem.getById(asNodeId("s3"))).toBeDefined();
     });
 
     it("holds provenance's reads in a caller's transaction in flight across their fences and every support read", async () => {

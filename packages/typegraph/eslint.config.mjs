@@ -316,6 +316,31 @@ export const OPERATION_BRAND_RESTRICTIONS = [
   },
 ];
 
+// A fan-out's branches start inside `settleAll` (src/utils/settle-all.ts),
+// which turns a branch's synchronous throw into that branch's failure. A
+// branch that returns a promise started before the call (`() => pending`)
+// escapes it: a synchronous throw while the caller built its promises one by
+// one leaves the earlier ones running with the call already released.
+const SETTLE_BRANCH_MESSAGE =
+  "Start the work inside the settleAll branch (`() => read()`), not before it: a promise started before settleAll was called runs outside the owner that keeps the call in flight until every branch settles.";
+const SETTLE_BRANCH_RESTRICTIONS = [
+  {
+    selector:
+      'CallExpression[callee.name="settleAll"] > ArrayExpression > ArrowFunctionExpression[body.type=/^(Identifier|MemberExpression)$/]',
+    message: SETTLE_BRANCH_MESSAGE,
+  },
+  {
+    selector:
+      'CallExpression[callee.name="settleAll"] > ArrayExpression > SpreadElement > CallExpression > ArrowFunctionExpression > ArrowFunctionExpression[body.type=/^(Identifier|MemberExpression)$/]',
+    message: SETTLE_BRANCH_MESSAGE,
+  },
+  {
+    selector:
+      'CallExpression[callee.name="settleAll"] > CallExpression > ArrowFunctionExpression > ArrowFunctionExpression[body.type=/^(Identifier|MemberExpression)$/]',
+    message: SETTLE_BRANCH_MESSAGE,
+  },
+];
+
 // Every no-restricted-syntax block below starts from this list: these
 // guardrails apply to the whole library source, and a block that set only some
 // of them would silently switch the others off for its files.
@@ -323,6 +348,7 @@ export const SOURCE_WIDE_RESTRICTIONS = [
   ...DETERMINISM_RESTRICTIONS,
   ...INTEROP_PROBE_RESTRICTIONS,
   ...OPERATION_BRAND_RESTRICTIONS,
+  ...SETTLE_BRANCH_RESTRICTIONS,
 ];
 
 // The dialect ban, named once so every block that also needs it can respell
@@ -1025,24 +1051,28 @@ const LINT_BLOCKS = [
     },
   },
 
-  // A library fan-out settles every branch before it settles. `Promise.all`
-  // rejects on its first failure while the other branches' statements are
-  // still pending; inside a call counted as running on a transaction session
-  // that releases the call early, and a savepoint unit another call then opens
-  // takes its savepoint beside the pending statement. Whether a fan-out runs
-  // inside such a call is its caller's extent, which no rule can see, so the
-  // ban covers the whole library source. No other block sets this rule.
+  // A library fan-out settles every branch before it settles, and starts
+  // every branch itself. `Promise.all` rejects on its first failure while the
+  // other branches' statements are still pending; inside a call counted as
+  // running on a transaction session that releases the call early, and a
+  // savepoint unit another call then opens takes its savepoint beside the
+  // pending statement. The other combinators take promises a caller already
+  // started, so a synchronous throw while building them escapes the same way
+  // (`allSettled`), or they settle on the first branch (`race`, `any`).
+  // Whether a fan-out runs inside such a call is its caller's extent, which
+  // no rule can see, so the ban covers the whole library source. No other
+  // block sets this rule.
   {
     files: ["src/**/*.ts"],
     rules: {
       "no-restricted-properties": [
         "error",
-        {
+        ...["all", "allSettled", "race", "any"].map((property) => ({
           object: "Promise",
-          property: "all",
+          property,
           message:
-            "Use settleAll (src/utils/settle-all.ts): it settles every branch before it rejects, so a call counted as running on a transaction session stays in flight until its last statement settles.",
-        },
+            "Use settleAll (src/utils/settle-all.ts): it starts every branch itself and settles every branch before it rejects, so a call counted as running on a transaction session stays in flight until its last statement settles.",
+        })),
       ],
     },
   },

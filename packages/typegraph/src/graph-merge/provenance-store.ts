@@ -1134,7 +1134,7 @@ export async function persistProvenanceRecords(
     return 0;
   }
   const identified = await settleAll(
-    records.map(async (record) => ({
+    records.map((record) => async () => ({
       id: await provenanceNodeId(targetGraphId, record),
       props: {
         targetGraphId,

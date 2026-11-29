@@ -1874,7 +1874,7 @@ async function readAtomicEdgeBatchEndpointRows<G extends GraphDef>(
     Awaited<ReturnType<GraphBackend["getNode"]>>
   >();
   await settleAll(
-    [...idsByKind].map(async ([kind, ids]) => {
+    [...idsByKind].map(([kind, ids]) => async () => {
       const orderedIds = [...ids];
       if (readNodes !== undefined) {
         const rows = await readNodes(kind, orderedIds);
@@ -1885,7 +1885,7 @@ async function readAtomicEdgeBatchEndpointRows<G extends GraphDef>(
         return;
       }
       const rows = await settleAll(
-        orderedIds.map((id) => backend.getNode(ctx.graphId, kind, id)),
+        orderedIds.map((id) => () => backend.getNode(ctx.graphId, kind, id)),
       );
       for (const [index, id] of orderedIds.entries()) {
         rowsByEndpoint.set(edgeEndpointRowKey(kind, id), rows[index]);
@@ -1980,7 +1980,7 @@ async function assertAtomicEdgeBatchCardinality<G extends GraphDef>(
     ATOMIC_EDGE_SCALAR_DIAGNOSTIC_WINDOW_SIZE,
   )) {
     const errors = await settleAll(
-      window.map(async (prepared) => {
+      window.map((prepared) => async () => {
         try {
           await checkEdgeCardinalityConstraints(
             constraintContext,

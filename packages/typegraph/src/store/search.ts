@@ -464,7 +464,7 @@ async function fetchNodesForRows(
   }
   const map = new Map<string, Node>();
   await settleAll(
-    [...idsByKind].map(async ([kind, ids]) => {
+    [...idsByKind].map(([kind, ids]) => async () => {
       const kindMap = await fetchNodesByIds(
         backend,
         batchPointRead,
@@ -560,7 +560,7 @@ export async function executeFulltextSearch<N = Node>(
   const singleKind = kinds.length === 1;
 
   const perKindRows = await settleAll(
-    kinds.map(async (kind): Promise<readonly RankedSourceRow[]> => {
+    kinds.map((kind) => async (): Promise<readonly RankedSourceRow[]> => {
       const candidates = buildKindCandidates(ctx, kind, options.where);
       const language = effectiveFulltextLanguage(ctx, kind, options.language);
       const rows = await requireDefined(backend.fulltextSearch)({
@@ -673,38 +673,39 @@ export async function executeVectorSearch<N = Node>(
 
   const perKindRows = await settleAll(
     searchKinds.map(
-      async ({ kind, slot }): Promise<readonly RankedSourceRow[]> => {
-        const candidates = buildKindCandidates(ctx, kind, options.where);
-        const rows = await requireDefined(backend.vectorSearch)({
-          graphId,
-          nodeKind: kind,
-          fieldPath: options.fieldPath,
-          queryEmbedding: options.queryEmbedding,
-          // Default to the field's DECLARED metric (the metric its index was
-          // built for); only an explicit caller override changes it.
-          // Defaulting to cosine here would mis-rank l2 / inner_product
-          // fields and bypass their ANN index.
-          metric,
-          dimensions: slot.dimensions,
-          indexType: slot.indexType,
-          // A single kind pushes the page into SQL; multiple kinds fetch
-          // each kind's full page-covering prefix and re-slice after merge.
-          limit: singleKind ? options.limit : options.limit + offset,
-          ...(singleKind && offset > 0 ? { offset } : {}),
-          ...(candidates === undefined ? {} : { candidates }),
-          ...(options.minScore === undefined ?
-            {}
-          : { minScore: options.minScore }),
-          ...(options.efSearch === undefined ?
-            {}
-          : { efSearch: options.efSearch }),
-        });
-        return rows.map((row) => ({
-          kind,
-          nodeId: row.nodeId,
-          score: row.score,
-        }));
-      },
+      ({ kind, slot }) =>
+        async (): Promise<readonly RankedSourceRow[]> => {
+          const candidates = buildKindCandidates(ctx, kind, options.where);
+          const rows = await requireDefined(backend.vectorSearch)({
+            graphId,
+            nodeKind: kind,
+            fieldPath: options.fieldPath,
+            queryEmbedding: options.queryEmbedding,
+            // Default to the field's DECLARED metric (the metric its index was
+            // built for); only an explicit caller override changes it.
+            // Defaulting to cosine here would mis-rank l2 / inner_product
+            // fields and bypass their ANN index.
+            metric,
+            dimensions: slot.dimensions,
+            indexType: slot.indexType,
+            // A single kind pushes the page into SQL; multiple kinds fetch
+            // each kind's full page-covering prefix and re-slice after merge.
+            limit: singleKind ? options.limit : options.limit + offset,
+            ...(singleKind && offset > 0 ? { offset } : {}),
+            ...(candidates === undefined ? {} : { candidates }),
+            ...(options.minScore === undefined ?
+              {}
+            : { minScore: options.minScore }),
+            ...(options.efSearch === undefined ?
+              {}
+            : { efSearch: options.efSearch }),
+          });
+          return rows.map((row) => ({
+            kind,
+            nodeId: row.nodeId,
+            score: row.score,
+          }));
+        },
     ),
   );
 
@@ -1030,72 +1031,81 @@ export async function executeHybridSearch<N = Node>(
     });
   }
 
-  const vectorPromise = settleAll(
-    vectorKinds.map(
-      async ({ kind, slot }): Promise<readonly RankedSourceRow[]> => {
-        const candidates = candidatesByKind.get(kind);
-        const rows = await requireDefined(backend.vectorSearch)({
-          graphId,
-          nodeKind: kind,
-          fieldPath: options.vector.fieldPath,
-          queryEmbedding: options.vector.queryEmbedding,
-          // Default to the field's declared metric (see executeVectorSearch).
-          metric: vectorMetric,
-          dimensions: slot.dimensions,
-          indexType: slot.indexType,
-          limit: vectorK,
-          ...(candidates === undefined ? {} : { candidates }),
-          ...(options.vector.minScore === undefined ?
-            {}
-          : { minScore: options.vector.minScore }),
-          ...(options.vector.efSearch === undefined ?
-            {}
-          : { efSearch: options.vector.efSearch }),
-        });
-        return rows.map((row) => ({
-          kind,
-          nodeId: row.nodeId,
-          score: row.score,
-        }));
-      },
-    ),
-  ).then((perKind) => mergeVectorRows(perKind, vectorMetric).slice(0, vectorK));
+  // Both sources' fan-outs start inside the one settleAll below, so neither
+  // runs a statement outside it.
+  const readVectorRows = () =>
+    settleAll(
+      vectorKinds.map(
+        ({ kind, slot }) =>
+          async (): Promise<readonly RankedSourceRow[]> => {
+            const candidates = candidatesByKind.get(kind);
+            const rows = await requireDefined(backend.vectorSearch)({
+              graphId,
+              nodeKind: kind,
+              fieldPath: options.vector.fieldPath,
+              queryEmbedding: options.vector.queryEmbedding,
+              // Default to the field's declared metric (see executeVectorSearch).
+              metric: vectorMetric,
+              dimensions: slot.dimensions,
+              indexType: slot.indexType,
+              limit: vectorK,
+              ...(candidates === undefined ? {} : { candidates }),
+              ...(options.vector.minScore === undefined ?
+                {}
+              : { minScore: options.vector.minScore }),
+              ...(options.vector.efSearch === undefined ?
+                {}
+              : { efSearch: options.vector.efSearch }),
+            });
+            return rows.map((row) => ({
+              kind,
+              nodeId: row.nodeId,
+              score: row.score,
+            }));
+          },
+      ),
+    ).then((perKind) =>
+      mergeVectorRows(perKind, vectorMetric).slice(0, vectorK),
+    );
 
-  const fulltextPromise = settleAll(
-    fulltextKinds.map(async (kind): Promise<readonly RankedSourceRow[]> => {
-      const candidates = candidatesByKind.get(kind);
-      const language = effectiveFulltextLanguage(
-        ctx,
-        kind,
-        options.fulltext.language,
-      );
-      const rows = await requireDefined(backend.fulltextSearch)({
-        graphId,
-        nodeKind: kind,
-        query: options.fulltext.query,
-        limit: fulltextK,
-        ...(candidates === undefined ? {} : { candidates }),
-        ...(options.fulltext.mode ? { mode: options.fulltext.mode } : {}),
-        ...(language === undefined ? {} : { language }),
-        ...(options.fulltext.minScore === undefined ?
-          {}
-        : { minScore: options.fulltext.minScore }),
-        ...(options.fulltext.includeSnippets === undefined ?
-          {}
-        : { includeSnippets: options.fulltext.includeSnippets }),
-      });
-      return rows.map((row) => ({
-        kind,
-        nodeId: row.nodeId,
-        score: row.score,
-        ...(row.snippet === undefined ? {} : { snippet: row.snippet }),
-      }));
-    }),
-  ).then((perKind) => mergeFulltextRows(perKind).slice(0, fulltextK));
+  const readFulltextRows = () =>
+    settleAll(
+      fulltextKinds.map(
+        (kind) => async (): Promise<readonly RankedSourceRow[]> => {
+          const candidates = candidatesByKind.get(kind);
+          const language = effectiveFulltextLanguage(
+            ctx,
+            kind,
+            options.fulltext.language,
+          );
+          const rows = await requireDefined(backend.fulltextSearch)({
+            graphId,
+            nodeKind: kind,
+            query: options.fulltext.query,
+            limit: fulltextK,
+            ...(candidates === undefined ? {} : { candidates }),
+            ...(options.fulltext.mode ? { mode: options.fulltext.mode } : {}),
+            ...(language === undefined ? {} : { language }),
+            ...(options.fulltext.minScore === undefined ?
+              {}
+            : { minScore: options.fulltext.minScore }),
+            ...(options.fulltext.includeSnippets === undefined ?
+              {}
+            : { includeSnippets: options.fulltext.includeSnippets }),
+          });
+          return rows.map((row) => ({
+            kind,
+            nodeId: row.nodeId,
+            score: row.score,
+            ...(row.snippet === undefined ? {} : { snippet: row.snippet }),
+          }));
+        },
+      ),
+    ).then((perKind) => mergeFulltextRows(perKind).slice(0, fulltextK));
 
   const [vectorRows, fulltextRows] = await settleAll([
-    vectorPromise,
-    fulltextPromise,
+    () => readVectorRows(),
+    () => readFulltextRows(),
   ]);
 
   // RRF fusion. The classic formula is score = Σ_src 1 / (k + rank_src).

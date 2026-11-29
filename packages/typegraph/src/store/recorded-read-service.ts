@@ -500,17 +500,18 @@ export function createRecordedReadService(
     const chunkResults = await withRelationsPrecondition(
       backend,
       settleAll(
-        chunk(uniqueIds, recordedPointReadIdChunk(backend)).map((idChunk) =>
-          backend.execute<Record<string, unknown>>(
-            asCompiledRowsSql(sql`
-              SELECT * FROM ${table} ${aliasSql}
-              WHERE ${aliasSql}.graph_id = ${graphId}
-                AND ${aliasSql}.kind = ${kind}
-                AND ${aliasSql}.id IN (${sqlValueList(idChunk)})
-                AND ${temporalFilter}
-              ${orderBy}
-            `),
-          ),
+        chunk(uniqueIds, recordedPointReadIdChunk(backend)).map(
+          (idChunk) => () =>
+            backend.execute<Record<string, unknown>>(
+              asCompiledRowsSql(sql`
+                SELECT * FROM ${table} ${aliasSql}
+                WHERE ${aliasSql}.graph_id = ${graphId}
+                  AND ${aliasSql}.kind = ${kind}
+                  AND ${aliasSql}.id IN (${sqlValueList(idChunk)})
+                  AND ${temporalFilter}
+                ${orderBy}
+              `),
+            ),
         ),
       ),
       "recorded-point-read",

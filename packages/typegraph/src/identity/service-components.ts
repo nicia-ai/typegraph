@@ -223,8 +223,8 @@ export async function loadSnapshot(
 ): Promise<IdentitySnapshot> {
   const currentInstant = nowIso();
   const [nodes, assertions] = await settleAll([
-    loadNodeSnapshot(target, schema, graphId, coordinate),
-    loadAssertions(target, schema, graphId, coordinate, currentInstant),
+    () => loadNodeSnapshot(target, schema, graphId, coordinate),
+    () => loadAssertions(target, schema, graphId, coordinate, currentInstant),
   ]);
   const scopedNodes =
     allowedKinds === undefined ? nodes : (

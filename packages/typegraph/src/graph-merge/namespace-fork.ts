@@ -709,9 +709,9 @@ async function assertRecordedAnchor<G extends GraphDef>(
   message: string,
 ): Promise<void> {
   const [origin, revision, activeVersion] = await settleAll([
-    readRevisionOrigin(session, store.revisionSchema, store.graphId),
-    readRecordedClock(session, store.revisionSchema, store.graphId),
-    readActiveSchemaVersion(session, store.graphId),
+    () => readRevisionOrigin(session, store.revisionSchema, store.graphId),
+    () => readRecordedClock(session, store.revisionSchema, store.graphId),
+    () => readActiveSchemaVersion(session, store.graphId),
   ]);
   if (
     origin !== revisionOriginOf(expectedBase) ||

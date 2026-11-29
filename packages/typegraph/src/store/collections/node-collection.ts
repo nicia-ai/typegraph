@@ -1237,7 +1237,7 @@ export function createNodeCollection<
         );
         if (boundGetNodes === undefined) {
           const rows = await settleAll(
-            ids.map((id) => target.getNode(graphId, kind, id)),
+            ids.map((id) => () => target.getNode(graphId, kind, id)),
           );
           for (const row of rows) {
             if (row !== undefined) existingMap.set(row.id, row);

@@ -1458,7 +1458,7 @@ async function assertEvolvedSchemaRequiredKindsEmpty(
   classification: ReturnType<typeof classifyModifications>,
 ): Promise<void> {
   const populated = await settleAll(
-    classification.requireEmpty.map(async (entry) => ({
+    classification.requireEmpty.map((entry) => async () => ({
       entry,
       hasRows: await schemaKindHasRows(backend, graphId, {
         entity: entry.entity,
@@ -6157,7 +6157,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         }
         const loadedByReference = new Map<string, IdentityNode<G>>();
         await settleAll(
-          [...idsByKind].map(async ([kind, idSet]) => {
+          [...idsByKind].map(([kind, idSet]) => async () => {
             const ids = [...idSet];
             // Only a recorded pin needs the recorded relation. Valid-time
             // views also carry a coordinate, but their members were already
@@ -6188,7 +6188,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             const rows =
               boundGetNodes === undefined ?
                 await settleAll(
-                  ids.map((id) => backend.getNode(this.graphId, kind, id)),
+                  ids.map(
+                    (id) => () => backend.getNode(this.graphId, kind, id),
+                  ),
                 )
               : await boundGetNodes.getNodes(this.graphId, kind, ids);
             // Identity visibility treats every row as visible under
@@ -7964,8 +7966,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // For typical cascades (one kind + a few edges) this drops the
       // schema-commit budget by 30-100ms on Postgres.
       await settleAll([
-        ...plan.removedNodeKinds.map((name) => queue(name, "node")),
-        ...plan.removedEdgeKinds.map((name) => queue(name, "edge")),
+        ...plan.removedNodeKinds.map((name) => () => queue(name, "node")),
+        ...plan.removedEdgeKinds.map((name) => () => queue(name, "edge")),
       ]);
     }
 

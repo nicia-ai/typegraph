@@ -36,7 +36,7 @@ export async function getRowsByIds<Row extends RowWithId>(
   }
 
   const uniqueIds = [...new Set(ids)];
-  const rows = await settleAll(uniqueIds.map((id) => policy.one(id)));
+  const rows = await settleAll(uniqueIds.map((id) => () => policy.one(id)));
   for (const row of rows) {
     if (row !== undefined) rowsById.set(row.id, row);
   }

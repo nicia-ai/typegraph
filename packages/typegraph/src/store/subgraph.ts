@@ -1085,8 +1085,8 @@ async function executeSubgraphPlan<
   }
 
   const [nodeRows, edgeRows] = await settleAll([
-    fetchSubgraphNodes(readContext, membership, nodeProjectionPlan),
-    fetchSubgraphEdges(readContext, membership, edgeProjectionPlan),
+    () => fetchSubgraphNodes(readContext, membership, nodeProjectionPlan),
+    () => fetchSubgraphEdges(readContext, membership, edgeProjectionPlan),
   ]);
 
   return assembleSubgraphResult<G, NK, SubgraphResultEdgeKinds<G, EK, C>, P>(

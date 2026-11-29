@@ -279,12 +279,13 @@ async function readWholeSideEdges(
 
   const edgeKindSet = new Set(edgeKinds);
   const rowsPerNode = await settleAll(
-    frontier.map((node) =>
-      backend.findEdgesConnectedTo({
-        graphId: ctx.graphId,
-        nodeKind: node.kind,
-        nodeId: node.id,
-      }),
+    frontier.map(
+      (node) => () =>
+        backend.findEdgesConnectedTo({
+          graphId: ctx.graphId,
+          nodeKind: node.kind,
+          nodeId: node.id,
+        }),
     ),
   );
   const seenIds = new Set<string>();
@@ -341,24 +342,26 @@ export async function readCompositionEdgesAtRole(
     id: node.id,
   }));
   const [fromSideRows, toSideRows] = await settleAll([
-    fromSideEdgeKinds.length === 0 ?
-      Promise.resolve<readonly EdgeRow[]>([])
-    : setRead({
-        graphId: ctx.graphId,
-        side: "from",
-        endpoints: endpointReferences,
-        edgeKinds: fromSideEdgeKinds,
-        excludeDeleted: true,
-      }),
-    toSideEdgeKinds.length === 0 ?
-      Promise.resolve<readonly EdgeRow[]>([])
-    : setRead({
-        graphId: ctx.graphId,
-        side: "to",
-        endpoints: endpointReferences,
-        edgeKinds: toSideEdgeKinds,
-        excludeDeleted: true,
-      }),
+    () =>
+      fromSideEdgeKinds.length === 0 ?
+        Promise.resolve<readonly EdgeRow[]>([])
+      : setRead({
+          graphId: ctx.graphId,
+          side: "from",
+          endpoints: endpointReferences,
+          edgeKinds: fromSideEdgeKinds,
+          excludeDeleted: true,
+        }),
+    () =>
+      toSideEdgeKinds.length === 0 ?
+        Promise.resolve<readonly EdgeRow[]>([])
+      : setRead({
+          graphId: ctx.graphId,
+          side: "to",
+          endpoints: endpointReferences,
+          edgeKinds: toSideEdgeKinds,
+          excludeDeleted: true,
+        }),
   ]);
   return [...fromSideRows, ...toSideRows];
 }
@@ -395,8 +398,8 @@ export function readCascadeMemberRows(
 ): CascadeMemberRowReader {
   return (members) =>
     settleAll(
-      members.map((member) =>
-        backend.getNode(ctx.graphId, member.kind, member.id),
+      members.map(
+        (member) => () => backend.getNode(ctx.graphId, member.kind, member.id),
       ),
     );
 }

@@ -426,16 +426,17 @@ async function reconcilePendingRemovals(
   if (reconciliations.length > 0) {
     const attemptedAt = nowIso();
     await settleAll(
-      reconciliations.map((entry) =>
-        recordKindRemoval(
-          buildPendingKindRemoval({
-            graphId,
-            kindName: entry.kindName,
-            entity: entry.entity,
-            schemaVersion: entry.schemaVersion,
-            attemptedAt,
-          }),
-        ),
+      reconciliations.map(
+        (entry) => () =>
+          recordKindRemoval(
+            buildPendingKindRemoval({
+              graphId,
+              kindName: entry.kindName,
+              entity: entry.entity,
+              schemaVersion: entry.schemaVersion,
+              attemptedAt,
+            }),
+          ),
       ),
     );
   }
@@ -601,7 +602,9 @@ async function closeRecordedAndDeleteLiveRows(
     ...(row.entity === "node" ? [recordedSchema.tables.recordedNodes] : []),
   ];
   const recordedTablesExist = await settleAll(
-    requiredRecordedTables.map((tableName) => target.tableExists(tableName)),
+    requiredRecordedTables.map(
+      (tableName) => () => target.tableExists(tableName),
+    ),
   );
   if (recordedTablesExist.some((exists) => !exists)) {
     await executeDeleteStatements(target, deleteStatements);

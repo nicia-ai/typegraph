@@ -3138,7 +3138,7 @@ function buildPostgresEngineProfileInternal(
           // (bring-your-own-pool, no DDL re-run). Postgres fails an ANALYZE naming
           // a missing relation, so ANALYZE only the guarded tables that exist.
           const tablePresence = await settleAll(
-            guardedAnalyzeTables.map(async (tableName) => ({
+            guardedAnalyzeTables.map((tableName) => async () => ({
               tableName,
               exists: await guardedTableExists(tableName),
             })),

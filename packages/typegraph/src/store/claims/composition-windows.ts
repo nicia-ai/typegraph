@@ -434,12 +434,13 @@ async function readConnectedRowsPerPart(
   parts: readonly CompositionNodeRef[],
 ): Promise<readonly EdgeRow[]> {
   const perPart = await settleAll(
-    parts.map((part) =>
-      backend.findEdgesConnectedTo({
-        graphId,
-        nodeKind: part.kind,
-        nodeId: part.id,
-      }),
+    parts.map(
+      (part) => () =>
+        backend.findEdgesConnectedTo({
+          graphId,
+          nodeKind: part.kind,
+          nodeId: part.id,
+        }),
     ),
   );
   return perPart.flat();
