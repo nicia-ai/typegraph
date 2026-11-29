@@ -332,7 +332,10 @@ import {
   type RefreshSchemaOptions,
   withAdoptedTransactionScope,
 } from "./evolution";
-import { scopeBackendExecution } from "./execution-lifetime";
+import {
+  guardDoomedTransactionExecution,
+  scopeBackendExecution,
+} from "./execution-lifetime";
 import { assertFixedSchemaWorkingCopyAllows } from "./fixed-schema-working-copy";
 import { repopulateFulltextInTransaction } from "./fulltext-rebuild";
 import { getSearchableFields } from "./fulltext-sync";
@@ -359,6 +362,7 @@ import {
   type MaterializeRemovalsResult,
 } from "./materialize-removals";
 import { ensureFocusedStatusTable } from "./materialize-shared";
+import { assertNativeTransactionLive } from "./native-transaction-state";
 import {
   countNeighbors as countNeighborsImpl,
   createNeighborCountRead,
@@ -5316,6 +5320,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           }
         },
       );
+      // The caller owns this transaction, so TypeGraph cannot roll it back. A
+      // unit whose savepoint could not be rolled back doomed it: the adoption
+      // issues no flush or instant read on it, and rejects, even when the
+      // callback caught that failure and returned. The caller must roll back.
+      assertNativeTransactionLive(session.native);
       // Flush allocates the recorded commit instant for this transaction's graph
       // under TypeGraph-owned capture; under engine-native it is
       // `recordedTime.revisionNow` read on this SAME adopted session, still
@@ -5760,8 +5769,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // it: what the context's surfaces compile against and what an admitted
     // call's statements go through. It admits nothing: every public member
     // the context offers enters its own call of `session` (an operation, or a
-    // read call) when it runs.
-    const txBackend = enterOperation(session).backend;
+    // read call) when it runs. The parts that hold it for the life of the
+    // transaction (the transaction runtime port, the identity facade's
+    // context, the read fences, the immediate hook runners) are refused once
+    // the native transaction is doomed, before they issue any statement, as a
+    // call that enters an operation is.
+    const txBackend = guardDoomedTransactionExecution(
+      enterOperation(session).backend,
+      session,
+    );
     const runHooks = bufferedHooks ?? this.#immediateHookRunner(txBackend);
     const runBulkHooks =
       bufferedBulkHooks ?? this.#immediateBulkHookRunner(txBackend);
@@ -5977,16 +5993,20 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       edges,
       writeNodeUpsertBatch: outerSurface.writeNodeUpsertBatch,
       ...this.#createTransactionReadSurface(txBackend, session, attempt),
-      assertUnchangedSince: (
+      // Runs on the context's own operation, so it checks the native
+      // transaction itself: refused once it is doomed, before any statement.
+      assertUnchangedSince: async (
         anchor: EngineRevision,
         scopes: readonly ReadSetScope<G>[],
-      ) =>
-        assertReadSetUnchangedSince(
+      ) => {
+        assertNativeTransactionLive(session.native);
+        return assertReadSetUnchangedSince(
           this.#readSetFenceContext(readOnly),
           session,
           anchor,
           scopes,
-        ),
+        );
+      },
       ...(receiptIdentity === undefined ? {} : { identity: receiptIdentity }),
       // Each read member is a read call of its own: one operation of the
       // session, counted as running until the member's promise settles.
@@ -6006,6 +6026,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ...(this.#captureEnabled || this.#engineNativeHistory ?
         {
           requestRecordedRevision: (): void => {
+            assertNativeTransactionLive(session.native);
             if (readOnly) {
               refuseReadOnlyTransactionWrite(
                 "tx.requestRecordedRevision()",

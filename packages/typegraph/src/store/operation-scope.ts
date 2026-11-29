@@ -84,6 +84,7 @@ import {
   TransactionCallRefusedError,
 } from "../errors";
 import {
+  assertNativeTransactionLive,
   type NativeTransactionState,
   resolveNativeTransactionState,
 } from "./native-transaction-state";
@@ -519,10 +520,18 @@ export function openRootTransaction<T>(
 ): Promise<T> {
   const member: SessionOpeningTransaction = root.transaction;
   const opener = member[SESSION_OPENER];
-  if (opener !== undefined) return opener(fn, options);
+  // The transaction is this Store's to commit: a unit whose savepoint could
+  // not be rolled back doomed it, so it rolls back even when `fn` caught that
+  // failure and returned.
+  const run = async (session: TransactionSession): Promise<T> => {
+    const result = await fn(session);
+    assertNativeTransactionLive(session.native);
+    return result;
+  };
+  if (opener !== undefined) return opener(run, options);
   return root.transaction(
     (transaction: StoreTransactionBackend) =>
-      fn(openTransactionSession(transaction)),
+      run(openTransactionSession(transaction)),
     options,
   );
 }
@@ -570,6 +579,9 @@ export function enterOperation(
       "A child operation must be entered on its parent's session.",
     );
   }
+  // A doomed native transaction admits no further call, through any of its
+  // sessions: refused before the call issues any statement.
+  assertNativeTransactionLive(scope.native);
   const refusal = callRefusal(scope[SESSION_CALLS], parent?.[OPERATION_ROOT]);
   if (refusal !== undefined) throw new TransactionCallRefusedError(refusal);
   // This module is the mint: an operation of a session is built here and
@@ -666,6 +678,7 @@ export function enterReadCall(
       "A child operation must be entered on its parent's session.",
     );
   }
+  assertNativeTransactionLive(scope.native);
   const calls = scope[SESSION_CALLS];
   const refusal = callRefusal(calls, parent?.[OPERATION_ROOT]);
   if (refusal !== undefined) throw new TransactionCallRefusedError(refusal);

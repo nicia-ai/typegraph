@@ -29,6 +29,8 @@ import {
   type TransactionBackend,
   type TransactionOptions,
 } from "../../../src/backend/types";
+import { ConfigurationError } from "../../../src/errors";
+import type * as InterchangeModule from "../../../src/interchange";
 import {
   FORMAT_VERSION,
   type GraphData,
@@ -39,6 +41,7 @@ import {
   type ImportResult,
 } from "../../../src/interchange";
 import { requireDefined } from "../../../src/utils/presence";
+import { expectObservation } from "../../helpers/known-defect";
 import {
   type InspectableStore,
   type IntegrationTestContext,
@@ -119,10 +122,13 @@ async function seed(
   };
 }
 
+/** The ids a document row names, without the store they were seeded in. */
+type SeededIds = Omit<Seeded, "store">;
+
 type EdgeRows = GraphData["edges"];
 
 /** The target's incumbent row, restated with `validTo` ending it. */
-function endIncumbent(seeded: Seeded, validTo: string): EdgeRows[number] {
+function endIncumbent(seeded: SeededIds, validTo: string): EdgeRows[number] {
   return {
     kind: "icmPartOf",
     id: seeded.incumbentId,
@@ -135,7 +141,10 @@ function endIncumbent(seeded: Seeded, validTo: string): EdgeRows[number] {
 }
 
 /** A new attachment of the part to the second whole, opening at `validFrom`. */
-function attachElsewhere(seeded: Seeded, validFrom: string): EdgeRows[number] {
+function attachElsewhere(
+  seeded: SeededIds,
+  validFrom: string,
+): EdgeRows[number] {
   return {
     kind: "icmPartOf",
     id: MOVED_EDGE_ID,
@@ -2309,6 +2318,67 @@ export function registerImportCompositionMoveIntegrationTests(
         ).rejects.toThrow(/already has a whole/u);
         const committed = await seeded.store.edges.icmPartOf.find({});
         expect(committed.map((edge) => edge.toId)).toEqual([seeded.oldWholeId]);
+      });
+    });
+  });
+  describe("import: a composition move from another copy of the library into a history store", () => {
+    it("moves the part as the Store's own copy does", async () => {
+      // A second copy's importer, as two builds of one release in a process.
+      // The move's round runs behind a savepoint the importer opens itself,
+      // before it crosses the runtime port, so the savepoint statement goes
+      // through the capture surface it opened its transaction on.
+      vi.resetModules();
+      const foreign: typeof InterchangeModule =
+        await import("../../../src/interchange");
+      expect(foreign.importGraph).not.toBe(importGraph);
+      const store = await context.createHistoryStore(
+        moveGraph("oneActive", "optional", "foreign_copy"),
+      );
+      const oldWhole = await store.nodes.IcmWhole.create({});
+      const newWhole = await store.nodes.IcmWhole.create({});
+      const part = await store.nodes.IcmPart.create(
+        {},
+        { partOf: { whole: oldWhole, validFrom: ATTACHED_AT } },
+      );
+      const [incumbent] = await store.edges.icmPartOf.find({});
+      const seeded: SeededIds = {
+        partId: part.id,
+        oldWholeId: oldWhole.id,
+        newWholeId: newWhole.id,
+        incumbentId: requireDefined(incumbent).id,
+      };
+      const observed = await foreign
+        .importGraph(
+          store,
+          document([
+            endIncumbent(seeded, MOVED_AT),
+            attachElsewhere(seeded, MOVED_AT),
+          ]),
+          { onConflict: "update", onUnknownProperty: "error" },
+        )
+        .then(
+          (result) => ({ errors: result.errors, edges: result.edges }),
+          (error: unknown) => ({
+            refused:
+              error instanceof ConfigurationError ?
+                error.details["code"]
+              : String(error),
+          }),
+        );
+      expectObservation({
+        lane: { lane: context.lane },
+        observed,
+        correct: {
+          errors: [],
+          edges: { created: 1, updated: 1, skipped: 0 },
+        },
+        defects: [
+          {
+            label: "D18",
+            on: {},
+            today: { refused: "RECORDED_CAPTURE_RAW_SQL_DISABLED" },
+          },
+        ],
       });
     });
   });

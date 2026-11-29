@@ -4395,6 +4395,9 @@ export function createTransactionReadBackend(
   reads: TransactionReadAdmission,
 ): TransactionReadBackend {
   const compileSql = backend.compileSql;
+  // Every read member is async, so a refusal `reads.enter()` raises before
+  // the call's statement (an overlapping unit, a doomed transaction) rejects
+  // that member's promise instead of escaping synchronously.
 
   return Object.freeze({
     dialect: backend.dialect,

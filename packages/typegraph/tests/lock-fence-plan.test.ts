@@ -111,6 +111,7 @@ import {
   lockRecordedGraphWrite,
 } from "../src/store/recorded-capture/clock";
 import { STORE_RUNTIME } from "../src/store/runtime-port";
+import { expectObservation } from "./helpers/known-defect";
 import {
   ADVISORY_ONLY_CAPABILITIES,
   createLoggedPostgresBackend,
@@ -505,6 +506,69 @@ describe("T15 — J1 a lock-only decision never takes a memo from another transa
             lockRecordedGraphDecision(secondTarget, "graph-a", firstLock),
           ).rejects.toBeInstanceOf(CompilerInvariantError);
           expect(second.statements).toHaveLength(0);
+        });
+      });
+    } finally {
+      await first.close();
+      await second.close();
+    }
+  });
+});
+
+describe("T15 — J1 a lock-only decision under another transaction's advanced fence, through a shared command port", () => {
+  it("hands that held lock back today, at no statement (lock-only-decision-shared-port-shortcut)", async () => {
+    const first = await createLoggedPostgresBackend();
+    const second = await createLoggedPostgresBackend();
+    try {
+      await first.backend.transaction(async (firstTarget) => {
+        // An advanced fence in the first transaction's memo.
+        const firstMemo = createRecordedGraphLockMemo(
+          openTransactionSession(firstTarget),
+        );
+        const firstLock = await lockRecordedGraphDecision(
+          firstTarget,
+          "graph-a",
+          undefined,
+          firstMemo,
+        );
+        await second.backend.transaction(async (secondTarget) => {
+          // A second, distinct transaction handle exposing the first
+          // transaction's command-port object, as a custom adapter that
+          // caches one port across its handles would. Built by hand: a
+          // `deriveBackend` override would re-key that port to this session.
+          const sharedPortTarget = new Proxy(secondTarget, {
+            get: (handle, member): unknown =>
+              member === "commands" ?
+                firstTarget.commands
+              : (Reflect.get(handle, member, handle) as unknown),
+          });
+          first.reset();
+          second.reset();
+          const outcome = await lockRecordedGraphDecision(
+            sharedPortTarget,
+            "graph-a",
+            firstLock,
+          ).then(
+            (lock) =>
+              lock === firstLock ? "held lock handed back" : "fenced anew",
+            (error: unknown) =>
+              error instanceof CompilerInvariantError ? "refused" : "other",
+          );
+          expectObservation({
+            lane: { dialect: sharedPortTarget.dialect },
+            observed: {
+              outcome,
+              statements: first.statements.length + second.statements.length,
+            },
+            correct: { outcome: "refused", statements: 0 },
+            defects: [
+              {
+                label: "lock-only-decision-shared-port-shortcut",
+                on: {},
+                today: { outcome: "held lock handed back", statements: 0 },
+              },
+            ],
+          });
         });
       });
     } finally {

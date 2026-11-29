@@ -22,6 +22,7 @@ import {
   resolveSavepointGuard,
   runSessionSavepoint,
   type SavepointDecision,
+  SavepointRecoveryFailure,
 } from "../backend/session-savepoint";
 import {
   type DeleteEdgesBatchParams,
@@ -59,6 +60,10 @@ import {
   runInsertBatchReturning,
   runInsertNoReturn,
 } from "./insert-dispatch";
+import {
+  assertNativeTransactionLive,
+  doomNativeTransaction,
+} from "./native-transaction-state";
 import {
   closeOperationUnit,
   enterOperation,
@@ -225,6 +230,17 @@ type RecordedCaptureCheckpoint = Readonly<{
   forcedGraphRevisions: ReadonlySet<string>;
   identityTransitionNotes: readonly IdentityTransitionNote[];
 }>;
+
+/** Whether a capture checkpoint holds nothing a flush would write. */
+function isEmptyCaptureCheckpoint(
+  checkpoint: RecordedCaptureCheckpoint,
+): boolean {
+  return (
+    checkpoint.touched.size === 0 &&
+    checkpoint.forcedGraphRevisions.size === 0 &&
+    checkpoint.identityTransitionNotes.length === 0
+  );
+}
 
 /**
  * One graph's outcome from a recorded-capture flush: the allocated recorded
@@ -538,7 +554,13 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
     },
 
     restore(checkpoint: RecordedCaptureCheckpoint): void {
-      if (sealed) throw recordedCaptureSealedError({});
+      if (sealed) {
+        // Nothing was pending when the checkpoint was taken, so everything
+        // the flush wrote history for lies inside the rolled-back savepoint
+        // and the engine discarded it with the live writes: no state is lost.
+        if (isEmptyCaptureCheckpoint(checkpoint)) return;
+        throw recordedCaptureSealedError({});
+      }
       touched.clear();
       for (const [key, entity] of checkpoint.touched) touched.set(key, entity);
       forcedGraphRevisions.clear();
@@ -788,6 +810,14 @@ export function guardRecordedSessionLifetime(
  * This is deliberately the only supported savepoint seam for recorded writes.
  * Savepoints issued directly through an adopted backend remain outside the
  * capture contract because TypeGraph cannot observe their rollback boundary.
+ *
+ * A unit whose rollback leaves a capture scope it cannot restore (a scope that
+ * flushed inside the unit over writes it captured before the unit opened)
+ * fails with `SavepointRecoveryFailure` and dooms its native transaction
+ * (`doomNativeTransaction`): the transaction holds live writes without their
+ * history, so no later call may run on it and no commit TypeGraph owns may
+ * commit it. A failure of the SQL rollback itself does not doom it here. A
+ * unit on a doomed transaction is refused before its savepoint statement.
  */
 export async function runRecordedTransactionSavepoint<T>(
   entry: OperationEntry,
@@ -799,6 +829,8 @@ export async function runRecordedTransactionSavepoint<T>(
   savepoint: string,
   fn: () => Promise<SavepointDecision<T>>,
 ): Promise<T> {
+  const native = operationEntrySession(entry)?.native;
+  if (native !== undefined) assertNativeTransactionLive(native);
   const binding = recordedSessionBinding(entry);
   binding?.assertOpen();
   const control = recordedControlStatementTarget(entry, binding, target);
@@ -825,9 +857,40 @@ export async function runRecordedTransactionSavepoint<T>(
         restoreState,
       ),
     );
+  } catch (error) {
+    // A capture scope could not be restored over the rollback: live writes it
+    // captured before the unit survive while their history rows do not, so
+    // nothing TypeGraph wrote on this transaction may commit and no later
+    // call may run on it. The one trigger this release wires; a recovery
+    // failure of the SQL rollback itself keeps its existing behaviour.
+    if (
+      native !== undefined &&
+      error instanceof SavepointRecoveryFailure &&
+      isCaptureRestoreFailure(error.errors[1])
+    ) {
+      doomNativeTransaction(native, error);
+    }
+    throw error;
   } finally {
     closeOperationUnit(entry);
   }
+}
+
+/** Failures a capture scope raised restoring itself over a savepoint rollback. */
+const CAPTURE_RESTORE_FAILURES = new WeakSet<object>();
+
+function markCaptureRestoreFailure(error: unknown): void {
+  if (typeof error === "object" && error !== null) {
+    CAPTURE_RESTORE_FAILURES.add(error);
+  }
+}
+
+function isCaptureRestoreFailure(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    CAPTURE_RESTORE_FAILURES.has(error)
+  );
 }
 
 /**
@@ -1232,7 +1295,9 @@ export function createRecordedTransactionScope<
   //   history rows the flush wrote for them do not. `restore` refuses the
   //   sealed session, so the unit fails with `SavepointRecoveryFailure`
   //   rather than leaving a transaction that commits live writes without
-  //   their history.
+  //   their history. A scope that had captured nothing when the savepoint
+  //   opened has nothing outside it to lose, so its sealed session restores
+  //   to that empty checkpoint and the unit recovers.
   let flushed = false;
   let joining = true;
   const captureCheckpoint = (): (() => void) => {
@@ -1240,7 +1305,14 @@ export function createRecordedTransactionScope<
     const captured = session.checkpoint();
     const locks = new Map(graphLocks);
     return () => {
-      if (!(flushed && joinedOpenSavepoint)) session.restore(captured);
+      if (!(flushed && joinedOpenSavepoint)) {
+        try {
+          session.restore(captured);
+        } catch (error) {
+          markCaptureRestoreFailure(error);
+          throw error;
+        }
+      }
       graphLocks.clear();
       for (const [graphId, lock] of locks) graphLocks.set(graphId, lock);
     };
