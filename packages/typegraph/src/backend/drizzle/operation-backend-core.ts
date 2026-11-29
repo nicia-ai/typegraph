@@ -3136,7 +3136,14 @@ export function createCommonOperationBackend(
                 statement: execution.compile(
                   pass === "beforeClaims" ?
                     operationStrategy.buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
-                      owners,
+                      // The program's first statement takes the owners' node
+                      // rows before any claim row, as a node update's planning
+                      // read does, so the two cannot each hold one while
+                      // waiting on the other. Where the engine takes no row
+                      // locks there is nothing to order.
+                      nodeRowLocks.kind === "row-lock" ?
+                        { ...owners, ownerRowLock: nodeRowLockClauses.update }
+                      : owners,
                       input.schemaFence,
                       atomicSchemaFenceLockClause,
                     )

@@ -1,6 +1,5 @@
 /**
- * The store's one owner of the node-row lock pairing that keeps a live edge
- * from naming a deleted endpoint (see {@link NodeRowLock}).
+ * The store's one owner of node-row locks (see {@link NodeRowLock}).
  *
  * Every store edge write that inserts or revives a live edge reads its
  * endpoints' liveness here with the `"edgeEndpoint"` lock, and every store
@@ -8,14 +7,37 @@
  * their connected edges. Fused write statements that check endpoint liveness
  * in SQL take the same endpoint lock inside the statement instead. An import
  * run with `validateReferences: false` reads no endpoints at all.
+ *
+ * Every portable store node update reads the row it is planned from here,
+ * with the `"update"` lock, inside the write transaction that issues its row
+ * write ({@link lockNodeRow}).
  */
+import {
+  resolveWriteFencePlan,
+  serializesWriters,
+  type WriteFenceTarget,
+} from "../../backend/capabilities/write-fence";
 import {
   type GraphBackend,
   type NodeRow,
   type NodeRowLock,
 } from "../../backend/types";
 
-type NodeRowLockMembers = Pick<GraphBackend, "lockNodes">;
+type NodeRowLockMembers = Pick<GraphBackend, "lockNodes" | "getNode"> &
+  WriteFenceTarget;
+
+/**
+ * Whether a lock of `lock`'s purpose takes a statement of its own. A node
+ * update's planning read (`"update"`) is taken everywhere except where the
+ * backend's declared write fence admits one writer at a time, whose write
+ * transaction already holds the writer slot (SQLite's `BEGIN IMMEDIATE`) when
+ * the read runs; there the read stays the plain read the caller would issue
+ * anyway, the same skip every other store lock site takes, read from the same
+ * owner. The edge-endpoint and delete purposes keep their callers' own rules.
+ */
+function readsUnlocked(target: WriteFenceTarget, lock: NodeRowLock): boolean {
+  return lock === "update" && serializesWriters(resolveWriteFencePlan(target));
+}
 
 /**
  * Reads one kind's rows by id — live and tombstoned alike — locked for `lock`
@@ -32,7 +54,18 @@ export async function lockNodeRows(
   return backend.lockNodes(graphId, kind, ids, lock);
 }
 
-/** {@link lockNodeRows} for one id. */
+/**
+ * {@link lockNodeRows} for one id.
+ *
+ * With `"update"` this is THE planning read of a portable node update: the
+ * row its merged props, its uniqueness claim plan and its uniqueness probes
+ * are all derived from, read inside the write transaction that issues the row
+ * write and, where writers do not already serialize, locked until that
+ * transaction ends (PostgreSQL `FOR NO KEY UPDATE`). No other session can then
+ * update, move, soft-delete or hard-delete the row between this read and the
+ * write, so no decision is derived from claims or props the row no longer
+ * holds. The write's `version` + `props` predicate stays as the backstop.
+ */
 export async function lockNodeRow(
   backend: NodeRowLockMembers,
   graphId: string,
@@ -40,18 +73,29 @@ export async function lockNodeRow(
   id: string,
   lock: NodeRowLock,
 ): Promise<NodeRow | undefined> {
+  if (readsUnlocked(backend, lock)) return backend.getNode(graphId, kind, id);
   const rows = await lockNodeRows(backend, graphId, kind, [id], lock);
   return rows.find((row) => row.id === id);
 }
 
-/** {@link lockNodeRows}, keyed by id. */
+/**
+ * {@link lockNodeRows}, keyed by id. The locks are taken in code-point order
+ * of `id`, so two writers locking overlapping sets cannot each hold one row
+ * while waiting on the other. Where an `"update"` read takes no lock
+ * ({@link lockNodeRow}), `unlockedRead` is the plain set read the caller would
+ * otherwise issue; without one the backend's own ordered read stands in.
+ */
 export async function lockNodeRowsById(
   backend: NodeRowLockMembers,
   graphId: string,
   kind: string,
   ids: readonly string[],
   lock: NodeRowLock,
+  unlockedRead?: () => Promise<ReadonlyMap<string, NodeRow>>,
 ): Promise<ReadonlyMap<string, NodeRow>> {
+  if (unlockedRead !== undefined && readsUnlocked(backend, lock)) {
+    return unlockedRead();
+  }
   const rows = await lockNodeRows(backend, graphId, kind, ids, lock);
   return new Map(rows.map((row) => [row.id, row]));
 }

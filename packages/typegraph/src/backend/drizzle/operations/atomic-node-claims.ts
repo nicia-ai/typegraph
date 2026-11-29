@@ -43,6 +43,7 @@ export type AtomicNodeClaimOwnerRow = Readonly<{
 
 const CLAIM_INPUT_ALIAS = "atomic_node_claim_input";
 const SCHEMA_FENCE_ALIAS = "atomic_node_claim_schema_fence";
+const LOCKED_OWNER_ROWS_ALIAS = "atomic_node_claim_locked_owner_rows";
 
 const CLAIM_INPUT_COLUMNS = [
   "graph_id",
@@ -534,6 +535,14 @@ export function buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
     ids: readonly string[];
     timestamp: string;
     kept: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[];
+    /**
+     * A `SELECT` locking the owners' node rows (`buildLockNodeIds`), run
+     * before this release touches any claim row. Stated on the replacement's
+     * FIRST statement where the engine takes row locks, so the replacement
+     * takes each node row before its claims, the order every other writer of
+     * the row takes them in (a node update's planning read, a delete's lock).
+     */
+    ownerRowLock?: SQL;
   }>,
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
@@ -558,11 +567,25 @@ export function buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
           AND ${keptColumn("key")} = ${uniques.key}
       )
     `;
+  const ownerRows = sql.identifier(LOCKED_OWNER_ROWS_ALIAS);
+  const ownerRowsCte =
+    input.ownerRowLock === undefined ?
+      sql.empty()
+    : sql`, ${ownerRows} AS (${input.ownerRowLock})`;
+  // An uncorrelated, row-independent condition: the planner evaluates it once,
+  // as a one-time filter, before the scan returns (and so locks) any claim
+  // row, and counting consumes the whole CTE, so every owner row is locked.
+  const holdsOwnerRows =
+    input.ownerRowLock === undefined ?
+      sql.empty()
+    : sql`
+      AND (SELECT COUNT(*) FROM ${ownerRows}) >= 0
+    `;
   return sql`
-    WITH ${schemaFenceCte(tables, schemaFence, schemaLockClause)}${keptCte}
+    WITH ${schemaFenceCte(tables, schemaFence, schemaLockClause)}${ownerRowsCte}${keptCte}
     UPDATE ${uniques}
     SET ${quotedColumn(uniques.deletedAt)} = ${input.timestamp}
-    WHERE EXISTS (SELECT 1 FROM ${sql.identifier(SCHEMA_FENCE_ALIAS)})
+    WHERE EXISTS (SELECT 1 FROM ${sql.identifier(SCHEMA_FENCE_ALIAS)})${holdsOwnerRows}
       AND ${uniques.graphId} = ${input.graphId}
       AND ${uniques.concreteKind} = ${input.kind}
       AND ${uniques.deletedAt} IS NULL

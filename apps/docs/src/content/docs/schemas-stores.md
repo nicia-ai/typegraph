@@ -1034,18 +1034,23 @@ store.nodes.Person.update(
 ```
 
 **Concurrent writers.** An update reads the row, merges `props` over it, plans
-its uniqueness claims from it, and then writes. The write is predicated on the
-`version` and the stored `props` of the row it read, so it lands only on a row
-that still holds what its decisions were derived from. When another session
-commits a write to the same row in between — which PostgreSQL's
-`READ COMMITTED` allows; SQLite admits one writer at a time, so it cannot
-happen there — the write matches no row, and what happens next depends on what
-the entry point promises. A hard delete and a create under the same id count
-too: the new row starts again at version 1, and within one millisecond it also
-has the timestamps of the row that was read, so the version alone could not
-tell them apart; its props can. A row recreated with exactly the props that
-were read is, for everything the update decided, the row it read, and the
-update applies to it.
+its uniqueness claims from it and probes the keys it will take, and then
+writes. Where the backend holds a transaction, that read is held to the
+write: on PostgreSQL it locks the row (`FOR NO KEY UPDATE`) until the update
+commits, so another session's update, soft delete or hard delete of the row
+waits for it and then applies to the row this update wrote; SQLite admits one
+writer at a time and the update's transaction takes that slot before it reads.
+The write is also predicated on the `version` and the stored `props` of the
+row it read, as a backstop: it lands only on a row that still holds what its
+decisions were derived from. On a backend without transactions (D1, Neon
+HTTP) that predicate is the only fence, and the store runs no update there
+whose decision depends on more than the row's props
+([Node updates and concurrent writers](/backend-setup#node-updates-and-concurrent-writers)).
+When the predicate does refuse a write, what happens next depends on what the
+entry point promises. A hard delete and a create under the same id count as a
+change too: the new row starts again at version 1, so the version alone could
+not tell them apart; its props can. A row recreated with exactly the props
+that were read is, for everything the merge decided, the row it read.
 
 - `update()`, `upsertById()`, `upsertByIdFromRecord()` and `bulkUpsertById()`
   name the fields they change, so they re-read the row and apply those fields
@@ -1056,7 +1061,9 @@ update applies to it.
   claims from the row it replaces, and stores the row it was given. Where the
   backend runs it as one atomic submission with no read first, the submission
   gives back the node's previous claims again after its row write, so a claim
-  the other session took is released along with the rest.
+  the other session took is released along with the rest; on PostgreSQL it
+  locks the node rows before it touches a claim, the order an update takes
+  them in.
 - A provenance reopen, and a `create()` landing on a tombstone, re-read the
   row and start again from it: a row another session brought back is left as
   it is (for `create()`, an already-exists error), and a row still deleted is
@@ -1076,9 +1083,9 @@ over the first writer's change, and its claims were planned for neither row:
 the row could store a unique value no claim reserved, so a duplicate of it was
 admitted.
 
-A custom backend must declare `capabilities.nodeUpdatePrecondition:
-"version-and-props"` to take node updates; the store refuses an update through
-one that does not with a `ConfigurationError`
+A custom backend must declare `capabilities.nodeUpdatePrecondition`
+(`"held-read"` or `"version-and-props"`) to take node updates; the store
+refuses an update through one that does not with a `ConfigurationError`
 (`NODE_UPDATE_PRECONDITION_UNSUPPORTED`) before the update writes anything.
 `update()` and `bulkReplaceById()` refuse before any statement; every other
 entry point (`upsertById()`, `bulkUpsertById()`, a `create()` that lands on a

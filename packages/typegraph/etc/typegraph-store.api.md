@@ -312,7 +312,7 @@ type BackendCapabilities = Readonly<{
     windowFunctions: boolean;
     orderedAggregates?: boolean;
     clearValidTo?: boolean;
-    nodeUpdatePrecondition?: "version-and-props";
+    nodeUpdatePrecondition?: "version-and-props" | "held-read";
     returning?: boolean;
     maxBindParameters?: number;
     readonly constraintClaims?: boolean;
@@ -5237,7 +5237,7 @@ type NodeRow = Readonly<{
 }>;
 
 // @public
-type NodeRowLock = "edgeEndpoint" | "delete";
+type NodeRowLock = "edgeEndpoint" | "delete" | "update";
 
 // @public
 export type NodeTemporalReads<N extends NodeType, CN extends string = string> = Pick<NodeCollection<N, CN>, (typeof NODE_TEMPORAL_READ_NAMES)[number]>;

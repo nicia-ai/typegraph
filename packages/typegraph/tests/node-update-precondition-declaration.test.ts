@@ -7,16 +7,19 @@
  * REVERT CHECK: with `withdrawUnrestatedNodeUpdatePrecondition`
  * (`src/backend/derive-backend.ts`) returning its input unchanged, the
  * "loses it" cases fail: the replacement inherits the declaration and the
- * update is written.
+ * update is written. The bundled factory declares `"held-read"` on a backend
+ * with interactive transactions and `"version-and-props"` on one without.
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
   createStoreWithSchema,
+  defineEdge,
   defineGraph,
   defineNode,
   type GraphBackend,
+  partOf,
 } from "../src";
 import { decorateBackend, deriveBackend } from "../src/backend/derive-backend";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
@@ -82,9 +85,7 @@ async function updateOutcome(backend: GraphBackend): Promise<
 
 describe("capabilities.nodeUpdatePrecondition through a derived backend", () => {
   it("is declared by the bundled factory", () => {
-    expect(bundled().capabilities.nodeUpdatePrecondition).toBe(
-      "version-and-props",
-    );
+    expect(bundled().capabilities.nodeUpdatePrecondition).toBe("held-read");
   });
 
   it("is inherited by an overlay that replaces no node row write", async () => {
@@ -93,9 +94,7 @@ describe("capabilities.nodeUpdatePrecondition through a derived backend", () => 
       getNode: (graphId: string, kind: string, id: string) =>
         base.getNode(graphId, kind, id),
     });
-    expect(derived.capabilities.nodeUpdatePrecondition).toBe(
-      "version-and-props",
-    );
+    expect(derived.capabilities.nodeUpdatePrecondition).toBe("held-read");
     expect(await updateOutcome(derived)).toEqual({
       outcome: "written",
       name: "after",
@@ -138,6 +137,28 @@ describe("capabilities.nodeUpdatePrecondition through a derived backend", () => 
         capabilities: (target as GraphBackend).capabilities,
         updateNode: (params: UpdateNodeParams) =>
           (target as GraphBackend).updateNode(params),
+      } as never),
+    );
+    expect(backend.capabilities.nodeUpdatePrecondition).toBe("held-read");
+    expect(await updateOutcome(backend)).toEqual({
+      outcome: "written",
+      name: "after",
+    });
+  });
+
+  // The `"held-read"` level is a promise about `lockNodes` too: an overlay
+  // that replaces it keeps only the predicate's level, which the store still
+  // accepts. REVERT CHECK: without the `lockNodes` arm of
+  // `withdrawUnrestatedNodeUpdatePrecondition` the derived backend still
+  // declares `"held-read"`.
+  it('is lowered to "version-and-props" by an overlay that replaces lockNodes without restating capabilities', async () => {
+    const base = bundled();
+    const backend = derivedThroughTransactions(base, (target) =>
+      deriveBackend(target, {
+        lockNodes: (
+          ...args: Parameters<GraphBackend["lockNodes"]>
+        ): ReturnType<GraphBackend["lockNodes"]> =>
+          (target as GraphBackend).lockNodes(...args),
       } as never),
     );
     expect(backend.capabilities.nodeUpdatePrecondition).toBe(
@@ -223,3 +244,82 @@ type TagCollection = Readonly<{
     items: readonly Readonly<{ id: string; props: { name: string } }>[],
   ) => Promise<unknown>;
 }>;
+
+const Shelf = defineNode("Shelf", { schema: z.object({}) });
+const Book = defineNode("Book", { schema: z.object({ slug: z.string() }) });
+const bookOn = defineEdge("bookOn", { schema: z.object({}) });
+
+const shelfGraph = defineGraph({
+  id: "node_update_precondition_get_or_create",
+  nodes: {
+    Shelf: { type: Shelf },
+    Book: {
+      type: Book,
+      unique: [
+        {
+          name: "book_slug",
+          fields: ["slug"],
+          scope: "kind",
+          collation: "binary",
+        },
+      ],
+    },
+  },
+  edges: {
+    bookOn: { type: bookOn, from: [Book], to: [Shelf], cardinality: "one" },
+  },
+  ontology: [partOf(Book, Shelf, { via: bookOn })],
+});
+
+/**
+ * `bulkGetOrCreateByConstraint` with the default `ifExists: "return"` writes
+ * a found row's stated attachment, and resurrects a tombstoned match: a node
+ * update planned from a read row. Through a backend that cannot bind that
+ * update to its row, the batch is refused once its legs are partitioned,
+ * before the attachment lands, so a caller that catches the refusal inside
+ * `store.transaction()` commits no edge.
+ *
+ * REVERT CHECK: without the partition-time refusal in
+ * `executeNodeBulkGetOrCreateByConstraint` (`node-operations.ts`) the found
+ * row's attachment is committed.
+ */
+describe("bulkGetOrCreateByConstraint through a backend that does not declare the precondition", () => {
+  it("refuses a batch with a resurrecting match before a found match's attachment lands, and a caught refusal commits nothing", async () => {
+    const base = bundled();
+    const [seedStore] = await createStoreWithSchema(shelfGraph, base);
+    const shelf = await seedStore.nodes.Shelf.create({});
+    const found = await seedStore.nodes.Book.create({ slug: "found" });
+    const gone = await seedStore.nodes.Book.create({ slug: "gone" });
+    await seedStore.nodes.Book.delete(gone.id);
+    const backend = derivedThroughTransactions(base, (target) =>
+      deriveBackend(target, {
+        updateNode: (params: UpdateNodeParams) =>
+          (target as GraphBackend).updateNode(params),
+      } as never),
+    );
+    const [store] = await createStoreWithSchema(shelfGraph, backend);
+
+    const caught: { code?: unknown } = {};
+    await store.transaction(async (tx) => {
+      try {
+        await tx.nodes.Book.bulkGetOrCreateByConstraint("book_slug", [
+          { props: { slug: "found" }, partOf: { whole: shelf } },
+          { props: { slug: "gone" } },
+        ]);
+      } catch (error) {
+        caught.code = (error as { details?: { code?: unknown } }).details?.code;
+      }
+    });
+
+    const attachments = await seedStore.edges.bookOn.findFrom(found);
+    expect({
+      caught: caught.code,
+      attachments: attachments.length,
+      gone: await seedStore.nodes.Book.getById(gone.id),
+    }).toEqual({
+      caught: "NODE_UPDATE_PRECONDITION_UNSUPPORTED",
+      attachments: 0,
+      gone: undefined,
+    });
+  });
+});

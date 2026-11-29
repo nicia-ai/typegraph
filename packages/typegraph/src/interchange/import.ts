@@ -170,7 +170,7 @@ import {
   type NodeCreateDraft,
   primeBatchValidationCaches,
 } from "../store/operations/node-operations";
-import { lockNodeRows } from "../store/operations/node-row-locks";
+import { lockNodeRow, lockNodeRows } from "../store/operations/node-row-locks";
 import {
   type OverlaidSessionMint,
   runWritePlan,
@@ -2176,6 +2176,7 @@ async function processNodeSlice(
     registerPendingUniqueEntries,
     registerAppliedNodeUpdate,
     reconcileRefusedNodeUpdate,
+    forgetAttemptedNodeClaims,
     seedNodeRow,
     seedUniqueRow,
   } = createNodeBatchValidationSeams(graphId, registry, frame.target);
@@ -2189,6 +2190,9 @@ async function processNodeSlice(
     candidates.map((candidate) => candidate.draft),
     frame.target,
     { seedNodeRow, seedUniqueRow },
+    // Under `onConflict: "update"` a primed existing row is the row its
+    // update is planned from, so the prime is that update's locked read.
+    options.onConflict === "update" ? "update" : "create",
   );
 
   // The in-slice update leg runs on a session over the pending-aware overlay,
@@ -2250,10 +2254,12 @@ async function processNodeSlice(
             windowFence: updateWindow.value,
             windowEndFrame: frame,
           });
-          // Either way the real backend's uniqueness rows no longer match what
-          // the slice primed for this row; reconcile the shared prime caches so
-          // a later create in this slice sees the reservations as they stand
-          // (matching the sequential path, which reads them afresh).
+          // Whatever the outcome, the real backend's uniqueness rows may no
+          // longer match what the slice primed for this row; reconcile the
+          // shared prime caches so a later create in this slice sees the
+          // reservations as they stand (matching the sequential path, which
+          // reads them afresh). A refusal wrote nothing, but the claim that
+          // refused it may be another session's, primed here as free.
           switch (update.outcome) {
             case "updated": {
               registerAppliedNodeUpdate(
@@ -2275,6 +2281,12 @@ async function processNodeSlice(
               break;
             }
             case "refused": {
+              forgetAttemptedNodeClaims(
+                node.kind,
+                node.id,
+                props,
+                uniqueConstraints,
+              );
               break;
             }
           }
@@ -3228,8 +3240,12 @@ async function processNode(
   const { registration } = schemaEntry;
   const uniqueConstraints = registration.unique ?? [];
 
-  // Check if node already exists
-  const existing = await frame.target.getNode(graphId, node.kind, node.id);
+  // Check if node already exists. Under `onConflict: "update"` this is the
+  // update's planning read, locked until the import's transaction ends.
+  const existing =
+    options.onConflict === "update" ?
+      await lockNodeRow(frame.target, graphId, node.kind, node.id, "update")
+    : await frame.target.getNode(graphId, node.kind, node.id);
 
   if (existing) {
     switch (options.onConflict) {

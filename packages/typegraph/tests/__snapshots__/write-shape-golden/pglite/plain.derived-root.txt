@@ -36,7 +36,7 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
     ["<graph1>","Item","item-dead"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","Item","item-dead"]
 sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "version" + 1, "valid_from" = $3, "valid_to" = NULL, "deleted_at" = NULL WHERE "typegraph_nodes"."graph_id" = $4 AND "typegraph_nodes"."kind" = $5 AND "typegraph_nodes"."id" = $6 AND "typegraph_nodes"."version" = $7 AND "typegraph_nodes"."props" = CAST($8 AS jsonb) AND "typegraph_nodes"."deleted_at" IS NOT NULL RETURNING *
     ["{\"name\":\"item-dead\"}","<timestamp>","<timestamp>","<graph1>","Item","item-dead",1,"{\"name\":\"item-dead\"}"]
@@ -164,7 +164,7 @@ hook start update node:Item item-a
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","Item","item-a"]
 sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "version" + 1 WHERE "typegraph_nodes"."graph_id" = $3 AND "typegraph_nodes"."kind" = $4 AND "typegraph_nodes"."id" = $5 AND "typegraph_nodes"."version" = $6 AND "typegraph_nodes"."props" = CAST($7 AS jsonb) AND "typegraph_nodes"."deleted_at" IS NULL RETURNING *
     ["{\"name\":\"renamed\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
@@ -177,7 +177,7 @@ hook start update node:Item item-missing
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","Item","item-missing"]
 sql ROLLBACK
 hook error update node NodeNotFoundError[NODE_NOT_FOUND]
@@ -188,7 +188,7 @@ hook start update node:Item item-a
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","Item","item-a"]
 sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "version" + 1, "valid_to" = NULL WHERE "typegraph_nodes"."graph_id" = $3 AND "typegraph_nodes"."kind" = $4 AND "typegraph_nodes"."id" = $5 AND "typegraph_nodes"."version" = $6 AND "typegraph_nodes"."props" = CAST($7 AS jsonb) AND "typegraph_nodes"."deleted_at" IS NULL RETURNING *
     ["{\"name\":\"renamed\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
@@ -212,7 +212,7 @@ hook start update node:Item item-a
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","Item","item-a"]
 sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "version" + 1 WHERE "typegraph_nodes"."graph_id" = $3 AND "typegraph_nodes"."kind" = $4 AND "typegraph_nodes"."id" = $5 AND "typegraph_nodes"."version" = $6 AND "typegraph_nodes"."props" = CAST($7 AS jsonb) AND "typegraph_nodes"."deleted_at" IS NULL RETURNING *
     ["{\"name\":\"upserted\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
@@ -238,7 +238,7 @@ hook start update node:Item item-dead
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","Item","item-dead"]
 sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "version" + 1, "valid_from" = $3, "valid_to" = NULL, "deleted_at" = NULL WHERE "typegraph_nodes"."graph_id" = $4 AND "typegraph_nodes"."kind" = $5 AND "typegraph_nodes"."id" = $6 AND "typegraph_nodes"."version" = $7 AND "typegraph_nodes"."props" = CAST($8 AS jsonb) AND "typegraph_nodes"."deleted_at" IS NOT NULL RETURNING *
     ["{\"name\":\"item-dead\"}","<timestamp>","<timestamp>","<graph1>","Item","item-dead",1,"{\"name\":\"item-dead\"}"]
@@ -262,7 +262,7 @@ hook start update node:Item item-a
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","Item","item-a"]
 sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "version" + 1 WHERE "typegraph_nodes"."graph_id" = $3 AND "typegraph_nodes"."kind" = $4 AND "typegraph_nodes"."id" = $5 AND "typegraph_nodes"."version" = $6 AND "typegraph_nodes"."props" = CAST($7 AS jsonb) AND "typegraph_nodes"."deleted_at" IS NULL RETURNING *
     ["{\"name\":\"upserted\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
@@ -282,11 +282,11 @@ sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version",
     ["<graph1>","Item","item-new","{\"name\":\"item-new\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","Item","item-a"]
 sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "version" + 1 WHERE "typegraph_nodes"."graph_id" = $3 AND "typegraph_nodes"."kind" = $4 AND "typegraph_nodes"."id" = $5 AND "typegraph_nodes"."version" = $6 AND "typegraph_nodes"."props" = CAST($7 AS jsonb) AND "typegraph_nodes"."deleted_at" IS NULL RETURNING *
     ["{\"name\":\"first\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","Item","item-a"]
 sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "version" + 1 WHERE "typegraph_nodes"."graph_id" = $3 AND "typegraph_nodes"."kind" = $4 AND "typegraph_nodes"."id" = $5 AND "typegraph_nodes"."version" = $6 AND "typegraph_nodes"."props" = CAST($7 AS jsonb) AND "typegraph_nodes"."deleted_at" IS NULL RETURNING *
     ["{\"name\":\"second\"}","<timestamp>","<graph1>","Item","item-a",2,"{\"name\":\"first\"}"]
@@ -316,7 +316,7 @@ sql COMMIT
 
 ### node.bulkReplaceById
 sql BEGIN
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4)
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","Item","item-a","item-new"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
@@ -326,7 +326,7 @@ sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version",
     ["<graph1>","Item","item-new","{\"name\":\"item-new\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3)
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","Item","item-a"]
 sql WITH "expected_updates" ("id", "props", "expected_version", "expected_props") AS ( VALUES (CAST($1 AS text), CAST($2 AS jsonb), CAST($3 AS integer), CAST($4 AS jsonb)) ), "eligible_updates" ("id") AS ( SELECT "expected_updates"."id" FROM "typegraph_nodes" JOIN "expected_updates" ON "typegraph_nodes"."id" = "expected_updates"."id" AND "typegraph_nodes"."version" = "expected_updates"."expected_version" AND "typegraph_nodes"."props" = "expected_updates"."expected_props" WHERE "typegraph_nodes"."graph_id" = $5 AND "typegraph_nodes"."kind" = $6 AND "typegraph_nodes"."deleted_at" IS NULL ORDER BY "typegraph_nodes"."id" FOR NO KEY UPDATE ) UPDATE "typegraph_nodes" SET "props" = ( SELECT "expected_updates"."props" FROM "expected_updates" WHERE "expected_updates"."id" = "typegraph_nodes"."id" ), "updated_at" = $7, "version" = "typegraph_nodes"."version" + 1 WHERE "typegraph_nodes"."graph_id" = $8 AND "typegraph_nodes"."kind" = $9 AND "typegraph_nodes"."deleted_at" IS NULL AND "typegraph_nodes"."id" IN (SELECT "id" FROM "eligible_updates") AND EXISTS ( SELECT 1 FROM "expected_updates" WHERE "expected_updates"."id" = "typegraph_nodes"."id" AND "expected_updates"."expected_version" = "typegraph_nodes"."version" AND "expected_updates"."expected_props" = "typegraph_nodes"."props" ) AND (SELECT COUNT(*) FROM "eligible_updates") = $10 RETURNING *
     ["item-a","{\"name\":\"replaced\"}",1,"{\"name\":\"item-a\"}","<graph1>","Item","<timestamp>","<graph1>","Item",1]

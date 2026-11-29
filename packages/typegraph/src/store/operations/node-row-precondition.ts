@@ -48,11 +48,10 @@ export type NodeRowPrecondition = Readonly<{
 export function assertNodeUpdatePreconditionSupported(
   backend: Readonly<{ capabilities: BackendCapabilities }>,
 ): void {
-  if (backend.capabilities.nodeUpdatePrecondition === "version-and-props") {
-    return;
-  }
+  const declared = backend.capabilities.nodeUpdatePrecondition;
+  if (declared === "version-and-props" || declared === "held-read") return;
   throw new ConfigurationError(
-    'This backend does not declare capabilities.nodeUpdatePrecondition: "version-and-props", so a node update cannot be bound to the row it was planned from.',
+    'This backend does not declare capabilities.nodeUpdatePrecondition ("version-and-props" or "held-read"), so a node update cannot be bound to the row it was planned from.',
     {
       code: "NODE_UPDATE_PRECONDITION_UNSUPPORTED",
       operation: "updateNode",

@@ -48,6 +48,7 @@ import {
   readNodeDeleteOptions,
   refuseNodeDeleteArguments,
 } from "../operations/node-delete-expectation";
+import { lockNodeRowsById } from "../operations/node-row-locks";
 import { assertNodeUpdatePreconditionSupported } from "../operations/node-row-precondition";
 import {
   runInWriteEntryTransaction,
@@ -1046,12 +1047,19 @@ export function createNodeCollection<
         backend,
         () =>
           runOwnedMutationSetTransaction(entry, async (frame) => {
-            const rows = await getNodeRowsByIds(
-              operationEntryBackend(frame),
-              batchPointRead,
+            // The partition read decides each item's leg and the row its
+            // update is planned from, so it is the update's planning read:
+            // locked until this transaction ends (`lockNodeRowsById`).
+            const target = operationEntryBackend(frame);
+            const ids = prepared.map((item) => item.id);
+            const rows = await lockNodeRowsById(
+              target,
               graphId,
               kind,
-              prepared.map((item) => item.id),
+              ids,
+              "update",
+              () =>
+                getNodeRowsByIds(target, batchPointRead, graphId, kind, ids),
             );
             const results = new Map<string, Node<N>>();
             const creates = prepared.filter((item) => !rows.has(item.id));

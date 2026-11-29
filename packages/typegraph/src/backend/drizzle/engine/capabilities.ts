@@ -177,9 +177,14 @@ export function finalizeEngineCapabilities(
     // A fact of the shared operation core, not of the profile: its
     // `buildUpdateNode` and both resolved batch statements carry the read
     // row's version and stored props (`expectedNodeRowPredicate`,
-    // `operations/nodes.ts`) and no profile field can replace them, so a
-    // declaration cannot loosen it.
-    nodeUpdatePrecondition: "version-and-props",
+    // `operations/nodes.ts`), and its `lockNodes` takes the `"update"` lock
+    // its write-fence plan implies (`resolveNodeRowLockPlan`). No profile field
+    // can replace either, so a declaration cannot loosen it. What it cannot
+    // supply without a transaction is a read held to the write.
+    nodeUpdatePrecondition:
+      declared.execution.interactiveTransactions ?
+        "held-read"
+      : "version-and-props",
     contributions: {
       supported: true,
       probe: true,

@@ -1325,7 +1325,8 @@ function registerPatchStatementCases(context: IntegrationTestContext): void {
 }
 
 /**
- * A backend whose next `getNode` read, once armed, runs `intervene` on the
+ * A backend whose next `getNode` (or locked `lockNodes`) read, once armed,
+ * runs `intervene` on the
  * same target right after the read returns: a write committed by another
  * session between an update's read of the row and its own row write, as
  * READ COMMITTED allows on a server PostgreSQL. The two-connection form of the
@@ -1346,6 +1347,17 @@ function createReadInterleaver(
           await intervene(target);
         }
         return row;
+      },
+      // An update's planning read where writers do not serialize.
+      lockNodes: async (
+        ...args: Parameters<GraphBackend["lockNodes"]>
+      ): ReturnType<GraphBackend["lockNodes"]> => {
+        const rows = await target.lockNodes(...args);
+        if (armed) {
+          armed = false;
+          await intervene(target);
+        }
+        return rows;
       },
     } as never);
   }

@@ -2092,9 +2092,11 @@ backend that omits the member retains the exact per-pair fallback.
 
 Every `GraphBackend` implements the required
 `lockNodes(graphId, kind, ids, lock)` member. The store's portable edge writes
-check endpoint liveness through it, and its portable node deletes take their
+check endpoint liveness through it, its portable node deletes take their
 preflight through it (see
-[Edge endpoints and concurrent node deletes](#edge-endpoints-and-concurrent-node-deletes)).
+[Edge endpoints and concurrent node deletes](#edge-endpoints-and-concurrent-node-deletes)),
+and its portable node updates read the row they are planned from through it
+(see [Node updates and concurrent writers](#node-updates-and-concurrent-writers)).
 Single-statement commands and closed atomic programs take the same locks inside
 their own SQL. The contract:
 
@@ -2104,16 +2106,20 @@ their own SQL. The contract:
 - Hold them locked until the surrounding transaction ends: `"edgeEndpoint"`
   takes a lock that admits other endpoint locks and ordinary row updates but
   waits on a delete's lock (PostgreSQL `FOR KEY SHARE`); `"delete"` takes a lock
-  that waits on every endpoint lock (PostgreSQL `FOR UPDATE`).
+  that waits on every endpoint lock (PostgreSQL `FOR UPDATE`); `"update"`, a
+  node update's planning read, takes a lock that waits on, and is waited on by,
+  every other writer of the row, delete included, but not an endpoint lock
+  (PostgreSQL `FOR NO KEY UPDATE`).
 - On an engine whose writers serialize — the backend declares
   `writeFence: { mechanism: "engine-serialized" }`, or `"caller-serialized"` —
   the plain ordered read is a complete implementation, because no other writer
-  can hold either lock.
+  can hold any of the locks. The store does not call it for `"update"` there;
+  it reads the row with `getNode` / `getNodes` inside its write transaction.
 - On an engine with no row locks — the backend declares
   `writeFence: { mechanism: "row" }` — take an exclusive per-node lock before
   the plain ordered read, in the caller's transaction. The bundled operation
   layer takes one keyed fence row per id, in the same code-point order, for
-  both purposes.
+  every purpose.
 
 The bundled backends implement it on every driver. There is no fallback: the
 store calls it unconditionally.
@@ -2124,6 +2130,31 @@ check both endpoints live and take the `"edgeEndpoint"` lock on both rows
 (`FOR KEY SHARE`, a fence row under a `row` write fence, or equivalent), in
 (kind, id) code-point order, until the transaction ends. A port that cannot returns `unsupported` with the
 `endpointPredicate` dimension, and the store's portable path takes the lock.
+
+### Node updates and concurrent writers
+
+A node update reads its row, merges the patch over it, plans its uniqueness
+claim transition from it and probes the keys it will take, then writes. Every
+one of those decisions depends on the row and on the claims beside it, so the
+store protects the read through the write, and conditions the write on the
+row's `version` and stored `props` as a backstop
+(`capabilities.nodeUpdatePrecondition`). What protects the window, per bundled
+backend:
+
+| Backend | What holds the planning read to the write | `nodeUpdatePrecondition` |
+| ------- | ----------------------------------------- | ------------------------ |
+| PostgreSQL (`pg`, `postgres-js`, PGlite, Neon serverless) | The planning read is `lockNodes(…, "update")`, `SELECT … FOR NO KEY UPDATE`, inside the update's transaction and held until it commits: another session's update, move, soft delete or hard delete of the row waits for it. Sets of rows lock in id order. | `"held-read"` |
+| SQLite family (better-sqlite3, libSQL) | The update's write transaction is `BEGIN IMMEDIATE`, which takes the database's one writer slot before the planning read runs, also for a call made outside `store.transaction()` (the store opens that transaction for the call). Inside a transaction the caller began `DEFERRED`, SQLite refuses the write (`SQLITE_BUSY`) if another connection committed after the read's snapshot. | `"held-read"` |
+| Transactionless (D1, Neon HTTP) | Nothing holds the read. The write's `version` + `props` predicate is the only fence: it refuses a write whose row no longer holds what was read, which closes the merged patch, the only decision such a backend runs: a schema-managed store's portable update is refused there (`SCHEMA_WRITE_FENCE_UNSUPPORTED`), as is any update of a constrained kind (`CONSTRAINT_WRITE_FENCE_UNSUPPORTED`). It would not close a decision derived from the claims beside the row. | `"version-and-props"` |
+
+A kind with no unique constraint, no identity, history or revision tracking
+updates through the atomic resolved program where the backend has one (the
+PostgreSQL drivers, libSQL, D1): its read is not held, and its only decision
+is the merged patch, which the program's own predicate compares. The atomic
+`bulkReplaceById()` submission reads nothing first; on PostgreSQL its first
+statement locks the node rows (`FOR NO KEY UPDATE`) before it releases any
+claim, so it and an ordinary update of the same node take the row before
+the claims, in one order.
 
 ### Validity-end clearing capability
 
@@ -2992,6 +3023,7 @@ TypeGraph choosing separate query semantics per backend:
 | Eligible registered managed writes                    | ✓ bundled SQLite roots, including D1 and libSQL     | ✓ bundled PostgreSQL roots, including neon-http | Eligible singleton generated-ID nodes and `cardinality: "many"` edges use one authoritative create statement. Eligible node updates may carry fulltext/vector replacements; unconstrained non-durable-identity edge updates, direct edge deletes, and plain restricted node deletes use one authoritative read/gate plus one registered atomic mutation. Generated-, caller-, or mixed-ID node `bulkInsert`/`bulkCreate` batches compose supported multi-claim/cross-scope claim sets with projections in one schema-fenced native program; direct edge programs also maintain durable match identity and cardinality claims. Direct edge `bulkDelete` and plain restricted node `bulkDelete` use the same mutation profile. Eligible mixed `bulkUpsertById` sets, including node projections, use the profile on serverless roots and on exact bundled PostgreSQL transaction sessions; a generic derived backend still loses the evidence. A custom backend may opt in per family only after registering its exact transport and semantic executor. Unregistered or otherwise ineligible families, projected/identity-enabled node deletes, over-budget claimed members, cascade/disconnect deletes, and other managed writes retain the existing path |
 | Edge write racing a delete of its endpoint            | ✓ writers serialize on the writer slot            | ✓ for READ COMMITTED deletes; ✗ for a REPEATABLE READ / SERIALIZABLE delete whose snapshot predates the edge's commit, unless both writers run at SERIALIZABLE | The open case commits a tombstone under the edge — see [Edge endpoints and concurrent node deletes](#edge-endpoints-and-concurrent-node-deletes) |
 | Typed constraint error above READ COMMITTED            | n/a (no such isolation mode)                      | ✗ at `REPEATABLE READ` / `SERIALIZABLE`    | PostgreSQL raises `40001` from the claim's upsert instead of resolving the conflict, so the loser retries a serialization failure rather than reading `UniquenessError` |
+| Node update planning read held to its write (`capabilities.nodeUpdatePrecondition`) | ✓ `BEGIN IMMEDIATE` writer slot / ✗ D1 | ✓ `FOR NO KEY UPDATE` row lock / ✗ Neon HTTP | Without a transaction the write's `version` + `props` predicate is the only fence; see [Node updates and concurrent writers](#node-updates-and-concurrent-writers). |
 | Claim row lock released before end of transaction      | ✗                                                 | ✗                                          | Held to commit/rollback on both dialects, refusal included — a caller that catches a constraint error blocks other writers of that axis for the rest of its transaction |
 | Recursive traversal (`capabilities.recursiveTraversal`) | ✓                                                 | ✓                                          | Identical on both bundled backends. A third-party backend declaring `{ supported: false, reason }` refuses the five recursion-dependent operations with `ConfigurationError` code `RECURSIVE_TRAVERSAL_UNSUPPORTED`; `weightedShortestPath` degrades to a predecessor walk instead — see above. Unweighted `shortestPath` is unaffected — it never emits a recursive CTE |
 | Edge acyclicity probe (`acyclic: true`)                 | ✓ index-only scan of `typegraph_edges_from_idx`   | ✓ index-only scan of `typegraph_edges_from_idx` | Both engines enforce the check identically — the same recursive-reachability builder, `UNION` set semantics, and no depth bound. Both refuse without transactions (`CONSTRAINT_WRITE_FENCE_UNSUPPORTED`, `edgeAcyclicity`) and both raise `RECURSIVE_TRAVERSAL_UNSUPPORTED` if `recursiveTraversal` is declared unsupported. No new system index is required |

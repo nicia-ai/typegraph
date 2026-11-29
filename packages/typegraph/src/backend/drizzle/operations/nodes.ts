@@ -646,6 +646,35 @@ export function buildLockNodes(
 }
 
 /**
+ * A `SELECT` that locks one kind's node rows by id, in the order every
+ * node-row lock statement takes them, for a CTE of a statement whose own work
+ * must not start before the rows are held. Selects only the id: its caller
+ * consumes the lock, not the rows.
+ */
+export function buildLockNodeIds(
+  tables: Tables,
+  dialect: SqlDialect,
+  graphId: string,
+  kind: string,
+  ids: readonly string[],
+  rowLock: RowLockClause,
+): SQL {
+  const { nodes } = tables;
+  return sql`
+    SELECT ${nodes.id}
+    FROM ${nodes}
+    WHERE ${nodes.graphId} = ${graphId}
+      AND ${nodes.kind} = ${kind}
+      AND ${nodes.id} IN (${sql.join(
+        ids.map((id) => sql`${id}`),
+        sql`, `,
+      )})
+    ORDER BY ${nodeIdLockOrder(dialect)}
+    ${rowLock()}
+  `;
+}
+
+/**
  * The order node-row lock statements acquire their rows in: code point, the
  * order `compareCodePoints` sorts their chunks in, rather than the column's
  * collation, so chunk order and in-statement order agree on every database.

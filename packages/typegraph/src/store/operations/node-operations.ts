@@ -1258,6 +1258,16 @@ export function createNodeBatchValidationSeams(
     readProps: Record<string, unknown>,
     constraints: readonly UniqueConstraint[],
   ) => Promise<void>;
+  /**
+   * Reconciles the caches with an in-slice update refused for a declared
+   * constraint after it was planned: see {@link forgetAttemptedNodeClaims}.
+   */
+  forgetAttemptedNodeClaims: (
+    kind: string,
+    id: string,
+    attemptedProps: Record<string, unknown>,
+    constraints: readonly UniqueConstraint[],
+  ) => void;
   seedNodeRow: (kind: string, id: string, row: CachedNodeRow) => void;
   seedUniqueRow: (
     kind: string,
@@ -1488,6 +1498,38 @@ export function createNodeBatchValidationSeams(
       isLiveNodeRowPresent(current) ? rowPropsToObject(current.props) : {},
       constraints,
     );
+    forgetCachedClaimProbes(kind, id, readProps, constraints);
+  }
+
+  /**
+   * An in-slice update refused by a declared constraint wrote nothing (its
+   * claim transition is all-or-nothing), so the row still holds the claims
+   * the caches primed for it. What may be wrong is the caches' answer for a
+   * key the update tried to take: the claim that refused it can belong to
+   * another session, committed after the slice primed the key as free. The
+   * keys of `attemptedProps` are dropped from the cache, so their next probe
+   * reads the target and a later create of one is refused per row instead of
+   * colliding at flush.
+   */
+  function forgetAttemptedNodeClaims(
+    kind: string,
+    id: string,
+    attemptedProps: Record<string, unknown>,
+    constraints: readonly UniqueConstraint[],
+  ): void {
+    forgetCachedClaimProbes(kind, id, attemptedProps, constraints);
+  }
+
+  /**
+   * Drops the cached probe of every key `props` claims, at every kind the
+   * key is probed at, so the next probe of each reads the target.
+   */
+  function forgetCachedClaimProbes(
+    kind: string,
+    id: string,
+    props: Record<string, unknown>,
+    constraints: readonly UniqueConstraint[],
+  ): void {
     const constraintsByName = new Map(
       constraints.map((constraint) => [constraint.name, constraint] as const),
     );
@@ -1495,7 +1537,7 @@ export function createNodeBatchValidationSeams(
       registry,
       kind,
       id,
-      readProps,
+      props,
       constraints,
       "update",
     )) {
@@ -1553,6 +1595,7 @@ export function createNodeBatchValidationSeams(
     registerPendingUniqueEntries,
     registerAppliedNodeUpdate,
     reconcileRefusedNodeUpdate,
+    forgetAttemptedNodeClaims,
     seedNodeRow,
     seedUniqueRow,
   };
@@ -2027,8 +2070,12 @@ async function prepareNodeUpdate<G extends GraphDef>(
 
   assertValidityEndMutation(input, { entityType: "node", kind, id });
 
+  // The planning read: locked for the update until its write transaction
+  // ends (`lockNodeRow`). A caller that hands `resolvedExisting` read
+  // it through the same owner, inside the same transaction.
   const existing =
-    resolvedExisting ?? (await target.getNode(ctx.graphId, kind, id));
+    resolvedExisting ??
+    (await lockNodeRow(target, ctx.graphId, kind, id, "update"));
   if (!existing) throw new NodeNotFoundError(kind, id);
 
   const { registration, validatedProps } =
@@ -2404,7 +2451,7 @@ async function prepareNodeUpdateSet<G extends GraphDef>(
     const stored =
       projection === undefined ?
         (sources.storedRows?.get(ref.id) ??
-        (await target.getNode(ctx.graphId, ref.kind, ref.id)))
+        (await lockNodeRow(target, ctx.graphId, ref.kind, ref.id, "update")))
       : undefined;
     const update = await prepareNodeUpdate(
       ctx,
@@ -2605,13 +2652,19 @@ export async function primeBatchValidationCaches(
       row: CachedUniqueRow,
     ) => void;
   }>,
+  /**
+   * `"update"` when an existing row the drafts name is updated from the row
+   * primed here (import's `onConflict: "update"`): the prime is then that
+   * update's planning read, taken through {@link lockNodeRowsById}.
+   */
+  purpose: "create" | "update" = "create",
 ): Promise<void> {
   const boundGetNodes = bindExtraIfReachable(
     backend,
     ctx.batchPointRead.extras.getNodes,
     BATCH_POINT_READ.id,
   );
-  if (boundGetNodes !== undefined) {
+  if (boundGetNodes !== undefined || purpose === "update") {
     const idsByKind = new Map<string, Set<string>>();
     for (const draft of drafts) {
       // Generated ids follow the same insert-first contract as the singleton
@@ -2626,8 +2679,36 @@ export async function primeBatchValidationCaches(
     }
     for (const [kind, ids] of idsByKind) {
       const orderedIds = [...ids];
-      const rows = await boundGetNodes.getNodes(ctx.graphId, kind, orderedIds);
-      const rowsById = new Map(rows.map((row) => [row.id, row]));
+      const readRows = async (): Promise<
+        ReadonlyMap<string, BackendNodeRow>
+      > => {
+        if (boundGetNodes === undefined) {
+          return getNodeRowsByIds(
+            backend,
+            ctx.batchPointRead,
+            ctx.graphId,
+            kind,
+            orderedIds,
+          );
+        }
+        const rows = await boundGetNodes.getNodes(
+          ctx.graphId,
+          kind,
+          orderedIds,
+        );
+        return new Map(rows.map((row) => [row.id, row]));
+      };
+      const rowsById =
+        purpose === "update" ?
+          await lockNodeRowsById(
+            backend,
+            ctx.graphId,
+            kind,
+            orderedIds,
+            "update",
+            readRows,
+          )
+        : await readRows();
       for (const id of orderedIds) {
         seams.seedNodeRow(kind, id, rowsById.get(id));
       }
@@ -3424,7 +3505,14 @@ async function resurrectPreparedNodeOnce<G extends GraphDef>(
   target: WriteTarget,
   prepared: NodeCreatePrepared,
 ): Promise<BackendNodeRow> {
-  const current = await target.getNode(ctx.graphId, prepared.kind, prepared.id);
+  // The resurrection's planning read, locked as every node update's is.
+  const current = await lockNodeRow(
+    target,
+    ctx.graphId,
+    prepared.kind,
+    prepared.id,
+    "update",
+  );
   if (current === undefined) {
     throw new DatabaseOperationError(
       `Node tombstone disappeared before resurrection: ${prepared.kind} ${prepared.id}`,
@@ -7144,17 +7232,27 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
       // A restoring entry never takes the resolved batch statement below; the
       // row-by-row writer judges it, with every other entry, before its
       // first write (`prepareNodeUpdateSet`).
+      // The set's planning read, every row locked in id order until the
+      // write transaction ends (`lockNodeRowsById`).
       const resolvedRows =
         (
           target.capabilities.execution.interactiveTransactions &&
           distinctIds.size === entries.length
         ) ?
-          await getNodeRowsByIds(
+          await lockNodeRowsById(
             target,
-            ctx.batchPointRead,
             ctx.graphId,
             first.input.kind,
             [...distinctIds],
+            "update",
+            () =>
+              getNodeRowsByIds(
+                target,
+                ctx.batchPointRead,
+                ctx.graphId,
+                first.input.kind,
+                [...distinctIds],
+              ),
           )
         : undefined;
       const canBatchResolvedUpdates =
@@ -7682,7 +7780,14 @@ export async function executeNodeRevive<G extends GraphDef>(
       // is there: gone or live means there is nothing left to revive, and a
       // tombstone still is revived with the props it holds now.
       for (let attempt = 1; ; attempt += 1) {
-        const existing = await target.getNode(ctx.graphId, kind, id);
+        // The revival's planning read, locked as every node update's is.
+        const existing = await lockNodeRow(
+          target,
+          ctx.graphId,
+          kind,
+          id,
+          "update",
+        );
         if (existing === undefined || !isTombstonedNodeRow(existing)) {
           return false;
         }
@@ -9112,6 +9217,14 @@ export async function executeNodeBulkGetOrCreateByConstraint<
       target,
       matches,
     );
+    // A revising leg (an update, or a resurrection under any `ifExists`) is a
+    // node update planned from a read row: refused here, once the legs are
+    // partitioned and before any of them writes, on a target that cannot bind
+    // it to that row (`assertNodeUpdatePreconditionSupported`), so a found
+    // leg's attachment written first cannot survive a caught refusal.
+    if (owed.some((match) => match.leg.leg === "revise")) {
+      assertNodeUpdatePreconditionSupported(target);
+    }
     if (
       getOrCreateBatchDecidesBeforeWriting(owed.length, createInputs.length)
     ) {

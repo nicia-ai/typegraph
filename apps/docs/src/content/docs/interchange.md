@@ -960,20 +960,23 @@ properties update is not fenced on the bound. This matches
 `store.nodes.*.update` exactly: a write asserts what its decision read, and
 nothing more.
 
-A node update is also fenced on the row's `version` and stored props,
-whatever the document states: the uniqueness transition the import plans for
-the row is computed from the row it probed, so the write lands only on a row
-that still holds what was probed. Any write another session commits to the row
-between the probe and the write — an ordinary update, or a hard delete and a
-create under the same id, which starts again at version 1 — makes the node
-update match no row, and the row is reported with the prefix below instead of
-being overwritten. The import then reads the row again and counts the unique
-values it holds now, not the ones it probed, when it checks the creates later
-in the same batch: a value the row gave up can be created, and one it took is
-refused for that row only. Before this fence, such a
-row was overwritten with the document's props while its uniqueness claims were
-planned for the row the import had probed, which could leave a unique value
-the row stores unclaimed.
+A node update is also protected against another session's write of the row
+between the import's read and its write. Under `onConflict: "update"` the
+import reads the rows it may update locked, inside its transaction, where the
+backend has row locks (PostgreSQL `FOR NO KEY UPDATE`; SQLite's writer slot
+already excludes every other writer): another session's update, delete, or
+hard delete and create under the same id waits for the import to commit, and
+the import's uniqueness transition is planned from the row it writes. The
+write is also fenced on the row's `version` and stored props, whatever the
+document states, as a backstop: it lands only on a row that still holds what
+was probed, and a row that does not is reported with the prefix below instead
+of being overwritten. The import then reads the row again and counts the
+unique values it holds now, not the ones it probed, when it checks the creates
+later in the same batch: a value the row gave up can be created, and one it
+took is refused for that row only. A row update refused for a unique value
+another session claimed after the batch probed it is reconciled the same way,
+so a later create of that value is refused for its row instead of aborting
+the import.
 
 A write that matches no row is reported per row, so an import whose earlier
 rows are already written is not aborted for it:

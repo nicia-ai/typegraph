@@ -506,7 +506,7 @@ export type BackendCapabilities = Readonly<{
     windowFunctions: boolean;
     orderedAggregates?: boolean;
     clearValidTo?: boolean;
-    nodeUpdatePrecondition?: "version-and-props";
+    nodeUpdatePrecondition?: "version-and-props" | "held-read";
     returning?: boolean;
     maxBindParameters?: number;
     readonly constraintClaims?: boolean;
@@ -3563,7 +3563,7 @@ export type NodeRow = Readonly<{
 }>;
 
 // @public
-export type NodeRowLock = "edgeEndpoint" | "delete";
+export type NodeRowLock = "edgeEndpoint" | "delete" | "update";
 
 // @public
 export type NormalizedColumnKind = "integer" | "text" | "timestamp-with-time-zone" | "other";

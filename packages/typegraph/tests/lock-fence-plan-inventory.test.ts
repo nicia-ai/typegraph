@@ -4,7 +4,7 @@
  * Three ratchets, all comment-stripped AST scans over `src/**` (modelled on
  * `tests/recursive-traversal-inventory.test.ts`):
  *
- *  1. `resolveWriteFencePlan` has exactly **25** call sites — the 8 lock
+ *  1. `resolveWriteFencePlan` has exactly **26** call sites — the 8 lock
  *     sites (J1-J8), the 2 construction gates (J9a recorded-clock
  *     ownership, J9b identity), the adopted-transaction writer-slot proof
  *     (J9c), the 3 consumers of the PostgreSQL schema fence (J14
@@ -19,7 +19,7 @@
  *     and the node-row lock omissions under a writer-serializing plan (J24
  *     SQLite's closed node-delete program, J25 hard delete's lock read, J26
  *     import's skipped-node endpoint read, J27 a composition cascade's
- *     member locks) — enumerated in both
+ *     member locks, J28 a node update's planning read) — enumerated in both
  *     directions, keyed on `(file, trimmed
  *     line)` so line drift cannot rot the pin.
  *
@@ -111,7 +111,7 @@ type InventoryEntry = Readonly<{
   reason: string;
 }>;
 
-/** The 25 `resolveWriteFencePlan` call sites (Contract J, I8). */
+/** The 26 `resolveWriteFencePlan` call sites (Contract J, I8). */
 const CALL_SITES: readonly InventoryEntry[] = [
   {
     file: "backend/drizzle/postgres.ts",
@@ -288,6 +288,13 @@ const CALL_SITES: readonly InventoryEntry[] = [
     reason:
       "A composition cascade reads its members' liveness through each member's delete lock, before it reads the members' connected edges, only where writers contend, the same rule as J25's hard delete; a writer-serializing plan has no concurrent write to wait for and reads the members unlocked.",
   },
+  {
+    file: "store/operations/node-row-locks.ts",
+    line: 'return lock === "update" && serializesWriters(resolveWriteFencePlan(target));',
+    site: "J28",
+    reason:
+      "A node update's planning read takes the update lock, held to the update's write, only where writers contend, the same rule as J25 and J27; under a writer-serializing plan the write transaction already holds the writer slot when the read runs, so the read stays the plain getNode / getNodes read.",
+  },
 ];
 
 /** The 5 files every lock site (J1-J8) lives in — zero dialect literals here. */
@@ -449,13 +456,13 @@ function scanSourceTree<T>(
   );
 }
 
-describe("T17 — resolveWriteFencePlan has exactly 25 call sites", () => {
+describe("T17 — resolveWriteFencePlan has exactly 26 call sites", () => {
   const found = scanSourceTree(scanForResolveCalls);
   const diff = diffAgainstInventory(found, CALL_SITES);
 
-  it("has exactly the 25 declared call sites, both directions", () => {
-    expect(found).toHaveLength(25);
-    expect(CALL_SITES).toHaveLength(25);
+  it("has exactly the 26 declared call sites, both directions", () => {
+    expect(found).toHaveLength(26);
+    expect(CALL_SITES).toHaveLength(26);
     const undeclaredReport = diff.undeclared.map(
       (site) => `${site.file}:${String(site.lineNumber)}  ${site.line}`,
     );

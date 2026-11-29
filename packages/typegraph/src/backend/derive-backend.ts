@@ -130,11 +130,20 @@ const NODE_UPDATE_PRECONDITION_MEMBERS = [
 ] as const;
 
 /**
+ * The member whose replacement must restate the `"held-read"` level of
+ * `capabilities.nodeUpdatePrecondition`: the lock that holds the read.
+ */
+const NODE_UPDATE_HELD_READ_MEMBER = "lockNodes";
+
+/**
  * Withdraws `nodeUpdatePrecondition` from a derivation whose overlay replaces
- * a node row write without restating `capabilities`. The declaration says the
- * write applies the read-row predicate; a replacement may not, and a promise
- * about a member the overlay swapped out is not the base's to make. An overlay
- * that upholds it restates it by overriding `capabilities` as well.
+ * a node row write without restating `capabilities`, and lowers `"held-read"`
+ * to `"version-and-props"` from one whose overlay replaces `lockNodes`. The
+ * declaration says the write applies the read-row predicate and, at its
+ * higher level, that the read is held to the write; a replacement may do
+ * neither, and a promise about a member the overlay swapped out is not the
+ * base's to make. An overlay that upholds it restates it by overriding
+ * `capabilities` as well.
  */
 function withdrawUnrestatedNodeUpdatePrecondition(
   capabilities: unknown,
@@ -142,20 +151,29 @@ function withdrawUnrestatedNodeUpdatePrecondition(
   overridesCapabilities: boolean,
 ): unknown {
   if (overridesCapabilities) return capabilities;
-  if (
-    !NODE_UPDATE_PRECONDITION_MEMBERS.some((member) =>
-      Object.hasOwn(overrides, member),
-    )
-  ) {
-    return capabilities;
-  }
   if (typeof capabilities !== "object" || capabilities === null) {
     return capabilities;
   }
   if (!("nodeUpdatePrecondition" in capabilities)) return capabilities;
-  const { nodeUpdatePrecondition: _withdrawn, ...withdrawn } =
-    capabilities as BackendCapabilities;
-  return Object.freeze(withdrawn);
+  const typed = capabilities as BackendCapabilities;
+  if (
+    NODE_UPDATE_PRECONDITION_MEMBERS.some((member) =>
+      Object.hasOwn(overrides, member),
+    )
+  ) {
+    const { nodeUpdatePrecondition: _withdrawn, ...withdrawn } = typed;
+    return Object.freeze(withdrawn);
+  }
+  if (
+    typed.nodeUpdatePrecondition === "held-read" &&
+    Object.hasOwn(overrides, NODE_UPDATE_HELD_READ_MEMBER)
+  ) {
+    return Object.freeze({
+      ...typed,
+      nodeUpdatePrecondition: "version-and-props",
+    } satisfies BackendCapabilities);
+  }
+  return capabilities;
 }
 
 function deriveExecutionCapabilities(
