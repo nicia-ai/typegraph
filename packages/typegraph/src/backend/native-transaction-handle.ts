@@ -34,14 +34,18 @@
  *    (`@libsql/client` before 0.18, sql.js, Durable Object storage) never has
  *    its token honoured through the connection; only the opener's own bind
  *    records it ({@link recordOpenedNativeTransaction}), and only until its
- *    span ends.
+ *    span ends. Which connection a handle runs on is the one answer
+ *    `resolveConnectionIdentity` (`transaction-resource.ts`) also gives the
+ *    serialized-resource audit; naming the same connection is never itself
+ *    proof of the same transaction, only the live token on it is.
  *
  * 5. **Exact connection-level handle** — a connection-level handle with no
  *    live token, bound while the driver reports a transaction open on it (a
  *    transaction the caller began itself on better-sqlite3), is identified by
- *    the handle object it was handed, never by the connection beneath it: a SQLite connection runs one transaction at a time, so
- *    every bind on that one object runs on the same transaction at any one
- *    moment ({@link identifyUnprovenConnectionHandle}).
+ *    the handle object it was handed, never by the connection beneath it:
+ *    a SQLite connection runs one transaction at a time, so every bind on
+ *    that one object runs on the same transaction at any one moment
+ *    ({@link identifyUnprovenConnectionHandle}).
  *
  * Without proof a binding records nothing and the Store gives its sessions the
  * state of that binding alone: wrongly sharing across bindings is the worse
@@ -100,10 +104,19 @@ export type NativeHandle =
       isOpen: () => boolean;
     }>
   | Readonly<{
-      /** Proof 4, or 5 without a live token: `handle` runs on whatever `connection` has open. */
+      /**
+       * Proof 4, or 5 without a live token: `handle` runs on whatever
+       * `connection` has open.
+       */
       kind: "connection";
       handle: object;
       connection: object;
+      /**
+       * Whether `connection` was detected on the handle's own driver
+       * client. Only such a connection can verify a token (proof 4): one a
+       * backend declared is a claim, not a fact read off this session.
+       */
+      detected: boolean;
       /**
        * Whether the driver reports a transaction open on `connection` now;
        * absent when it reports none. Proof 5 holds only on a bind that finds
@@ -193,7 +206,9 @@ function identifyNativeTransaction(handle: NativeHandle): object | undefined {
     }
     case "connection": {
       // Proof 4: the token the engine published on the connection, only
-      // while the driver confirms it is still the open transaction.
+      // while the driver confirms it is still the open transaction, and
+      // only through a connection detected on this handle's own client.
+      if (!handle.detected) return undefined;
       const published = PUBLISHED_TOKENS.get(handle.connection);
       return published !== undefined && isTokenLive(published) ?
           published
