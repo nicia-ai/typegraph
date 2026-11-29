@@ -353,174 +353,212 @@ export function claimKeyValue(schema: z.ZodType, value: unknown): unknown {
   return walkValue(schema, value, new Set(), new Map());
 }
 
+/**
+ * What one key position may hold, as {@link claimKeyIsRepresentationStable}
+ * judges it: a scalar of one JSON type, a date, an array, or no value at all
+ * (`null` / `undefined`).
+ */
+type KeyLeaf = "string" | "number" | "boolean" | "date" | "array" | "valueless";
+
 type StabilityDef = WalkedSchemaDef &
   Readonly<{
-    catchall?: z.ZodType;
-    shape?: Readonly<Record<string, z.ZodType>>;
+    innerType?: z.ZodType;
+    defaultValue?: unknown;
   }>;
 
-/** The scalar types every rendering of a value keys as the same text. */
-const SCALAR_TYPES: ReadonlySet<string> = new Set([
-  "string",
-  "number",
-  "boolean",
-  "bigint",
-  "literal",
-  "enum",
-]);
-
-/** The types a JSON string can be held by, so ISO text reads two ways beside a date. */
-const STRING_HOLDING_TYPES: ReadonlySet<string> = new Set([
-  "string",
-  "literal",
-  "enum",
-]);
-
 /**
- * The type a branch has once its transparent wrappers, pipe input and lazy
- * indirection are peeled off.
+ * The wrappers whose output is their inner schema's output: `.prefault()`
+ * parses its default through the inner schema, so it holds nothing the inner
+ * schema does not. `.default()` and `.catch()` are not among them: each
+ * returns its stated value unparsed.
  */
-function settledType(
-  schema: z.ZodType,
-  seen: ReadonlySet<z.ZodType> = new Set(),
-): string {
-  const unwrapped = unwrapTransparentWrappers(schema);
-  if (seen.has(unwrapped)) return unwrapped.type;
-  const def = unwrapped.def as WalkedSchemaDef;
-  const next = new Set([...seen, unwrapped]);
-  if (unwrapped.type === "pipe") {
-    return def.out === undefined ? "pipe" : settledType(def.out, next);
-  }
-  if (unwrapped.type === "lazy") {
-    return def.getter === undefined ? "lazy" : settledType(def.getter(), next);
-  }
-  return unwrapped.type;
-}
+const PARSING_WRAPPER_TYPES: ReadonlySet<string> = new Set([
+  "optional",
+  "nullable",
+  "readonly",
+  "nonoptional",
+  "prefault",
+]);
 
-/** The values a required `z.literal()` / `z.enum()` property admits, or undefined. */
-function discriminatorValues(
-  schema: z.ZodType,
-): readonly unknown[] | undefined {
-  const def = schema.def as WalkedSchemaDef;
-  if (schema.type === "literal") return def.values;
-  if (schema.type === "enum") return Object.values(def.entries ?? {});
+/** The leaf a scalar a literal or enum admits is held as, or undefined. */
+function scalarLeaf(value: unknown): KeyLeaf | undefined {
+  if (value === null || value === undefined) return "valueless";
+  if (typeof value === "string") return "string";
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? "number" : undefined;
+  }
+  if (typeof value === "boolean") return "boolean";
   return undefined;
 }
 
-/** Whether two object branches share a discriminator with disjoint values. */
-function objectsAreDiscriminated(
-  left: Readonly<Record<string, z.ZodType>>,
-  right: Readonly<Record<string, z.ZodType>>,
-): boolean {
-  return Object.keys(left).some((key) => {
-    const leftProperty = left[key];
-    const rightProperty = right[key];
-    if (leftProperty === undefined || rightProperty === undefined) return false;
-    const leftValues = discriminatorValues(leftProperty);
-    const rightValues = discriminatorValues(rightProperty);
-    return (
-      leftValues !== undefined &&
-      rightValues !== undefined &&
-      leftValues.every((value) => !rightValues.includes(value))
-    );
-  });
-}
-
 /**
- * Whether no two branches of a union can hold one value and render it
- * differently ({@link walkUnion} canonicalises only when they agree): a date
- * beside a branch that holds strings reads ISO text two ways, and two object
- * branches no discriminator tells apart may order one object's keys two ways.
+ * Whether a `.default()` value holds no object at any depth: a scalar, a
+ * `Date`, `null`, or an array of such values. An object default is returned
+ * unparsed, so it can carry undeclared keys in an order storage need not keep.
  */
-function unionBranchesAgree(options: readonly z.ZodType[]): boolean {
-  const branches = options.filter(
-    (option) => !VALUELESS_TYPES.has(settledType(option)),
-  );
-  const types = branches.map((branch) => settledType(branch));
-  if (
-    types.includes("date") &&
-    types.some((type) => STRING_HOLDING_TYPES.has(type))
-  ) {
-    return false;
+function isKeylessValue(value: unknown): boolean {
+  if (Array.isArray(value)) {
+    return value.every((element) => isKeylessValue(element));
   }
-  const shapes = branches.flatMap((branch) => {
-    const shape = objectSchemaShape(unwrapTransparentWrappers(branch));
-    return shape === undefined ? [] : [shape];
-  });
-  return shapes.every((shape, index) =>
-    shapes
-      .slice(index + 1)
-      .every((other) => objectsAreDiscriminated(shape, other)),
+  return (
+    value === null ||
+    value === undefined ||
+    value instanceof Date ||
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean"
   );
 }
 
 /**
- * `visiting` holds every schema on the path from the root: a schema reached
- * again on that path (a recursive `z.lazy()`, or an object whose getter
- * property returns an enclosing schema) adds no position the path has not
- * already judged, so it is judged stable there and decided where it started.
+ * The leaves a schema's every output is one of, or `undefined` when it can
+ * hold anything else. This is an ALLOWLIST: a schema type it does not name
+ * (an object, a record, a tuple, an intersection, a map or set, a pipe, a
+ * transform, a lazy schema, a `.catch()`, a bigint, `z.any()`, a custom
+ * schema, …) answers `undefined`, so a type a later Zod release adds is
+ * unstable until someone proves otherwise.
  */
-function stableAt(
-  schema: z.ZodType,
-  visiting: ReadonlySet<z.ZodType>,
-): boolean {
+function keyLeaves(schema: z.ZodType): readonly KeyLeaf[] | undefined {
+  const def = schema.def as StabilityDef;
+  const schemaType: string = schema.type;
+  if (PARSING_WRAPPER_TYPES.has(schemaType)) {
+    return def.innerType === undefined ? undefined : keyLeaves(def.innerType);
+  }
+  switch (schemaType) {
+    case "default": {
+      return def.innerType !== undefined && isKeylessValue(def.defaultValue) ?
+          keyLeaves(def.innerType)
+        : undefined;
+    }
+    // An `.overwrite()` check (`.trim()`, `.toLowerCase()`) returns a value of
+    // the same scalar type, and a scalar keys as its own text.
+    case "string":
+    case "number":
+    case "boolean": {
+      return [schemaType];
+    }
+    case "date": {
+      return hasOverwriteCheck(schema) ? undefined : ["date"];
+    }
+    case "literal":
+    case "enum": {
+      const values =
+        schemaType === "literal" ?
+          (def.values ?? [])
+        : Object.values(def.entries ?? {});
+      const leaves = values.map((value) => scalarLeaf(value));
+      return leaves.every((leaf) => leaf !== undefined) ? leaves : undefined;
+    }
+    case "null":
+    case "undefined":
+    case "void":
+    case "never": {
+      return ["valueless"];
+    }
+    case "array": {
+      // Inside an array a value keys as JSON text, where a `Date` and its
+      // stored ISO text render identically.
+      return def.element !== undefined && keyLeaves(def.element) !== undefined ?
+          ["array"]
+        : undefined;
+    }
+    case "union": {
+      const branches = (def.options ?? []).map((option) => keyLeaves(option));
+      return branches.every((leaves) => leaves !== undefined) ?
+          branches.flat()
+        : undefined;
+    }
+    default: {
+      return undefined;
+    }
+  }
+}
+
+/**
+ * Whether the walk's {@link branchExcludes} certainly rules stored ISO text
+ * out of a union branch: a number, a boolean, an array, a literal or enum
+ * holding no string, or a union every option of which does. A `null` /
+ * `undefined` option inside such a union does NOT rule it out: the walk
+ * filters a valueless branch only at the union it is walking, so one nested a
+ * level deeper lets the whole branch hold the text and key it as given.
+ */
+function excludesIsoText(schema: z.ZodType): boolean {
   const unwrapped = unwrapTransparentWrappers(schema);
-  if (visiting.has(unwrapped)) return true;
   if (hasOverwriteCheck(unwrapped)) return false;
   const def = unwrapped.def as StabilityDef;
   const schemaType: string = unwrapped.type;
-  if (SCALAR_TYPES.has(schemaType) || VALUELESS_TYPES.has(schemaType)) {
-    return true;
-  }
-  const inner = new Set([...visiting, unwrapped]);
   switch (schemaType) {
-    case "date": {
+    case "number":
+    case "boolean":
+    case "array": {
       return true;
     }
-    case "lazy": {
-      return def.getter !== undefined && stableAt(def.getter(), inner);
-    }
-    case "pipe": {
-      const out = def.out;
-      return (
-        out !== undefined && out.type !== "transform" && stableAt(out, inner)
-      );
-    }
-    case "array": {
-      return def.element !== undefined && stableAt(def.element, inner);
+    case "literal":
+    case "enum": {
+      const values =
+        schemaType === "literal" ?
+          (def.values ?? [])
+        : Object.values(def.entries ?? {});
+      return values.every((value) => typeof value !== "string");
     }
     case "union": {
       const options = def.options ?? [];
       return (
-        unionBranchesAgree(options) &&
-        options.every((option) => stableAt(option, inner))
+        options.length > 0 && options.every((option) => excludesIsoText(option))
       );
     }
     default: {
-      const shape = objectSchemaShape(unwrapped);
-      if (shape === undefined) return false;
-      // Undeclared keys keep the order they were given in, which PostgreSQL's
-      // `jsonb` does not preserve.
-      if (def.catchall !== undefined && def.catchall.type !== "never") {
-        return false;
-      }
-      return Object.values(shape).every((property) =>
-        stableAt(property, inner),
-      );
+      return false;
     }
   }
 }
 
 /**
- * Whether every value a schema holds renders to ONE key whichever rendering
- * reaches the key owner: a write's parse output, or the row read back from
- * storage. True for scalars, dates, and objects, arrays, lazies, pipes and
- * unions built only of such positions, where {@link claimKeyValue} maps both
- * renderings to one. False wherever the walk keys a value as given in a way
- * the two renderings can differ: a transform or `.overwrite()`, a record,
- * tuple, intersection, map or set, an object with undeclared keys
- * (`z.looseObject()`, `.catchall()`), and a union two of whose branches can
- * hold one value and read it differently.
+ * Whether a union holding a date reads that date's stored ISO text back as a
+ * date: every branch with a say that holds no date must rule the text out
+ * ({@link excludesIsoText}), and a branch that holds one must itself be a date
+ * or such a union. Otherwise the walk ({@link walkUnion}) renders the text two
+ * ways, finds the branches disagree, and keys it as given (unquoted), where a
+ * create keys the `Date` (quoted).
+ */
+function datesKeyStably(schema: z.ZodType): boolean {
+  const def = schema.def as StabilityDef;
+  const schemaType: string = schema.type;
+  if (PARSING_WRAPPER_TYPES.has(schemaType) || schemaType === "default") {
+    return def.innerType === undefined || datesKeyStably(def.innerType);
+  }
+  if (schemaType !== "union") return true;
+  return (def.options ?? []).every((option) => {
+    const unwrapped = unwrapTransparentWrappers(option);
+    if (VALUELESS_TYPES.has(unwrapped.type)) return true;
+    const holdsDate = keyLeaves(option)?.includes("date") === true;
+    return holdsDate ? datesKeyStably(option) : excludesIsoText(option);
+  });
+}
+
+/**
+ * Whether every value a unique field's schema holds keys to ONE key whichever
+ * rendering reaches the key owner: a write's parse output, or the row read
+ * back from storage (SQLite's JSON text, PostgreSQL's `jsonb`).
+ *
+ * Stable by construction, not by exclusion: only a field whose every output is
+ * a string, a finite number, a boolean, a date, `null` / `undefined`, or an
+ * array of such values (nested arrays included) passes, reached through
+ * `.optional()`, `.nullable()`, `.readonly()`, `.nonoptional()`,
+ * `.prefault()`, a `.default()` whose value holds no object, and unions of
+ * such schemas, except a union in which a date sits beside a branch that
+ * holds strings, or beside one the walk cannot rule stored ISO text out of
+ * ({@link datesKeyStably}): stored ISO text then reads two ways. A scalar keys as its
+ * own text, an array as its JSON text, and a top-level date as its quoted ISO
+ * text, which its stored text maps back to.
+ *
+ * Everything else is unstable, and `tests/property/claim-key-stability.test.ts`
+ * holds every stable shape to the claim, through real storage on every lane.
+ * An object in particular never passes: its key's bytes follow the declared
+ * order of its fields, which the persisted schema hash does not record (two
+ * Stores declaring one object in two orders share a hash and key it two
+ * ways), and an object default is returned unparsed, carrying undeclared keys
+ * in an order `jsonb` does not keep.
  *
  * A caller that derives a holder's key from its stored row and compares it
  * with the key a create claimed may only judge a constraint whose fields all
@@ -528,5 +566,8 @@ function stableAt(
  * differ.
  */
 export function claimKeyIsRepresentationStable(schema: z.ZodType): boolean {
-  return stableAt(schema, new Set());
+  const leaves = keyLeaves(schema);
+  if (leaves === undefined) return false;
+  if (!leaves.includes("date")) return true;
+  return !leaves.includes("string") && datesKeyStably(schema);
 }

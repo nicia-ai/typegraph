@@ -2,8 +2,9 @@
  * `claimKeyIsRepresentationStable`: which schema positions key every value one
  * way whether the key owner is handed a write's parse output or the row read
  * back from storage. The uniqueness claim audit judges a constraint only when
- * every field passes, so a false "stable" makes the repair call a valid claim
- * stale, and a schema it cannot walk must still terminate.
+ * every field passes, so a false "stable" makes the audit call a valid claim
+ * stale. The judgement is an allowlist: a shape it does not name is unstable,
+ * and a schema it cannot walk must still terminate.
  */
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -20,15 +21,72 @@ const Tree: z.ZodType<TreeNode> = z.object({
   },
 });
 
+type Nested = string | readonly Nested[];
+/** A recursive array through `z.lazy()`. */
+const NestedStrings: z.ZodType<Nested> = z.lazy(() =>
+  z.union([z.string(), z.array(NestedStrings)]),
+);
+
 describe("claimKeyIsRepresentationStable", () => {
   it.each([
     ["a string", z.string()],
+    ["a trimmed, lower-cased string", z.string().trim().toLowerCase()],
+    ["an email", z.email()],
+    ["a number", z.number()],
+    ["a boolean", z.boolean()],
+    ["a literal", z.literal(["a", 1, true])],
+    ["an enum", z.enum(["a", "b"])],
     ["a date", z.date()],
+    ["a coerced date", z.coerce.date()],
     ["a nullable date", z.date().nullable()],
+    ["an optional, read-only date", z.date().optional().readonly()],
     ["a date or null", z.union([z.date(), z.null()])],
     ["a date or number", z.union([z.date(), z.number()])],
-    ["a piped date", z.string().pipe(z.coerce.date())],
+    [
+      "a nested date-or-number union",
+      z.union([z.union([z.date(), z.number()]), z.boolean()]),
+    ],
+    [
+      "a date beside a union of number and boolean",
+      z.union([z.date(), z.union([z.number(), z.boolean()])]),
+    ],
+    ["a string with a default", z.string().default("x")],
+    ["a date with a prefault", z.date().prefault(new Date(0))],
+    ["an array of dates", z.array(z.date())],
+    ["an array of date-or-string", z.array(z.union([z.date(), z.string()]))],
+    ["an array of arrays", z.array(z.array(z.number()))],
+    ["an array with a default", z.array(z.string()).default(["a"])],
+  ])("judges %s stable", (_label, schema) => {
+    expect(claimKeyIsRepresentationStable(schema)).toBe(true);
+  });
+
+  it.each([
+    ["a date or string", z.union([z.date(), z.string()])],
+    ["a date or enum", z.union([z.date(), z.enum(["a"])])],
+    [
+      "a nested date union beside a string",
+      z.union([z.union([z.date(), z.number()]), z.string()]),
+    ],
+    // The walk filters a valueless branch only at the union it walks, so a
+    // nested one lets its whole branch hold stored ISO text as text.
+    [
+      "a date beside a nested union holding null",
+      z.union([z.date(), z.union([z.null(), z.number()])]),
+    ],
+    [
+      "a date union beside a nested union holding an optional null",
+      z.union([
+        z.union([z.date(), z.coerce.date().optional()]),
+        z.union([z.null().optional(), z.number()]),
+      ]),
+    ],
     ["a lazy date", z.lazy(() => z.date())],
+    ["a lazy recursive array", NestedStrings],
+    ["a piped date", z.string().pipe(z.coerce.date())],
+    ["a date with a catch", z.date().catch(new Date(0))],
+    ["a bigint", z.bigint()],
+    ["a record", z.record(z.string(), z.string())],
+    ["an object", z.object({ a: z.string() })],
     [
       "a fixed-literal default object",
       z
@@ -42,27 +100,16 @@ describe("claimKeyIsRepresentationStable", () => {
         z.object({ type: z.literal("b"), y: z.string() }),
       ]),
     ],
-    ["an array of dates", z.array(z.date())],
-    ["a getter-recursive object", Tree],
-  ])("judges %s stable", (_label, schema) => {
-    expect(claimKeyIsRepresentationStable(schema)).toBe(true);
-  });
-
-  it.each([
-    ["a date or string", z.union([z.date(), z.string()])],
-    ["a lazy date or string", z.union([z.lazy(() => z.date()), z.string()])],
-    ["a record", z.record(z.string(), z.string())],
+    ["an array of objects", z.array(z.object({ a: z.string() }))],
+    [
+      "a string default holding an object",
+      z.string().default({ a: "x" } as unknown as string),
+    ],
     ["a loose object", z.looseObject({ a: z.string() })],
     ["a transform", z.string().transform((value) => value.toUpperCase())],
     ["a tuple", z.tuple([z.string(), z.number()])],
-    [
-      "objects no discriminator tells apart",
-      z.union([
-        z.object({ a: z.string(), b: z.string() }),
-        z.object({ b: z.string(), a: z.string() }),
-      ]),
-    ],
-    ["an array of date-or-string", z.array(z.union([z.date(), z.string()]))],
+    ["an unknown", z.unknown()],
+    ["a getter-recursive object", Tree],
   ])("judges %s unstable", (_label, schema) => {
     expect(claimKeyIsRepresentationStable(schema)).toBe(false);
   });
