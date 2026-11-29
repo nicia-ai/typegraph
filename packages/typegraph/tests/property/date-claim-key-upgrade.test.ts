@@ -124,7 +124,7 @@ function wrapped(inner: Generated): fc.Arbitrary<Generated> {
     },
     {
       label: `${inner.label}.nullable`,
-       
+
       schema: inner.schema.nullable(),
       // eslint-disable-next-line unicorn/no-null -- the `null` a nullable schema accepts
       input: fc.option(inner.input, { nil: null }),
