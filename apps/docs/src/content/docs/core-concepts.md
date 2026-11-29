@@ -145,8 +145,9 @@ subclass), so a `Date` cannot be stored, matched or compared as an instant
 other than its own, and a serializer that changes or throws has no effect.
 Your schema's validation still runs on it: `z.date()` calls the input's own
 `getTime()` to check the date is valid, and TypeGraph reads the instant that
-call left, so the stored text and the uniqueness claim agree. That one text is what the
-row, its uniqueness claims, history and search sidecars receive. This holds
+call left, so the stored text and the uniqueness claim agree. That one text
+is what the row, its uniqueness claims, history and search sidecars receive.
+This holds
 for every node and edge write on the built-in backends, a uniqueness
 constraint, an endpoint match, `importGraph()` and `trustedImportGraph()` of
 an in-memory document, a graph merge apply, a `compareAndSet()` expectation,
@@ -161,7 +162,8 @@ key changes. Where the schema reads the stored text back as a string
 (`z.union([z.date(), z.string()])`, `z.any()`, `z.unknown()`), a create of
 that ISO text claims the unquoted text, so there a `Date` and its text are
 distinct values for uniqueness although they store the same bytes; this
-long-standing mismatch is due to be repaired separately. `updateWhere()` and `compareAndSet()` accept a `Date` in their `patch`,
+long-standing mismatch is due to be repaired separately.
+`updateWhere()` and `compareAndSet()` accept a `Date` in their `patch`,
 at any depth of a nested object or array, and store the same text `create()`
 and `update()` store. They refuse a `Date` at a position whose schema would
 read that text back as something else, such as under a union, a record or
