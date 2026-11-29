@@ -368,10 +368,14 @@ whose `validFrom` or `validTo` falls between two pages enters or leaves the cand
 a write would, with no write at all. Read the walk at one instant with `.temporal("asOf", instant)`
 when rows carry validity windows that can open or close during it.
 
-**Refused cursors.** A search's cursor records the search it was issued for: each predicate's query
-text or embedding, `k`, minimum score, metric and approximate retrieval, and the hybrid fusion.
-`paginate()` and `page()` refuse a cursor issued for another search, for a query without a search,
-or by another backend dialect, a search query's cursor issued by a release before relevance keys
+**Refused cursors.** A search's cursor records the search it was issued for, as the graph and
+backend resolve it: the graph, each predicate's query text or embedding, `k`, minimum score and
+approximate retrieval, the strategy that ranks it, each searched kind's metric (the one requested,
+else the one its embedding slot declares), the slot's dimensions and index type, the language a
+full-text query is parsed in, and the hybrid fusion constants with their defaults applied.
+`paginate()` and `page()` refuse a cursor issued for another search, over another graph or under
+another resolved configuration, for a query without a search, or by another backend dialect, a
+search query's cursor issued by a release before relevance keys
 were part of the cursor, and a cursor whose relevance value is not one the backend renders or is
 outside the range its key type holds, with a `ValidationError` whose issue `code` is
 `SEARCH_CURSOR_MISMATCH`. Start again without a cursor. The search is recorded as a 128-bit

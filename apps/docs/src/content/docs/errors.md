@@ -1902,7 +1902,9 @@ position itself, instead of returning pages that silently lose rows:
 
 A cursor that cannot position a full-text, vector or hybrid query is refused with a
 `ValidationError` whose `details.issues[0].code` is `SEARCH_CURSOR_MISMATCH`: a cursor issued for
-another search, for a query without a search, by another backend dialect, or for a search query by
+another search, over another graph, under another configuration the backend resolves for the search
+(its strategy, a slot's metric, dimensions or index type, the full-text language, the fusion
+constants), for a query without a search, by another backend dialect, or for a search query by
 a release before relevance keys were part of the cursor. A search's cursor passed to a query
 without a search is refused the same way. Start the walk again without a cursor. See
 [Paging a full-text, vector or hybrid query](/queries/execute#paging-a-full-text-vector-or-hybrid-query).

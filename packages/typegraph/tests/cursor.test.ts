@@ -15,11 +15,16 @@ import {
   ConfigurationError,
   defineGraph,
   defineNode,
+  embedding,
   searchable,
   ValidationError,
 } from "../src";
 import { type OrderSpec } from "../src/query/ast";
 import { createQueryBuilder } from "../src/query/builder";
+import {
+  type VectorSlotDescriptor,
+  vectorSlotKey,
+} from "../src/query/compiler/schema";
 import {
   buildColumnId,
   buildCursorFromRow,
@@ -30,6 +35,8 @@ import {
   searchCursorFingerprint,
   validateCursorColumns,
 } from "../src/query/cursor";
+import { pgvectorStrategy } from "../src/query/dialect/vector/pgvector-strategy";
+import { sqliteVecStrategy } from "../src/query/dialect/vector/sqlite-vec-strategy";
 import { buildKindRegistry } from "../src/registry";
 
 describe("Cursor Encoding", () => {
@@ -432,17 +439,26 @@ describe("searchCursorFingerprint", () => {
   it("tells apart searches over different kinds, texts and dialects", () => {
     const document = searchCursorFingerprint(
       search("Doc", "climate"),
-      "sqlite",
+      graph.id,
+      { dialect: "sqlite" },
     );
-    expect(searchCursorFingerprint(search("Doc", "climate"), "sqlite")).toBe(
-      document,
-    );
+    expect(
+      searchCursorFingerprint(search("Doc", "climate"), graph.id, {
+        dialect: "sqlite",
+      }),
+    ).toBe(document);
     expect(
       new Set([
         document,
-        searchCursorFingerprint(search("Post", "climate"), "sqlite"),
-        searchCursorFingerprint(search("Doc", "report"), "sqlite"),
-        searchCursorFingerprint(search("Doc", "climate"), "postgres"),
+        searchCursorFingerprint(search("Post", "climate"), graph.id, {
+          dialect: "sqlite",
+        }),
+        searchCursorFingerprint(search("Doc", "report"), graph.id, {
+          dialect: "sqlite",
+        }),
+        searchCursorFingerprint(search("Doc", "climate"), graph.id, {
+          dialect: "postgres",
+        }),
       ]).size,
     ).toBe(4);
   });
@@ -459,17 +475,166 @@ describe("searchCursorFingerprint", () => {
     // search accepted the other's cursor.
     for (const dialect of ["sqlite", "postgres"] as const) {
       expect(
-        searchCursorFingerprint(searchDocuments("climate 2957"), dialect),
+        searchCursorFingerprint(searchDocuments("climate 2957"), graph.id, {
+          dialect: dialect,
+        }),
       ).not.toBe(
-        searchCursorFingerprint(searchDocuments("climate 52473"), dialect),
+        searchCursorFingerprint(searchDocuments("climate 52473"), graph.id, {
+          dialect: dialect,
+        }),
       );
     }
   });
 
-  it("is a 128-bit digest", () => {
-    expect(searchCursorFingerprint(search("Doc", "climate"), "sqlite")).toMatch(
-      /^[\da-f]{32}$/,
+  it("binds the graph and the configuration the backend resolves for the search", () => {
+    const Embedded = defineNode("Emb", {
+      schema: z.object({
+        title: searchable({ language: "english" }),
+        vec: embedding(3),
+      }),
+    });
+    const embeddedGraph = defineGraph({
+      id: "fingerprint_embedded",
+      nodes: { Emb: { type: Embedded } },
+      edges: {},
+    });
+    const builder = () =>
+      createQueryBuilder<typeof embeddedGraph>(
+        embeddedGraph.id,
+        buildKindRegistry(embeddedGraph),
+      ).from("Emb", "e");
+    const vectorSearch = (metric?: "cosine" | "l2") =>
+      builder()
+        .whereNode("e", (node) =>
+          node.vec.similarTo(
+            [1, 0, 0],
+            5,
+            metric === undefined ? {} : { metric },
+          ),
+        )
+        .select((ctx) => ({ id: ctx.e.id }))
+        .toAst();
+    const hybridSearch = (
+      fusion: Parameters<ReturnType<typeof builder>["fuseWith"]>[0],
+    ) =>
+      builder()
+        .whereNode("e", (node) => node.vec.similarTo([1, 0, 0], 5))
+        .whereNode("e", (node) => node.$fulltext.matches("climate", 5))
+        .fuseWith(fusion)
+        .select((ctx) => ({ id: ctx.e.id }))
+        .toAst();
+    const slots = (slot: Partial<VectorSlotDescriptor>) =>
+      new Map([
+        [
+          vectorSlotKey("Emb", "vec"),
+          {
+            dimensions: 3,
+            metric: "cosine" as const,
+            indexType: "hnsw" as const,
+            ...slot,
+          },
+        ],
+      ]);
+    const options = (
+      overrides: Readonly<{
+        slot?: Partial<VectorSlotDescriptor>;
+        strategy?: typeof pgvectorStrategy;
+        languages?: ReadonlyMap<string, string>;
+      }> = {},
+    ) => ({
+      dialect: "postgres" as const,
+      vectorStrategy: overrides.strategy ?? pgvectorStrategy,
+      vectorSlots: slots(overrides.slot ?? {}),
+      fulltextLanguages: overrides.languages ?? new Map([["Emb", "english"]]),
+    });
+    const fingerprint = searchCursorFingerprint(
+      vectorSearch(),
+      embeddedGraph.id,
+      options(),
     );
+    // The metric the slot supplies is the one the search ranks by, stated
+    // or not.
+    expect(
+      searchCursorFingerprint(
+        vectorSearch("cosine"),
+        embeddedGraph.id,
+        options(),
+      ),
+    ).toBe(fingerprint);
+    // Defaulted and stated fusion constants rank alike.
+    expect(
+      searchCursorFingerprint(
+        hybridSearch({ k: 60, weights: { vector: 1, fulltext: 1 } }),
+        embeddedGraph.id,
+        options(),
+      ),
+    ).toBe(
+      searchCursorFingerprint(hybridSearch({}), embeddedGraph.id, options()),
+    );
+    const hybrid = searchCursorFingerprint(
+      hybridSearch({}),
+      embeddedGraph.id,
+      options(),
+    );
+    expect(
+      new Set([
+        fingerprint,
+        // Another graph.
+        searchCursorFingerprint(vectorSearch(), "fingerprint_other", options()),
+        // The slot supplies another metric to a search that states none.
+        searchCursorFingerprint(
+          vectorSearch(),
+          embeddedGraph.id,
+          options({ slot: { metric: "l2" } }),
+        ),
+        // Another dimension count or index type.
+        searchCursorFingerprint(
+          vectorSearch(),
+          embeddedGraph.id,
+          options({ slot: { dimensions: 4 } }),
+        ),
+        searchCursorFingerprint(
+          vectorSearch(),
+          embeddedGraph.id,
+          options({ slot: { indexType: "ivfflat" } }),
+        ),
+        // Another strategy.
+        searchCursorFingerprint(
+          vectorSearch(),
+          embeddedGraph.id,
+          options({ strategy: sqliteVecStrategy }),
+        ),
+      ]).size,
+    ).toBe(6);
+    expect(
+      new Set([
+        hybrid,
+        // Another fusion constant or declared language.
+        searchCursorFingerprint(
+          hybridSearch({ k: 61 }),
+          embeddedGraph.id,
+          options(),
+        ),
+        searchCursorFingerprint(
+          hybridSearch({ weights: { vector: 2 } }),
+          embeddedGraph.id,
+          options(),
+        ),
+        searchCursorFingerprint(
+          hybridSearch({}),
+          embeddedGraph.id,
+          options({ languages: new Map([["Emb", "german"]]) }),
+        ),
+      ]).size,
+    ).toBe(4);
+  });
+
+  it("is a 128-bit digest", () => {
+    expect(
+      searchCursorFingerprint(search("Doc", "climate"), graph.id, {
+        dialect: "sqlite",
+      }),
+    ).toMatch(/^[\da-f]{32}$/);
   });
 });
 

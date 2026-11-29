@@ -1694,7 +1694,11 @@ export class ExecutableQuery<
           { binding: undefined }
         : {
             binding: {
-              fingerprint: searchCursorFingerprint(ast, this.#dialect()),
+              fingerprint: searchCursorFingerprint(
+                ast,
+                this.#config.graphId,
+                this.#compileOptions(),
+              ),
               textAdmitsNul: getDialect(this.#dialect()).capabilities
                 .textAdmitsNul,
               bindRelevanceKey: getDialect(this.#dialect()).relevanceCursorKey

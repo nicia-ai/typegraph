@@ -10,8 +10,6 @@ import {
 import { requireDefined } from "../../../utils/presence";
 import {
   type AggregateExpr,
-  DEFAULT_RRF_K,
-  DEFAULT_RRF_WEIGHT,
   type FieldRef,
   type FulltextMatchPredicate,
   type HybridFusionOptions,
@@ -91,10 +89,15 @@ import {
   type SelectionOrderKey,
 } from "../relevance-order";
 import {
+  resolveEmbeddingFieldPath,
+  resolveFulltextLanguage,
+  resolveHybridFusion,
+  resolveVectorSearchBranches,
+} from "../resolved-search";
+import {
   EMBEDDINGS_CTE_ALIAS,
   FULLTEXT_CTE_ALIAS,
   HYBRID_CANDIDATES_CTE_ALIAS,
-  vectorSlotKey,
 } from "../schema";
 import {
   declareAliasColumn,
@@ -1325,22 +1328,6 @@ function fieldRefKey(field: FieldRef): string {
   return `${field.alias}:${field.path.join(".")}:${pointer}`;
 }
 
-function resolveEmbeddingFieldPath(field: FieldRef): string {
-  if (
-    field.jsonPointer !== undefined &&
-    field.jsonPointer !== "" &&
-    field.jsonPointer !== "/"
-  ) {
-    return field.jsonPointer.replace(/^\//u, "").replaceAll("/", ".");
-  }
-
-  if (field.path[0] === "props") {
-    return field.path.slice(1).join(".");
-  }
-
-  return field.path.join(".");
-}
-
 type BuildStandardGroupByInput = Readonly<{
   ast: QueryAst;
   dialect: DialectAdapter;
@@ -1551,17 +1538,22 @@ export function buildStandardEmbeddingsCte(
   }
 
   const fieldPath = resolveEmbeddingFieldPath(field);
-  const vectorSlots = ctx.vectorSlots;
   const scopedNodes = buildScopedNodeIdsSubquery(field.alias);
 
   // Only the kinds in this alias that actually DECLARE the embedding
   // field back a per-field table. Skipping kinds without a slot keeps
   // similarTo() from referencing a table that was never created and
   // stops rank weight leaking from kinds that happen to share a
-  // field_path but don't embed it.
-  const declaringKinds = nodeKinds.filter((kind) =>
-    vectorSlots?.has(vectorSlotKey(kind, fieldPath)),
-  );
+  // field_path but don't embed it. Each branch's metric and engine form
+  // are resolved where a search cursor's fingerprint resolves them.
+  const resolvedBranches = resolveVectorSearchBranches({
+    nodeKinds,
+    fieldPath,
+    requestedMetric: metric,
+    approximate: vectorPredicate.approximate,
+    vectorSlots: ctx.vectorSlots,
+    vectorStrategy,
+  });
 
   // Per-kind relevance scan against the strategy's typed per-field
   // table. The strategy owns the engine-specific distance fragment
@@ -1569,13 +1561,9 @@ export function buildStandardEmbeddingsCte(
   // and minScore math around it stays shared so the OUTPUT columns
   // (node_id, node_kind, distance, score, ord) are identical across
   // engines and the hybrid RRF / vector ORDER BY paths are untouched.
-  const branches = declaringKinds.map((kind) => {
+  const branches = resolvedBranches.map((branch) => {
+    const { kind, slot: slotDescriptor, metric: branchMetric } = branch;
     const tableName = vectorStrategy.tableName(graphId, kind, fieldPath);
-    const slotDescriptor = vectorSlots?.get(vectorSlotKey(kind, fieldPath));
-    // Use the predicate's explicit metric if given, else this kind's DECLARED
-    // metric (the one its ANN index was built for). Resolving per kind keeps a
-    // subclass-expanded union correct when subkinds declare different metrics.
-    const branchMetric = metric ?? slotDescriptor?.metric ?? "cosine";
 
     // Approximate opt-in: retrieve this kind's candidates via the
     // strategy's own search SQL — the engine's native ANN form — scoped to
@@ -1605,23 +1593,15 @@ export function buildStandardEmbeddingsCte(
     // metric matches (identical results to the SQL distance scan at engine
     // speed: 489ms -> 113ms at 50k on the SQLite lane) and through the SQL
     // scan when it does not.
-    if (slotDescriptor !== undefined) {
-      assertApproximateMetricSupported({
-        approximate: vectorPredicate.approximate,
-        requestedMetric: metric,
-        declaredMetric: slotDescriptor.metric,
-        indexType: slotDescriptor.indexType,
-        nodeKind: kind,
-        fieldPath,
-      });
-    }
-    const engineFormEligible =
-      vectorPredicate.approximate === true ||
-      vectorStrategy.searchIsExact === true;
-    const annSlot =
-      engineFormEligible && branchMetric === slotDescriptor?.metric ?
-        slotDescriptor
-      : undefined;
+    assertApproximateMetricSupported({
+      approximate: vectorPredicate.approximate,
+      requestedMetric: metric,
+      declaredMetric: slotDescriptor.metric,
+      indexType: slotDescriptor.indexType,
+      nodeKind: kind,
+      fieldPath,
+    });
+    const annSlot = branch.engineForm ? slotDescriptor : undefined;
     if (annSlot !== undefined) {
       assertRepeatableApproximateSearch({
         // The query's paging, which a nested statement shares
@@ -1841,8 +1821,11 @@ export function buildStandardFulltextCte(
   // serve the match — the per-row `websearch_to_tsquery("language", ...)`
   // fallback (mixed-language aliases only) forces a scan of the kinds'
   // rows.
-  const effectiveLanguage =
-    language ?? sharedDeclaredLanguage(ctx.fulltextLanguages, nodeKinds);
+  const effectiveLanguage = resolveFulltextLanguage(
+    language,
+    ctx.fulltextLanguages,
+    nodeKinds,
+  );
   const matchCondition = fulltextStrategy.matchCondition(
     tableName,
     query,
@@ -1899,25 +1882,6 @@ export function buildStandardFulltextCte(
   `;
 }
 
-/**
- * The single declared language shared by every kind in the alias that
- * declares searchable fields, or `undefined` when they disagree (or none
- * declares any — such kinds contribute no fulltext rows either way).
- */
-function sharedDeclaredLanguage(
-  fulltextLanguages: ReadonlyMap<string, string> | undefined,
-  nodeKinds: readonly string[],
-): string | undefined {
-  if (fulltextLanguages === undefined) return undefined;
-  const languages = new Set<string>();
-  for (const kind of nodeKinds) {
-    const language = fulltextLanguages.get(kind);
-    if (language !== undefined) languages.add(language);
-  }
-  if (languages.size !== 1) return undefined;
-  return [...languages][0];
-}
-
 export function buildStandardHybridCandidateCte(
   names: SqlStatementNames,
 ): SqlFragment {
@@ -1955,9 +1919,7 @@ type RelevanceSortValueInput = Readonly<{
 function compileHybridRrfScore(
   fusion: HybridFusionOptions | undefined,
 ): SqlFragment {
-  const k = fusion?.k ?? DEFAULT_RRF_K;
-  const vectorWeight = fusion?.weights?.vector ?? DEFAULT_RRF_WEIGHT;
-  const fulltextWeight = fusion?.weights?.fulltext ?? DEFAULT_RRF_WEIGHT;
+  const { k, vectorWeight, fulltextWeight } = resolveHybridFusion(fusion);
 
   // Invariant: validateHybridFusionOptions has already rejected
   // non-finite / negative values before we reach here. sql.raw on these

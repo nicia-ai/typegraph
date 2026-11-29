@@ -25,13 +25,21 @@ import {
   isTimestampFieldReference,
   systemColumnSelectedPath,
 } from "./builder/order-by-field";
+import { type CompileQueryOptions } from "./compiler/index";
 import { getNodeKindsForAlias } from "./compiler/predicate-utils";
 import {
   extractFulltextMatchPredicates,
   extractVectorSimilarityPredicates,
 } from "./compiler/predicates";
 import { type RelevanceSortKey } from "./compiler/relevance-order";
-import { type DialectCapabilities, type SqlDialect } from "./dialect/types";
+import {
+  resolveEmbeddingFieldPath,
+  resolveFulltextLanguage,
+  resolveFulltextStrategy,
+  resolveHybridFusion,
+  resolveVectorSearchBranches,
+} from "./compiler/resolved-search";
+import { type DialectCapabilities } from "./dialect/types";
 import { resolveJsonPointer } from "./json-pointer";
 
 // ============================================================
@@ -741,58 +749,96 @@ const SEARCH_CURSOR_FINGERPRINT_BYTES = 16;
 export const SEARCH_CURSOR_MISMATCH = "SEARCH_CURSOR_MISMATCH";
 
 /**
- * Identifies the search a full-text, vector or hybrid query runs: everything
- * that decides its candidates and their relevance values (each predicate's
- * target alias and the kinds it searches, query text or embedding, mode, language, metric, k, minimum score
- * and approximate retrieval, and the hybrid fusion), on the dialect that scores
- * it. A cursor records it, and a cursor recorded for another search is
- * refused: its relevance values are positions in another ranking, and another
- * engine's native scores (BM25 against `ts_rank_cd`) rank differently. The
- * query's other filters are not part of it, as they are not part of a
- * non-search cursor.
+ * Identifies the search a full-text, vector or hybrid query runs, as it is
+ * resolved for the graph and backend that run it: everything that decides its
+ * candidates and their relevance values. That is the graph id; the dialect
+ * that scores it; for each full-text predicate its target alias, the kinds it
+ * searches, query text, mode, `k`, minimum score, the strategy that ranks it
+ * and the language it is parsed in (the requested one, else the kinds'
+ * shared declared language, with each kind's declared language); for each
+ * vector predicate its target alias and kinds, field, embedding, `k`, minimum
+ * score, approximate retrieval and strategy, and per searched kind the metric
+ * it scores by (the requested one, else the one the kind's slot declares),
+ * the slot's dimensions and index type and whether the engine form serves
+ * it; and the hybrid fusion constants, defaults applied. The search CTEs
+ * compile from the same resolutions (`resolved-search.ts`). A cursor records
+ * it, and a cursor recorded for another search is refused: its relevance
+ * values are positions in another ranking. The query's other filters are not
+ * part of it, as they are not part of a non-search cursor.
  */
 export function searchCursorFingerprint(
   ast: QueryAst,
-  dialect: SqlDialect,
+  graphId: string,
+  options: CompileQueryOptions,
 ): string {
+  const dialect = options.dialect ?? "sqlite";
+  const fulltextStrategy = resolveFulltextStrategy(
+    dialect,
+    options.fulltextStrategy,
+  );
   const fulltext = extractFulltextMatchPredicates(ast.predicates).map(
-    (predicate) => [
-      "fulltext",
-      predicate.field.alias,
-      getNodeKindsForAlias(ast, predicate.field.alias),
-      predicate.query,
-      predicate.mode,
-      predicate.language,
-      predicate.limit,
-      predicate.minScore,
-    ],
+    (predicate) => {
+      const nodeKinds = getNodeKindsForAlias(ast, predicate.field.alias);
+      return [
+        "fulltext",
+        predicate.field.alias,
+        nodeKinds,
+        predicate.query,
+        predicate.mode,
+        predicate.limit,
+        predicate.minScore,
+        fulltextStrategy?.name,
+        resolveFulltextLanguage(
+          predicate.language,
+          options.fulltextLanguages,
+          nodeKinds,
+        ),
+        nodeKinds.map((kind) => options.fulltextLanguages?.get(kind)),
+      ];
+    },
   );
+  const { vectorStrategy } = options;
   const vector = extractVectorSimilarityPredicates(ast.predicates).map(
-    (predicate) => [
-      "vector",
-      predicate.field.alias,
-      getNodeKindsForAlias(ast, predicate.field.alias),
-      predicate.field.path,
-      predicate.field.jsonPointer,
-      predicate.queryEmbedding,
-      predicate.metric,
-      predicate.limit,
-      predicate.minScore,
-      predicate.approximate ?? false,
-    ],
+    (predicate) => {
+      const nodeKinds = getNodeKindsForAlias(ast, predicate.field.alias);
+      const fieldPath = resolveEmbeddingFieldPath(predicate.field);
+      const branches =
+        vectorStrategy === undefined ?
+          []
+        : resolveVectorSearchBranches({
+            nodeKinds,
+            fieldPath,
+            requestedMetric: predicate.metric,
+            approximate: predicate.approximate,
+            vectorSlots: options.vectorSlots,
+            vectorStrategy,
+          }).map((branch) => [
+            branch.kind,
+            branch.metric,
+            branch.slot.dimensions,
+            branch.slot.indexType,
+            branch.engineForm,
+          ]);
+      return [
+        "vector",
+        predicate.field.alias,
+        nodeKinds,
+        fieldPath,
+        predicate.queryEmbedding,
+        predicate.limit,
+        predicate.minScore,
+        predicate.approximate ?? false,
+        vectorStrategy?.name,
+        branches,
+      ];
+    },
   );
-  // JSON writes an absent option as `null`, so it keeps its position.
   const fusion =
     fulltext.length > 0 && vector.length > 0 ?
-      [
-        ast.fusion?.method ?? "rrf",
-        ast.fusion?.k,
-        ast.fusion?.weights?.vector,
-        ast.fusion?.weights?.fulltext,
-      ]
+      Object.values(resolveHybridFusion(ast.fusion))
     : [];
   return sha256HexSync(
-    JSON.stringify([dialect, fulltext, vector, fusion]),
+    JSON.stringify([graphId, dialect, fulltext, vector, fusion]),
     SEARCH_CURSOR_FINGERPRINT_BYTES,
   );
 }

@@ -1385,10 +1385,9 @@ export function registerSearchPaginationIntegrationTests(
       // The same search scored by another dialect's engine.
       const foreign = encodeCursorJson({
         ...json,
-        s: searchCursorFingerprint(
-          query().toAst(),
-          store.backend.dialect === "postgres" ? "sqlite" : "postgres",
-        ),
+        s: searchCursorFingerprint(query().toAst(), store.graphId, {
+          dialect: store.backend.dialect === "postgres" ? "sqlite" : "postgres",
+        }),
       });
       await expectSearchCursorRefusal(() =>
         query().paginate({ after: foreign }),
@@ -1429,26 +1428,23 @@ export function registerSearchPaginationIntegrationTests(
           .orderBy("s", "weight", "asc")
           .select((row) => ({ id: row.s.id }));
       const issued = await query(first).paginate({ first: 1 });
-      const observed = await query(second)
-        .paginate({ first: 1, after: requireCursor(issued.nextCursor) })
-        .then(
-          (page) => page.data.map((row) => row.id),
-          (error: unknown) =>
-            error instanceof ValidationError ? "ValidationError" : error,
-        );
-      expectObservation({
-        lane: { driver: context.driver },
-        observed,
-        correct: "ValidationError",
-        defects: [
-          {
-            label:
-              "known defect fix-search-pagination-fix8-cursor-graph-binding (a search cursor's fingerprint binds neither the graph nor the resolved metric, so another graph's identical query accepts it)",
-            on: {},
-            today: ["g1"],
-          },
-        ],
+      // The cursor positions the first graph's ranking: the second graph's
+      // identical query refuses it, while the first graph still accepts it.
+      await expectSearchCursorRefusal(() =>
+        query(second).paginate({
+          first: 1,
+          after: requireCursor(issued.nextCursor),
+        }),
+      );
+      const resumed = await query(first).paginate({
+        first: 10,
+        after: requireCursor(issued.nextCursor),
       });
+      expect([...issued.data, ...resumed.data].map((row) => row.id)).toEqual([
+        "g0",
+        "g1",
+        "g2",
+      ]);
     });
 
     it("keeps a query without a search on the cursor it always issued, byte for byte", async () => {

@@ -154,6 +154,7 @@ import {
   SELECTION_ORDER_COLUMN,
 } from "./relevance-order";
 import { refuseReservedQueryAliases } from "./reserved-aliases";
+import { resolveFulltextStrategy } from "./resolved-search";
 import {
   DEFAULT_SQL_SCHEMA,
   type RecordedReadBinding,
@@ -781,13 +782,11 @@ function resolveDialectAdapter(
       fulltext: undefined,
     };
   }
-  if (
-    fulltextStrategy === undefined ||
-    fulltextStrategy === baseAdapter.fulltext
-  ) {
-    return baseAdapter;
-  }
-  return { ...baseAdapter, fulltext: fulltextStrategy };
+  // The strategy a search cursor's fingerprint also records.
+  const resolved = resolveFulltextStrategy(dialect, fulltextStrategy);
+  return resolved === baseAdapter.fulltext ?
+      baseAdapter
+    : { ...baseAdapter, fulltext: resolved };
 }
 
 /**
