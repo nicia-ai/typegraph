@@ -4379,6 +4379,14 @@ export function createTransactionReadBackend(
   reads: () => TransactionBackend,
 ): TransactionReadBackend {
   const compileSql = backend.compileSql;
+  // Every read member returns a promise, so a refusal `reads()` raises before
+  // the call's statement (a doomed transaction) rejects that promise instead
+  // of escaping synchronously.
+  async function fromReads<T>(
+    read: (transaction: TransactionBackend) => Promise<T>,
+  ): Promise<T> {
+    return read(reads());
+  }
 
   return Object.freeze({
     dialect: backend.dialect,
@@ -4392,48 +4400,70 @@ export function createTransactionReadBackend(
     ...(backend.vectorStrategy === undefined ?
       {}
     : { vectorStrategy: backend.vectorStrategy }),
-    getNode: (graphId, kind, id) => reads().getNode(graphId, kind, id),
+    getNode: (graphId, kind, id) =>
+      fromReads((transaction) => transaction.getNode(graphId, kind, id)),
     ...(backend.getNodes === undefined ?
       {}
     : {
         getNodes: (graphId: string, kind: string, ids: readonly string[]) =>
-          presentReadMember(reads(), "getNodes")(graphId, kind, ids),
+          fromReads((transaction) =>
+            presentReadMember(transaction, "getNodes")(graphId, kind, ids),
+          ),
       }),
-    getEdge: (graphId, id) => reads().getEdge(graphId, id),
+    getEdge: (graphId, id) =>
+      fromReads((transaction) => transaction.getEdge(graphId, id)),
     ...(backend.getEdges === undefined ?
       {}
     : {
         getEdges: (graphId: string, ids: readonly string[]) =>
-          presentReadMember(reads(), "getEdges")(graphId, ids),
+          fromReads((transaction) =>
+            presentReadMember(transaction, "getEdges")(graphId, ids),
+          ),
       }),
-    countEdgesAtEndpoint: (params) => reads().countEdgesAtEndpoint(params),
-    edgeExistsBetween: (params) => reads().edgeExistsBetween(params),
-    findEdgesConnectedTo: (params) => reads().findEdgesConnectedTo(params),
-    findNodesByKind: (params) => reads().findNodesByKind(params),
+    countEdgesAtEndpoint: (params) =>
+      fromReads((transaction) => transaction.countEdgesAtEndpoint(params)),
+    edgeExistsBetween: (params) =>
+      fromReads((transaction) => transaction.edgeExistsBetween(params)),
+    findEdgesConnectedTo: (params) =>
+      fromReads((transaction) => transaction.findEdgesConnectedTo(params)),
+    findNodesByKind: (params) =>
+      fromReads((transaction) => transaction.findNodesByKind(params)),
     ...(backend.findNodesAcrossKinds === undefined ?
       {}
     : {
         findNodesAcrossKinds: (params: FindRowsAcrossKindsParams) =>
-          presentReadMember(reads(), "findNodesAcrossKinds")(params),
+          fromReads((transaction) =>
+            presentReadMember(transaction, "findNodesAcrossKinds")(params),
+          ),
       }),
-    countNodesByKind: (params) => reads().countNodesByKind(params),
-    findEdgesByKind: (params) => reads().findEdgesByKind(params),
+    countNodesByKind: (params) =>
+      fromReads((transaction) => transaction.countNodesByKind(params)),
+    findEdgesByKind: (params) =>
+      fromReads((transaction) => transaction.findEdgesByKind(params)),
     ...(backend.findActiveEdgesBySourceV1 === undefined ?
       {}
     : {
         findActiveEdgesBySourceV1: (params: FindActiveEdgesBySourceV1Params) =>
-          presentReadMember(reads(), "findActiveEdgesBySourceV1")(params),
+          fromReads((transaction) =>
+            presentReadMember(transaction, "findActiveEdgesBySourceV1")(params),
+          ),
       }),
     ...(backend.findEdgesAcrossKinds === undefined ?
       {}
     : {
         findEdgesAcrossKinds: (params: FindRowsAcrossKindsParams) =>
-          presentReadMember(reads(), "findEdgesAcrossKinds")(params),
+          fromReads((transaction) =>
+            presentReadMember(transaction, "findEdgesAcrossKinds")(params),
+          ),
       }),
-    countEdgesByKind: (params) => reads().countEdgesByKind(params),
-    getActiveSchema: (graphId) => reads().getActiveSchema(graphId),
+    countEdgesByKind: (params) =>
+      fromReads((transaction) => transaction.countEdgesByKind(params)),
+    getActiveSchema: (graphId) =>
+      fromReads((transaction) => transaction.getActiveSchema(graphId)),
     getSchemaVersion: (graphId, version) =>
-      reads().getSchemaVersion(graphId, version),
+      fromReads((transaction) =>
+        transaction.getSchemaVersion(graphId, version),
+      ),
     ...(compileSql === undefined ?
       {}
     : { compileSql: (query: SqlFragment) => compileSql(query) }),

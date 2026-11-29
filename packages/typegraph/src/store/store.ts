@@ -5895,7 +5895,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const base = {
       nodes,
       edges,
-      writeNodeUpsertBatch: <
+      // Async, so a refusal on entry (a doomed transaction) rejects.
+      writeNodeUpsertBatch: async <
         const Entries extends readonly HeterogeneousNodeUpsertInput<G>[],
       >(
         entries: Entries,
@@ -5906,16 +5907,20 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           receiptRecorder,
         ),
       ...this.#createTransactionReadSurface(txBackend, session, attempt),
-      assertUnchangedSince: (
+      // Runs on the context's own operation, so it checks the native
+      // transaction itself: refused once it is doomed, before any statement.
+      assertUnchangedSince: async (
         anchor: EngineRevision,
         scopes: readonly ReadSetScope<G>[],
-      ) =>
-        assertReadSetUnchangedSince(
+      ) => {
+        assertNativeTransactionLive(session.native);
+        return assertReadSetUnchangedSince(
           this.#readSetFenceContext(readOnly),
           contextOperation,
           anchor,
           scopes,
-        ),
+        );
+      },
       ...(receiptIdentity === undefined ? {} : { identity: receiptIdentity }),
       // Each read member is a call of its own: one operation of the session.
       backend: createTransactionReadBackend(
@@ -5928,6 +5933,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ...(this.#captureEnabled || this.#engineNativeHistory ?
         {
           requestRecordedRevision: (): void => {
+            assertNativeTransactionLive(session.native);
             if (readOnly) {
               refuseReadOnlyTransactionWrite(
                 "tx.requestRecordedRevision()",

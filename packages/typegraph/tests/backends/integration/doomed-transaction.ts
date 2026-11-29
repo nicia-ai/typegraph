@@ -15,6 +15,7 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
+  asNodeId,
   createAdapterStoreWithSchema,
   defineGraph,
   defineNode,
@@ -24,7 +25,10 @@ import {
   statementExecutionVerdict,
 } from "../../../src/backend/capabilities/resolve";
 import { SavepointRecoveryFailure } from "../../../src/backend/session-savepoint";
-import type { AdapterBackend } from "../../../src/backend/types";
+import type {
+  AdapterBackend,
+  EngineRevision,
+} from "../../../src/backend/types";
 import { TransactionDoomedError } from "../../../src/errors";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
@@ -40,6 +44,7 @@ import {
   runRecordedTransactionSavepoint,
 } from "../../../src/store/recorded-capture";
 import { requireDefined } from "../../../src/utils/presence";
+import { expectObservation } from "../../helpers/known-defect";
 import {
   prefixedTableNames,
   type TracedConnection,
@@ -78,10 +83,20 @@ function freshTableNames() {
 type Fixture = Readonly<{
   connection: TracedConnection;
   root: AdapterBackend<unknown>;
-  /** Dooms the transaction `operation` runs on; returns the caught failure. */
-  doom: (operation: Operation) => Promise<unknown>;
+  /**
+   * Dooms the transaction `operation` runs on, with the unit opened through
+   * `unitOperation` (by default the same one); returns the caught failure, or
+   * "recovered" when the unit did not fail.
+   */
+  doom: (operation: Operation, unitOperation?: Operation) => Promise<unknown>;
   /** Runs a savepoint unit through `operation` that writes nothing. */
   runUnit: (operation: Operation) => Promise<void>;
+  /**
+   * Opens a capture scope through `operation` that captures nothing before a
+   * unit, then writes and flushes inside the unit, which rolls back. Returns
+   * how the unit ended.
+   */
+  rollBackOverFirstCapture: (operation: Operation) => Promise<string>;
   /**
    * The live DoomNote ids in `backend`'s tables (the first table set's by
    * default), and how many history rows exist there for the graph.
@@ -118,7 +133,10 @@ async function openFixture(
     );
   }
 
-  async function doom(operation: Operation): Promise<unknown> {
+  async function doom(
+    operation: Operation,
+    unitOperation: Operation = operation,
+  ): Promise<unknown> {
     const scope = createRecordedTransactionScope(
       operation,
       operation.backend,
@@ -131,8 +149,8 @@ async function openFixture(
     await scope.backend.insertNode(doomNote("captured-before"));
     try {
       await runRecordedTransactionSavepoint(
-        operation,
-        operation.backend,
+        unitOperation,
+        unitOperation.backend,
         unitStatements,
         "test_doomed_unit",
         async () => {
@@ -148,7 +166,7 @@ async function openFixture(
     } catch (error) {
       return error;
     }
-    throw new Error("The unit recovered: the fixture did not doom anything.");
+    return "recovered";
   }
 
   async function observe(backend: AdapterBackend<unknown> = root) {
@@ -172,7 +190,38 @@ async function openFixture(
     };
   }
 
-  return { connection, root, doom, runUnit, observe };
+  async function rollBackOverFirstCapture(
+    operation: Operation,
+  ): Promise<string> {
+    const scope = createRecordedTransactionScope(
+      operation,
+      operation.backend,
+      batchPointReadVerdict(root),
+      schema,
+    );
+    try {
+      await runRecordedTransactionSavepoint(
+        operation,
+        operation.backend,
+        unitStatements,
+        "test_first_capture_unit",
+        async () => {
+          await scope.backend.insertNode(doomNote("inside-unit"));
+          await scope.flush();
+          return {
+            action: "rollback",
+            value: undefined,
+            cause: new Error("refused"),
+          };
+        },
+      );
+      return "rolled back";
+    } catch (error) {
+      return error instanceof Error ? error.name : String(error);
+    }
+  }
+
+  return { connection, root, doom, runUnit, rollBackOverFirstCapture, observe };
 }
 
 async function withFixture(
@@ -217,6 +266,9 @@ async function refusalOf(
 }
 
 const REFUSED = "TransactionDoomedError(recovery failure)";
+
+/** An anchor no fence reads: the doomed transaction refuses the fence first. */
+const ANY_ANCHOR = "0" as unknown as EngineRevision;
 
 /** How a synchronous adoption of the doomed transaction ended. */
 function refusalOfAdoption(failure: unknown, adopt: () => unknown): string {
@@ -272,6 +324,15 @@ export function registerDoomedTransactionIntegrationTests(
                 secondContextRead: await refusalOf(failure, () =>
                   second.nodes.DoomNote.count(),
                 ),
+                // The members that run on the context's own operation or its
+                // read projection rather than entering one per call.
+                backendRead: await refusalOf(failure, () =>
+                  first.backend.getNode(doomGraph.id, "DoomNote", "before"),
+                ),
+                // Refused before the anchor is read, so any anchor serves.
+                readSetFence: await refusalOf(failure, () =>
+                  first.assertUnchangedSince(ANY_ANCHOR, []),
+                ),
                 // A unit opened by the operation that was running when the
                 // transaction was doomed, which entered before the doom.
                 unitOfEnteredOperation: await refusalOf(failure, () =>
@@ -309,6 +370,8 @@ export function registerDoomedTransactionIntegrationTests(
             sameContextRead: REFUSED,
             secondContextWrite: REFUSED,
             secondContextRead: REFUSED,
+            backendRead: REFUSED,
+            readSetFence: REFUSED,
             unitOfEnteredOperation: REFUSED,
             statements: 0,
             newAdoption: REFUSED,
@@ -356,6 +419,70 @@ export function registerDoomedTransactionIntegrationTests(
       },
     );
 
+    it("pin: a unit opened through a second adoption does not restore a scope bound on the first", async () => {
+      await withFixture(context, async ({ root, doom, observe }) => {
+        const [store] = await createAdapterStoreWithSchema(doomGraph, root);
+        let unit: string | undefined;
+        await root
+          .transactionWithNative(async (_target, native) => {
+            const failure = await doom(
+              enterTransactionOperation(store.withTransaction(native)),
+              enterTransactionOperation(store.withTransaction(native)),
+            );
+            unit =
+              failure instanceof SavepointRecoveryFailure ?
+                "SavepointRecoveryFailure"
+              : String(failure);
+            // The owner rolls back on a failure, as the docs instruct, and
+            // commits otherwise.
+            if (failure !== "recovered") throw new CallerRollback("roll back");
+          })
+          .catch((error: unknown) => {
+            if (!(error instanceof CallerRollback)) throw error;
+          });
+        expectObservation({
+          lane: { lane: context.lane },
+          observed: { unit, ...(await observe()) },
+          correct: { unit: "SavepointRecoveryFailure", live: [], recorded: 0 },
+          defects: [
+            {
+              label: "cross-adoption-capture-checkpoint",
+              on: {},
+              today: {
+                unit: "recovered",
+                live: ["captured-before"],
+                recorded: 0,
+              },
+            },
+          ],
+        });
+      });
+    });
+
+    it("does not doom a transaction whose capture scope captured nothing before the unit that rolled back over its flush", async () => {
+      await withFixture(
+        context,
+        async ({ root, rollBackOverFirstCapture, observe }) => {
+          const [store] = await createAdapterStoreWithSchema(doomGraph, root);
+          let unit: string | undefined;
+          await store.transaction(async (tx) => {
+            await tx.nodes.DoomNote.create({ body: "kept" }, { id: "kept" });
+            unit = await rollBackOverFirstCapture(
+              enterTransactionOperation(tx),
+            );
+            await tx.nodes.DoomNote.create({ body: "after" }, { id: "after" });
+          });
+          // Everything the scope captured and flushed was inside the unit, so
+          // the engine discarded it and there is nothing to restore.
+          expect(unit).toBe("rolled back");
+          expect(await observe()).toEqual({
+            live: ["after", "kept"],
+            recorded: 0,
+          });
+        },
+      );
+    });
+
     it("rolls back a transaction a call opened for itself when its work catches the failure and returns", async () => {
       await withFixture(context, async ({ root, doom, observe }) => {
         let failure: unknown;
@@ -389,6 +516,7 @@ export function registerDoomedTransactionIntegrationTests(
           let failure: unknown;
           let adoption: unknown;
           let statementsAfterCallback: number | undefined;
+          let recordedCalls: Readonly<Record<string, string>> | undefined;
           const outcome = root.transactionWithNative(
             async (_target, native) => {
               adoption = await history
@@ -401,6 +529,23 @@ export function registerDoomedTransactionIntegrationTests(
                     enterTransactionOperation(plain.withTransaction(native)),
                   );
                   connection.reset();
+                  // The recorded transaction's own members, refused before any
+                  // statement like every other call.
+                  recordedCalls = {
+                    upsertBatch: await refusalOf(failure, () =>
+                      tx.writeNodeUpsertBatch([
+                        {
+                          kind: "DoomNote",
+                          id: asNodeId("upserted"),
+                          props: { body: "u" },
+                        },
+                      ]),
+                    ),
+                    revisionRequest: await refusalOf(failure, async () => {
+                      tx.requestRecordedRevision();
+                      await Promise.resolve();
+                    }),
+                  };
                   return "returned normally";
                 })
                 .then(
@@ -416,6 +561,10 @@ export function registerDoomedTransactionIntegrationTests(
           await expect(outcome).rejects.toBeInstanceOf(CallerRollback);
 
           expect(failure).toBeInstanceOf(SavepointRecoveryFailure);
+          expect(recordedCalls).toEqual({
+            upsertBatch: REFUSED,
+            revisionRequest: REFUSED,
+          });
           expect(adoption).toBeInstanceOf(TransactionDoomedError);
           expect((adoption as TransactionDoomedError).cause).toBe(failure);
           // No flush or instant read ran after the callback.

@@ -2479,12 +2479,14 @@ A transaction is doomed when a savepoint TypeGraph took for one of its own steps
 it cannot restore. In this release that is a recorded-capture scope that flushed inside the savepoint
 over writes it captured before the savepoint opened: the rollback removes the history rows the flush
 wrote and keeps the live rows, and the step fails with the recovery failure (`SavepointRecoveryFailure`).
+A scope that had captured nothing when the savepoint opened loses nothing, and its step recovers.
 Nothing TypeGraph wrote on the transaction may then commit. Once a transaction is doomed:
 
 - Every later TypeGraph call on it, read or write, through any transaction context or adoption of the
   same native transaction, is refused with this error before it issues any statement. A call that
   returns a promise rejects it. `withTransaction()`, which returns its context synchronously, throws
-  it.
+  it; the adapter may already have run its own connection probes (SQLite reads its bind limit) while
+  building the adoption's backend.
 - A transaction TypeGraph owns rolls back even when the callback catches the failure and returns
   normally: `store.transaction()` and `store.transactionWithReceipt()` reject with this error, and a
   call that opened its own transaction rejects with it too.

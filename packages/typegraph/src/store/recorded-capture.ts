@@ -229,6 +229,17 @@ type RecordedCaptureCheckpoint = Readonly<{
   identityTransitionNotes: readonly IdentityTransitionNote[];
 }>;
 
+/** Whether a capture checkpoint holds nothing a flush would write. */
+function isEmptyCaptureCheckpoint(
+  checkpoint: RecordedCaptureCheckpoint,
+): boolean {
+  return (
+    checkpoint.touched.size === 0 &&
+    checkpoint.forcedGraphRevisions.size === 0 &&
+    checkpoint.identityTransitionNotes.length === 0
+  );
+}
+
 /**
  * One graph's outcome from a recorded-capture flush: the allocated recorded
  * instant, and how many identity transition notes this flush wrote for that
@@ -541,7 +552,13 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
     },
 
     restore(checkpoint: RecordedCaptureCheckpoint): void {
-      if (sealed) throw recordedCaptureSealedError({});
+      if (sealed) {
+        // Nothing was pending when the checkpoint was taken, so everything
+        // the flush wrote history for lies inside the rolled-back savepoint
+        // and the engine discarded it with the live writes: no state is lost.
+        if (isEmptyCaptureCheckpoint(checkpoint)) return;
+        throw recordedCaptureSealedError({});
+      }
       touched.clear();
       for (const [key, entity] of checkpoint.touched) touched.set(key, entity);
       forcedGraphRevisions.clear();
@@ -1271,7 +1288,9 @@ export function createRecordedTransactionScope<
   //   history rows the flush wrote for them do not. `restore` refuses the
   //   sealed session, so the unit fails with `SavepointRecoveryFailure`
   //   rather than leaving a transaction that commits live writes without
-  //   their history.
+  //   their history. A scope that had captured nothing when the savepoint
+  //   opened has nothing outside it to lose, so its sealed session restores
+  //   to that empty checkpoint and the unit recovers.
   let flushed = false;
   let joining = true;
   const captureCheckpoint = (): (() => void) => {
