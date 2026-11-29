@@ -790,14 +790,16 @@ would overlap such a unit with `TransactionCallRefusedError`, across every trans
 prove runs on the same native transaction (see
 [Overlapping calls in one transaction](/schemas-stores#overlapping-calls-in-one-transaction)).
 
-Where it cannot prove that, the contexts are not checked against each other. A transaction you begin
-yourself on better-sqlite3 (`BEGIN` on the connection, then adopting its Drizzle handle) is identified
-by the handle object you adopt: adoptions handed the same object are checked as one transaction, but two
-different handle objects over one connection are treated as two transactions, so a call on one that
-overlaps a unit on the other runs, and the unit's rollback can undo its completed, successfully reported
-writes. The same holds for contexts adopted inside a savepoint you open yourself on node-postgres or
-postgres.js, whose savepoint object is not linked to the enclosing transaction. Await every call on one
-context before starting a call on another there.
+A transaction you begin yourself on better-sqlite3 (`BEGIN` on the connection, then adopting a Drizzle
+handle of it) is identified by its connection: adoptions are checked as one transaction whether they are
+handed the same Drizzle object or two Drizzle wrappers of that connection. Two connections to one
+database file run two transactions and are not joined.
+
+Where it cannot prove that, the contexts are not checked against each other: contexts adopted inside a
+savepoint you open yourself on node-postgres or postgres.js, whose savepoint object is not linked to the
+enclosing transaction, are treated as two transactions, so a call on one that overlaps a unit on the
+other runs, and the unit's rollback can undo its completed, successfully reported writes. Await every
+call on one context before starting a call on another there.
 
 On a Store built over your transaction handle (`createPostgresBackend(tx)`), `store.transaction()`
 does not count the statements it sends after its callback (the capture flush and the recorded instants)
