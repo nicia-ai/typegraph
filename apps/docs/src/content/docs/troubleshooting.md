@@ -880,13 +880,15 @@ versions differ do not, so the function refuses the Store before it runs any
 statement. A release on port version 2 and a release before it refuse each
 other's Stores.
 
-One known limitation remains between two copies of the same release: an
-`importGraph` from one copy into a history Store built by the other that
-updates an existing node and states its `validTo` (`onConflict: "update"`) is
-refused as a whole, importing nothing, with a `ConfigurationError` whose code is
-`RECORDED_CAPTURE_RAW_SQL_DISABLED`. The importer opens the savepoint for that
-update itself, through the raw-SQL surface a Store withholds while it captures
-history. Run such an import with the copy that built the Store.
+One known limitation remains between two copies of the same release. An
+`importGraph` from one copy into a history Store built by the other is refused
+as a whole, importing nothing, with a `ConfigurationError` whose code is
+`RECORDED_CAPTURE_RAW_SQL_DISABLED`, when the document contains a step the
+importer runs behind a savepoint of its own: a node update that states its
+`validTo`, or a composition move (a part's attachment ended and the part
+re-attached to another whole) under `onConflict: "update"`. The importer opens
+that savepoint itself, through the raw-SQL surface a Store withholds while it
+captures history. Run such an import with the copy that built the Store.
 
 **Solution:** Resolve every package to one TypeGraph version. Find the second
 copy with `npm ls @nicia-ai/typegraph` or `pnpm why @nicia-ai/typegraph`. Then
