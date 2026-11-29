@@ -1481,25 +1481,34 @@ export function registerTransactionCallAdmissionTests(
     });
 
     it("releases a read whose statement handle fails to build, so a unit can open once it has rejected", async () => {
-      // The transaction handle's `executeRaw` getter fails while armed, so a
-      // hook-observed read that decorates the handle as it is entered (the
-      // decoration reads `executeRaw` once) fails there. A collection's
-      // filtered read compiles a query built over the context's
-      // doomed-transaction guard, a different object from the handle its
-      // operation holds, so it decorates that handle at admission rather
-      // than reusing a decoration built earlier.
-      const failure = new Error("the handle's executeRaw getter fails");
+      // A getter the decoration reads on the transaction handle fails while
+      // armed, so a hook-observed read that decorates the handle as it is
+      // entered fails there. The decoration reads `executeRaw` and
+      // `compileSql` once each; the getter is put on whichever the driver's
+      // handle has. A collection's filtered read compiles a query built over
+      // the context's doomed-transaction guard, a different object from the
+      // handle its operation holds, so it decorates that handle at admission
+      // rather than reusing a decoration built earlier.
+      const failure = new Error("the handle's getter fails");
       let armed = false;
       function failingHandle(raw: TransactionBackend): TransactionBackend {
-        const executeRaw = raw.executeRaw;
-        // A handle without raw execution has no getter to fail.
-        if (executeRaw === undefined) return raw;
-        return deriveBackend(raw, {
-          get executeRaw() {
+        const member =
+          raw.executeRaw === undefined ? "compileSql" : "executeRaw";
+        const value: unknown = raw[member];
+        if (value === undefined) {
+          throw new Error(
+            "The transaction handle offers neither executeRaw nor compileSql.",
+          );
+        }
+        const overrides = {};
+        Object.defineProperty(overrides, member, {
+          enumerable: true,
+          get() {
             if (armed) throw failure;
-            return executeRaw;
+            return value;
           },
         });
+        return deriveBackend(raw, overrides);
       }
       const root = context.getBackend();
       const backend = deriveBackend(root, {
