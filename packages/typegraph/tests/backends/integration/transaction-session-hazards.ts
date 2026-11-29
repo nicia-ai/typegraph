@@ -49,12 +49,13 @@ import {
 } from "../../../src/backend/derive-backend";
 import { GRAPH_BACKEND_PROJECTION_KEYS } from "../../../src/backend/graph-backend-keys";
 import { createPostgresBackend } from "../../../src/backend/postgres";
+import { SavepointRecoveryFailure } from "../../../src/backend/session-savepoint";
 import type {
   AdapterBackend,
   GraphBackend,
   TransactionBackend,
 } from "../../../src/backend/types";
-import { TypeGraphError } from "../../../src/errors";
+import { TransactionDoomedError, TypeGraphError } from "../../../src/errors";
 import { defineGraphExtension } from "../../../src/graph-extension";
 import { branch } from "../../../src/graph-merge/branch";
 import {
@@ -946,7 +947,7 @@ export function registerTransactionSessionHazardTests(
         });
       });
 
-      it("applies both of two bulkHardDelete units one hook starts at once", async () => {
+      it("applies both of two bulkHardDelete units one hook starts at once, and dooms the transaction where the driver cannot recover their overlapping savepoints", async () => {
         const graph = buildGraph();
         let captured: CapturedTransaction | undefined;
         const children: Promise<Status>[] = [];
@@ -972,49 +973,58 @@ export function registerTransactionSessionHazardTests(
           { props: { label: "s1" }, id: "s1" },
           { props: { label: "s2" }, id: "s2" },
         ]);
-        const { result, receipt } = await store.transactionWithReceipt(
-          async (tx) => {
+        let callback:
+          Readonly<{ note: Status; children: readonly Status[] }> | undefined;
+        const transaction = await store
+          .transactionWithReceipt(async (tx) => {
             captured = tx as unknown as CapturedTransaction;
             const note = await statusOf(
               tx.nodes.HzNote.create({ body: "starts the children" }),
             );
-            return { note, children: await Promise.all(children) };
-          },
-        );
-        expectOnLane(
-          context,
-          {
-            ...result,
-            receiptTotal: receipt.writes.total,
-            items: await ids(() => store.nodes.HzItem.find()),
-            claims: await liveClaims(context.getBackend(), graph.id, [
-              "s1",
-              "s2",
-            ]),
-            notes: await countOf(() => store.nodes.HzNote.find()),
-          },
-          {
-            note: "fulfilled",
-            children: ["fulfilled", "fulfilled"],
-            receiptTotal: 3,
-            items: [],
-            claims: { s1: 0, s2: 0 },
-            notes: 1,
-          },
-          [
+            callback = { note, children: await Promise.all(children) };
+          })
+          .then(
+            ({ receipt }) => `committed ${String(receipt.writes.total)}`,
+            (error: unknown) =>
+              (
+                error instanceof TransactionDoomedError &&
+                error.cause instanceof SavepointRecoveryFailure
+              ) ?
+                "TransactionDoomedError(SavepointRecoveryFailure)"
+              : `rejected: ${String(error)}`,
+          );
+        const observed = {
+          ...callback,
+          transaction,
+          items: await ids(() => store.nodes.HzItem.find()),
+          claims: await liveClaims(context.getBackend(), graph.id, [
+            "s1",
+            "s2",
+          ]),
+          notes: await countOf(() => store.nodes.HzNote.find()),
+        };
+        // postgres-js tracks its own savepoint scopes, which the two units
+        // overlap: the first to end cannot recover its savepoint, and a unit
+        // whose rollback fails dooms the transaction. Nothing it wrote
+        // commits. Every other driver applies both units.
+        expect(observed).toEqual(
+          context.driver === "postgres-js" ?
             {
-              label: "hazard 3c",
-              on: { driver: ["postgres-js"] },
-              today: {
-                note: "fulfilled",
-                children: ["rejected", "rejected"],
-                receiptTotal: 1,
-                items: ["s1", "s2"],
-                claims: { s1: 1, s2: 1 },
-                notes: 0,
-              },
+              note: "fulfilled",
+              children: ["rejected", "rejected"],
+              transaction: "TransactionDoomedError(SavepointRecoveryFailure)",
+              items: ["s1", "s2"],
+              claims: { s1: 1, s2: 1 },
+              notes: 0,
+            }
+          : {
+              note: "fulfilled",
+              children: ["fulfilled", "fulfilled"],
+              transaction: "committed 3",
+              items: [],
+              claims: { s1: 0, s2: 0 },
+              notes: 1,
             },
-          ],
         );
       });
 

@@ -3,13 +3,16 @@
  * transaction, and a callback that catches the failure cannot commit what the
  * unit left applied.
  *
- * The failure is the one this release can raise: a recorded-capture scope
- * captured a live row before the unit opened, then flushed inside the unit.
- * The unit's rollback removes the history rows the flush wrote and keeps the
- * live row, and restoring the sealed scope fails, so the unit raises
- * `SavepointRecoveryFailure`. Every case below CATCHES that failure and
- * carries on, and then reads what the database holds once the transaction
- * has ended: never the live row without its history.
+ * Either part of the rollback can fail. A recorded-capture scope captured a
+ * live row before the unit opened, then flushed inside the unit: the unit's
+ * rollback removes the history rows the flush wrote and keeps the live row,
+ * and restoring the sealed scope fails (`doom`). Or the adapter refuses to
+ * send `ROLLBACK TO SAVEPOINT` after a batch delete applied its rows, so the
+ * rows stay deleted on the transaction (`refusingSavepointRollback`). Either
+ * way the unit raises `SavepointRecoveryFailure`. Every case below CATCHES
+ * that failure and carries on, and then reads what the database holds once
+ * the transaction has ended: never the live row without its history, and
+ * never part of the failed delete.
  */
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -24,14 +27,16 @@ import {
   batchPointReadVerdict,
   statementExecutionVerdict,
 } from "../../../src/backend/capabilities/resolve";
+import { deriveBackend } from "../../../src/backend/derive-backend";
 import { SavepointRecoveryFailure } from "../../../src/backend/session-savepoint";
 import type {
   AdapterBackend,
   EngineRevision,
+  TransactionBackend,
 } from "../../../src/backend/types";
 import { TransactionDoomedError } from "../../../src/errors";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
-import { sql } from "../../../src/query/sql-fragment";
+import { sql, type SqlFragment } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import {
   enterOperation,
@@ -267,6 +272,33 @@ async function refusalOf(
 
 const REFUSED = "TransactionDoomedError(recovery failure)";
 
+/** How a call ended: its doom refusal and that refusal's cause, or how else. */
+async function doomOutcomeOf(call: () => Promise<unknown>): Promise<string> {
+  try {
+    await call();
+    return "ran";
+  } catch (error) {
+    return doomRejectionOf(error);
+  }
+}
+
+/** A rejection as {@link doomOutcomeOf} reports it. */
+function doomRejectionOf(error: unknown): string {
+  if (!(error instanceof TransactionDoomedError)) {
+    return `rejected: ${String(error)}`;
+  }
+  return error.cause instanceof SavepointRecoveryFailure ?
+      "TransactionDoomedError(SavepointRecoveryFailure)"
+    : `TransactionDoomedError(${String(error.cause)})`;
+}
+
+const DOOMED_BY_RECOVERY = "TransactionDoomedError(SavepointRecoveryFailure)";
+
+/** The name of what a call rejected with, unwrapping nothing. */
+function rejectionName(error: unknown): string {
+  return error instanceof Error ? error.name : String(error);
+}
+
 /** An anchor no fence reads: the doomed transaction refuses the fence first. */
 const ANY_ANCHOR = "0" as unknown as EngineRevision;
 
@@ -290,6 +322,93 @@ const DRIVER_CONSTRUCTION_PROBE =
   /^(?:PRAGMA compile_options|SELECT sqlite_version\(\) AS version)$/;
 
 class CallerRollback extends Error {}
+
+/** A transaction context a hook retained, as the hook calls it. */
+type RetainedContext = Readonly<{
+  nodes: Readonly<{
+    DoomNote: Readonly<{ find: () => Promise<unknown> }>;
+  }>;
+}>;
+
+/** The SQL text of a statement TypeGraph hands a transaction backend. */
+function statementText(query: SqlFragment): string {
+  return query.chunks
+    .map((chunk) => (chunk.kind === "text" ? chunk.value : "?"))
+    .join("");
+}
+
+type RefusedRollback = Readonly<{
+  /** `root`, whose every transaction (owned or adopted) is faulted. */
+  backend: AdapterBackend<unknown>;
+  /**
+   * Arms the fault: the next batch node delete applies its rows and then
+   * fails, and the adapter rejects the `ROLLBACK TO SAVEPOINT` that follows
+   * before sending it.
+   */
+  arm: () => void;
+  /** Arms only the rollback fault: the next savepoint rollback is rejected. */
+  armRollback: () => void;
+  /** The rollback statements the adapter rejected. */
+  refused: () => readonly string[];
+}>;
+
+/**
+ * `root` with an adapter that refuses to send a savepoint rollback: the SQL
+ * recovery of the unit fails, not a capture restore, and the deleted rows
+ * stay deleted on the transaction.
+ */
+function refusingSavepointRollback(
+  root: AdapterBackend<unknown>,
+): RefusedRollback {
+  let deleteArmed = false;
+  let rollbackArmed = false;
+  const refused: string[] = [];
+  function decorate(raw: TransactionBackend): TransactionBackend {
+    const executeStatement = requireDefined(raw.executeStatement);
+    const hardDeleteNodesBatch = requireDefined(raw.hardDeleteNodesBatch);
+    return deriveBackend(raw, {
+      executeStatement: (query) => {
+        const text = statementText(query);
+        if (rollbackArmed && text.startsWith("ROLLBACK TO SAVEPOINT")) {
+          rollbackArmed = false;
+          refused.push(text);
+          return Promise.reject(
+            new Error("the adapter refused to send the savepoint rollback"),
+          );
+        }
+        return executeStatement(query);
+      },
+      hardDeleteNodesBatch: async (...args) => {
+        const result = await hardDeleteNodesBatch(...args);
+        if (deleteArmed) {
+          deleteArmed = false;
+          rollbackArmed = true;
+          throw new Error("injected failure after the batch delete applied");
+        }
+        return result;
+      },
+    });
+  }
+  return {
+    backend: deriveBackend(root, {
+      transaction: (fn, options) =>
+        root.transaction((raw) => fn(decorate(raw)), options),
+      transactionWithNative: (fn, options) =>
+        root.transactionWithNative(
+          (raw, native) => fn(decorate(raw), native),
+          options,
+        ),
+      adoptTransaction: (external) => decorate(root.adoptTransaction(external)),
+    }),
+    arm: () => {
+      deleteArmed = true;
+    },
+    armRollback: () => {
+      rollbackArmed = true;
+    },
+    refused: () => [...refused],
+  };
+}
 
 export function registerDoomedTransactionIntegrationTests(
   context: IntegrationTestContext,
@@ -574,6 +693,202 @@ export function registerDoomedTransactionIntegrationTests(
         },
         2,
       );
+    });
+
+    it.each(["transaction", "transactionWithReceipt"] as const)(
+      "rolls back store.%s() when the adapter refuses a batch delete's savepoint rollback and the callback catches the failure",
+      async (entry) => {
+        await withFixture(context, async ({ root, observe }) => {
+          const faulted = refusingSavepointRollback(root);
+          const [store] = await createAdapterStoreWithSchema(
+            doomGraph,
+            faulted.backend,
+          );
+          await store.nodes.DoomNote.bulkCreate([
+            { props: { body: "s1" }, id: "s1" },
+            { props: { body: "s2" }, id: "s2" },
+          ]);
+          let failure: string | undefined;
+          let laterRead: string | undefined;
+          let laterWrite: string | undefined;
+          const outcome = await store[entry](async (tx) => {
+            faulted.arm();
+            failure = await tx.nodes.DoomNote.bulkHardDelete([
+              asNodeId("s1"),
+              asNodeId("s2"),
+            ]).then(
+              () => "deleted",
+              (error: unknown) => rejectionName(error),
+            );
+            laterRead = await doomOutcomeOf(() => tx.nodes.DoomNote.count());
+            laterWrite = await doomOutcomeOf(() =>
+              tx.nodes.DoomNote.create({ body: "after" }, { id: "after" }),
+            );
+            return "returned normally";
+          }).then(
+            () => "committed",
+            (error: unknown) => doomRejectionOf(error),
+          );
+          expect({
+            failure,
+            refusedRollbacks: faulted.refused().length,
+            laterRead,
+            laterWrite,
+            outcome,
+            ...(await observe()),
+          }).toEqual({
+            failure: "SavepointRecoveryFailure",
+            refusedRollbacks: 1,
+            laterRead: DOOMED_BY_RECOVERY,
+            laterWrite: DOOMED_BY_RECOVERY,
+            outcome: DOOMED_BY_RECOVERY,
+            // Nothing of the failed delete committed.
+            live: ["s1", "s2"],
+            recorded: 0,
+          });
+        });
+      },
+    );
+
+    it("refuses every later call on a caller-owned transaction when the adapter refuses a batch delete's savepoint rollback and the caller catches the failure", async () => {
+      await withFixture(context, async ({ connection, root, observe }) => {
+        const faulted = refusingSavepointRollback(root);
+        const [store] = await createAdapterStoreWithSchema(
+          doomGraph,
+          faulted.backend,
+        );
+        await store.nodes.DoomNote.bulkCreate([
+          { props: { body: "s1" }, id: "s1" },
+          { props: { body: "s2" }, id: "s2" },
+        ]);
+        const outcome = faulted.backend.transactionWithNative(
+          async (_target, native) => {
+            const tx = store.withTransaction(native);
+            const second = store.withTransaction(native);
+            faulted.arm();
+            const failure = await tx.nodes.DoomNote.bulkHardDelete([
+              asNodeId("s1"),
+              asNodeId("s2"),
+            ]).then(
+              () => "deleted",
+              (error: unknown) => rejectionName(error),
+            );
+            connection.reset();
+            const refusals = {
+              failure,
+              refusedRollbacks: faulted.refused().length,
+              write: await doomOutcomeOf(() =>
+                tx.nodes.DoomNote.create({ body: "after" }, { id: "after" }),
+              ),
+              read: await doomOutcomeOf(() => tx.nodes.DoomNote.find()),
+              secondContextRead: await doomOutcomeOf(() =>
+                second.nodes.DoomNote.count(),
+              ),
+              statements: connection.statements().length,
+            };
+            // The owner of this transaction rolls it back.
+            throw Object.assign(new CallerRollback("roll back"), {
+              refusals,
+            });
+          },
+        );
+        const rolledBack = await outcome.then(
+          () => "committed",
+          (error: unknown) => error,
+        );
+        expect(rolledBack).toBeInstanceOf(CallerRollback);
+        expect(Reflect.get(requireDefined(rolledBack), "refusals")).toEqual({
+          failure: "SavepointRecoveryFailure",
+          refusedRollbacks: 1,
+          write: DOOMED_BY_RECOVERY,
+          read: DOOMED_BY_RECOVERY,
+          secondContextRead: DOOMED_BY_RECOVERY,
+          statements: 0,
+        });
+        expect(await observe()).toEqual({ live: ["s1", "s2"], recorded: 0 });
+      });
+    });
+
+    it("refuses a read an error hook starts while a unit's failed rollback is reported, before it issues a statement", async () => {
+      await withFixture(context, async ({ connection, root, observe }) => {
+        const faulted = refusingSavepointRollback(root);
+        let retained: RetainedContext | undefined;
+        let hookRead: Promise<string> | undefined;
+        let statementsAtHook = 0;
+        const [store] = await createAdapterStoreWithSchema(
+          doomGraph,
+          faulted.backend,
+          {
+            hooks: {
+              onError: () => {
+                if (retained === undefined) return;
+                const tx = retained;
+                retained = undefined;
+                statementsAtHook = connection.statements().length;
+                hookRead = doomOutcomeOf(() => tx.nodes.DoomNote.find());
+              },
+            },
+          },
+        );
+        const statements = statementExecutionVerdict(root);
+        if (!statements.supported) {
+          throw new Error(
+            "Every integration lane provides statement execution.",
+          );
+        }
+        let unit: string | undefined;
+        const outcome = await store
+          .transaction(async (tx) => {
+            const operation = enterTransactionOperation(tx);
+            unit = await runRecordedTransactionSavepoint(
+              operation,
+              operation.backend,
+              statements,
+              "test_hooked_unit",
+              async () => {
+                await tx.nodes.DoomNote.create(
+                  { body: "discarded" },
+                  { id: "discarded" },
+                );
+                // The create succeeded inside the unit, so its rollback reports
+                // it to `onError`; the hook reads through the context.
+                retained = tx;
+                faulted.armRollback();
+                return {
+                  action: "rollback",
+                  value: "rolled back",
+                  cause: new Error("refused"),
+                };
+              },
+            ).catch((error: unknown) => rejectionName(error));
+            return "returned normally";
+          })
+          .then(
+            () => "committed",
+            (error: unknown) => doomRejectionOf(error),
+          );
+        const read = await requireDefined(hookRead);
+        expect({
+          unit,
+          refusedRollbacks: faulted.refused().length,
+          read,
+          hookStatements: connection
+            .statements()
+            .slice(statementsAtHook)
+            .map((statement) => statement.text)
+            .filter((text) => /\bSELECT\b/i.test(text)).length,
+          outcome,
+          ...(await observe()),
+        }).toEqual({
+          unit: "SavepointRecoveryFailure",
+          refusedRollbacks: 1,
+          read: DOOMED_BY_RECOVERY,
+          hookStatements: 0,
+          outcome: DOOMED_BY_RECOVERY,
+          live: [],
+          recorded: 0,
+        });
+      });
     });
   });
 }

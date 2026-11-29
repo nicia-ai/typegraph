@@ -809,13 +809,15 @@ export function guardRecordedSessionLifetime(
  * Savepoints issued directly through an adopted backend remain outside the
  * capture contract because TypeGraph cannot observe their rollback boundary.
  *
- * A unit whose rollback leaves a capture scope it cannot restore (a scope that
- * flushed inside the unit over writes it captured before the unit opened)
- * fails with `SavepointRecoveryFailure` and dooms its native transaction
- * (`doomNativeTransaction`): the transaction holds live writes without their
- * history, so no later call may run on it and no commit TypeGraph owns may
- * commit it. A failure of the SQL rollback itself does not doom it here. A
- * unit on a doomed transaction is refused before its savepoint statement.
+ * A unit whose rollback fails raises `SavepointRecoveryFailure` and dooms its
+ * native transaction (`doomNativeTransaction`), whichever part failed: the
+ * SQL rollback or release (an adapter that rejects the statement leaves the
+ * unit's writes applied), or the restore of a capture scope (a scope that
+ * flushed inside the unit over writes it captured before the unit opened
+ * leaves live writes without their history). No later call may then run on
+ * the transaction and no commit TypeGraph owns may commit it. The doom is set
+ * before the unit's discarded operations are reported to their error hooks.
+ * A unit on a doomed transaction is refused before its savepoint statement.
  */
 export async function runRecordedTransactionSavepoint<T>(
   entry: OperationEntry,
@@ -836,9 +838,9 @@ export async function runRecordedTransactionSavepoint<T>(
     control,
     statementExecution,
   );
-  try {
-    return await withSavepointState(target, (restoreState) =>
-      runSessionSavepoint(
+  return withSavepointState(target, async (restoreState) => {
+    try {
+      return await runSessionSavepoint(
         {
           executeControl: (statement) =>
             executeStatement(
@@ -850,40 +852,21 @@ export async function runRecordedTransactionSavepoint<T>(
         savepoint,
         fn,
         restoreState,
-      ),
-    );
-  } catch (error) {
-    // A capture scope could not be restored over the rollback: live writes it
-    // captured before the unit survive while their history rows do not, so
-    // nothing TypeGraph wrote on this transaction may commit and no later
-    // call may run on it. The one trigger this release wires; a recovery
-    // failure of the SQL rollback itself keeps its existing behaviour.
-    if (
-      native !== undefined &&
-      error instanceof SavepointRecoveryFailure &&
-      isCaptureRestoreFailure(error.errors[1])
-    ) {
-      doomNativeTransaction(native, error);
+      );
+    } catch (error) {
+      // The unit's rollback failed: its SQL rollback (or the release after
+      // it) did not complete, or a capture scope could not be restored over
+      // it. Either way the transaction may hold writes of a unit reported as
+      // failed, so nothing TypeGraph wrote on it may commit and no later call
+      // may run on it. Doomed here, inside the savepoint state, so the
+      // discarded operations' error hooks `withSavepointState` notifies next
+      // already see a doomed transaction.
+      if (native !== undefined && error instanceof SavepointRecoveryFailure) {
+        doomNativeTransaction(native, error);
+      }
+      throw error;
     }
-    throw error;
-  }
-}
-
-/** Failures a capture scope raised restoring itself over a savepoint rollback. */
-const CAPTURE_RESTORE_FAILURES = new WeakSet<object>();
-
-function markCaptureRestoreFailure(error: unknown): void {
-  if (typeof error === "object" && error !== null) {
-    CAPTURE_RESTORE_FAILURES.add(error);
-  }
-}
-
-function isCaptureRestoreFailure(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    CAPTURE_RESTORE_FAILURES.has(error)
-  );
+  });
 }
 
 /**
@@ -1299,12 +1282,7 @@ export function createRecordedTransactionScope<
     const locks = new Map(graphLocks);
     return () => {
       if (!(flushed && joinedOpenSavepoint)) {
-        try {
-          session.restore(captured);
-        } catch (error) {
-          markCaptureRestoreFailure(error);
-          throw error;
-        }
+        session.restore(captured);
       }
       graphLocks.clear();
       for (const [graphId, lock] of locks) graphLocks.set(graphId, lock);

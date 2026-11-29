@@ -2475,11 +2475,20 @@ The error for a call on a transaction that is rolling back: nothing TypeGraph wr
 Its `cause` is the failure that doomed the transaction. It is exported from
 `@nicia-ai/typegraph/errors`.
 
-A transaction is doomed when a savepoint TypeGraph took for one of its own steps rolls back over state
-it cannot restore. In this release that is a recorded-capture scope that flushed inside the savepoint
-over writes it captured before the savepoint opened: the rollback removes the history rows the flush
-wrote and keeps the live rows, and the step fails with the recovery failure (`SavepointRecoveryFailure`).
-A scope that had captured nothing when the savepoint opened loses nothing, and its step recovers.
+A transaction is doomed when the rollback of a savepoint TypeGraph took for one of its own steps
+fails, and the step fails with the recovery failure (`SavepointRecoveryFailure`). Either part of the
+rollback can fail:
+
+- The SQL: the adapter rejects or fails `ROLLBACK TO SAVEPOINT` or the `RELEASE` after it, so the
+  step's writes may still be applied. On postgres-js, two such steps run concurrently on one
+  transaction overlap the driver's own savepoint scopes, and the first to end cannot recover.
+- TypeGraph's own state: a recorded-capture scope flushed inside the savepoint over writes it captured
+  before the savepoint opened, so the rollback removes the history rows the flush wrote and keeps the
+  live rows. A scope that had captured nothing when the savepoint opened loses nothing, and its step
+  recovers.
+
+The transaction is doomed before the step's discarded operations are reported to `onError`, so a hook
+that calls back into the transaction is refused like any later call.
 Nothing TypeGraph wrote on the transaction may then commit. Once a transaction is doomed:
 
 - Every later TypeGraph call on it, read or write, through any transaction context or adoption of the
@@ -2493,8 +2502,8 @@ Nothing TypeGraph wrote on the transaction may then commit. Once a transaction i
 - A transaction the caller owns (`withTransaction`, `withRecordedTransaction`,
   `withEvolvedTransaction`) cannot be rolled back by TypeGraph. `withRecordedTransaction` and
   `withEvolvedTransaction` reject with this error instead of flushing history, and every later call is
-  refused. **The owner must roll the transaction back.** Committing it can keep live rows without the
-  history that records them.
+  refused. **The owner must roll the transaction back.** Committing it can keep part of a failed write, or
+  live rows without the history that records them.
 
 Sessions of one native transaction share this state where the engine can prove they run on the same
 transaction. A caller-opened transaction on a connection-level handle that records no transaction
