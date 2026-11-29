@@ -5,8 +5,8 @@ import {
   UnsupportedBackendCapabilityError,
 } from "../../errors";
 import {
-  enterTargetOperation,
-  operationEntryBackend,
+  type EnteredRead,
+  enterTargetRead,
   type StatementBackend,
   type StoreTransactionBackend,
 } from "../../store/operation-scope";
@@ -995,8 +995,7 @@ export class ExecutableRelationQuery<
         validateQueryBindings(queries, bindings, expressions);
         return this.#fetchRows(
           this.#requireBackend(),
-          () => this.#enterExecution(),
-          true,
+          () => this.#enterConfiguredRead(),
           definition.ast,
           (row) => definition.decodeRow(row),
           bindings,
@@ -1017,8 +1016,7 @@ export class ExecutableRelationQuery<
     this.#assertExecutable();
     return this.#fetchRows(
       backend,
-      () => this.#enterExecution(),
-      true,
+      () => this.#enterConfiguredRead(),
       this.#materialize(),
       (row) => this.#definition.decodeRow(row),
     );
@@ -1050,8 +1048,7 @@ export class ExecutableRelationQuery<
     this.#assertExecutable();
     return this.#fetchRows(
       target,
-      () => operationEntryBackend(enterTargetOperation(target)),
-      false,
+      () => enterTargetRead(target),
       this.#materialize(),
       (row) => this.#definition.decodeRow(row),
     );
@@ -1300,6 +1297,19 @@ export class ExecutableRelationQuery<
    * The statement target of one execution (`enterQueryExecution`): call it
    * once per public terminal call, after the call's refusals.
    */
+  /**
+   * The read {@link #enterExecution} admits on the configured backend, with
+   * its release (`exitQueryExecution`).
+   */
+  #enterConfiguredRead(): EnteredRead {
+    return {
+      backend: this.#enterExecution(),
+      release: () => {
+        exitQueryExecution(this.#definition.config);
+      },
+    };
+  }
+
   #enterExecution(): GraphBackend {
     const backend = enterQueryExecution(this.#definition.config);
     if (backend === undefined)
@@ -1344,8 +1354,7 @@ export class ExecutableRelationQuery<
    */
   async #fetchRows<Decoded>(
     target: Pick<GraphBackend, "capabilities">,
-    enter: () => StatementBackend,
-    admitted: boolean,
+    enter: () => EnteredRead,
     relation: RelationAst,
     decode: (row: Record<string, unknown>) => Decoded,
     bindings?: Readonly<Record<string, unknown>>,
@@ -1356,20 +1365,19 @@ export class ExecutableRelationQuery<
       relationExpressions(relation),
     );
     if (bindings === undefined) this.#assertRelationBound(relation, metadata);
-    const backend = enter();
+    const entered = enter();
     try {
       const rows = await this.#fetchRowsOn(
-        backend,
+        entered.backend,
         relation,
         metadata,
         bindings,
       );
       return rows.map((row) => decode(row));
     } finally {
-      // With `admitted`, `enter` admitted the read on its session
-      // (`enterQueryExecution`): released once the read and its decoding have
-      // settled.
-      if (admitted) exitQueryExecution(this.#definition.config);
+      // `enter` admitted the read: released once the read and its decoding
+      // have settled.
+      entered.release();
     }
   }
 

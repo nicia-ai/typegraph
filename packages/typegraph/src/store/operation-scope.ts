@@ -824,6 +824,62 @@ export function enterTargetOperation(
 }
 
 /**
+ * A read call entered on its target: what its statements go through, and the
+ * release to call in a `finally` once the read, its row decoding included,
+ * has settled.
+ */
+export type EnteredRead = Readonly<{
+  backend: StatementBackend;
+  release: () => void;
+}>;
+
+/**
+ * Enters a read a public `executeOn` makes on the outside `target` it is
+ * handed as a read call of its own: entered through
+ * {@link enterTargetOperation} (refused, before any statement, on a doomed
+ * native transaction or while another root call's savepoint unit is open on
+ * it), and counted as running on the native transaction the target joins
+ * until its release ({@link countReadCall}). Sessions over one native
+ * transaction share its call state, so a unit another binding of that
+ * transaction tries to open while the read runs is refused
+ * (`"siblings-in-flight"`).
+ *
+ * The one entry of an `executeOn` read: the query, projection, relation,
+ * set-operation and edge batch-read terminals all enter here
+ * ({@link runTargetRead}), after their own refusals.
+ */
+export function enterTargetRead(
+  target: GraphBackend | StoreTransactionBackend,
+): EnteredRead {
+  const entry = enterTargetOperation(target);
+  countReadCall(entry);
+  const session = operationEntrySession(entry);
+  return {
+    backend: operationEntryBackend(entry),
+    release: () => {
+      if (session !== undefined) exitReadCall(session);
+    },
+  };
+}
+
+/**
+ * Runs `read` as the read call {@link enterTargetRead} enters on `target`,
+ * released once `read` has settled. `read` receives what its statements go
+ * through.
+ */
+export async function runTargetRead<T>(
+  target: GraphBackend | StoreTransactionBackend,
+  read: (backend: StatementBackend) => Promise<T>,
+): Promise<T> {
+  const entered = enterTargetRead(target);
+  try {
+    return await read(entered.backend);
+  } finally {
+    entered.release();
+  }
+}
+
+/**
  * THE one owner of the root-or-transaction decision for a value held as a
  * backend or an entry: only the pooled root has a `transaction` member.
  */

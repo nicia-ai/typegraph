@@ -14,8 +14,7 @@ import {
   ValidationError,
 } from "../../errors";
 import {
-  enterTargetOperation,
-  operationEntryBackend,
+  runTargetRead,
   type StatementBackend,
   type StoreTransactionBackend,
 } from "../../store/operation-scope";
@@ -861,8 +860,16 @@ export class ExecutableQuery<
         "Query contains param() references. Use .prepare().execute({...}) instead of .execute().",
       );
     }
-    const target = operationEntryBackend(enterTargetOperation(backend));
+    return runTargetRead(backend, (target) =>
+      this.#executeOnTarget(target, ast),
+    );
+  }
 
+  /** `executeOn`'s work on the statement target its read call entered. */
+  async #executeOnTarget(
+    target: StatementBackend,
+    ast: QueryAst,
+  ): Promise<readonly R[]> {
     const checked = getQueryBuilderInternalContext(
       this.#config,
     ).expectedSchemaVersion;

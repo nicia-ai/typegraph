@@ -34,13 +34,13 @@ import {
   enterCall,
   enterOperation,
   enterReadCall,
-  enterTargetOperation,
   type EntryScope,
   exitCall,
   exitReadCall,
   type Operation,
   type OperationEntry,
   operationEntryBackend,
+  runTargetRead,
   type StatementBackend,
   type StoreTransactionBackend,
 } from "../operation-scope";
@@ -809,23 +809,17 @@ export function createEdgeCollection<
       options?: QueryOptions,
     ): BatchableQuery<Edge<E>> {
       return {
-        executeOn: async (target: GraphBackend | StoreTransactionBackend) =>
-          findEdgesFrom(
-            from,
-            operationEntryBackend(enterTargetOperation(target)),
-            options,
+        executeOn: (target: GraphBackend | StoreTransactionBackend) =>
+          runTargetRead(target, (backend) =>
+            findEdgesFrom(from, backend, options),
           ),
       };
     },
 
     batchFindTo(to: NodeRef, options?: QueryOptions): BatchableQuery<Edge<E>> {
       return {
-        executeOn: async (target: GraphBackend | StoreTransactionBackend) =>
-          findEdgesTo(
-            to,
-            operationEntryBackend(enterTargetOperation(target)),
-            options,
-          ),
+        executeOn: (target: GraphBackend | StoreTransactionBackend) =>
+          runTargetRead(target, (backend) => findEdgesTo(to, backend, options)),
       };
     },
 
@@ -836,18 +830,19 @@ export function createEdgeCollection<
       temporal?: QueryOptions,
     ): BatchableQuery<Edge<E>> {
       return {
-        executeOn: async (target: GraphBackend | StoreTransactionBackend) => {
-          const result = await config.executeFindByEndpoints(
-            kind,
-            from.kind,
-            from.id,
-            to.kind,
-            to.id,
-            operationEntryBackend(enterTargetOperation(target)),
-            buildFindByEndpointsOptions(options, temporal),
-          );
-          return result === undefined ? [] : [narrowEdge<E>(result)];
-        },
+        executeOn: (target: GraphBackend | StoreTransactionBackend) =>
+          runTargetRead(target, async (backend) => {
+            const result = await config.executeFindByEndpoints(
+              kind,
+              from.kind,
+              from.id,
+              to.kind,
+              to.id,
+              backend,
+              buildFindByEndpointsOptions(options, temporal),
+            );
+            return result === undefined ? [] : [narrowEdge<E>(result)];
+          }),
       };
     },
 

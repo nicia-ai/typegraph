@@ -2,8 +2,8 @@ import { backendDerivationRoot } from "../../backend/derive-backend";
 import type { GraphBackend, TransactionBackend } from "../../backend/types";
 import { ConfigurationError } from "../../errors";
 import {
-  enterTargetOperation,
-  operationEntryBackend,
+  type EnteredRead,
+  enterTargetRead,
   type StatementBackend,
   type StoreTransactionBackend,
 } from "../../store/operation-scope";
@@ -187,7 +187,12 @@ export class ExecutableProjectionQuery<
 
   execute(): Promise<readonly Result[]> {
     this.#requireBackend();
-    return this.#executeOnStatementBackend(() => this.#enterExecution(), true);
+    return this.#executeOnStatementBackend(() => ({
+      backend: this.#enterExecution(),
+      release: () => {
+        exitQueryExecution(this.#config);
+      },
+    }));
   }
   /** Runs on an explicitly supplied target, including store.batch() transactions. */
   executeOn(
@@ -196,29 +201,25 @@ export class ExecutableProjectionQuery<
   executeOn(
     backend: GraphBackend | StoreTransactionBackend,
   ): Promise<readonly Result[]> {
-    return this.#executeOnStatementBackend(
-      () => operationEntryBackend(enterTargetOperation(backend)),
-      false,
-    );
+    return this.#executeOnStatementBackend(() => enterTargetRead(backend));
   }
   /**
-   * One row read: refuses an unbound query, then `enter` supplies its
-   * statement target, once; a read that refuses enters no operation. With
-   * `admitted`, `enter` admitted the read on its session
-   * (`enterQueryExecution`), and it is released once the read settles.
+   * One row read: refuses an unbound query, then `enter` admits the read and
+   * supplies its statement target, once; a read that refuses enters no
+   * operation. The read is released once it and its row decoding have
+   * settled.
    */
   async #executeOnStatementBackend(
-    enter: () => StatementBackend,
-    admitted: boolean,
+    enter: () => EnteredRead,
   ): Promise<readonly Result[]> {
     const ast = this.toAst();
     this.#assertBound(ast);
-    const backend = enter();
+    const entered = enter();
     try {
-      const rows = await this.#fetchRows(backend, ast);
+      const rows = await this.#fetchRows(entered.backend, ast);
       return rows.map((row) => this.#decodeRow(row));
     } finally {
-      if (admitted) exitQueryExecution(this.#config);
+      entered.release();
     }
   }
   async first(): Promise<Result | undefined> {

@@ -2433,7 +2433,9 @@ query terminals (`execute`, `first`, `count`, `paginate`, …), `describe()`, `v
 `batchOnce()`, `neighbors()`, `subgraph()`, the identity facade's reads, `assertUnchangedSince()` and
 the read members of `tx.backend`. A read the `read` builder of a `tx.batchOnce()` callback builds is one
 too when it is executed on its own. So are `provenance.holding(tx)` and `provenance.assertHolds(tx, …)`,
-from before the locks they take until their last support read. A read started while another call's unit
+from before the locks they take until their last support read, and a query's `executeOn(target)` (a
+projection's, a relation's, a set operation's, an aggregate's and an edge batch read's included), a call
+of the native transaction `target` runs on. A read started while another call's unit
 is open is refused before its first statement, and a read is running from its call until its promise
 settles, so a unit that tries to open beside it is refused. A read that runs several statements at once
 stays running until every one of them has settled, even when one fails (or a backend member throws

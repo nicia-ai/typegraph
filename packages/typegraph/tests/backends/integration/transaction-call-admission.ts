@@ -48,6 +48,7 @@ import type {
 } from "../../../src/backend/types";
 import { defineNodeIndex } from "../../../src/indexes";
 import { createRetractionCapability } from "../../../src/provenance";
+import { requireTransactionRuntime } from "../../../src/store/operation-scope";
 import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
 import type { MeasurableHistoryTransactionContext } from "../../../src/store/types";
 import { requireDefined } from "../../../src/utils/presence";
@@ -152,6 +153,19 @@ const L1_ID = asEdgeId<typeof AdLink>("l1");
 
 function items(tx: AdContext) {
   return tx.query().from("AdItem", "item");
+}
+
+/**
+ * The engine transaction `tx`'s session holds, as a caller hands it to a
+ * public `executeOn`: a target that joins the same native transaction as a
+ * session of its own, so its read is admitted on, and counted in, the call
+ * state every session of that transaction shares.
+ */
+function heldTransaction(tx: AdContext): TransactionBackend {
+  const runtime = requireTransactionRuntime(
+    tx as Parameters<typeof requireTransactionRuntime>[0],
+  ) as Readonly<{ backend: unknown }>;
+  return runtime.backend as TransactionBackend;
 }
 
 function selected(tx: AdContext) {
@@ -523,10 +537,7 @@ const QUERY_MEMBERS: Readonly<Record<string, Disposition>> = {
   exists: { read: (tx) => selected(tx).exists() },
   executeChecked: { read: (tx) => selected(tx).executeChecked(1) },
   checkSqlNamesBeforeExecution: { notACall: NO_STATEMENT },
-  executeOn: {
-    notACall:
-      "runs on the target it is handed, which joins as a session of its own",
-  },
+  executeOn: { read: (tx) => selected(tx).executeOn(heldTransaction(tx)) },
   oneStatementBatchProvenance: { notACall: NO_STATEMENT },
   toNodeCandidateSelection: { notACall: NO_STATEMENT },
   compileOneStatementBatchItem: { notACall: NO_STATEMENT },
@@ -578,6 +589,45 @@ const QUERY_TERMINALS: Readonly<Record<string, Disposition>> = {
         .asRelation()
         .map((row) => row.label)
         .execute(),
+  },
+  "projection.executeOn": {
+    read: (tx) =>
+      items(tx)
+        .project((fields) => ({ label: fields.item.label }))
+        .executeOn(heldTransaction(tx)),
+  },
+  "relation.executeOn": {
+    read: (tx) =>
+      items(tx)
+        .project((fields) => ({ label: fields.item.label }))
+        .asRelation()
+        .map((row) => row.label)
+        .executeOn(heldTransaction(tx)),
+  },
+  "union.executeOn": {
+    read: (tx) =>
+      selected(tx).union(selected(tx)).executeOn(heldTransaction(tx)),
+  },
+  "aggregate.executeOn": {
+    read: (tx) =>
+      items(tx)
+        .groupBy("item", "group")
+        .aggregate({ group: field("item", "group"), total: count("item") })
+        .executeOn(heldTransaction(tx)),
+  },
+  "edges.batchFindFrom.executeOn": {
+    read: (tx) =>
+      tx.edges.AdLink.batchFindFrom(S1).executeOn(heldTransaction(tx)),
+  },
+  "edges.batchFindTo.executeOn": {
+    read: (tx) =>
+      tx.edges.AdLink.batchFindTo(S2).executeOn(heldTransaction(tx)),
+  },
+  "edges.batchFindByEndpoints.executeOn": {
+    read: (tx) =>
+      tx.edges.AdLink.batchFindByEndpoints(S1, S2).executeOn(
+        heldTransaction(tx),
+      ),
   },
   "relation.prepared.execute": {
     read: (tx) =>
