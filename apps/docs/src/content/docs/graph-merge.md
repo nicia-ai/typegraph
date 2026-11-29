@@ -2073,7 +2073,8 @@ schema, or in another, is refused with a `BranchError` naming the schema. A per-
 schema ahead of it is fine.
 
 The ledger an allocation is recorded in is the one in the allocation's own
-schema: provisioning creates it there if needed and writes the row there. Every
+schema: provisioning creates it there if needed and writes the row there, once
+that schema passes the trust check described below. Every
 later ledger statement about an allocation made by this process (attesting a
 connection, closing an ephemeral store or a `makeBackend` backend, cleanup
 after a failed allocation) is qualified with that schema, so a `control`
@@ -2086,8 +2087,7 @@ A durable locator records that ledger's schema as well (locator version 2:
 abort, reopen, destroy and operations) uses the ledger the allocation was
 recorded in, whatever `control`'s `search_path` resolves by then. A locator
 is stored data, so the manager uses the schema it names only if it trusts
-it: a schema it allocated in itself, or a schema listed in its `ledgerSchemas`
-option. Without that option the list defaults to two schemas, read by one
+it: a schema listed in its `ledgerSchemas` option. Without that option the list defaults to two schemas, read by one
 statement on `control` that `createPostgresWorkingCopyManager` starts when it
 builds the manager: `control`'s current schema and the schema of the first
 ledger on its `search_path`, as that path stands at construction. A later
@@ -2104,9 +2104,23 @@ ledger a version 1 locator, or a recovery call without `ledgerSchema`,
 resolves through `control`'s path passes the same check, against the
 configured list or the default: a descriptor's version is stored data too, so
 a version 2 descriptor rewritten to version 1 cannot reach a ledger its
-schema would be refused for. A
-manager built afresh after `control`'s path stops resolving the
-allocation's schema therefore needs it in `ledgerSchemas`. So does a
+schema would be refused for.
+
+Provisioning addresses a ledger too: it adopts an existing ledger in the
+allocation schema (`control`'s current schema at the time) instead of
+creating one. So before it issues any ledger statement or claim, it checks
+that schema against the same trust set, and an allocation in a schema the
+manager does not trust is refused with `WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED`.
+Allocating in a schema never adds it to the set; trust comes only from
+`ledgerSchemas` or the default read at construction. Otherwise a ledger
+forged in a schema that becomes current later would be adopted, and its
+copied rows could then vouch for removal of a real allocation in a trusted
+schema past its undelivered evidence. A manager whose `control` current
+schema changes after construction must therefore list the new schema in
+`ledgerSchemas` to allocate there.
+
+A manager built afresh after `control`'s path stops resolving the
+allocation's schema also needs it in `ledgerSchemas`. So does a
 deployment whose ledgers live in more than one schema: list every schema that
 holds one of its ledgers, including `control`'s own when it is still used,
 because the list replaces the default rather than adding to it:

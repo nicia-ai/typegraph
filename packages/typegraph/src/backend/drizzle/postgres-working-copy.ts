@@ -376,9 +376,11 @@ export type PostgresWorkingCopyOptions<G extends GraphDef> = Readonly<{
    */
   operations?: PostgresWorkingCopyOperations<G>;
   /**
-   * The schemas whose working-copy ledgers this manager may read, write and
-   * remove allocations through when a durable locator, or the `ledgerSchema`
-   * option of `listUnsealedAllocations` or `abortAllocation`, names one. A
+   * The schemas whose working-copy ledgers this manager may create, read,
+   * write and remove allocations through: the schema a new allocation is
+   * provisioned in (`control`'s current schema at the time), and the one a
+   * durable locator, or the `ledgerSchema` option of
+   * `listUnsealedAllocations` or `abortAllocation`, names. A
    * locator is stored data, so the schema it names is a claim, not a fact:
    * without this check a ledger forged in any schema the manager can read
    * could attest a caller's origin and point removal at another allocation's
@@ -388,10 +390,16 @@ export type PostgresWorkingCopyOptions<G extends GraphDef> = Readonly<{
    * statement that `createPostgresWorkingCopyManager` starts when it builds
    * the manager: `control`'s current schema and the schema of the first
    * ledger on its `search_path` (the same schema, unless the current schema
-   * holds no ledger and a later one on the path does). A later change to `control`'s `search_path` does
-   * not change that set; build the manager again to re-read it. If the read
-   * fails, every call that needs the set fails with that error. Either way the
-   * manager also trusts every schema it allocated in itself during its life.
+   * holds no ledger and a later one on the path does). A later change to
+   * `control`'s `search_path` does not change that set; build the manager
+   * again to re-read it. If the read fails, every call that needs the set
+   * fails with that error. Allocating in a schema never adds it to the set:
+   * a manager whose `control` current schema changes after construction
+   * allocates in the new schema only once it is listed here.
+   *
+   * Provisioning adopts an existing ledger in the allocation schema, so it
+   * runs the same check first: an allocation whose schema is not trusted is
+   * refused before any ledger statement or claim.
    *
    * The check runs before the schema is named in any statement: an untrusted
    * schema is refused with a `ConfigurationError` whose `details.code` is
@@ -405,8 +413,9 @@ export type PostgresWorkingCopyOptions<G extends GraphDef> = Readonly<{
    * A deployment whose ledgers live in more than one schema, or whose
    * `control` path no longer resolves an allocation's schema (a manager
    * restarted with another `search_path`, or a schema dropped from it), lists
-   * every such schema here. The list replaces the default, so it must also
-   * name `control`'s own ledger schema when that is still used.
+   * every such schema here, as does a manager that allocates after
+   * `control`'s current schema changed. The list replaces the default, so it
+   * must also name `control`'s own ledger schema when that is still used.
    */
   ledgerSchemas?: readonly string[];
 }>;
@@ -1576,8 +1585,6 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
       "ledgerSchemas must be an array of non-empty schema names.",
     );
   }
-  // The schemas this manager allocated in: `control` chose each one itself.
-  const allocatedSchemas = new Set<string>();
   // The configured allowlist, or, without one, what `control` resolves now,
   // at construction: the read starts here and its outcome is kept for the
   // manager's life, so a later change to `control`'s `search_path` never
@@ -1594,7 +1601,9 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
 
   /**
    * The one ledger provenance predicate: whether a schema a locator, a
-   * recovery option or a ledger row names is one this manager trusts (see
+   * recovery option, a ledger row or a new allocation names is one this
+   * manager trusts: the configured list, or the construction-time default
+   * (see
    * `PostgresWorkingCopyOptions.ledgerSchemas`). It issues no statement of
    * its own, so a schema it refuses is never addressed by one.
    */
@@ -1602,16 +1611,11 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
     schema: string,
     role: "ledger" | "allocation",
   ): Promise<void> {
-    if (allocatedSchemas.has(schema)) return;
     const observed = await defaultTrust;
     if (!observed.success) throw observed.error;
     const trusted = observed.data;
     if (trusted.has(schema)) return;
-    throw untrustedLedgerSchemaError(
-      schema,
-      new Set([...trusted, ...allocatedSchemas]),
-      role,
-    );
+    throw untrustedLedgerSchemaError(schema, trusted, role);
   }
 
   /**
@@ -1924,6 +1928,14 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
     const evidenceTable = operationEvidenceTableName(physicalPrefix);
     // The allocation's ledger is the one in its own schema; every handle on
     // the allocation carries it and qualifies each later statement with it.
+    // Provisioning addresses the ledger in the allocation schema, so that
+    // schema must pass the same check every other ledger path does before
+    // any statement names it: an existing ledger there is adopted by the
+    // `CREATE TABLE IF NOT EXISTS` below, and a ledger the trust set does
+    // not vouch for must never be adopted. Allocating there does not make a
+    // schema trusted; only configuration or the construction-time default
+    // does.
+    await assertTrustedSchema(schema, "ledger");
     const ledger = ledgerIn(schema);
     await prepareLedger(ledger, "create");
     const ownershipToken = globalThis.crypto.randomUUID();
@@ -1993,7 +2005,6 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
       },
       { pinnedFirst: [allocationSearchPath(schema)] },
     );
-    allocatedSchemas.add(schema);
     return { ownershipToken, controlRole, ledger };
   }
 
