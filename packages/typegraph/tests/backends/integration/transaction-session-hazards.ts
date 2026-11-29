@@ -301,6 +301,21 @@ function settlementOf(
 }
 
 /** `callback`, opening `returned` the moment its promise settles. */
+/** Resolves once `gate` opens, or after `milliseconds`, whichever is first. */
+async function settledOrAfter(gate: Gate, milliseconds: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      gate.opened,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, milliseconds);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function openingOnReturn<TArgument, TResult>(
   returned: Gate,
   callback: (argument: TArgument) => Promise<TResult>,
@@ -854,6 +869,109 @@ export function registerTransactionSessionHazardTests(
             {
               label: "hazard 2c",
               on: { driver: ["postgres-js"] },
+              today: {
+                transaction: { status: "fulfilled", receiptTotal: 0 },
+                late: "rejected",
+                items: ["s3"],
+                claims: { s1: 0, s2: 0 },
+                unhandled: [],
+              },
+            },
+          ],
+        );
+      });
+
+      it("waits for a bulkHardDelete still running when the callback returns from a caught fan-out rejection", async () => {
+        // The callback runs the delete beside work of its own (no TypeGraph
+        // call, so nothing refuses the fan-out), catches the first rejection
+        // and returns while the delete holds its savepoint. The delete
+        // resumes once the transaction has settled, and its next statement
+        // fails: its rollback needs the savepoint the transaction's end
+        // released. A transaction that waits for the delete never settles
+        // first, so the delete resumes after a bound instead.
+        const graph = buildGraph();
+        const rowsDeleted = createGate();
+        const transactionSettled = createGate();
+        const resumedFailure = new Error(
+          "the resumed delete's statement fails",
+        );
+        const gated = gatedBackend(context.getBackend(), {
+          after: {
+            hardDeleteNodesBatch: async () => {
+              rowsDeleted.open();
+              await settledOrAfter(transactionSettled, 2000);
+              throw resumedFailure;
+            },
+          },
+        });
+        const [store] = await createStoreWithSchema(graph, gated.backend);
+        await store.nodes.HzItem.bulkCreate([
+          { props: { label: "s1" }, id: "s1" },
+          { props: { label: "s2" }, id: "s2" },
+          { props: { label: "s3" }, id: "s3" },
+        ]);
+        let late: Promise<Status> = Promise.resolve("fulfilled");
+        let transaction: TransactionSettlement | undefined;
+        const unhandled = await unhandledRejectionsDuring(async () => {
+          transaction = await settlementOf(
+            store.transactionWithReceipt(async (tx) => {
+              const deleting = tx.nodes.HzItem.bulkHardDelete([
+                asNodeId("s1"),
+                asNodeId("s2"),
+              ]);
+              late = statusOf(deleting);
+              try {
+                await Promise.all([
+                  deleting,
+                  rowsDeleted.opened.then(() => {
+                    throw new Error("a sibling rejects");
+                  }),
+                ]);
+              } catch {
+                // Caught: the callback returns normally.
+              }
+            }),
+          ).finally(() => {
+            transactionSettled.open();
+          });
+          await late;
+        });
+        const untouched = {
+          late: "rejected",
+          items: ["s1", "s2", "s3"],
+          claims: { s1: 1, s2: 1 },
+          unhandled: [],
+        } as const;
+        expectOnLane(
+          context,
+          acceptedOr(
+            {
+              transaction,
+              late: await late,
+              items: await ids(() => store.nodes.HzItem.find()),
+              claims: await liveClaims(context.getBackend(), graph.id, [
+                "s1",
+                "s2",
+              ]),
+              unhandled,
+            },
+            [
+              {
+                transaction: { status: "fulfilled", receiptTotal: 0 },
+                ...untouched,
+              },
+              { transaction: { status: "rejected" }, ...untouched },
+            ],
+          ),
+          ACCEPTED,
+          [
+            {
+              // The session-lifecycle slice: a call still in flight when its
+              // callback returns is not yet waited for, so the transaction
+              // commits the delete's rows without their count, and the
+              // delete's own failure cannot roll them back.
+              label: "hazard 2c",
+              on: ON_EVERY_DRIVER,
               today: {
                 transaction: { status: "fulfilled", receiptTotal: 0 },
                 late: "rejected",

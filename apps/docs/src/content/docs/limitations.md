@@ -802,6 +802,13 @@ a `bulkHardDelete` or adopted merge apply on the same context holds its savepoin
 savepoint and is rolled back with the unit although it reported success. Await every call that takes a
 unit before issuing statements through `tx.sql`.
 
+Nor does the transaction yet wait for a call still in flight when its callback returns. A callback that
+starts a `bulkHardDelete` beside work of its own under `Promise.all`, catches the first rejection and
+returns lets the transaction commit while the delete holds its savepoint: the receipt counts none of the
+delete's rows, and when the delete resumes and fails, its savepoint is already gone, so its rollback
+cannot restore the rows it deleted. Await every call a callback starts before the callback returns,
+including after a sibling rejects (`Promise.allSettled` waits for all of them).
+
 ## Graph Analytics Limits
 
 TypeGraph ships focused algorithms on `store.algorithms.*` — shortest path

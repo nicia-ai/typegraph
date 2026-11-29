@@ -2423,10 +2423,10 @@ from before the locks they take until their last support read. A read started wh
 is open is refused before its first statement, and a read is running from its call until its promise
 settles, so a unit that tries to open beside it is refused. A read that runs several statements at once
 stays running until every one of them has settled, even when one fails (or a backend member throws
-instead of returning a rejected promise), and then rejects with that statement's own failure. Code a read runs on its rows (a query's `select()` selector, a relation's
-`map()` mapper) runs inside the read's call, so a unit it tries to open is refused. A refused read rejects
-its promise; no member that returns a promise throws its
-refusal synchronously.
+instead of returning a rejected promise), and then rejects with that statement's own failure. Code a read
+runs on its rows (a query's `select()` selector, a relation's `map()` mapper) runs inside the read's
+call, so a unit it tries to open is refused. A refused read rejects its promise; no member that returns a
+promise throws its refusal synchronously.
 
 A stream is a call page by page: each page it fetches is its own call, running only while that page's
 statement does. A unit may therefore open between two pages, and the stream's next page is then refused
@@ -2464,6 +2464,13 @@ open nor counted as running. An insert issued through `tx.sql` while a `bulkHard
 apply on the same context holds its savepoint runs inside that savepoint, reports success, and is rolled
 back with the unit. Await every call that takes a unit before issuing statements through `tx.sql`, and do
 not issue them from a hook while such a call is running.
+
+The refusal also does not wait for a call still in flight when the callback returns. A callback that
+catches the first rejection of a `Promise.all` and returns while a `bulkHardDelete` in it is still
+running lets the transaction commit beside the delete: the receipt does not count its rows, and a failure
+after the commit cannot roll them back. Await every call the callback started before returning, for
+example with `Promise.allSettled`; see
+[Limitations](/limitations#overlapping-calls-inside-one-transaction).
 
 The refusal covers calls on one transaction context. Two contexts over one native transaction (for
 example a history Store and a plain Store adopting the same `sql` transaction) are not checked against
