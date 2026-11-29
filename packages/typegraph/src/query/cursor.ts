@@ -449,7 +449,7 @@ export function validateCursorColumns(
  * What a dialect's text can hold (`DialectCapabilities.textAdmitsNul`): the
  * text a cursor carries is bound only when the database can hold it.
  */
-export type CursorTextBinding = Readonly<{ textAdmitsNul: boolean }>;
+type CursorTextBinding = Readonly<{ textAdmitsNul: boolean }>;
 
 /**
  * What a dialect can hold of a cursor's field keys: its text
