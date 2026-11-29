@@ -6,6 +6,7 @@ type TypeGraphGlobalSymbolName =
   | "internal-deferred-native-handle-v1"
   | "native-transaction-release-v1"
   | "serialized-stream-leases-v1"
+  | "backend-resource-audits-v1"
   | "external-recorded-read-source-v1"
   | "sql-schema-v1"
   | "compare-and-set-absent-v1"

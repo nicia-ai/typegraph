@@ -399,13 +399,15 @@ export function registerCrossCopyInterchangeIntegrationTests(
   /**
    * A wrapped snapshot export of a Store this copy built, taken through
    * `exporter`'s `exportGraphStream`, streamed into a Store `targetCopy`
-   * built over its own wrapper of the same serialized connection: the
+   * built over a wrapper of the same serialized connection that
+   * `wrapperCopy`'s factory built (by default `targetCopy`'s own): the
    * stream-source mark cannot see through the wrapper, so only the
    * connection's stream lease stands between the two.
    */
   async function streamWrappedIntoOwnStoreOfCopy(
     exporter: "this" | "other",
     targetCopy: "this" | "other",
+    wrapperCopy: "this" | "other" = targetCopy,
   ): Promise<
     Readonly<{ outcome: unknown; chunkTransaction: boolean; tasks: number }>
   > {
@@ -427,9 +429,9 @@ export function registerCrossCopyInterchangeIntegrationTests(
         : undefined;
       const copy = targetCopy === "other" ? requireDefined(other) : thisCopy;
       const exporting = exporter === "other" ? requireDefined(other) : thisCopy;
-      // Built right after the copy loads, through that copy's own factory.
+      // Built right after the copy loads, through the named copy's factory.
       const wrapper =
-        targetCopy === "other" ?
+        wrapperCopy === "other" ?
           await serialized.createWrapperOfLoadedCopy()
         : await serialized.createWrapper();
       const checkoutState = { attempted: false };
@@ -516,6 +518,25 @@ export function registerCrossCopyInterchangeIntegrationTests(
     it("a wrapped snapshot export streamed into another copy's own Store on one serialized connection is refused for the held connection before its first chunk transaction", async () => {
       const own = await streamWrappedIntoOwnStoreOfCopy("this", "this");
       const crossCopy = await streamWrappedIntoOwnStoreOfCopy("this", "other");
+      expect({ own, crossCopy }).toEqual({
+        own: {
+          outcome: "INTERCHANGE_SHARED_SERIALIZED_BACKEND_SNAPSHOT",
+          chunkTransaction: false,
+          tasks: 1,
+        },
+        crossCopy: own,
+      });
+    });
+
+    it("a wrapped snapshot export streamed into another copy's Store over a backend this copy built is refused for the held connection before its first chunk transaction", async () => {
+      // The other copy reads the connection a backend runs on from the same
+      // process-wide audit, so it finds the lease the export holds.
+      const own = await streamWrappedIntoOwnStoreOfCopy("this", "this");
+      const crossCopy = await streamWrappedIntoOwnStoreOfCopy(
+        "this",
+        "other",
+        "this",
+      );
       expect({ own, crossCopy }).toEqual({
         own: {
           outcome: "INTERCHANGE_SHARED_SERIALIZED_BACKEND_SNAPSHOT",

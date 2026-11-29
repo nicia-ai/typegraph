@@ -258,7 +258,38 @@ export type SerializedResourceDeclaration =
   | Readonly<{ mode: "shared"; resource: object }>
   | Readonly<{ mode: "independent" }>;
 
-const BACKEND_RESOURCE_AUDITS = new WeakMap<object, BackendResourceAudit>();
+/**
+ * The verdict recorded for each backend. ONE registry for the process, under
+ * a global symbol, like the stream leases below: a copy of TypeGraph handed a
+ * backend another copy's factory built reads the verdict that factory
+ * recorded, so it resolves the same connection and the same lease key. A
+ * registry per copy left such a backend unaudited in the other copy, which
+ * then claimed no lease and reached the driver with a nested `BEGIN` while the
+ * first copy's snapshot held the connection.
+ */
+const BACKEND_RESOURCE_AUDIT_REGISTRY: unique symbol = typeGraphGlobalSymbol(
+  "backend-resource-audits-v1",
+);
+const globalWithBackendResourceAudits = globalThis as typeof globalThis &
+  Readonly<{
+    [BACKEND_RESOURCE_AUDIT_REGISTRY]?: WeakMap<object, BackendResourceAudit>;
+  }>;
+const BACKEND_RESOURCE_AUDITS =
+  globalWithBackendResourceAudits[BACKEND_RESOURCE_AUDIT_REGISTRY] ??
+  (() => {
+    const registry = new WeakMap<object, BackendResourceAudit>();
+    Object.defineProperty(
+      globalWithBackendResourceAudits,
+      BACKEND_RESOURCE_AUDIT_REGISTRY,
+      {
+        configurable: false,
+        enumerable: false,
+        value: registry,
+        writable: false,
+      },
+    );
+    return registry;
+  })();
 
 /**
  * The kinds of long-lived interchange stream that hold a serialized connection

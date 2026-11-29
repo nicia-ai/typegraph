@@ -910,10 +910,12 @@ A Store built by one copy can be handed to functions from the other.
   history Store, for example). Seeding a working copy from another copy's
   Store takes the same path.
 - The stream lease on a serialized connection (one SQLite or PGlite
-  connection, or a single-connection pool) is one registry for the whole
-  process. When each copy builds its own backend and Store over the same
-  driver client, a snapshot export one copy holds on that connection refuses
-  the other copy's streaming import on it with the same
+  connection, or a single-connection pool), and the record of which
+  connection a backend runs on, are one registry each for the whole process.
+  When each copy builds a Store over the same driver client, through its own
+  backend or one the other copy built, a snapshot export one copy holds on
+  that connection refuses the other copy's streaming import on it with the
+  same
   `INTERCHANGE_SHARED_SERIALIZED_BACKEND_SNAPSHOT` `ConfigurationError` one
   copy raises, before the import opens a chunk transaction.
 
