@@ -1483,7 +1483,11 @@ export function registerTransactionCallAdmissionTests(
     it("releases a read whose statement handle fails to build, so a unit can open once it has rejected", async () => {
       // The transaction handle's `executeRaw` getter fails while armed, so a
       // hook-observed read that decorates the handle as it is entered (the
-      // decoration reads `executeRaw` once) fails there.
+      // decoration reads `executeRaw` once) fails there. A collection's
+      // filtered read compiles a query built over the context's
+      // doomed-transaction guard, a different object from the handle its
+      // operation holds, so it decorates that handle at admission rather
+      // than reusing a decoration built earlier.
       const failure = new Error("the handle's executeRaw getter fails");
       let armed = false;
       function failingHandle(raw: TransactionBackend): TransactionBackend {
@@ -1514,24 +1518,33 @@ export function registerTransactionCallAdmissionTests(
         { props: { label: "s1", group: "g" }, id: "s1" },
         { props: { label: "s2", group: "g" }, id: "s2" },
       ]);
-      const unit = await store.transaction(async (tx) => {
+      const observed = await store.transaction(async (tx) => {
         armed = true;
+        let read: Refusal;
         try {
-          await refusalOf(
+          read = await refusalOf(
             started(() =>
-              items(loose(tx))
-                .select((select) => select.item.id)
-                .execute(),
+              tx.nodes.AdItem.find({
+                where: (item) => item.group.eq("g"),
+              }),
             ),
           );
         } finally {
           armed = false;
         }
-        return refusalOf(
-          tx.nodes.AdItem.bulkHardDelete([asNodeId<typeof AdItem>("s2")]),
-        );
+        return {
+          read,
+          unit: await refusalOf(
+            tx.nodes.AdItem.bulkHardDelete([asNodeId<typeof AdItem>("s2")]),
+          ),
+        };
       });
-      expect(unit).toEqual({ fulfilled: true });
+      // The read failed where its handle was decorated, at admission: the
+      // case reached the path it guards. A unit then opens beside nothing.
+      expect(observed).toEqual({
+        read: String(failure),
+        unit: { fulfilled: true },
+      });
     });
 
     it("holds provenance's reads in a caller's transaction in flight across their fences and every support read", async () => {
