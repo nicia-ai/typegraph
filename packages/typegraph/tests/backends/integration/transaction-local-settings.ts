@@ -932,12 +932,6 @@ export function registerTransactionLocalSettingIntegrationTests(
                 caller,
                 sql`SELECT set_config('lock_timeout', '0', true)`,
               );
-              // An allocation is claimed in the ledger of `control`'s current
-              // schema, so the claim's ledger is the one the holder locks.
-              await run(
-                caller,
-                sql`SELECT set_config('search_path', ${ledgerSchema}, true)`,
-              );
               const source = await seededStore(
                 overCaller({ vector: false }),
                 graph,
@@ -952,6 +946,13 @@ export function registerTransactionLocalSettingIntegrationTests(
                 ledgerSchema,
                 origin: await unheldOrigin(source),
               };
+              // An allocation is claimed in the ledger of `control`'s current
+              // schema, so the claim's ledger is the one the holder locks. The
+              // store above needs the suite's schema, so this follows it.
+              await run(
+                caller,
+                sql`SELECT set_config('search_path', ${ledgerSchema}, true)`,
+              );
               const before = await readSettings(caller);
               const outcomes: Partial<Record<BoundedLedgerCall, unknown>> = {};
               for (const call of BOUNDED_LEDGER_CALLS) {
