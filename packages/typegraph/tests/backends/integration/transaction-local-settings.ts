@@ -170,15 +170,18 @@ async function seededStore(backend: GraphBackend, graph: SettingGraph) {
 }
 
 /**
- * The three ledger calls that prepare the ledger and then issue the ledger
- * statement the preparation is for, each against an allocation the ledger
- * does not hold, so each issues exactly that one statement: the inventory
- * read, the seal's update and the reopen's row read.
+ * The ledger calls that prepare the ledger and then issue the ledger
+ * statement the preparation is for. The first three run against an
+ * allocation the ledger does not hold, so each issues exactly that one
+ * statement: the inventory read, the seal's update and the reopen's row
+ * read. The claim is `makeBackend`'s allocation claim (the ledger INSERT),
+ * whose copy is closed once it is made.
  */
 const BOUNDED_LEDGER_CALLS = [
   "listUnsealedAllocations",
   "seal",
   "reopen",
+  "claim",
 ] as const;
 
 type BoundedLedgerCall = (typeof BOUNDED_LEDGER_CALLS)[number];
@@ -196,6 +199,9 @@ const LEDGER_STATEMENT_OF: Readonly<
   reopen: (statement) =>
     statement.sql.includes("typegraph_working_copy_allocations") &&
     statement.sql.includes("control_role"),
+  claim: (statement) =>
+    statement.sql.startsWith("INSERT INTO") &&
+    statement.sql.includes("typegraph_working_copy_allocations"),
 };
 
 /**
@@ -229,6 +235,11 @@ async function issueLedgerCall(
         manager.durable.reopen(target.graph, locator, manager.durable.version),
       );
     }
+    case "claim": {
+      return failureOf(
+        manager.makeBackend().then((working) => working.close()),
+      );
+    }
   }
 }
 
@@ -250,34 +261,41 @@ async function unheldOrigin(
 
 /**
  * Where the ledger statement `isLedgerStatement` recognizes ran relative to
- * the cleanup bound's unit: the statement that sets the bound reading the
- * caller's prior value, and the statement that restores that value.
+ * the cleanup bound's units: each unit runs from the statement that sets the
+ * bound reading the caller's prior value to the statement that restores that
+ * value. A call can run several units (allocation prepares the ledger in one
+ * and claims it in the next), so the statement is inside the bound only when
+ * the last apply before it has not been restored by then and a restore
+ * follows it.
  */
 function placementInBound(
   statements: readonly RecordedStatement[],
   isLedgerStatement: (statement: RecordedStatement) => boolean,
 ): string {
+  const isApply = (statement: RecordedStatement): boolean =>
+    statement.sql.includes("current_setting") &&
+    statement.params.includes("lock_timeout") &&
+    statement.params.includes("5000ms");
+  const isRestore = (statement: RecordedStatement): boolean =>
+    !statement.sql.includes("current_setting") &&
+    statement.sql.includes("set_config") &&
+    statement.params.includes("lock_timeout") &&
+    statement.params.includes(CALLER_LOCK_TIMEOUT);
   const ledger = statements.findIndex((statement) =>
     isLedgerStatement(statement),
   );
-  const apply = statements.findIndex(
-    (statement) =>
-      statement.sql.includes("current_setting") &&
-      statement.params.includes("lock_timeout") &&
-      statement.params.includes("5000ms"),
-  );
-  const restore = statements.findIndex(
-    (statement, index) =>
-      index > apply &&
-      statement.sql.includes("set_config") &&
-      statement.params.includes("lock_timeout") &&
-      statement.params.includes(CALLER_LOCK_TIMEOUT),
-  );
   if (ledger === -1) return "no ledger statement";
-  if (apply === -1 || restore === -1) return "no bounded unit";
-  if (ledger < apply) return "before the bound";
-  if (ledger > restore) return "after the bound";
-  return "inside the bound";
+  const before = statements.slice(0, ledger);
+  const apply = before.findLastIndex((statement) => isApply(statement));
+  if (apply === -1) return "before the bound";
+  const restoredSince = before
+    .slice(apply)
+    .some((statement) => isRestore(statement));
+  if (restoredSince) return "after the bound";
+  const restored = statements
+    .slice(ledger)
+    .some((statement) => isRestore(statement));
+  return restored ? "inside the bound" : "no restore after it";
 }
 
 /** The PostgreSQL SQLSTATE an error carries, through its causes. */
@@ -801,7 +819,7 @@ export function registerTransactionLocalSettingIntegrationTests(
         expect(observed.remaining).toBe(0);
       });
 
-      it("runs the ledger statement of listUnsealedAllocations, seal and reopen inside the cleanup bound", async (ctx) => {
+      it("runs the ledger statement of listUnsealedAllocations, seal, reopen and an allocation claim inside the cleanup bound", async (ctx) => {
         const root = requirePostgres(context, ctx);
         const observed = await inCallerTransaction(
           root,
@@ -849,11 +867,13 @@ export function registerTransactionLocalSettingIntegrationTests(
           listUnsealedAllocations: false,
           seal: true,
           reopen: true,
+          claim: false,
         });
         expect(observed.placements).toEqual({
           listUnsealedAllocations: "inside the bound",
           seal: "inside the bound",
           reopen: "inside the bound",
+          claim: "inside the bound",
         });
         expect(observed.after).toEqual(observed.before);
       });
@@ -861,7 +881,10 @@ export function registerTransactionLocalSettingIntegrationTests(
       // Two sessions: one holds the ledger in ACCESS EXCLUSIVE mode, and the
       // caller, whose own lock_timeout is 0 (wait forever), calls through it.
       // Each call's ledger statement must give up at the manager's bound with
-      // the database's lock timeout, and leave the caller's 0 in place.
+      // the database's lock timeout, and leave the caller's 0 in place. The
+      // ledger preparation before each takes no lock on the ledger table, so
+      // the statement that waits is the call's own ledger statement: for an
+      // allocation, its claim.
       it("bounds a ledger statement waiting on another session's lock, on a caller transaction that would wait forever", async (ctx) => {
         const root = requirePostgres(context, ctx);
         if (!context.serverLaneConcurrency) {
@@ -909,6 +932,12 @@ export function registerTransactionLocalSettingIntegrationTests(
                 caller,
                 sql`SELECT set_config('lock_timeout', '0', true)`,
               );
+              // An allocation is claimed in the ledger of `control`'s current
+              // schema, so the claim's ledger is the one the holder locks.
+              await run(
+                caller,
+                sql`SELECT set_config('search_path', ${ledgerSchema}, true)`,
+              );
               const source = await seededStore(
                 overCaller({ vector: false }),
                 graph,
@@ -954,6 +983,7 @@ export function registerTransactionLocalSettingIntegrationTests(
             listUnsealedAllocations: { sqlState: "55P03" },
             seal: { sqlState: "55P03" },
             reopen: { sqlState: "55P03" },
+            claim: { sqlState: "55P03" },
           });
           expect(observed.after).toEqual(observed.before);
         } finally {

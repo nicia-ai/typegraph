@@ -65,6 +65,7 @@ import type { StoreOptions, WorkingCopyOptions } from "../../store/types";
 import { sha256Hex } from "../../utils/hash";
 import { err, ok, type Result } from "../../utils/result";
 import { deriveBackend } from "../derive-backend";
+import type { TransactionLocalSetting } from "../transaction-local-settings";
 import type { VectorIndexType, VectorMetric } from "../types";
 import type {
   GraphBackend,
@@ -357,15 +358,15 @@ export type PostgresWorkingCopyOptions<G extends GraphDef> = Readonly<{
   /**
    * Bounds every lock wait of the ledger statements a manager call issues on
    * `control`: preparing the ledger, the inventory read, seal, reopen's row
-   * read, and destroy or abort, including the wait
+   * read, an allocation's claim and the provisioning DDL that follows it,
+   * and destroy or abort, including the wait
    * behind an in-flight `operate` or `markDelivered` on the same allocation.
    * It holds whatever `lock_timeout` `control`'s session carries, 0 (wait
    * forever) included, and a `control` built over a caller's transaction gets
    * its own value back when the call returns. A statement that outwaits it
    * fails with the database's lock timeout, having committed nothing; retry
    * it once the holder settles. The ledger read of a `durable.operations`
-   * member and an allocation's claim are not bounded by it. Defaults to
-   * 5000 ms.
+   * member is not bounded by it. Defaults to 5000 ms.
    */
   cleanupLockTimeoutMs?: number;
   /**
@@ -1675,25 +1676,33 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
    * `run` issues waits at most that long for a lock, and ends the bound with
    * the unit (see {@link withUnitSettings}): on a caller's transaction the
    * caller's own `lock_timeout` is back when this returns, whether `run`
-   * succeeded or failed. Every `control` statement that reads, seals or
-   * removes a ledger row, and every ledger DDL, runs inside it. Two do not:
-   * the `durable.operations` members' row read (see {@link readSealedRow})
-   * and the allocation claim in {@link provisionAllocation}, whose unit fixes
-   * only the search path. A ledger statement issued on `control` outside it
-   * waits under whatever `lock_timeout` the caller's transaction carries, by
-   * default forever.
+   * succeeded or failed. Every `control` statement that reads, claims, seals
+   * or removes a ledger row, and every ledger DDL, runs inside it, except the
+   * `durable.operations` members' row read (see {@link readSealedRow}); a
+   * ledger statement issued on `control` outside it waits under whatever
+   * `lock_timeout` the caller's transaction carries, by default forever.
+   *
+   * `pinnedFirst` are settings the unit needs besides the bound, applied
+   * through the same scope before it and restored with it: provisioning's
+   * search-path pin, which so stays the unit's first statement.
    */
   function withLedgerBound<T>(
     run: (transaction: TransactionBackend) => Promise<T>,
-    transactionOptions?: TransactionOptions,
+    options: Readonly<{
+      transactionOptions?: TransactionOptions;
+      pinnedFirst?: readonly TransactionLocalSetting[];
+    }> = {},
   ): Promise<T> {
     return control.transaction(
       (transaction) =>
         withUnitSettings(transaction, async (settings) => {
+          for (const setting of options.pinnedFirst ?? []) {
+            await settings.set(setting);
+          }
           await settings.set(cleanupLockTimeout(cleanupLockTimeoutMs));
           return run(transaction);
         }),
-      transactionOptions,
+      options.transactionOptions,
     );
   }
 
@@ -1774,98 +1783,98 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
     }
     await withLedgerBound(
       async (transaction) => {
-          // Waits behind an in-flight operate or delivery mark on this allocation,
-          // bounded by the lock timeout above, and refuses a session that is not
-          // READ COMMITTED before any fence read can rely on it. Everything below
-          // reads after that wait, so it sees the holder's commit.
-          await lockAllocation(transaction, allocationId);
-          const found = await rows<AllocationRow>(
+        // Waits behind an in-flight operate or delivery mark on this allocation,
+        // bounded by the lock timeout above, and refuses a session that is not
+        // READ COMMITTED before any fence read can rely on it. Everything below
+        // reads after that wait, so it sees the holder's commit.
+        await lockAllocation(transaction, allocationId);
+        const found = await rows<AllocationRow>(
+          transaction,
+          sql`SELECT ${ALLOCATION_COLUMNS} FROM ${ledger.name} AS l WHERE allocation_id = ${allocationId} FOR UPDATE`,
+        );
+        const row = found[0];
+        if (row === undefined) throw missingAllocationError(allocationId);
+        if (expectedOrigin === undefined && row.state === "sealed") {
+          throw new BranchError(
+            "A sealed working copy requires its attested origin for destroy.",
+          );
+        }
+        if (expectedOrigin !== undefined) {
+          assertSealedOrigin(
+            row,
+            expectedOrigin,
+            "Working-copy destroy origin does not match the sealed allocation.",
+          );
+        }
+        const names = await allocationNames(allocationId);
+        const physicalPrefix = assertAllocationPrefix(row, names);
+        assertVectorManifestOwned(
+          parseVectorManifest(row.vector_slots),
+          createPgvectorStrategyForAllocation(physicalPrefix),
+        );
+        const schema = await rowSchema(ledger, row);
+        const plan = planAllocationRemoval(
+          allocationId,
+          schema,
+          await discoverAllocationRelations(transaction, physicalPrefix),
+        );
+        if (plan.action === "refuse") {
+          throw new BranchError(plan.message, {
+            details: {
+              allocationId,
+              schema,
+              foundIn: plan.foundIn,
+              schemas: plan.schemas,
+            },
+            suggestion: plan.suggestion,
+          });
+        }
+        // The allocation lock taken above serializes this fence with every
+        // operate and markDelivered on the allocation: either their commit is
+        // visible here and destroy refuses, or destroy commits first and they
+        // fail their own attestation. The fence runs only when the discovery
+        // found the evidence relation among the relations this removal drops.
+        // One that sits in another schema was refused above, and one that exists
+        // nowhere leaves no evidence to deliver and nothing to recover, as
+        // removal treats every relation that is gone.
+        if (
+          row.operation_evidence &&
+          plan.owned.includes(operationEvidenceTableName(physicalPrefix)) &&
+          (await hasUndeliveredEvidence(
             transaction,
-            sql`SELECT ${ALLOCATION_COLUMNS} FROM ${ledger.name} AS l WHERE allocation_id = ${allocationId} FOR UPDATE`,
+            operationEvidenceRelation(schema, physicalPrefix),
+          ))
+        ) {
+          throw new DurableEvidenceUndeliveredError(
+            "Refusing to destroy the working copy: undelivered operation evidence remains.",
+            {
+              suggestion:
+                "Read the evidence with scanDurableOperations and mark it delivered with markDurableOperationDelivered, then destroy the branch. Both require a manager built with `operations`.",
+            },
           );
-          const row = found[0];
-          if (row === undefined) throw missingAllocationError(allocationId);
-          if (expectedOrigin === undefined && row.state === "sealed") {
-            throw new BranchError(
-              "A sealed working copy requires its attested origin for destroy.",
-            );
-          }
-          if (expectedOrigin !== undefined) {
-            assertSealedOrigin(
-              row,
-              expectedOrigin,
-              "Working-copy destroy origin does not match the sealed allocation.",
-            );
-          }
-          const names = await allocationNames(allocationId);
-          const physicalPrefix = assertAllocationPrefix(row, names);
-          assertVectorManifestOwned(
-            parseVectorManifest(row.vector_slots),
-            createPgvectorStrategyForAllocation(physicalPrefix),
-          );
-          const schema = await rowSchema(ledger, row);
-          const plan = planAllocationRemoval(
-            allocationId,
-            schema,
-            await discoverAllocationRelations(transaction, physicalPrefix),
-          );
-          if (plan.action === "refuse") {
-            throw new BranchError(plan.message, {
-              details: {
-                allocationId,
-                schema,
-                foundIn: plan.foundIn,
-                schemas: plan.schemas,
-              },
-              suggestion: plan.suggestion,
-            });
-          }
-          // The allocation lock taken above serializes this fence with every
-          // operate and markDelivered on the allocation: either their commit is
-          // visible here and destroy refuses, or destroy commits first and they
-          // fail their own attestation. The fence runs only when the discovery
-          // found the evidence relation among the relations this removal drops.
-          // One that sits in another schema was refused above, and one that exists
-          // nowhere leaves no evidence to deliver and nothing to recover, as
-          // removal treats every relation that is gone.
-          if (
-            row.operation_evidence &&
-            plan.owned.includes(operationEvidenceTableName(physicalPrefix)) &&
-            (await hasUndeliveredEvidence(
-              transaction,
-              operationEvidenceRelation(schema, physicalPrefix),
-            ))
-          ) {
-            throw new DurableEvidenceUndeliveredError(
-              "Refusing to destroy the working copy: undelivered operation evidence remains.",
-              {
-                suggestion:
-                  "Read the evidence with scanDurableOperations and mark it delivered with markDurableOperationDelivered, then destroy the branch. Both require a manager built with `operations`.",
-              },
-            );
-          }
-          // One statement, so the tables that reference each other go together. A
-          // failure aborts the transaction and keeps the ledger row: the
-          // allocation stays listed and recoverable.
-          if (plan.owned.length > 0) {
-            await rows(
-              transaction,
-              sql.raw(
-                `DROP TABLE ${plan.owned
-                  .map(
-                    (name) =>
-                      `${quoteDdlIdentifier(schema)}.${quoteDdlIdentifier(name)}`,
-                  )
-                  .join(", ")}`,
-              ),
-            );
-          }
+        }
+        // One statement, so the tables that reference each other go together. A
+        // failure aborts the transaction and keeps the ledger row: the
+        // allocation stays listed and recoverable.
+        if (plan.owned.length > 0) {
           await rows(
             transaction,
-            sql`DELETE FROM ${ledger.name} WHERE allocation_id = ${allocationId}`,
+            sql.raw(
+              `DROP TABLE ${plan.owned
+                .map(
+                  (name) =>
+                    `${quoteDdlIdentifier(schema)}.${quoteDdlIdentifier(name)}`,
+                )
+                .join(", ")}`,
+            ),
           );
-        },
-      ALLOCATION_LOCK_TRANSACTION_OPTIONS,
+        }
+        await rows(
+          transaction,
+          sql`DELETE FROM ${ledger.name} WHERE allocation_id = ${allocationId}`,
+        );
+      },
+      { transactionOptions: ALLOCATION_LOCK_TRANSACTION_OPTIONS },
     );
   }
 
@@ -1888,8 +1897,10 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
    * marker in the same transaction. The transaction fixes its search path to
    * the allocation schema first, so its unqualified DDL lands there whichever
    * pooled connection runs it, and the claim records the schema the statement
-   * itself observed. Returns the private ownership token that every connection
-   * to the allocation must attest, and the role `control` provisioned it as.
+   * itself observed. It is a unit of {@link withLedgerBound}, so the claim and
+   * the DDL wait at most `cleanupLockTimeoutMs` for a lock. Returns the
+   * private ownership token that every connection to the allocation must
+   * attest, and the role `control` provisioned it as.
    */
   async function provisionAllocation(provision: AllocationProvision): Promise<
     Readonly<{
@@ -1916,9 +1927,11 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
     const ledger = ledgerIn(schema);
     await prepareLedger(ledger, "create");
     const ownershipToken = globalThis.crypto.randomUUID();
-    const controlRole = await control.transaction((transaction) =>
-      withUnitSettings(transaction, async (settings) => {
-        await settings.set(allocationSearchPath(schema));
+    // The claim is a ledger statement, so its unit carries the cleanup bound,
+    // which then also bounds the provisioning DDL that follows it. The
+    // search-path pin is applied first, so it precedes the claim and the DDL.
+    const controlRole = await withLedgerBound(
+      async (transaction) => {
         // The unique ledger prefix is the ownership claim for both bundled
         // tables and vector sidecars. Hold it through all provisioning DDL.
         const claimed = await rows<
@@ -1977,7 +1990,8 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
           sql.raw(generatePostgresBaseSchemaMarkerSQL(targetTables)),
         );
         return claim.role;
-      }),
+      },
+      { pinnedFirst: [allocationSearchPath(schema)] },
     );
     allocatedSchemas.add(schema);
     return { ownershipToken, controlRole, ledger };
@@ -2199,9 +2213,7 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
     // A row written before its schema was recorded reopens unbound, as it
     // always has.
     const schema =
-      row.schema_name === null ?
-        undefined
-      : await rowSchema(ledger, row);
+      row.schema_name === null ? undefined : await rowSchema(ledger, row);
     if (schema !== undefined) bindNamesToAllocationSchema(names, schema);
     return {
       row,
