@@ -3,7 +3,7 @@ import { z } from "zod";
 
 import { createStoreWithSchema, defineGraph, defineNode } from "../../../src";
 import { snapshotExportContention } from "../../../src/backend/transaction-resource";
-import { ConfigurationError } from "../../../src/errors";
+import type * as ErrorsModule from "../../../src/errors";
 import { type IdentityTransferAssertion } from "../../../src/identity/service";
 import { IdentityEndpointValidityError } from "../../../src/identity-entry";
 import type * as InterchangeModule from "../../../src/interchange";
@@ -11,13 +11,14 @@ import {
   exportGraph,
   exportGraphStream,
   FORMAT_VERSION,
+  type GraphData,
   importGraph,
   importGraphStream,
 } from "../../../src/interchange";
 import { storeBackend, storeRuntime } from "../../../src/store/runtime-port";
 import { type Store } from "../../../src/store/store";
 import { requireDefined } from "../../../src/utils/presence";
-import { expectObservation } from "../../helpers/known-defect";
+import { prefixedTableNames } from "../../helpers/traced-connection";
 import {
   createTestBackend,
   expectAuditedBackend,
@@ -71,13 +72,78 @@ const identityInterchangeTargetGraph = identityInterchangeGraph(
 
 const HOUR_MS = 60 * 60 * 1000;
 
-/** What a window-end node update another copy imports comes to. */
-type ForeignWindowEndImport =
-  | Readonly<{
-      errors: readonly unknown[];
-      nodes: Readonly<{ created: number; updated: number; skipped: number }>;
-    }>
-  | Readonly<{ refused: unknown }>;
+type ForeignCopy = Readonly<{
+  interchange: typeof InterchangeModule;
+  errors: typeof ErrorsModule;
+}>;
+
+/**
+ * Another copy's interchange and errors modules, from one fresh evaluation of
+ * the module tree.
+ */
+async function loadForeignCopy(): Promise<ForeignCopy> {
+  vi.resetModules();
+  const interchange = await import("../../../src/interchange");
+  const errors = await import("../../../src/errors");
+  expect(interchange.importGraph).not.toBe(importGraph);
+  return { interchange, errors };
+}
+
+/** The other copy's typed refusal, or what the call did instead. */
+function foreignRefusal(foreign: ForeignCopy, error: unknown): unknown {
+  if (error instanceof foreign.errors.StoreFromAnotherCopyError) {
+    return { code: error.code, details: error.details };
+  }
+  return { unexpected: String(error) };
+}
+
+let foreignTableSet = 0;
+
+function foreignTableNames() {
+  foreignTableSet += 1;
+  return prefixedTableNames(
+    `iifc_${String(process.pid)}_${String(foreignTableSet)}`,
+  );
+}
+
+/** Two people and one assertion joining them. */
+function foreignIdentityDocument(validFrom: string): GraphData {
+  return {
+    formatVersion: FORMAT_VERSION,
+    exportedAt: validFrom,
+    source: { type: "external" },
+    nodes: [
+      { kind: "Person", id: "a", properties: { name: "A" }, validFrom },
+      { kind: "Person", id: "b", properties: { name: "B" }, validFrom },
+    ],
+    edges: [],
+    identity: {
+      profile: "typegraph-identity-v1",
+      mode: "state",
+      assertions: [
+        {
+          id: "assertion-foreign-copy",
+          relation: "same",
+          a: { kind: "Person", id: "a" },
+          b: { kind: "Person", id: "b" },
+          validFrom,
+        },
+      ],
+    },
+  };
+}
+
+/** An update of Person `a` that states a window end. */
+function windowEndUpdateDocument(validTo: string): GraphData {
+  return {
+    formatVersion: FORMAT_VERSION,
+    exportedAt: isoAt(0),
+    source: { type: "external" },
+    nodes: [{ kind: "Person", id: "a", properties: { name: "A2" }, validTo }],
+    edges: [],
+  };
+}
+
 const CANONICAL_TIMESTAMP_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
@@ -233,48 +299,61 @@ export function registerIdentityImportIntegrationTests(
   context: IntegrationTestContext,
 ): void {
   describe("Operational Identity interchange", () => {
-    it("imports identity into a history store from another copy of the library", async () => {
+    it("refuses another copy's import of identity into a history store before any statement", async () => {
       // Another copy's importer: the registry is reset so the interchange
       // module tree evaluates afresh, as an ES module and a CommonJS build of
       // one release do in one process. It reaches the Store through the
-      // runtime port's global symbol and opens its write transaction through
-      // the Store's capture overlay, whose session it cannot see.
-      vi.resetModules();
-      const foreign: typeof InterchangeModule =
-        await import("../../../src/interchange");
-      expect(foreign.importGraph).not.toBe(importGraph);
-      const store = await context.createHistoryStore(
-        identityInterchangeGraph("identity_import_foreign_copy"),
-      );
-      const validFrom = isoAt(-HOUR_MS);
-      const result = await foreign.importGraph(
-        store,
-        {
-          formatVersion: FORMAT_VERSION,
-          exportedAt: validFrom,
-          source: { type: "external" },
-          nodes: [
-            { kind: "Person", id: "a", properties: { name: "A" }, validFrom },
-            { kind: "Person", id: "b", properties: { name: "B" }, validFrom },
-          ],
-          edges: [],
-          identity: {
-            profile: "typegraph-identity-v1",
-            mode: "state",
-            assertions: [
-              {
-                id: "assertion-foreign-copy",
-                relation: "same",
-                a: { kind: "Person", id: "a" },
-                b: { kind: "Person", id: "b" },
-                validFrom,
-              },
-            ],
+      // runtime port's global symbol, and refuses a Store its copy did not
+      // build.
+      const foreign = await loadForeignCopy();
+      const connection = await context.openTracedConnection([
+        foreignTableNames(),
+      ]);
+      try {
+        const [store] = await createStoreWithSchema(
+          identityInterchangeGraph("identity_import_foreign_copy"),
+          requireDefined(connection.backends[0]),
+          { history: true },
+        );
+        connection.reset();
+        const outcome = await foreign.interchange
+          .importGraph(store, foreignIdentityDocument(isoAt(-HOUR_MS)), {
+            onConflict: "error",
+            onUnknownProperty: "error",
+          })
+          .then(
+            () => "imported",
+            (error: unknown) => foreignRefusal(foreign, error),
+          );
+        expect({
+          outcome,
+          statements: connection.statements().length,
+          people: await store.nodes.Person.count(),
+        }).toEqual({
+          outcome: {
+            code: "STORE_FROM_ANOTHER_COPY",
+            details: {
+              state: "store-from-another-copy",
+              operation: "importGraph",
+            },
           },
-        },
+          statements: 0,
+          people: 0,
+        });
+      } finally {
+        await connection.close();
+      }
+    });
+
+    it("control: imports identity into a history store with the store's own copy", async () => {
+      const store = await context.createHistoryStore(
+        identityInterchangeGraph("identity_import_own_copy"),
+      );
+      const result = await importGraph(
+        store,
+        foreignIdentityDocument(isoAt(-HOUR_MS)),
         { onConflict: "error", onUnknownProperty: "error" },
       );
-
       expect(result.errors).toEqual([]);
       expect(result.identity).toEqual({ created: 1, skipped: 0 });
       const members = await store.identity.membersOf({
@@ -284,140 +363,72 @@ export function registerIdentityImportIntegrationTests(
       expect(members.map((member) => member.id).toSorted()).toEqual(["a", "b"]);
     });
 
-    it("updates a node with a window end into a history store from another copy of the library", async () => {
-      // Another copy's importer, as in the case above. A node update that
-      // states `validTo` runs behind a savepoint the importer opens itself,
-      // before it crosses the runtime port, so the savepoint statement goes
-      // through the capture surface it opened its transaction on.
-      vi.resetModules();
-      const foreign: typeof InterchangeModule =
-        await import("../../../src/interchange");
-      expect(foreign.importGraph).not.toBe(importGraph);
+    it("refuses another copy's node update with a window end into a history store before any statement", async () => {
+      const foreign = await loadForeignCopy();
+      const connection = await context.openTracedConnection([
+        foreignTableNames(),
+      ]);
+      try {
+        const [store] = await createStoreWithSchema(
+          identityInterchangeGraph("identity_import_foreign_copy_window_end"),
+          requireDefined(connection.backends[0]),
+          { history: true },
+        );
+        const person = await store.nodes.Person.create(
+          { name: "A" },
+          { id: "a" },
+        );
+        connection.reset();
+        const outcome = await foreign.interchange
+          .importGraph(store, windowEndUpdateDocument(isoAt(24 * HOUR_MS)), {
+            onConflict: "update",
+            onUnknownProperty: "error",
+          })
+          .then(
+            () => "imported",
+            (error: unknown) => foreignRefusal(foreign, error),
+          );
+        const statements = connection.statements().length;
+        const stored = await store.nodes.Person.getById(person.id);
+        expect({
+          outcome,
+          statements,
+          name: stored?.name,
+          validTo: stored?.meta.validTo,
+        }).toEqual({
+          outcome: {
+            code: "STORE_FROM_ANOTHER_COPY",
+            details: {
+              state: "store-from-another-copy",
+              operation: "importGraph",
+            },
+          },
+          statements: 0,
+          name: "A",
+          validTo: undefined,
+        });
+      } finally {
+        await connection.close();
+      }
+    });
+
+    it("control: updates a node with a window end into a history store with the store's own copy", async () => {
       const store = await context.createHistoryStore(
-        identityInterchangeGraph("identity_import_foreign_copy_window_end"),
+        identityInterchangeGraph("identity_import_own_copy_window_end"),
       );
       await store.nodes.Person.create({ name: "A" }, { id: "a" });
       const validTo = isoAt(24 * HOUR_MS);
-      const observed: ForeignWindowEndImport = await foreign
-        .importGraph(
-          store,
-          {
-            formatVersion: FORMAT_VERSION,
-            exportedAt: isoAt(0),
-            source: { type: "external" },
-            nodes: [
-              {
-                kind: "Person",
-                id: "a",
-                properties: { name: "A2" },
-                validTo,
-              },
-            ],
-            edges: [],
-          },
-          { onConflict: "update", onUnknownProperty: "error" },
-        )
-        .then(
-          (result) => ({ errors: result.errors, nodes: result.nodes }),
-          (error: unknown) => ({
-            refused:
-              error instanceof ConfigurationError ?
-                error.details["code"]
-              : String(error),
-          }),
-        );
-      expectObservation({
-        lane: { lane: context.lane },
-        observed,
-        correct: {
-          errors: [],
-          nodes: { created: 0, updated: 1, skipped: 0 },
+      const result = await importGraph(
+        store,
+        windowEndUpdateDocument(validTo),
+        {
+          onConflict: "update",
+          onUnknownProperty: "error",
         },
-        defects: [
-          {
-            label: "D18",
-            on: {},
-            today: { refused: "RECORDED_CAPTURE_RAW_SQL_DISABLED" },
-          },
-        ],
-      });
-    });
-
-    describe("the runtime port's import members, called with a bare transaction", () => {
-      // A copy of the library whose importer hands its import members the
-      // transaction itself, not an operation of it, reaches this Store
-      // through the same port version. Its transaction is opened on the
-      // Store's backend, as that importer's frame opens it.
-      const references = [
-        { kind: "Person", id: "a" },
-        { kind: "Person", id: "b" },
-      ] as const;
-
-      it("folds imported nodes into an identity-disabled history store", async () => {
-        const graph = defineGraph({
-          id: "identity_import_bare_transaction_plain",
-          nodes: { Person: { type: InterchangePerson } },
-          edges: {},
-        });
-        const store = await context.createHistoryStore(graph);
-        const runtime = storeRuntime(store);
-        await storeBackend(store).transaction(async (transaction) => {
-          for (const { kind, id } of references) {
-            await transaction.insertNode({
-              graphId: graph.id,
-              kind,
-              id,
-              props: { name: id },
-            });
-          }
-          await runtime.foldImportedIdentityNodes(transaction, references);
-        });
-
-        const stored = await store.nodes.Person.find();
-        expect(stored.map((node) => node.id).toSorted()).toEqual(["a", "b"]);
-      });
-
-      it("folds imported nodes and imports an assertion into an identity-enabled history store", async () => {
-        const graph = identityInterchangeGraph(
-          "identity_import_bare_transaction_identity",
-        );
-        const store = await context.createHistoryStore(graph);
-        const runtime = storeRuntime(store);
-        const validFrom = isoAt(-HOUR_MS);
-        const summary = await storeBackend(store).transaction(
-          async (transaction) => {
-            for (const { kind, id } of references) {
-              await transaction.insertNode({
-                graphId: graph.id,
-                kind,
-                id,
-                props: { name: id },
-                validFrom,
-              });
-            }
-            await runtime.foldImportedIdentityNodes(transaction, references);
-            return runtime.importIdentityAssertionsAtTarget(
-              transaction,
-              [
-                {
-                  id: "assertion-bare-transaction",
-                  relation: "same",
-                  a: references[0],
-                  b: references[1],
-                  validFrom,
-                },
-              ],
-              "state",
-            );
-          },
-        );
-
-        expect(summary).toEqual({ created: 1, skipped: 0 });
-        const members = await store.identity.membersOf(references[0]);
-        expect(members.map((member) => member.id).toSorted()).toEqual([
-          "a",
-          "b",
-        ]);
+      );
+      expect({ errors: result.errors, nodes: result.nodes }).toEqual({
+        errors: [],
+        nodes: { created: 0, updated: 1, skipped: 0 },
       });
     });
 

@@ -101,7 +101,7 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
   "store/native-transaction-state.ts#nativeTransactionStates": {
     keyedBy: "native-handle",
     reason:
-      "The state every session of one native transaction shares, keyed by the engine's per-bind record of that transaction (a per-transaction driver handle, a per-BEGIN driver transaction object, or the engine's per-transaction token on a connection-level handle while the driver confirms it is open; never the connection). It exists because each adoption binds a new transaction backend, so no binding-keyed registry can join the bindings of one transaction. Where the engine recorded no native transaction for a binding (a hand-written backend, a caller-begun transaction on a connection-level handle), the key is that binding's derivation root instead: the scope the two delisted root-keyed savepoint registries had, with no binding joined to another. It does not absorb `ACTIVE_ADOPTED_TRANSACTIONS`: that registry is consulted on the caller's raw handle before any adoption, and on a caller-opened better-sqlite3 transaction the engine records nothing to join on.",
+      "The state every session of one native transaction shares, keyed by the engine's per-bind record of that transaction (a per-transaction driver handle, a per-BEGIN driver transaction object, the engine's per-transaction token on a connection-level handle while the driver confirms it is open, or, for a transaction the caller began on a connection-level handle, the connection detected on the handle's client while the driver reports a transaction open on it). It exists because each adoption binds a new transaction backend, so no binding-keyed registry can join the bindings of one transaction. Where the engine recorded no native transaction for a binding (a hand-written backend, a handle whose connection is only declared), the key is that binding's derivation root instead: the scope the two delisted root-keyed savepoint registries had, with no binding joined to another. It does not absorb `ACTIVE_ADOPTED_TRANSACTIONS`: that registry is consulted on the caller's raw handle before any adoption, and on a caller-opened better-sqlite3 transaction the engine records nothing to join on.",
   },
   // --- keyed by a transaction callback's runtime ------------------------
   "store/runtime-port.ts#transactionStoreOwners": {
@@ -116,6 +116,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "other",
     reason:
       "One identity token per Store runtime, so the owner maps compare tokens rather than hold a runtime whose members demand an operation.",
+  },
+  "store/runtime-port.ts#ownStoreRuntimes": {
+    keyedBy: "other",
+    reason:
+      "The runtime ports this copy's Store constructor built, so interchange and durable operations can refuse a Store another copy of TypeGraph built (whose private state they cannot see) from one of its own.",
   },
   "store/runtime-port.ts#evolvedTransactionStores": {
     keyedBy: "callback-context",

@@ -32,8 +32,10 @@
  */
 import { inspect, isDeepStrictEqual } from "node:util";
 
+import type { Database as BetterSqlite3 } from "better-sqlite3";
 import { sql as drizzleSql } from "drizzle-orm";
-import { describe, expect, it } from "vitest";
+import { drizzle as drizzleBetterSqlite3 } from "drizzle-orm/better-sqlite3";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -50,6 +52,7 @@ import {
 } from "../../../src/backend/derive-backend";
 import { GRAPH_BACKEND_PROJECTION_KEYS } from "../../../src/backend/graph-backend-keys";
 import { createPostgresBackend } from "../../../src/backend/postgres";
+import { SavepointRecoveryFailure } from "../../../src/backend/session-savepoint";
 import { createSqliteBackend } from "../../../src/backend/sqlite";
 import type {
   AdapterBackend,
@@ -58,6 +61,7 @@ import type {
 } from "../../../src/backend/types";
 import {
   TransactionCallRefusedError,
+  TransactionDoomedError,
   TypeGraphError,
 } from "../../../src/errors";
 import { defineGraphExtension } from "../../../src/graph-extension";
@@ -69,6 +73,15 @@ import {
 import { asBranchId } from "../../../src/graph-merge/types";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
+import type { NativeTransactionState } from "../../../src/store/native-transaction-state";
+import * as operationScope from "../../../src/store/operation-scope";
+import {
+  closeOperationUnit,
+  enterTransactionOperation,
+  openOperationUnit,
+  type Operation,
+  operationSession,
+} from "../../../src/store/operation-scope";
 import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
 import type { StoreHooks } from "../../../src/store/types";
 import { requireDefined } from "../../../src/utils/presence";
@@ -189,6 +202,28 @@ function statusOf(pending: Promise<unknown>): Promise<Status> {
   );
 }
 
+/**
+ * How a receipt-tracked transaction settled: its callback's result and its
+ * receipt's write total, or its typed rejection.
+ */
+function statusOrValue<T>(
+  pending: Promise<
+    Readonly<{
+      result: T;
+      receipt: Readonly<{ writes: Readonly<{ total: number }> }>;
+    }>
+  >,
+): Promise<
+  | Readonly<{ fulfilled: Readonly<{ result: T; transactionTotal: number }> }>
+  | Readonly<{ rejected: TypedError | string }>
+> {
+  return pending.then(
+    ({ result, receipt }) => ({
+      fulfilled: { result, transactionTotal: receipt.writes.total },
+    }),
+    (error: unknown) => ({ rejected: typedErrorOf(error) }),
+  );
+}
 /** A typed error as its name, code, identifying details and typed cause. */
 export type TypedError = Readonly<{
   error: string;
@@ -321,6 +356,21 @@ function settlementOf(
 }
 
 /** `callback`, opening `returned` the moment its promise settles. */
+/** Resolves once `gate` opens, or after `milliseconds`, whichever is first. */
+async function settledOrAfter(gate: Gate, milliseconds: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      gate.opened,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, milliseconds);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function openingOnReturn<TArgument, TResult>(
   returned: Gate,
   callback: (argument: TArgument) => Promise<TResult>,
@@ -418,8 +468,14 @@ async function activeSchemaVersion(
   return Number(requireDefined(rows[0]).version);
 }
 
-/** Runs after a transaction-scoped backend member resolves, before its caller resumes. */
-type AfterMember = (args: readonly unknown[]) => void | Promise<void>;
+/**
+ * Runs after a transaction-scoped backend member resolves, before its caller
+ * resumes, with the member's arguments and the call's position in `trace`.
+ */
+type AfterMember = (
+  args: readonly unknown[],
+  index: number,
+) => void | Promise<void>;
 
 type GatedBackendOptions = Readonly<{
   /** Project `executeStatement` away from every transaction-scoped backend. */
@@ -467,6 +523,7 @@ export function gatedBackend(
       if (typeof member !== "function") continue;
       overrides[key] = async (...args: unknown[]) => {
         calls.push(key);
+        const index = trace.length;
         trace.push({
           member: key,
           rendered: inspect(args, { depth: 8, maxStringLength: Infinity }),
@@ -474,7 +531,7 @@ export function gatedBackend(
         const result: unknown = await (
           member as (...memberArguments: unknown[]) => Promise<unknown>
         ).apply(target, args);
-        await options.after?.[key]?.(args);
+        await options.after?.[key]?.(args, index);
         return result;
       };
     }
@@ -606,6 +663,39 @@ async function runCallerStatement(
   }
 }
 
+/** Whether the better-sqlite3 connection under `native` reports a transaction open. */
+function callerInTransaction(native: unknown): boolean {
+  return (native as Readonly<{ $client: BetterSqlite3 }>).$client.inTransaction;
+}
+
+/** What a native transaction's state holds: its counted calls, unit and checkpoints. */
+type NativeStateBalance = Readonly<{
+  inFlight: number;
+  unitDepth: number;
+  unitRoot: boolean;
+  openScope: boolean;
+  checkpoints: number;
+}>;
+
+function nativeStateBalance(state: NativeTransactionState): NativeStateBalance {
+  return {
+    inFlight: state.calls.inFlight,
+    unitDepth: state.calls.unitDepth,
+    unitRoot: state.calls.unitRoot !== undefined,
+    openScope: state.savepoints.scope !== undefined,
+    checkpoints: state.savepoints.checkpoints.size,
+  };
+}
+
+/** A state no call, unit or checkpoint of any transaction holds anything in. */
+const BALANCED_NATIVE_STATE: NativeStateBalance = {
+  inFlight: 0,
+  unitDepth: 0,
+  unitRoot: false,
+  openScope: false,
+  checkpoints: 0,
+};
+
 /**
  * Runs `body` on a transaction of `backend`: one the engine opens
  * (`transactionWithNative`), or, with `callerBegun` on better-sqlite3, one
@@ -638,6 +728,91 @@ async function inCallerTransaction<T>(
     await runCallerStatement(connection, "ROLLBACK");
     throw error;
   }
+}
+
+/** `sample` after every member of a gated transaction backend resolves. */
+function afterEveryMember(
+  sample: AfterMember,
+): Readonly<Partial<Record<string, AfterMember>>> {
+  return Object.fromEntries(
+    GRAPH_BACKEND_PROJECTION_KEYS.map((key) => [key, sample]),
+  );
+}
+
+/** Where an adoption is, as its callback marks it. */
+type AdoptionPhase = "before-callback" | "callback" | "after-callback";
+
+/**
+ * Whether a unit of another binding's root call may open on the native
+ * transaction, sampled once each gated member an adoption sends resolves, by
+ * the adoption's phase.
+ */
+type UnitSamples = Record<AdoptionPhase, boolean[]>;
+
+function emptyUnitSamples(): UnitSamples {
+  return { "before-callback": [], callback: [], "after-callback": [] };
+}
+
+/**
+ * Takes a savepoint unit of `operation`'s root call (another binding's) the
+ * first moment another context could, while armed: on the microtask after
+ * the call count of `operation`'s native transaction drops to zero, and on
+ * the microtask after {@link UnitSeizer.arm}. The unit is bookkeeping only (no
+ * savepoint statement), which is all an adoption's admission and a call's
+ * refusal read, and stays open until {@link UnitSeizer.release}.
+ */
+type UnitSeizer = Readonly<{
+  arm: () => void;
+  disarm: () => void;
+  /** How many times the unit opened. */
+  opened: () => number;
+  release: () => void;
+}>;
+
+function unitSeizer(operation: Operation): UnitSeizer {
+  const calls = operationSession(operation).native.calls;
+  let inFlight = calls.inFlight;
+  let armed = false;
+  let held = false;
+  let opened = 0;
+  const attempt = () => {
+    queueMicrotask(() => {
+      if (!armed || held || !unitMayOpen(operation)) return;
+      openOperationUnit(operation);
+      held = true;
+      opened += 1;
+    });
+  };
+  Object.defineProperty(calls, "inFlight", {
+    configurable: true,
+    enumerable: true,
+    get: () => inFlight,
+    set: (value: number) => {
+      inFlight = value;
+      if (value === 0) attempt();
+    },
+  });
+  return {
+    arm: () => {
+      armed = true;
+      attempt();
+    },
+    disarm: () => {
+      armed = false;
+    },
+    opened: () => opened,
+    release: () => {
+      armed = false;
+      if (held) closeOperationUnit(operation);
+      held = false;
+      Object.defineProperty(calls, "inFlight", {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: inFlight,
+      });
+    },
+  };
 }
 
 export function savepointStatements(backend: GraphBackend) {
@@ -703,6 +878,19 @@ type CapturedTransaction = Readonly<{
     }>;
   }>;
 }>;
+
+/**
+ * Whether a unit of `operation`'s root call may open now
+ * ({@link unitMayOpen}), or `"doomed"` when its transaction is doomed.
+ */
+function unitAdmissionOf(operation: Operation): boolean | "doomed" {
+  try {
+    return unitMayOpen(operation);
+  } catch (error) {
+    if (error instanceof TransactionDoomedError) return "doomed";
+    throw error;
+  }
+}
 
 export function registerTransactionSessionHazardTests(
   context: IntegrationTestContext,
@@ -989,6 +1177,109 @@ export function registerTransactionSessionHazardTests(
             {
               label: "hazard 2c",
               on: { driver: ["postgres-js"] },
+              today: {
+                transaction: { status: "fulfilled", receiptTotal: 0 },
+                late: "rejected",
+                items: ["s3"],
+                claims: { s1: 0, s2: 0 },
+                unhandled: [],
+              },
+            },
+          ],
+        );
+      });
+
+      it("waits for a bulkHardDelete still running when the callback returns from a caught fan-out rejection", async () => {
+        // The callback runs the delete beside work of its own (no TypeGraph
+        // call, so nothing refuses the fan-out), catches the first rejection
+        // and returns while the delete holds its savepoint. The delete
+        // resumes once the transaction has settled, and its next statement
+        // fails: its rollback needs the savepoint the transaction's end
+        // released. A transaction that waits for the delete never settles
+        // first, so the delete resumes after a bound instead.
+        const graph = buildGraph();
+        const rowsDeleted = createGate();
+        const transactionSettled = createGate();
+        const resumedFailure = new Error(
+          "the resumed delete's statement fails",
+        );
+        const gated = gatedBackend(context.getBackend(), {
+          after: {
+            hardDeleteNodesBatch: async () => {
+              rowsDeleted.open();
+              await settledOrAfter(transactionSettled, 2000);
+              throw resumedFailure;
+            },
+          },
+        });
+        const [store] = await createStoreWithSchema(graph, gated.backend);
+        await store.nodes.HzItem.bulkCreate([
+          { props: { label: "s1" }, id: "s1" },
+          { props: { label: "s2" }, id: "s2" },
+          { props: { label: "s3" }, id: "s3" },
+        ]);
+        let late: Promise<Status> = Promise.resolve("fulfilled");
+        let transaction: TransactionSettlement | undefined;
+        const unhandled = await unhandledRejectionsDuring(async () => {
+          transaction = await settlementOf(
+            store.transactionWithReceipt(async (tx) => {
+              const deleting = tx.nodes.HzItem.bulkHardDelete([
+                asNodeId("s1"),
+                asNodeId("s2"),
+              ]);
+              late = statusOf(deleting);
+              try {
+                await Promise.all([
+                  deleting,
+                  rowsDeleted.opened.then(() => {
+                    throw new Error("a sibling rejects");
+                  }),
+                ]);
+              } catch {
+                // Caught: the callback returns normally.
+              }
+            }),
+          ).finally(() => {
+            transactionSettled.open();
+          });
+          await late;
+        });
+        const untouched = {
+          late: "rejected",
+          items: ["s1", "s2", "s3"],
+          claims: { s1: 1, s2: 1 },
+          unhandled: [],
+        } as const;
+        expectOnLane(
+          context,
+          acceptedOr(
+            {
+              transaction,
+              late: await late,
+              items: await ids(() => store.nodes.HzItem.find()),
+              claims: await liveClaims(context.getBackend(), graph.id, [
+                "s1",
+                "s2",
+              ]),
+              unhandled,
+            },
+            [
+              {
+                transaction: { status: "fulfilled", receiptTotal: 0 },
+                ...untouched,
+              },
+              { transaction: { status: "rejected" }, ...untouched },
+            ],
+          ),
+          ACCEPTED,
+          [
+            {
+              // The session-lifecycle slice: a call still in flight when its
+              // callback returns is not yet waited for, so the transaction
+              // commits the delete's rows without their count, and the
+              // delete's own failure cannot roll them back.
+              label: "hazard 2c",
+              on: ON_EVERY_DRIVER,
               today: {
                 transaction: { status: "fulfilled", receiptTotal: 0 },
                 late: "rejected",
@@ -1474,82 +1765,141 @@ export function registerTransactionSessionHazardTests(
         const graph = buildGraph();
         const backend = context.getBackend();
         const statements = savepointStatements(backend);
-        let unit: Promise<Status> | undefined;
-        let pollUnit: (() => void) | undefined;
-        const gated = gatedBackend(backend, {
-          after: Object.fromEntries(
-            GRAPH_BACKEND_PROJECTION_KEYS.map((key) => [
-              key,
-              () => {
-                pollUnit?.();
-              },
-            ]),
-          ),
-        });
-        const [store] = await createStoreWithSchema(graph, gated.backend);
-        const { result, receipt } = await store.transactionWithReceipt(
-          async (tx) => {
-            const [operation] = savepointUnitEntry(tx);
-            const openUnit = () => {
-              unit = statusOf(
-                runRecordedTransactionSavepoint(
+        const [store] = await createStoreWithSchema(graph, backend);
+        // The moment a call is released is the earliest a unit beside it can
+        // open: the sibling unit is opened there, synchronously, once the
+        // create's call releases the session, before anything else runs.
+        const exitCall = operationScope.exitCall;
+        let onRelease: (() => void) | undefined;
+        const released = vi
+          .spyOn(operationScope, "exitCall")
+          .mockImplementation((entry) => {
+            exitCall(entry);
+            onRelease?.();
+          });
+        try {
+          const { result, receipt } = await store.transactionWithReceipt(
+            async (tx) => {
+              const [operation] = savepointUnitEntry(tx);
+              let unit: Promise<string> | undefined;
+              let bodyRan = false;
+              let createSettled = false;
+              let openedBeforeTheCreateSettled = false;
+              onRelease = () => {
+                if (unit !== undefined || !unitMayOpen(operation)) return;
+                openedBeforeTheCreateSettled = !createSettled;
+                unit = runRecordedTransactionSavepoint(
                   operation,
                   operation.backend,
                   statements,
                   "hazard_receipt_gap",
                   () => {
+                    bodyRan = true;
                     throw new Error("the sibling unit fails");
                   },
-                ),
-              );
-            };
-            // After each statement the create issues (nothing else runs on
-            // the session meanwhile), the sibling unit opens at the first
-            // microtask its session admits it, polled for a bounded number of
-            // microtasks: the create's next statement needs I/O.
-            pollUnit = () => {
-              void (async () => {
-                for (let poll = 0; poll < 1000 && unit === undefined; poll++) {
-                  if (unitMayOpen(operation)) {
-                    openUnit();
-                    return;
-                  }
-                  await Promise.resolve();
-                }
-              })();
-            };
-            const middle = await tx.measure((outer) =>
-              outer.measure(async (inner) => {
-                const create = await statusOf(
-                  inner.nodes.HzItem.create({ label: "c1" }, { id: "c1" }),
+                ).then(
+                  () => "committed",
+                  (error: unknown) =>
+                    error instanceof Error ? error.message : String(error),
                 );
-                // A driver whose create settles more than the poll's budget
-                // after its last statement: the unit opens once it has.
-                if (unit === undefined) openUnit();
-                return create;
-              }),
+              };
+              const middle = await tx
+                .measure((outer) =>
+                  outer.measure((inner) =>
+                    inner.nodes.HzItem.create({ label: "c1" }, { id: "c1" }),
+                  ),
+                )
+                .finally(() => {
+                  createSettled = true;
+                });
+              onRelease = undefined;
+              return {
+                openedBeforeTheCreateSettled,
+                unit: await (unit ?? Promise.resolve("never opened")),
+                bodyRan,
+                innerTotal: middle.result.receipt.writes.total,
+                outerTotal: middle.receipt.writes.total,
+              };
+            },
+          );
+          expect({
+            ...result,
+            transactionTotal: receipt.writes.total,
+            items: await ids(() => store.nodes.HzItem.find()),
+          }).toEqual({
+            // The unit opened inside the create's own settling, ran its body,
+            // and rolled back.
+            openedBeforeTheCreateSettled: true,
+            unit: "the sibling unit fails",
+            bodyRan: true,
+            innerTotal: 1,
+            outerTotal: 1,
+            transactionTotal: 1,
+            items: ["c1"],
+          });
+        } finally {
+          released.mockRestore();
+        }
+      });
+    });
+
+    describe("a heterogeneous upsert batch in a measure scope", () => {
+      // A write a measure scope offers counts into that scope's receipt and
+      // every receipt enclosing it, `tx.writeNodeUpsertBatch` as much as a
+      // collection write.
+      it("counts its rows in every nested scope's receipt and the transaction's", async () => {
+        const graph = buildGraph();
+        const [store] = await createStoreWithSchema(
+          graph,
+          context.getBackend(),
+          {
+            history: true,
+          },
+        );
+        const outcome = await statusOrValue(
+          store.transactionWithReceipt(async (tx) => {
+            const middle = await tx.measure((outer) =>
+              outer.measure((inner) =>
+                inner.writeNodeUpsertBatch([
+                  {
+                    kind: "HzNote",
+                    id: asNodeId<typeof HzNote>("n1"),
+                    props: { body: "n1" },
+                  },
+                  {
+                    kind: "HzNote",
+                    id: asNodeId<typeof HzNote>("n2"),
+                    props: { body: "n2" },
+                  },
+                ]),
+              ),
             );
-            pollUnit = undefined;
             return {
-              create: middle.result.result,
-              unit: await (unit ?? Promise.resolve("never opened")),
+              written: middle.result.result.length,
               innerTotal: middle.result.receipt.writes.total,
               outerTotal: middle.receipt.writes.total,
             };
-          },
+          }),
         );
-        expect({
-          ...result,
-          transactionTotal: receipt.writes.total,
-          items: await ids(() => store.nodes.HzItem.find()),
-        }).toEqual({
-          create: "fulfilled",
-          unit: "rejected",
-          innerTotal: 1,
-          outerTotal: 1,
-          transactionTotal: 1,
-          items: ["c1"],
-        });
+        expect(outcome).toEqual(
+          POSTGRES_DRIVERS.has(context.driver) ?
+            {
+              fulfilled: {
+                result: { written: 2, innerTotal: 2, outerTotal: 2 },
+                transactionTotal: 2,
+              },
+            }
+            // The batch is one PostgreSQL statement program; SQLite refuses it.
+          : {
+              rejected: {
+                error: "UnsupportedBackendCapabilityError",
+                code: "UNSUPPORTED_BACKEND_CAPABILITY",
+                details: {
+                  capability: "exact-session heterogeneous node upsert program",
+                },
+              },
+            },
+        );
       });
     });
 
@@ -1652,7 +2002,7 @@ export function registerTransactionSessionHazardTests(
         });
       });
 
-      it("commits a plain binding's write made once a history binding's unit has closed", async () => {
+      it("control: commits a plain binding's write made once a history binding's unit has closed", async () => {
         await withTracedRoot(context, async (_connection, backend) => {
           const graph = buildGraph();
           const [plain] = await createAdapterStoreWithSchema(graph, backend);
@@ -2005,6 +2355,69 @@ export function registerTransactionSessionHazardTests(
       describe.runIf(CALLER_TRANSACTION_DRIVERS.includes(context.driver))(
         "a Store over a backend built on a caller's transaction",
         () => {
+          // A backend built over the caller's transaction handle exposes a
+          // `transaction` member, so `executeOn` takes it for a pooled root:
+          // its read is neither refused inside another binding's unit nor
+          // counted, though its statements run on that transaction. Main
+          // checks no binding against another at all.
+          it.runIf(POSTGRES_DRIVERS.has(context.driver))(
+            "pin: executeOn(createPostgresBackend(tx)) runs inside another binding's unit",
+            async () => {
+              const graph = buildGraph();
+              const backend = context.getBackend();
+              const [plain] = await createAdapterStoreWithSchema(
+                graph,
+                backend,
+              );
+              await plain.nodes.HzItem.create(
+                { label: "seed" },
+                { id: "seed" },
+              );
+              const statements = savepointStatements(backend);
+              const readDone = createGate();
+              let read: unknown = "never ran";
+              await statusOf(
+                backend.transactionWithNative(async (_target, native) => {
+                  const plainTx = plain.withTransaction(native);
+                  await statusOf(
+                    runRecordedTransactionSavepoint(
+                      ...savepointUnitEntry(plainTx),
+                      statements,
+                      "hazard_executeon_handle_backend",
+                      async () => {
+                        read = await plain
+                          .query()
+                          .from("HzItem", "item")
+                          .select((select) => select.item.id)
+                          .executeOn(createPostgresBackend(native as never))
+                          .then(
+                            (rows) => rows.map(String),
+                            (error: unknown) => typedErrorOf(error),
+                          );
+                        readDone.open();
+                        return { action: "release", value: 0 };
+                      },
+                    ),
+                  );
+                  await readDone.opened;
+                  throw new Error("the caller rolls back");
+                }),
+              );
+              expectOnLane(
+                context,
+                { read },
+                { read: SAVEPOINT_OPEN_REFUSAL },
+                [
+                  {
+                    label: "executeon-caller-handle-backend",
+                    on: { driver: [...POSTGRES_DRIVERS] },
+                    today: { read: ["seed"] },
+                  },
+                ],
+              );
+            },
+          );
+
           it("refuses the later of two overlapping creates before any statement, and commits the earlier", async () => {
             let creates: readonly Refusal[] = [];
             const { items, trace } = await withCallerTransactionStore(
@@ -2207,7 +2620,7 @@ export function registerTransactionSessionHazardTests(
     });
 
     describe("an adopted callback inside another binding's savepoint", () => {
-      it("refuses withRecordedTransaction before its callback and before any statement, leaving no row, recorded version or receipt", async () => {
+      it("refuses withRecordedTransaction before its callback and before any statement but the adapter's bind probe, leaving no row, recorded version or receipt", async () => {
         await withTracedRoot(context, async (connection, backend) => {
           const graph = buildGraph();
           const [plain] = await createAdapterStoreWithSchema(graph, backend);
@@ -2293,7 +2706,7 @@ export function registerTransactionSessionHazardTests(
       // schema fence: nothing of the new version is written, and
       // `refreshSchema` still refuses it. libSQL has no adopted schema write
       // transaction and refuses the call for that first.
-      it("refuses withEvolvedTransaction before any statement, leaving the schema version unchanged", async () => {
+      it("refuses withEvolvedTransaction before any statement but the adapter's bind probe, leaving the schema version unchanged", async () => {
         await withTracedRoot(context, async (connection, backend) => {
           const graph = buildGraph();
           const [plain] = await createAdapterStoreWithSchema(graph, backend);
@@ -2363,13 +2776,25 @@ export function registerTransactionSessionHazardTests(
         });
       });
 
-      it("refuses a history adoption's flush while another binding's unit is open, so no receipt reports history the unit rolls back", async () => {
+      // The flush's admission is refused while a unit is open; a flush
+      // admitted beside no unit is counted until it settles, so a unit that
+      // tries to open at any of its statements is refused.
+      it("refuses a history adoption's flush while another binding's unit is open, so no receipt reports history the unit rolls back, and counts an admitted flush as a call on another transaction", async () => {
         await withTracedRoot(context, async (connection, backend) => {
           const graph = buildGraph();
-          const [plain] = await createAdapterStoreWithSchema(graph, backend);
-          const [history] = await createAdapterStoreWithSchema(graph, backend, {
-            history: true,
+          let sampleFlush: (() => void) | undefined;
+          const gated = gatedBackend(backend, {
+            adoptions: true,
+            after: afterEveryMember(() => {
+              sampleFlush?.();
+            }),
           });
+          const [plain] = await createAdapterStoreWithSchema(graph, backend);
+          const [history] = await createAdapterStoreWithSchema(
+            graph,
+            gated.backend as AdapterBackend<unknown>,
+            { history: true },
+          );
           const statements = savepointStatements(backend);
           const adoptionSettled = createGate();
           let unit: Promise<Status> = Promise.resolve("rejected");
@@ -2378,6 +2803,8 @@ export function registerTransactionSessionHazardTests(
             | TypedError
             | string = "never settled";
           let recordedStatements: readonly string[] = ["never observed"];
+          let admittedFlush: Refusal = "never started";
+          const flushSamples: boolean[] = [];
           await statusOf(
             backend.transactionWithNative(async (_target, native) => {
               const plainTx = plain.withTransaction(native);
@@ -2418,7 +2845,31 @@ export function registerTransactionSessionHazardTests(
                 HAZARD_TABLES.recordedNodes,
               );
               await unit;
-              // An adopted callback that rejected rolls its caller back.
+              // The refused flush left the callback's captured row without
+              // its history, which doomed the transaction: its owner rolls
+              // it back.
+              throw new Error("the caller rolls back");
+            }),
+          );
+          // On a transaction no unit is open on, a history adoption's flush
+          // is admitted, and no unit may open at any statement it sends.
+          await statusOf(
+            backend.transactionWithNative(async (_target, native) => {
+              const [plainOperation] = savepointUnitEntry(
+                plain.withTransaction(native),
+              );
+              admittedFlush = await refusalOf(
+                history.withRecordedTransaction(native, async (tx) => {
+                  await tx.nodes.HzItem.create(
+                    { label: "hz-admitted" },
+                    { id: "hz-admitted" },
+                  );
+                  sampleFlush = () => {
+                    flushSamples.push(unitMayOpen(plainOperation));
+                  };
+                }),
+              );
+              sampleFlush = undefined;
               throw new Error("the caller rolls back");
             }),
           );
@@ -2426,15 +2877,187 @@ export function registerTransactionSessionHazardTests(
             adopted,
             recordedStatements,
             unit: await unit,
+            admittedFlush,
+            flushSampled: flushSamples.length > 0,
+            flushMayOpen: flushSamples.includes(true),
             live: await countRows(backend, "nodes", graph.id),
             recorded: await countRows(backend, "recordedNodes", graph.id),
           }).toEqual({
             adopted: SAVEPOINT_OPEN_REFUSAL,
             recordedStatements: [],
             unit: "rejected",
+            admittedFlush: { fulfilled: true },
+            flushSampled: true,
+            flushMayOpen: false,
             live: 0,
             recorded: 0,
           });
+        });
+      });
+
+      // A refused (or failed) capture flush that leaves captured writes
+      // without their history dooms the native transaction, as a failed
+      // savepoint recovery does: the live rows are already written, and
+      // nothing records them. A transaction TypeGraph owns then rolls back
+      // even when its callback catches the refusal and returns; a
+      // caller-owned one refuses every later TypeGraph call, and its owner
+      // must roll it back.
+      for (const owner of ["store.transaction()", "a caller"] as const) {
+        it(`dooms the transaction when a history adoption's flush is refused over a captured write, and ${owner} that catches the refusal keeps no live row without history`, async () => {
+          const graph = buildGraph();
+          const backend = context.getBackend();
+          const [plain] = await createAdapterStoreWithSchema(graph, backend);
+          const [history] = await createAdapterStoreWithSchema(graph, backend, {
+            history: true,
+          });
+          const statements = savepointStatements(backend);
+          const adoptionSettled = createGate();
+          let unit: Promise<Status> = Promise.resolve("rejected");
+          let adopted: unknown = "never settled";
+          let laterCall: unknown = "never started";
+          const run = async (native: unknown): Promise<void> => {
+            const plainTx = plain.withTransaction(native);
+            adopted = await history
+              .withRecordedTransaction(native, async (tx) => {
+                await tx.nodes.HzItem.create(
+                  { label: "hz-captured" },
+                  { id: "hz-captured" },
+                );
+                // A sibling unit opens beside nothing running and closes,
+                // releasing its savepoint, once the adoption has settled.
+                unit = statusOf(
+                  runRecordedTransactionSavepoint(
+                    ...savepointUnitEntry(plainTx),
+                    statements,
+                    "hazard_flush_doom",
+                    async () => {
+                      await adoptionSettled.opened;
+                      return { action: "release", value: 0 };
+                    },
+                  ),
+                );
+              })
+              .then(
+                () => "fulfilled",
+                (error: unknown) => typedErrorOf(error),
+              )
+              .finally(() => {
+                adoptionSettled.open();
+              });
+            // The owner catches the refused flush and waits for the unit.
+            await unit;
+            laterCall = await plainTx.nodes.HzItem.count().then(
+              () => "ran",
+              (error: unknown) => typedErrorOf(error),
+            );
+          };
+          const outcome =
+            owner === "store.transaction()" ?
+              await plain
+                .transaction((tx) =>
+                  run(requireDefined((tx as Readonly<{ sql?: unknown }>).sql)),
+                )
+                .then(
+                  () => "committed",
+                  (error: unknown) =>
+                    error instanceof TransactionDoomedError ?
+                      "rolled back: TransactionDoomedError"
+                    : typedErrorOf(error),
+                )
+            : await backend
+                .transactionWithNative(async (_target, native) => {
+                  await run(native);
+                  // The owner rolls the doomed transaction back, as the
+                  // docs instruct.
+                  if (
+                    typeof laterCall === "object" &&
+                    laterCall !== null &&
+                    Reflect.get(laterCall, "error") === "TransactionDoomedError"
+                  ) {
+                    throw new Error("the caller rolls back");
+                  }
+                })
+                .then(
+                  () => "committed",
+                  () => "rolled back by the caller",
+                );
+          expect({
+            adopted,
+            unit: await unit,
+            laterCall: (laterCall as Readonly<{ error?: string }>).error,
+            outcome,
+            live: await countRows(backend, "nodes", graph.id),
+            recorded: await countRows(backend, "recordedNodes", graph.id),
+          }).toEqual({
+            adopted: SAVEPOINT_OPEN_REFUSAL,
+            unit: "fulfilled",
+            laterCall: "TransactionDoomedError",
+            outcome:
+              owner === "store.transaction()" ?
+                "rolled back: TransactionDoomedError"
+              : "rolled back by the caller",
+            live: 0,
+            recorded: 0,
+          });
+        });
+      }
+
+      // A revision request alone is not a write: a refused flush leaves no
+      // live row unrecorded, so it rejects the adoption and dooms nothing.
+      it("does not doom the transaction when a refused flush held only a revision request", async () => {
+        const graph = buildGraph();
+        const backend = context.getBackend();
+        const [plain] = await createAdapterStoreWithSchema(graph, backend);
+        const [history] = await createAdapterStoreWithSchema(graph, backend, {
+          history: true,
+        });
+        const statements = savepointStatements(backend);
+        const adoptionSettled = createGate();
+        let unit: Promise<Status> = Promise.resolve("rejected");
+        let adopted: unknown = "never settled";
+        let laterWrite: Status | undefined;
+        await statusOf(
+          backend.transactionWithNative(async (_target, native) => {
+            const plainTx = plain.withTransaction(native);
+            adopted = await history
+              .withRecordedTransaction(native, async (tx) => {
+                tx.requestRecordedRevision();
+                unit = statusOf(
+                  runRecordedTransactionSavepoint(
+                    ...savepointUnitEntry(plainTx),
+                    statements,
+                    "hazard_revision_only",
+                    async () => {
+                      await adoptionSettled.opened;
+                      return { action: "release", value: 0 };
+                    },
+                  ),
+                );
+                await Promise.resolve();
+              })
+              .then(
+                () => "fulfilled",
+                (error: unknown) => typedErrorOf(error),
+              )
+              .finally(() => {
+                adoptionSettled.open();
+              });
+            await unit;
+            laterWrite = await statusOf(
+              plainTx.nodes.HzItem.create({ label: "after" }, { id: "after" }),
+            );
+          }),
+        );
+        expect({
+          adopted,
+          unit: await unit,
+          laterWrite,
+          live: await countRows(backend, "nodes", graph.id),
+        }).toEqual({
+          adopted: SAVEPOINT_OPEN_REFUSAL,
+          unit: "fulfilled",
+          laterWrite: "fulfilled",
+          live: 1,
         });
       });
 
@@ -2515,7 +3138,7 @@ export function registerTransactionSessionHazardTests(
         },
       );
 
-      it("commits withRecordedTransaction adopted once another binding's unit has closed, with its row, recorded version and receipt", async () => {
+      it("control: commits withRecordedTransaction adopted once another binding's unit has closed, with its row, recorded version and receipt", async () => {
         const graph = buildGraph();
         const backend = context.getBackend();
         const [plain] = await createAdapterStoreWithSchema(graph, backend);
@@ -2553,22 +3176,360 @@ export function registerTransactionSessionHazardTests(
       });
     });
 
+    // What an adoption sends outside its callback (the recorded binder's
+    // isolation check and locks, its flush, an evolution's preflight, schema
+    // commit and baseline check) is a call of the native transaction: a unit
+    // another binding tries to open beside it is refused, and the count is
+    // back to zero once the adoption settles, however it settles.
+    describe("an adoption's own statements, a call of the native transaction", () => {
+      for (const flushFails of [false, true]) {
+        it(`withRecordedTransaction: no other binding's unit may open beside its binder or its flush${flushFails ? ", which fails," : ""} and no call is left counted once it settles`, async () => {
+          const graph = buildGraph();
+          const root = context.getBackend();
+          let phase: AdoptionPhase = "before-callback";
+          let sample: (() => void) | undefined;
+          let failFlush = false;
+          const gated = gatedBackend(root, {
+            adoptions: true,
+            after: afterEveryMember(() => {
+              sample?.();
+              if (failFlush && phase === "after-callback") {
+                failFlush = false;
+                throw new Error("injected flush failure");
+              }
+            }),
+          });
+          const [plain] = await createAdapterStoreWithSchema(graph, root);
+          const [history] = await createAdapterStoreWithSchema(
+            graph,
+            gated.backend as AdapterBackend<unknown>,
+            { history: true },
+          );
+          const observed = await root.transactionWithNative(
+            async (_target, native) => {
+              const [plainOperation] = savepointUnitEntry(
+                plain.withTransaction(native),
+              );
+              const samples = emptyUnitSamples();
+              sample = () => {
+                samples[phase].push(unitMayOpen(plainOperation));
+              };
+              failFlush = flushFails;
+              const adopted = await refusalOf(
+                history.withRecordedTransaction(native, async (tx) => {
+                  phase = "callback";
+                  await tx.nodes.HzItem.create(
+                    { label: "hz-counted" },
+                    { id: "hz-counted" },
+                  );
+                  phase = "after-callback";
+                }),
+              );
+              sample = undefined;
+              return {
+                adopted,
+                binderSampled: samples["before-callback"].length > 0,
+                binderMayOpen: samples["before-callback"].includes(true),
+                flushSampled: samples["after-callback"].length > 0,
+                flushMayOpen: samples["after-callback"].includes(true),
+                // A flush that failed over the callback's captured write doomed
+                // the transaction, so no unit may open on it at all.
+                mayOpenOnceSettled: unitAdmissionOf(plainOperation),
+                inFlightOnceSettled:
+                  operationSession(plainOperation).native.calls.inFlight,
+              };
+            },
+          );
+          expect(observed).toEqual({
+            adopted:
+              flushFails ?
+                "Error: injected flush failure"
+              : { fulfilled: true },
+            binderSampled: true,
+            binderMayOpen: false,
+            flushSampled: true,
+            flushMayOpen: false,
+            mayOpenOnceSettled: flushFails ? "doomed" : true,
+            inFlightOnceSettled: 0,
+          });
+        });
+      }
+
+      it("withEvolvedTransaction on a no-op plan: no other binding's unit may open beside its baseline check, and no call is left counted once it settles", async () => {
+        const graph = buildGraph();
+        const root = context.getBackend();
+        const extension = defineGraphExtension({
+          nodes: { HzTag: { properties: { label: { type: "string" } } } },
+        });
+        let phase: AdoptionPhase = "before-callback";
+        let sample: (() => void) | undefined;
+        const gated = gatedBackend(root, {
+          adoptions: true,
+          after: afterEveryMember(() => {
+            sample?.();
+          }),
+        });
+        const [plain] = await createAdapterStoreWithSchema(graph, root);
+        const [created] = await createAdapterStoreWithSchema(
+          graph,
+          gated.backend as AdapterBackend<unknown>,
+        );
+        const adopter = await created.evolve(extension);
+        const plan = await adopter.planEvolution(extension);
+        if (plan.status !== "noop") throw new Error("Expected a no-op plan.");
+        const observed = await root.transactionWithNative(
+          async (_target, native) => {
+            const [plainOperation] = savepointUnitEntry(
+              plain.withTransaction(native),
+            );
+            const samples = emptyUnitSamples();
+            sample = () => {
+              samples[phase].push(unitMayOpen(plainOperation));
+            };
+            const evolved = await refusalOf(
+              adopter.withEvolvedTransaction(native, plan, () => {
+                phase = "callback";
+                return Promise.resolve("evolved");
+              }),
+            );
+            sample = undefined;
+            return {
+              evolved,
+              baselineSampled: samples["before-callback"].length > 0,
+              baselineMayOpen: samples["before-callback"].includes(true),
+              mayOpenOnceSettled: unitMayOpen(plainOperation),
+              inFlightOnceSettled:
+                operationSession(plainOperation).native.calls.inFlight,
+            };
+          },
+        );
+        expect(observed).toEqual({
+          evolved: { fulfilled: true },
+          baselineSampled: true,
+          baselineMayOpen: false,
+          mayOpenOnceSettled: true,
+          inFlightOnceSettled: 0,
+        });
+      });
+
+      it("refuses withEvolvedTransaction on a no-op plan inside another binding's unit as an adoption, before any statement but the adapter's bind probe", async () => {
+        await withTracedRoot(context, async (connection, backend) => {
+          const graph = buildGraph();
+          const extension = defineGraphExtension({
+            nodes: { HzTag: { properties: { label: { type: "string" } } } },
+          });
+          const [plain] = await createAdapterStoreWithSchema(graph, backend);
+          const [created] = await createAdapterStoreWithSchema(graph, backend);
+          const adopter = await created.evolve(extension);
+          const plan = await adopter.planEvolution(extension);
+          if (plan.status !== "noop") throw new Error("Expected a no-op plan.");
+          const statements = savepointStatements(backend);
+          let evolved: Refusal = "never started";
+          let callbackRan = false;
+          let adoptionStatements: readonly string[] = ["never observed"];
+          await backend.transactionWithNative((_target, native) =>
+            statusOf(
+              runRecordedTransactionSavepoint(
+                ...savepointUnitEntry(plain.withTransaction(native)),
+                statements,
+                "hazard_plain_unit",
+                async () => {
+                  const mark = connection.statements().length;
+                  evolved = await refusalOf(
+                    adopter.withEvolvedTransaction(native, plan, () => {
+                      callbackRan = true;
+                      return Promise.resolve("evolved");
+                    }),
+                  );
+                  adoptionStatements = connection
+                    .statements()
+                    .slice(mark)
+                    .map((statement) => statement.text);
+                  throw new Error("the plain binding's unit fails");
+                },
+              ),
+            ),
+          );
+          expect({ evolved, callbackRan, adoptionStatements }).toEqual({
+            evolved: ADOPTED_UNDER_SAVEPOINT_REFUSAL,
+            callbackRan: false,
+            adoptionStatements: ADAPTER_BIND_PROBES[context.driver],
+          });
+        });
+      });
+
+      // The reviewer's shape: another binding takes a unit the first moment
+      // no call is counted on the native transaction, while the evolution
+      // runs up to its callback. Its admission is one call held from before
+      // its first statement until the recorded session counts its own, so
+      // there is no such moment: the unit never opens, and the evolution is
+      // never refused after it has sent its schema commit. libSQL has no
+      // adopted schema write transaction, so it runs the no-op plan only.
+      for (const planKind of ["change", "noop"] as const) {
+        it.runIf(planKind === "noop" || context.driver !== "libsql")(
+          `withEvolvedTransaction on a ${planKind} plan: no other binding's unit opens between its first statement and its callback, and the evolution commits`,
+          async () => {
+            const graph = buildGraph();
+            const backend = context.getBackend();
+            const extension = defineGraphExtension({
+              nodes: { HzTag: { properties: { label: { type: "string" } } } },
+            });
+            const [plain] = await createAdapterStoreWithSchema(graph, backend);
+            const [created] = await createAdapterStoreWithSchema(
+              graph,
+              backend,
+            );
+            const adopter =
+              planKind === "noop" ? await created.evolve(extension) : created;
+            const plan = await adopter.planEvolution(extension);
+            if (plan.status !== planKind) {
+              throw new Error(`Expected a ${planKind} plan.`);
+            }
+            let callbackRan = false;
+            let opened = -1;
+            const evolved = await backend.transactionWithNative(
+              async (_target, native) => {
+                const [plainOperation] = savepointUnitEntry(
+                  plain.withTransaction(native),
+                );
+                const seizer = unitSeizer(plainOperation);
+                try {
+                  const pending = adopter.withEvolvedTransaction(
+                    native,
+                    plan,
+                    () => {
+                      seizer.disarm();
+                      callbackRan = true;
+                      return Promise.resolve("evolved");
+                    },
+                  );
+                  seizer.arm();
+                  // The caller catches a refusal and commits: whatever the
+                  // adoption sent before it was refused stays.
+                  return await refusalOf(
+                    pending.then((outcome) => outcome.result),
+                  );
+                } finally {
+                  opened = seizer.opened();
+                  seizer.release();
+                }
+              },
+            );
+            expect({
+              evolved,
+              callbackRan,
+              opened,
+              version: await activeSchemaVersion(backend, graph.id),
+            }).toEqual({
+              evolved: { fulfilled: true },
+              callbackRan: true,
+              opened: 0,
+              version: plan.result.version,
+            });
+          },
+        );
+      }
+    });
+
+    // A Store over the caller's transaction handle runs `store.transaction()`
+    // in an engine savepoint, which the engine records as a savepoint of the
+    // caller's native transaction: its sessions share the state an adoption
+    // of the same handle resolves. The calls its callback makes are counted
+    // there, but the statements the transaction sends itself once its
+    // callback has returned (the capture flush and the recorded instants) go
+    // through its own operation, which nothing counts: a unit another
+    // binding opens at one of them is not refused, and its rollback would
+    // take the flushed history with it after `transaction()` returned its
+    // receipt. Main checks no binding against another at all.
+    // Pinned as a known defect (draft: s5-fix-defect-store-transaction-own-statements).
+    describe.runIf(POSTGRES_DRIVERS.has(context.driver))(
+      "store.transaction() on a Store over the caller's transaction handle",
+      () => {
+        it("counts the statements it sends after its callback as a call, so no other binding's unit opens beside them", async () => {
+          const graph = buildGraph();
+          const root = context.getBackend();
+          const [plain] = await createAdapterStoreWithSchema(graph, root);
+          let afterCallback = false;
+          let sample: (() => void) | undefined;
+          const observed = await root.transactionWithNative(
+            async (_target, native) => {
+              const [plainOperation] = savepointUnitEntry(
+                plain.withTransaction(native),
+              );
+              const samples: boolean[] = [];
+              const gated = gatedBackend(
+                createPostgresBackend(native as never),
+                {
+                  after: afterEveryMember(() => {
+                    sample?.();
+                  }),
+                },
+              );
+              const [inner] = await createAdapterStoreWithSchema(
+                graph,
+                gated.backend as AdapterBackend<unknown>,
+                { history: true },
+              );
+              sample = () => {
+                if (afterCallback) samples.push(unitMayOpen(plainOperation));
+              };
+              const { receipt } = await inner.transactionWithReceipt(
+                async (tx) => {
+                  await tx.nodes.HzItem.create(
+                    { label: "hz-inner" },
+                    { id: "hz-inner" },
+                  );
+                  afterCallback = true;
+                },
+              );
+              sample = undefined;
+              return {
+                receiptTotal: receipt.writes.total,
+                sampled: samples.length > 0,
+                mayOpenBesideItsStatements: samples.includes(true),
+              };
+            },
+          );
+          expectOnLane(
+            context,
+            observed,
+            {
+              receiptTotal: 1,
+              sampled: true,
+              mayOpenBesideItsStatements: false,
+            },
+            [
+              {
+                label:
+                  "store.transaction()'s own statements on a Store over the caller's handle are not a call",
+                on: { driver: [...POSTGRES_DRIVERS] },
+                today: {
+                  receiptTotal: 1,
+                  sampled: true,
+                  mayOpenBesideItsStatements: true,
+                },
+              },
+            ],
+          );
+        });
+      },
+    );
+
     // Two adoptions of one caller transaction, the shape a provenance verb
     // run through a second adoption of a caller-begun handle takes: the first
     // adoption's bulk hard delete holds its savepoint unit open, parked after
     // its delete; the second adoption creates a row; the first then fails, so
     // its unit rolls back everything since it opened. Where the adoptions are
     // proven one transaction (every driver through `transactionWithNative`),
-    // the second is refused before its callback and any statement. A
-    // caller-begun better-sqlite3 transaction is identified by its connection
-    // only: each adoption binds a backend the engine recorded no transaction
-    // for, so each has the state of its own binding, the second adoption sees
-    // no open unit, and its write is rolled back after it returned its receipt.
+    // the second is refused before its callback and any statement but the
+    // adapter's bind probe. A caller-begun better-sqlite3 transaction is
+    // identified by its detected connection, so it is refused the same way
+    // (through two Drizzle wrappers of that connection too: below).
     describe("a second adoption of one caller transaction while the first holds a unit open", () => {
       for (const callerBegun of [false, true]) {
         const begun = callerBegun ? "a caller-begun" : "an engine-opened";
         it.runIf(!callerBegun || context.driver === "better-sqlite3")(
-          `on ${begun} transaction: the second adoption is refused before any statement, or keeps its row, recorded version and receipt`,
+          `on ${begun} transaction: the second adoption is refused before any statement but the adapter's bind probe, or keeps its row, recorded version and receipt`,
           async () => {
             const graph = buildGraph();
             const root = context.getBackend();
@@ -2655,27 +3616,331 @@ export function registerTransactionSessionHazardTests(
                 ],
               ),
               ACCEPTED,
-              callerBegun ?
-                [
-                  {
-                    label: "an unproven second adoption inside another's unit",
-                    on: { driver: ["better-sqlite3"] },
-                    today: {
-                      first: "rejected",
-                      second: { receiptTotal: 1, receiptRecorded: true },
-                      callbackRan: true,
-                      secondStatements: 6,
-                      live: ["s1"],
-                      recorded: 1,
-                    },
-                  },
-                ]
-              : [],
             );
           },
         );
       }
     });
+
+    // The same shape on a transaction the caller began on a better-sqlite3
+    // connection, the second adoption handed either the very Drizzle object
+    // the first was handed or another Drizzle wrapper over the same
+    // connection. A SQLite connection runs one transaction at a time, so both
+    // wrappers run on the caller's one transaction: the record identifies the
+    // detected connection, not the wrapper, and the second adoption is
+    // refused before any statement but the adapter's bind probe. That
+    // identity outlives the caller's transaction, so once it ends, committed
+    // or rolled back, after a refused overlap and a call that threw inside
+    // its unit, a later transaction on the connection finds nothing counted,
+    // no unit open and no checkpoint of the earlier one, and runs normally.
+    describe.runIf(context.driver === "better-sqlite3")(
+      "a caller-begun better-sqlite3 transaction adopted through one or two Drizzle wrappers of its connection",
+      () => {
+        for (const wrapper of ["the same", "another"] as const) {
+          for (const ending of ["COMMIT", "ROLLBACK"] as const) {
+            it(`second adoption through ${wrapper} Drizzle wrapper is refused before any statement but the bind probe; after ${ending} a later transaction runs normally`, async () => {
+              const graph = buildGraph();
+              const root = context.getBackend();
+              let release: (() => void) | undefined;
+              const reached = createGate();
+              let parked = false;
+              const gated = gatedBackend(root, {
+                adoptions: true,
+                after: {
+                  hardDeleteNodesBatch: async () => {
+                    if (parked) return;
+                    parked = true;
+                    reached.open();
+                    await new Promise<void>((resolve) => {
+                      release = resolve;
+                    });
+                    throw new Error("injected failure after the delete");
+                  },
+                },
+              });
+              const [store] = await createAdapterStoreWithSchema(
+                graph,
+                gated.backend as AdapterBackend<unknown>,
+                { history: true },
+              );
+              await store.nodes.HzItem.create({ label: "s1" }, { id: "s1" });
+              const connectionDb = await root.transactionWithNative(
+                (_target, native) => Promise.resolve(native),
+              );
+              const secondDb =
+                wrapper === "the same" ? connectionDb : (
+                  drizzleBetterSqlite3(
+                    (connectionDb as Readonly<{ $client: BetterSqlite3 }>)
+                      .$client,
+                  )
+                );
+              expect(secondDb === connectionDb).toBe(wrapper === "the same");
+
+              let earlier: NativeTransactionState | undefined;
+              await runCallerStatement(connectionDb, "BEGIN");
+              const first = statusOf(
+                store.withRecordedTransaction(connectionDb, (tx) => {
+                  earlier = operationSession(
+                    enterTransactionOperation(tx),
+                  ).native;
+                  return tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]);
+                }),
+              );
+              await reached.opened;
+              const mark = gated.trace.length;
+              let callbackRan = false;
+              const second = await store
+                .withRecordedTransaction(secondDb, async (tx) => {
+                  callbackRan = true;
+                  await tx.nodes.HzItem.create(
+                    { label: "hz-second" },
+                    { id: "hz-second" },
+                  );
+                })
+                .then(
+                  () => "fulfilled",
+                  (error: unknown) => typedErrorOf(error),
+                );
+              const secondStatements = statementsMentioning(
+                gated.trace.slice(mark),
+                "hz-second",
+              ).length;
+              requireDefined(release)();
+              const firstOutcome = await first;
+              await runCallerStatement(connectionDb, ending);
+              const afterEnd = {
+                inTransaction: callerInTransaction(connectionDb),
+                earlier: nativeStateBalance(requireDefined(earlier)),
+                live: await ids(() => store.nodes.HzItem.find()),
+              };
+
+              // A later caller transaction on the connection, adopted
+              // through the second wrapper: its unit opens and commits.
+              let later: NativeTransactionState | undefined;
+              let laterAtStart: NativeStateBalance | undefined;
+              await runCallerStatement(connectionDb, "BEGIN");
+              const laterOutcome = await store
+                .withRecordedTransaction(secondDb, async (tx) => {
+                  later = operationSession(
+                    enterTransactionOperation(tx),
+                  ).native;
+                  laterAtStart = nativeStateBalance(later);
+                  await tx.nodes.HzItem.create(
+                    { label: "later" },
+                    { id: "later" },
+                  );
+                  await tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]);
+                })
+                .then(
+                  ({ receipt }) => ({ receiptTotal: receipt.writes.total }),
+                  (error: unknown) => typedErrorOf(error),
+                );
+              await runCallerStatement(connectionDb, "COMMIT");
+
+              expect({
+                first: firstOutcome,
+                second,
+                callbackRan,
+                secondStatements,
+                afterEnd,
+                laterAtStart,
+                laterOutcome,
+                laterSharesState: later === earlier,
+                laterAfter: nativeStateBalance(requireDefined(later)),
+                liveAfterLater: await ids(() => store.nodes.HzItem.find()),
+              }).toEqual({
+                first: "rejected",
+                second: ADOPTED_UNDER_SAVEPOINT_REFUSAL,
+                callbackRan: false,
+                secondStatements: 0,
+                afterEnd: {
+                  inTransaction: false,
+                  earlier: BALANCED_NATIVE_STATE,
+                  live: ["s1"],
+                },
+                // Its callback runs uncounted, and the two checkpoints are
+                // the later adoption's own (its receipt's and its capture's).
+                laterAtStart: { ...BALANCED_NATIVE_STATE, checkpoints: 2 },
+                laterOutcome: { receiptTotal: 2 },
+                laterSharesState: true,
+                laterAfter: BALANCED_NATIVE_STATE,
+                liveAfterLater: ["later"],
+              });
+            });
+          }
+        }
+        // A doom belongs to the transaction it was raised in, not to the
+        // connection that identifies it: once the caller rolls the doomed
+        // transaction back, a later transaction on the connection adopts,
+        // writes and commits normally.
+        // The fresh state a new session gets after a doom is for the next
+        // transaction on the connection: while a unit or a call is still
+        // running on the doomed state, the doomed transaction is still the
+        // one on the connection, and a new adoption joins it, refused.
+        it("refuses an adoption made while the doomed transaction still has a unit open on its connection", async () => {
+          const graph = buildGraph();
+          const root = context.getBackend();
+          const [plain] = await createAdapterStoreWithSchema(graph, root);
+          const [history] = await createAdapterStoreWithSchema(graph, root, {
+            history: true,
+          });
+          const connectionDb = await root.transactionWithNative(
+            (_target, native) => Promise.resolve(native),
+          );
+          const statements = savepointStatements(root);
+          const adoptionSettled = createGate();
+          const freshChecked = createGate();
+          let unit: Promise<Status> = Promise.resolve("rejected");
+          let fresh: unknown;
+          await runCallerStatement(connectionDb, "BEGIN");
+          const plainTx = plain.withTransaction(connectionDb);
+          const adopted = await history
+            .withRecordedTransaction(connectionDb, async (tx) => {
+              await tx.nodes.HzItem.create(
+                { label: "hz-doomed" },
+                { id: "hz-doomed" },
+              );
+              unit = statusOf(
+                runRecordedTransactionSavepoint(
+                  ...savepointUnitEntry(plainTx),
+                  statements,
+                  "hazard_fresh_under_unit",
+                  async () => {
+                    await adoptionSettled.opened;
+                    await freshChecked.opened;
+                    return { action: "release", value: 0 };
+                  },
+                ),
+              );
+            })
+            .then(
+              () => "fulfilled",
+              (error: unknown) => typedErrorOf(error),
+            )
+            .finally(() => {
+              adoptionSettled.open();
+            });
+          // The refused flush doomed the transaction; the unit is still open.
+          try {
+            plain.withTransaction(connectionDb);
+            fresh = "adopted";
+          } catch (error) {
+            fresh =
+              error instanceof TransactionDoomedError ?
+                "TransactionDoomedError"
+              : typedErrorOf(error);
+          }
+          freshChecked.open();
+          await unit;
+          await runCallerStatement(connectionDb, "ROLLBACK");
+          expect({ adopted, fresh, unit: await unit }).toEqual({
+            adopted: SAVEPOINT_OPEN_REFUSAL,
+            fresh: "TransactionDoomedError",
+            unit: "fulfilled",
+          });
+        });
+
+        it("after a doomed transaction is rolled back, a later transaction on the connection adopts, writes and commits normally", async () => {
+          const graph = buildGraph();
+          const root = context.getBackend();
+          let armed = false;
+          const gated = gatedBackend(root, {
+            adoptions: true,
+            after: {
+              // The adapter reports the unit's savepoint rollback as failed.
+              executeStatement: (_args, index) => {
+                const call = requireDefined(gated.trace[index]);
+                if (
+                  !armed ||
+                  !call.rendered.includes("ROLLBACK TO SAVEPOINT")
+                ) {
+                  return;
+                }
+                armed = false;
+                throw new Error("the adapter failed the savepoint rollback");
+              },
+            },
+          });
+          const [store] = await createAdapterStoreWithSchema(
+            graph,
+            gated.backend as AdapterBackend<unknown>,
+            { history: true },
+          );
+          await store.nodes.HzItem.create({ label: "s1" }, { id: "s1" });
+          const connectionDb = await root.transactionWithNative(
+            (_target, native) => Promise.resolve(native),
+          );
+          const statements = savepointStatements(root);
+
+          await runCallerStatement(connectionDb, "BEGIN");
+          let failure: unknown;
+          let laterCall: unknown = "never started";
+          // How a call on the doomed transaction ended.
+          const doomOf = (error: unknown): unknown =>
+            error instanceof TransactionDoomedError && error.cause === failure ?
+              "TransactionDoomedError(the unit's recovery failure)"
+            : typedErrorOf(error);
+          const doomed = await store
+            .withRecordedTransaction(connectionDb, async (tx) => {
+              armed = true;
+              failure = await runRecordedTransactionSavepoint(
+                ...savepointUnitEntry(tx),
+                statements,
+                "hazard_doomed_connection",
+                () => {
+                  throw new Error("the unit fails");
+                },
+              ).then(
+                () => "recovered",
+                (error: unknown) => error,
+              );
+              laterCall = await tx.nodes.HzItem.create(
+                { label: "after" },
+                { id: "after" },
+              ).then(
+                () => "ran",
+                (error: unknown) => doomOf(error),
+              );
+            })
+            .then(
+              () => "fulfilled",
+              (error: unknown) => doomOf(error),
+            );
+          // The owner rolls the doomed transaction back.
+          await runCallerStatement(connectionDb, "ROLLBACK");
+
+          await runCallerStatement(connectionDb, "BEGIN");
+          const laterOutcome = await store
+            .withRecordedTransaction(connectionDb, async (tx) => {
+              await tx.nodes.HzItem.create({ label: "later" }, { id: "later" });
+              await tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]);
+            })
+            .then(
+              ({ receipt }) => ({ receiptTotal: receipt.writes.total }),
+              (error: unknown) => typedErrorOf(error),
+            );
+          await runCallerStatement(connectionDb, "COMMIT");
+
+          expect({
+            failure: failure instanceof SavepointRecoveryFailure,
+            laterCall,
+            doomed,
+            laterOutcome,
+            live: await ids(() => store.nodes.HzItem.find()),
+            recorded: await countRows(root, "recordedNodes", graph.id),
+          }).toEqual({
+            failure: true,
+            laterCall: "TransactionDoomedError(the unit's recovery failure)",
+            doomed: "TransactionDoomedError(the unit's recovery failure)",
+            laterOutcome: { receiptTotal: 2 },
+            live: ["later"],
+            // One more history row than before the later transaction: the
+            // doomed one committed none.
+            recorded: 2,
+          });
+        });
+      },
+    );
 
     describe("a unit on a target without statement execution", () => {
       it("bulkHardDelete refuses before its first row write when only the transaction target lacks it", async () => {
@@ -2786,6 +4051,106 @@ export function registerTransactionSessionHazardTests(
             cause: STATEMENT_EXECUTION_REFUSAL,
           },
           calls: [],
+          items: [],
+        });
+      });
+    });
+
+    // A doomed transaction refuses an adopted merge apply at its admission.
+    // The refusal crosses the apply's boundary as itself, as a call refusal
+    // does, so an owner branching on `instanceof TransactionDoomedError` sees
+    // the signal to roll back rather than a `MergeError` wrapping it.
+    describe("an adopted merge apply on a doomed transaction", () => {
+      it("rejects with the TransactionDoomedError itself on a caller-owned transaction, before any statement", async () => {
+        const graph = buildGraph();
+        let armed = false;
+        const gated = gatedBackend(context.getBackend(), {
+          adoptions: true,
+          after: {
+            // The adapter reports the unit's savepoint rollback as failed.
+            executeStatement: (_args, index) => {
+              const call = requireDefined(gated.trace[index]);
+              if (!armed || !call.rendered.includes("ROLLBACK TO SAVEPOINT")) {
+                return;
+              }
+              armed = false;
+              throw new Error("the adapter failed the savepoint rollback");
+            },
+          },
+        });
+        const [target] = await createAdapterStoreWithSchema(
+          graph,
+          gated.backend as AdapterBackend<unknown>,
+          { revisionTracking: true },
+        );
+        const source = unwrap(
+          await branch(target, () => context.createIsolatedBackend(), {
+            id: asBranchId(`hazards-doomed-${graph.id}`),
+          }),
+        );
+        await source.store.nodes.HzItem.create({ label: "m1" }, { id: "m1" });
+        const artifact = unwrap(await planMerge(target, [source]));
+        const statements = savepointStatements(context.getBackend());
+        let failure: unknown;
+        let apply: unknown;
+        let applyStatements: readonly TracedCall[] = [];
+        let outcome: unknown;
+        await statusOf(
+          (gated.backend as AdapterBackend<unknown>).transactionWithNative(
+            async (_target, native) => {
+              // A second adoption of the caller's transaction: its unit's
+              // recovery failure dooms the transaction for every session
+              // of it.
+              const other = target.withTransaction(native);
+              outcome = await target
+                .withRecordedTransaction(native, async (tx) => {
+                  armed = true;
+                  failure = await runRecordedTransactionSavepoint(
+                    ...savepointUnitEntry(other),
+                    statements,
+                    "hazard_doomed_merge",
+                    () => {
+                      throw new Error("the unit fails");
+                    },
+                  ).then(
+                    () => "recovered",
+                    (error: unknown) => error,
+                  );
+                  const mark = gated.trace.length;
+                  // The callback catches the apply's rejection and returns.
+                  apply = await applyMergePlanInTransaction(
+                    target,
+                    tx,
+                    artifact,
+                  ).then(
+                    () => "applied",
+                    (error: unknown) => error,
+                  );
+                  applyStatements = gated.trace.slice(mark);
+                })
+                .then(
+                  () => "fulfilled",
+                  (error: unknown) => error,
+                );
+              // The owner rolls the doomed transaction back.
+              throw new Error("the caller rolls back");
+            },
+          ),
+        );
+        expect({
+          failureIsRecovery: failure instanceof SavepointRecoveryFailure,
+          applyIsDoomed: apply instanceof TransactionDoomedError,
+          applyCauseIsFailure:
+            apply instanceof TransactionDoomedError && apply.cause === failure,
+          applyStatements,
+          outcomeIsDoomed: outcome instanceof TransactionDoomedError,
+          items: await ids(() => target.nodes.HzItem.find()),
+        }).toEqual({
+          failureIsRecovery: true,
+          applyIsDoomed: true,
+          applyCauseIsFailure: true,
+          applyStatements: [],
+          outcomeIsDoomed: true,
           items: [],
         });
       });

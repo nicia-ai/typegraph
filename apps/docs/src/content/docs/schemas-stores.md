@@ -2416,19 +2416,35 @@ savepoint rolled back. TypeGraph refuses the overlap instead, with
 - an adoption of the transaction (`withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction`)
   started while another call's unit is open on it is refused before its callback runs
   (`details.reason: "adopted-under-savepoint"`). Everything the adoption wrote, its recorded history and
-  the receipt it returned would otherwise be lost to the unit's rollback. What the adoption sends outside its
-  callback (the isolation check, schema lock and capture flush, and the evolved schema fence, preflight and
-  commit) is a call of its own: a unit cannot open while it runs, and a flush that would start inside
-  another call's unit is refused, which rejects the adoption.
+  the receipt it returned would otherwise be lost to the unit's rollback. TypeGraph issues no statement for
+  a refused adoption; on better-sqlite3 the adapter's bind has read the connection's compile options, one
+  read-only probe. What the adoption sends outside its callback (the isolation check, schema lock and
+  capture flush, and the evolved schema fence, baseline check, preflight and commit) is a call of its own,
+  admitted once before its first statement and running until its callback starts: a unit cannot open
+  while it runs, so nothing before the callback refuses it, and a flush that would start inside another
+  call's unit is refused, which rejects the adoption. The callback's writes are then live with no history
+  recording them, so a refused flush over captured writes, like one that fails, dooms the native
+  transaction ([`TransactionDoomedError`](/errors#transactiondoomederror)): roll it back.
+
+On a backend whose Store executes no statements (a custom backend without `executeStatement`),
+`bulkHardDelete` takes no savepoint, so it holds no unit and is not refused beside a running call.
 
 A read is a call like any other, and the rule has no exemption for it. Every member a transaction
-context offers is a call: collection reads (`getById`, `find`, `count`, …), query terminals
-(`execute`, `first`, `count`, `paginate`, …), `describe()`, `validateStore()`, `batchOnce()`,
-`neighbors()`, `subgraph()`, the identity facade's reads, `assertUnchangedSince()` and the read members
-of `tx.backend`. A read started while another call's unit is open is refused before its first statement,
-and a read is running from its call until its promise settles, so a unit that tries to open beside it is
-refused. A refused read rejects its promise; no member that returns a promise throws its refusal
-synchronously.
+context offers, except `tx.sql` (below), is a call: collection reads (`getById`, `find`, `count`, …),
+query terminals (`execute`, `first`, `count`, `paginate`, …), `describe()`, `validateStore()`,
+`batchOnce()`, `neighbors()`, `subgraph()`, the identity facade's reads, `assertUnchangedSince()` and
+the read members of `tx.backend`. A read the `read` builder of a `tx.batchOnce()` callback builds is one
+too when it is executed on its own. So are `provenance.holding(tx)` and `provenance.assertHolds(tx, …)`,
+from before the locks they take until their last support read, and a query's `executeOn(target)` (a
+projection's, a relation's, a set operation's, an aggregate's and an edge batch read's included), a call
+of the native transaction `target` runs on. A read started while another call's unit
+is open is refused before its first statement, and a read is running from its call until its promise
+settles, so a unit that tries to open beside it is refused. A read that runs several statements at once
+stays running until every one of them has settled, even when one fails (or a backend member throws
+instead of returning a rejected promise), and then rejects with that statement's own failure. Code a read
+runs on its rows (a query's `select()` selector, a relation's `map()` mapper) runs inside the read's
+call, so a unit it tries to open is refused. A refused read rejects its promise; no member that returns a
+promise throws its refusal synchronously.
 
 A stream is a call page by page: each page it fetches is its own call, running only while that page's
 statement does. A unit may therefore open between two pages, and the stream's next page is then refused
@@ -2475,6 +2491,20 @@ call other than a read is (`details.reason: "siblings-in-flight"`); reads may ru
 `"adopted-under-savepoint"` (whichever backend the adopting Store is built on, such a backend included) and each
 operation with `"savepoint-open"`.
 Await each call on such a Store before starting the next.
+
+`tx.sql` is not covered. It hands out the native transaction handle, and TypeGraph cannot admit statements
+it does not send: a statement you issue through `tx.sql` is neither refused while another call's unit is
+open nor counted as running. An insert issued through `tx.sql` while a `bulkHardDelete` or adopted merge
+apply on the same context holds its savepoint runs inside that savepoint, reports success, and is rolled
+back with the unit. Await every call that takes a unit before issuing statements through `tx.sql`, and do
+not issue them from a hook while such a call is running.
+
+The refusal also does not wait for a call still in flight when the callback returns. A callback that
+catches the first rejection of a `Promise.all` and returns while a `bulkHardDelete` in it is still
+running lets the transaction commit beside the delete: the receipt does not count its rows, and a failure
+after the commit cannot roll them back. Await every call the callback started before returning, for
+example with `Promise.allSettled`; see
+[Limitations](/limitations#overlapping-calls-inside-one-transaction).
 
 The rule holds across transaction contexts. The running calls and the open unit belong to the native
 transaction, not to a context, so two contexts over one native transaction (a history Store's
@@ -2523,7 +2553,9 @@ affected:
 - Every successful completion of a write method on `tx.nodes.*` / `tx.edges.*`
   counts. The authoritative method list is `NodeWrites` / `EdgeWrites`.
 - Bulk methods count by input length; an empty bulk call (`bulkCreate([])`)
-  counts 0.
+  counts 0. The length is read once, when the call starts, and the call writes
+  exactly the items it read then: an item appended to the array during the call
+  is neither written nor counted.
 - Single-row methods count 1 on resolve — including `delete` of an absent id and
   `getOrCreate*` that found an existing row. Consumers that need "did anything
   actually change" semantics apply their own per-operation policy.

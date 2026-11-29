@@ -12,11 +12,13 @@
  * (`src/backend/native-transaction-handle.ts`), resolved along the
  * derivation chain of the transaction the session holds; nothing is looked up
  * from async context. Bindings share a state only on the proof that record
- * states. A transaction whose backend recorded none (a hand-written backend,
- * one bound by another copy of this package, a caller-opened transaction on a
- * connection-level handle such as better-sqlite3's database object or a
- * transaction object over it), or whose engine token has ended, resolves the
- * state of its binding instead: every session over that transaction object or
+ * states. A caller-opened transaction on a connection-level handle such as
+ * better-sqlite3's Drizzle database is recorded as the connection detected
+ * on the handle's client, so every adoption of it shares one state, whether
+ * it was handed the same Drizzle wrapper or another over that connection. A
+ * transaction whose backend recorded nothing (a
+ * hand-written backend, one bound by another copy of this package), or whose
+ * engine token has ended, resolves the state of its binding instead: every session over that transaction object or
  * a derivation of it shares one, and no other binding does. That is the scope
  * the savepoint-local state had before it moved here (keyed by the binding's
  * derivation root), so a unit on one such session still restores what
@@ -24,14 +26,20 @@
  * is open.
  *
  * Lifetime: the registry is keyed by the engine's identity of the native
- * transaction, which is never a connection (a per-transaction driver handle,
- * a per-BEGIN driver transaction object, or the engine's per-transaction token
- * on a connection-level handle), or, without one, by the binding's derivation
- * root (for an engine built over a caller's transaction handle, by that
- * handle object), and holds each weakly. A state is therefore dropped once the
- * transaction's identity (or the binding, or the handle) and its last session
- * are, and a
- * token's state is never handed out once its transaction has ended.
+ * transaction, which is never a connection's lifetime unless the engine
+ * detected the connection itself (a per-transaction driver handle, a
+ * per-BEGIN driver transaction object, the engine's per-transaction token on
+ * a connection-level handle, or a detected connection), or, without one, by
+ * the binding's derivation root (for an engine built over a caller's
+ * transaction handle, by that handle object), and holds each weakly. A state
+ * is therefore dropped once the identity (or the binding, or the handle) and
+ * its last session are, and a token's state is never handed out once its
+ * transaction has ended. A detected connection, or a derivation root a
+ * hand-written backend hands to transaction after transaction, outlives each
+ * transaction run on it, so its state is shared by all of them in turn: every
+ * count and open unit a call takes on it is released when the call settles,
+ * and every checkpoint an adoption registers is released when the adoption
+ * ends, so each transaction finds it balanced.
  *
  * What it holds is the transaction's savepoint bookkeeping: which root calls
  * are running on it and which one holds a savepoint unit open (`calls`, read
@@ -40,14 +48,19 @@
  * the native transaction: whichever binding issues it, its rollback removes
  * every binding's writes since it opened. It also holds which handles of the
  * transaction have an engine savepoint unit open on them, and which have a
- * member of an engine built over them in flight (`root-savepoint-units.ts`).
+ * member of an engine built over them in flight (`root-savepoint-units.ts`),
+ * and whether the transaction is doomed (`doom`): once a unit's savepoint
+ * could not be rolled back, no session of the transaction may run a call or
+ * commit through TypeGraph.
  */
 import { backendDerivationRoot } from "../backend/derive-backend";
 import {
+  isConnectionTransactionIdentity,
   type NativeHandle,
   resolveNativeTransactionHandle,
   resolveNativeTransactionOfHandle,
 } from "../backend/native-transaction-handle";
+import { TransactionDoomedError } from "../errors";
 import {
   createSavepointRegistry,
   type SavepointRegistry,
@@ -110,6 +123,17 @@ export type NativeTransactionState = Readonly<{
    * `root-savepoint-units.ts`.
    */
   engineCallsInFlight: object[];
+  /**
+   * Whether the native transaction can still commit what TypeGraph wrote on
+   * it. Written only by {@link doomNativeTransaction}; read by
+   * {@link assertNativeTransactionLive}. `failure` is what doomed the
+   * transaction, once something has: a TypeGraph-owned savepoint unit whose
+   * rollback failed or left state it could not restore. The type is inline,
+   * not named: the state is reached through the runtime port's
+   * `TransactionSession`, so a named type would be one more forgotten export
+   * on every entrypoint that renders the port.
+   */
+  doom: { failure: Readonly<{ cause: unknown }> | undefined };
 }>;
 
 function createNativeTransactionState(): NativeTransactionState {
@@ -120,7 +144,46 @@ function createNativeTransactionState(): NativeTransactionState {
     engineSavepointLevels: [],
     engineReadsInFlight: [],
     engineCallsInFlight: [],
+    doom: { failure: undefined },
   };
+}
+
+/**
+ * Dooms the native transaction `native` belongs to, with `cause` as what
+ * doomed it: the recovery failure of a TypeGraph-owned savepoint unit
+ * (`runRecordedTransactionSavepoint`), after which the transaction may still
+ * hold statements of a call that was reported as failed; or a capture flush
+ * refused or failed over writes it captured (`doomUnflushedCapture`), which
+ * leaves live rows nothing records. Every later call
+ * on the transaction, through any of its sessions, and every commit path
+ * TypeGraph owns then raise {@link TransactionDoomedError} with `cause`
+ * ({@link assertNativeTransactionLive}). The first cause is kept.
+ *
+ * The one place a recovery path marks its transaction doomed: a later
+ * recovery path calls it with its own failure rather than keeping a doom
+ * record of its own.
+ */
+export function doomNativeTransaction(
+  native: NativeTransactionState,
+  cause: unknown,
+): void {
+  native.doom.failure ??= { cause };
+}
+
+/**
+ * Raises {@link TransactionDoomedError}, with what doomed it as the cause,
+ * when the native transaction of `native` is doomed
+ * ({@link doomNativeTransaction}). Called where a call enters the
+ * transaction (`operation-scope.ts`), where a savepoint unit opens, and on
+ * the commit path of a transaction TypeGraph owns, before its commit.
+ */
+export function assertNativeTransactionLive(
+  native: NativeTransactionState,
+): void {
+  const failure = native.doom.failure;
+  if (failure !== undefined) {
+    throw new TransactionDoomedError({ cause: failure.cause });
+  }
 }
 
 /**
@@ -130,13 +193,46 @@ function createNativeTransactionState(): NativeTransactionState {
  */
 const nativeTransactionStates = new WeakMap<object, NativeTransactionState>();
 
-/** The state registered under `key`, created by the first caller. */
-function stateKeyedBy(key: object): NativeTransactionState {
+/**
+ * The state registered under `key`, created by the first caller. A key that
+ * `outlivesTransaction` (a detected connection, a binding's derivation root,
+ * or a handle object that proves no transaction) is shared by every
+ * transaction run on it in turn, and nothing reports which transaction a new
+ * session joins. A doom belongs to the transaction it was raised in: the
+ * sessions holding that state stay refused, and a new session gets a state of
+ * its own once the doomed one is balanced, so the next transaction on the
+ * connection is not refused for the last one's failure. A new adoption inside
+ * the doomed transaction is therefore not refused either; its owner still
+ * must roll it back. While a call, a unit or an engine member is still running
+ * on the doomed state, the doomed transaction is still the one on the
+ * connection, so a new session joins it and is refused.
+ */
+function stateKeyedBy(
+  key: object,
+  outlivesTransaction: boolean,
+): NativeTransactionState {
   const existing = nativeTransactionStates.get(key);
-  if (existing !== undefined) return existing;
+  if (
+    existing !== undefined &&
+    !(outlivesTransaction && isRetiredDoomedState(existing))
+  ) {
+    return existing;
+  }
   const created = createNativeTransactionState();
   nativeTransactionStates.set(key, created);
   return created;
+}
+
+/** A doomed state nothing runs on any more: no call, unit or engine member. */
+function isRetiredDoomedState(state: NativeTransactionState): boolean {
+  return (
+    state.doom.failure !== undefined &&
+    state.calls.inFlight === 0 &&
+    state.calls.unitDepth === 0 &&
+    state.engineSavepointLevels.length === 0 &&
+    state.engineReadsInFlight.length === 0 &&
+    state.engineCallsInFlight.length === 0
+  );
 }
 
 /**
@@ -148,9 +244,11 @@ function stateKeyedBy(key: object): NativeTransactionState {
 export function resolveNativeTransactionState(
   transaction: object,
 ): NativeTransactionState {
+  const nativeTransaction = resolveNativeTransactionHandle(transaction);
   return stateKeyedBy(
-    resolveNativeTransactionHandle(transaction) ??
-      backendDerivationRoot(transaction),
+    nativeTransaction ?? backendDerivationRoot(transaction),
+    nativeTransaction === undefined ||
+      isConnectionTransactionIdentity(nativeTransaction),
   );
 }
 
@@ -165,7 +263,10 @@ export function resolveNativeTransactionState(
 export function resolveNativeTransactionStateOfHandle(
   handle: NativeHandle,
 ): NativeTransactionState {
+  const nativeTransaction = resolveNativeTransactionOfHandle(handle);
   return stateKeyedBy(
-    resolveNativeTransactionOfHandle(handle) ?? handle.handle,
+    nativeTransaction ?? handle.handle,
+    nativeTransaction === undefined ||
+      isConnectionTransactionIdentity(nativeTransaction),
   );
 }

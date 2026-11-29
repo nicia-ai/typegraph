@@ -13,6 +13,7 @@ import type {
   IDENTITY_WRITE_NAMES,
 } from "./collection-surface";
 import { EDGE_WRITE_NAMES, NODE_WRITE_NAMES } from "./collection-surface";
+import type { CapturedBulkInput } from "./collections/bulk-input";
 import { refuseReadOnlyTransactionWrite } from "./operations/write-transaction";
 import type {
   CompositionCascadedPart,
@@ -132,10 +133,20 @@ const READ_WRITE_ACCESS: TransactionWriteAccess = { readOnly: false };
 
 type WrappedMethod = (...args: unknown[]) => Promise<unknown>;
 
-type WriteIntentCounter = (args: readonly unknown[]) => number;
+/**
+ * The arguments a write's intent is counted from: a single write passes
+ * none; a bulk write passes its input list as `captureBulkInput` read
+ * it (after a constraint name, for `bulkGetOrCreateByConstraint`), so its
+ * count is the length of the list its rows are written from.
+ */
+export type WriteIntentArguments = readonly (
+  string | CapturedBulkInput<unknown>
+)[];
 
-function inputLength(value: unknown): number {
-  return Array.isArray(value) ? value.length : 0;
+type WriteIntentCounter = (args: WriteIntentArguments) => number;
+
+function inputLength(value: string | CapturedBulkInput<unknown> | undefined) {
+  return typeof value === "object" ? value.length : 0;
 }
 
 function countSingleWrite(): number {
@@ -503,9 +514,10 @@ function recordNothing(): void {
 /**
  * Pins the intent of one node write, `method` called with `args`, at call
  * time, and returns what records it into every recorder of `recorders` (a
- * surface's receipt chain) once the write has succeeded: a caller may mutate
- * a bulk input array while the write is in flight, and the backend has
- * already snapshotted the items, while a rejected write counts 0.
+ * surface's receipt chain) once the write has succeeded, while a rejected
+ * write counts 0. A bulk write's count is the length of the captured list
+ * (`captureBulkInput`) its rows are written from, so a caller that
+ * changes its own array during the call changes neither.
  *
  * The collection records inside the write's own call, before the call is
  * released: a savepoint unit another call opens on the session can then
@@ -516,7 +528,7 @@ export function pinNodeWriteIntent(
   recorders: readonly TransactionReceiptRecorder[],
   kind: string,
   method: NodeWriteMethodName,
-  args: readonly unknown[],
+  args: WriteIntentArguments,
 ): RecordWriteIntent {
   if (recorders.length === 0) return recordNothing;
   const count = NODE_WRITE_INTENT_COUNTERS[method](args);
@@ -530,7 +542,7 @@ export function pinEdgeWriteIntent(
   recorders: readonly TransactionReceiptRecorder[],
   kind: string,
   method: EdgeWriteMethodName,
-  args: readonly unknown[],
+  args: WriteIntentArguments,
 ): RecordWriteIntent {
   if (recorders.length === 0) return recordNothing;
   const count = EDGE_WRITE_INTENT_COUNTERS[method](args);

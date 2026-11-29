@@ -32,6 +32,7 @@ import type { SerializedSchema } from "../schema/types";
 import { nowIso } from "../utils/date";
 import { hasOwnKey } from "../utils/object";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 import { isMissingTableError } from "../utils/sql-errors";
 import {
   buildHardDeleteEdgeClaimsByEdgeKind,
@@ -600,8 +601,10 @@ async function closeRecordedAndDeleteLiveRows(
     recordedSchema.tables.recordedEdges,
     ...(row.entity === "node" ? [recordedSchema.tables.recordedNodes] : []),
   ];
-  const recordedTablesExist = await Promise.all(
-    requiredRecordedTables.map((tableName) => target.tableExists(tableName)),
+  const recordedTablesExist = await settleAll(
+    requiredRecordedTables.map(
+      (tableName) => () => target.tableExists(tableName),
+    ),
   );
   if (recordedTablesExist.some((exists) => !exists)) {
     await executeDeleteStatements(target, deleteStatements);

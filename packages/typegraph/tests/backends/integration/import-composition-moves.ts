@@ -18,6 +18,7 @@ import { z } from "zod";
 import {
   asEdgeId,
   createStore,
+  createStoreWithSchema,
   defineEdge,
   defineGraph,
   defineNode,
@@ -29,6 +30,8 @@ import {
   type TransactionBackend,
   type TransactionOptions,
 } from "../../../src/backend/types";
+import type * as ErrorsModule from "../../../src/errors";
+import type * as InterchangeModule from "../../../src/interchange";
 import {
   FORMAT_VERSION,
   type GraphData,
@@ -39,6 +42,7 @@ import {
   type ImportResult,
 } from "../../../src/interchange";
 import { requireDefined } from "../../../src/utils/presence";
+import { prefixedTableNames } from "../../helpers/traced-connection";
 import {
   type InspectableStore,
   type IntegrationTestContext,
@@ -119,10 +123,32 @@ async function seed(
   };
 }
 
+/** The ids a document row names, without the store they were seeded in. */
+type SeededIds = Omit<Seeded, "store">;
+
+/** A part attached to one whole, and a second whole, in a history Store. */
+async function seedHistory(
+  store: Store<ReturnType<typeof moveGraph>>,
+): Promise<SeededIds> {
+  const oldWhole = await store.nodes.IcmWhole.create({});
+  const newWhole = await store.nodes.IcmWhole.create({});
+  const part = await store.nodes.IcmPart.create(
+    {},
+    { partOf: { whole: oldWhole, validFrom: ATTACHED_AT } },
+  );
+  const [incumbent] = await store.edges.icmPartOf.find({});
+  return {
+    partId: part.id,
+    oldWholeId: oldWhole.id,
+    newWholeId: newWhole.id,
+    incumbentId: requireDefined(incumbent).id,
+  };
+}
+
 type EdgeRows = GraphData["edges"];
 
 /** The target's incumbent row, restated with `validTo` ending it. */
-function endIncumbent(seeded: Seeded, validTo: string): EdgeRows[number] {
+function endIncumbent(seeded: SeededIds, validTo: string): EdgeRows[number] {
   return {
     kind: "icmPartOf",
     id: seeded.incumbentId,
@@ -135,7 +161,10 @@ function endIncumbent(seeded: Seeded, validTo: string): EdgeRows[number] {
 }
 
 /** A new attachment of the part to the second whole, opening at `validFrom`. */
-function attachElsewhere(seeded: Seeded, validFrom: string): EdgeRows[number] {
+function attachElsewhere(
+  seeded: SeededIds,
+  validFrom: string,
+): EdgeRows[number] {
   return {
     kind: "icmPartOf",
     id: MOVED_EDGE_ID,
@@ -2309,6 +2338,88 @@ export function registerImportCompositionMoveIntegrationTests(
         ).rejects.toThrow(/already has a whole/u);
         const committed = await seeded.store.edges.icmPartOf.find({});
         expect(committed.map((edge) => edge.toId)).toEqual([seeded.oldWholeId]);
+      });
+    });
+  });
+  describe("import: a composition move from another copy of the library into a history store", () => {
+    it("is refused before any statement", async () => {
+      // A second copy's importer, as two builds of one release in a process.
+      // It reaches the Store through the runtime port's global symbol and
+      // refuses a Store its copy did not build.
+      vi.resetModules();
+      const foreign: typeof InterchangeModule =
+        await import("../../../src/interchange");
+      const foreignErrors: typeof ErrorsModule =
+        await import("../../../src/errors");
+      expect(foreign.importGraph).not.toBe(importGraph);
+      const connection = await context.openTracedConnection([
+        prefixedTableNames(`icm_foreign_${String(process.pid)}`),
+      ]);
+      try {
+        const [store] = await createStoreWithSchema(
+          moveGraph("oneActive", "optional", "foreign_copy"),
+          requireDefined(connection.backends[0]),
+          { history: true },
+        );
+        const seeded = await seedHistory(store);
+        connection.reset();
+        const outcome = await foreign
+          .importGraph(
+            store,
+            document([
+              endIncumbent(seeded, MOVED_AT),
+              attachElsewhere(seeded, MOVED_AT),
+            ]),
+            { onConflict: "update", onUnknownProperty: "error" },
+          )
+          .then(
+            () => "imported",
+            (error: unknown) =>
+              error instanceof foreignErrors.StoreFromAnotherCopyError ?
+                { code: error.code, details: error.details }
+              : { unexpected: String(error) },
+          );
+        const statements = connection.statements().length;
+        const committed = await store.edges.icmPartOf.find({});
+        expect({
+          outcome,
+          statements,
+          edges: committed.map((edge) => ({
+            id: edge.id,
+            validTo: edge.meta.validTo,
+          })),
+        }).toEqual({
+          outcome: {
+            code: "STORE_FROM_ANOTHER_COPY",
+            details: {
+              state: "store-from-another-copy",
+              operation: "importGraph",
+            },
+          },
+          statements: 0,
+          edges: [{ id: seeded.incumbentId, validTo: undefined }],
+        });
+      } finally {
+        await connection.close();
+      }
+    });
+
+    it("control: moves the part with the Store's own copy", async () => {
+      const store = await context.createHistoryStore(
+        moveGraph("oneActive", "optional", "own_copy"),
+      );
+      const seeded = await seedHistory(store);
+      const result = await importGraph(
+        store,
+        document([
+          endIncumbent(seeded, MOVED_AT),
+          attachElsewhere(seeded, MOVED_AT),
+        ]),
+        { onConflict: "update", onUnknownProperty: "error" },
+      );
+      expect({ errors: result.errors, edges: result.edges }).toEqual({
+        errors: [],
+        edges: { created: 1, updated: 1, skipped: 0 },
       });
     });
   });

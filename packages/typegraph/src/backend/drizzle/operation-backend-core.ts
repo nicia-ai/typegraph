@@ -32,6 +32,7 @@ import {
 import { chunk as chunkArray } from "../../utils/array";
 import { compareCodePoints } from "../../utils/compare";
 import { requireDefined } from "../../utils/presence";
+import { settleAll } from "../../utils/settle-all";
 import {
   isDuplicatePrimaryKeyError,
   isDuplicateUniqueIndexError,
@@ -1836,9 +1837,9 @@ export async function commitSchemaVersionIfKindsEmpty(
   params: CommitSchemaVersionParams,
   probes: readonly SchemaKindEmptinessProbe[],
 ): Promise<CommitSchemaVersionIfKindsEmptyResult> {
-  const [existing, active] = await Promise.all([
-    backend.getSchemaVersion(params.graphId, params.version),
-    backend.getActiveSchema(params.graphId),
+  const [existing, active] = await settleAll([
+    () => backend.getSchemaVersion(params.graphId, params.version),
+    () => backend.getActiveSchema(params.graphId),
   ]);
 
   // Preserve commitSchemaVersion's conflict and idempotency precedence. A

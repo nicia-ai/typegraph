@@ -2351,7 +2351,8 @@ export function buildSqliteEngineProfile(
                         gateFulltext(
                           txBackend,
                           ctx.contributionMaterializer.assertInitialized,
-                          ctx.contributionMaterializer.refuseUnavailableFulltext,
+                          ctx.contributionMaterializer
+                            .refuseUnavailableFulltext,
                         ),
                         fencePlan,
                       ),
@@ -2877,20 +2878,24 @@ function sqliteNativeHandle(
   const pinned = pinnedLibsqlTransaction(db);
   if (pinned === undefined) {
     const identity = sqliteConnectionIdentity(db, serializedResource);
+    const probe = sqliteConnectionProbe(db, serializedResource);
     return {
       kind: "connection",
       handle: db,
       connection: identity?.connection ?? db,
       detected: identity?.source === "detected",
+      ...(probe === undefined ?
+        {}
+      : { isTransactionOpen: probe.isTransactionOpen }),
     };
   }
   return {
     kind: "pinned",
     handle: db,
     pinned,
-        // A libSQL transaction handle reports `closed` once its transaction
-        // has ended, committed, rolled back or ended by the engine, and
-        // refuses every statement from then on.
+    // A libSQL transaction handle reports `closed` once its transaction
+    // has ended, committed, rolled back or ended by the engine, and
+    // refuses every statement from then on.
     isOpen: () => !(pinned as Readonly<{ closed: boolean }>).closed,
   };
 }
@@ -2901,8 +2906,9 @@ function sqliteNativeHandle(
  */
 function readSqliteInTransaction(client: object): boolean {
   try {
-    return (client as Readonly<{ inTransaction?: unknown }>).inTransaction ===
-      true;
+    return (
+      (client as Readonly<{ inTransaction?: unknown }>).inTransaction === true
+    );
   } catch {
     return false;
   }

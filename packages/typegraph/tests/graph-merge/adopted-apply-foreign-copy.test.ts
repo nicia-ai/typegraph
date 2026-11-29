@@ -1,15 +1,15 @@
 /**
- * An adopted merge apply from another copy of TypeGraph (the same release
- * loaded as both an ES module and a CommonJS build) inside a transaction this
- * copy's Store opened.
+ * A control, not a guard of call admission: an adopted merge apply from
+ * another copy of TypeGraph (the same release loaded as both an ES module and
+ * a CommonJS build) inside a transaction this copy's Store opened.
  *
- * The apply's collection writes run as children of its operation through a
- * child surface the transaction context's runtime carries under a
- * module-private key, which another copy cannot read. Another copy never
- * reaches that lookup: it cannot tell which Store owns the context, and
- * refuses the apply before any statement, as it did before child surfaces
- * existed. The statements the transaction's backend receives from the apply's
- * call to its refusal are observed, not inferred from the rows.
+ * Another copy cannot tell which Store owns the context, so it refuses the
+ * apply before any statement (`mergeTransactionStore`), as main already
+ * does. The case pins that the module-private child surface this branch's
+ * applies run through left that refusal where it was: the apply never
+ * reaches the lookup, and nothing it does depends on call admission. The
+ * statements the transaction's backend receives from the apply's call to its
+ * refusal are observed, not inferred from the rows.
  */
 import {
   createStoreWithSchema,
@@ -41,8 +41,8 @@ async function foreignMerge(): Promise<typeof hostMerge> {
   return import("../../src/graph-merge/merge");
 }
 
-describe("an adopted merge apply from another library copy", () => {
-  it("is refused before any statement, naming the merge transaction's Store", async () => {
+describe("an adopted merge apply from another library copy (control)", () => {
+  it("is refused before any statement, naming the merge transaction's Store, as on main", async () => {
     const { backend } = createLocalSqliteBackend();
     // Every member call a transaction's backend receives is traced.
     const traced = gatedBackend(backend, {});

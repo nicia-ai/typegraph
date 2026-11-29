@@ -20,6 +20,8 @@
  * the unit must be refused with `siblings-in-flight`, and the read must still
  * succeed.
  */
+import { isDeepStrictEqual } from "node:util";
+
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
@@ -32,15 +34,26 @@ import {
   defineGraph,
   defineNode,
   field,
+  partOf,
 } from "../../../src";
+import {
+  deriveBackend,
+  projectBackendWithout,
+} from "../../../src/backend/derive-backend";
 import { GRAPH_BACKEND_PROJECTION_KEYS } from "../../../src/backend/graph-backend-keys";
-import type { EngineRevision } from "../../../src/backend/types";
+import type {
+  EngineRevision,
+  GraphBackend,
+  TransactionBackend,
+} from "../../../src/backend/types";
 import { defineNodeIndex } from "../../../src/indexes";
+import { createRetractionCapability } from "../../../src/provenance";
+import { requireTransactionRuntime } from "../../../src/store/operation-scope";
 import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
 import type { MeasurableHistoryTransactionContext } from "../../../src/store/types";
 import { requireDefined } from "../../../src/utils/presence";
-import { createGate, type Gate } from "../../concurrency-utils";
-import { savepointUnitEntry } from "../../helpers/savepoint-unit";
+import { createGate } from "../../concurrency-utils";
+import { savepointUnitEntry, unitMayOpen } from "../../helpers/savepoint-unit";
 import type { IntegrationTestContext } from "./test-context";
 import {
   gatedBackend,
@@ -49,6 +62,7 @@ import {
   SAVEPOINT_OPEN_REFUSAL,
   savepointStatements,
   SIBLINGS_IN_FLIGHT_REFUSAL,
+  type TracedCall,
   typedErrorOf,
 } from "./transaction-session-hazards";
 
@@ -56,6 +70,11 @@ const AdItem = defineNode("AdItem", {
   schema: z.object({ label: z.string(), group: z.string() }),
 });
 const AdLink = defineEdge("AdLink", { schema: z.object({}) });
+// A part kind, so a composition subgraph of an item has a relation to walk.
+const AdPart = defineNode("AdPart", {
+  schema: z.object({ label: z.string() }),
+});
+const adPartOf = defineEdge("adPartOf", { schema: z.object({}) });
 const adItemGroup = defineNodeIndex(AdItem, {
   name: "ad_item_group",
   fields: ["group"],
@@ -79,8 +98,18 @@ function buildGraph() {
           },
         ],
       },
+      AdPart: { type: AdPart },
     },
-    edges: { AdLink: { type: AdLink, from: [AdItem], to: [AdItem] } },
+    edges: {
+      AdLink: { type: AdLink, from: [AdItem], to: [AdItem] },
+      adPartOf: {
+        type: adPartOf,
+        from: [AdPart],
+        to: [AdItem],
+        cardinality: "one",
+      },
+    },
+    ontology: [partOf(AdPart, AdItem, { via: adPartOf })],
     indexes: [adItemGroup],
     identity: { sameIdAcrossKinds: "fold" },
   });
@@ -106,13 +135,16 @@ type Invoke = (tx: AdContext, fixture: Fixture) => unknown;
 
 /**
  * A member's disposition: a read call, a write call, a call that is
- * synchronous by contract, or not a call (why, and whose calls it hands out).
+ * synchronous by contract, not a call (why, and whose calls it hands out),
+ * or a named exemption: a member whose statements TypeGraph cannot admit,
+ * and why.
  */
 type Disposition =
   | Readonly<{ read: Invoke }>
   | Readonly<{ write: Invoke }>
   | Readonly<{ synchronous: Invoke }>
-  | Readonly<{ notACall: string }>;
+  | Readonly<{ notACall: string }>
+  | Readonly<{ exemption: string }>;
 
 const S1 = { kind: "AdItem", id: asNodeId<typeof AdItem>("s1") } as const;
 const S2 = { kind: "AdItem", id: asNodeId<typeof AdItem>("s2") } as const;
@@ -121,6 +153,19 @@ const L1_ID = asEdgeId<typeof AdLink>("l1");
 
 function items(tx: AdContext) {
   return tx.query().from("AdItem", "item");
+}
+
+/**
+ * The engine transaction `tx`'s session holds, as a caller hands it to a
+ * public `executeOn`: a target that joins the same native transaction as a
+ * session of its own, so its read is admitted on, and counted in, the call
+ * state every session of that transaction shares.
+ */
+function heldTransaction(tx: AdContext): TransactionBackend {
+  const runtime = requireTransactionRuntime(
+    tx as Parameters<typeof requireTransactionRuntime>[0],
+  ) as Readonly<{ backend: unknown }>;
+  return runtime.backend as TransactionBackend;
 }
 
 function selected(tx: AdContext) {
@@ -176,8 +221,8 @@ const CONTEXT_MEMBERS: Readonly<Record<string, Disposition>> = {
   },
   sqlAvailability: { notACall: "a value" },
   sql: {
-    notACall:
-      "a history store's guard, which throws on access: raw SQL is never offered beside recorded capture",
+    exemption:
+      "on a store without history capture or revision tracking, tx.sql hands out the native transaction handle, and TypeGraph cannot admit statements it does not send: an application statement through it is neither refused inside another call's savepoint unit nor counted as running, so the unit's rollback can undo it (documented in the overlap guide). On this audit's history store it is a guard that throws on access.",
   },
   measure: {
     notACall:
@@ -492,10 +537,7 @@ const QUERY_MEMBERS: Readonly<Record<string, Disposition>> = {
   exists: { read: (tx) => selected(tx).exists() },
   executeChecked: { read: (tx) => selected(tx).executeChecked(1) },
   checkSqlNamesBeforeExecution: { notACall: NO_STATEMENT },
-  executeOn: {
-    notACall:
-      "runs on the target it is handed, which joins as a session of its own",
-  },
+  executeOn: { read: (tx) => selected(tx).executeOn(heldTransaction(tx)) },
   oneStatementBatchProvenance: { notACall: NO_STATEMENT },
   toNodeCandidateSelection: { notACall: NO_STATEMENT },
   compileOneStatementBatchItem: { notACall: NO_STATEMENT },
@@ -539,6 +581,117 @@ const QUERY_TERMINALS: Readonly<Record<string, Disposition>> = {
       items(tx)
         .project((fields) => ({ label: fields.item.label }))
         .count(),
+  },
+  "relation.execute": {
+    read: (tx) =>
+      items(tx)
+        .project((fields) => ({ label: fields.item.label }))
+        .asRelation()
+        .map((row) => row.label)
+        .execute(),
+  },
+  "projection.executeOn": {
+    read: (tx) =>
+      items(tx)
+        .project((fields) => ({ label: fields.item.label }))
+        .executeOn(heldTransaction(tx)),
+  },
+  "relation.executeOn": {
+    read: (tx) =>
+      items(tx)
+        .project((fields) => ({ label: fields.item.label }))
+        .asRelation()
+        .map((row) => row.label)
+        .executeOn(heldTransaction(tx)),
+  },
+  "union.executeOn": {
+    read: (tx) =>
+      selected(tx).union(selected(tx)).executeOn(heldTransaction(tx)),
+  },
+  "aggregate.executeOn": {
+    read: (tx) =>
+      items(tx)
+        .groupBy("item", "group")
+        .aggregate({ group: field("item", "group"), total: count("item") })
+        .executeOn(heldTransaction(tx)),
+  },
+  "edges.batchFindFrom.executeOn": {
+    read: (tx) =>
+      tx.edges.AdLink.batchFindFrom(S1).executeOn(heldTransaction(tx)),
+  },
+  "edges.batchFindTo.executeOn": {
+    read: (tx) =>
+      tx.edges.AdLink.batchFindTo(S2).executeOn(heldTransaction(tx)),
+  },
+  "edges.batchFindByEndpoints.executeOn": {
+    read: (tx) =>
+      tx.edges.AdLink.batchFindByEndpoints(S1, S2).executeOn(
+        heldTransaction(tx),
+      ),
+  },
+  "relation.prepared.execute": {
+    read: (tx) =>
+      items(tx)
+        .project((fields) => ({ label: fields.item.label }))
+        .asRelation()
+        .map((row) => row.label)
+        .prepare()
+        .execute({}),
+  },
+};
+
+/**
+ * Context members invoked a second way, where that way runs other
+ * statements: a composition subgraph fetches its closure first, then its
+ * nodes and edges at once.
+ */
+const ALTERNATE_INVOCATIONS: Readonly<Record<string, Disposition>> = {
+  "subgraph (composition)": {
+    read: (tx) =>
+      tx.subgraph(S1, { edges: ["AdLink"], composition: true } as never),
+  },
+};
+
+type BatchReads = Parameters<Parameters<AdContext["batchOnce"]>[0]>[0];
+
+/**
+ * The read builder `tx.batchOnce()` hands its callback, captured without
+ * running the batch: the callback throws once it holds the builder, so the
+ * batch rejects before any statement.
+ */
+function batchReads(tx: AdContext): BatchReads {
+  let captured: BatchReads | undefined;
+  tx.batchOnce((read) => {
+    captured = read;
+    throw new Error("the builder is captured; the batch does not run");
+  }).catch(() => {
+    // The batch's own rejection: the capture above is all this wants.
+  });
+  return requireDefined(captured);
+}
+
+/**
+ * A read the builder built, executed on its own: the builder's reads are
+ * typed compile-only, yet each carries a runtime `execute()`, and that
+ * execution is a read call of the session it was built in.
+ */
+function executeBuilt(read: object): Promise<unknown> {
+  return (read as Readonly<{ execute: () => Promise<unknown> }>).execute();
+}
+
+/** The builder's members; each builds a read whose `execute()` is a call. */
+const BATCH_READ_MEMBERS: Readonly<Record<string, Disposition>> = {
+  neighbors: {
+    read: (tx) =>
+      executeBuilt(batchReads(tx).neighbors(S1, { edges: ["AdLink"] })),
+  },
+  countNeighbors: {
+    read: (tx) =>
+      executeBuilt(batchReads(tx).countNeighbors(S1, { edges: ["AdLink"] })),
+  },
+  subgraph: {
+    read: (tx) =>
+      executeBuilt(batchReads(tx).subgraph(S1, { edges: ["AdLink"] })),
   },
 };
 
@@ -595,6 +748,11 @@ const SURFACES: readonly Surface[] = [
     ]),
   },
   {
+    name: "tx.batchOnce(read)",
+    members: (tx) => ownKeys(batchReads(tx)),
+    table: BATCH_READ_MEMBERS,
+  },
+  {
     name: "tx.query()...select()",
     members: (tx) => prototypeKeys(selected(tx)),
     table: QUERY_MEMBERS,
@@ -636,6 +794,7 @@ const CALLS: readonly Call[] = [
     ),
   ),
   ...callsOf(QUERY_TERMINALS, "tx.query()", () => true),
+  ...callsOf(ALTERNATE_INVOCATIONS, "tx", () => true),
 ];
 
 /** What one call did when invoked: how it refused, and whether synchronously. */
@@ -657,25 +816,59 @@ async function invocationOf(call: () => unknown): Promise<Invocation> {
   };
 }
 
-/** A history store over a traced backend, with `s1`, `s2` and `l1`. */
-async function setUp(
+/**
+ * What the traced backend does once each of a transaction's statements has
+ * resolved, before the TypeGraph code that issued it resumes: nothing, until
+ * a case sets a hook, which is handed the statement's position in the trace.
+ */
+type StatementControl = Readonly<{
+  set: (hook: ((index: number) => void | Promise<void>) | undefined) => void;
+}>;
+
+type Harness = Readonly<{
+  control: StatementControl;
+  trace: readonly TracedCall[];
+  statements: ReturnType<typeof savepointStatements>;
+}>;
+
+/** A store created by `create` over a traced backend, and its harness. */
+async function tracedStore<Store>(
   context: IntegrationTestContext,
-  options: Readonly<{ hold?: () => Promise<void> }>,
-) {
-  const graph = buildGraph();
+  create: (backend: GraphBackend) => Promise<Store>,
+): Promise<Readonly<{ store: Store; harness: Harness }>> {
   const backend = context.getBackend();
-  const hold = options.hold;
+  let hook: ((index: number) => void | Promise<void>) | undefined;
   const gated = gatedBackend(backend, {
-    ...(hold === undefined ?
-      {}
-    : {
-        after: Object.fromEntries(
-          GRAPH_BACKEND_PROJECTION_KEYS.map((key) => [key, hold]),
-        ),
-      }),
+    after: Object.fromEntries(
+      GRAPH_BACKEND_PROJECTION_KEYS.map((key) => [
+        key,
+        (_args: readonly unknown[], index: number) => hook?.(index),
+      ]),
+    ),
   });
-  const [store] = await createStoreWithSchema(graph, gated.backend, {
-    history: true,
+  const control: StatementControl = {
+    set: (next) => {
+      hook = next;
+    },
+  };
+  return {
+    store: await create(gated.backend),
+    harness: {
+      control,
+      trace: gated.trace,
+      statements: savepointStatements(backend),
+    },
+  };
+}
+
+/** A history store over a traced backend, with `s1`, `s2` and `l1`. */
+async function setUp(context: IntegrationTestContext) {
+  const graph = buildGraph();
+  const { store, harness } = await tracedStore(context, async (backend) => {
+    const [created] = await createStoreWithSchema(graph, backend, {
+      history: true,
+    });
+    return created;
   });
   await store.nodes.AdItem.bulkCreate([
     { props: { label: "s1", group: "g" }, id: "s1" },
@@ -690,9 +883,285 @@ async function setUp(
   return {
     store,
     fixture,
-    trace: gated.trace,
-    statements: savepointStatements(backend),
+    harness,
+    trace: harness.trace,
+    statements: harness.statements,
   };
+}
+
+type UnitContext = Parameters<typeof savepointUnitEntry>[0];
+
+/** A savepoint unit of a call of its own on `tx`'s session, which fails. */
+async function siblingUnit(
+  tx: UnitContext,
+  harness: Harness,
+): Promise<Readonly<{ unit: Refusal; unitStatements: readonly string[] }>> {
+  const mark = harness.trace.length;
+  const [operation] = savepointUnitEntry(tx);
+  const unit = await refusalOf(
+    runRecordedTransactionSavepoint(
+      operation,
+      operation.backend,
+      harness.statements,
+      "admission_audit_sibling",
+      () => {
+        throw new Error("the unit opened beside a running read");
+      },
+    ),
+  );
+  return {
+    unit,
+    unitStatements: harness.trace.slice(mark).map((entry) => entry.member),
+  };
+}
+
+/** `read` invoked now, as a promise that never throws synchronously. */
+function started(read: () => unknown): Promise<unknown> {
+  // The executor's throw rejects the promise.
+  return new Promise((resolve) => {
+    resolve(read());
+  });
+}
+
+/**
+ * `read` on `tx`, held once its statement at `position` (counted from zero,
+ * in the order its statements resolve) has resolved, while a savepoint unit
+ * of another call tries to open beside it: `paused` is false when `read`
+ * settled first, having issued `position` statements or fewer.
+ */
+async function unitBesideStatement(
+  tx: UnitContext,
+  read: () => unknown,
+  position: number,
+  harness: Harness,
+): Promise<
+  Readonly<{
+    paused: boolean;
+    unit?: Refusal;
+    unitStatements?: readonly string[];
+    read: Refusal;
+  }>
+> {
+  const held = createGate();
+  const release = createGate();
+  let earlier = position;
+  harness.control.set(async () => {
+    if (earlier > 0) {
+      earlier -= 1;
+      return;
+    }
+    harness.control.set(undefined);
+    held.open();
+    await release.opened;
+  });
+  const pending = refusalOf(started(read));
+  const paused = await Promise.race([
+    held.opened.then(() => true),
+    pending.then(() => false),
+  ]);
+  if (!paused) {
+    harness.control.set(undefined);
+    return { paused, read: await pending };
+  }
+  const sibling = await siblingUnit(tx, harness);
+  release.open();
+  return { paused, ...sibling, read: await pending };
+}
+
+/** What a read held at any of its statements must observe. */
+const REFUSED_BESIDE_THE_READ = {
+  paused: true,
+  unit: SIBLINGS_IN_FLIGHT_REFUSAL,
+  unitStatements: [],
+  read: { fulfilled: true },
+} as const;
+
+/** More statements than any audited read issues. */
+const STATEMENT_BOUND = 64;
+
+/**
+ * Every position at which `read` was held and a unit beside it was not
+ * refused, or `read` did not succeed: `read` run once per position, through
+ * `runAt`, from its first statement to its last. `statements` is how many
+ * `read` issued in the run that went past its end.
+ */
+async function admissionGapsOf(
+  runAt: (
+    check: (tx: UnitContext) => ReturnType<typeof unitBesideStatement>,
+  ) => ReturnType<typeof unitBesideStatement>,
+  read: (tx: UnitContext) => unknown,
+  harness: Harness,
+): Promise<Readonly<{ statements: number; gaps: readonly unknown[] }>> {
+  const gaps: unknown[] = [];
+  for (let position = 0; position < STATEMENT_BOUND; position += 1) {
+    const observed = await runAt((tx) =>
+      unitBesideStatement(tx, () => read(tx), position, harness),
+    );
+    if (!observed.paused) {
+      if (!isDeepStrictEqual(observed.read, { fulfilled: true })) {
+        gaps.push({ position, ...observed });
+      }
+      return { statements: position, gaps };
+    }
+    if (!isDeepStrictEqual(observed, REFUSED_BESIDE_THE_READ)) {
+      gaps.push({ position, ...observed });
+    }
+  }
+  return { statements: STATEMENT_BOUND, gaps };
+}
+
+/**
+ * The first two statements of `read` that run at once, as positions counted
+ * from `read`'s first: a statement, and the next one, issued before the first
+ * had resolved. `undefined` when `read` issues its statements one at a time.
+ */
+async function firstConcurrentPair(
+  read: () => unknown,
+  harness: Harness,
+): Promise<readonly [number, number] | undefined> {
+  const start = harness.trace.length;
+  let pair: readonly [number, number] | undefined;
+  harness.control.set(async (index) => {
+    // A macrotask is long enough for a statement started beside this one to
+    // have been issued, on a driver that answers synchronously too.
+    await new Promise((resolve) => setImmediate(resolve));
+    if (pair === undefined && harness.trace.length > index + 1) {
+      pair = [index - start, index + 1 - start];
+    }
+  });
+  try {
+    await refusalOf(started(read));
+  } finally {
+    harness.control.set(undefined);
+  }
+  return pair;
+}
+
+/** Whether a selector ran, and whether any of its runs found a unit could open. */
+function selectorAnswers(answers: readonly boolean[] | undefined) {
+  return {
+    selectorRan: (answers?.length ?? 0) > 0,
+    aUnitCouldOpen: answers?.includes(true) ?? false,
+  };
+}
+
+const INJECTED_FAILURE = "the injected statement failure";
+
+/**
+ * `read`, whose statements at `pair` run at once: the second is held once
+ * it has resolved, and the first then fails. Once every continuation of that
+ * failure has run, a savepoint unit of another call tries to open; then the
+ * held statement is released and `read` settles.
+ */
+async function unitBesideFailedFanOut(
+  tx: UnitContext,
+  read: () => unknown,
+  pair: readonly [number, number],
+  harness: Harness,
+): Promise<
+  Readonly<{
+    unit: Refusal;
+    unitStatements: readonly string[];
+    read: Refusal;
+  }>
+> {
+  const [failing, pending] = pair;
+  const start = harness.trace.length;
+  const siblingHeld = createGate();
+  const release = createGate();
+  const failed = createGate();
+  const injected = new Error(INJECTED_FAILURE);
+  harness.control.set(async (index) => {
+    if (index === start + pending) {
+      siblingHeld.open();
+      await release.opened;
+      return;
+    }
+    if (index === start + failing) {
+      await siblingHeld.opened;
+      failed.open();
+      throw injected;
+    }
+  });
+  const outcome = started(read).then(
+    (): Refusal => ({ fulfilled: true }),
+    (error: unknown): Refusal =>
+      error === injected ? INJECTED_FAILURE : typedErrorOf(error),
+  );
+  try {
+    await failed.opened;
+    // Every continuation the failure schedules has run by the next
+    // macrotask: a read that let its admission go with the failure has.
+    await new Promise((resolve) => setImmediate(resolve));
+    const sibling = await siblingUnit(tx, harness);
+    release.open();
+    return { ...sibling, read: await outcome };
+  } finally {
+    release.open();
+    harness.control.set(undefined);
+  }
+}
+
+const Source = defineNode("AdSource", {
+  schema: z.object({
+    label: z.string(),
+    retracted: z.boolean().default(false),
+  }),
+});
+const Fact = defineNode("AdFact", { schema: z.object({ label: z.string() }) });
+const Justification = defineNode("AdJustification", {
+  schema: z.object({ label: z.string() }),
+});
+const premiseOf = defineEdge("adPremiseOf");
+const derives = defineEdge("adDerives");
+
+function buildProvenanceGraph() {
+  graphCounter += 1;
+  return defineGraph({
+    id: `transaction_call_admission_provenance_${graphCounter}`,
+    nodes: {
+      AdSource: { type: Source },
+      AdFact: { type: Fact },
+      AdJustification: { type: Justification },
+    },
+    edges: {
+      adPremiseOf: { type: premiseOf, from: [Source], to: [Justification] },
+      adDerives: { type: derives, from: [Justification], to: [Fact] },
+    },
+  });
+}
+
+/** A history store with one fact its one source supports, and its capability. */
+async function provenanceSetUp(context: IntegrationTestContext) {
+  const graph = buildProvenanceGraph();
+  const { store, harness } = await tracedStore(context, async (backend) => {
+    const [created] = await createStoreWithSchema(graph, backend, {
+      history: true,
+    });
+    return created;
+  });
+  const source = await store.nodes.AdSource.create(
+    { label: "source", retracted: false },
+    { id: "source" },
+  );
+  const fact = await store.nodes.AdFact.create(
+    { label: "fact" },
+    { id: "fact" },
+  );
+  const justification = await store.nodes.AdJustification.create(
+    { label: "justification" },
+    { id: "justification" },
+  );
+  await store.edges.adPremiseOf.create(source, justification, {});
+  await store.edges.adDerives.create(justification, fact, {});
+  const provenance = createRetractionCapability(store, {
+    source: { kind: "AdSource" },
+    justification: { kind: "AdJustification" },
+    fact: { kinds: ["AdFact"] },
+    premiseOf: { kind: "adPremiseOf" },
+    derives: { kind: "adDerives" },
+  });
+  return { store, harness, provenance, fact };
 }
 
 export function registerTransactionCallAdmissionTests(
@@ -700,7 +1169,7 @@ export function registerTransactionCallAdmissionTests(
 ): void {
   describe("transaction call admission", () => {
     it("gives every member of a transaction context a disposition", async () => {
-      const { store } = await setUp(context, {});
+      const { store } = await setUp(context);
       const undisposed = await store.transactionWithReceipt(async (tx) => {
         const scoped = await tx.measure((inner) =>
           Promise.resolve(
@@ -742,7 +1211,7 @@ export function registerTransactionCallAdmissionTests(
     });
 
     it("refuses every call that starts inside another call's savepoint unit, before any statement", async () => {
-      const { store, fixture, trace, statements } = await setUp(context, {});
+      const { store, fixture, trace, statements } = await setUp(context);
       const observed: Record<string, unknown> = {};
       let offered: readonly Call[] = [];
       await store.transactionWithReceipt(async (tx) => {
@@ -795,17 +1264,69 @@ export function registerTransactionCallAdmissionTests(
       );
     });
 
-    it("refuses a unit that tries to open while any read is in flight, and the read still succeeds", async () => {
-      let armed: Readonly<{ held: Gate; release: Gate }> | undefined;
-      const { store, fixture, trace, statements } = await setUp(context, {
-        hold: async () => {
-          const gates = armed;
-          if (gates === undefined) return;
-          armed = undefined;
-          gates.held.open();
-          await gates.release.opened;
-        },
+    it("runs a read's result selectors and relation mappers inside its call, so a unit one tries to open is refused", async () => {
+      const { store, harness } = await setUp(context);
+      // Whether a unit of another call could open, asked from inside the
+      // selector each time it runs once the read's statement has resolved.
+      const observed: Record<string, boolean[]> = {};
+      await store.transaction(async (tx) => {
+        const [operation] = savepointUnitEntry(tx);
+        let armedFor: string | undefined;
+        const selecting = () =>
+          items(loose(tx)).select((select) => {
+            if (armedFor !== undefined) {
+              (observed[armedFor] ??= []).push(unitMayOpen(operation));
+            }
+            return select.item.id;
+          });
+        // A relation's mapper is a result selector too, run on each decoded row.
+        const mapping = () =>
+          items(loose(tx))
+            .project((ctx) => ({ label: ctx.item.label }))
+            .asRelation()
+            .map((row) => {
+              if (armedFor !== undefined) {
+                (observed[armedFor] ??= []).push(unitMayOpen(operation));
+              }
+              return row.label;
+            });
+        const reads = {
+          execute: () => selecting().execute(),
+          batchOnce: () => tx.batchOnce(() => [selecting()] as const),
+          "relation execute": () => mapping().execute(),
+          "prepared relation execute": () => mapping().prepare().execute({}),
+        } as const;
+        for (const [name, read] of Object.entries(reads)) {
+          harness.control.set(() => {
+            armedFor = name;
+          });
+          await read();
+          harness.control.set(undefined);
+          armedFor = undefined;
+        }
       });
+      const reads = [
+        "execute",
+        "batchOnce",
+        "relation execute",
+        "prepared relation execute",
+      ] as const;
+      expect(
+        Object.fromEntries(
+          reads.map((name) => [name, selectorAnswers(observed[name])]),
+        ),
+      ).toEqual(
+        Object.fromEntries(
+          reads.map((name) => [
+            name,
+            { selectorRan: true, aUnitCouldOpen: false },
+          ]),
+        ),
+      );
+    });
+
+    it("holds every read in flight from its first statement through its last, refusing a unit beside it at each", async () => {
+      const { store, fixture, harness } = await setUp(context);
       const observed: Record<string, unknown> = {};
       let reads: readonly Call[] = [];
       await store.transaction(async (tx) => {
@@ -813,54 +1334,326 @@ export function registerTransactionCallAdmissionTests(
           (call) => call.kind === "read" && call.offered(loose(tx)),
         );
         for (const call of reads) {
-          const held = createGate();
-          const release = createGate();
-          armed = { held, release };
-          const read = refusalOf(
-            Promise.resolve(call.invoke(loose(tx), fixture)),
+          const { statements, gaps } = await admissionGapsOf(
+            (check) => check(tx),
+            (target) => call.invoke(loose(target), fixture),
+            harness,
           );
-          // Paused right after the read's first statement resolved.
-          const paused = await Promise.race([
-            held.opened.then(() => true),
-            read.then(() => false),
-          ]);
-          const mark = trace.length;
-          const [operation] = savepointUnitEntry(tx);
-          const unit = await refusalOf(
-            runRecordedTransactionSavepoint(
-              operation,
-              operation.backend,
-              statements,
-              "admission_audit_sibling",
-              () => {
-                throw new Error("the unit opened beside a running read");
-              },
-            ),
-          );
-          const unitStatements = trace.slice(mark).map((entry) => entry.member);
-          armed = undefined;
-          release.open();
-          observed[call.name] = {
-            paused,
-            unit,
-            unitStatements,
-            read: await read,
-          };
+          observed[call.name] = { issuedStatements: statements > 0, gaps };
         }
       });
       expect(observed).toEqual(
         Object.fromEntries(
           reads.map((call) => [
             call.name,
+            { issuedStatements: true, gaps: [] },
+          ]),
+        ),
+      );
+    });
+
+    it("holds a read that runs statements at once in flight until every one settles, and rejects with the statement's own failure", async () => {
+      const { store, fixture, harness } = await setUp(context);
+      const observed: Record<string, unknown> = {};
+      await store.transaction(async (tx) => {
+        const reads = CALLS.filter(
+          (call) => call.kind === "read" && call.offered(loose(tx)),
+        );
+        for (const call of reads) {
+          const read = () => call.invoke(loose(tx), fixture);
+          const pair = await firstConcurrentPair(read, harness);
+          if (pair === undefined) continue;
+          observed[call.name] = await unitBesideFailedFanOut(
+            tx,
+            read,
+            pair,
+            harness,
+          );
+        }
+      });
+      // The reads known to run two statements at once are among them, so the
+      // case cannot pass by finding none.
+      expect(Object.keys(observed)).toEqual(
+        expect.arrayContaining([
+          "tx.subgraph (composition)",
+          "tx.identity.areDifferent",
+        ]),
+      );
+      expect(observed).toEqual(
+        Object.fromEntries(
+          Object.keys(observed).map((name) => [
+            name,
             {
-              paused: true,
               unit: SIBLINGS_IN_FLIGHT_REFUSAL,
               unitStatements: [],
-              read: { fulfilled: true },
+              read: INJECTED_FAILURE,
             },
           ]),
         ),
       );
+    });
+
+    it("holds a fan-out in flight when one of its branches throws synchronously beside a pending one", async () => {
+      // Point reads only (no `getNodes`), so `getByIds` fans out one `getNode`
+      // per id. The first is held pending; the second throws synchronously,
+      // as a backend member breaking its promise contract does.
+      const held = createGate();
+      const release = createGate();
+      const thrown = new Error("the synchronous backend failure");
+      let armed = false;
+      let invoked = 0;
+      function pointReads(raw: TransactionBackend): TransactionBackend {
+        const target = projectBackendWithout(raw, [
+          "getNodes",
+        ]) as unknown as TransactionBackend;
+        return deriveBackend(target, {
+          getNode: (graphId, kind, id) => {
+            if (!armed) return target.getNode(graphId, kind, id);
+            invoked += 1;
+            if (invoked === 1) {
+              held.open();
+              return release.opened.then(() =>
+                target.getNode(graphId, kind, id),
+              );
+            }
+            throw thrown;
+          },
+        });
+      }
+      const root = projectBackendWithout(context.getBackend(), [
+        "getNodes",
+      ]) as unknown as GraphBackend;
+      const backend = deriveBackend(root, {
+        transaction: (callback, options) =>
+          root.transaction((raw) => callback(pointReads(raw)), options),
+      });
+      const [store] = await createStoreWithSchema(buildGraph(), backend, {
+        history: true,
+      });
+      await store.nodes.AdItem.bulkCreate([
+        { props: { label: "s1", group: "g" }, id: "s1" },
+        { props: { label: "s2", group: "g" }, id: "s2" },
+        { props: { label: "s3", group: "g" }, id: "s3" },
+      ]);
+      const observed = await store.transaction(async (tx) => {
+        armed = true;
+        let readSettled = false;
+        const read = refusalOf(
+          started(() => tx.nodes.AdItem.getByIds([S1.id, S2.id])),
+        ).finally(() => {
+          readSettled = true;
+        });
+        await held.opened;
+        // Every continuation of the synchronous throw has run by the next
+        // macrotask: a fan-out that let its admission go with it has.
+        await new Promise((resolve) => setImmediate(resolve));
+        armed = false;
+        const settledBeforeItsPendingRead = readSettled;
+        const unit = await refusalOf(
+          tx.nodes.AdItem.bulkHardDelete([asNodeId<typeof AdItem>("s3")]),
+        );
+        release.open();
+        return { settledBeforeItsPendingRead, unit, read: await read };
+      });
+      expect(observed).toEqual({
+        settledBeforeItsPendingRead: false,
+        unit: SIBLINGS_IN_FLIGHT_REFUSAL,
+        read: String(thrown),
+      });
+      // The refused delete removed nothing.
+      expect(await store.nodes.AdItem.getById(asNodeId("s3"))).toBeDefined();
+    });
+
+    it("runs a bulk hard delete beside a running read where no savepoint can be taken, as it runs alone", async () => {
+      // Neither the root nor its transactions execute statements, so a
+      // frame's writes run without a savepoint, and a bulk hard delete
+      // takes no unit for a running read to refuse.
+      let hold: (() => Promise<void>) | undefined;
+      const root = projectBackendWithout(context.getBackend(), [
+        "executeStatement",
+      ]) as unknown as GraphBackend;
+      const gated = gatedBackend(root, {
+        withoutTransactionStatements: true,
+        after: Object.fromEntries(
+          GRAPH_BACKEND_PROJECTION_KEYS.map((key) => [
+            key,
+            () => {
+              const held = hold;
+              hold = undefined;
+              return held?.();
+            },
+          ]),
+        ),
+      });
+      // Operational Identity needs statement execution: a plain graph.
+      graphCounter += 1;
+      const graph = defineGraph({
+        id: `transaction_call_admission_plain_${graphCounter}`,
+        nodes: { AdItem: { type: AdItem } },
+        edges: { AdLink: { type: AdLink, from: [AdItem], to: [AdItem] } },
+      });
+      const [store] = await createStoreWithSchema(graph, gated.backend);
+      await store.nodes.AdItem.bulkCreate([
+        { props: { label: "s1", group: "g" }, id: "s1" },
+        { props: { label: "s2", group: "g" }, id: "s2" },
+        { props: { label: "s3", group: "g" }, id: "s3" },
+      ]);
+      await store.edges.AdLink.create(S1, S2, {}, { id: "l1" });
+      const observed = await store.transaction(async (tx) => {
+        const held = createGate();
+        const release = createGate();
+        hold = async () => {
+          held.open();
+          await release.opened;
+        };
+        const read = refusalOf(started(() => tx.nodes.AdItem.getById(S1_ID)));
+        await held.opened;
+        const nodeDelete = await refusalOf(
+          tx.nodes.AdItem.bulkHardDelete([asNodeId<typeof AdItem>("s3")]),
+        );
+        const edgeDelete = await refusalOf(
+          tx.edges.AdLink.bulkHardDelete([L1_ID]),
+        );
+        release.open();
+        return { nodeDelete, edgeDelete, read: await read };
+      });
+      expect({
+        ...observed,
+        s3: await store.nodes.AdItem.getById(asNodeId("s3")),
+        l1: await store.edges.AdLink.getById(L1_ID),
+      }).toEqual({
+        nodeDelete: { fulfilled: true },
+        edgeDelete: { fulfilled: true },
+        read: { fulfilled: true },
+        s3: undefined,
+        l1: undefined,
+      });
+    });
+
+    it("releases a read whose statement handle fails to build, so a unit can open once it has rejected", async () => {
+      // A getter the decoration reads on the transaction handle fails while
+      // armed, so a hook-observed read that decorates the handle as it is
+      // entered fails there. The decoration reads `executeRaw` and
+      // `compileSql` once each; the getter is put on whichever the driver's
+      // handle has. A collection's filtered read compiles a query built over
+      // the context's doomed-transaction guard, a different object from the
+      // handle its operation holds, so it decorates that handle at admission
+      // rather than reusing a decoration built earlier.
+      const failure = new Error("the handle's getter fails");
+      let armed = false;
+      function failingHandle(raw: TransactionBackend): TransactionBackend {
+        const member =
+          raw.executeRaw === undefined ? "compileSql" : "executeRaw";
+        const value: unknown = raw[member];
+        if (value === undefined) {
+          throw new Error(
+            "The transaction handle offers neither executeRaw nor compileSql.",
+          );
+        }
+        const overrides = {};
+        Object.defineProperty(overrides, member, {
+          enumerable: true,
+          get() {
+            if (armed) throw failure;
+            return value;
+          },
+        });
+        return deriveBackend(raw, overrides);
+      }
+      const root = context.getBackend();
+      const backend = deriveBackend(root, {
+        transaction: (callback, options) =>
+          root.transaction((raw) => callback(failingHandle(raw)), options),
+      });
+      const [store] = await createStoreWithSchema(buildGraph(), backend, {
+        history: true,
+        hooks: {
+          onQueryStart: () => {
+            // Observing queries is what decorates a read's handle.
+          },
+        },
+      });
+      await store.nodes.AdItem.bulkCreate([
+        { props: { label: "s1", group: "g" }, id: "s1" },
+        { props: { label: "s2", group: "g" }, id: "s2" },
+      ]);
+      const observed = await store.transaction(async (tx) => {
+        armed = true;
+        let read: Refusal;
+        try {
+          read = await refusalOf(
+            started(() =>
+              tx.nodes.AdItem.find({
+                where: (item) => item.group.eq("g"),
+              }),
+            ),
+          );
+        } finally {
+          armed = false;
+        }
+        return {
+          read,
+          unit: await refusalOf(
+            tx.nodes.AdItem.bulkHardDelete([asNodeId<typeof AdItem>("s2")]),
+          ),
+        };
+      });
+      // The read failed where its handle was decorated, at admission: the
+      // case reached the path it guards. A unit then opens beside nothing.
+      expect(observed).toEqual({
+        read: String(failure),
+        unit: { fulfilled: true },
+      });
+    });
+
+    it("holds provenance's reads in a caller's transaction in flight across their fences and every support read", async () => {
+      const { store, harness, provenance, fact } =
+        await provenanceSetUp(context);
+      const reads = {
+        "provenance.holding(tx)": (tx: UnitContext) =>
+          provenance.holding(tx as never),
+        "provenance.assertHolds(tx)": (tx: UnitContext) =>
+          provenance.assertHolds(tx as never, [fact]),
+      } as const;
+      const observed: Record<string, unknown> = {};
+      for (const [name, read] of Object.entries(reads)) {
+        // A transaction per position: the fences a read takes are reused
+        // once its transaction holds them.
+        const { statements, gaps } = await admissionGapsOf(
+          (check) => store.transaction((tx) => check(tx)),
+          read,
+          harness,
+        );
+        const fanOut = await store.transaction(async (tx) => {
+          const pair = await firstConcurrentPair(() => read(tx), harness);
+          return pair === undefined ?
+              "one statement at a time"
+            : unitBesideFailedFanOut(tx, () => read(tx), pair, harness);
+        });
+        observed[name] = {
+          issuedStatements: statements > 1,
+          gaps,
+          fanOut,
+        };
+      }
+      const failedFanOut = {
+        unit: SIBLINGS_IN_FLIGHT_REFUSAL,
+        unitStatements: [],
+        read: INJECTED_FAILURE,
+      };
+      expect(observed).toEqual({
+        "provenance.holding(tx)": {
+          issuedStatements: true,
+          gaps: [],
+          fanOut: failedFanOut,
+        },
+        "provenance.assertHolds(tx)": {
+          issuedStatements: true,
+          gaps: [],
+          // Its support closure loads one statement at a time.
+          fanOut: "one statement at a time",
+        },
+      });
     });
   });
 }

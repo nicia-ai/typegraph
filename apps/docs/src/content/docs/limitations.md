@@ -790,13 +790,36 @@ would overlap such a unit with `TransactionCallRefusedError`, across every trans
 prove runs on the same native transaction (see
 [Overlapping calls in one transaction](/schemas-stores#overlapping-calls-in-one-transaction)).
 
-Where it cannot prove that, the contexts are not checked against each other. A transaction you begin
-yourself on better-sqlite3 (`BEGIN` on the connection, then adopting its Drizzle handle) is identified
-only by its connection, so two adoptions of it are treated as two transactions: a call on one that
-overlaps a unit on the other runs, and the unit's rollback can undo its completed, successfully reported
-writes. The same holds for contexts adopted inside a savepoint you open yourself on node-postgres or
-postgres.js, whose savepoint object is not linked to the enclosing transaction. Await every call on one
-context before starting a call on another there. See issue #909 in the TypeGraph repository.
+A transaction you begin yourself on better-sqlite3 (`BEGIN` on the connection, then adopting a Drizzle
+handle of it) is identified by its connection: adoptions are checked as one transaction whether they are
+handed the same Drizzle object or two Drizzle wrappers of that connection. Two connections to one
+database file run two transactions and are not joined.
+
+Where it cannot prove that, the contexts are not checked against each other: contexts adopted inside a
+savepoint you open yourself on node-postgres or postgres.js, whose savepoint object is not linked to the
+enclosing transaction, are treated as two transactions, so a call on one that overlaps a unit on the
+other runs, and the unit's rollback can undo its completed, successfully reported writes. Await every
+call on one context before starting a call on another there.
+
+On a Store built over your transaction handle (`createPostgresBackend(tx)`), `store.transaction()`
+does not count the statements it sends after its callback (the capture flush and the recorded instants)
+as a call. A unit another context of the same transaction opens beside them is not refused, and its
+rollback can remove the history that `store.transaction()` has already reported in its receipt. Do not
+start a `bulkHardDelete` or adopted merge apply on another context until that `store.transaction()` has
+settled. See issue #909 in the TypeGraph repository.
+
+Nor does it reach statements TypeGraph does not send. `tx.sql` hands out the native transaction handle, so
+a statement an application issues through it is never refused and never counted as running: issued while
+a `bulkHardDelete` or adopted merge apply on the same context holds its savepoint, it runs inside that
+savepoint and is rolled back with the unit although it reported success. Await every call that takes a
+unit before issuing statements through `tx.sql`.
+
+Nor does the transaction yet wait for a call still in flight when its callback returns. A callback that
+starts a `bulkHardDelete` beside work of its own under `Promise.all`, catches the first rejection and
+returns lets the transaction commit while the delete holds its savepoint: the receipt counts none of the
+delete's rows, and when the delete resumes and fails, its savepoint is already gone, so its rollback
+cannot restore the rows it deleted. Await every call a callback starts before the callback returns,
+including after a sibling rejects (`Promise.allSettled` waits for all of them).
 
 A Store over a backend built on the application's own transaction (`createPostgresTransactionBackend(tx)`)
 takes a savepoint on that transaction for each write, and refuses a TypeGraph call that would overlap one,

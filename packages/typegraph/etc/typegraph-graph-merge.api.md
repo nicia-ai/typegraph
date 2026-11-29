@@ -6462,6 +6462,11 @@ type NativeTransactionState = Readonly<{
     engineSavepointLevels: object[];
     engineReadsInFlight: object[];
     engineCallsInFlight: object[];
+    doom: {
+        failure: Readonly<{
+            cause: unknown;
+        }> | undefined;
+    };
 }>;
 
 // @public
@@ -7115,7 +7120,7 @@ export function openProvenanceStore(backend: GraphBackend, targetGraphId: string
 export function operateDurableBranch<G extends GraphDef, TStoreDescriptor extends DurableStoreDescriptor = DurableStoreDescriptor>(descriptor: DurableBranchDescriptor<TStoreDescriptor>, strategy: DurableWorkingCopyStrategy<G, TStoreDescriptor>, request: DurableBranchOperationRequest): Promise<Result<DurableOperationOutcome, DurableOperationError>>;
 
 // @public
-export function operateStore<G extends GraphDef>(store: Store<G>, input: StoreOperationRequest, apply: StoreOperationApply<NoInfer<G>>): Promise<Result<StoreOperationOutcome, DurableOperationError>>;
+export function operateStore<G extends GraphDef>(store: Store<G>, input: StoreOperationRequest, apply: StoreOperationApply<NoInfer<G>>): Promise<Result<StoreOperationOutcome, DurableOperationError | StoreFromAnotherCopyError>>;
 
 // @public
 type Operation<Engine extends TransactionBackend = TransactionBackend> = OperationScoped<{
@@ -9115,6 +9120,14 @@ interface StoreEvolution<G extends GraphDef, TStore extends StoreCore<G>> {
 }
 
 // @public
+export class StoreFromAnotherCopyError extends TypeGraphError {
+    constructor(operation: StoreFromAnotherCopyOperation);
+}
+
+// @public
+export type StoreFromAnotherCopyOperation = "importGraph" | "importGraphStream" | "exportGraph" | "exportGraphStream" | "trustedImportGraph" | "trustedImportGraphStream" | "operateStore" | "transactionPreCommitHook";
+
+// @public
 type StoreHooks = Readonly<{
     onQueryStart?: (ctx: QueryHookContext) => void;
     onQueryEnd?: (ctx: QueryHookContext, result: Readonly<{
@@ -9385,20 +9398,20 @@ type StoreRuntime<G extends GraphDef> = Readonly<{
         done: boolean;
     }>>;
     lockIdentityImportTarget: (target: Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>) => Promise<void>;
-    foldImportedIdentityNodes: (entry: OperationEntry | Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, references: readonly Readonly<{
+    foldImportedIdentityNodes: (entry: OperationEntry, references: readonly Readonly<{
         kind: string;
         id: string;
     }>[]) => Promise<void>;
-    applyImportedNodeWindowEnd: (entry: OperationEntry | Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, input: Readonly<{
+    applyImportedNodeWindowEnd: (entry: OperationEntry, input: Readonly<{
         kind: string;
         id: string;
         validTo?: string;
     }>) => Promise<void>;
-    detachDeletedImportedIdentityNode: (entry: OperationEntry | Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, reference: Readonly<{
+    detachDeletedImportedIdentityNode: (entry: OperationEntry, reference: Readonly<{
         kind: string;
         id: string;
     }>) => Promise<void>;
-    importIdentityAssertionsAtTarget: (entry: OperationEntry | Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, assertions: readonly Readonly<{
+    importIdentityAssertionsAtTarget: (entry: OperationEntry, assertions: readonly Readonly<{
         id: string;
         relation: "same" | "different";
         a: Readonly<{
@@ -9428,7 +9441,7 @@ type StoreRuntime<G extends GraphDef> = Readonly<{
         done: boolean;
     }>>;
     identityTransitionRetentionAtTarget: (target: OperationEntry) => Promise<IdentityTransitionRetention>;
-    importIdentityTransitionsAtTarget: (entry: OperationEntry | Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, transitions: readonly IdentityTransitionTransfer[], carriedCut: IdentityTransitionCut | undefined) => Promise<Readonly<{
+    importIdentityTransitionsAtTarget: (entry: OperationEntry, transitions: readonly IdentityTransitionTransfer[], carriedCut: IdentityTransitionCut | undefined) => Promise<Readonly<{
         created: number;
     }>>;
     applyIdentityMergeAtTarget: (target: OperationEntry, retractions: readonly Readonly<{
@@ -9978,6 +9991,10 @@ type TransactionRuntime = Readonly<{
         operation: string;
         suggestion: string;
     }>) => Promise<void>;
+    refuseReadOnlyWriteFences?: (refusal: Readonly<{
+        operation: string;
+        suggestion: string;
+    }>) => void;
     acquireReadFences: () => Promise<void>;
     assertWritable: (operation: string) => void;
 }>;

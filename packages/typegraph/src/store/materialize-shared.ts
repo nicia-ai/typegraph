@@ -5,6 +5,7 @@
  * orchestration used by index materialization.
  */
 import { type GraphBackend } from "../backend/types";
+import { settleAll } from "../utils/settle-all";
 
 /**
  * Idempotently ensure a per-verb status table exists, preferring the
@@ -69,8 +70,8 @@ export async function runBucketedMaterialization<
   }
 
   const results: TEntry[] = Array.from({ length: items.length });
-  await Promise.all(
-    [...buckets.values()].map(async (group) => {
+  await settleAll(
+    [...buckets.values()].map((group) => async () => {
       for (const [index, item] of group) {
         results[index] = await runOne(item);
       }

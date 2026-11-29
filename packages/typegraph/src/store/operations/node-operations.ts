@@ -165,6 +165,7 @@ import {
 import { generateId } from "../../utils/id";
 import { createDataKeyedBag, hasOwnKey } from "../../utils/object";
 import { requireDefined } from "../../utils/presence";
+import { settleAll } from "../../utils/settle-all";
 import { encodeTupleKey, nodeRefKey } from "../../utils/tuple-key";
 import { acyclicRelationCountsRow } from "../acyclicity";
 import { type ClaimOwner, uniquenessProbeKinds } from "../claims/axis";
@@ -220,7 +221,6 @@ import {
   type OperationEntry,
   operationEntryBackend,
   type OperationScoped,
-  runOperationUnit,
   type StatementBackend,
 } from "../operation-scope";
 import { collectRecordedIdentityTransitionNotes } from "../recorded-capture";
@@ -370,6 +370,7 @@ import {
   memoizeLeasedSchemaFence,
   refuseReadOnlyTransactionWrite,
   resolveWriteTransactionMode,
+  runFrameWriteCall,
   runFrameWritesAsUnit,
   runOwnedMutationSetTransaction,
   type WriteTransactionMode,
@@ -2685,8 +2686,8 @@ async function prepareAtomicBatchCreates<G extends GraphDef>(
     seen.add(key);
   }
 
-  return Promise.all(
-    drafts.map(async (draft) => {
+  return settleAll(
+    drafts.map((draft) => async () => {
       const claimPlan = planNodeCreateClaims(
         { graphId: ctx.graphId, registry: ctx.registry },
         {
@@ -2925,8 +2926,8 @@ async function captureAtomicNodeClaimDiagnosticVerdicts(
   preparedCreates: readonly NodeCreatePrepared[],
   diagnose: (prepared: NodeCreatePrepared) => Promise<void>,
 ): Promise<readonly AtomicNodeClaimDiagnosticVerdict[]> {
-  return Promise.all(
-    preparedCreates.map(async (prepared) => {
+  return settleAll(
+    preparedCreates.map((prepared) => async () => {
       try {
         await diagnose(prepared);
         return ATOMIC_NODE_CLAIM_CLEAR;
@@ -2945,7 +2946,7 @@ async function runAtomicNodeClaimDiagnosticGroups<T>(
     groups,
     ATOMIC_NODE_CLAIM_DIAGNOSTIC_WINDOW_SIZE,
   )) {
-    await Promise.all(window.map(async (group) => read(group)));
+    await settleAll(window.map((group) => async () => read(group)));
   }
 }
 
@@ -3140,8 +3141,8 @@ async function diagnoseAtomicNodeUniqueness<G extends GraphDef>(
     }
   });
 
-  return Promise.all(
-    preparedCreates.map(async (prepared, index) => {
+  return settleAll(
+    preparedCreates.map((prepared, index) => async () => {
       for (const entry of requireDefined(probeItems[index]).entries) {
         if (!isUniquenessClaimEntry(entry)) continue;
         try {
@@ -3208,9 +3209,9 @@ async function diagnoseAtomicNodeBatchNoRow<G extends GraphDef>(
       : window.map(() => ATOMIC_NODE_CLAIM_CLEAR);
     const [disjointnessVerdicts, uniquenessVerdicts] =
       hasSetOrientedDiagnosis ?
-        await Promise.all([
-          diagnoseAtomicNodeDisjointness(ctx, backend, window),
-          diagnoseAtomicNodeUniqueness(ctx, backend, window),
+        await settleAll([
+          () => diagnoseAtomicNodeDisjointness(ctx, backend, window),
+          () => diagnoseAtomicNodeUniqueness(ctx, backend, window),
         ])
       : [
           await diagnoseAtomicNodeDisjointness(ctx, backend, window),
@@ -7654,21 +7655,23 @@ async function findConnectedEdgesForNodeBatch<G extends GraphDef>(
   if (edgeKinds.length === 0) return;
 
   const endpoints = uniqueIds.map((id) => ({ kind, id }));
-  const [fromRows, toRows] = await Promise.all([
-    setRead({
-      graphId: ctx.graphId,
-      side: "from",
-      endpoints,
-      edgeKinds,
-      excludeDeleted: true,
-    }),
-    setRead({
-      graphId: ctx.graphId,
-      side: "to",
-      endpoints,
-      edgeKinds,
-      excludeDeleted: true,
-    }),
+  const [fromRows, toRows] = await settleAll([
+    () =>
+      setRead({
+        graphId: ctx.graphId,
+        side: "from",
+        endpoints,
+        edgeKinds,
+        excludeDeleted: true,
+      }),
+    () =>
+      setRead({
+        graphId: ctx.graphId,
+        side: "to",
+        endpoints,
+        edgeKinds,
+        excludeDeleted: true,
+      }),
   ]);
   // The closed program deliberately checks every stored edge kind, while the
   // heterogeneous set port is licensed by the reconciled graph's kind set.
@@ -8003,9 +8006,10 @@ export async function executeNodeHardDeleteBatch<G extends GraphDef>(
   ids: readonly string[],
   entry: OperationEntry,
 ): Promise<void> {
-  // The batch takes a savepoint unit inside a caller's transaction, so it
-  // holds that unit from before its first statement (its gate read).
-  await runOperationUnit(entry, () =>
+  // Inside a caller's transaction the batch's writes take a savepoint unit
+  // where the backend can take one, so it holds that unit from before its
+  // first statement (its gate read); where it cannot, it holds none.
+  await runFrameWriteCall(ctx, entry, () =>
     hardDeleteNodeBatch(ctx, kind, ids, entry),
   );
 }

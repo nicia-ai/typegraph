@@ -140,6 +140,7 @@ import {
 import { generateId } from "../../utils/id";
 import { hasOwnKey, readOwnProperty } from "../../utils/object";
 import { requireDefined } from "../../utils/presence";
+import { settleAll } from "../../utils/settle-all";
 import { encodeTupleKey, nodeRefKey } from "../../utils/tuple-key";
 import {
   type AcyclicityProbeContext,
@@ -208,7 +209,6 @@ import {
   type OperationEntry,
   operationEntryBackend,
   type OperationScoped,
-  runOperationUnit,
   type StatementBackend,
 } from "../operation-scope";
 import { type GraphWriteLock } from "../recorded-capture/clock";
@@ -301,6 +301,7 @@ import {
   hasLeasedSchemaFence,
   lockSchemaVersionForStoreWrite,
   memoizeLeasedSchemaFence,
+  runFrameWriteCall,
   runFrameWritesAsUnit,
   runInWriteEntryTransaction,
   type WriteTransactionMode,
@@ -1872,8 +1873,8 @@ async function readAtomicEdgeBatchEndpointRows<G extends GraphDef>(
     string,
     Awaited<ReturnType<GraphBackend["getNode"]>>
   >();
-  await Promise.all(
-    [...idsByKind].map(async ([kind, ids]) => {
+  await settleAll(
+    [...idsByKind].map(([kind, ids]) => async () => {
       const orderedIds = [...ids];
       if (readNodes !== undefined) {
         const rows = await readNodes(kind, orderedIds);
@@ -1883,8 +1884,8 @@ async function readAtomicEdgeBatchEndpointRows<G extends GraphDef>(
         }
         return;
       }
-      const rows = await Promise.all(
-        orderedIds.map((id) => backend.getNode(ctx.graphId, kind, id)),
+      const rows = await settleAll(
+        orderedIds.map((id) => () => backend.getNode(ctx.graphId, kind, id)),
       );
       for (const [index, id] of orderedIds.entries()) {
         rowsByEndpoint.set(edgeEndpointRowKey(kind, id), rows[index]);
@@ -1978,8 +1979,8 @@ async function assertAtomicEdgeBatchCardinality<G extends GraphDef>(
     preparedCreates,
     ATOMIC_EDGE_SCALAR_DIAGNOSTIC_WINDOW_SIZE,
   )) {
-    const errors = await Promise.all(
-      window.map(async (prepared) => {
+    const errors = await settleAll(
+      window.map((prepared) => async () => {
         try {
           await checkEdgeCardinalityConstraints(
             constraintContext,
@@ -4461,9 +4462,10 @@ export async function executeEdgeHardDeleteBatch<G extends GraphDef>(
   ids: readonly string[],
   entry: OperationEntry,
 ): Promise<void> {
-  // The batch takes a savepoint unit inside a caller's transaction, so it
-  // holds that unit from before its first statement.
-  await runOperationUnit(entry, () =>
+  // Inside a caller's transaction the batch's writes take a savepoint unit
+  // where the backend can take one, so it holds that unit from before its
+  // first statement; where it cannot, it holds none.
+  await runFrameWriteCall(ctx, entry, () =>
     hardDeleteEdgeBatch(ctx, expectedKind, ids, entry),
   );
 }

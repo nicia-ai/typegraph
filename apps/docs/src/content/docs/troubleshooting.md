@@ -861,6 +861,74 @@ requires Node 22 or later, where it can.
 
 ES module consumers and `moduleResolution: "bundler"` are unaffected.
 
+## Package Issues
+
+### "Cannot access this Store's runtime port"
+
+The full message is `TypeError: Cannot access this Store's runtime port. The
+Store may come from an incompatible TypeGraph version.` `importGraph` and
+`importGraphStream` report it as a `ConfigurationError` ("Interchange import
+received an unrecognized ingestion target") with that `TypeError` as its
+`cause`.
+
+**Cause:** Two versions of TypeGraph are loaded in one process, usually because
+a dependency pins its own `@nicia-ai/typegraph`, and a Store built by one is
+handed to a function from the other. Functions reach a Store through an
+internal runtime port whose version is part of its key. Copies of one release,
+such as its ES module and CommonJS builds, share the port. Copies whose port
+versions differ do not, so the function refuses the Store before it runs any
+statement. A release on port version 2 and a release before it refuse each
+other's Stores. What two copies of one release share, and what they refuse, is described in
+the next section.
+
+**Solution:** Resolve every package to one TypeGraph version. Find the second
+copy with `npm ls @nicia-ai/typegraph` or `pnpm why @nicia-ai/typegraph`. Then
+align the version ranges, or deduplicate with `overrides` (npm),
+`pnpm.overrides` or `resolutions` (Yarn).
+
+### "received a Store that another copy of TypeGraph built"
+
+The error is a `StoreFromAnotherCopyError` (code `STORE_FROM_ANOTHER_COPY`,
+exported from `@nicia-ai/typegraph/errors`). Its `details.state` is
+`"store-from-another-copy"`, and `details.operation` names the function that
+refused.
+
+**Cause:** Two copies of the same release are loaded in one process, such as
+its ES module and CommonJS builds or two installed copies of one version, and
+a function from one copy received a Store the other copy built. The two
+copies share plain Store operations: collections, queries, transactions and
+the identity API on a Store work whichever copy's functions call them.
+
+Everything that rests on state private to the copy that built the Store is
+refused, before it issues any statement:
+
+- Interchange: `importGraph`, `importGraphStream`, `exportGraph`,
+  `exportGraphStream`, `trustedImportGraph` and `trustedImportGraphStream`.
+  Each copy keeps its own stream leases, serialized connection audits and
+  ingestion branches, and an importer opens its own savepoints on the Store.
+  A function that runs interchange internally on the Store, such as seeding a
+  working copy from another copy's Store, fails with the same error when it
+  reaches that step.
+- Durable Store operations: `operateStore` returns the error as its result's
+  error, and the mutation does not run. Its evidence is written by a
+  pre-commit hook that only the copy that built the Store can attach.
+
+**Upgrade note:** interchange across two copies of the package in one process
+is refused; load one copy. Before this release, `importGraph`,
+`importGraphStream`, `exportGraph`, `exportGraphStream`, and on a Store
+without history or identity `trustedImportGraph` and
+`trustedImportGraphStream`, ran across two copies of one release. They now
+fail with `STORE_FROM_ANOTHER_COPY`. A streamed import from another copy can
+no longer commit part of a document, or wait indefinitely on a serialized
+connection held by an export.
+
+**Solution:** Load one copy of `@nicia-ai/typegraph` in the process, or call
+interchange and durable operations from the copy that built the Store. Find a
+second installed copy with `npm ls @nicia-ai/typegraph` or
+`pnpm why @nicia-ai/typegraph`, and deduplicate it as for an incompatible
+version above. A process that loads both the ES module and the CommonJS build
+of one installation must import TypeGraph through one of them.
+
 ## Still Having Issues?
 
 1. **Check the [Limitations](/limitations)** page for known constraints

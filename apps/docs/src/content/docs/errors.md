@@ -2403,6 +2403,23 @@ storage, run `createStoreWithSchema()` or `createAdapterStoreWithSchema()` once
 under a DDL-capable role, or apply the published external base-schema migration.
 A newer marker requires a TypeGraph release that supports that version.
 
+### `StoreFromAnotherCopyError`
+
+Raised when a function from one copy of TypeGraph receives a Store another copy
+of the same release built, loaded in the same process (its ES module and
+CommonJS builds, or two installed copies of one version), and the function
+rests on state private to the copy that built the Store. It is exported from
+`@nicia-ai/typegraph/errors`, and its code is `STORE_FROM_ANOTHER_COPY`.
+`details.state` is `"store-from-another-copy"`, and `details.operation` names
+the function that refused.
+
+Two copies share plain Store operations. Interchange (`importGraph`,
+`importGraphStream`, `exportGraph`, `exportGraphStream`, `trustedImportGraph`,
+`trustedImportGraphStream`) throws this error, and `operateStore` returns it as
+its result's error, before any statement. Load one copy of the package, or call
+these functions from the copy that built the Store. See
+[Troubleshooting](/troubleshooting) for what the two copies share.
+
 ## Query Errors
 
 ### `UnsupportedPredicateError`
@@ -2489,7 +2506,7 @@ other than a read (a write, `store.transaction()`, DDL) started while one is run
 | --- | --- | --- |
 | `"savepoint-open"` | any call, read or write (each stream page is its own call) | another call's unit is open on the transaction. Refused before the call issues any statement. |
 | `"siblings-in-flight"` | `bulkHardDelete`, adopted merge apply; on a backend over the application's transaction, any call other than a read | other calls, reads included, are still running on the transaction (on that backend, a read on the same handle). Refused before the call's first statement. |
-| `"adopted-under-savepoint"` | `withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction`; a backend's `adoptSchemaWriteTransaction`, and on a backend over the application's transaction its `adoptTransaction` | another call's unit is open on the native transaction being adopted. Refused before the adoption's callback runs and before it issues any statement. |
+| `"adopted-under-savepoint"` | `withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction`; a backend's `adoptSchemaWriteTransaction`, and on a backend over the application's transaction its `adoptTransaction` | another call's unit is open on the native transaction being adopted. Refused before the adoption's callback runs. TypeGraph issues no statement for it; on better-sqlite3 the adapter's bind of the transaction has read the connection's compile options (`PRAGMA compile_options`), one read-only probe. |
 
 A refused call that returns a promise rejects it; the refusal is never thrown synchronously. The one
 synchronous member, a backend's `adoptTransaction`, throws it.
@@ -2517,10 +2534,75 @@ The refusal is not a retryable conflict: re-running the same overlap is refused 
 
 ### `TransactionDoomedError`
 
-The error for a call that ran inside a transaction that is rolling back: its statements were issued and
-none of them will commit. Its `cause` is the failure that rolled the transaction back, and it never
-replaces that failure for the transaction's owner or its retry owner. It is exported from
-`@nicia-ai/typegraph/errors`; no code path raises it in this release.
+The error for a call on a transaction that is rolling back: nothing TypeGraph wrote on it will commit.
+Its `cause` is the failure that doomed the transaction. It is exported from
+`@nicia-ai/typegraph/errors`.
+
+A transaction is doomed when the rollback of a savepoint TypeGraph took for one of its own steps
+fails, and the step fails with the recovery failure (`SavepointRecoveryFailure`). Either part of the
+rollback can fail:
+
+- The SQL: the adapter rejects or fails `ROLLBACK TO SAVEPOINT` or the `RELEASE` after it, so the
+  step's writes may still be applied.
+- TypeGraph's own state: a recorded-capture scope flushed inside the savepoint over writes it captured
+  before the savepoint opened, so the rollback removes the history rows the flush wrote and keeps the
+  live rows. A scope that had captured nothing when the savepoint opened loses nothing, and its step
+  recovers.
+
+The transaction is doomed before the step's discarded operations are reported to `onError`, so a hook
+that calls back into the transaction is refused like any later call.
+
+A transaction is also doomed when a recorded-capture flush does not complete over writes it captured:
+the flush `withRecordedTransaction` (or a schema commit's preflight) sends after its callback is
+refused, for example because another call's savepoint unit is still open, or it fails. The captured
+writes are then live with nothing recording them, and the cause is the flush's refusal or failure. A
+scope that captured no write (nothing, or only a `requestRecordedRevision()`) dooms nothing.
+
+A PostgreSQL atomic mutation program runs inside a savepoint of the backend's own, not one of these
+steps. If its rollback fails, the call raises `CompilerInvariantError` and the transaction is not
+doomed, so roll the transaction back yourself after that error.
+Nothing TypeGraph wrote on the transaction may then commit. Once a transaction is doomed:
+
+- Every later TypeGraph call on it, read or write, through any transaction context or adoption of the
+  same native transaction, or from another copy of the same release (its ES module or CommonJS build)
+  calling into the Store, is refused with this error before it issues any statement. A call that
+  returns a promise rejects it. `withTransaction()`, which returns its context synchronously, throws
+  it; the adapter may already have run its own connection probes (SQLite reads its bind limit) while
+  building the adoption's backend.
+  `applyMergePlanInTransaction` throws this error itself, not wrapped in a `MergeError`.
+- A transaction TypeGraph owns rolls back even when the callback catches the failure and returns
+  normally: `store.transaction()` and `store.transactionWithReceipt()` reject with this error, and a
+  call that opened its own transaction rejects with it too, including a transaction another copy of
+  the same release opened through a history Store, which rolls back without flushing history.
+- A transaction the caller owns (`withTransaction`, `withRecordedTransaction`,
+  `withEvolvedTransaction`) cannot be rolled back by TypeGraph. `withRecordedTransaction` and
+  `withEvolvedTransaction` reject with this error instead of flushing history, and every later call is
+  refused. **The owner must roll the transaction back.** Committing it can keep part of a failed write, or
+  live rows without the history that records them.
+
+Sessions of one native transaction share this state where the engine can prove they run on the same
+transaction. A transaction you begin yourself on a better-sqlite3 connection is identified by the
+connection, which outlives it: every context adopted before the doom is refused, and so is one adopted
+while a call or savepoint unit of the doomed transaction is still running. A context adopted once none
+is gets state of its own, so the next transaction on the connection is not refused for this one's
+failure, and neither is a new adoption inside the doomed transaction. Rolling back is the owner's job
+either way.
+
+```typescript
+try {
+  await store.transaction(async (tx) => {
+    try {
+      await doWork(tx);
+    } catch {
+      // Swallowing the failure does not let the transaction commit.
+    }
+  });
+} catch (error) {
+  if (error instanceof TransactionDoomedError) {
+    console.log(error.cause); // the savepoint recovery failure
+  }
+}
+```
 
 ### `TransactionConflictError`
 
@@ -2913,6 +2995,7 @@ try {
 | `RESTRICTED_DELETE` | `RestrictedDeleteError` | constraint | Delete blocked by existing edges |
 | `COMPOSITION_CYCLE_DETECTED` | `CompositionCycleError` | constraint | An instance-level composition cycle survives from rows that bypassed the write-time acyclicity fence |
 | `CONFIGURATION_ERROR` | `ConfigurationError` | user | Invalid configuration |
+| `STORE_FROM_ANOTHER_COPY` | `StoreFromAnotherCopyError` | user | A function received a Store another copy of the same release built in this process |
 | `PROVENANCE_REQUIRED_PART_NOT_A_FACT` | `ConfigurationError` | user | A `createRetractionCapability` fact kind is the whole of an `existence: "required"` composition pair whose part kind is not itself a fact kind |
 | `FACT_NOT_HOLDING` | `FactNotHoldingError` | constraint | `assertHolds` named a fact that is not believed: not current, tombstoned, or without a firing justification |
 | `SCHEMA_MISMATCH` | `SchemaMismatchError` | system | Database schema mismatch |

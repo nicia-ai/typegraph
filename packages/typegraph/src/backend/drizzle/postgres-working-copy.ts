@@ -63,6 +63,7 @@ import {
 } from "../../store/store";
 import type { StoreOptions, WorkingCopyOptions } from "../../store/types";
 import { sha256Hex } from "../../utils/hash";
+import { settleAll } from "../../utils/settle-all";
 import { deriveBackend } from "../derive-backend";
 import type { VectorIndexType, VectorMetric } from "../types";
 import type { GraphBackend, TransactionBackend } from "../types";
@@ -517,10 +518,10 @@ async function resolveAllocationIndexNames(
 ): Promise<ReadonlyMap<string, string>> {
   const prefix = allocationPhysicalPrefix(names);
   const reserved = resolveSystemIndexNames(names);
-  const entries = await Promise.all(
+  const entries = await settleAll(
     declarations
       .filter((declaration) => declaration.entity !== "vector")
-      .map(async (declaration) => {
+      .map((declaration) => async () => {
         const identity = relationalIndexIdentity(declaration);
         const digest = await sha256Hex(identity, 12);
         return [identity, `${prefix}gix_${digest}`] as const;

@@ -292,7 +292,7 @@ export async function importGraph<G extends GraphDef>(
   data: GraphData,
   rawOptions: ImportOptions,
 ): Promise<ImportResult> {
-  const store = resolveIngestionImportTarget<G>(target);
+  const store = resolveIngestionImportTarget<G>(target, "importGraph");
   // Parse ONCE at the public boundary: schema defaults (batchSize, ...)
   // only exist after parsing, and every internal stage reads them
   // directly.
@@ -877,7 +877,7 @@ export async function importGraphStream<G extends GraphDef>(
   chunks: AsyncIterable<GraphInterchangeChunk>,
   rawOptions: ImportOptions,
 ): Promise<ImportResult> {
-  const store = resolveIngestionImportTarget<G>(target);
+  const store = resolveIngestionImportTarget<G>(target, "importGraphStream");
   const options = parseInterchangeOptions(
     "importGraphStream",
     ImportOptionsSchema,

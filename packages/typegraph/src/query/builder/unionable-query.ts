@@ -10,7 +10,7 @@ import { type GraphDef } from "../../core/define-graph";
 import { ConfigurationError } from "../../errors";
 import {
   enterTargetOperation,
-  operationEntryBackend,
+  runTargetRead,
   type StatementBackend,
   type StoreTransactionBackend,
 } from "../../store/operation-scope";
@@ -426,12 +426,8 @@ export class UnionableQuery<G extends GraphDef, R> {
       );
     }
 
-    return this.#mapRows(
-      await this.#fetchRows(
-        operationEntryBackend(enterTargetOperation(backend)),
-        ast,
-        "recorded-batch-query",
-      ),
+    return runTargetRead(enterTargetOperation(backend), async (target) =>
+      this.#mapRows(await this.#fetchRows(target, ast, "recorded-batch-query")),
     );
   }
 
