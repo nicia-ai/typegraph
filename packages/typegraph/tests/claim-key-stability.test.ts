@@ -34,8 +34,29 @@ const NestedStrings: z.ZodType<Nested> = z.lazy(() =>
 describe("claimKeyIsRepresentationStable", () => {
   it.each([
     ["a string", z.string()],
-    ["a trimmed, lower-cased string", z.string().trim().toLowerCase()],
     ["an email", z.email()],
+    ["a uuid", z.uuid()],
+    ["an int", z.int()],
+    [
+      "a string under every non-rewriting check",
+      z
+        .string()
+        .min(1)
+        .max(64)
+        .length(8)
+        .regex(/a/)
+        .startsWith("a")
+        .endsWith("a")
+        .includes("a")
+        .lowercase()
+        .uppercase()
+        .check(z.describe("d"), z.meta({ id: "m" })),
+    ],
+    [
+      "a number under every non-rewriting check",
+      z.number().int().min(0).max(9).gt(-1).lt(10).multipleOf(1),
+    ],
+    ["an array with a length check", z.array(z.number()).min(1).max(3)],
     ["a number", z.number()],
     ["a boolean", z.boolean()],
     ["a literal", z.literal(["a", 1, true])],
@@ -133,6 +154,65 @@ describe("claimKeyIsRepresentationStable", () => {
       z.date().default("2024-01-02T03:04:05.000Z" as unknown as Date),
     ],
     ["a number with an overwrite", z.number().overwrite((value) => value / 0)],
+    // A check is judged by what it is proven not to do: an overwrite
+    // rewrites, whichever type it returns.
+    ["a trimmed, lower-cased string", z.string().trim().toLowerCase()],
+    ["a url, whose check rewrites the text", z.url()],
+    [
+      "a custom string format",
+      z.string().check(z.stringFormat("code", (value) => value.length > 0)),
+    ],
+    ["a refined string", z.string().refine((value) => value.length > 0)],
+    [
+      "a number with a check that assigns its value",
+      z.number().check((ctx) => {
+        ctx.value = Number.POSITIVE_INFINITY;
+      }),
+    ],
+    [
+      "a nullable number with a superRefine that assigns its value",
+      z
+        .number()
+        .nullable()
+        .superRefine((_value, ctx) => {
+          ctx.value = Number.POSITIVE_INFINITY;
+        }),
+    ],
+    [
+      "a number with a check inside optional, nullable and readonly",
+      z
+        .number()
+        .check((ctx) => {
+          ctx.value = Number.POSITIVE_INFINITY;
+        })
+        .optional()
+        .nullable()
+        .readonly(),
+    ],
+    [
+      "a branded number with a check",
+      z
+        .number()
+        .refine(() => true)
+        .brand<"Gate">(),
+    ],
+    [
+      "a union one branch of which carries a check",
+      z.union([z.string(), z.number().refine(() => true)]),
+    ],
+    [
+      "a union carrying a check",
+      z.union([z.string(), z.number()]).refine(() => true),
+    ],
+    [
+      "an array whose element carries a check",
+      z.array(z.number().refine(() => true)),
+    ],
+    ["an array carrying a check", z.array(z.number()).refine(() => true)],
+    [
+      "an array with a property check",
+      z.array(z.number()).check(z.property("length", z.number())),
+    ],
     [
       "an optional number with an overwrite on the wrapper",
       z

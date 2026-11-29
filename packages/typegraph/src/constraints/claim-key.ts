@@ -75,6 +75,7 @@ import { type z } from "zod";
 
 import { objectSchemaShape } from "../core/kind-schema";
 import {
+  checksCannotRewriteValue,
   hasOverwriteCheck,
   unwrapTransparentWrappers,
 } from "../core/schema-wrappers";
@@ -427,14 +428,16 @@ function walkKeyLeaves(
   schema: z.ZodType,
   memo: LeavesMemo,
 ): readonly KeyLeaf[] | undefined {
+  // A check that can rewrite the value, on this node at any depth (a field, a
+  // wrapper around it, a union branch, an array element), makes the node's
+  // output something no leaf states: a nullable number's `.check()` can
+  // return `Infinity`, which keys as such and stores as `null`. The key walk
+  // peels wrappers off without reading their checks, so each wrapper is
+  // asked too (`z.number().optional().superRefine(…)`).
+  if (!checksCannotRewriteValue(schema)) return undefined;
   const def = schema.def as StabilityDef;
   const schemaType: string = schema.type;
   if (PARSING_WRAPPER_TYPES.has(schemaType)) {
-    // The key walk peels a wrapper off without reading its checks, so an
-    // `.overwrite()` on the wrapper itself
-    // (`z.number().optional().overwrite()`) is output no leaf states: it can
-    // return a non-finite number.
-    if (hasOverwriteCheck(schema)) return undefined;
     return def.innerType === undefined ?
         undefined
       : keyLeaves(def.innerType, memo);
@@ -450,19 +453,15 @@ function walkKeyLeaves(
     case "default": {
       return undefined;
     }
-    // An `.overwrite()` check (`.trim()`, `.toLowerCase()`) returns a value of
-    // the same scalar type, and a string or boolean keys as its own text. A
-    // number's overwrite is unchecked output: it can return a non-finite
-    // number, which keys as `Infinity` and stores as `null`.
     case "string":
     case "boolean": {
       return [schemaType];
     }
     case "number": {
-      return hasOverwriteCheck(schema) ? undefined : ["number"];
+      return ["number"];
     }
     case "date": {
-      return hasOverwriteCheck(schema) ? undefined : ["date"];
+      return ["date"];
     }
     case "literal":
     case "enum": {
@@ -481,9 +480,7 @@ function walkKeyLeaves(
     }
     case "array": {
       // Inside an array a value keys as JSON text, where a `Date` and its
-      // stored ISO text render identically. An `.overwrite()` on the array
-      // stops the key walk at it, so its elements key as given.
-      if (hasOverwriteCheck(schema)) return undefined;
+      // stored ISO text render identically.
       return (
           def.element !== undefined &&
             keyLeaves(def.element, memo) !== undefined
@@ -492,9 +489,6 @@ function walkKeyLeaves(
         : undefined;
     }
     case "union": {
-      // An `.overwrite()` on the union stops the key walk at it, so stored
-      // ISO text is never read back as a date there.
-      if (hasOverwriteCheck(schema)) return undefined;
       const branches = (def.options ?? []).map((option) =>
         keyLeaves(option, memo),
       );
@@ -585,8 +579,11 @@ function datesKeyStably(schema: z.ZodType, memo: LeavesMemo): boolean {
  * own text, an array as its JSON text, and a top-level date as its quoted ISO
  * text, which its stored text maps back to.
  *
- * A number under an `.overwrite()` is unstable: the overwrite's output is
- * unchecked and can be non-finite. A `.default()` at any depth is unstable,
+ * A schema node carrying a check not proven to return the value it was
+ * handed ({@link checksCannotRewriteValue}) is unstable, at any depth and on
+ * any wrapper: an `.overwrite()` (`.trim()` included), a `.refine()`, a
+ * `.superRefine()`, a `.check(fn)`, a `z.url()` format. Their output is
+ * unchecked code, and a number's can be non-finite. A `.default()` at any depth is unstable,
  * stated value and factory alike, and its value is never read: Zod cannot
  * tell the two apart without calling the factory, and one call does not
  * bound another (see {@link walkKeyLeaves}). Everything else is unstable,
@@ -634,9 +631,11 @@ export function createClaimKeyStabilityJudge(): ClaimKeyStabilityJudge {
  * `value`), so a nullable number can become `Infinity`, which a create reads
  * as set and JSON stores as `null`.
  *
- * An ALLOWLIST: only an object carrying no check at all is proven not to
- * rewrite. Zod records every check above as `"overwrite"` or `"custom"`, and
- * a check type a later release adds rewrites until someone proves otherwise.
+ * An ALLOWLIST, the one {@link checksCannotRewriteValue} owns for every
+ * schema node: an object is proven not to rewrite only when every check it
+ * carries is one that returns its value unchanged. Zod records every check
+ * above as `"overwrite"` or `"custom"`, neither of which is proven, and a
+ * check type a later release adds rewrites until someone proves otherwise.
  * No refinement is proven harmless, a no-op `.refine(() => true)` included:
  * which values its callback touches is code, not structure. `.describe()`,
  * `.meta()`, `.strict()`, `.strip()`, `.loose()` and `.catchall()`
@@ -644,9 +643,7 @@ export function createClaimKeyStabilityJudge(): ClaimKeyStabilityJudge {
  * is a pipe, which `defineNode` refuses (`assertKindSchemaIsObject`).
  */
 export function kindSchemaCanRewriteValues(schema: z.ZodType): boolean {
-  const checks = (schema.def as Readonly<{ checks?: readonly unknown[] }>)
-    .checks;
-  return (checks ?? []).length > 0;
+  return !checksCannotRewriteValue(schema);
 }
 
 /**

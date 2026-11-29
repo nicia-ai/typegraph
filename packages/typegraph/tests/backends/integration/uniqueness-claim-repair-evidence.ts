@@ -345,6 +345,55 @@ function buildGateRewrittenGraph(id: string) {
   });
 }
 
+/**
+ * The field-level custom checks that rewrite a partial constraint's numeric
+ * gate: each turns a zero gate into `Infinity`, which a create reads as set
+ * and JSON stores as `null`, through `.check()` on the number inside the
+ * nullable, and `.superRefine()` assigning its context's value on the
+ * nullable itself.
+ */
+const FIELD_CHECKED_GATES = {
+  check: z
+    .number()
+    .check((ctx) => {
+      if (ctx.value === 0) ctx.value = Number.POSITIVE_INFINITY;
+    })
+    .nullable(),
+  superRefine: z
+    .number()
+    .nullable()
+    .superRefine((value, ctx) => {
+      if (value === 0) ctx.value = Number.POSITIVE_INFINITY;
+    }),
+} as const;
+
+function buildFieldCheckedGateGraph(
+  id: string,
+  gate: (typeof FIELD_CHECKED_GATES)[keyof typeof FIELD_CHECKED_GATES],
+) {
+  const UceGateChecked = defineNode("UceGateChecked", {
+    schema: z.object({ code: z.string(), gate }),
+  });
+  return defineGraph({
+    id,
+    nodes: {
+      UceGateChecked: {
+        type: UceGateChecked,
+        unique: [
+          {
+            name: "UceGateChecked_code",
+            fields: ["code"],
+            scope: "kind",
+            collation: "binary",
+            where: (props) => requireDefined(props["gate"]).isNull(),
+          },
+        ],
+      },
+    },
+    edges: {},
+  });
+}
+
 const UcfRoot = defineNode("UcfRoot", { schema: z.object({ at: z.date() }) });
 const UcfLeft = defineNode("UcfLeft", { schema: z.object({ at: z.date() }) });
 const UcfRight = defineNode("UcfRight", { schema: z.object({ at: z.date() }) });
@@ -1476,6 +1525,62 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         create: "written",
       });
     });
+
+    it.each(
+      Object.keys(FIELD_CHECKED_GATES) as (keyof typeof FIELD_CHECKED_GATES)[],
+    )(
+      "does not judge a partial constraint whose where field carries a field-level %s that rewrites it, and a create a control graph admits is still admitted",
+      async (variant) => {
+        const gate = FIELD_CHECKED_GATES[variant];
+        const repaired = await context.createStore(
+          buildFieldCheckedGateGraph(nextGraphId(), gate),
+        );
+        const control = await context.createStore(
+          buildFieldCheckedGateGraph(nextGraphId(), gate),
+        );
+        // The check turns the gate into `Infinity`: set at the create, so no
+        // claim is owed, and `null` in storage.
+        for (const store of [repaired, control]) {
+          await store.nodes.UceGateChecked.create(
+            { code: "x", gate: 0 },
+            { id: "a" },
+          );
+        }
+        const before = await claimRows(
+          repaired.backend,
+          repaired.graphId,
+          "UceGateChecked_code",
+        );
+
+        const repair = await repaired.repairUniquenessClaims({ dryRun: false });
+        expect({
+          repaired: repair.repaired,
+          unaudited: repair.unaudited,
+          claims: await claimRows(
+            repaired.backend,
+            repaired.graphId,
+            "UceGateChecked_code",
+          ),
+          // The same create on the repaired graph and on the control graph.
+          create: await outcome(() =>
+            // eslint-disable-next-line unicorn/no-null -- the gate the where clause admits
+            repaired.nodes.UceGateChecked.create({ code: "x", gate: null }),
+          ),
+          control: await outcome(() =>
+            // eslint-disable-next-line unicorn/no-null -- the gate the where clause admits
+            control.nodes.UceGateChecked.create({ code: "x", gate: null }),
+          ),
+        }).toEqual({
+          repaired: [],
+          unaudited: [
+            { kind: "UceGateChecked", constraintName: "UceGateChecked_code" },
+          ],
+          claims: before,
+          create: "written",
+          control: "written",
+        });
+      },
+    );
 
     it("gives neither of two tombstones a claim when a wider lookup would read both", async () => {
       const store = await context.createStore(buildSiblingGraph(nextGraphId()));

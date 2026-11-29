@@ -13,7 +13,10 @@
  * a non-finite numeric default, a numeric `.overwrite()`, `.catch()`, pipes,
  * lazies, records, unions of a date and a string, and a kind object whose
  * `.overwrite()`, `.refine()`, `.superRefine()` or `.check()` turns a number
- * into `Infinity`), so a predicate that wrongly admits one of the latter is
+ * into `Infinity`, and a field-level `.check()`, `.superRefine()` or
+ * `.refine()` that does so at any depth: on a leaf, on an `.optional()`,
+ * `.nullable()` or `.readonly()` wrapper, on a union or one of its branches,
+ * on an array or its element), so a predicate that wrongly admits one of the latter is
  * caught by the property rather than by a listed example.
  */
 import fc from "fast-check";
@@ -155,6 +158,63 @@ const LEAVES: readonly GeneratedField[] = [
   ),
 ];
 
+/**
+ * `value` with every number replaced by `Infinity`, which JSON stores as
+ * `null`: a number itself, or an array's numeric elements, in place.
+ */
+function infiniteNumbers(value: unknown): unknown {
+  if (typeof value === "number") return Number.POSITIVE_INFINITY;
+  if (Array.isArray(value) && !Object.isFrozen(value)) {
+    for (const [index, element] of value.entries()) {
+      if (typeof element === "number") value[index] = Number.POSITIVE_INFINITY;
+    }
+  }
+  return value;
+}
+
+/**
+ * `member` under a field-level check that rewrites its numbers to
+ * `Infinity`, each way Zod lets a check do so: `.check()` and
+ * `.superRefine()` through their context's value, `.refine()` by mutating
+ * the array it is handed.
+ */
+function fieldChecked(
+  member: GeneratedField,
+  via: "check" | "superRefine" | "refine",
+): GeneratedField {
+  const label = `${member.label}.${via}(number→Infinity)`;
+  switch (via) {
+    case "check": {
+      return field(
+        label,
+        member.schema.check((ctx) => {
+          ctx.value = infiniteNumbers(ctx.value);
+        }),
+        member.input,
+      );
+    }
+    case "superRefine": {
+      return field(
+        label,
+        member.schema.superRefine((value, ctx) => {
+          ctx.value = infiniteNumbers(value);
+        }),
+        member.input,
+      );
+    }
+    case "refine": {
+      return field(
+        label,
+        member.schema.refine((value) => {
+          infiniteNumbers(value);
+          return true;
+        }),
+        member.input,
+      );
+    }
+  }
+}
+
 const KEY_NAMES = ["a", "bb", "c", "zz"] as const;
 
 function objectOf(
@@ -196,6 +256,12 @@ function generatedField(depth: number): fc.Arbitrary<GeneratedField> {
         fc.option(member.input, { nil: null }),
       ),
     ),
+    inner.map((member): GeneratedField =>
+      field(`${member.label}.readonly`, member.schema.readonly(), member.input),
+    ),
+    fc
+      .tuple(inner, fc.constantFrom("check", "superRefine", "refine" as const))
+      .map(([member, via]) => fieldChecked(member, via)),
     inner.map((member): GeneratedField =>
       field(
         `array(${member.label})`,
