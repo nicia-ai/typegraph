@@ -25,20 +25,29 @@
  *  - a live holder without a live claim of its derived key takes one
  *    (`nodeUniquenessClaimMissing`). Nothing it already holds is released: a
  *    claim representing its value fences that value in whatever form, and a
- *    claim representing nothing it can prove is reported and left;
+ *    claim representing nothing it can prove is reported and left. A holder
+ *    that holds such an unexplained live claim takes nothing either
+ *    ({@link holdsUnexplainedLiveClaim}): that claim is evidence that another
+ *    declaration keyed the value, so the derived key is not proven to be the
+ *    one that fences it. A take that replaces another node's released claim
+ *    is listed (`releasedClaimsTakenOver`), since that node is no longer
+ *    resurrected by it;
  *  - a soft-deleted holder's live claim representing its value is released
  *    (`nodeUniquenessClaimStale`), which keeps the row for resurrection;
  *  - a soft-deleted holder whose released claim encodes its value only in an
  *    older form takes a released claim of its derived key
  *    (`nodeUniquenessClaimMissing`, `released`), so
  *    `getOrCreateByConstraint()` resurrects it as the older key would have,
- *    provided no claim already answers that lookup ({@link releasedClaimNamesHolder}).
+ *    provided no claim already answers that lookup ({@link releasedClaimNamesHolder})
+ *    and no other node's claim sits at the owed key.
  *
  * Everything else is reported with the reason it is not written: a value two
  * live holders store (`duplicate`), an owed key another claim the plan does
- * not release occupies (`occupied`), or a claim the audit cannot prove
- * represents its holder's value (`unproven`). A dry run and an applying run
- * read this one plan, so they agree on every entry.
+ * not release occupies (`occupied`), a claim the audit cannot prove
+ * represents its holder's value or a resurrection it cannot prove
+ * (`unproven`), or a key the claim column cannot store as given
+ * (`unstorable`). A dry run and an applying run read this one plan, so they
+ * agree on every entry.
  *
  * This module plans; it writes nothing. `verifyConstraintFences` reports the
  * plan's findings and `repairUniquenessClaims` applies its writes
@@ -91,6 +100,8 @@ import { sameRowClaimsCompete } from "./resolved-node-claims";
 const CLAIM_PAGE_SIZE = 1000;
 /** Node rows per `findNodesByKind` page. */
 const NODE_PAGE_SIZE = 500;
+/** An unpaired UTF-16 surrogate (in `u` mode a paired one is one code point). */
+const LONE_SURROGATE = /\p{Cs}/u;
 
 /**
  * A live claim that fences no value its holder stores today: a claim of a
@@ -151,11 +162,33 @@ export type UniquenessValueDuplicate = Readonly<{
  *   cannot prove fences nothing (a claim whose holder row is gone, or one
  *   another node holds under a value it no longer stores).
  * - `unproven`: the repair cannot prove which stored value the claim
- *   represents, so it cannot prove a release fences nothing, or it cannot
- *   tell which of several soft-deleted holders a get-or-create would have
- *   resurrected.
+ *   represents, so it cannot prove a release fences nothing; or a live
+ *   holder already holds a live claim that neither the key it derives nor
+ *   the key its stored row derived before explains, which is evidence that
+ *   another declaration (another collation, another reading of the field)
+ *   keyed it, so the derived key may not be the one that fences the value;
+ *   or it cannot tell which of several soft-deleted holders a get-or-create
+ *   would have resurrected, including when another node's released claim
+ *   already sits at the key a tombstone is owed, since which of the two
+ *   created the value first is not in the rows.
+ * - `unstorable`: the owed key is not well-formed text (it holds a lone
+ *   UTF-16 surrogate), so the claim column stores it in another form and the
+ *   written claim would never match the key derived again.
  */
-export type UniquenessClaimBlockReason = "duplicate" | "occupied" | "unproven";
+export type UniquenessClaimBlockReason =
+  "duplicate" | "occupied" | "unproven" | "unstorable";
+
+/**
+ * A released claim a planned take replaces: `owner` held it released, and
+ * `by` takes its row live. When it named `owner`, `getOrCreateByConstraint()`
+ * resurrected `owner` by it, and no longer does once `by` holds the key.
+ */
+export type UniquenessReleasedClaimTakeover = Readonly<{
+  /** The released claim row the take replaces. */
+  target: ClaimTarget;
+  owner: ClaimOwner;
+  by: ClaimOwner;
+}>;
 
 /** One claim row of the relation. */
 type StoredUniquenessClaim = Readonly<{
@@ -231,6 +264,8 @@ export type UniquenessClaimPlan = Readonly<{
   /** Live claims whose holder row is gone: reported, never released. */
   unowned: readonly UniquenessClaimStaleFinding[];
   unaudited: readonly UnauditedUniqueConstraint[];
+  /** Every released claim a planned take replaces. */
+  releasedClaimsTakenOver: readonly UniquenessReleasedClaimTakeover[];
   /**
    * Every node whose row the planned writes depend on: each holder a write
    * names, and each owner of a released row a write takes over. An applying
@@ -457,6 +492,23 @@ function judgedConstraints(
   };
 }
 
+/**
+ * Whether `item`'s holder holds a live claim at an axis its constraint probes
+ * that neither the key it derives nor the key its stored row derived before
+ * explains: a claim some other declaration of the constraint (another
+ * collation, another reading of the field, a default the row does not store)
+ * keyed. Its holder's derived key is then not proven to be the key that
+ * fences its value.
+ */
+function holdsUnexplainedLiveClaim(item: HolderItem): boolean {
+  return item.held.some(
+    (claim) =>
+      !claim.released &&
+      item.probeAxes.includes(claim.axis) &&
+      !representsHeldValue(item, claim),
+  );
+}
+
 /** Whether `claim` represents the value `item`'s holder stores. */
 function representsHeldValue(
   item: HolderItem,
@@ -477,8 +529,18 @@ function emptyPlan(
     duplicates: [],
     unowned: [],
     unaudited,
+    releasedClaimsTakenOver: [],
     lockOwners: [],
   };
+}
+
+/**
+ * Whether the claim column stores `key` as given: well-formed text. A lone
+ * UTF-16 surrogate is written as U+FFFD, so a claim taken under such a key
+ * never again matches the key derived from its holder.
+ */
+function claimKeyIsStorable(key: string): boolean {
+  return !LONE_SURROGATE.test(key);
 }
 
 function claimTarget(
@@ -773,6 +835,7 @@ export async function planUniquenessClaimRepair(
 
   // 2. Live holders without a live claim of their key.
   const takenLiveRows = new Set<string>();
+  const releasedClaimsTakenOver: UniquenessReleasedClaimTakeover[] = [];
   for (const item of reads.items) {
     const { derivedKey } = item;
     if (!item.live || derivedKey === undefined) continue;
@@ -798,6 +861,14 @@ export async function planUniquenessClaimRepair(
       blocked(finding, "duplicate");
       continue;
     }
+    if (!claimKeyIsStorable(derivedKey)) {
+      blocked(finding, "unstorable");
+      continue;
+    }
+    if (holdsUnexplainedLiveClaim(item)) {
+      blocked(finding, "unproven");
+      continue;
+    }
     const occupied = item.probeAxes.some((probeAxis) => {
       const holder = liveAfterReleases(
         claimRowIdentity(probeAxis, item.constraintName, derivedKey),
@@ -811,8 +882,18 @@ export async function planUniquenessClaimRepair(
       continue;
     }
     const row = claimRowIdentity(item.axis, item.constraintName, derivedKey);
+    // Not occupied, so a row here is released once the plan's releases run.
     const takenOver = reads.claimsByRow.get(row);
-    if (takenOver !== undefined) lock(takenOver.owner);
+    if (takenOver !== undefined) {
+      lock(takenOver.owner);
+      if (!isSameClaimOwner(takenOver.owner, item.owner)) {
+        releasedClaimsTakenOver.push({
+          target: claimTarget(graphId, takenOver),
+          owner: takenOver.owner,
+          by: item.owner,
+        });
+      }
+    }
     lock(item.owner);
     takenLiveRows.add(row);
     repaired(finding, {
@@ -865,6 +946,13 @@ export async function planUniquenessClaimRepair(
     const otherLookupAnswered = otherRows.some(
       (row) => isLive(row) || answersAt(row).some((answer) => answer !== false),
     );
+    // Another node's released claim at the owed row answers no lookup of
+    // the value (else the holder's own lookup would be answered), but the
+    // take would replace it, and which of the two created the value first is
+    // not in the rows.
+    const occupant = reads.claimsByRow.get(rowAt(item.axis));
+    const replacesAnother =
+      occupant !== undefined && !isSameClaimOwner(occupant.owner, item.owner);
     const position = {
       axis: item.axis,
       constraintName: item.constraintName,
@@ -878,7 +966,13 @@ export async function planUniquenessClaimRepair(
     };
     if (blockedGroups.has(item.group)) {
       blocked(finding, "duplicate");
-    } else if (answers.has(undefined) || otherLookupAnswered) {
+    } else if (!claimKeyIsStorable(derivedKey)) {
+      blocked(finding, "unstorable");
+    } else if (
+      answers.has(undefined) ||
+      otherLookupAnswered ||
+      replacesAnother
+    ) {
       blocked(finding, "unproven");
     } else {
       owed.push({ item, finding });
@@ -906,14 +1000,8 @@ export async function planUniquenessClaimRepair(
         blocked(finding, "unproven");
         continue;
       }
-      const takenOver = reads.claimsByRow.get(
-        claimRowIdentity(
-          finding.target.axis,
-          item.constraintName,
-          finding.target.key,
-        ),
-      );
-      if (takenOver !== undefined) lock(takenOver.owner);
+      // No other node's claim sits at the owed row (`replacesAnother`), so
+      // the take replaces nothing but, at most, the holder's own row.
       lock(item.owner);
       repaired(finding, {
         op: "take",
@@ -961,6 +1049,7 @@ export async function planUniquenessClaimRepair(
     })),
     unowned,
     unaudited,
+    releasedClaimsTakenOver,
     lockOwners: [...lockOwners.values()],
   };
 }

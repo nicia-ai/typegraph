@@ -1068,6 +1068,13 @@ export type ConstrainedCardinality = Exclude<Cardinality, "many">;
 export type ConstrainedTargetCardinality = Exclude<TargetCardinality, "many">;
 
 // @public
+export type ConstraintFenceReport = Readonly<{
+    violations: readonly ConstraintFenceViolation[];
+    declaration: UniquenessClaimDeclaration;
+    unaudited: readonly UnauditedUniqueConstraint[];
+}>;
+
+// @public
 export type ConstraintFenceViolation = Readonly<{
     family: "nodeUniqueness" | "nodeDisjointness";
     target: ClaimTarget;
@@ -6480,7 +6487,7 @@ type ResolvedSqlTableNames = Readonly<{
 }>;
 
 // @public
-export type ResolvedStoreCore<G extends GraphDef> = StoreCore<G> & AddedStoreReads<G> & Required<Pick<StoreCore<GraphDef>, "pruneRecordedInstants" | "repairUniquenessClaims">> & Readonly<{
+export type ResolvedStoreCore<G extends GraphDef> = StoreCore<G> & AddedStoreReads<G> & Required<Pick<StoreCore<GraphDef>, "pruneRecordedInstants" | "repairUniquenessClaims" | "auditConstraintFences">> & Readonly<{
     rotateAllocationOwner: (expectedOwner: GraphAllocationOwner) => Promise<GraphAllocationOwner>;
 }>;
 
@@ -7118,6 +7125,7 @@ export type StoreCore<G extends GraphDef> = Readonly<{
     reembedVectorField: (kind: string, fieldPath: string, options?: ReembedVectorFieldOptions) => Promise<ReembedVectorFieldResult>;
     verifyContributions: () => Promise<readonly ContributionDiagnostic[]>;
     verifyConstraintFences: () => Promise<readonly ConstraintFenceViolation[]>;
+    auditConstraintFences?: () => Promise<ConstraintFenceReport>;
     repairUniquenessClaims?: (options?: UniquenessClaimRepairOptions) => Promise<UniquenessClaimRepairResult>;
     repairContributions: () => Promise<ContributionRepairResult>;
     probeContributions: () => Promise<ContributionProbeResult>;
@@ -8409,7 +8417,7 @@ export type UniquenessClaimBlockedFinding = UniquenessClaimFinding & Readonly<{
 }>;
 
 // @public
-export type UniquenessClaimBlockReason = "duplicate" | "occupied" | "unproven";
+export type UniquenessClaimBlockReason = "duplicate" | "occupied" | "unproven" | "unstorable";
 
 // @public
 export type UniquenessClaimDeclaration = Readonly<{
@@ -8447,6 +8455,8 @@ export type UniquenessClaimRepairResult = Readonly<{
     blocked: readonly UniquenessClaimBlockedFinding[];
     unowned: readonly UniquenessClaimStaleFinding[];
     unaudited: readonly UnauditedUniqueConstraint[];
+    releasedClaimsTakenOver: readonly UniquenessReleasedClaimTakeover[];
+    assumedNoConcurrentWriters: true;
 }>;
 
 // @public
@@ -8455,6 +8465,13 @@ export type UniquenessClaimStaleFinding = Readonly<{
     target: ClaimTarget;
     owner: ClaimOwner;
     expectedKey: string | undefined;
+}>;
+
+// @public
+export type UniquenessReleasedClaimTakeover = Readonly<{
+    target: ClaimTarget;
+    owner: ClaimOwner;
+    by: ClaimOwner;
 }>;
 
 // @public

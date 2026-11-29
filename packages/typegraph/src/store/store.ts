@@ -323,6 +323,7 @@ import {
   type UniquenessClaimRepairResult,
 } from "./claims/uniqueness-claim-repair";
 import {
+  type ConstraintFenceReport,
   type ConstraintFenceViolation,
   verifyConstraintFences as verifyConstraintFencesImpl,
 } from "./claims/verify";
@@ -1065,6 +1066,8 @@ export type StoreCore<G extends GraphDef> = Readonly<{
   ) => Promise<ReembedVectorFieldResult>;
   verifyContributions: () => Promise<readonly ContributionDiagnostic[]>;
   verifyConstraintFences: () => Promise<readonly ConstraintFenceViolation[]>;
+  /** The fence audit with what it judged; concrete Stores always provide it. */
+  auditConstraintFences?: () => Promise<ConstraintFenceReport>;
   /** Writes the uniqueness claims that restore a fence; concrete Stores always provide it. */
   repairUniquenessClaims?: (
     options?: UniquenessClaimRepairOptions,
@@ -1209,7 +1212,9 @@ export type ResolvedStoreCore<G extends GraphDef> = StoreCore<G> &
   Required<
     Pick<
       StoreCore<GraphDef>,
-      "pruneRecordedInstants" | "repairUniquenessClaims"
+      | "pruneRecordedInstants"
+      | "repairUniquenessClaims"
+      | "auditConstraintFences"
     >
   > &
   Readonly<{
@@ -7372,6 +7377,22 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    *   looked is indistinguishable from a clean database.
    */
   async verifyConstraintFences(): Promise<readonly ConstraintFenceViolation[]> {
+    const report = await this.auditConstraintFences();
+    return report.violations;
+  }
+
+  /**
+   * {@link verifyConstraintFences}, with what the audit judged: `violations`
+   * is exactly the list `verifyConstraintFences()` returns, `declaration`
+   * whether the uniqueness claim families were judged by the persisted
+   * active schema's declarations (`active`), by this Store's own on a graph
+   * with no persisted schema (`unpersisted`), or not at all (`mismatch`), and
+   * `unaudited` every unique constraint whose claim keys were not judged
+   * (a field that can key one value two ways, or a backend that declares no
+   * `tableNames`). An empty `violations` list certifies only what was
+   * judged.
+   */
+  async auditConstraintFences(): Promise<ConstraintFenceReport> {
     const { graph, registry, declaration } =
       await this.#activeConstraintDeclarations();
     return verifyConstraintFencesImpl({
@@ -7451,14 +7472,18 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * window or revision changes, and no live holder's claim is released.
    *
    * - A live holder takes the claim of the key it derives, so a create of its
-   *   value is refused again.
+   *   value is refused again, unless it holds a live claim neither that key
+   *   nor its stored row's older key explains (evidence another declaration
+   *   keyed the value). A released claim of another node the take replaces
+   *   is listed in `releasedClaimsTakenOver`.
    * - A soft-deleted holder's live claim of its own value is released.
    * - A soft-deleted holder whose released claim holds its value in an older
    *   form gets a released claim of the key it derives, so
    *   `getOrCreateByConstraint()` resurrects it rather than creating a second
-   *   node, unless another claim already answers that lookup.
+   *   node, unless another claim already answers that lookup or another
+   *   node's claim already sits at that key.
    * - Everything else is reported in `blocked` with its reason
-   *   (`duplicate`, `occupied`, `unproven`), and a value two live nodes
+   *   (`duplicate`, `occupied`, `unproven`, `unstorable`), and a value two live nodes
    *   store in `duplicates`. Resolve each, for example by hard-deleting one
    *   holder, and run again.
    *
@@ -7474,8 +7499,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * claimed the key first, refuses the run with `UniquenessError`; a holder
    * a concurrent write changed refuses the run with `ConfigurationError`
    * (`UNIQUENESS_CLAIM_REPAIR_CONCURRENT_WRITE`). Either refusal writes
-   * nothing, and a second run is safe. Run it with writers to the graph
-   * stopped when an upgrade must establish uniqueness before writes resume.
+   * nothing, and a second run is safe. The plan assumes no concurrent
+   * writers (`assumedNoConcurrentWriters`): on a PostgreSQL server, a writer
+   * that neither captures history nor tracks revisions takes no graph-wide
+   * lock and can still race it. Run it with writers to the graph stopped
+   * when an upgrade must establish uniqueness before writes resume.
    *
    * @throws {ConfigurationError} `CONSTRAINT_WRITE_FENCE_UNSUPPORTED` when an
    *   applying run's backend has no transactions.

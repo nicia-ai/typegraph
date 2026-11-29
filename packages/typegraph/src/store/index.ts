@@ -160,6 +160,7 @@ export type {
   UniquenessClaimFinding,
   UniquenessClaimMissingFinding,
   UniquenessClaimStaleFinding,
+  UniquenessReleasedClaimTakeover,
   UniquenessValueDuplicate,
 } from "./claims/uniqueness-claim-audit";
 export type {
@@ -167,7 +168,10 @@ export type {
   UniquenessClaimRepairOptions,
   UniquenessClaimRepairResult,
 } from "./claims/uniqueness-claim-repair";
-export type { ConstraintFenceViolation } from "./claims/verify";
+export type {
+  ConstraintFenceReport,
+  ConstraintFenceViolation,
+} from "./claims/verify";
 export type { HistoryStoreBackend } from "./history-store-backend";
 export type {
   MaterializeIndexesEntry,

@@ -180,6 +180,55 @@ function buildPairGraph(id: string, type: typeof UcePairAb) {
   });
 }
 
+/**
+ * A nullable number whose default is not finite: a default create keys
+ * `"Infinity"`, while JSON stores `null`.
+ */
+const UceInfinite = defineNode("UceInfinite", {
+  schema: z.object({
+    f: z.number().nullable().default(Number.POSITIVE_INFINITY),
+  }),
+});
+
+function buildInfiniteGraph(id: string) {
+  return defineGraph({
+    id,
+    nodes: {
+      UceInfinite: {
+        type: UceInfinite,
+        unique: uniqueOn("UceInfinite_f", "f"),
+      },
+    },
+    edges: {},
+  });
+}
+
+/**
+ * One field declared as a date by one Store and as a string by another. The
+ * `z.date()` beside it makes both kinds unconvertible to JSON Schema, so both
+ * persist the same placeholder and the same schema hash.
+ */
+const UceWhenDate = defineNode("UceWhen", {
+  schema: z.object({ v: z.date(), seen: z.date().optional() }),
+});
+const UceWhenText = defineNode("UceWhen", {
+  schema: z.object({ v: z.string(), seen: z.date().optional() }),
+});
+
+function buildWhenGraph(
+  id: string,
+  type: typeof UceWhenDate | typeof UceWhenText,
+) {
+  return defineGraph({
+    id,
+    nodes: { UceWhen: { type, unique: uniqueOn("UceWhen_v", "v") } },
+    edges: {},
+  });
+}
+
+/** A string the claim column holds only lossily: a lone surrogate. */
+const LONE_SURROGATE_CODE = "a\uD800b";
+
 let graphIdCounter = 0;
 function nextGraphId(): string {
   graphIdCounter += 1;
@@ -529,7 +578,7 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       });
     });
 
-    it("gives a tombstone its released claim when the claim at its key is an obsolete one of a node that moved away", async () => {
+    it("reports a tombstone whose key an obsolete released claim of another node holds, and takes that claim over for neither", async () => {
       const store = await context.createStore(buildGraph(nextGraphId()));
       const graphId = store.graphId;
       // The tombstone: its released claim holds the date unquoted.
@@ -547,7 +596,9 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         released: true,
       });
       // Another node held the date and moved off it: its released claim of
-      // the date is inert, because it no longer stores that date.
+      // the date answers no lookup, but which of the two created the value
+      // first is not in the rows, so whose resurrection the key should carry
+      // is not provable.
       const mover = await store.nodes.UceDate.create(
         { name: "mover", at: new Date(AT) },
         { id: "b-mover" },
@@ -555,6 +606,7 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       await store.nodes.UceDate.update(mover.id, {
         at: new Date("2025-01-01T00:00:00.000Z"),
       });
+      const before = await claimRows(store.backend, graphId, DATE_CONSTRAINT);
 
       const missing = {
         family: "nodeUniquenessClaimMissing",
@@ -570,15 +622,90 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       };
       expect(await store.verifyConstraintFences()).toEqual([missing]);
       const repair = await store.repairUniquenessClaims({ dryRun: false });
-      expect(repair.repaired).toEqual([missing]);
-
+      const claimsAfterRepair = await claimRows(
+        store.backend,
+        graphId,
+        DATE_CONSTRAINT,
+      );
       const result = await store.nodes.UceDate.getOrCreateByConstraint(
         DATE_CONSTRAINT,
         { name: "again", at: new Date(AT) },
       );
-      expect({ action: result.action, id: result.node.id }).toEqual({
-        action: "resurrected",
-        id: "a-tombstone",
+      expect({
+        repaired: repair.repaired,
+        blocked: repair.blocked,
+        claimsAfterRepair,
+        action: result.action,
+      }).toEqual({
+        repaired: [],
+        blocked: [{ ...missing, reason: "unproven" }],
+        claimsAfterRepair: before,
+        action: "created",
+      });
+    });
+
+    it("names the tombstone whose released claim a live holder's repaired claim takes over", async () => {
+      const store = await context.createStore(buildGraph(nextGraphId()));
+      const graphId = store.graphId;
+      // The tombstone's released claim is keyed as a create keys it, so
+      // get-or-create resurrects it today.
+      await store.nodes.UceDate.create(
+        { name: "tombstone", at: new Date(AT) },
+        { id: "a-tombstone" },
+      );
+      await store.nodes.UceDate.delete("a-tombstone" as NodeId<typeof UceDate>);
+      // A live holder of the date whose only claim holds it unquoted.
+      await store.backend.insertNode({
+        graphId,
+        kind: "UceDate",
+        id: "b-live",
+        props: { name: "live", at: AT },
+      });
+      await store.backend.insertUnique({
+        graphId,
+        nodeKind: "UceDate",
+        constraintName: DATE_CONSTRAINT,
+        key: RAW_DATE_KEY,
+        nodeId: "b-live",
+        concreteKind: "UceDate",
+      });
+
+      const dryRun = await store.repairUniquenessClaims();
+      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      const takenOver = {
+        target: {
+          relation: "uniques",
+          graphId,
+          axis: "UceDate",
+          constraintName: DATE_CONSTRAINT,
+          key: DATE_KEY,
+        },
+        owner: { concreteKind: "UceDate", nodeId: "a-tombstone" },
+        by: { concreteKind: "UceDate", nodeId: "b-live" },
+      };
+      expect({
+        dryRun: dryRun.releasedClaimsTakenOver,
+        applied: repair.releasedClaimsTakenOver,
+        repaired: repair.repaired.map((finding) => finding.owner.nodeId),
+        claims: await claimRows(store.backend, graphId, DATE_CONSTRAINT),
+      }).toEqual({
+        dryRun: [takenOver],
+        applied: [takenOver],
+        repaired: ["b-live"],
+        claims: [
+          {
+            axis: "UceDate",
+            key: DATE_KEY,
+            node_id: "b-live",
+            released: false,
+          },
+          {
+            axis: "UceDate",
+            key: RAW_DATE_KEY,
+            node_id: "b-live",
+            released: false,
+          },
+        ],
       });
     });
 
@@ -769,6 +896,177 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         apply: "fulfilled",
         applied: { ...dryRun, dryRun: false },
         claims: before,
+      });
+    });
+
+    it("writes no claim for a live holder whose live claim neither of its keys explains (a non-finite default)", async () => {
+      const store = await context.createStore(
+        buildInfiniteGraph(nextGraphId()),
+      );
+      // A default create claims the number's text; storage holds `null`.
+      await store.nodes.UceInfinite.create({}, { id: "a" });
+      const before = await claimRows(
+        store.backend,
+        store.graphId,
+        "UceInfinite_f",
+      );
+
+      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      expect({
+        repaired: repair.repaired,
+        unaudited: repair.unaudited,
+        claims: await claimRows(store.backend, store.graphId, "UceInfinite_f"),
+        // Admitted on the same database without a repair.
+        createNull: await outcome(() =>
+          // eslint-disable-next-line unicorn/no-null -- the stored value
+          store.nodes.UceInfinite.create({ f: null }),
+        ),
+      }).toEqual({
+        repaired: [],
+        unaudited: [{ kind: "UceInfinite", constraintName: "UceInfinite_f" }],
+        claims: before,
+        createNull: "written",
+      });
+    });
+
+    it("writes no claim through a Store whose collation another Store's claim contradicts, on a graph with no persisted schema", async () => {
+      const graphId = nextGraphId();
+      const binary = createAdapterStore(
+        buildNameGraph(graphId, "binary"),
+        context.getBackend(),
+      );
+      const insensitive = createAdapterStore(
+        buildNameGraph(graphId, "caseInsensitive"),
+        context.getBackend(),
+      );
+      await binary.nodes.UceName.create({ name: "Alice" }, { id: "alice" });
+      const before = await claimRows(binary.backend, graphId, "UceName_name");
+
+      const dryRun = await insensitive.repairUniquenessClaims();
+      const repair = await insensitive.repairUniquenessClaims({
+        dryRun: false,
+      });
+      expect({
+        declaration: repair.declaration,
+        repaired: repair.repaired,
+        blocked: repair.blocked.map((entry) => [
+          entry.family,
+          entry.target.key,
+          entry.reason,
+        ]),
+        agrees: { ...dryRun, dryRun: false },
+        claims: await claimRows(binary.backend, graphId, "UceName_name"),
+        create: await outcome(() =>
+          binary.nodes.UceName.create({ name: "alice" }),
+        ),
+      }).toEqual({
+        declaration: { status: "unpersisted" },
+        repaired: [],
+        blocked: [
+          ["nodeUniquenessClaimStale", "Alice", "unproven"],
+          ["nodeUniquenessClaimMissing", "alice", "unproven"],
+        ],
+        agrees: repair,
+        claims: before,
+        create: "written",
+      });
+    });
+
+    it("writes no claim through a Store that declares as a string a field another Store with the same schema hash created as a date", async () => {
+      const graphId = nextGraphId();
+      const dated = await context.createStore(
+        buildWhenGraph(graphId, UceWhenDate),
+      );
+      const text = await context.createStore(
+        buildWhenGraph(graphId, UceWhenText),
+      );
+      await dated.nodes.UceWhen.create({ v: new Date(AT) }, { id: "a" });
+      const before = await claimRows(dated.backend, graphId, "UceWhen_v");
+
+      const repair = await text.repairUniquenessClaims({ dryRun: false });
+      expect({
+        declaration: repair.declaration,
+        repaired: repair.repaired,
+        blocked: repair.blocked.map((entry) => [
+          entry.family,
+          entry.target.key,
+          entry.reason,
+        ]),
+        claims: await claimRows(dated.backend, graphId, "UceWhen_v"),
+        create: await outcome(() =>
+          dated.nodes.UceWhen.create({ v: new Date(AT) }),
+        ),
+      }).toEqual({
+        declaration: { status: "active", schemaVersion: 1 },
+        repaired: [],
+        blocked: [
+          ["nodeUniquenessClaimStale", DATE_KEY, "unproven"],
+          ["nodeUniquenessClaimMissing", RAW_DATE_KEY, "unproven"],
+        ],
+        claims: before,
+        create: "UniquenessError",
+      });
+    });
+
+    it("reports a key the claim column cannot hold as blocked, so a second run reports no repair either", async () => {
+      const store = await context.createStore(buildGraph(nextGraphId()));
+      const created = await outcome(() =>
+        store.nodes.UceCode.create({ code: LONE_SURROGATE_CODE }, { id: "a" }),
+      );
+      // PostgreSQL's `jsonb` refuses a lone surrogate's escape, so there the
+      // create is refused and leaves no holder to judge. SQLite stores the
+      // row, and its claim with U+FFFD in place of the surrogate.
+      const blockedEveryRun =
+        created === "written" ?
+          [
+            ["nodeUniquenessClaimMissing", "unstorable"],
+            ["nodeUniquenessClaimStale", "unproven"],
+          ]
+        : [];
+      const before = await claimRows(
+        store.backend,
+        store.graphId,
+        CODE_CONSTRAINT,
+      );
+      const first = await store.repairUniquenessClaims({ dryRun: false });
+      const second = await store.repairUniquenessClaims({ dryRun: false });
+      expect({
+        first: [
+          first.repaired,
+          first.blocked.map((entry) => [entry.family, entry.reason]),
+        ],
+        second: [
+          second.repaired,
+          second.blocked.map((entry) => [entry.family, entry.reason]),
+        ],
+        claims: await claimRows(store.backend, store.graphId, CODE_CONSTRAINT),
+      }).toEqual({
+        first: [[], blockedEveryRun],
+        second: [[], blockedEveryRun],
+        claims: before,
+      });
+    });
+
+    it("says on the audit's result when it judged no claim, and which constraints it left unjudged", async () => {
+      const graphId = nextGraphId();
+      const managed = await context.createStore(buildGraph(graphId));
+      const raw = createAdapterStore(buildGraph(graphId), context.getBackend());
+      const audit = await managed.auditConstraintFences();
+      const mismatched = await raw.auditConstraintFences();
+      expect({
+        declaration: audit.declaration,
+        unaudited: audit.unaudited,
+        violations: audit.violations,
+        mismatched: [mismatched.declaration, mismatched.unaudited],
+      }).toEqual({
+        declaration: { status: "active", schemaVersion: 1 },
+        unaudited: [
+          { kind: "UceArrays", constraintName: "UceArrays_v" },
+          { kind: "UceDefault", constraintName: "UceDefault_v" },
+          { kind: "UceNested", constraintName: "UceNested_at" },
+        ],
+        violations: await managed.verifyConstraintFences(),
+        mismatched: [{ status: "mismatch", schemaVersion: 1 }, []],
       });
     });
   });

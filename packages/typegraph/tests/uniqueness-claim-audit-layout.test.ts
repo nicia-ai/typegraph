@@ -2,8 +2,9 @@
  * The uniqueness claim audit reads the claim relation by the physical name the
  * backend declares (`tableNames`). A backend that declares none may keep its
  * claims in another layout, so the audit issues no claim read there: the
- * constraint fence audit reports none of its families, and the repair lists
- * every constraint as unaudited and changes nothing.
+ * constraint fence audit reports none of its families and lists every
+ * constraint as unaudited on its result, and the repair lists every
+ * constraint as unaudited and changes nothing.
  *
  * MUTATION CHECK: dropping the `tableNames === undefined` gate in
  * `planUniquenessClaimRepair` makes this backend's audit read the default
@@ -70,6 +71,12 @@ describe("uniqueness claim audit on a backend that declares no table names", () 
     ]);
     const unnamedStore = createStore(graph, unnamed);
     expect(await unnamedStore.verifyConstraintFences()).toEqual([]);
+    // The audit's own result says it judged none of the claims.
+    expect(await unnamedStore.auditConstraintFences()).toEqual({
+      violations: [],
+      declaration: { status: "unpersisted" },
+      unaudited: [{ kind: "Tagged", constraintName: "Tagged_tag" }],
+    });
     expect(
       await unnamedStore.repairUniquenessClaims({ dryRun: false }),
     ).toEqual({
@@ -80,6 +87,8 @@ describe("uniqueness claim audit on a backend that declares no table names", () 
       blocked: [],
       unowned: [],
       unaudited: [{ kind: "Tagged", constraintName: "Tagged_tag" }],
+      releasedClaimsTakenOver: [],
+      assumedNoConcurrentWriters: true,
     });
     expect(
       await backend.checkUnique({

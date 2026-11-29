@@ -357,6 +357,8 @@ export function registerUniquenessClaimRepairIntegrationTests(
         blocked: [],
         unowned: [],
         unaudited: [],
+        releasedClaimsTakenOver: [],
+        assumedNoConcurrentWriters: true,
       };
       expect(await store.repairUniquenessClaims()).toEqual({
         dryRun: true,
@@ -445,6 +447,8 @@ export function registerUniquenessClaimRepairIntegrationTests(
         blocked: [],
         unowned: [],
         unaudited: [],
+        releasedClaimsTakenOver: [],
+        assumedNoConcurrentWriters: true,
       });
       expect(await claimRows(store.backend, graphId, DATE_CONSTRAINT)).toEqual([
         { key: DATE_KEY, node_id: "holder", released: true },
@@ -510,6 +514,8 @@ export function registerUniquenessClaimRepairIntegrationTests(
         blocked: [{ ...stale(OTHER_KEY), reason: "unproven" }],
         unowned: [],
         unaudited: [],
+        releasedClaimsTakenOver: [],
+        assumedNoConcurrentWriters: true,
       });
       expect(await claimRows(store.backend, graphId, DATE_CONSTRAINT)).toEqual([
         { key: OTHER_KEY, node_id: "holder", released: false },
@@ -610,6 +616,8 @@ export function registerUniquenessClaimRepairIntegrationTests(
         blocked: [{ ...holderMissing, reason: "duplicate" }],
         unowned: [],
         unaudited: [],
+        releasedClaimsTakenOver: [],
+        assumedNoConcurrentWriters: true,
       });
       expect({
         date: await claimRows(store.backend, graphId, DATE_CONSTRAINT),
@@ -632,6 +640,8 @@ export function registerUniquenessClaimRepairIntegrationTests(
         blocked: [],
         unowned: [],
         unaudited: [],
+        releasedClaimsTakenOver: [],
+        assumedNoConcurrentWriters: true,
       });
       expect({
         date: await claimRows(store.backend, graphId, DATE_CONSTRAINT),
@@ -886,6 +896,8 @@ export function registerUniquenessClaimRepairIntegrationTests(
           blocked: [],
           unowned: [],
           unaudited: [{ kind: "UcrEither", constraintName: "UcrEither_at" }],
+          releasedClaimsTakenOver: [],
+          assumedNoConcurrentWriters: true,
         },
         claims: before,
         create: "UniquenessError",
@@ -930,6 +942,8 @@ export function registerUniquenessClaimRepairIntegrationTests(
           blocked: [],
           unowned: [unowned],
           unaudited: [],
+          releasedClaimsTakenOver: [],
+          assumedNoConcurrentWriters: true,
         },
         claims: [{ key: DATE_KEY, node_id: "gone", released: false }],
       });
@@ -942,6 +956,10 @@ export function registerUniquenessClaimRepairIntegrationTests(
       const graphId = store.graphId;
       // The base holder lost its claim (as a pre-upgrade row could); the
       // subclass holder's create then probed only its own kind and was let in.
+      // A lost claim is one way into this state, not the only one: where the
+      // hierarchy's claim axis is a third kind, a `kind`-scoped holder created
+      // after a `kindWithSubClasses`-scoped one probes only its own kind and
+      // is admitted beside it with every claim intact.
       await store.nodes.UcrBase.create({ code: "x" }, { id: "base" });
       await requireDefined(store.backend.hardDeleteUniquesByNodeIds)({
         graphId,
@@ -1080,6 +1098,8 @@ export function registerUniquenessClaimRepairIntegrationTests(
           blocked: [{ ...stale, reason: "unproven" }],
           unowned: [],
           unaudited: [],
+          releasedClaimsTakenOver: [],
+          assumedNoConcurrentWriters: true,
         },
         claims: [
           { key: OTHER_KEY, node_id: "holder", released: false },

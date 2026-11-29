@@ -243,13 +243,14 @@ describe("constrained writes on a backend that cannot fence them", () => {
     const account = await store.nodes.Account.create({
       email: "a@example.com",
     });
-    // A claim no rendering of the stored value explains, in place of the one
-    // a create derives.
+    // The holder lost the claim a create derives. (A claim no rendering of
+    // the stored value explains in its place would block the write instead:
+    // it is evidence another declaration keyed the value.)
     sqlite
       .prepare(
-        "UPDATE typegraph_node_uniques SET key = ? WHERE node_id = ? AND constraint_name = 'own_email'",
+        "DELETE FROM typegraph_node_uniques WHERE node_id = ? AND constraint_name = 'own_email'",
       )
-      .run("legacy-form", account.id);
+      .run(account.id);
     const claims = () =>
       sqlite
         .prepare(
@@ -264,7 +265,7 @@ describe("constrained writes on a backend that cannot fence them", () => {
       blocked: plan.blocked.map((finding) => [finding.family, finding.reason]),
     }).toEqual({
       repaired: ["nodeUniquenessClaimMissing"],
-      blocked: [["nodeUniquenessClaimStale", "unproven"]],
+      blocked: [],
     });
     await expect(
       store.repairUniquenessClaims({ dryRun: false }),

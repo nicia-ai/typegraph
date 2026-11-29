@@ -89,10 +89,25 @@ import {
 } from "./edge-claims";
 import {
   planUniquenessClaimRepair,
+  type UnauditedUniqueConstraint,
   type UniquenessClaimDeclaration,
   type UniquenessClaimFinding,
   type UniquenessClaimPlan,
 } from "./uniqueness-claim-audit";
+
+/**
+ * What the fence audit found, and what it judged: `violations` is every
+ * violation it found, `declaration` whether the declarations it judged the
+ * uniqueness claim families by are the persisted active schema's (on
+ * `mismatch` those families are not judged at all), and `unaudited` every
+ * unique constraint whose claim keys it did not judge. A clean `violations`
+ * list means a clean graph only for what was judged.
+ */
+export type ConstraintFenceReport = Readonly<{
+  violations: readonly ConstraintFenceViolation[];
+  declaration: UniquenessClaimDeclaration;
+  unaudited: readonly UnauditedUniqueConstraint[];
+}>;
 
 /**
  * One claim axis more than one live claimant holds, OR one edge kind whose
@@ -802,7 +817,7 @@ export async function auditConstraintFences(
  */
 export async function verifyConstraintFences(
   context: VerifyConstraintFencesContext,
-): Promise<readonly ConstraintFenceViolation[]> {
+): Promise<ConstraintFenceReport> {
   const audited = await auditConstraintFences(context.backend, {
     declarations: fenceDeclarations(
       context.graph,
@@ -812,10 +827,8 @@ export async function verifyConstraintFences(
     uniquenessGroups: uniquenessAxisGroups(context.graph, context.registry),
     registry: context.registry,
   });
-  const claimBacked = withUniquenessClaimAudit(
-    audited,
-    await planUniquenessClaimRepair(context),
-  );
+  const uniquenessPlan = await planUniquenessClaimRepair(context);
+  const claimBacked = withUniquenessClaimAudit(audited, uniquenessPlan);
 
   const acyclicRelations = acyclicEdgeRelations(
     context.graph,
@@ -860,13 +873,17 @@ export async function verifyConstraintFences(
     context.registry.compositionEdgeKinds(),
   );
 
-  return [
-    ...claimBacked,
-    ...acyclicity,
-    ...compositionExistence,
-    ...compositionFutureWindow,
-    ...compositionWindowOverlap,
-  ].toSorted(compareConstraintFenceViolations);
+  return {
+    violations: [
+      ...claimBacked,
+      ...acyclicity,
+      ...compositionExistence,
+      ...compositionFutureWindow,
+      ...compositionWindowOverlap,
+    ].toSorted(compareConstraintFenceViolations),
+    declaration: context.declaration,
+    unaudited: uniquenessPlan.unaudited,
+  };
 }
 
 /**

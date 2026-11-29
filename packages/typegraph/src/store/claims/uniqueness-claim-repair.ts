@@ -40,6 +40,7 @@ import {
   type UniquenessClaimPlan,
   type UniquenessClaimStaleFinding,
   type UniquenessClaimWrite,
+  type UniquenessReleasedClaimTakeover,
   type UniquenessValueDuplicate,
 } from "./uniqueness-claim-audit";
 import { compareConstraintFenceViolations } from "./verify";
@@ -89,10 +90,26 @@ export type UniquenessClaimRepairResult = Readonly<{
   /**
    * Constraints the audit does not judge, because one of their fields can key
    * a value two ways (an object, a union whose branches read it differently,
-   * a record, a transform, …). Their claims are neither reported nor
-   * repaired.
+   * a record, a transform, a non-finite default, …). Their claims are neither
+   * reported nor repaired.
    */
   unaudited: readonly UnauditedUniqueConstraint[];
+  /**
+   * Every released claim a repaired live holder's claim replaces (on a dry
+   * run, would replace). Each names the soft-deleted or former holder that
+   * `getOrCreateByConstraint()` resurrected by that claim and no longer
+   * does: a live holder of the value takes precedence over it.
+   */
+  releasedClaimsTakenOver: readonly UniquenessReleasedClaimTakeover[];
+  /**
+   * Always `true`: the plan assumes no write to the graph runs while it is
+   * made and applied. An applying run refuses a holder or claim a
+   * concurrent write changed before its locks, but a write it cannot see
+   * may still race it where writers do not serialize with it (see
+   * `repairUniquenessClaims()`): stop the graph's writers when the result
+   * must establish uniqueness.
+   */
+  assumedNoConcurrentWriters: true;
 }>;
 
 /** The members an applying run writes and locks through. */
@@ -144,6 +161,8 @@ function resultOf(
     ),
     unowned: sortedFindings(plan.unowned),
     unaudited: plan.unaudited,
+    releasedClaimsTakenOver: plan.releasedClaimsTakenOver,
+    assumedNoConcurrentWriters: true,
   };
 }
 
