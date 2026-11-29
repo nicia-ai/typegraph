@@ -210,7 +210,7 @@ function renderObject(
 }
 
 /**
- * The primitive a boxed `Number`, `String` or `Boolean` holds, read through
+ * The primitive a boxed `Number`, `String`, `Boolean` or `BigInt` holds, read through
  * its prototype's own `valueOf` (`JSON.stringify` writes a boxed primitive
  * as the primitive), or `undefined` for any other object. Called only for an
  * object that is neither an array nor plain ({@link renderValue}), so the
@@ -226,6 +226,10 @@ function boxedPrimitive(
     (boxed) => Number.prototype.valueOf.call(boxed),
     (boxed) => String.prototype.valueOf.call(boxed),
     (boxed) => Boolean.prototype.valueOf.call(boxed),
+    // A boxed `BigInt` renders as its `bigint`, which `JSON.stringify`
+    // refuses with a `TypeError`, as it refuses the box; walked as an object
+    // it would be stored as `{}`.
+    (boxed) => BigInt.prototype.valueOf.call(boxed),
   ];
   for (const read of readers) {
     try {

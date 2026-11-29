@@ -341,20 +341,22 @@ function findUnstorableDateProperty<Entity extends StreamedEntity>(
   datedFields: (kind: string) => DatedFields,
 ): (PropsDateValue & Readonly<{ entity: Entity }>) | undefined {
   for (const { entity, rendering } of entities) {
+    // Both checks read the rendering the import writes, never the entity's
+    // properties again: a getter is the caller's code and could answer the
+    // check a value other than the one written. A `Date` no backend can store
+    // is the rendering's own decision, as every store write refuses it (an
+    // invalid one would otherwise be stored as `null`).
+    const unstorable = rendering.unstorableDate;
+    if (unstorable !== undefined) return { entity, ...unstorable };
+    const props = renderedProps({ entity, rendering });
     for (const [fieldName, info] of datedFields(entity.kind)) {
       const found = findUnstorableDateValue(
-        readOwnProperty(entity.properties, fieldName),
+        readOwnProperty(props, fieldName),
         info,
         fieldName,
       );
       if (found !== undefined) return { entity, ...found };
     }
-    // A `Date` anywhere else (under `z.any()`, a record, a union) is written
-    // as the stored rendering writes it, so it is refused by that rendering's
-    // own decision, as every store write refuses it: an invalid one would
-    // otherwise be stored as `null`.
-    const unstorable = rendering.unstorableDate;
-    if (unstorable !== undefined) return { entity, ...unstorable };
   }
   return undefined;
 }

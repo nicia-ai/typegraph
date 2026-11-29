@@ -41,6 +41,7 @@ const REVIEWED = new Date("2024-02-03T04:05:06.789Z");
 const LATER = new Date("2025-06-01T00:00:00.000Z");
 const STORED = PUBLISHED.toISOString();
 const CONSTRAINT = "serialized_date_doc_at";
+const DAY_MS = 86_400_000;
 
 const SerializedDateDocument = defineNode("SerializedDateDoc", {
   schema: z.object({
@@ -438,6 +439,11 @@ export function registerDateSerializerIntegrationTests(
                   title: "imported",
                   at: disguise(PUBLISHED, calls),
                   revisions: [disguise(PUBLISHED, calls)],
+                  // `strip` and `allow` take their own branch only for a document
+                  // carrying an undeclared property, which `error` refuses.
+                  ...(onUnknownProperty === "error" ?
+                    {}
+                  : { legacyNote: "kept" }),
                 },
               },
             ],
@@ -654,6 +660,98 @@ export function registerDateSerializerIntegrationTests(
       });
     });
 
+    it("a set update re-keys a union Date's claim from its stored text", async () => {
+      // A set update rebuilds every claim of the rows it touched from the
+      // rows as stored, not only the patched fields' claims (here the patch
+      // restates the stored text). Under
+      // `z.union([z.date(), z.string()])` the stored text keys unquoted, so
+      // the quoted claim the create took is replaced and a create of the
+      // same `Date` is admitted: the disagreement main already has.
+      const store = await context.createStore(
+        buildGraph("date_serializer_union_set_update"),
+      );
+      await store.nodes.SerializedUnionDoc.create(
+        { at: new Date(PUBLISHED) },
+        { id: "dated" },
+      );
+      await store.nodes.SerializedUnionDoc.updateWhere({
+        where: (node) => node.id.eq("dated"),
+        patch: { at: STORED },
+      });
+      expectObservation({
+        lane: { dialect: store.backend.dialect },
+        observed: await outcome(() =>
+          store.nodes.SerializedUnionDoc.create({ at: new Date(PUBLISHED) }),
+        ),
+        correct: "UniquenessError",
+        defects: [
+          {
+            label: "union date and its text keyed apart",
+            on: {},
+            today: "written",
+          },
+        ],
+      });
+    });
+
+    it("getOrCreateByEndpoints under a rewriting .overwrite() matches one instant and stores another", async () => {
+      // The create leg matches on the props it parsed and hands that parse's
+      // output to the edge create, which parses it again: a schema whose
+      // `.overwrite()` moves the date on every parse stores a date the match
+      // never compared, so the same request repeated creates another edge.
+      // Main behaves the same way: the re-parse of values a write already
+      // parsed is the deferred update-validation design's to remove.
+      const shiftedCites = defineEdge("shiftedCites", {
+        schema: z.object({
+          at: z.date().overwrite((date) => new Date(date.getTime() + DAY_MS)),
+        }),
+      });
+      const store = await context.createStore(
+        defineGraph({
+          id: "date_serializer_shifted_endpoints",
+          nodes: { SerializedDateDoc: { type: SerializedDateDocument } },
+          edges: {
+            shiftedCites: {
+              type: shiftedCites,
+              from: [SerializedDateDocument],
+              to: [SerializedDateDocument],
+            },
+          },
+        }),
+      );
+      const from = await store.nodes.SerializedDateDoc.create(
+        { title: "from", at: LATER },
+        { id: "from" },
+      );
+      const to = await store.nodes.SerializedDateDoc.create(
+        { title: "to", at: REVIEWED },
+        { id: "to" },
+      );
+      const request = () =>
+        store.edges.shiftedCites.getOrCreateByEndpoints(
+          from,
+          to,
+          { at: new Date(PUBLISHED) },
+          { matchOn: ["at"] },
+        );
+      const first = await request();
+      const second = await request();
+      const edges = await store.edges.shiftedCites.find();
+      expect(first.action).toBe("created");
+      expectObservation({
+        lane: { dialect: store.backend.dialect },
+        observed: { second: second.action, edges: edges.length },
+        correct: { second: "found", edges: 1 },
+        defects: [
+          {
+            label: "endpoint match re-parses a rewriting overwrite",
+            on: {},
+            today: { second: "created", edges: 2 },
+          },
+        ],
+      });
+    });
+
     it("a boxed primitive is stored as the primitive, and an array with its own toJSON or map as JSON writes it", async () => {
       const store = await context.createStore(
         buildGraph("date_serializer_json_values"),
@@ -691,6 +789,26 @@ export function registerDateSerializerIntegrationTests(
           ownMap: [STORED],
         },
       });
+    });
+
+    it("a boxed BigInt is refused as JSON refuses it, writing nothing", async () => {
+      // `JSON.stringify` serialises a boxed `BigInt` through the primitive it
+      // holds and throws a `TypeError` for it, so main refused the write. The
+      // rendering reads the primitive the same way, so the write still fails,
+      // rather than storing the box as an empty object.
+      const store = await context.createStore(
+        buildGraph("date_serializer_boxed_bigint"),
+      );
+      const written = await outcome(() =>
+        store.nodes.SerializedDateDoc.create(
+          { title: "boxed", at: PUBLISHED, extra: new Object(7n) },
+          { id: "boxed" },
+        ),
+      );
+      expect({
+        written,
+        row: await store.nodes.SerializedDateDoc.getById(asNodeId("boxed")),
+      }).toEqual({ written: "TypeError", row: undefined });
     });
 
     it("a set update reads a Date behind a getter once, and refuses it where it would not read back", async () => {
@@ -761,6 +879,45 @@ export function registerDateSerializerIntegrationTests(
       const rows = await trusted.nodes.SerializedDateDoc.find();
       expect({ refused, rows: rows.length }).toEqual({
         refused: "TrustedImportError",
+        rows: 0,
+      });
+    });
+
+    it("trustedImportGraph checks a date property's text from the one read it writes", async () => {
+      // A getter is the caller's code. Its first read answers text no backend
+      // compares as a date, and every later one the canonical text: the value
+      // the import writes is the first read, so that is the one refused.
+      const trusted = await context.createStore(
+        defineGraph({
+          id: "date_serializer_trusted_getter",
+          nodes: { SerializedDateDoc: { type: SerializedDateDocument } },
+          edges: {},
+        }),
+      );
+      if (trusted.backend.trustedImport === undefined) return;
+      const header = await exportGraph(trusted);
+      let reads = 0;
+      const properties = { title: "getter" };
+      Object.defineProperty(properties, "at", {
+        enumerable: true,
+        get: () => {
+          reads += 1;
+          return reads === 1 ? "2024-01-02" : STORED;
+        },
+      });
+      const refused = await trustedImportGraph(trusted, {
+        ...header,
+        nodes: [{ kind: "SerializedDateDoc", id: "getter", properties }],
+        edges: [],
+      }).then(
+        () => "imported",
+        (error: unknown) =>
+          error instanceof Error ? error.name : String(error),
+      );
+      const rows = await trusted.nodes.SerializedDateDoc.find();
+      expect({ refused, reads, rows: rows.length }).toEqual({
+        refused: "TrustedImportError",
+        reads: 1,
         rows: 0,
       });
     });
