@@ -226,6 +226,80 @@ function buildWhenGraph(
   });
 }
 
+/**
+ * A partial constraint whose `where` field has a non-finite default: a
+ * default create reads the gate as set and owes no claim, while storage holds
+ * `null`, which the `where` clause admits.
+ */
+const UceGated = defineNode("UceGated", {
+  schema: z.object({
+    code: z.string(),
+    gate: z.number().nullable().default(Number.POSITIVE_INFINITY),
+  }),
+});
+
+function buildGatedGraph(id: string) {
+  return defineGraph({
+    id,
+    nodes: {
+      UceGated: {
+        type: UceGated,
+        unique: [
+          {
+            name: "UceGated_code",
+            fields: ["code"],
+            scope: "kind",
+            collation: "binary",
+            where: (props) => requireDefined(props["gate"]).isNull(),
+          },
+        ],
+      },
+    },
+    edges: {},
+  });
+}
+
+const UcfRoot = defineNode("UcfRoot", { schema: z.object({ at: z.date() }) });
+const UcfLeft = defineNode("UcfLeft", { schema: z.object({ at: z.date() }) });
+const UcfRight = defineNode("UcfRight", { schema: z.object({ at: z.date() }) });
+const SIBLING_CONSTRAINT = "Ucf_at";
+
+/**
+ * Two sibling kinds declaring one constraint name at `kind` scope, so neither
+ * probes the other, under a root declaring it over the hierarchy, whose
+ * lookup probes both.
+ */
+function buildSiblingGraph(id: string) {
+  const own = [
+    {
+      name: SIBLING_CONSTRAINT,
+      fields: ["at"],
+      scope: "kind",
+      collation: "binary",
+    },
+  ] as const;
+  return defineGraph({
+    id,
+    nodes: {
+      UcfRoot: {
+        type: UcfRoot,
+        unique: [
+          {
+            name: SIBLING_CONSTRAINT,
+            fields: ["at"],
+            scope: "kindWithSubClasses",
+            collation: "binary",
+          },
+        ],
+      },
+      UcfLeft: { type: UcfLeft, unique: own },
+      UcfRight: { type: UcfRight, unique: own },
+    },
+    edges: {},
+    ontology: [subClassOf(UcfLeft, UcfRoot), subClassOf(UcfRight, UcfRoot)],
+  });
+}
+
 /** A string the claim column holds only lossily: a lone surrogate. */
 const LONE_SURROGATE_CODE = "a\uD800b";
 
@@ -1016,6 +1090,9 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       // PostgreSQL's `jsonb` refuses a lone surrogate's escape, so there the
       // create is refused and leaves no holder to judge. SQLite stores the
       // row, and its claim with U+FFFD in place of the surrogate.
+      expect(created).toBe(
+        store.backend.dialect === "sqlite" ? "written" : "Error",
+      );
       const blockedEveryRun =
         created === "written" ?
           [
@@ -1067,6 +1144,76 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         ],
         violations: await managed.verifyConstraintFences(),
         mismatched: [{ status: "mismatch", schemaVersion: 1 }, []],
+      });
+    });
+
+    it("does not judge a partial constraint whose where field reads differently at a create and from storage", async () => {
+      const store = await context.createStore(buildGatedGraph(nextGraphId()));
+      // The default gate is not null at the create, so no claim is owed.
+      await store.nodes.UceGated.create({ code: "x" }, { id: "a" });
+      const before = await claimRows(
+        store.backend,
+        store.graphId,
+        "UceGated_code",
+      );
+
+      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      expect({
+        repaired: repair.repaired,
+        unaudited: repair.unaudited,
+        claims: await claimRows(store.backend, store.graphId, "UceGated_code"),
+        // Admitted on the same database without a repair.
+        create: await outcome(() =>
+          // eslint-disable-next-line unicorn/no-null -- the gate the where clause admits
+          store.nodes.UceGated.create({ code: "x", gate: null }),
+        ),
+      }).toEqual({
+        repaired: [],
+        unaudited: [{ kind: "UceGated", constraintName: "UceGated_code" }],
+        claims: before,
+        create: "written",
+      });
+    });
+
+    it("gives neither of two tombstones a claim when a wider lookup would read both", async () => {
+      const store = await context.createStore(buildSiblingGraph(nextGraphId()));
+      const graphId = store.graphId;
+      for (const kind of ["UcfLeft", "UcfRight"] as const) {
+        const id = `${kind}-tombstone`;
+        await store.nodes[kind].create({ at: new Date(AT) }, { id });
+        await (kind === "UcfLeft" ?
+          store.nodes.UcfLeft.delete(id as NodeId<typeof UcfLeft>)
+        : store.nodes.UcfRight.delete(id as NodeId<typeof UcfRight>));
+        await writeOldFormClaim(store.backend, {
+          graphId,
+          kind,
+          nodeId: id,
+          constraintName: SIBLING_CONSTRAINT,
+          key: RAW_DATE_KEY,
+          released: true,
+        });
+      }
+      const before = await claimRows(
+        store.backend,
+        graphId,
+        SIBLING_CONSTRAINT,
+      );
+
+      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      expect({
+        repaired: repair.repaired,
+        blocked: repair.blocked.map((entry) => [
+          entry.owner.nodeId,
+          entry.reason,
+        ]),
+        claims: await claimRows(store.backend, graphId, SIBLING_CONSTRAINT),
+      }).toEqual({
+        repaired: [],
+        blocked: [
+          ["UcfLeft-tombstone", "unproven"],
+          ["UcfRight-tombstone", "unproven"],
+        ],
+        claims: before,
       });
     });
   });

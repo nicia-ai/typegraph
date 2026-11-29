@@ -994,7 +994,9 @@ Some claims are reported and not repaired:
   of these except a date beside a string. Every other field is unaudited,
   among them a number with a non-finite default (a default create keys
   `Infinity`, which JSON stores as `null`) or with an `.overwrite()` (which
-  can return one),
+  can return one), a wrapper carrying an `.overwrite()`, a default factory
+  that throws (a factory is otherwise judged by the one value it returns
+  when the audit reads it),
   every object (its key follows the declared order of its fields, which the
   persisted schema hash does not record, so two Stores sharing one schema can
   key one object two ways, and an object default can carry undeclared keys
@@ -1002,6 +1004,8 @@ Some claims are reported and not repaired:
   `z.union([z.date(), z.string()])`, a `z.lazy()`, a pipe, a `.catch()`, a
   `z.record()`, tuple, intersection, map or set, and a `.transform()`.
   These include the gaps listed above, which this procedure does not cover.
+  A partial constraint is judged only when its `where` field passes the same
+  test, since that field decides whether a claim is owed at all.
 - **Every constraint is unaudited on a backend that declares no
   `tableNames`**, because the claim relation is read by the name the backend
   declares and such a backend may store claims in another layout.
@@ -1044,7 +1048,7 @@ changed in between refuses the run with `ConfigurationError`
 (`UNIQUENESS_CLAIM_REPAIR_CONCURRENT_WRITE`). Each claim it takes is fenced by
 the claim relation's key, as a create's is, so a concurrent create of the
 value is refused by the repaired claim or, when it took the key first, refuses
-the run with `UniquenessError`. Either refusal writes nothing. Two windows
+the run with `UniquenessError`. Either refusal writes nothing. Three windows
 remain while writers run:
 
 - A concurrent transaction that creates and soft-deletes a node of the value
@@ -1059,12 +1063,18 @@ remain while writers run:
   PostgreSQL server where any writer of the graph does neither: a node
   whose unique constraints are all fenced by the claim relation's key takes
   no graph-wide lock.
+- Where one constraint name is declared at two scopes, a create of the
+  wider-scoped kind that read the value as free before the repair committed
+  writes its claim at its own axis while the repair writes the narrower
+  holder's at another, so the claim relation's key does not make them
+  collide, and both commit. This is open on a PostgreSQL server under the
+  same condition as the takeover above.
 - On a graph with no persisted schema, a first schema committed in the
   instant between the repair's last schema read and its commit is not seen.
   This is open on a PostgreSQL server, whose schema commit serializes on its
   own lock.
 
-Stop the writers to close both. A backend with
+Stop the writers to close all three. A backend with
 no transactions refuses an applying run with `ConfigurationError`
 (`CONSTRAINT_WRITE_FENCE_UNSUPPORTED`); its dry run and the audit still work.
 

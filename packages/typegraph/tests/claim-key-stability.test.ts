@@ -134,6 +134,19 @@ describe("claimKeyIsRepresentationStable", () => {
       z.date().default("2024-01-02T03:04:05.000Z" as unknown as Date),
     ],
     ["a number with an overwrite", z.number().overwrite((value) => value / 0)],
+    [
+      "an optional number with an overwrite on the wrapper",
+      z
+        .number()
+        .optional()
+        .overwrite(() => Number.POSITIVE_INFINITY),
+    ],
+    [
+      "a number whose default factory throws",
+      z.number().default(() => {
+        throw new Error("no request context");
+      }),
+    ],
     ["a transform", z.string().transform((value) => value.toUpperCase())],
     ["a tuple", z.tuple([z.string(), z.number()])],
     ["an unknown", z.unknown()],

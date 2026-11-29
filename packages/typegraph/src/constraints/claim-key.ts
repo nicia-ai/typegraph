@@ -406,6 +406,20 @@ function statedValueLeaf(value: unknown): KeyLeaf | undefined {
 }
 
 /**
+ * The leaf of a `.default()` value. Zod returns it through a getter that
+ * calls a default factory, so reading it runs the factory: a factory that
+ * throws is judged unstable, and a factory is judged by the one value it
+ * returns here.
+ */
+function statedDefaultLeaf(def: StabilityDef): KeyLeaf | undefined {
+  try {
+    return statedValueLeaf(def.defaultValue);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * The leaves a schema's every output is one of, or `undefined` when it can
  * hold anything else. This is an ALLOWLIST: a schema type it does not name
  * (an object, a record, a tuple, an intersection, a map or set, a pipe, a
@@ -416,6 +430,12 @@ function statedValueLeaf(value: unknown): KeyLeaf | undefined {
 function keyLeaves(schema: z.ZodType): readonly KeyLeaf[] | undefined {
   const def = schema.def as StabilityDef;
   const schemaType: string = schema.type;
+  // The key walk peels a wrapper off without reading its checks, so an
+  // `.overwrite()` on the wrapper itself (`z.number().optional().overwrite()`)
+  // is output no leaf states: it can return a non-finite number.
+  const isWrapper =
+    PARSING_WRAPPER_TYPES.has(schemaType) || schemaType === "default";
+  if (isWrapper && hasOverwriteCheck(schema)) return undefined;
   if (PARSING_WRAPPER_TYPES.has(schemaType)) {
     return def.innerType === undefined ? undefined : keyLeaves(def.innerType);
   }
@@ -426,7 +446,7 @@ function keyLeaves(schema: z.ZodType): readonly KeyLeaf[] | undefined {
       // keys as no value in either rendering, whatever the inner schema.
       if (def.innerType === undefined) return undefined;
       const inner = keyLeaves(def.innerType);
-      const stated = statedValueLeaf(def.defaultValue);
+      const stated = statedDefaultLeaf(def);
       const held =
         stated === "valueless" ||
         (stated !== undefined && inner?.includes(stated) === true);

@@ -63,7 +63,10 @@
 import { type z } from "zod";
 
 import { rowPropsToObject } from "../../backend/types";
-import { storedRowLegacyConstraintKey } from "../../constraints";
+import {
+  captureWherePredicate,
+  storedRowLegacyConstraintKey,
+} from "../../constraints";
 import { claimKeyIsRepresentationStable } from "../../constraints/claim-key";
 import { type GraphDef } from "../../core/define-graph";
 import { objectSchemaShape } from "../../core/kind-schema";
@@ -465,7 +468,8 @@ function valueDuplicates(
 
 /**
  * The constraints of a kind whose keys the audit can judge: those whose every
- * field keys each value one way whichever rendering reaches the key owner
+ * field, and the field their `where` clause tests, keys each value one way
+ * whichever rendering reaches the key owner
  * ({@link claimKeyIsRepresentationStable}). Elsewhere a create's claim and the
  * key the stored row derives legitimately differ, so comparing them would
  * call a valid claim stale.
@@ -478,8 +482,20 @@ function judgedConstraints(
   unjudged: readonly UniqueConstraint[];
 }> {
   const shape = objectSchemaShape(schema) ?? {};
+  // The `where` field decides whether a claim is owed at all, from the same
+  // two renderings: a non-finite default reads non-null at a create and
+  // `null` from storage, so it must be judged like a key field.
+  const judgedFields = (constraint: UniqueConstraint): readonly string[] => {
+    const whereField =
+      constraint.where === undefined ?
+        undefined
+      : captureWherePredicate(constraint.where)?.field;
+    return whereField === undefined ?
+        constraint.fields
+      : [...constraint.fields, whereField];
+  };
   const stable = (constraint: UniqueConstraint): boolean =>
-    constraint.fields.every((field) => {
+    judgedFields(constraint).every((field) => {
       const fieldSchema =
         Object.hasOwn(shape, field) ? shape[field] : undefined;
       return (
@@ -978,23 +994,31 @@ export async function planUniquenessClaimRepair(
       owed.push({ item, finding });
     }
   }
-  // Two soft-deleted holders owed one value at competing axes: which one a
-  // get-or-create would have resurrected is not provable.
+  // Two soft-deleted holders owed one value where one lookup would read both
+  // claims (their axes compete, or a third kind declaring the constraint at
+  // a wider scope probes both): which one a get-or-create would have
+  // resurrected is not provable.
   const owedByValue = groupBy(owed, ({ item }) =>
     encodeTupleKey([item.constraintName, item.derivedKey ?? ""]),
   );
   for (const candidates of owedByValue.values()) {
     for (const { item, finding } of candidates) {
+      const readTogether = lookupAxesReaching(
+        ctx,
+        item.constraintName,
+        item.axis,
+      );
       const contested = candidates.some(
         (other) =>
           other.item !== item &&
-          sameRowClaimsCompete(
+          (sameRowClaimsCompete(
             { entry: { axis: item.axis }, probeKinds: item.probeAxes },
             {
               entry: { axis: other.item.axis },
               probeKinds: other.item.probeAxes,
             },
-          ),
+          ) ||
+            readTogether.includes(other.item.axis)),
       );
       if (contested) {
         blocked(finding, "unproven");
