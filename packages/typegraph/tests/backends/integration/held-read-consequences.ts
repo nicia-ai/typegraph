@@ -14,9 +14,11 @@
  *   lane whose writers serialize takes no held read (the read is the plain
  *   `getNode`), so nothing is dropped there and the case is a control.
  * - TWO CONNECTIONS, server lanes: another session hard deletes and recreates
- *   the row inside a transaction it holds open; the update starts, parks on
+ *   the row inside a transaction it holds open; the update starts inside a
+ *   transaction (the portable path, which holds its planning read), parks on
  *   the deleted row's lock, and the holder commits only once that wait is
- *   observed.
+ *   observed. Run as an autocommit update of this unconstrained kind it took
+ *   the atomic program, held no read, and passed with the re-read reverted.
  *
  * A CALLER-ID ATOMIC CREATE LOCKS THE ROW BEFORE ITS CLAIM. A resurrecting
  * `upsertById` holds the tombstone row (its planning read) and then takes its
@@ -375,8 +377,14 @@ export function registerHeldReadConsequencesIntegrationTests(
           }),
         );
         await reached.opened;
+        // Inside a transaction, so the update takes the portable path and
+        // its held planning read: an autocommit update of a kind with no
+        // claim, identity or capture takes the atomic program, which reads
+        // nothing it holds.
         const contending = outcome(() =>
-          store.nodes.HrNote.update(ROW_ID as never, { name: "patched" }),
+          store.transaction((tx) =>
+            tx.nodes.HrNote.update(ROW_ID as never, { name: "patched" }),
+          ),
         );
         try {
           await oneSessionWaitsOnALock(context);
