@@ -201,7 +201,14 @@ export function registerTransactionLocalSettingIntegrationTests(
         ]);
       });
 
-      it("leaves the caller's work_mem after a caught failure, on a usable transaction", async (ctx) => {
+      // A control, not a guard of the restore: every iterative operation runs
+      // in one savepoint of the caller's transaction, on main as here, and a
+      // failure rolls that savepoint back, which reverts the override without
+      // any restore. No algorithm path changes work_mem outside that
+      // savepoint, so no algorithm failure can tell main from this fix; the
+      // failure that does is the ledger removal below, after a ledger unit
+      // that succeeded.
+      it("control: leaves the caller's work_mem after a caught failure, on a usable transaction", async (ctx) => {
         const root = requirePostgres(context, ctx);
         const observed = await inCallerTransaction(
           root,
@@ -317,25 +324,64 @@ export function registerTransactionLocalSettingIntegrationTests(
         expect(observed.after).toEqual(observed.before);
       });
 
-      it("restores lock_timeout after abortAllocation refuses an unknown allocation", async (ctx) => {
+      // The ledger exists, so the call prepares it in one unit that succeeds
+      // and then enters the removal unit, which finds no row and fails. The
+      // failure rolls back only the removal's own savepoint; the preparation's
+      // change was kept by its release unless that unit restored it.
+      it("restores lock_timeout after abortAllocation refuses an unknown allocation in an existing ledger", async (ctx) => {
         const root = requirePostgres(context, ctx);
         const observed = await inCallerTransaction(
           root,
           async (caller, overCaller) => {
-            const manager = managerOver(
+            const { backend, statements } = capturing(
               overCaller({ vector: false }),
-              overCaller,
+            );
+            const manager = managerOver(backend, overCaller);
+            await provisionLedger(manager);
+            // The caller states its own value again, so what is read after
+            // the call is what the call alone left behind.
+            await run(
+              caller,
+              sql`SELECT set_config('lock_timeout', ${CALLER_LOCK_TIMEOUT}, true)`,
             );
             const before = await readSettings(caller);
+            statements.length = 0;
             const failure = await failureOf(
               manager.abortAllocation(globalThis.crypto.randomUUID()),
             );
-            return { before, after: await readSettings(caller), failure };
+            return {
+              before,
+              after: await readSettings(caller),
+              failure,
+              enteredRemoval: statements.some(
+                (statement) =>
+                  statement.sql.includes(
+                    "typegraph_working_copy_allocations",
+                  ) && statement.sql.includes("FOR UPDATE"),
+              ),
+              lockTimeoutStatements: statementsNaming(
+                statements,
+                "lock_timeout",
+              ).map((statement) => ({
+                readsPrior: statement.sql.includes("current_setting"),
+                setsCleanupBound: statement.params.includes("5000ms"),
+              })),
+            };
           },
         );
 
+        expect(observed.before.lock_timeout).toBe(CALLER_LOCK_TIMEOUT);
         expect(observed.failure).toBeInstanceOf(BranchError);
+        expect(observed.enteredRemoval).toBe(true);
         expect(observed.after).toEqual(observed.before);
+        // The preparation sets the bound reading its prior in the same
+        // statement and restores it; the removal sets it the same way, and
+        // its failure leaves the revert to its savepoint's rollback.
+        expect(observed.lockTimeoutStatements).toEqual([
+          { readsPrior: true, setsCleanupBound: true },
+          { readsPrior: false, setsCleanupBound: false },
+          { readsPrior: true, setsCleanupBound: true },
+        ]);
       });
 
       it("restores every setting after makeBackend and its close", async (ctx) => {
