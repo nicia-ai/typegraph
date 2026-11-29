@@ -2495,7 +2495,7 @@ could otherwise report success for a write that was then removed.
 | --- | --- | --- |
 | `"savepoint-open"` | any call, read or write (each stream page is its own call) | another call's unit is open on the transaction. Refused before the call issues any statement. |
 | `"siblings-in-flight"` | `bulkHardDelete`, `updateWhere`, `compareAndSet`, adopted merge apply | other calls, reads included, are still running on the transaction. Refused before the call's first statement. |
-| `"adopted-under-savepoint"` | `withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction` | another call's unit is open on the native transaction being adopted. Refused before the adoption's callback runs and before it issues any statement. |
+| `"adopted-under-savepoint"` | `withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction` | another call's unit is open on the native transaction being adopted. Refused before the adoption's callback runs. TypeGraph issues no statement for it; on better-sqlite3 the adapter's bind of the transaction has read the connection's compile options (`PRAGMA compile_options`), one read-only probe. |
 
 A refused call that returns a promise rejects it; the refusal is never thrown synchronously.
 `applyMergePlanInTransaction` throws this error itself, not wrapped in a `MergeError`.
@@ -2536,9 +2536,9 @@ callback that caught the failure raise `TransactionDoomedError`, with the recove
 then rolls back. The units are node `updateWhere` and `compareAndSet`,
 node and edge `bulkHardDelete`, `applyMergePlanInTransaction` and the savepoints an import takes. A
 transaction you commit yourself (`store.withTransaction()`) is not committed by TypeGraph: roll it
-back once a call on it has raised either error. A caller-begun transaction on a connection-level
-handle, such as better-sqlite3's database object, carries no record of which native transaction an
-adoption runs on, so there the doom is seen only through the adoption that took the unit.
+back once a call on it has raised either error. Where TypeGraph cannot prove that two contexts run on one
+native transaction (see [Limitations](/limitations#overlapping-calls-inside-one-transaction)), the
+doom is seen only through the contexts it can prove share the unit's transaction.
 
 ### `TransactionConflictError`
 

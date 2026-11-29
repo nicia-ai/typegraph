@@ -12,11 +12,13 @@
  * (`src/backend/native-transaction-handle.ts`), resolved along the
  * derivation chain of the transaction the session holds; nothing is looked up
  * from async context. Bindings share a state only on the proof that record
- * states. A transaction whose backend recorded none (a hand-written backend,
- * one bound by another copy of this package, a caller-opened transaction on a
- * connection-level handle such as better-sqlite3's database object or a
- * transaction object over it), or whose engine token has ended, resolves the
- * state of its binding instead: every session over that transaction object or
+ * states. A caller-opened transaction on a connection-level handle such as
+ * better-sqlite3's database object or a transaction object over it is
+ * recorded as that exact handle object, so every adoption handed the same
+ * object shares one state, and adoptions handed different objects over one
+ * connection do not. A transaction whose backend recorded nothing (a
+ * hand-written backend, one bound by another copy of this package), or whose
+ * engine token has ended, resolves the state of its binding instead: every session over that transaction object or
  * a derivation of it shares one, and no other binding does. That is the scope
  * the savepoint-local state had before it moved here (keyed by the binding's
  * derivation root), so a unit on one such session still restores what
@@ -24,12 +26,18 @@
  * is open.
  *
  * Lifetime: the registry is keyed by the engine's identity of the native
- * transaction, which is never a connection (a per-transaction driver handle,
- * a per-BEGIN driver transaction object, or the engine's per-transaction token
- * on a connection-level handle), or, without one, by the binding's derivation
- * root, and holds either weakly. A state is therefore dropped once the
- * transaction's identity (or the binding) and its last session are, and a
- * token's state is never handed out once its transaction has ended.
+ * transaction (a per-transaction driver handle, a per-BEGIN driver
+ * transaction object, the engine's per-transaction token on a
+ * connection-level handle, or a connection-level handle object itself), or,
+ * without one, by the binding's derivation root, and holds either weakly. A
+ * state is therefore dropped once the identity (or the binding) and its last
+ * session are, and a token's state is never handed out once its transaction
+ * has ended. A handle object, or a derivation root a hand-written backend
+ * hands to transaction after transaction, outlives each transaction run on
+ * it, so its state is shared by all of them in turn: every count and open
+ * unit a call takes on it is released when the call settles, and every
+ * checkpoint an adoption registers is released when the adoption ends, so
+ * each transaction finds it balanced.
  *
  * What it holds is the transaction's savepoint bookkeeping: which root calls
  * are running on it and which one holds a savepoint unit open (`calls`, read

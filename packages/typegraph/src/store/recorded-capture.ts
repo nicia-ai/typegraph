@@ -405,6 +405,14 @@ export type RecordedTransactionScope = Readonly<{
    * created (see {@link createRecordedTransactionScope}).
    */
   flush: () => Promise<RecordedFlushInstants>;
+  /**
+   * Withdraws the scope's savepoint checkpoint from its native transaction's
+   * state, as `flush` does, for a scope whose transaction context ended
+   * without flushing (a callback or lock that failed, a refused flush): that
+   * state can outlive the context (`native-transaction-state.ts`).
+   * Idempotent.
+   */
+  release: () => void;
 }>;
 
 function recordedCaptureSealedError(
@@ -1281,6 +1289,7 @@ export function createRecordedTransactionScope<
         { dialect: flushTarget.dialect, surface: "capture-flush" },
       );
     },
+    release: unregisterCheckpoint,
   };
 }
 

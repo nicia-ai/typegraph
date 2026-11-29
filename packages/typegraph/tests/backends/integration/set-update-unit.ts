@@ -1073,9 +1073,9 @@ export function registerSetUpdateUnitIntegrationTests(
   // through the second while the first context's set update holds its unit
   // open would land inside that unit's savepoint, and its reported success
   // would be erased by the unit's rollback. The unit is owned by the native
-  // transaction, so the create is refused before any statement. A caller-begun
-  // better-sqlite3 transaction carries no record of which native transaction
-  // a binding runs on, so each adoption owns its own state there: pinned.
+  // transaction, so the create is refused before any statement, on a
+  // caller-begun better-sqlite3 transaction too: adoptions handed one
+  // connection-level handle object share that transaction's state.
   describe("a set update's unit seen from a second transaction context", () => {
     for (const callerBegun of [false, true]) {
       const begun = callerBegun ? "a caller-begun" : "an engine-opened";
@@ -1170,29 +1170,6 @@ export function registerSetUpdateUnitIntegrationTests(
                 hits: {},
               },
             },
-            defects:
-              callerBegun ?
-                [
-                  {
-                    label:
-                      "an unproven second adoption writes inside another's unit",
-                    on: { driver: ["better-sqlite3"] },
-                    today: {
-                      update: "Error:injected failure after the update",
-                      sibling: { fulfilled: true },
-                      siblingStatements: 5,
-                      state: {
-                        rows: [[account.id, "first@unit.example", "free", 1]],
-                        claims: {
-                          "first@unit.example": account.id,
-                          "sibling@unit.example": undefined,
-                        },
-                        hits: {},
-                      },
-                    },
-                  },
-                ]
-              : [],
           });
         },
       );

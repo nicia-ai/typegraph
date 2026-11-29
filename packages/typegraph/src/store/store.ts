@@ -516,6 +516,7 @@ import {
 import {
   publishSavepointEffect,
   registerSavepointState,
+  releaseSavepointState,
 } from "./savepoint-state";
 import { StoreSearch } from "./search-facade";
 import {
@@ -4881,45 +4882,58 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 }
               },
             );
-          const output = await withWriteTransactionSession(
-            session,
-            writeTarget,
-            txOperation.backend,
-            {
-              graphId: this.graphId,
-              schemaVersion: this.#schemaMetadata.schemaVersion,
-              historyEnabled: this.#captureEnabled,
-              revisionTrackingEnabled: this.#revisionTrackingEnabled,
-              revisionSchema: this.#sqlSchema(),
-            },
-            this.#exposedTransactionSql(nativeTransaction) === undefined ?
-              "reusable"
-            : "per-write",
-            invokeTransaction,
-          );
-          // Fires the pre-commit hook here, once the write session has advanced
-          // the revision clock, unless the recorded-capture backend claimed it
-          // to fire after its own flush.
-          await settleTransactionPreCommitHook(transactionOptions, txOperation);
-          // The engine-native counterpart to capture's flush observer: read
-          // inside the transaction (before its outer COMMIT), on the SAME
-          // committing session `txOperation` is, so `recordedTime.revisionNow`
-          // answers with the PENDING revision this transaction's writes will
-          // land at once it commits, not the last one already committed
-          // before it opened. Exactly once — never once per graph, since an
-          // engine-native store answers for exactly one. Only when the
-          // mutation witness actually saw a write — `TransactionReceipt.recorded`
-          // is undefined for a read-only or no-op engine-native transaction.
-          // TypeGraph-owned capture can instead stamp an explicitly requested
-          // revision without an entity mutation, so a plain `store.transaction()`
-          // or an empty-body `transactionWithReceipt()` neither takes the
-          // extra round trip nor stamps an instant nothing earned.
-          if (mutationWitness?.mutated === true) {
-            recordedByGraph = await this.#engineRecordedFlushInstants(
+          // What this attempt registers on the native transaction's savepoint
+          // state (its receipt's and its mutation witness's checkpoints) is
+          // released when the attempt ends: the state of a transaction object
+          // a hand-written backend hands to transaction after transaction
+          // outlives each of them (`native-transaction-state.ts`).
+          try {
+            const output = await withWriteTransactionSession(
+              session,
+              writeTarget,
               txOperation.backend,
+              {
+                graphId: this.graphId,
+                schemaVersion: this.#schemaMetadata.schemaVersion,
+                historyEnabled: this.#captureEnabled,
+                revisionTrackingEnabled: this.#revisionTrackingEnabled,
+                revisionSchema: this.#sqlSchema(),
+              },
+              this.#exposedTransactionSql(nativeTransaction) === undefined ?
+                "reusable"
+              : "per-write",
+              invokeTransaction,
             );
+            // Fires the pre-commit hook here, once the write session has advanced
+            // the revision clock, unless the recorded-capture backend claimed it
+            // to fire after its own flush.
+            await settleTransactionPreCommitHook(
+              transactionOptions,
+              txOperation,
+            );
+            // The engine-native counterpart to capture's flush observer: read
+            // inside the transaction (before its outer COMMIT), on the SAME
+            // committing session `txOperation` is, so `recordedTime.revisionNow`
+            // answers with the PENDING revision this transaction's writes will
+            // land at once it commits, not the last one already committed
+            // before it opened. Exactly once — never once per graph, since an
+            // engine-native store answers for exactly one. Only when the
+            // mutation witness actually saw a write — `TransactionReceipt.recorded`
+            // is undefined for a read-only or no-op engine-native transaction.
+            // TypeGraph-owned capture can instead stamp an explicitly requested
+            // revision without an entity mutation, so a plain `store.transaction()`
+            // or an empty-body `transactionWithReceipt()` neither takes the
+            // extra round trip nor stamps an instant nothing earned.
+            if (mutationWitness?.mutated === true) {
+              recordedByGraph = await this.#engineRecordedFlushInstants(
+                txOperation.backend,
+              );
+            }
+            return output;
+          } finally {
+            releaseSavepointState(session.native, receiptRecorder.checkpoint);
+            mutationWitness?.release(session);
           }
-          return output;
         };
         const result =
           this.#captureEnabled ?
@@ -5215,6 +5229,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           tx: MeasurableAdapterHistoryTransactionContext<G, TNativeTransaction>,
         ) => Promise<T>),
     originalStore?: StoreImplementation<G, TNativeTransaction>,
+    admission?: Operation,
   ): Promise<TransactionOutcome<T>> {
     // The Store joins the caller's transaction here, so its session opens
     // here, once. The statements this method issues itself (the isolation
@@ -5224,16 +5239,38 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // capture, witness and execution-lifetime decoration built over the
     // transaction the session holds. The recorded graph lock is taken
     // through the same operation, into the capture surface's graph-lock memo.
+    // The capture scope's release, once the binder has built it: a binder
+    // that fails after that withdraws its checkpoint here.
+    let releaseCapture: (() => void) | undefined;
     const {
       session,
-      binding: { txBackend, scope, mutationWitness, executionScope },
+      binding: {
+        txOperation,
+        txBackend,
+        scope,
+        mutationWitness,
+        executionScope,
+      },
     } = await openBoundTransactionSession(transaction, async (opened, held) => {
-      // Refused before the isolation check, the first statement, while
-      // another call holds a savepoint unit open on the native transaction.
-      admitAdoptedSession(opened);
-      // The binder's statements are the adoption's own call, running until
-      // the binder returns, so no unit opens beside them.
-      const txOperation = enterCall(enterOperation(opened));
+      // An adoption is admitted once, before its first statement. Called
+      // directly, this is that admission: refused before the isolation
+      // check, the first statement, while another call holds a savepoint
+      // unit open on the native transaction. Called by an evolution, which
+      // has sent statements already, `admission` is the call its own
+      // admission counted: it is handed over to the binder's call here and
+      // released only once that call is counted, so at no moment between
+      // the evolution's first statement and the end of this binder is no
+      // call of the adoption running, and no unit can have opened since.
+      // The binder's statements are the adoption's own call, and so is
+      // everything up to the callback (the context is built under it): it
+      // runs until the callback starts, so no unit opens beside them and none
+      // is open when the context's admission reads the transaction.
+      const txOperation = enterCall(
+        enterOperation(
+          admission === undefined ? admitAdoptedSession(opened) : opened,
+        ),
+      );
+      if (admission !== undefined) exitCall(admission);
       try {
         const txBackend = txOperation.backend;
         if (this.#captureEnabled) {
@@ -5264,7 +5301,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               backend: held,
               flush: (): Promise<RecordedFlushInstants> =>
                 Promise.resolve(EMPTY_RECORDED_FLUSH_INSTANTS),
+              release: (): void => undefined,
             };
+        releaseCapture = scope.release;
         if (this.#captureEnabled) {
           // Through this operation, into the capture scope's lock memo, so
           // the surface's writes find the graph lock already held.
@@ -5298,86 +5337,105 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         const contextBackend = executionScope?.backend ?? writeTarget;
         return {
           statements: contextBackend,
-          binding: { txBackend, scope, mutationWitness, executionScope },
+          binding: {
+            txOperation,
+            txBackend,
+            scope,
+            mutationWitness,
+            executionScope,
+          },
         };
-      } finally {
+      } catch (error) {
         exitCall(txOperation);
+        releaseCapture?.();
+        throw error;
       }
     });
+    // Until the callback starts, `txOperation` is counted; released on every
+    // path out of this method, however it settles, with what this adoption
+    // registered on the native transaction's savepoint state (its receipt's
+    // and its mutation witness's checkpoints): that state can outlive the
+    // adoption (the state of a connection-level handle,
+    // `native-transaction-state.ts`), so nothing of an ended adoption stays
+    // on it.
     const receiptRecorder = createTransactionReceiptRecorder();
-    const invoke = fn as (
-      tx: AdapterTransactionContext<G, TNativeTransaction>,
-    ) => Promise<T>;
-    const context = this.#buildTransactionContext(
-      session,
-      externalTx,
-      undefined,
-      receiptRecorder,
-    );
-    if (originalStore !== undefined) {
-      bindEvolvedTransactionStore(context, originalStore, this);
-    }
-    const finish = async (): Promise<TransactionOutcome<T>> => {
-      const result = await runInTransactionContext(
-        context,
-        async (activeContext) => {
-          try {
-            return await invoke(activeContext);
-          } finally {
-            executionScope?.seal();
-            // Under history capture the capture session owns the refusal (it
-            // seals on flush and its guard throws before the live write).
-            if (!this.#captureEnabled) receiptRecorder.seal();
-          }
-        },
-      );
-      // Flush allocates the recorded commit instant for this transaction's graph
-      // under TypeGraph-owned capture; under engine-native it is
-      // `recordedTime.revisionNow` read on this SAME adopted session, still
-      // inside the caller's transaction — so it answers with the PENDING
-      // revision this transaction's writes will land at once it commits, not
-      // the last one already committed before it opened. The engine-native
-      // counterpart to `flush()`, called once for this store's one graph, and
-      // only when the mutation witness actually saw a write (TypeGraph-owned
-      // capture may also answer an explicit revision request without a touched
-      // entity. Either way
-      // `transactionOutcome` reads this store's instant out of the returned map
-      // (undefined when nothing was captured or requested) into `receipt.recorded`.
-      //
-      // The flush is this adoption's own call on the native transaction:
-      // refused before its first statement while another call holds a
-      // savepoint unit open (its statements would be lost to that unit's
-      // rollback after the receipt reported them), and running until it has
-      // settled, so no unit opens beside it.
-      const flushCall = enterCall(enterOperation(session));
-      let recordedByGraph: RecordedFlushInstants;
-      try {
-        recordedByGraph =
-          mutationWitness?.mutated === true ?
-            await this.#engineRecordedFlushInstants(txBackend)
-          : await scope.flush();
-      } finally {
-        exitCall(flushCall);
-      }
-      return transactionOutcome(
-        result,
+    try {
+      const invoke = fn as (
+        tx: AdapterTransactionContext<G, TNativeTransaction>,
+      ) => Promise<T>;
+      const context = this.#buildTransactionContext(
+        session,
+        externalTx,
+        undefined,
         receiptRecorder,
-        recordedByGraph,
-        this.graphId,
       );
-    };
-    // The schema fence above was acquired before the caller callback. That
-    // makes reuse safe for this history-capture scope: a callback-created
-    // savepoint is necessarily later than the lock, so rolling back to it
-    // cannot release the lock. The lease is this adoption's session's, so
-    // every operation of it reads it: the capture, witness and
-    // execution-lifetime surface collection writes receive, and the raw
-    // transaction this method's own operation holds. A savepoint created
-    // before entering this method through the raw external handle is outside
-    // the recorded-capture callback contract and is not covered by this
-    // lease. Adapter/native and non-history adopted paths retain their
-    // per-write fence behavior.
-    return this.#captureEnabled ?
+      if (originalStore !== undefined) {
+        bindEvolvedTransactionStore(context, originalStore, this);
+      }
+      const finish = async (): Promise<TransactionOutcome<T>> => {
+        const result = await runInTransactionContext(
+          context,
+          async (activeContext) => {
+            // The adoption's own call ends as its callback starts: each call
+            // the callback makes is a call of its own.
+            exitCall(txOperation);
+            try {
+              return await invoke(activeContext);
+            } finally {
+              executionScope?.seal();
+              // Under history capture the capture session owns the refusal (it
+              // seals on flush and its guard throws before the live write).
+              if (!this.#captureEnabled) receiptRecorder.seal();
+            }
+          },
+        );
+        // Flush allocates the recorded commit instant for this transaction's graph
+        // under TypeGraph-owned capture; under engine-native it is
+        // `recordedTime.revisionNow` read on this SAME adopted session, still
+        // inside the caller's transaction — so it answers with the PENDING
+        // revision this transaction's writes will land at once it commits, not
+        // the last one already committed before it opened. The engine-native
+        // counterpart to `flush()`, called once for this store's one graph, and
+        // only when the mutation witness actually saw a write (TypeGraph-owned
+        // capture may also answer an explicit revision request without a touched
+        // entity. Either way
+        // `transactionOutcome` reads this store's instant out of the returned map
+        // (undefined when nothing was captured or requested) into `receipt.recorded`.
+        //
+        // The flush is this adoption's own call on the native transaction:
+        // refused before its first statement while another call holds a
+        // savepoint unit open (its statements would be lost to that unit's
+        // rollback after the receipt reported them), and running until it has
+        // settled, so no unit opens beside it.
+        const flushCall = enterCall(enterOperation(session));
+        let recordedByGraph: RecordedFlushInstants;
+        try {
+          recordedByGraph =
+            mutationWitness?.mutated === true ?
+              await this.#engineRecordedFlushInstants(txBackend)
+            : await scope.flush();
+        } finally {
+          exitCall(flushCall);
+        }
+        return transactionOutcome(
+          result,
+          receiptRecorder,
+          recordedByGraph,
+          this.graphId,
+        );
+      };
+      // The schema fence above was acquired before the caller callback. That
+      // makes reuse safe for this history-capture scope: a callback-created
+      // savepoint is necessarily later than the lock, so rolling back to it
+      // cannot release the lock. The lease is this adoption's session's, so
+      // every operation of it reads it: the capture, witness and
+      // execution-lifetime surface collection writes receive, and the raw
+      // transaction this method's own operation holds. A savepoint created
+      // before entering this method through the raw external handle is outside
+      // the recorded-capture callback contract and is not covered by this
+      // lease. Adapter/native and non-history adopted paths retain their
+      // per-write fence behavior.
+      return await (this.#captureEnabled ?
         withPreAcquiredTransactionSchemaFenceLease(
           {
             graphId: this.graphId,
@@ -5386,7 +5444,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           session,
           finish,
         )
-      : finish();
+      : finish());
+    } finally {
+      exitCall(txOperation);
+      scope.release();
+      releaseSavepointState(session.native, receiptRecorder.checkpoint);
+      mutationWitness?.release(session);
+    }
   }
 
   /**
@@ -6508,6 +6572,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         ),
       );
       const target = baselineOperation.backend;
+      let outcome: TransactionOutcome<T>;
       try {
         await lockSchemaVersionForStoreWrite(
           {
@@ -6520,15 +6585,18 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           plan,
           await target.getActiveSchema(this.graphId),
         );
+        // The admission is handed over to the recorded transaction's own
+        // call, never released before it (`#runAdoptedRecordedTransaction`).
+        outcome = await candidate.#runAdoptedRecordedTransaction(
+          target,
+          externalTx,
+          fn,
+          this,
+          baselineOperation,
+        );
       } finally {
         exitCall(baselineOperation);
       }
-      const outcome = await candidate.#runAdoptedRecordedTransaction(
-        target,
-        externalTx,
-        fn,
-        this,
-      );
       return {
         ...outcome,
         receipt: {
@@ -6590,9 +6658,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     //
     // Everything the adoption sends before its callback (the probe, the
     // fence, the preflight, provisioning and the schema commit) is one call of
-    // the native transaction, running until the commit has settled: a unit
-    // another binding tries to open meanwhile is refused, so none can roll
-    // the schema write back after this adoption reported it.
+    // the native transaction, admitted here, before the first statement, and
+    // running until the recorded transaction below counts its own call: a
+    // unit another binding tries to open meanwhile is refused, so none can
+    // roll the schema write back after this adoption reported it, and none is
+    // open when the recorded transaction takes this admission over.
     const preflight = enterCall(
       enterOperation(
         admitAdoptedSession(openTransactionSession(ordinaryAdopt(externalTx))),
@@ -6605,9 +6675,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // The Store joins the caller's transaction as a schema writer here: the
         // session for this adoption, and the one operation the baseline check,
         // the preflight, provisioning and the commit run under. The recorded
-        // transaction below receives that operation's handle.
+        // transaction below receives that operation's handle. The session is
+        // not admitted again: the adoption was admitted, before its first
+        // statement, by the call `preflight` counts, which is running on this
+        // native transaction, so no unit of another call can have opened on
+        // it since (`openOperationUnit` refuses one beside a running call).
         const adoptedOperation = enterOperation(
-          admitAdoptedSession(openTransactionSession(adopted.backend)),
+          openTransactionSession(adopted.backend),
         );
         const adoptedBackend = adoptedOperation.backend;
         const active = adopted.activeSchema;
@@ -6667,16 +6741,25 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           schemaDoc: requireDefined(payload.schemaDocument),
         });
         return { adoptedBackend, committed };
-      } finally {
+      } catch (error) {
         exitCall(preflight);
+        throw error;
       }
     })();
-    const outcome = await candidate.#runAdoptedRecordedTransaction(
-      adoptedBackend,
-      externalTx,
-      fn,
-      this,
-    );
+    let outcome: TransactionOutcome<T>;
+    try {
+      // The admission is handed over to the recorded transaction's own
+      // call, never released before it (`#runAdoptedRecordedTransaction`).
+      outcome = await candidate.#runAdoptedRecordedTransaction(
+        adoptedBackend,
+        externalTx,
+        fn,
+        this,
+        preflight,
+      );
+    } finally {
+      exitCall(preflight);
+    }
     return {
       ...outcome,
       receipt: {

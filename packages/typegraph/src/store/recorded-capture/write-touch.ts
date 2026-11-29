@@ -60,7 +60,10 @@ import {
   sessionSurfaceMembers,
   type TransactionSession,
 } from "../operation-scope";
-import { registerSavepointState } from "../savepoint-state";
+import {
+  registerSavepointState,
+  releaseSavepointState,
+} from "../savepoint-state";
 import type {
   RECORDED_OPTIONAL_WRITE_METHODS,
   RECORDED_REQUIRED_WRITE_METHODS,
@@ -636,6 +639,12 @@ export function createMutationWitness(): Readonly<{
     target: OperationBackend,
     owner: TransactionSession,
   ) => OperationBackend;
+  /**
+   * Withdraws what `wrap` registered on `owner`'s native transaction, once
+   * the transaction context it wrapped has ended: a native transaction state
+   * can outlive one adoption of it (`native-transaction-state.ts`).
+   */
+  release: (owner: TransactionSession) => void;
   readonly mutated: boolean;
   /** The sink `wrap` installs, for `registerRecordedIdentityMutationWitness`
    * to register against the same wrapped target so an identity assertion
@@ -673,6 +682,9 @@ export function createMutationWitness(): Readonly<{
           commands: buildRecordedCommandsPort(target, sink),
         }),
       );
+    },
+    release(owner: TransactionSession): void {
+      releaseSavepointState(owner.native, checkpoint);
     },
     get mutated(): boolean {
       return mutated;

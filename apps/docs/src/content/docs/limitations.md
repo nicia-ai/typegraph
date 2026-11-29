@@ -793,13 +793,21 @@ prove runs on the same native transaction (see
 
 Where it cannot prove that, the contexts are not checked against each other. A transaction you begin
 yourself on better-sqlite3 (`BEGIN` on the connection, then adopting its Drizzle handle) is identified
-only by its connection, so two adoptions of it are treated as two transactions: a call on one that
+by the handle object you adopt: adoptions handed the same object are checked as one transaction, but two
+different handle objects over one connection are treated as two transactions, so a call on one that
 overlaps a unit on the other runs, and the unit's rollback can undo its completed, successfully reported
 writes. The same holds for contexts adopted inside a savepoint you open yourself on node-postgres or
 postgres.js, whose savepoint object is not linked to the enclosing transaction. Await every call on one
-context before starting a call on another there. A unit whose savepoint could not be rolled back dooms only the
-context that took it there, so roll the transaction back yourself once a call has raised
-`SavepointRecoveryFailure`. See issue #909 in the TypeGraph repository.
+context before starting a call on another there. A unit whose savepoint could not be rolled back
+dooms only the transaction contexts proven to share it, so roll the transaction back yourself once a
+call has raised `SavepointRecoveryFailure`.
+
+On a Store built over your transaction handle (`createPostgresBackend(tx)`), `store.transaction()`
+does not count the statements it sends after its callback (the capture flush and the recorded instants)
+as a call. A unit another context of the same transaction opens beside them is not refused, and its
+rollback can remove the history that `store.transaction()` has already reported in its receipt. Do not
+start a `bulkHardDelete` or adopted merge apply on another context until that `store.transaction()` has
+settled. See issue #909 in the TypeGraph repository.
 
 ## Graph Analytics Limits
 
