@@ -938,7 +938,7 @@ Node ids, edges, history, revisions and validity windows are untouched, so a
 holder with live edges keeps them. Every finding the repair does not write is
 listed in `blocked` with a `reason`:
 
-- `duplicate`: the constraint carries a `nodeUniqueness` violation at that
+- `duplicate`: two live nodes store the value under the constraint at that
   axis. Choosing which node keeps the value is yours; resolve it (for example
   by hard-deleting one holder) and run the repair again.
 - `occupied`: the owed key is held by a live claim the repair cannot prove
@@ -997,7 +997,13 @@ changed in between refuses the run with `ConfigurationError`
 (`UNIQUENESS_CLAIM_REPAIR_CONCURRENT_WRITE`). Each claim it takes is fenced by
 the claim relation's key, as a create's is, so a concurrent create of the
 value is refused by the repaired claim or, when it took the key first, refuses
-the run with `UniquenessError`. Either refusal writes nothing. A backend with
+the run with `UniquenessError`. Either refusal writes nothing. Two windows
+remain while writers run: a concurrent transaction that creates and
+soft-deletes a node of the value can have its released claim taken over by
+the repair, so a later `getOrCreateByConstraint()` resurrects the repaired
+holder rather than that node; and on a graph with no persisted schema, a
+first schema committed in the instant between the repair's last schema read
+and its commit is not seen. Stop the writers to close both. A backend with
 no transactions refuses an applying run with `ConfigurationError`
 (`CONSTRAINT_WRITE_FENCE_UNSUPPORTED`); its dry run and the audit still work.
 

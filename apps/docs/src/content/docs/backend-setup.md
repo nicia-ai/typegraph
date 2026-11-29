@@ -2828,7 +2828,7 @@ nothing — choosing which claimant keeps the axis is a data-loss decision that
 stays with you. The two claim findings are the exception that has a repair
 beside the audit: `store.repairUniquenessClaims()` writes the claims that
 restore a fence where it can prove which holder and stored value each claim
-represents, and leaves every constraint with a `nodeUniqueness` violation
+represents, and leaves every constraint where two live nodes store one value
 alone (see
 [Re-keying claims after an upgrade](/limitations#re-keying-claims-after-an-upgrade)).
 `edgeEndpointAssignability` is the same shrink an
