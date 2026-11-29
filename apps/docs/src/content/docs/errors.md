@@ -2565,9 +2565,10 @@ refused, for example because another call's savepoint unit is still open, or it 
 writes are then live with nothing recording them, and the cause is the flush's refusal or failure. A
 scope that captured no write (nothing, or only a `requestRecordedRevision()`) dooms nothing.
 
-A PostgreSQL atomic mutation program runs inside a savepoint of the backend's own, not one of these
-steps. If its rollback fails, the call raises `CompilerInvariantError` and the transaction is not
-doomed, so roll the transaction back yourself after that error.
+A PostgreSQL atomic mutation program (an eligible `bulkUpsertById`, say) runs inside a savepoint of the
+backend's own. If its rollback fails, the call raises `CompilerInvariantError` with the
+`SavepointRecoveryFailure` as its `cause`, and the program dooms the transaction with that failure
+first, so a callback that catches the error cannot commit the statements of the program that ran.
 Nothing TypeGraph wrote on the transaction may then commit. Once a transaction is doomed:
 
 - Every later TypeGraph call on it, read or write, through any transaction context or adoption of the

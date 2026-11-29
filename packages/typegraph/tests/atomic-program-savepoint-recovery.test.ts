@@ -3,19 +3,21 @@
  * (`session-atomic-batch.ts`), not inside a Store savepoint unit
  * (`runRecordedTransactionSavepoint`). When one of its statements fails and
  * the adapter then rejects `ROLLBACK TO SAVEPOINT` before sending it, the
- * program raises `CompilerInvariantError` caused by `SavepointRecoveryFailure`,
- * and nothing marks the native transaction doomed: a callback that catches
- * the error lets a TypeGraph-owned transaction commit the statements of the
+ * program raises `CompilerInvariantError` caused by `SavepointRecoveryFailure`
+ * and dooms the native transaction through the one doom owner every session
+ * of it reads (`doomNativeTransaction`): a callback that catches the error
+ * cannot let a TypeGraph-owned transaction commit the statements of the
  * program that ran before the failure.
  *
- * The atomic-batch adapter and the savepoint primitive are as on main, where
- * no recovery failure dooms anything, so this is pinned
- * (`atomic-program-recovery-not-doomed`) rather than changed here. The
- * adapter exists only on PostgreSQL drivers; PGlite carries the pin.
+ * The adapter exists on every PostgreSQL driver. The fault is injected at
+ * the driver client, so the case runs where this file can reach one: PGlite
+ * always, and node-postgres when `POSTGRES_URL` is set.
  */
 import { PGlite, type Transaction } from "@electric-sql/pglite";
+import { drizzle as drizzleNodePostgres } from "drizzle-orm/node-postgres";
 import { drizzle } from "drizzle-orm/pglite";
-import { describe, it } from "vitest";
+import pg from "pg";
+import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
@@ -25,9 +27,10 @@ import {
   defineNode,
 } from "../src";
 import { createPostgresBackend } from "../src/backend/postgres";
+import type { AdapterBackend } from "../src/backend/types";
 import { TransactionDoomedError } from "../src/errors";
 import { requireDefined } from "../src/utils/presence";
-import { expectObservation } from "./helpers/known-defect";
+import { provisionPostgresTestDatabase } from "./postgres-test-database";
 
 const Item = defineNode("Item", {
   schema: z.object({ name: z.string() }),
@@ -51,9 +54,12 @@ type ProgramFault = Readonly<{
 
 /**
  * Rejects, before sending them, the second statement of the next atomic
- * program (its first has applied) and then the program's savepoint rollback.
+ * program (its first has applied) and then the program's savepoint
+ * rollback. `rejectIfFaulted` is asked with the text of every statement the
+ * driver client is about to send.
  */
-function faultAtomicPrograms(client: PGlite): ProgramFault {
+function programFault(): ProgramFault &
+  Readonly<{ rejectIfFaulted: (text: string) => Error | undefined }> {
   let armed = false;
   let programStatements: number | undefined;
   const rejected: string[] = [];
@@ -76,14 +82,26 @@ function faultAtomicPrograms(client: PGlite): ProgramFault {
     }
     return undefined;
   }
+  return {
+    rejectIfFaulted,
+    arm: () => {
+      armed = true;
+    },
+    rejected: () => [...rejected],
+  };
+}
+
+/** {@link programFault} on every transaction of a PGlite client. */
+function faultPgliteAtomicPrograms(client: PGlite): ProgramFault {
+  const fault = programFault();
   function faultTransaction(tx: Transaction): Transaction {
     const query = tx.query.bind(tx);
     return new Proxy(tx, {
       get(target, property, receiver) {
         if (property === "query") {
           return (text: string, ...rest: unknown[]) => {
-            const fault = rejectIfFaulted(text);
-            if (fault !== undefined) return Promise.reject(fault);
+            const rejection = fault.rejectIfFaulted(text);
+            if (rejection !== undefined) return Promise.reject(rejection);
             return (query as (...args: unknown[]) => Promise<unknown>)(
               text,
               ...rest,
@@ -98,84 +116,126 @@ function faultAtomicPrograms(client: PGlite): ProgramFault {
   client.transaction = <T>(
     callback: (tx: Transaction) => Promise<T>,
   ): Promise<T> => transaction((tx) => callback(faultTransaction(tx)));
+  return fault;
+}
+
+/** The SQL text of a `pg` query argument: a string or a query config. */
+function nodePostgresQueryText(query: unknown): string | undefined {
+  if (typeof query === "string") return query;
+  if (typeof query === "object" && query !== null && "text" in query) {
+    const text: unknown = query.text;
+    return typeof text === "string" ? text : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * A one-connection node-postgres pool whose client asks `fault` before it
+ * sends each query.
+ */
+function faultingNodePostgresPool(
+  connectionString: string,
+  fault: ReturnType<typeof programFault>,
+): pg.Pool {
+  class FaultingClient extends pg.Client {
+    override query(...args: unknown[]): never {
+      const text = nodePostgresQueryText(args[0]);
+      const rejection =
+        text === undefined ? undefined : fault.rejectIfFaulted(text);
+      if (rejection !== undefined) return Promise.reject(rejection) as never;
+      return (super.query as (...queryArguments: unknown[]) => never)(...args);
+    }
+  }
+  return new pg.Pool({ connectionString, max: 1, Client: FaultingClient });
+}
+
+/**
+ * Runs the case on `backend`, whose driver client `fault` rejects
+ * statements of: a `store.transaction()` callback catches the failed
+ * program and returns.
+ */
+async function runFailedProgram(
+  backend: AdapterBackend<unknown>,
+  fault: ProgramFault,
+): Promise<unknown> {
+  await requireDefined(backend.bootstrapTables)();
+  const [store] = await createStoreWithSchema(graph, backend);
+  await store.nodes.Item.create({ name: "a" }, { id: "item-a" });
+
+  let program: string | undefined;
+  const outcome = await store
+    .transaction(async (tx) => {
+      fault.arm();
+      program = await tx.nodes.Item.bulkUpsertById([
+        { id: "item-new", props: { name: "new" } },
+        { id: "item-a", props: { name: "changed" } },
+      ]).then(
+        () => "applied",
+        (error: unknown) =>
+          error instanceof Error ?
+            `${error.name}(${error.cause instanceof Error ? error.cause.name : String(error.cause)})`
+          : String(error),
+      );
+    })
+    .then(
+      () => "committed",
+      (error: unknown) =>
+        error instanceof TransactionDoomedError ?
+          `TransactionDoomedError(${error.cause instanceof Error ? error.cause.name : String(error.cause)})`
+        : `rejected: ${String(error)}`,
+    );
+  const items = await store.nodes.Item.find();
   return {
-    arm: () => {
-      armed = true;
-    },
-    rejected: () => [...rejected],
+    rejected: fault.rejected(),
+    program,
+    outcome,
+    items: items.map((item) => `${String(item.id)}=${item.name}`).toSorted(),
+    itemNew:
+      (await store.nodes.Item.getById(asNodeId("item-new"))) !== undefined,
   };
 }
 
+const DOOMED = {
+  rejected: ["second program statement", "rollback"],
+  program: "CompilerInvariantError(SavepointRecoveryFailure)",
+  outcome: "TransactionDoomedError(SavepointRecoveryFailure)",
+  items: ["item-a=a"],
+  itemNew: false,
+};
+
+const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
+
 describe("an atomic program whose savepoint rollback fails", () => {
-  it("pin: does not doom a TypeGraph-owned transaction whose callback caught the failure", async () => {
+  it("dooms a TypeGraph-owned transaction whose callback caught the failure (PGlite)", async () => {
     const client = await PGlite.create();
     try {
-      const fault = faultAtomicPrograms(client);
-      const backend = createPostgresBackend(drizzle(client));
-      await requireDefined(backend.bootstrapTables)();
-      const [store] = await createStoreWithSchema(graph, backend);
-      await store.nodes.Item.create({ name: "a" }, { id: "item-a" });
-
-      let program: string | undefined;
-      const outcome = await store
-        .transaction(async (tx) => {
-          fault.arm();
-          program = await tx.nodes.Item.bulkUpsertById([
-            { id: "item-new", props: { name: "new" } },
-            { id: "item-a", props: { name: "changed" } },
-          ]).then(
-            () => "applied",
-            (error: unknown) =>
-              error instanceof Error ?
-                `${error.name}(${error.cause instanceof Error ? error.cause.name : String(error.cause)})`
-              : String(error),
-          );
-        })
-        .then(
-          () => "committed",
-          (error: unknown) =>
-            error instanceof TransactionDoomedError ?
-              "TransactionDoomedError"
-            : `rejected: ${String(error)}`,
-        );
-      const items = await store.nodes.Item.find();
-
-      expectObservation({
-        lane: { driver: "pglite" },
-        observed: {
-          rejected: fault.rejected(),
-          program,
-          outcome,
-          items: items
-            .map((item) => `${String(item.id)}=${item.name}`)
-            .toSorted(),
-          itemNew:
-            (await store.nodes.Item.getById(asNodeId("item-new"))) !==
-            undefined,
-        },
-        correct: {
-          rejected: ["second program statement", "rollback"],
-          program: "CompilerInvariantError(SavepointRecoveryFailure)",
-          outcome: "TransactionDoomedError",
-          items: ["item-a=a"],
-          itemNew: false,
-        },
-        defects: [
-          {
-            label: "atomic-program-recovery-not-doomed",
-            on: {},
-            today: {
-              rejected: ["second program statement", "rollback"],
-              program: "CompilerInvariantError(SavepointRecoveryFailure)",
-              outcome: "committed",
-              items: ["item-a=a", "item-new=new"],
-              itemNew: true,
-            },
-          },
-        ],
-      });
+      const fault = faultPgliteAtomicPrograms(client);
+      const observed = await runFailedProgram(
+        createPostgresBackend(drizzle(client)) as AdapterBackend<unknown>,
+        fault,
+      );
+      expect(observed).toEqual(DOOMED);
     } finally {
       await client.close();
     }
   });
+
+  it.runIf(process.env["POSTGRES_URL"] !== undefined)(
+    "dooms a TypeGraph-owned transaction whose callback caught the failure (node-postgres)",
+    async () => {
+      const fault = programFault();
+      const pool = faultingNodePostgresPool(TEST_DATABASE_URL, fault);
+      try {
+        const observed = await runFailedProgram(
+          createPostgresBackend(
+            drizzleNodePostgres(pool),
+          ) as AdapterBackend<unknown>,
+          fault,
+        );
+        expect(observed).toEqual(DOOMED);
+      } finally {
+        await pool.end();
+      }
+    },
+  );
 });

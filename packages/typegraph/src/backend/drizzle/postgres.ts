@@ -98,6 +98,10 @@ import {
   type CompiledRowsSql,
 } from "../../query/sql-intent";
 import {
+  doomNativeTransaction,
+  resolveNativeTransactionState,
+} from "../../store/native-transaction-state";
+import {
   admitBindingStatement,
   admitRootSchemaWriteAdoption,
   rootStatementRefusal,
@@ -4678,6 +4682,15 @@ function createTransactionBackend(
         runExclusive,
         enterDriverScope,
         guardSavepoint,
+        // The doom owner every session of the transaction reads
+        // (`native-transaction-state.ts`), resolved from this backend's
+        // native-transaction record as a Store session over it resolves it.
+        doom: (failure) => {
+          doomNativeTransaction(
+            resolveNativeTransactionState(backend),
+            failure,
+          );
+        },
       })
     );
   const sessionAtomicSqlProgramExecutor =
