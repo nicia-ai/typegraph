@@ -20,12 +20,17 @@
  * call that holds the unit may be awaiting the refused one.
  *
  * Every member of such an engine is admitted here before it runs
- * (`src/backend/drizzle/engine/root-call-admission.ts`): refused while a unit
- * is open on its handle. A read is also a call for its whole extent: from its
- * call until its promise settles it is in flight on the handle, and a unit
- * that would open meanwhile is refused (`"siblings-in-flight"`), so a read
- * never observes a savepoint that a later rollback removes, and never fails
- * half way because one opened.
+ * (`src/backend/drizzle/engine/root-call-admission.ts`), and is a call of the
+ * handle for its whole extent: from its call until its promise settles it is
+ * in flight on the handle. While one is, a unit, a read or another call that
+ * would start on the handle is refused (`"siblings-in-flight"`), and while a
+ * unit is open there every one is (`"savepoint-open"`). Reads alone run side
+ * by side. So a member that issues several statements is never interleaved
+ * with another call: a read never observes a savepoint a later rollback
+ * removes, a member never fails half way because a unit opened between its
+ * statements, and a member's own statements never land in another call's
+ * savepoint. The units a member opens itself (`runRootSavepointUnit`) are
+ * that member's own work, and are not refused by its being in flight.
  *
  * The bookkeeping belongs to the native transaction
  * ({@link NativeTransactionState.engineSavepointLevels}), so every backend
@@ -47,21 +52,53 @@ import {
 } from "./native-transaction-state";
 
 /**
- * THE decision of whether an engine built over `handle` may start a call,
- * a statement or a savepoint on it now: refused while a unit is open on that
- * handle and, for a savepoint (`opening`), while a read is in flight there.
+ * What is about to start on a handle: one statement issued on it directly, a
+ * read member, any other member, or a savepoint unit a running member opens.
+ */
+type RootStart = "statement" | "read" | "call" | "unit";
+
+/**
+ * THE decision of whether an engine built over `handle` may start `start`
+ * on it now. Everything is refused while a unit is open on the handle
+ * (`"savepoint-open"`). Beside a member in flight there, a read or another
+ * member is refused (`"siblings-in-flight"`); beside a read in flight, a
+ * member or a unit is. A unit is opened by the member in flight itself, so
+ * that member does not refuse it.
  */
 function engineSavepointRefusal(
   state: NativeTransactionState,
-  handle: NativeHandle,
-  opening: boolean,
+  at: object,
+  start: RootStart,
 ): TransactionCallRefusedError | undefined {
-  if (state.engineSavepointLevels.includes(handle.handle)) {
+  if (state.engineSavepointLevels.includes(at)) {
     return new TransactionCallRefusedError("savepoint-open");
   }
-  return opening && state.engineReadsInFlight.includes(handle.handle) ?
+  const besideCall =
+    (start === "read" || start === "call") &&
+    state.engineCallsInFlight.includes(at);
+  const besideRead =
+    (start === "call" || start === "unit") &&
+    state.engineReadsInFlight.includes(at);
+  return besideCall || besideRead ?
       new TransactionCallRefusedError("siblings-in-flight")
     : undefined;
+}
+
+/**
+ * Runs `run` with `handle` registered in `inFlight` from now until its
+ * promise settles (at once, when it throws synchronously).
+ */
+async function inFlightOn<T>(
+  inFlight: object[],
+  handle: NativeHandle,
+  run: () => Promise<T>,
+): Promise<T> {
+  inFlight.push(handle.handle);
+  try {
+    return await run();
+  } finally {
+    inFlight.splice(inFlight.lastIndexOf(handle.handle), 1);
+  }
 }
 
 /**
@@ -75,30 +112,50 @@ export function rootStatementRefusal(
 ): TransactionCallRefusedError | undefined {
   return engineSavepointRefusal(
     resolveNativeTransactionStateOfHandle(handle),
-    handle,
-    false,
+    handle.handle,
+    "statement",
   );
 }
 
 /**
  * Runs `call`, one member of an engine built over `handle` that is not a
- * read, as a call of the handle's native transaction: rejected, before
- * `call` runs, while another call's unit is open on the handle
- * (`"savepoint-open"`) or a read is in flight there
- * (`"siblings-in-flight"`), as {@link runRootSavepointUnit} refuses a unit.
- * Such a member may open a unit after statements of its own (a schema
- * commit reads its preflight first), so it is refused at its entry, before
- * any of them, rather than at its savepoint. A member that opens a unit is
- * admitted again by {@link runRootSavepointUnit} when it does.
+ * read, as a call of the handle's native transaction for its whole extent:
+ * rejected, before `call` runs, while a unit is open on the handle
+ * (`"savepoint-open"`) or another call or a read is in flight there
+ * (`"siblings-in-flight"`); then in flight on the handle until its promise
+ * settles, so a unit, a read or a call another caller starts on the handle
+ * meanwhile is refused before any statement of its own. The check and the
+ * registration are synchronous, at the call. A unit `call` opens itself
+ * ({@link runRootSavepointUnit}) is not refused by `call` being in flight.
+ *
+ * Also the one way a member reached outside the admission overlay holds the
+ * handle across several statements of its own (schema-write adoption, from
+ * its liveness probe until it has read the active schema under its fence).
  */
 export function admitRootCall<T>(
   handle: NativeHandle,
   call: () => Promise<T>,
 ): Promise<T> {
+  const state = resolveNativeTransactionStateOfHandle(handle);
+  const refusal = engineSavepointRefusal(state, handle.handle, "call");
+  if (refusal !== undefined) return Promise.reject(refusal);
+  return inFlightOn(state.engineCallsInFlight, handle, call);
+}
+
+/**
+ * Rejects with the refusal {@link admitRootCall} would give a member started
+ * on `handle` now, without holding the handle: for an adoption member, which
+ * holds the handle it adopts itself, over exactly the statements that must
+ * not interleave.
+ */
+export function checkRootCall<T>(
+  handle: NativeHandle,
+  call: () => Promise<T>,
+): Promise<T> {
   const refusal = engineSavepointRefusal(
     resolveNativeTransactionStateOfHandle(handle),
-    handle,
-    true,
+    handle.handle,
+    "call",
   );
   return refusal === undefined ? call() : Promise.reject(refusal);
 }
@@ -106,29 +163,40 @@ export function admitRootCall<T>(
 /**
  * Runs `read`, a member of an engine built over `handle` that opens no
  * savepoint, as a call of the handle's native transaction for its whole
- * extent: admitted as {@link admitRootCall} admits a call, then in flight on
- * the handle until its promise settles, so a unit that would open on the
- * handle meanwhile is refused. The registration is synchronous, at the call.
+ * extent: rejected while a unit is open on the handle (`"savepoint-open"`)
+ * or another member is in flight there (`"siblings-in-flight"`), then in
+ * flight on the handle until its promise settles, so a unit or a member that
+ * would start on the handle meanwhile is refused. Reads run side by side.
+ * The registration is synchronous, at the call.
  */
 export function admitRootRead<T>(
   handle: NativeHandle,
   read: () => Promise<T>,
 ): Promise<T> {
   const state = resolveNativeTransactionStateOfHandle(handle);
-  const refusal = engineSavepointRefusal(state, handle, false);
+  const refusal = engineSavepointRefusal(state, handle.handle, "read");
   if (refusal !== undefined) return Promise.reject(refusal);
-  const inFlight = state.engineReadsInFlight;
-  inFlight.push(handle.handle);
-  // `read` is called synchronously, here; the read leaves the handle once
-  // its promise settles, or at once when it throws.
-  const inFlightRead = async (): Promise<T> => {
-    try {
-      return await read();
-    } finally {
-      inFlight.splice(inFlight.lastIndexOf(handle.handle), 1);
-    }
-  };
-  return inFlightRead();
+  return inFlightOn(state.engineReadsInFlight, handle, read);
+}
+
+/**
+ * The refusal of a Store operation of a session whose binding runs over the
+ * driver handle `boundHandle` (`resolveBoundTransactionHandle`), on the
+ * native transaction with `state`: a {@link TransactionCallRefusedError}
+ * (`"savepoint-open"`) while an engine built over that same handle holds a
+ * savepoint unit open on it, `undefined` otherwise. A Store context adopted
+ * on a caller's transaction is a binding of that handle like any other: its
+ * statements would run inside the unit's savepoint and be rolled back with
+ * it, after the operation reported success. A session bound over the unit's
+ * own savepoint handle runs inside the unit and is not refused.
+ */
+export function boundHandleRefusal(
+  state: NativeTransactionState,
+  boundHandle: object | undefined,
+): TransactionCallRefusedError | undefined {
+  return boundHandle === undefined ? undefined : (
+      engineSavepointRefusal(state, boundHandle, "statement")
+    );
 }
 
 /**
@@ -147,7 +215,9 @@ export function admitSynchronousRootCall(handle: NativeHandle): void {
  * unit is open on the handle (`"savepoint-open"`) or a read is in flight on
  * it (`"siblings-in-flight"`). The check and the registration happen
  * synchronously, at the call, so of two calls started side by side exactly
- * one opens its savepoint.
+ * one opens its savepoint. It is called by the member in flight on the handle
+ * ({@link admitRootCall}), whose own unit it is, so that member does not
+ * refuse it; any other caller's member is refused at its entry.
  *
  * THE one owner of an engine savepoint on a handle: every savepoint an engine
  * opens on a transaction handle it was built over is opened through here
@@ -158,13 +228,7 @@ export async function runRootSavepointUnit<T>(
   open: () => Promise<T>,
 ): Promise<T> {
   const state = resolveNativeTransactionStateOfHandle(handle);
-  const refusal = engineSavepointRefusal(state, handle, true);
+  const refusal = engineSavepointRefusal(state, handle.handle, "unit");
   if (refusal !== undefined) throw refusal;
-  const levels = state.engineSavepointLevels;
-  levels.push(handle.handle);
-  try {
-    return await open();
-  } finally {
-    levels.splice(levels.lastIndexOf(handle.handle), 1);
-  }
+  return inFlightOn(state.engineSavepointLevels, handle, open);
 }

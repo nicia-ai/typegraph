@@ -69,6 +69,7 @@ import {
   backendDerivationChain,
   isBackendDerivedFrom,
 } from "../backend/derive-backend";
+import { resolveBoundTransactionHandle } from "../backend/native-transaction-handle";
 import type {
   AdapterBackend,
   AdoptedSchemaWriteTransaction,
@@ -79,18 +80,15 @@ import type {
   SqlCompilationBackend,
   TransactionBackend,
 } from "../backend/types";
+import { TransactionCallRefusedError } from "../errors";
 import {
-  type TransactionCallRefusalReason,
-  TransactionCallRefusedError,
-} from "../errors";
-import {
-  type NativeTransactionCalls,
   type NativeTransactionState,
   resolveNativeTransactionState,
 } from "./native-transaction-state";
 import type { ManagedWriteState } from "./operations/managed-write-state";
 import type { GraphWriteLock } from "./recorded-capture/clock";
 import type { RecordedSessionState } from "./recorded-capture/session-state";
+import { boundHandleRefusal } from "./root-savepoint-units";
 import { TRANSACTION_RUNTIME } from "./types";
 
 // Declared only and never exported: the brand cannot be spelled outside this
@@ -279,6 +277,14 @@ export type TransactionSession<
      */
     native: NativeTransactionState;
     /**
+     * The exact driver handle the session's transaction was bound over (a
+     * caller's transaction object, or a savepoint handle of it), as the
+     * engine recorded it; `undefined` when it recorded none. While an engine
+     * built over that same handle holds a savepoint unit open on it, every
+     * operation of the session is refused (`root-savepoint-units.ts`).
+     */
+    boundHandle: object | undefined;
+    /**
      * The recorded-capture scope or engine-native mutation witness bound to
      * this session, read through `recordedSessionBinding` from the operation
      * a reader holds: owned by `recorded-capture.ts`.
@@ -365,6 +371,7 @@ export function openTransactionSession<
     heldGraphWriteLocks: new Map<string, Promise<GraphWriteLock>>(),
     managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
     native: resolveNativeTransactionState(transaction),
+    boundHandle: resolveBoundTransactionHandle(transaction),
     recorded: { binding: undefined },
   } as TransactionSession<Engine>;
   /* eslint-enable no-restricted-syntax */
@@ -558,8 +565,8 @@ export function enterOperation(
       "A child operation must be entered on its parent's session.",
     );
   }
-  const refusal = callRefusal(scope.native.calls, parent?.[OPERATION_ROOT]);
-  if (refusal !== undefined) throw new TransactionCallRefusedError(refusal);
+  const refusal = callRefusal(scope, parent?.[OPERATION_ROOT]);
+  if (refusal !== undefined) throw refusal;
   // This module is the mint: an operation of a session is built here and
   // nowhere else. Its root is set once the object exists, so a root call's
   // root is the operation itself.
@@ -657,10 +664,9 @@ export function enterReadCall(
       "A child operation must be entered on its parent's session.",
     );
   }
-  const calls = scope.native.calls;
-  const refusal = callRefusal(calls, parent?.[OPERATION_ROOT]);
-  if (refusal !== undefined) throw new TransactionCallRefusedError(refusal);
-  if (parent === undefined) calls.inFlight += 1;
+  const refusal = callRefusal(scope, parent?.[OPERATION_ROOT]);
+  if (refusal !== undefined) throw refusal;
+  if (parent === undefined) scope.native.calls.inFlight += 1;
   return scope[SESSION_TRANSACTION];
 }
 
@@ -691,16 +697,19 @@ export function exitReadCall(scope: EntryScope, parent?: Operation): void {
 
 /**
  * THE decision of whether an operation of root call `root` (`undefined` for
- * a new root call) may run on a native transaction with `calls`: refused while
- * a unit of another root call is open on it.
+ * a new root call) may run on `session`: refused while a unit of another root
+ * call is open on its native transaction, or while an engine built over the
+ * handle the session is bound over holds a savepoint unit open on it
+ * (`boundHandleRefusal`).
  */
 function callRefusal(
-  calls: NativeTransactionCalls,
+  session: TransactionSession,
   root: Operation | undefined,
-): TransactionCallRefusalReason | undefined {
+): TransactionCallRefusedError | undefined {
+  const calls = session.native.calls;
   return calls.unitDepth > 0 && root !== calls.unitRoot ?
-      "savepoint-open"
-    : undefined;
+      new TransactionCallRefusedError("savepoint-open")
+    : boundHandleRefusal(session.native, session.boundHandle);
 }
 
 /**
@@ -709,7 +718,8 @@ function callRefusal(
  * `withEvolvedTransaction`), and returns it. Refused with a
  * {@link TransactionCallRefusedError} (`"adopted-under-savepoint"`) while any
  * call holds a savepoint unit open on that native transaction, through any
- * binding of it: an adoption is a new binding, never a call of the unit's
+ * binding of it, or an engine built over the handle being adopted holds one
+ * open on it (`boundHandleRefusal`): an adoption is a new binding, never a call of the unit's
  * root, and everything it wrote, the recorded version and the receipt it
  * returns included, would be lost if the unit rolled back. Call it where the
  * session opens, before the adoption issues any statement and before its
@@ -718,7 +728,10 @@ function callRefusal(
 export function admitAdoptedSession<Engine extends TransactionBackend>(
   session: TransactionSession<Engine>,
 ): TransactionSession<Engine> {
-  if (session.native.calls.unitDepth > 0) {
+  if (
+    session.native.calls.unitDepth > 0 ||
+    boundHandleRefusal(session.native, session.boundHandle) !== undefined
+  ) {
     throw new TransactionCallRefusedError("adopted-under-savepoint");
   }
   return session;
@@ -737,17 +750,18 @@ export function admitAdoptedSession<Engine extends TransactionBackend>(
  */
 export function openOperationUnit(entry: OperationEntry): void {
   if (!(OPERATION_SESSION in entry)) return;
-  const calls = entry[OPERATION_SESSION].native.calls;
+  const session = entry[OPERATION_SESSION];
+  const calls = session.native.calls;
   const root = entry[OPERATION_ROOT];
   const refusal =
-    callRefusal(calls, root) ??
+    callRefusal(session, root) ??
     ((
       calls.unitDepth === 0 &&
       calls.inFlight > (root[OPERATION_IN_FLIGHT] ? 1 : 0)
     ) ?
-      "siblings-in-flight"
+      new TransactionCallRefusedError("siblings-in-flight")
     : undefined);
-  if (refusal !== undefined) throw new TransactionCallRefusedError(refusal);
+  if (refusal !== undefined) throw refusal;
   calls.unitDepth += 1;
   calls.unitRoot = root;
 }

@@ -108,8 +108,17 @@ export type NativeHandle =
       detected: boolean;
     }>;
 
-/** Bound transaction backend → the native transaction (or token) it runs on. */
-const BOUND_NATIVE_TRANSACTIONS = new WeakMap<object, object>();
+/**
+ * What one bind records: the native transaction (or token) it runs on, and
+ * the exact driver handle it was bound over, when the bind had one.
+ */
+type BoundNativeTransaction = Readonly<{
+  nativeTransaction: object;
+  handle: object | undefined;
+}>;
+
+/** Bound transaction backend → what its bind recorded. */
+const BOUND_NATIVE_TRANSACTIONS = new WeakMap<object, BoundNativeTransaction>();
 
 /** Savepoint handle the engine opened → the native transaction it is in. */
 const ENGINE_SAVEPOINTS = new WeakMap<object, object>();
@@ -222,7 +231,10 @@ export function recordNativeTransactionHandle(
 ): void {
   const nativeTransaction = identifyNativeTransaction(handle);
   if (nativeTransaction !== undefined) {
-    BOUND_NATIVE_TRANSACTIONS.set(backend, nativeTransaction);
+    BOUND_NATIVE_TRANSACTIONS.set(backend, {
+      nativeTransaction,
+      handle: handle.handle,
+    });
   }
 }
 
@@ -234,7 +246,10 @@ export function recordOpenedNativeTransaction(
   backend: object,
   token: object,
 ): void {
-  BOUND_NATIVE_TRANSACTIONS.set(backend, token);
+  BOUND_NATIVE_TRANSACTIONS.set(backend, {
+    nativeTransaction: token,
+    handle: undefined,
+  });
 }
 
 /**
@@ -306,8 +321,30 @@ export function resolveNativeTransactionHandle(
   backend: object,
 ): object | undefined {
   for (const link of backendDerivationChain(backend)) {
-    const nativeTransaction = BOUND_NATIVE_TRANSACTIONS.get(link);
-    if (nativeTransaction !== undefined) return liveIdentity(nativeTransaction);
+    const bound = BOUND_NATIVE_TRANSACTIONS.get(link);
+    if (bound !== undefined) return liveIdentity(bound.nativeTransaction);
+  }
+  return undefined;
+}
+
+/**
+ * The exact driver handle `backend`'s bind ran over (a caller's transaction
+ * object, or a savepoint handle of it), read from the same record as
+ * {@link resolveNativeTransactionHandle}, and only while that record's native
+ * transaction is live: what an engine built over a handle keys its savepoint
+ * units by (`root-savepoint-units.ts`). `undefined` without a live record,
+ * or for an opener's own bind, which runs on no caller's handle.
+ */
+export function resolveBoundTransactionHandle(
+  backend: object,
+): object | undefined {
+  for (const link of backendDerivationChain(backend)) {
+    const bound = BOUND_NATIVE_TRANSACTIONS.get(link);
+    if (bound !== undefined) {
+      return liveIdentity(bound.nativeTransaction) === undefined ? undefined : (
+          bound.handle
+        );
+    }
   }
   return undefined;
 }

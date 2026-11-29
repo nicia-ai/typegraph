@@ -27,8 +27,10 @@
  * transaction, which is never a connection (a per-transaction driver handle,
  * a per-BEGIN driver transaction object, or the engine's per-transaction token
  * on a connection-level handle), or, without one, by the binding's derivation
- * root, and holds either weakly. A state is therefore dropped once the
- * transaction's identity (or the binding) and its last session are, and a
+ * root (for an engine built over a caller's transaction handle, by that
+ * handle object), and holds each weakly. A state is therefore dropped once the
+ * transaction's identity (or the binding, or the handle) and its last session
+ * are, and a
  * token's state is never handed out once its transaction has ended.
  *
  * What it holds is the transaction's savepoint bookkeeping: which root calls
@@ -38,7 +40,7 @@
  * the native transaction: whichever binding issues it, its rollback removes
  * every binding's writes since it opened. It also holds which handles of the
  * transaction have an engine savepoint unit open on them, and which have a
- * read of an engine built over them in flight (`root-savepoint-units.ts`).
+ * member of an engine built over them in flight (`root-savepoint-units.ts`).
  */
 import { backendDerivationRoot } from "../backend/derive-backend";
 import {
@@ -101,6 +103,13 @@ export type NativeTransactionState = Readonly<{
    * promise settles. Written only by `root-savepoint-units.ts`.
    */
   engineReadsInFlight: object[];
+  /**
+   * The handles of this transaction on which a member of an engine built over
+   * that handle, other than a read, is in flight, one entry per member, from
+   * its call until its promise settles. Written only by
+   * `root-savepoint-units.ts`.
+   */
+  engineCallsInFlight: object[];
 }>;
 
 function createNativeTransactionState(): NativeTransactionState {
@@ -110,12 +119,14 @@ function createNativeTransactionState(): NativeTransactionState {
     savepoints: createSavepointRegistry(),
     engineSavepointLevels: [],
     engineReadsInFlight: [],
+    engineCallsInFlight: [],
   };
 }
 
 /**
- * The engine's identity of a native transaction, or the derivation root of a
- * binding the engine recorded none for → its sessions' state.
+ * The engine's identity of a native transaction, the derivation root of a
+ * binding the engine recorded none for, or the exact transaction handle an
+ * engine was built over when that handle proves none → its sessions' state.
  */
 const nativeTransactionStates = new WeakMap<object, NativeTransactionState>();
 
@@ -146,13 +157,15 @@ export function resolveNativeTransactionState(
 /**
  * The state of the native transaction the driver handle `handle` runs in, as
  * its dialect classified it: for an engine built over a caller's transaction
- * handle. A state of its own when the handle proves no native transaction.
+ * handle. When the handle proves no native transaction, the state of that
+ * exact handle object: every backend built over the same object issues its
+ * statements on it, inside whatever savepoint is open there, so they share
+ * its units; no other handle, and no binding of a Store session, joins it.
  */
 export function resolveNativeTransactionStateOfHandle(
   handle: NativeHandle,
 ): NativeTransactionState {
-  const nativeTransaction = resolveNativeTransactionOfHandle(handle);
-  return nativeTransaction === undefined ?
-      createNativeTransactionState()
-    : stateKeyedBy(nativeTransaction);
+  return stateKeyedBy(
+    resolveNativeTransactionOfHandle(handle) ?? handle.handle,
+  );
 }

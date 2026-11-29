@@ -15,22 +15,29 @@
  * The admission is decided per member, from the member taxonomy
  * (`src/backend/member-classes.ts`), never from a second hand-kept list:
  *
- * - **A read** (the taxonomy's `read` class, the raw-SQL members that execute
- *   a statement, and the members of a probe bag) opens no savepoint, and is a
- *   call for its whole extent: refused while a unit is open on the handle,
- *   then in flight there until its promise settles, so a unit that would open
- *   meanwhile is refused.
+ * - **A read** (the taxonomy's `read` class, the raw-SQL members that only
+ *   read, and the members of a probe bag) opens no savepoint, and is a call
+ *   for its whole extent: refused while a unit is open on the handle or
+ *   another member is in flight there, then in flight itself until its
+ *   promise settles, so a unit or a member that would start meanwhile is
+ *   refused. Reads run side by side.
  * - **An adoption** (`adoptTransaction`, `adoptSchemaWriteTransaction`) binds
  *   a session over the handle it is handed: refused while a unit is open on
- *   THAT handle. Adopting a unit's own savepoint handle, inside the unit, is
- *   the unit composing on its own handle and is not refused.
- * - **Every other callable member** is refused while a unit is open on the
- *   handle or a read is in flight there, at its entry: it may open a unit
- *   after statements of its own (a schema commit reads its preflight first),
- *   and is refused before any of them. A unit it opens
- *   (`runRootSavepointUnit`) is admitted again when it opens, so the member
- *   is not held in flight itself: its own unit would otherwise be refused
- *   beside it.
+ *   THAT handle, and `adoptSchemaWriteTransaction` also while a member or a
+ *   read is in flight there (`adoptTransaction` binds synchronously and
+ *   issues no statement on the handle). Neither is held in
+ *   flight by this overlay: schema-write adoption holds the handle itself,
+ *   over exactly its probe, fence and schema read, and opens its probe unit
+ *   inside that hold. Adopting a unit's own savepoint handle, inside the
+ *   unit, is the unit composing on its own handle and is not refused.
+ * - **Every other callable member** is a call for its whole extent: refused
+ *   at its entry, before any statement, while a unit is open on the handle or
+ *   a member or a read is in flight there, then in flight itself until its
+ *   promise settles, so no unit, read or member another caller starts on the
+ *   handle runs between its statements. A unit it opens itself
+ *   (`runRootSavepointUnit`) is its own work and is not refused by it.
+ *   `executeStatement` runs SQL TypeGraph cannot classify, so it is such a
+ *   call, never a read.
  * - **Not a call**: a value, a synchronous derivation that issues no
  *   statement, and `close` ({@link UNADMITTED_MEMBER_REASONS}).
  *
@@ -44,6 +51,7 @@ import {
   admitRootCall,
   admitRootRead,
   admitSynchronousRootCall,
+  checkRootCall,
 } from "../../../store/root-savepoint-units";
 import type { ExactBackendOverlay } from "../../derive-backend";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../../member-classes";
@@ -62,11 +70,14 @@ export type RootCallAdmission = Readonly<{
   handleOf: (transaction: unknown) => NativeHandle | undefined;
 }>;
 
-/** Raw-SQL members that execute one statement; `compileSql` only compiles. */
+/**
+ * Raw-SQL members admitted as reads: each executes one rows statement.
+ * `executeStatement` is absent: its SQL is opaque (a write as readily as a
+ * read), so it is admitted as a call. `compileSql` only compiles.
+ */
 const STATEMENT_MEMBER_KEYS = [
   "execute",
   "executeRaw",
-  "executeStatement",
   "executeTemporaryStatement",
 ] as const;
 
@@ -165,7 +176,7 @@ function admittedMember(
       const adopted = admission.handleOf(args[0]);
       return adopted === undefined ?
           member(...args)
-        : admitRootCall(adopted, () => member(...args));
+        : checkRootCall(adopted, () => member(...args));
     };
   }
   if (ROOT_READ_MEMBER_KEYS.has(key)) {
