@@ -566,34 +566,19 @@ export function enterOperation(
   scope: EntryScope,
   parent?: Operation,
 ): OperationEntry {
-  if (!(SESSION_TRANSACTION in scope)) {
-    if (parent !== undefined) {
-      throw new TypeError(
-        "A call on the root backend cannot be the child of an operation of a transaction session.",
-      );
-    }
-    return scope;
-  }
-  if (parent !== undefined && parent[OPERATION_SESSION] !== scope) {
-    throw new TypeError(
-      "A child operation must be entered on its parent's session.",
-    );
-  }
-  // A doomed native transaction admits no further call, through any of its
-  // sessions: refused before the call issues any statement.
-  assertNativeTransactionLive(scope.native);
-  const refusal = callRefusal(scope[SESSION_CALLS], parent?.[OPERATION_ROOT]);
-  if (refusal !== undefined) throw new TransactionCallRefusedError(refusal);
+  const admission = admitCall(scope, parent);
+  if (admission.root !== undefined) return admission.root;
+  const session = admission.session;
   // This module is the mint: an operation of a session is built here and
   // nowhere else. Its root is set once the object exists, so a root call's
   // root is the operation itself.
   const operation = {
-    [OPERATION_SESSION]: scope,
+    [OPERATION_SESSION]: session,
     [OPERATION_ROOT]: undefined,
     [OPERATION_PARENT]: parent,
     [OPERATION_IN_FLIGHT]: false,
-    backend: scope[SESSION_TRANSACTION],
-    control: scope[SESSION_CONTROL],
+    backend: session[SESSION_TRANSACTION],
+    control: session[SESSION_CONTROL],
   } as unknown as MintedOperation;
   operation[OPERATION_ROOT] = parent?.[OPERATION_ROOT] ?? operation;
   return operation;
@@ -665,13 +650,41 @@ export function enterReadCall(
   scope: EntryScope,
   parent?: Operation,
 ): StatementBackend {
+  const admission = admitCall(scope, parent);
+  if (admission.root !== undefined) return admission.root;
+  if (parent === undefined) admission.session[SESSION_CALLS].inFlight += 1;
+  return admission.session[SESSION_TRANSACTION];
+}
+
+/**
+ * Where a call admitted by {@link admitCall} runs: the pooled root as
+ * itself, or a session of a transaction.
+ */
+export type CallAdmission =
+  | Readonly<{ root: GraphBackend; session?: undefined }>
+  | Readonly<{ root?: undefined; session: TransactionSession }>;
+
+/**
+ * THE admission of a call on `scope`, as `parent`'s child when one is given:
+ * the decision {@link enterOperation} and {@link enterReadCall} both make
+ * before any statement. The pooled root admits every call (a child there is
+ * a `TypeError`). On a session, a child entered on another session than its
+ * parent's is a `TypeError`; a doomed native transaction admits no further
+ * call through any of its sessions (`TransactionDoomedError`); and a call is
+ * refused while a savepoint unit of another root call is open on the
+ * session (`TransactionCallRefusedError`, `"savepoint-open"`).
+ */
+export function admitCall(
+  scope: EntryScope,
+  parent: Operation | undefined,
+): CallAdmission {
   if (!(SESSION_TRANSACTION in scope)) {
     if (parent !== undefined) {
       throw new TypeError(
         "A call on the root backend cannot be the child of an operation of a transaction session.",
       );
     }
-    return scope;
+    return { root: scope };
   }
   if (parent !== undefined && parent[OPERATION_SESSION] !== scope) {
     throw new TypeError(
@@ -679,11 +692,9 @@ export function enterReadCall(
     );
   }
   assertNativeTransactionLive(scope.native);
-  const calls = scope[SESSION_CALLS];
-  const refusal = callRefusal(calls, parent?.[OPERATION_ROOT]);
+  const refusal = callRefusal(scope[SESSION_CALLS], parent?.[OPERATION_ROOT]);
   if (refusal !== undefined) throw new TransactionCallRefusedError(refusal);
-  if (parent === undefined) calls.inFlight += 1;
-  return scope[SESSION_TRANSACTION];
+  return { session: scope };
 }
 
 /**
