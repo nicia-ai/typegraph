@@ -30,6 +30,9 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { defineGraph, defineNode, type GraphBackend } from "../../../src";
+import { computeUniqueKey } from "../../../src/constraints";
+import { asBranchId, branch, merge } from "../../../src/graph-merge";
+import { isErr, unwrap } from "../../../src/graph-merge/result";
 import { exportGraph, importGraph } from "../../../src/interchange";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
@@ -231,6 +234,82 @@ export function registerDateClaimKeyUpgradeIntegrationTests(
   context: IntegrationTestContext,
 ): void {
   describe("a Date's uniqueness claim from an earlier release", () => {
+    // The writes that key a set of resolved rows (a set update's rebuilt
+    // claims, a graph merge apply) key the same validated props as the other
+    // writes, a transform's `Date` output included.
+    const TRANSFORMED = SELF_CONSISTENT_SHAPES.find((shape) =>
+      shape.label.startsWith("z.string().transform"),
+    );
+    if (TRANSFORMED === undefined) throw new Error("no transform shape");
+
+    it("a set update probes the key the earlier release took, not the stored text's", async () => {
+      const store = await context.createStore(
+        buildGraph("date_claim_upgrade_set_update", TRANSFORMED),
+      );
+      const collection = store.nodes[KIND];
+      const at = TRANSFORMED.input(LEGACY);
+      await collection.create({ title: "row", at }, { id: "row" });
+      // Another node holds the key the row's stored text keys as unquoted, a
+      // different key from the row's own claim, so it must not refuse the
+      // row's update.
+      await store.backend.insertNode({
+        graphId: store.graphId,
+        kind: KIND,
+        id: "text-holder",
+        props: { title: "text-holder", at: LEGACY.toISOString() },
+      });
+      await store.backend.insertUnique({
+        graphId: store.graphId,
+        nodeKind: KIND,
+        constraintName: CONSTRAINT,
+        key: computeUniqueKey({ at: LEGACY.toISOString() }, ["at"], "binary"),
+        nodeId: "text-holder",
+        concreteKind: KIND,
+      });
+      const updated = await outcome(() =>
+        collection.updateWhere({
+          where: (node) => node.id.eq("row"),
+          patch: { title: "renamed" },
+        }),
+      );
+      expect({
+        updated,
+        rowKey: await liveKey(store.backend, store.graphId, "row"),
+      }).toEqual({
+        updated: "written",
+        rowKey: legacyKey(TRANSFORMED, { title: "row", at }),
+      });
+    });
+
+    it("control: a graph merge apply claims the key the earlier release took", async () => {
+      const base = await context.createStore(
+        buildGraph("date_claim_upgrade_merge", TRANSFORMED),
+        { revisionTracking: true },
+      );
+      const fork = unwrap(
+        await branch(base, () => context.createIsolatedBackend(), {
+          id: asBranchId("date-claim-upgrade"),
+        }),
+      );
+      const at = TRANSFORMED.input(LEGACY);
+      await fork.store.nodes[KIND].create(
+        { title: "merged", at },
+        { id: "merged" },
+      );
+      const merged = await merge(base, [fork]);
+      expect({
+        merged: isErr(merged) ? merged.error.message : "merged",
+        mergedKey: await liveKey(base.backend, base.graphId, "merged"),
+        duplicate: await outcome(() =>
+          base.nodes[KIND].create({ title: "again", at }),
+        ),
+      }).toEqual({
+        merged: "merged",
+        mergedKey: legacyKey(TRANSFORMED, { title: "merged", at }),
+        duplicate: "UniquenessError",
+      });
+    });
+
     describe.each([
       ...UNCHANGED_SHAPES.map(
         (shape) => [`control: ${shape.label}`, shape] as const,
