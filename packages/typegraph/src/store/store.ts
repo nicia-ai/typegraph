@@ -314,10 +314,14 @@ import {
   type ResolvedNodeRelease,
   type ResolvedNodeUpsert,
 } from "./claims/resolved-node-claims";
-import { type UniquenessClaimDeclaration } from "./claims/uniqueness-claim-audit";
+import {
+  persistedSchemaUndescribedKinds,
+  type UniquenessClaimDeclaration,
+} from "./claims/uniqueness-claim-audit";
 import {
   applyUniquenessClaimRepair,
   assertUniquenessClaimDeclaration,
+  attestationOption as uniqueConstraintReferencesOption,
   planUniquenessClaimRepairResult,
   type UniquenessClaimRepairOptions,
   type UniquenessClaimRepairResult,
@@ -7372,6 +7376,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * instance's `evolve()` therefore audits the constraints that currently
    * govern the database instead of returning a false clean report.
    *
+   * An empty result is not a clean graph: it omits every unique constraint
+   * the audit could not judge (one whose fields can key a value two ways,
+   * carry a `.default()` or a check that can rewrite the value, or whose
+   * kind's object schema carries one; every constraint on a backend that
+   * declares no `tableNames`) and every claim-key family when this Store is
+   * not bound to the persisted schema. {@link auditConstraintFences} returns
+   * the same violations with `unaudited` and `declaration`, which say what
+   * was not judged; read it, not this list, when an upgrade must establish
+   * uniqueness.
+   *
    * @throws {ConfigurationError} `CONSTRAINT_FENCE_AUDIT_UNSUPPORTED` when the
    *   backend cannot run the audit — an empty report from a backend that never
    *   looked is indistinguishable from a clean database.
@@ -7388,13 +7402,20 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * active schema's declarations (`active`), by this Store's own on a graph
    * with no persisted schema (`unpersisted`), or not at all (`mismatch`), and
    * `unaudited` every unique constraint whose claim keys were not judged
-   * (a field that can key one value two ways, a kind whose object schema
-   * carries a check that can rewrite its values, or a backend that declares
-   * no `tableNames`). An empty `violations` list certifies only what was
+   * (a field that can key one value two ways, carries a `.default()`, or
+   * carries at any depth a check not proven to return its value; a kind
+   * whose object schema carries such a check; or a backend that declares no
+   * `tableNames`). An empty `violations` list certifies only what was
    * judged.
+   *
+   * This is the first and last step of the offline upgrade procedure: stop
+   * the graph's writers; run this; examine `violations` and `unaudited`,
+   * and a dry run of {@link repairUniquenessClaims}'s `duplicates`,
+   * `blocked`, `unowned` and `attestationRequired`; resolve or accept each;
+   * apply the repair; run this again; and only then resume the writers.
    */
   async auditConstraintFences(): Promise<ConstraintFenceReport> {
-    const { graph, registry, declaration } =
+    const { graph, registry, declaration, undescribedKinds } =
       await this.#activeConstraintDeclarations();
     return verifyConstraintFencesImpl({
       graph,
@@ -7404,6 +7425,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       batchPointRead: this.#batchPointRead,
       tableNames: this.#claimRelationNames(),
       declaration,
+      writerEvidence: { undescribedKinds, attested: [] },
     });
   }
 
@@ -7424,13 +7446,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * caught-up declarations hash to that schema. A raw Store over a graph with
    * a persisted schema is never bound, since its declarations were not
    * reconciled with the persisted ones; a graph with none has nothing else
-   * to answer to.
+   * to answer to. `undescribedKinds` are the kinds whose persisted schema
+   * records none of their field types (`persistedSchemaUndescribedKinds`).
    */
   async #activeConstraintDeclarations(): Promise<
     Readonly<{
       graph: GraphDef;
       registry: KindRegistry;
       declaration: UniquenessClaimDeclaration;
+      undescribedKinds: ReadonlySet<string>;
     }>
   > {
     const activeRow = await this.#baseBackend.getActiveSchema(this.graphId);
@@ -7439,11 +7463,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         graph: this.#graph,
         registry: this.#registry,
         declaration: { status: "unpersisted" },
+        undescribedKinds: new Set(),
       };
     }
-    const graph = this.#catchUpToStored(
-      parseSerializedSchema(activeRow.schema_doc),
-    );
+    const stored = parseSerializedSchema(activeRow.schema_doc);
+    const graph = this.#catchUpToStored(stored);
     const registry =
       graph === this.#graph ? this.#registry : buildKindRegistry(graph);
     const bound =
@@ -7460,6 +7484,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         status: bound ? "active" : "mismatch",
         schemaVersion: activeRow.version,
       },
+      undescribedKinds: persistedSchemaUndescribedKinds(stored),
     };
   }
 
@@ -7484,9 +7509,21 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    *   node, unless another claim already answers that lookup or another
    *   node's claim already sits at that key.
    * - Everything else is reported in `blocked` with its reason
-   *   (`duplicate`, `occupied`, `unproven`, `unstorable`), and a value two live nodes
-   *   store in `duplicates`. Resolve each, for example by hard-deleting one
-   *   holder, and run again.
+   *   (`duplicate`, `occupied`, `unproven`, `unstorable`,
+   *   `declarationUnattested`), and a value two live nodes store in
+   *   `duplicates`. Resolve each, for example by hard-deleting one holder,
+   *   and run again.
+   * - A constraint whose kind's persisted schema is the placeholder a field
+   *   JSON Schema cannot spell leaves (a `z.date()`, for one), or any
+   *   constraint of a graph with no persisted schema, is not tied by
+   *   anything persisted to this Store's declaration: a `z.string()`
+   *   declaration of the field shares the schema hash and keys ISO text
+   *   differently. Its otherwise repairable findings are blocked as
+   *   `declarationUnattested` and the constraint is listed in
+   *   `attestationRequired`, unless `attestDeclarationWrote` names it: the
+   *   caller's statement that this Store's declaration wrote its data. The
+   *   repair then writes for it and lists it in `attestedByOperator`; those
+   *   claims rest on the statement, not on proof.
    *
    * Dry run by default: `{ dryRun: false }` applies the plan, performing
    * exactly the writes the dry run reports for the same state. The plan is
@@ -7504,10 +7541,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * writers (`assumedNoConcurrentWriters`): on a PostgreSQL server, a writer
    * that neither captures history nor tracks revisions takes no graph-wide
    * lock and can still race it. Run it with writers to the graph stopped
-   * when an upgrade must establish uniqueness before writes resume.
+   * when an upgrade must establish uniqueness before writes resume, as the
+   * procedure on {@link auditConstraintFences} describes.
    *
    * @throws {ConfigurationError} `CONSTRAINT_WRITE_FENCE_UNSUPPORTED` when an
    *   applying run's backend has no transactions.
+   * @throws {ConfigurationError} `UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNKNOWN`
+   *   when `attestDeclarationWrote` names a constraint the graph does not
+   *   declare, and `UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNNEEDED` when it
+   *   names one that needs no statement, before anything is written.
    * @throws {ConfigurationError} `UNIQUENESS_CLAIM_REPAIR_DECLARATION_MISMATCH`
    *   when an applying run's Store is not bound to the persisted active schema.
    */
@@ -7521,9 +7563,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         { option: "dryRun" },
       );
     }
-    const { graph, registry, declaration } =
+    const attested = uniqueConstraintReferencesOption(
+      options.attestDeclarationWrote,
+    );
+    const { graph, registry, declaration, undescribedKinds } =
       await this.#activeConstraintDeclarations();
     const tableNames = this.#claimRelationNames();
+    const writerEvidence = { undescribedKinds, attested };
     if (dryRun) {
       return planUniquenessClaimRepairResult({
         graph,
@@ -7532,6 +7578,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         backend: this.#baseBackend,
         tableNames,
         declaration,
+        writerEvidence,
       });
     }
     assertUniquenessClaimDeclaration(this.graphId, declaration);
@@ -7560,6 +7607,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             backend: target,
             tableNames,
             declaration,
+            writerEvidence,
           },
           active?.version,
         );

@@ -88,6 +88,8 @@ describe("uniqueness claim audit on a backend that declares no table names", () 
       unowned: [],
       unaudited: [{ kind: "Tagged", constraintName: "Tagged_tag" }],
       releasedClaimsTakenOver: [],
+      attestationRequired: [],
+      attestedByOperator: [],
       assumedNoConcurrentWriters: true,
     });
     expect(

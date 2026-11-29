@@ -155,6 +155,7 @@ export { defineSubgraphProject, indexSubgraph } from "./subgraph";
 export type { ClaimOwner, ClaimTarget } from "./claims/axis";
 export type {
   UnauditedUniqueConstraint,
+  UniqueConstraintRef,
   UniquenessClaimBlockReason,
   UniquenessClaimDeclaration,
   UniquenessClaimFinding,
@@ -162,6 +163,8 @@ export type {
   UniquenessClaimStaleFinding,
   UniquenessReleasedClaimTakeover,
   UniquenessValueDuplicate,
+  UniquenessWriterAttestation,
+  UniquenessWriterAttestationReason,
 } from "./claims/uniqueness-claim-audit";
 export type {
   UniquenessClaimBlockedFinding,

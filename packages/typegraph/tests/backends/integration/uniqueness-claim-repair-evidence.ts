@@ -37,6 +37,11 @@ import {
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
+import {
+  isUnprojectableSchemaProjection,
+  serializeSchemaProperties,
+} from "../../../src/schema/serializer";
+import { type UniquenessClaimFinding } from "../../../src/store";
 import { createAdapterStore } from "../../../src/store/store";
 import { compareStrings } from "../../../src/utils/compare";
 import { requireDefined } from "../../../src/utils/presence";
@@ -438,6 +443,43 @@ function buildSiblingGraph(id: string) {
 /** A string the claim column holds only lossily: a lone surrogate. */
 const LONE_SURROGATE_CODE = "a\uD800b";
 
+/**
+ * The operator's statements that this Store's declarations wrote each
+ * judged constraint whose kind's persisted schema is the placeholder a
+ * `z.date()` field leaves: nothing persisted ties that data to one
+ * declaration, so a repair writes for it only on such a statement.
+ */
+const ATTEST_DATE = {
+  attestDeclarationWrote: [{ kind: "UceDate", constraintName: "UceDate_at" }],
+} as const;
+const ATTEST_SCOPED = {
+  attestDeclarationWrote: [
+    { kind: "UceBase", constraintName: "Uce_at" },
+    { kind: "UceSub", constraintName: "Uce_at" },
+  ],
+} as const;
+const ATTEST_SIBLINGS = {
+  attestDeclarationWrote: [
+    { kind: "UcfLeft", constraintName: "Ucf_at" },
+    { kind: "UcfRight", constraintName: "Ucf_at" },
+    { kind: "UcfRoot", constraintName: "Ucf_at" },
+  ],
+} as const;
+const ATTEST_WHEN = {
+  attestDeclarationWrote: [{ kind: "UceWhen", constraintName: "UceWhen_v" }],
+} as const;
+/** A graph with no persisted schema records no declaration at all. */
+const ATTEST_NAME = {
+  attestDeclarationWrote: [{ kind: "UceName", constraintName: "UceName_name" }],
+} as const;
+
+/** Each finding's holder and the key it names. */
+function keysOf(
+  findings: readonly UniquenessClaimFinding[],
+): readonly (readonly [string, string])[] {
+  return findings.map((entry) => [entry.owner.nodeId, entry.target.key]);
+}
+
 let graphIdCounter = 0;
 function nextGraphId(): string {
   graphIdCounter += 1;
@@ -618,15 +660,37 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
               store.graphId,
               "UceJudged_f",
             );
-            const dryRun = await store.repairUniquenessClaims();
+            // A kind whose persisted schema is the placeholder is repaired
+            // only on the operator's statement; make it, so the property
+            // holds the repair itself to zero writes, not the refusal.
+            const statement =
+              (
+                isUnprojectableSchemaProjection(
+                  serializeSchemaProperties(schema),
+                )
+              ) ?
+                {
+                  attestDeclarationWrote: [
+                    { kind: "UceJudged", constraintName: "UceJudged_f" },
+                  ],
+                }
+              : {};
+            const dryRun = await store.repairUniquenessClaims(statement);
             const applied = await store.repairUniquenessClaims({
               dryRun: false,
+              ...statement,
             });
             const fenced = before.some((row) => !row.released);
             expect({
               schema: label,
               report: await store.verifyConstraintFences(),
-              dryRun: [dryRun.repaired, dryRun.blocked, dryRun.unaudited],
+              dryRun: [
+                dryRun.repaired,
+                dryRun.blocked,
+                dryRun.unaudited,
+                dryRun.attestationRequired,
+                dryRun.attestedByOperator,
+              ],
               applied: [applied.repaired, applied.blocked],
               claims: await claimRows(
                 store.backend,
@@ -642,7 +706,7 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
             }).toEqual({
               schema: label,
               report: [],
-              dryRun: [[], [], []],
+              dryRun: [[], [], [], [], []],
               applied: [[], []],
               claims: before,
               duplicate: fenced ? "UniquenessError" : "unfenced",
@@ -662,7 +726,10 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         "UceNested_at",
       );
 
-      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      const repair = await store.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_DATE,
+      });
       expect({
         unaudited: repair.unaudited.filter(
           (entry) => entry.kind === "UceNested",
@@ -688,7 +755,10 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         "UceArrays_v",
       );
 
-      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      const repair = await store.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_DATE,
+      });
       expect({
         unaudited: repair.unaudited.filter(
           (entry) => entry.kind === "UceArrays",
@@ -711,7 +781,10 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         "UceDefault_v",
       );
 
-      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      const repair = await store.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_DATE,
+      });
       expect({
         unaudited: repair.unaudited.filter(
           (entry) => entry.kind === "UceDefault",
@@ -840,7 +913,10 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         released: true,
       };
       expect(await store.verifyConstraintFences()).toEqual([missing]);
-      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      const repair = await store.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_DATE,
+      });
       const claimsAfterRepair = await claimRows(
         store.backend,
         graphId,
@@ -889,8 +965,11 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         concreteKind: "UceDate",
       });
 
-      const dryRun = await store.repairUniquenessClaims();
-      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      const dryRun = await store.repairUniquenessClaims(ATTEST_DATE);
+      const repair = await store.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_DATE,
+      });
       const takenOver = {
         target: {
           relation: "uniques",
@@ -951,7 +1030,10 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       );
 
       const report = await store.verifyConstraintFences();
-      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      const repair = await store.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_DATE,
+      });
       const claimsAfterRepair = await claimRows(
         store.backend,
         store.graphId,
@@ -999,7 +1081,10 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       const before = await claimRows(store.backend, graphId, DATE_CONSTRAINT);
 
       const report = await store.verifyConstraintFences();
-      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      const repair = await store.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_DATE,
+      });
       const claimsAfterRepair = await claimRows(
         store.backend,
         graphId,
@@ -1042,7 +1127,10 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       });
       const before = await claimRows(store.backend, graphId, SCOPED_CONSTRAINT);
 
-      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      const repair = await store.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_SCOPED,
+      });
       const claimsAfterRepair = await claimRows(
         store.backend,
         graphId,
@@ -1094,10 +1182,13 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       });
       const before = await claimRows(store.backend, graphId, DATE_CONSTRAINT);
 
-      const dryRun = await store.repairUniquenessClaims();
+      const dryRun = await store.repairUniquenessClaims(ATTEST_DATE);
       let applied: unknown;
       const apply = await refusalCode(async () => {
-        applied = await store.repairUniquenessClaims({ dryRun: false });
+        applied = await store.repairUniquenessClaims({
+          dryRun: false,
+          ...ATTEST_DATE,
+        });
       });
       expect({
         dryRunRepaired: dryRun.repaired,
@@ -1161,9 +1252,10 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       await binary.nodes.UceName.create({ name: "Alice" }, { id: "alice" });
       const before = await claimRows(binary.backend, graphId, "UceName_name");
 
-      const dryRun = await insensitive.repairUniquenessClaims();
+      const dryRun = await insensitive.repairUniquenessClaims(ATTEST_NAME);
       const repair = await insensitive.repairUniquenessClaims({
         dryRun: false,
+        ...ATTEST_NAME,
       });
       expect({
         declaration: repair.declaration,
@@ -1202,7 +1294,10 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       await dated.nodes.UceWhen.create({ v: new Date(AT) }, { id: "a" });
       const before = await claimRows(dated.backend, graphId, "UceWhen_v");
 
-      const repair = await text.repairUniquenessClaims({ dryRun: false });
+      const repair = await text.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_WHEN,
+      });
       expect({
         declaration: repair.declaration,
         repaired: repair.repaired,
@@ -1254,8 +1349,11 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         concreteKind: "UceDate",
       });
 
-      const dryRun = await store.repairUniquenessClaims();
-      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      const dryRun = await store.repairUniquenessClaims(ATTEST_DATE);
+      const repair = await store.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_DATE,
+      });
       expect({
         repaired: repair.repaired.map((entry) => [
           entry.family,
@@ -1284,7 +1382,7 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       });
     });
 
-    it("gives a string Store's ISO text the date's quoted claim when a date Store repairs it (a documented limit)", async () => {
+    it("writes no claim for a date Store over a string Store's ISO text unless the operator states the date declaration wrote it, and labels the claims it then writes as the operator's", async () => {
       const graphId = nextGraphId();
       const text = await context.createStore(
         buildWhenGraph(graphId, UceWhenText),
@@ -1306,26 +1404,87 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
           "b-tombstone" as NodeId<typeof UceWhenText>,
         );
       }
+      const before = await claimRows(text.backend, graphId, "UceWhen_v");
+      // The kind's `z.date()` leaves its persisted schema the placeholder,
+      // so the string and the date declaration share one schema hash.
+      const required = [
+        {
+          kind: "UceWhen",
+          constraintName: "UceWhen_v",
+          reason: "persistedSchemaUndescribed",
+        },
+      ];
+      const owed = [
+        ["b-tombstone", `"2021-02-03T04:05:06.000Z"`],
+        ["a-live", DATE_KEY],
+      ];
 
-      const repair = await dated.repairUniquenessClaims({ dryRun: false });
+      const dryRun = await dated.repairUniquenessClaims();
+      const unattested = await dated.repairUniquenessClaims({ dryRun: false });
       expect({
-        controlQuotedText: await outcome(() =>
-          control.nodes.UceWhen.create({ v: DATE_KEY }),
+        dryRun: {
+          repaired: dryRun.repaired,
+          blocked: dryRun.blocked.map((entry) => [
+            entry.owner.nodeId,
+            entry.target.key,
+            entry.reason,
+          ]),
+          attestationRequired: dryRun.attestationRequired,
+          attestedByOperator: dryRun.attestedByOperator,
+        },
+        applied: { ...unattested, dryRun: true },
+        claims: await claimRows(text.backend, graphId, "UceWhen_v"),
+        quotedText: await outcome(() =>
+          text.nodes.UceWhen.create({ v: DATE_KEY }, { id: "quoted" }),
         ),
-        repaired: repair.repaired.map((entry) => [
-          entry.owner.nodeId,
-          entry.target.key,
-        ]),
+        controlQuotedText: await outcome(() =>
+          control.nodes.UceWhen.create({ v: DATE_KEY }, { id: "quoted" }),
+        ),
+      }).toEqual({
+        dryRun: {
+          repaired: [],
+          blocked: owed.map(([nodeId, key]) => [
+            nodeId,
+            key,
+            "declarationUnattested",
+          ]),
+          attestationRequired: required,
+          attestedByOperator: [],
+        },
+        applied: dryRun,
+        claims: before,
+        quotedText: "written",
+        controlQuotedText: "written",
+      });
+      await text.nodes.UceWhen.hardDelete(
+        "quoted" as NodeId<typeof UceWhenText>,
+      );
+
+      // On the operator's statement, the repair writes the date's quoted
+      // claims over the string's text. The statement is false here, which is
+      // the operator's responsibility: a string writer is then refused text
+      // the control graph admits.
+      const attested = await dated.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_WHEN,
+      });
+      expect({
+        repaired: keysOf(attested.repaired),
+        blocked: attested.blocked,
+        attestationRequired: attested.attestationRequired,
+        attestedByOperator: attested.attestedByOperator,
         claims: await claimRows(text.backend, graphId, "UceWhen_v"),
         quotedText: await outcome(() =>
           text.nodes.UceWhen.create({ v: DATE_KEY }),
         ),
       }).toEqual({
-        controlQuotedText: "written",
         repaired: [
           ["b-tombstone", `"2021-02-03T04:05:06.000Z"`],
           ["a-live", DATE_KEY],
         ],
+        blocked: [],
+        attestationRequired: [],
+        attestedByOperator: required,
         claims: [
           {
             axis: "UceWhen",
@@ -1351,6 +1510,99 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       });
     });
 
+    it("refuses a statement naming a constraint the graph does not declare, or one that needs none, and writes nothing", async () => {
+      const store = await context.createStore(buildGraph(nextGraphId()));
+      await store.nodes.UceDate.create(
+        { name: "a", at: new Date(AT) },
+        { id: "a" },
+      );
+      await writeOldFormClaim(store.backend, {
+        graphId: store.graphId,
+        kind: "UceDate",
+        nodeId: "a",
+        constraintName: DATE_CONSTRAINT,
+        key: RAW_DATE_KEY,
+        released: false,
+      });
+      const before = await claimRows(
+        store.backend,
+        store.graphId,
+        DATE_CONSTRAINT,
+      );
+      const refusal = async (
+        attestDeclarationWrote: readonly Readonly<{
+          kind: string;
+          constraintName: string;
+        }>[],
+      ): Promise<readonly unknown[]> => {
+        const codes: unknown[] = [];
+        for (const dryRun of [true, false]) {
+          try {
+            await store.repairUniquenessClaims({
+              dryRun,
+              attestDeclarationWrote: [
+                ...ATTEST_DATE.attestDeclarationWrote,
+                ...attestDeclarationWrote,
+              ],
+            });
+            codes.push("accepted");
+          } catch (error) {
+            codes.push(
+              error instanceof ConfigurationError ?
+                error.details["code"]
+              : String(error),
+            );
+          }
+        }
+        return codes;
+      };
+      const unknown = "UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNKNOWN";
+      const unneeded = "UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNNEEDED";
+      expect({
+        // No such constraint, and no such kind.
+        missingConstraint: await refusal([
+          { kind: "UceDate", constraintName: "UceDate_name" },
+        ]),
+        missingKind: await refusal([
+          { kind: "UceGone", constraintName: DATE_CONSTRAINT },
+        ]),
+        // A string kind's persisted schema records its field.
+        described: await refusal([
+          { kind: "UceCode", constraintName: CODE_CONSTRAINT },
+        ]),
+        // The audit does not judge it.
+        unaudited: await refusal([
+          { kind: "UceNested", constraintName: "UceNested_at" },
+        ]),
+        malformed: await outcome(() =>
+          store.repairUniquenessClaims({
+            attestDeclarationWrote: "UceDate_at" as unknown as readonly [],
+          }),
+        ),
+        claims: await claimRows(store.backend, store.graphId, DATE_CONSTRAINT),
+      }).toEqual({
+        missingConstraint: [unknown, unknown],
+        missingKind: [unknown, unknown],
+        described: [unneeded, unneeded],
+        unaudited: [unneeded, unneeded],
+        malformed: "ConfigurationError",
+        claims: before,
+      });
+      // Repeating an applied statement once nothing is owed is accepted.
+      const first = await store.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_DATE,
+      });
+      const second = await store.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_DATE,
+      });
+      expect({
+        first: [first.repaired.length, first.attestedByOperator.length],
+        second: [second.repaired.length, second.attestedByOperator.length],
+      }).toEqual({ first: [1, 1], second: [0, 0] });
+    });
+
     it("reports a key the claim column cannot hold as blocked, so a second run reports no repair either", async () => {
       const store = await context.createStore(buildGraph(nextGraphId()));
       const created = await outcome(() =>
@@ -1374,8 +1626,14 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         store.graphId,
         CODE_CONSTRAINT,
       );
-      const first = await store.repairUniquenessClaims({ dryRun: false });
-      const second = await store.repairUniquenessClaims({ dryRun: false });
+      const first = await store.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_DATE,
+      });
+      const second = await store.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_DATE,
+      });
       expect({
         first: [
           first.repaired,
@@ -1606,7 +1864,10 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         SIBLING_CONSTRAINT,
       );
 
-      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      const repair = await store.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_SIBLINGS,
+      });
       expect({
         repaired: repair.repaired,
         blocked: repair.blocked.map((entry) => [

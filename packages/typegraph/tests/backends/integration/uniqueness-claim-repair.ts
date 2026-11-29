@@ -288,6 +288,27 @@ function refusalLeavesClaims(reason: unknown): boolean {
   );
 }
 
+/** The statement that this Store's declarations wrote both date constraints. */
+const ATTESTED = {
+  attestDeclarationWrote: [
+    { kind: "UcrDate", constraintName: DATE_CONSTRAINT },
+    { kind: "UcrStamp", constraintName: STAMP_CONSTRAINT },
+  ],
+} as const;
+
+/**
+ * What a run records it relied on the operator's statement for: each date
+ * kind's persisted schema is the placeholder a `z.date()` field leaves, so
+ * nothing persisted ties its data to this Store's declaration.
+ */
+function attestedBy(...kinds: readonly ("UcrDate" | "UcrStamp")[]) {
+  return kinds.map((kind) => ({
+    kind,
+    constraintName: kind === "UcrDate" ? DATE_CONSTRAINT : STAMP_CONSTRAINT,
+    reason: "persistedSchemaUndescribed",
+  }));
+}
+
 function missingFinding(
   graphId: string,
   kind: string,
@@ -358,9 +379,24 @@ export function registerUniquenessClaimRepairIntegrationTests(
         unowned: [],
         unaudited: [],
         releasedClaimsTakenOver: [],
+        attestationRequired: [],
+        attestedByOperator: attestedBy("UcrDate"),
         assumedNoConcurrentWriters: true,
       };
+      // Nothing persisted ties the date kind's data to this Store's
+      // declaration, so without the operator's statement nothing is planned.
       expect(await store.repairUniquenessClaims()).toEqual({
+        dryRun: true,
+        ...plan,
+        repaired: [],
+        blocked: findings.map((finding) => ({
+          ...finding,
+          reason: "declarationUnattested",
+        })),
+        attestationRequired: attestedBy("UcrDate"),
+        attestedByOperator: [],
+      });
+      expect(await store.repairUniquenessClaims(ATTESTED)).toEqual({
         dryRun: true,
         ...plan,
       });
@@ -368,7 +404,9 @@ export function registerUniquenessClaimRepairIntegrationTests(
         { key: RAW_DATE_KEY, node_id: "dated", released: false },
       ]);
 
-      expect(await store.repairUniquenessClaims({ dryRun: false })).toEqual({
+      expect(
+        await store.repairUniquenessClaims({ dryRun: false, ...ATTESTED }),
+      ).toEqual({
         dryRun: false,
         ...plan,
       });
@@ -379,7 +417,10 @@ export function registerUniquenessClaimRepairIntegrationTests(
         edge: await store.backend.getEdge(graphId, edge.id),
         clock: await store.recordedNow(),
         report: await store.verifyConstraintFences(),
-        again: await store.repairUniquenessClaims({ dryRun: false }),
+        again: await store.repairUniquenessClaims({
+          dryRun: false,
+          ...ATTESTED,
+        }),
       }).toEqual({
         // The older claim is kept: it encodes the holder's own value, and the
         // holder's next key change or delete releases it by owner.
@@ -391,7 +432,12 @@ export function registerUniquenessClaimRepairIntegrationTests(
         edge: edgeBefore,
         clock: clockBefore,
         report: [],
-        again: { dryRun: false, ...plan, repaired: [] },
+        again: {
+          dryRun: false,
+          ...plan,
+          repaired: [],
+          attestedByOperator: [],
+        },
       });
       // The claim fences a create of the value, and an update gives both back.
       expect(
@@ -439,7 +485,9 @@ export function registerUniquenessClaimRepairIntegrationTests(
         true,
       );
       expect(await store.verifyConstraintFences()).toEqual([finding]);
-      expect(await store.repairUniquenessClaims({ dryRun: false })).toEqual({
+      expect(
+        await store.repairUniquenessClaims({ dryRun: false, ...ATTESTED }),
+      ).toEqual({
         dryRun: false,
         declaration: ACTIVE,
         repaired: [finding],
@@ -448,6 +496,8 @@ export function registerUniquenessClaimRepairIntegrationTests(
         unowned: [],
         unaudited: [],
         releasedClaimsTakenOver: [],
+        attestationRequired: [],
+        attestedByOperator: attestedBy("UcrDate"),
         assumedNoConcurrentWriters: true,
       });
       expect(await claimRows(store.backend, graphId, DATE_CONSTRAINT)).toEqual([
@@ -506,7 +556,9 @@ export function registerUniquenessClaimRepairIntegrationTests(
         owner: { concreteKind: "UcrDate", nodeId: "holder" },
         expectedKey: undefined,
       });
-      expect(await store.repairUniquenessClaims({ dryRun: false })).toEqual({
+      expect(
+        await store.repairUniquenessClaims({ dryRun: false, ...ATTESTED }),
+      ).toEqual({
         dryRun: false,
         declaration: ACTIVE,
         repaired: [stale(DATE_KEY)],
@@ -515,6 +567,8 @@ export function registerUniquenessClaimRepairIntegrationTests(
         unowned: [],
         unaudited: [],
         releasedClaimsTakenOver: [],
+        attestationRequired: [],
+        attestedByOperator: attestedBy("UcrDate"),
         assumedNoConcurrentWriters: true,
       });
       expect(await claimRows(store.backend, graphId, DATE_CONSTRAINT)).toEqual([
@@ -608,7 +662,9 @@ export function registerUniquenessClaimRepairIntegrationTests(
       ]);
 
       // The constraint carrying the duplicate is left alone; another is not.
-      expect(await store.repairUniquenessClaims({ dryRun: false })).toEqual({
+      expect(
+        await store.repairUniquenessClaims({ dryRun: false, ...ATTESTED }),
+      ).toEqual({
         dryRun: false,
         declaration: ACTIVE,
         repaired: [stampMissing],
@@ -617,6 +673,8 @@ export function registerUniquenessClaimRepairIntegrationTests(
         unowned: [],
         unaudited: [],
         releasedClaimsTakenOver: [],
+        attestationRequired: [],
+        attestedByOperator: attestedBy("UcrStamp"),
         assumedNoConcurrentWriters: true,
       });
       expect({
@@ -632,7 +690,9 @@ export function registerUniquenessClaimRepairIntegrationTests(
 
       // The operator resolves the duplicate; the next run repairs.
       await store.nodes.UcrDate.hardDelete(duplicate.id);
-      expect(await store.repairUniquenessClaims({ dryRun: false })).toEqual({
+      expect(
+        await store.repairUniquenessClaims({ dryRun: false, ...ATTESTED }),
+      ).toEqual({
         dryRun: false,
         declaration: ACTIVE,
         repaired: [holderMissing],
@@ -641,6 +701,8 @@ export function registerUniquenessClaimRepairIntegrationTests(
         unowned: [],
         unaudited: [],
         releasedClaimsTakenOver: [],
+        attestationRequired: [],
+        attestedByOperator: attestedBy("UcrDate"),
         assumedNoConcurrentWriters: true,
       });
       expect({
@@ -677,7 +739,7 @@ export function registerUniquenessClaimRepairIntegrationTests(
       });
 
       const [repair, create] = await Promise.allSettled([
-        store.repairUniquenessClaims({ dryRun: false }),
+        store.repairUniquenessClaims({ dryRun: false, ...ATTESTED }),
         store.nodes.UcrDate.create(
           { name: "racer", at: new Date(AT) },
           { id: "racer" },
@@ -768,10 +830,12 @@ export function registerUniquenessClaimRepairIntegrationTests(
         });
         await claimed.opened;
 
-        const repair = store.repairUniquenessClaims({ dryRun: false }).then(
-          () => "fulfilled",
-          (error: unknown) => (error as Error).name,
-        );
+        const repair = store
+          .repairUniquenessClaims({ dryRun: false, ...ATTESTED })
+          .then(
+            () => "fulfilled",
+            (error: unknown) => (error as Error).name,
+          );
         // Wait until the repair's claim of the key waits on the create's. The
         // gate opens whatever the wait observed, so a regression fails the
         // assertion below rather than leaving the create's transaction open.
@@ -828,13 +892,15 @@ export function registerUniquenessClaimRepairIntegrationTests(
         });
         await updated.opened;
 
-        const repair = store.repairUniquenessClaims({ dryRun: false }).then(
-          () => "fulfilled",
-          (error: unknown) =>
-            error instanceof Error && "details" in error ?
-              (error.details as Readonly<{ code?: string }>).code
-            : String(error),
-        );
+        const repair = store
+          .repairUniquenessClaims({ dryRun: false, ...ATTESTED })
+          .then(
+            () => "fulfilled",
+            (error: unknown) =>
+              error instanceof Error && "details" in error ?
+                (error.details as Readonly<{ code?: string }>).code
+              : String(error),
+          );
         // Wait until the repair's lock of the holder waits on the update's.
         const waiting = await untilASessionWaits(store.backend).finally(() => {
           held.open();
@@ -897,6 +963,8 @@ export function registerUniquenessClaimRepairIntegrationTests(
           unowned: [],
           unaudited: [{ kind: "UcrEither", constraintName: "UcrEither_at" }],
           releasedClaimsTakenOver: [],
+          attestationRequired: [],
+          attestedByOperator: [],
           assumedNoConcurrentWriters: true,
         },
         claims: before,
@@ -930,7 +998,10 @@ export function registerUniquenessClaimRepairIntegrationTests(
 
       expect({
         report: await store.verifyConstraintFences(),
-        repair: await store.repairUniquenessClaims({ dryRun: false }),
+        repair: await store.repairUniquenessClaims({
+          dryRun: false,
+          ...ATTESTED,
+        }),
         claims: await claimRows(store.backend, graphId, DATE_CONSTRAINT),
       }).toEqual({
         report: [unowned],
@@ -943,6 +1014,8 @@ export function registerUniquenessClaimRepairIntegrationTests(
           unowned: [unowned],
           unaudited: [],
           releasedClaimsTakenOver: [],
+          attestationRequired: [],
+          attestedByOperator: [],
           assumedNoConcurrentWriters: true,
         },
         claims: [{ key: DATE_KEY, node_id: "gone", released: false }],
@@ -1040,7 +1113,10 @@ export function registerUniquenessClaimRepairIntegrationTests(
         released: true,
       });
 
-      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      const repair = await store.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTESTED,
+      });
       expect({
         repaired: repair.repaired.map((finding) => [
           finding.family,
@@ -1086,7 +1162,10 @@ export function registerUniquenessClaimRepairIntegrationTests(
       };
       expect({
         report: await store.verifyConstraintFences(),
-        repair: await store.repairUniquenessClaims({ dryRun: false }),
+        repair: await store.repairUniquenessClaims({
+          dryRun: false,
+          ...ATTESTED,
+        }),
         claims: await claimRows(store.backend, graphId, DATE_CONSTRAINT),
       }).toEqual({
         report: [stale],
@@ -1099,6 +1178,8 @@ export function registerUniquenessClaimRepairIntegrationTests(
           unowned: [],
           unaudited: [],
           releasedClaimsTakenOver: [],
+          attestationRequired: [],
+          attestedByOperator: [],
           assumedNoConcurrentWriters: true,
         },
         claims: [

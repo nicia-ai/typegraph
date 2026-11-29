@@ -93,6 +93,7 @@ import {
   type UniquenessClaimDeclaration,
   type UniquenessClaimFinding,
   type UniquenessClaimPlan,
+  type UniquenessClaimWriterEvidence,
 } from "./uniqueness-claim-audit";
 
 /**
@@ -246,6 +247,11 @@ export type VerifyConstraintFencesContext = Readonly<{
    * uniqueness claim audit judges nothing on `mismatch`.
    */
   declaration: UniquenessClaimDeclaration;
+  /**
+   * What establishes which declaration wrote each constraint's data. The
+   * audit reports findings whatever it says; only a repair's outcomes read it.
+   */
+  writerEvidence: UniquenessClaimWriterEvidence;
 }>;
 
 /**

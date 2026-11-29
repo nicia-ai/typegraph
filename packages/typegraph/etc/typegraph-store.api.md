@@ -8403,6 +8403,12 @@ type UniqueConstraintPredicateBuilder<S extends z.ZodObject<z.ZodRawShape>> = Re
     [K in keyof z.infer<S>]-?: UniqueConstraintField;
 }>;
 
+// @public
+export type UniqueConstraintRef = Readonly<{
+    kind: string;
+    constraintName: string;
+}>;
+
 // @public (undocumented)
 export type UniqueIntrospection = Readonly<{
     name: string;
@@ -8417,7 +8423,7 @@ export type UniquenessClaimBlockedFinding = UniquenessClaimFinding & Readonly<{
 }>;
 
 // @public
-export type UniquenessClaimBlockReason = "duplicate" | "occupied" | "unproven" | "unstorable";
+export type UniquenessClaimBlockReason = "duplicate" | "occupied" | "unproven" | "unstorable" | "declarationUnattested";
 
 // @public
 export type UniquenessClaimDeclaration = Readonly<{
@@ -8444,6 +8450,7 @@ export type UniquenessClaimMissingFinding = Readonly<{
 // @public
 export type UniquenessClaimRepairOptions = Readonly<{
     dryRun?: boolean;
+    attestDeclarationWrote?: readonly UniqueConstraintRef[];
 }>;
 
 // @public
@@ -8456,6 +8463,8 @@ export type UniquenessClaimRepairResult = Readonly<{
     unowned: readonly UniquenessClaimStaleFinding[];
     unaudited: readonly UnauditedUniqueConstraint[];
     releasedClaimsTakenOver: readonly UniquenessReleasedClaimTakeover[];
+    attestationRequired: readonly UniquenessWriterAttestation[];
+    attestedByOperator: readonly UniquenessWriterAttestation[];
     assumedNoConcurrentWriters: true;
 }>;
 
@@ -8483,6 +8492,14 @@ export type UniquenessValueDuplicate = Readonly<{
     target: ClaimTarget;
     owners: readonly ClaimOwner[];
 }>;
+
+// @public
+export type UniquenessWriterAttestation = UniqueConstraintRef & Readonly<{
+    reason: UniquenessWriterAttestationReason;
+}>;
+
+// @public
+export type UniquenessWriterAttestationReason = "persistedSchemaUndescribed" | "noPersistedSchema";
 
 // @public
 type UniqueRow = Readonly<{

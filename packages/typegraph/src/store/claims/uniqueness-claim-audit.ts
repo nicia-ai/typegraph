@@ -84,6 +84,8 @@ import {
 import { sql } from "../../query/sql-fragment";
 import { asCompiledRowsSql } from "../../query/sql-intent";
 import { type KindRegistry } from "../../registry/kind-registry";
+import { isUnprojectableSchemaProjection } from "../../schema/serializer";
+import { type SerializedSchema } from "../../schema/types";
 import { groupBy } from "../../utils/array";
 import { compareStrings } from "../../utils/compare";
 import { encodeTupleKey } from "../../utils/tuple-key";
@@ -183,9 +185,97 @@ export type UniquenessValueDuplicate = Readonly<{
  * - `unstorable`: the owed key is not well-formed text (it holds a lone
  *   UTF-16 surrogate), so the claim column stores it in another form and the
  *   written claim would never match the key derived again.
+ * - `declarationUnattested`: nothing persisted establishes that this Store's
+ *   declaration of the constraint is the one that wrote its data
+ *   ({@link UniquenessWriterAttestationReason}), and the caller did not
+ *   state that it is (`attestDeclarationWrote`). The finding is otherwise
+ *   repairable; `attestationRequired` names the constraint.
  */
 export type UniquenessClaimBlockReason =
-  "duplicate" | "occupied" | "unproven" | "unstorable";
+  | "duplicate"
+  | "occupied"
+  | "unproven"
+  | "unstorable"
+  | "declarationUnattested";
+
+/** One unique constraint, by the kind that declares it and its name. */
+export type UniqueConstraintRef = Readonly<{
+  kind: string;
+  constraintName: string;
+}>;
+
+/**
+ * Why nothing persisted establishes which declaration of a constraint wrote
+ * its data, so a repair writes for it only on the operator's statement:
+ *
+ * - `persistedSchemaUndescribed`: the kind's persisted schema is the
+ *   placeholder a kind with any field JSON Schema cannot spell (a `z.date()`,
+ *   a bigint, a custom schema, …) is stored as. It records none of the kind's
+ *   field types, so a declaration of the field as a date and one as a string
+ *   (or a union, a bigint, a custom schema) share one schema hash, and the
+ *   key this Store derives (a date's quoted ISO text) is not proven to be the
+ *   key the writer claimed (the string's unquoted text).
+ * - `noPersistedSchema`: the graph has no persisted schema at all, so no
+ *   declaration of the field is recorded.
+ */
+export type UniquenessWriterAttestationReason =
+  "persistedSchemaUndescribed" | "noPersistedSchema";
+
+/** A constraint whose repair rests on the operator's statement, and why. */
+export type UniquenessWriterAttestation = UniqueConstraintRef &
+  Readonly<{ reason: UniquenessWriterAttestationReason }>;
+
+/**
+ * What establishes which declaration wrote each judged constraint's data:
+ * the kinds whose persisted schema records no field type, and the
+ * constraints the caller states this Store's declaration wrote.
+ */
+export type UniquenessClaimWriterEvidence = Readonly<{
+  /** Kinds whose persisted schema is the unprojectable placeholder. */
+  undescribedKinds: ReadonlySet<string>;
+  /** The constraints the caller attests (`attestDeclarationWrote`). */
+  attested: readonly UniqueConstraintRef[];
+}>;
+
+/**
+ * The kinds of a persisted schema document whose stored projection is the
+ * unprojectable placeholder, so the document records none of their field
+ * types ({@link isUnprojectableSchemaProjection}).
+ */
+export function persistedSchemaUndescribedKinds(
+  schema: SerializedSchema,
+): ReadonlySet<string> {
+  return new Set(
+    Object.entries(schema.nodes)
+      .filter(([, node]) => isUnprojectableSchemaProjection(node.properties))
+      .map(([kind]) => kind),
+  );
+}
+
+/**
+ * THE judgement of whether a repair of `kind`'s constraint needs the
+ * operator's statement of which declaration wrote its data, and why;
+ * `undefined` when the persisted schema establishes it. A kind the
+ * persisted document does not list is not established either.
+ */
+export function writerAttestationReason(
+  ctx: Pick<UniquenessClaimAuditContext, "declaration" | "writerEvidence">,
+  kind: string,
+): UniquenessWriterAttestationReason | undefined {
+  switch (ctx.declaration.status) {
+    case "unpersisted": {
+      return "noPersistedSchema";
+    }
+    case "active": {
+      return ctx.writerEvidence.undescribedKinds.has(kind) ?
+          "persistedSchemaUndescribed"
+        : undefined;
+    }
+    case "mismatch": {
+      return undefined;
+    }
+  }
+}
 
 /**
  * A released claim a planned take replaces: `owner` held it released, and
@@ -240,8 +330,9 @@ export type PlannedUniquenessClaimFinding = Readonly<{
 
 /**
  * A unique constraint whose keys the audit does not judge: one of its fields,
- * or the field its `where` clause tests, can key a value two ways, or its
- * kind's object schema can rewrite them ({@link claimKeysAreRepresentationStable}),
+ * or the field its `where` clause tests, can key a value two ways (an object,
+ * a `.default()`, a check at any depth not proven to return its value, …),
+ * or its kind's object schema can rewrite them ({@link claimKeysAreRepresentationStable}),
  * or the backend keeps its claims in a layout the audit cannot read.
  */
 export type UnauditedUniqueConstraint = Readonly<{
@@ -277,6 +368,17 @@ export type UniquenessClaimPlan = Readonly<{
   /** Every released claim a planned take replaces. */
   releasedClaimsTakenOver: readonly UniquenessReleasedClaimTakeover[];
   /**
+   * The constraints with a finding the plan would repair but for the
+   * operator's statement, which the caller did not give: each such finding
+   * is blocked `declarationUnattested`.
+   */
+  attestationRequired: readonly UniquenessWriterAttestation[];
+  /**
+   * The constraints with a finding the plan repairs only because the caller
+   * stated this Store's declaration wrote their data.
+   */
+  attestedByOperator: readonly UniquenessWriterAttestation[];
+  /**
    * Every node whose row the planned writes depend on: each holder a write
    * names, and each owner of a released row a write takes over. An applying
    * run locks them before it audits again.
@@ -300,6 +402,8 @@ export type UniquenessClaimAuditContext = Readonly<{
   tableNames: SqlTableNames | undefined;
   /** Whether `graph` is the declaration that governs the database. */
   declaration: UniquenessClaimDeclaration;
+  /** What establishes which declaration wrote each constraint's data. */
+  writerEvidence: UniquenessClaimWriterEvidence;
 }>;
 
 type StoredClaimRow = Readonly<{
@@ -556,8 +660,26 @@ function emptyPlan(
     unowned: [],
     unaudited,
     releasedClaimsTakenOver: [],
+    attestationRequired: [],
+    attestedByOperator: [],
     lockOwners: [],
   };
+}
+
+/** THE identity of a constraint reference, for set membership. */
+export function constraintRefKey(ref: UniqueConstraintRef): string {
+  return encodeTupleKey([ref.kind, ref.constraintName]);
+}
+
+/** Attestations in kind, then constraint-name order. */
+function sortedAttestations(
+  attestations: ReadonlyMap<string, UniquenessWriterAttestation>,
+): readonly UniquenessWriterAttestation[] {
+  return [...attestations.values()].toSorted(
+    (left, right) =>
+      compareStrings(left.kind, right.kind) ||
+      compareStrings(left.constraintName, right.constraintName),
+  );
 }
 
 /**
@@ -839,6 +961,31 @@ export async function planUniquenessClaimRepair(
   ): void => {
     findings.push({ finding, outcome: { kind: "repair", write } });
   };
+  // A finding the plan would repair waits, when nothing persisted establishes
+  // which declaration wrote the constraint's data, on the caller's statement.
+  const attested = new Set(
+    ctx.writerEvidence.attested.map((ref) => constraintRefKey(ref)),
+  );
+  const attestationRequired = new Map<string, UniquenessWriterAttestation>();
+  const attestedByOperator = new Map<string, UniquenessWriterAttestation>();
+  /** Whether `item`'s repair may proceed; records the statement it rests on. */
+  const writerEstablished = (
+    item: HolderItem,
+    finding: UniquenessClaimFinding,
+  ): boolean => {
+    const kind = item.owner.concreteKind;
+    const reason = writerAttestationReason(ctx, kind);
+    if (reason === undefined) return true;
+    const ref = { kind, constraintName: item.constraintName };
+    const key = constraintRefKey(ref);
+    if (attested.has(key)) {
+      attestedByOperator.set(key, { ...ref, reason });
+      return true;
+    }
+    attestationRequired.set(key, { ...ref, reason });
+    blocked(finding, "declarationUnattested");
+    return false;
+  };
 
   // 1. Stale live claims. A soft-deleted holder's claim of its own value is
   // released; every other stale claim is reported and left.
@@ -858,7 +1005,7 @@ export async function planUniquenessClaimRepair(
         blocked(finding, "unproven");
       } else if (blockedGroups.has(item.group)) {
         blocked(finding, "duplicate");
-      } else {
+      } else if (writerEstablished(item, finding)) {
         repaired(finding, {
           op: "release",
           owner: item.owner,
@@ -932,6 +1079,7 @@ export async function planUniquenessClaimRepair(
       blocked(finding, "occupied");
       continue;
     }
+    if (!writerEstablished(item, finding)) continue;
     const row = claimRowIdentity(item.axis, item.constraintName, derivedKey);
     // Not occupied, so a row here is released once the plan's releases run.
     const takenOver = reads.claimsByRow.get(row);
@@ -1059,6 +1207,7 @@ export async function planUniquenessClaimRepair(
         blocked(finding, "unproven");
         continue;
       }
+      if (!writerEstablished(item, finding)) continue;
       // No other node's claim sits at the owed row (`replacesAnother`), so
       // the take replaces nothing but, at most, the holder's own row.
       lock(item.owner);
@@ -1109,6 +1258,8 @@ export async function planUniquenessClaimRepair(
     unowned,
     unaudited,
     releasedClaimsTakenOver,
+    attestationRequired: sortedAttestations(attestationRequired),
+    attestedByOperator: sortedAttestations(attestedByOperator),
     lockOwners: [...lockOwners.values()],
   };
 }

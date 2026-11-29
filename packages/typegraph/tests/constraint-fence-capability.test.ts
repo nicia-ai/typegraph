@@ -259,7 +259,14 @@ describe("constrained writes on a backend that cannot fence them", () => {
         .all();
     const before = claims();
 
-    const plan = await store.repairUniquenessClaims();
+    // The graph has no persisted schema, so the repair plans only on the
+    // statement that this Store's declaration wrote the constraint's data.
+    const statement = {
+      attestDeclarationWrote: [
+        { kind: "Account", constraintName: "own_email" },
+      ],
+    };
+    const plan = await store.repairUniquenessClaims(statement);
     expect({
       repaired: plan.repaired.map((finding) => finding.family),
       blocked: plan.blocked.map((finding) => [finding.family, finding.reason]),
@@ -268,7 +275,7 @@ describe("constrained writes on a backend that cannot fence them", () => {
       blocked: [],
     });
     await expect(
-      store.repairUniquenessClaims({ dryRun: false }),
+      store.repairUniquenessClaims({ dryRun: false, ...statement }),
     ).rejects.toThrow(expectFenceRefusal("nodeUniquenessClaim"));
     expect(claims()).toEqual(before);
   });
