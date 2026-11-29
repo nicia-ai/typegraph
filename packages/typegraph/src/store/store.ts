@@ -5769,15 +5769,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // it: what the context's surfaces compile against and what an admitted
     // call's statements go through. It admits nothing: every public member
     // the context offers enters its own call of `session` (an operation, or a
-    // read call) when it runs. The parts that hold it for the life of the
-    // transaction (the transaction runtime port, the identity facade's
-    // context, the read fences, the immediate hook runners) are refused once
-    // the native transaction is doomed, before they issue any statement, as a
-    // call that enters an operation is.
-    const txBackend = guardDoomedTransactionExecution(
-      enterOperation(session).backend,
-      session,
-    );
+    // read call) when it runs. `txBackend` is that handle for the parts that
+    // hold it for the life of the transaction (the transaction runtime port,
+    // the identity facade's context, the read fences, the immediate hook
+    // runners): refused once the native transaction is doomed, before they
+    // issue any statement, as a call that enters an operation is.
+    const sessionHandle = enterOperation(session).backend;
+    const txBackend = guardDoomedTransactionExecution(sessionHandle, session);
     const runHooks = bufferedHooks ?? this.#immediateHookRunner(txBackend);
     const runBulkHooks =
       bufferedBulkHooks ?? this.#immediateBulkHookRunner(txBackend);
@@ -5992,7 +5990,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       nodes,
       edges,
       writeNodeUpsertBatch: outerSurface.writeNodeUpsertBatch,
-      ...this.#createTransactionReadSurface(txBackend, session, attempt),
+      // The read surface admits each read as a call of `session`, which
+      // refuses a doomed transaction there, so it is built over the session's
+      // own handle: a read's operation then holds that same handle, and the
+      // read reuses the decoration built for it once here.
+      ...this.#createTransactionReadSurface(sessionHandle, session, attempt),
       // Runs on the context's own operation, so it checks the native
       // transaction itself: refused once it is doomed, before any statement.
       assertUnchangedSince: async (
@@ -8808,9 +8810,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return {
       enter: () => {
         const operation = enterOperation(session);
-        countReadCall(operation);
         const handle = operationEntryBackend(operation);
-        return handle === backend ? decorated : decorate(handle);
+        const entered = handle === backend ? decorated : decorate(handle);
+        // Counted once nothing left can throw: a read whose handle failed to
+        // build rejects without ever being running, so it leaves no count
+        // behind for its `exit` to miss.
+        countReadCall(operation);
+        return entered;
       },
       exit: () => {
         exitReadCall(session);

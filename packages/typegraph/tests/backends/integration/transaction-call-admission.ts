@@ -1366,6 +1366,60 @@ export function registerTransactionCallAdmissionTests(
       expect(await store.nodes.AdItem.getById(asNodeId("s3"))).toBeDefined();
     });
 
+    it("releases a read whose statement handle fails to build, so a unit can open once it has rejected", async () => {
+      // The transaction handle's `executeRaw` getter fails while armed, so a
+      // hook-observed read that decorates the handle as it is entered (the
+      // decoration reads `executeRaw` once) fails there.
+      const failure = new Error("the handle's executeRaw getter fails");
+      let armed = false;
+      function failingHandle(raw: TransactionBackend): TransactionBackend {
+        const executeRaw = raw.executeRaw;
+        // A handle without raw execution has no getter to fail.
+        if (executeRaw === undefined) return raw;
+        return deriveBackend(raw, {
+          get executeRaw() {
+            if (armed) throw failure;
+            return executeRaw;
+          },
+        });
+      }
+      const root = context.getBackend();
+      const backend = deriveBackend(root, {
+        transaction: (callback, options) =>
+          root.transaction((raw) => callback(failingHandle(raw)), options),
+      });
+      const [store] = await createStoreWithSchema(buildGraph(), backend, {
+        history: true,
+        hooks: {
+          onQueryStart: () => {
+            // Observing queries is what decorates a read's handle.
+          },
+        },
+      });
+      await store.nodes.AdItem.bulkCreate([
+        { props: { label: "s1", group: "g" }, id: "s1" },
+        { props: { label: "s2", group: "g" }, id: "s2" },
+      ]);
+      const unit = await store.transaction(async (tx) => {
+        armed = true;
+        try {
+          await refusalOf(
+            started(() =>
+              items(loose(tx))
+                .select((select) => select.item.id)
+                .execute(),
+            ),
+          );
+        } finally {
+          armed = false;
+        }
+        return refusalOf(
+          tx.nodes.AdItem.bulkHardDelete([asNodeId<typeof AdItem>("s2")]),
+        );
+      });
+      expect(unit).toEqual({ fulfilled: true });
+    });
+
     it("holds provenance's reads in a caller's transaction in flight across their fences and every support read", async () => {
       const { store, harness, provenance, fact } =
         await provenanceSetUp(context);
