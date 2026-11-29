@@ -1149,7 +1149,11 @@ Some claims are reported and not repaired:
   schema version left behind, or one whose declarations hash differently
   reports `declaration: { status: "mismatch" }`, and an applying run through
   it is refused with `ConfigurationError`
-  (`UNIQUENESS_CLAIM_REPAIR_DECLARATION_MISMATCH`) before it writes. A graph
+  (`UNIQUENESS_CLAIM_REPAIR_DECLARATION_MISMATCH`) before it writes. A
+  Store whose `.default()` factory returns a different value between calls
+  reads as `mismatch` too, even straight from `createStoreWithSchema()`: the
+  schema hash records each default's value, so the audit's hash of the same
+  graph differs from the one persisted. A graph
   with no persisted schema reports `unpersisted` and is judged by the
   Store's own declarations, which it repairs only on the operator's
   statement (above).
