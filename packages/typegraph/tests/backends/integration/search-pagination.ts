@@ -35,6 +35,7 @@ import {
 } from "../../../src/query/builder/one-statement-batch";
 import type { PaginatedResult } from "../../../src/query/builder/types";
 import {
+  cursorCarriesFieldKeyExactly,
   SEARCH_CURSOR_MISMATCH,
   searchCursorFingerprint,
 } from "../../../src/query/cursor";
@@ -2584,6 +2585,119 @@ export function registerSearchPaginationIntegrationTests(
       );
     });
 
+    it("pages a number key past 2^53 exactly, or refuses at the page that would issue a cursor it cannot carry", async () => {
+      const store = await context.createStore(scoredSearchGraph);
+      // 10 ** 17 + 16 is written to JSON as 100000000000000020, which SQLite
+      // reads back as that 64-bit integer, not as the double the row holds.
+      const large = 10 ** 17 + 16;
+      for (const [index, weight] of [1, large, large, 2].entries()) {
+        await store.nodes.SpScored.create(
+          { title: "climate report", embedding: embeddingAt(0.4), weight },
+          { id: `w${index}` },
+        );
+      }
+      const searchable =
+        store.backend.capabilities.fulltext?.supported === true;
+      const outcomes: Record<string, unknown> = {};
+      for (const search of searchable ? [false, true] : [false]) {
+        const query = () => {
+          const from = store.query().from("SpScored", "s");
+          const searched =
+            search ?
+              from.whereNode("s", (s) => s.$fulltext.matches("climate", 10))
+            : from;
+          return searched
+            .orderBy("s", "weight", "asc")
+            .select((row) => ({ id: row.s.id }));
+        };
+        const walked = query as unknown as () => SearchQuery;
+        const executed = await executedIds(walked());
+        for (const terminal of TERMINALS) {
+          for (const direction of ["forward", "backward"] as const) {
+            outcomes[
+              `${search ? "search" : "plain"} ${terminal} ${direction}`
+            ] = await walk(
+              store as unknown as SearchStore,
+              walked,
+              terminal,
+              direction,
+              1,
+            ).then(
+              (ids) => (ids.join(',') === executed.join(',') ? "exact" : ids),
+              (error: unknown) => {
+                if (error instanceof ConfigurationError)
+                  return error.details["code"];
+                const cause = (error as { cause?: unknown }).cause;
+                if (cause instanceof RangeError) return "RangeError";
+                throw error;
+              },
+            );
+          }
+        }
+      }
+      // A cursor carrying such a key (forged, or issued by a release that
+      // carried it) cannot have been issued for the query on SQLite, and is
+      // refused as one that was not; PostgreSQL positions it.
+      const plain = () =>
+        store
+          .query()
+          .from("SpScored", "s")
+          .orderBy("s", "weight", "asc")
+          .select((row) => ({ id: row.s.id }));
+      const first = await plain().paginate({ first: 1 });
+      const json = decodeCursorJson(requireCursor(first.nextCursor));
+      const forged = encodeCursorJson({
+        ...json,
+        vals: [large, ...(json["vals"] as unknown[]).slice(1)],
+      });
+      const resumed = await plain()
+        .paginate({ first: 1, after: forged })
+        .then(
+          (page) => page.data.map((row) => row.id),
+          (error: unknown) =>
+            error instanceof ValidationError ? "ValidationError" : error,
+        );
+      expect({ dialect: store.backend.dialect, resumed }).toEqual({
+        dialect: store.backend.dialect,
+        resumed:
+          store.backend.dialect === "postgres" ? ["w1"] : "ValidationError",
+      });
+      // PostgreSQL compares the property as the double the row holds. SQLite
+      // holds it as an integer no JavaScript number equals, so the page
+      // whose row a cursor would position at it refuses to issue one
+      // (forward, the page reaching w1; backward, the first page, w2),
+      // rather than returning a cursor that repeats w1 forward and skips it
+      // backward, as main does.
+      const outcome =
+        store.backend.dialect === "postgres" ?
+          "exact"
+        : "CURSOR_KEY_UNREPRESENTABLE";
+      const correct = Object.fromEntries(
+        Object.keys(outcomes).map((key) => [key, outcome]),
+      );
+      expectObservation({
+        lane: { driver: context.driver },
+        observed: outcomes,
+        correct,
+        defects: [
+          {
+            label:
+              "known defect fix-search-pagination-fix7-libsql-unsafe-integer (libSQL's driver throws a RangeError reading a selected integer past Number.MAX_SAFE_INTEGER)",
+            on: { driver: ["libsql"] },
+            // A batched page reads its keys from the JSON envelope instead.
+            today: Object.fromEntries(
+              Object.keys(outcomes).map((key) => [
+                key,
+                key.includes("batchOnce") ?
+                  "CURSOR_KEY_UNREPRESENTABLE"
+                : "RangeError",
+              ]),
+            ),
+          },
+        ],
+      });
+    });
+
     it("pages a search and a plain query ordered by a field typed as a string or a number holding adjacent doubles exactly as execute() orders them, batched or not", async (ctx) => {
       storeWith(context, ctx, "fulltext");
       const store = await context.createStore(adjacentSearchGraph);
@@ -2593,6 +2707,17 @@ export function registerSearchPaginationIntegrationTests(
       // main defect the test of the value its ORDER BY sorts pins as
       // fix5-mixed-key. A search's cursor carries the sorted text instead.
       const plainArm = store.backend.dialect === "sqlite";
+      // A key a cursor cannot carry (an integer past 2^53 that SQLite holds
+      // as a 64-bit integer) is refused at the page that would issue it; the
+      // test of a number key past 2^53 holds that refusal.
+      const { capabilities } = getDialect(store.backend.dialect);
+      const keysCarried = (double: number) =>
+        [
+          double,
+          adjacentDouble(double, -1),
+          adjacentDouble(double, 1),
+          Math.trunc(double),
+        ].every((key) => cursorCarriesFieldKeyExactly(key, capabilities));
       let run = 0;
       await fc.assert(
         fc.asyncProperty(
@@ -2601,7 +2726,9 @@ export function registerSearchPaginationIntegrationTests(
               .double({ noNaN: true, noDefaultInfinity: true })
               .filter(
                 (double) =>
-                  Math.abs(double) < Number.MAX_VALUE && !Object.is(double, -0),
+                  Math.abs(double) < Number.MAX_VALUE &&
+                  !Object.is(double, -0) &&
+                  keysCarried(double),
               ),
             ranks: fc.array(
               fc.constantFrom("down", "base", "up", "text", "integer"),

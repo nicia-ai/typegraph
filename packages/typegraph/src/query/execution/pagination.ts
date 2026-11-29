@@ -32,8 +32,8 @@ import { requireCursorField } from "../cursor";
 import {
   buildCursorFromRow,
   type CursorData,
+  type CursorFieldBinding,
   cursorsPositionSameRow,
-  type CursorTextBinding,
   decodeCursor,
   type KeysetKey,
   validateCursorColumns,
@@ -69,7 +69,7 @@ export function parsePaginateOptions(options: PaginateOptions): {
 export function validateCursor(
   cursorData: CursorData | undefined,
   orderBy: readonly OrderSpec[],
-  text: CursorTextBinding,
+  text: CursorFieldBinding,
 ): CursorData | undefined {
   return cursorData === undefined ? undefined : (
       validateCursorColumns(cursorData, orderBy, text)

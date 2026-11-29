@@ -25,6 +25,7 @@ export type {
   DialectSubgraphMembershipStrategy,
   DialectVectorPredicateStrategy,
   InListParameterOptions,
+  RelevanceCursorKeyOperator,
   SqlDialect,
 } from "../query/dialect/types";
 export type {

@@ -666,7 +666,10 @@ describe("Cursor Column Validation Properties", () => {
     };
 
     expect(() => {
-      validateCursorColumns(cursorData, orderBy, { textAdmitsNul: true });
+      validateCursorColumns(cursorData, orderBy, {
+        textAdmitsNul: true,
+        jsonIntegersReadAsInt64: false,
+      });
     }).not.toThrow();
   });
 
@@ -680,7 +683,10 @@ describe("Cursor Column Validation Properties", () => {
     };
 
     expect(() => {
-      validateCursorColumns(cursorData, orderBy, { textAdmitsNul: true });
+      validateCursorColumns(cursorData, orderBy, {
+        textAdmitsNul: true,
+        jsonIntegersReadAsInt64: false,
+      });
     }).toThrow(ValidationError);
   });
 
@@ -694,7 +700,10 @@ describe("Cursor Column Validation Properties", () => {
     };
 
     expect(() => {
-      validateCursorColumns(cursorData, orderBy, { textAdmitsNul: true });
+      validateCursorColumns(cursorData, orderBy, {
+        textAdmitsNul: true,
+        jsonIntegersReadAsInt64: false,
+      });
     }).toThrow(ValidationError);
   });
 
@@ -711,7 +720,10 @@ describe("Cursor Column Validation Properties", () => {
     };
 
     expect(() => {
-      validateCursorColumns(cursorData, orderBy, { textAdmitsNul: true });
+      validateCursorColumns(cursorData, orderBy, {
+        textAdmitsNul: true,
+        jsonIntegersReadAsInt64: false,
+      });
     }).toThrow(ValidationError);
   });
 });

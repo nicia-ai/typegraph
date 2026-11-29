@@ -1982,7 +1982,7 @@ export interface DialectAdapter {
         value: (this: void, expression: SqlFragment, source: Exclude<RelevanceSortSource, "hybrid_node_id">) => SqlFragment;
         select: (this: void, expression: SqlFragment, source: Exclude<RelevanceSortSource, "hybrid_node_id">) => SqlFragment;
         bind: (this: void, text: string, source: Exclude<RelevanceSortSource, "hybrid_node_id">) => string | number | undefined;
-        operand: (this: void, bound: string | number) => SqlFragment;
+        compare: (this: void, expression: SqlFragment, source: Exclude<RelevanceSortSource, "hybrid_node_id">, operator: RelevanceCursorKeyOperator, bound: string | number) => SqlFragment;
     }>;
     readonly rowValueComparison?: (this: void, operator: ">" | "<", left: readonly SqlFragment[], right: readonly SqlFragment[]) => SqlFragment;
     readonly safeNumericConversion: (this: void, expression: SqlFragment) => SqlFragment;
@@ -2007,6 +2007,7 @@ export type DialectCapabilities = Readonly<{
     maxRecursiveBatchPlans?: number;
     textIndexOrderIsBinary: boolean;
     textAdmitsNul: boolean;
+    jsonIntegersReadAsInt64: boolean;
     transactionReadsShareOneSnapshot: boolean;
 }>;
 
@@ -3829,6 +3830,9 @@ export type ReleaseUniquesByOwnerParams = Readonly<{
     constraintNames: readonly string[];
     keep: readonly KeptUniqueClaim[];
 }>;
+
+// @public
+export type RelevanceCursorKeyOperator = "=" | ">" | "<";
 
 // @public
 export type RelevanceSortSource = "fulltext_rank" | "vector_distance" | "hybrid_score" | "hybrid_node_id";

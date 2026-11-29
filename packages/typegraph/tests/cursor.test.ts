@@ -11,7 +11,13 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { defineGraph, defineNode, searchable, ValidationError } from "../src";
+import {
+  ConfigurationError,
+  defineGraph,
+  defineNode,
+  searchable,
+  ValidationError,
+} from "../src";
 import { type OrderSpec } from "../src/query/ast";
 import { createQueryBuilder } from "../src/query/builder";
 import {
@@ -20,6 +26,7 @@ import {
   decodeCursor,
   encodeCursor,
   extractCursorValue,
+  requireCursorFieldKeysCarriedExactly,
   searchCursorFingerprint,
   validateCursorColumns,
 } from "../src/query/cursor";
@@ -341,7 +348,10 @@ describe("validateCursorColumns", () => {
 
     // Should not throw
     expect(() => {
-      validateCursorColumns(cursorData, orderSpecs, { textAdmitsNul: true });
+      validateCursorColumns(cursorData, orderSpecs, {
+        textAdmitsNul: true,
+        jsonIntegersReadAsInt64: false,
+      });
     }).not.toThrow();
   });
 
@@ -365,7 +375,10 @@ describe("validateCursorColumns", () => {
     ];
 
     expect(() => {
-      validateCursorColumns(cursorData, orderSpecs, { textAdmitsNul: true });
+      validateCursorColumns(cursorData, orderSpecs, {
+        textAdmitsNul: true,
+        jsonIntegersReadAsInt64: false,
+      });
     }).toThrow(ValidationError);
   });
 
@@ -389,7 +402,10 @@ describe("validateCursorColumns", () => {
     ];
 
     expect(() => {
-      validateCursorColumns(cursorData, orderSpecs, { textAdmitsNul: true });
+      validateCursorColumns(cursorData, orderSpecs, {
+        textAdmitsNul: true,
+        jsonIntegersReadAsInt64: false,
+      });
     }).toThrow(ValidationError);
   });
 });
@@ -466,5 +482,48 @@ describe("encodeCursor", () => {
       cols: ["a", "b", "c"],
     } as const;
     expect(decodeCursor(encodeCursor(data))).toEqual(data);
+  });
+});
+
+describe("requireCursorFieldKeysCarriedExactly", () => {
+  const key: OrderSpec = {
+    field: { __type: "field_ref", alias: "p", path: ["props", "rank"] },
+    direction: "asc",
+  };
+  function refusal(value: unknown, jsonIntegersReadAsInt64: boolean) {
+    try {
+      requireCursorFieldKeysCarriedExactly([value], [key], {
+        jsonIntegersReadAsInt64,
+      });
+      return "issued";
+    } catch (error) {
+      return error instanceof ConfigurationError ?
+          error.details["code"]
+        : error;
+    }
+  }
+
+  it("refuses an integer key past 2^53 where the engine reads it as a 64-bit integer, and only there", () => {
+    expect(
+      [
+        2 ** 53 - 1,
+        2 ** 53,
+        -(10 ** 17 + 16),
+        2 ** 63 - 1024,
+        2 ** 63,
+        1e21,
+        0.5,
+        "100000000000000020",
+      ].map((value) => [refusal(value, true), refusal(value, false)]),
+    ).toEqual([
+      ["issued", "issued"],
+      ["CURSOR_KEY_UNREPRESENTABLE", "issued"],
+      ["CURSOR_KEY_UNREPRESENTABLE", "issued"],
+      ["CURSOR_KEY_UNREPRESENTABLE", "issued"],
+      ["issued", "issued"],
+      ["issued", "issued"],
+      ["issued", "issued"],
+      ["issued", "issued"],
+    ]);
   });
 });

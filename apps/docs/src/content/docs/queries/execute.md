@@ -239,6 +239,16 @@ property declares (`z.number()`, a union with a string, or unknown).
 | `last`    | `number` | Number of results from the end               |
 | `before`  | `string` | Cursor to start before (backward pagination) |
 
+On SQLite, a cursor cannot carry a sort key that is an integer past `Number.MAX_SAFE_INTEGER`
+(and within a 64-bit integer). SQLite reads an integral JSON number as a 64-bit integer, so
+`10 ** 17 + 16`, which JavaScript writes as `100000000000000020`, sorts as that integer, which no
+JavaScript number equals. A cursor carrying the double would read that row again going forward and
+skip it going backward. Instead, the page that would issue such a cursor is refused with a
+`ConfigurationError` whose `details.code` is `CURSOR_KEY_UNREPRESENTABLE`, and a cursor carrying
+such a key is refused with a `ValidationError`. Store such integers as strings, or page by a key
+that holds none. PostgreSQL compares a number property as the double the row holds, and pages these
+keys exactly.
+
 ### Pagination with Traversals
 
 Pagination works with graph traversals. Each matched row is one page entry, and the order may name

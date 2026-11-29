@@ -187,6 +187,7 @@ export const sqliteDialect: BuiltinDialectAdapter = {
     subgraphMembershipStrategy: "inline-cte",
     textIndexOrderIsBinary: true,
     textAdmitsNul: true,
+    jsonIntegersReadAsInt64: true,
     transactionReadsShareOneSnapshot: true,
   },
 

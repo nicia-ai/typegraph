@@ -140,6 +140,18 @@ export type DialectCapabilities = Readonly<{
   textAdmitsNul: boolean;
 
   /**
+   * Whether the engine reads an integral JSON number as a 64-bit integer.
+   * SQLite's `json_extract` does: `10 ** 17 + 16`, which JavaScript writes as
+   * `100000000000000020`, reads back as that integer, not as the double the
+   * row holds, and compares greater than it. A JavaScript number past
+   * `Number.MAX_SAFE_INTEGER` then cannot carry the value a row's key sorts
+   * by, so a cursor positioned there is refused rather than issued
+   * (`requireCursorKeyCarriedExactly`). PostgreSQL compares a number property
+   * as the double the row holds.
+   */
+  jsonIntegersReadAsInt64: boolean;
+
+  /**
    * Whether every read inside one interactive transaction sees one snapshot
    * whatever isolation level was requested, so a multi-statement read needs no
    * evidence beyond running inside the transaction. SQLite does: its readers

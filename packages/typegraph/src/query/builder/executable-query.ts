@@ -57,6 +57,7 @@ import {
   type KeysetKey,
   keysetPositionValues,
   requireCursorField,
+  requireCursorFieldKeysCarriedExactly,
   type SearchCursorBinding,
   searchCursorFingerprint,
   validateKeysetCursor,
@@ -1764,6 +1765,11 @@ export class ExecutableQuery<
     relevanceRow: Record<string, unknown>,
     direction: "f" | "b",
   ): string {
+    requireCursorFieldKeysCarriedExactly(
+      fieldValues,
+      this.#paginationOrderBy(),
+      getDialect(this.#dialect()).capabilities,
+    );
     const search = this.#searchCursorBinding();
     if (search === undefined)
       return buildCursorFromValues(

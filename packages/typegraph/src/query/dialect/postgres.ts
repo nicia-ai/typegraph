@@ -236,6 +236,7 @@ export const postgresDialect: BuiltinDialectAdapter = {
     subgraphMembershipStrategy: "materialized-ids",
     textIndexOrderIsBinary: false,
     textAdmitsNul: false,
+    jsonIntegersReadAsInt64: false,
     transactionReadsShareOneSnapshot: false,
   },
 

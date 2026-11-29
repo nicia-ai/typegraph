@@ -31,7 +31,7 @@ import {
   extractVectorSimilarityPredicates,
 } from "./compiler/predicates";
 import { type RelevanceSortKey } from "./compiler/relevance-order";
-import { type SqlDialect } from "./dialect/types";
+import { type DialectCapabilities, type SqlDialect } from "./dialect/types";
 import { resolveJsonPointer } from "./json-pointer";
 
 // ============================================================
@@ -338,6 +338,60 @@ export function buildCursorFromRow(
   });
 }
 
+/**
+ * The magnitude from which JavaScript writes an integral number to JSON as
+ * text no 64-bit integer holds, which SQLite reads back as a REAL.
+ */
+const INT64_MAGNITUDE_BOUND = 2 ** 63;
+
+/**
+ * Whether a cursor can carry the field key `value` a page's row returned as
+ * the value that row's key sorts by. Where the engine reads an integral
+ * JSON number as a 64-bit integer (`jsonIntegersReadAsInt64`), an integer
+ * past `Number.MAX_SAFE_INTEGER` and within a 64-bit integer cannot: the
+ * row's key may be an integer no JavaScript number equals (`10 ** 17 + 16`
+ * is stored as `100000000000000020`), and a cursor carrying the double
+ * would reselect the row going forward and skip it going backward. Any
+ * other value is carried as the row returned it.
+ */
+export function cursorCarriesFieldKeyExactly(
+  value: unknown,
+  capabilities: Pick<DialectCapabilities, "jsonIntegersReadAsInt64">,
+): boolean {
+  if (!capabilities.jsonIntegersReadAsInt64) return true;
+  if (typeof value !== "number" || Number.isSafeInteger(value)) return true;
+  return !(Number.isInteger(value) && Math.abs(value) < INT64_MAGNITUDE_BOUND);
+}
+
+/**
+ * Refuses, with a `ConfigurationError` whose `details.code` is
+ * `CURSOR_KEY_UNREPRESENTABLE`, to issue a cursor for a row whose field key
+ * a cursor cannot carry ({@link cursorCarriesFieldKeyExactly}), before the
+ * page that would return it is returned. `values` are the field keys'
+ * values, one per `orderSpecs` entry.
+ */
+export function requireCursorFieldKeysCarriedExactly(
+  values: readonly unknown[],
+  orderSpecs: readonly OrderSpec[],
+  capabilities: Pick<DialectCapabilities, "jsonIntegersReadAsInt64">,
+): void {
+  for (const [index, spec] of orderSpecs.entries()) {
+    const value = values[index];
+    if (cursorCarriesFieldKeyExactly(value, capabilities)) continue;
+    const columnId = buildColumnId(spec);
+    throw new ConfigurationError(
+      `Cursor pagination cannot position a row whose ${columnId} key is ${String(value)}: ` +
+        "the database holds an integer past Number.MAX_SAFE_INTEGER as a 64-bit integer, " +
+        "which a JavaScript number cannot carry, so the next page would repeat or skip the row.",
+      { code: "CURSOR_KEY_UNREPRESENTABLE", column: columnId },
+      {
+        suggestion:
+          "Store integers past Number.MAX_SAFE_INTEGER as strings, or page by a key that holds none.",
+      },
+    );
+  }
+}
+
 /** Builds a cursor when the ordered values were projected independently. */
 export function buildCursorFromValues(
   values: readonly unknown[],
@@ -362,7 +416,7 @@ export function buildCursorFromValues(
 export function validateCursorColumns(
   cursorData: CursorData,
   orderSpecs: readonly OrderSpec[],
-  text: CursorTextBinding,
+  text: CursorFieldBinding,
 ): CursorData {
   validateCursorColumnIds(
     cursorData,
@@ -386,6 +440,16 @@ export function validateCursorColumns(
  * text a cursor carries is bound only when the database can hold it.
  */
 export type CursorTextBinding = Readonly<{ textAdmitsNul: boolean }>;
+
+/**
+ * What a dialect can hold of a cursor's field keys: its text
+ * ({@link CursorTextBinding}), and whether a JavaScript number past
+ * `Number.MAX_SAFE_INTEGER` can carry an integer key
+ * ({@link cursorCarriesFieldKeyExactly}), which no terminal issues a cursor
+ * for, so a cursor holding one is refused as one not issued for the query.
+ */
+export type CursorFieldBinding = CursorTextBinding &
+  Pick<DialectCapabilities, "jsonIntegersReadAsInt64">;
 
 /** A UTF-16 surrogate without its pair: text no database stores or returns. */
 const LONE_SURROGATE =
@@ -499,10 +563,14 @@ function requireCursorFieldValue(
   value: unknown,
   spec: OrderSpec,
   columnId: string,
-  text: CursorTextBinding,
+  binding: CursorFieldBinding,
 ): unknown {
   const canonical = canonicalCursorFieldValue(value, spec);
-  if (canonical !== undefined && isBindableCursorText(canonical.value, text))
+  if (
+    canonical !== undefined &&
+    isBindableCursorText(canonical.value, binding) &&
+    cursorCarriesFieldKeyExactly(canonical.value, binding)
+  )
     return canonical.value;
   throw new ValidationError(
     `Cursor value for column ${columnId} is not a value of its field`,
@@ -807,7 +875,7 @@ export function validateKeysetCursor(
   cursorData: CursorData,
   keys: readonly KeysetKey[],
   search: SearchCursorBinding | undefined,
-  text: CursorTextBinding,
+  text: CursorFieldBinding,
 ): CursorData {
   if (search === undefined) {
     if (cursorData.s !== undefined)

@@ -1,0 +1,5 @@
+---
+"@nicia-ai/typegraph": patch
+---
+
+Cursor pagination on SQLite now refuses to issue a cursor it cannot use, rather than returning one that repeats or skips a row. SQLite reads an integral JSON number as a 64-bit integer, so a property such as `10 ** 17 + 16`, which JavaScript writes as `100000000000000020`, sorts as that integer, which no JavaScript number equals. A cursor carrying the double compared greater than the row's own key: walking forward read the row again (and with this release's non-advancing-page guard, threw), and walking backward skipped it. The page that would issue a cursor positioned at an integer key past `Number.MAX_SAFE_INTEGER` (within a 64-bit integer) is now refused with a `ConfigurationError` whose `details.code` is `CURSOR_KEY_UNREPRESENTABLE`, on every terminal (`paginate()`, `page()`, `store.batchOnce()` and `stream()`), and a cursor carrying such a key is refused with a `ValidationError`. PostgreSQL compares a number property as the double the row holds and pages these keys exactly, unchanged.
