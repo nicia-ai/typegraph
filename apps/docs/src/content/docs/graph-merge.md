@@ -1898,8 +1898,10 @@ its tables. `listUnsealedAllocations({ after, limit })` pages through durable
 allocations awaiting seal and ephemeral allocations. These rows may still have
 active owners; the ledger alone cannot identify a crashed process. After
 confirming that no live branch or allocation uses a row, call
-`abortAllocation(id)` to remove it. A durable branch's descriptor contains only
-the allocation ID, not connection credentials. Pass `sourceTableNames` when the source backend uses
+`abortAllocation(id, { ledgerSchema })` with the `ledgerSchema` the listing
+reported to remove it. A durable branch's descriptor contains only the
+allocation ID and the schema of the ledger that recorded it, not connection
+credentials. Pass `sourceTableNames` when the source backend uses
 custom status table names; pass `reopenOptions` to restore process-local hooks
 or query options on a later process. An external `recordedRead` binding is
 refused because its relation is outside the owned table inventory. Reopen
@@ -2019,7 +2021,17 @@ tables that removal never finds.
   write, only when that session's current schema is the allocation's; otherwise
   it is refused with a `ConfigurationError`
   (`ALLOCATION_SCHEMA_SESSION_MISMATCH`). The caller owns that session's search
-  path, so it is checked rather than rewritten.
+  path, so it is checked rather than rewritten. A `control` backend built over a caller's
+  transaction leaves it the same way: provisioning leads `search_path` with the
+  allocation schema, and ledger and removal units set `lock_timeout` to
+  `cleanupLockTimeoutMs`, each only for itself, and the caller's values are
+  restored before the manager call returns. Each ledger statement the call
+  issues on `control` (preparing the ledger, the inventory read, seal,
+  reopen's row read, the allocation's claim and the provisioning DDL that
+  follows it, removal) runs inside such a unit, so it waits at most
+  `cleanupLockTimeoutMs` for a lock even when the caller's own `lock_timeout`
+  is 0, and fails with the database's lock timeout past it.
+  The ledger read of a `durable.operations` member is not bounded this way.
 - **Removal** (`close`, `abort`, `destroy`, `abortAllocation`) searches the
   catalog across every schema for relations named with the allocation's reserved
   prefixes. It drops those in the recorded schema, schema-qualified in one
@@ -2047,17 +2059,111 @@ tables that removal never finds.
   is nothing to recover, and removal deletes the ledger row, so a crashed owner's
   allocation cannot stay listed forever.
 - **Ledger rows from before the schema was recorded** (written by 0.72.0) carry
-  no schema. They resolve through the session that removes them and reopen
-  without binding, and follow the same removal rule: relations found in a schema
-  other than the removing session's refuse removal and name that schema. `control` adds the column to an
+  no schema. They resolve through the schema of the ledger that holds them and
+  reopen without binding, and follow the same removal rule: relations found in
+  any other schema refuse removal and name that schema. `control` adds the column to an
   existing ledger the first time it runs. Reopening such an allocation also
   adopts any missing base-schema steps unqualified, under the pooled
   connection's `search_path`, exactly as its other statements resolve.
 
 The connection must still be able to *resolve* the allocation's tables, so its
-`search_path` must include the schema, typically `public`. A per-role `"$user"`
-schema ahead of it is fine. The ledger itself lives where `control`'s session
-creates it, so run `control` with one consistent `search_path`.
+`search_path` must include the schema, typically `public`. Attesting a
+connection checks this: one whose path resolves the allocation's tables in no
+schema, or in another, is refused with a `BranchError` naming the schema. A per-role `"$user"`
+schema ahead of it is fine.
+
+The ledger an allocation is recorded in is the one in the allocation's own
+schema: provisioning creates it there if needed and writes the row there, once
+that schema passes the trust check described below. Every
+later ledger statement about an allocation made by this process (attesting a
+connection, closing an ephemeral store or a `makeBackend` backend, cleanup
+after a failed allocation) is qualified with that schema, so a `control`
+session whose `search_path` changes while a copy is live (a caller that
+creates a schema ahead of the allocation's, or drops the allocation's schema
+from its path) still removes the copy from the ledger that owns it.
+
+A durable locator records that ledger's schema as well (locator version 2:
+`{ allocationId, ledgerSchema }`), so every call by locator (`durable` seal,
+abort, reopen, destroy and operations) uses the ledger the allocation was
+recorded in, whatever `control`'s `search_path` resolves by then. A locator
+is stored data, so the manager uses the schema it names only if it trusts
+it: a schema listed in its `ledgerSchemas` option. Without that option the list defaults to two schemas, read by one
+statement on `control` that `createPostgresWorkingCopyManager` starts when it
+builds the manager: `control`'s current schema and the schema of the first
+ledger on its `search_path`, as that path stands at construction. A later
+change to `control`'s path does not change the default; build the manager
+again to re-read it. If that read fails, every call that needs the default
+fails with its error. Any other schema is refused before any statement names
+it, with a `ConfigurationError` whose `details.code` is
+`WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED`, so a ledger forged in another
+schema the manager can read cannot attest a caller's origin and point
+removal at the real allocation. A ledger row whose `schema_name` names a
+schema other than its ledger's (one corrected by hand after its tables were
+moved) is removed or reopened only when that schema is trusted too. The
+ledger a version 1 locator, or a recovery call without `ledgerSchema`,
+resolves through `control`'s path passes the same check, against the
+configured list or the default: a descriptor's version is stored data too, so
+a version 2 descriptor rewritten to version 1 cannot reach a ledger its
+schema would be refused for.
+
+Provisioning addresses a ledger too: it adopts an existing ledger in the
+allocation schema (`control`'s current schema at the time) instead of
+creating one. So before it issues any ledger statement or claim, it checks
+that schema against the same trust set, and an allocation in a schema the
+manager does not trust is refused with `WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED`.
+Allocating in a schema never adds it to the set; trust comes only from
+`ledgerSchemas` or the default read at construction. Otherwise a ledger
+forged in a schema that becomes current later would be adopted, and its
+copied rows could then vouch for removal of a real allocation in a trusted
+schema past its undelivered evidence. A manager whose `control` current
+schema changes after construction must therefore list the new schema in
+`ledgerSchemas` to allocate there.
+
+A manager built afresh after `control`'s path stops resolving the
+allocation's schema also needs it in `ledgerSchemas`. So does a
+deployment whose ledgers live in more than one schema: list every schema that
+holds one of its ledgers, including `control`'s own when it is still used,
+because the list replaces the default rather than adding to it:
+
+```typescript
+const copies = createPostgresWorkingCopyManager({
+  control,
+  connect,
+  ledgerSchemas: ["tenant_a"],
+});
+```
+
+`ledgerSchemas` is the trust boundary, and it is trusted as a whole. Every
+schema on the list, or in the default frozen at construction, is trusted
+equally: a ledger row names the schema its allocation lives in, so a role
+that can write the ledger in any trusted schema can make the manager act on
+any allocation in any trusted schema, including removing it past its
+undelivered-evidence check. List only schemas whose ledger writers you trust
+equally; mutually distrusting tenants need separate managers with disjoint
+lists. The check does not authenticate a ledger's contents: a role that can
+write a trusted ledger, or create one in a trusted schema ahead of the real
+one on `control`'s path, is trusted with it. A version 1 locator,
+written by an earlier release, records no schema; it is still read and
+managed, and uses the ledger `control`'s `search_path` resolves at the time
+of the call (the first schema on the path that holds a ledger, or `control`'s
+current schema when none does), so use it with a path that reaches the schema
+the allocation was made in, with no other ledger ahead of it. A version 2 locator without `ledgerSchema`, or a
+version 1 locator with one, is refused with a `BranchError`. Reopening still
+needs a connection whose `search_path` resolves the allocation's tables, as
+above.
+
+`listUnsealedAllocations` and `abortAllocation` read the ledger their
+`ledgerSchema` option names, under the same trust check, or the one
+`control`'s `search_path` resolves at the time of the call without it. Each listed allocation carries the
+`ledgerSchema` it was listed from, to pass back to `abortAllocation`.
+
+Only allocating creates a ledger. A call that reads, recovers, closes or
+destroys (seal, abort, reopen, destroy, `abortAllocation` and
+`listUnsealedAllocations`) and finds no ledger in the schema it resolved
+issues no DDL: removal and reopen report the allocation missing with a
+`BranchError`, and the listing is empty. An empty ledger created there would
+otherwise come to shadow the real one on `control`'s path. On a ledger an
+earlier release created, these calls still add the columns it lacks.
 
 #### `makeBackend` for branches, candidate planning, and evolution previews
 
