@@ -42,6 +42,19 @@ function readsUnlocked(target: WriteFenceTarget, lock: NodeRowLock): boolean {
 /**
  * Reads one kind's rows by id — live and tombstoned alike — locked for `lock`
  * until the surrounding transaction ends.
+ *
+ * A held planning read (`"update"`) that misses an id reads that id once more,
+ * through the same locked read, before the caller is told it is absent. Under
+ * PostgreSQL READ COMMITTED a locking read that waited on a row another
+ * transaction deleted returns no row once that transaction commits, even when
+ * the same transaction created the id again: the new row is outside the
+ * waiting statement's snapshot, so the read reports absent an id that was
+ * present before and after it. The second read runs on a fresh statement
+ * snapshot, which holds every row the waited-on transaction committed; only an
+ * id it misses too is absent. The extra statement runs only when the first
+ * read misses an id, and reads only the missed ids; a read that finds every id
+ * issues one statement as before. Every caller of the held read reports
+ * absence from what this returns, so each inherits the second read.
  */
 export async function lockNodeRows(
   backend: NodeRowLockMembers,
@@ -51,7 +64,12 @@ export async function lockNodeRows(
   lock: NodeRowLock,
 ): Promise<readonly NodeRow[]> {
   if (ids.length === 0) return [];
-  return backend.lockNodes(graphId, kind, ids, lock);
+  const rows = await backend.lockNodes(graphId, kind, ids, lock);
+  if (lock !== "update") return rows;
+  const found = new Set(rows.map((row) => row.id));
+  const missed = [...new Set(ids)].filter((id) => !found.has(id));
+  if (missed.length === 0) return rows;
+  return [...rows, ...(await backend.lockNodes(graphId, kind, missed, lock))];
 }
 
 /**

@@ -237,6 +237,8 @@ sql SELECT member_kind, member_id FROM "typegraph_identity_closure" WHERE graph_
     ["<graph1>","Item","item-missing"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","Item","item-missing"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","item-missing"]
 sql ROLLBACK
 hook error update node NodeNotFoundError[NODE_NOT_FOUND]
 => NodeNotFoundError[NODE_NOT_FOUND]
@@ -400,6 +402,8 @@ sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:identity","<graph1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","Item","item-a","item-new"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","item-new"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))

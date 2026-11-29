@@ -67,6 +67,7 @@ export { registerGraphMergeReviewV2IntegrationTests } from "./graph-merge-review
 export { registerGraphMergeTargetCardinalityIntegrationTests } from "./graph-merge-target-cardinality";
 export { registerGraphStorageIntegrationTests } from "./graph-storage";
 export { registerGroupedSearchIntegrationTests } from "./grouped-search";
+export { registerHeldReadConsequencesIntegrationTests } from "./held-read-consequences";
 export { registerIdentityIntegrationTests } from "./identity";
 export { registerCurrentIdentityTraversalTests } from "./identity-current-traversal";
 export { registerHistoricalIdentityTraversalTests } from "./identity-historical-traversal";

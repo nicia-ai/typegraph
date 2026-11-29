@@ -1040,6 +1040,9 @@ write: on PostgreSQL it locks the row (`FOR NO KEY UPDATE`) until the update
 commits, so another session's update, soft delete or hard delete of the row
 waits for it and then applies to the row this update wrote; SQLite admits one
 writer at a time and the update's transaction takes that slot before it reads.
+An update whose read waited on a row the other session deleted and created
+again reads it once more, on a fresh statement, and applies to the recreated
+row instead of reporting it missing.
 The write is also predicated on the `version` and the stored `props` of the
 row it read, as a backstop: it lands only on a row that still holds what its
 decisions were derived from. On a backend without transactions (D1, Neon
