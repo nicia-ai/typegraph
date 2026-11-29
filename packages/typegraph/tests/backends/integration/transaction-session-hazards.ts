@@ -32,7 +32,7 @@
  */
 import { inspect, isDeepStrictEqual } from "node:util";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -67,6 +67,7 @@ import {
 import { asBranchId } from "../../../src/graph-merge/types";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
+import * as operationScope from "../../../src/store/operation-scope";
 import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
 import type { StoreHooks } from "../../../src/store/types";
 import { requireDefined } from "../../../src/utils/presence";
@@ -1338,113 +1339,81 @@ export function registerTransactionSessionHazardTests(
         const graph = buildGraph();
         const backend = context.getBackend();
         const statements = savepointStatements(backend);
-        let afterStatement: (() => void) | undefined;
-        const gated = gatedBackend(backend, {
-          after: Object.fromEntries(
-            GRAPH_BACKEND_PROJECTION_KEYS.map((key) => [
-              key,
-              () => {
-                afterStatement?.();
-              },
-            ]),
-          ),
-        });
-        const [store] = await createStoreWithSchema(graph, gated.backend);
-        const nestedCreate = (
-          tx: Parameters<Parameters<typeof store.transactionWithReceipt>[0]>[0],
-          id: string,
-        ) =>
-          tx.measure((outer) =>
-            outer.measure((inner) =>
-              inner.nodes.HzItem.create({ label: id }, { id }),
-            ),
+        const [store] = await createStoreWithSchema(graph, backend);
+        // The moment a call is released is the earliest a unit beside it can
+        // open: the sibling unit is opened there, synchronously, once the
+        // create's call releases the session, before anything else runs.
+        const exitCall = operationScope.exitCall;
+        let onRelease: (() => void) | undefined;
+        const released = vi
+          .spyOn(operationScope, "exitCall")
+          .mockImplementation((entry) => {
+            exitCall(entry);
+            onRelease?.();
+          });
+        try {
+          const { result, receipt } = await store.transactionWithReceipt(
+            async (tx) => {
+              const [operation] = savepointUnitEntry(tx);
+              let unit: Promise<string> | undefined;
+              let bodyRan = false;
+              let createSettled = false;
+              let openedBeforeTheCreateSettled = false;
+              onRelease = () => {
+                if (unit !== undefined || !unitMayOpen(operation)) return;
+                openedBeforeTheCreateSettled = !createSettled;
+                unit = runRecordedTransactionSavepoint(
+                  operation,
+                  operation.backend,
+                  statements,
+                  "hazard_receipt_gap",
+                  () => {
+                    bodyRan = true;
+                    throw new Error("the sibling unit fails");
+                  },
+                ).then(
+                  () => "committed",
+                  (error: unknown) =>
+                    error instanceof Error ? error.message : String(error),
+                );
+              };
+              const middle = await tx
+                .measure((outer) =>
+                  outer.measure((inner) =>
+                    inner.nodes.HzItem.create({ label: "c1" }, { id: "c1" }),
+                  ),
+                )
+                .finally(() => {
+                  createSettled = true;
+                });
+              onRelease = undefined;
+              return {
+                openedBeforeTheCreateSettled,
+                unit: await (unit ?? Promise.resolve("never opened")),
+                bodyRan,
+                innerTotal: middle.result.receipt.writes.total,
+                outerTotal: middle.receipt.writes.total,
+              };
+            },
           );
-        // How many statements the create issues as the first write of its
-        // transaction, from one that rolls back.
-        let createStatements = 0;
-        await statusOf(
-          store.transactionWithReceipt(async (tx) => {
-            const mark = gated.trace.length;
-            await nestedCreate(tx, "c0");
-            createStatements = gated.trace.length - mark;
-            throw new Error("counting only");
-          }),
-        );
-        const { result, receipt } = await store.transactionWithReceipt(
-          async (tx) => {
-            const [operation] = savepointUnitEntry(tx);
-            let unit: Promise<unknown> | undefined;
-            let bodyRan = false;
-            let createSettled = false;
-            let openedBeforeTheCreateSettled = false;
-            const openUnit = () => {
-              openedBeforeTheCreateSettled = !createSettled;
-              unit = runRecordedTransactionSavepoint(
-                operation,
-                operation.backend,
-                statements,
-                "hazard_receipt_gap",
-                () => {
-                  bodyRan = true;
-                  throw new Error("the sibling unit fails");
-                },
-              ).then(
-                () => "committed",
-                (error: unknown) =>
-                  error instanceof Error ? error.message : String(error),
-              );
-            };
-            // Once the create's last statement has resolved it needs no more
-            // I/O, so the unit is tried at every microtask from then until
-            // the create settles, and opens at the first its session admits.
-            let issued = 0;
-            afterStatement = () => {
-              // The unit's own statements are not the create's.
-              if (unit !== undefined) return;
-              issued += 1;
-              if (issued !== createStatements) return;
-              void (async () => {
-                while (!createSettled) {
-                  if (unitMayOpen(operation)) {
-                    openUnit();
-                    return;
-                  }
-                  await Promise.resolve();
-                }
-              })();
-            };
-            const middle = await nestedCreate(tx, "c1").finally(() => {
-              createSettled = true;
-            });
-            afterStatement = undefined;
-            return {
-              createStatements: createStatements > 0,
-              issued: issued === createStatements,
-              openedBeforeTheCreateSettled,
-              unit: await (unit ?? Promise.resolve("never opened")),
-              bodyRan,
-              innerTotal: middle.result.receipt.writes.total,
-              outerTotal: middle.receipt.writes.total,
-            };
-          },
-        );
-        expect({
-          ...result,
-          transactionTotal: receipt.writes.total,
-          items: await ids(() => store.nodes.HzItem.find()),
-        }).toEqual({
-          createStatements: true,
-          issued: true,
-          // The unit opened inside the create's own settling, ran its body,
-          // and rolled back.
-          openedBeforeTheCreateSettled: true,
-          unit: "the sibling unit fails",
-          bodyRan: true,
-          innerTotal: 1,
-          outerTotal: 1,
-          transactionTotal: 1,
-          items: ["c1"],
-        });
+          expect({
+            ...result,
+            transactionTotal: receipt.writes.total,
+            items: await ids(() => store.nodes.HzItem.find()),
+          }).toEqual({
+            // The unit opened inside the create's own settling, ran its body,
+            // and rolled back.
+            openedBeforeTheCreateSettled: true,
+            unit: "the sibling unit fails",
+            bodyRan: true,
+            innerTotal: 1,
+            outerTotal: 1,
+            transactionTotal: 1,
+            items: ["c1"],
+          });
+        } finally {
+          released.mockRestore();
+        }
       });
     });
 
