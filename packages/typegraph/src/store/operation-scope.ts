@@ -735,13 +735,15 @@ function callRefusal(
  * call holds a savepoint unit open on that native transaction, through any
  * binding of it: an adoption is a new binding, never a call of the unit's
  * root, and everything it wrote, the recorded version and the receipt it
- * returns included, would be lost if the unit rolled back. Call it where the
+ * returns included, would be lost if the unit rolled back. Refused first with
+ * `TransactionDoomedError` on a doomed native transaction. Call it where the
  * session opens, before the adoption issues any statement and before its
  * callback runs.
  */
 export function admitAdoptedSession<Engine extends TransactionBackend>(
   session: TransactionSession<Engine>,
 ): TransactionSession<Engine> {
+  assertNativeTransactionLive(session.native);
   if (session.native.calls.unitDepth > 0) {
     throw new TransactionCallRefusedError("adopted-under-savepoint");
   }
@@ -755,13 +757,19 @@ export function admitAdoptedSession<Engine extends TransactionBackend>(
  * open on that transaction (`"savepoint-open"`), and while a root call other
  * than `entry`'s own is running on it through any of its bindings
  * (`"siblings-in-flight"`), whose statements would otherwise land inside the
- * savepoint. A unit the same root call already holds open nests. Pair with
- * {@link closeOperationUnit} in a `finally`. The pooled root has no session
+ * savepoint. A unit the same root call already holds open nests. Refused
+ * first with `TransactionDoomedError` on a doomed native transaction, whichever
+ * binding's call doomed it. Pair with {@link closeOperationUnit} in a
+ * `finally`. The pooled root has no session
  * and opens nothing.
  */
 export function openOperationUnit(entry: OperationEntry): void {
   if (!(OPERATION_SESSION in entry)) return;
-  const calls = entry[OPERATION_SESSION].native.calls;
+  const native = entry[OPERATION_SESSION].native;
+  // An operation admitted before its transaction was doomed opens no unit on
+  // it after: refused before the unit's savepoint statement.
+  assertNativeTransactionLive(native);
+  const calls = native.calls;
   const root = entry[OPERATION_ROOT];
   const refusal =
     callRefusal(calls, root) ??

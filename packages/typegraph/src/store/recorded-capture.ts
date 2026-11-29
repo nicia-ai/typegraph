@@ -850,6 +850,9 @@ export async function runRecordedTransactionSavepoint<T>(
   fn: () => Promise<SavepointDecision<T>>,
 ): Promise<T> {
   const native = operationEntrySession(entry)?.native;
+  // The unit's admission (`openOperationUnit`) refuses a doomed transaction
+  // too; checked here first so a doom outranks the recorded binding's own
+  // refusal of a sealed capture session, which the doom may have caused.
   if (native !== undefined) assertNativeTransactionLive(native);
   const binding = recordedSessionBinding(entry);
   binding?.assertOpen();
@@ -858,8 +861,9 @@ export async function runRecordedTransactionSavepoint<T>(
     control,
     statementExecution,
   );
-  // Refused before the savepoint statement: beside another root call still
-  // running on the session, or inside another root call's unit.
+  // Refused before the savepoint statement: on a doomed native transaction,
+  // beside another root call still running on the session, or inside another
+  // root call's unit.
   openOperationUnit(entry);
   try {
     return await withSavepointState(native, async (restoreState) => {

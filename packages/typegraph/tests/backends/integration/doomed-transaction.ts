@@ -504,6 +504,86 @@ export function registerDoomedTransactionIntegrationTests(
       );
     });
 
+    // The doom is the native transaction's, so it reaches every binding of
+    // it, not only the contexts of the Store whose unit failed: another
+    // Store's context adopted before the doom, an operation that context
+    // entered before it (the unit it then tries to open), and an adoption of
+    // the transaction made after it.
+    it("refuses a second binding's calls and units, and a second adoption, on the doomed transaction before any statement", async () => {
+      await withFixture(
+        context,
+        async ({ connection, root, doom, runUnit, observe }) => {
+          const [store] = await createAdapterStoreWithSchema(doomGraph, root);
+          const [other] = await createAdapterStoreWithSchema(doomGraph, root);
+          const outcome = root.transactionWithNative(
+            async (_target, native) => {
+              const otherContext = other.withTransaction(native);
+              const otherOperation = enterTransactionOperation(otherContext);
+              const failure = await doom(
+                enterTransactionOperation(store.withTransaction(native)),
+              );
+              connection.reset();
+              let callbackRan = false;
+              const refusals = {
+                failure:
+                  failure instanceof SavepointRecoveryFailure ?
+                    "SavepointRecoveryFailure"
+                  : String(failure),
+                otherWrite: await refusalOf(failure, () =>
+                  otherContext.nodes.DoomNote.create({ body: "after" }),
+                ),
+                otherRead: await refusalOf(failure, () =>
+                  otherContext.nodes.DoomNote.find(),
+                ),
+                otherBulkHardDelete: await refusalOf(failure, () =>
+                  otherContext.nodes.DoomNote.bulkHardDelete([
+                    asNodeId("captured-before"),
+                  ]),
+                ),
+                otherUnitOfEnteredOperation: await refusalOf(failure, () =>
+                  runUnit(otherOperation),
+                ),
+                otherAdoption: refusalOfAdoption(failure, () =>
+                  other.withTransaction(native),
+                ),
+                otherRecordedAdoption: await refusalOf(failure, () =>
+                  other.withRecordedTransaction(native, async () => {
+                    callbackRan = true;
+                    await Promise.resolve();
+                  }),
+                ),
+                callbackRan,
+                statements: connection
+                  .statements()
+                  .map((statement) => statement.text)
+                  .filter((text) => !DRIVER_CONSTRUCTION_PROBE.test(text)),
+              };
+              throw Object.assign(new CallerRollback("roll back"), {
+                refusals,
+              });
+            },
+          );
+          const rolledBack = await outcome.then(
+            () => "committed",
+            (error: unknown) => error,
+          );
+          expect(rolledBack).toBeInstanceOf(CallerRollback);
+          expect(Reflect.get(requireDefined(rolledBack), "refusals")).toEqual({
+            failure: "SavepointRecoveryFailure",
+            otherWrite: REFUSED,
+            otherRead: REFUSED,
+            otherBulkHardDelete: REFUSED,
+            otherUnitOfEnteredOperation: REFUSED,
+            otherAdoption: REFUSED,
+            otherRecordedAdoption: REFUSED,
+            callbackRan: false,
+            statements: [],
+          });
+          expect(await observe()).toEqual({ live: [], recorded: 0 });
+        },
+      );
+    });
+
     it.each(["transaction", "transactionWithReceipt"] as const)(
       "rolls back store.%s() even when the callback catches the failure and returns, and rejects with the doomed error",
       async (entry) => {
