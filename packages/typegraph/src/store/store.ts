@@ -7976,13 +7976,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             attemptedAt,
           }),
         );
-      // Independent rows on independent primary keys — issue in parallel.
-      // For typical cascades (one kind + a few edges) this drops the
-      // schema-commit budget by 30-100ms on Postgres.
-      await Promise.all([
-        ...plan.removedNodeKinds.map((name) => queue(name, "node")),
-        ...plan.removedEdgeKinds.map((name) => queue(name, "edge")),
-      ]);
+      // One marker per removed kind, recorded one after another: on a
+      // backend built over a caller's transaction every member is a call of
+      // that transaction until it settles, and a second member started
+      // beside it is refused (`root-savepoint-units.ts`).
+      for (const name of plan.removedNodeKinds) await queue(name, "node");
+      for (const name of plan.removedEdgeKinds) await queue(name, "edge");
     }
 
     const evolved = this.#cloneWithGraph(

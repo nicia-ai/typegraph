@@ -424,19 +424,20 @@ async function reconcilePendingRemovals(
 
   if (reconciliations.length > 0) {
     const attemptedAt = nowIso();
-    await Promise.all(
-      reconciliations.map((entry) =>
-        recordKindRemoval(
-          buildPendingKindRemoval({
-            graphId,
-            kindName: entry.kindName,
-            entity: entry.entity,
-            schemaVersion: entry.schemaVersion,
-            attemptedAt,
-          }),
-        ),
-      ),
-    );
+    // One after another: on a backend built over a caller's transaction a
+    // second member started beside a running one is refused
+    // (`root-savepoint-units.ts`).
+    for (const entry of reconciliations) {
+      await recordKindRemoval(
+        buildPendingKindRemoval({
+          graphId,
+          kindName: entry.kindName,
+          entity: entry.entity,
+          schemaVersion: entry.schemaVersion,
+          attemptedAt,
+        }),
+      );
+    }
   }
 
   // Persist the new high-water mark so the next call walks only
