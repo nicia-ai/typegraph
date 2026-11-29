@@ -1532,7 +1532,7 @@ export function registerTransactionRootAdmissionTests(
         { history: true },
         { revisionTracking: true },
       ] as const) {
-        it(`reads the lineage revision of a new Store (${Object.keys(options).join()}) over the caller's transaction`, async () => {
+        it(`reads the lineage revision of a new Store (${Object.keys(options).join(", ")}) over the caller's transaction`, async () => {
           const lane = await openLane();
           try {
             await createAdapterStoreWithSchema(lane.graph, lane.root, options);
