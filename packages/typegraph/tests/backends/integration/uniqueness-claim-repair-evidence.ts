@@ -28,6 +28,7 @@ import {
   defineNode,
   type GraphBackend,
   type NodeId,
+  subClassOf,
 } from "../../../src";
 import { claimKeyIsRepresentationStable } from "../../../src/constraints/claim-key";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
@@ -99,6 +100,40 @@ function buildGraph(id: string) {
       UceDefault: { type: UceDefault, unique: uniqueOn("UceDefault_v", "v") },
     },
     edges: {},
+  });
+}
+
+const UceBase = defineNode("UceBase", {
+  schema: z.object({ at: z.date() }),
+});
+const UceSub = defineNode("UceSub", {
+  schema: z.object({ at: z.date() }),
+});
+const SCOPED_CONSTRAINT = "Uce_at";
+
+/**
+ * One constraint name at two scopes over a hierarchy: `UceBase` probes itself
+ * and `UceSub`, while `UceSub` probes only itself.
+ */
+function buildScopedGraph(id: string) {
+  return defineGraph({
+    id,
+    nodes: {
+      UceBase: {
+        type: UceBase,
+        unique: [
+          {
+            name: SCOPED_CONSTRAINT,
+            fields: ["at"],
+            scope: "kindWithSubClasses",
+            collation: "binary",
+          },
+        ],
+      },
+      UceSub: { type: UceSub, unique: uniqueOn(SCOPED_CONSTRAINT, "at") },
+    },
+    edges: {},
+    ontology: [subClassOf(UceSub, UceBase)],
   });
 }
 
@@ -571,6 +606,11 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
 
       const report = await store.verifyConstraintFences();
       const repair = await store.repairUniquenessClaims({ dryRun: false });
+      const claimsAfterRepair = await claimRows(
+        store.backend,
+        store.graphId,
+        CODE_CONSTRAINT,
+      );
       const result = await store.nodes.UceCode.getOrCreateByConstraint(
         CODE_CONSTRAINT,
         { code: "x" },
@@ -578,7 +618,7 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       expect({
         report,
         repaired: repair.repaired,
-        claimsAfterRepair: before,
+        claimsAfterRepair,
         action: result.action,
         resurrectedFirst: result.node.id === first.id,
       }).toEqual({
@@ -587,6 +627,98 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         claimsAfterRepair: before,
         action: "created",
         resurrectedFirst: false,
+      });
+    });
+
+    it("does not count an older-form claim of another date as evidence of whom get-or-create resurrects", async () => {
+      const store = await context.createStore(buildGraph(nextGraphId()));
+      const graphId = store.graphId;
+      const OLD = "2020-01-01T00:00:00.000Z";
+      // The tombstone stores AT; its only claim holds another date, OLD, in
+      // the older (unquoted) form. The two renderings of AT differ, so the
+      // evidence check is what decides.
+      await store.nodes.UceDate.create(
+        { name: "tombstone", at: new Date(AT) },
+        { id: "tombstone" },
+      );
+      await store.nodes.UceDate.delete("tombstone" as NodeId<typeof UceDate>);
+      await writeOldFormClaim(store.backend, {
+        graphId,
+        kind: "UceDate",
+        nodeId: "tombstone",
+        constraintName: DATE_CONSTRAINT,
+        key: OLD,
+        released: true,
+      });
+      const before = await claimRows(store.backend, graphId, DATE_CONSTRAINT);
+
+      const report = await store.verifyConstraintFences();
+      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      const claimsAfterRepair = await claimRows(
+        store.backend,
+        graphId,
+        DATE_CONSTRAINT,
+      );
+      const result = await store.nodes.UceDate.getOrCreateByConstraint(
+        DATE_CONSTRAINT,
+        { name: "again", at: new Date(AT) },
+      );
+      expect({
+        report,
+        repaired: repair.repaired,
+        claimsAfterRepair,
+        action: result.action,
+      }).toEqual({
+        report: [],
+        repaired: [],
+        claimsAfterRepair: before,
+        action: "created",
+      });
+    });
+
+    it("does not give a tombstone a claim that another kind's wider lookup would read instead of the claim answering it", async () => {
+      const store = await context.createStore(buildScopedGraph(nextGraphId()));
+      const graphId = store.graphId;
+      // A base tombstone the base lookup resurrects today, by its own claim.
+      await store.nodes.UceBase.create({ at: new Date(AT) }, { id: "b-base" });
+      await store.nodes.UceBase.delete("b-base" as NodeId<typeof UceBase>);
+      // A subclass tombstone of the same date whose released claim holds it
+      // only in the older form.
+      await store.nodes.UceSub.create({ at: new Date(AT) }, { id: "a-sub" });
+      await store.nodes.UceSub.delete("a-sub" as NodeId<typeof UceSub>);
+      await writeOldFormClaim(store.backend, {
+        graphId,
+        kind: "UceSub",
+        nodeId: "a-sub",
+        constraintName: SCOPED_CONSTRAINT,
+        key: RAW_DATE_KEY,
+        released: true,
+      });
+      const before = await claimRows(store.backend, graphId, SCOPED_CONSTRAINT);
+
+      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      const claimsAfterRepair = await claimRows(
+        store.backend,
+        graphId,
+        SCOPED_CONSTRAINT,
+      );
+      const result = await store.nodes.UceBase.getOrCreateByConstraint(
+        SCOPED_CONSTRAINT,
+        { at: new Date(AT) },
+      );
+      expect({
+        repaired: repair.repaired,
+        blocked: repair.blocked.map((entry) => [
+          entry.owner.nodeId,
+          entry.reason,
+        ]),
+        claimsAfterRepair,
+        resurrected: [result.action, result.node.id],
+      }).toEqual({
+        repaired: [],
+        blocked: [["a-sub", "unproven"]],
+        claimsAfterRepair: before,
+        resurrected: ["resurrected", "b-base"],
       });
     });
 

@@ -7523,7 +7523,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       this.#baseBackend,
       async (target) => {
         const active = await target.getActiveSchema(this.graphId);
-        return applyUniquenessClaimRepair(
+        const result = await applyUniquenessClaimRepair(
           {
             graph,
             registry,
@@ -7534,6 +7534,19 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           },
           active?.version,
         );
+        // With no persisted schema there is no schema fence to hold: read
+        // again after writing, so a first schema committed meanwhile rolls
+        // the run back rather than leaving claims of another declaration.
+        if (declaration.status === "unpersisted") {
+          const committed = await target.getActiveSchema(this.graphId);
+          if (committed !== undefined) {
+            assertUniquenessClaimDeclaration(this.graphId, {
+              status: "mismatch",
+              schemaVersion: committed.version,
+            });
+          }
+        }
+        return result;
       },
       "nodeUniquenessClaim",
     );

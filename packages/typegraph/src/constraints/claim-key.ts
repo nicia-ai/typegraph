@@ -457,12 +457,17 @@ function keyLeaves(schema: z.ZodType): readonly KeyLeaf[] | undefined {
     }
     case "array": {
       // Inside an array a value keys as JSON text, where a `Date` and its
-      // stored ISO text render identically.
+      // stored ISO text render identically. An `.overwrite()` on the array
+      // stops the key walk at it, so its elements key as given.
+      if (hasOverwriteCheck(schema)) return undefined;
       return def.element !== undefined && keyLeaves(def.element) !== undefined ?
           ["array"]
         : undefined;
     }
     case "union": {
+      // An `.overwrite()` on the union stops the key walk at it, so stored
+      // ISO text is never read back as a date there.
+      if (hasOverwriteCheck(schema)) return undefined;
       const branches = (def.options ?? []).map((option) => keyLeaves(option));
       return branches.every((leaves) => leaves !== undefined) ?
           branches.flat()

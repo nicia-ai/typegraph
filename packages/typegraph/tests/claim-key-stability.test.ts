@@ -80,6 +80,10 @@ describe("claimKeyIsRepresentationStable", () => {
         z.union([z.null().optional(), z.number()]),
       ]),
     ],
+    [
+      "a date union with an overwrite",
+      z.union([z.date(), z.number()]).overwrite((value) => value),
+    ],
     ["a lazy date", z.lazy(() => z.date())],
     ["a lazy recursive array", NestedStrings],
     ["a piped date", z.string().pipe(z.coerce.date())],

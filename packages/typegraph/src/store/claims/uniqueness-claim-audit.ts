@@ -501,7 +501,7 @@ type AuditReads = Readonly<{
   /** Each read holder's kind and stored props, by owner key. */
   holders: ReadonlyMap<
     string,
-    Readonly<{ kind: string; props: Record<string, unknown> }>
+    Readonly<{ kind: string; props: Record<string, unknown> | undefined }>
   >;
   items: readonly HolderItem[];
 }>;
@@ -521,7 +521,7 @@ async function readAudit(
   );
   const holders = new Map<
     string,
-    Readonly<{ kind: string; props: Record<string, unknown> }>
+    Readonly<{ kind: string; props: Record<string, unknown> | undefined }>
   >();
   const items: HolderItem[] = [];
   for (const [kind, constraints] of judgedByKind) {
@@ -535,7 +535,16 @@ async function readAudit(
         const owner: ClaimOwner = { concreteKind: kind, nodeId: row.id };
         const ownerKey = claimOwnerKey(owner);
         const props = rowPropsToObject(row.props);
-        holders.set(ownerKey, { kind, props });
+        const owned = claimsByOwner.get(ownerKey) ?? [];
+        // A row's props are kept only where a released claim may be judged
+        // against them (a soft-deleted holder, or one holding a released
+        // claim); every other holder keeps its identity alone.
+        const judgedAgainst =
+          row.deleted_at !== undefined || owned.some((claim) => claim.released);
+        holders.set(ownerKey, {
+          kind,
+          props: judgedAgainst ? props : undefined,
+        });
         const derivedKeys = new Map(
           nodeClaimEntries(
             ctx.registry,
@@ -548,7 +557,6 @@ async function readAudit(
             .filter((entry) => isUniquenessClaimEntry(entry))
             .map((entry) => [entry.constraintName, entry.key] as const),
         );
-        const owned = claimsByOwner.get(ownerKey) ?? [];
         for (const constraint of constraints) {
           const probeAxes = uniquenessProbeKinds(
             kind,
@@ -590,7 +598,12 @@ function releasedRowAnswers(
 ): boolean | undefined {
   const holder = reads.holders.get(claimOwnerKey(claim.owner));
   if (holder !== undefined) {
-    return releasedClaimNamesHolder(ctx.graph, ctx.registry, claim, holder);
+    return holder.props === undefined ?
+        undefined
+      : releasedClaimNamesHolder(ctx.graph, ctx.registry, claim, {
+          kind: holder.kind,
+          props: holder.props,
+        });
   }
   // A judged kind's rows are all read: an unread owner is gone.
   if (judgedByKind.has(claim.owner.concreteKind)) return false;
@@ -600,6 +613,30 @@ function releasedRowAnswers(
       (constraint) => constraint.name === claim.constraintName,
     );
   return declares ? undefined : false;
+}
+
+/**
+ * Every axis a get-or-create lookup reads when it probes `axis` for
+ * `constraintName`: the probe set of each kind declaring the constraint whose
+ * probe set includes `axis`. A claim written at `axis` is a candidate for
+ * all of those lookups, so whether one already answers must be asked on all
+ * of their axes, not only on the writing kind's own.
+ */
+function lookupAxesReaching(
+  ctx: UniquenessClaimAuditContext,
+  constraintName: string,
+  axis: string,
+): readonly string[] {
+  const axes = new Set<string>([axis]);
+  for (const [kind, registration] of Object.entries(ctx.graph.nodes)) {
+    for (const constraint of registration.unique ?? []) {
+      if (constraint.name !== constraintName) continue;
+      const probes = uniquenessProbeKinds(kind, constraint.scope, ctx.registry);
+      if (!probes.includes(axis)) continue;
+      for (const probe of probes) axes.add(probe);
+    }
+  }
+  return [...axes].toSorted((left, right) => compareStrings(left, right));
 }
 
 /**
@@ -802,22 +839,32 @@ export async function planUniquenessClaimRepair(
       (claim) => claim.key === legacyKey && item.probeAxes.includes(claim.axis),
     );
     if (!evidence) continue;
-    const rows = item.probeAxes.map((probeAxis) =>
-      claimRowIdentity(probeAxis, item.constraintName, derivedKey),
-    );
-    // A live claim answers the lookup first, whoever holds it.
-    if (rows.some((row) => takenLiveRows.has(row) || liveAfterReleases(row))) {
-      continue;
-    }
-    const answers = new Set(
-      rows.flatMap((row) => {
-        const claim = reads.claimsByRow.get(row);
-        return claim === undefined ?
-            []
-          : [releasedRowAnswers(ctx, reads, judgedByKind, claim)];
-      }),
-    );
+    const rowAt = (probeAxis: string): string =>
+      claimRowIdentity(probeAxis, item.constraintName, derivedKey);
+    const isLive = (row: string): boolean =>
+      takenLiveRows.has(row) || liveAfterReleases(row) !== undefined;
+    const answersAt = (row: string): readonly (boolean | undefined)[] => {
+      const claim = reads.claimsByRow.get(row);
+      return claim === undefined ?
+          []
+        : [releasedRowAnswers(ctx, reads, judgedByKind, claim)];
+    };
+    // The holder's own lookup: a live claim answers it first, whoever holds
+    // it, and a released claim that names its holder answers it already.
+    const ownRows = item.probeAxes.map((probeAxis) => rowAt(probeAxis));
+    if (ownRows.some((row) => isLive(row))) continue;
+    const answers = new Set(ownRows.flatMap((row) => answersAt(row)));
     if (answers.has(true)) continue;
+    // Every other lookup that probes the axis the claim would sit at (another
+    // kind declaring the constraint at a wider scope) would read the new claim
+    // too. Where one of them is already answered, or may be, the claim would
+    // change whom it resurrects.
+    const otherRows = lookupAxesReaching(ctx, item.constraintName, item.axis)
+      .filter((probeAxis) => !item.probeAxes.includes(probeAxis))
+      .map((probeAxis) => rowAt(probeAxis));
+    const otherLookupAnswered = otherRows.some(
+      (row) => isLive(row) || answersAt(row).some((answer) => answer !== false),
+    );
     const position = {
       axis: item.axis,
       constraintName: item.constraintName,
@@ -831,7 +878,7 @@ export async function planUniquenessClaimRepair(
     };
     if (blockedGroups.has(item.group)) {
       blocked(finding, "duplicate");
-    } else if (answers.has(undefined)) {
+    } else if (answers.has(undefined) || otherLookupAnswered) {
       blocked(finding, "unproven");
     } else {
       owed.push({ item, finding });
