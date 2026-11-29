@@ -65,7 +65,6 @@ import type { StoreOptions, WorkingCopyOptions } from "../../store/types";
 import { sha256Hex } from "../../utils/hash";
 import { err, ok, type Result } from "../../utils/result";
 import { deriveBackend } from "../derive-backend";
-import type { TransactionLocalSettingScope } from "../transaction-local-settings";
 import type { VectorIndexType, VectorMetric } from "../types";
 import type {
   GraphBackend,
@@ -358,14 +357,15 @@ export type PostgresWorkingCopyOptions<G extends GraphDef> = Readonly<{
   /**
    * Bounds every lock wait of the ledger statements a manager call issues on
    * `control`: preparing the ledger, the inventory read, seal, reopen's row
-   * read, an allocation's claim, and destroy or abort, including the wait
+   * read, and destroy or abort, including the wait
    * behind an in-flight `operate` or `markDelivered` on the same allocation.
    * It holds whatever `lock_timeout` `control`'s session carries, 0 (wait
    * forever) included, and a `control` built over a caller's transaction gets
    * its own value back when the call returns. A statement that outwaits it
    * fails with the database's lock timeout, having committed nothing; retry
    * it once the holder settles. The ledger read of a `durable.operations`
-   * member is not bounded by it. Defaults to 5000 ms.
+   * member and an allocation's claim are not bounded by it. Defaults to
+   * 5000 ms.
    */
   cleanupLockTimeoutMs?: number;
   /**
@@ -1675,24 +1675,23 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
    * `run` issues waits at most that long for a lock, and ends the bound with
    * the unit (see {@link withUnitSettings}): on a caller's transaction the
    * caller's own `lock_timeout` is back when this returns, whether `run`
-   * succeeded or failed. Every `control` statement that reads, claims, seals
-   * or removes a ledger row, and every ledger DDL, runs inside it, except the
-   * `durable.operations` members' row read (see {@link readSealedRow}); a
-   * ledger statement issued on `control` outside it waits under whatever
-   * `lock_timeout` the caller's transaction carries, by default forever.
+   * succeeded or failed. Every `control` statement that reads, seals or
+   * removes a ledger row, and every ledger DDL, runs inside it. Two do not:
+   * the `durable.operations` members' row read (see {@link readSealedRow})
+   * and the allocation claim in {@link provisionAllocation}, whose unit fixes
+   * only the search path. A ledger statement issued on `control` outside it
+   * waits under whatever `lock_timeout` the caller's transaction carries, by
+   * default forever.
    */
   function withLedgerBound<T>(
-    run: (
-      transaction: TransactionBackend,
-      settings: TransactionLocalSettingScope,
-    ) => Promise<T>,
+    run: (transaction: TransactionBackend) => Promise<T>,
     transactionOptions?: TransactionOptions,
   ): Promise<T> {
     return control.transaction(
       (transaction) =>
         withUnitSettings(transaction, async (settings) => {
           await settings.set(cleanupLockTimeout(cleanupLockTimeoutMs));
-          return run(transaction, settings);
+          return run(transaction);
         }),
       transactionOptions,
     );
@@ -1917,9 +1916,8 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
     const ledger = ledgerIn(schema);
     await prepareLedger(ledger, "create");
     const ownershipToken = globalThis.crypto.randomUUID();
-    // The claim is a ledger statement, so the unit carries the cleanup bound,
-    // which then also bounds the provisioning DDL that follows it.
-    const controlRole = await withLedgerBound(async (transaction, settings) => {
+    const controlRole = await control.transaction((transaction) =>
+      withUnitSettings(transaction, async (settings) => {
         await settings.set(allocationSearchPath(schema));
         // The unique ledger prefix is the ownership claim for both bundled
         // tables and vector sidecars. Hold it through all provisioning DDL.
@@ -1979,7 +1977,8 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
           sql.raw(generatePostgresBaseSchemaMarkerSQL(targetTables)),
         );
         return claim.role;
-      });
+      }),
+    );
     allocatedSchemas.add(schema);
     return { ownershipToken, controlRole, ledger };
   }
