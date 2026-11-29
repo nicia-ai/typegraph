@@ -82,6 +82,7 @@ import type {
 } from "../backend/types";
 import { TransactionCallRefusedError } from "../errors";
 import {
+  type NativeTransactionCalls,
   type NativeTransactionState,
   resolveNativeTransactionState,
 } from "./native-transaction-state";
@@ -706,7 +707,7 @@ function callRefusal(
   session: TransactionSession,
   root: Operation | undefined,
 ): TransactionCallRefusedError | undefined {
-  const calls = session.native.calls;
+  const calls: NativeTransactionCalls = session.native.calls;
   return calls.unitDepth > 0 && root !== calls.unitRoot ?
       new TransactionCallRefusedError("savepoint-open")
     : boundHandleRefusal(session.native, session.boundHandle);
