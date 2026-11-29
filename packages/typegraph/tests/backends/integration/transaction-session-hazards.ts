@@ -2703,6 +2703,90 @@ export function registerTransactionSessionHazardTests(
       }
     });
 
+    // A Store over the caller's transaction handle runs `store.transaction()`
+    // in an engine savepoint, which the engine records as a savepoint of the
+    // caller's native transaction: its sessions share the state an adoption
+    // of the same handle resolves. The calls its callback makes are counted
+    // there, but the statements the transaction sends itself once its
+    // callback has returned (the capture flush and the recorded instants) go
+    // through its own operation, which nothing counts: a unit another
+    // binding opens at one of them is not refused, and its rollback would
+    // take the flushed history with it after `transaction()` returned its
+    // receipt. Main checks no binding against another at all.
+    // Pinned as a known defect (draft: s5-fix-defect-store-transaction-own-statements).
+    describe.runIf(POSTGRES_DRIVERS.includes(context.driver))(
+      "store.transaction() on a Store over the caller's transaction handle",
+      () => {
+        it("counts the statements it sends after its callback as a call, so no other binding's unit opens beside them", async () => {
+          const graph = buildGraph();
+          const root = context.getBackend();
+          const [plain] = await createAdapterStoreWithSchema(graph, root);
+          let afterCallback = false;
+          let sample: (() => void) | undefined;
+          const observed = await root.transactionWithNative(
+            async (_target, native) => {
+              const [plainOperation] = savepointUnitEntry(
+                plain.withTransaction(native),
+              );
+              const samples: boolean[] = [];
+              const gated = gatedBackend(
+                createPostgresBackend(native as never),
+                {
+                  after: afterEveryMember(() => {
+                    sample?.();
+                  }),
+                },
+              );
+              const [inner] = await createAdapterStoreWithSchema(
+                graph,
+                gated.backend as AdapterBackend<unknown>,
+                { history: true },
+              );
+              sample = () => {
+                if (afterCallback) samples.push(unitMayOpen(plainOperation));
+              };
+              const { receipt } = await inner.transactionWithReceipt(
+                async (tx) => {
+                  await tx.nodes.HzItem.create(
+                    { label: "hz-inner" },
+                    { id: "hz-inner" },
+                  );
+                  afterCallback = true;
+                },
+              );
+              sample = undefined;
+              return {
+                receiptTotal: receipt.writes.total,
+                sampled: samples.length > 0,
+                mayOpenBesideItsStatements: samples.includes(true),
+              };
+            },
+          );
+          expectOnLane(
+            context,
+            observed,
+            {
+              receiptTotal: 1,
+              sampled: true,
+              mayOpenBesideItsStatements: false,
+            },
+            [
+              {
+                label:
+                  "store.transaction()'s own statements on a Store over the caller's handle are not a call",
+                on: ON_POSTGRES_DRIVERS,
+                today: {
+                  receiptTotal: 1,
+                  sampled: true,
+                  mayOpenBesideItsStatements: true,
+                },
+              },
+            ],
+          );
+        });
+      },
+    );
+
     // Two adoptions of one caller transaction, the shape a provenance verb
     // run through a second adoption of a caller-begun handle takes: the first
     // adoption's bulk hard delete holds its savepoint unit open, parked after

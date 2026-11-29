@@ -3701,7 +3701,7 @@ const TRANSACTION_CALL_REFUSAL_MESSAGES = {
   "siblings-in-flight":
     "A savepoint unit was about to open while other calls are still running on the same transaction. The call was refused before its savepoint.",
   "adopted-under-savepoint":
-    "A transaction was adopted while another call's savepoint unit is open on it. The adoption was refused before its callback ran and before it issued any statement.",
+    "A transaction was adopted while another call's savepoint unit is open on it. The adoption was refused before its callback ran; TypeGraph issued no statement for it beyond the adapter's read-only bind probe.",
 } as const satisfies Record<TransactionCallRefusalReason, string>;
 
 /** Details of a {@link TransactionCallRefusedError}. */

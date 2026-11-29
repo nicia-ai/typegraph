@@ -2416,10 +2416,13 @@ savepoint rolled back. TypeGraph refuses the overlap instead, with
 - an adoption of the transaction (`withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction`)
   started while another call's unit is open on it is refused before its callback runs
   (`details.reason: "adopted-under-savepoint"`). Everything the adoption wrote, its recorded history and
-  the receipt it returned would otherwise be lost to the unit's rollback. What the adoption sends outside its
-  callback (the isolation check, schema lock and capture flush, and the evolved schema fence, preflight and
-  commit) is a call of its own: a unit cannot open while it runs, and a flush that would start inside
-  another call's unit is refused, which rejects the adoption.
+  the receipt it returned would otherwise be lost to the unit's rollback. TypeGraph issues no statement for
+  a refused adoption; on better-sqlite3 the adapter's bind has read the connection's compile options, one
+  read-only probe. What the adoption sends outside its callback (the isolation check, schema lock and
+  capture flush, and the evolved schema fence, baseline check, preflight and commit) is a call of its own,
+  admitted once before its first statement and running until its callback starts: a unit cannot open
+  while it runs, so nothing before the callback refuses it, and a flush that would start inside another
+  call's unit is refused, which rejects the adoption.
 
 A read is a call like any other, and the rule has no exemption for it. Every member a transaction
 context offers is a call: collection reads (`getById`, `find`, `count`, …), query terminals
