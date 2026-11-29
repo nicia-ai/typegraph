@@ -112,6 +112,20 @@ const COERCED = fc.oneof(
     .map((serialized) => ({ ignored: "raw", toJSON: () => serialized })),
 );
 
+const UNION_LITERAL = "2024-01-02T03:04:05.678Z";
+
+function reorderingUnion(): z.ZodType {
+  return z.union([
+    z
+      .object({ b: z.string(), d: z.date() })
+      .optional()
+      .overwrite((value) =>
+        value === undefined ? value : { d: value.d, b: value.b },
+      ),
+    z.object({ d: z.literal(UNION_LITERAL), b: z.string() }),
+  ]);
+}
+
 const LEAVES: readonly Generated[] = [
   { label: "date", schema: z.date(), input: PORTABLE_DATE },
   {
@@ -171,6 +185,15 @@ const LEAVES: readonly Generated[] = [
       fc.string().map((text) => new String(text)),
       COERCED,
     ),
+  },
+  {
+    // Branches chosen by whether `d` holds a `Date`: a nested `Date` keyed as
+    // its text would admit the literal branch and key the overwrite's order.
+    label: "union(object(date).optional.overwrite, object(literal))",
+    schema: reorderingUnion(),
+    input: fc
+      .oneof(PORTABLE_DATE, fc.constant(new Date(UNION_LITERAL)))
+      .map((date) => ({ d: date, b: "x" })),
   },
   {
     label: "unknown",

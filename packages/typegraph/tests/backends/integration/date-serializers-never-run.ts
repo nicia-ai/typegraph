@@ -970,5 +970,30 @@ export function registerDateSerializerIntegrationTests(
       const read = await store.nodes.SerializedDateDoc.getById(created.id);
       expect(read?.extra).toEqual({ serialized: "by the caller" });
     });
+
+    it("an unstorable Date inside an object with its own toJSON is refused, as on main", async () => {
+      // Main's storability check walked every object's own properties, so a
+      // year-0000 `Date` an object's `toJSON` serialises was refused before
+      // any statement. Stored, its text fails PostgreSQL's timestamp cast.
+      const store = await context.createStore(
+        buildGraph("date_serializer_tojson_unstorable"),
+      );
+      const extra = {
+        at: new Date("0000-01-01T00:00:00.000Z"),
+        toJSON(): unknown {
+          return { at: this.at };
+        },
+      };
+      const written = await outcome(() =>
+        store.nodes.SerializedDateDoc.create(
+          { title: "year zero", at: PUBLISHED, extra },
+          { id: "year-zero" },
+        ),
+      );
+      expect({
+        written,
+        row: await store.nodes.SerializedDateDoc.getById(asNodeId("year-zero")),
+      }).toEqual({ written: "ValidationError", row: undefined });
+    });
   });
 }

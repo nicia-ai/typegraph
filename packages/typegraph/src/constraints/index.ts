@@ -42,7 +42,10 @@ import { type KindRegistry } from "../registry/kind-registry";
 import { compareCodePoints } from "../utils/compare";
 import { hasOwnKey, readOwnProperty } from "../utils/object";
 import { isPresent } from "../utils/presence";
-import { heldAnObjectValue } from "../utils/stored-rendering";
+import {
+  heldAnObjectValue,
+  withRenderedDatesRevived,
+} from "../utils/stored-rendering";
 import { claimKeyValue, uniqueKeyValueText } from "./claim-key";
 
 // ============================================================
@@ -158,7 +161,10 @@ export function uniqueFieldsKey(
         value:
           fieldSchema === undefined || value === undefined ?
             value
-          : claimKeyValue(fieldSchema, value),
+          : claimKeyValue(
+              fieldSchema,
+              withRenderedDatesRevived(props, field, value),
+            ),
         heldAnObject: heldAnObjectValue(props, field),
       };
     }),

@@ -53,9 +53,10 @@
  * An object that is not a `Date` (an array included) and carries a callable
  * `toJSON` is the
  * caller's serialisation, as `JSON.stringify` defines it: it is returned
- * untouched and nothing inside it is walked, so it is stored as whatever its
- * `toJSON` returns at each serialisation, and a `Date` inside it is not
- * reached.
+ * untouched, so it is stored as whatever its `toJSON` returns at each
+ * serialisation, and a `Date` inside it is not rendered. Its own properties
+ * are still walked for a `Date` no backend can store, which is refused as
+ * anywhere else, as the storability check has always walked them.
  */
 import { canonicalDateOperandText, dateTimeValue, timeValueText } from "./date";
 import { isPlainObject } from "./object";
@@ -155,6 +156,14 @@ interface RenderState {
  */
 const OBJECT_VALUED_PROPERTIES = new WeakMap<object, ReadonlySet<string>>();
 
+/**
+ * Per stored rendering of a props object, every position below a top-level
+ * property at which it rendered a `Date` as text. Keyed by the rendering
+ * itself, as {@link OBJECT_VALUED_PROPERTIES} is; see
+ * {@link withRenderedDatesRevived}.
+ */
+const NESTED_DATE_POSITIONS = new WeakMap<object, readonly DatePosition[]>();
+
 function renderDate(
   date: Date,
   position: Position,
@@ -247,6 +256,45 @@ function isBoxedPrimitive(value: object): boolean {
   });
 }
 
+/**
+ * Records, in `state`, the first `Date` no backend can store held anywhere in
+ * the own enumerable properties (or elements) of `value`, an object with its
+ * own serialisation that the rendering returns untouched. Nothing is
+ * rendered: the walk only takes the storability decision every write made
+ * for those positions before the rendering existed, from the same read of
+ * each `Date`'s instant ({@link renderDate}'s).
+ */
+function findUnstorableWithin(
+  value: object,
+  position: Position,
+  state: RenderState,
+): void {
+  const elements: readonly (readonly [string | number, unknown])[] =
+    Array.isArray(value) ?
+      (value as readonly unknown[]).map((element, index) => [index, element])
+    : Object.entries(value);
+  for (const [key, element] of elements) {
+    if (state.unstorableDate !== undefined) return;
+    if (typeof element !== "object" || element === null) continue;
+    const at: Position = { parent: position, key };
+    if (element instanceof Date) {
+      if (!isStorableTime(dateTimeValue(element))) {
+        state.unstorableDate = { path: datePosition(at).path, value: element };
+      }
+      continue;
+    }
+    findUnstorableWithin(element, at, state);
+  }
+}
+
+/** Whether a `Date`'s time value is one every backend can store as a date. */
+function isStorableTime(time: number): boolean {
+  return (
+    Number.isFinite(time) &&
+    canonicalDateOperandText(timeValueText(time)) !== undefined
+  );
+}
+
 function renderValue(
   value: unknown,
   position: Position,
@@ -255,8 +303,13 @@ function renderValue(
   if (value instanceof Date) return renderDate(value, position, state);
   if (typeof value !== "object" || value === null) return value;
   // An array or object with its own `toJSON` is the caller's serialisation,
-  // as `JSON.stringify` reads it, whatever else it is.
-  if (hasOwnSerialisation(value)) return value;
+  // as `JSON.stringify` reads it, whatever else it is. Its own properties are
+  // still checked for a `Date` no backend can store, as the storability check
+  // has always walked them.
+  if (hasOwnSerialisation(value)) {
+    findUnstorableWithin(value, position, state);
+    return value;
+  }
   if (Array.isArray(value)) {
     // Copied, each element read once by index, for the reason
     // `renderObject` gives; no method of the array (an own or subclass
@@ -298,6 +351,12 @@ export function renderStoredValue(value: unknown): StoredRendering {
   ) {
     OBJECT_VALUED_PROPERTIES.set(rendered, state.objectValuedProperties);
   }
+  const nested = state.datePositions.filter(
+    (position) => position.segments.length > 1,
+  );
+  if (nested.length > 0 && typeof rendered === "object" && rendered !== null) {
+    NESTED_DATE_POSITIONS.set(rendered, nested);
+  }
   return {
     value: rendered,
     unstorableDate: state.unstorableDate,
@@ -325,6 +384,79 @@ export function heldAnObjectValue(
   property: string,
 ): boolean {
   return OBJECT_VALUED_PROPERTIES.get(props)?.has(property) === true;
+}
+
+/** `value` with a fresh `Date` of `text`'s instant at `segments` below it. */
+function withDateAt(
+  value: unknown,
+  segments: readonly (string | number)[],
+  text: string,
+): unknown {
+  const [head, ...rest] = segments;
+  if (head === undefined) return new Date(text);
+  if (Array.isArray(value)) {
+    const items = value as readonly unknown[];
+    return items.map((item, index) =>
+      index === head ? withDateAt(item, rest, text) : item,
+    );
+  }
+  if (typeof value !== "object" || value === null) return value;
+  const key = String(head);
+  return Object.defineProperty(
+    Object.assign(
+      Object.create(Object.getPrototypeOf(value) as object | null) as object,
+      value,
+    ),
+    key,
+    {
+      value: withDateAt((value as Record<string, unknown>)[key], rest, text),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    },
+  );
+}
+
+/**
+ * The value of `property` of `props`, a stored rendering of a props object
+ * ({@link renderStoredValue}), with a `Date` again at every position below it
+ * where the rendering replaced one by its ISO text: a fresh `Date` built from
+ * that text, so no caller code runs. `value` as given for any props object
+ * this module did not render (a row read back from storage).
+ *
+ * The uniqueness key owner walks it: the key walk reads a union's branches
+ * by the values it meets, so a nested `Date` read as its text could admit a
+ * branch the `Date` did not (a `z.literal()` of that text) and key the
+ * object in another field order than the one a create has always claimed.
+ */
+export function withRenderedDatesRevived(
+  props: Readonly<Record<string, unknown>>,
+  property: string,
+  value: unknown,
+): unknown {
+  const positions = NESTED_DATE_POSITIONS.get(props);
+  if (positions === undefined) return value;
+  let revived = value;
+  for (const position of positions) {
+    const [root, ...below] = position.segments;
+    if (root !== property) continue;
+    const text = readAt(revived, below);
+    if (typeof text === "string") revived = withDateAt(revived, below, text);
+  }
+  return revived;
+}
+
+/** The value at `segments` below `value`, or `undefined`. */
+function readAt(
+  value: unknown,
+  segments: readonly (string | number)[],
+): unknown {
+  let current = value;
+  for (const segment of segments) {
+    if (typeof current !== "object" || current === null) return undefined;
+    current = (current as Record<string | number, unknown>)[segment];
+  }
+  return current;
 }
 
 /** {@link renderStoredValue}'s rendering alone. */

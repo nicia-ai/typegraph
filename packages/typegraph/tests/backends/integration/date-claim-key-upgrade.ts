@@ -168,6 +168,23 @@ const SELF_CONSISTENT_SHAPES: readonly Shape[] = [
     schema: z.custom<Date>((value) => value instanceof Date),
     input: asDate,
   },
+  {
+    // The key walk chooses the branch by whether `d` holds a `Date`, so a
+    // nested `Date` keyed as its stored text admits the literal branch too
+    // and keys the fields in the overwrite's order rather than the shape's.
+    label:
+      "a union of objects whose Date branch's wrapper overwrite reorders it",
+    schema: z.union([
+      z
+        .object({ b: z.string(), d: z.date() })
+        .optional()
+        .overwrite((value) =>
+          value === undefined ? value : { d: value.d, b: value.b },
+        ),
+      z.object({ d: z.literal(LEGACY.toISOString()), b: z.string() }),
+    ]),
+    input: (instant) => ({ d: asDate(instant), b: "x" }),
+  },
 ];
 
 /** The earlier release keyed a create and a stored row differently. */
