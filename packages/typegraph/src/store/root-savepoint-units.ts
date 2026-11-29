@@ -53,9 +53,13 @@ import {
 
 /**
  * What is about to start on a handle: one statement issued on it directly, a
- * read member, any other member, or a savepoint unit a running member opens.
+ * read member, any other member, a savepoint unit a running member opens, an
+ * adoption that binds a session over the handle and issues no statement on
+ * it (a Store's `withTransaction`, an engine's `adoptTransaction`), or a
+ * schema-write adoption, which issues its probe, fence and schema read on it.
  */
-type RootStart = "statement" | "read" | "call" | "unit";
+type RootStart =
+  "statement" | "read" | "call" | "unit" | "adoption" | "schema-write-adoption";
 
 /**
  * THE decision of whether an engine built over `handle` may start `start`
@@ -71,13 +75,21 @@ function engineSavepointRefusal(
   start: RootStart,
 ): TransactionCallRefusedError | undefined {
   if (state.engineSavepointLevels.includes(at)) {
-    return new TransactionCallRefusedError("savepoint-open");
+    return new TransactionCallRefusedError(
+      start === "adoption" || start === "schema-write-adoption" ?
+        "adopted-under-savepoint"
+      : "savepoint-open",
+    );
   }
   const besideCall =
-    (start === "read" || start === "call") &&
+    (start === "read" ||
+      start === "call" ||
+      start === "schema-write-adoption") &&
     state.engineCallsInFlight.includes(at);
   const besideRead =
-    (start === "call" || start === "unit") &&
+    (start === "call" ||
+      start === "unit" ||
+      start === "schema-write-adoption") &&
     state.engineReadsInFlight.includes(at);
   return besideCall || besideRead ?
       new TransactionCallRefusedError("siblings-in-flight")
@@ -143,21 +155,23 @@ export function admitRootCall<T>(
 }
 
 /**
- * Rejects with the refusal {@link admitRootCall} would give a member started
- * on `handle` now, without holding the handle: for an adoption member, which
- * holds the handle it adopts itself, over exactly the statements that must
- * not interleave.
+ * Runs `adopt`, a schema-write adoption of `handle`, after the check
+ * {@link admitRootCall} makes for a member, without holding the handle: the
+ * adoption holds the handle it adopts itself, over exactly the statements
+ * that must not interleave. Rejected while a unit is open on the handle
+ * (`"adopted-under-savepoint"`, as every adoption is) or a member or a read
+ * is in flight there (`"siblings-in-flight"`).
  */
-export function checkRootCall<T>(
+export function checkRootSchemaWriteAdoption<T>(
   handle: NativeHandle,
-  call: () => Promise<T>,
+  adopt: () => Promise<T>,
 ): Promise<T> {
   const refusal = engineSavepointRefusal(
     resolveNativeTransactionStateOfHandle(handle),
     handle.handle,
-    "call",
+    "schema-write-adoption",
   );
-  return refusal === undefined ? call() : Promise.reject(refusal);
+  return refusal === undefined ? adopt() : Promise.reject(refusal);
 }
 
 /**
@@ -177,6 +191,25 @@ export function admitRootRead<T>(
   const refusal = engineSavepointRefusal(state, handle.handle, "read");
   if (refusal !== undefined) return Promise.reject(refusal);
   return inFlightOn(state.engineReadsInFlight, handle, read);
+}
+
+/**
+ * THE refusal of an adoption that binds a session over the driver handle
+ * `boundHandle` on the native transaction with `state`, and issues no
+ * statement on it: a {@link TransactionCallRefusedError}
+ * (`"adopted-under-savepoint"`) while an engine built over that handle holds
+ * a savepoint unit open on it, `undefined` otherwise. A Store's adoption
+ * (`admitAdoptedSession`) and an engine's `adoptTransaction` member
+ * ({@link admitRootAdoption}) both decide here, so an adoption is refused
+ * with the same reason whichever of them is reached first.
+ */
+export function rootAdoptionRefusal(
+  state: NativeTransactionState,
+  boundHandle: object | undefined,
+): TransactionCallRefusedError | undefined {
+  return boundHandle === undefined ? undefined : (
+      engineSavepointRefusal(state, boundHandle, "adoption")
+    );
 }
 
 /**
@@ -200,11 +233,15 @@ export function boundHandleRefusal(
 }
 
 /**
- * Throws {@link rootStatementRefusal}'s refusal for a member of an engine
- * built over `handle` that is synchronous by contract.
+ * Throws {@link rootAdoptionRefusal}'s refusal for `adoptTransaction` of an
+ * engine, adopting `handle`: synchronous by contract, and issuing no
+ * statement on the handle.
  */
-export function admitSynchronousRootCall(handle: NativeHandle): void {
-  const refusal = rootStatementRefusal(handle);
+export function admitRootAdoption(handle: NativeHandle): void {
+  const refusal = rootAdoptionRefusal(
+    resolveNativeTransactionStateOfHandle(handle),
+    handle.handle,
+  );
   if (refusal !== undefined) throw refusal;
 }
 

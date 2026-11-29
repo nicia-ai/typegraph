@@ -2472,7 +2472,8 @@ settles: beside a running member other than a read, any call is refused, and bes
 call other than a read is (`details.reason: "siblings-in-flight"`); reads may run side by side.
 `executeStatement` counts as a write. A context another Store adopted on the same transaction handle
 (`withTransaction(tx)`) is refused while such a savepoint is open on it, an adoption with
-`"adopted-under-savepoint"` and each operation with `"savepoint-open"`.
+`"adopted-under-savepoint"` (whichever backend the adopting Store is built on, such a backend included) and each
+operation with `"savepoint-open"`.
 Await each call on such a Store before starting the next.
 
 The rule holds across transaction contexts. The running calls and the open unit belong to the native

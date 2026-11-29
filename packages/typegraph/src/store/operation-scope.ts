@@ -89,7 +89,10 @@ import {
 import type { ManagedWriteState } from "./operations/managed-write-state";
 import type { GraphWriteLock } from "./recorded-capture/clock";
 import type { RecordedSessionState } from "./recorded-capture/session-state";
-import { boundHandleRefusal } from "./root-savepoint-units";
+import {
+  boundHandleRefusal,
+  rootAdoptionRefusal,
+} from "./root-savepoint-units";
 import { TRANSACTION_RUNTIME } from "./types";
 
 // Declared only and never exported: the brand cannot be spelled outside this
@@ -720,7 +723,8 @@ function callRefusal(
  * {@link TransactionCallRefusedError} (`"adopted-under-savepoint"`) while any
  * call holds a savepoint unit open on that native transaction, through any
  * binding of it, or an engine built over the handle being adopted holds one
- * open on it (`boundHandleRefusal`): an adoption is a new binding, never a call of the unit's
+ * open on it (`rootAdoptionRefusal`, which an engine's `adoptTransaction`
+ * reaches first on a Store built over that handle): an adoption is a new binding, never a call of the unit's
  * root, and everything it wrote, the recorded version and the receipt it
  * returns included, would be lost if the unit rolled back. Call it where the
  * session opens, before the adoption issues any statement and before its
@@ -731,7 +735,7 @@ export function admitAdoptedSession<Engine extends TransactionBackend>(
 ): TransactionSession<Engine> {
   if (
     session.native.calls.unitDepth > 0 ||
-    boundHandleRefusal(session.native, session.boundHandle) !== undefined
+    rootAdoptionRefusal(session.native, session.boundHandle) !== undefined
   ) {
     throw new TransactionCallRefusedError("adopted-under-savepoint");
   }

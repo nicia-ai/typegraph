@@ -2489,7 +2489,7 @@ other than a read (a write, `store.transaction()`, DDL) started while one is run
 | --- | --- | --- |
 | `"savepoint-open"` | any call, read or write (each stream page is its own call) | another call's unit is open on the transaction. Refused before the call issues any statement. |
 | `"siblings-in-flight"` | `bulkHardDelete`, adopted merge apply; on a backend over the application's transaction, any call other than a read | other calls, reads included, are still running on the transaction (on that backend, a read on the same handle). Refused before the call's first statement. |
-| `"adopted-under-savepoint"` | `withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction` | another call's unit is open on the native transaction being adopted. Refused before the adoption's callback runs and before it issues any statement. |
+| `"adopted-under-savepoint"` | `withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction`; on a backend over the application's transaction, `adoptTransaction` and `adoptSchemaWriteTransaction` | another call's unit is open on the native transaction being adopted. Refused before the adoption's callback runs and before it issues any statement. |
 
 A refused call that returns a promise rejects it; the refusal is never thrown synchronously. The one
 synchronous member, a backend's `adoptTransaction`, throws it.

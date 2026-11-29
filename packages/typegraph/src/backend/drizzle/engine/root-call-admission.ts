@@ -23,7 +23,8 @@
  *   refused. Reads run side by side.
  * - **An adoption** (`adoptTransaction`, `adoptSchemaWriteTransaction`) binds
  *   a session over the handle it is handed: refused while a unit is open on
- *   THAT handle, and `adoptSchemaWriteTransaction` also while a member or a
+ *   THAT handle (`"adopted-under-savepoint"`, the reason a Store's own
+ *   adoption gives), and `adoptSchemaWriteTransaction` also while a member or a
  *   read is in flight there (`adoptTransaction` binds synchronously and
  *   issues no statement on the handle). Neither is held in
  *   flight by this overlay: schema-write adoption holds the handle itself,
@@ -48,10 +49,10 @@
  * unadmitted originals: a unit's own work is never refused by the unit.
  */
 import {
+  admitRootAdoption,
   admitRootCall,
   admitRootRead,
-  admitSynchronousRootCall,
-  checkRootCall,
+  checkRootSchemaWriteAdoption,
 } from "../../../store/root-savepoint-units";
 import type { ExactBackendOverlay } from "../../derive-backend";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../../member-classes";
@@ -167,7 +168,7 @@ function admittedMember(
   if (key === SYNCHRONOUS_ADOPTION_KEY) {
     return (...args: readonly unknown[]) => {
       const adopted = admission.handleOf(args[0]);
-      if (adopted !== undefined) admitSynchronousRootCall(adopted);
+      if (adopted !== undefined) admitRootAdoption(adopted);
       return member(...args);
     };
   }
@@ -176,7 +177,7 @@ function admittedMember(
       const adopted = admission.handleOf(args[0]);
       return adopted === undefined ?
           member(...args)
-        : checkRootCall(adopted, () => member(...args));
+        : checkRootSchemaWriteAdoption(adopted, () => member(...args));
     };
   }
   if (ROOT_READ_MEMBER_KEYS.has(key)) {
