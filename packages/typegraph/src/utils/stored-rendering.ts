@@ -86,14 +86,24 @@ function hasOwnSerialisation(value: object): boolean {
 }
 
 /**
- * Mutable accumulator for one walk: the first unstorable `Date` met, and
- * every position a `Date` was rendered at. Local to {@link renderStoredValue};
- * never escapes it.
+ * Mutable accumulator for one walk: the first unstorable `Date` met, every
+ * position a `Date` was rendered at, and the root's object-valued properties
+ * ({@link heldAnObjectValue}). Local to {@link renderStoredValue}; never
+ * escapes it.
  */
 interface RenderState {
   unstorableDate: PropsDateValue | undefined;
   datePositions: DatePosition[];
+  objectValuedProperties: Set<string>;
 }
+
+/**
+ * Per stored rendering of a props object, its top-level properties whose
+ * value was an object (a `Date`, a boxed primitive) that the rendering holds
+ * as a primitive. Keyed by the rendering itself, which only this module
+ * creates; see {@link heldAnObjectValue}.
+ */
+const OBJECT_VALUED_PROPERTIES = new WeakMap<object, ReadonlySet<string>>();
 
 function renderDate(
   date: Date,
@@ -126,13 +136,23 @@ function renderObject(
   // getter is the caller's code, and any later read (a second walk, or
   // `JSON.stringify` of the original) could answer a different value than the
   // one decided on, a `Date` whose serializer then runs among them.
-  const entries = Object.entries(value).map(
-    ([key, element]) =>
-      [
-        key,
-        renderValue(element, propsPath(path, key), [...segments, key], state),
-      ] as const,
-  );
+  const entries = Object.entries(value).map(([key, element]) => {
+    const rendered = renderValue(
+      element,
+      propsPath(path, key),
+      [...segments, key],
+      state,
+    );
+    if (
+      segments.length === 0 &&
+      typeof element === "object" &&
+      element !== null &&
+      (typeof rendered !== "object" || rendered === null)
+    ) {
+      state.objectValuedProperties.add(key);
+    }
+    return [key, rendered] as const;
+  });
   // `Object.fromEntries` and `Object.defineProperties` define own data
   // properties, so a `__proto__` key stays a property rather than reaching
   // the setter, and no inherited setter runs.
@@ -226,13 +246,47 @@ function renderValue(
  * serialisation, is returned as given.
  */
 export function renderStoredValue(value: unknown): StoredRendering {
-  const state: RenderState = { unstorableDate: undefined, datePositions: [] };
+  const state: RenderState = {
+    unstorableDate: undefined,
+    datePositions: [],
+    objectValuedProperties: new Set(),
+  };
   const rendered = renderValue(value, "", [], state);
+  if (
+    state.objectValuedProperties.size > 0 &&
+    typeof rendered === "object" &&
+    rendered !== null
+  ) {
+    OBJECT_VALUED_PROPERTIES.set(rendered, state.objectValuedProperties);
+  }
   return {
     value: rendered,
     unstorableDate: state.unstorableDate,
     datePositions: state.datePositions,
   };
+}
+
+/**
+ * Whether `property` of `props`, a stored rendering of a props object
+ * ({@link renderStoredValue}), held an object (a `Date`, a boxed primitive)
+ * that the rendering holds as a primitive (its ISO text, the primitive it
+ * boxed). `false` for any props object this module did not render (a row read
+ * back from storage).
+ *
+ * The uniqueness key owner reads it: a key renders a field by the type of its
+ * value (`uniqueKeyValueText`), a string as itself and an object as its JSON
+ * text, and a create has always keyed the schema's output, so a `Date` at a
+ * top-level unique field claimed its JSON-quoted ISO text whatever the
+ * field's schema (`z.instanceof(Date)`, `z.any()`, a transform). Keyed from
+ * the rendering's plain string alone, the same field would claim the unquoted
+ * text wherever the schema does not read the position as a date, so an
+ * existing claim would no longer refuse its duplicate.
+ */
+export function heldAnObjectValue(
+  props: Readonly<Record<string, unknown>>,
+  property: string,
+): boolean {
+  return OBJECT_VALUED_PROPERTIES.get(props)?.has(property) === true;
 }
 
 /** {@link renderStoredValue}'s rendering alone. */

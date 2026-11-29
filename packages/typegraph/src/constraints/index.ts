@@ -42,6 +42,7 @@ import { type KindRegistry } from "../registry/kind-registry";
 import { compareCodePoints } from "../utils/compare";
 import { hasOwnKey, readOwnProperty } from "../utils/object";
 import { isPresent } from "../utils/presence";
+import { heldAnObjectValue } from "../utils/stored-rendering";
 import { claimKeyValue, uniqueKeyValueText } from "./claim-key";
 
 // ============================================================
@@ -75,21 +76,27 @@ export function computeUniqueKey(
   collation: Collation,
 ): string {
   return renderUniqueKey(
-    fields.map((field) => readOwnProperty(props, field)),
+    fields.map((field) => ({
+      value: readOwnProperty(props, field),
+      heldAnObject: false,
+    })),
     collation,
   );
 }
 
+/** One field's value as a key renders it (see {@link uniqueKeyValueText}). */
+type KeyedFieldValue = Readonly<{ value: unknown; heldAnObject: boolean }>;
+
 function renderUniqueKey(
-  values: readonly unknown[],
+  values: readonly KeyedFieldValue[],
   collation: Collation,
 ): string {
   return values
-    .map((value) => {
+    .map(({ value, heldAnObject }) => {
       if (value === undefined || value === null) {
         return UNIQUE_KEY_NULL_MARKER;
       }
-      const text = uniqueKeyValueText(value);
+      const text = uniqueKeyValueText(value, heldAnObject);
       return uniqueCollationFoldsCase(collation) ? text.toLowerCase() : text;
     })
     .join(UNIQUE_KEY_SEPARATOR);
@@ -119,6 +126,19 @@ function renderUniqueKey(
  *
  * A field the schema does not declare, or a position the walk does not reach
  * (see `./claim-key`), keys as given.
+ *
+ * A write's props are their stored rendering, where a `Date` is its ISO text.
+ * A top-level field whose value was an object the rendering holds as a
+ * primitive (`heldAnObjectValue`: a `Date`, a boxed primitive) keys as that
+ * primitive's JSON text, the text the object keyed as when a write keyed its
+ * schema output. A `Date` at a top-level unique field therefore claims its
+ * JSON-quoted ISO text under every schema (`z.instanceof(Date)`, `z.any()`, a
+ * transform, a `.overwrite()`), as every earlier release claimed it. A row
+ * read back from storage holds no such record: where its schema does not read
+ * the field as a date (`z.union([z.date(), z.string()])`, `z.any()`,
+ * `z.unknown()`, a transform), its text keys unquoted, unlike the claim its
+ * create took — the long-standing disagreement between a create's key and a
+ * stored row's that the claim repair work addresses.
  */
 export function uniqueFieldsKey(
   schema: z.ZodType,
@@ -134,9 +154,13 @@ export function uniqueFieldsKey(
         shape !== undefined && Object.hasOwn(shape, field) ?
           shape[field]
         : undefined;
-      return fieldSchema === undefined || value === undefined ?
-          value
-        : claimKeyValue(fieldSchema, value);
+      return {
+        value:
+          fieldSchema === undefined || value === undefined ?
+            value
+          : claimKeyValue(fieldSchema, value),
+        heldAnObject: heldAnObjectValue(props, field),
+      };
     }),
     collation,
   );

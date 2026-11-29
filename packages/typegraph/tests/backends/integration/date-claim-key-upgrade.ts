@@ -1,0 +1,340 @@
+/**
+ * A store upgraded onto this release keeps refusing the duplicates of every
+ * uniqueness claim an earlier release wrote for a `Date`.
+ *
+ * Earlier releases keyed a create from the schema's output, where a `Date` at
+ * a top-level unique field keys as its JSON-quoted ISO text whatever the
+ * field's schema. A write now keys its stored rendering, where that `Date` is
+ * plain ISO text; keyed from that text alone, a field whose schema the key
+ * walk does not read as a date (`.overwrite()`, a transform to a `Date`,
+ * `z.instanceof(Date)`, `z.custom<Date>()`) claimed the unquoted text, so a
+ * second live row with identical props was written past the legacy claim.
+ *
+ * Each case seeds the row and the claim exactly as the earlier release wrote
+ * them. The row's props are `JSON.parse(JSON.stringify(output))`, the JSON
+ * that release's backends stored for the validated output. The claim key is
+ * `mainUniqueFieldsKey` (`tests/helpers/main-claim-key-oracle.ts`, the key
+ * derivation vendored from that release) applied to the same output, the
+ * value that release's `draftNodeCreate` / `computeNodeUpdate` keyed. Then the
+ * same create, and an update of another row to the same value, run on this
+ * release and must be refused as duplicates, and a fresh create must claim
+ * the key the earlier release would have claimed.
+ *
+ * `z.union([z.date(), z.string()])`, `z.any()` and `z.unknown()` are pinned
+ * the same way. There the earlier release already disagreed with itself: a
+ * create keyed the quoted text while a key re-derived from the stored row
+ * reads it unquoted. This release reproduces the create's key exactly; the
+ * disagreement is the claim repair work's to resolve.
+ */
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+
+import { defineGraph, defineNode, type GraphBackend } from "../../../src";
+import { exportGraph, importGraph } from "../../../src/interchange";
+import { createSqlSchema } from "../../../src/query/compiler/schema";
+import { sql } from "../../../src/query/sql-fragment";
+import { asCompiledRowsSql } from "../../../src/query/sql-intent";
+import { mainUniqueFieldsKey } from "../../helpers/main-claim-key-oracle";
+import { type IntegrationTestContext } from "./test-context";
+
+const LEGACY = new Date("2024-01-02T03:04:05.678Z");
+const OTHER = new Date("2024-05-06T07:08:09.012Z");
+const FRESH = new Date("2024-09-10T11:12:13.141Z");
+const CONSTRAINT = "upgrade_slot_at";
+const KIND = "UpgradeSlot";
+
+/** One date-bearing schema shape, and the `at` input for an instant. */
+type Shape = Readonly<{
+  label: string;
+  schema: z.ZodType;
+  input: (instant: Date) => unknown;
+}>;
+
+function asDate(instant: Date): Date {
+  return new Date(instant);
+}
+
+function asText(instant: Date): string {
+  return instant.toISOString();
+}
+
+/** Keyed as a date by the key walk: unchanged by the stored rendering. */
+const UNCHANGED_SHAPES: readonly Shape[] = [
+  { label: "z.date()", schema: z.date(), input: asDate },
+  { label: "z.date().optional()", schema: z.date().optional(), input: asDate },
+  {
+    label: "z.date().refine()",
+    schema: z.date().refine((date) => date instanceof Date),
+    input: asDate,
+  },
+  {
+    label: "z.lazy(() => z.date())",
+    schema: z.lazy(() => z.date()),
+    input: asDate,
+  },
+  {
+    label: "z.preprocess(identity, z.date())",
+    schema: z.preprocess((value) => value, z.date()),
+    input: asDate,
+  },
+  {
+    label: "z.union([z.date(), z.number()])",
+    schema: z.union([z.date(), z.number()]),
+    input: asDate,
+  },
+  {
+    label: "a Date nested in an object",
+    schema: z.object({ on: z.date(), note: z.string() }),
+    input: (instant) => ({ on: asDate(instant), note: "n" }),
+  },
+  {
+    label: "a Date nested in an array",
+    schema: z.array(z.date()),
+    input: (instant) => [asDate(instant)],
+  },
+];
+
+/** The earlier release refused a duplicate of these consistently. */
+const SELF_CONSISTENT_SHAPES: readonly Shape[] = [
+  {
+    label: "z.date().overwrite(fn)",
+    schema: z.date().overwrite((date) => date),
+    input: asDate,
+  },
+  {
+    label: "z.string().transform(text => new Date(text))",
+    schema: z.string().transform((text) => new Date(text)),
+    input: asText,
+  },
+  { label: "z.instanceof(Date)", schema: z.instanceof(Date), input: asDate },
+  {
+    label: "z.custom<Date>()",
+    schema: z.custom<Date>((value) => value instanceof Date),
+    input: asDate,
+  },
+];
+
+/** The earlier release keyed a create and a stored row differently. */
+const SELF_DISAGREEING_SHAPES: readonly Shape[] = [
+  {
+    label: "z.union([z.date(), z.string()])",
+    schema: z.union([z.date(), z.string()]),
+    input: asDate,
+  },
+  { label: "z.any()", schema: z.any(), input: asDate },
+  { label: "z.unknown()", schema: z.unknown(), input: asDate },
+];
+
+function buildGraph(id: string, shape: Shape) {
+  const Slot = defineNode(KIND, {
+    schema: z.object({ title: z.string(), at: shape.schema }),
+  });
+  return defineGraph({
+    id,
+    nodes: {
+      [KIND]: {
+        type: Slot,
+        unique: [
+          {
+            name: CONSTRAINT,
+            fields: ["at"],
+            scope: "kind",
+            collation: "binary",
+          },
+        ],
+      },
+    },
+    edges: {},
+  });
+}
+
+/** The schema output a create of `props` validated, as the earlier release saw it. */
+function createOutput(
+  shape: Shape,
+  props: Record<string, unknown>,
+): Record<string, unknown> {
+  return z.object({ title: z.string(), at: shape.schema }).parse(props);
+}
+
+/** The claim key the earlier release took for a create of `props`. */
+function legacyKey(shape: Shape, props: Record<string, unknown>): string {
+  const schema = z.object({ title: z.string(), at: shape.schema });
+  return mainUniqueFieldsKey(
+    schema,
+    createOutput(shape, props),
+    ["at"],
+    "binary",
+  );
+}
+
+/**
+ * Seeds the row and the claim the earlier release wrote for a create of
+ * `props` under id `legacy`.
+ */
+async function seedLegacyCreate(
+  backend: GraphBackend,
+  graphId: string,
+  shape: Shape,
+  props: Record<string, unknown>,
+): Promise<void> {
+  await backend.insertNode({
+    graphId,
+    kind: KIND,
+    id: "legacy",
+    // eslint-disable-next-line unicorn/prefer-structured-clone -- the JSON the earlier release's backends stored
+    props: JSON.parse(JSON.stringify(createOutput(shape, props))) as Record<
+      string,
+      unknown
+    >,
+  });
+  await backend.insertUnique({
+    graphId,
+    nodeKind: KIND,
+    constraintName: CONSTRAINT,
+    key: legacyKey(shape, props),
+    nodeId: "legacy",
+    concreteKind: KIND,
+  });
+}
+
+/** The live key the claim relation holds for `nodeId`. */
+async function liveKey(
+  backend: Pick<GraphBackend, "execute" | "tableNames">,
+  graphId: string,
+  nodeId: string,
+): Promise<string | undefined> {
+  const schema = createSqlSchema(backend.tableNames);
+  const rows = await backend.execute<Readonly<{ key: string }>>(
+    asCompiledRowsSql(sql`
+      SELECT key
+      FROM ${sql.identifier(schema.tables.uniques)}
+      WHERE graph_id = ${graphId}
+        AND constraint_name = ${CONSTRAINT}
+        AND node_id = ${nodeId}
+        AND deleted_at IS NULL
+    `),
+  );
+  return rows[0]?.key;
+}
+
+/** Whether a write was refused, by error name, or completed. */
+async function outcome(write: () => Promise<unknown>): Promise<string> {
+  try {
+    await write();
+    return "written";
+  } catch (error) {
+    return error instanceof Error ? error.name : String(error);
+  }
+}
+
+export function registerDateClaimKeyUpgradeIntegrationTests(
+  context: IntegrationTestContext,
+): void {
+  describe("a Date's uniqueness claim from an earlier release", () => {
+    describe.each([
+      ...UNCHANGED_SHAPES.map(
+        (shape) => [`control: ${shape.label}`, shape] as const,
+      ),
+      ...SELF_CONSISTENT_SHAPES.map((shape) => [shape.label, shape] as const),
+      ...SELF_DISAGREEING_SHAPES.map(
+        (shape) =>
+          [
+            `${shape.label} (earlier release disagreed with itself)`,
+            shape,
+          ] as const,
+      ),
+    ])("%s", (_title, shape) => {
+      const graphId = (suffix: string) =>
+        `date_claim_upgrade_${shape.label.replaceAll(/\W+/g, "_")}_${suffix}`;
+
+      it("a create and an update of the same value are refused, and a fresh create claims the earlier release's key", async () => {
+        const store = await context.createStore(
+          buildGraph(graphId("refused"), shape),
+        );
+        const collection = store.nodes[KIND];
+        const legacy = { title: "legacy", at: shape.input(LEGACY) };
+        await seedLegacyCreate(store.backend, store.graphId, shape, legacy);
+
+        const created = await outcome(() =>
+          collection.create({ title: "again", at: shape.input(LEGACY) }),
+        );
+        const other = await collection.create(
+          { title: "other", at: shape.input(OTHER) },
+          { id: "other" },
+        );
+        const updated = await outcome(() =>
+          collection.update(other.id, { at: shape.input(LEGACY) }),
+        );
+        const again = () => ({ title: "again", at: shape.input(LEGACY) });
+        const bulkCreated = await outcome(() =>
+          collection.bulkCreate([{ props: again() }]),
+        );
+        const bulkInserted = await outcome(() =>
+          collection.bulkInsert([{ props: again() }]),
+        );
+        const upserted = await outcome(() =>
+          collection.upsertById("upserted", again()),
+        );
+        const bulkUpserted = await outcome(() =>
+          collection.bulkUpsertById([{ id: "bulk-upserted", props: again() }]),
+        );
+        const gotten = await collection.getOrCreateByConstraint(
+          CONSTRAINT,
+          again(),
+        );
+        const [bulkGotten] = await collection.bulkGetOrCreateByConstraint(
+          CONSTRAINT,
+          [{ props: again() }],
+        );
+        const found = await collection.findByConstraint(CONSTRAINT, again());
+        const header = await exportGraph(store);
+        const imported = await importGraph(
+          store,
+          {
+            ...header,
+            nodes: [{ kind: KIND, id: "imported", properties: again() }],
+            edges: [],
+          },
+          { onConflict: "error", onUnknownProperty: "error" },
+        );
+        const fresh = { title: "fresh", at: shape.input(FRESH) };
+        await collection.create(fresh, { id: "fresh" });
+
+        expect({
+          created,
+          updated,
+          bulkCreated,
+          bulkInserted,
+          upserted,
+          bulkUpserted,
+          gotten: [gotten.action, gotten.node.id],
+          bulkGotten: [bulkGotten?.action, bulkGotten?.node.id],
+          found: found?.id,
+          importErrors: imported.errors.map((error) => error.error),
+          importedRow: await liveKey(store.backend, store.graphId, "imported"),
+          otherKey: await liveKey(store.backend, store.graphId, "other"),
+          freshKey: await liveKey(store.backend, store.graphId, "fresh"),
+        }).toEqual({
+          created: "UniquenessError",
+          updated: "UniquenessError",
+          bulkCreated: "UniquenessError",
+          bulkInserted: "UniquenessError",
+          upserted: "UniquenessError",
+          bulkUpserted: "UniquenessError",
+          gotten: ["found", "legacy"],
+          bulkGotten: ["found", "legacy"],
+          found: "legacy",
+          importErrors: [
+            `Uniqueness violation on "${KIND}": constraint "${CONSTRAINT}" (fields: at) conflicts with existing node legacy`,
+          ],
+          importedRow: undefined,
+          otherKey: legacyKey(shape, {
+            title: "other",
+            at: shape.input(OTHER),
+          }),
+          freshKey: legacyKey(shape, fresh),
+        });
+      });
+    });
+  });
+}

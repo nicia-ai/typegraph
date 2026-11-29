@@ -6,8 +6,6 @@ A write no longer runs any method of a `Date` you pass. `JSON.stringify` calls a
 
 An object that is not a `Date` and has its own `toJSON` is still stored as its `toJSON` returns, which is how `JSON.stringify` serialises it; the store does not look inside it.
 
-A uniqueness constraint over a `Date` at a position whose schema reads the stored text back as a string (`z.union([z.date(), z.string()])`, a record, `z.any()`) is now keyed from that stored text, as the stored row is. A create keyed the `Date` as JSON-quoted text instead, so a later create of the same instant's ISO text, which stores the same bytes, was accepted as a different value.
+Uniqueness keys are unchanged: every create and update claims the key earlier releases claimed for the same input, so an existing claim keeps refusing its duplicate after upgrading. The one exception is the fix above: a `Date` whose own `toJSON` or `toISOString` answered something other than its instant was stored and keyed as that answer, and is now stored and keyed as its instant. A `Date` at a top-level unique field claims its JSON-quoted ISO text whatever the field's schema, including `z.instanceof(Date)`, `z.custom<Date>()`, a transform to a `Date`, an `.overwrite()`, `z.union([z.date(), z.string()])`, `z.any()` and `z.unknown()`.
 
-### Upgrade notes
-
-- A claim an earlier release took for a `Date` at such a position (see the previous paragraph) keeps its JSON-quoted key. It does not fence a create of the same instant made after upgrading. If such a constraint must hold across the upgrade, delete and recreate the affected rows so their claims are taken from the stored text.
+Where a field's schema reads the stored text back as a string (`z.union([z.date(), z.string()])`, `z.any()`, `z.unknown()`), a create of a `Date` and a create of the same instant's ISO text store the same bytes but claim different keys, the quoted and the unquoted text, so both are accepted. Earlier releases behave the same way; the claim repair work addresses it.

@@ -13,7 +13,10 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { renderStoredValue } from "../src/utils/stored-rendering";
+import {
+  heldAnObjectValue,
+  renderStoredValue,
+} from "../src/utils/stored-rendering";
 
 /** Counts every call of the three brand-checking `valueOf`s. */
 function spyBrandChecks() {
@@ -83,5 +86,22 @@ describe("the stored rendering", () => {
       ownCalls: 0,
       rendered: { count: 5, label: "text", nested: { flag: false } },
     });
+  });
+
+  it("records the top-level properties that held an object it rendered as a primitive", () => {
+    const rendering = renderStoredValue({
+      at: new Date("2024-01-02T03:04:05.678Z"),
+      // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the case under test
+      label: new String("text"),
+      text: "2024-01-02T03:04:05.678Z",
+      nested: { at: new Date("2024-01-02T03:04:05.678Z") },
+    });
+    const props = rendering.value as Record<string, unknown>;
+    expect(
+      ["at", "label", "text", "nested"].filter((property) =>
+        heldAnObjectValue(props, property),
+      ),
+    ).toEqual(["at", "label"]);
+    expect(heldAnObjectValue({ ...props }, "at")).toBe(false);
   });
 });

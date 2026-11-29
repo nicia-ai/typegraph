@@ -33,6 +33,7 @@ import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import { compareStrings } from "../../../src/utils/compare";
 import { requireDefined } from "../../../src/utils/presence";
+import { expectObservation } from "../../helpers/known-defect";
 import { type IntegrationTestContext } from "./test-context";
 
 const PUBLISHED = new Date("2024-01-02T03:04:05.678Z");
@@ -517,11 +518,14 @@ export function registerDateSerializerIntegrationTests(
       });
     });
 
-    it("a Date the schema reads back as a string is keyed from its stored text, so its text is a duplicate", async () => {
-      // Under `z.union([z.date(), z.string()])` the stored text reads back as
-      // a string, so the row's claim is that text. A create keyed from the
-      // `Date` instead took a JSON-quoted key, and a create of the same
-      // instant's text, which stores the same bytes, was accepted.
+    it("a Date the schema reads back as a string keeps the key every earlier release claimed for it", async () => {
+      // Under `z.union([z.date(), z.string()])` a create of a `Date` claims
+      // its JSON-quoted ISO text, the key every earlier release claimed for
+      // it, so an existing claim keeps refusing its duplicate. The stored
+      // text reads back as a string, and a create of that text claims it
+      // unquoted, so the two creates store the same bytes under two keys:
+      // the disagreement main already has, which the claim repair work
+      // resolves.
       const store = await context.createStore(
         buildGraph("date_serializer_union_key"),
       );
@@ -529,18 +533,31 @@ export function registerDateSerializerIntegrationTests(
         { at: new Date(PUBLISHED) },
         { id: "dated" },
       );
-      expect({
-        claims: await liveClaims(
-          store.backend,
-          store.graphId,
-          UNION_CONSTRAINT,
-        ),
-        text: await outcome(() =>
+      const claims = await liveClaims(
+        store.backend,
+        store.graphId,
+        UNION_CONSTRAINT,
+      );
+      const duplicate = await outcome(() =>
+        store.nodes.SerializedUnionDoc.create({ at: new Date(PUBLISHED) }),
+      );
+      expect({ claims, duplicate }).toEqual({
+        claims: [{ key: dateKey(PUBLISHED), node_id: "dated" }],
+        duplicate: "UniquenessError",
+      });
+      expectObservation({
+        lane: { dialect: store.backend.dialect },
+        observed: await outcome(() =>
           store.nodes.SerializedUnionDoc.create({ at: STORED }),
         ),
-      }).toEqual({
-        claims: [{ key: STORED, node_id: "dated" }],
-        text: "UniquenessError",
+        correct: "UniquenessError",
+        defects: [
+          {
+            label: "union date and its text keyed apart",
+            on: {},
+            today: "written",
+          },
+        ],
       });
     });
 

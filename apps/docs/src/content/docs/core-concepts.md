@@ -152,9 +152,13 @@ an index lookup, and a predicate or parameter compared with a date. An invalid
 `ValidationError` before anything is written. An object that is not a `Date`
 and has its own `toJSON()` is stored as that `toJSON()` returns, as
 `JSON.stringify` writes it; TypeGraph does not look inside it. A uniqueness
-constraint keys a `Date` from its stored text too, so under a
-`z.union([z.date(), z.string()])` a `Date` and its ISO text are the same
-value. `updateWhere()` and `compareAndSet()` accept a `Date` in their `patch`,
+constraint keys a `Date` at a top-level field as its JSON-quoted ISO text,
+whatever the field's schema, as earlier releases did, so no existing claim's
+key changes. Where the schema reads the stored text back as a string
+(`z.union([z.date(), z.string()])`, `z.any()`, `z.unknown()`), a create of
+that ISO text claims the unquoted text, so there a `Date` and its text are
+distinct values for uniqueness although they store the same bytes; this
+long-standing mismatch is due to be repaired separately. `updateWhere()` and `compareAndSet()` accept a `Date` in their `patch`,
 at any depth of a nested object or array, and store the same text `create()`
 and `update()` store. They refuse a `Date` at a position whose schema would
 read that text back as something else, such as under a union, a record or
