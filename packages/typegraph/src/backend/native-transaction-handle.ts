@@ -36,6 +36,13 @@
  *    records it ({@link recordOpenedNativeTransaction}), and only until its
  *    span ends.
  *
+ * 5. **Exact connection-level handle** — a connection-level handle with no
+ *    live token, bound while the driver reports a transaction open on it (a
+ *    transaction the caller began itself on better-sqlite3), is identified by
+ *    the handle object it was handed, never by the connection beneath it: a SQLite connection runs one transaction at a time, so
+ *    every bind on that one object runs on the same transaction at any one
+ *    moment ({@link identifyUnprovenConnectionHandle}).
+ *
  * Without proof a binding records nothing and the Store gives its sessions the
  * state of that binding alone: wrongly sharing across bindings is the worse
  * error, and splitting them is what every binding had before this record
@@ -93,10 +100,16 @@ export type NativeHandle =
       isOpen: () => boolean;
     }>
   | Readonly<{
-      /** Proof 4 or none: `handle` runs on whatever `connection` has open. */
+      /** Proof 4, or 5 without a live token: `handle` runs on whatever `connection` has open. */
       kind: "connection";
       handle: object;
       connection: object;
+      /**
+       * Whether the driver reports a transaction open on `connection` now;
+       * absent when it reports none. Proof 5 holds only on a bind that finds
+       * one open.
+       */
+      isTransactionOpen?: () => boolean;
     }>;
 
 /** Bound transaction backend → the native transaction (or token) it runs on. */
@@ -191,16 +204,44 @@ function identifyNativeTransaction(handle: NativeHandle): object | undefined {
 
 /**
  * Records, once per bind, the native transaction `backend` runs on (see
- * {@link identifyNativeTransaction}). Records nothing without proof.
+ * {@link identifyNativeTransaction}). A connection-level handle without a
+ * live engine token proves no transaction, and is recorded as itself: the
+ * exact handle object, never the connection beneath it (see
+ * {@link identifyUnprovenConnectionHandle}). Records nothing otherwise
+ * without proof.
  */
 export function recordNativeTransactionHandle(
   backend: object,
   handle: NativeHandle,
 ): void {
-  const nativeTransaction = identifyNativeTransaction(handle);
+  const nativeTransaction =
+    identifyNativeTransaction(handle) ??
+    identifyUnprovenConnectionHandle(handle);
   if (nativeTransaction !== undefined) {
     BOUND_NATIVE_TRANSACTIONS.set(backend, nativeTransaction);
   }
+}
+
+/**
+ * Proof 5, the weakest: a connection-level handle (better-sqlite3's Drizzle
+ * database, or a Drizzle transaction object over it) runs on whatever
+ * transaction its connection has open, and a SQLite connection has at most
+ * one open at a time. Every bind handed that SAME handle object while the
+ * driver reports a transaction open on it therefore runs, at any one moment,
+ * on the same transaction: two adoptions of one
+ * caller-begun transaction through one handle are one transaction, and are
+ * checked against each other. The identity is the handle object itself, so
+ * it outlives each transaction run on it: what a Store keeps under it is
+ * balanced when each adoption ends (`native-transaction-state.ts`). Two
+ * different handle objects over one connection are not identified with each
+ * other.
+ */
+function identifyUnprovenConnectionHandle(
+  handle: NativeHandle,
+): object | undefined {
+  return handle.kind === "connection" && handle.isTransactionOpen?.() === true ?
+      handle.handle
+    : undefined;
 }
 
 /**

@@ -516,6 +516,7 @@ import {
 import {
   publishSavepointEffect,
   registerSavepointState,
+  releaseSavepointState,
 } from "./savepoint-state";
 import { StoreSearch } from "./search-facade";
 import {
@@ -4881,45 +4882,58 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 }
               },
             );
-          const output = await withWriteTransactionSession(
-            session,
-            writeTarget,
-            txOperation.backend,
-            {
-              graphId: this.graphId,
-              schemaVersion: this.#schemaMetadata.schemaVersion,
-              historyEnabled: this.#captureEnabled,
-              revisionTrackingEnabled: this.#revisionTrackingEnabled,
-              revisionSchema: this.#sqlSchema(),
-            },
-            this.#exposedTransactionSql(nativeTransaction) === undefined ?
-              "reusable"
-            : "per-write",
-            invokeTransaction,
-          );
-          // Fires the pre-commit hook here, once the write session has advanced
-          // the revision clock, unless the recorded-capture backend claimed it
-          // to fire after its own flush.
-          await settleTransactionPreCommitHook(transactionOptions, txOperation);
-          // The engine-native counterpart to capture's flush observer: read
-          // inside the transaction (before its outer COMMIT), on the SAME
-          // committing session `txOperation` is, so `recordedTime.revisionNow`
-          // answers with the PENDING revision this transaction's writes will
-          // land at once it commits, not the last one already committed
-          // before it opened. Exactly once — never once per graph, since an
-          // engine-native store answers for exactly one. Only when the
-          // mutation witness actually saw a write — `TransactionReceipt.recorded`
-          // is undefined for a read-only or no-op engine-native transaction.
-          // TypeGraph-owned capture can instead stamp an explicitly requested
-          // revision without an entity mutation, so a plain `store.transaction()`
-          // or an empty-body `transactionWithReceipt()` neither takes the
-          // extra round trip nor stamps an instant nothing earned.
-          if (mutationWitness?.mutated === true) {
-            recordedByGraph = await this.#engineRecordedFlushInstants(
+          // What this attempt registers on the native transaction's savepoint
+          // state (its receipt's and its mutation witness's checkpoints) is
+          // released when the attempt ends: the state of a transaction object
+          // a hand-written backend hands to transaction after transaction
+          // outlives each of them (`native-transaction-state.ts`).
+          try {
+            const output = await withWriteTransactionSession(
+              session,
+              writeTarget,
               txOperation.backend,
+              {
+                graphId: this.graphId,
+                schemaVersion: this.#schemaMetadata.schemaVersion,
+                historyEnabled: this.#captureEnabled,
+                revisionTrackingEnabled: this.#revisionTrackingEnabled,
+                revisionSchema: this.#sqlSchema(),
+              },
+              this.#exposedTransactionSql(nativeTransaction) === undefined ?
+                "reusable"
+              : "per-write",
+              invokeTransaction,
             );
+            // Fires the pre-commit hook here, once the write session has advanced
+            // the revision clock, unless the recorded-capture backend claimed it
+            // to fire after its own flush.
+            await settleTransactionPreCommitHook(
+              transactionOptions,
+              txOperation,
+            );
+            // The engine-native counterpart to capture's flush observer: read
+            // inside the transaction (before its outer COMMIT), on the SAME
+            // committing session `txOperation` is, so `recordedTime.revisionNow`
+            // answers with the PENDING revision this transaction's writes will
+            // land at once it commits, not the last one already committed
+            // before it opened. Exactly once — never once per graph, since an
+            // engine-native store answers for exactly one. Only when the
+            // mutation witness actually saw a write — `TransactionReceipt.recorded`
+            // is undefined for a read-only or no-op engine-native transaction.
+            // TypeGraph-owned capture can instead stamp an explicitly requested
+            // revision without an entity mutation, so a plain `store.transaction()`
+            // or an empty-body `transactionWithReceipt()` neither takes the
+            // extra round trip nor stamps an instant nothing earned.
+            if (mutationWitness?.mutated === true) {
+              recordedByGraph = await this.#engineRecordedFlushInstants(
+                txOperation.backend,
+              );
+            }
+            return output;
+          } finally {
+            releaseSavepointState(session.native, receiptRecorder.checkpoint);
+            mutationWitness?.release(session);
           }
-          return output;
         };
         const result =
           this.#captureEnabled ?
@@ -5332,7 +5346,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       }
     });
     // Until the callback starts, `txOperation` is counted; released on every
-    // path out of this method, however it settles.
+    // path out of this method, however it settles, with what this adoption
+    // registered on the native transaction's savepoint state (its receipt's
+    // and its mutation witness's checkpoints): that state can outlive the
+    // adoption (the state of a connection-level handle,
+    // `native-transaction-state.ts`), so nothing of an ended adoption stays
+    // on it.
     const receiptRecorder = createTransactionReceiptRecorder();
     try {
       const invoke = fn as (
@@ -5422,6 +5441,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       : finish());
     } finally {
       exitCall(txOperation);
+      releaseSavepointState(session.native, receiptRecorder.checkpoint);
+      mutationWitness?.release(session);
     }
   }
 

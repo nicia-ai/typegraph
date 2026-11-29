@@ -2311,7 +2311,8 @@ export function buildSqliteEngineProfile(
                         gateFulltext(
                           txBackend,
                           ctx.contributionMaterializer.assertInitialized,
-                          ctx.contributionMaterializer.refuseUnavailableFulltext,
+                          ctx.contributionMaterializer
+                            .refuseUnavailableFulltext,
                         ),
                         fencePlan,
                       ),
@@ -2799,11 +2800,15 @@ function pinnedLibsqlTransaction(db: AnySqliteDatabase): object | undefined {
  */
 function sqliteNativeHandle(db: AnySqliteDatabase): NativeHandle {
   const pinned = pinnedLibsqlTransaction(db);
+  const probe = pinned === undefined ? sqliteConnectionProbe(db) : undefined;
   return pinned === undefined ?
       {
         kind: "connection",
         handle: db,
         connection: nativeTransactionConnection(db),
+        ...(probe === undefined ?
+          {}
+        : { isTransactionOpen: probe.isTransactionOpen }),
       }
     : {
         kind: "pinned",
@@ -2822,8 +2827,9 @@ function sqliteNativeHandle(db: AnySqliteDatabase): NativeHandle {
  */
 function readSqliteInTransaction(client: object): boolean {
   try {
-    return (client as Readonly<{ inTransaction?: unknown }>).inTransaction ===
-      true;
+    return (
+      (client as Readonly<{ inTransaction?: unknown }>).inTransaction === true
+    );
   } catch {
     return false;
   }

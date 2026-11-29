@@ -2709,11 +2709,11 @@ export function registerTransactionSessionHazardTests(
     // its delete; the second adoption creates a row; the first then fails, so
     // its unit rolls back everything since it opened. Where the adoptions are
     // proven one transaction (every driver through `transactionWithNative`),
-    // the second is refused before its callback and any statement. A
-    // caller-begun better-sqlite3 transaction is identified by its connection
-    // only: each adoption binds a backend the engine recorded no transaction
-    // for, so each has the state of its own binding, the second adoption sees
-    // no open unit, and its write is rolled back after it returned its receipt.
+    // the second is refused before its callback and any statement but the
+    // adapter's bind probe. A caller-begun better-sqlite3 transaction is
+    // identified by the exact handle object both adoptions are handed, so it
+    // is refused the same way; adoptions handed different handle objects over
+    // one connection are still not identified with each other.
     describe("a second adoption of one caller transaction while the first holds a unit open", () => {
       for (const callerBegun of [false, true]) {
         const begun = callerBegun ? "a caller-begun" : "an engine-opened";
@@ -2805,22 +2805,6 @@ export function registerTransactionSessionHazardTests(
                 ],
               ),
               ACCEPTED,
-              callerBegun ?
-                [
-                  {
-                    label: "an unproven second adoption inside another's unit",
-                    on: { driver: ["better-sqlite3"] },
-                    today: {
-                      first: "rejected",
-                      second: { receiptTotal: 1, receiptRecorded: true },
-                      callbackRan: true,
-                      secondStatements: 6,
-                      live: ["s1"],
-                      recorded: 1,
-                    },
-                  },
-                ]
-              : [],
             );
           },
         );
