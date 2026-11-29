@@ -5,6 +5,7 @@
  * transaction, and rolls it back so nothing the case provisions survives.
  */
 import type { GraphDef } from "../../../src";
+import { deriveBackend } from "../../../src/backend/derive-backend";
 import { createPostgresTables } from "../../../src/backend/drizzle/schema/postgres";
 import { createPostgresBackend } from "../../../src/backend/postgres";
 import {
@@ -142,4 +143,84 @@ export async function failureOf(promise: Promise<unknown>): Promise<unknown> {
     return error;
   }
   return undefined;
+}
+
+/**
+ * Creates the working-copy ledger in `control`'s current schema the only way
+ * a manager creates one, by allocating, and removes the allocation again, so
+ * the ledger is all that remains.
+ */
+export async function provisionLedger(
+  manager: Pick<PostgresWorkingCopyManager<GraphDef>, "makeBackend">,
+): Promise<void> {
+  const allocation = await manager.makeBackend();
+  await allocation.close();
+}
+
+/** One statement a recording backend issued, as it was compiled. */
+export type RecordedStatement = Readonly<{
+  sql: string;
+  params: readonly unknown[];
+}>;
+
+function settledOutcome(): "settled" {
+  return "settled";
+}
+
+/**
+ * A backend over `base` that records every statement issued through it, on
+ * the backend itself and on every transaction it opens. `settled` resolves
+ * once every statement issued so far has completed, so a case can wait for a
+ * statement it did not issue itself.
+ */
+export function recordStatements(base: GraphBackend): Readonly<{
+  backend: GraphBackend;
+  statements: RecordedStatement[];
+  settled: () => Promise<void>;
+}> {
+  const { compileSql } = base;
+  if (compileSql === undefined) {
+    throw new Error("a recording backend needs a base that compiles SQL");
+  }
+  const compile: NonNullable<GraphBackend["compileSql"]> = compileSql;
+  const statements: RecordedStatement[] = [];
+  const pending: Promise<unknown>[] = [];
+  function record<T>(
+    query: Parameters<typeof compile>[0],
+    run: () => Promise<T>,
+  ): Promise<T> {
+    statements.push(compile(query));
+    const result = run();
+    // A failure is the caller's to observe; settling only waits for it.
+    pending.push(result.then(settledOutcome, settledOutcome));
+    return result;
+  }
+  function overlay(session: TransactionBackend) {
+    const temporary = session.executeTemporaryStatement;
+    return {
+      execute: <T>(query: Parameters<TransactionBackend["execute"]>[0]) =>
+        record(query, () => session.execute<T>(query)),
+      ...(temporary === undefined ?
+        {}
+      : {
+          executeTemporaryStatement: (query: Parameters<typeof temporary>[0]) =>
+            record(query, () => temporary(query)),
+        }),
+    };
+  }
+  const backend = deriveBackend(base, {
+    ...overlay(base),
+    transaction: (fn, options) =>
+      base.transaction(
+        (transaction) => fn(deriveBackend(transaction, overlay(transaction))),
+        options,
+      ),
+  });
+  return {
+    backend,
+    statements,
+    settled: async () => {
+      await Promise.all(pending);
+    },
+  };
 }

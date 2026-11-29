@@ -2080,11 +2080,15 @@ A durable locator records that ledger's schema as well (locator version 2:
 abort, reopen, destroy and operations) uses the ledger the allocation was
 recorded in, whatever `control`'s `search_path` resolves by then. A locator
 is stored data, so the manager uses the schema it names only if it trusts
-it: a schema it allocated in itself, a schema listed in its `ledgerSchemas`
-option, or, without that option, `control`'s current schema and the schema
-of the first ledger on its path, observed the first time the manager needs
-them. Any other schema is refused, before any further statement, with a
-`ConfigurationError` whose `details.code` is
+it: a schema it allocated in itself, or a schema listed in its `ledgerSchemas`
+option. Without that option the list defaults to two schemas, read by one
+statement on `control` that `createPostgresWorkingCopyManager` starts when it
+builds the manager: `control`'s current schema and the schema of the first
+ledger on its `search_path`, as that path stands at construction. A later
+change to `control`'s path does not change the default; build the manager
+again to re-read it. If that read fails, every call that needs the default
+fails with its error. Any other schema is refused before any statement names
+it, with a `ConfigurationError` whose `details.code` is
 `WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED`, so a ledger forged in another
 schema the manager can read cannot attest a caller's origin and point
 removal at the real allocation. A ledger row whose `schema_name` names a
@@ -2094,7 +2098,10 @@ configured `ledgerSchemas` list is exhaustive: the ledger a version 1
 locator, or a recovery call without `ledgerSchema`, resolves through
 `control`'s path must be on it as well. A
 manager built afresh after `control`'s path stops resolving the
-allocation's schema therefore needs it in `ledgerSchemas`:
+allocation's schema therefore needs it in `ledgerSchemas`. So does a
+deployment whose ledgers live in more than one schema: list every schema that
+holds one of its ledgers, including `control`'s own when it is still used,
+because the list replaces the default rather than adding to it:
 
 ```typescript
 const copies = createPostgresWorkingCopyManager({
@@ -2120,6 +2127,14 @@ above.
 `ledgerSchema` option names, under the same trust check, or the one
 `control`'s `search_path` resolves at the time of the call without it. Each listed allocation carries the
 `ledgerSchema` it was listed from, to pass back to `abortAllocation`.
+
+Only allocating creates a ledger. A call that reads, recovers, closes or
+destroys (seal, abort, reopen, destroy, `abortAllocation` and
+`listUnsealedAllocations`) and finds no ledger in the schema it resolved
+issues no DDL: removal and reopen report the allocation missing with a
+`BranchError`, and the listing is empty. An empty ledger created there would
+otherwise come to shadow the real one on `control`'s path. On a ledger an
+earlier release created, these calls still add the columns it lacks.
 
 #### `makeBackend` for branches, candidate planning, and evolution previews
 

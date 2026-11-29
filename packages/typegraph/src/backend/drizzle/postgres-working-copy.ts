@@ -63,6 +63,7 @@ import {
 } from "../../store/store";
 import type { StoreOptions, WorkingCopyOptions } from "../../store/types";
 import { sha256Hex } from "../../utils/hash";
+import { err, ok, type Result } from "../../utils/result";
 import { deriveBackend } from "../derive-backend";
 import type { VectorIndexType, VectorMetric } from "../types";
 import type { GraphBackend, TransactionBackend } from "../types";
@@ -125,7 +126,7 @@ const WORKING_COPY_ROLE_MISMATCH = "WORKING_COPY_ROLE_MISMATCH";
 const WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED =
   "WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED";
 /**
- * Ledger columns added after the first release. `ensureLedger` adds a missing
+ * Ledger columns added after the first release. `prepareLedger` adds a missing
  * one to an existing ledger. A row written before `schema_name` existed carries
  * no schema and is resolved through the session that removes it; one written
  * before `operation_evidence` existed has no operation evidence relation.
@@ -367,18 +368,32 @@ export type PostgresWorkingCopyOptions<G extends GraphDef> = Readonly<{
    * locator is stored data, so the schema it names is a claim, not a fact:
    * without this check a ledger forged in any schema the manager can read
    * could attest a caller's origin and point removal at another allocation's
-   * tables. Absent, the manager trusts what `control`'s `search_path`
-   * resolves when the manager first needs to check one: `control`'s current
-   * schema and the schema of the first ledger on its path. Either way it also
-   * trusts every schema it allocated in itself. A ledger row whose
-   * `schema_name` names another schema is removed or reopened only when that
-   * schema is trusted too. Any other schema is refused, before any further
-   * statement, with a `ConfigurationError` whose `details.code` is
-   * `WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED`. A call that names no schema (a
-   * version 1 locator, or a recovery call without the option) uses the ledger
-   * `control`'s `search_path` resolves at the time of the call; it is checked
-   * against this list when the list is given, and not checked otherwise. List the allocation's schema here to manage a durable branch
-   * whose schema `control`'s path no longer resolves.
+   * tables.
+   *
+   * Absent, the manager trusts two schemas, read once from `control` by one
+   * statement that `createPostgresWorkingCopyManager` starts when it builds
+   * the manager: `control`'s current schema and the schema of the first
+   * ledger on its `search_path` (the same schema, unless the current schema
+   * holds no ledger and a later one on the path does). A later change to `control`'s `search_path` does
+   * not change that set; build the manager again to re-read it. If the read
+   * fails, every call that needs the set fails with that error. Either way the
+   * manager also trusts every schema it allocated in itself during its life.
+   *
+   * The check runs before the schema is named in any statement: an untrusted
+   * schema is refused with a `ConfigurationError` whose `details.code` is
+   * `WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED`, and no statement addresses it. A
+   * ledger row whose `schema_name` names another schema is removed or
+   * reopened only when that schema is trusted too. A call that names no
+   * schema (a version 1 locator, or a recovery call without the option) uses
+   * the ledger `control`'s `search_path` resolves at the time of the call; it
+   * is checked against this list when the list is given, and not checked
+   * otherwise.
+   *
+   * A deployment whose ledgers live in more than one schema, or whose
+   * `control` path no longer resolves an allocation's schema (a manager
+   * restarted with another `search_path`, or a schema dropped from it), lists
+   * every such schema here. The list replaces the default, so it must also
+   * name `control`'s own ledger schema when that is still used.
    */
   ledgerSchemas?: readonly string[];
 }>;
@@ -404,7 +419,8 @@ export type PostgresWorkingCopyManager<G extends GraphDef> = Readonly<{
   /**
    * Bounded, ordered inventory of unsealed allocations, including live ones,
    * in the ledger `ledgerSchema` names (by default the one `control`'s
-   * `search_path` resolves).
+   * `search_path` resolves). Empty, with no DDL issued, when that schema
+   * holds no ledger: only allocation creates one.
    */
   listUnsealedAllocations: (
     options?: Readonly<{ after?: string; limit?: number }> &
@@ -418,7 +434,8 @@ export type PostgresWorkingCopyManager<G extends GraphDef> = Readonly<{
    * carrying the allocation's reserved prefixes exist in another schema; the
    * error names the schemas found. Reads the ledger `ledgerSchema` names (by
    * default the one `control`'s `search_path` resolves); pass the `ledgerSchema`
-   * `listUnsealedAllocations` reported.
+   * `listUnsealedAllocations` reported. A schema holding no ledger reports
+   * the allocation missing with a `BranchError` and creates none.
    */
   abortAllocation: (
     allocationId: string,
@@ -1285,6 +1302,68 @@ async function observeControlLedger(
   return { currentSchema, ledgerSchema };
 }
 
+function missingAllocationError(allocationId: string): BranchError {
+  return new BranchError(
+    `Working-copy allocation ${allocationId} does not exist.`,
+  );
+}
+
+function sealMissingError(): BranchError {
+  return new BranchError(
+    "Working-copy seal found a missing or mismatched allocation.",
+  );
+}
+
+function sealedRowMissingError(): BranchError {
+  return new BranchError("PostgreSQL working copy is absent or unsealed.");
+}
+
+/**
+ * The ledger schemas a manager configured without `ledgerSchemas` trusts:
+ * `control`'s current schema and the schema of the first ledger on its
+ * `search_path` (see {@link observeControlLedger}), read once when the manager
+ * is constructed. A failed read is kept as the outcome.
+ */
+async function observeDefaultTrust(
+  control: QuerySession,
+): Promise<Result<ReadonlySet<string>, unknown>> {
+  try {
+    const resolution = await observeControlLedger(control);
+    return ok(
+      new Set(
+        [resolution.currentSchema, resolution.ledgerSchema].filter(
+          (name) => name !== "",
+        ),
+      ),
+    );
+  } catch (error) {
+    return err(error);
+  }
+}
+
+/** Creates the ledger `ledger` names; only allocation issues it. */
+async function createLedger(
+  transaction: QuerySession,
+  ledger: LedgerRelation,
+): Promise<void> {
+  await rows(
+    transaction,
+    sql.raw(`CREATE TABLE IF NOT EXISTS ${ledger.ddlName} (
+      allocation_id text PRIMARY KEY,
+      physical_prefix text NOT NULL UNIQUE,
+      ownership_token text NOT NULL,
+      state text NOT NULL CHECK (state IN ('allocating', 'sealed', 'ephemeral')),
+      origin jsonb,
+      history boolean NOT NULL,
+      revision_tracking boolean NOT NULL,
+      vector_slots jsonb NOT NULL DEFAULT '[]'::jsonb,
+      schema_name text,
+      operation_evidence boolean NOT NULL DEFAULT false,
+      created_at timestamptz NOT NULL DEFAULT now()
+    )`),
+  );
+}
+
 /**
  * The refusal of a ledger schema the manager does not trust; see
  * `PostgresWorkingCopyOptions.ledgerSchemas`.
@@ -1478,37 +1557,38 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
   }
   // The schemas this manager allocated in: `control` chose each one itself.
   const allocatedSchemas = new Set<string>();
-  // The configured allowlist, or what `control` resolved when first needed.
-  let resolvedTrust: ReadonlySet<string> | undefined =
+  // The configured allowlist, or, without one, what `control` resolves now,
+  // at construction: the read starts here and its outcome is kept for the
+  // manager's life, so a later change to `control`'s `search_path` never
+  // widens it. The outcome is held as a value, so a failed read surfaces at
+  // the first check that needs it rather than as an unhandled rejection.
+  const configuredTrust: ReadonlySet<string> | undefined =
     configuredLedgerSchemas === undefined ? undefined : (
       new Set(configuredLedgerSchemas)
     );
+  const defaultTrust: Promise<Result<ReadonlySet<string>, unknown>> =
+    configuredTrust === undefined ?
+      observeDefaultTrust(control)
+    : Promise.resolve(ok(configuredTrust));
 
   /**
    * The one ledger provenance predicate: whether a schema a locator, a
    * recovery option or a ledger row names is one this manager trusts (see
-   * `PostgresWorkingCopyOptions.ledgerSchemas`). The default trust is
-   * observed on `session`, `control`'s own session, the first time it is
-   * needed and kept for the manager's life.
+   * `PostgresWorkingCopyOptions.ledgerSchemas`). It issues no statement of
+   * its own, so a schema it refuses is never addressed by one.
    */
   async function assertTrustedSchema(
-    session: QuerySession,
     schema: string,
     role: "ledger" | "allocation",
   ): Promise<void> {
     if (allocatedSchemas.has(schema)) return;
-    if (resolvedTrust === undefined) {
-      const resolution = await observeControlLedger(session);
-      resolvedTrust ??= new Set(
-        [resolution.currentSchema, resolution.ledgerSchema].filter(
-          (name) => name !== "",
-        ),
-      );
-    }
-    if (resolvedTrust.has(schema)) return;
+    const observed = await defaultTrust;
+    if (!observed.success) throw observed.error;
+    const trusted = observed.data;
+    if (trusted.has(schema)) return;
     throw untrustedLedgerSchemaError(
       schema,
-      new Set([...resolvedTrust, ...allocatedSchemas]),
+      new Set([...trusted, ...allocatedSchemas]),
       role,
     );
   }
@@ -1530,7 +1610,7 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
       // must be on it too, or a version 1 locator would reach a ledger that a
       // version 2 locator naming the same schema is refused.
       if (configuredLedgerSchemas !== undefined) {
-        await assertTrustedSchema(control, resolution.ledgerSchema, "ledger");
+        await assertTrustedSchema(resolution.ledgerSchema, "ledger");
       }
       return ledgerIn(resolution.ledgerSchema);
     }
@@ -1539,7 +1619,7 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
         "A working-copy ledger schema must be a non-empty schema name.",
       );
     }
-    await assertTrustedSchema(control, ledgerSchema, "ledger");
+    await assertTrustedSchema(ledgerSchema, "ledger");
     return ledgerIn(ledgerSchema);
   }
 
@@ -1561,41 +1641,40 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
    * for.
    */
   async function rowSchema(
-    session: QuerySession,
     ledger: LedgerRelation,
     row: Pick<AllocationRow, "schema_name">,
   ): Promise<string> {
     const schema = row.schema_name ?? ledger.schema;
     if (schema !== ledger.schema) {
-      await assertTrustedSchema(session, schema, "allocation");
+      await assertTrustedSchema(schema, "allocation");
     }
     return schema;
   }
 
-  async function ensureLedger(ledger: LedgerRelation): Promise<void> {
-    await control.transaction((transaction) =>
+  /**
+   * The one owner of a ledger's DDL. Only allocation (`"create"`) creates a
+   * ledger; every path that reads, recovers, closes or destroys
+   * (`"existing"`) only brings a ledger that already exists up to this
+   * release's columns, so a ledger it does not find stays absent and the
+   * path reports its allocation missing. Resolves whether the ledger exists.
+   */
+  async function prepareLedger(
+    ledger: LedgerRelation,
+    preparation: "create" | "existing",
+  ): Promise<boolean> {
+    return control.transaction((transaction) =>
       withUnitSettings(transaction, async (settings) => {
         await settings.set(cleanupLockTimeout(cleanupLockTimeoutMs));
-        await rows(
+        if (preparation === "create") {
+          await createLedger(transaction, ledger);
+        }
+        // No row: the ledger is absent. One row with no name: it exists and
+        // has none of the additive columns.
+        const present = await rows<Readonly<{ name: string | null }>>(
           transaction,
-          sql.raw(`CREATE TABLE IF NOT EXISTS ${ledger.ddlName} (
-      allocation_id text PRIMARY KEY,
-      physical_prefix text NOT NULL UNIQUE,
-      ownership_token text NOT NULL,
-      state text NOT NULL CHECK (state IN ('allocating', 'sealed', 'ephemeral')),
-      origin jsonb,
-      history boolean NOT NULL,
-      revision_tracking boolean NOT NULL,
-      vector_slots jsonb NOT NULL DEFAULT '[]'::jsonb,
-      schema_name text,
-      operation_evidence boolean NOT NULL DEFAULT false,
-      created_at timestamptz NOT NULL DEFAULT now()
-    )`),
+          sql`SELECT a.attname::text AS name FROM (SELECT to_regclass(${ledger.ddlName}) AS relation) AS r LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = r.relation AND a.attname = ANY(${ADDITIVE_LEDGER_COLUMNS.map((column) => column.name)}::text[]) AND a.attnum > 0 AND NOT a.attisdropped WHERE r.relation IS NOT NULL`,
         );
-        const present = await rows<Readonly<{ name: string }>>(
-          transaction,
-          sql`SELECT attname::text AS name FROM pg_catalog.pg_attribute WHERE attrelid = to_regclass(${ledger.ddlName}) AND attname = ANY(${ADDITIVE_LEDGER_COLUMNS.map((column) => column.name)}::text[]) AND attnum > 0 AND NOT attisdropped`,
-        );
+        if (present.length === 0) return false;
         const presentNames = new Set(present.map((column) => column.name));
         for (const column of ADDITIVE_LEDGER_COLUMNS) {
           if (presentNames.has(column.name)) continue;
@@ -1608,6 +1687,7 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
             ),
           );
         }
+        return true;
       }),
     );
   }
@@ -1617,7 +1697,9 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
     allocationId: string,
     expectedOrigin?: DurableBranchOrigin,
   ): Promise<void> {
-    await ensureLedger(ledger);
+    if (!(await prepareLedger(ledger, "existing"))) {
+      throw missingAllocationError(allocationId);
+    }
     await control.transaction(
       (transaction) =>
         withUnitSettings(transaction, async (settings) => {
@@ -1632,10 +1714,7 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
             sql`SELECT ${ALLOCATION_COLUMNS} FROM ${ledger.name} AS l WHERE allocation_id = ${allocationId} FOR UPDATE`,
           );
           const row = found[0];
-          if (row === undefined)
-            throw new BranchError(
-              `Working-copy allocation ${allocationId} does not exist.`,
-            );
+          if (row === undefined) throw missingAllocationError(allocationId);
           if (expectedOrigin === undefined && row.state === "sealed") {
             throw new BranchError(
               "A sealed working copy requires its attested origin for destroy.",
@@ -1654,7 +1733,7 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
             parseVectorManifest(row.vector_slots),
             createPgvectorStrategyForAllocation(physicalPrefix),
           );
-          const schema = await rowSchema(transaction, ledger, row);
+          const schema = await rowSchema(ledger, row);
           const plan = planAllocationRemoval(
             allocationId,
             schema,
@@ -1765,7 +1844,7 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
     // The allocation's ledger is the one in its own schema; every handle on
     // the allocation carries it and qualifies each later statement with it.
     const ledger = ledgerIn(schema);
-    await ensureLedger(ledger);
+    await prepareLedger(ledger, "create");
     const ownershipToken = globalThis.crypto.randomUUID();
     const controlRole = await control.transaction((transaction) =>
       withUnitSettings(transaction, async (settings) => {
@@ -2026,7 +2105,7 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
   ): Promise<SealedRow> {
     const row = await readAllocation(control, ledger, allocationId);
     if (row?.state !== "sealed" || row.origin === undefined) {
-      throw new BranchError("PostgreSQL working copy is absent or unsealed.");
+      throw sealedRowMissingError();
     }
     return { ...row, origin: row.origin };
   }
@@ -2051,7 +2130,7 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
     const schema =
       row.schema_name === null ?
         undefined
-      : await rowSchema(control, ledger, row);
+      : await rowSchema(ledger, row);
     if (schema !== undefined) bindNamesToAllocationSchema(names, schema);
     return {
       row,
@@ -2236,16 +2315,14 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
       }
       // Seal and abort only ever receive the locator `create` just wrote.
       const ledger = await locatorLedger(descriptor, FORMAT_VERSION);
-      await ensureLedger(ledger);
+      if (!(await prepareLedger(ledger, "existing"))) {
+        throw sealMissingError();
+      }
       const updated = await rows<Readonly<{ allocation_id: string }>>(
         control,
         sql`UPDATE ${ledger.name} SET state = 'sealed', origin = ${JSON.stringify(origin)}::jsonb WHERE allocation_id = ${descriptor.allocationId} AND state = 'allocating' RETURNING allocation_id`,
       );
-      if (updated.length !== 1) {
-        throw new BranchError(
-          "Working-copy seal found a missing or mismatched allocation.",
-        );
-      }
+      if (updated.length !== 1) throw sealMissingError();
     },
     abort: async (descriptor) =>
       dropAllocation(
@@ -2254,7 +2331,9 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
       ),
     reopen: async (graph, descriptor, descriptorVersion) => {
       const ledger = await locatorLedger(descriptor, descriptorVersion);
-      await ensureLedger(ledger);
+      if (!(await prepareLedger(ledger, "existing"))) {
+        throw sealedRowMissingError();
+      }
       const sealed = await resolveSealedAllocation(
         graph,
         ledger,
@@ -2384,7 +2463,8 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
         );
       }
       const ledger = await resolveLedger(ledgerSchema);
-      await ensureLedger(ledger);
+      // A schema without a ledger lists nothing, and keeps no ledger.
+      if (!(await prepareLedger(ledger, "existing"))) return [];
       const found = await rows<AllocationRow>(
         control,
         sql`SELECT ${ALLOCATION_COLUMNS} FROM ${ledger.name} AS l WHERE state IN ('allocating', 'ephemeral') AND allocation_id > ${after} ORDER BY allocation_id LIMIT ${limit}`,

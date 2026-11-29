@@ -33,6 +33,7 @@ import {
   type DurableBranchDescriptor,
   reopenDurableBranch,
 } from "../../../src/graph-merge";
+import { durableOriginOfDescriptor } from "../../../src/graph-merge/durable-branch";
 import {
   markDurableOperationDelivered,
   operateDurableBranch,
@@ -53,6 +54,8 @@ import {
   liveAllocations,
   managerOver,
   type OverCaller,
+  provisionLedger,
+  recordStatements,
   requirePostgres,
   run,
   userRelations,
@@ -112,7 +115,7 @@ async function sealedDurableBranch(
   const [source] = await createStoreWithSchema(graph, control);
   await source.nodes.LedgerPerson.create({ name: "copied" });
   const manager = managerOver<LedgerGraph>(control, overCaller);
-  await manager.listUnsealedAllocations();
+  await provisionLedger(manager);
   const before = await userRelations(caller);
   const allocationSchema = await currentSchema(caller);
   const created = unwrap(
@@ -195,14 +198,21 @@ async function forgeLedger(
   );
 }
 
-/** The `details.code` of the configuration error a refusal carries, through its causes. */
-function untrustedCode(error: unknown): unknown {
+/** The details of the configuration error a refusal carries, through its causes. */
+function untrustedDetails(
+  error: unknown,
+): Readonly<Record<string, unknown>> | undefined {
   let current: unknown = error;
   while (current instanceof Error) {
-    if (current instanceof ConfigurationError) return current.details["code"];
+    if (current instanceof ConfigurationError) return current.details;
     current = current.cause;
   }
   return undefined;
+}
+
+/** The `details.code` of the configuration error a refusal carries, through its causes. */
+function untrustedCode(error: unknown): unknown {
+  return untrustedDetails(error)?.["code"];
 }
 
 /**
@@ -430,6 +440,14 @@ export function registerDurableLedgerSchemaIntegrationTests(
           await run(caller, sql.raw(`CREATE SCHEMA "${future}"`));
           const resolution = await ledgerResolution(caller);
           const reopened = await reopenedNames(durable.graph, legacy, manager);
+          // A manager restarted with an allowlist resolves it the same way.
+          const restartedReopen = await reopenedNames(
+            durable.graph,
+            legacy,
+            configuredManager(overCaller({ vector: false }), overCaller, [
+              base,
+            ]),
+          );
           const futureLedger = await run(
             caller,
             sql`SELECT to_regclass(${`"${future}".typegraph_working_copy_allocations`})::text AS ledger`,
@@ -447,6 +465,12 @@ export function registerDurableLedgerSchemaIntegrationTests(
             base,
             allocationId,
           );
+          // Reporting the allocation missing created no ledger where the
+          // path led.
+          const futureLedgerAfterDestroy = await run(
+            caller,
+            sql`SELECT to_regclass(${`"${future}".typegraph_working_copy_allocations`})::text AS ledger`,
+          );
           await run(caller, sql.raw(`DROP SCHEMA "${future}" CASCADE`));
           await setPath(caller, base);
           const destroyed = await destroyDurableBranch(legacy, manager.durable);
@@ -456,6 +480,8 @@ export function registerDurableLedgerSchemaIntegrationTests(
             resolution,
             reopened,
             futureLedger: futureLedger[0]?.["ledger"],
+            restartedReopen,
+            futureLedgerAfterDestroy: futureLedgerAfterDestroy[0]?.["ledger"],
             unreachable: isOk(unreachable) ? undefined : unreachable.error,
             liveWhileUnreachable,
             destroyed: isOk(destroyed) ? undefined : destroyed.error,
@@ -472,6 +498,8 @@ export function registerDurableLedgerSchemaIntegrationTests(
       });
       expect(observed.reopened).toEqual(["copied"]);
       expect(observed.futureLedger).toBeNull();
+      expect(observed.restartedReopen).toEqual(["copied"]);
+      expect(observed.futureLedgerAfterDestroy).toBeNull();
       expect(observed.unreachable).toBeInstanceOf(BranchError);
       expect(String(observed.unreachable)).toContain("does not exist");
       expect(observed.liveWhileUnreachable).toBe(1);
@@ -597,7 +625,7 @@ export function registerDurableLedgerSchemaIntegrationTests(
           await setPath(caller, `${future}, ${base}`);
           const control = overCaller({ vector: false });
           const manager = managerOver(control, overCaller);
-          await manager.listUnsealedAllocations();
+          await provisionLedger(manager);
           const before = await userRelations(caller);
           // An owner that crashed leaves its allocation unsealed and live.
           await manager.makeBackend();
@@ -658,10 +686,12 @@ export function registerDurableLedgerSchemaIntegrationTests(
           const durable = await sealedDurableBranch(caller, overCaller);
           // The schema leading the path comes to hold a ledger of its own.
           await run(caller, sql.raw(`CREATE SCHEMA "${ahead}"`));
-          await managerOver(
-            durable.control,
-            overCaller,
-          ).listUnsealedAllocations({ ledgerSchema: ahead });
+          await run(
+            caller,
+            sql.raw(
+              `CREATE TABLE "${ahead}".typegraph_working_copy_allocations (LIKE "${base}".typegraph_working_copy_allocations INCLUDING ALL)`,
+            ),
+          );
           const competing = await run(
             caller,
             sql`SELECT to_regclass(${`"${ahead}".typegraph_working_copy_allocations`})::text AS ledger`,
@@ -794,6 +824,188 @@ export function registerDurableLedgerSchemaIntegrationTests(
       expect(observed.after).toEqual(observed.before);
     });
 
+    // The default allowlist is what `control` resolves when the manager is
+    // built. A path that later leads to a forged ledger does not widen it, and
+    // the refusal comes before any statement names the forged schema.
+    it("trusts by default only what control resolved when the manager was built, naming a later schema in no statement", async (ctx) => {
+      const root = requirePostgres(context, ctx);
+      const forged = uniqueSchema("later");
+      const observed = await inCallerTransaction(
+        root,
+        async (caller, overCaller) => {
+          const durable = await sealedDurableBranch(caller, overCaller);
+          const { allocationId } = durable.descriptor.store;
+          const base = durable.allocationSchema;
+          const recording = recordStatements(overCaller({ vector: false }));
+          const manager = managerOver<LedgerGraph>(
+            recording.backend,
+            overCaller,
+          );
+          // The manager issues its one trust read as it is built, before any
+          // call on it.
+          await recording.settled();
+          const atConstruction = recording.statements.length;
+          // Only now does a forged ledger lead the path, current and first.
+          await forgeLedger(caller, base, forged, allocationId);
+          await setPath(caller, `${forged}, ${base}`);
+          const resolution = await ledgerResolution(caller);
+          const before = await userRelations(caller);
+          const destroyed = await destroyDurableBranch(
+            {
+              ...durable.descriptor,
+              store: { allocationId, ledgerSchema: forged },
+            },
+            manager.durable,
+          );
+          const aborted = await failureOf(
+            manager.abortAllocation(allocationId, { ledgerSchema: forged }),
+          );
+          const listed = await failureOf(
+            manager.listUnsealedAllocations({ ledgerSchema: forged }),
+          );
+          await setPath(caller, base);
+          return {
+            forged,
+            base,
+            atConstruction,
+            resolution,
+            destroyed: isOk(destroyed) ? undefined : destroyed.error,
+            aborted,
+            listed,
+            namingForged: recording.statements.filter((statement) =>
+              JSON.stringify(statement).includes(forged),
+            ),
+            liveInBase: await liveAllocations(caller, base, allocationId),
+            before,
+            after: await userRelations(caller),
+          };
+        },
+      );
+
+      expect(observed.atConstruction).toBe(1);
+      expect(observed.resolution).toEqual({
+        current: observed.forged,
+        ledger: observed.forged,
+      });
+      for (const refusal of [
+        observed.destroyed,
+        observed.aborted,
+        observed.listed,
+      ]) {
+        expect(untrustedCode(refusal)).toBe(
+          "WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED",
+        );
+        expect(untrustedDetails(refusal)).toMatchObject({
+          schema: observed.forged,
+          trustedSchemas: [observed.base],
+        });
+      }
+      expect(observed.namingForged).toEqual([]);
+      expect(observed.liveInBase).toBe(1);
+      expect(observed.after).toEqual(observed.before);
+    });
+
+    // Only allocation creates a ledger. Every other path, given a trusted
+    // schema that holds none, reports the allocation missing and issues no
+    // DDL: an empty ledger there would come to shadow the real one.
+    it("reports an allocation missing from a trusted schema without a ledger, creating none", async (ctx) => {
+      const root = requirePostgres(context, ctx);
+      const empty = uniqueSchema("empty");
+      const observed = await inCallerTransaction(
+        root,
+        async (caller, overCaller) => {
+          const durable = await sealedDurableBranch(caller, overCaller);
+          const { allocationId } = durable.descriptor.store;
+          await run(caller, sql.raw(`CREATE SCHEMA "${empty}"`));
+          const recording = recordStatements(overCaller({ vector: false }));
+          const manager = configuredManager(recording.backend, overCaller, [
+            durable.allocationSchema,
+            empty,
+          ]);
+          const before = await userRelations(caller);
+          const elsewhere = {
+            ...durable.descriptor,
+            store: { allocationId, ledgerSchema: empty },
+          };
+          const destroyed = await destroyDurableBranch(
+            elsewhere,
+            manager.durable,
+          );
+          const reopened = await reopenDurableBranch(
+            durable.graph,
+            elsewhere,
+            manager.durable,
+          );
+          const sealed = await failureOf(
+            manager.durable.seal(
+              elsewhere.store,
+              durableOriginOfDescriptor(elsewhere),
+            ),
+          );
+          const aborted = await failureOf(
+            manager.abortAllocation(allocationId, { ledgerSchema: empty }),
+          );
+          const listed = await manager.listUnsealedAllocations({
+            ledgerSchema: empty,
+          });
+          // A version 1 locator resolves the ledger through the path, which
+          // now reaches only the schema without one.
+          await setPath(caller, empty);
+          const legacyDestroyed = await destroyDurableBranch(
+            {
+              ...durable.descriptor,
+              version: 1,
+              store: { allocationId },
+            },
+            manager.durable,
+          );
+          await setPath(caller, durable.allocationSchema);
+          const emptyLedger = await run(
+            caller,
+            sql`SELECT to_regclass(${`"${empty}".typegraph_working_copy_allocations`})::text AS ledger`,
+          );
+          return {
+            destroyed: isOk(destroyed) ? undefined : destroyed.error,
+            reopened: isOk(reopened) ? undefined : reopened.error,
+            sealed,
+            aborted,
+            listed,
+            legacyDestroyed:
+              isOk(legacyDestroyed) ? undefined : legacyDestroyed.error,
+            ddl: recording.statements
+              .map((statement) => statement.sql)
+              .filter((text) =>
+                /^\s*(CREATE|ALTER|DROP|COMMENT)\b/iu.test(text),
+              ),
+            emptyLedger: emptyLedger[0]?.["ledger"],
+            live: await liveAllocations(
+              caller,
+              durable.allocationSchema,
+              allocationId,
+            ),
+            before,
+            after: await userRelations(caller),
+          };
+        },
+      );
+
+      for (const missing of [
+        observed.destroyed,
+        observed.aborted,
+        observed.legacyDestroyed,
+      ]) {
+        expect(missing).toBeInstanceOf(BranchError);
+        expect(String(missing)).toContain("does not exist");
+      }
+      expect(String(observed.reopened)).toContain("absent or unsealed");
+      expect(String(observed.sealed)).toContain("missing or mismatched");
+      expect(observed.listed).toEqual([]);
+      expect(observed.ddl).toEqual([]);
+      expect(observed.emptyLedger).toBeNull();
+      expect(observed.live).toBe(1);
+      expect(observed.after).toEqual(observed.before);
+    });
+
     // The row's schema_name chooses where removal drops tables; a schema it
     // names other than the ledger's must pass the same check.
     it("drops relations in a schema a ledger row names only once that schema is trusted too", async (ctx) => {
@@ -881,7 +1093,9 @@ export function registerDurableLedgerSchemaIntegrationTests(
               });
             },
           });
-          await manager.listUnsealedAllocations();
+          await provisionLedger(
+            managerOver(overCaller({ vector: false }), overCaller),
+          );
           const before = await userRelations(caller);
           const liveBefore = await liveAllocations(caller, base);
           const failure = await failureOf(manager.makeBackend());
@@ -1006,7 +1220,9 @@ export function registerDurableLedgerSchemaIntegrationTests(
               });
             },
           });
-          await manager.listUnsealedAllocations();
+          await provisionLedger(
+            managerOver(overCaller({ vector: false }), overCaller),
+          );
           const failure = await failureOf(manager.makeBackend());
           await setPath(caller, base);
           return { connection: failure === undefined ? "accepted" : "refused" };

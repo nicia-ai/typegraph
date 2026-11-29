@@ -46,6 +46,7 @@ import {
   inCallerTransaction,
   liveAllocations,
   managerOver,
+  provisionLedger,
   requirePostgres,
   run,
   userRelations,
@@ -436,7 +437,7 @@ export function registerTransactionLocalSettingIntegrationTests(
               overCaller,
             );
             // The ledger exists before the snapshot, so the snapshot holds it.
-            await manager.listUnsealedAllocations();
+            await provisionLedger(manager);
             const before = await userRelations(caller);
             const working = await manager.makeBackend();
             const liveBeforeClose = await liveAllocations(
@@ -507,7 +508,7 @@ export function registerTransactionLocalSettingIntegrationTests(
               overCaller({ vector: false }),
               overCaller,
             );
-            await manager.listUnsealedAllocations();
+            await provisionLedger(manager);
             const before = await userRelations(caller);
             const working = await manager.makeBackend();
             const liveBeforeClose = await liveAllocations(caller, dropped);
