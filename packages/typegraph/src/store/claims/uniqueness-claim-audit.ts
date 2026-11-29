@@ -70,7 +70,10 @@ import {
   captureWherePredicate,
   storedRowLegacyConstraintKey,
 } from "../../constraints";
-import { claimKeyIsRepresentationStable } from "../../constraints/claim-key";
+import {
+  type ClaimKeyStabilityJudge,
+  createClaimKeyStabilityJudge,
+} from "../../constraints/claim-key";
 import { type GraphDef } from "../../core/define-graph";
 import { objectSchemaShape } from "../../core/kind-schema";
 import { type UniqueConstraint } from "../../core/types";
@@ -473,11 +476,13 @@ function valueDuplicates(
  * The constraints of a kind whose keys the audit can judge: those whose every
  * field, and the field their `where` clause tests, keys each value one way
  * whichever rendering reaches the key owner
- * ({@link claimKeyIsRepresentationStable}). Elsewhere a create's claim and the
+ * (`claimKeyIsRepresentationStable`, through the audit's one judge).
+ * Elsewhere a create's claim and the
  * key the stored row derives legitimately differ, so comparing them would
  * call a valid claim stale.
  */
 function judgedConstraints(
+  isStable: ClaimKeyStabilityJudge,
   schema: z.ZodType,
   constraints: readonly UniqueConstraint[],
 ): Readonly<{
@@ -501,9 +506,7 @@ function judgedConstraints(
     judgedFields(constraint).every((field) => {
       const fieldSchema =
         Object.hasOwn(shape, field) ? shape[field] : undefined;
-      return (
-        fieldSchema !== undefined && claimKeyIsRepresentationStable(fieldSchema)
-      );
+      return fieldSchema !== undefined && isStable(fieldSchema);
     });
   return {
     judged: constraints.filter((constraint) => stable(constraint)),
@@ -725,15 +728,23 @@ function lookupAxesReaching(
 }
 
 /**
- * THE audit: every stale claim, every missing claim, and every value two live
- * holders store under one constraint, for every kind that declares a unique
- * constraint whose keys it can judge, each with the write that repairs it or
- * the reason none does. A graph that declares none reads nothing.
+ * Which unique constraints the audit judges, kind by kind, and which it
+ * leaves unaudited. Judging a `.default()` reads its value, which runs a
+ * default factory: one judgement reads each default at most once, and an
+ * applying repair judges once for both of its audits.
  */
-export async function planUniquenessClaimRepair(
-  ctx: UniquenessClaimAuditContext,
-): Promise<UniquenessClaimPlan> {
-  if (ctx.declaration.status === "mismatch") return emptyPlan([]);
+export type UniqueConstraintJudgement = Readonly<{
+  /** Every unique constraint the graph declares, judged or not. */
+  declared: readonly UnauditedUniqueConstraint[];
+  judgedByKind: ReadonlyMap<string, readonly UniqueConstraint[]>;
+  unaudited: readonly UnauditedUniqueConstraint[];
+}>;
+
+/** THE judgement of which constraints an audit of `ctx`'s graph judges. */
+export function judgeUniqueConstraints(
+  ctx: Pick<UniquenessClaimAuditContext, "graph" | "registry">,
+): UniqueConstraintJudgement {
+  const isStable = createClaimKeyStabilityJudge();
   const declaringKinds = Object.entries(ctx.graph.nodes)
     .filter(([, registration]) => (registration.unique ?? []).length > 0)
     .toSorted(([left], [right]) => compareStrings(left, right));
@@ -741,6 +752,7 @@ export async function planUniquenessClaimRepair(
   const judgedByKind = new Map<string, readonly UniqueConstraint[]>();
   for (const [kind, registration] of declaringKinds) {
     const { judged, unjudged } = judgedConstraints(
+      isStable,
       nodeClaimKeySchema(ctx.registry, kind),
       registration.unique ?? [],
     );
@@ -752,19 +764,36 @@ export async function planUniquenessClaimRepair(
     );
     if (judged.length > 0) judgedByKind.set(kind, judged);
   }
+  const declared = declaringKinds.flatMap(([kind, registration]) =>
+    (registration.unique ?? []).map((constraint) => ({
+      kind,
+      constraintName: constraint.name,
+    })),
+  );
+  return { declared, judgedByKind, unaudited };
+}
+
+/**
+ * THE audit: every stale claim, every missing claim, and every value two live
+ * holders store under one constraint, for every kind that declares a unique
+ * constraint whose keys it can judge, each with the write that repairs it or
+ * the reason none does. A graph that declares none reads nothing.
+ * `judgement` is {@link judgeUniqueConstraints} of `ctx`, passed by a caller
+ * that audits one declaration more than once.
+ */
+export async function planUniquenessClaimRepair(
+  ctx: UniquenessClaimAuditContext,
+  judgement?: UniqueConstraintJudgement,
+): Promise<UniquenessClaimPlan> {
+  if (ctx.declaration.status === "mismatch") return emptyPlan([]);
+  const { declared, judgedByKind, unaudited } =
+    judgement ?? judgeUniqueConstraints(ctx);
   if (judgedByKind.size === 0) return emptyPlan(unaudited);
   // The claim relation is read by its physical name. A backend that declares
   // none may keep its claims in another layout, so nothing is judged there.
   const { tableNames } = ctx;
   if (tableNames === undefined) {
-    return emptyPlan(
-      declaringKinds.flatMap(([kind, registration]) =>
-        (registration.unique ?? []).map((constraint) => ({
-          kind,
-          constraintName: constraint.name,
-        })),
-      ),
-    );
+    return emptyPlan(declared);
   }
 
   const reads = await readAudit(ctx, tableNames, judgedByKind);

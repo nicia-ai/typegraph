@@ -1534,7 +1534,7 @@ export function registerOntologyTighteningIntegrationTests(
     // MUTATION CHECK: reporting `rest` (which never carries
     // `misassignedEdgeEndpointRows`) as a clean, present result instead of
     // refusing — i.e. defaulting the omitted key to `[]` in
-    // `auditConstraintFences` rather than treating `undefined` as "the
+    // `auditClaimRelations` rather than treating `undefined` as "the
     // backend did not answer" — makes the tightening commit and this test
     // fail.
 

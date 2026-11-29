@@ -6219,7 +6219,7 @@ export function createCommonOperationBackend(
 
       // Present whenever the caller asked for the family (the key is
       // defined, even if empty) — never present otherwise, so
-      // `auditConstraintFences`'s "asked and got nothing" refusal stays
+      // `auditClaimRelations`'s "asked and got nothing" refusal stays
       // meaningful.
       const misassignedEdgeEndpointRows: MisassignedEdgeEndpointRow[] = [];
       if (params.edgeEndpointAllowances !== undefined) {

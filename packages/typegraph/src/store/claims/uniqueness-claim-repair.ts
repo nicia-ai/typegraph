@@ -30,6 +30,7 @@ import { ConfigurationError } from "../../errors";
 import { compareStrings } from "../../utils/compare";
 import { type ClaimOwner } from "./axis";
 import {
+  judgeUniqueConstraints,
   type PlannedUniquenessClaimFinding,
   planUniquenessClaimRepair,
   type UnauditedUniqueConstraint,
@@ -283,9 +284,11 @@ export async function applyUniquenessClaimRepair(
   if (activeVersion !== plannedVersion) {
     throw declarationMismatchError(ctx.graphId, activeVersion);
   }
-  const first = await planUniquenessClaimRepair(ctx);
+  // Judged once: judging reads each `.default()`, which runs its factory.
+  const judgement = judgeUniqueConstraints(ctx);
+  const first = await planUniquenessClaimRepair(ctx, judgement);
   await lockOwners(ctx.backend, ctx.graphId, first.lockOwners);
-  const second = await planUniquenessClaimRepair(ctx);
+  const second = await planUniquenessClaimRepair(ctx, judgement);
   const planned = resultOf(first, ctx.declaration, false);
   const locked = resultOf(second, ctx.declaration, false);
   const unchanged =

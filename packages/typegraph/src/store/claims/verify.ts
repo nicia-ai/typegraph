@@ -18,7 +18,7 @@
  * would actually contend for. A second spelling here would produce a report
  * about axes the fence does not use.
  *
- * `auditConstraintFences` is the reader: declarations in, violations out. It
+ * `auditClaimRelations` is the reader: declarations in, violations out. It
  * is the ONE implementation of every violation predicate, shared by
  * `verifyConstraintFences` (the graph-wide audit below) and by the
  * schema-tightening commit preflight (`src/schema/tightening-preflight.ts`),
@@ -718,15 +718,21 @@ export type ConstraintFenceAuditPlan = Readonly<{
   registry: KindRegistry;
 }>;
 
-/** The narrow backend surface `auditConstraintFences` needs. */
+/** The narrow backend surface `auditClaimRelations` needs. */
 export type ConstraintFenceAuditBackend = Readonly<{
   readConstraintFenceViolations?: GraphBackend["readConstraintFenceViolations"];
 }>;
 
 /**
- * THE reader. Declarations in, violations out. One implementation of every
- * violation predicate, shared by `verifyConstraintFences` and by the
- * ontology-tightening commit preflight.
+ * THE claim-relation reader. Declarations in, violations out: what the
+ * backend's `readConstraintFenceViolations` port reads from the claim
+ * relations (contended uniqueness, disjointness and edge-cardinality claims)
+ * and from edge endpoint rows. One implementation of each of those violation
+ * predicates, shared by `verifyConstraintFences` and by the
+ * ontology-tightening commit preflight. It is narrower than
+ * `verifyConstraintFences` (the whole audit `store.auditConstraintFences()`
+ * runs): it does not re-derive a holder's uniqueness key from its stored row
+ * ({@link planUniquenessClaimRepair}), nor read acyclicity or composition.
  *
  * @throws ConfigurationError (`CONSTRAINT_FENCE_AUDIT_UNSUPPORTED`) when the
  *   backend cannot run the audit at all, and
@@ -735,7 +741,7 @@ export type ConstraintFenceAuditBackend = Readonly<{
  *   would be indistinguishable from a clean database, which is the one
  *   answer a diagnostic must never fabricate.
  */
-export async function auditConstraintFences(
+export async function auditClaimRelations(
   backend: ConstraintFenceAuditBackend,
   plan: ConstraintFenceAuditPlan,
 ): Promise<readonly ConstraintFenceViolation[]> {
@@ -818,7 +824,7 @@ export async function auditConstraintFences(
 export async function verifyConstraintFences(
   context: VerifyConstraintFencesContext,
 ): Promise<ConstraintFenceReport> {
-  const audited = await auditConstraintFences(context.backend, {
+  const audited = await auditClaimRelations(context.backend, {
     declarations: fenceDeclarations(
       context.graph,
       context.registry,

@@ -4,7 +4,7 @@
  *
  * `classifyOntologyChanges` + `ontologyTighteningProbes` (`./ontology-change`)
  * decide WHAT the ontology half must check; `newlyConstrainedEdgeAxes` decides
- * the same for the edge-cardinality half. `auditConstraintFences`
+ * the same for the edge-cardinality half. `auditClaimRelations`
  * (`src/store/claims/verify.ts`) is the ONE reader that actually checks
  * either, shared with `store.verifyConstraintFences()`. This module's only
  * job is to turn a proposed schema transition into the one
@@ -34,7 +34,7 @@ import {
   rowMembershipWidens,
 } from "../store/claims/edge-claims";
 import {
-  auditConstraintFences,
+  auditClaimRelations,
   compositionFutureWindowViolations,
   compositionWindowOverlapViolations,
   type ConstraintFenceViolation,
@@ -623,7 +623,7 @@ export function prepareSchemaTighteningPreflight(
       grouped.composition !== undefined,
     );
 
-    const claimBackedViolations = await auditConstraintFences(target, {
+    const claimBackedViolations = await auditClaimRelations(target, {
       declarations: {
         graphId: params.graphId,
         // Delta-scoped, not graph-wide: the audit reads only the pairs,
@@ -644,7 +644,7 @@ export function prepareSchemaTighteningPreflight(
       registry: proposedRegistry,
     });
 
-    // `edgeAcyclicity` does NOT go through `auditConstraintFences` /
+    // `edgeAcyclicity` does NOT go through `auditClaimRelations` /
     // `readConstraintFenceViolations` (the non-recursive row-shape port every
     // other family above reads through): folding the recursive predicate
     // behind it would create a second implementation of "is there a cycle".

@@ -405,11 +405,14 @@ function statedValueLeaf(value: unknown): KeyLeaf | undefined {
   return undefined;
 }
 
+/** The leaves each schema node a judge has walked answers. */
+type LeavesMemo = Map<z.ZodType, readonly KeyLeaf[] | undefined>;
+
 /**
  * The leaf of a `.default()` value. Zod returns it through a getter that
  * calls a default factory, so reading it runs the factory: a factory that
  * throws is judged unstable, and a factory is judged by the one value it
- * returns here.
+ * returns here. A judge reads it once ({@link createClaimKeyStabilityJudge}).
  */
 function statedDefaultLeaf(def: StabilityDef): KeyLeaf | undefined {
   try {
@@ -427,7 +430,21 @@ function statedDefaultLeaf(def: StabilityDef): KeyLeaf | undefined {
  * schema, …) answers `undefined`, so a type a later Zod release adds is
  * unstable until someone proves otherwise.
  */
-function keyLeaves(schema: z.ZodType): readonly KeyLeaf[] | undefined {
+function keyLeaves(
+  schema: z.ZodType,
+  memo: LeavesMemo,
+): readonly KeyLeaf[] | undefined {
+  if (memo.has(schema)) return memo.get(schema);
+  const leaves = walkKeyLeaves(schema, memo);
+  memo.set(schema, leaves);
+  return leaves;
+}
+
+/** {@link keyLeaves} of one schema node, its children read through `memo`. */
+function walkKeyLeaves(
+  schema: z.ZodType,
+  memo: LeavesMemo,
+): readonly KeyLeaf[] | undefined {
   const def = schema.def as StabilityDef;
   const schemaType: string = schema.type;
   // The key walk peels a wrapper off without reading its checks, so an
@@ -437,7 +454,9 @@ function keyLeaves(schema: z.ZodType): readonly KeyLeaf[] | undefined {
     PARSING_WRAPPER_TYPES.has(schemaType) || schemaType === "default";
   if (isWrapper && hasOverwriteCheck(schema)) return undefined;
   if (PARSING_WRAPPER_TYPES.has(schemaType)) {
-    return def.innerType === undefined ? undefined : keyLeaves(def.innerType);
+    return def.innerType === undefined ?
+        undefined
+      : keyLeaves(def.innerType, memo);
   }
   switch (schemaType) {
     case "default": {
@@ -445,7 +464,7 @@ function keyLeaves(schema: z.ZodType): readonly KeyLeaf[] | undefined {
       // schema holds, or a default create keys what no parse would. No value
       // keys as no value in either rendering, whatever the inner schema.
       if (def.innerType === undefined) return undefined;
-      const inner = keyLeaves(def.innerType);
+      const inner = keyLeaves(def.innerType, memo);
       const stated = statedDefaultLeaf(def);
       const held =
         stated === "valueless" ||
@@ -486,7 +505,10 @@ function keyLeaves(schema: z.ZodType): readonly KeyLeaf[] | undefined {
       // stored ISO text render identically. An `.overwrite()` on the array
       // stops the key walk at it, so its elements key as given.
       if (hasOverwriteCheck(schema)) return undefined;
-      return def.element !== undefined && keyLeaves(def.element) !== undefined ?
+      return (
+          def.element !== undefined &&
+            keyLeaves(def.element, memo) !== undefined
+        ) ?
           ["array"]
         : undefined;
     }
@@ -494,7 +516,9 @@ function keyLeaves(schema: z.ZodType): readonly KeyLeaf[] | undefined {
       // An `.overwrite()` on the union stops the key walk at it, so stored
       // ISO text is never read back as a date there.
       if (hasOverwriteCheck(schema)) return undefined;
-      const branches = (def.options ?? []).map((option) => keyLeaves(option));
+      const branches = (def.options ?? []).map((option) =>
+        keyLeaves(option, memo),
+      );
       return branches.every((leaves) => leaves !== undefined) ?
           branches.flat()
         : undefined;
@@ -552,18 +576,18 @@ function excludesIsoText(schema: z.ZodType): boolean {
  * ways, finds the branches disagree, and keys it as given (unquoted), where a
  * create keys the `Date` (quoted).
  */
-function datesKeyStably(schema: z.ZodType): boolean {
+function datesKeyStably(schema: z.ZodType, memo: LeavesMemo): boolean {
   const def = schema.def as StabilityDef;
   const schemaType: string = schema.type;
   if (PARSING_WRAPPER_TYPES.has(schemaType) || schemaType === "default") {
-    return def.innerType === undefined || datesKeyStably(def.innerType);
+    return def.innerType === undefined || datesKeyStably(def.innerType, memo);
   }
   if (schemaType !== "union") return true;
   return (def.options ?? []).every((option) => {
     const unwrapped = unwrapTransparentWrappers(option);
     if (VALUELESS_TYPES.has(unwrapped.type)) return true;
-    const holdsDate = keyLeaves(option)?.includes("date") === true;
-    return holdsDate ? datesKeyStably(option) : excludesIsoText(option);
+    const holdsDate = keyLeaves(option, memo)?.includes("date") === true;
+    return holdsDate ? datesKeyStably(option, memo) : excludesIsoText(option);
   });
 }
 
@@ -599,8 +623,24 @@ function datesKeyStably(schema: z.ZodType): boolean {
  * differ.
  */
 export function claimKeyIsRepresentationStable(schema: z.ZodType): boolean {
-  const leaves = keyLeaves(schema);
-  if (leaves === undefined) return false;
-  if (!leaves.includes("date")) return true;
-  return !leaves.includes("string") && datesKeyStably(schema);
+  return createClaimKeyStabilityJudge()(schema);
+}
+
+/** {@link claimKeyIsRepresentationStable}, over a judge's shared memo. */
+export type ClaimKeyStabilityJudge = (schema: z.ZodType) => boolean;
+
+/**
+ * A {@link claimKeyIsRepresentationStable} that judges each schema node once
+ * for its lifetime, however many fields, constraints or kinds share it. A
+ * `.default()` is judged by reading its value, which runs a default factory
+ * (user code): one judge per audit reads each default at most once.
+ */
+export function createClaimKeyStabilityJudge(): ClaimKeyStabilityJudge {
+  const memo: LeavesMemo = new Map();
+  return (schema) => {
+    const leaves = keyLeaves(schema, memo);
+    if (leaves === undefined) return false;
+    if (!leaves.includes("date")) return true;
+    return !leaves.includes("string") && datesKeyStably(schema, memo);
+  };
 }
