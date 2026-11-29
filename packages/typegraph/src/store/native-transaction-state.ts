@@ -201,6 +201,32 @@ export function assertNativeTransactionLive(
 }
 
 /**
+ * The commit gate of a transaction a bundled adapter opened: runs `work`,
+ * everything the opener does on the transaction before its `COMMIT` (the
+ * caller's callback and, where the adapter has one, the drain of its
+ * statement queue), with `transaction` as the backend the opener bound on
+ * it. When the native transaction is doomed ({@link doomNativeTransaction})
+ * once `work` settles, rejects with the {@link TransactionDoomedError}
+ * instead of returning, so the opener rolls the transaction back: a callback
+ * that caught the failure that doomed it, through any session or adoption of
+ * the transaction, cannot commit what that failure left applied.
+ *
+ * The state is resolved before `work` runs, inside the open transaction, so
+ * it is the state every session of this transaction joins: a doomed state a
+ * later resolution would retire (`stateKeyedBy`) is still the one read here.
+ */
+export async function refuseDoomedCommit<T>(
+  transaction: object,
+  work: () => Promise<T>,
+): Promise<T> {
+  const native = resolveNativeTransactionState(transaction);
+  const result = await work();
+  const refusal = nativeTransactionDoomRefusal(native);
+  if (refusal !== undefined) throw refusal;
+  return result;
+}
+
+/**
  * THE doom decision: the {@link TransactionDoomedError} a start on the native
  * transaction of `native` is refused with once it is doomed (with what doomed
  * it as the cause), `undefined` while it is live. Read by

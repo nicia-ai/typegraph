@@ -22,7 +22,7 @@ import { z } from "zod";
 
 import {
   asNodeId,
-  createStoreWithSchema,
+  createAdapterStoreWithSchema,
   defineGraph,
   defineNode,
 } from "../src";
@@ -36,11 +36,20 @@ const Item = defineNode("Item", {
   schema: z.object({ name: z.string() }),
 });
 
-const graph = defineGraph({
-  id: "atomic_program_recovery",
-  nodes: { Item: { type: Item } },
-  edges: {},
-});
+/**
+ * The graph of the case `opener` opens: one per opener, so the cases that
+ * share the node-postgres test database never read each other's rows.
+ */
+function graphFor(opener: ProgramOpener) {
+  return defineGraph({
+    id:
+      opener === "store.transaction" ?
+        "atomic_program_recovery"
+      : "atomic_program_recovery_native",
+    nodes: { Item: { type: Item } },
+    edges: {},
+  });
+}
 
 const PROGRAM_SAVEPOINT = "SAVEPOINT typegraph_atomic_program";
 const PROGRAM_ROLLBACK = "ROLLBACK TO SAVEPOINT typegraph_atomic_program";
@@ -150,40 +159,66 @@ function faultingNodePostgresPool(
 }
 
 /**
+ * Who opens the transaction the failed program runs in: the Store
+ * (`store.transaction()`), or the backend (`transactionWithNative()`, whose
+ * callback adopts the handle it is given with `store.withTransaction()`).
+ * Either way TypeGraph opened it, so it rolls back.
+ */
+type ProgramOpener = "store.transaction" | "transactionWithNative";
+
+type ItemCollections = Readonly<{
+  nodes: Readonly<{
+    Item: Readonly<{
+      bulkUpsertById: (
+        items: readonly Readonly<{ id: string; props: { name: string } }>[],
+      ) => Promise<unknown>;
+    }>;
+  }>;
+}>;
+
+/**
  * Runs the case on `backend`, whose driver client `fault` rejects
- * statements of: a `store.transaction()` callback catches the failed
- * program and returns.
+ * statements of: the transaction's callback catches the failed program and
+ * returns.
  */
 async function runFailedProgram(
   backend: AdapterBackend<unknown>,
   fault: ProgramFault,
+  opener: ProgramOpener = "store.transaction",
 ): Promise<unknown> {
   await requireDefined(backend.bootstrapTables)();
-  const [store] = await createStoreWithSchema(graph, backend);
+  const [store] = await createAdapterStoreWithSchema(graphFor(opener), backend);
   await store.nodes.Item.create({ name: "a" }, { id: "item-a" });
 
   let program: string | undefined;
-  const outcome = await store
-    .transaction(async (tx) => {
-      fault.arm();
-      program = await tx.nodes.Item.bulkUpsertById([
-        { id: "item-new", props: { name: "new" } },
-        { id: "item-a", props: { name: "changed" } },
-      ]).then(
-        () => "applied",
-        (error: unknown) =>
-          error instanceof Error ?
-            `${error.name}(${error.cause instanceof Error ? error.cause.name : String(error.cause)})`
-          : String(error),
-      );
-    })
-    .then(
-      () => "committed",
+  function inTransaction(
+    work: (tx: ItemCollections) => Promise<void>,
+  ): Promise<unknown> {
+    return opener === "store.transaction" ?
+        store.transaction((tx) => work(tx))
+      : backend.transactionWithNative((_transaction, native) =>
+          work(store.withTransaction(native)),
+        );
+  }
+  const outcome = await inTransaction(async (tx) => {
+    fault.arm();
+    program = await tx.nodes.Item.bulkUpsertById([
+      { id: "item-new", props: { name: "new" } },
+      { id: "item-a", props: { name: "changed" } },
+    ]).then(
+      () => "applied",
       (error: unknown) =>
-        error instanceof TransactionDoomedError ?
-          `TransactionDoomedError(${error.cause instanceof Error ? error.cause.name : String(error.cause)})`
-        : `rejected: ${String(error)}`,
+        error instanceof Error ?
+          `${error.name}(${error.cause instanceof Error ? error.cause.name : String(error.cause)})`
+        : String(error),
     );
+  }).then(
+    () => "committed",
+    (error: unknown) =>
+      error instanceof TransactionDoomedError ?
+        `TransactionDoomedError(${error.cause instanceof Error ? error.cause.name : String(error.cause)})`
+      : `rejected: ${String(error)}`,
+  );
   const items = await store.nodes.Item.find();
   return {
     rejected: fault.rejected(),
@@ -206,36 +241,44 @@ const DOOMED = {
 const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
 
 describe("an atomic program whose savepoint rollback fails", () => {
-  it("dooms a TypeGraph-owned transaction whose callback caught the failure (PGlite)", async () => {
-    const client = await PGlite.create();
-    try {
-      const fault = faultPgliteAtomicPrograms(client);
-      const observed = await runFailedProgram(
-        createPostgresBackend(drizzle(client)) as AdapterBackend<unknown>,
-        fault,
-      );
-      expect(observed).toEqual(DOOMED);
-    } finally {
-      await client.close();
-    }
-  });
-
-  it.runIf(process.env["POSTGRES_URL"] !== undefined)(
-    "dooms a TypeGraph-owned transaction whose callback caught the failure (node-postgres)",
-    async () => {
-      const fault = programFault();
-      const pool = faultingNodePostgresPool(TEST_DATABASE_URL, fault);
+  const openers: readonly ProgramOpener[] = [
+    "store.transaction",
+    "transactionWithNative",
+  ];
+  for (const opener of openers) {
+    it(`dooms a TypeGraph-owned transaction whose callback caught the failure, opened by ${opener} (PGlite)`, async () => {
+      const client = await PGlite.create();
       try {
+        const fault = faultPgliteAtomicPrograms(client);
         const observed = await runFailedProgram(
-          createPostgresBackend(
-            drizzleNodePostgres(pool),
-          ) as AdapterBackend<unknown>,
+          createPostgresBackend(drizzle(client)) as AdapterBackend<unknown>,
           fault,
+          opener,
         );
         expect(observed).toEqual(DOOMED);
       } finally {
-        await pool.end();
+        await client.close();
       }
-    },
-  );
+    });
+
+    it.runIf(process.env["POSTGRES_URL"] !== undefined)(
+      `dooms a TypeGraph-owned transaction whose callback caught the failure, opened by ${opener} (node-postgres)`,
+      async () => {
+        const fault = programFault();
+        const pool = faultingNodePostgresPool(TEST_DATABASE_URL, fault);
+        try {
+          const observed = await runFailedProgram(
+            createPostgresBackend(
+              drizzleNodePostgres(pool),
+            ) as AdapterBackend<unknown>,
+            fault,
+            opener,
+          );
+          expect(observed).toEqual(DOOMED);
+        } finally {
+          await pool.end();
+        }
+      },
+    );
+  }
 });

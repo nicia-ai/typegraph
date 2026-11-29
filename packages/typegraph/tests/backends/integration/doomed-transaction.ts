@@ -48,8 +48,10 @@ import {
   enterOperation,
   enterTransactionOperation,
   openRootTransaction,
+  openTransactionSession,
   type Operation,
   portOperationEntry,
+  type StoreTransactionBackend,
 } from "../../../src/store/operation-scope";
 import {
   createRecordedTransactionScope,
@@ -1217,5 +1219,105 @@ export function registerDoomedTransactionIntegrationTests(
         });
       });
     });
+  });
+
+  // Every commit path of a transaction a bundled adapter opened consults the
+  // doom decision before its COMMIT, not only a Store that opened it: the
+  // adapter's own `transaction()`, `transactionWithNative()` (whose callback
+  // may adopt the handle it is given) and `schemaWriteTransaction()` roll
+  // back instead, and reject with the doom.
+  describe("a transaction a bundled adapter opened refuses its commit once doomed", () => {
+    type AdapterOpener = Readonly<{
+      name: string;
+      run: (
+        root: AdapterBackend<unknown>,
+        adopt: (native: unknown) => Operation,
+        work: (operation: Operation) => Promise<void>,
+      ) => Promise<unknown>;
+    }>;
+    const openers: readonly AdapterOpener[] = [
+      {
+        name: "transaction()",
+        run: (root, _store, work) =>
+          root.transaction(async (transaction) => {
+            await work(
+              enterOperation(
+                openTransactionSession(transaction as StoreTransactionBackend),
+              ),
+            );
+            return "returned normally";
+          }),
+      },
+      {
+        name: "transactionWithNative() whose callback adopts its handle",
+        run: (root, adopt, work) =>
+          root.transactionWithNative(async (_transaction, native) => {
+            await work(adopt(native));
+            return "returned normally";
+          }),
+      },
+      {
+        name: "schemaWriteTransaction()",
+        run: (root, _store, work) =>
+          requireDefined(root.schemaWriteTransaction)(
+            doomGraph.id,
+            async (transaction) => {
+              await work(
+                enterOperation(
+                  openTransactionSession(
+                    transaction as unknown as StoreTransactionBackend,
+                  ),
+                ),
+              );
+              return "returned normally";
+            },
+          ),
+      },
+    ];
+    for (const opener of openers) {
+      it(`rolls back ${opener.name} when its callback catches the failure that doomed it and returns`, async () => {
+        await withFixture(context, async ({ root, doom, observe }) => {
+          const [store] = await createAdapterStoreWithSchema(doomGraph, root);
+          let failure: unknown;
+          const outcome = await opener
+            .run(
+              root,
+              (native) =>
+                enterTransactionOperation(store.withTransaction(native)),
+              async (operation) => {
+                failure = await doom(operation);
+              },
+            )
+            .then(
+              (value) => ({ resolved: value }),
+              (error: unknown) => ({ rejected: error }),
+            );
+          const rejection =
+            "rejected" in outcome ? outcome.rejected : undefined;
+          expect({
+            failure:
+              failure instanceof SavepointRecoveryFailure ?
+                "SavepointRecoveryFailure"
+              : String(failure),
+            outcome:
+              rejection === undefined ? "committed"
+              : (
+                rejection instanceof TransactionDoomedError &&
+                rejection.cause === failure
+              ) ?
+                "TransactionDoomedError(recovery failure)"
+              : `rejected: ${rejectionName(rejection)}`,
+            // Nothing the transaction wrote, before or inside the unit, was
+            // committed.
+            ...(await observe()),
+          }).toEqual({
+            failure: "SavepointRecoveryFailure",
+            outcome: REFUSED,
+            live: [],
+            recorded: 0,
+          });
+        });
+      });
+    }
   });
 }

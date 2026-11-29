@@ -2581,7 +2581,11 @@ Nothing TypeGraph wrote on the transaction may then commit. Once a transaction i
 - A transaction TypeGraph owns rolls back even when the callback catches the failure and returns
   normally: `store.transaction()` and `store.transactionWithReceipt()` reject with this error, and a
   call that opened its own transaction rejects with it too, including a transaction another copy of
-  the same release opened through a history Store, which rolls back without flushing history.
+  the same release opened through a history Store, which rolls back without flushing history. A
+  transaction a bundled adapter opened is TypeGraph's too: its `transaction()`,
+  `transactionWithNative()` and `schemaWriteTransaction()` check the transaction before `COMMIT` and
+  roll back and reject with this error instead, also when the callback adopted the native handle it
+  was given (`store.withTransaction(native)`) and the doom came through that adoption.
 - A transaction the caller owns (`withTransaction`, `withRecordedTransaction`,
   `withEvolvedTransaction`) cannot be rolled back by TypeGraph. `withRecordedTransaction` and
   `withEvolvedTransaction` reject with this error instead of flushing history, and every later call is

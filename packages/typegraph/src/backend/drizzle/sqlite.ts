@@ -74,6 +74,7 @@ import {
   asCompiledRowsSql,
   type CompiledRowsSql,
 } from "../../query/sql-intent";
+import { refuseDoomedCommit } from "../../store/native-transaction-state";
 import {
   admitBindingStatement,
   rootStatementRefusal,
@@ -2133,7 +2134,10 @@ export function buildSqliteEngineProfile(
             nativeTransaction,
             async () => {
               try {
-                const result = await fn(txBackend);
+                // Doomed by a session of it, it rolls back instead.
+                const result = await refuseDoomedCommit(txBackend, () =>
+                  fn(txBackend),
+                );
                 await runFrameStatement(sql`COMMIT`);
                 return result;
               } catch (error) {
@@ -2170,7 +2174,7 @@ export function buildSqliteEngineProfile(
             isFirstParty,
             nativeTransaction,
           });
-          return fn(txBackend);
+          return refuseDoomedCommit(txBackend, () => fn(txBackend));
         });
       }
 
@@ -2200,7 +2204,7 @@ export function buildSqliteEngineProfile(
                   recordedTime: provisioning.recordedTime,
                   isFirstParty,
                 });
-                return fn(txBackend);
+                return refuseDoomedCommit(txBackend, () => fn(txBackend));
               },
               { behavior: "immediate" },
             ) as Promise<T>,
@@ -2347,17 +2351,22 @@ export function buildSqliteEngineProfile(
                 nativeTransaction,
                 async () => {
                   try {
-                    const result = await fn(
-                      markSchemaFencedInsertEligibleUnderFence(
-                        gateFulltext(
-                          txBackend,
-                          ctx.contributionMaterializer.assertInitialized,
-                          ctx.contributionMaterializer
-                            .refuseUnavailableFulltext,
+                    // A transaction this backend opened is TypeGraph's to
+                    // commit: doomed by any session or adoption of it, it
+                    // rolls back even when the callback caught the failure.
+                    const result = await refuseDoomedCommit(txBackend, () =>
+                      fn(
+                        markSchemaFencedInsertEligibleUnderFence(
+                          gateFulltext(
+                            txBackend,
+                            ctx.contributionMaterializer.assertInitialized,
+                            ctx.contributionMaterializer
+                              .refuseUnavailableFulltext,
+                          ),
+                          fencePlan,
                         ),
-                        fencePlan,
+                        db,
                       ),
-                      db,
                     );
                     await runFrameStatement(sql`COMMIT`);
                     return result;
@@ -2371,15 +2380,24 @@ export function buildSqliteEngineProfile(
           }
 
           if (transactionMode === "do-sqlite") {
-            return runDoSqliteStorageTransaction(async (nativeTransaction) =>
-              fn(
-                markSchemaFencedInsertEligibleUnderFence(
-                  bindTransactionBackend(db, isFirstParty, nativeTransaction),
-                  fencePlan,
-                ),
+            return runDoSqliteStorageTransaction(async (nativeTransaction) => {
+              const txBackend = bindTransactionBackend(
                 db,
-              ),
-            );
+                isFirstParty,
+                nativeTransaction,
+              );
+              // Doomed by any session of it, the storage transaction rolls
+              // back: the rejection reaches its runner.
+              return refuseDoomedCommit(txBackend, () =>
+                fn(
+                  markSchemaFencedInsertEligibleUnderFence(
+                    txBackend,
+                    fencePlan,
+                  ),
+                  db,
+                ),
+              );
+            });
           }
 
           // transactionMode === "drizzle". Read-only work uses a deferred snapshot;
@@ -2391,12 +2409,16 @@ export function buildSqliteEngineProfile(
                 db.transaction(
                   async (tx) => {
                     recordSqliteEngineSavepoint(db, tx, serializedResource);
-                    return fn(
-                      markSchemaFencedInsertEligibleUnderFence(
-                        bindTransactionBackend(tx, isFirstParty),
-                        fencePlan,
+                    const txBackend = bindTransactionBackend(tx, isFirstParty);
+                    // Doomed by any session of it, Drizzle rolls it back.
+                    return refuseDoomedCommit(txBackend, () =>
+                      fn(
+                        markSchemaFencedInsertEligibleUnderFence(
+                          txBackend,
+                          fencePlan,
+                        ),
+                        tx,
                       ),
-                      tx,
                     );
                   },
                   {

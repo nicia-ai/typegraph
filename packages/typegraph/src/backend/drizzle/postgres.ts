@@ -99,6 +99,7 @@ import {
 } from "../../query/sql-intent";
 import {
   doomNativeTransaction,
+  refuseDoomedCommit,
   resolveNativeTransactionState,
 } from "../../store/native-transaction-state";
 import {
@@ -2682,11 +2683,15 @@ function buildPostgresEngineProfileInternal(
               },
             }),
           );
-          try {
-            return await fn(txBackend);
-          } finally {
-            await drainAndClose();
-          }
+          // Doomed by a session of it, the transaction rolls back
+          // (`refuseDoomedCommit`), the drain of its queue included.
+          return refuseDoomedCommit(txBackend, async () => {
+            try {
+              return await fn(txBackend);
+            } finally {
+              await drainAndClose();
+            }
+          });
         });
 
       if (!isOptimisticRetryTier(fenceTarget)) return attempt();
@@ -2822,21 +2827,31 @@ function buildPostgresEngineProfileInternal(
                 isFirstParty,
                 nestedTransactionConnection,
               );
-            try {
-              return await fn(
-                markSchemaFencedInsertEligibleUnderFence(txBackend, fencePlan),
-                nativeHandleForCallback(tx, options),
-              );
-            } finally {
-              // Drizzle emits COMMIT / ROLLBACK on this same pinned connection the
-              // instant the callback settles, and those control statements do not
-              // travel through the backend's statement queue. Wait for whatever is
-              // on the wire, and refuse anything the callback left running — a
-              // `Promise.all` that rejects orphans its siblings, whose statements
-              // would otherwise overlap the ROLLBACK and then land on a connection
-              // the pool had already handed to somebody else.
-              await drainAndClose();
-            }
+            // A transaction this backend opened is TypeGraph's to commit:
+            // doomed by any session or adoption of it, including one the
+            // callback made of the handle it is given, it rolls back even
+            // when the callback caught the failure (`refuseDoomedCommit`).
+            // Checked after the drain, which can still settle a program.
+            return refuseDoomedCommit(txBackend, async () => {
+              try {
+                return await fn(
+                  markSchemaFencedInsertEligibleUnderFence(
+                    txBackend,
+                    fencePlan,
+                  ),
+                  nativeHandleForCallback(tx, options),
+                );
+              } finally {
+                // Drizzle emits COMMIT / ROLLBACK on this same pinned connection the
+                // instant the callback settles, and those control statements do not
+                // travel through the backend's statement queue. Wait for whatever is
+                // on the wire, and refuse anything the callback left running — a
+                // `Promise.all` that rejects orphans its siblings, whose statements
+                // would otherwise overlap the ROLLBACK and then land on a connection
+                // the pool had already handed to somebody else.
+                await drainAndClose();
+              }
+            });
           });
         },
 

@@ -3208,8 +3208,12 @@ export function registerTransactionSessionHazardTests(
             gated.backend as AdapterBackend<unknown>,
             { history: true },
           );
-          const observed = await root.transactionWithNative(
-            async (_target, native) => {
+          let observed: Record<string, unknown> = {};
+          // A flush that fails over the callback's captured write dooms the
+          // transaction, which this backend opened: it rolls back and rejects
+          // even though its callback returns normally.
+          const outcome = await root
+            .transactionWithNative(async (_target, native) => {
               const [plainOperation] = savepointUnitEntry(
                 plain.withTransaction(native),
               );
@@ -3229,7 +3233,7 @@ export function registerTransactionSessionHazardTests(
                 }),
               );
               sample = undefined;
-              return {
+              observed = {
                 adopted,
                 binderSampled: samples["before-callback"].length > 0,
                 binderMayOpen: samples["before-callback"].includes(true),
@@ -3241,9 +3245,17 @@ export function registerTransactionSessionHazardTests(
                 inFlightOnceSettled:
                   operationSession(plainOperation).native.calls.inFlight,
               };
-            },
-          );
-          expect(observed).toEqual({
+              return "returned normally";
+            })
+            .then(
+              () => "committed",
+              (error: unknown) =>
+                error instanceof TransactionDoomedError ?
+                  "TransactionDoomedError"
+                : `rejected: ${String(error)}`,
+            );
+          expect({ ...observed, outcome }).toEqual({
+            outcome: flushFails ? "TransactionDoomedError" : "committed",
             adopted:
               flushFails ?
                 "Error: injected flush failure"
