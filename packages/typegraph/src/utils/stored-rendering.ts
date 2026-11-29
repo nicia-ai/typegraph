@@ -80,6 +80,46 @@ function propsPath(parent: string, key: string | number): string {
   return parent === "" ? key : `${parent}.${key}`;
 }
 
+/**
+ * Where a value sits below the walk's root (`undefined` for the root): a link
+ * to its parent's position and its own key. Built only for an element that is
+ * an object, and spelled out as a path only where a `Date` is met
+ * ({@link datePosition}), so the walk of ordinary props builds no path text.
+ */
+type Position =
+  Readonly<{ parent: Position; key: string | number }> | undefined;
+
+function positionSegments(position: Position): readonly (string | number)[] {
+  return position === undefined ?
+      []
+    : [...positionSegments(position.parent), position.key];
+}
+
+/** A position in {@link DatePosition}'s form: its path text and segments. */
+function datePosition(position: Position): DatePosition {
+  return position === undefined ?
+      { path: "", segments: [] }
+    : {
+        path: propsPath(datePosition(position.parent).path, position.key),
+        segments: positionSegments(position),
+      };
+}
+
+/**
+ * `element`, held at `key` below `parent`, in its stored rendering. A
+ * primitive is its own rendering, so only an object is walked.
+ */
+function renderElement(
+  element: unknown,
+  parent: Position,
+  key: string | number,
+  state: RenderState,
+): unknown {
+  return typeof element === "object" && element !== null ?
+      renderValue(element, { parent, key }, state)
+    : element;
+}
+
 /** Whether `value` is an object `JSON.stringify` serialises through `toJSON`. */
 function hasOwnSerialisation(value: object): boolean {
   return typeof (value as { toJSON?: unknown }).toJSON === "function";
@@ -107,11 +147,12 @@ const OBJECT_VALUED_PROPERTIES = new WeakMap<object, ReadonlySet<string>>();
 
 function renderDate(
   date: Date,
-  path: string,
-  segments: readonly (string | number)[],
+  position: Position,
   state: RenderState,
 ): unknown {
-  state.datePositions.push({ path, segments });
+  const at = datePosition(position);
+  const { path } = at;
+  state.datePositions.push(at);
   const time = dateTimeValue(date);
   if (!Number.isFinite(time)) {
     state.unstorableDate ??= { path, value: date };
@@ -128,8 +169,7 @@ function renderDate(
 function renderObject(
   value: object,
   plain: boolean,
-  path: string,
-  segments: readonly (string | number)[],
+  position: Position,
   state: RenderState,
 ): unknown {
   // Each property is read once, here, and the rendering is always a copy: a
@@ -137,14 +177,9 @@ function renderObject(
   // `JSON.stringify` of the original) could answer a different value than the
   // one decided on, a `Date` whose serializer then runs among them.
   const entries = Object.entries(value).map(([key, element]) => {
-    const rendered = renderValue(
-      element,
-      propsPath(path, key),
-      [...segments, key],
-      state,
-    );
+    const rendered = renderElement(element, position, key, state);
     if (
-      segments.length === 0 &&
+      position === undefined &&
       typeof element === "object" &&
       element !== null &&
       (typeof rendered !== "object" || rendered === null)
@@ -204,11 +239,10 @@ function boxedPrimitive(
 
 function renderValue(
   value: unknown,
-  path: string,
-  segments: readonly (string | number)[],
+  position: Position,
   state: RenderState,
 ): unknown {
-  if (value instanceof Date) return renderDate(value, path, segments, state);
+  if (value instanceof Date) return renderDate(value, position, state);
   if (typeof value !== "object" || value === null) return value;
   // An array or object with its own `toJSON` is the caller's serialisation,
   // as `JSON.stringify` reads it, whatever else it is.
@@ -219,21 +253,16 @@ function renderValue(
     // `map`) runs.
     const items = value as readonly unknown[];
     return Array.from({ length: items.length }, (_unused, index) =>
-      renderValue(
-        items[index],
-        propsPath(path, index),
-        [...segments, index],
-        state,
-      ),
+      renderElement(items[index], position, index, state),
     );
   }
   // The structural test first: a plain object is never brand-checked.
   if (isPlainObject(value)) {
-    return renderObject(value, true, path, segments, state);
+    return renderObject(value, true, position, state);
   }
   const boxed = boxedPrimitive(value);
   if (boxed !== undefined) return boxed.primitive;
-  return renderObject(value, false, path, segments, state);
+  return renderObject(value, false, position, state);
 }
 
 /**
@@ -251,7 +280,7 @@ export function renderStoredValue(value: unknown): StoredRendering {
     datePositions: [],
     objectValuedProperties: new Set(),
   };
-  const rendered = renderValue(value, "", [], state);
+  const rendered = renderValue(value, undefined, state);
   if (
     state.objectValuedProperties.size > 0 &&
     typeof rendered === "object" &&
