@@ -1047,9 +1047,6 @@ type CheckedReadScopeBoundary<G extends GraphDef> = Readonly<{
 }>;
 
 // @public
-type Checkpoint = () => () => void;
-
-// @public
 type CheckUniqueBatchParams = Readonly<{
     graphId: string;
     nodeKind: string;
@@ -6448,17 +6445,13 @@ export type NamespaceForkProof = Readonly<{
 const NATIVE_TRANSACTION_STATE: unique symbol;
 
 // @public
-interface NativeTransactionCalls {
-    inFlight: number;
-    unitDepth: number;
-    unitRoot: object | undefined;
-}
-
-// @public
 type NativeTransactionState = Readonly<{
     [NATIVE_TRANSACTION_STATE]: true;
-    calls: NativeTransactionCalls;
-    savepoints: SavepointRegistry;
+    doom: {
+        failure: Readonly<{
+            cause: unknown;
+        }> | undefined;
+    };
 }>;
 
 // @public
@@ -8439,34 +8432,6 @@ type RuntimeNodeReferenceFor<T extends RuntimeNodeKind> = T extends RuntimeNodeK
 type RuntimeNodeTypeFor<T extends RuntimeNodeKind> = T extends RuntimeNodeKind<infer K, infer S> ? NodeType<K, S> : never;
 
 // @public (undocumented)
-type SavepointEffect = Readonly<{
-    publish: () => void;
-    discard: (cause: unknown) => void;
-}>;
-
-// @public
-interface SavepointRegistry {
-    // (undocumented)
-    readonly checkpoints: Set<Checkpoint>;
-    // (undocumented)
-    scope: SavepointScope | undefined;
-}
-
-// @public (undocumented)
-interface SavepointScope {
-    // (undocumented)
-    parent: SavepointScope | undefined;
-    // (undocumented)
-    pending: SavepointEffect[];
-    // (undocumented)
-    restores: (() => void)[];
-    // (undocumented)
-    rollback: Readonly<{
-        cause: unknown;
-    }> | undefined;
-}
-
-// @public (undocumented)
 type ScalarExpressionSubqueryRelation<T> = ExpressionSubqueryRelation<readonly [ExpressionProjectionEntry<T>]>;
 
 // @public (undocumented)
@@ -8740,6 +8705,9 @@ type SerializedUniqueConstraint = Readonly<{
     scope: UniquenessScope;
     collation: Collation;
 }>;
+
+// @public (undocumented)
+const SESSION_CALLS: unique symbol;
 
 // @public (undocumented)
 const SESSION_CONTROL: unique symbol;
@@ -9382,20 +9350,20 @@ type StoreRuntime<G extends GraphDef> = Readonly<{
         done: boolean;
     }>>;
     lockIdentityImportTarget: (target: Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>) => Promise<void>;
-    foldImportedIdentityNodes: (entry: OperationEntry | Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, references: readonly Readonly<{
+    foldImportedIdentityNodes: (entry: OperationEntry, references: readonly Readonly<{
         kind: string;
         id: string;
     }>[]) => Promise<void>;
-    applyImportedNodeWindowEnd: (entry: OperationEntry | Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, input: Readonly<{
+    applyImportedNodeWindowEnd: (entry: OperationEntry, input: Readonly<{
         kind: string;
         id: string;
         validTo?: string;
     }>) => Promise<void>;
-    detachDeletedImportedIdentityNode: (entry: OperationEntry | Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, reference: Readonly<{
+    detachDeletedImportedIdentityNode: (entry: OperationEntry, reference: Readonly<{
         kind: string;
         id: string;
     }>) => Promise<void>;
-    importIdentityAssertionsAtTarget: (entry: OperationEntry | Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, assertions: readonly Readonly<{
+    importIdentityAssertionsAtTarget: (entry: OperationEntry, assertions: readonly Readonly<{
         id: string;
         relation: "same" | "different";
         a: Readonly<{
@@ -9425,7 +9393,7 @@ type StoreRuntime<G extends GraphDef> = Readonly<{
         done: boolean;
     }>>;
     identityTransitionRetentionAtTarget: (target: OperationEntry) => Promise<IdentityTransitionRetention>;
-    importIdentityTransitionsAtTarget: (entry: OperationEntry | Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, transitions: readonly IdentityTransitionTransfer[], carriedCut: IdentityTransitionCut | undefined) => Promise<Readonly<{
+    importIdentityTransitionsAtTarget: (entry: OperationEntry, transitions: readonly IdentityTransitionTransfer[], carriedCut: IdentityTransitionCut | undefined) => Promise<Readonly<{
         created: number;
     }>>;
     applyIdentityMergeAtTarget: (target: OperationEntry, retractions: readonly Readonly<{
@@ -9975,6 +9943,10 @@ type TransactionRuntime = Readonly<{
         operation: string;
         suggestion: string;
     }>) => Promise<void>;
+    refuseReadOnlyWriteFences?: (refusal: Readonly<{
+        operation: string;
+        suggestion: string;
+    }>) => void;
     acquireReadFences: () => Promise<void>;
     assertWritable: (operation: string) => void;
 }>;
@@ -9984,6 +9956,11 @@ type TransactionSession<Engine extends TransactionBackend = TransactionBackend> 
     [SESSION_TRANSACTION]: OperationScoped<Engine>;
 } & Readonly<{
     [SESSION_CONTROL]: OperationScoped<Engine>;
+    [SESSION_CALLS]: {
+        inFlight: number;
+        unitDepth: number;
+        unitRoot: Operation | undefined;
+    };
     heldGraphWriteLocks: Map<string, Promise<GraphWriteLock>>;
     managedWrite: ManagedWriteState;
     native: NativeTransactionState;

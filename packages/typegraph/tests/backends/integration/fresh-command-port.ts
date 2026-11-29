@@ -13,14 +13,38 @@
  *
  * The same transaction also runs over a port getter that hands out ONE
  * wrapper per transaction, and the two must issue the same statements and
- * command calls: a memo the fresh wrappers lost would re-take the graph lock
- * on every write. The memo is consulted only under a keyed fence plan; an
- * engine-serialized backend issues the same statements either way.
+ * command calls. Equal totals alone would not show the memo is reused — both
+ * lanes would also agree if each re-took the graph lock on every write — so
+ * the transaction's graph-fence acquisitions are counted on their own: under a
+ * keyed fence plan, exactly one, by the first write; under an
+ * engine-serialized plan, none.
+ *
+ * Those three cases are controls: under a Store the recorded capture overlay
+ * builds the transaction's command port once, so they pass with a memo that
+ * names no owner at all. The last case runs the lock-only decision itself on a
+ * transaction surface whose getter still hands out a new port on every read:
+ * the memo of the transaction's own session serves it, and a memo or a held
+ * lock another transaction filled is refused before any statement.
  */
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { createStoreWithSchema, defineGraph, defineNode } from "../../../src";
+import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../../../src/backend/advisory-lock-namespaces";
+import { resolveWriteFencePlan } from "../../../src/backend/capabilities/write-fence";
+import type {
+  GraphBackend,
+  TransactionBackend,
+} from "../../../src/backend/types";
+import { CompilerInvariantError } from "../../../src/errors";
+import { isSqlFragment } from "../../../src/query/sql-fragment";
+import { openTransactionSession } from "../../../src/store/operation-scope";
+import {
+  createRecordedGraphLockMemo,
+  type GraphWriteLock,
+  lockRecordedGraphDecision,
+  type RecordedGraphLockMemo,
+} from "../../../src/store/recorded-capture/clock";
 import { requireDefined } from "../../../src/utils/presence";
 import type { IntegrationTestContext } from "./test-context";
 
@@ -51,16 +75,58 @@ type PortReads = "fresh" | "stable";
 interface CallCounts {
   statements: number;
   commands: number;
+  /**
+   * Acquisitions of the recorded per-graph write fence: a call of the fused
+   * schema-and-graph fence member, or a statement that takes the graph write
+   * lock by its advisory key namespace.
+   */
+  graphFences: number;
 }
 
 const STATEMENT_MEMBERS = ["execute", "executeRaw", "executeStatement"];
 
-/** `value`'s own function members, each counted into `counts` under `key`. */
+/** The backend member that takes the schema fence and the graph fence at once. */
+const FUSED_GRAPH_FENCE_MEMBER = "lockSchemaVersionAndGraphWrite";
+
+/**
+ * A statement member call's SQL text and parameters: a raw string as given, a
+ * query as the transaction compiles it, and nothing for anything else.
+ */
+function statementText(
+  transaction: Pick<GraphBackend, "compileSql">,
+  args: readonly unknown[],
+): string {
+  const [statement, params] = args;
+  if (typeof statement === "string") {
+    return `${statement} ${JSON.stringify(params ?? [])}`;
+  }
+  if (!isSqlFragment(statement) || transaction.compileSql === undefined) {
+    return "";
+  }
+  const compiled = transaction.compileSql(statement);
+  return `${compiled.sql} ${JSON.stringify(compiled.params)}`;
+}
+
+/** Whether a statement member call takes the recorded graph write lock. */
+function takesGraphWriteLock(
+  transaction: Pick<GraphBackend, "compileSql">,
+  args: readonly unknown[],
+): boolean {
+  return statementText(transaction, args).includes(
+    RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
+  );
+}
+
+/**
+ * `value`'s own function members, each counted into `counts` under `key`, and
+ * under `graphFences` as well when `acquiresGraphFence` says the call does.
+ */
 function countedMembers(
   value: object,
   names: readonly string[],
   counts: CallCounts,
   key: keyof CallCounts,
+  acquiresGraphFence: (args: readonly unknown[]) => boolean = () => false,
 ): PropertyDescriptorMap {
   const members: PropertyDescriptorMap = {};
   for (const name of names) {
@@ -70,11 +136,30 @@ function countedMembers(
       enumerable: true,
       value: (...args: unknown[]): unknown => {
         counts[key] += 1;
+        if (acquiresGraphFence(args)) counts.graphFences += 1;
         return Reflect.apply(member, value, args) as unknown;
       },
     };
   }
   return members;
+}
+
+/** The fused schema-and-graph fence member, counted as a graph fence. */
+function countedFusedGraphFence(
+  value: object,
+  counts: CallCounts,
+): PropertyDescriptorMap {
+  const member: unknown = Reflect.get(value, FUSED_GRAPH_FENCE_MEMBER);
+  if (typeof member !== "function") return {};
+  return {
+    [FUSED_GRAPH_FENCE_MEMBER]: {
+      enumerable: true,
+      value: (...args: unknown[]): unknown => {
+        counts.graphFences += 1;
+        return Reflect.apply(member, value, args) as unknown;
+      },
+    },
+  };
 }
 
 /**
@@ -106,7 +191,16 @@ function withCommandPorts<T extends object>(
   const members: PropertyDescriptorMap = {
     ...(counting === undefined ?
       {}
-    : countedMembers(backend, STATEMENT_MEMBERS, counting, "statements")),
+    : {
+        ...countedMembers(
+          backend,
+          STATEMENT_MEMBERS,
+          counting,
+          "statements",
+          (args) => takesGraphWriteLock(backend, args),
+        ),
+        ...countedFusedGraphFence(backend, counting),
+      }),
     commands: {
       enumerable: true,
       get(): unknown {
@@ -140,7 +234,7 @@ async function transactionCalls(
   reads: PortReads,
   graphId: string,
 ): Promise<CallCounts> {
-  const counts: CallCounts = { statements: 0, commands: 0 };
+  const counts: CallCounts = { statements: 0, commands: 0, graphFences: 0 };
   const wrapped = withCommandPorts(
     backend as ReturnType<IntegrationTestContext["getStore"]>["backend"],
     reads,
@@ -154,6 +248,7 @@ async function transactionCalls(
   await store.nodes.FreshPortItem.create({ label: "warm" });
   counts.statements = 0;
   counts.commands = 0;
+  counts.graphFences = 0;
   await store.transaction(async (tx) => {
     const created = await tx.nodes.FreshPortItem.create({ label: "second" });
     await tx.nodes.FreshPortItem.create({ label: "third" });
@@ -162,17 +257,36 @@ async function transactionCalls(
   return { ...counts };
 }
 
+/** How a lock-only decision ended: the lock it handed out, or its refusal. */
+async function decisionOutcome(
+  decision: Promise<GraphWriteLock>,
+): Promise<string> {
+  try {
+    await decision;
+    return "decided";
+  } catch (error) {
+    return error instanceof CompilerInvariantError ? "refused" : (
+        `rejected: ${String(error)}`
+      );
+  }
+}
+
+/** A memo created for a new session over `transaction`. */
+function sessionMemo(transaction: TransactionBackend): RecordedGraphLockMemo {
+  return createRecordedGraphLockMemo(openTransactionSession(transaction));
+}
+
 export function registerFreshCommandPortIntegrationTests(
   context: IntegrationTestContext,
 ): void {
   describe("History writes over a backend whose command port getter returns a new wrapper per read", () => {
-    it("the getter hands out a new object on every read", () => {
+    it("control: the getter hands out a new object on every read", () => {
       const backend = withCommandPorts(context.getStore().backend, "fresh");
       expect(backend.commands).toBeDefined();
       expect(backend.commands).not.toBe(backend.commands);
     });
 
-    it("records an autocommit create and a multi-write transaction", async () => {
+    it("control: records an autocommit create and a multi-write transaction", async () => {
       const backend = withCommandPorts(context.getStore().backend, "fresh");
       const [store] = await createStoreWithSchema(freshPortGraph, backend, {
         history: true,
@@ -201,7 +315,7 @@ export function registerFreshCommandPortIntegrationTests(
       expect(labels).toEqual(["first", "second'", "third"]);
     });
 
-    it("issues the same statements as over a port getter with one wrapper per transaction", async () => {
+    it("control: issues the same statements as over a port getter with one wrapper per transaction", async () => {
       const backend = context.getStore().backend;
       const stable = await transactionCalls(
         backend,
@@ -213,8 +327,75 @@ export function registerFreshCommandPortIntegrationTests(
         "fresh",
         "fresh_command_port_fresh",
       );
+      const plan = resolveWriteFencePlan(backend);
+      const keyed = plan.kind === "lock" || plan.kind === "row";
       expect(stable.statements).toBeGreaterThan(0);
+      // The session's memo is consulted and reused: the first write takes the
+      // graph fence, and the other two find it held.
+      expect({ plan: plan.kind, graphFences: stable.graphFences }).toEqual({
+        plan: plan.kind,
+        graphFences: keyed ? 1 : 0,
+      });
       expect(fresh).toEqual(stable);
+    });
+
+    it("a lock-only decision on a fresh port read takes its own session's memo and refuses another transaction's memo and lock", async () => {
+      const backend = context.getStore().backend;
+      const counts: CallCounts = { statements: 0, commands: 0, graphFences: 0 };
+      const wrapped = withCommandPorts(backend, "fresh", counts);
+      const graphId = "fresh_command_port_decision";
+      // A memo and a lock another transaction filled, by a decision of its own.
+      const other = await wrapped.transaction(async (transaction) => {
+        const memo = sessionMemo(transaction);
+        const lock = await lockRecordedGraphDecision(
+          transaction,
+          graphId,
+          undefined,
+          memo,
+        );
+        return { memo, lock };
+      });
+      const observed = await wrapped.transaction(async (transaction) => {
+        const memo = sessionMemo(transaction);
+        const own = await decisionOutcome(
+          lockRecordedGraphDecision(transaction, graphId, undefined, memo),
+        );
+        const ownAgain = await decisionOutcome(
+          lockRecordedGraphDecision(transaction, graphId, undefined, memo),
+        );
+        counts.statements = 0;
+        counts.graphFences = 0;
+        const otherMemo = await decisionOutcome(
+          lockRecordedGraphDecision(
+            transaction,
+            graphId,
+            undefined,
+            other.memo,
+          ),
+        );
+        const otherLock = await decisionOutcome(
+          lockRecordedGraphDecision(transaction, graphId, other.lock),
+        );
+        return {
+          own,
+          ownAgain,
+          otherMemo,
+          otherLock,
+          otherStatements: counts.statements,
+        };
+      });
+      // An engine- or caller-serialized plan takes no keyed fence and keeps no
+      // memo, so nothing there is checked or refused.
+      const plan = resolveWriteFencePlan(backend);
+      const keyed = plan.kind === "lock" || plan.kind === "row";
+      expect({ plan: plan.kind, ...observed }).toEqual({
+        plan: plan.kind,
+        own: "decided",
+        ownAgain: "decided",
+        otherMemo: keyed ? "refused" : "decided",
+        otherLock: keyed ? "refused" : "decided",
+        otherStatements: 0,
+      });
     });
   });
 }

@@ -35,7 +35,7 @@ import { inspect, isDeepStrictEqual } from "node:util";
 import type { Database as BetterSqlite3 } from "better-sqlite3";
 import { sql as drizzleSql } from "drizzle-orm";
 import { drizzle as drizzleBetterSqlite3 } from "drizzle-orm/better-sqlite3";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -78,6 +78,7 @@ import {
   type Operation,
   operationSession,
 } from "../../../src/store/operation-scope";
+import * as operationScope from "../../../src/store/operation-scope";
 import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
 import type { StoreHooks } from "../../../src/store/types";
 import { requireDefined } from "../../../src/utils/presence";
@@ -191,6 +192,28 @@ function statusOf(pending: Promise<unknown>): Promise<Status> {
   );
 }
 
+/**
+ * How a receipt-tracked transaction settled: its callback's result and its
+ * receipt's write total, or its typed rejection.
+ */
+function statusOrValue<T>(
+  pending: Promise<
+    Readonly<{
+      result: T;
+      receipt: Readonly<{ writes: Readonly<{ total: number }> }>;
+    }>
+  >,
+): Promise<
+  | Readonly<{ fulfilled: Readonly<{ result: T; transactionTotal: number }> }>
+  | Readonly<{ rejected: TypedError | string }>
+> {
+  return pending.then(
+    ({ result, receipt }) => ({
+      fulfilled: { result, transactionTotal: receipt.writes.total },
+    }),
+    (error: unknown) => ({ rejected: typedErrorOf(error) }),
+  );
+}
 /** A typed error as its name, code, identifying details and typed cause. */
 export type TypedError = Readonly<{
   error: string;
@@ -323,6 +346,21 @@ function settlementOf(
 }
 
 /** `callback`, opening `returned` the moment its promise settles. */
+/** Resolves once `gate` opens, or after `milliseconds`, whichever is first. */
+async function settledOrAfter(gate: Gate, milliseconds: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      gate.opened,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, milliseconds);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function openingOnReturn<TArgument, TResult>(
   returned: Gate,
   callback: (argument: TArgument) => Promise<TResult>,
@@ -420,8 +458,14 @@ async function activeSchemaVersion(
   return Number(requireDefined(rows[0]).version);
 }
 
-/** Runs after a transaction-scoped backend member resolves, before its caller resumes. */
-type AfterMember = (args: readonly unknown[]) => void | Promise<void>;
+/**
+ * Runs after a transaction-scoped backend member resolves, before its caller
+ * resumes, with the member's arguments and the call's position in `trace`.
+ */
+type AfterMember = (
+  args: readonly unknown[],
+  index: number,
+) => void | Promise<void>;
 
 type GatedBackendOptions = Readonly<{
   /** Project `executeStatement` away from every transaction-scoped backend. */
@@ -469,6 +513,7 @@ export function gatedBackend(
       if (typeof member !== "function") continue;
       overrides[key] = async (...args: unknown[]) => {
         calls.push(key);
+        const index = trace.length;
         trace.push({
           member: key,
           rendered: inspect(args, { depth: 8, maxStringLength: Infinity }),
@@ -476,7 +521,7 @@ export function gatedBackend(
         const result: unknown = await (
           member as (...memberArguments: unknown[]) => Promise<unknown>
         ).apply(target, args);
-        await options.after?.[key]?.(args);
+        await options.after?.[key]?.(args, index);
         return result;
       };
     }
@@ -1121,6 +1166,109 @@ export function registerTransactionSessionHazardTests(
         );
       });
 
+      it("waits for a bulkHardDelete still running when the callback returns from a caught fan-out rejection", async () => {
+        // The callback runs the delete beside work of its own (no TypeGraph
+        // call, so nothing refuses the fan-out), catches the first rejection
+        // and returns while the delete holds its savepoint. The delete
+        // resumes once the transaction has settled, and its next statement
+        // fails: its rollback needs the savepoint the transaction's end
+        // released. A transaction that waits for the delete never settles
+        // first, so the delete resumes after a bound instead.
+        const graph = buildGraph();
+        const rowsDeleted = createGate();
+        const transactionSettled = createGate();
+        const resumedFailure = new Error(
+          "the resumed delete's statement fails",
+        );
+        const gated = gatedBackend(context.getBackend(), {
+          after: {
+            hardDeleteNodesBatch: async () => {
+              rowsDeleted.open();
+              await settledOrAfter(transactionSettled, 2000);
+              throw resumedFailure;
+            },
+          },
+        });
+        const [store] = await createStoreWithSchema(graph, gated.backend);
+        await store.nodes.HzItem.bulkCreate([
+          { props: { label: "s1" }, id: "s1" },
+          { props: { label: "s2" }, id: "s2" },
+          { props: { label: "s3" }, id: "s3" },
+        ]);
+        let late: Promise<Status> = Promise.resolve("fulfilled");
+        let transaction: TransactionSettlement | undefined;
+        const unhandled = await unhandledRejectionsDuring(async () => {
+          transaction = await settlementOf(
+            store.transactionWithReceipt(async (tx) => {
+              const deleting = tx.nodes.HzItem.bulkHardDelete([
+                asNodeId("s1"),
+                asNodeId("s2"),
+              ]);
+              late = statusOf(deleting);
+              try {
+                await Promise.all([
+                  deleting,
+                  rowsDeleted.opened.then(() => {
+                    throw new Error("a sibling rejects");
+                  }),
+                ]);
+              } catch {
+                // Caught: the callback returns normally.
+              }
+            }),
+          ).finally(() => {
+            transactionSettled.open();
+          });
+          await late;
+        });
+        const untouched = {
+          late: "rejected",
+          items: ["s1", "s2", "s3"],
+          claims: { s1: 1, s2: 1 },
+          unhandled: [],
+        } as const;
+        expectOnLane(
+          context,
+          acceptedOr(
+            {
+              transaction,
+              late: await late,
+              items: await ids(() => store.nodes.HzItem.find()),
+              claims: await liveClaims(context.getBackend(), graph.id, [
+                "s1",
+                "s2",
+              ]),
+              unhandled,
+            },
+            [
+              {
+                transaction: { status: "fulfilled", receiptTotal: 0 },
+                ...untouched,
+              },
+              { transaction: { status: "rejected" }, ...untouched },
+            ],
+          ),
+          ACCEPTED,
+          [
+            {
+              // The session-lifecycle slice: a call still in flight when its
+              // callback returns is not yet waited for, so the transaction
+              // commits the delete's rows without their count, and the
+              // delete's own failure cannot roll them back.
+              label: "hazard 2c",
+              on: ON_EVERY_DRIVER,
+              today: {
+                transaction: { status: "fulfilled", receiptTotal: 0 },
+                late: "rejected",
+                items: ["s3"],
+                claims: { s1: 0, s2: 0 },
+                unhandled: [],
+              },
+            },
+          ],
+        );
+      });
+
       it("never lands in the next transaction on the connection", async () => {
         const graph = buildGraph();
         const firstReturned = createGate();
@@ -1594,82 +1742,141 @@ export function registerTransactionSessionHazardTests(
         const graph = buildGraph();
         const backend = context.getBackend();
         const statements = savepointStatements(backend);
-        let unit: Promise<Status> | undefined;
-        let pollUnit: (() => void) | undefined;
-        const gated = gatedBackend(backend, {
-          after: Object.fromEntries(
-            GRAPH_BACKEND_PROJECTION_KEYS.map((key) => [
-              key,
-              () => {
-                pollUnit?.();
-              },
-            ]),
-          ),
-        });
-        const [store] = await createStoreWithSchema(graph, gated.backend);
-        const { result, receipt } = await store.transactionWithReceipt(
-          async (tx) => {
-            const [operation] = savepointUnitEntry(tx);
-            const openUnit = () => {
-              unit = statusOf(
-                runRecordedTransactionSavepoint(
+        const [store] = await createStoreWithSchema(graph, backend);
+        // The moment a call is released is the earliest a unit beside it can
+        // open: the sibling unit is opened there, synchronously, once the
+        // create's call releases the session, before anything else runs.
+        const exitCall = operationScope.exitCall;
+        let onRelease: (() => void) | undefined;
+        const released = vi
+          .spyOn(operationScope, "exitCall")
+          .mockImplementation((entry) => {
+            exitCall(entry);
+            onRelease?.();
+          });
+        try {
+          const { result, receipt } = await store.transactionWithReceipt(
+            async (tx) => {
+              const [operation] = savepointUnitEntry(tx);
+              let unit: Promise<string> | undefined;
+              let bodyRan = false;
+              let createSettled = false;
+              let openedBeforeTheCreateSettled = false;
+              onRelease = () => {
+                if (unit !== undefined || !unitMayOpen(operation)) return;
+                openedBeforeTheCreateSettled = !createSettled;
+                unit = runRecordedTransactionSavepoint(
                   operation,
                   operation.backend,
                   statements,
                   "hazard_receipt_gap",
                   () => {
+                    bodyRan = true;
                     throw new Error("the sibling unit fails");
                   },
-                ),
-              );
-            };
-            // After each statement the create issues (nothing else runs on
-            // the session meanwhile), the sibling unit opens at the first
-            // microtask its session admits it, polled for a bounded number of
-            // microtasks: the create's next statement needs I/O.
-            pollUnit = () => {
-              void (async () => {
-                for (let poll = 0; poll < 1000 && unit === undefined; poll++) {
-                  if (unitMayOpen(operation)) {
-                    openUnit();
-                    return;
-                  }
-                  await Promise.resolve();
-                }
-              })();
-            };
-            const middle = await tx.measure((outer) =>
-              outer.measure(async (inner) => {
-                const create = await statusOf(
-                  inner.nodes.HzItem.create({ label: "c1" }, { id: "c1" }),
+                ).then(
+                  () => "committed",
+                  (error: unknown) =>
+                    error instanceof Error ? error.message : String(error),
                 );
-                // A driver whose create settles more than the poll's budget
-                // after its last statement: the unit opens once it has.
-                if (unit === undefined) openUnit();
-                return create;
-              }),
+              };
+              const middle = await tx
+                .measure((outer) =>
+                  outer.measure((inner) =>
+                    inner.nodes.HzItem.create({ label: "c1" }, { id: "c1" }),
+                  ),
+                )
+                .finally(() => {
+                  createSettled = true;
+                });
+              onRelease = undefined;
+              return {
+                openedBeforeTheCreateSettled,
+                unit: await (unit ?? Promise.resolve("never opened")),
+                bodyRan,
+                innerTotal: middle.result.receipt.writes.total,
+                outerTotal: middle.receipt.writes.total,
+              };
+            },
+          );
+          expect({
+            ...result,
+            transactionTotal: receipt.writes.total,
+            items: await ids(() => store.nodes.HzItem.find()),
+          }).toEqual({
+            // The unit opened inside the create's own settling, ran its body,
+            // and rolled back.
+            openedBeforeTheCreateSettled: true,
+            unit: "the sibling unit fails",
+            bodyRan: true,
+            innerTotal: 1,
+            outerTotal: 1,
+            transactionTotal: 1,
+            items: ["c1"],
+          });
+        } finally {
+          released.mockRestore();
+        }
+      });
+    });
+
+    describe("a heterogeneous upsert batch in a measure scope", () => {
+      // A write a measure scope offers counts into that scope's receipt and
+      // every receipt enclosing it, `tx.writeNodeUpsertBatch` as much as a
+      // collection write.
+      it("counts its rows in every nested scope's receipt and the transaction's", async () => {
+        const graph = buildGraph();
+        const [store] = await createStoreWithSchema(
+          graph,
+          context.getBackend(),
+          {
+            history: true,
+          },
+        );
+        const outcome = await statusOrValue(
+          store.transactionWithReceipt(async (tx) => {
+            const middle = await tx.measure((outer) =>
+              outer.measure((inner) =>
+                inner.writeNodeUpsertBatch([
+                  {
+                    kind: "HzNote",
+                    id: asNodeId<typeof HzNote>("n1"),
+                    props: { body: "n1" },
+                  },
+                  {
+                    kind: "HzNote",
+                    id: asNodeId<typeof HzNote>("n2"),
+                    props: { body: "n2" },
+                  },
+                ]),
+              ),
             );
-            pollUnit = undefined;
             return {
-              create: middle.result.result,
-              unit: await (unit ?? Promise.resolve("never opened")),
+              written: middle.result.result.length,
               innerTotal: middle.result.receipt.writes.total,
               outerTotal: middle.receipt.writes.total,
             };
-          },
+          }),
         );
-        expect({
-          ...result,
-          transactionTotal: receipt.writes.total,
-          items: await ids(() => store.nodes.HzItem.find()),
-        }).toEqual({
-          create: "fulfilled",
-          unit: "rejected",
-          innerTotal: 1,
-          outerTotal: 1,
-          transactionTotal: 1,
-          items: ["c1"],
-        });
+        expect(outcome).toEqual(
+          POSTGRES_DRIVERS.includes(context.driver) ?
+            {
+              fulfilled: {
+                result: { written: 2, innerTotal: 2, outerTotal: 2 },
+                transactionTotal: 2,
+              },
+            }
+            // The batch is one PostgreSQL statement program; SQLite refuses it.
+          : {
+              rejected: {
+                error: "UnsupportedBackendCapabilityError",
+                code: "UNSUPPORTED_BACKEND_CAPABILITY",
+                details: {
+                  capability: "exact-session heterogeneous node upsert program",
+                },
+              },
+            },
+        );
       });
     });
 

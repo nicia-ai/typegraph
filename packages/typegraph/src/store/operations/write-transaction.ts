@@ -93,6 +93,7 @@ import {
 } from "../../utils/sql-errors";
 import { CONSTRAINT_FENCE_DECIDES_UNDER_LOCK_ONLY } from "../claims/backing";
 import { type ConstraintFenceReason } from "../constraints";
+import { assertNativeTransactionLive } from "../native-transaction-state";
 import {
   enterOperation,
   openRootTransaction,
@@ -100,6 +101,7 @@ import {
   type OperationEntry,
   operationEntryBackend,
   operationEntrySession,
+  runOperationUnit,
   type StatementBackend,
   type TransactionSession,
 } from "../operation-scope";
@@ -505,6 +507,10 @@ export async function withWriteTransactionSession<T>(
     const result = await (fenceEvidence === "reusable" ?
       withTransactionSchemaFenceLease(ctx, target, transactionSession, fn)
     : fn());
+    // A unit whose savepoint could not be rolled back doomed the transaction:
+    // the callback may have caught that failure, but the transaction must not
+    // commit what the unit left applied.
+    assertNativeTransactionLive(transactionSession.native);
     if (session.aborted !== undefined) {
       // A caller with tx.sql may have rolled back a native savepoint after
       // catching the error. Check the pinned session itself: 25P02 means the
@@ -701,8 +707,8 @@ export async function runFrameWritesAsUnit<T>(
   writes: () => Promise<T>,
 ): Promise<T> {
   if (transactionMode !== "existing") return writes();
-  const statementExecution = ctx.statementExecution;
-  if (statementExecution?.supported !== true) return writes();
+  const statementExecution = frameWritesSavepointExecution(ctx);
+  if (statementExecution === undefined) return writes();
   return runRecordedTransactionSavepoint(
     frame,
     target,
@@ -710,6 +716,43 @@ export async function runFrameWritesAsUnit<T>(
     FRAME_WRITES_SAVEPOINT,
     async () => ({ action: "release", value: await writes() }),
   );
+}
+
+/**
+ * THE decision whether a frame's writes inside an existing transaction run
+ * behind a savepoint unit: the statement execution the savepoint is taken
+ * with, or `undefined` where the Store's backend executes no statements and
+ * the writes run without one. {@link runFrameWritesAsUnit} executes by it,
+ * and {@link runFrameWriteCall} admits by it, so a call reserves a unit on
+ * its session exactly when its writes can take one.
+ */
+function frameWritesSavepointExecution(
+  ctx: Pick<WriteTransactionContext, "statementExecution">,
+):
+  | Extract<BundleVerdictOf<typeof STATEMENT_EXECUTION>, { supported: true }>
+  | undefined {
+  const statementExecution = ctx.statementExecution;
+  return statementExecution?.supported === true ?
+      statementExecution
+    : undefined;
+}
+
+/**
+ * Runs a write call whose frame writes run as a unit
+ * ({@link runFrameWritesAsUnit}), holding that unit on `entry`'s session from
+ * before its first statement (`runOperationUnit`) when its writes take one,
+ * and running it as a plain call otherwise: a call whose writes take no
+ * savepoint has no unit for a call beside it to overlap, and is not refused
+ * beside one.
+ */
+export async function runFrameWriteCall<T>(
+  ctx: Pick<WriteTransactionContext, "statementExecution">,
+  entry: OperationEntry,
+  run: () => Promise<T>,
+): Promise<T> {
+  return frameWritesSavepointExecution(ctx) === undefined ? run() : (
+      runOperationUnit(entry, run)
+    );
 }
 
 /**

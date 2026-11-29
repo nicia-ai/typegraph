@@ -85,6 +85,7 @@ import {
 } from "../errors";
 import {
   type NativeTransactionCalls,
+  assertNativeTransactionLive,
   type NativeTransactionState,
   resolveNativeTransactionState,
 } from "./native-transaction-state";
@@ -502,10 +503,18 @@ export function openRootTransaction<T>(
 ): Promise<T> {
   const member: SessionOpeningTransaction = root.transaction;
   const opener = member[SESSION_OPENER];
-  if (opener !== undefined) return opener(fn, options);
+  // The transaction is this Store's to commit: a unit whose savepoint could
+  // not be rolled back doomed it, so it rolls back even when `fn` caught that
+  // failure and returned.
+  const run = async (session: TransactionSession): Promise<T> => {
+    const result = await fn(session);
+    assertNativeTransactionLive(session.native);
+    return result;
+  };
+  if (opener !== undefined) return opener(run, options);
   return root.transaction(
     (transaction: StoreTransactionBackend) =>
-      fn(openTransactionSession(transaction)),
+      run(openTransactionSession(transaction)),
     options,
   );
 }
@@ -545,31 +554,19 @@ export function enterOperation(
   scope: EntryScope,
   parent?: Operation,
 ): OperationEntry {
-  if (!(SESSION_TRANSACTION in scope)) {
-    if (parent !== undefined) {
-      throw new TypeError(
-        "A call on the root backend cannot be the child of an operation of a transaction session.",
-      );
-    }
-    return scope;
-  }
-  if (parent !== undefined && parent[OPERATION_SESSION] !== scope) {
-    throw new TypeError(
-      "A child operation must be entered on its parent's session.",
-    );
-  }
-  const refusal = callRefusal(scope.native.calls, parent?.[OPERATION_ROOT]);
-  if (refusal !== undefined) throw new TransactionCallRefusedError(refusal);
+  const admission = admitCall(scope, parent);
+  if (admission.root !== undefined) return admission.root;
+  const session = admission.session;
   // This module is the mint: an operation of a session is built here and
   // nowhere else. Its root is set once the object exists, so a root call's
   // root is the operation itself.
   const operation = {
-    [OPERATION_SESSION]: scope,
+    [OPERATION_SESSION]: session,
     [OPERATION_ROOT]: undefined,
     [OPERATION_PARENT]: parent,
     [OPERATION_IN_FLIGHT]: false,
-    backend: scope[SESSION_TRANSACTION],
-    control: scope[SESSION_CONTROL],
+    backend: session[SESSION_TRANSACTION],
+    control: session[SESSION_CONTROL],
   } as unknown as MintedOperation;
   operation[OPERATION_ROOT] = parent?.[OPERATION_ROOT] ?? operation;
   return operation;
@@ -644,24 +641,51 @@ export function enterReadCall(
   scope: EntryScope,
   parent?: Operation,
 ): StatementBackend {
+  const admission = admitCall(scope, parent);
+  if (admission.root !== undefined) return admission.root;
+  if (parent === undefined) admission.session.native.calls.inFlight += 1;
+  return admission.session[SESSION_TRANSACTION];
+}
+
+/**
+ * Where a call admitted by {@link admitCall} runs: the pooled root as
+ * itself, or a session of a transaction.
+ */
+export type CallAdmission =
+  | Readonly<{ root: GraphBackend; session?: undefined }>
+  | Readonly<{ root?: undefined; session: TransactionSession }>;
+
+/**
+ * THE admission of a call on `scope`, as `parent`'s child when one is given:
+ * the decision {@link enterOperation} and {@link enterReadCall} both make
+ * before any statement. The pooled root admits every call (a child there is
+ * a `TypeError`). On a session, a child entered on another session than its
+ * parent's is a `TypeError`; a doomed native transaction admits no further
+ * call through any of its sessions (`TransactionDoomedError`); and a call is
+ * refused while a savepoint unit of another root call is open on the
+ * session (`TransactionCallRefusedError`, `"savepoint-open"`).
+ */
+export function admitCall(
+  scope: EntryScope,
+  parent: Operation | undefined,
+): CallAdmission {
   if (!(SESSION_TRANSACTION in scope)) {
     if (parent !== undefined) {
       throw new TypeError(
         "A call on the root backend cannot be the child of an operation of a transaction session.",
       );
     }
-    return scope;
+    return { root: scope };
   }
   if (parent !== undefined && parent[OPERATION_SESSION] !== scope) {
     throw new TypeError(
       "A child operation must be entered on its parent's session.",
     );
   }
-  const calls = scope.native.calls;
-  const refusal = callRefusal(calls, parent?.[OPERATION_ROOT]);
+  assertNativeTransactionLive(scope.native);
+  const refusal = callRefusal(scope.native.calls, parent?.[OPERATION_ROOT]);
   if (refusal !== undefined) throw new TransactionCallRefusedError(refusal);
-  if (parent === undefined) calls.inFlight += 1;
-  return scope[SESSION_TRANSACTION];
+  return { session: scope };
 }
 
 /**
@@ -927,45 +951,22 @@ export function decorateOperation<Engine extends TransactionBackend>(
  * control statements go through the session's undecorated holding. Otherwise
  * its handle joins as a binding of its own ({@link enterTargetOperation}),
  * exactly as a bare transaction handed across the port did. Read off the
- * value handed in; nothing is looked up.
+ * value handed in; nothing is looked up. Either way a doomed native
+ * transaction refuses the entry before the member issues any statement.
  *
- * A bare transaction handle ({@link PortEntry}) is still accepted: the call
- * shape of a copy whose import members took the transaction itself. It is
- * read as such a foreign operation whose handle and holding are both that
- * transaction.
+ * Only a copy of the same port version reaches this: a copy whose members
+ * took the caller's transaction itself reads another port symbol and is
+ * refused before it gets here (`storeRuntime`).
  */
-export function portOperationEntry(entry: PortEntry): OperationEntry {
-  if (isRootBackend(entry)) return entry;
-  // Every backend states its dialect; an operation is not one.
-  if ("dialect" in entry) {
-    return foreignOperationEntry({ backend: entry, control: entry });
-  }
-  if (isOwnOperation(entry)) return entry;
-  return foreignOperationEntry(entry);
-}
-
-/**
- * What a Store runtime port member accepts as its caller's entry: an
- * {@link OperationEntry}, or a bare transaction handle. Another copy of
- * TypeGraph whose import members took the transaction itself under the same
- * port version still calls them that way, and
- * {@link portOperationEntry} normalises either shape.
- */
-export type PortEntry = OperationEntry | StoreTransactionBackend;
-
-/**
- * An operation another copy of TypeGraph minted, as this copy enters it: an
- * operation of the session its holding is a surface of, keeping its handle,
- * or its handle joined as a binding of its own.
- */
-function foreignOperationEntry(
-  entry: Readonly<{
-    backend: StoreTransactionBackend;
-    control: SessionCarryingSurface;
-  }>,
-): OperationEntry {
+export function portOperationEntry(entry: OperationEntry): OperationEntry {
+  if (isRootBackend(entry) || isOwnOperation(entry)) return entry;
   const session = surfaceSession(entry.control);
   if (session === undefined) return enterTargetOperation(entry.backend);
+  // The entry joins `session`, and is handed its undecorated holding: a
+  // doomed native transaction admits it no more than a call this copy
+  // entered (`enterOperation`), refused before the member issues any
+  // statement.
+  assertNativeTransactionLive(session.native);
   // This module is the mint: an operation of a session is built here and
   // nowhere else. A foreign operation is a root call of its own.
   const operation = {

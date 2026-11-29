@@ -295,6 +295,7 @@ import { nowIso, validityWindowContainsInstant } from "../utils/date";
 import { generateId } from "../utils/id";
 import { createDataKeyedBag, hasOwnKey } from "../utils/object";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 import {
   createGraphAlgorithms,
   type GraphAlgorithms,
@@ -331,7 +332,10 @@ import {
   type RefreshSchemaOptions,
   withAdoptedTransactionScope,
 } from "./evolution";
-import { scopeBackendExecution } from "./execution-lifetime";
+import {
+  guardDoomedTransactionExecution,
+  scopeBackendExecution,
+} from "./execution-lifetime";
 import { assertFixedSchemaWorkingCopyAllows } from "./fixed-schema-working-copy";
 import { repopulateFulltextInTransaction } from "./fulltext-rebuild";
 import { getSearchableFields } from "./fulltext-sync";
@@ -358,6 +362,7 @@ import {
   type MaterializeRemovalsResult,
 } from "./materialize-removals";
 import { ensureFocusedStatusTable } from "./materialize-shared";
+import { assertNativeTransactionLive } from "./native-transaction-state";
 import {
   countNeighbors as countNeighborsImpl,
   createNeighborCountRead,
@@ -384,7 +389,6 @@ import {
   type OperationBackend,
   type OperationEntry,
   operationEntryBackend,
-  type PortEntry,
   portOperationEntry,
   type StatementBackend,
   storeAdoptSchemaWriteTransaction,
@@ -1455,8 +1459,8 @@ async function assertEvolvedSchemaRequiredKindsEmpty(
   graphId: string,
   classification: ReturnType<typeof classifyModifications>,
 ): Promise<void> {
-  const populated = await Promise.all(
-    classification.requireEmpty.map(async (entry) => ({
+  const populated = await settleAll(
+    classification.requireEmpty.map((entry) => async () => ({
       entry,
       hasRows: await schemaKindHasRows(backend, graphId, {
         entity: entry.entity,
@@ -1931,9 +1935,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ) => this.readIdentityAssertionPageAtTarget(target, mode, options),
       lockIdentityImportTarget: (target) =>
         this.lockIdentityImportTarget(target),
-      foldImportedIdentityNodes: (entry: PortEntry, references) =>
+      foldImportedIdentityNodes: (entry, references) =>
         this.foldImportedIdentityNodes(portOperationEntry(entry), references),
-      applyImportedNodeWindowEnd: (entry: PortEntry, input) => {
+      applyImportedNodeWindowEnd: (entry, input) => {
         const operation = portOperationEntry(entry);
         return applyIdentityWindowEnd(
           this.#identityWindowEndContext(),
@@ -1942,22 +1946,18 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           input,
         );
       },
-      detachDeletedImportedIdentityNode: (entry: PortEntry, reference) =>
+      detachDeletedImportedIdentityNode: (entry, reference) =>
         this.detachDeletedImportedIdentityNode(
           portOperationEntry(entry),
           reference,
         ),
-      importIdentityAssertionsAtTarget: (target: PortEntry, assertions, mode) =>
+      importIdentityAssertionsAtTarget: (target, assertions, mode) =>
         this.importIdentityAssertionsAtTarget(target, assertions, mode),
       readIdentityTransitionPageAtTarget: (target: OperationEntry, options) =>
         this.readIdentityTransitionPageAtTarget(target, options),
       identityTransitionRetentionAtTarget: (target: OperationEntry) =>
         this.identityTransitionRetentionAtTarget(target),
-      importIdentityTransitionsAtTarget: (
-        target: PortEntry,
-        transitions,
-        carriedCut,
-      ) =>
+      importIdentityTransitionsAtTarget: (target, transitions, carriedCut) =>
         this.importIdentityTransitionsAtTarget(target, transitions, carriedCut),
       applyIdentityMergeAtTarget: (
         target: OperationEntry,
@@ -2354,7 +2354,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
 
   /** @internal Applies identity interchange rows inside an import transaction. */
   importIdentityAssertionsAtTarget(
-    transaction: PortEntry,
+    transaction: OperationEntry,
     assertions: readonly IdentityTransferAssertion[],
     mode: "state" | "archival",
   ): Promise<IdentityImportSummary> {
@@ -2450,7 +2450,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
 
   /** @internal Restores archival identity transitions inside an import transaction. */
   importIdentityTransitionsAtTarget(
-    transaction: PortEntry,
+    transaction: OperationEntry,
     transitions: readonly IdentityTransitionTransfer[],
     carriedCut: IdentityTransitionCut | undefined,
   ): ReturnType<typeof importIdentityTransitionsIntoTarget> {
@@ -3074,7 +3074,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * aggregates compute the data observation, bracketed by active-schema reads.
    */
   async describe(): Promise<StoreDescription> {
-    return describeStore(this.#analysisContext());
+    return describeStore(this.#analysisContext(this.#baseBackend, undefined));
   }
 
   /**
@@ -3085,7 +3085,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   async validateStore(
     options: ValidateStoreOptions,
   ): Promise<StoreValidationPage> {
-    return validateStoreImpl(this.#analysisContext(), options);
+    return validateStoreImpl(
+      this.#analysisContext(this.#baseBackend, undefined),
+      options,
+    );
   }
 
   /**
@@ -3094,8 +3097,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * its refusals, and every statement of the call goes through it.
    */
   #analysisContext(
-    backend: StatementBackend = this.#baseBackend,
-    session?: TransactionSession,
+    backend: StatementBackend,
+    session: TransactionSession | undefined,
   ) {
     return withQueryOperationSource(
       {
@@ -3381,7 +3384,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * ```
    */
   query(): InitialQueryBuilder<G, "open"> {
-    return this.#createQueryForBackend(this.#backend);
+    return this.#createQueryForBackend(
+      this.#backend,
+      undefined,
+      1,
+      undefined,
+      undefined,
+    );
   }
 
   /**
@@ -3396,9 +3405,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   ): Promise<T> {
     const reads: CheckedReadScope<G> = {
       query: () =>
-        this.#createQueryForBackend(this.#backend, undefined, 1, {
-          value: expectedSchemaVersion,
-        }),
+        this.#createQueryForBackend(
+          this.#backend,
+          undefined,
+          1,
+          { value: expectedSchemaVersion },
+          undefined,
+        ),
     };
     return fn(reads);
   }
@@ -3413,6 +3426,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return this.#createQueryForBackend(
       this.#recordedReads.backendForCoordinate(coordinate, "recorded-query"),
       coordinate,
+      1,
+      undefined,
+      undefined,
     );
   }
 
@@ -4024,18 +4040,31 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     build: (read: BatchReadBuilder<G>) => Queries,
     options?: BatchOnceOptions,
   ): Promise<OneStatementBatchResults<Queries>> {
-    return this.#batchOnceForBackend(this.#baseBackend, 1, build, options);
+    return this.#batchOnceForBackend(
+      this.#baseBackend,
+      1,
+      build,
+      options,
+      undefined,
+    );
   }
 
+  /**
+   * The read builder a `batchOnce` callback receives. Each read it builds is
+   * composed into the batch's one statement, and also carries a runtime
+   * `execute()`: built inside a transaction (`session` given), that
+   * execution is a read call of the session, admitted like any other.
+   */
   #createBatchReadBuilder(
     backend: StatementBackend,
     attempt: number,
+    session: TransactionSession | undefined,
   ): BatchReadBuilder<G> {
     return {
       neighbors: (source, options) => {
         this.#assertNeighborKinds(source, options.edges);
         return createNeighborRead(
-          this.#neighborContext(backend, attempt),
+          this.#neighborContext(backend, attempt, session),
           source,
           options,
         );
@@ -4043,29 +4072,30 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       countNeighbors: (source, options) => {
         this.#assertNeighborKinds(source, options.edges);
         return createNeighborCountRead(
-          this.#neighborContext(backend, attempt),
+          this.#neighborContext(backend, attempt, session),
           source,
           options,
         );
       },
       subgraph: (root, options) =>
-        this.#createSubgraphRead(root, options, backend, attempt),
+        this.#createSubgraphRead(root, options, backend, attempt, session),
     };
   }
 
   /**
    * One `batchOnce` call: one statement. Inside a transaction (`session`
    * given) the call enters one operation of the session for that statement,
-   * after the batch's refusals; the reads it combines are compiled into it
-   * (the builder's reads are compile-only), so they enter nothing of their
-   * own.
+   * after the batch's refusals; the reads it combines are compiled into it,
+   * so they enter nothing of their own there. A builder read the callback
+   * executes on its own is a read call of `session` (see
+   * {@link #createBatchReadBuilder}).
    */
   async #batchOnceForBackend<const Queries extends OneStatementBatchReads>(
     backend: StatementBackend,
     attempt: number,
     build: (read: BatchReadBuilder<G>) => Queries,
-    options?: BatchOnceOptions,
-    session?: TransactionSession,
+    options: BatchOnceOptions | undefined,
+    session: TransactionSession | undefined,
   ): Promise<OneStatementBatchResults<Queries>> {
     const queryBackend = this.#createHookedQueryBackend(backend, attempt);
     return withPinnedReadInstant(() =>
@@ -4082,7 +4112,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           ),
         ),
         this.graphId,
-        build(this.#createBatchReadBuilder(backend, attempt)),
+        build(this.#createBatchReadBuilder(backend, attempt, session)),
         options,
       ),
     );
@@ -4094,7 +4124,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     options: NeighborReadOptions<G, K>,
   ): Promise<readonly NeighborResult<G, K>[]> {
     this.#assertNeighborKinds(source, options.edges);
-    return readNeighbors(this.#neighborContext(), source, options);
+    return readNeighbors(
+      this.#neighborContext(this.#backend, 1, undefined),
+      source,
+      options,
+    );
   }
 
   /** Counts visible relationships to adjacent nodes without hydrating them. */
@@ -4103,7 +4137,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     options: Omit<NeighborReadOptions<G, K>, "limit" | "orderBy">,
   ): Promise<number> {
     this.#assertNeighborKinds(source, options.edges);
-    return countNeighborsImpl(this.#neighborContext(), source, options);
+    return countNeighborsImpl(
+      this.#neighborContext(this.#backend, 1, undefined),
+      source,
+      options,
+    );
   }
 
   /**
@@ -4111,9 +4149,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * given) each execution enters one operation of the session.
    */
   #neighborContext(
-    backend: StatementBackend = this.#backend,
-    attempt = 1,
-    session?: TransactionSession,
+    backend: StatementBackend,
+    attempt: number,
+    session: TransactionSession | undefined,
   ): Parameters<typeof readNeighbors<G, EdgeKinds<G>>>[0] {
     const queryBackend = this.#createHookedQueryBackend(backend, attempt);
     return withQueryOperationSource(
@@ -4362,10 +4400,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     options: SubgraphOptions<G, EK, NK, P>,
     backend: StatementBackend,
     attempt: number,
+    session: TransactionSession | undefined,
   ): SubgraphRead<G, NK, EK, P> {
     this.#assertPublicSubgraphOptions(options);
     return createSubgraphRead(
-      this.#sessionSubgraphParams(root, options, backend, attempt),
+      this.#sessionSubgraphParams(root, options, backend, attempt, session),
     );
   }
 
@@ -4396,8 +4435,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     root: GraphNodeReferenceInput<G>,
     options: InternalSubgraphOptions<G, EK, NK, P, C>,
     backend: StatementBackend,
-    attempt?: number,
-    session?: TransactionSession,
+    attempt: number | undefined,
+    session: TransactionSession | undefined,
   ) {
     const queryBackend = this.#createHookedQueryBackend(backend, attempt);
     // Inside a transaction (`session` given) each execution enters one
@@ -4468,6 +4507,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           readCoordinate,
           "recorded-subgraph",
         ),
+        undefined,
+        undefined,
       ),
     );
   }
@@ -5413,7 +5454,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // refused before its first statement while another call holds a
         // savepoint unit open (its statements would be lost to that unit's
         // rollback after the receipt reported them), and running until it has
-        // settled, so no unit opens beside it.
+        // settled, so no unit opens beside it. The caller owns this
+        // transaction, so TypeGraph cannot roll it back: once a unit whose
+        // savepoint could not be rolled back doomed it, the flush's admission
+        // refuses it with `TransactionDoomedError`, so the adoption issues no
+        // flush or instant read on it and rejects, even when the callback
+        // caught that failure and returned. The caller must roll back.
         const flushCall = enterCall(enterOperation(session));
         let recordedByGraph: RecordedFlushInstants;
         try {
@@ -5529,6 +5575,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       const scopedContext = overlayPropertyDescriptors(context, {
         nodes: scopedNodes,
         edges: scopedEdges,
+        writeNodeUpsertBatch: surface.writeNodeUpsertBatch,
         ...(identity === undefined ? {} : { identity }),
         ...this.#edgeCollectionAccess(scopedEdges),
         ...this.#nodeCollectionAccess(scopedNodes),
@@ -5626,19 +5673,23 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   }
 
   /**
-   * `tx.writeNodeUpsertBatch` as a call of `session`: one operation, counted
-   * as running on the session until the envelope settles.
+   * `tx.writeNodeUpsertBatch` as a call of `session` (a child of `parent`,
+   * when the surface offering it composes writes inside that call): one
+   * operation, counted as running on the session until the envelope
+   * settles, its rows recorded into every receipt of `receiptRecorders`
+   * (the offering surface's chain) before then.
    */
   async #writeNodeUpsertBatchCall<
     const Entries extends readonly HeterogeneousNodeUpsertInput<G>[],
   >(
     session: TransactionSession,
     entries: Entries,
-    receiptRecorder: TransactionReceiptRecorder | undefined,
+    receiptRecorders: readonly TransactionReceiptRecorder[],
+    parent: Operation | undefined,
   ): Promise<HeterogeneousNodeUpsertResult<G, Entries>> {
-    const call = enterCall(enterOperation(session));
+    const call = enterCall(enterOperation(session, parent));
     try {
-      return await this.#writeNodeUpsertBatch(call, entries, receiptRecorder);
+      return await this.#writeNodeUpsertBatch(call, entries, receiptRecorders);
     } finally {
       exitCall(call);
     }
@@ -5650,11 +5701,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   >(
     operation: Operation,
     entries: Entries,
-    receiptRecorder: TransactionReceiptRecorder | undefined,
+    receiptRecorders: readonly TransactionReceiptRecorder[],
   ): Promise<HeterogeneousNodeUpsertResult<G, Entries>> {
     const txBackend = operation.backend;
     // The transaction's write gate first, as every collection write passes it.
-    receiptRecorder?.assertWritable("tx.writeNodeUpsertBatch()");
+    for (const recorder of receiptRecorders) {
+      recorder.assertWritable("tx.writeNodeUpsertBatch()");
+    }
     if (entries.length === 0)
       return [] as HeterogeneousNodeUpsertResult<G, Entries>;
     if (!this.#captureEnabled) {
@@ -5793,7 +5846,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         { code: "HETEROGENEOUS_NODE_BATCH_STALE_SCHEMA" },
       );
     }
-    for (const row of rows) receiptRecorder?.recordNode(row.kind, 1);
+    for (const row of rows) {
+      for (const recorder of receiptRecorders) recorder.recordNode(row.kind, 1);
+    }
     return rows.map((row) =>
       rowToNode(row),
     ) as unknown as HeterogeneousNodeUpsertResult<G, Entries>;
@@ -5855,8 +5910,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // it: what the context's surfaces compile against and what an admitted
     // call's statements go through. It admits nothing: every public member
     // the context offers enters its own call of `session` (an operation, or a
-    // read call) when it runs.
-    const txBackend = enterOperation(session).backend;
+    // read call) when it runs. `txBackend` is that handle for the parts that
+    // hold it for the life of the transaction (the transaction runtime port,
+    // the identity facade's context, the read fences, the immediate hook
+    // runners): refused once the native transaction is doomed, before they
+    // issue any statement, as a call that enters an operation is.
+    const sessionHandle = enterOperation(session).backend;
+    const txBackend = guardDoomedTransactionExecution(sessionHandle, session);
     const runHooks = bufferedHooks ?? this.#immediateHookRunner(session);
     const runBulkHooks =
       bufferedBulkHooks ?? this.#immediateBulkHookRunner(session);
@@ -5877,6 +5937,20 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // `parent`, when given, is the operation of a call that composes writes
     // through this surface inside its own savepoint unit (an adopted merge
     // apply): every write the surface offers enters as that call's child.
+    // THE refusal of the write fences in a read-only transaction, before any
+    // statement: `acquireWriteFences` passes it first, and a caller that must
+    // be refused before it enters a call of its own asks it directly.
+    const refuseReadOnlyWriteFences = (
+      refusal: Readonly<{ operation: string; suggestion: string }>,
+    ): void => {
+      if (readOnly) {
+        refuseReadOnlyTransactionWrite(
+          refusal.operation,
+          this.graphId,
+          refusal.suggestion,
+        );
+      }
+    };
     const buildSurface = (
       receiptRecorders: readonly TransactionReceiptRecorder[],
       parent?: Operation,
@@ -5948,14 +6022,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               exitCall(call);
             }
           },
+          refuseReadOnlyWriteFences,
           acquireWriteFences: async (refusal) => {
-            if (readOnly) {
-              refuseReadOnlyTransactionWrite(
-                refusal.operation,
-                this.graphId,
-                refusal.suggestion,
-              );
-            }
+            refuseReadOnlyWriteFences(refusal);
             const call = enterCall(enterOperation(session, parent));
             try {
               await acquireManagedWriteFences(nodeOperationContext, call);
@@ -6032,6 +6101,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               identityWriteRecorder(receiptRecorders),
             ),
           }),
+        // Built with the surface, so a measure scope's batch records into the
+        // scope's own receipt chain rather than the transaction's alone.
+        writeNodeUpsertBatch: (entries) =>
+          this.#writeNodeUpsertBatchCall(
+            session,
+            entries,
+            receiptRecorders,
+            parent,
+          ),
       };
     };
 
@@ -6052,22 +6130,26 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const base = {
       nodes,
       edges,
-      writeNodeUpsertBatch: <
-        const Entries extends readonly HeterogeneousNodeUpsertInput<G>[],
-      >(
-        entries: Entries,
-      ) => this.#writeNodeUpsertBatchCall(session, entries, receiptRecorder),
-      ...this.#createTransactionReadSurface(txBackend, session, attempt),
-      assertUnchangedSince: (
+      writeNodeUpsertBatch: outerSurface.writeNodeUpsertBatch,
+      // The read surface admits each read as a call of `session`, which
+      // refuses a doomed transaction there, so it is built over the session's
+      // own handle: a read's operation then holds that same handle, and the
+      // read reuses the decoration built for it once here.
+      ...this.#createTransactionReadSurface(sessionHandle, session, attempt),
+      // Runs on the context's own operation, so it checks the native
+      // transaction itself: refused once it is doomed, before any statement.
+      assertUnchangedSince: async (
         anchor: EngineRevision,
         scopes: readonly ReadSetScope<G>[],
-      ) =>
-        assertReadSetUnchangedSince(
+      ) => {
+        assertNativeTransactionLive(session.native);
+        return assertReadSetUnchangedSince(
           this.#readSetFenceContext(readOnly),
           session,
           anchor,
           scopes,
-        ),
+        );
+      },
       ...(receiptIdentity === undefined ? {} : { identity: receiptIdentity }),
       // Each read member is a read call of its own: one operation of the
       // session, counted as running until the member's promise settles.
@@ -6087,6 +6169,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ...(this.#captureEnabled || this.#engineNativeHistory ?
         {
           requestRecordedRevision: (): void => {
+            assertNativeTransactionLive(session.native);
             if (readOnly) {
               refuseReadOnlyTransactionWrite(
                 "tx.requestRecordedRevision()",
@@ -6219,8 +6302,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           idsByKind.set(reference.kind, ids);
         }
         const loadedByReference = new Map<string, IdentityNode<G>>();
-        await Promise.all(
-          [...idsByKind].map(async ([kind, idSet]) => {
+        await settleAll(
+          [...idsByKind].map(([kind, idSet]) => async () => {
             const ids = [...idSet];
             // Only a recorded pin needs the recorded relation. Valid-time
             // views also carry a coordinate, but their members were already
@@ -6250,8 +6333,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             );
             const rows =
               boundGetNodes === undefined ?
-                await Promise.all(
-                  ids.map((id) => backend.getNode(this.graphId, kind, id)),
+                await settleAll(
+                  ids.map(
+                    (id) => () => backend.getNode(this.graphId, kind, id),
+                  ),
                 )
               : await boundGetNodes.getNodes(this.graphId, kind, ids);
             // Identity visibility treats every row as visible under
@@ -8069,9 +8154,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // Independent rows on independent primary keys — issue in parallel.
       // For typical cascades (one kind + a few edges) this drops the
       // schema-commit budget by 30-100ms on Postgres.
-      await Promise.all([
-        ...plan.removedNodeKinds.map((name) => queue(name, "node")),
-        ...plan.removedEdgeKinds.map((name) => queue(name, "edge")),
+      await settleAll([
+        ...plan.removedNodeKinds.map((name) => () => queue(name, "node")),
+        ...plan.removedEdgeKinds.map((name) => () => queue(name, "edge")),
       ]);
     }
 
@@ -8914,9 +8999,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return {
       enter: () => {
         const operation = enterOperation(session);
-        countReadCall(operation);
         const handle = operationEntryBackend(operation);
-        return handle === backend ? decorated : decorate(handle);
+        const entered = handle === backend ? decorated : decorate(handle);
+        // Counted once nothing left can throw: a read whose handle failed to
+        // build rejects without ever being running, so it leaves no count
+        // behind for its `exit` to miss.
+        countReadCall(operation);
+        return entered;
       },
       exit: () => {
         exitReadCall(session);
@@ -8947,10 +9036,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    */
   #createQueryForBackend<CoordinateState extends QueryCoordinateState = "open">(
     backend: StatementBackend,
-    sealedCoordinate?: ReadCoordinate,
-    attempt = 1,
-    expectedSchemaVersion?: Readonly<{ value: number | undefined }>,
-    session?: TransactionSession,
+    sealedCoordinate: ReadCoordinate | undefined,
+    attempt: number,
+    expectedSchemaVersion: Readonly<{ value: number | undefined }> | undefined,
+    session: TransactionSession | undefined,
   ): InitialQueryBuilder<G, CoordinateState> {
     const queryBackend = this.#createHookedQueryBackend(backend, attempt);
     return createInternalQueryBuilder<G, CoordinateState>(
@@ -9229,6 +9318,8 @@ type TransactionWriteSurface<G extends GraphDef> = Readonly<{
   nodes: GraphNodeCollections<G>;
   edges: GraphEdgeCollections<G>;
   identity?: IdentityFacade<G>;
+  /** The heterogeneous upsert envelope, recording into this surface's receipt chain. */
+  writeNodeUpsertBatch: RecordedHeterogeneousNodeWriteBatch<G>["writeNodeUpsertBatch"];
 }>;
 
 /**

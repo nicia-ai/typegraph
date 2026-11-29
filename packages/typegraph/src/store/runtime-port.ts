@@ -69,7 +69,7 @@ import {
 } from "./types";
 
 export const STORE_RUNTIME: unique symbol =
-  typeGraphGlobalSymbol("store-runtime-v1");
+  typeGraphGlobalSymbol("store-runtime-v2");
 
 /**
  * @internal Operations used by Store-owned views. The port is absent from the
@@ -84,12 +84,14 @@ export const STORE_RUNTIME: unique symbol =
  * holds. An operation another copy of TypeGraph minted joins as a binding of
  * its own (`portOperationEntry`).
  *
- * The import members that take an entry also accept an import frame's narrow
- * statement projection on its own. A copy whose import members took the
- * frame's transaction itself still calls them that way under this port
- * version, and `portOperationEntry` normalises it.
- * `lockIdentityImportTarget` takes only that projection, and opens no
- * session.
+ * `lockIdentityImportTarget` alone takes an import frame's narrow statement
+ * projection, and opens no session.
+ *
+ * The port's symbol names its version (`store-runtime-v2`, under which the
+ * members take an entry rather than the caller's transaction). A copy of
+ * TypeGraph built against another version reads another symbol, finds no
+ * port on this Store, and refuses it in {@link storeRuntime} before any
+ * statement. Change the version whenever a member's call shape changes.
  */
 export type StoreRuntime<G extends GraphDef> = Readonly<{
   backend: GraphBackend;
@@ -445,17 +447,7 @@ export type StoreRuntime<G extends GraphDef> = Readonly<{
     >,
   ) => Promise<void>;
   foldImportedIdentityNodes: (
-    entry:
-      | OperationEntry
-      | Readonly<
-          BackendIdentity &
-            GraphEntityReadBackend &
-            SchemaReadBackend &
-            QueryExecutionBackend &
-            SqlCompilationBackend &
-            RawQueryExecutionBackend &
-            Pick<GraphBackend, "executeStatement">
-        >,
+    entry: OperationEntry,
     references: readonly Readonly<{ kind: string; id: string }>[],
   ) => Promise<void>;
   /**
@@ -469,17 +461,7 @@ export type StoreRuntime<G extends GraphDef> = Readonly<{
    * assertion's window.
    */
   applyImportedNodeWindowEnd: (
-    entry:
-      | OperationEntry
-      | Readonly<
-          BackendIdentity &
-            GraphEntityReadBackend &
-            SchemaReadBackend &
-            QueryExecutionBackend &
-            SqlCompilationBackend &
-            RawQueryExecutionBackend &
-            Pick<GraphBackend, "executeStatement">
-        >,
+    entry: OperationEntry,
     input: Readonly<{ kind: string; id: string; validTo?: string }>,
   ) => Promise<void>;
   /**
@@ -488,31 +470,11 @@ export type StoreRuntime<G extends GraphDef> = Readonly<{
    * `assertImportedRequiredPartsAttached` (`src/interchange/import.ts`).
    */
   detachDeletedImportedIdentityNode: (
-    entry:
-      | OperationEntry
-      | Readonly<
-          BackendIdentity &
-            GraphEntityReadBackend &
-            SchemaReadBackend &
-            QueryExecutionBackend &
-            SqlCompilationBackend &
-            RawQueryExecutionBackend &
-            Pick<GraphBackend, "executeStatement">
-        >,
+    entry: OperationEntry,
     reference: Readonly<{ kind: string; id: string }>,
   ) => Promise<void>;
   importIdentityAssertionsAtTarget: (
-    entry:
-      | OperationEntry
-      | Readonly<
-          BackendIdentity &
-            GraphEntityReadBackend &
-            SchemaReadBackend &
-            QueryExecutionBackend &
-            SqlCompilationBackend &
-            RawQueryExecutionBackend &
-            Pick<GraphBackend, "executeStatement">
-        >,
+    entry: OperationEntry,
     assertions: readonly Readonly<{
       id: string;
       relation: "same" | "different";
@@ -553,17 +515,7 @@ export type StoreRuntime<G extends GraphDef> = Readonly<{
    * graph's restored cut (see `importIdentityTransitionsIntoTarget`).
    */
   importIdentityTransitionsAtTarget: (
-    entry:
-      | OperationEntry
-      | Readonly<
-          BackendIdentity &
-            GraphEntityReadBackend &
-            SchemaReadBackend &
-            QueryExecutionBackend &
-            SqlCompilationBackend &
-            RawQueryExecutionBackend &
-            Pick<GraphBackend, "executeStatement">
-        >,
+    entry: OperationEntry,
     transitions: readonly IdentityTransitionTransfer[],
     carriedCut: IdentityTransitionCut | undefined,
   ) => Promise<Readonly<{ created: number }>>;
@@ -625,6 +577,12 @@ export function hasScopedIdentityReads<G extends GraphDef>(
   );
 }
 
+/**
+ * THE refusal of a Store whose runtime port this copy of TypeGraph cannot
+ * read: a Store another port version built (see {@link StoreRuntime}), or an
+ * object that is not a Store. Every port read goes through it, so a mixed
+ * pair of copies fails here, before any statement.
+ */
 export function storeRuntime<G extends GraphDef>(
   store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
 ): StoreRuntime<G> {
@@ -930,19 +888,26 @@ export function transactionReviveNode(
 }
 
 /**
- * Takes this transaction's write fences without writing — the schema-version
- * fence, then the per-graph write lock — through THIS transaction's own
+ * THIS transaction's write fences — the schema-version fence, then the
+ * per-graph write lock — taken without writing through THIS transaction's own
  * node-operation context, so the acquisition is the managed write path's and
- * not a second spelling of its order. A read-only transaction is refused
- * before any statement, naming `refusal.operation`. Today's callers are
- * provenance's retraction transitions and its commit-time assert, which read
- * under those fences before, or without, a write of their own.
+ * not a second spelling of its order. In two steps: a read-only transaction
+ * is refused here, synchronously, before any statement and before the caller
+ * enters anything, naming `refusal.operation` (by every runtime this release
+ * builds; a runtime without `refuseReadOnlyWriteFences` refuses when the
+ * fences are taken); the returned function takes
+ * the fences, so a caller can take them inside a call it enters afterwards.
+ * Today's callers are provenance's retraction transitions and its
+ * commit-time assert, which read under those fences before, or without, a
+ * write of their own.
  */
-export function transactionAcquireWriteFences(
+export function transactionWriteFences(
   transaction: TransactionRuntimePort,
   refusal: Readonly<{ operation: string; suggestion: string }>,
-): Promise<void> {
-  return requireTransactionRuntime(transaction).acquireWriteFences(refusal);
+): () => Promise<void> {
+  const runtime = requireTransactionRuntime(transaction);
+  runtime.refuseReadOnlyWriteFences?.(refusal);
+  return () => runtime.acquireWriteFences(refusal);
 }
 
 /**
@@ -959,7 +924,7 @@ export function transactionAssertWritable(
 
 /**
  * Takes the fences a multi-statement read on THIS transaction needs, without
- * writing: {@link transactionAcquireWriteFences}'s schema-version fence and
+ * writing: {@link transactionWriteFences}'s schema-version fence and
  * per-graph write lock in a transaction that can write, or the per-graph write
  * lock alone in one opened with `accessMode: "read_only"`. The transaction's
  * own read-only flag decides. Today's caller is provenance's `holding(tx)`.

@@ -993,14 +993,14 @@ export class ExecutableRelationQuery<
       bind,
       execute: async (bindings: Readonly<Record<string, unknown>>) => {
         validateQueryBindings(queries, bindings, expressions);
-        const rows = await this.#fetchRows(
+        return this.#fetchRows(
           this.#requireBackend(),
           () => this.#enterExecution(),
           true,
           definition.ast,
+          (row) => definition.decodeRow(row),
           bindings,
         );
-        return rows.map((row) => definition.decodeRow(row));
       },
     };
   }
@@ -1015,13 +1015,13 @@ export class ExecutableRelationQuery<
    */
   async #executeConfigured(backend: GraphBackend): Promise<readonly Result[]> {
     this.#assertExecutable();
-    const rows = await this.#fetchRows(
+    return this.#fetchRows(
       backend,
       () => this.#enterExecution(),
       true,
       this.#materialize(),
+      (row) => this.#definition.decodeRow(row),
     );
-    return rows.map((row) => this.#definition.decodeRow(row));
   }
 
   /**
@@ -1048,13 +1048,13 @@ export class ExecutableRelationQuery<
     target: GraphBackend | StoreTransactionBackend,
   ): Promise<readonly Result[]> {
     this.#assertExecutable();
-    const rows = await this.#fetchRows(
+    return this.#fetchRows(
       target,
       () => operationEntryBackend(enterTargetOperation(target)),
       false,
       this.#materialize(),
+      (row) => this.#definition.decodeRow(row),
     );
-    return rows.map((row) => this.#definition.decodeRow(row));
   }
 
   /**
@@ -1335,17 +1335,21 @@ export class ExecutableRelationQuery<
    * every binding set and receives a fresh current-time instant per call.
    */
   /**
-   * One row read. Its refusals are checked against `target` (the configured
-   * backend or the `executeOn` target) before `enter` supplies the statement
-   * target, so a read that refuses enters no operation.
+   * One row read, decoded. Its refusals are checked against `target` (the
+   * configured backend or the `executeOn` target) before `enter` supplies the
+   * statement target, so a read that refuses enters no operation. `decode`
+   * (the relation's row decoder, with any `map()` mapper composed in) runs on
+   * every row before an admitted read is released, so caller code it runs is
+   * inside the read's call.
    */
-  async #fetchRows(
+  async #fetchRows<Decoded>(
     target: Pick<GraphBackend, "capabilities">,
     enter: () => StatementBackend,
     admitted: boolean,
     relation: RelationAst,
+    decode: (row: Record<string, unknown>) => Decoded,
     bindings?: Readonly<Record<string, unknown>>,
-  ): Promise<readonly Record<string, unknown>[]> {
+  ): Promise<readonly Decoded[]> {
     this.#assertWindowFunctionsSupported(target, relation);
     const metadata = collectParameterMetadata(
       relationQueries(relation),
@@ -1354,10 +1358,17 @@ export class ExecutableRelationQuery<
     if (bindings === undefined) this.#assertRelationBound(relation, metadata);
     const backend = enter();
     try {
-      return await this.#fetchRowsOn(backend, relation, metadata, bindings);
+      const rows = await this.#fetchRowsOn(
+        backend,
+        relation,
+        metadata,
+        bindings,
+      );
+      return rows.map((row) => decode(row));
     } finally {
       // With `admitted`, `enter` admitted the read on its session
-      // (`enterQueryExecution`): released once the read has settled.
+      // (`enterQueryExecution`): released once the read and its decoding have
+      // settled.
       if (admitted) exitQueryExecution(this.#definition.config);
     }
   }

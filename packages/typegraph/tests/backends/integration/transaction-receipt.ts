@@ -184,6 +184,55 @@ async function readOpenRecordedEdgeFrom(
   );
 }
 
+/**
+ * `[first]`, whose first item appends `extra` to the array the first time
+ * its `key` is read: an input a bulk write reads while it maps or checks its
+ * items grows by one during the call.
+ */
+function growingItems<T extends object>(
+  first: T,
+  key: keyof T & string,
+  extra: T,
+): T[] {
+  const items: T[] = [];
+  let grown = false;
+  const value = first[key];
+  const item = { ...first };
+  Object.defineProperty(item, key, {
+    enumerable: true,
+    get() {
+      if (!grown) {
+        grown = true;
+        items.push(extra);
+      }
+      return value;
+    },
+  });
+  items.push(item);
+  return items;
+}
+
+/**
+ * `[first]`, whose element at index 0 is an accessor that appends `extra`
+ * the first time it is read: an id list that grows by one during the call.
+ */
+function growingIds<T>(first: T, extra: T): T[] {
+  const ids: T[] = [];
+  let grown = false;
+  Object.defineProperty(ids, 0, {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (!grown) {
+        grown = true;
+        ids.push(extra);
+      }
+      return first;
+    },
+  });
+  return ids;
+}
+
 export function registerTransactionReceiptIntegrationTests(
   context: IntegrationTestContext,
 ): void {
@@ -339,6 +388,203 @@ export function registerTransactionReceiptIntegrationTests(
       // + bulkDelete 2 + bulkHardDelete 2 = 17.
       expect(outcome.receipt.writes.edges).toEqual({ receiptLinks: 17 });
       expect(outcome.receipt.writes.total).toBe(35);
+    });
+
+    it("counts a bulk write by the items it wrote when reading an item grows its input", async () => {
+      const [store] = await createStoreWithSchema(
+        receiptSurfaceGraph,
+        context.getStore().backend,
+      );
+      const seeded = await store.nodes.ReceiptEntity.bulkCreate([
+        { props: { name: "s1", slot: "s1" }, id: "s1" },
+        { props: { name: "s2", slot: "s2" }, id: "s2" },
+        { props: { name: "s3", slot: "s3" }, id: "s3" },
+        { props: { name: "s4", slot: "s4" }, id: "s4" },
+      ]);
+      const s1 = requireDefined(seeded[0]);
+      const s2 = requireDefined(seeded[1]);
+      const s3 = requireDefined(seeded[2]);
+      const s4 = requireDefined(seeded[3]);
+      await store.edges.receiptLinks.bulkCreate([
+        { id: "k1", from: s1, to: s2, props: { label: "k1" } },
+        { id: "k2", from: s2, to: s3, props: { label: "k2" } },
+        { id: "k3", from: s3, to: s4, props: { label: "k3" } },
+        { id: "k4", from: s4, to: s1, props: { label: "k4" } },
+      ]);
+      type Tx = Parameters<
+        Parameters<typeof store.transactionWithReceipt>[0]
+      >[0];
+      const nodeCount = (tx: Tx) => tx.nodes.ReceiptEntity.count();
+      const edgeCount = (tx: Tx) => tx.edges.receiptLinks.count();
+      // Each write and how many rows it wrote: the change in a live count,
+      // or the rows a write that changes no count returns.
+      const writes: Readonly<
+        Record<
+          string,
+          Readonly<{
+            write: (tx: Tx) => Promise<unknown>;
+            rows?: (tx: Tx) => Promise<number>;
+          }>
+        >
+      > = {
+        "nodes.bulkCreate": {
+          write: (tx) =>
+            tx.nodes.ReceiptEntity.bulkCreate(
+              growingItems({ props: { name: "c1", slot: "c1" } }, "props", {
+                props: { name: "c2", slot: "c2" },
+              }),
+            ),
+          rows: nodeCount,
+        },
+        "nodes.bulkInsert": {
+          write: (tx) =>
+            tx.nodes.ReceiptEntity.bulkInsert(
+              growingItems({ props: { name: "i1", slot: "i1" } }, "props", {
+                props: { name: "i2", slot: "i2" },
+              }),
+            ),
+          rows: nodeCount,
+        },
+        "nodes.bulkUpsertById": {
+          write: (tx) =>
+            tx.nodes.ReceiptEntity.bulkUpsertById(
+              growingItems(
+                { id: "u1", props: { name: "u1", slot: "u1" } },
+                "props",
+                { id: "u2", props: { name: "u2", slot: "u2" } },
+              ),
+            ),
+          rows: nodeCount,
+        },
+        "nodes.bulkGetOrCreateByConstraint": {
+          write: (tx) =>
+            tx.nodes.ReceiptEntity.bulkGetOrCreateByConstraint(
+              "entity_slot",
+              growingItems({ props: { name: "g1", slot: "g1" } }, "props", {
+                props: { name: "g2", slot: "g2" },
+              }),
+            ),
+          rows: nodeCount,
+        },
+        "nodes.bulkReplaceById": {
+          write: async (tx) => {
+            const replaced = await tx.nodes.ReceiptEntity.bulkReplaceById(
+              growingItems(
+                { id: "s1", props: { name: "r1", slot: "s1" } },
+                "props",
+                { id: "s2", props: { name: "r2", slot: "s2" } },
+              ),
+            );
+            return replaced.length;
+          },
+        },
+        "edges.bulkCreate": {
+          write: (tx) =>
+            tx.edges.receiptLinks.bulkCreate(
+              growingItems(
+                { from: s1, to: s3, props: { label: "e1" } },
+                "props",
+                { from: s2, to: s4, props: { label: "e2" } },
+              ),
+            ),
+          rows: edgeCount,
+        },
+        "edges.bulkInsert": {
+          write: (tx) =>
+            tx.edges.receiptLinks.bulkInsert(
+              growingItems(
+                { from: s1, to: s3, props: { label: "e3" } },
+                "props",
+                { from: s2, to: s4, props: { label: "e4" } },
+              ),
+            ),
+          rows: edgeCount,
+        },
+        "edges.bulkUpsertById": {
+          write: (tx) =>
+            tx.edges.receiptLinks.bulkUpsertById(
+              growingItems(
+                { id: linkId("v1"), from: s1, to: s3, props: { label: "v1" } },
+                "props",
+                { id: linkId("v2"), from: s2, to: s4, props: { label: "v2" } },
+              ),
+            ),
+          rows: edgeCount,
+        },
+        "edges.bulkGetOrCreateByEndpoints": {
+          write: (tx) =>
+            tx.edges.receiptLinks.bulkGetOrCreateByEndpoints(
+              growingItems(
+                { from: s1, to: s4, props: { label: "o1" } },
+                "props",
+                { from: s3, to: s1, props: { label: "o2" } },
+              ),
+            ),
+          rows: edgeCount,
+        },
+        "edges.bulkDelete": {
+          write: (tx) =>
+            tx.edges.receiptLinks.bulkDelete(
+              growingIds(linkId("k1"), linkId("k2")),
+            ),
+          rows: edgeCount,
+        },
+        "edges.bulkHardDelete": {
+          write: (tx) =>
+            tx.edges.receiptLinks.bulkHardDelete(
+              growingIds(linkId("k3"), linkId("k4")),
+            ),
+          rows: edgeCount,
+        },
+        "nodes.bulkDelete": {
+          write: (tx) =>
+            tx.nodes.ReceiptEntity.bulkDelete(
+              growingIds(entityId("s1"), entityId("s2")),
+            ),
+          rows: nodeCount,
+        },
+        "nodes.bulkHardDelete": {
+          write: (tx) =>
+            tx.nodes.ReceiptEntity.bulkHardDelete(
+              growingIds(entityId("s3"), entityId("s4")),
+            ),
+          rows: nodeCount,
+        },
+      };
+      const observed: Record<string, unknown> = {};
+      for (const [name, { write, rows }] of Object.entries(writes)) {
+        const { receipt } = await store.transactionWithReceipt(async (tx) => {
+          const before = rows === undefined ? 0 : await rows(tx);
+          const returned = await write(tx);
+          const after = rows === undefined ? 0 : await rows(tx);
+          observed[name] = {
+            written: rows === undefined ? returned : Math.abs(after - before),
+          };
+        });
+        observed[name] = {
+          ...(observed[name] as object),
+          counted: receipt.writes.total,
+        };
+      }
+      // The call's input is the list as it was when the call started: an
+      // item appended while the write reads the list or an item's fields
+      // is not part of it. One row written, one counted.
+      const one = { written: 1, counted: 1 };
+      expect(observed).toEqual({
+        "nodes.bulkCreate": one,
+        "nodes.bulkInsert": one,
+        "nodes.bulkUpsertById": one,
+        "nodes.bulkGetOrCreateByConstraint": one,
+        "nodes.bulkReplaceById": one,
+        "edges.bulkCreate": one,
+        "edges.bulkInsert": one,
+        "edges.bulkUpsertById": one,
+        "edges.bulkGetOrCreateByEndpoints": one,
+        "edges.bulkDelete": one,
+        "edges.bulkHardDelete": one,
+        "nodes.bulkDelete": one,
+        "nodes.bulkHardDelete": one,
+      });
     });
 
     it("does not count cascade-removed edges", async () => {

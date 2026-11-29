@@ -21,6 +21,7 @@ import {
 } from "../store/operations/composition-create";
 import { chunk } from "../utils/array";
 import { nowIso, validityWindowContainsInstant } from "../utils/date";
+import { settleAll } from "../utils/settle-all";
 import { nodeRefKey } from "../utils/tuple-key";
 import { type NormalizedConfig } from "./config";
 import { edgeFromKey, keyToRef, refKey, rowKey } from "./keys";
@@ -117,21 +118,24 @@ async function readRoles(
   asOf: string,
 ): Promise<ProvenanceRows> {
   const [justificationRows, factRowsByKind, premiseEdges, deriveEdges] =
-    await Promise.all([
-      findNodeRows(
-        backend,
-        graphId,
-        config.justificationKind,
-        CURRENT_ROLE_ROW,
-        asOf,
-      ),
-      Promise.all(
-        config.factKinds.map((kind) =>
-          findNodeRows(backend, graphId, kind, FACT_ROW_AT_INSTANT, asOf),
+    await settleAll([
+      () =>
+        findNodeRows(
+          backend,
+          graphId,
+          config.justificationKind,
+          CURRENT_ROLE_ROW,
+          asOf,
         ),
-      ),
-      findEdgeRows(backend, graphId, config.premiseOfKind, asOf),
-      findEdgeRows(backend, graphId, config.derivesKind, asOf),
+      () =>
+        settleAll(
+          config.factKinds.map(
+            (kind) => () =>
+              findNodeRows(backend, graphId, kind, FACT_ROW_AT_INSTANT, asOf),
+          ),
+        ),
+      () => findEdgeRows(backend, graphId, config.premiseOfKind, asOf),
+      () => findEdgeRows(backend, graphId, config.derivesKind, asOf),
     ]);
   const factRows = factRowsByKind.flat();
 
@@ -167,19 +171,22 @@ export async function loadSupportGraph(
   const asOf = nowIso();
   const roles = await readRoles(backend, graphId, config, asOf);
   const supportEdges = buildSupportEdges(config, roles);
-  const [compositionDependencies, sourceRowsByKind] = await Promise.all([
-    readCompositionExistenceDependencies(
-      backend,
-      registry,
-      graphId,
-      roles.facts,
-      batchPointRead,
-    ),
-    Promise.all(
-      config.sourceKinds.map((kind) =>
-        findNodeRows(backend, graphId, kind, CURRENT_ROLE_ROW, asOf),
+  const [compositionDependencies, sourceRowsByKind] = await settleAll([
+    () =>
+      readCompositionExistenceDependencies(
+        backend,
+        registry,
+        graphId,
+        roles.facts,
+        batchPointRead,
       ),
-    ),
+    () =>
+      settleAll(
+        config.sourceKinds.map(
+          (kind) => () =>
+            findNodeRows(backend, graphId, kind, CURRENT_ROLE_ROW, asOf),
+        ),
+      ),
   ]);
   return {
     roles,

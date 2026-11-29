@@ -3134,6 +3134,19 @@ export type TransactionRuntime = Readonly<{
     refusal: Readonly<{ operation: string; suggestion: string }>,
   ) => Promise<void>;
   /**
+   * The refusal {@link acquireWriteFences} makes first, on its own and
+   * synchronously: throws, naming `refusal.operation` and offering
+   * `refusal.suggestion`, when the transaction was opened with
+   * `accessMode: "read_only"`; otherwise returns. For a caller that takes
+   * the fences inside a call it enters itself and must be refused before it
+   * enters anything — today, provenance's commit-time assert. Optional: a
+   * runtime without it still refuses in {@link acquireWriteFences}, after the
+   * caller's own call has been entered.
+   */
+  refuseReadOnlyWriteFences?: (
+    refusal: Readonly<{ operation: string; suggestion: string }>,
+  ) => void;
+  /**
    * Takes the fences a multi-statement read on this transaction needs so no
    * graph write commits between its statements, without writing. In a
    * transaction that can write, these are {@link acquireWriteFences}'s

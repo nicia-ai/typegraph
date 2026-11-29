@@ -861,6 +861,53 @@ requires Node 22 or later, where it can.
 
 ES module consumers and `moduleResolution: "bundler"` are unaffected.
 
+## Package Issues
+
+### "Cannot access this Store's runtime port"
+
+The full message is `TypeError: Cannot access this Store's runtime port. The
+Store may come from an incompatible TypeGraph version.` `importGraph` and
+`importGraphStream` report it as a `ConfigurationError` ("Interchange import
+received an unrecognized ingestion target") with that `TypeError` as its
+`cause`.
+
+**Cause:** Two versions of TypeGraph are loaded in one process, usually because
+a dependency pins its own `@nicia-ai/typegraph`, and a Store built by one is
+handed to a function from the other. Functions reach a Store through an
+internal runtime port whose version is part of its key. Copies of one release,
+such as its ES module and CommonJS builds, share the port. Copies whose port
+versions differ do not, so the function refuses the Store before it runs any
+statement. A release on port version 2 and a release before it refuse each
+other's Stores.
+
+Two copies of the same release share the port for Store operations only.
+Import, export and streaming interchange between two copies (`importGraph`,
+`importGraphStream` or `exportGraphStream` from one copy on a Store built by
+the other) are unsupported, and so is any step the importer runs behind a
+savepoint of its own. Run interchange with the copy that built the Store. Known
+failures between two copies:
+
+- Into a history Store, a node update that states its `validTo`, a composition
+  move (a part's attachment ended and the part re-attached to another whole)
+  under `onConflict: "update"`, and an ordinary create of an edge whose kind is
+  `acyclic` are refused with a `ConfigurationError` whose code is
+  `RECORDED_CAPTURE_RAW_SQL_DISABLED`. The importer opens its savepoint through
+  the raw-SQL surface a Store withholds while it captures history.
+  `importGraph` then imports nothing. `importGraphStream` commits each chunk on
+  its own, so the chunks before the refused one stay committed: a partial
+  import, such as the nodes of a document without its edges.
+- A snapshot export streamed into another copy's `importGraphStream` over the
+  same serialized connection (one SQLite or PGlite connection, or a
+  single-connection pool) is not refused as it is within one copy. The
+  importer's first chunk waits for the connection the export's snapshot
+  transaction holds, and that transaction ends only when the stream does: the
+  import waits indefinitely.
+
+**Solution:** Resolve every package to one TypeGraph version. Find the second
+copy with `npm ls @nicia-ai/typegraph` or `pnpm why @nicia-ai/typegraph`. Then
+align the version ranges, or deduplicate with `overrides` (npm),
+`pnpm.overrides` or `resolutions` (Yarn).
+
 ## Still Having Issues?
 
 1. **Check the [Limitations](/limitations)** page for known constraints

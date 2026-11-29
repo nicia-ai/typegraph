@@ -536,7 +536,9 @@ function decisionGraphLockMemo(
  * the "other decider" of someone else's stale snapshot.
  *
  * `held` is the fence evidence the caller already works under. Evidence that
- * the row was advanced is returned as it is, at no statement. Evidence of the
+ * the row was advanced is returned as it is, at no statement, once the memo
+ * it carries is shown to be this transaction's: a lock earned on another
+ * transaction is refused, whatever command port the two handles expose. Evidence of the
  * exclusion alone is upgraded by re-issuing the deciding acquisition, which
  * re-enters the exclusion this transaction holds and advances the row behind
  * it. With no `held`, this is the acquisition itself, in one statement.
@@ -563,11 +565,15 @@ export async function lockRecordedGraphDecision(
   const fence = keyedRecordedGraphFence(target, "recorded graph write");
   if (fence === undefined) return held ?? uncapturedGraphWriteLock();
   assertDecisionLockOfSession(graphId, held, sessionGraphLocks);
+  // The memo is validated against `target` before `held` can be handed back:
+  // the advanced-row test reads coordination keyed by the command port, which
+  // a custom backend can share across its transaction handles, so it is no
+  // evidence that `held` was earned on this transaction. Validation issues no
+  // statement; only from the shortcut on is the memo read or filled.
+  const memo = decisionGraphLockMemo(target, graphId, held, sessionGraphLocks);
   if (held !== undefined && advancedFenceRow(target, graphId, held)) {
     return held;
   }
-  // Only from here on is a memo read or filled.
-  const memo = decisionGraphLockMemo(target, graphId, held, sessionGraphLocks);
   const memoized = memo?.get(graphId);
   if (memoized !== undefined) {
     const lock = acquiredGraphWriteLock(target, graphId, await memoized, memo);

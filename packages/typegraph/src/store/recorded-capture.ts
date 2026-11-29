@@ -22,6 +22,7 @@ import {
   resolveSavepointGuard,
   runSessionSavepoint,
   type SavepointDecision,
+  SavepointRecoveryFailure,
 } from "../backend/session-savepoint";
 import {
   type DeleteEdgesBatchParams,
@@ -59,6 +60,10 @@ import {
   runInsertBatchReturning,
   runInsertNoReturn,
 } from "./insert-dispatch";
+import {
+  assertNativeTransactionLive,
+  doomNativeTransaction,
+} from "./native-transaction-state";
 import {
   closeOperationUnit,
   enterOperation,
@@ -225,6 +230,17 @@ type RecordedCaptureCheckpoint = Readonly<{
   forcedGraphRevisions: ReadonlySet<string>;
   identityTransitionNotes: readonly IdentityTransitionNote[];
 }>;
+
+/** Whether a capture checkpoint holds nothing a flush would write. */
+function isEmptyCaptureCheckpoint(
+  checkpoint: RecordedCaptureCheckpoint,
+): boolean {
+  return (
+    checkpoint.touched.size === 0 &&
+    checkpoint.forcedGraphRevisions.size === 0 &&
+    checkpoint.identityTransitionNotes.length === 0
+  );
+}
 
 /**
  * One graph's outcome from a recorded-capture flush: the allocated recorded
@@ -546,7 +562,13 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
     },
 
     restore(checkpoint: RecordedCaptureCheckpoint): void {
-      if (sealed) throw recordedCaptureSealedError({});
+      if (sealed) {
+        // Nothing was pending when the checkpoint was taken, so everything
+        // the flush wrote history for lies inside the rolled-back savepoint
+        // and the engine discarded it with the live writes: no state is lost.
+        if (isEmptyCaptureCheckpoint(checkpoint)) return;
+        throw recordedCaptureSealedError({});
+      }
       touched.clear();
       for (const [key, entity] of checkpoint.touched) touched.set(key, entity);
       forcedGraphRevisions.clear();
@@ -796,6 +818,16 @@ export function guardRecordedSessionLifetime(
  * This is deliberately the only supported savepoint seam for recorded writes.
  * Savepoints issued directly through an adopted backend remain outside the
  * capture contract because TypeGraph cannot observe their rollback boundary.
+ *
+ * A unit whose rollback fails raises `SavepointRecoveryFailure` and dooms its
+ * native transaction (`doomNativeTransaction`), whichever part failed: the
+ * SQL rollback or release (an adapter that rejects the statement leaves the
+ * unit's writes applied), or the restore of a capture scope (a scope that
+ * flushed inside the unit over writes it captured before the unit opened
+ * leaves live writes without their history). No later call may then run on
+ * the transaction and no commit TypeGraph owns may commit it. The doom is set
+ * before the unit's discarded operations are reported to their error hooks.
+ * A unit on a doomed transaction is refused before its savepoint statement.
  */
 export async function runRecordedTransactionSavepoint<T>(
   entry: OperationEntry,
@@ -807,6 +839,8 @@ export async function runRecordedTransactionSavepoint<T>(
   savepoint: string,
   fn: () => Promise<SavepointDecision<T>>,
 ): Promise<T> {
+  const native = operationEntrySession(entry)?.native;
+  if (native !== undefined) assertNativeTransactionLive(native);
   const binding = recordedSessionBinding(entry);
   binding?.assertOpen();
   const control = recordedControlStatementTarget(entry, binding, target);
@@ -818,10 +852,9 @@ export async function runRecordedTransactionSavepoint<T>(
   // running on the session, or inside another root call's unit.
   openOperationUnit(entry);
   try {
-    return await withSavepointState(
-      operationEntrySession(entry)?.native,
-      (restoreState) =>
-        runSessionSavepoint(
+    return await withSavepointState(native, async (restoreState) => {
+      try {
+        return await runSessionSavepoint(
           {
             executeControl: (statement) =>
               executeStatement(
@@ -833,8 +866,21 @@ export async function runRecordedTransactionSavepoint<T>(
           savepoint,
           fn,
           restoreState,
-        ),
-    );
+        );
+      } catch (error) {
+        // The unit's rollback failed: its SQL rollback (or the release after
+        // it) did not complete, or a capture scope could not be restored over
+        // it. Either way the transaction may hold writes of a unit reported as
+        // failed, so nothing TypeGraph wrote on it may commit and no later call
+        // may run on it. Doomed here, inside the savepoint state, so the
+        // discarded operations' error hooks `withSavepointState` notifies next
+        // already see a doomed transaction.
+        if (native !== undefined && error instanceof SavepointRecoveryFailure) {
+          doomNativeTransaction(native, error);
+        }
+        throw error;
+      }
+    });
   } finally {
     closeOperationUnit(entry);
   }
@@ -1242,7 +1288,9 @@ export function createRecordedTransactionScope<
   //   history rows the flush wrote for them do not. `restore` refuses the
   //   sealed session, so the unit fails with `SavepointRecoveryFailure`
   //   rather than leaving a transaction that commits live writes without
-  //   their history.
+  //   their history. A scope that had captured nothing when the savepoint
+  //   opened has nothing outside it to lose, so its sealed session restores
+  //   to that empty checkpoint and the unit recovers.
   let flushed = false;
   let joining = true;
   const captureCheckpoint = (): (() => void) => {
@@ -1250,7 +1298,9 @@ export function createRecordedTransactionScope<
     const captured = session.checkpoint();
     const locks = new Map(graphLocks);
     return () => {
-      if (!(flushed && joinedOpenSavepoint)) session.restore(captured);
+      if (!(flushed && joinedOpenSavepoint)) {
+        session.restore(captured);
+      }
       graphLocks.clear();
       for (const [graphId, lock] of locks) graphLocks.set(graphId, lock);
     };
@@ -1378,6 +1428,11 @@ export function createRecordedBackend(
       // can outlive this transaction (`native-transaction-state.ts`).
       try {
         const result = await fn(session, scope.backend);
+        // This transaction is TypeGraph's to commit, whoever called the
+        // overlay's `transaction` member (another copy of TypeGraph among
+        // them): a unit whose savepoint could not be rolled back doomed it, so
+        // it rolls back, with no flush, even when `fn` caught that failure.
+        assertNativeTransactionLive(session.native);
         const instants = await scope.flush();
         observer?.(instants);
         await firePreCommitHook?.(operation);
