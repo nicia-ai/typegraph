@@ -18,6 +18,13 @@
  * the transaction's graph-fence acquisitions are counted on their own: under a
  * keyed fence plan, exactly one, by the first write; under an
  * engine-serialized plan, none.
+ *
+ * Those three cases are controls: under a Store the recorded capture overlay
+ * builds the transaction's command port once, so they pass with a memo that
+ * names no owner at all. The last case runs the lock-only decision itself on a
+ * transaction surface whose getter still hands out a new port on every read:
+ * the memo of the transaction's own session serves it, and a memo or a held
+ * lock another transaction filled is refused before any statement.
  */
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -25,8 +32,19 @@ import { z } from "zod";
 import { createStoreWithSchema, defineGraph, defineNode } from "../../../src";
 import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../../../src/backend/advisory-lock-namespaces";
 import { resolveWriteFencePlan } from "../../../src/backend/capabilities/write-fence";
-import type { GraphBackend } from "../../../src/backend/types";
+import type {
+  GraphBackend,
+  TransactionBackend,
+} from "../../../src/backend/types";
+import { CompilerInvariantError } from "../../../src/errors";
 import { isSqlFragment } from "../../../src/query/sql-fragment";
+import { openTransactionSession } from "../../../src/store/operation-scope";
+import {
+  createRecordedGraphLockMemo,
+  type GraphWriteLock,
+  lockRecordedGraphDecision,
+  type RecordedGraphLockMemo,
+} from "../../../src/store/recorded-capture/clock";
 import { requireDefined } from "../../../src/utils/presence";
 import type { IntegrationTestContext } from "./test-context";
 
@@ -239,17 +257,36 @@ async function transactionCalls(
   return { ...counts };
 }
 
+/** How a lock-only decision ended: the lock it handed out, or its refusal. */
+async function decisionOutcome(
+  decision: Promise<GraphWriteLock>,
+): Promise<string> {
+  try {
+    await decision;
+    return "decided";
+  } catch (error) {
+    return error instanceof CompilerInvariantError ? "refused" : (
+        `rejected: ${String(error)}`
+      );
+  }
+}
+
+/** A memo created for a new session over `transaction`. */
+function sessionMemo(transaction: TransactionBackend): RecordedGraphLockMemo {
+  return createRecordedGraphLockMemo(openTransactionSession(transaction));
+}
+
 export function registerFreshCommandPortIntegrationTests(
   context: IntegrationTestContext,
 ): void {
   describe("History writes over a backend whose command port getter returns a new wrapper per read", () => {
-    it("the getter hands out a new object on every read", () => {
+    it("control: the getter hands out a new object on every read", () => {
       const backend = withCommandPorts(context.getStore().backend, "fresh");
       expect(backend.commands).toBeDefined();
       expect(backend.commands).not.toBe(backend.commands);
     });
 
-    it("records an autocommit create and a multi-write transaction", async () => {
+    it("control: records an autocommit create and a multi-write transaction", async () => {
       const backend = withCommandPorts(context.getStore().backend, "fresh");
       const [store] = await createStoreWithSchema(freshPortGraph, backend, {
         history: true,
@@ -278,7 +315,7 @@ export function registerFreshCommandPortIntegrationTests(
       expect(labels).toEqual(["first", "second'", "third"]);
     });
 
-    it("issues the same statements as over a port getter with one wrapper per transaction", async () => {
+    it("control: issues the same statements as over a port getter with one wrapper per transaction", async () => {
       const backend = context.getStore().backend;
       const stable = await transactionCalls(
         backend,
@@ -300,6 +337,65 @@ export function registerFreshCommandPortIntegrationTests(
         graphFences: keyed ? 1 : 0,
       });
       expect(fresh).toEqual(stable);
+    });
+
+    it("a lock-only decision on a fresh port read takes its own session's memo and refuses another transaction's memo and lock", async () => {
+      const backend = context.getStore().backend;
+      const counts: CallCounts = { statements: 0, commands: 0, graphFences: 0 };
+      const wrapped = withCommandPorts(backend, "fresh", counts);
+      const graphId = "fresh_command_port_decision";
+      // A memo and a lock another transaction filled, by a decision of its own.
+      const other = await wrapped.transaction(async (transaction) => {
+        const memo = sessionMemo(transaction);
+        const lock = await lockRecordedGraphDecision(
+          transaction,
+          graphId,
+          undefined,
+          memo,
+        );
+        return { memo, lock };
+      });
+      const observed = await wrapped.transaction(async (transaction) => {
+        const memo = sessionMemo(transaction);
+        const own = await decisionOutcome(
+          lockRecordedGraphDecision(transaction, graphId, undefined, memo),
+        );
+        const ownAgain = await decisionOutcome(
+          lockRecordedGraphDecision(transaction, graphId, undefined, memo),
+        );
+        counts.statements = 0;
+        counts.graphFences = 0;
+        const otherMemo = await decisionOutcome(
+          lockRecordedGraphDecision(
+            transaction,
+            graphId,
+            undefined,
+            other.memo,
+          ),
+        );
+        const otherLock = await decisionOutcome(
+          lockRecordedGraphDecision(transaction, graphId, other.lock),
+        );
+        return {
+          own,
+          ownAgain,
+          otherMemo,
+          otherLock,
+          otherStatements: counts.statements,
+        };
+      });
+      // An engine- or caller-serialized plan takes no keyed fence and keeps no
+      // memo, so nothing there is checked or refused.
+      const plan = resolveWriteFencePlan(backend);
+      const keyed = plan.kind === "lock" || plan.kind === "row";
+      expect({ plan: plan.kind, ...observed }).toEqual({
+        plan: plan.kind,
+        own: "decided",
+        ownAgain: "decided",
+        otherMemo: keyed ? "refused" : "decided",
+        otherLock: keyed ? "refused" : "decided",
+        otherStatements: 0,
+      });
     });
   });
 }
