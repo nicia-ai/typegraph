@@ -111,7 +111,6 @@ import {
   lockRecordedGraphWrite,
 } from "../src/store/recorded-capture/clock";
 import { STORE_RUNTIME } from "../src/store/runtime-port";
-import { expectObservation } from "./helpers/known-defect";
 import {
   ADVISORY_ONLY_CAPABILITIES,
   createLoggedPostgresBackend,
@@ -516,7 +515,7 @@ describe("T15 — J1 a lock-only decision never takes a memo from another transa
 });
 
 describe("T15 — J1 a lock-only decision under another transaction's advanced fence, through a shared command port", () => {
-  it("hands that held lock back today, at no statement (lock-only-decision-shared-port-shortcut)", async () => {
+  it("refuses that held lock, before any statement on either transaction", async () => {
     const first = await createLoggedPostgresBackend();
     const second = await createLoggedPostgresBackend();
     try {
@@ -554,21 +553,13 @@ describe("T15 — J1 a lock-only decision under another transaction's advanced f
             (error: unknown) =>
               error instanceof CompilerInvariantError ? "refused" : "other",
           );
-          expectObservation({
-            lane: { dialect: sharedPortTarget.dialect },
-            observed: {
-              outcome,
-              statements: first.statements.length + second.statements.length,
-            },
-            correct: { outcome: "refused", statements: 0 },
-            defects: [
-              {
-                label: "lock-only-decision-shared-port-shortcut",
-                on: {},
-                today: { outcome: "held lock handed back", statements: 0 },
-              },
-            ],
-          });
+          // The shared port's coordination is no evidence that the lock was
+          // earned here: the memo it carries is the first transaction's, so
+          // the second is refused rather than reading under that fence.
+          expect({
+            outcome,
+            statements: first.statements.length + second.statements.length,
+          }).toEqual({ outcome: "refused", statements: 0 });
         });
       });
     } finally {
