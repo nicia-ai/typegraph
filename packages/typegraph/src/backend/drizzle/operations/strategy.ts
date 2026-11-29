@@ -75,6 +75,7 @@ import type { PostgresTables } from "../schema/postgres";
 import type { SqliteTables } from "../schema/sqlite";
 import {
   type AtomicNodeClaimEntry,
+  atomicNodeOwnerRowLockGroups,
   buildAtomicDeletedNodeClaimReleaseWithSchemaFence,
   buildAtomicNodeClaimCleanupWithSchemaFence,
   buildAtomicNodeClaimGatePredicateWithSchemaFence,
@@ -343,10 +344,21 @@ export type CommonOperationStrategy = Readonly<{
     schemaLockClause: SQL,
     writeGate?: SQL,
   ) => SQL;
+  /**
+   * Takes the claims of an atomic node create. `ownerRowLock`, when stated,
+   * locks the named nodes' rows (in the schema fence's graph, in kind and then
+   * id code-point order) after the schema fence and before any claim row is
+   * touched (see `buildAtomicNodeClaimUpsertWithSchemaFence`). A strategy that
+   * ignores it takes the claims before the rows.
+   */
   buildAtomicNodeClaimUpsertWithSchemaFence: (
     entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
     schemaFence: SchemaWriteFenceParams,
     schemaLockClause: SQL,
+    ownerRowLock?: Readonly<{
+      owners: readonly Readonly<{ kind: string; id: string }>[];
+      rowLock: RowLockClause;
+    }>,
   ) => SQL;
   buildAtomicNodeClaimGatePredicateWithSchemaFence: (
     entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
@@ -1438,6 +1450,10 @@ function createCommonOperationStrategy(
       entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
       schemaFence: SchemaWriteFenceParams,
       schemaLockClause: SQL,
+      ownerRowLock?: Readonly<{
+        owners: readonly Readonly<{ kind: string; id: string }>[];
+        rowLock: RowLockClause;
+      }>,
     ): SQL {
       return buildAtomicNodeClaimUpsertWithSchemaFence(
         tables,
@@ -1445,6 +1461,19 @@ function createCommonOperationStrategy(
         entries,
         schemaFence,
         schemaLockClause,
+        ownerRowLock === undefined ?
+          []
+        : atomicNodeOwnerRowLockGroups(ownerRowLock.owners).map(
+            ({ kind, ids }) =>
+              buildLockNodeIds(
+                tables,
+                dialect,
+                schemaFence.graphId,
+                kind,
+                ids,
+                ownerRowLock.rowLock,
+              ),
+          ),
       );
     },
     buildAtomicNodeClaimGatePredicateWithSchemaFence(

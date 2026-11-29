@@ -413,7 +413,13 @@ type CommonOperationStrategy = Readonly<{
     buildInsertNodesBatchWithSchemaFence: (params: readonly InsertNodeParams[], timestamp: string, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
     buildAtomicNodeBatchWithSchemaFence: (entries: readonly AtomicNodeBatchEntry[], timestamp: string, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL, resultMode: AtomicNodeBatchResultMode, writeGate?: SQL) => SQL;
     buildAtomicNodeReplacementBatchWithSchemaFence: (entries: readonly AtomicNodeReplacementEntry[], timestamp: string, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL, writeGate?: SQL) => SQL;
-    buildAtomicNodeClaimUpsertWithSchemaFence: (entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[], schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
+    buildAtomicNodeClaimUpsertWithSchemaFence: (entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[], schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL, ownerRowLock?: Readonly<{
+        owners: readonly Readonly<{
+            kind: string;
+            id: string;
+        }>[];
+        rowLock: RowLockClause;
+    }>) => SQL;
     buildAtomicNodeClaimGatePredicateWithSchemaFence: (entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[], schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
     buildAtomicNodeClaimCleanupWithSchemaFence: (entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[], schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
     buildAtomicDeletedNodeClaimReleaseWithSchemaFence: (input: Readonly<{

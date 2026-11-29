@@ -5,10 +5,12 @@ import {
   type ClaimOwnerColumnNames,
   claimOwnerMatchesSql,
 } from "../../../store/claims/axis";
+import { compareCodePoints } from "../../../utils/compare";
 import type {
   AtomicNodeBatchEntry,
   AtomicNodePostimageEntry,
 } from "../../capabilities/atomic-mutation-program";
+import type { NodeRowLockTarget } from "../../capabilities/node-row-lock-plan";
 import type {
   InsertNodeParams,
   NodeInsertClaim,
@@ -40,6 +42,27 @@ export type AtomicNodeClaimOwnerRow = Readonly<{
   node_id: string;
   concrete_kind: string;
 }>;
+
+/**
+ * `owners` deduplicated and grouped by kind, kinds and ids each in code-point
+ * order: the order every node-row lock takes its rows in.
+ */
+export function atomicNodeOwnerRowLockGroups(
+  owners: readonly NodeRowLockTarget[],
+): readonly Readonly<{ kind: string; ids: readonly string[] }>[] {
+  const idsByKind = new Map<string, Set<string>>();
+  for (const owner of owners) {
+    const ids = idsByKind.get(owner.kind) ?? new Set<string>();
+    ids.add(owner.id);
+    idsByKind.set(owner.kind, ids);
+  }
+  return [...idsByKind]
+    .toSorted(([left], [right]) => compareCodePoints(left, right))
+    .map(([kind, ids]) => ({
+      kind,
+      ids: [...ids].toSorted((left, right) => compareCodePoints(left, right)),
+    }));
+}
 
 const CLAIM_INPUT_ALIAS = "atomic_node_claim_input";
 const SCHEMA_FENCE_ALIAS = "atomic_node_claim_schema_fence";
@@ -296,6 +319,15 @@ function claimOwnerMatches(tables: Tables, dialect: SqlDialect): SQL {
  * claim. A foreign live owner is deliberately left untouched, exactly as the
  * ordinary uniqueness upsert does; the caller compares the returned owner pair
  * with the proposal and translates the refusal.
+ *
+ * `ownerRowLocks`, when stated, are `SELECT`s locking node rows
+ * (`buildLockNodeIds`, one per kind, in kind order), run after the schema
+ * fence and before this statement inserts or updates any claim row. Stated on
+ * an atomic create's FIRST claim statement where the engine takes row locks,
+ * for every caller-supplied id, so the create takes an existing row (a
+ * tombstone its node statement would resurrect) before its claims: the order
+ * a resurrecting update takes them in, whose planning read holds the row and
+ * which then claims. An id with no row locks nothing and costs one index probe.
  */
 export function buildAtomicNodeClaimUpsertWithSchemaFence(
   tables: Tables,
@@ -303,6 +335,7 @@ export function buildAtomicNodeClaimUpsertWithSchemaFence(
   entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
+  ownerRowLocks: readonly SQL[] = [],
 ): SQL {
   assertClaimEntries(entries, schemaFence);
   const { uniques } = tables;
@@ -319,9 +352,30 @@ export function buildAtomicNodeClaimUpsertWithSchemaFence(
   const inputColumn = (name: string): SQL =>
     sql`${input}.${quotedColumn({ name })}`;
 
+  const ownerRowCtes = ownerRowLocks.map((lock, index) => ({
+    alias: sql.identifier(`${LOCKED_OWNER_ROWS_ALIAS}_${index}`),
+    lock,
+  }));
+  // Uncorrelated, row-independent conditions: the planner evaluates them once,
+  // as one-time filters in order, before the input scan produces (and so
+  // claims) any row — the schema fence first, then each kind's node rows, the
+  // one lock order every write takes. Counting consumes each CTE whole, so
+  // every row it names is locked.
+  const holdsOwnerRows =
+    ownerRowCtes.length === 0 ?
+      sql`TRUE`
+    : sql`EXISTS (SELECT 1 FROM ${sql.identifier(SCHEMA_FENCE_ALIAS)})${sql.join(
+        ownerRowCtes.map(
+          ({ alias }) => sql` AND (SELECT COUNT(*) FROM ${alias}) >= 0`,
+        ),
+      )}`;
+  const ownerRowCteList = sql.join(
+    ownerRowCtes.map(({ alias, lock }) => sql`, ${alias} AS (${lock})`),
+  );
+
   return sql`
     WITH
-      ${schemaFenceCte(tables, schemaFence, schemaLockClause)},
+      ${schemaFenceCte(tables, schemaFence, schemaLockClause)}${ownerRowCteList},
       ${claimInputCte(tables, entries, CLAIM_INPUT_ALIAS)}
     INSERT INTO ${uniques} (${columns})
     SELECT
@@ -334,7 +388,7 @@ export function buildAtomicNodeClaimUpsertWithSchemaFence(
       NULL
     FROM ${input}
     CROSS JOIN ${sql.identifier(SCHEMA_FENCE_ALIAS)}
-    WHERE TRUE
+    WHERE ${holdsOwnerRows}
     ON CONFLICT (${conflictColumns})
     DO UPDATE SET
       ${quotedColumn(uniques.nodeId)} = CASE

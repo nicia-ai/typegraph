@@ -18,11 +18,21 @@
  *   the deleted row's lock, and the holder commits only once that wait is
  *   observed.
  *
+ * A CALLER-ID ATOMIC CREATE LOCKS THE ROW BEFORE ITS CLAIM. A resurrecting
+ * `upsertById` holds the tombstone row (its planning read) and then takes its
+ * unique claim; an atomic `bulkCreate` of the same id and key took the claim
+ * first and then waited on the tombstone in its `ON CONFLICT DO UPDATE`, and
+ * PostgreSQL aborted one of the two. The atomic create now locks every
+ * caller-supplied id's row in its first claim statement, before the claim, in
+ * the order every other writer takes them (row, then claim).
+ *
  * REVERT CHECK: with `lockNodeRows` returning its first read as is, every
  * same-session case on the PGlite lane fails, with `NodeNotFoundError`
  * (`update`, both `upsertById` cases, `bulkUpsertById`) or the
  * tombstone-disappeared `DatabaseOperationError` (`create`), and the row
- * keeps what it held. The twice-missed case is a control.
+ * keeps what it held. The twice-missed case is a control. The PGlite
+ * statement order of the atomic create is pinned in
+ * `tests/atomic-create-row-lock-order-pglite.test.ts`.
  */
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -137,6 +147,46 @@ function droppingFirstHeldRead(backend: GraphBackend) {
       state.armed = true;
     },
     dropped: () => state.dropped,
+  };
+}
+
+/**
+ * A backend whose next held read of the row inside a write transaction, once
+ * armed, returns and then waits for `resume` before the caller acts on it:
+ * the writer holds the row and has taken nothing after it.
+ */
+function pausingAfterHeldRead(backend: GraphBackend) {
+  const state = { armed: false };
+  const paused = createGate();
+  const resume = createGate();
+  function overlaid<B extends GraphBackend | TransactionBackend>(target: B) {
+    return deriveBackend(target, {
+      capabilities: target.capabilities,
+      lockNodes: async (
+        ...args: Parameters<GraphBackend["lockNodes"]>
+      ): ReturnType<GraphBackend["lockNodes"]> => {
+        const rows = await target.lockNodes(...args);
+        const ids = args[2];
+        const lock = args[3];
+        if (state.armed && lock === "update" && ids.includes(ROW_ID)) {
+          state.armed = false;
+          paused.open();
+          await resume.opened;
+        }
+        return rows;
+      },
+    } as never);
+  }
+  return {
+    backend: deriveBackend(backend, {
+      transaction: (fn, options) =>
+        backend.transaction((tx) => fn(overlaid(tx)), options),
+    }),
+    arm: () => {
+      state.armed = true;
+    },
+    paused,
+    resume,
   };
 }
 
@@ -343,6 +393,60 @@ export function registerHeldReadConsequencesIntegrationTests(
           contender: "written",
           row: { props: { name: "patched" }, live: true },
         });
+      },
+    );
+  });
+
+  describe("an atomic create of a caller-supplied id locks its row before its claim", () => {
+    it.runIf(context.serverLaneConcurrency)(
+      "bulkCreate of a tombstoned id and key against a resurrecting upsertById holding the tombstone does not deadlock (two connections)",
+      async () => {
+        const graphId = nextGraphId();
+        const [store] = await createStoreWithSchema(
+          buildGraph(graphId),
+          context.getBackend(),
+        );
+        await seedRow(store, "HrBadge", "tombstone");
+
+        const pausing = pausingAfterHeldRead(context.getBackend());
+        const [peerStore] = await createStoreWithSchema(
+          buildGraph(graphId),
+          pausing.backend,
+        );
+        pausing.arm();
+        const holding = outcome(() =>
+          peerStore.nodes.HrBadge.upsertById(ROW_ID, {
+            name: "resurrected",
+            code: "code-1",
+          }),
+        );
+        await pausing.paused.opened;
+        const contending = outcome(() =>
+          store.nodes.HrBadge.bulkCreate([
+            { id: ROW_ID, props: { name: "created", code: "code-1" } },
+          ]),
+        );
+        try {
+          await oneSessionWaitsOnALock(context);
+        } finally {
+          pausing.resume.open();
+        }
+
+        expect({
+          holder: await holding,
+          contender: await contending,
+          row: await storedRow(context.getBackend(), graphId, "HrBadge"),
+        }).toEqual({
+          holder: "written",
+          // The create waited on the row before its claim, so it finds the
+          // id live and is refused as a create of an existing node.
+          contender: "ValidationError",
+          row: {
+            props: { name: "resurrected", code: "code-1" },
+            live: true,
+          },
+        });
+        expect(await store.verifyConstraintFences()).toEqual([]);
       },
     );
   });

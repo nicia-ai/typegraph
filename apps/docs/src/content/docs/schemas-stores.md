@@ -778,7 +778,10 @@ generated, caller-supplied, or mixed IDs can run as one schema-fenced atomic
 program when there is no Operational Identity, history, or revision work. The
 program composes fulltext/vector projections with its supported uniqueness and
 disjointness claim envelope. Session-capable PostgreSQL pins the program to one transaction;
-Neon HTTP, D1, and libSQL submit one transport batch. `bulkCreate()` restores
+Neon HTTP, D1, and libSQL submit one transport batch. On PostgreSQL the
+program's first claim statement locks the node row of every caller-supplied
+ID (a tombstone it would resurrect) before it takes any claim, the order an
+update takes the row and its claims in. `bulkCreate()` restores
 rows to input order. Multiple claims, hierarchy-wide uniqueness scopes,
 generated/caller ID mixtures, and claim-plus-projection work share the program;
 compatibility probes preserve legacy claim-axis rows. Identity,
