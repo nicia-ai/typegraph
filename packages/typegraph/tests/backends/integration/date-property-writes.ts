@@ -642,6 +642,62 @@ export function registerDatePropertyWriteIntegrationTests(
   });
 
   describe("importGraph accepts the stored dates exportGraph writes", () => {
+    it("under allow, persists the document's date text even when validation rewrites the revived Date in place", async () => {
+      // `allow` validates the document's properties, then persists them as
+      // stated. An `.overwrite()` that rewrites its `Date` in place, run on
+      // the `Date` revived from the document's text, must not reach the
+      // persisted text: it is captured before the schema runs.
+      const InPlace = defineNode("InPlaceShiftedDoc", {
+        schema: z.object({
+          title: z.string(),
+          at: z
+            .date()
+            .optional()
+            .overwrite((date) => {
+              if (date !== undefined) {
+                Date.prototype.setUTCDate.call(
+                  date,
+                  Date.prototype.getUTCDate.call(date) + 1,
+                );
+              }
+              return date;
+            }),
+        }),
+      });
+      const store = await context.createStore(
+        defineGraph({
+          id: "date_property_import_in_place",
+          nodes: { InPlaceShiftedDoc: { type: InPlace } },
+          edges: {},
+        }),
+      );
+      const header = await exportGraph(store);
+      const stated = "2024-01-02T03:04:05.678Z";
+      const result = await importGraph(
+        store,
+        {
+          ...header,
+          nodes: [
+            {
+              kind: "InPlaceShiftedDoc",
+              id: "in-place",
+              properties: { title: "in place", at: stated, legacyNote: "kept" },
+            },
+          ],
+          edges: [],
+        },
+        { onConflict: "error", onUnknownProperty: "allow" },
+      );
+      const read = await store.nodes.InPlaceShiftedDoc.getById(
+        asNodeId("in-place"),
+      );
+      expect({
+        errors: result.errors,
+        at: read?.at,
+        note: (read as Record<string, unknown> | undefined)?.["legacyNote"],
+      }).toEqual({ errors: [], at: stated, note: "kept" });
+    });
+
     // `error` parses a document whose properties are all declared; `strip`
     // and `allow` only take their own branch for a document that carries an
     // undeclared one, which `allow` keeps and `strip` drops.

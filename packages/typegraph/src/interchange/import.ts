@@ -208,7 +208,10 @@ import {
 } from "../utils/date";
 import { createDataKeyedBag, hasOwnKey } from "../utils/object";
 import { requireDefined } from "../utils/presence";
-import { renderStoredValue } from "../utils/stored-rendering";
+import {
+  renderStoredValue,
+  type StoredRendering,
+} from "../utils/stored-rendering";
 import { encodeTupleKey, nodeRefKey } from "../utils/tuple-key";
 import {
   type IngestionImportTarget,
@@ -6131,30 +6134,40 @@ function importEdgeInsertWork(
  * instant it held, read once, and that text is what the row stores and what
  * its uniqueness claims are keyed from. They are refused when they hold a
  * `Date` no backend can store as a date, by the decision the store's own
- * writes make. `persisted` is what the strategy writes — the parsed props,
- * or under `onUnknownProperty: "allow"` the original ones verbatim — and
- * `parsed` is the schema's reading of them, so a year-0000 `Date` stated in
- * memory and one a coercing schema produces from text are both refused. Once
+ * writes make. `persisted` is the rendering of what the strategy writes —
+ * the parsed props, or under `onUnknownProperty: "allow"` the original ones
+ * verbatim, rendered before the schema runs — and `parsed` is the schema's
+ * reading of them when they are not that reading themselves (`undefined`
+ * otherwise), so a year-0000 `Date` stated in memory and one a coercing
+ * schema produces from text are both refused. Once
  * stored, such a value made every date predicate, ordering or typed read of
  * the property fail on PostgreSQL.
  */
 function storableImportProperties(
-  persisted: Record<string, unknown>,
+  persisted: StoredRendering,
   parsed: unknown,
 ):
   | { success: true; data: Record<string, unknown> }
   | { success: false; error: string } {
-  const rendering = renderStoredValue(persisted);
   const issue =
-    rendering.unstorableDate === undefined ?
-      parsed === persisted ?
+    persisted.unstorableDate === undefined ?
+      parsed === undefined ?
         undefined
       : unstorableDateIssue(parsed)
-    : unstorableDateIssueOf(rendering.unstorableDate);
+    : unstorableDateIssueOf(persisted.unstorableDate);
   if (issue !== undefined) {
     return { success: false, error: `${issue.path}: ${issue.message}` };
   }
-  return { success: true, data: rendering.value as Record<string, unknown> };
+  return { success: true, data: persisted.value as Record<string, unknown> };
+}
+
+/** {@link storableImportProperties} for props that are the schema's output. */
+function storableParsedProperties(
+  parsed: Record<string, unknown>,
+):
+  | { success: true; data: Record<string, unknown> }
+  | { success: false; error: string } {
+  return storableImportProperties(renderStoredValue(parsed), undefined);
 }
 
 export function validateImportProperties(
@@ -6208,7 +6221,7 @@ export function validateImportProperties(
               error: formatZodError(result.error),
             };
           }
-          return storableImportProperties(result.data, result.data);
+          return storableParsedProperties(result.data);
         }
         case "allow": {
           // Validate the known fields, then return the ORIGINAL properties
@@ -6222,6 +6235,10 @@ export function validateImportProperties(
           // export→import round trip whose transforms are not idempotent.
           // "allow" is the fidelity-preserving strategy; "strip" (and the
           // create path) remain the normalizing ones.
+          // Rendered before the schema runs: the parse runs the schema's
+          // code on the revived `Date`s, and an `.overwrite()` that rewrites
+          // one in place would otherwise reach the text persisted.
+          const persisted = renderStoredValue(properties);
           const result = schema.safeParse(properties);
           if (!result.success) {
             return {
@@ -6229,7 +6246,7 @@ export function validateImportProperties(
               error: formatZodError(result.error),
             };
           }
-          return storableImportProperties(properties, result.data);
+          return storableImportProperties(persisted, result.data);
         }
       }
     }
@@ -6240,7 +6257,7 @@ export function validateImportProperties(
       return { success: false, error: formatZodError(result.error) };
     }
 
-    return storableImportProperties(result.data, result.data);
+    return storableParsedProperties(result.data);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return { success: false, error: `Validation error: ${message}` };
