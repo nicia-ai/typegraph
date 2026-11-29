@@ -65,6 +65,37 @@ async function rejectionOf(pending: Promise<unknown>): Promise<string> {
   return "fulfilled";
 }
 
+/**
+ * The failure `combine` surfaces over a nested fan-out: the inner fan-out's
+ * first branch fails while its second is still pending, then the outer
+ * fan-out's own branch fails, then the inner's pending branch settles.
+ */
+async function failureOfNestedFanOut(
+  combine: "settleAll" | "Promise.all",
+): Promise<string> {
+  const innerFailing = deferredRejection();
+  const innerPending = deferredValue("inner pending");
+  const outerFailing = deferredRejection();
+  const settled =
+    combine === "settleAll" ?
+      settleAll([
+        () =>
+          settleAll([() => innerFailing.promise, () => innerPending.promise]),
+        () => outerFailing.promise,
+      ])
+    : Promise.all([
+        Promise.all([innerFailing.promise, innerPending.promise]),
+        outerFailing.promise,
+      ]);
+  const outcome = rejectionOf(settled);
+  innerFailing.reject(new Error("inner branch, failed first"));
+  await new Promise((resolve) => setImmediate(resolve));
+  outerFailing.reject(new Error("outer branch, failed second"));
+  await new Promise((resolve) => setImmediate(resolve));
+  innerPending.release();
+  return outcome;
+}
+
 describe("settleAll", () => {
   it("rejects with the failure that occurred first, not the branch listed first", async () => {
     expect({
@@ -104,5 +135,15 @@ describe("settleAll", () => {
     expect(settled).toBe(false);
     held.release();
     expect(await outcome).toBe("the synchronous throw");
+  });
+
+  it("rejects a nested fan-out with the failure that occurred first, as nested Promise.all does", async () => {
+    expect({
+      settleAll: await failureOfNestedFanOut("settleAll"),
+      "Promise.all": await failureOfNestedFanOut("Promise.all"),
+    }).toEqual({
+      settleAll: "inner branch, failed first",
+      "Promise.all": "inner branch, failed first",
+    });
   });
 });

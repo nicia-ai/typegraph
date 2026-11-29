@@ -16,7 +16,10 @@ export type SettledValues<Branches extends readonly SettleBranch[]> = {
 /**
  * Starts every one of `branches`, awaits them all and then resolves with
  * their results, in order, or rejects with the first failure to occur:
- * `Promise.all`, except that it settles only once every branch has.
+ * `Promise.all`, except that it settles only once every branch has. A
+ * failure a nested `settleAll` rejects with keeps the moment it occurred,
+ * so an enclosing fan-out surfaces the same failure nested `Promise.all`
+ * calls would.
  *
  * `Promise.all` rejects on its first rejection while the others keep
  * running. Inside a call counted as running on a transaction session (and
@@ -39,21 +42,48 @@ export async function settleAll<const Branches extends readonly SettleBranch[]>(
 ): Promise<SettledValues<Branches>> {
   // The first failure to occur, not the first in order: the one
   // `Promise.all` would have rejected with.
-  const failures: { error: unknown }[] = [];
+  let first: Readonly<{ error: unknown; occurrence: number }> | undefined;
   // eslint-disable-next-line no-restricted-properties -- The owner: every branch was started here, by startBranch.
   const outcomes = await Promise.allSettled(
     branches.map((branch) =>
       startBranch(branch).catch((error: unknown) => {
-        failures.push({ error });
+        const occurrence = occurrenceOf(error);
+        if (first === undefined || occurrence < first.occurrence) {
+          first = { error, occurrence };
+        }
         throw error;
       }),
     ),
   );
-  const [first] = failures;
   if (first !== undefined) throw first.error;
   return outcomes.map((outcome) =>
     outcome.status === "fulfilled" ? outcome.value : undefined,
   ) as SettledValues<Branches>;
+}
+
+/**
+ * When each failure a fan-out recorded first occurred, in one sequence
+ * shared by every fan-out. A nested `settleAll` rejects only once all its
+ * branches have settled, so its failure reaches the enclosing fan-out late;
+ * the occurrence it was given when the inner fan-out recorded it is what
+ * lets the enclosing one still reject with the failure that occurred first,
+ * as nested `Promise.all` calls would. A thrown primitive has no identity to
+ * carry: it counts from when this fan-out saw it.
+ */
+const FAILURE_OCCURRENCES = new WeakMap<object, number>();
+let nextOccurrence = 0;
+
+function occurrenceOf(error: unknown): number {
+  const carried =
+    typeof error === "object" && error !== null ?
+      FAILURE_OCCURRENCES.get(error)
+    : undefined;
+  if (carried !== undefined) return carried;
+  nextOccurrence += 1;
+  if (typeof error === "object" && error !== null) {
+    FAILURE_OCCURRENCES.set(error, nextOccurrence);
+  }
+  return nextOccurrence;
 }
 
 /**
