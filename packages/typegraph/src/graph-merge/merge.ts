@@ -2443,16 +2443,19 @@ async function applyNodeRows<G extends GraphDef>(
       // props, a schema that rewrites its value on every parse (an
       // `.overwrite()` on a wrapper) reserved a date the row never holds,
       // beside the claim the row write took for the date it stored.
+      // Parsed from a data-keyed copy: on an ordinary object an absent
+      // field named after an `Object.prototype` member (`toString`) would
+      // read as the inherited function.
       const schema = nodeSchemaFor(target, kind);
       const revived = revivedPlannedProps(schema, props);
       afterImages.set(
         mergeKey(kind, item.id),
         schema === undefined ? revived : (
-          validateStoredNodeProps(schema, revived, {
-            kind,
-            operation: "update",
-            id: item.id,
-          })
+          validateStoredNodeProps(
+            schema,
+            Object.assign(createDataKeyedBag<unknown>(), revived),
+            { kind, operation: "update", id: item.id },
+          )
         ),
       );
     }
