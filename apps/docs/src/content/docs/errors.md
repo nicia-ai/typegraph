@@ -2545,6 +2545,12 @@ rollback can fail:
 The transaction is doomed before the step's discarded operations are reported to `onError`, so a hook
 that calls back into the transaction is refused like any later call.
 
+A transaction is also doomed when a recorded-capture flush does not complete over writes it captured:
+the flush `withRecordedTransaction` (or a schema commit's preflight) sends after its callback is
+refused, for example because another call's savepoint unit is still open, or it fails. The captured
+writes are then live with nothing recording them, and the cause is the flush's refusal or failure. A
+scope that captured nothing dooms nothing.
+
 A PostgreSQL atomic mutation program runs inside a savepoint of the backend's own, not one of these
 steps. If its rollback fails, the call raises `CompilerInvariantError` and the transaction is not
 doomed, so roll the transaction back yourself after that error.

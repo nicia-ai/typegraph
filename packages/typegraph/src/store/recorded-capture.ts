@@ -64,6 +64,7 @@ import {
 import {
   assertNativeTransactionLive,
   doomNativeTransaction,
+  type NativeTransactionState,
 } from "./native-transaction-state";
 import {
   closeOperationUnit,
@@ -437,6 +438,14 @@ export type RecordedTransactionScope = Readonly<{
    * Idempotent.
    */
   release: () => void;
+  /**
+   * For a scope whose flush was refused before it began (its call's
+   * admission): releases it, and dooms its native transaction with `cause`
+   * when the scope holds captured writes the flush would have recorded
+   * ({@link doomUnflushedCapture}). `flush` does the same itself when the
+   * flush fails.
+   */
+  abandon: (cause: unknown) => void;
 }>;
 
 function recordedCaptureSealedError(
@@ -1326,26 +1335,57 @@ export function createRecordedTransactionScope<
     captureCheckpoint,
   );
   joining = false;
+  // Whether the scope holds captured writes a flush has not recorded yet.
+  const holdsUnflushedCapture = (): boolean =>
+    !flushed && !isEmptyCaptureCheckpoint(session.checkpoint());
   return {
     backend: overlay,
     async flush(): Promise<RecordedFlushInstants> {
+      const unflushed = holdsUnflushedCapture();
       flushed = true;
       unregisterCheckpoint();
       // By flush time the live write has committed within this transaction, so a
       // missing-table error can only be a recorded relation — surface it as the
       // typed precondition the constructor gate could not check.
-      return withRecordedRelationsPrecondition(
-        session.flush(
-          flushTarget,
-          batchPointRead,
-          resolvedSchema,
-          ownsWriteLock,
-        ),
-        { dialect: flushTarget.dialect, surface: "capture-flush" },
-      );
+      try {
+        return await withRecordedRelationsPrecondition(
+          session.flush(
+            flushTarget,
+            batchPointRead,
+            resolvedSchema,
+            ownsWriteLock,
+          ),
+          { dialect: flushTarget.dialect, surface: "capture-flush" },
+        );
+      } catch (error) {
+        doomUnflushedCapture(owner.native, unflushed, error);
+        throw error;
+      }
     },
     release: unregisterCheckpoint,
+    abandon: (cause) => {
+      const unflushed = holdsUnflushedCapture();
+      unregisterCheckpoint();
+      doomUnflushedCapture(owner.native, unflushed, cause);
+    },
   };
+}
+
+/**
+ * THE decision of a capture flush that did not complete: refused before it
+ * began, or failed partway. When the scope held captured writes, their live
+ * rows are written and nothing records them, so the native transaction is
+ * doomed with `cause` (`doomNativeTransaction`), as a failed savepoint
+ * recovery dooms it: a transaction TypeGraph owns rolls back, and every later
+ * call on a caller-owned one is refused until its owner rolls it back. A scope
+ * that captured nothing leaves nothing unrecorded and dooms nothing.
+ */
+function doomUnflushedCapture(
+  native: NativeTransactionState,
+  unflushed: boolean,
+  cause: unknown,
+): void {
+  if (unflushed) doomNativeTransaction(native, cause);
 }
 
 async function runCapturedAutocommit<T>(

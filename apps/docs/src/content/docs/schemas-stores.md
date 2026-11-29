@@ -2422,7 +2422,9 @@ savepoint rolled back. TypeGraph refuses the overlap instead, with
   capture flush, and the evolved schema fence, baseline check, preflight and commit) is a call of its own,
   admitted once before its first statement and running until its callback starts: a unit cannot open
   while it runs, so nothing before the callback refuses it, and a flush that would start inside another
-  call's unit is refused, which rejects the adoption.
+  call's unit is refused, which rejects the adoption. The callback's writes are then live with no history
+  recording them, so a refused flush over captured writes, like one that fails, dooms the native
+  transaction ([`TransactionDoomedError`](/errors#transactiondoomederror)): roll it back.
 
 On a backend whose Store executes no statements (a custom backend without `executeStatement`),
 `bulkHardDelete` takes no savepoint, so it holds no unit and is not refused beside a running call.

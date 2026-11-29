@@ -123,7 +123,9 @@ function createNativeTransactionState(): NativeTransactionState {
  * Dooms the native transaction `native` belongs to, with `cause` as what
  * doomed it: the recovery failure of a TypeGraph-owned savepoint unit
  * (`runRecordedTransactionSavepoint`), after which the transaction may still
- * hold statements of a call that was reported as failed. Every later call
+ * hold statements of a call that was reported as failed; or a capture flush
+ * refused or failed over writes it captured (`doomUnflushedCapture`), which
+ * leaves live rows nothing records. Every later call
  * on the transaction, through any of its sessions, and every commit path
  * TypeGraph owns then raise {@link TransactionDoomedError} with `cause`
  * ({@link assertNativeTransactionLive}). The first cause is kept.

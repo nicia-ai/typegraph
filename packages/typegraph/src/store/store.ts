@@ -5352,6 +5352,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               flush: (): Promise<RecordedFlushInstants> =>
                 Promise.resolve(EMPTY_RECORDED_FLUSH_INSTANTS),
               release: (): void => undefined,
+              abandon: (): void => undefined,
             };
         releaseCapture = scope.release;
         if (this.#captureEnabled) {
@@ -5462,7 +5463,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // refuses it with `TransactionDoomedError`, so the adoption issues no
         // flush or instant read on it and rejects, even when the callback
         // caught that failure and returned. The caller must roll back.
-        const flushCall = enterCall(enterOperation(session));
+        //
+        // A refused flush leaves the callback's captured writes live with
+        // nothing recording them: the scope dooms the transaction for them
+        // (`abandon`), as it does when the flush itself fails.
+        let flushCall: Operation;
+        try {
+          flushCall = enterCall(enterOperation(session));
+        } catch (error) {
+          scope.abandon(error);
+          throw error;
+        }
         let recordedByGraph: RecordedFlushInstants;
         try {
           recordedByGraph =

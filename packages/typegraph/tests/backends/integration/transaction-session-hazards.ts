@@ -871,6 +871,19 @@ type CapturedTransaction = Readonly<{
   }>;
 }>;
 
+/**
+ * Whether a unit of `operation`'s root call may open now
+ * ({@link unitMayOpen}), or `"doomed"` when its transaction is doomed.
+ */
+function unitAdmissionOf(operation: Operation): boolean | "doomed" {
+  try {
+    return unitMayOpen(operation);
+  } catch (error) {
+    if (error instanceof TransactionDoomedError) return "doomed";
+    throw error;
+  }
+}
+
 export function registerTransactionSessionHazardTests(
   context: IntegrationTestContext,
 ): void {
@@ -2474,7 +2487,7 @@ export function registerTransactionSessionHazardTests(
       // The flush's admission is refused while a unit is open; a flush
       // admitted beside no unit is counted until it settles, so a unit that
       // tries to open at any of its statements is refused.
-      it("refuses a history adoption's flush while another binding's unit is open, so no receipt reports history the unit rolls back, and counts an admitted flush as a call", async () => {
+      it("refuses a history adoption's flush while another binding's unit is open, so no receipt reports history the unit rolls back, and counts an admitted flush as a call on another transaction", async () => {
         await withTracedRoot(context, async (connection, backend) => {
           const graph = buildGraph();
           let sampleFlush: (() => void) | undefined;
@@ -2503,7 +2516,6 @@ export function registerTransactionSessionHazardTests(
           await statusOf(
             backend.transactionWithNative(async (_target, native) => {
               const plainTx = plain.withTransaction(native);
-              const [plainOperation] = savepointUnitEntry(plainTx);
               const mark = { at: 0 };
               adopted = await history
                 .withRecordedTransaction(native, async (tx) => {
@@ -2541,8 +2553,19 @@ export function registerTransactionSessionHazardTests(
                 HAZARD_TABLES.recordedNodes,
               );
               await unit;
-              // The unit has closed: a second adoption's flush is admitted,
-              // and no unit may open at any statement it sends.
+              // The refused flush left the callback's captured row without
+              // its history, which doomed the transaction: its owner rolls
+              // it back.
+              throw new Error("the caller rolls back");
+            }),
+          );
+          // On a transaction no unit is open on, a history adoption's flush
+          // is admitted, and no unit may open at any statement it sends.
+          await statusOf(
+            backend.transactionWithNative(async (_target, native) => {
+              const [plainOperation] = savepointUnitEntry(
+                plain.withTransaction(native),
+              );
               admittedFlush = await refusalOf(
                 history.withRecordedTransaction(native, async (tx) => {
                   await tx.nodes.HzItem.create(
@@ -2555,7 +2578,6 @@ export function registerTransactionSessionHazardTests(
                 }),
               );
               sampleFlush = undefined;
-              // An adopted callback that rejected rolls its caller back.
               throw new Error("the caller rolls back");
             }),
           );
@@ -2580,6 +2602,113 @@ export function registerTransactionSessionHazardTests(
           });
         });
       });
+
+      // A refused (or failed) capture flush that leaves captured writes
+      // without their history dooms the native transaction, as a failed
+      // savepoint recovery does: the live rows are already written, and
+      // nothing records them. A transaction TypeGraph owns then rolls back
+      // even when its callback catches the refusal and returns; a
+      // caller-owned one refuses every later TypeGraph call, and its owner
+      // must roll it back.
+      for (const owner of ["store.transaction()", "a caller"] as const) {
+        it(`dooms the transaction when a history adoption's flush is refused over a captured write, and ${owner} that catches the refusal keeps no live row without history`, async () => {
+          const graph = buildGraph();
+          const backend = context.getBackend();
+          const [plain] = await createAdapterStoreWithSchema(graph, backend);
+          const [history] = await createAdapterStoreWithSchema(graph, backend, {
+            history: true,
+          });
+          const statements = savepointStatements(backend);
+          const adoptionSettled = createGate();
+          let unit: Promise<Status> = Promise.resolve("rejected");
+          let adopted: unknown = "never settled";
+          let laterCall: unknown = "never started";
+          const run = async (native: unknown): Promise<void> => {
+            const plainTx = plain.withTransaction(native);
+            adopted = await history
+              .withRecordedTransaction(native, async (tx) => {
+                await tx.nodes.HzItem.create(
+                  { label: "hz-captured" },
+                  { id: "hz-captured" },
+                );
+                // A sibling unit opens beside nothing running and closes,
+                // releasing its savepoint, once the adoption has settled.
+                unit = statusOf(
+                  runRecordedTransactionSavepoint(
+                    ...savepointUnitEntry(plainTx),
+                    statements,
+                    "hazard_flush_doom",
+                    async () => {
+                      await adoptionSettled.opened;
+                      return { action: "release", value: 0 };
+                    },
+                  ),
+                );
+              })
+              .then(
+                () => "fulfilled",
+                (error: unknown) => typedErrorOf(error),
+              )
+              .finally(() => {
+                adoptionSettled.open();
+              });
+            // The owner catches the refused flush and waits for the unit.
+            await unit;
+            laterCall = await plainTx.nodes.HzItem.count().then(
+              () => "ran",
+              (error: unknown) => typedErrorOf(error),
+            );
+          };
+          const outcome =
+            owner === "store.transaction()" ?
+              await plain
+                .transaction((tx) =>
+                  run(requireDefined((tx as Readonly<{ sql?: unknown }>).sql)),
+                )
+                .then(
+                  () => "committed",
+                  (error: unknown) =>
+                    error instanceof TransactionDoomedError ?
+                      "rolled back: TransactionDoomedError"
+                    : typedErrorOf(error),
+                )
+            : await (backend)
+                .transactionWithNative(async (_target, native) => {
+                  await run(native);
+                  // The owner rolls the doomed transaction back, as the
+                  // docs instruct.
+                  if (
+                    typeof laterCall === "object" &&
+                    laterCall !== null &&
+                    Reflect.get(laterCall, "error") === "TransactionDoomedError"
+                  ) {
+                    throw new Error("the caller rolls back");
+                  }
+                })
+                .then(
+                  () => "committed",
+                  () => "rolled back by the caller",
+                );
+          expect({
+            adopted,
+            unit: await unit,
+            laterCall: (laterCall as Readonly<{ error?: string }>).error,
+            outcome,
+            live: await countRows(backend, "nodes", graph.id),
+            recorded: await countRows(backend, "recordedNodes", graph.id),
+          }).toEqual({
+            adopted: SAVEPOINT_OPEN_REFUSAL,
+            unit: "fulfilled",
+            laterCall: "TransactionDoomedError",
+            outcome:
+              owner === "store.transaction()" ?
+                "rolled back: TransactionDoomedError"
+              : "rolled back by the caller",
+            live: 0,
+            recorded: 0,
+          });
+        });
+      }
 
       // Forced at the isolation probe, the first statement of the preflight,
       // which PostgreSQL sends through the ordinary adoption this gate
@@ -2752,7 +2881,9 @@ export function registerTransactionSessionHazardTests(
                 binderMayOpen: samples["before-callback"].includes(true),
                 flushSampled: samples["after-callback"].length > 0,
                 flushMayOpen: samples["after-callback"].includes(true),
-                mayOpenOnceSettled: unitMayOpen(plainOperation),
+                // A flush that failed over the callback's captured write doomed
+                // the transaction, so no unit may open on it at all.
+                mayOpenOnceSettled: unitAdmissionOf(plainOperation),
                 inFlightOnceSettled:
                   operationSession(plainOperation).native.calls.inFlight,
               };
@@ -2767,7 +2898,7 @@ export function registerTransactionSessionHazardTests(
             binderMayOpen: false,
             flushSampled: true,
             flushMayOpen: false,
-            mayOpenOnceSettled: true,
+            mayOpenOnceSettled: flushFails ? "doomed" : true,
             inFlightOnceSettled: 0,
           });
         });
