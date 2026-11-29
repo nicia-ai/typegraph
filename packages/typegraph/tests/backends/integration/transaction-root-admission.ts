@@ -222,7 +222,7 @@ const ROOT_MEMBERS: Readonly<Record<string, Disposition>> = {
   "catalog.dropInvalidIndex": READ,
   execute: READ,
   executeStatement: CALL,
-  executeTemporaryStatement: READ,
+  executeTemporaryStatement: CALL,
   insertNode: CALL,
   insertNodeIfAbsent: CALL,
   insertNodeIfAbsentWithSchemaFence: CALL,

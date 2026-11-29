@@ -37,8 +37,9 @@
  *   promise settles, so no unit, read or member another caller starts on the
  *   handle runs between its statements. A unit it opens itself
  *   (`runRootSavepointUnit`) is its own work and is not refused by it.
- *   `executeStatement` runs SQL TypeGraph cannot classify, so it is such a
- *   call, never a read.
+ *   `executeStatement` and `executeRaw` run SQL TypeGraph cannot classify,
+ *   and `executeTemporaryStatement` changes connection-local state, so each
+ *   is such a call, never a read.
  * - **Not a call**: a value, a synchronous derivation that issues no
  *   statement, and `close` ({@link UNADMITTED_MEMBER_REASONS}).
  *
@@ -72,15 +73,13 @@ export type RootCallAdmission = Readonly<{
 }>;
 
 /**
- * Raw-SQL members admitted as reads: each executes one rows statement.
- * `executeStatement` is absent: its SQL is opaque (a write as readily as a
- * read), so it is admitted as a call. `compileSql` only compiles.
+ * Raw-SQL members admitted as reads: `execute` runs one compiled rows
+ * statement. `executeStatement` and `executeRaw` are absent: their SQL is
+ * opaque (a write as readily as a read), and `executeTemporaryStatement`
+ * changes connection-local state, so each is admitted as a call.
+ * `compileSql` only compiles.
  */
-const STATEMENT_MEMBER_KEYS = [
-  "execute",
-  "executeRaw",
-  "executeTemporaryStatement",
-] as const;
+const STATEMENT_MEMBER_KEYS = ["execute"] as const;
 
 /** Members admitted as reads (see the module comment). */
 const ROOT_READ_MEMBER_KEYS: ReadonlySet<string> = new Set<string>([
