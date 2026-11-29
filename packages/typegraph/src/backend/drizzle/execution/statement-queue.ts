@@ -101,6 +101,12 @@ function queueForTransaction(owner: object): StatementQueue {
 }
 
 /**
+ * Admits one statement `submit` would queue: rejects without calling it, or
+ * calls it and settles as it does.
+ */
+export type StatementAdmission = <T>(submit: () => Promise<T>) => Promise<T>;
+
+/**
  * Wraps `adapter` so at most one statement is in flight on its connection.
  *
  * Only the I/O members are queued. `compile` is pure — it renders a Drizzle
@@ -110,14 +116,14 @@ function queueForTransaction(owner: object): StatementQueue {
  * The queue is a leaf: nothing it runs re-enters it, so a queued statement
  * can never wait on a statement queued behind it.
  *
- * `refusal`, when given, is asked as each statement is submitted, before it
- * is queued: a statement it returns an error for is rejected with that error
- * and never reaches the queue.
+ * `admit`, when given, admits each statement as it is submitted, before it
+ * is queued: it may reject the submission, so the statement never reaches
+ * the queue, or hold it as running until it settles.
  */
 export function createSerialExecutionAdapter(
   adapter: SqlExecutionAdapter,
   transactionOwner?: object,
-  refusal?: () => Error | undefined,
+  admit?: StatementAdmission,
 ): SerialExecutionAdapter {
   const queue =
     transactionOwner === undefined ?
@@ -128,9 +134,9 @@ export function createSerialExecutionAdapter(
 
   function enqueue<T>(task: () => Promise<T>): Promise<T> {
     if (closed) return Promise.reject(new TransactionClosedError());
-    const refused = refusal?.();
-    if (refused !== undefined) return Promise.reject(refused);
-    return queue.enqueue(task);
+    return admit === undefined ?
+        queue.enqueue(task)
+      : admit(() => queue.enqueue(task));
   }
 
   return {

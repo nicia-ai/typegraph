@@ -1337,8 +1337,9 @@ export function registerTransactionRootAdmissionTests(
 
       // A transaction backend adopted on the caller's handle before a unit of
       // a backend over that handle opened is a binding of its own, not a Store
-      // session: its members are not checked against the unit. Start-ref
-      // behaviour, pinned.
+      // session: each of its statements is checked against the unit when it
+      // is submitted (`admitBindingStatement`), so it is refused before it
+      // runs inside the unit's savepoint.
       it("refuses a member of a transaction backend adopted on the handle inside a unit of a backend over it", async () => {
         const lane = await openLane();
         try {
@@ -1360,18 +1361,7 @@ export function registerTransactionRootAdmissionTests(
               }),
             );
           });
-          expectObservation<Readonly<{ insert: Refusal }>>({
-            lane: { driver: context.driver },
-            observed: { insert },
-            correct: { insert: SAVEPOINT_OPEN_REFUSAL },
-            defects: [
-              {
-                label: "adopted transaction backend bypasses engine units",
-                on: { driver: [...CALLER_TRANSACTION_DRIVERS] },
-                today: { insert: { fulfilled: true } },
-              },
-            ],
-          });
+          expect({ insert }).toEqual({ insert: SAVEPOINT_OPEN_REFUSAL });
         } finally {
           await lane.connection.close();
         }
@@ -1379,10 +1369,11 @@ export function registerTransactionRootAdmissionTests(
 
       // The reverse of the adopted-context case: a Store-level unit of a
       // context adopted on the caller's handle (a bulk hard delete's
-      // savepoint) does not refuse a member of a backend over the same handle
-      // started inside it, which runs inside that savepoint. Start-ref
-      // behaviour, pinned. The member starts when the unit's first statement
-      // after its SAVEPOINT reaches the driver.
+      // savepoint) refuses a member of a backend over the same handle started
+      // inside it, before the member's first statement: the unit is the
+      // native transaction's, and every layer asks the same start predicate
+      // (`nativeTransactionStartRefusal`). The member starts when the unit's
+      // first statement after its SAVEPOINT reaches the driver.
       it("refuses a backend member started inside a Store unit of a context adopted on the same handle", async () => {
         const lane = await openLane();
         try {
@@ -1430,18 +1421,101 @@ export function registerTransactionRootAdmissionTests(
               if (!(error instanceof CallerRollback)) throw error;
             });
           const { outcome: insert } = await requireDefined(member);
-          expectObservation<Readonly<{ insert: Refusal }>>({
-            lane: { driver: context.driver },
-            observed: { insert },
-            correct: { insert: SAVEPOINT_OPEN_REFUSAL },
-            defects: [
-              {
-                label:
-                  "engine member runs inside an adopted context's Store unit",
-                on: { driver: [...CALLER_TRANSACTION_DRIVERS] },
-                today: { insert: { fulfilled: true } },
-              },
-            ],
+          expect({ insert }).toEqual({ insert: SAVEPOINT_OPEN_REFUSAL });
+        } finally {
+          await lane.connection.close();
+        }
+      });
+
+      // A Store call through a context adopted on the caller's handle is a
+      // call of that handle's native transaction from its entry until it
+      // settles. A member of a backend over the same handle started at the
+      // call's first statement may open a unit the call's later statements
+      // would run inside, so it is refused before any statement of its own;
+      // the Store call settles as it does alone.
+      it("refuses a backend member started while a Store call of a context adopted on the same handle is running", async () => {
+        const lane = await openLane();
+        try {
+          let member: Promise<Invocation> | undefined;
+          let create: Refusal = "never called";
+          await lane.root
+            .transactionWithNative(async (_target, native) => {
+              const overCaller = overCallerTransaction(native);
+              const fixture = lane.fixtureOf(native);
+              lane.connection.reset();
+              lane.connection.interleave(1, () => {
+                member = invocationOf(() =>
+                  invokeMember(
+                    overCaller,
+                    "insertNode",
+                    argumentsOf("insertNode", fixture),
+                  ),
+                );
+              });
+              create = await refusalOf(
+                createAdapterStore(lane.graph, lane.root)
+                  .withTransaction(native)
+                  .nodes.RaTeam.create({ name: "t3" }, { id: "t3" }),
+              );
+              await member;
+              throw new CallerRollback();
+            })
+            .catch((error: unknown) => {
+              if (!(error instanceof CallerRollback)) throw error;
+            });
+          const { outcome: insert } = await requireDefined(member);
+          expect({ create, insert }).toEqual({
+            create: { fulfilled: true },
+            insert: SIBLINGS_IN_FLIGHT_REFUSAL,
+          });
+        } finally {
+          await lane.connection.close();
+        }
+      });
+
+      // The reverse: a member of a backend over the caller's handle is a call
+      // of the native transaction until it settles, so a Store unit of a
+      // context adopted on the same handle beforehand (a bulk hard delete)
+      // started at the member's first statement is refused before any
+      // statement of its own; the member settles as it does alone.
+      it("refuses a Store unit of a context adopted on the handle started while a backend member is running", async () => {
+        const lane = await openLane();
+        try {
+          let unit: Promise<Refusal> | undefined;
+          let insert: Invocation | undefined;
+          await lane.root
+            .transactionWithNative(async (_target, native) => {
+              const overCaller = overCallerTransaction(native);
+              const fixture = lane.fixtureOf(native);
+              const adopted = createAdapterStore(
+                lane.graph,
+                lane.root,
+              ).withTransaction(native);
+              lane.connection.reset();
+              lane.connection.interleave(1, () => {
+                unit = refusalOf(
+                  adopted.nodes.RaTeam.bulkHardDelete(["t2" as never]),
+                );
+              });
+              insert = await invocationOf(() =>
+                invokeMember(
+                  overCaller,
+                  "insertNode",
+                  argumentsOf("insertNode", fixture),
+                ),
+              );
+              await unit;
+              throw new CallerRollback();
+            })
+            .catch((error: unknown) => {
+              if (!(error instanceof CallerRollback)) throw error;
+            });
+          expect({
+            insert: requireDefined(insert).outcome,
+            unit: await requireDefined(unit),
+          }).toEqual({
+            insert: { fulfilled: true },
+            unit: SIBLINGS_IN_FLIGHT_REFUSAL,
           });
         } finally {
           await lane.connection.close();

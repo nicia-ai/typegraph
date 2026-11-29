@@ -98,6 +98,7 @@ import {
   type CompiledRowsSql,
 } from "../../query/sql-intent";
 import {
+  admitBindingStatement,
   admitRootSchemaWriteAdoption,
   rootStatementRefusal,
   runRootSavepointUnit,
@@ -1502,7 +1503,12 @@ function buildPostgresEngineProfileInternal(
         queueOwner,
         // Over a caller's transaction, a statement this backend issues on it
         // directly is refused while another call's savepoint is open there.
-        transactionScoped ? () => rootStatementRefusalOnDb() : undefined,
+        transactionScoped ?
+          (submit) => {
+            const refusal = rootStatementRefusalOnDb();
+            return refusal === undefined ? submit() : Promise.reject(refusal);
+          }
+        : undefined,
       );
   /**
    * Over a caller's transaction, the refusal of a statement this backend
@@ -4651,11 +4657,18 @@ function createTransactionBackend(
   // compiled-text seam; changing every statement to that seam would also
   // bypass driver logging and other Drizzle session behavior merely because
   // this transaction can execute programs.
+  // Each statement is one of the native transaction's: refused while an
+  // engine unit is open on the caller's handle this backend is bound over,
+  // or an engine member other than a read is running there, and held as
+  // running until it settles (`admitBindingStatement`,
+  // `root-savepoint-units.ts`). `backend` is the object the
+  // native-transaction record below is kept on.
   const txExecutionAdapter = createSerialExecutionAdapter(
     session.operation,
     options.connection ??
       getPinnedPostgresTransactionConnection(options.db) ??
       options.db,
+    (submit) => admitBindingStatement(backend, submit),
   );
   const runExclusive = txExecutionAdapter.runExclusive;
   const sessionAtomicBatchAdapter =

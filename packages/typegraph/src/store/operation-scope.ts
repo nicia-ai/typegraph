@@ -80,20 +80,15 @@ import type {
   SqlCompilationBackend,
   TransactionBackend,
 } from "../backend/types";
-import { TransactionCallRefusedError } from "../errors";
 import {
   assertNativeTransactionLive,
-  type NativeTransactionCalls,
   type NativeTransactionState,
   resolveNativeTransactionState,
 } from "./native-transaction-state";
 import type { ManagedWriteState } from "./operations/managed-write-state";
 import type { GraphWriteLock } from "./recorded-capture/clock";
 import type { RecordedSessionState } from "./recorded-capture/session-state";
-import {
-  boundHandleRefusal,
-  rootAdoptionRefusal,
-} from "./root-savepoint-units";
+import { nativeTransactionStartRefusal } from "./root-savepoint-units";
 import { TRANSACTION_RUNTIME } from "./types";
 
 // Declared only and never exported: the brand cannot be spelled outside this
@@ -603,7 +598,7 @@ export function enterCall<Entry extends OperationEntry>(entry: Entry): Entry {
   const root = entry[OPERATION_ROOT];
   if (!root[OPERATION_IN_FLIGHT]) {
     root[OPERATION_IN_FLIGHT] = true;
-    entry[OPERATION_SESSION].native.calls.inFlight += 1;
+    countRootCall(entry[OPERATION_SESSION]);
   }
   return entry;
 }
@@ -616,7 +611,7 @@ export function exitCall(entry: OperationEntry): void {
   const root = entry[OPERATION_ROOT];
   if (!root[OPERATION_IN_FLIGHT]) return;
   root[OPERATION_IN_FLIGHT] = false;
-  entry[OPERATION_SESSION].native.calls.inFlight -= 1;
+  releaseRootCall(entry[OPERATION_SESSION]);
 }
 
 /**
@@ -652,9 +647,9 @@ export function enterReadCall(
   scope: EntryScope,
   parent?: Operation,
 ): StatementBackend {
-  const admission = admitCall(scope, parent);
+  const admission = admitCall(scope, parent, "read");
   if (admission.root !== undefined) return admission.root;
-  if (parent === undefined) admission.session.native.calls.inFlight += 1;
+  if (parent === undefined) countRootCall(admission.session);
   return admission.session[SESSION_TRANSACTION];
 }
 
@@ -679,6 +674,7 @@ export type CallAdmission =
 export function admitCall(
   scope: EntryScope,
   parent: Operation | undefined,
+  kind: "call" | "read" = "call",
 ): CallAdmission {
   if (!(SESSION_TRANSACTION in scope)) {
     if (parent !== undefined) {
@@ -693,8 +689,7 @@ export function admitCall(
       "A child operation must be entered on its parent's session.",
     );
   }
-  assertNativeTransactionLive(scope.native);
-  const refusal = callRefusal(scope, parent?.[OPERATION_ROOT]);
+  const refusal = callRefusal(scope, parent?.[OPERATION_ROOT], kind);
   if (refusal !== undefined) throw refusal;
   return { session: scope };
 }
@@ -711,7 +706,7 @@ export function countReadCall(entry: OperationEntry): void {
   if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
     return;
   }
-  entry[OPERATION_SESSION].native.calls.inFlight += 1;
+  countRootCall(entry[OPERATION_SESSION]);
 }
 
 /**
@@ -721,24 +716,54 @@ export function countReadCall(entry: OperationEntry): void {
  */
 export function exitReadCall(scope: EntryScope, parent?: Operation): void {
   if (!(SESSION_TRANSACTION in scope) || parent !== undefined) return;
-  scope.native.calls.inFlight -= 1;
+  releaseRootCall(scope);
 }
 
 /**
- * THE decision of whether an operation of root call `root` (`undefined` for
- * a new root call) may run on `session`: refused while a unit of another root
- * call is open on its native transaction, or while an engine built over the
- * handle the session is bound over holds a savepoint unit open on it
- * (`boundHandleRefusal`).
+ * Whether an operation of root call `root` (`undefined` for a new root call)
+ * may start `kind` on `session` now: THE decision every layer binding the
+ * native transaction shares (`nativeTransactionStartRefusal`,
+ * `root-savepoint-units.ts`), asked as a Store start at the handle the
+ * session is bound over. Refused while the transaction is doomed, while a
+ * unit of another root call is open on it, through any binding, while an
+ * engine built over that handle holds a savepoint unit open there or has a
+ * member other than a read running there, and, for a unit, while another
+ * root call or an engine read is running beside it.
  */
 function callRefusal(
   session: TransactionSession,
   root: Operation | undefined,
-): TransactionCallRefusedError | undefined {
-  const calls: NativeTransactionCalls = session.native.calls;
-  return calls.unitDepth > 0 && root !== calls.unitRoot ?
-      new TransactionCallRefusedError("savepoint-open")
-    : boundHandleRefusal(session.native, session.boundHandle);
+  kind: "call" | "read" | "unit" = "call",
+): Error | undefined {
+  return nativeTransactionStartRefusal(session.native, {
+    layer: "store",
+    kind,
+    at: session.boundHandle,
+    root,
+    rootInFlight: root?.[OPERATION_IN_FLIGHT] ?? false,
+  });
+}
+
+/**
+ * Counts a root call as running on `session`'s native transaction: in
+ * {@link NativeTransactionCalls.inFlight}, which a Store unit reads, and at
+ * the handle the session is bound over, which an engine member there reads.
+ */
+function countRootCall(session: TransactionSession): void {
+  session.native.calls.inFlight += 1;
+  if (session.boundHandle !== undefined) {
+    session.native.storeCallsInFlight.push(session.boundHandle);
+  }
+}
+
+/** Releases one root call {@link countRootCall} counted on `session`. */
+function releaseRootCall(session: TransactionSession): void {
+  session.native.calls.inFlight -= 1;
+  const bound = session.boundHandle;
+  if (bound !== undefined) {
+    const inFlight = session.native.storeCallsInFlight;
+    inFlight.splice(inFlight.lastIndexOf(bound), 1);
+  }
 }
 
 /**
@@ -759,13 +784,14 @@ function callRefusal(
 export function admitAdoptedSession<Engine extends TransactionBackend>(
   session: TransactionSession<Engine>,
 ): TransactionSession<Engine> {
-  assertNativeTransactionLive(session.native);
-  if (
-    session.native.calls.unitDepth > 0 ||
-    rootAdoptionRefusal(session.native, session.boundHandle) !== undefined
-  ) {
-    throw new TransactionCallRefusedError("adopted-under-savepoint");
-  }
+  const refusal = nativeTransactionStartRefusal(session.native, {
+    layer: "store",
+    kind: "adoption",
+    at: session.boundHandle,
+    root: undefined,
+    rootInFlight: false,
+  });
+  if (refusal !== undefined) throw refusal;
   return session;
 }
 
@@ -785,19 +811,11 @@ export function admitAdoptedSession<Engine extends TransactionBackend>(
 export function openOperationUnit(entry: OperationEntry): void {
   if (!(OPERATION_SESSION in entry)) return;
   const session = entry[OPERATION_SESSION];
-  // An operation admitted before its transaction was doomed opens no unit on
-  // it after: refused before the unit's savepoint statement.
-  assertNativeTransactionLive(session.native);
   const calls = session.native.calls;
   const root = entry[OPERATION_ROOT];
-  const refusal =
-    callRefusal(session, root) ??
-    ((
-      calls.unitDepth === 0 &&
-      calls.inFlight > (root[OPERATION_IN_FLIGHT] ? 1 : 0)
-    ) ?
-      new TransactionCallRefusedError("siblings-in-flight")
-    : undefined);
+  // An operation admitted before its transaction was doomed opens no unit on
+  // it after: refused before the unit's savepoint statement.
+  const refusal = callRefusal(session, root, "unit");
   if (refusal !== undefined) throw refusal;
   calls.unitDepth += 1;
   calls.unitRoot = root;

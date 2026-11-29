@@ -829,11 +829,16 @@ transaction handles do. On a Drizzle-framed SQLite transaction handle whose driv
 other, but a backend over a different handle object of the same transaction, and a Store context adopted on
 the handle, are not; await each call on a Store built over one. A transaction TypeGraph opens on such a
 backend is a savepoint, which takes no transaction settings: an `isolationLevel` or `accessMode` passed
-to it is not applied, and the savepoint runs at the application's transaction's settings. Two pairs of bindings
-of one handle are not checked against each other yet: a transaction backend you adopt yourself with
-`backend.adoptTransaction(tx)` is not refused inside such a backend's savepoint, and a member of such a
-backend started inside a savepoint unit of a Store context adopted on `tx` (a `bulkHardDelete`, say) is
-not refused either. Await every call on one binding before starting a call on another.
+to it is not applied, and the savepoint runs at the application's transaction's settings.
+
+The bindings of one handle are checked against each other in both directions: such a backend's members
+and savepoints, a Store context adopted on `tx`, and a transaction backend you adopt yourself with
+`backend.adoptTransaction(tx)`. Two overlaps are still not refused, because TypeGraph cannot tell which
+running call a statement or a savepoint belongs to. A statement of a transaction backend you adopted
+yourself, issued while a savepoint unit of a Store context on `tx` is open (a `bulkHardDelete`, say), runs
+inside that unit, like a statement through `tx.sql`. And a savepoint a transaction backend opens itself on
+its handle (a schema commit through an adopted backend) is not checked against a member of such a backend
+already running there. Await every call on one binding before starting a call on another.
 
 ## Graph Analytics Limits
 

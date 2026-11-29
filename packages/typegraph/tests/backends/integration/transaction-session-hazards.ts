@@ -2369,12 +2369,13 @@ export function registerTransactionSessionHazardTests(
         "a Store over a backend built on a caller's transaction",
         () => {
           // A backend built over the caller's transaction handle exposes a
-          // `transaction` member, so `executeOn` takes it for a pooled root:
-          // its read is neither refused inside another binding's unit nor
-          // counted, though its statements run on that transaction. Main
-          // checks no binding against another at all.
+          // `transaction` member, so `executeOn` takes it for a pooled root and
+          // no Store session counts its read. The read is still a member of
+          // that backend, admitted by the start predicate every binding of the
+          // native transaction shares (`nativeTransactionStartRefusal`), so it
+          // is refused inside another binding's unit before any statement.
           it.runIf(POSTGRES_DRIVERS.has(context.driver))(
-            "pin: executeOn(createPostgresBackend(tx)) runs inside another binding's unit",
+            "refuses executeOn(createPostgresBackend(tx)) inside another binding's unit",
             async () => {
               const graph = buildGraph();
               const backend = context.getBackend();
@@ -2416,18 +2417,7 @@ export function registerTransactionSessionHazardTests(
                   throw new Error("the caller rolls back");
                 }),
               );
-              expectOnLane(
-                context,
-                { read },
-                { read: SAVEPOINT_OPEN_REFUSAL },
-                [
-                  {
-                    label: "executeon-caller-handle-backend",
-                    on: { driver: [...POSTGRES_DRIVERS] },
-                    today: { read: ["seed"] },
-                  },
-                ],
-              );
+              expect({ read }).toEqual({ read: SAVEPOINT_OPEN_REFUSAL });
             },
           );
 

@@ -75,6 +75,7 @@ import {
   type CompiledRowsSql,
 } from "../../query/sql-intent";
 import {
+  admitBindingStatement,
   rootStatementRefusal,
   runRootSavepointUnit,
 } from "../../store/root-savepoint-units";
@@ -2777,10 +2778,22 @@ function createTransactionBackend(
   // only ASSERTS the durable marker (SELECT, never DDL) and can't poison
   // anything on rollback. The shared per-instance cache means a slot
   // confirmed once stays a pure `Set.has` inside every later transaction.
-  const txBackend = createSqliteOperationBackend({
+  // Each statement is one of the native transaction's: refused while an
+  // engine unit is open on the caller's handle this backend is bound over,
+  // or an engine member other than a read is running there, and held as
+  // running until it settles (`admitBindingStatement`,
+  // `root-savepoint-units.ts`). It serializes nothing.
+  const bindingStatements: SerializedExecutionQueue = {
+    dispose: () => {
+      // Owns no queue.
+    },
+    runExclusive: (task) => admitBindingStatement(txBackend, task),
+  };
+  const txBackend: InternalOperationBackend = createSqliteOperationBackend({
     capabilities: downgradeAtomicBatch(options.capabilities),
     db: options.db,
     executionAdapter: txExecutionAdapter,
+    serializedQueue: bindingStatements,
     operationStrategy: options.operationStrategy,
     tableNames: options.tableNames,
     fulltextStrategy: options.fulltextStrategy,

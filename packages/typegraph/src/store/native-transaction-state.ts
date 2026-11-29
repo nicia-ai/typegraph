@@ -79,7 +79,7 @@ const NATIVE_TRANSACTION_STATE: unique symbol = Symbol(
  * `countReadCall`, `exitReadCall`, `openOperationUnit`, `closeOperationUnit`),
  * whose refusals read it.
  */
-export interface NativeTransactionCalls {
+interface NativeTransactionCalls {
   /**
    * Root calls running on the transaction, reads included: those `enterCall`,
    * `enterReadCall` or `countReadCall` counted that `exitCall` or
@@ -124,6 +124,20 @@ export type NativeTransactionState = Readonly<{
    */
   engineCallsInFlight: object[];
   /**
+   * The handles Store sessions of this transaction are bound over
+   * (`TransactionSession.boundHandle`), one entry per root call of such a
+   * session counted as running in {@link NativeTransactionCalls.inFlight}.
+   * Written only by `operation-scope.ts`.
+   */
+  storeCallsInFlight: object[];
+  /**
+   * The handles transaction backends of this transaction are bound over (an
+   * adopted one, or one an engine opened), one entry per statement such a
+   * backend has submitted and not yet settled. Written only by
+   * `root-savepoint-units.ts`.
+   */
+  bindingStatementsInFlight: object[];
+  /**
    * Whether the native transaction can still commit what TypeGraph wrote on
    * it. Written only by {@link doomNativeTransaction}; read by
    * {@link assertNativeTransactionLive}. `failure` is what doomed the
@@ -144,6 +158,8 @@ function createNativeTransactionState(): NativeTransactionState {
     engineSavepointLevels: [],
     engineReadsInFlight: [],
     engineCallsInFlight: [],
+    storeCallsInFlight: [],
+    bindingStatementsInFlight: [],
     doom: { failure: undefined },
   };
 }
@@ -231,7 +247,9 @@ function isRetiredDoomedState(state: NativeTransactionState): boolean {
     state.calls.unitDepth === 0 &&
     state.engineSavepointLevels.length === 0 &&
     state.engineReadsInFlight.length === 0 &&
-    state.engineCallsInFlight.length === 0
+    state.engineCallsInFlight.length === 0 &&
+    state.storeCallsInFlight.length === 0 &&
+    state.bindingStatementsInFlight.length === 0
   );
 }
 

@@ -2498,18 +2498,25 @@ the application's own transaction (`createPostgresTransactionBackend(tx)`), ever
 refused with `"savepoint-open"`, a read included, and so is any member of a backend built over the handle
 (DDL, `ensureExtension`, statistics, a catalog probe). A read there is a call until it settles: any call
 other than a read (a write, `store.transaction()`, DDL) started while one is running is refused with
-`"siblings-in-flight"`.
+`"siblings-in-flight"`. The bindings of one handle are checked against each other as one transaction: a
+member of such a backend is refused inside a savepoint unit of a Store context adopted on the same handle
+(`"savepoint-open"`) and, other than a read, while a call of that context is running
+(`"siblings-in-flight"`); a call or unit of that context is refused while such a member is running
+(`"siblings-in-flight"`); and a statement of a transaction backend returned by `adoptTransaction` is
+refused while such a backend's savepoint is open on its handle (`"savepoint-open"`).
 
 `details.reason` says which side was refused:
 
 | `reason` | Refused call | When |
 | --- | --- | --- |
 | `"savepoint-open"` | any call, read or write (each stream page is its own call) | another call's unit is open on the transaction. Refused before the call issues any statement. |
-| `"siblings-in-flight"` | `bulkHardDelete`, adopted merge apply; on a backend over the application's transaction, any call other than a read | other calls, reads included, are still running on the transaction (on that backend, a read on the same handle). Refused before the call's first statement. |
+| `"siblings-in-flight"` | `bulkHardDelete`, adopted merge apply; on a backend over the application's transaction, any call other than a read; a call through a context adopted on that transaction's handle | other calls, reads included, are still running on the transaction (on that backend, a read on the same handle; for a member of that backend, also a call of a context adopted on the handle; for a call of such a context, a member of that backend other than a read). Refused before the call's first statement. |
 | `"adopted-under-savepoint"` | `withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction`; a backend's `adoptSchemaWriteTransaction`, and on a backend over the application's transaction its `adoptTransaction` | another call's unit is open on the native transaction being adopted. Refused before the adoption's callback runs. TypeGraph issues no statement for it; on better-sqlite3 the adapter's bind of the transaction has read the connection's compile options (`PRAGMA compile_options`), one read-only probe. |
 
-A refused call that returns a promise rejects it; the refusal is never thrown synchronously. The one
-synchronous member, a backend's `adoptTransaction`, throws it.
+A refused call that returns a promise rejects it; the refusal is never thrown synchronously. The
+synchronous adoptions throw it: a backend's `adoptTransaction`, and `withTransaction`, which is also
+refused with `"siblings-in-flight"` while a member of a backend over the handle it adopts, other than a
+read, is running.
 `applyMergePlanInTransaction` throws this error itself, not wrapped in a `MergeError`.
 
 ```typescript

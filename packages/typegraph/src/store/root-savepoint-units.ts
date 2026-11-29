@@ -45,73 +45,225 @@
  * refused: one issued while a unit is open runs inside its savepoint.
  */
 import { backendDerivationChain } from "../backend/derive-backend";
-import type { NativeHandle } from "../backend/native-transaction-handle";
-import { TransactionCallRefusedError } from "../errors";
+import {
+  type NativeHandle,
+  resolveBoundTransactionHandle,
+} from "../backend/native-transaction-handle";
+import { TransactionCallRefusedError, TransactionDoomedError } from "../errors";
+import {
+  settleAll,
+  type SettleBranch,
+  type SettledValues,
+} from "../utils/settle-all";
 import {
   type NativeTransactionState,
+  resolveNativeTransactionState,
   resolveNativeTransactionStateOfHandle,
 } from "./native-transaction-state";
 
 /**
- * What is about to start on a handle: one statement issued on it directly, a
- * read member, any other member, a savepoint unit a running member opens, an
- * adoption that binds a session over the handle and issues no statement on
- * it (a Store's `withTransaction`, an engine's `adoptTransaction`), or a
- * schema-write adoption, which issues its probe, fence and schema read on it.
+ * What an engine built over a handle is about to start on it: one statement
+ * issued on it directly, a read member, any other member, a savepoint unit a
+ * running member opens, an adoption that binds a session over the handle and
+ * issues no statement on it (a Store's `withTransaction`, an engine's
+ * `adoptTransaction`), or a schema-write adoption, which issues its probe,
+ * fence and schema read on it.
  */
 type RootStart =
   "statement" | "read" | "call" | "unit" | "adoption" | "schema-write-adoption";
 
 /**
- * THE decision of whether an engine built over `handle` may start `start`
- * on it now. Everything is refused while a unit is open on the handle
- * (`"savepoint-open"`). Beside a member in flight there, a read or another
- * member is refused (`"siblings-in-flight"`); beside a read in flight, a
- * member or a unit is. A unit is opened by the member in flight itself, so
- * that member does not refuse it.
+ * What is about to start on a native transaction, by the binding layer that
+ * starts it, and at which handle of the transaction (`at`):
+ *
+ * - `engine`: a member, statement, unit or adoption of an engine built over
+ *   the handle `at` (`root-call-admission.ts`, this module's admissions).
+ * - `binding`: one statement of a transaction backend bound over `at` (one a
+ *   backend's `adoptTransaction` returned, or one an engine opened).
+ * - `store`: a Store call, read, savepoint unit or adoption of a session
+ *   bound over `at` (`undefined` for a session the engine recorded no
+ *   caller's handle for), as root call `root` (`undefined` for a new root
+ *   call); `rootInFlight` says whether `root` is itself counted as running.
  */
-function engineSavepointRefusal(
+export type NativeTransactionStart =
+  | Readonly<{ layer: "engine"; kind: RootStart; at: object }>
+  | Readonly<{ layer: "binding"; at: object }>
+  | Readonly<{
+      layer: "store";
+      kind: "call" | "read" | "unit" | "adoption";
+      at: object | undefined;
+      root: object | undefined;
+      rootInFlight: boolean;
+    }>;
+
+/**
+ * THE decision of whether `start` may begin now on the native transaction
+ * with `state`, for every layer that binds it: engine members, statements,
+ * units and adoptions, transaction backends' statements, and Store calls,
+ * units and adoptions alike. `undefined` admits it; otherwise the error to
+ * refuse it with, before it issues any statement:
+ *
+ * 1. {@link TransactionDoomedError}, once the transaction is doomed, for
+ *    every start but an engine's statement inside an admitted member and a
+ *    transaction backend's statement (a Store call through it is refused at
+ *    its own entry; one issued directly is its owner's to roll back).
+ * 2. A Store unit of another root call is open on the transaction: every
+ *    engine start and every Store start of another root call is refused
+ *    (`"savepoint-open"`; an adoption `"adopted-under-savepoint"`). A
+ *    transaction backend's statement is not: the unit's own statements go
+ *    through one, and nothing tells which call issued it.
+ * 3. An engine unit is open at `at`: every start there is refused, with the
+ *    same two reasons. Work the unit composes on its own savepoint handle runs
+ *    at another handle and is not.
+ * 4. Siblings in flight at `at` (`"siblings-in-flight"`). Beside an engine
+ *    member other than a read, an engine member, read or schema-write
+ *    adoption and a Store call, read or unit are refused. Beside an engine
+ *    read, an engine member other than a read, an engine unit, a
+ *    schema-write adoption and a Store unit are. An engine member other than
+ *    a read is also refused beside a running Store call or transaction
+ *    backend statement there, since it may open a unit they would run
+ *    inside. A Store unit is refused while another root call is running on
+ *    the transaction.
+ *
+ * What a start cannot tell is which running call it belongs to, so these
+ * are not checked: an engine unit against Store calls and transaction
+ * backend statements at `at` (an engine member that opens one was refused at
+ * its entry beside them, and an adoption's own hold or a transaction
+ * backend's own member may be what opens it), a schema-write adoption
+ * against them (a Store adoption's hold reaches it), and a transaction
+ * backend's statement against an engine member in flight (a schema-write
+ * adoption issues its own statements through one bound over the handle it
+ * holds).
+ */
+export function nativeTransactionStartRefusal(
   state: NativeTransactionState,
-  at: object,
-  start: RootStart,
-): TransactionCallRefusedError | undefined {
-  if (state.engineSavepointLevels.includes(at)) {
-    return new TransactionCallRefusedError(
-      start === "adoption" || start === "schema-write-adoption" ?
-        "adopted-under-savepoint"
-      : "savepoint-open",
-    );
+  start: NativeTransactionStart,
+): Error | undefined {
+  const engineKind = start.layer === "engine" ? start.kind : undefined;
+  if (
+    start.layer === "store" ||
+    (engineKind !== undefined && engineKind !== "statement")
+  ) {
+    const failure = state.doom.failure;
+    if (failure !== undefined) {
+      return new TransactionDoomedError({ cause: failure.cause });
+    }
   }
-  const besideCall =
-    (start === "read" ||
-      start === "call" ||
-      start === "schema-write-adoption") &&
-    state.engineCallsInFlight.includes(at);
-  const besideRead =
-    (start === "call" ||
-      start === "unit" ||
-      start === "schema-write-adoption") &&
-    state.engineReadsInFlight.includes(at);
-  return besideCall || besideRead ?
+  const adoption =
+    engineKind === "adoption" ||
+    engineKind === "schema-write-adoption" ||
+    (start.layer === "store" && start.kind === "adoption");
+  const openReason = adoption ? "adopted-under-savepoint" : "savepoint-open";
+  const calls = state.calls;
+  if (calls.unitDepth > 0 && start.layer !== "binding") {
+    const ownUnit =
+      start.layer === "store" &&
+      start.kind !== "adoption" &&
+      start.root !== undefined &&
+      start.root === calls.unitRoot;
+    if (!ownUnit) return new TransactionCallRefusedError(openReason);
+  }
+  const at = start.at;
+  if (at !== undefined && state.engineSavepointLevels.includes(at)) {
+    return new TransactionCallRefusedError(openReason);
+  }
+  const engineCall = at !== undefined && state.engineCallsInFlight.includes(at);
+  const engineRead = at !== undefined && state.engineReadsInFlight.includes(at);
+  const otherLayer =
+    at !== undefined &&
+    (state.storeCallsInFlight.includes(at) ||
+      state.bindingStatementsInFlight.includes(at));
+  const storeSiblings =
+    calls.unitDepth === 0 &&
+    calls.inFlight > (start.layer === "store" && start.rootInFlight ? 1 : 0);
+  return (
+      siblingsInFlight(start, {
+        engineCall,
+        engineRead,
+        otherLayer,
+        storeSiblings,
+      })
+    ) ?
       new TransactionCallRefusedError("siblings-in-flight")
     : undefined;
 }
 
+/** Rule 4 of {@link nativeTransactionStartRefusal}. */
+function siblingsInFlight(
+  start: NativeTransactionStart,
+  running: Readonly<{
+    engineCall: boolean;
+    engineRead: boolean;
+    otherLayer: boolean;
+    storeSiblings: boolean;
+  }>,
+): boolean {
+  const { engineCall, engineRead, otherLayer, storeSiblings } = running;
+  switch (start.layer) {
+    case "binding": {
+      return false;
+    }
+    case "store": {
+      if (start.kind === "adoption") return false;
+      if (start.kind !== "unit") return engineCall;
+      return engineCall || engineRead || storeSiblings;
+    }
+    case "engine": {
+      switch (start.kind) {
+        case "read": {
+          return engineCall;
+        }
+        case "call": {
+          return engineCall || engineRead || otherLayer;
+        }
+        case "schema-write-adoption": {
+          return engineCall || engineRead;
+        }
+        case "unit": {
+          return engineRead;
+        }
+        case "statement":
+        case "adoption": {
+          return false;
+        }
+      }
+    }
+  }
+}
+
+/** {@link nativeTransactionStartRefusal} for an engine's `kind` at `at`. */
+function engineStartRefusal(
+  state: NativeTransactionState,
+  at: object,
+  kind: RootStart,
+): Error | undefined {
+  return nativeTransactionStartRefusal(state, { layer: "engine", kind, at });
+}
+
 /**
- * Runs `run` with `handle` registered in `inFlight` from now until its
- * promise settles (at once, when it throws synchronously).
+ * Runs `run` with `at` registered in `inFlight` from now until its promise
+ * settles (at once, when it throws synchronously).
  */
-async function inFlightOn<T>(
+async function inFlightAt<T>(
+  inFlight: object[],
+  at: object,
+  run: () => Promise<T>,
+): Promise<T> {
+  inFlight.push(at);
+  try {
+    return await run();
+  } finally {
+    inFlight.splice(inFlight.lastIndexOf(at), 1);
+  }
+}
+
+/** {@link inFlightAt} at the exact handle object of `handle`. */
+function inFlightOn<T>(
   inFlight: object[],
   handle: NativeHandle,
   run: () => Promise<T>,
 ): Promise<T> {
-  inFlight.push(handle.handle);
-  try {
-    return await run();
-  } finally {
-    inFlight.splice(inFlight.lastIndexOf(handle.handle), 1);
-  }
+  return inFlightAt(inFlight, handle.handle, run);
 }
 
 /**
@@ -120,10 +272,8 @@ async function inFlightOn<T>(
  * {@link TransactionCallRefusedError} (`"savepoint-open"`) while another
  * call's savepoint unit is open on the handle, `undefined` otherwise.
  */
-export function rootStatementRefusal(
-  handle: NativeHandle,
-): TransactionCallRefusedError | undefined {
-  return engineSavepointRefusal(
+export function rootStatementRefusal(handle: NativeHandle): Error | undefined {
+  return engineStartRefusal(
     resolveNativeTransactionStateOfHandle(handle),
     handle.handle,
     "statement",
@@ -150,7 +300,7 @@ export function admitRootCall<T>(
   call: () => Promise<T>,
 ): Promise<T> {
   const state = resolveNativeTransactionStateOfHandle(handle);
-  const refusal = engineSavepointRefusal(state, handle.handle, "call");
+  const refusal = engineStartRefusal(state, handle.handle, "call");
   if (refusal !== undefined) return Promise.reject(refusal);
   return inFlightOn(state.engineCallsInFlight, handle, call);
 }
@@ -168,7 +318,7 @@ export function admitRootSchemaWriteAdoption<T>(
   adopt: () => Promise<T>,
 ): Promise<T> {
   const state = resolveNativeTransactionStateOfHandle(handle);
-  const refusal = engineSavepointRefusal(
+  const refusal = engineStartRefusal(
     state,
     handle.handle,
     "schema-write-adoption",
@@ -189,7 +339,7 @@ export function checkRootSchemaWriteAdoption<T>(
   handle: NativeHandle,
   adopt: () => Promise<T>,
 ): Promise<T> {
-  const refusal = engineSavepointRefusal(
+  const refusal = engineStartRefusal(
     resolveNativeTransactionStateOfHandle(handle),
     handle.handle,
     "schema-write-adoption",
@@ -211,61 +361,52 @@ export function admitRootRead<T>(
   read: () => Promise<T>,
 ): Promise<T> {
   const state = resolveNativeTransactionStateOfHandle(handle);
-  const refusal = engineSavepointRefusal(state, handle.handle, "read");
+  const refusal = engineStartRefusal(state, handle.handle, "read");
   if (refusal !== undefined) return Promise.reject(refusal);
   return inFlightOn(state.engineReadsInFlight, handle, read);
 }
 
 /**
- * THE refusal of an adoption that binds a session over the driver handle
- * `boundHandle` on the native transaction with `state`, and issues no
- * statement on it: a {@link TransactionCallRefusedError}
- * (`"adopted-under-savepoint"`) while an engine built over that handle holds
- * a savepoint unit open on it, `undefined` otherwise. A Store's adoption
- * (`admitAdoptedSession`) and an engine's `adoptTransaction` member
- * ({@link admitRootAdoption}) both decide here, so an adoption is refused
- * with the same reason whichever of them is reached first.
- */
-export function rootAdoptionRefusal(
-  state: NativeTransactionState,
-  boundHandle: object | undefined,
-): TransactionCallRefusedError | undefined {
-  return boundHandle === undefined ? undefined : (
-      engineSavepointRefusal(state, boundHandle, "adoption")
-    );
-}
-
-/**
- * The refusal of a Store operation of a session whose binding runs over the
- * driver handle `boundHandle` (`resolveBoundTransactionHandle`), on the
- * native transaction with `state`: a {@link TransactionCallRefusedError}
- * (`"savepoint-open"`) while an engine built over that same handle holds a
- * savepoint unit open on it, `undefined` otherwise. A Store context adopted
- * on a caller's transaction is a binding of that handle like any other: its
- * statements would run inside the unit's savepoint and be rolled back with
- * it, after the operation reported success. A session bound over the unit's
- * own savepoint handle runs inside the unit and is not refused.
- */
-export function boundHandleRefusal(
-  state: NativeTransactionState,
-  boundHandle: object | undefined,
-): TransactionCallRefusedError | undefined {
-  return boundHandle === undefined ? undefined : (
-      engineSavepointRefusal(state, boundHandle, "statement")
-    );
-}
-
-/**
- * Throws {@link rootAdoptionRefusal}'s refusal for `adoptTransaction` of an
- * engine, adopting `handle`: synchronous by contract, and issuing no
- * statement on the handle.
+ * Throws the refusal {@link nativeTransactionStartRefusal} decides for
+ * `adoptTransaction` of an engine, adopting `handle`: synchronous by
+ * contract, and issuing no statement on the handle. A Store's adoption of
+ * the same handle (`admitAdoptedSession`) decides by the same predicate, so
+ * an adoption is refused with the same reason whichever is reached first.
  */
 export function admitRootAdoption(handle: NativeHandle): void {
-  const refusal = rootAdoptionRefusal(
+  const refusal = engineStartRefusal(
     resolveNativeTransactionStateOfHandle(handle),
     handle.handle,
+    "adoption",
   );
   if (refusal !== undefined) throw refusal;
+}
+
+/**
+ * Runs `statement`, one statement the transaction backend `backend` submits
+ * (one a backend's `adoptTransaction` returned, or one an engine opened), as
+ * a statement of its native transaction at the caller's handle it is bound
+ * over: rejected, before it is submitted, while an engine unit is open on
+ * that handle (`"savepoint-open"`) or an engine member other than a read is
+ * in flight there (`"siblings-in-flight"`), then in flight on the handle
+ * until it settles, so an engine member that would start there meanwhile is
+ * refused. The state and the handle are resolved from `backend` exactly as
+ * a Store session over it resolves them (`openTransactionSession`). A bind
+ * on no caller's handle (an opener's own) is not checked.
+ */
+export function admitBindingStatement<T>(
+  backend: object,
+  statement: () => Promise<T>,
+): Promise<T> {
+  const at = resolveBoundTransactionHandle(backend);
+  if (at === undefined) return statement();
+  const state = resolveNativeTransactionState(backend);
+  const refusal = nativeTransactionStartRefusal(state, {
+    layer: "binding",
+    at,
+  });
+  if (refusal !== undefined) return Promise.reject(refusal);
+  return inFlightAt(state.bindingStatementsInFlight, at, statement);
 }
 
 /**
@@ -288,7 +429,7 @@ export async function runRootSavepointUnit<T>(
   open: () => Promise<T>,
 ): Promise<T> {
   const state = resolveNativeTransactionStateOfHandle(handle);
-  const refusal = engineSavepointRefusal(state, handle.handle, "unit");
+  const refusal = engineStartRefusal(state, handle.handle, "unit");
   if (refusal !== undefined) throw refusal;
   return inFlightOn(state.engineSavepointLevels, handle, open);
 }
@@ -323,3 +464,4 @@ export function rootAdmitsConcurrentCalls(backend: object): boolean {
     ONE_CALL_AT_A_TIME_ROOTS.has(link),
   );
 }
+

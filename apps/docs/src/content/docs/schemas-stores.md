@@ -2486,10 +2486,15 @@ issues any statement (`details.reason: "savepoint-open"`), a read included; so i
 member of such a backend, DDL and `ensureExtension` among them. Every member there is a call until it
 settles: beside a running member other than a read, any call is refused, and beside a running read, any
 call other than a read is (`details.reason: "siblings-in-flight"`); reads may run side by side.
-`executeStatement`, `executeRaw` and `executeTemporaryStatement` count as writes. A context another Store adopted on the same transaction handle
+`executeStatement`, `executeRaw` and `executeTemporaryStatement` count as writes. A context another Store
+adopted on the same transaction handle
 (`withTransaction(tx)`) is refused while such a savepoint is open on it, an adoption with
 `"adopted-under-savepoint"` (whichever backend the adopting Store is built on, such a backend included) and each
-operation with `"savepoint-open"`.
+operation with `"savepoint-open"`. The check runs in both directions: a member of such a backend is
+refused inside a savepoint unit of that context (`"savepoint-open"`) and, other than a read, beside its
+running calls; a call or unit of the context is refused beside a running member (`"siblings-in-flight"`);
+and a statement of a transaction backend returned by `adoptTransaction(tx)` is refused while such a
+backend's savepoint is open on `tx`.
 Await each call on such a Store before starting the next.
 
 `tx.sql` is not covered. It hands out the native transaction handle, and TypeGraph cannot admit statements

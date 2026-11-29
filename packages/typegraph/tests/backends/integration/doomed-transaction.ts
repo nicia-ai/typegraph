@@ -19,6 +19,7 @@ import { z } from "zod";
 
 import {
   asNodeId,
+  createAdapterStore,
   createAdapterStoreWithSchema,
   defineGraph,
   defineNode,
@@ -28,7 +29,11 @@ import {
   statementExecutionVerdict,
 } from "../../../src/backend/capabilities/resolve";
 import { deriveBackend } from "../../../src/backend/derive-backend";
+import { createPostgresTables } from "../../../src/backend/drizzle/schema/postgres";
+import { createSqliteTables } from "../../../src/backend/drizzle/schema/sqlite";
+import { createPostgresBackend } from "../../../src/backend/postgres";
 import { SavepointRecoveryFailure } from "../../../src/backend/session-savepoint";
+import { createSqliteBackend } from "../../../src/backend/sqlite";
 import type {
   AdapterBackend,
   EngineRevision,
@@ -56,6 +61,7 @@ import { savepointUnitChild } from "../../helpers/savepoint-unit";
 import {
   prefixedTableNames,
   type TracedConnection,
+  type TracedTableNames,
 } from "../../helpers/traced-connection";
 import type { IntegrationTestContext } from "./test-context";
 
@@ -91,6 +97,8 @@ function freshTableNames() {
 type Fixture = Readonly<{
   connection: TracedConnection;
   root: AdapterBackend<unknown>;
+  /** The table names of `root`, the first table set. */
+  tableNames: TracedTableNames;
   /**
    * Dooms the transaction `operation` runs on, with the unit opened through
    * `unitOperation` (by default the same one); returns the caught failure, or
@@ -118,9 +126,10 @@ async function openFixture(
   context: IntegrationTestContext,
   tableSets = 1,
 ): Promise<Fixture> {
-  const connection = await context.openTracedConnection(
-    Array.from({ length: tableSets }, () => freshTableNames()),
+  const tableNameSets = Array.from({ length: tableSets }, () =>
+    freshTableNames(),
   );
+  const connection = await context.openTracedConnection(tableNameSets);
   const root = requireDefined(connection.backends[0]);
   const statements = statementExecutionVerdict(root);
   if (!statements.supported) {
@@ -229,7 +238,15 @@ async function openFixture(
     }
   }
 
-  return { connection, root, doom, runUnit, rollBackOverFirstCapture, observe };
+  return {
+    connection,
+    root,
+    tableNames: requireDefined(tableNameSets[0]),
+    doom,
+    runUnit,
+    rollBackOverFirstCapture,
+    observe,
+  };
 }
 
 async function withFixture(
@@ -274,6 +291,34 @@ async function refusalOf(
 }
 
 const REFUSED = "TransactionDoomedError(recovery failure)";
+
+/** The lanes with a backend built over a caller's transaction handle. */
+const CALLER_TRANSACTION_DRIVERS: ReadonlySet<string> = new Set([
+  "pglite",
+  "node-postgres",
+  "postgres-js",
+  "libsql",
+]);
+
+/**
+ * A backend built over the caller's transaction handle `native`, on the
+ * table set `tableNames`: `createPostgresBackend(tx)` on PostgreSQL, and on
+ * libSQL `createSqliteBackend(tx)` in Drizzle transaction mode.
+ */
+function backendOverCallerHandle(
+  driver: string,
+  native: unknown,
+  tableNames: TracedTableNames,
+): AdapterBackend<unknown> {
+  return driver === "libsql" ?
+      (createSqliteBackend(native as never, {
+        tables: createSqliteTables(tableNames),
+        executionProfile: { transactionMode: "drizzle" },
+      }) as AdapterBackend<unknown>)
+    : (createPostgresBackend(native as never, {
+        tables: createPostgresTables(tableNames),
+      }) as AdapterBackend<unknown>);
+}
 
 /** How a call ended: its doom refusal and that refusal's cause, or how else. */
 async function doomOutcomeOf(call: () => Promise<unknown>): Promise<string> {
@@ -503,6 +548,75 @@ export function registerDoomedTransactionIntegrationTests(
         },
       );
     });
+
+    // A backend built over the caller's transaction handle admits each of
+    // its members as a call of that native transaction, by the same start
+    // predicate a Store call is admitted by: on a doomed transaction its
+    // reads, its writes, its own transactions and a Store over it are all
+    // refused with the recovery failure as cause, before any statement.
+    it.runIf(CALLER_TRANSACTION_DRIVERS.has(context.driver))(
+      "refuses every member of a backend built over the doomed transaction's handle, and a Store over it, before any statement",
+      async () => {
+        await withFixture(
+          context,
+          async ({ connection, root, tableNames, doom, observe }) => {
+            const [store] = await createAdapterStoreWithSchema(doomGraph, root);
+            const outcome = root.transactionWithNative(
+              async (_target, native) => {
+                const overCaller = backendOverCallerHandle(
+                  context.driver,
+                  native,
+                  tableNames,
+                );
+                const failure = await doom(
+                  enterTransactionOperation(store.withTransaction(native)),
+                );
+                connection.reset();
+                const refusals = {
+                  read: await refusalOf(failure, () =>
+                    overCaller.getNode(doomGraph.id, "DoomNote", "before"),
+                  ),
+                  write: await refusalOf(failure, () =>
+                    overCaller.insertNode(doomNote("over-caller")),
+                  ),
+                  transaction: await refusalOf(failure, () =>
+                    overCaller.transaction(() => Promise.resolve()),
+                  ),
+                  storeWrite: await refusalOf(failure, () =>
+                    createAdapterStore(
+                      doomGraph,
+                      overCaller,
+                    ).nodes.DoomNote.create({ body: "after" }),
+                  ),
+                  statements: connection
+                    .statements()
+                    .map((statement) => statement.text)
+                    .filter((text) => !DRIVER_CONSTRUCTION_PROBE.test(text)),
+                };
+                throw Object.assign(new CallerRollback("roll back"), {
+                  refusals,
+                });
+              },
+            );
+            const rolledBack = await outcome.then(
+              () => "committed",
+              (error: unknown) => error,
+            );
+            expect(rolledBack).toBeInstanceOf(CallerRollback);
+            expect(Reflect.get(requireDefined(rolledBack), "refusals")).toEqual(
+              {
+                read: REFUSED,
+                write: REFUSED,
+                transaction: REFUSED,
+                storeWrite: REFUSED,
+                statements: [],
+              },
+            );
+            expect(await observe()).toEqual({ live: [], recorded: 0 });
+          },
+        );
+      },
+    );
 
     // The doom is the native transaction's, so it reaches every binding of
     // it, not only the contexts of the Store whose unit failed: another

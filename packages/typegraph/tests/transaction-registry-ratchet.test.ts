@@ -88,6 +88,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "root-backend",
     reason: "A per-root cache of reclaim plans; no transaction state.",
   },
+  "store/root-savepoint-units.ts#ONE_CALL_AT_A_TIME_ROOTS": {
+    keyedBy: "root-backend",
+    reason:
+      "Marks the exact engine createSqlBackend built over a caller's transaction, whose members are admitted one call at a time; read through the derivation chain by rootAdmitsConcurrentCalls, so library fan-outs run in order there. Holds no per-transaction state; process lifetime.",
+  },
   "store/recorded-capture/clock.ts#ENSURED_ORIGINS_RELATIONS": {
     keyedBy: "root-backend",
     reason: "Records that a root backend's DDL was ensured; process lifetime.",
