@@ -5571,6 +5571,7 @@ export type PostgresWorkingCopyOptions<G extends GraphDef> = Readonly<{
     refreshStatistics?: boolean;
     cleanupLockTimeoutMs?: number;
     operations?: PostgresWorkingCopyOperations<G>;
+    ledgerSchemas?: readonly string[];
 }>;
 
 // @public

@@ -15,7 +15,12 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { createStoreWithSchema, defineGraph, defineNode } from "../../../src";
+import {
+  ConfigurationError,
+  createStoreWithSchema,
+  defineGraph,
+  defineNode,
+} from "../../../src";
 import { createPostgresTables } from "../../../src/backend/drizzle/schema/postgres";
 import { createPostgresWorkingCopyManager } from "../../../src/backend/postgres/working-copy";
 import type {
@@ -28,10 +33,19 @@ import {
   type DurableBranchDescriptor,
   reopenDurableBranch,
 } from "../../../src/graph-merge";
-import { BranchError } from "../../../src/graph-merge/errors";
+import {
+  markDurableOperationDelivered,
+  operateDurableBranch,
+  scanDurableOperations,
+} from "../../../src/graph-merge/durable-operation";
+import {
+  BranchError,
+  DurableEvidenceUndeliveredError,
+} from "../../../src/graph-merge/errors";
 import { isOk, unwrap } from "../../../src/graph-merge/result";
 import { asBranchId } from "../../../src/graph-merge/types";
 import { sql } from "../../../src/query/sql-fragment";
+import { expectObservation } from "../../helpers/known-defect";
 import {
   currentSchema,
   failureOf,
@@ -135,6 +149,77 @@ async function reopenedNames(
   return people.map((person) => person.name);
 }
 
+/**
+ * Forges a working-copy ledger in `forged` holding a copy of the real row of
+ * `allocationId`: the same origin, so it attests the caller's descriptor, the
+ * same `schema_name`, so it points at the real tables, and no evidence flag,
+ * so removal would skip the undelivered-evidence fence.
+ */
+async function forgeLedger(
+  caller: TransactionBackend,
+  base: string,
+  forged: string,
+  allocationId: string,
+): Promise<void> {
+  await run(caller, sql.raw(`CREATE SCHEMA "${forged}"`));
+  await run(
+    caller,
+    sql.raw(
+      `CREATE TABLE "${forged}".typegraph_working_copy_allocations (LIKE "${base}".typegraph_working_copy_allocations INCLUDING ALL)`,
+    ),
+  );
+  await run(
+    caller,
+    sql`INSERT INTO ${sql.identifier(forged)}.typegraph_working_copy_allocations SELECT * FROM ${sql.identifier(base)}.typegraph_working_copy_allocations WHERE allocation_id = ${allocationId}`,
+  );
+  await run(
+    caller,
+    sql`UPDATE ${sql.identifier(forged)}.typegraph_working_copy_allocations SET operation_evidence = false`,
+  );
+}
+
+/** The `details.code` of the configuration error a refusal carries, through its causes. */
+function untrustedCode(error: unknown): unknown {
+  let current: unknown = error;
+  while (current instanceof Error) {
+    if (current instanceof ConfigurationError) return current.details["code"];
+    current = current.cause;
+  }
+  return undefined;
+}
+
+/**
+ * A manager over `control` whose ledger allowlist is `ledgerSchemas`; given
+ * `graph`, it also offers durable operations, each creating one person.
+ */
+function configuredManager(
+  control: GraphBackend,
+  overCaller: OverCaller,
+  ledgerSchemas: readonly string[],
+  graph?: LedgerGraph,
+) {
+  return createPostgresWorkingCopyManager<LedgerGraph>({
+    control,
+    connect: (names) =>
+      Promise.resolve(
+        overCaller({ vector: false, tables: createPostgresTables(names) }),
+      ),
+    ledgerSchemas,
+    ...(graph === undefined ?
+      {}
+    : {
+        operations: {
+          graph,
+          apply: async (transaction, mutation) => {
+            await transaction.nodes.LedgerPerson.create({
+              name: String((mutation as { name: unknown }).name),
+            });
+          },
+        },
+      }),
+  });
+}
+
 export function registerDurableLedgerSchemaIntegrationTests(
   context: IntegrationTestContext,
 ): void {
@@ -184,7 +269,7 @@ export function registerDurableLedgerSchemaIntegrationTests(
       expect(observed.after).toEqual(observed.before);
     });
 
-    it("is used by destroy after the caller drops the allocation's schema from its path", async (ctx) => {
+    it("is used by destroy after the caller drops the allocation's schema from its path, once the manager is configured with it", async (ctx) => {
       const root = requirePostgres(context, ctx);
       const dropped = uniqueSchema("dropped");
       const observed = await inCallerTransaction(
@@ -199,14 +284,20 @@ export function registerDurableLedgerSchemaIntegrationTests(
           // exercised here: its connection runs on this same session, and a
           // connection must still resolve the allocation's tables.
           await setPath(caller, remaining);
-          const manager = managerOver<LedgerGraph>(durable.control, overCaller);
+          // A manager built afresh no longer resolves the allocation's schema,
+          // so only configuration can vouch for its ledger.
+          const unconfigured = await destroyDurableBranch(
+            durable.descriptor,
+            managerOver<LedgerGraph>(durable.control, overCaller).durable,
+          );
           const destroyed = await destroyDurableBranch(
             durable.descriptor,
-            manager.durable,
+            configuredManager(durable.control, overCaller, [dropped]).durable,
           );
           return {
             allocatedIn: durable.allocationSchema,
             ledgerSchema: durable.descriptor.store.ledgerSchema,
+            unconfigured: isOk(unconfigured) ? undefined : unconfigured.error,
             destroyed: isOk(destroyed) ? undefined : destroyed.error,
             liveAfterDestroy: await liveAllocations(
               caller,
@@ -221,12 +312,15 @@ export function registerDurableLedgerSchemaIntegrationTests(
 
       expect(observed.allocatedIn).toBe(dropped);
       expect(observed.ledgerSchema).toBe(dropped);
+      expect(untrustedCode(observed.unconfigured)).toBe(
+        "WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED",
+      );
       expect(observed.destroyed).toBeUndefined();
       expect(observed.liveAfterDestroy).toBe(0);
       expect(observed.after).toEqual(observed.before);
     });
 
-    it("is used by a manager built afresh from the stored descriptor alone, past another ledger on the path", async (ctx) => {
+    it("is used by a manager built afresh from the stored descriptor and its configured ledger schemas, past another ledger on the path", async (ctx) => {
       const root = requirePostgres(context, ctx);
       const ahead = uniqueSchema("ahead");
       const observed = await inCallerTransaction(
@@ -243,10 +337,12 @@ export function registerDurableLedgerSchemaIntegrationTests(
             overCaller,
           ).listUnsealedAllocations({ ledgerSchema: ahead });
           // A new control backend and manager: nothing of the creating
-          // manager survives but the descriptor.
-          const restarted = managerOver<LedgerGraph>(
+          // manager survives but the descriptor and the deployment's
+          // configuration.
+          const restarted = configuredManager(
             overCaller({ vector: false }),
             overCaller,
+            [base],
           );
           const reopened = await reopenedNames(
             durable.graph,
@@ -416,9 +512,10 @@ export function registerDurableLedgerSchemaIntegrationTests(
           // reads another ledger.
           await run(caller, sql.raw(`CREATE SCHEMA "${future}"`));
           await setPath(caller, future);
-          const restarted = managerOver(
+          const restarted = configuredManager(
             overCaller({ vector: false }),
             overCaller,
+            [base],
           );
           const inCurrentSchema = await restarted.listUnsealedAllocations();
           const listed = await restarted.listUnsealedAllocations({
@@ -451,6 +548,223 @@ export function registerDurableLedgerSchemaIntegrationTests(
       expect(observed.aborted).toBeUndefined();
       expect(observed.live).toBe(0);
       expect(observed.after).toEqual(observed.before);
+    });
+
+    // The operation members find the allocation through the locator's ledger
+    // too: the attestation read, the lock re-attestation and the evidence
+    // delivery each name it, so a competing ledger first on the path is never
+    // consulted.
+    it("is used by a durable operation and its evidence delivery past a competing ledger first on the path", async (ctx) => {
+      const root = requirePostgres(context, ctx);
+      const ahead = uniqueSchema("operations");
+      const observed = await inCallerTransaction(
+        root,
+        async (caller, overCaller) => {
+          const base = await currentSchema(caller);
+          await setPath(caller, `${ahead}, ${base}`);
+          const durable = await sealedDurableBranch(caller, overCaller);
+          // The schema leading the path comes to hold a ledger of its own.
+          await run(caller, sql.raw(`CREATE SCHEMA "${ahead}"`));
+          await managerOver(
+            durable.control,
+            overCaller,
+          ).listUnsealedAllocations({ ledgerSchema: ahead });
+          const competing = await run(
+            caller,
+            sql`SELECT to_regclass(${`"${ahead}".typegraph_working_copy_allocations`})::text AS ledger`,
+          );
+          const manager = configuredManager(
+            durable.control,
+            overCaller,
+            [base],
+            durable.graph,
+          );
+          const applied = await operateDurableBranch(
+            durable.descriptor,
+            manager.durable,
+            {
+              idempotencyKey: "ledger-op-1",
+              metadata: { actor: "host" },
+              mutation: { name: "operated" },
+            },
+          );
+          const undeliveredDestroy = await destroyDurableBranch(
+            durable.descriptor,
+            manager.durable,
+          );
+          const scanned = await scanDurableOperations(
+            durable.descriptor,
+            manager.durable,
+          );
+          const delivered = await markDurableOperationDelivered(
+            durable.descriptor,
+            manager.durable,
+            "ledger-op-1",
+          );
+          const reopened = await reopenedNames(
+            durable.graph,
+            durable.descriptor,
+            manager,
+          );
+          const destroyed = await destroyDurableBranch(
+            durable.descriptor,
+            manager.durable,
+          );
+          const liveAfterDestroy = await liveAllocations(
+            caller,
+            base,
+            durable.descriptor.store.allocationId,
+          );
+          await run(caller, sql.raw(`DROP SCHEMA "${ahead}" CASCADE`));
+          return {
+            competing: competing[0]?.["ledger"],
+            applied: isOk(applied) ? applied.data.outcome : applied.error,
+            undeliveredDestroy:
+              isOk(undeliveredDestroy) ? undefined : undeliveredDestroy.error,
+            scanned:
+              isOk(scanned) ?
+                scanned.data.operations.map(
+                  (evidence) => evidence.idempotencyKey,
+                )
+              : scanned.error,
+            delivered:
+              isOk(delivered) ? delivered.data?.delivered : delivered.error,
+            reopened,
+            destroyed: isOk(destroyed) ? undefined : destroyed.error,
+            liveAfterDestroy,
+            before: durable.before,
+            after: await userRelations(caller),
+          };
+        },
+      );
+
+      expect(observed.competing).not.toBeNull();
+      expect(observed.applied).toBe("applied");
+      expect(observed.undeliveredDestroy).toBeInstanceOf(
+        DurableEvidenceUndeliveredError,
+      );
+      expect(observed.scanned).toEqual(["ledger-op-1"]);
+      expect(observed.delivered).toBe(true);
+      expect((observed.reopened as string[]).toSorted()).toEqual([
+        "copied",
+        "operated",
+      ]);
+      expect(observed.destroyed).toBeUndefined();
+      expect(observed.liveAfterDestroy).toBe(0);
+      expect(observed.after).toEqual(observed.before);
+    });
+
+    // A locator is stored data, so the ledger schema it names is a claim, not
+    // a fact: a ledger forged in a schema the manager can read must not make
+    // it drop the real allocation and leave the real row as a dangling pointer.
+    it("refuses a locator naming a ledger the manager neither resolves nor was configured with, dropping nothing", async (ctx) => {
+      const root = requirePostgres(context, ctx);
+      const forged = uniqueSchema("forged");
+      const observed = await inCallerTransaction(
+        root,
+        async (caller, overCaller) => {
+          const durable = await sealedDurableBranch(caller, overCaller);
+          const { allocationId } = durable.descriptor.store;
+          const base = durable.allocationSchema;
+          await forgeLedger(caller, base, forged, allocationId);
+          const before = await userRelations(caller);
+          const manager = managerOver<LedgerGraph>(durable.control, overCaller);
+          const destroyed = await destroyDurableBranch(
+            {
+              ...durable.descriptor,
+              store: { allocationId, ledgerSchema: forged },
+            },
+            manager.durable,
+          );
+          const aborted = await failureOf(
+            manager.abortAllocation(allocationId, { ledgerSchema: forged }),
+          );
+          return {
+            destroyed: isOk(destroyed) ? undefined : destroyed.error,
+            aborted,
+            liveInBase: await liveAllocations(caller, base, allocationId),
+            liveInForged: await liveAllocations(caller, forged, allocationId),
+            before,
+            after: await userRelations(caller),
+          };
+        },
+      );
+
+      expect(untrustedCode(observed.destroyed)).toBe(
+        "WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED",
+      );
+      expect(untrustedCode(observed.aborted)).toBe(
+        "WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED",
+      );
+      expect(observed.liveInBase).toBe(1);
+      expect(observed.liveInForged).toBe(1);
+      expect(observed.after).toEqual(observed.before);
+    });
+
+    // The row's schema_name chooses where removal drops tables; a schema it
+    // names other than the ledger's must pass the same check.
+    it("drops relations in a schema a ledger row names only once that schema is trusted too", async (ctx) => {
+      const root = requirePostgres(context, ctx);
+      const moved = uniqueSchema("moved");
+      const observed = await inCallerTransaction(
+        root,
+        async (caller, overCaller) => {
+          const durable = await sealedDurableBranch(caller, overCaller);
+          const { allocationId } = durable.descriptor.store;
+          const base = durable.allocationSchema;
+          // Every table of the allocation moves to another schema and the
+          // row's schema_name follows it, as the removal refusal suggests.
+          await run(caller, sql.raw(`CREATE SCHEMA "${moved}"`));
+          const tables = await run(
+            caller,
+            sql`SELECT c.relname::text AS name FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN ${sql.identifier(base)}.typegraph_working_copy_allocations l ON starts_with(c.relname::text, l.physical_prefix) WHERE n.nspname = ${base} AND c.relkind IN ('r', 'p') AND l.allocation_id = ${allocationId}`,
+          );
+          for (const table of tables) {
+            await run(
+              caller,
+              sql.raw(
+                `ALTER TABLE "${base}"."${String(table["name"])}" SET SCHEMA "${moved}"`,
+              ),
+            );
+          }
+          await run(
+            caller,
+            sql`UPDATE ${sql.identifier(base)}.typegraph_working_copy_allocations SET schema_name = ${moved} WHERE allocation_id = ${allocationId}`,
+          );
+          const movedRelations = await userRelations(caller);
+          const refused = await destroyDurableBranch(
+            durable.descriptor,
+            managerOver<LedgerGraph>(durable.control, overCaller).durable,
+          );
+          const afterRefusal = await userRelations(caller);
+          const destroyed = await destroyDurableBranch(
+            durable.descriptor,
+            configuredManager(durable.control, overCaller, [base, moved])
+              .durable,
+          );
+          const remaining = await userRelations(caller);
+          return {
+            moved: tables.length,
+            refused: isOk(refused) ? undefined : refused.error,
+            movedRelations,
+            afterRefusal,
+            destroyed: isOk(destroyed) ? undefined : destroyed.error,
+            live: await liveAllocations(caller, base, allocationId),
+            leftInMoved: remaining.filter((relation) =>
+              relation.startsWith(`${moved}.`),
+            ),
+          };
+        },
+      );
+
+      expect(observed.moved).toBeGreaterThan(0);
+      expect(untrustedCode(observed.refused)).toBe(
+        "WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED",
+      );
+      expect(observed.afterRefusal).toEqual(observed.movedRelations);
+      expect(observed.destroyed).toBeUndefined();
+      expect(observed.live).toBe(0);
+      expect(observed.leftInMoved).toEqual([]);
     });
 
     // The ledger is addressed by its schema, so reading it proves nothing
@@ -496,6 +810,128 @@ export function registerDurableLedgerSchemaIntegrationTests(
       );
       expect(observed.liveAfter).toBe(observed.liveBefore);
       expect(observed.after).toEqual(observed.before);
+    });
+
+    // Known hazards main has too, pinned at what main produces.
+    //
+    // An allocation id is claimed in one ledger, the one in the schema it is
+    // provisioned in, and provisioning looks for the allocation's names only
+    // there. A retry with the same id after the caller's current schema
+    // changes therefore provisions a second physical copy elsewhere, and
+    // removal then finds relations under the same prefix in two schemas and
+    // refuses both.
+    it("pins: a retried allocation id after a schema change provisions a second copy", async (ctx) => {
+      const root = requirePostgres(context, ctx);
+      const ahead = uniqueSchema("retry");
+      const observed = await inCallerTransaction(
+        root,
+        async (caller, overCaller) => {
+          const base = await currentSchema(caller);
+          await setPath(caller, `${ahead}, ${base}`);
+          const graph = buildGraph();
+          const control = overCaller({ vector: false });
+          const [source] = await createStoreWithSchema(graph, control);
+          await source.nodes.LedgerPerson.create({ name: "copied" });
+          const manager = managerOver<LedgerGraph>(control, overCaller);
+          const allocationId = `ledger-retry-${globalThis.crypto.randomUUID()}`;
+          const first = unwrap(
+            await branchDurable(source, manager.durable, {
+              id: asBranchId(`ledger-retry-${graphCounter}`),
+              allocationId,
+            }),
+          );
+          await first.branch.close();
+          await run(caller, sql.raw(`CREATE SCHEMA "${ahead}"`));
+          await setPath(caller, `${ahead}, ${base}`);
+          const retried = await branchDurable(source, manager.durable, {
+            id: asBranchId(`ledger-retry-again-${graphCounter}`),
+            allocationId,
+          });
+          if (isOk(retried)) await retried.data.branch.close();
+          const [prefix] = await run(
+            caller,
+            sql`SELECT physical_prefix FROM ${sql.identifier(base)}.typegraph_working_copy_allocations WHERE allocation_id = ${allocationId}`,
+          );
+          const copies = await run(
+            caller,
+            sql`SELECT DISTINCT n.nspname::text AS schema FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p') AND starts_with(c.relname::text, ${String(prefix?.["physical_prefix"])}) ORDER BY 1`,
+          );
+          return {
+            base,
+            retried: isOk(retried) ? "provisioned" : "refused",
+            copiesIn: copies
+              .map((row) =>
+                String(row["schema"]) === base ? "allocation schema" : (
+                  "current schema"
+                ),
+              )
+              .toSorted(),
+          };
+        },
+      );
+
+      expectObservation({
+        lane: { driver: context.driver },
+        observed: { retried: observed.retried, copiesIn: observed.copiesIn },
+        correct: { retried: "refused", copiesIn: ["allocation schema"] },
+        defects: [
+          {
+            label: "fix-setting-leaks-d-defect-allocation-claim-per-ledger",
+            on: {},
+            today: {
+              retried: "provisioned",
+              copiesIn: ["allocation schema", "current schema"],
+            },
+          },
+        ],
+      });
+    });
+
+    // A connection is attested by where it resolves the allocation's nodes
+    // table. Its backend addresses every allocation table by its bare name, so
+    // a same-named edges table in a schema ahead of the allocation's on the
+    // connection's path still receives the connection's edge statements.
+    it("pins: a connection that resolves the allocation's edges table in another schema is accepted", async (ctx) => {
+      const root = requirePostgres(context, ctx);
+      const shadow = uniqueSchema("shadow");
+      const observed = await inCallerTransaction(
+        root,
+        async (caller, overCaller) => {
+          const base = await currentSchema(caller);
+          await run(caller, sql.raw(`CREATE SCHEMA "${shadow}"`));
+          const manager = createPostgresWorkingCopyManager({
+            control: overCaller({ vector: false }),
+            connect: async (names) => {
+              await run(
+                caller,
+                sql.raw(`CREATE TABLE "${shadow}"."${names.edges}" (id text)`),
+              );
+              await setPath(caller, `${shadow}, ${base}`);
+              return overCaller({
+                vector: false,
+                tables: createPostgresTables(names),
+              });
+            },
+          });
+          await manager.listUnsealedAllocations();
+          const failure = await failureOf(manager.makeBackend());
+          await setPath(caller, base);
+          return { connection: failure === undefined ? "accepted" : "refused" };
+        },
+      );
+
+      expectObservation({
+        lane: { driver: context.driver },
+        observed,
+        correct: { connection: "refused" },
+        defects: [
+          {
+            label: "fix-setting-leaks-d-defect-attestation-one-table",
+            on: {},
+            today: { connection: "accepted" },
+          },
+        ],
+      });
     });
   });
 }

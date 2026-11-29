@@ -2078,8 +2078,32 @@ from its path) still removes the copy from the ledger that owns it.
 A durable locator records that ledger's schema as well (locator version 2:
 `{ allocationId, ledgerSchema }`), so every call by locator (`durable` seal,
 abort, reopen, destroy and operations) uses the ledger the allocation was
-recorded in, whatever `control`'s `search_path` resolves by then, including
-on a manager built afresh from the stored descriptor. A version 1 locator,
+recorded in, whatever `control`'s `search_path` resolves by then. A locator
+is stored data, so the manager uses the schema it names only if it trusts
+it: a schema it allocated in itself, a schema listed in its `ledgerSchemas`
+option, or, without that option, `control`'s current schema and the schema
+of the first ledger on its path, observed the first time the manager needs
+them. Any other schema is refused, before any further statement, with a
+`ConfigurationError` whose `details.code` is
+`WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED`, so a ledger forged in another
+schema the manager can read cannot attest a caller's origin and point
+removal at the real allocation. A ledger row whose `schema_name` names a
+schema other than its ledger's (one corrected by hand after its tables were
+moved) is removed or reopened only when that schema is trusted too. A
+manager built afresh after `control`'s path stops resolving the
+allocation's schema therefore needs it in `ledgerSchemas`:
+
+```typescript
+const copies = createPostgresWorkingCopyManager({
+  control,
+  connect,
+  ledgerSchemas: ["tenant_a"],
+});
+```
+
+The check does not authenticate a ledger's contents: a role that can write
+a trusted ledger, or create one in a trusted schema ahead of the real one on
+`control`'s path, is trusted with it. A version 1 locator,
 written by an earlier release, records no schema; it is still read and
 managed, and uses the ledger `control`'s `search_path` resolves at the time
 of the call (the first schema on the path that holds a ledger, or `control`'s
@@ -2090,8 +2114,8 @@ needs a connection whose `search_path` resolves the allocation's tables, as
 above.
 
 `listUnsealedAllocations` and `abortAllocation` read the ledger their
-`ledgerSchema` option names, or the one `control`'s `search_path` resolves
-at the time of the call without it. Each listed allocation carries the
+`ledgerSchema` option names, under the same trust check, or the one
+`control`'s `search_path` resolves at the time of the call without it. Each listed allocation carries the
 `ledgerSchema` it was listed from, to pass back to `abortAllocation`.
 
 #### `makeBackend` for branches, candidate planning, and evolution previews
