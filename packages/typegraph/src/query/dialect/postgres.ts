@@ -191,19 +191,21 @@ function isFloatRank(rank: SqlFragment): SqlFragment {
 
 /**
  * The pair a cursor compares a full-text rank as, for `value` the rank
- * itself or a bound value of it: the value as a double, then, unless the
- * rank is a float, as a `numeric`. A custom strategy's rank may be any
- * numeric type, and no one type both holds every such rank exactly and
- * reads a float's text back as the same float (a float's `numeric` cast
- * keeps 6 or 15 significant digits). The pair orders as the rank does: the
- * double cast is monotonic, a float rank is told apart by its double, and
- * any other rank is exact as a `numeric`, which orders it where doubles tie.
+ * itself or a bound value of it: a float rank as (its double, 0), any other
+ * rank as (0, its `numeric`). A custom strategy's rank may be any numeric
+ * type, and no one type both holds every such rank exactly and reads a
+ * float's text back as the same float (a float's `numeric` cast keeps 6 or
+ * 15 significant digits). Each member is exact for the ranks it orders, so
+ * the pair orders as the rank's own type does, and a row's rank is cast
+ * only to the type of its own member: a `numeric` rank past the double
+ * range is never cast to a double, which would abort the statement.
  */
 function fulltextRankComparisonKey(
   rank: SqlFragment,
   value: SqlFragment,
 ): SqlFragment {
-  return sql`ROW(CAST(${value} AS DOUBLE PRECISION), CASE WHEN ${isFloatRank(rank)} THEN CAST(0 AS NUMERIC) ELSE CAST(${value} AS NUMERIC) END)`;
+  const isFloat = isFloatRank(rank);
+  return sql`ROW(CASE WHEN ${isFloat} THEN CAST(${value} AS DOUBLE PRECISION) ELSE CAST(0 AS DOUBLE PRECISION) END, CASE WHEN ${isFloat} THEN CAST(0 AS NUMERIC) ELSE CAST(${value} AS NUMERIC) END)`;
 }
 
 export const postgresDialect: BuiltinDialectAdapter = {
@@ -285,7 +287,10 @@ export const postgresDialect: BuiltinDialectAdapter = {
     },
     // The text of a value of the key's type: any other text, or a value out
     // of its range, would be a database error, not a refused cursor. A
-    // full-text rank's text is read as both a double and a `numeric`.
+    // full-text rank's bound text is cast to both a double and a `numeric`
+    // (PostgreSQL folds both arms of the comparison's CASE at plan time), so
+    // it must be text both read: a custom `numeric` rank past the double
+    // range is carried by no cursor, and issuing one is refused.
     bind: (text, source) => {
       const isDouble =
         POSTGRES_SPECIAL_DOUBLES.has(text) ||

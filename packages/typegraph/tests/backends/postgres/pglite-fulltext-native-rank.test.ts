@@ -12,7 +12,12 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { defineGraph, defineNode, searchable } from "../../../src";
+import {
+  ConfigurationError,
+  defineGraph,
+  defineNode,
+  searchable,
+} from "../../../src";
 import { createLocalPgliteBackend } from "../../../src/backend/postgres/pglite";
 import {
   type FulltextStrategy,
@@ -20,6 +25,7 @@ import {
 } from "../../../src/query/dialect/fulltext-strategy";
 import { sql } from "../../../src/query/sql-fragment";
 import { createStoreWithSchema } from "../../../src/store";
+import { requireDefined } from "../../../src/utils/presence";
 
 const Note = defineNode("Note", {
   schema: z.object({ title: searchable({ language: "english" }) }),
@@ -132,4 +138,37 @@ describe("a custom full-text rank on PostgreSQL", () => {
       });
     });
   }
+});
+
+describe("a custom numeric full-text rank past the double range on PostgreSQL", () => {
+  it("pages the other ranks past it, and refuses to issue a cursor positioned at it", async () => {
+    const store = await seededStore(
+      rankingBy("NUMERIC", { a: "1", b: "2", c: "1e400" }),
+    );
+    const executed = await executedIds(store, 3);
+    // The last page's cursor positions a; reading before it compares every
+    // candidate, c's rank among them, with a's.
+    const last = await search(store, 3).page({ last: 1 }).execute();
+    const before = await search(store, 3)
+      .page({ last: 1, before: requireDefined(last.prevCursor) })
+      .execute();
+    const atC = await search(store, 3)
+      .paginate({ first: 1 })
+      .then(
+        () => "issued",
+        (error: unknown) =>
+          error instanceof ConfigurationError ? error.details["code"] : error,
+      );
+    expect({
+      executed,
+      last: last.data.map((row) => String(row.id)),
+      before: before.data.map((row) => String(row.id)),
+      atC,
+    }).toEqual({
+      executed: ["c", "b", "a"],
+      last: ["a"],
+      before: ["b"],
+      atC: "SEARCH_CURSOR_KEY_UNAVAILABLE",
+    });
+  });
 });

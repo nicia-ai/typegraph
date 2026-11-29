@@ -249,7 +249,9 @@ export interface DialectAdapter {
    * fusion options produce (a double does not: weights near the largest
    * double overflow it). An untyped parameter compared with a key takes the
    * key's type. SQLite's keys are
-   * REAL: it renders them as their exact binary text
+   * REAL, but for a custom full-text strategy's INTEGER rank, which renders
+   * as its own text and is compared as that INTEGER; a REAL renders as its
+   * exact binary text
    * (`sqliteExactDoubleText`: an integral significand and a power of two,
    * computed with exact REAL arithmetic), an infinity as `Inf` / `-Inf`,
    * and binds the double that text denotes (`parseExactDoubleText`),

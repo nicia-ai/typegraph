@@ -298,12 +298,15 @@ with equal or nearly equal scores are not skipped or repeated at a page boundary
 full-text rank is sorted in the type its strategy computes it in, the order its top-`k` cut took,
 so a custom strategy's `numeric` or `bigint` rank keeps distinctions a double would round away; a
 float rank is carried as the text of its `double precision` value and any other rank as the text
-of its exact `numeric`, and the cursor compares the rank as its double and then, unless it is a
-float, as that `numeric`, which orders it exactly as its own type does. A distance is carried as
+of its exact `numeric`, and the cursor compares a float rank as its double and any other rank as
+its `numeric`, which orders it exactly as its own type does. A custom rank outside the double range
+cannot be carried, and issuing a cursor positioned at one is refused with
+`SEARCH_CURSOR_KEY_UNAVAILABLE`. A distance is carried as
 the text of its `double precision` value, and a fused hybrid score as the text of the `numeric` it
 is computed in: a double cannot hold every score that valid `fuseWith()` options produce (weights
 near `Number.MAX_VALUE` exceed it), and the statement sorts and compares each key in that same
-type. On SQLite every key is a REAL carried as its exact
+type. On SQLite a custom full-text strategy's INTEGER rank is carried as its own text and compared
+as that INTEGER, so ranks 2^53 and 2^53 + 1 stay apart; every other key is a REAL carried as its exact
 binary text, an integer significand and a power of two computed with exact REAL arithmetic,
 because SQLite promises no decimal rendering of a REAL that reads back as the same double. An
 infinity (an L2 distance or fused score past the largest double) is carried as `Inf` or `-Inf`,

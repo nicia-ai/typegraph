@@ -141,6 +141,24 @@ const SQLITE_INFINITY_LITERALS: ReadonlyMap<string, string> = new Map([
   [NEGATIVE_INFINITY_TEXT, "-9e999"],
 ]);
 
+/** Nonzero decimal integer text without a sign or leading zero, up to 19 digits. */
+const SQLITE_INTEGER_TEXT = /^-?[1-9]\d{0,18}$/;
+const SQLITE_INTEGER_MINIMUM = -(2n ** 63n);
+const SQLITE_INTEGER_MAXIMUM = 2n ** 63n - 1n;
+
+/**
+ * Whether `text` is the text SQLite renders a nonzero INTEGER as and reads
+ * back, written as a literal, as that INTEGER: within a 64-bit integer,
+ * excluding its minimum, whose literal SQLite reads as the negation of a
+ * value past the maximum, a REAL. A zero renders as the exact double text
+ * `0`, which compares equal to it.
+ */
+function isSqliteIntegerLiteral(text: string): boolean {
+  if (!SQLITE_INTEGER_TEXT.test(text)) return false;
+  const value = BigInt(text);
+  return value > SQLITE_INTEGER_MINIMUM && value <= SQLITE_INTEGER_MAXIMUM;
+}
+
 export const sqliteDialect: BuiltinDialectAdapter = {
   dateValue(value) {
     return value;
@@ -202,14 +220,22 @@ export const sqliteDialect: BuiltinDialectAdapter = {
     // SQLite offers is guaranteed to. An infinity (an L2 distance or a fused
     // score past the largest double) renders as `Inf` / `-Inf`. No driver
     // binds an infinite parameter, so that text stays the bound value and
-    // `compare` writes it as a literal SQLite reads as the infinity.
-    select: (expression) => sqliteExactDoubleText(expression),
-    bind: (text) =>
-      SQLITE_INFINITY_LITERALS.has(text) ? text : parseExactDoubleText(text),
+    // `compare` writes it as a literal SQLite reads as the infinity. An
+    // INTEGER key (a custom full-text strategy's rank) renders as its own
+    // text, which SQLite writes exactly, and is compared as that INTEGER:
+    // as a double, 2^53 and 2^53 + 1 would be one key.
+    select: (expression) =>
+      sql`CASE WHEN typeof(${expression}) = 'integer' THEN CAST(${expression} AS TEXT) ELSE ${sqliteExactDoubleText(expression)} END`,
+    bind: (text) => {
+      if (SQLITE_INFINITY_LITERALS.has(text)) return text;
+      if (isSqliteIntegerLiteral(text)) return text;
+      return parseExactDoubleText(text);
+    },
     compare: (expression, _source, operator, bound) => {
       const literal =
         typeof bound === "string" ?
-          SQLITE_INFINITY_LITERALS.get(bound)
+          isSqliteIntegerLiteral(bound) ? bound
+          : SQLITE_INFINITY_LITERALS.get(bound)
         : undefined;
       const operand = literal === undefined ? sql`${bound}` : sql.raw(literal);
       return sql`${expression} ${sql.raw(operator)} ${operand}`;

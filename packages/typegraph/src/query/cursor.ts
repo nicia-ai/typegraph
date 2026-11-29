@@ -806,11 +806,12 @@ export function buildKeysetCursor(
     if (relevanceKeyBinding(key.key, value, input.search) === undefined) {
       throw new ConfigurationError(
         `Cursor pagination cannot position a row whose ${key.key.source} relevance key is ${String(value)}: ` +
-          "the database returned no exact text for it (on PostgreSQL, extra_float_digits is below 1).",
+          "the database returned no exact text a cursor can carry for it (on PostgreSQL, extra_float_digits is below 1, " +
+          "or a custom full-text strategy's rank is outside the double range).",
         { code: "SEARCH_CURSOR_KEY_UNAVAILABLE", operation: "paginate" },
         {
           suggestion:
-            "Keep PostgreSQL's extra_float_digits at its default of 1 or above for the sessions that page searches.",
+            "Keep PostgreSQL's extra_float_digits at its default of 1 or above for the sessions that page searches, and keep a custom full-text rank within the double range.",
         },
       );
     }

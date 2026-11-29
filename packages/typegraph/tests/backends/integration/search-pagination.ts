@@ -2623,7 +2623,7 @@ export function registerSearchPaginationIntegrationTests(
               direction,
               1,
             ).then(
-              (ids) => (ids.join(',') === executed.join(',') ? "exact" : ids),
+              (ids) => (ids.join(",") === executed.join(",") ? "exact" : ids),
               (error: unknown) => {
                 if (error instanceof ConfigurationError)
                   return error.details["code"];
