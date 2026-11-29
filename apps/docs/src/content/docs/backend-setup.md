@@ -2811,8 +2811,8 @@ The audit reports these families:
 | `family` | Reports | Carries |
 | --- | --- | --- |
 | `nodeUniqueness` | a uniqueness axis held by more than one live node, or one value more than one live node stores under a constraint whatever claims they hold | `target`, `owners` (each a `concreteKind` / `nodeId` pair, because ids are unique only per kind) |
-| `nodeUniquenessClaimStale` | a live uniqueness claim whose key is not the one its owner derives from the row it stores today | `target` (the stored row), `owner`, `expectedKey` |
-| `nodeUniquenessClaimMissing` | a live holder with no live claim of the key it derives, or (`released: true`) a soft-deleted holder whose released claim has another form | `target` (the owed row), `owner`, `released` |
+| `nodeUniquenessClaimStale` | a live uniqueness claim that fences no value its holder stores: a soft-deleted holder's live claim, or a claim no rendering of its live holder's stored value explains | `target` (the stored row), `owner`, `expectedKey` |
+| `nodeUniquenessClaimMissing` | a live holder with no live claim of the key it derives, or (`released: true`) a soft-deleted holder whose released claim holds its value only in an older form | `target` (the owed row), `owner`, `released` |
 | `nodeDisjointness` | a `disjointWith` axis held by more than one live node | `target`, `owners` |
 | `edgeCardinality` | a source- or target-side cardinality axis held by more than one live edge | `target`, `edgeIds` |
 | `composition` | a part holding more than one live whole across every declared composition relation | `target`, `edgeIds` |
@@ -2826,8 +2826,9 @@ The audit reads the nodes, edges and `uniques` relations, so it finds
 violations that predate the claim tables; it writes nothing, and it repairs
 nothing — choosing which claimant keeps the axis is a data-loss decision that
 stays with you. The two claim findings are the exception that has a repair
-beside the audit: `store.repairUniquenessClaims()` re-keys stale and missing
-claims in place and leaves every constraint with a `nodeUniqueness` violation
+beside the audit: `store.repairUniquenessClaims()` writes the claims that
+restore a fence where it can prove which holder and stored value each claim
+represents, and leaves every constraint with a `nodeUniqueness` violation
 alone (see
 [Re-keying claims after an upgrade](/limitations#re-keying-claims-after-an-upgrade)).
 `edgeEndpointAssignability` is the same shrink an
