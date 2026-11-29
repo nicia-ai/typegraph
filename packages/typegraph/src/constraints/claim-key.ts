@@ -380,34 +380,29 @@ const PARSING_WRAPPER_TYPES: ReadonlySet<string> = new Set([
   "prefault",
 ]);
 
-/** The leaf a scalar a literal or enum admits is held as, or undefined. */
-function scalarLeaf(value: unknown): KeyLeaf | undefined {
+/**
+ * THE leaf a value a schema states outright (a literal's or enum's member, a
+ * `.default()` value) is held as, or `undefined` when it is held otherwise
+ * than it keys: a non-finite number (keyed as `Infinity` / `NaN`, stored by
+ * JSON as `null`), an object at any depth (returned unparsed, its undeclared
+ * keys in an order `jsonb` need not keep), a bigint, a symbol or a function.
+ * A `Date` is a date, and an array is an array when every element is one of
+ * these leaves.
+ */
+function statedValueLeaf(value: unknown): KeyLeaf | undefined {
   if (value === null || value === undefined) return "valueless";
   if (typeof value === "string") return "string";
   if (typeof value === "number") {
     return Number.isFinite(value) ? "number" : undefined;
   }
   if (typeof value === "boolean") return "boolean";
-  return undefined;
-}
-
-/**
- * Whether a `.default()` value holds no object at any depth: a scalar, a
- * `Date`, `null`, or an array of such values. An object default is returned
- * unparsed, so it can carry undeclared keys in an order storage need not keep.
- */
-function isKeylessValue(value: unknown): boolean {
+  if (value instanceof Date) return "date";
   if (Array.isArray(value)) {
-    return value.every((element) => isKeylessValue(element));
+    return value.every((element) => statedValueLeaf(element) !== undefined) ?
+        "array"
+      : undefined;
   }
-  return (
-    value === null ||
-    value === undefined ||
-    value instanceof Date ||
-    typeof value === "string" ||
-    typeof value === "number" ||
-    typeof value === "boolean"
-  );
+  return undefined;
 }
 
 /**
@@ -426,16 +421,27 @@ function keyLeaves(schema: z.ZodType): readonly KeyLeaf[] | undefined {
   }
   switch (schemaType) {
     case "default": {
-      return def.innerType !== undefined && isKeylessValue(def.defaultValue) ?
-          keyLeaves(def.innerType)
-        : undefined;
+      // The default is returned unparsed: it must itself be a leaf the inner
+      // schema holds, or a default create keys what no parse would. No value
+      // keys as no value in either rendering, whatever the inner schema.
+      if (def.innerType === undefined) return undefined;
+      const inner = keyLeaves(def.innerType);
+      const stated = statedValueLeaf(def.defaultValue);
+      const held =
+        stated === "valueless" ||
+        (stated !== undefined && inner?.includes(stated) === true);
+      return held ? inner : undefined;
     }
     // An `.overwrite()` check (`.trim()`, `.toLowerCase()`) returns a value of
-    // the same scalar type, and a scalar keys as its own text.
+    // the same scalar type, and a string or boolean keys as its own text. A
+    // number's overwrite is unchecked output: it can return a non-finite
+    // number, which keys as `Infinity` and stores as `null`.
     case "string":
-    case "number":
     case "boolean": {
       return [schemaType];
+    }
+    case "number": {
+      return hasOverwriteCheck(schema) ? undefined : ["number"];
     }
     case "date": {
       return hasOverwriteCheck(schema) ? undefined : ["date"];
@@ -446,7 +452,7 @@ function keyLeaves(schema: z.ZodType): readonly KeyLeaf[] | undefined {
         schemaType === "literal" ?
           (def.values ?? [])
         : Object.values(def.entries ?? {});
-      const leaves = values.map((value) => scalarLeaf(value));
+      const leaves = values.map((value) => statedValueLeaf(value));
       return leaves.every((leaf) => leaf !== undefined) ? leaves : undefined;
     }
     case "null":
@@ -550,14 +556,16 @@ function datesKeyStably(schema: z.ZodType): boolean {
  * a string, a finite number, a boolean, a date, `null` / `undefined`, or an
  * array of such values (nested arrays included) passes, reached through
  * `.optional()`, `.nullable()`, `.readonly()`, `.nonoptional()`,
- * `.prefault()`, a `.default()` whose value holds no object, and unions of
- * such schemas, except a union in which a date sits beside a branch that
+ * `.prefault()`, a `.default()` whose value is itself a leaf the inner schema
+ * holds ({@link statedValueLeaf}: no object, no non-finite number), and
+ * unions of such schemas, except a union in which a date sits beside a branch that
  * holds strings, or beside one the walk cannot rule stored ISO text out of
  * ({@link datesKeyStably}): stored ISO text then reads two ways. A scalar keys as its
  * own text, an array as its JSON text, and a top-level date as its quoted ISO
  * text, which its stored text maps back to.
  *
- * Everything else is unstable, and `tests/property/claim-key-stability.test.ts`
+ * A number under an `.overwrite()` is unstable: the overwrite's output is
+ * unchecked and can be non-finite. Everything else is unstable, and `tests/property/claim-key-stability.test.ts`
  * holds every stable shape to the claim, through real storage on every lane.
  * An object in particular never passes: its key's bytes follow the declared
  * order of its fields, which the persisted schema hash does not record (two

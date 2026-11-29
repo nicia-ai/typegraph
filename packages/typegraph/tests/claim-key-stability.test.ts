@@ -56,6 +56,13 @@ describe("claimKeyIsRepresentationStable", () => {
     ["an array of date-or-string", z.array(z.union([z.date(), z.string()]))],
     ["an array of arrays", z.array(z.array(z.number()))],
     ["an array with a default", z.array(z.string()).default(["a"])],
+    ["a number with a finite default", z.number().default(1)],
+    [
+      "a nullable date with a null default",
+      // eslint-disable-next-line unicorn/no-null -- a JSON null is a value a key holds
+      z.date().nullable().default(null),
+    ],
+    ["a date with a date default", z.date().default(new Date(0))],
   ])("judges %s stable", (_label, schema) => {
     expect(claimKeyIsRepresentationStable(schema)).toBe(true);
   });
@@ -110,6 +117,23 @@ describe("claimKeyIsRepresentationStable", () => {
       z.string().default({ a: "x" } as unknown as string),
     ],
     ["a loose object", z.looseObject({ a: z.string() })],
+    // A default create keys `Infinity`; JSON stores `null`.
+    [
+      "a nullable number with a non-finite default",
+      z.number().nullable().default(Number.POSITIVE_INFINITY),
+    ],
+    ["a number with a NaN default", z.number().default(Number.NaN)],
+    [
+      "an array of numbers with a non-finite default",
+      z.array(z.number()).default([Number.NEGATIVE_INFINITY]),
+    ],
+    // The default is returned unparsed: a create keys the string unquoted,
+    // the stored row reads it back as a date, quoted.
+    [
+      "a date with a string default",
+      z.date().default("2024-01-02T03:04:05.000Z" as unknown as Date),
+    ],
+    ["a number with an overwrite", z.number().overwrite((value) => value / 0)],
     ["a transform", z.string().transform((value) => value.toUpperCase())],
     ["a tuple", z.tuple([z.string(), z.number()])],
     ["an unknown", z.unknown()],

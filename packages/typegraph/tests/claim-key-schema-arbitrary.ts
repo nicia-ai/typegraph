@@ -7,7 +7,8 @@
  * The grammar covers every shape the predicate admits (scalars, dates,
  * literals, enums, `null`, the parsing wrappers, keyless defaults, arrays and
  * unions of them) and the shapes nearest them that it refuses (objects,
- * object defaults with undeclared keys, `.catch()`, pipes, lazies, records,
+ * object defaults with undeclared keys, a non-finite numeric default, a
+ * numeric `.overwrite()`, `.catch()`, pipes, lazies, records,
  * unions of a date and a string), so a predicate that wrongly admits one of
  * the latter is caught by the property rather than by a listed example.
  */
@@ -81,6 +82,21 @@ const LEAVES: readonly GeneratedField[] = [
     "string.default",
     z.string().default("d"),
     fc.option(STRING_INPUT, { nil: undefined }),
+  ),
+  field(
+    "number.default(1)",
+    z.number().default(1),
+    fc.option(NUMBER_INPUT, { nil: undefined }),
+  ),
+  field(
+    "number.default(Infinity)",
+    z.number().default(Number.POSITIVE_INFINITY),
+    fc.option(NUMBER_INPUT, { nil: undefined }),
+  ),
+  field(
+    "number.overwrite(x/0)",
+    z.number().overwrite((value) => value / 0),
+    NUMBER_INPUT,
   ),
   field(
     "date.prefault",
