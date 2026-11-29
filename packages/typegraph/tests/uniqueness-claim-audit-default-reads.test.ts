@@ -1,13 +1,11 @@
 /**
- * The claim audit judges a `.default()` field by reading its value, and Zod
- * returns that value through a getter that runs the default factory: user
- * code. An audit reads each field's default at most once, however many
- * constraints and kinds share the field, and an applying repair judges once
- * for both of the audits it runs.
+ * The claim audit leaves a `.default()` field unaudited without reading its
+ * value. Zod returns that value through a getter that runs the default
+ * factory, user code whose one result says nothing about another's, so the
+ * audit, a dry run and an applying repair never call it.
  *
- * REVERT CHECK: judging each constraint's fields afresh (one judge per call
- * of `claimKeyIsRepresentationStable`, or one judgement per plan) runs the
- * factory several times per audit and fails the counts below.
+ * REVERT CHECK: judging a `.default()` by the value its getter returns runs
+ * the factory once per audit and fails the counts below.
  */
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -57,7 +55,7 @@ function buildCountedGraph() {
 }
 
 describe("uniqueness claim audit default reads", () => {
-  it("runs a default factory at most once per audit, and once per applying repair", async () => {
+  it("runs no default factory, and leaves the field's constraints unaudited", async () => {
     const { graph, reads } = buildCountedGraph();
     const store = createStore(graph, createTestBackend());
     // Every row states the field, so no write reads the default.
@@ -69,6 +67,7 @@ describe("uniqueness claim audit default reads", () => {
       await run();
       return reads.count;
     };
+    const report = await store.auditConstraintFences();
     expect({
       verify: await counted(() => store.verifyConstraintFences()),
       audit: await counted(() => store.auditConstraintFences()),
@@ -76,6 +75,18 @@ describe("uniqueness claim audit default reads", () => {
       apply: await counted(() =>
         store.repairUniquenessClaims({ dryRun: false }),
       ),
-    }).toEqual({ verify: 1, audit: 1, dryRun: 1, apply: 1 });
+      unaudited: report.unaudited,
+    }).toEqual({
+      verify: 0,
+      audit: 0,
+      dryRun: 0,
+      apply: 0,
+      unaudited: [
+        { kind: "Left", constraintName: "Left_tag" },
+        { kind: "Left", constraintName: "Left_tag_other" },
+        { kind: "Right", constraintName: "Right_tag" },
+        { kind: "Right", constraintName: "Right_tag_other" },
+      ],
+    });
   });
 });

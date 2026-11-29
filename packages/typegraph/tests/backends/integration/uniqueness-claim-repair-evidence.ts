@@ -30,14 +30,20 @@ import {
   type NodeId,
   subClassOf,
 } from "../../../src";
-import { claimKeyIsRepresentationStable } from "../../../src/constraints/claim-key";
+import {
+  claimKeysAreRepresentationStable,
+  createClaimKeyStabilityJudge,
+} from "../../../src/constraints/claim-key";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import { createAdapterStore } from "../../../src/store/store";
 import { compareStrings } from "../../../src/utils/compare";
 import { requireDefined } from "../../../src/utils/presence";
-import { GENERATED_FIELD_VALUE } from "../../claim-key-schema-arbitrary";
+import {
+  GENERATED_FIELD_VALUE,
+  GENERATED_KIND,
+} from "../../claim-key-schema-arbitrary";
 import { propertyRuns } from "../../property/run-budget";
 import { type IntegrationTestContext } from "./test-context";
 
@@ -259,6 +265,86 @@ function buildGatedGraph(id: string) {
   });
 }
 
+/**
+ * What the `where` field's default factory returns: a test sets it to
+ * `Infinity` for a create and to `0` before the repair, as a factory reading
+ * a clock or a counter can.
+ */
+const gateFactoryResult = { value: Number.POSITIVE_INFINITY };
+
+/**
+ * A partial constraint whose `where` field's default is a factory: whatever
+ * one call returns says nothing about what the call a create made returned.
+ * The `z.date()` beside it makes the kind unconvertible to JSON Schema, so
+ * its persisted placeholder, and its schema hash, do not record the default:
+ * one declaration, whatever the factory returns.
+ */
+const UceGateFactory = defineNode("UceGateFactory", {
+  schema: z.object({
+    code: z.string(),
+    gate: z
+      .number()
+      .nullable()
+      .default(() => gateFactoryResult.value),
+    seen: z.date().optional(),
+  }),
+});
+
+/**
+ * A partial constraint over plain fields whose kind schema rewrites them: an
+ * `.overwrite()` on the enclosing object turns a zero gate into `Infinity`,
+ * which a create reads as set and JSON stores as `null`.
+ */
+const UceGateRewritten = defineNode("UceGateRewritten", {
+  schema: z
+    .object({ code: z.string(), gate: z.number().nullable() })
+    .overwrite((props) =>
+      props.gate === 0 ? { ...props, gate: Number.POSITIVE_INFINITY } : props,
+    ),
+});
+
+function buildGateFactoryGraph(id: string) {
+  return defineGraph({
+    id,
+    nodes: {
+      UceGateFactory: {
+        type: UceGateFactory,
+        unique: [
+          {
+            name: "UceGateFactory_code",
+            fields: ["code"],
+            scope: "kind",
+            collation: "binary",
+            where: (props) => requireDefined(props["gate"]).isNull(),
+          },
+        ],
+      },
+    },
+    edges: {},
+  });
+}
+
+function buildGateRewrittenGraph(id: string) {
+  return defineGraph({
+    id,
+    nodes: {
+      UceGateRewritten: {
+        type: UceGateRewritten,
+        unique: [
+          {
+            name: "UceGateRewritten_code",
+            fields: ["code"],
+            scope: "kind",
+            collation: "binary",
+            where: (props) => requireDefined(props["gate"]).isNull(),
+          },
+        ],
+      },
+    },
+    edges: {},
+  });
+}
+
 const UcfRoot = defineNode("UcfRoot", { schema: z.object({ at: z.date() }) });
 const UcfLeft = defineNode("UcfLeft", { schema: z.object({ at: z.date() }) });
 const UcfRight = defineNode("UcfRight", { schema: z.object({ at: z.date() }) });
@@ -421,15 +507,27 @@ async function writeOldFormClaim(
 }
 
 /**
- * A generated unique field the stability predicate judges, with one input a
- * create of it accepts, and the collation its constraint declares.
+ * A generated unique field the stability predicate judges, in a generated
+ * kind object it judges, with one input a create of it accepts, and the
+ * collation its constraint declares.
  */
 const JUDGED_FIELD_VALUE = fc
-  .tuple(GENERATED_FIELD_VALUE, fc.constantFrom("binary", "caseInsensitive"))
+  .tuple(
+    GENERATED_FIELD_VALUE,
+    GENERATED_KIND,
+    fc.constantFrom("binary", "caseInsensitive"),
+  )
+  .map(([fieldValue, kind, collation]) => ({
+    ...fieldValue,
+    schema: kind.enclose(z.object({ f: fieldValue.field.schema })),
+    label: `${kind.label}{f:${fieldValue.field.label}}`,
+    collation,
+  }))
   .filter(
-    ([{ field, input }]) =>
-      claimKeyIsRepresentationStable(field.schema) &&
-      z.object({ f: field.schema }).safeParse({ f: input }).success,
+    ({ schema, input }) =>
+      claimKeysAreRepresentationStable(createClaimKeyStabilityJudge(), schema, [
+        "f",
+      ]) && schema.safeParse({ f: input }).success,
   );
 
 let propertyGraphCounter = 0;
@@ -443,11 +541,9 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       await fc.assert(
         fc.asyncProperty(
           JUDGED_FIELD_VALUE,
-          async ([{ field, input }, collation]) => {
+          async ({ schema, label, input, collation }) => {
             propertyGraphCounter += 1;
-            const kind = defineNode("UceJudged", {
-              schema: z.object({ f: field.schema }),
-            });
+            const kind = defineNode("UceJudged", { schema });
             const store = await context.createStore(
               defineGraph({
                 id: `uniqueness_claim_evidence_property_${propertyGraphCounter}`,
@@ -479,7 +575,7 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
             });
             const fenced = before.some((row) => !row.released);
             expect({
-              schema: field.label,
+              schema: label,
               report: await store.verifyConstraintFences(),
               dryRun: [dryRun.repaired, dryRun.blocked, dryRun.unaudited],
               applied: [applied.repaired, applied.blocked],
@@ -495,7 +591,7 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
                   )
                 : "unfenced",
             }).toEqual({
-              schema: field.label,
+              schema: label,
               report: [],
               dryRun: [[], [], []],
               applied: [[], []],
@@ -1294,6 +1390,88 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       }).toEqual({
         repaired: [],
         unaudited: [{ kind: "UceGated", constraintName: "UceGated_code" }],
+        claims: before,
+        create: "written",
+      });
+    });
+
+    it("does not judge a partial constraint whose where field's default is a factory", async () => {
+      const store = await context.createStore(
+        buildGateFactoryGraph(nextGraphId()),
+      );
+      // The factory's gate is not null at the create, so no claim is owed.
+      gateFactoryResult.value = Number.POSITIVE_INFINITY;
+      await store.nodes.UceGateFactory.create({ code: "x" }, { id: "a" });
+      // A later call of the factory returns a finite number.
+      gateFactoryResult.value = 0;
+      const before = await claimRows(
+        store.backend,
+        store.graphId,
+        "UceGateFactory_code",
+      );
+
+      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      expect({
+        repaired: repair.repaired,
+        unaudited: repair.unaudited,
+        claims: await claimRows(
+          store.backend,
+          store.graphId,
+          "UceGateFactory_code",
+        ),
+        // Admitted on the same database without a repair.
+        create: await outcome(() =>
+          // eslint-disable-next-line unicorn/no-null -- the gate the where clause admits
+          store.nodes.UceGateFactory.create({ code: "x", gate: null }),
+        ),
+      }).toEqual({
+        repaired: [],
+        unaudited: [
+          { kind: "UceGateFactory", constraintName: "UceGateFactory_code" },
+        ],
+        claims: before,
+        create: "written",
+      });
+    });
+
+    it("does not judge a constraint of a kind whose object schema rewrites its values", async () => {
+      const store = await context.createStore(
+        buildGateRewrittenGraph(nextGraphId()),
+      );
+      // The overwrite turns the gate into `Infinity`: set at the create, so
+      // no claim is owed, and `null` in storage.
+      await store.nodes.UceGateRewritten.create(
+        { code: "x", gate: 0 },
+        { id: "a" },
+      );
+      const before = await claimRows(
+        store.backend,
+        store.graphId,
+        "UceGateRewritten_code",
+      );
+
+      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      expect({
+        repaired: repair.repaired,
+        unaudited: repair.unaudited,
+        claims: await claimRows(
+          store.backend,
+          store.graphId,
+          "UceGateRewritten_code",
+        ),
+        // Admitted on the same database without a repair.
+        create: await outcome(() =>
+          // eslint-disable-next-line unicorn/no-null -- the gate the where clause admits
+          store.nodes.UceGateRewritten.create({ code: "x", gate: null }),
+        ),
+      }).toEqual({
+        repaired: [],
+        unaudited: [
+          {
+            kind: "UceGateRewritten",
+            constraintName: "UceGateRewritten_code",
+          },
+        ],
         claims: before,
         create: "written",
       });

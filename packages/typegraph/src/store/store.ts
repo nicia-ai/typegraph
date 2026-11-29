@@ -7388,8 +7388,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * active schema's declarations (`active`), by this Store's own on a graph
    * with no persisted schema (`unpersisted`), or not at all (`mismatch`), and
    * `unaudited` every unique constraint whose claim keys were not judged
-   * (a field that can key one value two ways, or a backend that declares no
-   * `tableNames`). An empty `violations` list certifies only what was
+   * (a field that can key one value two ways, a kind whose object schema
+   * carries a check that can rewrite its values, or a backend that declares
+   * no `tableNames`). An empty `violations` list certifies only what was
    * judged.
    */
   async auditConstraintFences(): Promise<ConstraintFenceReport> {

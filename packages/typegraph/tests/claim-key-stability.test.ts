@@ -4,12 +4,16 @@
  * back from storage. The uniqueness claim audit judges a constraint only when
  * every field passes, so a false "stable" makes the audit call a valid claim
  * stale. The judgement is an allowlist: a shape it does not name is unstable,
- * and a schema it cannot walk must still terminate.
+ * and a schema it cannot walk must still terminate. `kindSchemaCanRewriteValues`
+ * says which kind schemas make every constraint of the kind unaudited.
  */
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { claimKeyIsRepresentationStable } from "../src/constraints/claim-key";
+import {
+  claimKeyIsRepresentationStable,
+  kindSchemaCanRewriteValues,
+} from "../src/constraints/claim-key";
 
 type TreeNode = Readonly<{ label: string; children: readonly TreeNode[] }>;
 
@@ -50,19 +54,14 @@ describe("claimKeyIsRepresentationStable", () => {
       "a date beside a union of number and boolean",
       z.union([z.date(), z.union([z.number(), z.boolean()])]),
     ],
-    ["a string with a default", z.string().default("x")],
     ["a date with a prefault", z.date().prefault(new Date(0))],
     ["an array of dates", z.array(z.date())],
     ["an array of date-or-string", z.array(z.union([z.date(), z.string()]))],
     ["an array of arrays", z.array(z.array(z.number()))],
-    ["an array with a default", z.array(z.string()).default(["a"])],
-    ["a number with a finite default", z.number().default(1)],
     [
-      "a nullable date with a null default",
-      // eslint-disable-next-line unicorn/no-null -- a JSON null is a value a key holds
-      z.date().nullable().default(null),
+      "a number with a prefault factory",
+      z.number().prefault(() => Number.POSITIVE_INFINITY),
     ],
-    ["a date with a date default", z.date().default(new Date(0))],
   ])("judges %s stable", (_label, schema) => {
     expect(claimKeyIsRepresentationStable(schema)).toBe(true);
   });
@@ -147,11 +146,81 @@ describe("claimKeyIsRepresentationStable", () => {
         throw new Error("no request context");
       }),
     ],
+    // A stated default and a factory are indistinguishable without calling
+    // the factory, so no default is judged stable.
+    ["a string with a default", z.string().default("x")],
+    ["an array with a default", z.array(z.string()).default(["a"])],
+    ["a number with a finite default", z.number().default(1)],
+    [
+      "a nullable date with a null default",
+      // eslint-disable-next-line unicorn/no-null -- a JSON null is a value a key holds
+      z.date().nullable().default(null),
+    ],
+    ["a date with a date default", z.date().default(new Date(0))],
+    ["a string with a default factory", z.string().default(() => "x")],
+    ["an array of defaults", z.array(z.string().default("x"))],
+    [
+      "a date or a defaulted number",
+      z.union([z.date(), z.number().default(1)]),
+    ],
     ["a transform", z.string().transform((value) => value.toUpperCase())],
     ["a tuple", z.tuple([z.string(), z.number()])],
     ["an unknown", z.unknown()],
     ["a getter-recursive object", Tree],
   ])("judges %s unstable", (_label, schema) => {
     expect(claimKeyIsRepresentationStable(schema)).toBe(false);
+  });
+});
+
+describe("kindSchemaCanRewriteValues", () => {
+  const props = z.object({ gate: z.number().nullable() });
+  const rewritten = { gate: Number.POSITIVE_INFINITY };
+
+  it.each([
+    ["an object", props],
+    ["a described object", props.describe("props")],
+    ["an object with metadata", props.meta({ title: "props" })],
+    ["a strict object", props.strict()],
+    ["a loose object", props.loose()],
+    ["an object with a catchall", props.catchall(z.string())],
+    ["an extended object", props.extend({ code: z.string() })],
+  ])("judges %s not to rewrite its values", (_label, schema) => {
+    expect(kindSchemaCanRewriteValues(schema)).toBe(false);
+  });
+
+  it.each([
+    ["an overwrite", props.overwrite(() => rewritten)],
+    [
+      "a refinement that mutates its argument",
+      props.refine((value) => {
+        value.gate = rewritten.gate;
+        return true;
+      }),
+    ],
+    [
+      "a super-refinement that replaces the value",
+      props.superRefine((_value, ctx) => {
+        ctx.value = rewritten;
+      }),
+    ],
+    [
+      "a check that replaces the value",
+      props.check((ctx) => {
+        ctx.value = rewritten;
+      }),
+    ],
+  ])(
+    "judges %s to rewrite its values, as its parse shows",
+    (_label, schema) => {
+      expect({
+        rewrites: kindSchemaCanRewriteValues(schema),
+        parsed: schema.parse({ gate: 0 }),
+      }).toEqual({ rewrites: true, parsed: rewritten });
+    },
+  );
+
+  it("judges a refinement that leaves its values alone to rewrite them too", () => {
+    // Which values a callback touches is code, not structure.
+    expect(kindSchemaCanRewriteValues(props.refine(() => true))).toBe(true);
   });
 });

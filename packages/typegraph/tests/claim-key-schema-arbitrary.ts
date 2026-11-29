@@ -1,16 +1,20 @@
 /**
  * Generated unique-field schemas, each with an arbitrary of the inputs a
- * create of it accepts, for the properties that hold
- * `claimKeyIsRepresentationStable` to its claim: a field it calls stable keys
- * a created value and that value's stored row identically.
+ * create of it accepts, and generated kind schemas enclosing them, for the
+ * properties that hold `claimKeysAreRepresentationStable` to its claim: a
+ * field it calls stable, in a kind it calls stable, keys a created value and
+ * that value's stored row identically.
  *
  * The grammar covers every shape the predicate admits (scalars, dates,
- * literals, enums, `null`, the parsing wrappers, keyless defaults, arrays and
- * unions of them) and the shapes nearest them that it refuses (objects,
- * object defaults with undeclared keys, a non-finite numeric default, a
- * numeric `.overwrite()`, `.catch()`, pipes, lazies, records,
- * unions of a date and a string), so a predicate that wrongly admits one of
- * the latter is caught by the property rather than by a listed example.
+ * literals, enums, `null`, the parsing wrappers, arrays and unions of them,
+ * in a kind object carrying no check) and the shapes nearest them that it
+ * refuses (objects, stated defaults, a nullable number's default factory
+ * whose result changes between calls, object defaults with undeclared keys,
+ * a non-finite numeric default, a numeric `.overwrite()`, `.catch()`, pipes,
+ * lazies, records, unions of a date and a string, and a kind object whose
+ * `.overwrite()`, `.refine()`, `.superRefine()` or `.check()` turns a number
+ * into `Infinity`), so a predicate that wrongly admits one of the latter is
+ * caught by the property rather than by a listed example.
  */
 import fc from "fast-check";
 import { z } from "zod";
@@ -63,6 +67,17 @@ const NUMBER_INPUT = fc.oneof(
   fc.constantFrom(0, -0, 1e21, 5e-324, Number.MAX_SAFE_INTEGER + 2),
 );
 
+/**
+ * A default factory whose result alternates between `Infinity` and `0`, as
+ * one reading a clock or a counter can change between calls: whichever call
+ * a create makes, a later one answers differently.
+ */
+const alternatingDefault = { calls: 0 };
+function alternatingInfinityOrZero(): number {
+  alternatingDefault.calls += 1;
+  return alternatingDefault.calls % 2 === 1 ? Number.POSITIVE_INFINITY : 0;
+}
+
 const LEAVES: readonly GeneratedField[] = [
   field("string", z.string(), STRING_INPUT),
   field("string.trim", z.string().trim(), STRING_INPUT),
@@ -92,6 +107,14 @@ const LEAVES: readonly GeneratedField[] = [
     "number.default(Infinity)",
     z.number().default(Number.POSITIVE_INFINITY),
     fc.option(NUMBER_INPUT, { nil: undefined }),
+  ),
+  field(
+    "number.nullable.default(() => Infinity | 0)",
+    z
+      .number()
+      .nullable()
+      .default(() => alternatingInfinityOrZero()),
+    fc.constant(undefined),
   ),
   field(
     "number.overwrite(x/0)",
@@ -215,6 +238,69 @@ export type GeneratedFieldValue = Readonly<{
   field: GeneratedField;
   input: unknown;
 }>;
+
+/** The kind schema a generated field `f` is declared in. */
+export type GeneratedKindProps = z.ZodObject<{ f: z.ZodType }>;
+
+/** How a generated kind encloses its field. */
+export type GeneratedKind = Readonly<{
+  /** A readable rendering of the enclosing object, for a counterexample. */
+  label: string;
+  enclose: (props: GeneratedKindProps) => GeneratedKindProps;
+}>;
+
+function kind(
+  label: string,
+  enclose: (props: GeneratedKindProps) => GeneratedKindProps,
+): GeneratedKind {
+  const generated: GeneratedKind &
+    Readonly<{ [fc.toStringMethod]: () => string }> = {
+    label,
+    enclose,
+    [fc.toStringMethod]: () => label,
+  };
+  return generated;
+}
+
+/** `value` with a number replaced by `Infinity`, which JSON stores as `null`. */
+function infiniteIfNumber(value: unknown): unknown {
+  return typeof value === "number" ? Number.POSITIVE_INFINITY : value;
+}
+
+/**
+ * The kind objects a field is declared in: plain ones, and ones whose
+ * object-level check rewrites a numeric field, each way Zod lets a check do
+ * so.
+ */
+const KINDS: readonly GeneratedKind[] = [
+  kind("object", (props) => props),
+  kind("object.describe", (props) => props.describe("generated kind")),
+  kind("object.overwrite(f number→Infinity)", (props) =>
+    props.overwrite((value) => ({ ...value, f: infiniteIfNumber(value.f) })),
+  ),
+  kind("object.refine(mutates f number→Infinity)", (props) =>
+    props.refine((value) => {
+      value.f = infiniteIfNumber(value.f);
+      return true;
+    }),
+  ),
+  kind("object.superRefine(ctx.value f number→Infinity)", (props) =>
+    props.superRefine((value, ctx) => {
+      ctx.value = { ...value, f: infiniteIfNumber(value.f) };
+    }),
+  ),
+  kind("object.check(ctx.value f number→Infinity)", (props) =>
+    props.check((ctx) => {
+      ctx.value = { ...ctx.value, f: infiniteIfNumber(ctx.value.f) };
+    }),
+  ),
+];
+
+/** A kind object enclosing a generated field, plain more often than not. */
+export const GENERATED_KIND: fc.Arbitrary<GeneratedKind> = fc.oneof(
+  { weight: 4, arbitrary: fc.constantFrom(...KINDS.slice(0, 2)) },
+  { weight: 3, arbitrary: fc.constantFrom(...KINDS.slice(2)) },
+);
 
 /** A field and one input; the input may still fail the schema's parse. */
 export const GENERATED_FIELD_VALUE: fc.Arbitrary<GeneratedFieldValue> =

@@ -71,11 +71,11 @@ import {
   storedRowLegacyConstraintKey,
 } from "../../constraints";
 import {
+  claimKeysAreRepresentationStable,
   type ClaimKeyStabilityJudge,
   createClaimKeyStabilityJudge,
 } from "../../constraints/claim-key";
 import { type GraphDef } from "../../core/define-graph";
-import { objectSchemaShape } from "../../core/kind-schema";
 import { type UniqueConstraint } from "../../core/types";
 import {
   createSqlSchema,
@@ -239,9 +239,10 @@ export type PlannedUniquenessClaimFinding = Readonly<{
 }>;
 
 /**
- * A unique constraint whose keys the audit does not judge: one of its fields
- * can key a value two ways ({@link claimKeyIsRepresentationStable}), or the
- * backend keeps its claims in a layout the audit cannot read.
+ * A unique constraint whose keys the audit does not judge: one of its fields,
+ * or the field its `where` clause tests, can key a value two ways, or its
+ * kind's object schema can rewrite them ({@link claimKeysAreRepresentationStable}),
+ * or the backend keeps its claims in a layout the audit cannot read.
  */
 export type UnauditedUniqueConstraint = Readonly<{
   kind: string;
@@ -475,11 +476,11 @@ function valueDuplicates(
 /**
  * The constraints of a kind whose keys the audit can judge: those whose every
  * field, and the field their `where` clause tests, keys each value one way
- * whichever rendering reaches the key owner
- * (`claimKeyIsRepresentationStable`, through the audit's one judge).
- * Elsewhere a create's claim and the
- * key the stored row derives legitimately differ, so comparing them would
- * call a valid claim stale.
+ * whichever rendering reaches the key owner, on a kind whose object schema
+ * cannot rewrite them (`claimKeysAreRepresentationStable`, through the
+ * audit's one judge). Elsewhere a create's claim and the key the stored row
+ * derives legitimately differ, so comparing them would call a valid claim
+ * stale, or take one no create owed.
  */
 function judgedConstraints(
   isStable: ClaimKeyStabilityJudge,
@@ -489,7 +490,6 @@ function judgedConstraints(
   judged: readonly UniqueConstraint[];
   unjudged: readonly UniqueConstraint[];
 }> {
-  const shape = objectSchemaShape(schema) ?? {};
   // The `where` field decides whether a claim is owed at all, from the same
   // two renderings: a non-finite default reads non-null at a create and
   // `null` from storage, so it must be judged like a key field.
@@ -503,11 +503,11 @@ function judgedConstraints(
       : [...constraint.fields, whereField];
   };
   const stable = (constraint: UniqueConstraint): boolean =>
-    judgedFields(constraint).every((field) => {
-      const fieldSchema =
-        Object.hasOwn(shape, field) ? shape[field] : undefined;
-      return fieldSchema !== undefined && isStable(fieldSchema);
-    });
+    claimKeysAreRepresentationStable(
+      isStable,
+      schema,
+      judgedFields(constraint),
+    );
   return {
     judged: constraints.filter((constraint) => stable(constraint)),
     unjudged: constraints.filter((constraint) => !stable(constraint)),
@@ -729,8 +729,7 @@ function lookupAxesReaching(
 
 /**
  * Which unique constraints the audit judges, kind by kind, and which it
- * leaves unaudited. Judging a `.default()` reads its value, which runs a
- * default factory: one judgement reads each default at most once, and an
+ * leaves unaudited. One judgement judges each schema node once, and an
  * applying repair judges once for both of its audits.
  */
 export type UniqueConstraintJudgement = Readonly<{

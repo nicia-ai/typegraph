@@ -284,7 +284,7 @@ export async function applyUniquenessClaimRepair(
   if (activeVersion !== plannedVersion) {
     throw declarationMismatchError(ctx.graphId, activeVersion);
   }
-  // Judged once: judging reads each `.default()`, which runs its factory.
+  // Judged once, for both plans.
   const judgement = judgeUniqueConstraints(ctx);
   const first = await planUniquenessClaimRepair(ctx, judgement);
   await lockOwners(ctx.backend, ctx.graphId, first.lockOwners);

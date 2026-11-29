@@ -360,17 +360,13 @@ export function claimKeyValue(schema: z.ZodType, value: unknown): unknown {
  */
 type KeyLeaf = "string" | "number" | "boolean" | "date" | "array" | "valueless";
 
-type StabilityDef = WalkedSchemaDef &
-  Readonly<{
-    innerType?: z.ZodType;
-    defaultValue?: unknown;
-  }>;
+type StabilityDef = WalkedSchemaDef & Readonly<{ innerType?: z.ZodType }>;
 
 /**
  * The wrappers whose output is their inner schema's output: `.prefault()`
  * parses its default through the inner schema, so it holds nothing the inner
- * schema does not. `.default()` and `.catch()` are not among them: each
- * returns its stated value unparsed.
+ * schema does not, whatever a prefault factory returns. `.default()` and
+ * `.catch()` are not among them: each returns its value unparsed.
  */
 const PARSING_WRAPPER_TYPES: ReadonlySet<string> = new Set([
   "optional",
@@ -381,8 +377,8 @@ const PARSING_WRAPPER_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * THE leaf a value a schema states outright (a literal's or enum's member, a
- * `.default()` value) is held as, or `undefined` when it is held otherwise
+ * THE leaf a value a schema states outright (a literal's or enum's member) is
+ * held as, or `undefined` when it is held otherwise
  * than it keys: a non-finite number (keyed as `Infinity` / `NaN`, stored by
  * JSON as `null`), an object at any depth (returned unparsed, its undeclared
  * keys in an order `jsonb` need not keep), a bigint, a symbol or a function.
@@ -409,25 +405,11 @@ function statedValueLeaf(value: unknown): KeyLeaf | undefined {
 type LeavesMemo = Map<z.ZodType, readonly KeyLeaf[] | undefined>;
 
 /**
- * The leaf of a `.default()` value. Zod returns it through a getter that
- * calls a default factory, so reading it runs the factory: a factory that
- * throws is judged unstable, and a factory is judged by the one value it
- * returns here. A judge reads it once ({@link createClaimKeyStabilityJudge}).
- */
-function statedDefaultLeaf(def: StabilityDef): KeyLeaf | undefined {
-  try {
-    return statedValueLeaf(def.defaultValue);
-  } catch {
-    return undefined;
-  }
-}
-
-/**
  * The leaves a schema's every output is one of, or `undefined` when it can
  * hold anything else. This is an ALLOWLIST: a schema type it does not name
  * (an object, a record, a tuple, an intersection, a map or set, a pipe, a
- * transform, a lazy schema, a `.catch()`, a bigint, `z.any()`, a custom
- * schema, …) answers `undefined`, so a type a later Zod release adds is
+ * transform, a lazy schema, a `.default()`, a `.catch()`, a bigint,
+ * `z.any()`, a custom schema, …) answers `undefined`, so a type a later Zod release adds is
  * unstable until someone proves otherwise.
  */
 function keyLeaves(
@@ -447,29 +429,26 @@ function walkKeyLeaves(
 ): readonly KeyLeaf[] | undefined {
   const def = schema.def as StabilityDef;
   const schemaType: string = schema.type;
-  // The key walk peels a wrapper off without reading its checks, so an
-  // `.overwrite()` on the wrapper itself (`z.number().optional().overwrite()`)
-  // is output no leaf states: it can return a non-finite number.
-  const isWrapper =
-    PARSING_WRAPPER_TYPES.has(schemaType) || schemaType === "default";
-  if (isWrapper && hasOverwriteCheck(schema)) return undefined;
   if (PARSING_WRAPPER_TYPES.has(schemaType)) {
+    // The key walk peels a wrapper off without reading its checks, so an
+    // `.overwrite()` on the wrapper itself
+    // (`z.number().optional().overwrite()`) is output no leaf states: it can
+    // return a non-finite number.
+    if (hasOverwriteCheck(schema)) return undefined;
     return def.innerType === undefined ?
         undefined
       : keyLeaves(def.innerType, memo);
   }
   switch (schemaType) {
+    // A `.default()` is not judged, and its value is never read. Zod holds a
+    // stated value and a factory behind one getter that calls the factory, so
+    // nothing short of calling it tells the two apart, and one call proves
+    // nothing about another: a nullable number's factory can return
+    // `Infinity` (keyed as such, stored as `null`) at a create and `0` when
+    // an audit asks. The default is returned unparsed, so the inner schema
+    // bounds nothing either. `.prefault()` parses its value and is judged.
     case "default": {
-      // The default is returned unparsed: it must itself be a leaf the inner
-      // schema holds, or a default create keys what no parse would. No value
-      // keys as no value in either rendering, whatever the inner schema.
-      if (def.innerType === undefined) return undefined;
-      const inner = keyLeaves(def.innerType, memo);
-      const stated = statedDefaultLeaf(def);
-      const held =
-        stated === "valueless" ||
-        (stated !== undefined && inner?.includes(stated) === true);
-      return held ? inner : undefined;
+      return undefined;
     }
     // An `.overwrite()` check (`.trim()`, `.toLowerCase()`) returns a value of
     // the same scalar type, and a string or boolean keys as its own text. A
@@ -579,7 +558,7 @@ function excludesIsoText(schema: z.ZodType): boolean {
 function datesKeyStably(schema: z.ZodType, memo: LeavesMemo): boolean {
   const def = schema.def as StabilityDef;
   const schemaType: string = schema.type;
-  if (PARSING_WRAPPER_TYPES.has(schemaType) || schemaType === "default") {
+  if (PARSING_WRAPPER_TYPES.has(schemaType)) {
     return def.innerType === undefined || datesKeyStably(def.innerType, memo);
   }
   if (schemaType !== "union") return true;
@@ -600,27 +579,28 @@ function datesKeyStably(schema: z.ZodType, memo: LeavesMemo): boolean {
  * a string, a finite number, a boolean, a date, `null` / `undefined`, or an
  * array of such values (nested arrays included) passes, reached through
  * `.optional()`, `.nullable()`, `.readonly()`, `.nonoptional()`,
- * `.prefault()`, a `.default()` whose value is itself a leaf the inner schema
- * holds ({@link statedValueLeaf}: no object, no non-finite number), and
- * unions of such schemas, except a union in which a date sits beside a branch that
+ * `.prefault()`, and unions of such schemas, except a union in which a date sits beside a branch that
  * holds strings, or beside one the walk cannot rule stored ISO text out of
  * ({@link datesKeyStably}): stored ISO text then reads two ways. A scalar keys as its
  * own text, an array as its JSON text, and a top-level date as its quoted ISO
  * text, which its stored text maps back to.
  *
  * A number under an `.overwrite()` is unstable: the overwrite's output is
- * unchecked and can be non-finite. Everything else is unstable, and `tests/property/claim-key-stability.test.ts`
- * holds every stable shape to the claim, through real storage on every lane.
- * An object in particular never passes: its key's bytes follow the declared
- * order of its fields, which the persisted schema hash does not record (two
- * Stores declaring one object in two orders share a hash and key it two
- * ways), and an object default is returned unparsed, carrying undeclared keys
- * in an order `jsonb` does not keep.
+ * unchecked and can be non-finite. A `.default()` at any depth is unstable,
+ * stated value and factory alike, and its value is never read: Zod cannot
+ * tell the two apart without calling the factory, and one call does not
+ * bound another (see {@link walkKeyLeaves}). Everything else is unstable,
+ * and `tests/property/claim-key-stability.test.ts` holds every stable shape
+ * to the claim, through real storage on every lane. An object in particular
+ * never passes: its key's bytes follow the declared order of its fields,
+ * which the persisted schema hash does not record (two Stores declaring one
+ * object in two orders share a hash and key it two ways).
  *
  * A caller that derives a holder's key from its stored row and compares it
  * with the key a create claimed may only judge a constraint whose fields all
- * pass: elsewhere a create's claim and the stored row's key legitimately
- * differ.
+ * pass, of a kind whose object schema cannot rewrite them
+ * ({@link claimKeysAreRepresentationStable}): elsewhere a create's claim and
+ * the stored row's key legitimately differ.
  */
 export function claimKeyIsRepresentationStable(schema: z.ZodType): boolean {
   return createClaimKeyStabilityJudge()(schema);
@@ -631,9 +611,9 @@ export type ClaimKeyStabilityJudge = (schema: z.ZodType) => boolean;
 
 /**
  * A {@link claimKeyIsRepresentationStable} that judges each schema node once
- * for its lifetime, however many fields, constraints or kinds share it. A
- * `.default()` is judged by reading its value, which runs a default factory
- * (user code): one judge per audit reads each default at most once.
+ * for its lifetime, however many fields, constraints or kinds share it. It
+ * runs no user code: it reads no default, and calls no factory, refinement,
+ * transform or lazy getter it does not already resolve for the key walk.
  */
 export function createClaimKeyStabilityJudge(): ClaimKeyStabilityJudge {
   const memo: LeavesMemo = new Map();
@@ -643,4 +623,49 @@ export function createClaimKeyStabilityJudge(): ClaimKeyStabilityJudge {
     if (!leaves.includes("date")) return true;
     return !leaves.includes("string") && datesKeyStably(schema, memo);
   };
+}
+
+/**
+ * Whether a kind's object schema carries a check that can rewrite the values
+ * a parse returns. Its fields' schemas then do not state what a create
+ * stores: an object-level `.overwrite()` replaces the parsed object, and a
+ * custom check is handed it and can mutate it in place (`.refine()`) or
+ * replace it (`.superRefine()` and `.check()` through their context's
+ * `value`), so a nullable number can become `Infinity`, which a create reads
+ * as set and JSON stores as `null`.
+ *
+ * An ALLOWLIST: only an object carrying no check at all is proven not to
+ * rewrite. Zod records every check above as `"overwrite"` or `"custom"`, and
+ * a check type a later release adds rewrites until someone proves otherwise.
+ * No refinement is proven harmless, a no-op `.refine(() => true)` included:
+ * which values its callback touches is code, not structure. `.describe()`,
+ * `.meta()`, `.strict()`, `.strip()`, `.loose()` and `.catchall()`
+ * add no check. A `.transform()`, `.pipe()` or `z.preprocess()` on the object
+ * is a pipe, which `defineNode` refuses (`assertKindSchemaIsObject`).
+ */
+export function kindSchemaCanRewriteValues(schema: z.ZodType): boolean {
+  const checks = (schema.def as Readonly<{ checks?: readonly unknown[] }>)
+    .checks;
+  return (checks ?? []).length > 0;
+}
+
+/**
+ * THE judgement of whether a kind's claim keys over `fields` are the keys its
+ * stored rows derive: the kind's object schema cannot rewrite its values
+ * ({@link kindSchemaCanRewriteValues}), and every field is declared by it and
+ * keys every value one way ({@link claimKeyIsRepresentationStable}, through
+ * `isStable`).
+ */
+export function claimKeysAreRepresentationStable(
+  isStable: ClaimKeyStabilityJudge,
+  kindSchema: z.ZodType,
+  fields: readonly string[],
+): boolean {
+  if (kindSchemaCanRewriteValues(kindSchema)) return false;
+  const shape = objectSchemaShape(kindSchema);
+  if (shape === undefined) return false;
+  return fields.every((field) => {
+    const fieldSchema = Object.hasOwn(shape, field) ? shape[field] : undefined;
+    return fieldSchema !== undefined && isStable(fieldSchema);
+  });
 }
