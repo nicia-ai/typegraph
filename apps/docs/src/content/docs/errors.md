@@ -2403,23 +2403,6 @@ storage, run `createStoreWithSchema()` or `createAdapterStoreWithSchema()` once
 under a DDL-capable role, or apply the published external base-schema migration.
 A newer marker requires a TypeGraph release that supports that version.
 
-### `StoreFromAnotherCopyError`
-
-Raised when a function from one copy of TypeGraph receives a Store another copy
-of the same release built, loaded in the same process (its ES module and
-CommonJS builds, or two installed copies of one version), and the function
-rests on state private to the copy that built the Store. It is exported from
-`@nicia-ai/typegraph/errors`, and its code is `STORE_FROM_ANOTHER_COPY`.
-`details.state` is `"store-from-another-copy"`, and `details.operation` names
-the function that refused.
-
-Two copies share plain Store operations. Interchange (`importGraph`,
-`importGraphStream`, `exportGraph`, `exportGraphStream`, `trustedImportGraph`,
-`trustedImportGraphStream`) throws this error, and `operateStore` returns it as
-its result's error, before any statement. Load one copy of the package, or call
-these functions from the copy that built the Store. See
-[Troubleshooting](/troubleshooting) for what the two copies share.
-
 ## Query Errors
 
 ### `UnsupportedPredicateError`
@@ -2940,7 +2923,6 @@ try {
 | `RESTRICTED_DELETE` | `RestrictedDeleteError` | constraint | Delete blocked by existing edges |
 | `COMPOSITION_CYCLE_DETECTED` | `CompositionCycleError` | constraint | An instance-level composition cycle survives from rows that bypassed the write-time acyclicity fence |
 | `CONFIGURATION_ERROR` | `ConfigurationError` | user | Invalid configuration |
-| `STORE_FROM_ANOTHER_COPY` | `StoreFromAnotherCopyError` | user | A function received a Store another copy of the same release built in this process |
 | `PROVENANCE_REQUIRED_PART_NOT_A_FACT` | `ConfigurationError` | user | A `createRetractionCapability` fact kind is the whole of an `existence: "required"` composition pair whose part kind is not itself a fact kind |
 | `FACT_NOT_HOLDING` | `FactNotHoldingError` | constraint | `assertHolds` named a fact that is not believed: not current, tombstoned, or without a firing justification |
 | `SCHEMA_MISMATCH` | `SchemaMismatchError` | system | Database schema mismatch |
