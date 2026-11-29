@@ -57,6 +57,7 @@ function context(
   dialect: PredicateCompilerContext["dialect"],
 ): PredicateCompilerContext {
   return {
+    paging: "unpaged",
     compileQuery: () => sql`SELECT 1`,
     dialect,
     orderedAggregates: true,

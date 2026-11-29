@@ -567,14 +567,20 @@ can rank a different candidate set on a later page and skip or repeat rows;
 nothing detects it. Neighbors tied on distance at the `k` cut are taken in
 kind, then node-id order, in byte order (pgvector, over every tied neighbor its index scan returns,
 and every exact scan) or in the
-engine's storage order (sqlite-vec's KNN, whose cut takes no tiebreak). libSQL's DiskANN
+engine's storage order (sqlite-vec's KNN, whose cut takes no tiebreak).
+Reading every tied neighbor has a cost on pgvector: where many rows share one
+embedding, each execution and each page materializes the whole set tied at
+the `k`-th distance before it breaks the tie. libSQL's DiskANN
 declares `repeatable: false`: `vector_top_k` starts each search from a
 randomly chosen node, so two `execute()` calls of one approximate search can
 return different neighbors. Cursor pagination needs a repeatable search, so
 `paginate()`, `page()` and `stream()` refuse an approximate search there
 with an `UnsupportedBackendCapabilityError` whose `details.capability` is
-`vector.repeatableApproximateSearch`; drop `approximate` to page the exact
-search. See
+`vector.repeatableApproximateSearch`, before the first page is read; the
+refusal also covers an approximate search inside an `$exists()`,
+`$scalar()` or `inSubquery()` subquery of the paged query, since each page
+re-runs it and it decides which rows the page keeps. Drop `approximate` to
+page the exact search. See
 [Paging a full-text, vector or hybrid query](/queries/execute#paging-a-full-text-vector-or-hybrid-query).
 
 Note the deliberate asymmetry with the facade. `store.search.vector` and

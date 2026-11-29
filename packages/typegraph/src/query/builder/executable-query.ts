@@ -1047,9 +1047,10 @@ export class ExecutableQuery<
    * a search compiles in the `cursor-keyed` shape, whose hidden order columns
    * hold every field key of its keyset and whose relevance cursor-key columns
    * hold the rest, so the batch can build the page's cursors. A page
-   * (`carriesCursor`) also carries each hidden order column's exact-double
-   * companion (`oneStatementBatchExactDoubleColumn`), which its cursors read
-   * through `readOneStatementBatchKey`.
+   * (`carriesCursor`) compiles paged (`StatementPaging`) and carries each
+   * hidden order column's exact-double companion
+   * (`oneStatementBatchExactDoubleColumn`), which its cursors read through
+   * `readOneStatementBatchKey`.
    */
   #compileOneStatementBatchItem(
     shape: "selection-ordered" | "cursor-keyed",
@@ -1138,6 +1139,7 @@ export class ExecutableQuery<
         this.#compileOptions(),
         "wrapped",
         shape,
+        carriesCursor ? "paged" : "unpaged",
       ),
       provenance: {
         graphId: this.#config.graphId,
@@ -2205,6 +2207,7 @@ export class ExecutableQuery<
       this.#compileOptions(),
       "decoded",
       this.#searchCursorBinding() === undefined ? "rows" : "cursor-keyed",
+      "paged",
     );
     const rawRows = await backend.execute<Record<string, unknown>>(compiled);
     const dialect = this.#config.dialect ?? "sqlite";

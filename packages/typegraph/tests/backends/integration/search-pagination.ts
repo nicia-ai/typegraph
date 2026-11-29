@@ -19,6 +19,7 @@ import {
   defineNode,
   embedding,
   expr,
+  inSubquery,
   searchable,
   subClassOf,
   ValidationError,
@@ -41,6 +42,7 @@ import {
   searchCursorFingerprint,
 } from "../../../src/query/cursor";
 import { getDialect } from "../../../src/query/dialect";
+import { fieldRef } from "../../../src/query/predicates";
 import { sql } from "../../../src/query/sql-fragment";
 import {
   asCompiledRowsSql,
@@ -424,6 +426,36 @@ function invariantRefusal(error: unknown): unknown {
   return error instanceof CompilerInvariantError ?
       "CompilerInvariantError"
     : error;
+}
+
+/** The `similarTo()` options of an approximate or an exact search. */
+function nearest(approximate: boolean): Readonly<{ approximate?: true }> {
+  return approximate ? { approximate: true } : {};
+}
+
+/**
+ * The ids a forward walk of `query` reads one row a page, through `paginate`,
+ * failing the walk past `MAX_PAGES` pages.
+ */
+async function walkOneByOne(
+  query: () => Readonly<{
+    paginate: (
+      options: PageOptions,
+    ) => Promise<PaginatedResult<Readonly<{ id: string }>>>;
+  }>,
+): Promise<readonly string[]> {
+  const ids: string[] = [];
+  let cursor: string | undefined;
+  for (let guard = 0; guard < MAX_PAGES; guard += 1) {
+    const page = await query().paginate({
+      first: 1,
+      ...(cursor === undefined ? {} : { after: cursor }),
+    });
+    ids.push(...page.data.map((row) => row.id));
+    if (!page.hasNextPage) return ids;
+    cursor = page.nextCursor;
+  }
+  throw new Error(`The walk did not end within ${MAX_PAGES} pages`);
 }
 
 async function executedIds(query: SearchQuery): Promise<readonly string[]> {
@@ -877,12 +909,24 @@ export function registerSearchPaginationIntegrationTests(
       }).toEqual({ forward: wideExecuted, backward: wideExecuted });
     });
 
-    it("refuses a page of a query whose correlated subquery holds an approximate vector search the engine cannot repeat, as it refuses the search itself", async (ctx) => {
+    it("refuses a page of a query whose subquery holds an approximate vector search the engine cannot repeat, and pages it exactly where the engine repeats it", async (ctx) => {
       const store = storeWith(context, ctx, "vector");
       await seedRanked(store);
-      // The subquery keeps the outer row only when it is among the k = 4
-      // approximate neighbours; each page re-runs that search.
-      const query = () =>
+      for (let index = 0; index < 12; index += 1) {
+        await store.nodes.Article.create({
+          title: "filler",
+          body: "notes",
+          category: "filler",
+          published: true,
+          embedding: embeddingAt(0.05 * index),
+        });
+      }
+      // Each form keeps the outer row only when a nested search returns it
+      // (the correlated forms push the correlation into that search's
+      // candidates, the IN form keeps its k = 6 neighbours); each page
+      // re-runs the nested search, so its candidates decide every page's
+      // membership.
+      const viaExists = (approximate: boolean) => () =>
         store
           .query()
           .from("Article", "a")
@@ -891,41 +935,89 @@ export function registerSearchPaginationIntegrationTests(
               subquery
                 .from("Article", "x")
                 .whereNode("x", (x) =>
-                  x.embedding.similarTo(QUERY_VECTOR, 4, { approximate: true }),
+                  x.embedding.similarTo(QUERY_VECTOR, 6, nearest(approximate)),
                 )
                 .whereNode("x", (_x, inner) => expr.eq(inner.x.id, outer.a.id))
                 .project((inner) => ({ id: inner.x.id })),
             ),
           )
           .orderBy("a", "category", "asc")
+          .orderBy("a", "id", "asc")
+          .select((row) => ({ id: row.a.id }));
+      const viaScalar = (approximate: boolean) => () =>
+        store
+          .query()
+          .from("Article", "a")
+          .where((expressions) =>
+            expr.eq(
+              expressions.a.id,
+              expressions.$scalar((subquery, outer) =>
+                subquery
+                  .from("Article", "x")
+                  .whereNode("x", (x) =>
+                    x.embedding.similarTo(
+                      QUERY_VECTOR,
+                      6,
+                      nearest(approximate),
+                    ),
+                  )
+                  .whereNode("x", (_x, inner) =>
+                    expr.eq(inner.x.id, outer.a.id),
+                  )
+                  .project((inner) => ({ id: inner.x.id }))
+                  .limit(1),
+              ),
+            ),
+          )
+          .orderBy("a", "category", "asc")
+          .orderBy("a", "id", "asc")
+          .select((row) => ({ id: row.a.id }));
+      const viaIn = (approximate: boolean) => () =>
+        store
+          .query()
+          .from("Article", "a")
+          .whereNode("a", () =>
+            inSubquery(
+              fieldRef("a", ["id"], { valueType: "string" }),
+              store
+                .query()
+                .from("Article", "x")
+                .whereNode("x", (x) =>
+                  x.embedding.similarTo(QUERY_VECTOR, 6, nearest(approximate)),
+                )
+                .project((inner) => ({ id: inner.x.id }))
+                .toAst(),
+            ),
+          )
+          .orderBy("a", "category", "asc")
+          .orderBy("a", "id", "asc")
           .select((row) => ({ id: row.a.id }));
       const repeatability =
         store.backend.capabilities.vector?.repeatableApproximateSearch;
-      const observed = await query()
-        .paginate({ first: 2 })
-        .then(
-          () => "paged",
-          (error: unknown) =>
-            error instanceof UnsupportedBackendCapabilityError ?
-              error.details["capability"]
-            : error,
-        );
-      expectObservation({
-        lane: { driver: context.driver },
-        observed,
-        correct:
+      for (const form of [viaExists, viaScalar, viaIn]) {
+        // An exact nested search pages exactly on every engine.
+        const exact = form(false);
+        const exactRows = await exact().execute();
+        const exactExecuted = exactRows.map((row) => row.id);
+        expect(exactExecuted.length).toBeGreaterThan(0);
+        expect(await walkOneByOne(exact)).toEqual(exactExecuted);
+
+        // execute() is not paged and runs on every engine.
+        const approximate = form(true);
+        const rows = await approximate().execute();
+        const executed = rows.map((row) => row.id);
+        // Where the engine cannot repeat the nested search, every terminal
+        // refuses it before the first page is read, as it refuses the search
+        // itself; elsewhere the walk reads execute()'s rows exactly.
+        const walked =
           repeatability?.repeatable === false ?
-            "vector.repeatableApproximateSearch"
-          : "paged",
-        defects: [
-          {
-            label:
-              "known defect fix-search-pagination-fix8-subquery-approximate-search (a correlated subquery's approximate vector search is compiled outside the cursor page's repeatability check)",
-            on: { driver: ["libsql"] },
-            today: "paged",
-          },
-        ],
-      });
+            await expectApproximatePagingRefusal(
+              approximate,
+              repeatability.reason,
+            ).then(() => executed)
+          : await walkOneByOne(approximate);
+        expect(walked).toEqual(executed);
+      }
     });
 
     it("a fulltext search on a traversal's start alias pages each match row once", async (ctx) => {

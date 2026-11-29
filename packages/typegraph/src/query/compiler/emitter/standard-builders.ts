@@ -78,6 +78,7 @@ import {
   compileFieldValue,
   compilePredicateExpression,
   type PredicateCompilerContext,
+  type StatementPaging,
 } from "../predicates";
 import {
   carriesFieldCursorKey,
@@ -1442,12 +1443,6 @@ type BuildStandardEmbeddingsCteInput = Readonly<{
   names: SqlStatementNames;
   nodeKinds: readonly string[];
   vectorPredicate: VectorSimilarityPredicate;
-  /**
-   * Whether the statement reads a cursor page (the `cursor-keyed` shape).
-   * A page of an approximate search the engine cannot repeat is refused
-   * ({@link assertRepeatableApproximateSearch}).
-   */
-  cursorPaged: boolean;
 }>;
 
 /**
@@ -1469,12 +1464,14 @@ function engineFormIsApproximate(
  * an approximate engine form ({@link engineFormIsApproximate}) whose results
  * change from run to run (`capabilities.repeatableApproximateSearch`): each
  * page re-runs the search and positions itself among the candidates that run
- * returns, so rows would be skipped and repeated. A branch that retrieves
- * exactly is never refused.
+ * returns, so rows would be skipped and repeated. The search is refused
+ * wherever the paged query holds it, as its own search or inside a subquery
+ * that decides which rows the page keeps. A branch that retrieves exactly is
+ * never refused.
  */
 function assertRepeatableApproximateSearch(
   input: Readonly<{
-    cursorPaged: boolean;
+    paging: StatementPaging;
     approximateRetrieval: boolean;
     repeatability: RepeatableApproximateSearch;
     engine: string;
@@ -1483,7 +1480,7 @@ function assertRepeatableApproximateSearch(
   }>,
 ): void {
   if (
-    !input.cursorPaged ||
+    input.paging !== "paged" ||
     !input.approximateRetrieval ||
     input.repeatability.repeatable
   )
@@ -1627,7 +1624,9 @@ export function buildStandardEmbeddingsCte(
       : undefined;
     if (annSlot !== undefined) {
       assertRepeatableApproximateSearch({
-        cursorPaged: input.cursorPaged,
+        // The query's paging, which a nested statement shares
+        // (`PredicateCompilerContext.paging`).
+        paging: ctx.paging,
         approximateRetrieval: engineFormIsApproximate(
           vectorStrategy,
           annSlot.indexType,

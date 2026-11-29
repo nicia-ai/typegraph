@@ -478,6 +478,17 @@ function compileParameterizedStringPattern(
 // ============================================================
 
 /**
+ * Whether a compiled query is read a cursor page at a time (`paged`: the
+ * `paginate()`, `page()` and `stream()` terminals) or in one read
+ * (`unpaged`). Each page re-runs the whole query, nested statements included,
+ * so a paged query compiles every search it holds under the cursor page's
+ * checks (an approximate vector search the engine cannot repeat is refused).
+ * It is a property of the query, not of one statement's shape: a page of a
+ * query without an outer search compiles in the `rows` shape.
+ */
+export type StatementPaging = "paged" | "unpaged";
+
+/**
  * Compiler context passed to recursive compilation functions.
  *
  * When compiling predicates inside CTE WHERE clauses, `cteColumnPrefix` specifies
@@ -488,6 +499,13 @@ function compileParameterizedStringPattern(
  */
 export type PredicateCompilerContext = Readonly<{
   dialect: DialectAdapter;
+  /**
+   * Whether the query this statement belongs to is being read a cursor page
+   * at a time ({@link StatementPaging}). Every statement nested in it
+   * compiles with the same value, so a search that decides a page's
+   * membership from inside a subquery is checked as the outer search is.
+   */
+  paging: StatementPaging;
   /**
    * Compiles a keyset cursor's `relevance_comparison`. Supplied only where
    * the comparison means something: the completed-match filter of a

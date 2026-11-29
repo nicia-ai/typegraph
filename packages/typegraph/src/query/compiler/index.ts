@@ -20,6 +20,7 @@ export {
   compileFieldValue,
   compilePredicateExpression,
   type PredicateCompilerContext,
+  type StatementPaging,
 } from "./predicates";
 export {
   compileVariableLengthQuery,
@@ -137,7 +138,11 @@ import {
   getPredicatesForAlias,
   type PredicateIndex,
 } from "./predicate-utils";
-import { compileFieldValue, type PredicateCompilerContext } from "./predicates";
+import {
+  compileFieldValue,
+  type PredicateCompilerContext,
+  type StatementPaging,
+} from "./predicates";
 import {
   compileVariableLengthQuery,
   hasVariableLengthTraversal,
@@ -333,12 +338,14 @@ export function compileNameCheckedQuery(
   options: CompileQueryOptions | SqlDialect,
   usage: SqlNameUsage,
   shape: StatementShape = "rows",
+  paging: StatementPaging = "unpaged",
 ): CompiledSelectSql {
   const { compiled, names } = compileQueryWithSqlNames(
     ast,
     graphId,
     options,
     shape,
+    paging,
   );
   if (names !== undefined) refuseConflictingSqlNames(names, usage);
   return compiled;
@@ -354,12 +361,13 @@ export function compileQueryWithSqlNames(
   graphId: string,
   options: CompileQueryOptions | SqlDialect,
   shape: StatementShape = "rows",
+  paging: StatementPaging = "unpaged",
 ): Readonly<{ compiled: CompiledSelectSql; names?: SqlStatementNames }> {
   // Every compile from outside the compiler enters here, with the aliases the
   // caller wrote; the compiler's own compiles of parts of a statement (which
   // may carry aliases it renamed into the reserved namespace) do not.
   refuseReservedQueryAliases(ast);
-  return compileQueryPart(ast, graphId, options, shape);
+  return compileQueryPart(ast, graphId, options, shape, paging);
 }
 
 /**
@@ -371,7 +379,8 @@ function compileQueryPart(
   ast: QueryAst,
   graphId: string,
   options: CompileQueryOptions | SqlDialect,
-  shape: StatementShape = "rows",
+  shape: StatementShape,
+  paging: StatementPaging,
 ): Readonly<{ compiled: CompiledSelectSql; names?: SqlStatementNames }> {
   // The check covers the subqueries nested in the statement while their
   // aliases are still the caller's, before `compileExpressionSubquery`
@@ -383,6 +392,7 @@ function compileQueryPart(
     options,
     { aliasScopes: new Map(), depth: 0 },
     shape,
+    paging,
   );
 }
 
@@ -397,7 +407,8 @@ function compileQueryInExpressionContext(
     /** The caller's name of each alias renamed for this subquery. */
     callerAliases?: ReadonlyMap<string, string>;
   }>,
-  shape: StatementShape = "rows",
+  shape: StatementShape,
+  paging: StatementPaging,
 ): Readonly<{ compiled: CompiledSelectSql; names?: SqlStatementNames }> {
   // Support legacy signature: compileQuery(ast, graphId, dialect)
   const options_: CompileQueryOptions =
@@ -455,6 +466,7 @@ function compileQueryInExpressionContext(
   const annIndexTypes = new Set<string>();
   const ctx: PredicateCompilerContext = {
     dialect: adapter,
+    paging,
     schema,
     annIndexTypes,
     readInstant: options_.readInstant ?? "literal",
@@ -467,11 +479,15 @@ function compileQueryInExpressionContext(
     ...(options_.identityRegisteredKinds === undefined ?
       {}
     : { identityRegisteredKinds: options_.identityRegisteredKinds }),
+    // A nested statement is read with the query it belongs to: page by page
+    // when that query is paged.
     compileQuery: (subAst, subGraphId) =>
       compileQueryPart(
         inheritRecordedAsOf(subAst, ast.recordedAsOf),
         subGraphId,
         propagateOptions(options_),
+        "rows",
+        paging,
       ).compiled,
     compileExpressionSubquery(subAst) {
       if (subAst.graphId === undefined)
@@ -496,6 +512,8 @@ function compileQueryInExpressionContext(
           recursiveResultAliases,
           callerAliases: namespaced.callerAliases,
         },
+        "rows",
+        paging,
       ).compiled;
     },
     compileExpressionOuterReference(
@@ -559,6 +577,11 @@ function compileQueryInExpressionContext(
     return asCompiledSelectSql(compiled);
   }
 
+  if (shape === "cursor-keyed" && paging !== "paged")
+    throw new CompilerInvariantError(
+      "A statement in the cursor-keyed shape was compiled for a query that is not paged",
+      { phase: "relevance-cursor-key" },
+    );
   if (
     (ast.reverseSelectionOrder === true || shape === "cursor-keyed") &&
     selectionOrderColumn(ast) === undefined
@@ -1821,7 +1844,6 @@ function compileStandardQueryWithCteStrategy(
         names,
         nodeKinds,
         vectorPredicate,
-        cursorPaged: shape === "cursor-keyed",
       }),
     );
   }

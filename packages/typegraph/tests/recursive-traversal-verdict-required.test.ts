@@ -77,6 +77,7 @@ function rawCapabilityDeclarationOnPredicateContextIsRejected(): void {
 
   const ctx: PredicateCompilerContext = {
     dialect: sqliteDialect,
+    paging: "unpaged",
     schema: DEFAULT_SQL_SCHEMA,
     compileQuery: () => sql`SELECT 1`,
     windowFunctions: true,
@@ -90,6 +91,7 @@ function rawCapabilityDeclarationOnPredicateContextIsRejected(): void {
   // The sanctioned forms compile.
   const sanctioned: PredicateCompilerContext = {
     dialect: sqliteDialect,
+    paging: "unpaged",
     schema: DEFAULT_SQL_SCHEMA,
     compileQuery: () => sql`SELECT 1`,
     windowFunctions: true,
@@ -100,6 +102,7 @@ function rawCapabilityDeclarationOnPredicateContextIsRejected(): void {
 
   const sanctionedAssumed: PredicateCompilerContext = {
     dialect: sqliteDialect,
+    paging: "unpaged",
     schema: DEFAULT_SQL_SCHEMA,
     compileQuery: () => sql`SELECT 1`,
     windowFunctions: true,
