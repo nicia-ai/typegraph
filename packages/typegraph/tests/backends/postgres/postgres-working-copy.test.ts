@@ -1646,7 +1646,19 @@ describe.runIf(process.env["POSTGRES_URL"])(
               }),
             ),
         });
-        await manager.listUnsealedAllocations();
+        // Only allocation creates a ledger: allocate once, and remove it.
+        const provisioning = createPostgresWorkingCopyManager<typeof graph>({
+          control,
+          connect: (names) =>
+            Promise.resolve(
+              createPostgresBackend(drizzle(pool), {
+                tables: createPostgresTables(names),
+                vector: false,
+              }),
+            ),
+        });
+        const provisioned = await provisioning.makeBackend();
+        await provisioned.close();
         await pool.query(
           "INSERT INTO typegraph_working_copy_allocations (allocation_id, physical_prefix, ownership_token, state, history, revision_tracking) VALUES ($1, $2, $3, 'sealed', false, false)",
           ["legacy-ledger-row", "legacy_reserved_prefix_", "legacy-token"],
