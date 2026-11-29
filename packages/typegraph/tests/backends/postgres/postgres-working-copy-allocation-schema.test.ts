@@ -234,9 +234,11 @@ function managerOver<G extends GraphDef>(
   control: Pool,
   connectPool: Pool,
   connectedNames: PostgresTableNames[],
+  ledgerSchemas?: readonly string[],
 ): PostgresWorkingCopyManager<G> {
   return createPostgresWorkingCopyManager<G>({
     control: createPostgresBackend(drizzle(control)),
+    ...(ledgerSchemas === undefined ? {} : { ledgerSchemas }),
     connect: (names, allocation) => {
       connectedNames.push(names);
       return Promise.resolve(
@@ -665,10 +667,17 @@ describe.runIf(process.env["POSTGRES_URL"])(
 
         const provisioning = transactions.find((statements) =>
           statements.some((statement) =>
-            statement.startsWith(`INSERT INTO "${LEDGER}"`),
+            // The ledger is always qualified by the schema that holds it.
+            /^INSERT INTO "[^"]+"\."typegraph_working_copy_allocations"/.test(
+              statement,
+            ),
           ),
         );
-        expect(provisioning?.[0]).toContain("set_config('search_path'");
+        // The setting's name and the schema are bound values, which this
+        // rendering prints in place.
+        expect(provisioning?.[0]).toMatch(
+          /^SELECT set_config\(search_path, quote_ident\(.+\) \|\| ', ' \|\| current_setting\(search_path\), true\)$/,
+        );
         await manager.abortAllocation(await onlyUnsealedId(manager));
       } finally {
         await pool.end();
@@ -680,7 +689,13 @@ describe.runIf(process.env["POSTGRES_URL"])(
       try {
         await pool.query(`CREATE SCHEMA IF NOT EXISTS ${MOVED_SCHEMA}`);
         const connectedNames: PostgresTableNames[] = [];
-        const manager = managerOver<GraphDef>(pool, pool, connectedNames);
+        // A row that names a schema other than its ledger's is removed only
+        // once the manager trusts that schema too. The list replaces the
+        // default, so it also names the schema the pool allocates in.
+        const manager = managerOver<GraphDef>(pool, pool, connectedNames, [
+          await currentSchema(pool),
+          MOVED_SCHEMA,
+        ]);
         await manager.makeBackend();
         const names = requireNames(connectedNames);
         // Relocate the allocation to a schema no session here searches.
@@ -713,7 +728,10 @@ describe.runIf(process.env["POSTGRES_URL"])(
       try {
         await pool.query(`CREATE SCHEMA IF NOT EXISTS ${MOVED_SCHEMA}`);
         const connectedNames: PostgresTableNames[] = [];
-        const manager = managerOver<GraphDef>(pool, pool, connectedNames);
+        const manager = managerOver<GraphDef>(pool, pool, connectedNames, [
+          await currentSchema(pool),
+          MOVED_SCHEMA,
+        ]);
         await manager.makeBackend();
         const names = requireNames(connectedNames);
         const allocationId = await onlyUnsealedId(manager);
