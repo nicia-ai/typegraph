@@ -895,7 +895,13 @@ things for every unique constraint whose keys it can judge (see below):
 - `nodeUniqueness`: two or more live nodes that store the same value under
   one constraint, whatever claims they hold. Two holders count when a create
   of one would have been refused by the other, which includes one constraint
-  name declared at two scopes over one hierarchy.
+  name declared at two scopes over one hierarchy. That pair does not need a
+  lost claim to arise: where a subclass declares the name at
+  `kindWithSubClasses` scope and its base class at `kind` scope, and the
+  hierarchy's claim axis is another kind (a third subclass whose name sorts
+  first), the base class's create probes only its own kind, so creating the
+  subclass holder first admits a base holder of the same value, while the
+  reverse order is refused.
 
 `store.repairUniquenessClaims()` repairs the first two where it can prove
 which holder and which stored value each claim represents. It is a dry run by
@@ -918,7 +924,14 @@ const applied = await store.repairUniquenessClaims({ dryRun: false });
 // applied.blocked: findings left unchanged, each with its reason
 // applied.unowned: live claims whose holder row is gone, left in place
 // applied.unaudited: constraints whose keys the audit does not judge
+// applied.releasedClaimsTakenOver: released claims a repaired claim replaced
 ```
+
+`store.auditConstraintFences()` runs the same audit as
+`verifyConstraintFences()` and returns `{ violations, declaration,
+unaudited }`, so an empty report can be told apart from an audit that judged
+nothing: `declaration.status: "mismatch"` means no claim-key family was
+judged, and `unaudited` names every constraint whose claim keys were not.
 
 The repair writes only claim rows, one row at a time, and never releases a
 live holder's claim:
@@ -933,6 +946,11 @@ live holder's claim:
   `getOrCreateByConstraint()` resurrects it with its original id. A released
   claim of another value is no evidence: a holder that once held `old` and
   now stores `x` is not given `x`.
+- A live holder's claim can replace another node's released claim at its
+  key: a live holder of the value takes precedence over a soft-deleted one.
+  Each such replacement is listed in `releasedClaimsTakenOver`, naming the
+  node that `getOrCreateByConstraint()` resurrected by that claim and no
+  longer does.
 
 Node ids, edges, history, revisions and validity windows are untouched, so a
 holder with live edges keeps them. Every finding the repair does not write is
@@ -946,8 +964,19 @@ listed in `blocked` with a `reason`:
 - `unproven`: the repair cannot tie the claim to its holder's stored value
   (a live claim of a value the holder no longer stores), or cannot tell which
   of several soft-deleted holders a get-or-create would have resurrected. A
+  live holder that holds such an unexplained live claim is not given its
+  derived key either: the claim is evidence that another declaration of the
+  constraint keyed the value (another collation, another reading of the
+  field, a default the row does not store), so the derived key is not proven
+  to be the one that fences it. A soft-deleted holder is not given a
+  released claim where another node's released claim already holds its key,
+  because which of the two created the value first is not in the rows. A
   live holder's claim of an old value is cleared by moving the holder's value
   onto it and back with two updates, which give claims back by owner.
+- `unstorable`: the owed key is not well-formed text (it holds a lone UTF-16
+  surrogate). The claim column stores such a key with U+FFFD in its place,
+  so a written claim would never match the key derived again, and every run
+  would report it repaired.
 
 Some claims are reported and not repaired:
 
@@ -960,8 +989,12 @@ Some claims are reported and not repaired:
   its stored row identically on every backend: a string, a finite number, a
   boolean, a date, `null`, or an array of such values, through
   `.optional()`, `.nullable()`, `.readonly()`, `.nonoptional()`,
-  `.prefault()`, a `.default()` holding no object, and unions of these
-  except a date beside a string. Every other field is unaudited, among them
+  `.prefault()`, a `.default()` whose value is itself one of those values
+  that the inner schema holds (no object, no non-finite number), and unions
+  of these except a date beside a string. Every other field is unaudited,
+  among them a number with a non-finite default (a default create keys
+  `Infinity`, which JSON stores as `null`) or with an `.overwrite()` (which
+  can return one),
   every object (its key follows the declared order of its fields, which the
   persisted schema hash does not record, so two Stores sharing one schema can
   key one object two ways, and an object default can carry undeclared keys
@@ -972,6 +1005,19 @@ Some claims are reported and not repaired:
 - **Every constraint is unaudited on a backend that declares no
   `tableNames`**, because the claim relation is read by the name the backend
   declares and such a backend may store claims in another layout.
+- **A field the persisted schema does not describe is judged by this Store's
+  declaration alone.** A kind with any field JSON Schema cannot express (a
+  `z.date()`, a `z.bigint()`, a `z.custom()`, a `.transform()`) persists as
+  one placeholder, so its schema hash does not record any field's type.
+  Two Stores can then share one active schema while one declares a unique
+  field `z.string()` and the other `z.date()`. Where a live claim
+  contradicts this Store's declaration (a date's quoted key under a string
+  declaration) the holder is blocked as `unproven`, as above. The reverse
+  cannot be seen: a string declaration's claim of ISO text is
+  byte-identical to the unquoted claim an earlier release took for a date,
+  so a Store declaring `z.date()` gives that holder the quoted key as well.
+  Run the repair only through a Store whose declarations are the ones every
+  writer of the graph uses.
 - **Nothing is judged through a Store not bound to the persisted schema.**
   The repair plans from the persisted active schema's declarations. A raw
   `createStore()` over a graph with a persisted schema, a Store a later
@@ -989,8 +1035,9 @@ entry it reports and run it again, until a run reports no `duplicates` and an
 empty `repaired`. Check that `verifyConstraintFences()` reports no
 uniqueness family, and then start the writers.
 
-The repair is also safe while writers run, but cannot promise a clean graph
-then. An applying run is one transaction: it takes the graph's write fence
+The repair assumes no concurrent writers, and its result says so
+(`assumedNoConcurrentWriters: true`). Where writers do run, an applying run
+is one transaction: it takes the graph's write fence
 and the schema fence of the version it planned from, row-locks every node its
 writes depend on, and audits again before writing. A state a concurrent write
 changed in between refuses the run with `ConfigurationError`
@@ -998,12 +1045,26 @@ changed in between refuses the run with `ConfigurationError`
 the claim relation's key, as a create's is, so a concurrent create of the
 value is refused by the repaired claim or, when it took the key first, refuses
 the run with `UniquenessError`. Either refusal writes nothing. Two windows
-remain while writers run: a concurrent transaction that creates and
-soft-deletes a node of the value can have its released claim taken over by
-the repair, so a later `getOrCreateByConstraint()` resurrects the repaired
-holder rather than that node; and on a graph with no persisted schema, a
-first schema committed in the instant between the repair's last schema read
-and its commit is not seen. Stop the writers to close both. A backend with
+remain while writers run:
+
+- A concurrent transaction that creates and soft-deletes a node of the value
+  can have its released claim taken over by the repair, so a later
+  `getOrCreateByConstraint()` resurrects the repaired holder rather than that
+  node. This needs a writer whose transaction runs alongside the repair's
+  instead of waiting for it, and commits after the repair's audits read the
+  key as free. It cannot happen on SQLite or PGlite, where the
+  repair's transaction excludes every other writer, nor where every writer
+  of the graph captures history or tracks revisions, since each such write
+  takes the graph's write fence the repair holds. It is open on a
+  PostgreSQL server where any writer of the graph does neither: a node
+  whose unique constraints are all fenced by the claim relation's key takes
+  no graph-wide lock.
+- On a graph with no persisted schema, a first schema committed in the
+  instant between the repair's last schema read and its commit is not seen.
+  This is open on a PostgreSQL server, whose schema commit serializes on its
+  own lock.
+
+Stop the writers to close both. A backend with
 no transactions refuses an applying run with `ConfigurationError`
 (`CONSTRAINT_WRITE_FENCE_UNSUPPORTED`); its dry run and the audit still work.
 

@@ -2831,6 +2831,11 @@ restore a fence where it can prove which holder and stored value each claim
 represents, and leaves every constraint where two live nodes store one value
 alone (see
 [Re-keying claims after an upgrade](/limitations#re-keying-claims-after-an-upgrade)).
+The claim-key families are judged only for constraints the audit can judge,
+and only through a Store bound to the persisted schema;
+`store.auditConstraintFences()` returns the same violations together with
+`declaration` and `unaudited`, so an empty list can be told apart from an
+audit that judged nothing.
 `edgeEndpointAssignability` is the same shrink an
 [ontology tightening](/schema-evolution#ontology-tightenings-are-checked-against-your-data)
 checks against, but reported for a whole graph rather than just the delta one
