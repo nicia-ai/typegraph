@@ -36,6 +36,7 @@ export { registerConstraintFenceTransactionHealthTests } from "./constraint-fenc
 export { registerConstraintFenceVerificationIntegrationTests } from "./constraint-fence-verification";
 export { registerContributionDiagnosticIntegrationTests } from "./contribution-diagnostics";
 export { registerCrossBackendConsistencyTests } from "./cross-backend";
+export { registerCrossCopyInterchangeIntegrationTests } from "./cross-copy-interchange";
 export { registerDatabaseExpressionQueryIntegrationTests } from "./database-expression-queries";
 export { registerDateIndexExpressionIntegrationTests } from "./date-index-expressions";
 export { registerDatePredicateIntegrationTests } from "./date-predicates";
