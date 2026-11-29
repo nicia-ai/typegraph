@@ -148,7 +148,7 @@ it("a unit on a second session over a caller-begun better-sqlite3 adoption resto
   });
 });
 
-it("an executeOn read on a second session over a caller-begun better-sqlite3 adoption sees the first session's writes", async () => {
+it("control: an executeOn read on a second session over a caller-begun better-sqlite3 adoption sees the first session's writes", async () => {
   const { connection, connectionDb, store } = await openCallerConnection();
   connection.exec("BEGIN");
   const { result } = await store.withRecordedTransaction(
