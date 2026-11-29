@@ -34,6 +34,7 @@ import {
   enterCall,
   enterOperation,
   enterReadCall,
+  enterTargetOperation,
   type EntryScope,
   exitCall,
   exitReadCall,
@@ -809,8 +810,8 @@ export function createEdgeCollection<
       options?: QueryOptions,
     ): BatchableQuery<Edge<E>> {
       return {
-        executeOn: (target: GraphBackend | StoreTransactionBackend) =>
-          runTargetRead(target, (backend) =>
+        executeOn: async (target: GraphBackend | StoreTransactionBackend) =>
+          runTargetRead(enterTargetOperation(target), (backend) =>
             findEdgesFrom(from, backend, options),
           ),
       };
@@ -818,8 +819,10 @@ export function createEdgeCollection<
 
     batchFindTo(to: NodeRef, options?: QueryOptions): BatchableQuery<Edge<E>> {
       return {
-        executeOn: (target: GraphBackend | StoreTransactionBackend) =>
-          runTargetRead(target, (backend) => findEdgesTo(to, backend, options)),
+        executeOn: async (target: GraphBackend | StoreTransactionBackend) =>
+          runTargetRead(enterTargetOperation(target), (backend) =>
+            findEdgesTo(to, backend, options),
+          ),
       };
     },
 
@@ -830,8 +833,8 @@ export function createEdgeCollection<
       temporal?: QueryOptions,
     ): BatchableQuery<Edge<E>> {
       return {
-        executeOn: (target: GraphBackend | StoreTransactionBackend) =>
-          runTargetRead(target, async (backend) => {
+        executeOn: async (target: GraphBackend | StoreTransactionBackend) =>
+          runTargetRead(enterTargetOperation(target), async (backend) => {
             const result = await config.executeFindByEndpoints(
               kind,
               from.kind,

@@ -6,6 +6,7 @@ import {
 } from "../../errors";
 import {
   type EnteredRead,
+  enterTargetOperation,
   enterTargetRead,
   type StatementBackend,
   type StoreTransactionBackend,
@@ -1048,7 +1049,7 @@ export class ExecutableRelationQuery<
     this.#assertExecutable();
     return this.#fetchRows(
       target,
-      () => enterTargetRead(target),
+      () => enterTargetRead(enterTargetOperation(target)),
       this.#materialize(),
       (row) => this.#definition.decodeRow(row),
     );

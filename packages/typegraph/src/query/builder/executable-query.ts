@@ -14,6 +14,7 @@ import {
   ValidationError,
 } from "../../errors";
 import {
+  enterTargetOperation,
   runTargetRead,
   type StatementBackend,
   type StoreTransactionBackend,
@@ -860,7 +861,7 @@ export class ExecutableQuery<
         "Query contains param() references. Use .prepare().execute({...}) instead of .execute().",
       );
     }
-    return runTargetRead(backend, (target) =>
+    return runTargetRead(enterTargetOperation(backend), (target) =>
       this.#executeOnTarget(target, ast),
     );
   }

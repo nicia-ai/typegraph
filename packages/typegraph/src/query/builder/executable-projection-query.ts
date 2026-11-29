@@ -3,6 +3,7 @@ import type { GraphBackend, TransactionBackend } from "../../backend/types";
 import { ConfigurationError } from "../../errors";
 import {
   type EnteredRead,
+  enterTargetOperation,
   enterTargetRead,
   type StatementBackend,
   type StoreTransactionBackend,
@@ -201,7 +202,9 @@ export class ExecutableProjectionQuery<
   executeOn(
     backend: GraphBackend | StoreTransactionBackend,
   ): Promise<readonly Result[]> {
-    return this.#executeOnStatementBackend(() => enterTargetRead(backend));
+    return this.#executeOnStatementBackend(() =>
+      enterTargetRead(enterTargetOperation(backend)),
+    );
   }
   /**
    * One row read: refuses an unbound query, then `enter` admits the read and

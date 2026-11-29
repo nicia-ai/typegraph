@@ -842,24 +842,21 @@ export type EnteredRead = Readonly<{
 }>;
 
 /**
- * Enters a read a public `executeOn` makes on the outside `target` it is
- * handed as a read call of its own: entered through
- * {@link enterTargetOperation} (refused, before any statement, on a doomed
- * native transaction or while another root call's savepoint unit is open on
- * it), and counted as running on the native transaction the target joins
- * until its release ({@link countReadCall}). Sessions over one native
- * transaction share its call state, so a unit another binding of that
- * transaction tries to open while the read runs is refused
- * (`"siblings-in-flight"`).
+ * Counts the read a public `executeOn` makes on the outside target it is
+ * handed as a read call of its own: `entry` is what
+ * {@link enterTargetOperation} entered for that target (refused there, before
+ * any statement, on a doomed native transaction or while another root call's
+ * savepoint unit is open on it), and it is counted as running on the native
+ * transaction the target joins until its release ({@link countReadCall}).
+ * Sessions over one native transaction share its call state, so a unit
+ * another binding of that transaction tries to open while the read runs is
+ * refused (`"siblings-in-flight"`).
  *
- * The one entry of an `executeOn` read: the query, projection, relation,
- * set-operation and edge batch-read terminals all enter here
- * ({@link runTargetRead}), after their own refusals.
+ * The one owner of an `executeOn` read's count: the query, projection,
+ * relation, set-operation and edge batch-read terminals hand their entry
+ * here ({@link runTargetRead}), after their own refusals.
  */
-export function enterTargetRead(
-  target: GraphBackend | StoreTransactionBackend,
-): EnteredRead {
-  const entry = enterTargetOperation(target);
+export function enterTargetRead(entry: OperationEntry): EnteredRead {
   countReadCall(entry);
   const session = operationEntrySession(entry);
   return {
@@ -871,15 +868,15 @@ export function enterTargetRead(
 }
 
 /**
- * Runs `read` as the read call {@link enterTargetRead} enters on `target`,
+ * Runs `read` as the read call {@link enterTargetRead} counts for `entry`,
  * released once `read` has settled. `read` receives what its statements go
  * through.
  */
 export async function runTargetRead<T>(
-  target: GraphBackend | StoreTransactionBackend,
+  entry: OperationEntry,
   read: (backend: StatementBackend) => Promise<T>,
 ): Promise<T> {
-  const entered = enterTargetRead(target);
+  const entered = enterTargetRead(entry);
   try {
     return await read(entered.backend);
   } finally {

@@ -88,9 +88,13 @@ const STATEMENT_ON_PUBLIC_PARAMETER: Edit = {
   file: "src/query/builder/executable-projection-query.ts",
   replacements: [
     [
-      `    return this.#executeOnStatementBackend(() => enterTargetRead(backend));`,
+      `    return this.#executeOnStatementBackend(() =>
+      enterTargetRead(enterTargetOperation(backend)),
+    );`,
       `    void backend.getNode("graph", "Kind", "id");
-    return this.#executeOnStatementBackend(() => enterTargetRead(backend));`,
+    return this.#executeOnStatementBackend(() =>
+      enterTargetRead(enterTargetOperation(backend)),
+    );`,
     ],
   ],
 };
