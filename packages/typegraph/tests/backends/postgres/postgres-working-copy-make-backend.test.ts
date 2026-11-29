@@ -118,14 +118,30 @@ async function ownedRelations(
     "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND (left(tablename, length($1)) = $1 OR left(tablename, length($2)) = $2) ORDER BY tablename",
     [prefix, allocationVectorTablePrefix(prefix)],
   );
+  return {
+    tables: tables.rows.map((row) => row.tablename),
+    ledgerRows: await ledgerRowsFor(pool, prefix),
+  };
+}
+
+/**
+ * The ledger rows naming `prefix`, or zero when no ledger exists: only
+ * provisioning creates the ledger, and a case refused before provisioning,
+ * run alone on a fresh database, has none. The catalog check is its own
+ * statement because a relation in a query is resolved before any branch of
+ * it runs.
+ */
+async function ledgerRowsFor(pool: Pool, prefix: string): Promise<number> {
+  const present = await pool.query<{ present: string | null }>(
+    "SELECT to_regclass($1)::text AS present",
+    [LEDGER],
+  );
+  if ((present.rows[0]?.present ?? undefined) === undefined) return 0;
   const ledger = await pool.query<{ count: number }>(
     `SELECT count(*)::int AS count FROM ${LEDGER} WHERE physical_prefix = $1`,
     [prefix],
   );
-  return {
-    tables: tables.rows.map((row) => row.tablename),
-    ledgerRows: ledger.rows[0]?.count ?? 0,
-  };
+  return ledger.rows[0]?.count ?? 0;
 }
 
 async function vectorTablesOf(
