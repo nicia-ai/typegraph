@@ -690,8 +690,10 @@ describe.runIf(process.env["POSTGRES_URL"])(
         await pool.query(`CREATE SCHEMA IF NOT EXISTS ${MOVED_SCHEMA}`);
         const connectedNames: PostgresTableNames[] = [];
         // A row that names a schema other than its ledger's is removed only
-        // once the manager trusts that schema too.
+        // once the manager trusts that schema too. The list replaces the
+        // default, so it also names the schema the pool allocates in.
         const manager = managerOver<GraphDef>(pool, pool, connectedNames, [
+          await currentSchema(pool),
           MOVED_SCHEMA,
         ]);
         await manager.makeBackend();
@@ -727,6 +729,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
         await pool.query(`CREATE SCHEMA IF NOT EXISTS ${MOVED_SCHEMA}`);
         const connectedNames: PostgresTableNames[] = [];
         const manager = managerOver<GraphDef>(pool, pool, connectedNames, [
+          await currentSchema(pool),
           MOVED_SCHEMA,
         ]);
         await manager.makeBackend();
