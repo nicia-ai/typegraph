@@ -9950,22 +9950,6 @@ type MisassignedEdgeEndpointRow = Readonly<{
 }>;
 
 // @public
-type NativeHandle = Readonly<{
-    kind: "transaction";
-    handle: object;
-}> | Readonly<{
-    kind: "pinned";
-    handle: object;
-    pinned: object;
-    isOpen: () => boolean;
-}> | Readonly<{
-    kind: "connection";
-    handle: object;
-    connection: object;
-    detected: boolean;
-}>;
-
-// @public
 type NodeCreateCommand = Readonly<{
     kind: "node.create";
     plan: ManagedNodeCreatePlan;
@@ -10382,12 +10366,6 @@ type ResolvedSqlTableNames = Readonly<{
 }>;
 
 // @public
-type RootCallAdmission = Readonly<{
-    handle: NativeHandle;
-    handleOf: (transaction: unknown) => NativeHandle | undefined;
-}>;
-
-// @public
 type RowLockClause = (of?: readonly string[]) => SQL;
 
 // @public
@@ -10584,7 +10562,6 @@ export type SqlEngineProfile<TTx> = Readonly<{
     baseSchemaRuntime: BaseSchemaRuntime;
     indexMaterializationRuntime: IndexMaterializationRuntime;
     kindRemovalRuntime: KindRemovalRuntime;
-    transactionRoot?: RootCallAdmission | undefined;
     close: () => Promise<void>;
     assembly: EngineAssembly<TTx>;
 }>;

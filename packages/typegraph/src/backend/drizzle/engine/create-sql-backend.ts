@@ -531,7 +531,7 @@ export function createSqlBackend<TTx>(
   // hand-built profile whose `assembly` is not one of the two bundled
   // builders' own values throws here instead of silently producing a
   // half-assembled backend.
-  const { buildOperations, lateMembers } = resolveEngineAssembly(
+  const { buildOperations, lateMembers, transactionRoot } = resolveEngineAssembly(
     profile.assembly,
   );
 
@@ -763,18 +763,17 @@ export function createSqlBackend<TTx>(
     : backend;
 
   // Over a caller's transaction, every member a caller reaches is admitted as
-  // a call of that transaction (`./root-call-admission`). Built before the
+  // a call of that transaction (`./root-call-admission`). The root comes
+  // from the opaque assembly, never from a profile field (`./assembly`), so
+  // no profile can reach this point without it. Built before the
   // marks below for the same reason as the queue above: they key the exact
   // object this function returns.
   const queuedBackend: AdapterBackend<TTx> =
-    profile.transactionRoot === undefined ?
+    transactionRoot === undefined ?
       serializedBackend
     : deriveBackend(
         serializedBackend,
-        buildRootCallAdmissionOverlay(
-          serializedBackend,
-          profile.transactionRoot,
-        ),
+        buildRootCallAdmissionOverlay(serializedBackend, transactionRoot),
       );
 
   // Read off `queuedBackend`, not the `capabilities` local above: a root

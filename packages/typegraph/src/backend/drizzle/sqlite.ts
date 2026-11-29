@@ -2740,20 +2740,23 @@ export function buildSqliteEngineProfile(
       serializedQueue?.dispose();
       return Promise.resolve();
     },
-    assembly: assembleEngine({ buildOperations, lateMembers }),
-    transactionRoot:
-      isSqliteTransactionHandle(db) ?
-        {
-          handle: sqliteNativeHandle(db, serializedResource),
-          handleOf: (transaction: unknown) =>
-            typeof transaction === "object" && transaction !== null ?
-              sqliteNativeHandle(
-                transaction as AnySqliteDatabase,
-                serializedResource,
-              )
-            : undefined,
-        }
-      : undefined,
+    assembly: assembleEngine({
+      buildOperations,
+      lateMembers,
+      transactionRoot:
+        isSqliteTransactionHandle(db) ?
+          {
+            handle: sqliteNativeHandle(db, serializedResource),
+            handleOf: (transaction: unknown) =>
+              typeof transaction === "object" && transaction !== null ?
+                sqliteNativeHandle(
+                  transaction as AnySqliteDatabase,
+                  serializedResource,
+                )
+              : undefined,
+          }
+        : undefined,
+    }),
   };
   return registerFirstPartyProfile(profile);
 }

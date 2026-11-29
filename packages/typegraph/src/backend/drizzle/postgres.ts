@@ -3373,17 +3373,20 @@ function buildPostgresEngineProfileInternal(
       // Drizzle doesn't expose a close method
       // Users manage connection lifecycle themselves
     },
-    transactionRoot:
-      transactionScoped ?
-        {
-          handle: postgresNativeHandle(db, serializedResource),
-          handleOf: (transaction: unknown) =>
-            typeof transaction === "object" && transaction !== null ?
-              postgresNativeHandle(transaction, serializedResource)
-            : undefined,
-        }
-      : undefined,
-    assembly: assembleEngine({ buildOperations, lateMembers }),
+    assembly: assembleEngine({
+      buildOperations,
+      lateMembers,
+      transactionRoot:
+        transactionScoped ?
+          {
+            handle: postgresNativeHandle(db, serializedResource),
+            handleOf: (transaction: unknown) =>
+              typeof transaction === "object" && transaction !== null ?
+                postgresNativeHandle(transaction, serializedResource)
+              : undefined,
+          }
+        : undefined,
+    }),
   };
   // The caller controls a supplied transaction's lifetime. The factory can
   // serialize its statements, but it cannot attest that the transaction was
