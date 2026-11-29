@@ -13,10 +13,10 @@
  * derivation chain of the transaction the session holds; nothing is looked up
  * from async context. Bindings share a state only on the proof that record
  * states. A caller-opened transaction on a connection-level handle such as
- * better-sqlite3's database object or a transaction object over it is
- * recorded as that exact handle object, so every adoption handed the same
- * object shares one state, and adoptions handed different objects over one
- * connection do not. A transaction whose backend recorded nothing (a
+ * better-sqlite3's Drizzle database is recorded as the connection detected
+ * on the handle's client, so every adoption of it shares one state, whether
+ * it was handed the same Drizzle wrapper or another over that connection. A
+ * transaction whose backend recorded nothing (a
  * hand-written backend, one bound by another copy of this package), or whose
  * engine token has ended, resolves the state of its binding instead: every session over that transaction object or
  * a derivation of it shares one, and no other binding does. That is the scope
@@ -28,11 +28,11 @@
  * Lifetime: the registry is keyed by the engine's identity of the native
  * transaction (a per-transaction driver handle, a per-BEGIN driver
  * transaction object, the engine's per-transaction token on a
- * connection-level handle, or a connection-level handle object itself), or,
+ * connection-level handle, or a detected connection itself), or,
  * without one, by the binding's derivation root, and holds either weakly. A
  * state is therefore dropped once the identity (or the binding) and its last
  * session are, and a token's state is never handed out once its transaction
- * has ended. A handle object, or a derivation root a hand-written backend
+ * has ended. A detected connection, or a derivation root a hand-written backend
  * hands to transaction after transaction, outlives each transaction run on
  * it, so its state is shared by all of them in turn: every count and open
  * unit a call takes on it is released when the call settles, and every
