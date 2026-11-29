@@ -3065,7 +3065,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * aggregates compute the data observation, bracketed by active-schema reads.
    */
   async describe(): Promise<StoreDescription> {
-    return describeStore(this.#analysisContext());
+    return describeStore(this.#analysisContext(this.#baseBackend, undefined));
   }
 
   /**
@@ -3076,7 +3076,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   async validateStore(
     options: ValidateStoreOptions,
   ): Promise<StoreValidationPage> {
-    return validateStoreImpl(this.#analysisContext(), options);
+    return validateStoreImpl(
+      this.#analysisContext(this.#baseBackend, undefined),
+      options,
+    );
   }
 
   /**
@@ -3085,8 +3088,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * its refusals, and every statement of the call goes through it.
    */
   #analysisContext(
-    backend: StatementBackend = this.#baseBackend,
-    session?: TransactionSession,
+    backend: StatementBackend,
+    session: TransactionSession | undefined,
   ) {
     return withQueryOperationSource(
       {
@@ -3372,7 +3375,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * ```
    */
   query(): InitialQueryBuilder<G, "open"> {
-    return this.#createQueryForBackend(this.#backend);
+    return this.#createQueryForBackend(
+      this.#backend,
+      undefined,
+      1,
+      undefined,
+      undefined,
+    );
   }
 
   /**
@@ -3387,9 +3396,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   ): Promise<T> {
     const reads: CheckedReadScope<G> = {
       query: () =>
-        this.#createQueryForBackend(this.#backend, undefined, 1, {
-          value: expectedSchemaVersion,
-        }),
+        this.#createQueryForBackend(
+          this.#backend,
+          undefined,
+          1,
+          { value: expectedSchemaVersion },
+          undefined,
+        ),
     };
     return fn(reads);
   }
@@ -3404,6 +3417,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return this.#createQueryForBackend(
       this.#recordedReads.backendForCoordinate(coordinate, "recorded-query"),
       coordinate,
+      1,
+      undefined,
+      undefined,
     );
   }
 
@@ -4015,18 +4031,31 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     build: (read: BatchReadBuilder<G>) => Queries,
     options?: BatchOnceOptions,
   ): Promise<OneStatementBatchResults<Queries>> {
-    return this.#batchOnceForBackend(this.#baseBackend, 1, build, options);
+    return this.#batchOnceForBackend(
+      this.#baseBackend,
+      1,
+      build,
+      options,
+      undefined,
+    );
   }
 
+  /**
+   * The read builder a `batchOnce` callback receives. Each read it builds is
+   * composed into the batch's one statement, and also carries a runtime
+   * `execute()`: built inside a transaction (`session` given), that
+   * execution is a read call of the session, admitted like any other.
+   */
   #createBatchReadBuilder(
     backend: StatementBackend,
     attempt: number,
+    session: TransactionSession | undefined,
   ): BatchReadBuilder<G> {
     return {
       neighbors: (source, options) => {
         this.#assertNeighborKinds(source, options.edges);
         return createNeighborRead(
-          this.#neighborContext(backend, attempt),
+          this.#neighborContext(backend, attempt, session),
           source,
           options,
         );
@@ -4034,29 +4063,30 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       countNeighbors: (source, options) => {
         this.#assertNeighborKinds(source, options.edges);
         return createNeighborCountRead(
-          this.#neighborContext(backend, attempt),
+          this.#neighborContext(backend, attempt, session),
           source,
           options,
         );
       },
       subgraph: (root, options) =>
-        this.#createSubgraphRead(root, options, backend, attempt),
+        this.#createSubgraphRead(root, options, backend, attempt, session),
     };
   }
 
   /**
    * One `batchOnce` call: one statement. Inside a transaction (`session`
    * given) the call enters one operation of the session for that statement,
-   * after the batch's refusals; the reads it combines are compiled into it
-   * (the builder's reads are compile-only), so they enter nothing of their
-   * own.
+   * after the batch's refusals; the reads it combines are compiled into it,
+   * so they enter nothing of their own there. A builder read the callback
+   * executes on its own is a read call of `session` (see
+   * {@link #createBatchReadBuilder}).
    */
   async #batchOnceForBackend<const Queries extends OneStatementBatchReads>(
     backend: StatementBackend,
     attempt: number,
     build: (read: BatchReadBuilder<G>) => Queries,
-    options?: BatchOnceOptions,
-    session?: TransactionSession,
+    options: BatchOnceOptions | undefined,
+    session: TransactionSession | undefined,
   ): Promise<OneStatementBatchResults<Queries>> {
     const queryBackend = this.#createHookedQueryBackend(backend, attempt);
     return withPinnedReadInstant(() =>
@@ -4073,7 +4103,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           ),
         ),
         this.graphId,
-        build(this.#createBatchReadBuilder(backend, attempt)),
+        build(this.#createBatchReadBuilder(backend, attempt, session)),
         options,
       ),
     );
@@ -4085,7 +4115,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     options: NeighborReadOptions<G, K>,
   ): Promise<readonly NeighborResult<G, K>[]> {
     this.#assertNeighborKinds(source, options.edges);
-    return readNeighbors(this.#neighborContext(), source, options);
+    return readNeighbors(
+      this.#neighborContext(this.#backend, 1, undefined),
+      source,
+      options,
+    );
   }
 
   /** Counts visible relationships to adjacent nodes without hydrating them. */
@@ -4094,7 +4128,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     options: Omit<NeighborReadOptions<G, K>, "limit" | "orderBy">,
   ): Promise<number> {
     this.#assertNeighborKinds(source, options.edges);
-    return countNeighborsImpl(this.#neighborContext(), source, options);
+    return countNeighborsImpl(
+      this.#neighborContext(this.#backend, 1, undefined),
+      source,
+      options,
+    );
   }
 
   /**
@@ -4102,9 +4140,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * given) each execution enters one operation of the session.
    */
   #neighborContext(
-    backend: StatementBackend = this.#backend,
-    attempt = 1,
-    session?: TransactionSession,
+    backend: StatementBackend,
+    attempt: number,
+    session: TransactionSession | undefined,
   ): Parameters<typeof readNeighbors<G, EdgeKinds<G>>>[0] {
     const queryBackend = this.#createHookedQueryBackend(backend, attempt);
     return withQueryOperationSource(
@@ -4353,10 +4391,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     options: SubgraphOptions<G, EK, NK, P>,
     backend: StatementBackend,
     attempt: number,
+    session: TransactionSession | undefined,
   ): SubgraphRead<G, NK, EK, P> {
     this.#assertPublicSubgraphOptions(options);
     return createSubgraphRead(
-      this.#sessionSubgraphParams(root, options, backend, attempt),
+      this.#sessionSubgraphParams(root, options, backend, attempt, session),
     );
   }
 
@@ -4387,8 +4426,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     root: GraphNodeReferenceInput<G>,
     options: InternalSubgraphOptions<G, EK, NK, P, C>,
     backend: StatementBackend,
-    attempt?: number,
-    session?: TransactionSession,
+    attempt: number | undefined,
+    session: TransactionSession | undefined,
   ) {
     const queryBackend = this.#createHookedQueryBackend(backend, attempt);
     // Inside a transaction (`session` given) each execution enters one
@@ -4459,6 +4498,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           readCoordinate,
           "recorded-subgraph",
         ),
+        undefined,
+        undefined,
       ),
     );
   }
@@ -8847,10 +8888,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    */
   #createQueryForBackend<CoordinateState extends QueryCoordinateState = "open">(
     backend: StatementBackend,
-    sealedCoordinate?: ReadCoordinate,
-    attempt = 1,
-    expectedSchemaVersion?: Readonly<{ value: number | undefined }>,
-    session?: TransactionSession,
+    sealedCoordinate: ReadCoordinate | undefined,
+    attempt: number,
+    expectedSchemaVersion: Readonly<{ value: number | undefined }> | undefined,
+    session: TransactionSession | undefined,
   ): InitialQueryBuilder<G, CoordinateState> {
     const queryBackend = this.#createHookedQueryBackend(backend, attempt);
     return createInternalQueryBuilder<G, CoordinateState>(

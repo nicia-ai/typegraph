@@ -602,6 +602,49 @@ const ALTERNATE_INVOCATIONS: Readonly<Record<string, Disposition>> = {
   },
 };
 
+type BatchReads = Parameters<Parameters<AdContext["batchOnce"]>[0]>[0];
+
+/**
+ * The read builder `tx.batchOnce()` hands its callback, captured without
+ * running the batch: the callback throws once it holds the builder, so the
+ * batch rejects before any statement.
+ */
+function batchReads(tx: AdContext): BatchReads {
+  let captured: BatchReads | undefined;
+  tx.batchOnce((read) => {
+    captured = read;
+    throw new Error("the builder is captured; the batch does not run");
+  }).catch(() => {
+    // The batch's own rejection: the capture above is all this wants.
+  });
+  return requireDefined(captured);
+}
+
+/**
+ * A read the builder built, executed on its own: the builder's reads are
+ * typed compile-only, yet each carries a runtime `execute()`, and that
+ * execution is a read call of the session it was built in.
+ */
+function executeBuilt(read: object): Promise<unknown> {
+  return (read as Readonly<{ execute: () => Promise<unknown> }>).execute();
+}
+
+/** The builder's members; each builds a read whose `execute()` is a call. */
+const BATCH_READ_MEMBERS: Readonly<Record<string, Disposition>> = {
+  neighbors: {
+    read: (tx) =>
+      executeBuilt(batchReads(tx).neighbors(S1, { edges: ["AdLink"] })),
+  },
+  countNeighbors: {
+    read: (tx) =>
+      executeBuilt(batchReads(tx).countNeighbors(S1, { edges: ["AdLink"] })),
+  },
+  subgraph: {
+    read: (tx) =>
+      executeBuilt(batchReads(tx).subgraph(S1, { edges: ["AdLink"] })),
+  },
+};
+
 type Surface = Readonly<{
   name: string;
   members: (tx: AdContext) => readonly string[];
@@ -653,6 +696,11 @@ const SURFACES: readonly Surface[] = [
       "findEdgesAcrossKinds",
       "compileSql",
     ]),
+  },
+  {
+    name: "tx.batchOnce(read)",
+    members: (tx) => ownKeys(batchReads(tx)),
+    table: BATCH_READ_MEMBERS,
   },
   {
     name: "tx.query()...select()",

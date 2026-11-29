@@ -11,8 +11,11 @@
  * return the backend its statements go through, and release it. The configuration
  * carries the source as a value; nothing is looked up from the object a query
  * holds. The Store's other transaction reads (`batchOnce`, `neighbors`,
- * `countNeighbors`, `subgraph`, `describe`, `validateStore`) carry a source
- * the same way, on the context object their statements are sent from.
+ * `countNeighbors`, `subgraph`, `describe`, `validateStore`, and each read a
+ * `batchOnce` callback's builder builds) carry a source the same way, on the
+ * context object their statements are sent from. The Store's constructors of
+ * those contexts take the session as a required argument, `undefined` only
+ * for a root read, so no builder can omit it.
  *
  * Every terminal resolves its statement target with
  * {@link enterQueryExecution}, once per execution: one operation of the

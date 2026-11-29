@@ -2418,7 +2418,8 @@ A read is a call like any other, and the rule has no exemption for it. Every mem
 context offers, except `tx.sql` (below), is a call: collection reads (`getById`, `find`, `count`, …),
 query terminals (`execute`, `first`, `count`, `paginate`, …), `describe()`, `validateStore()`,
 `batchOnce()`, `neighbors()`, `subgraph()`, the identity facade's reads, `assertUnchangedSince()` and
-the read members of `tx.backend`. So are `provenance.holding(tx)` and `provenance.assertHolds(tx, …)`,
+the read members of `tx.backend`. A read the `read` builder of a `tx.batchOnce()` callback builds is one
+too when it is executed on its own. So are `provenance.holding(tx)` and `provenance.assertHolds(tx, …)`,
 from before the locks they take until their last support read. A read started while another call's unit
 is open is refused before its first statement, and a read is running from its call until its promise
 settles, so a unit that tries to open beside it is refused. A read that runs several statements at once
