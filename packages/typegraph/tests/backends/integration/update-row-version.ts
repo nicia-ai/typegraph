@@ -60,10 +60,10 @@
  * application clock pinned, so the new row equals the one read on id,
  * version, created_at, updated_at and valid_from. On the PR head before the
  * props predicate, every recreate case fails except `bulkReplaceById` and the
- * same-props one; with only the props conjunct removed from
- * `expectedNodeRowPredicate` the single-row cases fail, and with only the two
- * batch statements' conjuncts removed the resolved `bulkUpsertById` cases
- * fail.
+ * same-props one; with the props conjunct dropped from the single-row
+ * update's operands (`nodePreimageComparisons`) the single-row cases fail,
+ * and with it dropped from only the two batch statements' operands the
+ * resolved `bulkUpsertById` cases fail.
  *
  * CONTROLS, labelled `control` in their names, pass on main and guard that
  * they keep passing: the injected `bulkReplaceById` cases (it re-plans its

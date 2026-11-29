@@ -745,7 +745,18 @@ export function buildUpdateNode(
   // from — see `UpdateNodeParams.expectedVersion` / `expectedProps`. They
   // ride on this UPDATE, so a write that meets no concurrent writer issues no
   // statement it did not before.
-  const expectedRow = expectedNodeRowPredicate(nodes, params);
+  const expectedRow = sql.join(
+    nodePreimageComparisons(nodeRowPreimageOperands(nodes), {
+      version:
+        params.expectedVersion === undefined ?
+          undefined
+        : sql`${params.expectedVersion}`,
+      props:
+        params.expectedProps === undefined ?
+          undefined
+        : castBoundValueForColumn(nodes.props, params.expectedProps),
+    }).map((comparison) => sql` AND ${comparison}`),
+  );
 
   if (params.clearDeleted) {
     return sql`
@@ -822,6 +833,11 @@ export function buildAtomicNodeResolvedUpdateBatch(
     (entry) =>
       sql`(${castBoundValueForColumn(nodes.id, entry.id)}, ${castBoundValueForColumn(nodes.version, entry.expectedVersion)}, ${castBoundValueForColumn(nodes.props, entry.expectedProps)})`,
   );
+  const rowPreimage = nodeRowPreimageOperands(nodes);
+  const expectedPreimage = {
+    version: sql`${expected}.${expectedVersion}`,
+    props: sql`${expected}.${expectedProps}`,
+  };
 
   return sql`
     WITH "schema_fence" AS (
@@ -853,8 +869,7 @@ export function buildAtomicNodeResolvedUpdateBatch(
         SELECT 1
         FROM ${expected}
         WHERE ${expected}.${id} = ${nodes.id}
-          AND ${expected}.${expectedVersion} = ${nodes.version}
-          AND ${expected}.${expectedProps} = ${nodes.props}
+          AND ${nodePreimagePredicate(expectedPreimage, rowPreimage)}
       )
       AND (
         SELECT COUNT(*)
@@ -862,8 +877,7 @@ export function buildAtomicNodeResolvedUpdateBatch(
         CROSS JOIN "schema_fence"
         JOIN ${expected}
           ON ${nodes.id} = ${expected}.${id}
-         AND ${nodes.version} = ${expected}.${expectedVersion}
-         AND ${nodes.props} = ${expected}.${expectedProps}
+         AND ${nodePreimagePredicate(rowPreimage, expectedPreimage)}
         WHERE ${nodes.graphId} = ${first.graphId}
           AND ${nodes.kind} = ${first.kind}
           AND ${nodes.deletedAt} IS NULL
@@ -873,33 +887,63 @@ export function buildAtomicNodeResolvedUpdateBatch(
 }
 
 /**
- * The conjunction a node row write carries for the row its caller read and
- * decided it from: `version = <the version read>` and
- * `props = <the stored props read>`, each when stated. The version alone does
- * not identify a row across a hard delete and recreate under the same id, which
- * starts again at version 1 (and, within one millisecond of the application
- * clock, matches on every timestamp too); the props are what every decision
- * the write carries — the merged patch, the uniqueness claim transition — was
+ * One side of a node preimage comparison: an expression for the row's
+ * `version` and one for its stored `props`. A side that leaves one unstated
+ * (a single-row update whose caller stated no expected version) compares
+ * nothing for it.
+ */
+export type NodePreimageOperands = Readonly<{
+  version: SQL | undefined;
+  props: SQL | undefined;
+}>;
+
+/** The node row's own `version` and `props` columns, as preimage operands. */
+function nodeRowPreimageOperands(
+  nodes: Tables["nodes"],
+): NodePreimageOperands {
+  return { version: sql`${nodes.version}`, props: sql`${nodes.props}` };
+}
+
+/**
+ * THE preimage comparison a node row write carries for the row its caller
+ * read and decided it from: `version = <the version read>` and
+ * `props = <the stored props read>`, each where both sides state it, in that
+ * order, `left` on the left of each `=`. The version alone does not identify
+ * a row across a hard delete and recreate under the same id, which starts
+ * again at version 1 (and, within one millisecond of the application clock,
+ * matches on every timestamp too); the props are what every decision the
+ * write carries — the merged patch, the uniqueness claim transition — was
  * derived from, so a row that holds other props matches nothing.
  *
- * The single-row UPDATE's owner. Both resolved batches state the same two
- * columns per member, joined from a bound relation (`expected_updates`,
- * `expected_preimages`) on the UPDATE's own target row, so neither checks
- * less of a read row than this does.
+ * The one owner of that comparison: the single-row UPDATE states it against
+ * bound values, and both resolved batches against a bound relation of
+ * per-member preimages (`expected_updates`, `expected_preimages`) — on the
+ * UPDATE's own target row and in their count gates — so no site checks less
+ * of a read row than another does.
  */
-function expectedNodeRowPredicate(
-  nodes: Tables["nodes"],
-  expected: Readonly<{ expectedVersion?: number; expectedProps?: string }>,
+export function nodePreimageComparisons(
+  left: NodePreimageOperands,
+  right: NodePreimageOperands,
+): readonly SQL[] {
+  const comparisons: SQL[] = [];
+  if (left.version !== undefined && right.version !== undefined) {
+    comparisons.push(sql`${left.version} = ${right.version}`);
+  }
+  if (left.props !== undefined && right.props !== undefined) {
+    comparisons.push(sql`${left.props} = ${right.props}`);
+  }
+  return comparisons;
+}
+
+/**
+ * {@link nodePreimageComparisons} as one conjunction, for a site that states
+ * both operands in full (a batch's per-member relation against the row).
+ */
+function nodePreimagePredicate(
+  left: NodePreimageOperands,
+  right: NodePreimageOperands,
 ): SQL {
-  const version =
-    expected.expectedVersion === undefined ?
-      sql.empty()
-    : sql` AND ${nodes.version} = ${expected.expectedVersion}`;
-  const props =
-    expected.expectedProps === undefined ?
-      sql.empty()
-    : sql` AND ${nodes.props} = ${castBoundValueForColumn(nodes.props, expected.expectedProps)}`;
-  return sql`${version}${props}`;
+  return sql.join([...nodePreimageComparisons(left, right)], sql` AND `);
 }
 
 /**
@@ -928,11 +972,16 @@ export function buildResolvedNodeUpdateBatch(
     sql`, `,
   );
   // The expected version and stored props ride as joined columns rather than
-  // through `expectedNodeRowPredicate`'s bound form: they differ per member.
+  // as bound operands: they differ per member.
   const expectedRows = entries.map(
     (entry) =>
       sql`(${castBoundValueForColumn(tables.nodes.id, entry.id)}, ${castBoundValueForColumn(tables.nodes.props, JSON.stringify(entry.props))}, ${castBoundValueForColumn(tables.nodes.version, entry.expectedVersion)}, ${castBoundValueForColumn(tables.nodes.props, entry.expectedProps)})`,
   );
+  const rowPreimage = nodeRowPreimageOperands(tables.nodes);
+  const expectedPreimage = {
+    version: sql`${expected}.${expectedVersion}`,
+    props: sql`${expected}.${expectedProps}`,
+  };
   return sql`
     WITH ${expected} (${expectedColumns}) AS (
       VALUES ${sql.join(expectedRows, sql`, `)}
@@ -942,8 +991,7 @@ export function buildResolvedNodeUpdateBatch(
       FROM ${tables.nodes}
       JOIN ${expected}
         ON ${tables.nodes.id} = ${expected}.${id}
-       AND ${tables.nodes.version} = ${expected}.${expectedVersion}
-       AND ${tables.nodes.props} = ${expected}.${expectedProps}
+       AND ${nodePreimagePredicate(rowPreimage, expectedPreimage)}
       WHERE ${tables.nodes.graphId} = ${first.graphId}
         AND ${tables.nodes.kind} = ${first.kind}
         AND ${tables.nodes.deletedAt} IS NULL
@@ -966,8 +1014,7 @@ export function buildResolvedNodeUpdateBatch(
         SELECT 1
         FROM ${expected}
         WHERE ${expected}.${id} = ${tables.nodes.id}
-          AND ${expected}.${expectedVersion} = ${tables.nodes.version}
-          AND ${expected}.${expectedProps} = ${tables.nodes.props}
+          AND ${nodePreimagePredicate(expectedPreimage, rowPreimage)}
       )
       AND (SELECT COUNT(*) FROM ${eligible}) = ${entries.length}
     RETURNING *
