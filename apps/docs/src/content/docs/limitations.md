@@ -992,25 +992,39 @@ Some claims are reported and not repaired:
   its stored row identically on every backend: a string, a finite number, a
   boolean, a date, `null`, or an array of such values, through
   `.optional()`, `.nullable()`, `.readonly()`, `.nonoptional()`,
-  `.prefault()`, a `.default()` whose value is itself one of those values
-  that the inner schema holds (no object, no non-finite number), and unions
-  of these except a date beside a string. Every other field is unaudited,
-  among them a number with a non-finite default (a default create keys
-  `Infinity`, which JSON stores as `null`) or with an `.overwrite()` (which
-  can return one), a wrapper carrying an `.overwrite()`, a default factory
-  that throws (a factory is otherwise judged by the one value it returns
-  when the audit reads it: an audit evaluates each field's default factory,
-  which is user code, at most once, and an applying repair once for both of
-  its audits),
-  every object (its key follows the declared order of its fields, which the
-  persisted schema hash does not record, so two Stores sharing one schema can
-  key one object two ways, and an object default can carry undeclared keys
-  in an order PostgreSQL's `jsonb` does not keep),
-  `z.union([z.date(), z.string()])`, a `z.lazy()`, a pipe, a `.catch()`, a
-  `z.record()`, tuple, intersection, map or set, and a `.transform()`.
+  `.prefault()`, and unions of these except a date beside a string. It
+  judges a constraint only when every field it reads passes, the field its
+  `where` clause tests included (that field decides whether a claim is owed
+  at all), and when the kind's object schema carries no check. Unaudited are:
+  - a `.default()` at any depth, whether it states a value or calls a
+    factory. Zod holds both behind one getter that calls the factory, so
+    the two cannot be told apart without running user code, and one call of
+    a factory says nothing about another: a nullable number's factory can
+    return `Infinity` at a create (keyed as such, stored by JSON as `null`)
+    and `0` when the audit runs. The audit's judgement reads no default. A
+    managed Store that checks its declaration against the persisted schema
+    still hashes its schema, and that serialization evaluates a default as
+    persisting the schema does. A `.prefault()` parses its value through
+    the inner schema and is judged;
+  - every constraint of a kind whose object schema carries an `.overwrite()`,
+    a `.refine()`, a `.superRefine()` or a `.check()`: each can rewrite the
+    parsed values (an overwrite returns new ones, a refinement is handed the
+    parsed object and can mutate it, and a super-refinement or check can
+    replace its context's `value`), so a nullable number can become
+    `Infinity`, which a create reads as set and JSON stores as `null`. No
+    refinement is treated as harmless, a no-op one included. `.describe()`,
+    `.meta()`, `.strict()`, `.loose()` and `.catchall()` add no check
+    and stay judged, and a `.transform()` or `z.preprocess()` on the object
+    is refused by `defineNode`;
+  - a number with an `.overwrite()` (which can return a non-finite number),
+    and a wrapper carrying an `.overwrite()`;
+  - every object (its key follows the declared order of its fields, which
+    the persisted schema hash does not record, so two Stores sharing one
+    schema can key one object two ways);
+  - `z.union([z.date(), z.string()])`, a `z.lazy()`, a pipe, a `.catch()`,
+    a `z.record()`, tuple, intersection, map or set, and a `.transform()`.
+
   These include the gaps listed above, which this procedure does not cover.
-  A partial constraint is judged only when its `where` field passes the same
-  test, since that field decides whether a claim is owed at all.
 - **Every constraint is unaudited on a backend that declares no
   `tableNames`**, because the claim relation is read by the name the backend
   declares and such a backend may store claims in another layout.
