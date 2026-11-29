@@ -1,8 +1,10 @@
 /**
  * Two sessions over one transaction object whose native transaction the
- * engine never recorded: a caller-begun better-sqlite3 transaction, adopted
- * through the database's Drizzle handle, which identifies the connection and
- * proves nothing about which transaction is open on it.
+ * engine never opened: a caller-begun better-sqlite3 transaction, adopted
+ * through the database's Drizzle handle. The engine records it as the
+ * detected connection (proof 5, `native-transaction-handle.ts`); without that
+ * record, the sessions of the one binding still share its state through the
+ * binding's derivation root. Either holds the sharing pinned here.
  *
  * Savepoint-local state (the receipt, the recorded capture, the write session)
  * is registered by the session that holds it and restored by a unit that rolls
@@ -13,10 +15,13 @@
  * what the other one wrote, and the other's calls are refused while it is
  * open.
  *
- * Revert check: resolve a state of its own for every session that finds no
- * native handle, and the unit on the second session restores nothing of the
- * first: the receipt counts the rolled-back row and its recorded version
- * survives without it.
+ * Revert check: drop proof 5 (`identifyUnprovenConnectionHandle`) AND resolve
+ * a state of its own for every session that finds no native handle, and the
+ * unit on the second session restores nothing of the first: the receipt
+ * counts the rolled-back row and its recorded version survives without it.
+ * Either revert alone leaves this test passing; the derivation-root fallback
+ * alone is pinned by `unproven-native-transaction-state-lifetime.test.ts`, and
+ * proof 5 by the caller-begun cases of `transaction-session-hazards.ts`.
  */
 import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
