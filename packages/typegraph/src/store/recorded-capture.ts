@@ -115,7 +115,7 @@ import {
   type WriteMemberHooks,
   type WriteTouchSink,
 } from "./recorded-capture/write-touch";
-import { assertOwnStore } from "./runtime-port";
+import { isOwnStore } from "./runtime-port";
 import { registerSavepointState, withSavepointState } from "./savepoint-state";
 import type { Store } from "./store";
 
@@ -406,14 +406,23 @@ export function withRecordedFlushObserver(
  * The hook travels under this module's private key, which only a Store this
  * copy of TypeGraph built reads. A Store another copy built would run the
  * transaction without it and commit without the hook's writes, so it is
- * refused here ({@link assertOwnStore}) before the transaction opens.
+ * refused here ({@link isOwnStore}) before the transaction opens.
  */
 export function withTransactionPreCommitHook<G extends GraphDef>(
   store: Store<G>,
   options: InternalTransactionOptions | undefined,
   hook: TransactionPreCommitHook,
 ): InternalTransactionOptions {
-  assertOwnStore(store, "transactionPreCommitHook");
+  if (!isOwnStore(store)) {
+    throw new ConfigurationError(
+      "A transaction pre-commit hook cannot be attached to a Store another copy of TypeGraph built: that Store would commit without running it.",
+      { code: "STORE_FROM_ANOTHER_COPY" },
+      {
+        suggestion:
+          "Call this function from the copy of TypeGraph that built the Store.",
+      },
+    );
+  }
   return {
     ...options,
     [TRANSACTION_PRE_COMMIT_HOOK]: { hook, state: "pending" },

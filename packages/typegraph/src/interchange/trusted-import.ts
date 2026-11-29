@@ -23,7 +23,7 @@ import { acyclicEdgeKinds } from "../store/acyclicity";
 import { edgeCardinalityAxisReferences } from "../store/claims/edge-claims";
 import { resolveEdgeMatchIdentityStorage } from "../store/edge-match-key";
 import {
-  assertOwnStore,
+  anotherCopyInterchange,
   storeBackend,
   storeCaptureEnabled,
 } from "../store/runtime-port";
@@ -618,7 +618,12 @@ export async function trustedImportGraphStream<G extends GraphDef>(
   chunks:
     AsyncIterable<GraphInterchangeChunk> | Iterable<GraphInterchangeChunk>,
 ): Promise<TrustedImportResult> {
-  assertOwnStore(store, "trustedImportGraphStream");
+  // A Store another copy of TypeGraph built is imported into by that copy:
+  // the write session and the connection lease are its own.
+  const owningCopy = anotherCopyInterchange(store);
+  if (owningCopy !== undefined) {
+    return owningCopy.trustedImportGraphStream(chunks);
+  }
   rejectUnsupportedStoreFeatures(store);
   const backend = storeBackend(store);
   const trustedImport = backend.trustedImport;
@@ -689,6 +694,5 @@ export async function trustedImportGraph<G extends GraphDef>(
   store: Store<G>,
   data: GraphData,
 ): Promise<TrustedImportResult> {
-  assertOwnStore(store, "trustedImportGraph");
   return trustedImportGraphStream(store, graphDataChunks(data));
 }

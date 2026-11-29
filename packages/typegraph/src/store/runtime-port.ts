@@ -25,11 +25,7 @@ import {
   type NodeId,
   type NodeType,
 } from "../core/types";
-import {
-  ConfigurationError,
-  StoreFromAnotherCopyError,
-  type StoreFromAnotherCopyOperation,
-} from "../errors";
+import { ConfigurationError } from "../errors";
 import { type IdentityServiceContext } from "../identity/service-types";
 import {
   type IdentityDecisionProvenance,
@@ -39,6 +35,14 @@ import {
   type IdentityTransitionTransfer,
 } from "../identity/transition-log";
 import { type IdentityReadFacade } from "../identity/types";
+import { type TrustedImportResult } from "../interchange/trusted-import";
+import {
+  type ExportStreamOptionsInput,
+  type GraphData,
+  type GraphInterchangeChunk,
+  type ImportOptions,
+  type ImportResult,
+} from "../interchange/types";
 import { type InitialQueryBuilder } from "../query/builder";
 import { type RecordedReadBinding } from "../query/compiler/schema";
 import type { EvolutionPlan } from "../schema/evolution-plan";
@@ -599,48 +603,125 @@ export function storeRuntime<G extends GraphDef>(
   return runtime;
 }
 
+/**
+ * The interchange entry points of one copy of TypeGraph, bound to one Store
+ * that copy built. Each performs the public function of the same name on that
+ * Store, in that copy: its snapshot transaction, connection lease, savepoints
+ * and capture session are that copy's own, and the caller receives only data
+ * and the result.
+ */
+export type StoreCopyInterchange = Readonly<{
+  exportGraphStream: (
+    options?: ExportStreamOptionsInput,
+  ) => AsyncIterable<GraphInterchangeChunk>;
+  importGraph: (
+    data: GraphData,
+    options: ImportOptions,
+  ) => Promise<ImportResult>;
+  importGraphStream: (
+    chunks: AsyncIterable<GraphInterchangeChunk>,
+    options: ImportOptions,
+  ) => Promise<ImportResult>;
+  trustedImportGraphStream: (
+    chunks:
+      AsyncIterable<GraphInterchangeChunk> | Iterable<GraphInterchangeChunk>,
+  ) => Promise<TrustedImportResult>;
+}>;
+
 // Module-private: only the Store constructor adds a runtime, through
-// `registerOwnStoreRuntime`, and only `assertOwnStore` reads the set.
+// `registerOwnStoreRuntime`, and only `isOwnStore` and `anotherCopyInterchange`
+// read the set.
 const ownStoreRuntimes = new WeakSet<object>();
 
 /**
+ * The interchange entry points of every Store built in this process, keyed by
+ * the Store's runtime port: ONE registry for every copy of TypeGraph, under a
+ * global symbol, so a copy finds the entry points of the copy that built a
+ * Store it did not. Kept beside the port rather than on it so the Store's
+ * declared type does not change; its symbol names the entry points' call
+ * shape, and is versioned with it.
+ */
+const STORE_COPY_INTERCHANGE: unique symbol = typeGraphGlobalSymbol(
+  "store-copy-interchange-v1",
+);
+const globalWithStoreCopyInterchange = globalThis as typeof globalThis &
+  Readonly<{
+    [STORE_COPY_INTERCHANGE]?: WeakMap<object, StoreCopyInterchange>;
+  }>;
+const storeCopyInterchanges =
+  globalWithStoreCopyInterchange[STORE_COPY_INTERCHANGE] ??
+  (() => {
+    const interchangeRegistry = new WeakMap<object, StoreCopyInterchange>();
+    Object.defineProperty(
+      globalWithStoreCopyInterchange,
+      STORE_COPY_INTERCHANGE,
+      {
+        configurable: false,
+        enumerable: false,
+        value: interchangeRegistry,
+        writable: false,
+      },
+    );
+    return interchangeRegistry;
+  })();
+
+/**
  * @internal Records `runtime` as the port of a Store this copy of TypeGraph
- * built. Called once, by the Store constructor, on the port it assigns.
+ * built, with this copy's interchange entry points bound to that Store.
+ * Called once, by the Store constructor, on the port it assigns.
  */
 export function registerOwnStoreRuntime<G extends GraphDef>(
   runtime: StoreRuntime<G>,
+  interchange: StoreCopyInterchange,
 ): void {
   ownStoreRuntimes.add(runtime);
+  storeCopyInterchanges.set(runtime, interchange);
 }
 
 /**
- * THE refusal of a Store this copy of TypeGraph did not build, raised by
- * every function whose correctness rests on state private to the copy that
- * built the Store. Another copy of the same release reaches the Store through
- * the port's global symbol, and the two share plain Store operations. They do
- * not share the copy-private state the following rest on, so each refuses
- * here, before its first statement:
- *
- * - interchange (`importGraph`, `importGraphStream`, `exportGraph`,
- *   `exportGraphStream`, `trustedImportGraph`, `trustedImportGraphStream`):
- *   the serialized-resource audits and stream-lease registry that keep an
- *   import from waiting on an export's snapshot, the ingestion-branch
- *   registry, and the importer's own savepoints through the Store's capture
- *   surface;
- * - durable Store operations and anything else that attaches a transaction
- *   pre-commit hook: the hook travels under this copy's private option key,
- *   which only a Store this copy built reads.
- *
- * A Store of an incompatible port version is refused first, by
- * {@link storeRuntime}'s `TypeError`.
+ * THE test of whether this copy of TypeGraph built `store`. Another copy of
+ * the same release reaches the Store through the port's global symbol, and the
+ * two share plain Store operations, but that Store reads its own copy's
+ * module-private option keys: an option this copy attaches by its own key (a
+ * transaction pre-commit hook, and with it a durable operation's evidence) is
+ * never seen there. A caller whose correctness rests on such an option refuses
+ * a Store this does not recognise, before any statement.
  */
-export function assertOwnStore<G extends GraphDef>(
+export function isOwnStore<G extends GraphDef>(
   store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
-  operation: StoreFromAnotherCopyOperation,
-): void {
-  if (!ownStoreRuntimes.has(storeRuntime(store))) {
-    throw new StoreFromAnotherCopyError(operation);
+): boolean {
+  const runtime = store[STORE_RUNTIME];
+  return runtime !== undefined && ownStoreRuntimes.has(runtime);
+}
+
+/**
+ * THE decision of which copy of TypeGraph performs an interchange call on
+ * `store`: `undefined` when this copy built the Store, so the caller performs
+ * the call itself, or else the entry points of the copy that did, which the
+ * caller hands the whole call to.
+ *
+ * Interchange rests on state private to the copy that built the Store: the
+ * snapshot transaction and its stream lease, the importer's savepoints in the
+ * session of the Store's capture overlay, the ingestion-branch registry. Only
+ * that copy can manage them, so a call on another copy's Store runs there and
+ * this copy receives the data or the result. A Store of an incompatible port
+ * version is refused first, by {@link storeRuntime}'s `TypeError`, and a Store
+ * whose copy registered no entry points of this call shape by this
+ * function's own, before any statement.
+ */
+export function anotherCopyInterchange<G extends GraphDef>(
+  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
+): StoreCopyInterchange | undefined {
+  const runtime = storeRuntime(store);
+  if (ownStoreRuntimes.has(runtime)) return undefined;
+  const owningCopy = storeCopyInterchanges.get(runtime);
+  if (owningCopy === undefined) {
+    // A Store whose copy registered no entry points under this call shape.
+    throw new TypeError(
+      "Cannot reach the interchange of the TypeGraph copy that built this Store. The Store may come from an incompatible TypeGraph version.",
+    );
   }
+  return owningCopy;
 }
 
 export function storeBackend<G extends GraphDef>(

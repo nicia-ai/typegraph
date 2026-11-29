@@ -29,7 +29,7 @@ import {
   type StatementBackend,
 } from "../store/operation-scope";
 import {
-  assertOwnStore,
+  anotherCopyInterchange,
   storeBackend,
   storeRuntime,
 } from "../store/runtime-port";
@@ -81,7 +81,6 @@ export async function exportGraph<G extends GraphDef>(
   store: Store<G>,
   options?: ExportOptionsInput,
 ): Promise<GraphData> {
-  assertOwnStore(store, "exportGraph");
   parseInterchangeOptions("exportGraph", ExportOptionsSchema, options ?? {});
   const nodes: InterchangeNode[] = [];
   const edges: InterchangeEdge[] = [];
@@ -203,8 +202,12 @@ export function exportGraphStream<G extends GraphDef>(
   store: Store<G>,
   options?: ExportStreamOptionsInput,
 ): AsyncIterable<GraphInterchangeChunk> {
+  // A Store another copy of TypeGraph built is exported by that copy: the
+  // snapshot, and the connection lease that comes with it, are its own.
+  // `exportGraph` buffers this stream, so it is covered by the same handover.
+  const owningCopy = anotherCopyInterchange(store);
+  if (owningCopy !== undefined) return owningCopy.exportGraphStream(options);
   const backend = storeBackend(store);
-  assertOwnStore(store, "exportGraphStream");
   return markExportStreamBackend(
     exportGraphStreamFromBackend(store, backend, options),
     backend,

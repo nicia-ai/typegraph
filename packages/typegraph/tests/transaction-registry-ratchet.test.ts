@@ -129,7 +129,12 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
   "store/runtime-port.ts#ownStoreRuntimes": {
     keyedBy: "other",
     reason:
-      "The runtime ports this copy's Store constructor built, so interchange and durable operations can refuse a Store another copy of TypeGraph built (whose private state they cannot see) from one of its own.",
+      "The runtime ports this copy's Store constructor built, so interchange can hand a call on a Store another copy of TypeGraph built to that copy, and durable operations can refuse such a Store (whose private option keys it never reads).",
+  },
+  "store/runtime-port.ts#interchangeRegistry": {
+    keyedBy: "other",
+    reason:
+      "The process-wide registry, under a global symbol, of each Store runtime port's interchange entry points, filled by the copy of TypeGraph that built the Store, so another copy hands an interchange call on that Store to its own copy.",
   },
   "store/runtime-port.ts#evolvedTransactionStores": {
     keyedBy: "callback-context",

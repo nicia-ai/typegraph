@@ -73,6 +73,9 @@ type BackendFactoryResult<TNativeTransaction> = Readonly<{
     Readonly<{
       backend: AdapterBackend<TNativeTransaction>;
       createWrapper: () => Promise<AdapterBackend<TNativeTransaction>>;
+      createWrapperOfLoadedCopy: () => Promise<
+        AdapterBackend<TNativeTransaction>
+      >;
       close: () => Promise<void>;
     }>
   >;
@@ -194,6 +197,8 @@ export function createIntegrationTestSuite<
           backend: handle.backend as AdapterBackend<unknown>,
           createWrapper: async () =>
             (await handle.createWrapper()) as AdapterBackend<unknown>,
+          createWrapperOfLoadedCopy: async () =>
+            (await handle.createWrapperOfLoadedCopy()) as AdapterBackend<unknown>,
           close: handle.close,
         };
       },

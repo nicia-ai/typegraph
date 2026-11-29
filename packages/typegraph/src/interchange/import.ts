@@ -292,7 +292,13 @@ export async function importGraph<G extends GraphDef>(
   data: GraphData,
   rawOptions: ImportOptions,
 ): Promise<ImportResult> {
-  const store = resolveIngestionImportTarget<G>(target, "importGraph");
+  const resolved = resolveIngestionImportTarget<G>(target);
+  // A Store another copy of TypeGraph built is imported into by that copy:
+  // the write transaction, its savepoints and capture session are its own.
+  if (resolved.copy === "another-copy") {
+    return resolved.interchange.importGraph(data, rawOptions);
+  }
+  const store = resolved.store;
   // Parse ONCE at the public boundary: schema defaults (batchSize, ...)
   // only exist after parsing, and every internal stage reads them
   // directly.
@@ -877,7 +883,13 @@ export async function importGraphStream<G extends GraphDef>(
   chunks: AsyncIterable<GraphInterchangeChunk>,
   rawOptions: ImportOptions,
 ): Promise<ImportResult> {
-  const store = resolveIngestionImportTarget<G>(target, "importGraphStream");
+  const resolved = resolveIngestionImportTarget<G>(target);
+  // As in `importGraph`: that copy also holds the connection lease and each
+  // chunk transaction.
+  if (resolved.copy === "another-copy") {
+    return resolved.interchange.importGraphStream(chunks, rawOptions);
+  }
+  const store = resolved.store;
   const options = parseInterchangeOptions(
     "importGraphStream",
     ImportOptionsSchema,

@@ -7105,7 +7105,7 @@ export function openProvenanceStore(backend: GraphBackend, targetGraphId: string
 export function operateDurableBranch<G extends GraphDef, TStoreDescriptor extends DurableStoreDescriptor = DurableStoreDescriptor>(descriptor: DurableBranchDescriptor<TStoreDescriptor>, strategy: DurableWorkingCopyStrategy<G, TStoreDescriptor>, request: DurableBranchOperationRequest): Promise<Result<DurableOperationOutcome, DurableOperationError>>;
 
 // @public
-export function operateStore<G extends GraphDef>(store: Store<G>, input: StoreOperationRequest, apply: StoreOperationApply<NoInfer<G>>): Promise<Result<StoreOperationOutcome, DurableOperationError | StoreFromAnotherCopyError>>;
+export function operateStore<G extends GraphDef>(store: Store<G>, input: StoreOperationRequest, apply: StoreOperationApply<NoInfer<G>>): Promise<Result<StoreOperationOutcome, DurableOperationError>>;
 
 // @public
 type Operation<Engine extends TransactionBackend = TransactionBackend> = OperationScoped<Readonly<{
@@ -9062,14 +9062,6 @@ interface StoreEvolution<G extends GraphDef, TStore extends StoreCore<G>> {
         ref?: TStore extends TRefStore ? StoreRef<TRefStore> : never;
     }>) => Promise<TStore>;
 }
-
-// @public
-export class StoreFromAnotherCopyError extends TypeGraphError {
-    constructor(operation: StoreFromAnotherCopyOperation);
-}
-
-// @public
-export type StoreFromAnotherCopyOperation = "importGraph" | "importGraphStream" | "exportGraph" | "exportGraphStream" | "trustedImportGraph" | "trustedImportGraphStream" | "operateStore" | "transactionPreCommitHook";
 
 // @public
 type StoreHooks = Readonly<{

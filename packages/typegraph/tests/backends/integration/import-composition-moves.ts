@@ -18,7 +18,6 @@ import { z } from "zod";
 import {
   asEdgeId,
   createStore,
-  createStoreWithSchema,
   defineEdge,
   defineGraph,
   defineNode,
@@ -30,7 +29,7 @@ import {
   type TransactionBackend,
   type TransactionOptions,
 } from "../../../src/backend/types";
-import type * as ErrorsModule from "../../../src/errors";
+import { ConfigurationError } from "../../../src/errors";
 import type * as InterchangeModule from "../../../src/interchange";
 import {
   FORMAT_VERSION,
@@ -42,7 +41,6 @@ import {
   type ImportResult,
 } from "../../../src/interchange";
 import { requireDefined } from "../../../src/utils/presence";
-import { prefixedTableNames } from "../../helpers/traced-connection";
 import {
   type InspectableStore,
   type IntegrationTestContext,
@@ -125,25 +123,6 @@ async function seed(
 
 /** The ids a document row names, without the store they were seeded in. */
 type SeededIds = Omit<Seeded, "store">;
-
-/** A part attached to one whole, and a second whole, in a history Store. */
-async function seedHistory(
-  store: Store<ReturnType<typeof moveGraph>>,
-): Promise<SeededIds> {
-  const oldWhole = await store.nodes.IcmWhole.create({});
-  const newWhole = await store.nodes.IcmWhole.create({});
-  const part = await store.nodes.IcmPart.create(
-    {},
-    { partOf: { whole: oldWhole, validFrom: ATTACHED_AT } },
-  );
-  const [incumbent] = await store.edges.icmPartOf.find({});
-  return {
-    partId: part.id,
-    oldWholeId: oldWhole.id,
-    newWholeId: newWhole.id,
-    incumbentId: requireDefined(incumbent).id,
-  };
-}
 
 type EdgeRows = GraphData["edges"];
 
@@ -2342,82 +2321,50 @@ export function registerImportCompositionMoveIntegrationTests(
     });
   });
   describe("import: a composition move from another copy of the library into a history store", () => {
-    it("is refused before any statement", async () => {
+    it("moves the part as the Store's own copy does", async () => {
       // A second copy's importer, as two builds of one release in a process.
-      // It reaches the Store through the runtime port's global symbol and
-      // refuses a Store its copy did not build.
+      // It hands the import to the Store's own copy through the runtime port,
+      // so the move's round runs behind that copy's savepoint, in the session
+      // the Store's capture overlay opened.
       vi.resetModules();
       const foreign: typeof InterchangeModule =
         await import("../../../src/interchange");
-      const foreignErrors: typeof ErrorsModule =
-        await import("../../../src/errors");
       expect(foreign.importGraph).not.toBe(importGraph);
-      const connection = await context.openTracedConnection([
-        prefixedTableNames(`icm_foreign_${String(process.pid)}`),
-      ]);
-      try {
-        const [store] = await createStoreWithSchema(
-          moveGraph("oneActive", "optional", "foreign_copy"),
-          requireDefined(connection.backends[0]),
-          { history: true },
-        );
-        const seeded = await seedHistory(store);
-        connection.reset();
-        const outcome = await foreign
-          .importGraph(
-            store,
-            document([
-              endIncumbent(seeded, MOVED_AT),
-              attachElsewhere(seeded, MOVED_AT),
-            ]),
-            { onConflict: "update", onUnknownProperty: "error" },
-          )
-          .then(
-            () => "imported",
-            (error: unknown) =>
-              error instanceof foreignErrors.StoreFromAnotherCopyError ?
-                { code: error.code, details: error.details }
-              : { unexpected: String(error) },
-          );
-        const statements = connection.statements().length;
-        const committed = await store.edges.icmPartOf.find({});
-        expect({
-          outcome,
-          statements,
-          edges: committed.map((edge) => ({
-            id: edge.id,
-            validTo: edge.meta.validTo,
-          })),
-        }).toEqual({
-          outcome: {
-            code: "STORE_FROM_ANOTHER_COPY",
-            details: {
-              state: "store-from-another-copy",
-              operation: "importGraph",
-            },
-          },
-          statements: 0,
-          edges: [{ id: seeded.incumbentId, validTo: undefined }],
-        });
-      } finally {
-        await connection.close();
-      }
-    });
-
-    it("control: moves the part with the Store's own copy", async () => {
       const store = await context.createHistoryStore(
-        moveGraph("oneActive", "optional", "own_copy"),
+        moveGraph("oneActive", "optional", "foreign_copy"),
       );
-      const seeded = await seedHistory(store);
-      const result = await importGraph(
-        store,
-        document([
-          endIncumbent(seeded, MOVED_AT),
-          attachElsewhere(seeded, MOVED_AT),
-        ]),
-        { onConflict: "update", onUnknownProperty: "error" },
+      const oldWhole = await store.nodes.IcmWhole.create({});
+      const newWhole = await store.nodes.IcmWhole.create({});
+      const part = await store.nodes.IcmPart.create(
+        {},
+        { partOf: { whole: oldWhole, validFrom: ATTACHED_AT } },
       );
-      expect({ errors: result.errors, edges: result.edges }).toEqual({
+      const [incumbent] = await store.edges.icmPartOf.find({});
+      const seeded: SeededIds = {
+        partId: part.id,
+        oldWholeId: oldWhole.id,
+        newWholeId: newWhole.id,
+        incumbentId: requireDefined(incumbent).id,
+      };
+      const observed = await foreign
+        .importGraph(
+          store,
+          document([
+            endIncumbent(seeded, MOVED_AT),
+            attachElsewhere(seeded, MOVED_AT),
+          ]),
+          { onConflict: "update", onUnknownProperty: "error" },
+        )
+        .then(
+          (result) => ({ errors: result.errors, edges: result.edges }),
+          (error: unknown) => ({
+            refused:
+              error instanceof ConfigurationError ?
+                error.details["code"]
+              : String(error),
+          }),
+        );
+      expect(observed).toEqual({
         errors: [],
         edges: { created: 1, updated: 1, skipped: 0 },
       });

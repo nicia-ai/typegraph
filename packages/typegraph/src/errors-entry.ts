@@ -117,8 +117,6 @@ export {
   SQL_IDENTIFIER_TOO_LONG_CODE,
   StaleVersionError,
   type StaleVersionErrorDetails,
-  StoreFromAnotherCopyError,
-  type StoreFromAnotherCopyOperation,
   StoreNotInitializedError,
   type StoreNotInitializedErrorDetails,
   type StoreNotInitializedReason,

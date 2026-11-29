@@ -213,6 +213,9 @@ import type {
   IdentityReadFacade,
 } from "../identity/types";
 import { type VectorIndexDeclaration } from "../indexes/types";
+import { exportGraphStream } from "../interchange/export";
+import { importGraph, importGraphStream } from "../interchange/import";
+import { trustedImportGraphStream } from "../interchange/trusted-import";
 import {
   META_EDGE_DISJOINT_WITH,
   META_EDGE_EQUIVALENT_TO,
@@ -1973,7 +1976,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       enumerable: false,
       writable: false,
     });
-    registerOwnStoreRuntime(this[STORE_RUNTIME]);
+    // This copy's own interchange functions on this Store: another copy of
+    // TypeGraph hands an interchange call on this Store to them
+    // (`anotherCopyInterchange`), so it runs where its state lives.
+    registerOwnStoreRuntime(this[STORE_RUNTIME], {
+      exportGraphStream: (options) => exportGraphStream(this, options),
+      importGraph: (data, options) => importGraph(this, data, options),
+      importGraphStream: (chunks, options) =>
+        importGraphStream(this, chunks, options),
+      trustedImportGraphStream: (chunks) =>
+        trustedImportGraphStream(this, chunks),
+    });
   }
 
   // === Accessors ===

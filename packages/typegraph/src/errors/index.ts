@@ -3697,47 +3697,6 @@ export class TransactionDoomedError extends TypeGraphError {
   }
 }
 
-/**
- * What a copy of TypeGraph refuses on a Store another copy built: a function
- * whose correctness rests on state private to the copy that built the Store.
- * Two copies of one release loaded in one process (its ES module and its
- * CommonJS build, or two installed copies) share runtime identity for plain
- * Store operations only.
- */
-export type StoreFromAnotherCopyOperation =
-  | "importGraph"
-  | "importGraphStream"
-  | "exportGraph"
-  | "exportGraphStream"
-  | "trustedImportGraph"
-  | "trustedImportGraphStream"
-  | "operateStore"
-  | "transactionPreCommitHook";
-
-/**
- * The refusal of a Store another copy of TypeGraph built, raised by a
- * function that copy's Store cannot serve: interchange (import, export and
- * streamed interchange) and durable Store operations. It is raised before the
- * function issues any statement. `details.state` is
- * `"store-from-another-copy"`; `details.operation` names the refused
- * function.
- */
-export class StoreFromAnotherCopyError extends TypeGraphError {
-  constructor(operation: StoreFromAnotherCopyOperation) {
-    super(
-      `${operation} received a Store that another copy of TypeGraph built. Two copies of TypeGraph in one process share plain Store operations only; interchange and durable operations run only with the copy that built the Store.`,
-      "STORE_FROM_ANOTHER_COPY",
-      {
-        details: { state: "store-from-another-copy", operation },
-        category: "user",
-        suggestion:
-          "Load one copy of @nicia-ai/typegraph in the process, or call this function from the copy that built the Store.",
-      },
-    );
-    this.name = "StoreFromAnotherCopyError";
-  }
-}
-
 // ============================================================
 // Utility Functions
 // ============================================================

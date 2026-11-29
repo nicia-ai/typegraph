@@ -8,7 +8,10 @@
 
 import type { GraphDef } from "../core/define-graph";
 import { ConfigurationError } from "../errors";
-import { assertOwnStore, storeBackend } from "../store/runtime-port";
+import {
+  anotherCopyInterchange,
+  type StoreCopyInterchange,
+} from "../store/runtime-port";
 import type { Store } from "../store/store";
 
 declare const INGESTION_IMPORT_TARGET_BRAND: unique symbol;
@@ -29,21 +32,39 @@ export function registerIngestionImportTarget<G extends GraphDef>(
 }
 
 /**
- * Resolves an import target without making the hidden Store public. A Store
- * another copy of TypeGraph built is refused ({@link assertOwnStore}) before
- * the import issues any statement.
+ * Where an import on a target runs: on a Store this copy of TypeGraph built,
+ * here (`own`), or, for a Store another copy built, in that copy, through its
+ * interchange entry points (`another-copy`; {@link anotherCopyInterchange}).
+ */
+export type ResolvedIngestionImportTarget<G extends GraphDef> =
+  | Readonly<{ copy: "own"; store: Store<G> }>
+  | Readonly<{ copy: "another-copy"; interchange: StoreCopyInterchange }>;
+
+/**
+ * Resolves an import target without making the hidden Store public. An
+ * ingestion handle is registered by the copy that built its Store, so it
+ * resolves here only to that copy's own Store.
  */
 export function resolveIngestionImportTarget<G extends GraphDef>(
   target: Store<G> | object,
-  operation: "importGraph" | "importGraphStream",
-): Store<G> {
+): ResolvedIngestionImportTarget<G> {
   const registeredStore = INGESTION_IMPORT_TARGETS.get(target);
   if (registeredStore !== undefined) {
-    assertOwnStore(registeredStore as Store<G>, operation);
-    return registeredStore as Store<G>;
+    return { copy: "own", store: registeredStore as Store<G> };
   }
+  const owningCopy = owningCopyOfStore(target);
+  return owningCopy === undefined ?
+      { copy: "own", store: target as Store<G> }
+    : { copy: "another-copy", interchange: owningCopy };
+}
+
+/**
+ * {@link anotherCopyInterchange} for an import target, refusing an object that
+ * is not a Store this copy can read with the import boundary's own error.
+ */
+function owningCopyOfStore(target: object): StoreCopyInterchange | undefined {
   try {
-    storeBackend(target);
+    return anotherCopyInterchange(target);
   } catch (error) {
     throw new ConfigurationError(
       "Interchange import received an unrecognized ingestion target",
@@ -55,6 +76,4 @@ export function resolveIngestionImportTarget<G extends GraphDef>(
       },
     );
   }
-  assertOwnStore(target, operation);
-  return target as Store<G>;
 }

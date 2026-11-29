@@ -56,12 +56,11 @@ import {
 } from "./errors";
 import { err, ok, type Result } from "./result";
 import {
-  assertOwnStore,
   type GraphDef,
+  isOwnStore,
   sha256Hex,
   type Store,
   storeBackend,
-  StoreFromAnotherCopyError,
   TransactionConflictError,
 } from "./typegraph-internal";
 
@@ -238,6 +237,22 @@ function assertStoreOperationSupport<G extends GraphDef>(
     );
   }
   requireOperationStatementMembers(backend);
+}
+
+/**
+ * Refuses a Store another copy of TypeGraph built, before any statement. The
+ * evidence row is written by a pre-commit hook attached under this copy's
+ * private option key, which that Store never reads: it would commit the
+ * mutation without the evidence, and a replay of the same key would apply the
+ * mutation again.
+ */
+function assertOwnOperationStore<G extends GraphDef>(store: Store<G>): void {
+  if (!isOwnStore(store)) {
+    throw new DurableOperationUnsupportedError(
+      "A durable Store operation needs the Store to be built by the same copy of TypeGraph that runs the operation; this Store was built by another copy.",
+      { details: { state: "store-from-another-copy" } },
+    );
+  }
 }
 
 async function operationScope<G extends GraphDef>(
@@ -442,26 +457,20 @@ export async function getStoreOperation<G extends GraphDef>(
  * Identical requests replay before invoking apply; conflicting payloads refuse.
  *
  * A Store another copy of TypeGraph built is refused with
- * {@link StoreFromAnotherCopyError} before any statement and before `apply`
- * runs: the evidence row is written by a pre-commit hook attached under this
- * copy's private option key, which that Store never reads.
+ * {@link DurableOperationUnsupportedError} (`details.state:
+ * "store-from-another-copy"`) before any statement and before `apply` runs.
  */
 export async function operateStore<G extends GraphDef>(
   store: Store<G>,
   input: StoreOperationRequest,
   apply: StoreOperationApply<NoInfer<G>>,
-): Promise<
-  Result<
-    StoreOperationOutcome,
-    DurableOperationError | StoreFromAnotherCopyError
-  >
-> {
+): Promise<Result<StoreOperationOutcome, DurableOperationError>> {
   const attemptState: {
     phase: StoreOperationError["phase"];
     commitBoundary: boolean;
   } = { phase: "preflight", commitBoundary: false };
   try {
-    assertOwnStore(store, "operateStore");
+    assertOwnOperationStore(store);
     assertStoreOperationSupport(store);
     const validated = requestSchema.safeParse(input);
     if (!validated.success)
@@ -596,12 +605,6 @@ export async function operateStore<G extends GraphDef>(
         },
     );
   } catch (error) {
-    if (
-      attemptState.phase === "preflight" &&
-      !attemptState.commitBoundary &&
-      error instanceof StoreFromAnotherCopyError
-    )
-      return err(error);
     if (
       attemptState.phase === "preflight" &&
       !attemptState.commitBoundary &&

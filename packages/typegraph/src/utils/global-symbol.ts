@@ -5,10 +5,12 @@ type TypeGraphGlobalSymbolName =
   | "internal-temporary-writes-v1"
   | "internal-deferred-native-handle-v1"
   | "native-transaction-release-v1"
+  | "serialized-stream-leases-v1"
   | "external-recorded-read-source-v1"
   | "sql-schema-v1"
   | "compare-and-set-absent-v1"
   | "store-runtime-v2"
+  | "store-copy-interchange-v1"
   | "typegraph-recorded-read-source-v1"
   | "engine-recorded-read-source-v1"
   | "transaction-runtime-v1";

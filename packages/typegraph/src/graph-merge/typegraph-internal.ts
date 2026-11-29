@@ -49,7 +49,6 @@ export {
   ConfigurationError,
   IdentityContradictionError,
   NodeNotFoundError,
-  StoreFromAnotherCopyError,
   TransactionConflictError,
   TypeGraphError,
   type TypeGraphErrorOptions,
@@ -160,8 +159,8 @@ export {
   uncapturedGraphWriteLock,
 } from "../store/recorded-capture/clock";
 export {
-  assertOwnStore,
   hasScopedIdentityReads,
+  isOwnStore,
   storeBackend,
   storeCaptureEnabled,
   storeQueryBackend,

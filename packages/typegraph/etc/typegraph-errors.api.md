@@ -1455,14 +1455,6 @@ export type StoreAnalysisCursorStaleErrorDetails = Readonly<{
 }>;
 
 // @public
-export class StoreFromAnotherCopyError extends TypeGraphError {
-    constructor(operation: StoreFromAnotherCopyOperation);
-}
-
-// @public
-export type StoreFromAnotherCopyOperation = "importGraph" | "importGraphStream" | "exportGraph" | "exportGraphStream" | "trustedImportGraph" | "trustedImportGraphStream" | "operateStore" | "transactionPreCommitHook";
-
-// @public
 export class StoreNotInitializedError extends TypeGraphError {
     constructor(graphId: string, reason: StoreNotInitializedReason, options?: {
         cause?: unknown;
