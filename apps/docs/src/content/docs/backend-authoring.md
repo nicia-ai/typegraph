@@ -568,6 +568,14 @@ what the store does with that value, and what the store does when an optional
 member is absent. It does not cover the schema, materialization, contribution
 or search members.
 
+A capability is a promise about the members that implement it. A backend
+derived through `deriveBackend` or `decorateBackend` whose overlay replaces
+`updateNode` or `updateResolvedNodesBatch` does not inherit
+`capabilities.nodeUpdatePrecondition`: an overlay that forwards their params
+unchanged restates it by overriding `capabilities` as well (for example
+`capabilities: target.capabilities`), and one that does not loses it, so the
+store refuses its node updates.
+
 The types are exported from the authoring entrypoint only:
 
 ```typescript
@@ -621,8 +629,8 @@ contracts before upgrading.
 | `insertNodeNoReturn` | Optional | Insert one node row, returning nothing. | Absent: `insertNode`, with the row discarded. |
 | `insertNodesBatch` | Optional | Insert many node rows, returning nothing. | Absent: one `insertNodeNoReturn` (or `insertNode`) per row, in input order. |
 | `insertNodesBatchReturning` | Optional | Insert many node rows and return them. | Rows are matched by `(kind, id)`, so order does not matter. A missing row is an error. Absent: one `insertNode` per row. |
-| `updateNode` | Required | Update the `(kind, id)` row and return its after-image. Apply `expectedValidFrom` and `expectedVersion` (`version = expectedVersion`) when they are present: a mismatch matches no row. | The returned row is the after-image the store syncs sidecars from. A miss must be the `no_row_returned` error above. The store states `expectedVersion` on every node update and refuses a returned row whose `version` is not exactly one past it with a `ConfigurationError`, raised once the write's claims are settled so the row and its claims agree. |
-| `updateResolvedNodesBatch` | Optional | Update a resolved set all-or-nothing behind its version gate. Return every updated row, or `[]` when the gate refused. | Rows are matched by id and checked against the entries. `[]` makes the store recover row by row through `updateNode`; a partial count is a `ConfigurationError`. Absent: the per-row path. |
+| `updateNode` | Required | Update the `(kind, id)` row and return its after-image. Apply `expectedValidFrom`, `expectedVersion` (`version = expectedVersion`) and `expectedProps` (`props = expectedProps`, compared as the column's type compares: text on SQLite, `jsonb` on PostgreSQL) when they are present: a mismatch matches no row. | The returned row is the after-image the store syncs sidecars from. A miss must be the `no_row_returned` error above. The store states `expectedVersion` and `expectedProps` on every node update, and takes node updates only through a backend that declares `capabilities.nodeUpdatePrecondition: "version-and-props"`; without it they are refused with `NODE_UPDATE_PRECONDITION_UNSUPPORTED` before the update writes anything. A declaring backend whose returned row's `version` is not exactly one past `expectedVersion` is refused with a `ConfigurationError` once the write's claims are settled. |
+| `updateResolvedNodesBatch` | Optional | Update a resolved set all-or-nothing behind its gate: every entry's `expectedVersion` and `expectedProps`. Return every updated row, or `[]` when the gate refused. | Rows are matched by id and checked against the entries. `[]` makes the store recover row by row through `updateNode`; a partial count is a `ConfigurationError`. Absent: the per-row path. |
 | `updateNodeSet`, `compareAndSetNode` | Optional | Apply one set-based update. Return `{ affectedCount, rows }`, with `rows` holding the after-image of every affected row. | `rows` drive validation and the sidecar and claim rebuild; `affectedCount` is returned to the caller. Absent: `updateWhere()` and compare-and-set refuse with `SET_UPDATE_UNSUPPORTED` / `COMPARE_AND_SET_UNSUPPORTED`. They also need interactive transactions. |
 | `upsertHeterogeneousNodes` | Optional | Upsert plain caller-id nodes across kinds behind the stated schema fence. Return one row per entry, in entry order. | Read positionally. A row count different from the entry count is `HETEROGENEOUS_NODE_BATCH_STALE_SCHEMA`. Absent: `tx.writeNodeUpsertBatch()` refuses with `UnsupportedBackendCapabilityError`. |
 | `deleteNode` | Required | Tombstone one node row, returning nothing. | The store then releases the node's uniqueness and `disjointWith` entries through `releaseUniquesByOwner`, and removes its embeddings and fulltext row, through the sidecar members below. |

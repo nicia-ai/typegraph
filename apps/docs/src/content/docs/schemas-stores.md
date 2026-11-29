@@ -1035,11 +1035,17 @@ store.nodes.Person.update(
 
 **Concurrent writers.** An update reads the row, merges `props` over it, plans
 its uniqueness claims from it, and then writes. The write is predicated on the
-row's `version`, so it lands only on the row it was planned from. When another
-session commits a write to the same row in between — which PostgreSQL's
+`version` and the stored `props` of the row it read, so it lands only on a row
+that still holds what its decisions were derived from. When another session
+commits a write to the same row in between — which PostgreSQL's
 `READ COMMITTED` allows; SQLite admits one writer at a time, so it cannot
 happen there — the write matches no row, and what happens next depends on what
-the entry point promises:
+the entry point promises. A hard delete and a create under the same id count
+too: the new row starts again at version 1, and within one millisecond it also
+has the timestamps of the row that was read, so the version alone could not
+tell them apart; its props can. A row recreated with exactly the props that
+were read is, for everything the update decided, the row it read, and the
+update applies to it.
 
 - `update()`, `upsertById()`, `upsertByIdFromRecord()` and `bulkUpsertById()`
   name the fields they change, so they re-read the row and apply those fields
@@ -1061,10 +1067,24 @@ the entry point promises:
 
 A call that retries does so once. If the row moves again before the second
 write, the call fails with a `DatabaseOperationError` saying the row could not
-be applied to a stable row; nothing it planned is written. Before this
-predicate the second writer's full props were written over the first writer's
-change, and its claims were planned for neither row: the row could store a
-unique value no claim reserved, so a duplicate of it was admitted.
+be applied to a stable row, and nothing it planned for that row is written.
+For a batch method that is one row of the batch: rows it wrote before that one
+are kept or discarded by the [batch failure contract](#batch-methods-and-failures),
+so a caller that catches the error inside `store.transaction()` and commits
+keeps them. Before this predicate the second writer's full props were written
+over the first writer's change, and its claims were planned for neither row:
+the row could store a unique value no claim reserved, so a duplicate of it was
+admitted.
+
+A custom backend must declare `capabilities.nodeUpdatePrecondition:
+"version-and-props"` to take node updates; the store refuses an update through
+one that does not with a `ConfigurationError`
+(`NODE_UPDATE_PRECONDITION_UNSUPPORTED`) before the update writes anything.
+`update()` and `bulkReplaceById()` refuse before any statement; every other
+entry point (`upsertById()`, `bulkUpsertById()`, a `create()` that lands on a
+tombstone, a provenance reopen, an import or merge row) refuses once the read
+it makes to find the row finds one to update. See
+[Backend authoring](/backend-authoring).
 
 #### `compareAndSet(id, params)`
 

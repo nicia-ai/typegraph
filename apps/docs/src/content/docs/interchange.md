@@ -960,12 +960,17 @@ properties update is not fenced on the bound. This matches
 `store.nodes.*.update` exactly: a write asserts what its decision read, and
 nothing more.
 
-A node update is also fenced on the row's `version`, whatever the document
-states: the uniqueness transition the import plans for the row is computed from
-the row it probed, so the write lands only on that row. Any write another
-session commits to the row between the probe and the write — an ordinary
-update included — makes the node update match no row, and the row is reported
-with the prefix below instead of being overwritten. Before this fence, such a
+A node update is also fenced on the row's `version` and stored props,
+whatever the document states: the uniqueness transition the import plans for
+the row is computed from the row it probed, so the write lands only on a row
+that still holds what was probed. Any write another session commits to the row
+between the probe and the write — an ordinary update, or a hard delete and a
+create under the same id, which starts again at version 1 — makes the node
+update match no row, and the row is reported with the prefix below instead of
+being overwritten. The import then reads the row again and counts the unique
+values it holds now, not the ones it probed, when it checks the creates later
+in the same batch: a value the row gave up can be created, and one it took is
+refused for that row only. Before this fence, such a
 row was overwritten with the document's props while its uniqueness claims were
 planned for the row the import had probed, which could leave a unique value
 the row stores unclaimed.
