@@ -150,6 +150,23 @@ async function reopenedNames(
 }
 
 /**
+ * The schema a bare ledger name resolves to on `caller`, and its current
+ * schema: the fixture a case states before it relies on either.
+ */
+async function ledgerResolution(
+  caller: TransactionBackend,
+): Promise<Readonly<{ current: string; ledger: unknown }>> {
+  const [resolved] = await run(
+    caller,
+    sql`SELECT current_schema()::text AS current, (SELECT n.nspname::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass('typegraph_working_copy_allocations')) AS ledger`,
+  );
+  return {
+    current: String(resolved?.["current"]),
+    ledger: resolved?.["ledger"],
+  };
+}
+
+/**
  * Forges a working-copy ledger in `forged` holding a copy of the real row of
  * `allocationId`: the same origin, so it attests the caller's descriptor, the
  * same `schema_name`, so it points at the real tables, and no evidence flag,
@@ -330,12 +347,18 @@ export function registerDurableLedgerSchemaIntegrationTests(
           await setPath(caller, `${ahead}, ${base}`);
           const durable = await sealedDurableBranch(caller, overCaller);
           // The schema leading the path comes to hold a working-copy ledger of
-          // its own, so a bare ledger name now resolves there.
+          // its own, so a bare ledger name now resolves there. The caller
+          // states its path again, so this holds whatever the allocation left
+          // the path as.
+          await setPath(caller, `${ahead}, ${base}`);
           await run(caller, sql.raw(`CREATE SCHEMA "${ahead}"`));
-          await managerOver(
-            durable.control,
-            overCaller,
-          ).listUnsealedAllocations({ ledgerSchema: ahead });
+          await run(
+            caller,
+            sql.raw(
+              `CREATE TABLE "${ahead}".typegraph_working_copy_allocations (LIKE "${base}".typegraph_working_copy_allocations INCLUDING ALL)`,
+            ),
+          );
+          const resolution = await ledgerResolution(caller);
           // A new control backend and manager: nothing of the creating
           // manager survives but the descriptor and the deployment's
           // configuration.
@@ -360,6 +383,8 @@ export function registerDurableLedgerSchemaIntegrationTests(
           );
           await run(caller, sql.raw(`DROP SCHEMA "${ahead}" CASCADE`));
           return {
+            ahead,
+            resolution,
             reopened,
             destroyed: isOk(destroyed) ? undefined : destroyed.error,
             liveAfterDestroy,
@@ -369,6 +394,10 @@ export function registerDurableLedgerSchemaIntegrationTests(
         },
       );
 
+      expect(observed.resolution).toEqual({
+        current: observed.ahead,
+        ledger: observed.ahead,
+      });
       expect(observed.reopened).toEqual(["copied"]);
       expect(observed.destroyed).toBeUndefined();
       expect(observed.liveAfterDestroy).toBe(0);
@@ -395,8 +424,11 @@ export function registerDurableLedgerSchemaIntegrationTests(
           // An empty schema now leads the path. The bare ledger name still
           // resolves to the allocation's ledger, as the released version's
           // unqualified statements resolve it, so the legacy descriptor still
-          // reopens; no empty ledger is created ahead of it.
+          // reopens; no empty ledger is created ahead of it. The caller
+          // states its path again first.
+          await setPath(caller, `${future}, ${base}`);
           await run(caller, sql.raw(`CREATE SCHEMA "${future}"`));
+          const resolution = await ledgerResolution(caller);
           const reopened = await reopenedNames(durable.graph, legacy, manager);
           const futureLedger = await run(
             caller,
@@ -419,6 +451,9 @@ export function registerDurableLedgerSchemaIntegrationTests(
           await setPath(caller, base);
           const destroyed = await destroyDurableBranch(legacy, manager.durable);
           return {
+            future,
+            base,
+            resolution,
             reopened,
             futureLedger: futureLedger[0]?.["ledger"],
             unreachable: isOk(unreachable) ? undefined : unreachable.error,
@@ -431,11 +466,69 @@ export function registerDurableLedgerSchemaIntegrationTests(
         },
       );
 
+      expect(observed.resolution).toEqual({
+        current: observed.future,
+        ledger: observed.base,
+      });
       expect(observed.reopened).toEqual(["copied"]);
       expect(observed.futureLedger).toBeNull();
       expect(observed.unreachable).toBeInstanceOf(BranchError);
       expect(String(observed.unreachable)).toContain("does not exist");
       expect(observed.liveWhileUnreachable).toBe(1);
+      expect(observed.destroyed).toBeUndefined();
+      expect(observed.liveAfterDestroy).toBe(0);
+      expect(observed.after).toEqual(observed.before);
+    });
+
+    // A configured allowlist is exhaustive, so a version 1 locator, which
+    // names no schema, must not reach a ledger outside it through the path.
+    it("checks the ledger a version 1 descriptor resolves through the path against a configured allowlist", async (ctx) => {
+      const root = requirePostgres(context, ctx);
+      const other = uniqueSchema("allowlisted");
+      const observed = await inCallerTransaction(
+        root,
+        async (caller, overCaller) => {
+          const durable = await sealedDurableBranch(caller, overCaller);
+          const { allocationId } = durable.descriptor.store;
+          const legacy: DurableBranchDescriptor<Locator> = {
+            ...durable.descriptor,
+            version: 1,
+            store: { allocationId },
+          };
+          const refused = await destroyDurableBranch(
+            legacy,
+            configuredManager(durable.control, overCaller, [other]).durable,
+          );
+          const liveAfterRefusal = await liveAllocations(
+            caller,
+            durable.allocationSchema,
+            allocationId,
+          );
+          const destroyed = await destroyDurableBranch(
+            legacy,
+            configuredManager(durable.control, overCaller, [
+              durable.allocationSchema,
+            ]).durable,
+          );
+          return {
+            refused: isOk(refused) ? undefined : refused.error,
+            liveAfterRefusal,
+            destroyed: isOk(destroyed) ? undefined : destroyed.error,
+            liveAfterDestroy: await liveAllocations(
+              caller,
+              durable.allocationSchema,
+              allocationId,
+            ),
+            before: durable.before,
+            after: await userRelations(caller),
+          };
+        },
+      );
+
+      expect(untrustedCode(observed.refused)).toBe(
+        "WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED",
+      );
+      expect(observed.liveAfterRefusal).toBe(1);
       expect(observed.destroyed).toBeUndefined();
       expect(observed.liveAfterDestroy).toBe(0);
       expect(observed.after).toEqual(observed.before);
@@ -515,7 +608,7 @@ export function registerDurableLedgerSchemaIntegrationTests(
           const restarted = configuredManager(
             overCaller({ vector: false }),
             overCaller,
-            [base],
+            [base, future],
           );
           const inCurrentSchema = await restarted.listUnsealedAllocations();
           const listed = await restarted.listUnsealedAllocations({

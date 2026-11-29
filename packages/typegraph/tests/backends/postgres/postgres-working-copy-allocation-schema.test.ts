@@ -234,9 +234,11 @@ function managerOver<G extends GraphDef>(
   control: Pool,
   connectPool: Pool,
   connectedNames: PostgresTableNames[],
+  ledgerSchemas?: readonly string[],
 ): PostgresWorkingCopyManager<G> {
   return createPostgresWorkingCopyManager<G>({
     control: createPostgresBackend(drizzle(control)),
+    ...(ledgerSchemas === undefined ? {} : { ledgerSchemas }),
     connect: (names, allocation) => {
       connectedNames.push(names);
       return Promise.resolve(
@@ -687,7 +689,11 @@ describe.runIf(process.env["POSTGRES_URL"])(
       try {
         await pool.query(`CREATE SCHEMA IF NOT EXISTS ${MOVED_SCHEMA}`);
         const connectedNames: PostgresTableNames[] = [];
-        const manager = managerOver<GraphDef>(pool, pool, connectedNames);
+        // A row that names a schema other than its ledger's is removed only
+        // once the manager trusts that schema too.
+        const manager = managerOver<GraphDef>(pool, pool, connectedNames, [
+          MOVED_SCHEMA,
+        ]);
         await manager.makeBackend();
         const names = requireNames(connectedNames);
         // Relocate the allocation to a schema no session here searches.
@@ -720,7 +726,9 @@ describe.runIf(process.env["POSTGRES_URL"])(
       try {
         await pool.query(`CREATE SCHEMA IF NOT EXISTS ${MOVED_SCHEMA}`);
         const connectedNames: PostgresTableNames[] = [];
-        const manager = managerOver<GraphDef>(pool, pool, connectedNames);
+        const manager = managerOver<GraphDef>(pool, pool, connectedNames, [
+          MOVED_SCHEMA,
+        ]);
         await manager.makeBackend();
         const names = requireNames(connectedNames);
         const allocationId = await onlyUnsealedId(manager);

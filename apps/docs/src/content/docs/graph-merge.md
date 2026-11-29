@@ -2090,6 +2090,9 @@ schema the manager can read cannot attest a caller's origin and point
 removal at the real allocation. A ledger row whose `schema_name` names a
 schema other than its ledger's (one corrected by hand after its tables were
 moved) is removed or reopened only when that schema is trusted too. A
+configured `ledgerSchemas` list is exhaustive: the ledger a version 1
+locator, or a recovery call without `ledgerSchema`, resolves through
+`control`'s path must be on it as well. A
 manager built afresh after `control`'s path stops resolving the
 allocation's schema therefore needs it in `ledgerSchemas`:
 

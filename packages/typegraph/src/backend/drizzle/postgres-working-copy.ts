@@ -376,8 +376,8 @@ export type PostgresWorkingCopyOptions<G extends GraphDef> = Readonly<{
    * statement, with a `ConfigurationError` whose `details.code` is
    * `WORKING_COPY_LEDGER_SCHEMA_UNTRUSTED`. A call that names no schema (a
    * version 1 locator, or a recovery call without the option) uses the ledger
-   * `control`'s `search_path` resolves at the time of the call and is not
-   * checked. List the allocation's schema here to manage a durable branch
+   * `control`'s `search_path` resolves at the time of the call; it is checked
+   * against this list when the list is given, and not checked otherwise. List the allocation's schema here to manage a durable branch
    * whose schema `control`'s path no longer resolves.
    */
   ledgerSchemas?: readonly string[];
@@ -1520,11 +1520,18 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
    * Without one (a version 1 locator, a recovery call without
    * `ledgerSchema`) the ledger is the one `control`'s `search_path`
    * resolves, as every release before the locator recorded it resolved it
-   * (see {@link observeControlLedger}).
+   * (see {@link observeControlLedger}); with `ledgerSchemas` configured,
+   * that ledger must pass the same check.
    */
   async function resolveLedger(ledgerSchema: unknown): Promise<LedgerRelation> {
     if (ledgerSchema === undefined) {
       const resolution = await observeControlLedger(control);
+      // A configured allowlist is exhaustive: the ledger the path resolves
+      // must be on it too, or a version 1 locator would reach a ledger that a
+      // version 2 locator naming the same schema is refused.
+      if (configuredLedgerSchemas !== undefined) {
+        await assertTrustedSchema(control, resolution.ledgerSchema, "ledger");
+      }
       return ledgerIn(resolution.ledgerSchema);
     }
     if (typeof ledgerSchema !== "string" || ledgerSchema === "") {
