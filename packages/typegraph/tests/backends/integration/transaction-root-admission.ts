@@ -1042,9 +1042,7 @@ export function registerTransactionRootAdmissionTests(
         try {
           let insert: Refusal = "never called";
           await lane.root.transactionWithNative(async (_target, native) => {
-            const adopted = requireDefined(lane.root.adoptTransaction)(
-              native,
-            );
+            const adopted = requireDefined(lane.root.adoptTransaction)(native);
             const overCaller = overCallerTransaction(native);
             const fixture = lane.fixtureOf(native);
             await refusalOf(
