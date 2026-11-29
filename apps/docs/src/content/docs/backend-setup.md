@@ -3055,6 +3055,8 @@ bundled strategies (`sqlite-vec`/`libsql-native`/`pgvector`, `fts5`/`tsvector`).
 different `metrics`/`indexTypes`/`filteredApproximateSearch`/`searchFrontierTuning` shifts these rows accordingly —
 always check `backend.capabilities` at runtime rather than hard-coding the dialect.
 
+A search cursor identifies a strategy by its `name`, so a strategy whose ranking changes should change its `name`,
+or cursors issued under the old ranking are accepted.
 A strategy should also declare `repeatableApproximateSearch`, which cursor pagination of an approximate search needs.
 `{ repeatable: true, holds: "always" }` promises that it returns the same rows on every execution over an unchanged
 database; `{ repeatable: true, holds: "for-unchanged-plan", holdConstant }` promises that only while the plan and

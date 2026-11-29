@@ -49,6 +49,7 @@ import {
   type CompiledRowsSql,
 } from "../../../src/query/sql-intent";
 import type { Store } from "../../../src/store/store";
+import { requireDefined } from "../../../src/utils/presence";
 import { expectObservation } from "../../helpers/known-defect";
 import { propertyRuns } from "../../property/run-budget";
 import { type IntegrationStore, integrationTestGraph } from "./fixtures";
@@ -426,6 +427,15 @@ function invariantRefusal(error: unknown): unknown {
   return error instanceof CompilerInvariantError ?
       "CompilerInvariantError"
     : error;
+}
+
+/** The class name of a failure, or of the driver error a query wraps. */
+function failureName(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const { cause } = error;
+  return cause instanceof Error ?
+      `${error.name}: ${cause.name}: ${cause.message}`
+    : `${error.name}: ${error.message}`;
 }
 
 /** The `similarTo()` options of an approximate or an exact search. */
@@ -2773,6 +2783,74 @@ export function registerSearchPaginationIntegrationTests(
         ),
         { numRuns: propertyRuns({ ci: 300, local: 200 }) },
       );
+    });
+
+    it("pages a stored number key of the largest 64-bit integer exactly, or refuses to issue a cursor for it", async () => {
+      const store = await context.createStore(scoredSearchGraph);
+      for (const index of [0, 1, 2]) {
+        await store.nodes.SpScored.create(
+          { title: "climate report", embedding: embeddingAt(0.4), weight: 1 },
+          { id: `x${index}` },
+        );
+      }
+      // JavaScript cannot write 9223372036854775807, so the key is stored by
+      // SQL, as JSON another writer stored would hold it. JavaScript reads it
+      // as 2 ** 63, which compares above the stored integer on every dialect
+      // (SQLite holds 2 ** 63 as a REAL; PostgreSQL's jsonb number is exact).
+      const nodes = requireDefined(store.backend.tableNames).nodes;
+      const largest = "9223372036854775807";
+      await store.backend.execute(
+        asCompiledRowsSql(
+          sql.raw(
+            store.backend.dialect === "postgres" ?
+              `UPDATE "${nodes}" SET props = jsonb_set(props, '{weight}', '${largest}'::jsonb) WHERE kind = 'SpScored' RETURNING id`
+            : `UPDATE "${nodes}" SET props = json_set(props, '$.weight', ${largest}) WHERE kind = 'SpScored' RETURNING id`,
+          ),
+        ),
+      );
+      const query = () =>
+        store
+          .query()
+          .from("SpScored", "s")
+          .orderBy("s", "weight", "asc")
+          .select((row) => ({ id: row.s.id }));
+      const observed = await walkOneByOne(query).then(
+        (ids) => (ids.join(",") === "x0,x1,x2" ? "exact or refused" : ids),
+        (error: unknown) =>
+          (
+            error instanceof ConfigurationError &&
+            error.details["code"] === "CURSOR_KEY_UNREPRESENTABLE"
+          ) ?
+            "exact or refused"
+          : failureName(error),
+      );
+      expectObservation({
+        lane: { driver: context.driver },
+        observed,
+        correct: "exact or refused",
+        defects: [
+          {
+            label:
+              "known defect fix-search-pagination-fix9-int64-max-cursor-key (a stored key of the largest 64-bit integer reads back as 2 ** 63, which the cursor carries and compares above the stored key, so a walk skips the rows tied on it)",
+            on: {
+              driver: [
+                "better-sqlite3",
+                "pglite",
+                "node-postgres",
+                "postgres-js",
+              ],
+            },
+            today: ["x0"],
+          },
+          {
+            label:
+              "known defect fix-search-pagination-fix7-libsql-unsafe-integer (libSQL's driver throws a RangeError reading a selected integer past Number.MAX_SAFE_INTEGER)",
+            on: { driver: ["libsql"] },
+            today:
+              "Error: RangeError: Received integer which cannot be safely represented as a JavaScript number",
+          },
+        ],
+      });
     });
 
     it("pages a number key past 2^53 exactly, or refuses at the page that would issue a cursor it cannot carry", async () => {

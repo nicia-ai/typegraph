@@ -372,7 +372,9 @@ when rows carry validity windows that can open or close during it.
 backend resolve it: the graph, each predicate's query text or embedding, `k`, minimum score and
 approximate retrieval, the strategy that ranks it, each searched kind's metric (the one requested,
 else the one its embedding slot declares), the slot's dimensions and index type, the language a
-full-text query is parsed in, and the hybrid fusion constants with their defaults applied.
+full-text query is parsed in, and the hybrid fusion constants with their defaults applied. A
+strategy is identified by its `name`, so a custom strategy that changes how it ranks should change
+its `name` too, or its old cursors are accepted.
 `paginate()` and `page()` refuse a cursor issued for another search, over another graph or under
 another resolved configuration, for a query without a search, or by another backend dialect, a
 search query's cursor issued by a release before relevance keys
