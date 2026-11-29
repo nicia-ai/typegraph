@@ -209,7 +209,7 @@ const ROOT_MEMBERS: Readonly<Record<string, Disposition>> = {
   "catalog.columnTypes": READ,
   "catalog.dropInvalidIndex": READ,
   execute: READ,
-  executeStatement: READ,
+  executeStatement: CALL,
   executeTemporaryStatement: READ,
   insertNode: CALL,
   insertNodeIfAbsent: CALL,
@@ -409,6 +409,15 @@ function readOf(
 /** A rows query of literal SQL text. */
 function rowsOf(text: string) {
   return asCompiledRowsSql(sql.raw(text));
+}
+
+/** Whether `outcome` is a {@link TransactionCallRefusedError}, for any reason. */
+function isCallRefusal(outcome: Refusal): boolean {
+  return (
+    typeof outcome === "object" &&
+    "code" in outcome &&
+    outcome.code === "TRANSACTION_CALL_REFUSED"
+  );
 }
 
 /** Thrown to roll a caller's transaction back once a case has observed it. */
@@ -851,11 +860,13 @@ export function registerTransactionRootAdmissionTests(
         }
       });
 
-      // A member that is not a read is admitted at its entry, and is not in
-      // flight afterwards: a unit another call opens while it runs is not
-      // refused, and the member's next statement on the handle is refused
-      // instead. Template instantiation started in the same turn as a unit.
-      it("a template instantiation a unit opens beside commits only what it reported", async () => {
+      // A member that is not a read is a call from its entry until it
+      // settles: a unit another call tries to open while it runs is refused
+      // before its SAVEPOINT, so the member is never refused part way, after
+      // statements the caller's commit would keep. Template instantiation
+      // (a schema row, then the contribution markers copied beside it)
+      // started in the same turn as a unit.
+      it("refuses a unit started beside a template instantiation, which commits whole", async () => {
         const lane = await openLane();
         try {
           const instanceId = `${lane.graph.id}_beside`;
@@ -889,32 +900,13 @@ export function registerTransactionRootAdmissionTests(
             };
           });
           const instance = await lane.root.getActiveSchema(instanceId);
-          expectObservation({
-            lane: { driver: context.driver },
-            observed: {
-              ...outcomes,
-              instanceAfterCommit: instance !== undefined,
-            },
-            correct: {
-              instantiation: { fulfilled: true },
-              unit: { fulfilled: true },
-              instanceAfterCommit: true,
-            },
-            defects: [
-              {
-                label: "root call refused part way (libSQL)",
-                on: { driver: ["libsql"] },
-                // The instantiation's later statement is refused by the
-                // statement queue once the unit has opened, after its schema
-                // row was written: the call rejects and the caller's commit
-                // keeps the instance it reported as failed.
-                today: {
-                  instantiation: SAVEPOINT_OPEN_REFUSAL,
-                  unit: { fulfilled: true },
-                  instanceAfterCommit: true,
-                },
-              },
-            ],
+          expect({
+            ...outcomes,
+            instanceAfterCommit: instance !== undefined,
+          }).toEqual({
+            instantiation: { fulfilled: true },
+            unit: SIBLINGS_IN_FLIGHT_REFUSAL,
+            instanceAfterCommit: true,
           });
         } finally {
           await lane.connection.close();
@@ -1027,6 +1019,64 @@ export function registerTransactionRootAdmissionTests(
         });
       }
 
+      // A transaction a backend on a caller's transaction opens is a savepoint
+      // of that transaction, which takes no transaction settings. A requested
+      // isolation level or access mode is neither applied nor refused: the
+      // savepoint runs at the caller's settings. Start-ref behaviour, pinned.
+      it.runIf(POSTGRES_DRIVERS.has(context.driver))(
+        "applies or refuses the settings requested of a transaction opened on a caller's transaction",
+        async () => {
+          const lane = await openLane();
+          try {
+            const observed = await inCallerTransaction(
+              lane,
+              async (overCaller) => {
+                const settled = await overCaller
+                  .transaction(
+                    async (target) => {
+                      const rows = await requireDefined(target.execute)<{
+                        isolation: string;
+                        readOnly: string;
+                      }>(
+                        rowsOf(
+                          `SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS "readOnly"`,
+                        ),
+                      );
+                      return requireDefined(rows[0]);
+                    },
+                    { isolationLevel: "serializable", accessMode: "read_only" },
+                  )
+                  .then(
+                    (settings) => ({ ran: settings }),
+                    (error: unknown) => ({ refused: typedErrorOf(error) }),
+                  );
+                return "refused" in settled ?
+                    { refused: typeof settled.refused === "object" }
+                  : settled;
+              },
+            );
+            expectObservation<unknown>({
+              lane: { driver: context.driver },
+              observed,
+              correct: { refused: true },
+              defects: [
+                {
+                  label: "savepoint drops requested transaction settings",
+                  on: { driver: [...POSTGRES_DRIVERS] },
+                  // Drizzle's nested transaction takes no config, so the
+                  // savepoint runs at the caller's transaction's settings.
+                  today: {
+                    ran: { isolation: "read committed", readOnly: "off" },
+                  },
+                },
+              ],
+            });
+          } finally {
+            await lane.connection.close();
+          }
+        },
+      );
+
       // Ported from the transaction-local-settings work (b): two algorithms
       // started together on a caller's transaction, each changing `work_mem`
       // for itself. One of them is refused before its savepoint.
@@ -1072,6 +1122,203 @@ export function registerTransactionRootAdmissionTests(
               // (`RELEASE SAVEPOINT` keeps it); restoring it is not this
               // case's subject.
               workMem: "48MB",
+            });
+          } finally {
+            await lane.connection.close();
+          }
+        },
+      );
+
+      // A member that is not a read is a call for its whole extent, as a
+      // read is: a unit or a read another call starts between two of its
+      // statements is refused before it issues any, and the member settles as
+      // it does alone. The pause is the traced driver's: the other call starts
+      // synchronously when the member's second statement (its first, if it
+      // issues one) reaches the driver.
+      it("refuses a unit and a read started between a member's statements, and the member settles as it does alone", async () => {
+        const lane = await openLane();
+        const observed: Record<string, unknown> = {};
+        const expected: Record<string, unknown> = {};
+        try {
+          for (const call of CALL_PATHS.filter(
+            (entry) => entry.kind === "call",
+          )) {
+            const alone = await inCallerTransaction(
+              lane,
+              async (overCaller, fixture) => {
+                if (!memberPathsOf(overCaller).includes(call.path)) {
+                  return;
+                }
+                const args = argumentsOf(call.path, fixture);
+                lane.connection.reset();
+                const invocation = await invocationOf(() =>
+                  invokeMember(overCaller, call.path, args),
+                );
+                return {
+                  outcome: outcomeLine(invocation),
+                  statements: lane.connection.statements().length,
+                };
+              },
+            );
+            if (alone === undefined || alone.statements === 0) continue;
+            await inCallerTransaction(lane, async (overCaller, fixture) => {
+              const args = argumentsOf(call.path, fixture);
+              let unitRan = false;
+              let unit: Promise<Refusal> = Promise.resolve("never started");
+              let read: Promise<Invocation> | undefined;
+              lane.connection.reset();
+              lane.connection.interleave(Math.min(2, alone.statements), () => {
+                unit = refusalOf(
+                  overCaller.transaction(() => {
+                    unitRan = true;
+                    return Promise.resolve();
+                  }),
+                );
+                read = readOf(overCaller, fixture);
+              });
+              const invocation = await invocationOf(() =>
+                invokeMember(overCaller, call.path, args),
+              );
+              // `readOf` settles every outcome; it never rejects.
+              const readOutcome = await requireDefined(read);
+              observed[call.path] = {
+                member: outcomeLine(invocation),
+                unit: isCallRefusal(await unit),
+                unitRan,
+                read: isCallRefusal(readOutcome.outcome),
+                statements: lane.connection.statements().length,
+              };
+              expected[call.path] = {
+                member: alone.outcome,
+                unit: true,
+                unitRan: false,
+                read: true,
+                statements: alone.statements,
+              };
+            });
+          }
+        } finally {
+          await lane.connection.close();
+        }
+        expect(observed).toEqual(expected);
+      });
+
+      // A Store context adopted on the caller's transaction is another
+      // binding of it: an operation through it while a unit of a backend
+      // built on the same handle is open would run inside that savepoint, be
+      // reported, and be rolled back with it.
+      it("refuses a write through an adopted context inside a unit of a backend on the same handle", async () => {
+        const lane = await openLane();
+        try {
+          let write: Refusal = "never called";
+          let unit: Refusal = "never called";
+          await lane.root.transactionWithNative(async (_target, native) => {
+            const adopted = createAdapterStore(
+              lane.graph,
+              lane.root,
+            ).withTransaction(native);
+            const store = createAdapterStore(
+              lane.graph,
+              overCallerTransaction(native),
+            );
+            unit = await refusalOf(
+              store.transaction(async () => {
+                write = await refusalOf(
+                  adopted.nodes.RaTeam.create(
+                    { name: "adopted" },
+                    { id: "adopted" },
+                  ),
+                );
+                throw new Error("the other call's unit rolls back");
+              }),
+            );
+          });
+          const teams = await createAdapterStore(
+            lane.graph,
+            lane.root,
+          ).nodes.RaTeam.find();
+          expect({
+            write,
+            unit,
+            teams: teams.map((node) => node.id).toSorted(),
+          }).toEqual({
+            write: SAVEPOINT_OPEN_REFUSAL,
+            unit: "Error: the other call's unit rolls back",
+            teams: ["t1", "t2"],
+          });
+        } finally {
+          await lane.connection.close();
+        }
+      });
+
+      // Schema-write adoption probes the caller's transaction with a
+      // savepoint it releases, then takes the schema fence and reads the
+      // active version. A unit another backend on the same handle opened in
+      // between would hold the fence inside its savepoint, and its rollback
+      // would release it under the adoption.
+      it.runIf(POSTGRES_DRIVERS.has(context.driver))(
+        "refuses a unit started between a schema-write adoption's probe and its fence",
+        async () => {
+          const lane = await openLane();
+          try {
+            const adopt = (native: unknown) =>
+              requireDefined(lane.root.adoptSchemaWriteTransaction)(
+                native,
+                lane.graph.id,
+                { waitBudgetMs: 5000 },
+              );
+            let aloneStatements: readonly string[] = [];
+            await lane.root
+              .transactionWithNative(async (_target, native) => {
+                lane.connection.reset();
+                await adopt(native);
+                aloneStatements = lane.connection
+                  .statements()
+                  .map((statement) => statement.text);
+                throw new CallerRollback();
+              })
+              .catch((error: unknown) => {
+                if (!(error instanceof CallerRollback)) throw error;
+              });
+            const probeRelease = aloneStatements.findIndex((text) =>
+              /release savepoint\s+"?typegraph_schema_adoption_probe/iu.test(
+                text,
+              ),
+            );
+            expect(probeRelease).toBeGreaterThanOrEqual(0);
+            let observed: Record<string, unknown> = {};
+            await lane.root
+              .transactionWithNative(async (_target, native) => {
+                const overCaller = overCallerTransaction(native);
+                let unitRan = false;
+                let unit: Promise<Refusal> = Promise.resolve("never started");
+                lane.connection.reset();
+                // The statement after the probe's RELEASE: the fence's first.
+                lane.connection.interleave(probeRelease + 2, () => {
+                  unit = refusalOf(
+                    overCaller.transaction(() => {
+                      unitRan = true;
+                      return Promise.resolve();
+                    }),
+                  );
+                });
+                const adoption = await refusalOf(adopt(native));
+                observed = {
+                  adoption,
+                  unit: await unit,
+                  unitRan,
+                  statements: lane.connection.statements().length,
+                };
+                throw new CallerRollback();
+              })
+              .catch((error: unknown) => {
+                if (!(error instanceof CallerRollback)) throw error;
+              });
+            expect(observed).toEqual({
+              adoption: { fulfilled: true },
+              unit: SIBLINGS_IN_FLIGHT_REFUSAL,
+              unitRan: false,
+              statements: aloneStatements.length,
             });
           } finally {
             await lane.connection.close();

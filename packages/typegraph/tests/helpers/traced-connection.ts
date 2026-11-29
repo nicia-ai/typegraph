@@ -58,6 +58,14 @@ export type TracedConnection = Readonly<{
   /** Every statement the connection ran since the last {@link reset}. */
   statements: () => readonly TracedStatement[];
   reset: () => void;
+  /**
+   * Runs `action` once, synchronously, when the driver is asked to run the
+   * `ordinal`-th statement from now (1 is the next one), before that
+   * statement runs: a pause between two statements of whatever call is
+   * issuing them, at which a case starts another call and observes how it is
+   * admitted. Replaces an interleaving that has not fired yet.
+   */
+  interleave: (ordinal: number, action: () => void) => void;
   close: () => Promise<void>;
 }>;
 
@@ -103,11 +111,19 @@ function statementLog(): Readonly<{
   sink: EventSink;
   statements: () => readonly TracedStatement[];
   reset: () => void;
+  interleave: (ordinal: number, action: () => void) => void;
   record: (text: string, params: readonly unknown[]) => void;
 }> {
   const recorded: TracedStatement[] = [];
+  let pending: { remaining: number; action: () => void } | undefined;
   const record = (text: string, params: readonly unknown[]) => {
     recorded.push({ text, params });
+    if (pending === undefined) return;
+    pending.remaining -= 1;
+    if (pending.remaining > 0) return;
+    const { action } = pending;
+    pending = undefined;
+    action();
   };
   return {
     sink: (event: WriteShapeEvent) => {
@@ -115,6 +131,14 @@ function statementLog(): Readonly<{
       else if (event.source === "exchange") record(`-- ${event.line}`, []);
     },
     record,
+    interleave: (ordinal, action) => {
+      if (!Number.isSafeInteger(ordinal) || ordinal < 1) {
+        throw new RangeError(
+          `interleave ordinal must be 1 or more: ${ordinal}`,
+        );
+      }
+      pending = { remaining: ordinal, action };
+    },
     statements: () => [...recorded],
     reset: () => {
       recorded.length = 0;
@@ -154,6 +178,7 @@ export async function openTracedSqliteConnection(
     backends,
     statements: log.statements,
     reset: log.reset,
+    interleave: log.interleave,
     close: () => {
       client.close();
       return Promise.resolve();
@@ -184,6 +209,7 @@ export async function openTracedLibsqlConnection(
     backends,
     statements: log.statements,
     reset: log.reset,
+    interleave: log.interleave,
     close: () => {
       client.close();
       rmSync(directory, { recursive: true, force: true });
@@ -212,6 +238,7 @@ export async function openTracedPgliteConnection(
     backends,
     statements: log.statements,
     reset: log.reset,
+    interleave: log.interleave,
     close: () => client.close(),
   };
 }
@@ -283,6 +310,7 @@ export async function openTracedNodePostgresConnection(
     backends,
     statements: log.statements,
     reset: log.reset,
+    interleave: log.interleave,
     async close() {
       await dropTableNameSets(
         (statement) => pool.query(statement),
@@ -325,6 +353,7 @@ export async function openTracedPostgresJsConnection(
     backends,
     statements: log.statements,
     reset: log.reset,
+    interleave: log.interleave,
     async close() {
       await dropTableNameSets(
         (statement) => client.unsafe(statement),

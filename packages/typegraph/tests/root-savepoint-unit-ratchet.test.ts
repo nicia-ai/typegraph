@@ -26,14 +26,24 @@ import { describe, expect, it } from "vitest";
 
 const BACKEND_ROOT = path.resolve(import.meta.dirname, "../src/backend");
 
+/** The one unit owner every routed opener must reach. */
+const UNIT_OWNER = "runRootSavepointUnit";
+
 type Site = Readonly<{
   count: number;
   reason: string;
   /**
-   * The owner every occurrence must sit inside: a function of that name, or
-   * a call to it. Unset for a site that is exempt rather than routed.
+   * The call every occurrence must sit inside: {@link UNIT_OWNER} itself, or
+   * a wrapper declared in the same file whose body calls it. Unset for a site
+   * that is exempt rather than routed.
    */
   routedBy?: string;
+  /**
+   * A transaction-handle classifier: an occurrence in the branch an
+   * `if (!classifier(...))` guards runs on a database (a BEGIN of its own,
+   * never a savepoint), and needs no routing.
+   */
+  databaseGuard?: string;
 }>;
 
 const OWNER =
@@ -48,7 +58,8 @@ const SAVEPOINT_SITES: Readonly<Record<string, Site>> = {
   "drizzle/postgres.ts#db.transaction": {
     count: 2,
     reason: `openPostgresEngineTransaction, ${OWNER}`,
-    routedBy: "openPostgresEngineTransaction",
+    routedBy: UNIT_OWNER,
+    databaseGuard: "isPostgresTransactionHandle",
   },
   "drizzle/sqlite.ts#db.transaction": {
     count: 2,
@@ -132,23 +143,59 @@ function isTextLiteral(node: ts.Node): node is ts.LiteralLikeNode {
   );
 }
 
-/** Whether `node` sits inside a function named `owner` or a call to it. */
-function isInsideOwner(node: ts.Node, owner: string): boolean {
+/** Whether `node` is a call of the function named `name`. */
+function isCallOf(node: ts.Node, name: string): boolean {
+  return (
+    ts.isCallExpression(node) &&
+    ts.isIdentifier(node.expression) &&
+    node.expression.text === name
+  );
+}
+
+/** Whether `node` sits inside a call to `owner` (an argument of it). */
+function isInsideCall(node: ts.Node, owner: string): boolean {
   let current: ts.Node = node;
   while (!ts.isSourceFile(current)) {
     current = current.parent;
-    if (ts.isFunctionDeclaration(current) && current.name?.text === owner) {
-      return true;
-    }
+    if (isCallOf(current, owner)) return true;
+  }
+  return false;
+}
+
+/** Whether `node` sits in the branch an `if (!guard(...))` guards. */
+function isInsideNegatedGuard(node: ts.Node, guard: string): boolean {
+  let current: ts.Node = node;
+  while (!ts.isSourceFile(current)) {
+    const child = current;
+    current = current.parent;
     if (
-      ts.isCallExpression(current) &&
-      ts.isIdentifier(current.expression) &&
-      current.expression.text === owner
+      ts.isIfStatement(current) &&
+      current.thenStatement === child &&
+      ts.isPrefixUnaryExpression(current.expression) &&
+      current.expression.operator === ts.SyntaxKind.ExclamationToken &&
+      isCallOf(current.expression.operand, guard)
     ) {
       return true;
     }
   }
   return false;
+}
+
+/** Whether `source` declares a function `name` whose body calls {@link UNIT_OWNER}. */
+function declaresRoutingWrapper(source: ts.SourceFile, name: string): boolean {
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === name) {
+      const inBody = (inner: ts.Node): void => {
+        if (isCallOf(inner, UNIT_OWNER)) found = true;
+        ts.forEachChild(inner, inBody);
+      };
+      if (node.body !== undefined) inBody(node.body);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
 }
 
 /**
@@ -181,12 +228,25 @@ function scanSites(): Readonly<{
       ) {
         const key = `${relative}#${node.expression.expression.getText(source)}.${node.expression.name.text}`;
         counts[key] = (counts[key] ?? 0) + 1;
-        const owner = SAVEPOINT_SITES[key]?.routedBy;
-        if (owner !== undefined && !isInsideOwner(node, owner)) {
+        const site = SAVEPOINT_SITES[key];
+        const owner = site?.routedBy;
+        if (
+          owner !== undefined &&
+          !isInsideCall(node, owner) &&
+          (site?.databaseGuard === undefined ||
+            !isInsideNegatedGuard(node, site.databaseGuard))
+        ) {
           const { line } = source.getLineAndCharacterOfPosition(
             node.getStart(),
           );
           unrouted.push(`${relative}:${String(line + 1)} outside ${owner}`);
+        }
+        if (
+          owner !== undefined &&
+          owner !== UNIT_OWNER &&
+          !declaresRoutingWrapper(source, owner)
+        ) {
+          unrouted.push(`${relative}: ${owner} does not call ${UNIT_OWNER}`);
         }
       }
       if (isTextLiteral(node)) {
