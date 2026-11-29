@@ -52,6 +52,7 @@ import {
 } from "../../../src/backend/derive-backend";
 import { GRAPH_BACKEND_PROJECTION_KEYS } from "../../../src/backend/graph-backend-keys";
 import { createPostgresBackend } from "../../../src/backend/postgres";
+import { SavepointRecoveryFailure } from "../../../src/backend/session-savepoint";
 import type {
   AdapterBackend,
   GraphBackend,
@@ -59,6 +60,7 @@ import type {
 } from "../../../src/backend/types";
 import {
   TransactionCallRefusedError,
+  TransactionDoomedError,
   TypeGraphError,
 } from "../../../src/errors";
 import { defineGraphExtension } from "../../../src/graph-extension";
@@ -71,6 +73,7 @@ import { asBranchId } from "../../../src/graph-merge/types";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import type { NativeTransactionState } from "../../../src/store/native-transaction-state";
+import * as operationScope from "../../../src/store/operation-scope";
 import {
   closeOperationUnit,
   enterTransactionOperation,
@@ -78,7 +81,6 @@ import {
   type Operation,
   operationSession,
 } from "../../../src/store/operation-scope";
-import * as operationScope from "../../../src/store/operation-scope";
 import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
 import type { StoreHooks } from "../../../src/store/types";
 import { requireDefined } from "../../../src/utils/presence";
@@ -3397,6 +3399,106 @@ export function registerTransactionSessionHazardTests(
             cause: STATEMENT_EXECUTION_REFUSAL,
           },
           calls: [],
+          items: [],
+        });
+      });
+    });
+
+    // A doomed transaction refuses an adopted merge apply at its admission.
+    // The refusal crosses the apply's boundary as itself, as a call refusal
+    // does, so an owner branching on `instanceof TransactionDoomedError` sees
+    // the signal to roll back rather than a `MergeError` wrapping it.
+    describe("an adopted merge apply on a doomed transaction", () => {
+      it("rejects with the TransactionDoomedError itself on a caller-owned transaction, before any statement", async () => {
+        const graph = buildGraph();
+        let armed = false;
+        const gated = gatedBackend(context.getBackend(), {
+          adoptions: true,
+          after: {
+            // The adapter reports the unit's savepoint rollback as failed.
+            executeStatement: (_args, index) => {
+              const call = requireDefined(gated.trace[index]);
+              if (!armed || !call.rendered.includes("ROLLBACK TO SAVEPOINT")) {
+                return;
+              }
+              armed = false;
+              throw new Error("the adapter failed the savepoint rollback");
+            },
+          },
+        });
+        const [target] = await createAdapterStoreWithSchema(
+          graph,
+          gated.backend as AdapterBackend<unknown>,
+          { revisionTracking: true },
+        );
+        const source = unwrap(
+          await branch(target, () => context.createIsolatedBackend(), {
+            id: asBranchId(`hazards-doomed-${graph.id}`),
+          }),
+        );
+        await source.store.nodes.HzItem.create({ label: "m1" }, { id: "m1" });
+        const artifact = unwrap(await planMerge(target, [source]));
+        const statements = savepointStatements(context.getBackend());
+        let failure: unknown;
+        let apply: unknown;
+        let applyStatements: readonly TracedCall[] = [];
+        let outcome: unknown;
+        await statusOf(
+          (gated.backend as AdapterBackend<unknown>).transactionWithNative(
+            async (_target, native) => {
+              // A second adoption of the caller's transaction: its unit's
+              // recovery failure dooms the transaction for every session
+              // of it.
+              const other = target.withTransaction(native);
+              outcome = await target
+                .withRecordedTransaction(native, async (tx) => {
+                  armed = true;
+                  failure = await runRecordedTransactionSavepoint(
+                    ...savepointUnitEntry(other),
+                    statements,
+                    "hazard_doomed_merge",
+                    () => {
+                      throw new Error("the unit fails");
+                    },
+                  ).then(
+                    () => "recovered",
+                    (error: unknown) => error,
+                  );
+                  const mark = gated.trace.length;
+                  // The callback catches the apply's rejection and returns.
+                  apply = await applyMergePlanInTransaction(
+                    target,
+                    tx,
+                    artifact,
+                  ).then(
+                    () => "applied",
+                    (error: unknown) => error,
+                  );
+                  applyStatements = gated.trace.slice(mark);
+                })
+                .then(
+                  () => "fulfilled",
+                  (error: unknown) => error,
+                );
+              // The owner rolls the doomed transaction back.
+              throw new Error("the caller rolls back");
+            },
+          ),
+        );
+        expect({
+          failureIsRecovery: failure instanceof SavepointRecoveryFailure,
+          applyIsDoomed: apply instanceof TransactionDoomedError,
+          applyCauseIsFailure:
+            apply instanceof TransactionDoomedError && apply.cause === failure,
+          applyStatements,
+          outcomeIsDoomed: outcome instanceof TransactionDoomedError,
+          items: await ids(() => target.nodes.HzItem.find()),
+        }).toEqual({
+          failureIsRecovery: true,
+          applyIsDoomed: true,
+          applyCauseIsFailure: true,
+          applyStatements: [],
+          outcomeIsDoomed: true,
           items: [],
         });
       });

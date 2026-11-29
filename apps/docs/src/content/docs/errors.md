@@ -2556,6 +2556,7 @@ Nothing TypeGraph wrote on the transaction may then commit. Once a transaction i
   returns a promise rejects it. `withTransaction()`, which returns its context synchronously, throws
   it; the adapter may already have run its own connection probes (SQLite reads its bind limit) while
   building the adoption's backend.
+  `applyMergePlanInTransaction` throws this error itself, not wrapped in a `MergeError`.
 - A transaction TypeGraph owns rolls back even when the callback catches the failure and returns
   normally: `store.transaction()` and `store.transactionWithReceipt()` reject with this error, and a
   call that opened its own transaction rejects with it too, including a transaction another copy of

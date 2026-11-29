@@ -3825,6 +3825,26 @@ export class StoreFromAnotherCopyError extends TypeGraphError {
   }
 }
 
+/**
+ * Whether `error` is a refusal of a call by its transaction's state: a
+ * {@link TransactionCallRefusedError} (an overlap with another call's
+ * savepoint unit) or a {@link TransactionDoomedError} (a transaction no call
+ * may run on). The one decision of which errors a call boundary that wraps
+ * its failures in an error of its own (an adopted merge apply's `MergeError`)
+ * passes through as themselves, so a caller can branch on their type: on a
+ * doomed caller-owned transaction, the signal to roll it back.
+ *
+ * @internal
+ */
+export function isTransactionStateRefusal(
+  error: unknown,
+): error is TransactionCallRefusedError | TransactionDoomedError {
+  return (
+    error instanceof TransactionCallRefusedError ||
+    error instanceof TransactionDoomedError
+  );
+}
+
 // ============================================================
 // Utility Functions
 // ============================================================

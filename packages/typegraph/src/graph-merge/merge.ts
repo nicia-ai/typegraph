@@ -8,7 +8,7 @@ import { recordedInstantOwner } from "../core/temporal";
 import { parseRecordedInstant } from "../core/temporal";
 import {
   IdentityEndpointValidityError,
-  TransactionCallRefusedError,
+  isTransactionStateRefusal,
 } from "../errors";
 import type { EvolutionPlan } from "../schema/evolution-plan";
 import {
@@ -6391,9 +6391,11 @@ export async function applyMergePlanInTransaction<G extends GraphDef>(
       exitCall(operation);
     }
   } catch (error) {
-    // The session's refusal of the apply as a call crosses this boundary as
-    // itself, so a caller can branch on its type and `details.reason`.
-    if (error instanceof TransactionCallRefusedError) throw error;
+    // The transaction state's refusal of the apply as a call (an overlapping
+    // unit, or a doomed transaction) crosses this boundary as itself, so a
+    // caller can branch on its type: `details.reason`, or the signal to roll
+    // a doomed caller-owned transaction back.
+    if (isTransactionStateRefusal(error)) throw error;
     const translated = translateMergeCommitError(error);
     throw translated instanceof MergeError ? translated : (
         new MergeError(

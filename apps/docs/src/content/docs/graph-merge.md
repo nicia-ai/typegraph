@@ -218,10 +218,11 @@ await db.transaction(async (nativeTx) => {
 ```
 
 The adopted applier returns `Promise<MergeReport>` and throws a typed
-`MergeError` on refusal or failure, except when the transaction refuses the
-apply as an overlapping call: that refusal is thrown as the
+`MergeError` on refusal or failure, except when the transaction's state refuses
+the apply: an overlapping call's refusal is thrown as the
 `TransactionCallRefusedError` itself, so `instanceof` and `details.reason`
-work on it. It does not open, commit, or retry a
+work on it, and an apply on a doomed transaction throws the
+`TransactionDoomedError` itself, the signal to roll a transaction you own back. It does not open, commit, or retry a
 transaction. It runs the plan behind a savepoint inside the caller's
 transaction: a refusal or failure, including one raised after some of the
 plan's rows were written, rolls every merge row back before the error reaches
