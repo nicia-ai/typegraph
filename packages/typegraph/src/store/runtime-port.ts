@@ -888,19 +888,24 @@ export function transactionReviveNode(
 }
 
 /**
- * Takes this transaction's write fences without writing — the schema-version
- * fence, then the per-graph write lock — through THIS transaction's own
+ * THIS transaction's write fences — the schema-version fence, then the
+ * per-graph write lock — taken without writing through THIS transaction's own
  * node-operation context, so the acquisition is the managed write path's and
- * not a second spelling of its order. A read-only transaction is refused
- * before any statement, naming `refusal.operation`. Today's callers are
- * provenance's retraction transitions and its commit-time assert, which read
- * under those fences before, or without, a write of their own.
+ * not a second spelling of its order. In two steps: a read-only transaction
+ * is refused here, synchronously, before any statement and before the caller
+ * enters anything, naming `refusal.operation`; the returned function takes
+ * the fences, so a caller can take them inside a call it enters afterwards.
+ * Today's callers are provenance's retraction transitions and its
+ * commit-time assert, which read under those fences before, or without, a
+ * write of their own.
  */
-export function transactionAcquireWriteFences(
+export function transactionWriteFences(
   transaction: TransactionRuntimePort,
   refusal: Readonly<{ operation: string; suggestion: string }>,
-): Promise<void> {
-  return requireTransactionRuntime(transaction).acquireWriteFences(refusal);
+): () => Promise<void> {
+  const runtime = requireTransactionRuntime(transaction);
+  runtime.refuseReadOnlyWriteFences(refusal);
+  return () => runtime.acquireWriteFences(refusal);
 }
 
 /**
@@ -917,7 +922,7 @@ export function transactionAssertWritable(
 
 /**
  * Takes the fences a multi-statement read on THIS transaction needs, without
- * writing: {@link transactionAcquireWriteFences}'s schema-version fence and
+ * writing: {@link transactionWriteFences}'s schema-version fence and
  * per-graph write lock in a transaction that can write, or the per-graph write
  * lock alone in one opened with `accessMode: "read_only"`. The transaction's
  * own read-only flag decides. Today's caller is provenance's `holding(tx)`.

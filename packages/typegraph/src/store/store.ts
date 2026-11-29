@@ -5782,6 +5782,20 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // `parent`, when given, is the operation of a call that composes writes
     // through this surface inside its own savepoint unit (an adopted merge
     // apply): every write the surface offers enters as that call's child.
+    // THE refusal of the write fences in a read-only transaction, before any
+    // statement: `acquireWriteFences` passes it first, and a caller that must
+    // be refused before it enters a call of its own asks it directly.
+    const refuseReadOnlyWriteFences = (
+      refusal: Readonly<{ operation: string; suggestion: string }>,
+    ): void => {
+      if (readOnly) {
+        refuseReadOnlyTransactionWrite(
+          refusal.operation,
+          this.graphId,
+          refusal.suggestion,
+        );
+      }
+    };
     const buildSurface = (
       receiptRecorders: readonly TransactionReceiptRecorder[],
       parent?: Operation,
@@ -5853,14 +5867,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               exitCall(call);
             }
           },
+          refuseReadOnlyWriteFences,
           acquireWriteFences: async (refusal) => {
-            if (readOnly) {
-              refuseReadOnlyTransactionWrite(
-                refusal.operation,
-                this.graphId,
-                refusal.suggestion,
-              );
-            }
+            refuseReadOnlyWriteFences(refusal);
             const call = enterCall(enterOperation(session, parent));
             try {
               await acquireManagedWriteFences(nodeOperationContext, call);

@@ -34,7 +34,7 @@ import {
 import {
   acquireCallerTransactionReadLocks,
   acquireCapabilityReadLock,
-  acquireCapabilityWriteLocks,
+  capabilityWriteLocks,
 } from "./locks";
 import { type CapabilityScope, type TransactionScopeResolver } from "./scope";
 import {
@@ -163,9 +163,12 @@ export async function assertFactsHold<
   const named = uniqueNodeReferences(facts);
   if (named.length === 0) return [];
   assertFactKinds(scope.config, named);
+  // A read-only transaction is refused here, before the call is entered:
+  // a refused assert enters nothing.
+  const takeWriteLocks = capabilityWriteLocks(tx, ASSERT_HOLDS_OPERATION);
 
   const graph = await inOneCall(tx, async (operation) => {
-    await acquireCapabilityWriteLocks(tx, ASSERT_HOLDS_OPERATION);
+    await takeWriteLocks();
     return loadSupportClosure(
       operation.backend,
       scope.registry,
