@@ -56,11 +56,18 @@ export async function settleAll<const Branches extends readonly SettleBranch[]>(
   ) as SettledValues<Branches>;
 }
 
-/** `branch` started now, its synchronous throw as its rejection. */
+/**
+ * `branch` started now, its synchronous throw as its rejection. A native
+ * promise it returns is handed back as itself (`Promise.resolve`), so the
+ * failure handler attaches to it at once: wrapping it in a new promise would
+ * adopt it a turn later, and two branches rejecting in the same turn would
+ * then be recorded in branch order rather than in the order they failed.
+ */
 function startBranch(branch: SettleBranch): Promise<unknown> {
-  // The executor runs synchronously, so `branch` starts at once, and a throw
-  // from it rejects the promise.
-  return new Promise((resolve) => {
-    resolve(branch());
-  });
+  try {
+    return Promise.resolve(branch());
+  } catch (error) {
+    // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- The branch's own thrown value, unchanged, as `Promise.all` would surface it.
+    return Promise.reject(error);
+  }
 }
