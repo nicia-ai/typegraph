@@ -1082,6 +1082,130 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       });
     });
 
+    it("takes the derived key for a live holder whose older-form claim represents its date beside a leftover claim of another date", async () => {
+      const store = await context.createStore(buildGraph(nextGraphId()));
+      const graphId = store.graphId;
+      const OLD = "2020-01-01T00:00:00.000Z";
+      // The holder stores AT and holds it unquoted, the older form, beside a
+      // live quoted claim of OLD, a value it no longer stores.
+      await store.nodes.UceDate.create(
+        { name: "holder", at: new Date(AT) },
+        { id: "a" },
+      );
+      await writeOldFormClaim(store.backend, {
+        graphId,
+        kind: "UceDate",
+        nodeId: "a",
+        constraintName: DATE_CONSTRAINT,
+        key: RAW_DATE_KEY,
+        released: false,
+      });
+      await store.backend.insertUnique({
+        graphId,
+        nodeKind: "UceDate",
+        constraintName: DATE_CONSTRAINT,
+        key: `"${OLD}"`,
+        nodeId: "a",
+        concreteKind: "UceDate",
+      });
+
+      const dryRun = await store.repairUniquenessClaims();
+      const repair = await store.repairUniquenessClaims({ dryRun: false });
+      expect({
+        repaired: repair.repaired.map((entry) => [
+          entry.family,
+          entry.target.key,
+        ]),
+        blocked: repair.blocked.map((entry) => [
+          entry.family,
+          entry.target.key,
+          entry.reason,
+        ]),
+        agrees: { ...dryRun, dryRun: false },
+        claims: await claimRows(store.backend, graphId, DATE_CONSTRAINT),
+        create: await outcome(() =>
+          store.nodes.UceDate.create({ name: "again", at: new Date(AT) }),
+        ),
+      }).toEqual({
+        repaired: [["nodeUniquenessClaimMissing", DATE_KEY]],
+        blocked: [["nodeUniquenessClaimStale", `"${OLD}"`, "unproven"]],
+        agrees: repair,
+        claims: [
+          { axis: "UceDate", key: `"${OLD}"`, node_id: "a", released: false },
+          { axis: "UceDate", key: DATE_KEY, node_id: "a", released: false },
+          { axis: "UceDate", key: RAW_DATE_KEY, node_id: "a", released: false },
+        ],
+        create: "UniquenessError",
+      });
+    });
+
+    it("gives a string Store's ISO text the date's quoted claim when a date Store repairs it (a documented limit)", async () => {
+      const graphId = nextGraphId();
+      const text = await context.createStore(
+        buildWhenGraph(graphId, UceWhenText),
+      );
+      const dated = await context.createStore(
+        buildWhenGraph(graphId, UceWhenDate),
+      );
+      // The same history on a graph no repair runs over.
+      const control = await context.createStore(
+        buildWhenGraph(nextGraphId(), UceWhenText),
+      );
+      for (const textStore of [text, control]) {
+        await textStore.nodes.UceWhen.create({ v: AT }, { id: "a-live" });
+        await textStore.nodes.UceWhen.create(
+          { v: "2021-02-03T04:05:06.000Z" },
+          { id: "b-tombstone" },
+        );
+        await textStore.nodes.UceWhen.delete(
+          "b-tombstone" as NodeId<typeof UceWhenText>,
+        );
+      }
+
+      const repair = await dated.repairUniquenessClaims({ dryRun: false });
+      expect({
+        controlQuotedText: await outcome(() =>
+          control.nodes.UceWhen.create({ v: DATE_KEY }),
+        ),
+        repaired: repair.repaired.map((entry) => [
+          entry.owner.nodeId,
+          entry.target.key,
+        ]),
+        claims: await claimRows(text.backend, graphId, "UceWhen_v"),
+        quotedText: await outcome(() =>
+          text.nodes.UceWhen.create({ v: DATE_KEY }),
+        ),
+      }).toEqual({
+        controlQuotedText: "written",
+        repaired: [
+          ["b-tombstone", `"2021-02-03T04:05:06.000Z"`],
+          ["a-live", DATE_KEY],
+        ],
+        claims: [
+          {
+            axis: "UceWhen",
+            key: DATE_KEY,
+            node_id: "a-live",
+            released: false,
+          },
+          { axis: "UceWhen", key: AT, node_id: "a-live", released: false },
+          {
+            axis: "UceWhen",
+            key: `"2021-02-03T04:05:06.000Z"`,
+            node_id: "b-tombstone",
+            released: true,
+          },
+          {
+            axis: "UceWhen",
+            key: "2021-02-03T04:05:06.000Z",
+            node_id: "b-tombstone",
+            released: true,
+          },
+        ],
+        quotedText: "UniquenessError",
+      });
+    });
+
     it("reports a key the claim column cannot hold as blocked, so a second run reports no repair either", async () => {
       const store = await context.createStore(buildGraph(nextGraphId()));
       const created = await outcome(() =>

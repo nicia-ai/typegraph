@@ -26,12 +26,15 @@
  *    (`nodeUniquenessClaimMissing`). Nothing it already holds is released: a
  *    claim representing its value fences that value in whatever form, and a
  *    claim representing nothing it can prove is reported and left. A holder
- *    that holds such an unexplained live claim takes nothing either
- *    ({@link holdsUnexplainedLiveClaim}): that claim is evidence that another
- *    declaration keyed the value, so the derived key is not proven to be the
- *    one that fences it. A take that replaces another node's released claim
- *    is listed (`releasedClaimsTakenOver`), since that node is no longer
- *    resurrected by it;
+ *    that holds such an unexplained live claim and no live claim
+ *    representing its value takes nothing either
+ *    ({@link holdsOnlyUnexplainedLiveClaims}): such a claim is evidence that
+ *    another declaration keyed the value, so the derived key is not proven to
+ *    be the one that fences it. Beside a claim that represents the value, an
+ *    unexplained claim is a leftover and does not block the take. A take
+ *    that replaces another node's released claim is listed
+ *    (`releasedClaimsTakenOver`), since that node is no longer resurrected
+ *    by it;
  *  - a soft-deleted holder's live claim representing its value is released
  *    (`nodeUniquenessClaimStale`), which keeps the row for resurrection;
  *  - a soft-deleted holder whose released claim encodes its value only in an
@@ -509,19 +512,23 @@ function judgedConstraints(
 }
 
 /**
- * Whether `item`'s holder holds a live claim at an axis its constraint probes
- * that neither the key it derives nor the key its stored row derived before
- * explains: a claim some other declaration of the constraint (another
- * collation, another reading of the field, a default the row does not store)
- * keyed. Its holder's derived key is then not proven to be the key that
- * fences its value.
+ * Whether `item`'s holder's live claims at the axes its constraint probes
+ * contradict its derived key: it holds one that neither the key it derives
+ * nor the key its stored row derived before explains (a claim some other
+ * declaration of the constraint keyed: another collation, another reading of
+ * the field, a default the row does not store), and none that either key
+ * explains. Its derived key is then not proven to be the key that fences its
+ * value. A holder that also holds a claim representing its stored value is
+ * not contradicted: that claim proves the value is this declaration's, and
+ * the unexplained one is a leftover reported on its own.
  */
-function holdsUnexplainedLiveClaim(item: HolderItem): boolean {
-  return item.held.some(
-    (claim) =>
-      !claim.released &&
-      item.probeAxes.includes(claim.axis) &&
-      !representsHeldValue(item, claim),
+function holdsOnlyUnexplainedLiveClaims(item: HolderItem): boolean {
+  const live = item.held.filter(
+    (claim) => !claim.released && item.probeAxes.includes(claim.axis),
+  );
+  return (
+    live.some((claim) => !representsHeldValue(item, claim)) &&
+    !live.some((claim) => representsHeldValue(item, claim))
   );
 }
 
@@ -881,7 +888,7 @@ export async function planUniquenessClaimRepair(
       blocked(finding, "unstorable");
       continue;
     }
-    if (holdsUnexplainedLiveClaim(item)) {
+    if (holdsOnlyUnexplainedLiveClaims(item)) {
       blocked(finding, "unproven");
       continue;
     }
