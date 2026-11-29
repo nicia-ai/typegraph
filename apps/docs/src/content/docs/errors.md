@@ -2549,7 +2549,7 @@ A transaction is also doomed when a recorded-capture flush does not complete ove
 the flush `withRecordedTransaction` (or a schema commit's preflight) sends after its callback is
 refused, for example because another call's savepoint unit is still open, or it fails. The captured
 writes are then live with nothing recording them, and the cause is the flush's refusal or failure. A
-scope that captured nothing dooms nothing.
+scope that captured no write (nothing, or only a `requestRecordedRevision()`) dooms nothing.
 
 A PostgreSQL atomic mutation program runs inside a savepoint of the backend's own, not one of these
 steps. If its rollback fails, the call raises `CompilerInvariantError` and the transaction is not
@@ -2575,8 +2575,9 @@ Nothing TypeGraph wrote on the transaction may then commit. Once a transaction i
 
 Sessions of one native transaction share this state where the engine can prove they run on the same
 transaction. A transaction you begin yourself on a better-sqlite3 connection is identified by the
-connection, which outlives it: every context adopted before the doom is refused, but a context adopted
-after it gets state of its own, so the next transaction on the connection is not refused for this one's
+connection, which outlives it: every context adopted before the doom is refused, and so is one adopted
+while a call or savepoint unit of the doomed transaction is still running. A context adopted once none
+is gets state of its own, so the next transaction on the connection is not refused for this one's
 failure, and neither is a new adoption inside the doomed transaction. Rolling back is the owner's job
 either way.
 

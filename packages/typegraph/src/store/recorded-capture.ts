@@ -1335,9 +1335,16 @@ export function createRecordedTransactionScope<
     captureCheckpoint,
   );
   joining = false;
-  // Whether the scope holds captured writes a flush has not recorded yet.
-  const holdsUnflushedCapture = (): boolean =>
-    !flushed && !isEmptyCaptureCheckpoint(session.checkpoint());
+  // Whether the scope holds captured writes a flush has not recorded yet: a
+  // touched row or an identity transition. A revision request alone wrote
+  // nothing, so a flush that never records it leaves no live row unrecorded.
+  const holdsUnflushedCapture = (): boolean => {
+    if (flushed) return false;
+    const pending = session.checkpoint();
+    return (
+      pending.touched.size > 0 || pending.identityTransitionNotes.length > 0
+    );
+  };
   return {
     backend: overlay,
     async flush(): Promise<RecordedFlushInstants> {

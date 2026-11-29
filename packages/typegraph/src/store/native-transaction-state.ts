@@ -180,14 +180,22 @@ export function resolveNativeTransactionState(
   // sessions holding that state stay refused, and a new session gets a state
   // of its own, so the next transaction on the connection is not refused for
   // the last one's failure. A new adoption inside the doomed transaction is
-  // therefore not refused either; its owner still must roll it back.
+  // therefore not refused either; its owner still must roll it back. While
+  // a call or a unit is still running on the doomed state, though, the
+  // doomed transaction is still the one on the connection (a unit's
+  // savepoint is open on it), so a new session joins it and is refused.
   const outlivesTransaction =
     nativeTransaction === undefined ||
     isConnectionTransactionIdentity(nativeTransaction);
   const existing = nativeTransactionStates.get(key);
   if (
     existing !== undefined &&
-    !(outlivesTransaction && existing.doom.failure !== undefined)
+    !(
+      outlivesTransaction &&
+      existing.doom.failure !== undefined &&
+      existing.calls.inFlight === 0 &&
+      existing.calls.unitDepth === 0
+    )
   ) {
     return existing;
   }

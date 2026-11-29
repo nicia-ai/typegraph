@@ -2238,6 +2238,55 @@ export function registerTransactionSessionHazardTests(
       describe.runIf(POSTGRES_DRIVERS.includes(context.driver))(
         "a Store over createPostgresTransactionBackend",
         () => {
+          // A backend built over the caller's transaction handle exposes a
+          // `transaction` member, so `executeOn` takes it for a pooled root:
+          // its read is neither refused inside another binding's unit nor
+          // counted, though its statements run on that transaction. Main
+          // checks no binding against another at all.
+          it("pin: executeOn(createPostgresBackend(tx)) runs inside another binding's unit", async () => {
+            const graph = buildGraph();
+            const backend = context.getBackend();
+            const [plain] = await createAdapterStoreWithSchema(graph, backend);
+            await plain.nodes.HzItem.create({ label: "seed" }, { id: "seed" });
+            const statements = savepointStatements(backend);
+            const readDone = createGate();
+            let read: unknown = "never ran";
+            await statusOf(
+              backend.transactionWithNative(async (_target, native) => {
+                const plainTx = plain.withTransaction(native);
+                await statusOf(
+                  runRecordedTransactionSavepoint(
+                    ...savepointUnitEntry(plainTx),
+                    statements,
+                    "hazard_executeon_handle_backend",
+                    async () => {
+                      read = await plain
+                        .query()
+                        .from("HzItem", "item")
+                        .select((select) => select.item.id)
+                        .executeOn(createPostgresBackend(native as never))
+                        .then(
+                          (rows) => rows.map(String),
+                          (error: unknown) => typedErrorOf(error),
+                        );
+                      readDone.open();
+                      return { action: "release", value: 0 };
+                    },
+                  ),
+                );
+                await readDone.opened;
+                throw new Error("the caller rolls back");
+              }),
+            );
+            expectOnLane(context, { read }, { read: SAVEPOINT_OPEN_REFUSAL }, [
+              {
+                label: "executeon-caller-handle-backend",
+                on: ON_POSTGRES_DRIVERS,
+                today: { read: ["seed"] },
+              },
+            ]);
+          });
+
           it("commits two overlapping creates", async () => {
             let creates: readonly Status[] = [];
             const items = await withTransactionStore(async (store) => {
@@ -2709,6 +2758,65 @@ export function registerTransactionSessionHazardTests(
           });
         });
       }
+
+      // A revision request alone is not a write: a refused flush leaves no
+      // live row unrecorded, so it rejects the adoption and dooms nothing.
+      it("does not doom the transaction when a refused flush held only a revision request", async () => {
+        const graph = buildGraph();
+        const backend = context.getBackend();
+        const [plain] = await createAdapterStoreWithSchema(graph, backend);
+        const [history] = await createAdapterStoreWithSchema(graph, backend, {
+          history: true,
+        });
+        const statements = savepointStatements(backend);
+        const adoptionSettled = createGate();
+        let unit: Promise<Status> = Promise.resolve("rejected");
+        let adopted: unknown = "never settled";
+        let laterWrite: Status | undefined;
+        await statusOf(
+          backend.transactionWithNative(async (_target, native) => {
+            const plainTx = plain.withTransaction(native);
+            adopted = await history
+              .withRecordedTransaction(native, async (tx) => {
+                tx.requestRecordedRevision();
+                unit = statusOf(
+                  runRecordedTransactionSavepoint(
+                    ...savepointUnitEntry(plainTx),
+                    statements,
+                    "hazard_revision_only",
+                    async () => {
+                      await adoptionSettled.opened;
+                      return { action: "release", value: 0 };
+                    },
+                  ),
+                );
+                await Promise.resolve();
+              })
+              .then(
+                () => "fulfilled",
+                (error: unknown) => typedErrorOf(error),
+              )
+              .finally(() => {
+                adoptionSettled.open();
+              });
+            await unit;
+            laterWrite = await statusOf(
+              plainTx.nodes.HzItem.create({ label: "after" }, { id: "after" }),
+            );
+          }),
+        );
+        expect({
+          adopted,
+          unit: await unit,
+          laterWrite,
+          live: await countRows(backend, "nodes", graph.id),
+        }).toEqual({
+          adopted: SAVEPOINT_OPEN_REFUSAL,
+          unit: "fulfilled",
+          laterWrite: "fulfilled",
+          live: 1,
+        });
+      });
 
       // Forced at the isolation probe, the first statement of the preflight,
       // which PostgreSQL sends through the ordinary adoption this gate
@@ -3422,6 +3530,73 @@ export function registerTransactionSessionHazardTests(
         // connection that identifies it: once the caller rolls the doomed
         // transaction back, a later transaction on the connection adopts,
         // writes and commits normally.
+        // The fresh state a new session gets after a doom is for the next
+        // transaction on the connection: while a unit or a call is still
+        // running on the doomed state, the doomed transaction is still the
+        // one on the connection, and a new adoption joins it, refused.
+        it("refuses an adoption made while the doomed transaction still has a unit open on its connection", async () => {
+          const graph = buildGraph();
+          const root = context.getBackend();
+          const [plain] = await createAdapterStoreWithSchema(graph, root);
+          const [history] = await createAdapterStoreWithSchema(graph, root, {
+            history: true,
+          });
+          const connectionDb = await root.transactionWithNative(
+            (_target, native) => Promise.resolve(native),
+          );
+          const statements = savepointStatements(root);
+          const adoptionSettled = createGate();
+          const freshChecked = createGate();
+          let unit: Promise<Status> = Promise.resolve("rejected");
+          let fresh: unknown;
+          await runCallerStatement(connectionDb, "BEGIN");
+          const plainTx = plain.withTransaction(connectionDb);
+          const adopted = await history
+            .withRecordedTransaction(connectionDb, async (tx) => {
+              await tx.nodes.HzItem.create(
+                { label: "hz-doomed" },
+                { id: "hz-doomed" },
+              );
+              unit = statusOf(
+                runRecordedTransactionSavepoint(
+                  ...savepointUnitEntry(plainTx),
+                  statements,
+                  "hazard_fresh_under_unit",
+                  async () => {
+                    await adoptionSettled.opened;
+                    await freshChecked.opened;
+                    return { action: "release", value: 0 };
+                  },
+                ),
+              );
+            })
+            .then(
+              () => "fulfilled",
+              (error: unknown) => typedErrorOf(error),
+            )
+            .finally(() => {
+              adoptionSettled.open();
+            });
+          // The refused flush doomed the transaction; the unit is still open.
+          try {
+            plain.withTransaction(connectionDb);
+            fresh = "adopted";
+          } catch (error) {
+            fresh =
+              error instanceof TransactionDoomedError ?
+                "TransactionDoomedError"
+              : typedErrorOf(error);
+          }
+          freshChecked.open();
+          await unit;
+          await runCallerStatement(connectionDb, "ROLLBACK");
+          expect({ adopted, fresh, unit: await unit }).toEqual({
+            adopted: SAVEPOINT_OPEN_REFUSAL,
+            fresh: "TransactionDoomedError",
+            unit: "fulfilled",
+          });
+        });
+
         it("after a doomed transaction is rolled back, a later transaction on the connection adopts, writes and commits normally", async () => {
           const graph = buildGraph();
           const root = context.getBackend();
