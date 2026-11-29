@@ -27,12 +27,22 @@
  * of its properties read exactly once, so a getter (the caller's code) cannot
  * answer one value to the walk and another to a later serialisation.
  *
- * A boxed `Number`, `String` or `Boolean` renders as the primitive it holds,
- * as `JSON.stringify` writes it, read without running a method of its own.
- * Only an object that is neither an array nor plain (its prototype is
- * `Object.prototype` or `null`) is brand-checked for one, so a plain object
- * or array costs no check: a boxed primitive whose prototype was replaced by
- * one of those is walked as the object it then is.
+ * Only a `Date` is rendered differently from how `JSON.stringify` writes it.
+ * A boxed `Number`, `String`, `Boolean` or `BigInt` is returned untouched, so
+ * it is stored and keyed exactly as `JSON.stringify` coerces it: a `Number`
+ * through `ToNumber` (its own `valueOf`, then `toString`), a `String` through
+ * `ToString` (its own `toString` first), a `Boolean` as the value it holds,
+ * and a `BigInt` refused with a `TypeError`. That coercion runs at each
+ * serialisation, as it always has: the stored JSON, the uniqueness key and
+ * the history each serialise the value, so a coercion that answers
+ * differently per call is stored, keyed and recorded as those calls answer,
+ * as before this rendering existed. Only an object that is neither an array
+ * nor plain (its prototype is `Object.prototype` or `null`) is brand-checked
+ * for one, so a plain object or array costs no exception. The one value this
+ * misses: a boxed primitive whose prototype was replaced by
+ * `Object.prototype` or `null` is walked as the plain object it then looks
+ * like, where `JSON.stringify` (which reads the internal slot, not the
+ * prototype) coerces it.
  *
  * A props object is rendered once per write. The store renders its validated
  * props (`validateStoredProps` in `errors/validation`), and every backend
@@ -139,8 +149,8 @@ interface RenderState {
 
 /**
  * Per stored rendering of a props object, its top-level properties whose
- * value was an object (a `Date`, a boxed primitive) that the rendering holds
- * as a primitive. Keyed by the rendering itself, which only this module
+ * value was an object (a `Date`) that the rendering holds as a primitive.
+ * Keyed by the rendering itself, which only this module
  * creates; see {@link heldAnObjectValue}.
  */
 const OBJECT_VALUED_PROPERTIES = new WeakMap<object, ReadonlySet<string>>();
@@ -210,35 +220,31 @@ function renderObject(
 }
 
 /**
- * The primitive a boxed `Number`, `String`, `Boolean` or `BigInt` holds, read through
- * its prototype's own `valueOf` (`JSON.stringify` writes a boxed primitive
- * as the primitive), or `undefined` for any other object. Called only for an
- * object that is neither an array nor plain ({@link renderValue}), so the
- * brand check below, which throws for every other object, never runs on the
- * ordinary props value.
+ * Whether `value` is a boxed `Number`, `String`, `Boolean` or `BigInt`, which
+ * `JSON.stringify` serialises through its own coercion, so the rendering
+ * returns it untouched. Called only for an object that is neither an array
+ * nor plain ({@link renderValue}), so the brand check below, which throws for
+ * every other object, never runs on the ordinary props value.
  */
-function boxedPrimitive(
-  value: object,
-): Readonly<{ primitive: unknown }> | undefined {
+function isBoxedPrimitive(value: object): boolean {
   // Each prototype `valueOf` checks the internal slot itself and throws for
-  // any other object, so it is the brand check as well as the read.
-  const readers: readonly ((boxed: object) => unknown)[] = [
+  // any other object, so it is the brand check; its answer is discarded and
+  // no method of the value itself runs.
+  const brandChecks: readonly ((boxed: object) => unknown)[] = [
     (boxed) => Number.prototype.valueOf.call(boxed),
     (boxed) => String.prototype.valueOf.call(boxed),
     (boxed) => Boolean.prototype.valueOf.call(boxed),
-    // A boxed `BigInt` renders as its `bigint`, which `JSON.stringify`
-    // refuses with a `TypeError`, as it refuses the box; walked as an object
-    // it would be stored as `{}`.
     (boxed) => BigInt.prototype.valueOf.call(boxed),
   ];
-  for (const read of readers) {
+  return brandChecks.some((check) => {
     try {
-      return { primitive: read(value) };
+      check(value);
+      return true;
     } catch {
       // Not this kind of boxed primitive.
+      return false;
     }
-  }
-  return undefined;
+  });
 }
 
 function renderValue(
@@ -264,8 +270,8 @@ function renderValue(
   if (isPlainObject(value)) {
     return renderObject(value, true, position, state);
   }
-  const boxed = boxedPrimitive(value);
-  if (boxed !== undefined) return boxed.primitive;
+  // Stored and keyed as `JSON.stringify` coerces it, at each serialisation.
+  if (isBoxedPrimitive(value)) return value;
   return renderObject(value, false, position, state);
 }
 
@@ -275,8 +281,8 @@ function renderValue(
  * outside the years 0001 to 9999 (`canonicalDateOperandText` refuses its
  * text). An invalid `Date` renders as `null`, as `Date.prototype.toJSON`
  * writes it; the store refuses both kinds before any statement. Arrays and
- * objects are always copies; a primitive, and an object with its own
- * serialisation, is returned as given.
+ * objects are always copies; a primitive, a boxed primitive, and an object
+ * with its own serialisation, is returned as given.
  */
 export function renderStoredValue(value: unknown): StoredRendering {
   const state: RenderState = {
@@ -301,9 +307,8 @@ export function renderStoredValue(value: unknown): StoredRendering {
 
 /**
  * Whether `property` of `props`, a stored rendering of a props object
- * ({@link renderStoredValue}), held an object (a `Date`, a boxed primitive)
- * that the rendering holds as a primitive (its ISO text, the primitive it
- * boxed). `false` for any props object this module did not render (a row read
+ * ({@link renderStoredValue}), held an object (a `Date`) that the rendering
+ * holds as a primitive (its ISO text). `false` for any props object this module did not render (a row read
  * back from storage).
  *
  * The uniqueness key owner reads it: a key renders a field by the type of its

@@ -794,8 +794,8 @@ export function registerDateSerializerIntegrationTests(
     it("a boxed BigInt is refused as JSON refuses it, writing nothing", async () => {
       // `JSON.stringify` serialises a boxed `BigInt` through the primitive it
       // holds and throws a `TypeError` for it, so main refused the write. The
-      // rendering reads the primitive the same way, so the write still fails,
-      // rather than storing the box as an empty object.
+      // rendering returns the box as given, so the write still fails, rather
+      // than storing the box as an empty object.
       const store = await context.createStore(
         buildGraph("date_serializer_boxed_bigint"),
       );
@@ -809,6 +809,37 @@ export function registerDateSerializerIntegrationTests(
         written,
         row: await store.nodes.SerializedDateDoc.getById(asNodeId("boxed")),
       }).toEqual({ written: "TypeError", row: undefined });
+    });
+
+    it("a boxed primitive in a set-update patch is refused as a non-JSON value, as on main", async () => {
+      // A set update hands the backend a JSON patch and refuses any value that
+      // is not JSON, a boxed primitive included, as main did. Rendered as the
+      // primitive it boxed, a boxed `Number` was accepted and stored as the
+      // primitive rather than through its own `valueOf`.
+      const store = await context.createStore(
+        buildGraph("date_serializer_set_update_boxed"),
+      );
+      const created = await store.nodes.SerializedDateDoc.create({
+        title: "target",
+        at: PUBLISHED,
+        extra: 1,
+      });
+      // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the value under test
+      const boxed = Object.defineProperty(new Number(12.345), "valueOf", {
+        value: () => 12.35,
+      });
+      const updated = await outcome(() =>
+        store.nodes.SerializedDateDoc.updateWhere({
+          where: (node) => node.id.eq(created.id),
+          patch: { extra: boxed },
+        }),
+      );
+      const read = await store.nodes.SerializedDateDoc.getById(created.id);
+      const extra: unknown = read?.extra;
+      expect({ updated, extra }).toEqual({
+        updated: "ConfigurationError",
+        extra: 1,
+      });
     });
 
     it("a set update reads a Date behind a getter once, and refuses it where it would not read back", async () => {

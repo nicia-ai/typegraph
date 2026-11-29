@@ -129,8 +129,8 @@ function renderUniqueKey(
  *
  * A write's props are their stored rendering, where a `Date` is its ISO text.
  * A top-level field whose value was an object the rendering holds as a
- * primitive (`heldAnObjectValue`: a `Date`, a boxed primitive) keys as that
- * primitive's JSON text, the text the object keyed as when a write keyed its
+ * primitive (`heldAnObjectValue`: a `Date`) keys as that primitive's JSON
+ * text, the text the object keyed as when a write keyed its
  * schema output. A `Date` at a top-level unique field therefore claims its
  * JSON-quoted ISO text under every schema (`z.instanceof(Date)`, `z.any()`, a
  * transform, a `.overwrite()`), as every earlier release claimed it. A row

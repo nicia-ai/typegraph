@@ -108,10 +108,11 @@ type WalkMemo = Map<z.ZodType, Map<unknown, unknown>>;
  *
  * `heldAnObject` states that the value is a stored rendering's primitive for
  * a field whose value was an object (`heldAnObjectValue` in
- * `utils/stored-rendering`: a `Date` rendered as its ISO text, a boxed
- * primitive as the primitive): it is keyed as its JSON text, the text the
- * object itself keys as, so a write keys its rendering exactly as it would
- * have keyed the object.
+ * `utils/stored-rendering`: a `Date` rendered as its ISO text): it is keyed
+ * as its JSON text, the text the object itself keys as, so a write keys its
+ * rendering exactly as it would have keyed the object. A boxed primitive is
+ * not rendered, so it keys as its JSON text, through its own coercion, as it
+ * always has.
  *
  * The value is a stored rendering or a row read back (or the walk's own
  * `Date` revived from stored text, {@link claimKeyValue}), so no caller's

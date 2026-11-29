@@ -8,8 +8,8 @@
  * props object and array, on every write: a 20,000-row `bulkInsert` took six
  * times as long. Only an object that is neither plain nor an array is a
  * candidate now, so a plain value is never brand-checked, while a boxed
- * primitive still renders as the primitive it holds and no method of the
- * value itself runs.
+ * primitive is still recognised and returned as given, for `JSON.stringify`
+ * to coerce exactly as it always has.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -59,32 +59,46 @@ describe("the stored rendering", () => {
     });
   });
 
-  it("control: still renders a boxed primitive as the primitive, running none of its own methods", () => {
+  it("returns a boxed primitive as given, so JSON writes it through its own coercion", () => {
+    // Main stored and keyed a boxed primitive as `JSON.stringify` coerces it:
+    // a `Number` through its own `valueOf`, a `String` through its own
+    // `toString`. Rendered as the primitive it boxed, a `valueOf` that rounds
+    // stored the unrounded number and a `toString` that trims the untrimmed
+    // text, and a legacy claim no longer refused its duplicate.
     // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the case under test
-    const boxedNumber = new Number(5);
-    // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the case under test
-    const boxedText = new String("text");
-    // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the case under test
-    const boxedFlag = new Boolean(false);
-    let ownCalls = 0;
-    for (const boxed of [boxedNumber, boxedText, boxedFlag]) {
-      for (const name of ["valueOf", "toString"]) {
-        Object.defineProperty(boxed, name, {
-          value: () => {
-            ownCalls += 1;
-            return "caller";
-          },
-        });
-      }
-    }
-    const rendering = renderStoredValue({
-      count: boxedNumber,
-      label: boxedText,
-      nested: { flag: boxedFlag },
+    const rounded = Object.defineProperty(new Number(12.345), "valueOf", {
+      value: () => 12.35,
     });
-    expect({ ownCalls, rendered: rendering.value }).toEqual({
-      ownCalls: 0,
-      rendered: { count: 5, label: "text", nested: { flag: false } },
+    // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the case under test
+    const trimmed = Object.defineProperty(new String("hello "), "toString", {
+      value: () => "hello",
+    });
+    // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the case under test
+    const flag = new Boolean(false);
+
+    const big = new Object(7n);
+    const rendering = renderStoredValue({
+      count: rounded,
+      label: trimmed,
+      nested: { flag, big },
+    });
+    const rendered = rendering.value as Readonly<{
+      count: unknown;
+      label: unknown;
+      nested: Readonly<{ flag: unknown; big: unknown }>;
+    }>;
+    expect({
+      count: rendered.count === rounded,
+      label: rendered.label === trimmed,
+      flag: rendered.nested.flag === flag,
+      big: rendered.nested.big === big,
+      json: JSON.stringify({ count: rendered.count, label: rendered.label }),
+    }).toEqual({
+      count: true,
+      label: true,
+      flag: true,
+      big: true,
+      json: '{"count":12.35,"label":"hello"}',
     });
   });
 
@@ -101,7 +115,7 @@ describe("the stored rendering", () => {
       ["at", "label", "text", "nested"].filter((property) =>
         heldAnObjectValue(props, property),
       ),
-    ).toEqual(["at", "label"]);
+    ).toEqual(["at"]);
     expect(heldAnObjectValue({ ...props }, "at")).toBe(false);
   });
 });

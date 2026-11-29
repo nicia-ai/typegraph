@@ -18,7 +18,12 @@
  * arrays. The first property drives the create pipeline's key derivation
  * directly (`validateStoredNodeProps`, then `uniqueConstraintKey`, as
  * `draftNodeCreate` and the claim planner apply them); the second runs real
- * creates on SQLite and reads the claim row.
+ * creates on SQLite and reads the claim row and the stored row.
+ *
+ * `z.any()` also generates values that are not a `Date` and that
+ * `JSON.stringify` writes through their own, overridden coercion (boxed
+ * primitives, objects with `toJSON`): those are stored and keyed exactly as
+ * the earlier release stored and keyed them.
  */
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
@@ -47,6 +52,65 @@ const PORTABLE_DATE = fc.date({
   noInvalidDate: true,
 });
 const DATE_TEXT = PORTABLE_DATE.map((date) => date.toISOString());
+
+/** Defines `method` on `target` as an own, non-enumerable function. */
+function withOwnMethod<T extends object>(
+  target: T,
+  method: string,
+  implementation: () => unknown,
+): T {
+  return Object.defineProperty(target, method, { value: implementation });
+}
+
+/**
+ * A value that is not a `Date` and that `JSON.stringify` writes through its
+ * own coercion, overridden: a boxed `Number` whose `valueOf` rounds, or whose
+ * `valueOf` answers an object so `toString` decides; a boxed `String` whose
+ * `toString` trims; a boxed `Boolean` whose `valueOf` (which JSON never
+ * calls) lies; an object whose `toJSON` answers another value. Main stored
+ * and keyed each as that coercion answers, and so must every write now.
+ */
+const COERCED = fc.oneof(
+  fc.double({ min: -1e6, max: 1e6, noNaN: true }).map((number) =>
+    withOwnMethod(
+      // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the case under test
+      new Number(number),
+      "valueOf",
+      () => Math.round(number * 100) / 100,
+    ),
+  ),
+  fc.integer().map((number) =>
+    withOwnMethod(
+      withOwnMethod(
+        // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the case under test
+        new Number(number),
+        "valueOf",
+        () => ({}),
+      ),
+      "toString",
+      () => String(number + 1),
+    ),
+  ),
+  fc.string().map((text) =>
+    withOwnMethod(
+      // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the case under test
+      new String(` ${text} `),
+      "toString",
+      () => text.trim(),
+    ),
+  ),
+  fc.boolean().map((flag) =>
+    withOwnMethod(
+      // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the case under test
+      new Boolean(flag),
+      "valueOf",
+      () => !flag,
+    ),
+  ),
+  fc
+    .oneof(fc.string(), fc.integer(), fc.record({ by: fc.string() }))
+    .map((serialized) => ({ ignored: "raw", toJSON: () => serialized })),
+);
 
 const LEAVES: readonly Generated[] = [
   { label: "date", schema: z.date(), input: PORTABLE_DATE },
@@ -99,12 +163,13 @@ const LEAVES: readonly Generated[] = [
       fc.integer(),
       fc.record({ at: PORTABLE_DATE }),
       fc.array(PORTABLE_DATE, { maxLength: 2 }),
-      // A boxed primitive renders as the primitive it holds, and keyed as the
-      // object it was: a boxed string as quoted JSON, a boxed `NaN` as `null`.
+      // A boxed primitive keys as its JSON text: a boxed string as quoted
+      // JSON, a boxed `NaN` as `null`.
       // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the case under test
       fc.oneof(fc.integer(), fc.constant(Number.NaN)).map((n) => new Number(n)),
       // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the case under test
       fc.string().map((text) => new String(text)),
+      COERCED,
     ),
   },
   {
@@ -172,6 +237,15 @@ function kindSchema(field: Generated): z.ZodObject<z.ZodRawShape> {
   return z.object({ at: field.schema });
 }
 
+/** The JSON the earlier release's backends stored for a create of `props`. */
+function earlierReleaseJson(
+  field: Generated,
+  props: Record<string, unknown>,
+): unknown {
+  // eslint-disable-next-line unicorn/prefer-structured-clone -- the JSON the earlier release's backends stored
+  return JSON.parse(JSON.stringify(kindSchema(field).parse(props)));
+}
+
 /** The key the earlier release claimed for a create of `props`. */
 function earlierReleaseKey(
   field: Generated,
@@ -225,9 +299,19 @@ describe("a create's uniqueness key equals the earlier release's", () => {
             WHERE node_id = ${created.id} AND deleted_at IS NULL
           `),
         );
-        expect(rows.map((row) => row.key)).toEqual([
-          earlierReleaseKey(field, { at: value }),
-        ]);
+        const stored = await backend.execute<Readonly<{ props: string }>>(
+          asCompiledRowsSql(sql`
+            SELECT props FROM ${sql.identifier(schema.tables.nodes)}
+            WHERE id = ${created.id}
+          `),
+        );
+        expect({
+          keys: rows.map((row) => row.key),
+          stored: stored.map((row) => JSON.parse(row.props) as unknown),
+        }).toEqual({
+          keys: [earlierReleaseKey(field, { at: value })],
+          stored: [earlierReleaseJson(field, { at: value })],
+        });
       }),
       { numRuns: propertyRuns({ ci: 25, local: 60 }) },
     );
