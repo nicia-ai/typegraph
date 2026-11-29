@@ -443,18 +443,44 @@ export function registerTransactionLocalSettingIntegrationTests(
               caller,
               allocationSchema,
             );
+            // The new schema becomes current and holds a ledger of its own,
+            // so a bare ledger name now resolves there, not to the ledger the
+            // allocation was recorded in. The caller states its path again, so
+            // this holds whatever the allocation left the path as.
+            await run(
+              caller,
+              sql`SELECT set_config('search_path', ${`${later}, ${allocationSchema}`}, true)`,
+            );
             await run(caller, sql.raw(`CREATE SCHEMA "${later}"`));
+            await run(
+              caller,
+              sql.raw(
+                `CREATE TABLE "${later}".typegraph_working_copy_allocations (LIKE "${allocationSchema}".typegraph_working_copy_allocations INCLUDING ALL)`,
+              ),
+            );
+            const resolvedBeforeClose = await run(
+              caller,
+              sql`SELECT current_schema()::text AS schema, (SELECT n.nspname::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass(${"typegraph_working_copy_allocations"})) AS ledger`,
+            );
             const close = await failureOf(working.close());
+            const afterClose = await userRelations(caller);
             return {
               liveBeforeClose,
+              resolvedBeforeClose: resolvedBeforeClose[0],
               close,
               liveAfterClose: await liveAllocations(caller, allocationSchema),
               before,
-              after: await userRelations(caller),
+              after: afterClose.filter(
+                (relation) => !relation.startsWith(`${later}.`),
+              ),
             };
           },
         );
 
+        expect(observed.resolvedBeforeClose).toEqual({
+          schema: later,
+          ledger: later,
+        });
         expect(observed.liveBeforeClose).toBe(1);
         expect(observed.close).toBeUndefined();
         expect(observed.liveAfterClose).toBe(0);
