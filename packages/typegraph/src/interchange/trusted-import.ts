@@ -31,7 +31,10 @@ import {
   isPortableTimestamp,
 } from "../utils/date";
 import { readOwnProperty } from "../utils/object";
-import { type PropsDateValue } from "../utils/stored-rendering";
+import {
+  findUnstorableDate,
+  type PropsDateValue,
+} from "../utils/stored-rendering";
 import { serializedStreamRefusal, withImportStreamLease } from "./import";
 import { exportStreamBackend } from "./stream-source";
 import type {
@@ -327,7 +330,9 @@ function datedFieldResolver<G extends GraphDef>(
  * validation, so this is the only place its date properties are checked: a
  * year-0000 instant made every later date predicate, ordering or typed read of
  * the property fail on PostgreSQL, and a short or zoned form compared with a
- * cutoff differently on SQLite (as text) and PostgreSQL (as an instant).
+ * cutoff differently on SQLite (as text) and PostgreSQL (as an instant). A
+ * `Date` at any other position is refused when no backend can store it
+ * (`findUnstorableDate`), as every store write refuses it.
  */
 function findUnstorableDateProperty<Entity extends StreamedEntity>(
   entities: readonly Entity[],
@@ -342,6 +347,12 @@ function findUnstorableDateProperty<Entity extends StreamedEntity>(
       );
       if (found !== undefined) return { entity, ...found };
     }
+    // A `Date` anywhere else (under `z.any()`, a record, a union) is written
+    // as the stored rendering writes it, so it is refused by that rendering's
+    // own decision, as every store write refuses it: an invalid one would
+    // otherwise be stored as `null`.
+    const unstorable = findUnstorableDate(entity.properties);
+    if (unstorable !== undefined) return { entity, ...unstorable };
   }
   return undefined;
 }

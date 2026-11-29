@@ -124,10 +124,12 @@ import {
   ValidationError,
 } from "../../errors";
 import {
+  parseNodeProps,
   parseStoredNodeProps,
+  throwUnstorableDate,
   unrecognizedOptionKeyIssues,
   unstorableDateIssue,
-  validateNodeProps,
+  unstorableDateIssueOf,
   validateStoredNodeProps,
 } from "../../errors/validation";
 import { type IdentityFoldPlan } from "../../identity/service";
@@ -6436,7 +6438,9 @@ function validateNodePropertySubset(
   const suppliedProperties = Object.fromEntries(
     Object.keys(properties).map((property) => [property, true as const]),
   );
-  return validateNodeProps(
+  // Parsed only: the storability of a `Date` is decided by the encoder, from
+  // the one rendering it writes (`encodeSetUpdateValue`).
+  return parseNodeProps(
     z.object(schema.shape).pick(suppliedProperties).partial(),
     properties,
     context,
@@ -6461,6 +6465,13 @@ function encodeSetUpdateValue(
   const encoding = encodeStoredDatesFor(schema, { [property]: value }, "");
   if (encoding.kind === "encoded") {
     return (encoding.value as Record<string, unknown>)[property];
+  }
+  if (encoding.kind === "unstorable") {
+    throwUnstorableDate(unstorableDateIssueOf(encoding.unstorable), {
+      entityType: "node",
+      kind,
+      operation: "update",
+    });
   }
   throw new ValidationError(
     `Set update property "${property}" holds a Date at ${encoding.path} that its schema does not read back as a Date`,

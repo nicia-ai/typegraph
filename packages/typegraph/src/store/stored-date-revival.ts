@@ -64,7 +64,10 @@ import {
 } from "../core/schema-wrappers";
 import { isPortableTimestamp } from "../utils/date";
 import { isPlainObject } from "../utils/object";
-import { storedRendering } from "../utils/stored-rendering";
+import {
+  type PropsDateValue,
+  renderStoredValue,
+} from "../utils/stored-rendering";
 
 type SchemaDef = Readonly<{ element?: z.ZodType }>;
 
@@ -135,72 +138,63 @@ export function reviveStoredDateProps(
 /** A value encoded for storage, or the first `Date` it would not read back. */
 export type StoredDateEncoding =
   | Readonly<{ kind: "encoded"; value: unknown }>
+  | Readonly<{ kind: "unstorable"; unstorable: PropsDateValue }>
   | Readonly<{ kind: "not-revivable"; path: string }>;
 
-function propsPath(parent: string, key: string | number): string {
-  if (typeof key === "number") return `${parent}[${key}]`;
-  return parent === "" ? key : `${parent}.${key}`;
-}
-
-/** The first position where `original` holds a `Date` and `revived` does not. */
-function findUnrevivedDate(
-  original: unknown,
-  revived: unknown,
-  path: string,
-): string | undefined {
-  if (original instanceof Date) {
-    return revived instanceof Date ? undefined : path;
-  }
-  if (Array.isArray(original)) {
-    const revivedItems = revived as readonly unknown[];
-    for (const [index, item] of (original as readonly unknown[]).entries()) {
-      const found = findUnrevivedDate(
-        item,
-        revivedItems[index],
-        propsPath(path, index),
-      );
-      if (found !== undefined) return found;
+/** The value at `segments` below `root`, read from own data only. */
+function valueAt(
+  root: unknown,
+  segments: readonly (string | number)[],
+): unknown {
+  let current = root;
+  for (const segment of segments) {
+    if (
+      typeof current !== "object" ||
+      current === null ||
+      !Object.hasOwn(current, segment)
+    ) {
+      return undefined;
     }
-    return undefined;
+    current = (current as Record<string | number, unknown>)[segment];
   }
-  if (!isPlainObject(original)) return undefined;
-  const revivedObject = revived as Record<string, unknown>;
-  for (const [key, element] of Object.entries(original)) {
-    const found = findUnrevivedDate(
-      element,
-      revivedObject[key],
-      propsPath(path, key),
-    );
-    if (found !== undefined) return found;
-  }
-  return undefined;
+  return current;
 }
 
 /**
- * `value`, validated by `schema`, encoded for a write that hands the backend
- * JSON — its stored rendering (`storedRendering`, the encoding every write
- * stores) — but only when every `Date` it holds sits
- * where {@link reviveStoredDates} reads the stored text back as that `Date`.
- * Anywhere else (a union, a record, `z.any()`, an `.overwrite()`) the stored
- * text would be read back as a string, so the row would hold a value the
- * schema distinguishes from the `Date` that was written, and a uniqueness
- * claim rebuilt from it would not match the claim a create takes for that
- * `Date`. Such a value is reported with the path of the first such `Date`, for
- * the caller to refuse.
+ * `value`, as a kind's schema output it, encoded for a write that hands the
+ * backend JSON: its stored rendering (`renderStoredValue`, read once, the
+ * encoding every write stores). Refused when a `Date` in it cannot be stored
+ * (`unstorable`, the rendering's own decision), or does not sit where
+ * {@link reviveStoredDates} reads the stored text back as that `Date`
+ * (`not-revivable`, with the path of the first such `Date`). Anywhere else (a
+ * union, a record, `z.any()`, an `.overwrite()`) the stored text would be
+ * read back as a string, so the row would hold a value the schema
+ * distinguishes from the `Date` that was written. Both decisions are taken
+ * from the one rendering, at the positions it rendered a `Date` at, so the
+ * caller's value is never read again (a getter could answer differently).
  */
 export function encodeStoredDatesFor(
   schema: z.ZodType,
   value: unknown,
   path: string,
 ): StoredDateEncoding {
-  const encoded = storedRendering(value);
-  if (encoded === value) return { kind: "encoded", value };
-  const unrevived = findUnrevivedDate(
-    value,
-    reviveStoredDates(schema, encoded),
-    path,
+  const rendering = renderStoredValue(value);
+  if (rendering.unstorableDate !== undefined) {
+    return { kind: "unstorable", unstorable: rendering.unstorableDate };
+  }
+  if (rendering.datePositions.length === 0) {
+    return { kind: "encoded", value: rendering.value };
+  }
+  const revived = reviveStoredDates(schema, rendering.value);
+  const unrevived = rendering.datePositions.find(
+    (position) => !(valueAt(revived, position.segments) instanceof Date),
   );
-  return unrevived === undefined ?
-      { kind: "encoded", value: encoded }
-    : { kind: "not-revivable", path: unrevived };
+  if (unrevived === undefined) {
+    return { kind: "encoded", value: rendering.value };
+  }
+  const prefixed =
+    path === "" ? unrevived.path
+    : unrevived.path.startsWith("[") ? `${path}${unrevived.path}`
+    : `${path}.${unrevived.path}`;
+  return { kind: "not-revivable", path: prefixed };
 }

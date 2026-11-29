@@ -180,7 +180,32 @@ function parseProps<T>(
   );
 }
 
-function throwUnstorableDate(
+/**
+ * The schema's output for a node kind's props, refused only as the schema
+ * refuses them: no storability walk. For a write that decides storability
+ * itself, from the one stored rendering it writes (a set update, through
+ * `encodeStoredDatesFor`), refusing with {@link throwUnstorableDate}.
+ */
+export function parseNodeProps(
+  schema: ZodType,
+  props: unknown,
+  context: Readonly<{
+    kind: string;
+    operation: "create" | "update";
+    id?: string;
+  }>,
+): Record<string, unknown> {
+  return parseProps(schema, props, {
+    entityType: "node",
+    ...context,
+  }) as Record<string, unknown>;
+}
+
+/**
+ * Throws the `ValidationError` every write refuses an unstorable `Date` with
+ * (the one {@link validateProps} and {@link validateStoredProps} throw).
+ */
+export function throwUnstorableDate(
   unstorable: ValidationIssue,
   context: ValidationContext,
 ): never {

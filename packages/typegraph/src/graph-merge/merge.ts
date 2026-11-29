@@ -26,6 +26,7 @@ import { groupBy } from "../utils/array";
 import { nowIso } from "../utils/date";
 import { createDataKeyedBag, hasOwnKey } from "../utils/object";
 import { requireDefined } from "../utils/presence";
+import { storedRendering } from "../utils/stored-rendering";
 import {
   assertMergeTransactionPristine,
   withAdoptedMergeApplySavepoint,
@@ -6801,8 +6802,17 @@ function analyzeRevalidatingWrite(
   if (!currentParsed.success || !mergedParsed.success) {
     return { status: "invalid" };
   }
-  const normalizedCurrent = currentParsed.data as Record<string, unknown>;
-  const normalizedMerged = mergedParsed.data as Record<string, unknown>;
+  // Compared in the stored rendering the write stores, so a `Date` the
+  // schema returns is compared as the text of its instant and no serializer
+  // of its own runs.
+  const normalizedCurrent = storedRendering(currentParsed.data) as Record<
+    string,
+    unknown
+  >;
+  const normalizedMerged = storedRendering(mergedParsed.data) as Record<
+    string,
+    unknown
+  >;
   return {
     status: "valid",
     storageWouldChange:

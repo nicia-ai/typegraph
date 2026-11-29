@@ -27,7 +27,11 @@
  * of its properties read exactly once, so a getter (the caller's code) cannot
  * answer one value to the walk and another to a later serialisation.
  *
- * An object that is not a `Date` and carries a callable `toJSON` is the
+ * A boxed `Number`, `String` or `Boolean` renders as the primitive it holds,
+ * as `JSON.stringify` writes it, read without running a method of its own.
+ *
+ * An object that is not a `Date` (an array included) and carries a callable
+ * `toJSON` is the
  * caller's serialisation, as `JSON.stringify` defines it: it is returned
  * untouched and nothing inside it is walked, so it is stored as whatever its
  * `toJSON` returns at each serialisation, and a `Date` inside it is not
@@ -46,6 +50,19 @@ export type PropsDateValue = Readonly<{ path: string; value: unknown }>;
 export type StoredRendering = Readonly<{
   value: unknown;
   unstorableDate: PropsDateValue | undefined;
+  /**
+   * Every position a `Date` was rendered at, as its path from the root (its
+   * text in {@link PropsDateValue}'s form, and its segments), in walk order:
+   * where the rendering holds a `Date`'s text, for a caller that must decide
+   * about those positions without walking the original again.
+   */
+  datePositions: readonly DatePosition[];
+}>;
+
+/** A position a `Date` was rendered at. */
+export type DatePosition = Readonly<{
+  path: string;
+  segments: readonly (string | number)[];
 }>;
 
 function propsPath(parent: string, key: string | number): string {
@@ -64,9 +81,16 @@ function hasOwnSerialisation(value: object): boolean {
  */
 interface RenderState {
   unstorableDate: PropsDateValue | undefined;
+  datePositions: DatePosition[];
 }
 
-function renderDate(date: Date, path: string, state: RenderState): unknown {
+function renderDate(
+  date: Date,
+  path: string,
+  segments: readonly (string | number)[],
+  state: RenderState,
+): unknown {
+  state.datePositions.push({ path, segments });
   const time = dateTimeValue(date);
   if (!Number.isFinite(time)) {
     state.unstorableDate ??= { path, value: date };
@@ -83,6 +107,7 @@ function renderDate(date: Date, path: string, state: RenderState): unknown {
 function renderObject(
   value: object,
   path: string,
+  segments: readonly (string | number)[],
   state: RenderState,
 ): unknown {
   // Each property is read once, here, and the rendering is always a copy: a
@@ -91,7 +116,10 @@ function renderObject(
   // one decided on, a `Date` whose serializer then runs among them.
   const entries = Object.entries(value).map(
     ([key, element]) =>
-      [key, renderValue(element, propsPath(path, key), state)] as const,
+      [
+        key,
+        renderValue(element, propsPath(path, key), [...segments, key], state),
+      ] as const,
   );
   // `Object.fromEntries` and `Object.defineProperties` define own data
   // properties, so a `__proto__` key stays a property rather than reaching
@@ -114,21 +142,59 @@ function renderObject(
   );
 }
 
+/**
+ * The primitive a boxed `Number`, `String` or `Boolean` holds, read through
+ * its prototype's own `valueOf` (`JSON.stringify` writes a boxed primitive
+ * as the primitive), or `undefined` for any other object.
+ */
+function boxedPrimitive(
+  value: object,
+): Readonly<{ primitive: unknown }> | undefined {
+  // Each prototype `valueOf` checks the internal slot itself and throws for
+  // any other object, so it is the brand check as well as the read.
+  const readers: readonly ((boxed: object) => unknown)[] = [
+    (boxed) => Number.prototype.valueOf.call(boxed),
+    (boxed) => String.prototype.valueOf.call(boxed),
+    (boxed) => Boolean.prototype.valueOf.call(boxed),
+  ];
+  for (const read of readers) {
+    try {
+      return { primitive: read(value) };
+    } catch {
+      // Not this kind of boxed primitive.
+    }
+  }
+  return undefined;
+}
+
 function renderValue(
   value: unknown,
   path: string,
+  segments: readonly (string | number)[],
   state: RenderState,
 ): unknown {
-  if (value instanceof Date) return renderDate(value, path, state);
+  if (value instanceof Date) return renderDate(value, path, segments, state);
+  if (typeof value !== "object" || value === null) return value;
+  // An array or object with its own `toJSON` is the caller's serialisation,
+  // as `JSON.stringify` reads it, whatever else it is.
+  if (hasOwnSerialisation(value)) return value;
+  const boxed = boxedPrimitive(value);
+  if (boxed !== undefined) return boxed.primitive;
   if (Array.isArray(value)) {
-    // Copied, each element read once, for the reason `renderObject` gives.
-    return (value as readonly unknown[]).map((item, index) =>
-      renderValue(item, propsPath(path, index), state),
+    // Copied, each element read once by index, for the reason
+    // `renderObject` gives; no method of the array (an own or subclass
+    // `map`) runs.
+    const items = value as readonly unknown[];
+    return Array.from({ length: items.length }, (_unused, index) =>
+      renderValue(
+        items[index],
+        propsPath(path, index),
+        [...segments, index],
+        state,
+      ),
     );
   }
-  if (typeof value !== "object" || value === null) return value;
-  if (hasOwnSerialisation(value)) return value;
-  return renderObject(value, path, state);
+  return renderObject(value, path, segments, state);
 }
 
 /**
@@ -141,9 +207,13 @@ function renderValue(
  * serialisation, is returned as given.
  */
 export function renderStoredValue(value: unknown): StoredRendering {
-  const state: RenderState = { unstorableDate: undefined };
-  const rendered = renderValue(value, "", state);
-  return { value: rendered, unstorableDate: state.unstorableDate };
+  const state: RenderState = { unstorableDate: undefined, datePositions: [] };
+  const rendered = renderValue(value, "", [], state);
+  return {
+    value: rendered,
+    unstorableDate: state.unstorableDate,
+    datePositions: state.datePositions,
+  };
 }
 
 /** {@link renderStoredValue}'s rendering alone. */

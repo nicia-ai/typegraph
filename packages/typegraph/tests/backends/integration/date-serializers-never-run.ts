@@ -23,7 +23,11 @@ import {
   defineNode,
   type GraphBackend,
 } from "../../../src";
-import { exportGraph, importGraph } from "../../../src/interchange";
+import {
+  exportGraph,
+  importGraph,
+  trustedImportGraph,
+} from "../../../src/interchange";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
@@ -510,6 +514,117 @@ export function registerDateSerializerIntegrationTests(
       }).toEqual({
         claims: [{ key: STORED, node_id: "dated" }],
         text: "UniquenessError",
+      });
+    });
+
+    it("a boxed primitive is stored as the primitive, and an array with its own toJSON or map as JSON writes it", async () => {
+      const store = await context.createStore(
+        buildGraph("date_serializer_json_values"),
+      );
+      const calls: SerializerCalls = { count: 0 };
+      const serialized = Object.assign([1, 2], {
+        toJSON: () => ["by the caller"],
+      });
+      const ownMap = Object.assign([advancingDate(PUBLISHED, calls)], {
+        map: "not a function",
+      });
+      const created = await store.nodes.SerializedDateDoc.create({
+        title: "values",
+        at: PUBLISHED,
+        extra: {
+          // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the value under test
+          number: new Number(7),
+          // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the value under test
+          string: new String("abc"),
+          // eslint-disable-next-line unicorn/new-for-builtins -- a boxed primitive is the value under test
+          boolean: new Boolean(false),
+          serialized,
+          ownMap,
+        },
+      });
+      const read = await store.nodes.SerializedDateDoc.getById(created.id);
+      const stored: unknown = read?.extra;
+      expect({ calls: calls.count, stored }).toEqual({
+        calls: 0,
+        stored: {
+          number: 7,
+          string: "abc",
+          boolean: false,
+          serialized: ["by the caller"],
+          ownMap: [STORED],
+        },
+      });
+    });
+
+    it("a set update reads a Date behind a getter once, and refuses it where it would not read back", async () => {
+      // Each read of the getter answers a later value: a storable Date, an
+      // invalid one, then `null`. Validated, encoded and checked from one
+      // read, the patch is refused as holding a Date `z.any()` reads back as
+      // a string; read three times, it wrote `null`.
+      const store = await context.createStore(
+        buildGraph("date_serializer_set_update_getter"),
+      );
+      const created = await store.nodes.SerializedDateDoc.create({
+        title: "target",
+        at: PUBLISHED,
+      });
+      const reads = { count: 0 };
+      const extra = {
+        get when(): Date | null {
+          reads.count += 1;
+          if (reads.count === 1) return new Date(PUBLISHED);
+          // eslint-disable-next-line unicorn/no-null -- the third read answers JSON null
+          return reads.count === 2 ? new Date(Number.NaN) : null;
+        },
+      };
+      const refused = await outcome(() =>
+        store.nodes.SerializedDateDoc.updateWhere({
+          where: (node) => node.id.eq(created.id),
+          patch: { extra },
+        }),
+      );
+      const read = await store.nodes.SerializedDateDoc.getById(created.id);
+      const stored: unknown = read?.extra;
+      expect({ reads: reads.count, refused, stored }).toEqual({
+        reads: 1,
+        refused: "ValidationError",
+        stored: undefined,
+      });
+    });
+
+    it("trustedImportGraph refuses an invalid Date under z.any(), writing nothing", async () => {
+      const trusted = await context.createStore(
+        defineGraph({
+          id: "date_serializer_trusted_nan",
+          nodes: { SerializedDateDoc: { type: SerializedDateDocument } },
+          edges: {},
+        }),
+      );
+      if (trusted.backend.trustedImport === undefined) return;
+      const header = await exportGraph(trusted);
+      const refused = await trustedImportGraph(trusted, {
+        ...header,
+        nodes: [
+          {
+            kind: "SerializedDateDoc",
+            id: "nan",
+            properties: {
+              title: "nan",
+              at: STORED,
+              extra: { when: new Date(Number.NaN) },
+            },
+          },
+        ],
+        edges: [],
+      }).then(
+        () => "imported",
+        (error: unknown) =>
+          error instanceof Error ? error.name : String(error),
+      );
+      const rows = await trusted.nodes.SerializedDateDoc.find();
+      expect({ refused, rows: rows.length }).toEqual({
+        refused: "TrustedImportError",
+        rows: 0,
       });
     });
 
