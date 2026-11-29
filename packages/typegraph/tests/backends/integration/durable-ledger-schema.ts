@@ -1443,6 +1443,106 @@ export function registerDurableLedgerSchemaIntegrationTests(
       expect(observed.leftInMoved).toEqual([]);
     });
 
+    // The documented `ledgerSchemas` boundary, not a defect: the trust set is
+    // trusted as a whole. A ledger row names the schema its allocation lives
+    // in, so a row in one listed ledger can direct removal of an allocation
+    // in another listed schema, past that allocation's undelivered evidence.
+    // Mutually distrusting ledger writers need separate managers with
+    // disjoint lists. Tightening this is a deliberate contract change, and
+    // this case is meant to fail when it happens.
+    it("trusts the listed schemas as a whole: a row in one listed ledger removes an allocation in another, past its undelivered evidence", async (ctx) => {
+      const root = requirePostgres(context, ctx);
+      const other = uniqueSchema("listed");
+      const observed = await inCallerTransaction(
+        root,
+        async (caller, overCaller) => {
+          const durable = await sealedDurableBranch(caller, overCaller);
+          const { allocationId } = durable.descriptor.store;
+          const base = durable.allocationSchema;
+          const manager = configuredManager(
+            durable.control,
+            overCaller,
+            [base, other],
+            durable.graph,
+          );
+          const applied = await operateDurableBranch(
+            durable.descriptor,
+            manager.durable,
+            {
+              idempotencyKey: "listed-op",
+              metadata: { actor: "host" },
+              mutation: { name: "operated" },
+            },
+          );
+          // The real ledger's evidence flag fences the real row.
+          const realDestroy = await destroyDurableBranch(
+            durable.descriptor,
+            manager.durable,
+          );
+          const afterRealDestroy = await userRelations(caller);
+          // A row in the other listed ledger names the same allocation, in
+          // `base`, without the evidence flag.
+          await forgeLedger(caller, base, other, allocationId);
+          const [otherRow] = await run(
+            caller,
+            sql`SELECT schema_name::text AS schema, operation_evidence AS evidence FROM ${sql.identifier(other)}.typegraph_working_copy_allocations WHERE allocation_id = ${allocationId}`,
+          );
+          const otherDestroy = await destroyDurableBranch(
+            {
+              ...durable.descriptor,
+              store: { allocationId, ledgerSchema: other },
+            },
+            manager.durable,
+          );
+          const after = await userRelations(caller);
+          return {
+            base,
+            other,
+            applied: isOk(applied) ? applied.data.outcome : applied.error,
+            realDestroy: isOk(realDestroy) ? undefined : realDestroy.error,
+            afterRealDestroy,
+            otherRow,
+            otherDestroy: isOk(otherDestroy) ? undefined : otherDestroy.error,
+            before: durable.before,
+            after,
+            liveInBase: await liveAllocations(caller, base, allocationId),
+            liveInOther: await liveAllocations(caller, other, allocationId),
+          };
+        },
+      );
+
+      expect(observed.applied).toBe("applied");
+      expect(observed.realDestroy).toBeInstanceOf(
+        DurableEvidenceUndeliveredError,
+      );
+      // The allocation, its evidence included, outlives the refusal.
+      const allocationRelations = observed.afterRealDestroy.filter(
+        (relation) => !observed.before.includes(relation),
+      );
+      expect(allocationRelations.length).toBeGreaterThan(0);
+      expect(
+        allocationRelations.every((relation) =>
+          relation.startsWith(`${observed.base}.`),
+        ),
+      ).toBe(true);
+      expect(observed.otherRow).toEqual({
+        schema: observed.base,
+        evidence: false,
+      });
+      // The boundary: the destroy through the other listed ledger succeeds
+      // and removes every relation of the allocation in `base`.
+      expect(observed.otherDestroy).toBeUndefined();
+      expect(observed.after.toSorted()).toEqual(
+        [
+          ...observed.before,
+          `${observed.other}.typegraph_working_copy_allocations`,
+        ].toSorted(),
+      );
+      // Only the row it went through is removed; the real one stays behind.
+      expect(observed.liveInOther).toBe(0);
+      expect(observed.liveInBase).toBe(1);
+    });
+
     // The ledger is addressed by its schema, so reading it proves nothing
     // about where the connection resolves the allocation's tables, which its
     // backend names without a schema. Attestation checks that separately.

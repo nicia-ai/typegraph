@@ -416,6 +416,15 @@ export type PostgresWorkingCopyOptions<G extends GraphDef> = Readonly<{
    * every such schema here, as does a manager that allocates after
    * `control`'s current schema changed. The list replaces the default, so it
    * must also name `control`'s own ledger schema when that is still used.
+   *
+   * This list is the trust boundary, and it is trusted as a whole. Every
+   * schema on it (or in the frozen default) is trusted equally: a ledger row
+   * names the schema its allocation lives in, so a role that can write the
+   * ledger in any trusted schema can make the manager act on any allocation
+   * in any trusted schema, including removing it past its undelivered-evidence
+   * check. List only schemas whose ledger writers you trust equally; mutually
+   * distrusting tenants need separate managers with disjoint lists. The check
+   * does not authenticate a ledger's contents.
    */
   ledgerSchemas?: readonly string[];
 }>;

@@ -2133,9 +2133,16 @@ const copies = createPostgresWorkingCopyManager({
 });
 ```
 
-The check does not authenticate a ledger's contents: a role that can write
-a trusted ledger, or create one in a trusted schema ahead of the real one on
-`control`'s path, is trusted with it. A version 1 locator,
+`ledgerSchemas` is the trust boundary, and it is trusted as a whole. Every
+schema on the list, or in the default frozen at construction, is trusted
+equally: a ledger row names the schema its allocation lives in, so a role
+that can write the ledger in any trusted schema can make the manager act on
+any allocation in any trusted schema, including removing it past its
+undelivered-evidence check. List only schemas whose ledger writers you trust
+equally; mutually distrusting tenants need separate managers with disjoint
+lists. The check does not authenticate a ledger's contents: a role that can
+write a trusted ledger, or create one in a trusted schema ahead of the real
+one on `control`'s path, is trusted with it. A version 1 locator,
 written by an earlier release, records no schema; it is still read and
 managed, and uses the ledger `control`'s `search_path` resolves at the time
 of the call (the first schema on the path that holds a ledger, or `control`'s
