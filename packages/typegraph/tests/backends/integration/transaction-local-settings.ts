@@ -27,14 +27,21 @@ import {
   defineNode,
 } from "../../../src";
 import { deriveBackend } from "../../../src/backend/derive-backend";
-import { createPostgresWorkingCopyManager } from "../../../src/backend/postgres/working-copy";
+import { createPostgresTables } from "../../../src/backend/drizzle/schema/postgres";
+import { createPostgresBackend } from "../../../src/backend/postgres";
+import {
+  createPostgresWorkingCopyManager,
+  type PostgresWorkingCopyManager,
+} from "../../../src/backend/postgres/working-copy";
 import type {
   GraphBackend,
   TransactionBackend,
 } from "../../../src/backend/types";
 import { GraphAlgorithmConvergenceError } from "../../../src/errors-entry";
 import { computeBaseVersion } from "../../../src/graph-merge/base-version";
+import type { DurableBranchOrigin } from "../../../src/graph-merge/durable-branch";
 import { BranchError } from "../../../src/graph-merge/errors";
+import { asBranchId } from "../../../src/graph-merge/types";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
@@ -42,11 +49,15 @@ import { expectObservation } from "../../helpers/known-defect";
 import {
   CALLER_LOCK_TIMEOUT,
   CALLER_WORK_MEM,
+  currentSchema,
   failureOf,
   inCallerTransaction,
   liveAllocations,
   managerOver,
+  type OverCaller,
   provisionLedger,
+  type RecordedStatement,
+  recordStatements,
   requirePostgres,
   run,
   userRelations,
@@ -156,6 +167,158 @@ async function seededStore(backend: GraphBackend, graph: SettingGraph) {
   await store.edges.settingKnows.create(alpha, beta, {});
   await store.edges.settingKnows.create(beta, gamma, {});
   return store;
+}
+
+/**
+ * The three ledger calls that prepare the ledger and then issue the ledger
+ * statement the preparation is for, each against an allocation the ledger
+ * does not hold, so each issues exactly that one statement: the inventory
+ * read, the seal's update and the reopen's row read.
+ */
+const BOUNDED_LEDGER_CALLS = [
+  "listUnsealedAllocations",
+  "seal",
+  "reopen",
+] as const;
+
+type BoundedLedgerCall = (typeof BOUNDED_LEDGER_CALLS)[number];
+
+/** Recognizes the one ledger statement each bounded call is for. */
+const LEDGER_STATEMENT_OF: Readonly<
+  Record<BoundedLedgerCall, (statement: RecordedStatement) => boolean>
+> = {
+  listUnsealedAllocations: (statement) =>
+    statement.sql.includes("typegraph_working_copy_allocations") &&
+    statement.sql.includes("state IN ('allocating', 'ephemeral')"),
+  seal: (statement) =>
+    statement.sql.includes("typegraph_working_copy_allocations") &&
+    statement.sql.includes("SET state = 'sealed'"),
+  reopen: (statement) =>
+    statement.sql.includes("typegraph_working_copy_allocations") &&
+    statement.sql.includes("control_role"),
+};
+
+/**
+ * Issues one bounded ledger call for an allocation `ledgerSchema`'s ledger
+ * does not hold; the error it fails with, or undefined.
+ */
+async function issueLedgerCall(
+  manager: PostgresWorkingCopyManager<SettingGraph>,
+  call: BoundedLedgerCall,
+  target: Readonly<{
+    graph: SettingGraph;
+    ledgerSchema: string;
+    origin: DurableBranchOrigin;
+  }>,
+): Promise<unknown> {
+  const locator = {
+    allocationId: target.origin.allocationId,
+    ledgerSchema: target.ledgerSchema,
+  };
+  switch (call) {
+    case "listUnsealedAllocations": {
+      return failureOf(
+        manager.listUnsealedAllocations({ ledgerSchema: target.ledgerSchema }),
+      );
+    }
+    case "seal": {
+      return failureOf(manager.durable.seal(locator, target.origin));
+    }
+    case "reopen": {
+      return failureOf(
+        manager.durable.reopen(target.graph, locator, manager.durable.version),
+      );
+    }
+  }
+}
+
+/** An origin for an allocation no ledger holds, over `source`'s base. */
+async function unheldOrigin(
+  source: Awaited<ReturnType<typeof seededStore>>,
+): Promise<DurableBranchOrigin> {
+  const allocationId = `unheld-${globalThis.crypto.randomUUID()}`;
+  return {
+    allocationId,
+    graphId: source.graphId,
+    definitionHash: "unheld",
+    branchId: asBranchId(allocationId),
+    base: await computeBaseVersion(source),
+    schemaAnchor: undefined,
+    forkRevision: undefined,
+  };
+}
+
+/**
+ * Where the ledger statement `isLedgerStatement` recognizes ran relative to
+ * the cleanup bound's unit: the statement that sets the bound reading the
+ * caller's prior value, and the statement that restores that value.
+ */
+function placementInBound(
+  statements: readonly RecordedStatement[],
+  isLedgerStatement: (statement: RecordedStatement) => boolean,
+): string {
+  const ledger = statements.findIndex((statement) =>
+    isLedgerStatement(statement),
+  );
+  const apply = statements.findIndex(
+    (statement) =>
+      statement.sql.includes("current_setting") &&
+      statement.params.includes("lock_timeout") &&
+      statement.params.includes("5000ms"),
+  );
+  const restore = statements.findIndex(
+    (statement, index) =>
+      index > apply &&
+      statement.sql.includes("set_config") &&
+      statement.params.includes("lock_timeout") &&
+      statement.params.includes(CALLER_LOCK_TIMEOUT),
+  );
+  if (ledger === -1) return "no ledger statement";
+  if (apply === -1 || restore === -1) return "no bounded unit";
+  if (ledger < apply) return "before the bound";
+  if (ledger > restore) return "after the bound";
+  return "inside the bound";
+}
+
+/** The PostgreSQL SQLSTATE an error carries, through its causes. */
+function sqlStateOf(error: unknown): unknown {
+  let current: unknown = error;
+  while (current instanceof Error) {
+    const { code } = current as Error & { code?: unknown };
+    if (typeof code === "string" && /^[0-9A-Z]{5}$/u.test(code)) return code;
+    current = current.cause;
+  }
+  return undefined;
+}
+
+/** A working-copy manager over `control` with a short cleanup bound. */
+function boundedManager(
+  control: GraphBackend,
+  overCaller: OverCaller,
+  ledgerSchema: string,
+): PostgresWorkingCopyManager<SettingGraph> {
+  return createPostgresWorkingCopyManager<SettingGraph>({
+    control,
+    connect: (names) =>
+      Promise.resolve(
+        overCaller({ vector: false, tables: createPostgresTables(names) }),
+      ),
+    cleanupLockTimeoutMs: LEDGER_BOUND_MS,
+    ledgerSchemas: [ledgerSchema],
+  });
+}
+
+/** The cleanup bound of the two-session case, and how long it waits at most. */
+const LEDGER_BOUND_MS = 200;
+const LEDGER_WATCHDOG_MS = 5000;
+
+function elapsedAfter(milliseconds: number): Promise<"still waiting"> {
+  return new Promise((resolve) => {
+    // A settled race must not keep the worker alive.
+    setTimeout(() => {
+      resolve("still waiting");
+    }, milliseconds).unref();
+  });
 }
 
 export function registerTransactionLocalSettingIntegrationTests(
@@ -637,6 +800,173 @@ export function registerTransactionLocalSettingIntegrationTests(
         expect(observed.afterFailure).toEqual(observed.before);
         expect(observed.remaining).toBe(0);
       });
+
+      it("runs the ledger statement of listUnsealedAllocations, seal and reopen inside the cleanup bound", async (ctx) => {
+        const root = requirePostgres(context, ctx);
+        const observed = await inCallerTransaction(
+          root,
+          async (caller, overCaller) => {
+            const graph = buildGraph();
+            const source = await seededStore(
+              overCaller({ vector: false }),
+              graph,
+            );
+            const { backend, statements } = recordStatements(
+              overCaller({ vector: false }),
+            );
+            const manager = managerOver<SettingGraph>(backend, overCaller);
+            await provisionLedger(manager);
+            const target = {
+              graph,
+              ledgerSchema: await currentSchema(caller),
+              origin: await unheldOrigin(source),
+            };
+            const before = await readSettings(caller);
+            const placements: Partial<Record<BoundedLedgerCall, string>> = {};
+            const failures: Partial<Record<BoundedLedgerCall, boolean>> = {};
+            for (const call of BOUNDED_LEDGER_CALLS) {
+              statements.length = 0;
+              const failure = await issueLedgerCall(manager, call, target);
+              failures[call] = failure instanceof BranchError;
+              placements[call] = placementInBound(
+                statements,
+                LEDGER_STATEMENT_OF[call],
+              );
+            }
+            return {
+              before,
+              after: await readSettings(caller),
+              placements,
+              failures,
+            };
+          },
+        );
+
+        expect(observed.before.lock_timeout).toBe(CALLER_LOCK_TIMEOUT);
+        // The allocation is not in the ledger: the inventory lists nothing,
+        // and seal and reopen report it missing.
+        expect(observed.failures).toEqual({
+          listUnsealedAllocations: false,
+          seal: true,
+          reopen: true,
+        });
+        expect(observed.placements).toEqual({
+          listUnsealedAllocations: "inside the bound",
+          seal: "inside the bound",
+          reopen: "inside the bound",
+        });
+        expect(observed.after).toEqual(observed.before);
+      });
+
+      // Two sessions: one holds the ledger in ACCESS EXCLUSIVE mode, and the
+      // caller, whose own lock_timeout is 0 (wait forever), calls through it.
+      // Each call's ledger statement must give up at the manager's bound with
+      // the database's lock timeout, and leave the caller's 0 in place.
+      it("bounds a ledger statement waiting on another session's lock, on a caller transaction that would wait forever", async (ctx) => {
+        const root = requirePostgres(context, ctx);
+        if (!context.serverLaneConcurrency) {
+          ctx.skip("a second session must hold the ledger lock");
+        }
+        const ledgerSchema = `tg_bound_${globalThis.crypto.randomUUID().slice(0, 8)}`;
+        const graph = buildGraph();
+        // The ledger is committed in a schema of its own, so the holder's
+        // session sees it and no other case shares it.
+        await root.transactionWithNative(async (transaction, native) => {
+          await run(transaction, sql.raw(`CREATE SCHEMA "${ledgerSchema}"`));
+          await run(
+            transaction,
+            sql`SELECT set_config('search_path', ${ledgerSchema}, true)`,
+          );
+          const over: OverCaller = (options) =>
+            createPostgresBackend(native as never, options);
+          await provisionLedger(managerOver(over({ vector: false }), over));
+        });
+        const holder: {
+          release?: () => void;
+          held?: Promise<void>;
+        } = {};
+        const released = new Promise<void>((resolve) => {
+          holder.release = resolve;
+        });
+        const lockHeld = new Promise<void>((resolve) => {
+          holder.held = root.transaction(async (transaction) => {
+            await run(
+              transaction,
+              sql.raw(
+                `LOCK TABLE "${ledgerSchema}".typegraph_working_copy_allocations IN ACCESS EXCLUSIVE MODE`,
+              ),
+            );
+            resolve();
+            await released;
+          });
+        });
+        try {
+          await Promise.race([lockHeld, holder.held]);
+          const observed = await inCallerTransaction(
+            root,
+            async (caller, overCaller) => {
+              await run(
+                caller,
+                sql`SELECT set_config('lock_timeout', '0', true)`,
+              );
+              const source = await seededStore(
+                overCaller({ vector: false }),
+                graph,
+              );
+              const manager = boundedManager(
+                overCaller({ vector: false }),
+                overCaller,
+                ledgerSchema,
+              );
+              const target = {
+                graph,
+                ledgerSchema,
+                origin: await unheldOrigin(source),
+              };
+              const before = await readSettings(caller);
+              const outcomes: Partial<Record<BoundedLedgerCall, unknown>> = {};
+              for (const call of BOUNDED_LEDGER_CALLS) {
+                const pending = issueLedgerCall(manager, call, target);
+                const settled = await Promise.race([
+                  pending.then((failure) => ({
+                    sqlState: sqlStateOf(failure),
+                  })),
+                  elapsedAfter(LEDGER_WATCHDOG_MS),
+                ]);
+                outcomes[call] = settled;
+                if (settled === "still waiting") {
+                  // Let the waiting statement finish, so the transaction can
+                  // read back and roll back.
+                  holder.release?.();
+                  await pending;
+                }
+              }
+              return {
+                before,
+                after: await readSettings(caller),
+                outcomes,
+              };
+            },
+          );
+
+          expect(observed.before.lock_timeout).toBe("0");
+          expect(observed.outcomes).toEqual({
+            listUnsealedAllocations: { sqlState: "55P03" },
+            seal: { sqlState: "55P03" },
+            reopen: { sqlState: "55P03" },
+          });
+          expect(observed.after).toEqual(observed.before);
+        } finally {
+          holder.release?.();
+          await holder.held;
+          await root.transaction(async (transaction) => {
+            await run(
+              transaction,
+              sql.raw(`DROP SCHEMA "${ledgerSchema}" CASCADE`),
+            );
+          });
+        }
+      }, 30_000);
 
       it("adds no statement on a transaction TypeGraph opens", async (ctx) => {
         const root = requirePostgres(context, ctx);

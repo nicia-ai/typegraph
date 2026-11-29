@@ -2025,7 +2025,12 @@ tables that removal never finds.
   transaction leaves it the same way: provisioning leads `search_path` with the
   allocation schema, and ledger and removal units set `lock_timeout` to
   `cleanupLockTimeoutMs`, each only for itself, and the caller's values are
-  restored before the manager call returns.
+  restored before the manager call returns. Each ledger statement the call
+  issues on `control` (preparing the ledger, the inventory read, seal,
+  reopen's row read, the allocation's claim, removal) runs inside such a unit,
+  so it waits at most `cleanupLockTimeoutMs` for a lock even when the caller's
+  own `lock_timeout` is 0, and fails with the database's lock timeout past it.
+  The ledger read of a `durable.operations` member is not bounded this way.
 - **Removal** (`close`, `abort`, `destroy`, `abortAllocation`) searches the
   catalog across every schema for relations named with the allocation's reserved
   prefixes. It drops those in the recorded schema, schema-qualified in one

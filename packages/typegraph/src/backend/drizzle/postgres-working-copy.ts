@@ -65,8 +65,13 @@ import type { StoreOptions, WorkingCopyOptions } from "../../store/types";
 import { sha256Hex } from "../../utils/hash";
 import { err, ok, type Result } from "../../utils/result";
 import { deriveBackend } from "../derive-backend";
+import type { TransactionLocalSettingScope } from "../transaction-local-settings";
 import type { VectorIndexType, VectorMetric } from "../types";
-import type { GraphBackend, TransactionBackend } from "../types";
+import type {
+  GraphBackend,
+  TransactionBackend,
+  TransactionOptions,
+} from "../types";
 import { CURRENT_BASE_SCHEMA_VERSION } from "./base-schema";
 import {
   generatePostgresBaseSchemaMarkerSQL,
@@ -351,10 +356,16 @@ export type PostgresWorkingCopyOptions<G extends GraphDef> = Readonly<{
   /** A disposable clone skips ANALYZE by default. */
   refreshStatistics?: boolean;
   /**
-   * Bounds every lock wait during destroy or abort, including the wait behind
-   * an in-flight `operate` or `markDelivered` on the same allocation. A destroy
-   * that outwaits it fails with the database's lock timeout, having committed
-   * nothing; retry it once the operation settles. Defaults to 5000 ms.
+   * Bounds every lock wait of the ledger statements a manager call issues on
+   * `control`: preparing the ledger, the inventory read, seal, reopen's row
+   * read, an allocation's claim, and destroy or abort, including the wait
+   * behind an in-flight `operate` or `markDelivered` on the same allocation.
+   * It holds whatever `lock_timeout` `control`'s session carries, 0 (wait
+   * forever) included, and a `control` built over a caller's transaction gets
+   * its own value back when the call returns. A statement that outwaits it
+   * fails with the database's lock timeout, having committed nothing; retry
+   * it once the holder settles. The ledger read of a `durable.operations`
+   * member is not bounded by it. Defaults to 5000 ms.
    */
   cleanupLockTimeoutMs?: number;
   /**
@@ -1042,12 +1053,12 @@ async function cloneRelations<Transaction extends TransactionBackend>(
 }
 
 function readAllocation(
-  control: GraphBackend,
+  session: QuerySession,
   ledger: LedgerRelation,
   allocationId: string,
 ): Promise<ObservedAllocationRow | undefined> {
   return rows<ObservedAllocationRow>(
-    control,
+    session,
     sql`SELECT ${ALLOCATION_COLUMNS}, current_user::text AS control_role FROM ${ledger.name} AS l WHERE allocation_id = ${allocationId}`,
   ).then((found) => found[0]);
 }
@@ -1317,6 +1328,14 @@ function sealMissingError(): BranchError {
 
 function sealedRowMissingError(): BranchError {
   return new BranchError("PostgreSQL working copy is absent or unsealed.");
+}
+
+/** `row` as a sealed row, or the refusal that the allocation is not one. */
+function sealedRowOf(row: ObservedAllocationRow | undefined): SealedRow {
+  if (row?.state !== "sealed" || row.origin === undefined) {
+    throw sealedRowMissingError();
+  }
+  return { ...row, origin: row.origin };
 }
 
 /**
@@ -1650,44 +1669,100 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
   }
 
   /**
-   * The one owner of a ledger's DDL. Only allocation (`"create"`) creates a
+   * THE one owner of "run ledger statements under the cleanup bound": one
+   * `control` transaction whose unit sets `lock_timeout` to
+   * `cleanupLockTimeoutMs` before `run` issues anything, so every statement
+   * `run` issues waits at most that long for a lock, and ends the bound with
+   * the unit (see {@link withUnitSettings}): on a caller's transaction the
+   * caller's own `lock_timeout` is back when this returns, whether `run`
+   * succeeded or failed. Every `control` statement that reads, claims, seals
+   * or removes a ledger row, and every ledger DDL, runs inside it, except the
+   * `durable.operations` members' row read (see {@link readSealedRow}); a
+   * ledger statement issued on `control` outside it waits under whatever
+   * `lock_timeout` the caller's transaction carries, by default forever.
+   */
+  function withLedgerBound<T>(
+    run: (
+      transaction: TransactionBackend,
+      settings: TransactionLocalSettingScope,
+    ) => Promise<T>,
+    transactionOptions?: TransactionOptions,
+  ): Promise<T> {
+    return control.transaction(
+      (transaction) =>
+        withUnitSettings(transaction, async (settings) => {
+          await settings.set(cleanupLockTimeout(cleanupLockTimeoutMs));
+          return run(transaction, settings);
+        }),
+      transactionOptions,
+    );
+  }
+
+  /**
+   * The one owner of a ledger's DDL, issued on `transaction`, a unit of
+   * {@link withLedgerBound}. Only allocation (`"create"`) creates a
    * ledger; every path that reads, recovers, closes or destroys
    * (`"existing"`) only brings a ledger that already exists up to this
    * release's columns, so a ledger it does not find stays absent and the
    * path reports its allocation missing. Resolves whether the ledger exists.
    */
-  async function prepareLedger(
+  async function prepareLedgerIn(
+    transaction: TransactionBackend,
     ledger: LedgerRelation,
     preparation: "create" | "existing",
   ): Promise<boolean> {
-    return control.transaction((transaction) =>
-      withUnitSettings(transaction, async (settings) => {
-        await settings.set(cleanupLockTimeout(cleanupLockTimeoutMs));
-        if (preparation === "create") {
-          await createLedger(transaction, ledger);
-        }
-        // No row: the ledger is absent. One row with no name: it exists and
-        // has none of the additive columns.
-        const present = await rows<Readonly<{ name: string | null }>>(
-          transaction,
-          sql`SELECT a.attname::text AS name FROM (SELECT to_regclass(${ledger.ddlName}) AS relation) AS r LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = r.relation AND a.attname = ANY(${ADDITIVE_LEDGER_COLUMNS.map((column) => column.name)}::text[]) AND a.attnum > 0 AND NOT a.attisdropped WHERE r.relation IS NOT NULL`,
-        );
-        if (present.length === 0) return false;
-        const presentNames = new Set(present.map((column) => column.name));
-        for (const column of ADDITIVE_LEDGER_COLUMNS) {
-          if (presentNames.has(column.name)) continue;
-          // Concurrent migrations may pass the catalog probe together. The
-          // guarded ALTER lets the later holder observe the first holder's DDL.
-          await rows(
-            transaction,
-            sql.raw(
-              `ALTER TABLE ${ledger.ddlName} ADD COLUMN IF NOT EXISTS ${quoteDdlIdentifier(column.name)} ${column.definition}`,
-            ),
-          );
-        }
-        return true;
-      }),
+    if (preparation === "create") {
+      await createLedger(transaction, ledger);
+    }
+    // No row: the ledger is absent. One row with no name: it exists and
+    // has none of the additive columns.
+    const present = await rows<Readonly<{ name: string | null }>>(
+      transaction,
+      sql`SELECT a.attname::text AS name FROM (SELECT to_regclass(${ledger.ddlName}) AS relation) AS r LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = r.relation AND a.attname = ANY(${ADDITIVE_LEDGER_COLUMNS.map((column) => column.name)}::text[]) AND a.attnum > 0 AND NOT a.attisdropped WHERE r.relation IS NOT NULL`,
     );
+    if (present.length === 0) return false;
+    const presentNames = new Set(present.map((column) => column.name));
+    for (const column of ADDITIVE_LEDGER_COLUMNS) {
+      if (presentNames.has(column.name)) continue;
+      // Concurrent migrations may pass the catalog probe together. The
+      // guarded ALTER lets the later holder observe the first holder's DDL.
+      await rows(
+        transaction,
+        sql.raw(
+          `ALTER TABLE ${ledger.ddlName} ADD COLUMN IF NOT EXISTS ${quoteDdlIdentifier(column.name)} ${column.definition}`,
+        ),
+      );
+    }
+    return true;
+  }
+
+  /** Prepares `ledger` in a unit of its own; see {@link prepareLedgerIn}. */
+  function prepareLedger(
+    ledger: LedgerRelation,
+    preparation: "create" | "existing",
+  ): Promise<boolean> {
+    return withLedgerBound((transaction) =>
+      prepareLedgerIn(transaction, ledger, preparation),
+    );
+  }
+
+  /**
+   * Prepares an existing `ledger` and runs `run` in the same bounded unit, so
+   * the ledger statement the preparation is for waits under the bound too.
+   * When the ledger is absent, `run` does not run and the result is
+   * `absent()`, evaluated after the unit has ended.
+   */
+  async function withExistingLedger<T>(
+    ledger: LedgerRelation,
+    run: (transaction: TransactionBackend) => Promise<T>,
+    absent: () => T,
+  ): Promise<T> {
+    const outcome = await withLedgerBound(async (transaction) =>
+      (await prepareLedgerIn(transaction, ledger, "existing")) ?
+        { present: true as const, value: await run(transaction) }
+      : { present: false as const },
+    );
+    return outcome.present ? outcome.value : absent();
   }
 
   async function dropAllocation(
@@ -1698,10 +1773,8 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
     if (!(await prepareLedger(ledger, "existing"))) {
       throw missingAllocationError(allocationId);
     }
-    await control.transaction(
-      (transaction) =>
-        withUnitSettings(transaction, async (settings) => {
-          await settings.set(cleanupLockTimeout(cleanupLockTimeoutMs));
+    await withLedgerBound(
+      async (transaction) => {
           // Waits behind an in-flight operate or delivery mark on this allocation,
           // bounded by the lock timeout above, and refuses a session that is not
           // READ COMMITTED before any fence read can rely on it. Everything below
@@ -1792,7 +1865,7 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
             transaction,
             sql`DELETE FROM ${ledger.name} WHERE allocation_id = ${allocationId}`,
           );
-        }),
+        },
       ALLOCATION_LOCK_TRANSACTION_OPTIONS,
     );
   }
@@ -1844,8 +1917,9 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
     const ledger = ledgerIn(schema);
     await prepareLedger(ledger, "create");
     const ownershipToken = globalThis.crypto.randomUUID();
-    const controlRole = await control.transaction((transaction) =>
-      withUnitSettings(transaction, async (settings) => {
+    // The claim is a ledger statement, so the unit carries the cleanup bound,
+    // which then also bounds the provisioning DDL that follows it.
+    const controlRole = await withLedgerBound(async (transaction, settings) => {
         await settings.set(allocationSearchPath(schema));
         // The unique ledger prefix is the ownership claim for both bundled
         // tables and vector sidecars. Hold it through all provisioning DDL.
@@ -1905,8 +1979,7 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
           sql.raw(generatePostgresBaseSchemaMarkerSQL(targetTables)),
         );
         return claim.role;
-      }),
-    );
+      });
     allocatedSchemas.add(schema);
     return { ownershipToken, controlRole, ledger };
   }
@@ -2096,16 +2169,17 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
     }
   }
 
-  /** A sealed ledger row, read through `control` before any connection opens. */
+  /**
+   * A sealed ledger row, read through `control` before any connection opens.
+   * Only the `durable.operations` members read through it, and their read
+   * stays outside {@link withLedgerBound}: they take no ledger preparation,
+   * and their read runs on `control` directly, as it always has.
+   */
   async function readSealedRow(
     ledger: LedgerRelation,
     allocationId: string,
   ): Promise<SealedRow> {
-    const row = await readAllocation(control, ledger, allocationId);
-    if (row?.state !== "sealed" || row.origin === undefined) {
-      throw sealedRowMissingError();
-    }
-    return { ...row, origin: row.origin };
+    return sealedRowOf(await readAllocation(control, ledger, allocationId));
   }
 
   /**
@@ -2166,7 +2240,9 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
         { schema: sealed.schema ?? ledger.schema, table: sealed.names.nodes },
       );
     } catch (error) {
-      const current = await readAllocation(control, ledger, row.allocation_id);
+      const current = await withLedgerBound((transaction) =>
+        readAllocation(transaction, ledger, row.allocation_id),
+      );
       if (current?.ownership_token !== row.ownership_token) {
         throw allocationRemovedError(error);
       }
@@ -2313,12 +2389,16 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
       }
       // Seal and abort only ever receive the locator `create` just wrote.
       const ledger = await locatorLedger(descriptor, FORMAT_VERSION);
-      if (!(await prepareLedger(ledger, "existing"))) {
-        throw sealMissingError();
-      }
-      const updated = await rows<Readonly<{ allocation_id: string }>>(
-        control,
-        sql`UPDATE ${ledger.name} SET state = 'sealed', origin = ${JSON.stringify(origin)}::jsonb WHERE allocation_id = ${descriptor.allocationId} AND state = 'allocating' RETURNING allocation_id`,
+      const updated = await withExistingLedger(
+        ledger,
+        (transaction) =>
+          rows<Readonly<{ allocation_id: string }>>(
+            transaction,
+            sql`UPDATE ${ledger.name} SET state = 'sealed', origin = ${JSON.stringify(origin)}::jsonb WHERE allocation_id = ${descriptor.allocationId} AND state = 'allocating' RETURNING allocation_id`,
+          ),
+        (): never => {
+          throw sealMissingError();
+        },
       );
       if (updated.length !== 1) throw sealMissingError();
     },
@@ -2329,13 +2409,18 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
       ),
     reopen: async (graph, descriptor, descriptorVersion) => {
       const ledger = await locatorLedger(descriptor, descriptorVersion);
-      if (!(await prepareLedger(ledger, "existing"))) {
-        throw sealedRowMissingError();
-      }
+      const row = await withExistingLedger(
+        ledger,
+        (transaction) =>
+          readAllocation(transaction, ledger, descriptor.allocationId),
+        (): never => {
+          throw sealedRowMissingError();
+        },
+      );
       const sealed = await resolveSealedAllocation(
         graph,
         ledger,
-        await readSealedRow(ledger, descriptor.allocationId),
+        sealedRowOf(row),
       );
       const { store } = await attachAllocation(graph, sealed);
       return {
@@ -2462,10 +2547,14 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
       }
       const ledger = await resolveLedger(ledgerSchema);
       // A schema without a ledger lists nothing, and keeps no ledger.
-      if (!(await prepareLedger(ledger, "existing"))) return [];
-      const found = await rows<AllocationRow>(
-        control,
-        sql`SELECT ${ALLOCATION_COLUMNS} FROM ${ledger.name} AS l WHERE state IN ('allocating', 'ephemeral') AND allocation_id > ${after} ORDER BY allocation_id LIMIT ${limit}`,
+      const found = await withExistingLedger(
+        ledger,
+        (transaction) =>
+          rows<AllocationRow>(
+            transaction,
+            sql`SELECT ${ALLOCATION_COLUMNS} FROM ${ledger.name} AS l WHERE state IN ('allocating', 'ephemeral') AND allocation_id > ${after} ORDER BY allocation_id LIMIT ${limit}`,
+          ),
+        (): readonly AllocationRow[] => [],
       );
       return found.map((row) => ({
         allocationId: row.allocation_id,
