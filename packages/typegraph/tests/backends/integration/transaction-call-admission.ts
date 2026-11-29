@@ -1170,8 +1170,8 @@ export function registerTransactionCallAdmissionTests(
         }
       });
       expect({
-        execute: selectorAnswers(observed.execute),
-        batchOnce: selectorAnswers(observed.batchOnce),
+        execute: selectorAnswers(observed["execute"]),
+        batchOnce: selectorAnswers(observed["batchOnce"]),
       }).toEqual({
         execute: { selectorRan: true, aUnitCouldOpen: false },
         batchOnce: { selectorRan: true, aUnitCouldOpen: false },
