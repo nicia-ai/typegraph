@@ -650,7 +650,8 @@ export function resolveSchemaCommitCapture(
  * session. Routing through the overlay would break
  * `lockIdentityEnablementNodes`, which needs `executeStatement` — a raw-SQL
  * surface the overlay refuses because it cannot observe what a raw statement
- * touched. The caller flushes the returned scope once its writes are done.
+ * touched. The caller flushes the returned scope once its writes are done,
+ * and releases it however they end.
  */
 async function bindSchemaCommitCapture<Engine extends TransactionBackend>(
   operation: Operation<Engine>,
@@ -724,86 +725,93 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
       ctx.graphId,
       options.capture,
     );
-    // Snapshotted before either cascade runs, and diffed against the
-    // rebuild's own result below: `rebuildIdentityClosureForContext` recomputes
-    // every class at once rather than handing back which ones it touched, so
-    // this is the only way to attribute a `kind-drop` / `schema-transition`
-    // note to what actually changed rather than fabricating a boundary on a
-    // commit that changed nothing.
-    const before = await snapshotIdentityClosureClasses(
-      target,
-      ctx.schema,
-      ctx.graphId,
-    );
-    if (options.enablement) {
-      await lockIdentityEnablementNodes(target, ctx.schema);
-      // Enablement must not ADOPT rows the rebuild below cannot see. A database
-      // that was identity-enabled before, disabled, and then evolved can hold
-      // assertions for kinds this schema never registers; they would stay
-      // current and invisible for exactly the reasons the drop cascade exists.
-      // On a true first enablement the ledger is empty and this is one scan.
-      await withRecordedIdentityMutationTarget(
-        operation,
+    // A step or flush that fails leaves the scope unflushed: its checkpoint
+    // is withdrawn here, since the native transaction's state can outlive
+    // this transaction (`native-transaction-state.ts`).
+    try {
+      // Snapshotted before either cascade runs, and diffed against the
+      // rebuild's own result below: `rebuildIdentityClosureForContext` recomputes
+      // every class at once rather than handing back which ones it touched, so
+      // this is the only way to attribute a `kind-drop` / `schema-transition`
+      // note to what actually changed rather than fabricating a boundary on a
+      // commit that changed nothing.
+      const before = await snapshotIdentityClosureClasses(
         target,
-        (rawTarget, touch) =>
-          purgeAssertionsWithUnregisteredKinds(
-            rawTarget,
-            ctx.schema,
-            ctx.graphId,
-            new Set(ctx.registry.nodeKinds.keys()),
-            touch,
-          ),
+        ctx.schema,
+        ctx.graphId,
       );
-    }
-    // A commit that DROPS node kinds cascades the assertion ledger exactly as
-    // Store.removeKinds() does. The rebuild below silently FILTERS rows
-    // touching unregistered kinds, so skipping this would leave a dropped
-    // kind's assertions current as orphans — invisible to the closure and to
-    // live-endpoint interchange reads, yet still visible to raw ledger reads
-    // and merge staging, where a later "no-op" merge would end them.
-    const droppedNodeKinds = options.droppedNodeKinds ?? [];
-    const removedAssertions: readonly IdentityAssertionStorageRow[] =
-      droppedNodeKinds.length > 0 ?
+      if (options.enablement) {
+        await lockIdentityEnablementNodes(target, ctx.schema);
+        // Enablement must not ADOPT rows the rebuild below cannot see. A database
+        // that was identity-enabled before, disabled, and then evolved can hold
+        // assertions for kinds this schema never registers; they would stay
+        // current and invisible for exactly the reasons the drop cascade exists.
+        // On a true first enablement the ledger is empty and this is one scan.
         await withRecordedIdentityMutationTarget(
           operation,
           target,
           (rawTarget, touch) =>
-            deleteAssertionsTouchingKinds(
+            purgeAssertionsWithUnregisteredKinds(
               rawTarget,
               ctx.schema,
               ctx.graphId,
-              droppedNodeKinds,
+              new Set(ctx.registry.nodeKinds.keys()),
               touch,
             ),
-        )
-      : [];
-    await rebuildIdentityClosureForContext(
-      { ...ctx, backend: target },
-      operation,
-    );
-    const transitions = await diffFullRebuildTransitions(
-      target,
-      ctx,
-      before,
-      true,
-    );
-    if (transitions.length > 0) {
-      await withRecordedIdentityMutationTarget(
+        );
+      }
+      // A commit that DROPS node kinds cascades the assertion ledger exactly as
+      // Store.removeKinds() does. The rebuild below silently FILTERS rows
+      // touching unregistered kinds, so skipping this would leave a dropped
+      // kind's assertions current as orphans — invisible to the closure and to
+      // live-endpoint interchange reads, yet still visible to raw ledger reads
+      // and merge staging, where a later "no-op" merge would end them.
+      const droppedNodeKinds = options.droppedNodeKinds ?? [];
+      const removedAssertions: readonly IdentityAssertionStorageRow[] =
+        droppedNodeKinds.length > 0 ?
+          await withRecordedIdentityMutationTarget(
+            operation,
+            target,
+            (rawTarget, touch) =>
+              deleteAssertionsTouchingKinds(
+                rawTarget,
+                ctx.schema,
+                ctx.graphId,
+                droppedNodeKinds,
+                touch,
+              ),
+          )
+        : [];
+      await rebuildIdentityClosureForContext(
+        { ...ctx, backend: target },
         operation,
-        target,
-        (_rawTarget, _touch, noteTransition) => {
-          noteClassTransitions(ctx.graphId, noteTransition, transitions, {
-            cause:
-              droppedNodeKinds.length > 0 ? "kind-drop" : "schema-transition",
-            assertions: removedAssertions,
-            validAt: nowIso(),
-          });
-          return Promise.resolve();
-        },
       );
-    }
-    if (captureScope !== undefined) {
-      await captureScope.flush();
+      const transitions = await diffFullRebuildTransitions(
+        target,
+        ctx,
+        before,
+        true,
+      );
+      if (transitions.length > 0) {
+        await withRecordedIdentityMutationTarget(
+          operation,
+          target,
+          (_rawTarget, _touch, noteTransition) => {
+            noteClassTransitions(ctx.graphId, noteTransition, transitions, {
+              cause:
+                droppedNodeKinds.length > 0 ? "kind-drop" : "schema-transition",
+              assertions: removedAssertions,
+              validAt: nowIso(),
+            });
+            return Promise.resolve();
+          },
+        );
+      }
+      if (captureScope !== undefined) {
+        await captureScope.flush();
+      }
+    } finally {
+      captureScope?.release();
     }
   };
 }
@@ -879,18 +887,25 @@ export function identityKindCascadePreflight(
       ctx.graphId,
       capture,
     );
-    await withRecordedIdentityMutationTarget(
-      operation,
-      target,
-      (rawTarget, touch) =>
-        deleteAssertionsTouchingKinds(
-          rawTarget,
-          ctx.schema,
-          ctx.graphId,
-          droppedNodeKinds,
-          touch,
-        ),
-    );
-    await captureScope?.flush();
+    // A cascade or flush that fails leaves the scope unflushed: its
+    // checkpoint is withdrawn here, since the native transaction's state can
+    // outlive this transaction (`native-transaction-state.ts`).
+    try {
+      await withRecordedIdentityMutationTarget(
+        operation,
+        target,
+        (rawTarget, touch) =>
+          deleteAssertionsTouchingKinds(
+            rawTarget,
+            ctx.schema,
+            ctx.graphId,
+            droppedNodeKinds,
+            touch,
+          ),
+      );
+      await captureScope?.flush();
+    } finally {
+      captureScope?.release();
+    }
   };
 }

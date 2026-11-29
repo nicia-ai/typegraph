@@ -2195,13 +2195,20 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       scope === undefined ? operation : (
         decorateOperation(operation, scope.backend)
       );
-    await removeIdentityKindsForContext(
-      this.#identityContext(entry.backend),
-      entry,
-      kinds,
-      options,
-    );
-    await scope?.flush();
+    // A cascade or flush that fails leaves the scope unflushed: its
+    // checkpoint is withdrawn here, since the native transaction's state can
+    // outlive this transaction (`native-transaction-state.ts`).
+    try {
+      await removeIdentityKindsForContext(
+        this.#identityContext(entry.backend),
+        entry,
+        kinds,
+        options,
+      );
+      await scope?.flush();
+    } finally {
+      scope?.release();
+    }
   }
 
   /**
