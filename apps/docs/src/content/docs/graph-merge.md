@@ -2850,9 +2850,11 @@ A failed attempt never proves that the caller key has no committed outcome from 
 
 `operateStore` runs only on a Store built by the same copy of TypeGraph. Called from another copy of
 the same release (its ES module and CommonJS builds loaded in one process), it returns
-`DurableOperationUnsupportedError` with `details.state: "store-from-another-copy"` before any
-statement, without invoking the callback: the Store would not run the pre-commit hook that writes the
-evidence, so it would commit the mutation without it.
+`StoreFromAnotherCopyError` (code `STORE_FROM_ANOTHER_COPY`, with `details.state` set to
+`"store-from-another-copy"`) as the result's error before any statement, without invoking the
+callback: the Store would not run the pre-commit hook that writes the evidence, so it would commit
+the mutation without it. Interchange is refused across two copies with the same error; see
+[Troubleshooting](/troubleshooting).
 
 When this attempt is known not to have committed, retry classification excludes
 PostgreSQL protocol violations (`08P01`), explicit
