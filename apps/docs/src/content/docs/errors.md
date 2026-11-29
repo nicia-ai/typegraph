@@ -1921,7 +1921,7 @@ had, or when the request cannot fit the statement:
 | `details.code` | Raised when |
 | --- | --- |
 | `SET_UPDATE_UNIT_UNAVAILABLE` | The call joins a transaction that cannot hold the savepoint the update runs behind. `details.state` names why: `"transaction-without-statement-execution"` (the transaction port exposes no `executeStatement`, or the backend's statement-execution verdict is unsupported), `"transaction-without-savepoints"` (a Cloudflare Durable Object storage transaction, whose engine rejects `SAVEPOINT`), or `"no-transaction"`. Nothing was sent. Run the update outside the transaction, where it opens its own transaction and needs no savepoint, or on a transaction whose port exposes statement execution. |
-| `SET_UPDATE_BIND_BUDGET_EXCEEDED` | The update's one statement binds more parameters than the `capabilities.maxBindParameters` of the transaction it runs on: the candidate query's parameters, the patch's, the `compareAndSet()` expectations' (an expectation of `null` or of absence binds none on SQLite) and the statement's own (`details.bindCount`, `details.bindBudget`). Checked on bundled backends only, since a custom transaction port compiles its own statement. The count is that of TypeGraph's statement and follows the selection's predicates and the patch, not the number of rows the update writes. Nothing was sent. |
+| `SET_UPDATE_BIND_BUDGET_EXCEEDED` | The update's one statement binds more parameters than the `capabilities.maxBindParameters` of the transaction it runs on: the candidate query's parameters, the patch's, the `compareAndSet()` expectations' (an expectation of `null` or of absence binds none on SQLite) and the statement's own (`details.bindCount`, `details.bindBudget`). Checked on every transaction a bundled adapter binds, a caller transaction handed to `withTransaction()` included; a custom transaction port compiles its own statement and is not checked. The count is that of TypeGraph's statement and follows the selection's predicates and the patch, not the number of rows the update writes. Nothing was sent. |
 
 #### Operational Identity guard codes
 
@@ -2536,7 +2536,8 @@ nothing, and its unit recovers. The units are node `updateWhere` and `compareAnd
 `bulkHardDelete`, `applyMergePlanInTransaction` (it raises a `MergeError` whose `cause` is the recovery
 failure) and the savepoints an import takes. On a revision-tracked Store without history, a write
 without a unit (a `create`, an `update`) on a transaction you handed to TypeGraph also dooms it when its
-revision-clock advance fails after the write landed; the `cause` is then the clock's failure. Once a
+revision-clock advance fails after the write landed and no TypeGraph unit composing it (an adopted
+merge apply) is open to roll it back; the `cause` is then the clock's failure. Once a
 transaction is doomed:
 
 - Every later TypeGraph call on it, read or write, through any transaction context or adoption of the
@@ -2555,8 +2556,11 @@ transaction is doomed:
 
 Sessions of one native transaction share this state where TypeGraph can prove they run on the same
 transaction (see [Limitations](/limitations#overlapping-calls-inside-one-transaction)); elsewhere the
-doom is seen only through the contexts proven to share the unit's transaction. Rolling back is the
-owner's job either way.
+doom is seen only through the contexts proven to share the unit's transaction. A transaction you begin
+yourself on a better-sqlite3 connection is identified by the connection, which outlives it: every
+context adopted before the doom is refused, but a context adopted after it gets state of its own, so
+the next transaction on the connection is not refused for this one's failure, and neither is a new
+adoption inside the doomed transaction. Rolling back is the owner's job either way.
 
 ```typescript
 try {

@@ -625,8 +625,45 @@ export function isFirstPartyFactory(target: object): boolean {
 }
 
 /**
- * Carries the first-party mark from a source object onto one derived from
- * it, so a factory backend projected or decorated for a transaction still
+ * Transaction backends a bundled adapter bound, whatever its first-party
+ * standing: an adoption of a caller's transaction is bound by the adapter,
+ * so its members run the statements TypeGraph's builders compile, even
+ * though the transaction's lifetime is not one TypeGraph audited (which is
+ * what the first-party mark certifies). Module-private for the same reason
+ * as {@link FIRST_PARTY_FACTORY_BACKENDS}, and carried by the same
+ * derivations.
+ */
+const BUNDLED_TRANSACTION_BINDINGS = new WeakSet<object>();
+
+/**
+ * The bundled adapters call this on every transaction backend they bind,
+ * an adopted caller transaction included, before it escapes the binder.
+ *
+ * @internal
+ */
+export function markBundledTransactionBinding<T extends object>(target: T): T {
+  BUNDLED_TRANSACTION_BINDINGS.add(target);
+  return target;
+}
+
+/**
+ * Whether `target`'s statements are compiled by TypeGraph's own builders: a
+ * first-party factory backend, or a transaction backend a bundled adapter
+ * bound ({@link markBundledTransactionBinding}). The one predicate a count
+ * of TypeGraph's own statement against the target's budget is held on.
+ *
+ * @internal
+ */
+export function compilesTypeGraphStatements(target: object): boolean {
+  return (
+    FIRST_PARTY_FACTORY_BACKENDS.has(target) ||
+    BUNDLED_TRANSACTION_BINDINGS.has(target)
+  );
+}
+
+/**
+ * Carries the first-party mark (and the bundled-binding mark) from a source
+ * object onto one derived from it, so a factory backend projected or decorated for a transaction still
  * resolves the SAME plan its source would — a lost mark would otherwise
  * answer "dialect-derived" at one call site and "unfenced" at another for
  * the same underlying backend.
@@ -642,6 +679,9 @@ export function carryFirstPartyFactoryMark(
 ): void {
   if (FIRST_PARTY_FACTORY_BACKENDS.has(base)) {
     FIRST_PARTY_FACTORY_BACKENDS.add(derived);
+  }
+  if (BUNDLED_TRANSACTION_BINDINGS.has(base)) {
+    BUNDLED_TRANSACTION_BINDINGS.add(derived);
   }
 }
 

@@ -47,6 +47,12 @@ import {
   type UniqueRow,
 } from "../../../src/backend/types";
 import { computeUniqueKey } from "../../../src/constraints";
+import { branch } from "../../../src/graph-merge/branch";
+import {
+  applyMergePlanInTransaction,
+  planMerge,
+} from "../../../src/graph-merge/merge";
+import { asBranchId } from "../../../src/graph-merge/types";
 import { buildKindRegistry } from "../../../src/registry";
 import { uniquenessClaimAxis } from "../../../src/store/claims/axis";
 import {
@@ -55,6 +61,7 @@ import {
 } from "../../../src/store/operation-scope";
 import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
 import { requireDefined } from "../../../src/utils/presence";
+import { unwrap } from "../../../src/utils/result";
 import { createGate } from "../../concurrency-utils";
 import { expectObservation } from "../../helpers/known-defect";
 import {
@@ -931,6 +938,64 @@ export function registerSetUpdateUnitIntegrationTests(
       });
     });
 
+    // A transaction the caller opened and handed to TypeGraph is bound by the
+    // bundled adapter too, so the update compiles TypeGraph's statement there
+    // and is held to that transaction's budget.
+    it.for(SET_UPDATE_VERBS)(
+      "%s on an adopted transaction refuses a statement over its bound-parameter budget before any statement",
+      async (verb) => {
+        const root = context.getBackend();
+        const budgetedRoot = deriveBackend(root, {
+          adoptTransaction: (native: unknown) => {
+            const target = root.adoptTransaction(native);
+            return deriveBackend(target, {
+              capabilities: { ...target.capabilities, maxBindParameters: 1 },
+            });
+          },
+        });
+        const [store] = await createAdapterStoreWithSchema(
+          unitGraph,
+          budgetedRoot,
+        );
+        const moved = await store.nodes.UnitAccount.create(
+          { email: "old@unit.example", plan: "free", bio: "giraffe" },
+          { id: "moved" },
+        );
+
+        const outcome = await root.transactionWithNative(
+          async (_target, native) =>
+            settle(
+              moveAccount(
+                store.withTransaction(native).nodes.UnitAccount,
+                verb,
+                moved.id,
+                "old@unit.example",
+                { email: "new@unit.example" },
+              ),
+            ),
+        );
+
+        expect({
+          refusal: refusalCode(outcome),
+          state: await observeState(
+            store,
+            ["old@unit.example", "new@unit.example"],
+            [],
+          ),
+        }).toEqual({
+          refusal: "ConfigurationError:SET_UPDATE_BIND_BUDGET_EXCEEDED",
+          state: {
+            rows: [[moved.id, "old@unit.example", "free", 1]],
+            claims: {
+              "old@unit.example": moved.id,
+              "new@unit.example": undefined,
+            },
+            hits: {},
+          },
+        });
+      },
+    );
+
     // A BEFORE UPDATE trigger that rewrites the unique value: the statement
     // returns what it stored, so the claims describe the stored value. SQLite
     // triggers cannot assign NEW, so this is PostgreSQL's case.
@@ -1344,6 +1409,77 @@ export function registerSetUpdateUnitIntegrationTests(
     );
   });
 
+  // An adopted merge apply runs its child writes inside its own unit. A child
+  // write's failed clock advance propagates to that unit, whose rollback
+  // takes the write back, so the transaction is not doomed: the owner's
+  // later calls run, and its commit keeps nothing of the merge.
+  it("an adopted merge apply whose child write's clock advance fails rolls back whole and leaves the transaction usable", async () => {
+    const root = context.getBackend();
+    const failingClock = deriveBackend(root, {
+      adoptTransaction: (native: unknown) => {
+        const target = root.adoptTransaction(native);
+        const executeStatement = requireDefined(target.executeStatement);
+        return deriveBackend(target, {
+          executeStatement: (statement) =>
+            JSON.stringify(statement).includes("revision = excluded.revision") ?
+              Promise.reject(new Error("clock refused"))
+            : executeStatement(statement),
+        });
+      },
+    });
+    const [store] = await createAdapterStoreWithSchema(
+      clockGraph,
+      failingClock,
+      { revisionTracking: true },
+    );
+    const account = await store.nodes.UnitAccount.create(
+      { email: "first@unit.example", plan: "free", bio: "giraffe" },
+      { id: "account" },
+    );
+    const source = unwrap(
+      await branch(store, () => context.createIsolatedBackend(), {
+        id: asBranchId("clock-merge"),
+      }),
+    );
+    await source.store.nodes.UnitAccount.create(
+      { email: "merged@unit.example", plan: "free", bio: "heron" },
+      { id: "merged" },
+    );
+    const artifact = unwrap(await planMerge(store, [source]));
+    const before = await store.revisionNow();
+
+    const observed = await root.transactionWithNative(async (_target, native) =>
+      store.withRecordedTransaction(native, async (tx) => {
+        const merge = await settle(
+          applyMergePlanInTransaction(store, tx, artifact),
+        );
+        const later = await settle(tx.nodes.UnitAccount.getById(account.id));
+        return {
+          merge: refusalCode(merge),
+          cause: refusalCode(merge instanceof Error ? merge.cause : undefined),
+          later: refusalCode(later),
+        };
+      }),
+    );
+
+    const rows = await store.nodes.UnitAccount.find();
+    expect({
+      observed: observed.result,
+      receiptTotal: observed.receipt.writes.total,
+      revisionAdvanced: (await store.revisionNow()) !== before,
+      rows: rows.map((row) => row.id),
+    }).toEqual({
+      observed: {
+        merge: "MergeError:GRAPH_MERGE_ERROR",
+        cause: "Error:clock refused",
+        later: "resolved",
+      },
+      receiptTotal: 0,
+      revisionAdvanced: false,
+      rows: [account.id],
+    });
+  });
+
   // The refusals the frame's target decides — a claim member the target
   // lacks, a statement over the target's bind budget — come before the frame
   // takes any fence, so a refused update sends nothing to the transaction.
@@ -1702,6 +1838,129 @@ export function registerSetUpdateUnitIntegrationTests(
           hits: {},
         },
       });
+    });
+
+    // A transaction the caller begins on better-sqlite3 is identified by its
+    // connection, which outlives it: the doom belongs to that transaction,
+    // and the next transaction on the connection adopts and writes normally.
+    it("a doomed caller-begun transaction does not doom the next transaction on the same connection", async (testContext) => {
+      if (context.driver !== "better-sqlite3") testContext.skip();
+      const root = context.getBackend();
+      const failingRoot = deriveBackend(root, {
+        adoptTransaction: (native: unknown) =>
+          refuseSavepointRollback(root.adoptTransaction(native)),
+      });
+      const [store] = await createAdapterStoreWithSchema(
+        unitGraph,
+        failingRoot,
+      );
+      const moved = await store.nodes.UnitAccount.create(
+        { email: "old@unit.example", plan: "free", bio: "giraffe" },
+        { id: "moved" },
+      );
+      await store.nodes.UnitAccount.create(
+        { email: "taken@unit.example", plan: "free", bio: "otter" },
+        { id: "holder" },
+      );
+
+      const doomed = await inCallerTransaction(
+        context,
+        root,
+        true,
+        async (native) => {
+          const adopted = store.withTransaction(native).nodes.UnitAccount;
+          const failure = await settle(
+            adopted.updateWhere({
+              patch: { email: "taken@unit.example" },
+              where: (candidate) => candidate.id.eq(moved.id),
+            }),
+          );
+          const later = await settle(adopted.getById(moved.id));
+          // The owner rolls back, as the docs instruct.
+          throw Object.assign(new Error("owner rolls back"), {
+            observed: {
+              failure: refusalCode(failure),
+              later: refusalCode(later),
+            },
+          });
+        },
+      ).catch((error: unknown) =>
+        error instanceof Error && "observed" in error ? error.observed : error,
+      );
+      const next = await inCallerTransaction(context, root, true, (native) =>
+        settle(
+          store
+            .withTransaction(native)
+            .nodes.UnitAccount.create(
+              { email: "next@unit.example", plan: "free", bio: "heron" },
+              { id: "next" },
+            ),
+        ).then((outcome) => refusalCode(outcome)),
+      );
+      const rows = await store.nodes.UnitAccount.find();
+
+      expect({
+        doomed,
+        next,
+        rows: rows.map((row) => row.id).toSorted(),
+      }).toEqual({
+        doomed: {
+          failure:
+            "SavepointRecoveryFailure:A TypeGraph savepoint could not be restored after its scope failed.",
+          later: "TransactionDoomedError:TRANSACTION_DOOMED",
+        },
+        next: "resolved",
+        rows: ["holder", "moved", "next"],
+      });
+    });
+
+    it("refuses tx.measure() on a doomed transaction before its callback runs", async () => {
+      const store = await context.createStore(unitGraph);
+      const moved = await store.nodes.UnitAccount.create(
+        { email: "old@unit.example", plan: "free", bio: "giraffe" },
+        { id: "moved" },
+      );
+      await store.nodes.UnitAccount.create(
+        { email: "taken@unit.example", plan: "free", bio: "otter" },
+        { id: "holder" },
+      );
+      const failing = createStore(
+        unitGraph,
+        decorateTransactions(store.backend, (target) =>
+          refuseSavepointRollback(target),
+        ),
+      );
+      let callback = "not run";
+      let measured: unknown;
+      let unitFailure: unknown;
+      await settle(
+        failing.transactionWithReceipt(async (tx) => {
+          unitFailure = await settle(
+            tx.nodes.UnitAccount.updateWhere({
+              patch: { email: "taken@unit.example" },
+              where: (candidate) => candidate.id.eq(moved.id),
+            }),
+          );
+          measured = await settle(
+            tx.measure(() => {
+              callback = "ran";
+              return Promise.resolve();
+            }),
+          );
+        }),
+      );
+
+      expect({
+        measured:
+          (
+            measured instanceof TypeGraphError &&
+            measured.code === "TRANSACTION_DOOMED" &&
+            measured.cause === unitFailure
+          ) ?
+            "doomed"
+          : refusalCode(measured),
+        callback,
+      }).toEqual({ measured: "doomed", callback: "not run" });
     });
 
     it("rolls back a transaction a call opened for itself when its work catches the failure and returns", async () => {

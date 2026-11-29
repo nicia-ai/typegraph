@@ -1509,11 +1509,14 @@ function runInWriteTransactionAttempt<T>(
 
 /**
  * Runs a frame's revision-clock advance after its body's writes have landed
- * outside any rollback unit ({@link FrameRevisionAdvance}). A frame that
- * opened its own transaction rolls it back on the failure. Inside an existing
- * transaction nothing can take the landed writes back, so the failure dooms
- * the native transaction before it propagates: no later call may run on it,
- * and the owner must roll it back.
+ * outside any rollback unit of its own ({@link FrameRevisionAdvance}). A
+ * frame that opened its own transaction rolls it back on the failure. Inside
+ * an existing transaction, a TypeGraph unit still open on the native
+ * transaction (an adopted merge apply composing this write) rolls the landed
+ * writes back as the failure propagates through it, so nothing is doomed
+ * then. Otherwise nothing can take them back, so the failure dooms the native
+ * transaction before it propagates: no later call may run on it, and the
+ * owner must roll it back.
  */
 async function advanceAfterLandedWrites(
   frame: OperationEntry,
@@ -1524,7 +1527,7 @@ async function advanceAfterLandedWrites(
     await revisionAdvance();
   } catch (error) {
     const native = operationEntrySession(frame)?.native;
-    if (transactionMode === "existing" && native !== undefined) {
+    if (transactionMode === "existing" && native?.calls.unitDepth === 0) {
       doomNativeTransaction(native, error);
     }
     throw error;

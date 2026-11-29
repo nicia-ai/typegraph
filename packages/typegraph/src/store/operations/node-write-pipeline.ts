@@ -23,7 +23,7 @@ import {
   type BundleVerdictOf,
   type ClaimsVerdictThunk,
 } from "../../backend/capabilities/resolve";
-import { isFirstPartyFactory } from "../../backend/capabilities/write-fence";
+import { compilesTypeGraphStatements } from "../../backend/capabilities/write-fence";
 import { nodeSetUpdateBindParameterCount } from "../../backend/node-set-update-bindings";
 import {
   type EdgeRow,
@@ -1255,8 +1255,9 @@ export function refuseNodeSetUpdateTarget(
   }
   const bindBudget = backend.capabilities.maxBindParameters;
   // The count describes TypeGraph's own statement, so it is held only on a
-  // bundled backend's target; a custom port compiles a statement of its own.
-  if (bindBudget === undefined || !isFirstPartyFactory(backend)) {
+  // target a bundled adapter bound, an adopted caller transaction included; a
+  // custom port compiles a statement of its own.
+  if (bindBudget === undefined || !compilesTypeGraphStatements(backend)) {
     return executeStatement;
   }
   const bindCount = nodeSetUpdateBindParameterCount(backend.dialect, {

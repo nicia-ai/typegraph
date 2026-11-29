@@ -138,6 +138,7 @@ import {
 } from "../capabilities/retried-unit";
 import { markSchemaFencedInsertEligibleUnderFence } from "../capabilities/schema-fenced-insert";
 import {
+  markBundledTransactionBinding,
   markFirstPartyFactory,
   registerFirstPartyProfile,
   requireWriteFence,
@@ -4639,6 +4640,7 @@ function createTransactionBackend(
     lineage: options.lineage,
     recordedTime: options.recordedTime,
   });
+  markBundledTransactionBinding(txOperationBackend);
   const backend =
     options.isFirstParty ?
       markFirstPartyFactory(txOperationBackend)

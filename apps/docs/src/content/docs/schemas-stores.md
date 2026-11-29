@@ -1161,9 +1161,10 @@ invalid patch, a backend member the transaction lacks, a statement over the
 bound-parameter budget the transaction advertises) are raised before the
 update's first statement inside a transaction. Called on the store, the update
 refuses them right after it opens its own transaction (on SQLite that
-`BEGIN IMMEDIATE` takes the writer lock) and before its first fence. On a
-bundled backend the budget is held against the parameters TypeGraph's
-statement binds: the selection's, the
+`BEGIN IMMEDIATE` takes the writer lock) and before its first fence. On every
+transaction a bundled adapter binds, a transaction you hand to
+`withTransaction()` included, the budget is held against the parameters
+TypeGraph's statement binds: the selection's, the
 patch's, the `compareAndSet()` expectations' (an expectation of `null` or of
 absence binds none on SQLite) and the statement's own three. On a
 revision-tracked store, the revision clock advance a write makes on a
@@ -2531,8 +2532,9 @@ revision clock itself. A write that runs as a unit (`updateWhere`, `compareAndSe
 `bulkHardDelete`) advances it as the unit's last step, so a failed advance rolls back with the write and
 a caller that catches the failure and commits keeps none of it. A write without a unit (a `create`, an
 `update`) has already landed when its advance runs, so a failed advance dooms the native transaction the
-same way: the write rejects with the clock's failure, every later call raises `TransactionDoomedError`,
-and you must roll the transaction back.
+same way, unless it runs inside a unit that rolls it back (an adopted merge apply's own writes): the
+write rejects with the clock's failure, every later call raises `TransactionDoomedError`, and you must
+roll the transaction back.
 
 #### Return values
 

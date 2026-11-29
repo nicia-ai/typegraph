@@ -97,6 +97,7 @@ import { downgradeAtomicBatch } from "../capabilities/execution";
 import { resolveNodeRowLockPlan } from "../capabilities/node-row-lock-plan";
 import { markSchemaFencedInsertEligibleUnderFence } from "../capabilities/schema-fenced-insert";
 import {
+  markBundledTransactionBinding,
   markFirstPartyFactory,
   registerFirstPartyProfile,
   requireWriteFence,
@@ -2755,6 +2756,7 @@ function createTransactionBackend(
     recordedTime: options.recordedTime,
   });
   recordSqliteNativeTransaction(txBackend, options);
+  markBundledTransactionBinding(txBackend);
   return options.isFirstParty ? markFirstPartyFactory(txBackend) : txBackend;
 }
 

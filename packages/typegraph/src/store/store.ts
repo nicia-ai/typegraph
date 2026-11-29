@@ -5497,6 +5497,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const measure: ScopedMeasure<
       MeasurableAdapterTransactionContext<G, TNativeTransaction>
     > = async (fn) => {
+      // A call on the transaction like any other: refused once it is doomed,
+      // before the callback runs.
+      assertNativeTransactionLive(session.native);
       const scopeRecorder = createTransactionReceiptRecorder();
       const chain = [...recorders, scopeRecorder];
       const surface = buildSurface(chain);

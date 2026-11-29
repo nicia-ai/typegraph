@@ -425,16 +425,22 @@ export function registerDoomedTransactionIntegrationTests(
       await withFixture(context, async ({ root, doom, observe }) => {
         const [store] = await createAdapterStoreWithSchema(doomGraph, root);
         let unit: string | undefined;
+        let laterOnFirst: string | undefined;
         await root
           .transactionWithNative(async (_target, native) => {
+            const first = store.withTransaction(native);
             const failure = await doom(
-              enterTransactionOperation(store.withTransaction(native)),
+              enterTransactionOperation(first),
               enterTransactionOperation(store.withTransaction(native)),
             );
             unit =
               failure instanceof SavepointRecoveryFailure ?
                 "SavepointRecoveryFailure"
               : String(failure);
+            // The doom raised through the second adoption reaches the first.
+            laterOnFirst = await refusalOf(failure, () =>
+              first.nodes.DoomNote.count(),
+            );
             // The owner rolls back on a failure, as the docs instruct, and
             // commits otherwise.
             if (failure !== "recovered") throw new CallerRollback("roll back");
@@ -442,8 +448,9 @@ export function registerDoomedTransactionIntegrationTests(
           .catch((error: unknown) => {
             if (!(error instanceof CallerRollback)) throw error;
           });
-        expect({ unit, ...(await observe()) }).toEqual({
+        expect({ unit, laterOnFirst, ...(await observe()) }).toEqual({
           unit: "SavepointRecoveryFailure",
+          laterOnFirst: REFUSED,
           live: [],
           recorded: 0,
         });
