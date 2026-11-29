@@ -2446,6 +2446,10 @@ async function applyNodeRows<G extends GraphDef>(
       // Parsed from a data-keyed copy: on an ordinary object an absent
       // field named after an `Object.prototype` member (`toString`) would
       // read as the inherited function.
+      // Parsed from an independent copy: the planned props already hold the
+      // revived `Date`s the row write parses, so an `.overwrite()` that
+      // advances its `Date` in place would otherwise shift it here and again
+      // in that write, and the claim would reserve a date no row holds.
       const schema = nodeSchemaFor(target, kind);
       const revived = revivedPlannedProps(schema, props);
       afterImages.set(
@@ -2453,7 +2457,10 @@ async function applyNodeRows<G extends GraphDef>(
         schema === undefined ? revived : (
           validateStoredNodeProps(
             schema,
-            Object.assign(createDataKeyedBag<unknown>(), revived),
+            Object.assign(
+              createDataKeyedBag<unknown>(),
+              structuredClone(revived),
+            ),
             { kind, operation: "update", id: item.id },
           )
         ),
