@@ -516,7 +516,7 @@ describe("T15 — J1 a lock-only decision never takes a memo from another transa
 });
 
 describe("T15 — J1 a lock-only decision under another transaction's advanced fence, through a shared command port", () => {
-  it("hands that held lock back today, at no statement (lock-only-decision-shared-port-shortcut)", async () => {
+  it("refuses that held lock, before any statement on either transaction", async () => {
     const first = await createLoggedPostgresBackend();
     const second = await createLoggedPostgresBackend();
     try {
@@ -554,6 +554,54 @@ describe("T15 — J1 a lock-only decision under another transaction's advanced f
             (error: unknown) =>
               error instanceof CompilerInvariantError ? "refused" : "other",
           );
+          // The shared port's coordination is no evidence that the lock was
+          // earned here: the memo it carries is the first transaction's, so
+          // the second is refused rather than reading under that fence.
+          expect({
+            outcome,
+            statements: first.statements.length + second.statements.length,
+          }).toEqual({ outcome: "refused", statements: 0 });
+        });
+      });
+    } finally {
+      await first.close();
+      await second.close();
+    }
+  });
+});
+
+describe("T15 — J1 a lock-only decision under another transaction's advanced fence taken with no memo, through a shared command port", () => {
+  it("hands that held lock back today, at no statement (lock-only-decision-memo-less-shared-port-shortcut)", async () => {
+    const first = await createLoggedPostgresBackend();
+    const second = await createLoggedPostgresBackend();
+    try {
+      await first.backend.transaction(async (firstTarget) => {
+        // An advanced fence taken with no memo: a lock that names no session.
+        const firstLock = await lockRecordedGraphDecision(
+          firstTarget,
+          "graph-a",
+        );
+        await second.backend.transaction(async (secondTarget) => {
+          // As in the case above, a distinct handle exposing the first
+          // transaction's command-port object.
+          const sharedPortTarget = new Proxy(secondTarget, {
+            get: (handle, member): unknown =>
+              member === "commands" ?
+                firstTarget.commands
+              : (Reflect.get(handle, member, handle) as unknown),
+          });
+          first.reset();
+          second.reset();
+          const outcome = await lockRecordedGraphDecision(
+            sharedPortTarget,
+            "graph-a",
+            firstLock,
+          ).then(
+            (lock) =>
+              lock === firstLock ? "held lock handed back" : "fenced anew",
+            (error: unknown) =>
+              error instanceof CompilerInvariantError ? "refused" : "other",
+          );
           expectObservation({
             lane: { dialect: sharedPortTarget.dialect },
             observed: {
@@ -563,7 +611,7 @@ describe("T15 — J1 a lock-only decision under another transaction's advanced f
             correct: { outcome: "refused", statements: 0 },
             defects: [
               {
-                label: "lock-only-decision-shared-port-shortcut",
+                label: "lock-only-decision-memo-less-shared-port-shortcut",
                 on: {},
                 today: { outcome: "held lock handed back", statements: 0 },
               },

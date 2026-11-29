@@ -46,7 +46,7 @@ export type NativeTransactionState = Readonly<{
    * it. Written only by {@link doomNativeTransaction}; read by
    * {@link assertNativeTransactionLive}. `failure` is what doomed the
    * transaction, once something has: a TypeGraph-owned savepoint unit whose
-   * rollback left state it could not restore. The type is inline, not named:
+   * rollback failed, in its SQL or in restoring TypeGraph's own state. The type is inline, not named:
    * the state is reached through the runtime port's `TransactionSession`, so
    * a named type would be one more forgotten export on every entrypoint that
    * renders the port.

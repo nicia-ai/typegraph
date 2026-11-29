@@ -938,7 +938,8 @@ export function decorateOperation<Engine extends TransactionBackend>(
  * control statements go through the session's undecorated holding. Otherwise
  * its handle joins as a binding of its own ({@link enterTargetOperation}),
  * exactly as a bare transaction handed across the port did. Read off the
- * value handed in; nothing is looked up.
+ * value handed in; nothing is looked up. Either way a doomed native
+ * transaction refuses the entry before the member issues any statement.
  *
  * Only a copy of the same port version reaches this: a copy whose members
  * took the caller's transaction itself reads another port symbol and is
@@ -948,6 +949,11 @@ export function portOperationEntry(entry: OperationEntry): OperationEntry {
   if (isRootBackend(entry) || isOwnOperation(entry)) return entry;
   const session = surfaceSession(entry.control);
   if (session === undefined) return enterTargetOperation(entry.backend);
+  // The entry joins `session`, and is handed its undecorated holding: a
+  // doomed native transaction admits it no more than a call this copy
+  // entered (`enterOperation`), refused before the member issues any
+  // statement.
+  assertNativeTransactionLive(session.native);
   // This module is the mint: an operation of a session is built here and
   // nowhere else. A foreign operation is a root call of its own.
   const operation = {

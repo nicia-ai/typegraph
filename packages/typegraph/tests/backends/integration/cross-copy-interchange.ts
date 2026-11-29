@@ -30,7 +30,10 @@ import {
   defineGraph,
   defineNode,
 } from "../../../src";
-import { projectGraphBackend } from "../../../src/backend/derive-backend";
+import {
+  deriveBackend,
+  projectGraphBackend,
+} from "../../../src/backend/derive-backend";
 import { ConfigurationError, TypeGraphError } from "../../../src/errors";
 import type * as InterchangeModule from "../../../src/interchange";
 import {
@@ -40,6 +43,7 @@ import {
   type GraphInterchangeChunk,
   type ImportOptions,
 } from "../../../src/interchange";
+import { createGate } from "../../concurrency-utils";
 import { expectObservation } from "../../helpers/known-defect";
 import type { IntegrationTestContext } from "./test-context";
 
@@ -125,7 +129,10 @@ function refusalCode(error: unknown): string {
   return String(error);
 }
 
-/** How long the serialized-wait pin lets the import wait before it counts as waiting. */
+/**
+ * How long the serialized-wait pin lets the import wait, from the moment its
+ * chunk transaction asks for the connection, before it counts as waiting.
+ */
 const WAIT_BOUND_MS = 1500;
 
 const PENDING = Symbol("pending");
@@ -232,18 +239,46 @@ export function registerCrossCopyInterchangeIntegrationTests(
           streamSourceGraph,
           serialized.backend,
         );
+        // The import's chunk transaction is the checkout that waits; the wait
+        // bound starts once it is asked for, so slow startup (loading the
+        // other copy, the export's first read) cannot count as waiting.
+        const checkout = createGate();
+        const checkoutState = { attempted: false };
+        let armed = false;
+        const targetBackend = projectGraphBackend(serialized.backend);
         const [target] = await createStoreWithSchema(
           streamTargetGraph,
-          projectGraphBackend(serialized.backend),
+          deriveBackend(targetBackend, {
+            transaction: (fn, options) => {
+              if (armed) {
+                checkoutState.attempted = true;
+                checkout.open();
+              }
+              return targetBackend.transaction(fn, options);
+            },
+          }),
         );
         await source.nodes.CcTask.create({ title: "a" });
         const exported = exportGraphStream(source)[Symbol.asyncIterator]();
+        armed = true;
         const imported = other.importGraphStream(
           target,
           { [Symbol.asyncIterator]: () => exported },
           OPTIONS,
         );
+        // Either the chunk transaction asks for the connection, or the import
+        // settles without one.
+        await Promise.race([
+          checkout.opened,
+          imported.then(
+            () => "settled",
+            () => "settled",
+          ),
+        ]);
         const first = await settledWithin(imported, WAIT_BOUND_MS);
+        if (first === PENDING && !checkoutState.attempted) {
+          throw new Error("The import waited before asking for a connection.");
+        }
         const observed =
           first === PENDING ?
             { import: `pending after ${String(WAIT_BOUND_MS)}ms` }
