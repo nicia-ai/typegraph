@@ -160,7 +160,9 @@ export type OverlaidSessionMint<K extends RowWorkKind = RowWorkKind> = (
  * Row work: the only place a plan-driven write may read or write rows.
  * `frame` is the entry the frame runs under; a whole managed write row work
  * composes is handed it (through `nestedManagedWriteTarget`), so that write
- * joins this frame's transaction session.
+ * joins this frame's transaction session. `revisionAdvance` is the frame's
+ * revision-clock advance, for row work that runs its writes as one rollback
+ * unit to take inside that unit ({@link FrameRevisionAdvance}).
  */
 export type WriteRowWork<K extends RowWorkKind, T> = (
   session: WriteSessionFor<K>,
@@ -169,6 +171,7 @@ export type WriteRowWork<K extends RowWorkKind, T> = (
   lock: GraphWriteLock,
   transactionMode: WriteTransactionMode,
   frame: OperationEntry,
+  revisionAdvance: FrameRevisionAdvance | undefined,
 ) => Promise<T>;
 
 /**
@@ -226,6 +229,7 @@ function planFrame<K extends RowWorkKind, T>(
       lock,
       transactionMode,
       frame,
+      revisionAdvance,
     );
   };
 }

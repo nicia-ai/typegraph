@@ -8070,6 +8070,7 @@ async function hardDeleteNodeBatch<G extends GraphDef>(
       lock,
       transactionMode,
       frame,
+      revisionAdvance,
     ): Promise<NodeDeleteBatchOutcome> => {
       // One delete-lock statement for the whole batch, in id order, before
       // any connected-edge read — as the soft batch takes it.
@@ -8103,6 +8104,7 @@ async function hardDeleteNodeBatch<G extends GraphDef>(
             kind,
             planned,
           ),
+        { advance: revisionAdvance, didWrite: () => planned.length > 0 },
       );
       return { affectedCount: planned.length, cascadedParts };
     },

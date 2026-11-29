@@ -2534,7 +2534,10 @@ that flushed inside the savepoint over writes it captured before the savepoint o
 would survive without their history. A scope that had captured nothing when the savepoint opened loses
 nothing, and its unit recovers. The units are node `updateWhere` and `compareAndSet`, node and edge
 `bulkHardDelete`, `applyMergePlanInTransaction` (it raises a `MergeError` whose `cause` is the recovery
-failure) and the savepoints an import takes. Once a transaction is doomed:
+failure) and the savepoints an import takes. On a revision-tracked Store without history, a write
+without a unit (a `create`, an `update`) on a transaction you handed to TypeGraph also dooms it when its
+revision-clock advance fails after the write landed; the `cause` is then the clock's failure. Once a
+transaction is doomed:
 
 - Every later TypeGraph call on it, read or write, through any transaction context or adoption of the
   same native transaction, is refused with this error before it issues any statement. A call that

@@ -97,7 +97,10 @@ import {
 } from "../../utils/sql-errors";
 import { CONSTRAINT_FENCE_DECIDES_UNDER_LOCK_ONLY } from "../claims/backing";
 import { type ConstraintFenceReason } from "../constraints";
-import { assertNativeTransactionLive } from "../native-transaction-state";
+import {
+  assertNativeTransactionLive,
+  doomNativeTransaction,
+} from "../native-transaction-state";
 import {
   enterOperation,
   openRootTransaction,
@@ -705,6 +708,12 @@ const FRAME_WRITES_SAVEPOINT = "typegraph_frame_writes";
  * statement execution at construction. A frame with no transaction
  * (`"none"`) applies statement by statement.
  *
+ * `revision` is the frame's own revision-clock advance
+ * ({@link FrameRevisionAdvance}), with whether the writes wrote: inside a
+ * savepoint the unit takes the advance as its last step when they did, so a
+ * failed advance rolls back with the writes it would have stamped. Elsewhere
+ * the frame advances after its body, as for any write.
+ *
  * Call it AFTER every refusal the frame can reach: reads and judgments belong
  * before it, so a refusal costs no savepoint, and the locks the frame took
  * predate the savepoint and survive its rollback.
@@ -715,6 +724,10 @@ export async function runFrameWritesAsUnit<T>(
   target: Readonly<Pick<OperationBackend, "executeStatement">>,
   transactionMode: WriteTransactionMode,
   writes: () => Promise<T>,
+  revision: Readonly<{
+    advance: FrameRevisionAdvance | undefined;
+    didWrite: (result: T) => boolean;
+  }>,
 ): Promise<T> {
   if (transactionMode !== "existing") return writes();
   const statementExecution = ctx.statementExecution;
@@ -724,7 +737,13 @@ export async function runFrameWritesAsUnit<T>(
     target,
     statementExecution,
     FRAME_WRITES_SAVEPOINT,
-    async () => ({ action: "release", value: await writes() }),
+    async () => {
+      const value = await writes();
+      if (revision.advance !== undefined && revision.didWrite(value)) {
+        await revision.advance();
+      }
+      return { action: "release", value };
+    },
   );
 }
 
@@ -1134,9 +1153,19 @@ export type WriteFrame<T> = (
  * session, which advances once at its commit instead). The frame runs it
  * after its body returns, outside any savepoint the body took, so a failure
  * there is not covered by the body's rollback unit. A body that runs its
- * writes as one rollback unit calls it as the last step inside that unit
+ * writes as one rollback unit ({@link runWritesAsRollbackUnit},
+ * {@link runFrameWritesAsUnit}) calls it as the last step inside that unit
  * instead, when it wrote: the frame then advances nothing after it, and a
  * failed advance rolls back with the writes it would have stamped.
+ *
+ * A body with no unit (a plain create or update) has nothing to contain the
+ * advance. Its writes have landed when the frame advances after it, so inside
+ * a transaction the caller owns a failed advance dooms the native transaction
+ * (`doomNativeTransaction`): the write rejects with the clock's failure, every
+ * later call on the transaction is refused with `TransactionDoomedError`, and
+ * the owner must roll it back. Opening a unit for every such write would
+ * refuse calls the caller runs concurrently on its transaction
+ * (`TransactionCallRefusedError`), which a plain write never has.
  */
 export type FrameRevisionAdvance = () => Promise<void>;
 
@@ -1470,12 +1499,36 @@ function runInWriteTransactionAttempt<T>(
         !advanced.inBody &&
         (options?.didWrite?.(result) ?? true)
       ) {
-        await revisionAdvance();
+        await advanceAfterLandedWrites(frame, transactionMode, revisionAdvance);
       }
       return result;
     },
     { boundary },
   );
+}
+
+/**
+ * Runs a frame's revision-clock advance after its body's writes have landed
+ * outside any rollback unit ({@link FrameRevisionAdvance}). A frame that
+ * opened its own transaction rolls it back on the failure. Inside an existing
+ * transaction nothing can take the landed writes back, so the failure dooms
+ * the native transaction before it propagates: no later call may run on it,
+ * and the owner must roll it back.
+ */
+async function advanceAfterLandedWrites(
+  frame: OperationEntry,
+  transactionMode: WriteTransactionMode,
+  revisionAdvance: FrameRevisionAdvance,
+): Promise<void> {
+  try {
+    await revisionAdvance();
+  } catch (error) {
+    const native = operationEntrySession(frame)?.native;
+    if (transactionMode === "existing" && native !== undefined) {
+      doomNativeTransaction(native, error);
+    }
+    throw error;
+  }
 }
 
 /**

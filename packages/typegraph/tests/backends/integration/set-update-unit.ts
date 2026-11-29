@@ -23,12 +23,14 @@ import {
   createAdapterStoreWithSchema,
   createStore,
   createStoreWithSchema,
+  defineEdge,
   defineGraph,
   defineNode,
   type GraphBackend,
   searchable,
   TypeGraphError,
 } from "../../../src";
+import { statementExecutionVerdict } from "../../../src/backend/capabilities/resolve";
 import {
   deriveBackend,
   projectBackendWithout,
@@ -47,6 +49,11 @@ import {
 import { computeUniqueKey } from "../../../src/constraints";
 import { buildKindRegistry } from "../../../src/registry";
 import { uniquenessClaimAxis } from "../../../src/store/claims/axis";
+import {
+  enterOperation,
+  openRootTransaction,
+} from "../../../src/store/operation-scope";
+import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
 import { requireDefined } from "../../../src/utils/presence";
 import { createGate } from "../../concurrency-utils";
 import { expectObservation } from "../../helpers/known-defect";
@@ -90,6 +97,17 @@ export const unitGraph = defineGraph({
 
 const unitRegistry = buildKindRegistry(unitGraph);
 
+const unitLink = defineEdge("unitLink", { schema: z.object({}) });
+
+/** {@link unitGraph} with an edge, for the cases that hard-delete one. */
+const clockGraph = defineGraph({
+  id: "set_update_unit_clock",
+  nodes: { UnitAccount: { type: UnitAccount, unique: [UNIT_EMAIL_UNIQUE] } },
+  edges: {
+    unitLink: { type: unitLink, from: [UnitAccount], to: [UnitAccount] },
+  },
+});
+
 /** Nullable fields a `compareAndSet()` can expect `null` of. */
 const BUDGET_NULLABLE_FIELDS = [
   "first",
@@ -123,9 +141,9 @@ const budgetGraph = defineGraph({
 });
 
 /** The claim row `email` keys under the account's unique constraint. */
-function emailClaimTarget(email: string) {
+function emailClaimTarget(email: string, graphId: string = unitGraph.id) {
   return {
-    graphId: unitGraph.id,
+    graphId,
     nodeKind: uniquenessClaimAxis(
       "UnitAccount",
       UNIT_EMAIL_UNIQUE.scope,
@@ -144,9 +162,10 @@ function emailClaimTarget(email: string) {
 async function emailClaimOwner(
   backend: Pick<GraphBackend, "checkUnique">,
   email: string,
+  graphId: string = unitGraph.id,
 ): Promise<string | undefined> {
   const row = await backend.checkUnique({
-    ...emailClaimTarget(email),
+    ...emailClaimTarget(email, graphId),
     includeDeleted: false,
   });
   return row?.node_id;
@@ -164,11 +183,12 @@ export async function observeState(
   store: UnitStore,
   emails: readonly string[],
   terms: readonly string[],
+  graphId: string = unitGraph.id,
 ) {
   const rows = await store.nodes.UnitAccount.find();
   const claims: Record<string, string | undefined> = {};
   for (const email of emails) {
-    claims[email] = await emailClaimOwner(store.backend, email);
+    claims[email] = await emailClaimOwner(store.backend, email, graphId);
   }
   const hits: Record<string, readonly string[]> = {};
   if (store.backend.capabilities.fulltext?.supported === true) {
@@ -346,6 +366,20 @@ function siblingMovesBeforeStatement(
       await moveFirst();
       return compareAndSetNode(params);
     },
+  });
+}
+
+/** A port whose `ROLLBACK TO SAVEPOINT` fails, over `target`. */
+function refuseSavepointRollback(
+  target: TransactionBackend,
+): TransactionBackend {
+  const blind = probeBlindUntilPurge(target, "taken@unit.example");
+  const executeStatement = requireDefined(blind.executeStatement);
+  return deriveBackend(blind, {
+    executeStatement: (statement) =>
+      JSON.stringify(statement).includes("ROLLBACK TO SAVEPOINT") ?
+        Promise.reject(new Error("rollback refused by the port"))
+      : executeStatement(statement),
   });
 }
 
@@ -1176,15 +1210,22 @@ export function registerSetUpdateUnitIntegrationTests(
     }
   });
 
-  // On a revision-tracked store, a write the caller makes through a
-  // transaction it handed TypeGraph advances the revision clock in the write's
-  // own frame. A set update takes that advance inside its unit, so a clock
+  // On a revision-tracked store without history, a write on a native
+  // transaction handed to TypeGraph advances the revision clock in the
+  // write's own frame. A write that runs as one rollback unit (a set update, a
+  // node or edge bulkHardDelete) takes that advance inside its unit, so a clock
   // write that fails rolls back the rows it would have stamped, and a caller
-  // that catches the failure and commits keeps none of the update. Other
-  // writes advance after their body (a plain create has no unit to take it
-  // in): pinned.
-  describe("a set update takes the revision-clock advance inside its unit", () => {
-    const CALLS = [...SET_UPDATE_VERBS, "create"] as const;
+  // that catches the failure and commits keeps none of the write. A plain
+  // create has no unit, so its failed advance dooms the native transaction:
+  // every later call is refused, and the owner rolls back as the docs
+  // instruct. Either way nothing of the failed write commits.
+  describe("a write's revision-clock advance is inside its unit, or its failure dooms the transaction", () => {
+    const CALLS = [
+      ...SET_UPDATE_VERBS,
+      "bulkHardDelete",
+      "edgeBulkHardDelete",
+      "create",
+    ] as const;
 
     it.for(CALLS)(
       "%s whose clock write fails inside an adopted transaction leaves nothing committed",
@@ -1207,7 +1248,7 @@ export function registerSetUpdateUnitIntegrationTests(
           },
         });
         const [store] = await createAdapterStoreWithSchema(
-          unitGraph,
+          clockGraph,
           failingClock,
           { revisionTracking: true },
         );
@@ -1215,82 +1256,89 @@ export function registerSetUpdateUnitIntegrationTests(
           { email: "first@unit.example", plan: "free", bio: "giraffe" },
           { id: "account" },
         );
+        const peer = await store.nodes.UnitAccount.create(
+          { email: "peer@unit.example", plan: "free", bio: "otter" },
+          { id: "peer" },
+        );
+        const link = await store.edges.unitLink.create(account, peer, {});
+        const loose = await store.nodes.UnitAccount.create(
+          { email: "loose@unit.example", plan: "free", bio: "heron" },
+          { id: "loose" },
+        );
         const before = await store.revisionNow();
 
-        const caught = await root.transactionWithNative(
-          async (_target, native) => {
-            const accounts = store.withTransaction(native).nodes.UnitAccount;
-            return refusalCode(
-              await settle(
-                call === "create" ?
-                  accounts.create(
-                    {
-                      email: "second@unit.example",
-                      plan: "free",
-                      bio: "otter",
-                    },
-                    { id: "second" },
-                  )
-                : moveAccount(
-                    accounts,
-                    call,
-                    account.id,
-                    "first@unit.example",
-                    { email: "second@unit.example" },
-                  ),
-              ),
+        let failure: unknown;
+        const ended = await root
+          .transactionWithNative(async (_target, native) => {
+            const adopted = store.withTransaction(native);
+            const accounts = adopted.nodes.UnitAccount;
+            failure = await settle(
+              call === "create" ?
+                accounts.create(
+                  { email: "second@unit.example", plan: "free", bio: "otter" },
+                  { id: "second" },
+                )
+              : call === "bulkHardDelete" ? accounts.bulkHardDelete([loose.id])
+              : call === "edgeBulkHardDelete" ?
+                adopted.edges.unitLink.bulkHardDelete([link.id])
+              : moveAccount(accounts, call, account.id, "first@unit.example", {
+                  email: "second@unit.example",
+                }),
             );
-          },
-        );
+            const later = await settle(accounts.getById(account.id));
+            const laterCall =
+              (
+                later instanceof TypeGraphError &&
+                later.code === "TRANSACTION_DOOMED" &&
+                later.cause === failure
+              ) ?
+                "doomed"
+              : refusalCode(later);
+            // The owner rolls back once a call has raised the doomed error, as
+            // the docs instruct, and commits otherwise.
+            if (laterCall === "doomed") {
+              throw Object.assign(new Error("owner rolls back"), { laterCall });
+            }
+            return { laterCall, ended: "committed" };
+          })
+          .catch((error: unknown) => {
+            if (!(error instanceof Error) || !("laterCall" in error)) {
+              throw error;
+            }
+            return { laterCall: error.laterCall, ended: "rolled back" };
+          });
 
-        expectObservation<unknown>({
-          lane: { driver: context.driver },
-          observed: {
-            caught,
-            revisionAdvanced: (await store.revisionNow()) !== before,
-            state: await observeState(
-              store,
-              ["first@unit.example", "second@unit.example"],
-              [],
-            ),
-          },
-          correct: {
-            caught: "Error:clock refused",
-            revisionAdvanced: false,
-            state: {
-              rows: [[account.id, "first@unit.example", "free", 1]],
-              claims: {
-                "first@unit.example": account.id,
-                "second@unit.example": undefined,
-              },
-              hits: {},
+        const links = await store.edges.unitLink.find();
+        expect({
+          caught: refusalCode(failure),
+          ...ended,
+          revisionAdvanced: (await store.revisionNow()) !== before,
+          edges: links.map((edge) => edge.id),
+          state: await observeState(
+            store as unknown as UnitStore,
+            ["first@unit.example", "second@unit.example"],
+            [],
+            clockGraph.id,
+          ),
+        }).toEqual({
+          caught: "Error:clock refused",
+          ...(call === "create" ?
+            { laterCall: "doomed", ended: "rolled back" }
+          : { laterCall: "resolved", ended: "committed" }),
+          revisionAdvanced: false,
+          edges: [link.id],
+          state: {
+            rows: [
+              [account.id, "first@unit.example", "free", 1],
+              [loose.id, "loose@unit.example", "free", 1],
+              [peer.id, "peer@unit.example", "free", 1],
+            ],
+            claims: {
+              "first@unit.example": account.id,
+              "second@unit.example": undefined,
             },
+            hits: {},
           },
-          defects:
-            call === "create" ?
-              [
-                {
-                  label:
-                    "a write frame advances the revision clock outside the write's rollback unit",
-                  on: {},
-                  today: {
-                    caught: "Error:clock refused",
-                    revisionAdvanced: false,
-                    state: {
-                      rows: [
-                        [account.id, "first@unit.example", "free", 1],
-                        ["second", "second@unit.example", "free", 1],
-                      ],
-                      claims: {
-                        "first@unit.example": account.id,
-                        "second@unit.example": "second",
-                      },
-                      hits: {},
-                    },
-                  },
-                },
-              ]
-            : [],
         });
       },
     );
@@ -1545,6 +1593,175 @@ export function registerSetUpdateUnitIntegrationTests(
   // caller that caught the failure cannot commit what the unit left.
   describe("a unit whose savepoint cannot be rolled back dooms its transaction", () => {
     const UNIT_CALLS = ["updateWhere", "bulkHardDelete"] as const;
+
+    it("on a caller-owned transaction, refuses every later call through the failed context, a second context and a new adoption, and the owner's rollback keeps nothing", async () => {
+      const root = context.getBackend();
+      const failingRoot = deriveBackend(root, {
+        adoptTransaction: (native: unknown) =>
+          refuseSavepointRollback(root.adoptTransaction(native)),
+      });
+      const [store] = await createAdapterStoreWithSchema(
+        unitGraph,
+        failingRoot,
+      );
+      const moved = await store.nodes.UnitAccount.create(
+        { email: "old@unit.example", plan: "free", bio: "giraffe" },
+        { id: "moved" },
+      );
+      const holder = await store.nodes.UnitAccount.create(
+        { email: "taken@unit.example", plan: "free", bio: "otter" },
+        { id: "holder" },
+      );
+
+      const outcome = await root
+        .transactionWithNative(async (_target, native) => {
+          const first = store.withTransaction(native);
+          const second = store.withTransaction(native);
+          const unitFailure = await settle(
+            first.nodes.UnitAccount.updateWhere({
+              patch: { email: "taken@unit.example" },
+              where: (candidate) => candidate.id.eq(moved.id),
+            }),
+          );
+          const doomedBy = (outcome: unknown) =>
+            (
+              outcome instanceof TypeGraphError &&
+              outcome.code === "TRANSACTION_DOOMED" &&
+              outcome.cause === unitFailure
+            ) ?
+              "doomed"
+            : refusalCode(outcome);
+          let newAdoption: unknown = "adopted";
+          try {
+            store.withTransaction(native);
+          } catch (error) {
+            newAdoption = error;
+          }
+          const refusals = {
+            unitFailure: refusalCode(unitFailure),
+            firstWrite: doomedBy(
+              await settle(
+                first.nodes.UnitAccount.create(
+                  { email: "later@unit.example", plan: "free", bio: "otter" },
+                  { id: "later" },
+                ),
+              ),
+            ),
+            firstRead: doomedBy(
+              await settle(first.nodes.UnitAccount.getById(holder.id)),
+            ),
+            secondWrite: doomedBy(
+              await settle(
+                second.nodes.UnitAccount.bulkHardDelete([holder.id]),
+              ),
+            ),
+            secondRead: doomedBy(
+              await settle(second.nodes.UnitAccount.count()),
+            ),
+            newAdoption: doomedBy(newAdoption),
+          };
+          // TypeGraph cannot roll back a transaction it does not own; its
+          // owner does, as the docs instruct.
+          throw Object.assign(new Error("owner rolls back"), { refusals });
+        })
+        .then(
+          () => "committed",
+          (error: unknown) =>
+            error instanceof Error && "refusals" in error ?
+              error.refusals
+            : error,
+        );
+
+      expect({
+        outcome,
+        state: await observeState(
+          store,
+          ["old@unit.example", "taken@unit.example", "later@unit.example"],
+          [],
+        ),
+      }).toEqual({
+        outcome: {
+          unitFailure:
+            "SavepointRecoveryFailure:A TypeGraph savepoint could not be restored after its scope failed.",
+          firstWrite: "doomed",
+          firstRead: "doomed",
+          secondWrite: "doomed",
+          secondRead: "doomed",
+          newAdoption: "doomed",
+        },
+        state: {
+          rows: [
+            [holder.id, "taken@unit.example", "free", 1],
+            [moved.id, "old@unit.example", "free", 1],
+          ],
+          claims: {
+            "old@unit.example": moved.id,
+            "taken@unit.example": holder.id,
+            "later@unit.example": undefined,
+          },
+          hits: {},
+        },
+      });
+    });
+
+    it("rolls back a transaction a call opened for itself when its work catches the failure and returns", async () => {
+      const store = await context.createStore(unitGraph);
+      const failing = decorateTransactions(store.backend, (target) =>
+        refuseSavepointRollback(target),
+      );
+      const statements = statementExecutionVerdict(failing);
+      if (!statements.supported) throw new Error("needs statement execution");
+      let unitFailure: unknown;
+      const outcome = await openRootTransaction(failing, async (session) => {
+        const operation = enterOperation(session);
+        await operation.backend.insertNode({
+          graphId: unitGraph.id,
+          kind: "UnitAccount",
+          id: "before-unit",
+          props: { email: "before@unit.example", plan: "free", bio: "a" },
+        });
+        unitFailure = await settle(
+          runRecordedTransactionSavepoint(
+            operation,
+            operation.backend,
+            statements,
+            "test_failing_unit",
+            async () => {
+              await operation.backend.insertNode({
+                graphId: unitGraph.id,
+                kind: "UnitAccount",
+                id: "inside-unit",
+                props: { email: "inside@unit.example", plan: "free", bio: "b" },
+              });
+              throw new Error("unit failed after its write");
+            },
+          ),
+        );
+        return "returned normally";
+      }).then(
+        (value) => value,
+        (error: unknown) =>
+          (
+            error instanceof TypeGraphError &&
+            error.code === "TRANSACTION_DOOMED" &&
+            error.cause === unitFailure
+          ) ?
+            "doomed"
+          : refusalCode(error),
+      );
+
+      const rows = await store.nodes.UnitAccount.find();
+      expect({
+        unitFailure: refusalCode(unitFailure),
+        outcome,
+        rows: rows.map((row) => row.id),
+      }).toEqual({
+        unitFailure:
+          "SavepointRecoveryFailure:A TypeGraph savepoint could not be restored after its scope failed.",
+        outcome: "doomed",
+        rows: [],
+      });
+    });
 
     it.for(UNIT_CALLS)(
       "%s: later calls and the commit raise TransactionDoomedError, and nothing of the unit commits",

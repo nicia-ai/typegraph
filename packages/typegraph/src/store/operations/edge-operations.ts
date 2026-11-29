@@ -4480,7 +4480,15 @@ async function hardDeleteEdgeBatch<G extends GraphDef>(
     ctx,
     edgeWritePlan(edgeDetachNeedsConstraintFence(ctx.registry, expectedKind)),
     entry,
-    async (session, target, _overlaidSession, lock, transactionMode, frame) => {
+    async (
+      session,
+      target,
+      _overlaidSession,
+      lock,
+      transactionMode,
+      frame,
+      revisionAdvance,
+    ) => {
       const rowsById = await getEdgeRowsByIds(
         target,
         ctx.batchPointRead,
@@ -4510,8 +4518,13 @@ async function hardDeleteEdgeBatch<G extends GraphDef>(
       // Every refusal is behind us; what is left is the rows and their claim
       // releases, which a caller catching a failure among them inside its own
       // transaction must not keep half of.
-      await runFrameWritesAsUnit(ctx, frame, target, transactionMode, () =>
-        session.purgeEdges(purges),
+      await runFrameWritesAsUnit(
+        ctx,
+        frame,
+        target,
+        transactionMode,
+        () => session.purgeEdges(purges),
+        { advance: revisionAdvance, didWrite: () => purges.length > 0 },
       );
       return purges.length;
     },

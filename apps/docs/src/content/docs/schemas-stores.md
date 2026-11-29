@@ -2521,8 +2521,18 @@ call with `SavepointRecoveryFailure` and dooms the native transaction: statement
 still be applied on it. Every later call on the transaction, through any context over it, and the
 commit of a `store.transaction()` callback that caught the failure raise
 [`TransactionDoomedError`](/errors#transactiondoomederror) with the recovery failure as its `cause`,
-so the transaction rolls back rather than commit what the unit left. Roll back a transaction you
-commit yourself once a call on it has raised either error.
+so the transaction rolls back rather than commit what the unit left. That holds for a call that opened
+its own transaction as well. TypeGraph cannot roll back a transaction you commit yourself
+(`withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction`): it refuses every later call on
+it, and **you must roll it back** once a call on it has raised either error.
+
+On a revision-tracked Store without history, a write on a transaction you hand to TypeGraph advances the
+revision clock itself. A write that runs as a unit (`updateWhere`, `compareAndSet`, node and edge
+`bulkHardDelete`) advances it as the unit's last step, so a failed advance rolls back with the write and
+a caller that catches the failure and commits keeps none of it. A write without a unit (a `create`, an
+`update`) has already landed when its advance runs, so a failed advance dooms the native transaction the
+same way: the write rejects with the clock's failure, every later call raises `TransactionDoomedError`,
+and you must roll the transaction back.
 
 #### Return values
 
