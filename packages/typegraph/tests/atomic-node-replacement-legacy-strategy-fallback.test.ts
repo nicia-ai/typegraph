@@ -10,7 +10,8 @@
  *
  * - with interactive transactions it reads the preimage, plans the claims
  *   from it and writes, in one transaction: the replacement lands with its
- *   claims;
+ *   claims. The libsql shape also has an atomic executor, so it is the one
+ *   that would have taken the atomic submission without the gate;
  * - with atomic batches and no interactive transactions (D1, Neon HTTP) the
  *   portable path needs a schema write fence held across its read and its
  *   write, which such a backend has no session to hold: every replacement of
@@ -22,12 +23,24 @@
  * profile's `strategy` field does not reach it), so the module is mocked to
  * hand that core a strategy without the member. The changeset's upgrade note
  * states these outcomes; these cases are what it is checked against.
+ *
+ * REVERT CHECK: with `releasedClaimFamilies` declaring `claimSupport.families`
+ * whatever the strategy (`operation-backend-core.ts`), the libsql case takes
+ * the atomic submission and fails on the missing keeping release instead of
+ * writing. The better-sqlite3 shape has no atomic executor and passes either
+ * way; it pins the portable outcome.
  */
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { createClient } from "@libsql/client";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { createStoreWithSchema, defineGraph, defineNode } from "../src";
 import type * as StrategyModule from "../src/backend/drizzle/operations/strategy";
+import { createLibsqlBackend } from "../src/backend/sqlite/libsql";
 import { type GraphBackend } from "../src/backend/types";
 import { computeUniqueKey } from "../src/constraints";
 import { createSqlSchema } from "../src/query/compiler/schema";
@@ -128,6 +141,25 @@ const SHAPES: readonly Shape[] = [
     },
   },
   {
+    name: "interactive transactions and an atomic executor (libsql)",
+    open: async () => {
+      const directory = await mkdtemp(path.join(tmpdir(), "typegraph-legacy-"));
+      const client = createClient({
+        url: `file:${path.join(directory, "graph.db")}`,
+      });
+      const { backend } = await createLibsqlBackend(client);
+      return {
+        backend,
+        provision: backend,
+        close: async () => {
+          await backend.close();
+          client.close();
+          await rm(directory, { recursive: true, force: true });
+        },
+      };
+    },
+  },
+  {
     name: "atomic batches without interactive transactions (D1)",
     open: () => {
       const harness = createD1BatchEngineHarness();
@@ -155,6 +187,7 @@ const EXPECTED: Readonly<
   Record<
     string,
     Readonly<{
+      execution: Readonly<{ interactive: boolean; atomicBatch: string }>;
       keyChanging: string;
       keyKeeping: string;
       name: string;
@@ -164,6 +197,15 @@ const EXPECTED: Readonly<
   >
 > = {
   "interactive transactions (SQLite)": {
+    execution: { interactive: true, atomicBatch: "none" },
+    keyChanging: "written",
+    keyKeeping: "written",
+    name: "kept",
+    code: "code-2",
+    claims: [`tag:${keyOf("code-2")}`],
+  },
+  "interactive transactions and an atomic executor (libsql)": {
+    execution: { interactive: true, atomicBatch: "root" },
     keyChanging: "written",
     keyKeeping: "written",
     name: "kept",
@@ -171,6 +213,7 @@ const EXPECTED: Readonly<
     claims: [`tag:${keyOf("code-2")}`],
   },
   "atomic batches without interactive transactions (D1)": {
+    execution: { interactive: false, atomicBatch: "root" },
     keyChanging: "ConfigurationError: SCHEMA_WRITE_FENCE_UNSUPPORTED",
     keyKeeping: "ConfigurationError: SCHEMA_WRITE_FENCE_UNSUPPORTED",
     name: "row",
@@ -178,6 +221,7 @@ const EXPECTED: Readonly<
     claims: [`tag:${keyOf("code-1")}`],
   },
   "atomic batches without interactive transactions (Neon HTTP)": {
+    execution: { interactive: false, atomicBatch: "root" },
     keyChanging: "ConfigurationError: SCHEMA_WRITE_FENCE_UNSUPPORTED",
     keyKeeping: "ConfigurationError: SCHEMA_WRITE_FENCE_UNSUPPORTED",
     name: "row",
@@ -230,6 +274,13 @@ describe("bulkReplaceById through an operation strategy without the keeping rele
         const stored = await store.nodes.Tag.getById("tag" as never);
 
         expect({
+          // The premise each shape is named for: the libsql case is the one
+          // with both an atomic executor and interactive transactions.
+          execution: {
+            interactive:
+              opened.backend.capabilities.execution.interactiveTransactions,
+            atomicBatch: opened.backend.capabilities.execution.atomicBatch,
+          },
           keyChanging,
           keyKeeping,
           name: stored?.name,
