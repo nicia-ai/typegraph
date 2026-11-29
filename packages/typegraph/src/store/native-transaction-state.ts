@@ -87,20 +87,6 @@ export interface NativeTransactionCalls {
   unitRoot: object | undefined;
 }
 
-/**
- * Whether a native transaction can still commit what TypeGraph wrote on it.
- * Written only by {@link doomNativeTransaction}; read by
- * {@link assertNativeTransactionLive}.
- */
-interface NativeTransactionDoom {
-  /**
-   * What doomed the transaction, once something has: a TypeGraph-owned
-   * savepoint whose rollback failed, so statements of a call that was
-   * reported as failed may still be applied on the transaction.
-   */
-  failure: Readonly<{ cause: unknown }> | undefined;
-}
-
 /** State every session of one native transaction shares. */
 export type NativeTransactionState = Readonly<{
   [NATIVE_TRANSACTION_STATE]: true;
@@ -108,8 +94,17 @@ export type NativeTransactionState = Readonly<{
   calls: NativeTransactionCalls;
   /** The transaction's savepoint-local state (`savepoint-state.ts`). */
   savepoints: SavepointRegistry;
-  /** Whether the transaction is doomed, and by what. */
-  doom: NativeTransactionDoom;
+  /**
+   * Whether the native transaction can still commit what TypeGraph wrote on
+   * it. Written only by {@link doomNativeTransaction}; read by
+   * {@link assertNativeTransactionLive}. `failure` is what doomed the
+   * transaction, once something has: a TypeGraph-owned savepoint unit whose
+   * rollback failed or left state it could not restore. The type is inline,
+   * not named: the state is reached through the runtime port's
+   * `TransactionSession`, so a named type would be one more forgotten export
+   * on every entrypoint that renders the port.
+   */
+  doom: { failure: Readonly<{ cause: unknown }> | undefined };
 }>;
 
 function createNativeTransactionState(): NativeTransactionState {
@@ -129,6 +124,10 @@ function createNativeTransactionState(): NativeTransactionState {
  * on the transaction, through any of its sessions, and every commit path
  * TypeGraph owns then raise {@link TransactionDoomedError} with `cause`
  * ({@link assertNativeTransactionLive}). The first cause is kept.
+ *
+ * The one place a recovery path marks its transaction doomed: a later
+ * recovery path calls it with its own failure rather than keeping a doom
+ * record of its own.
  */
 export function doomNativeTransaction(
   native: NativeTransactionState,
@@ -141,8 +140,8 @@ export function doomNativeTransaction(
  * Raises {@link TransactionDoomedError}, with what doomed it as the cause,
  * when the native transaction of `native` is doomed
  * ({@link doomNativeTransaction}). Called where a call enters the
- * transaction (`operation-scope.ts`) and on the commit path of a
- * transaction TypeGraph owns, before its commit.
+ * transaction (`operation-scope.ts`), where a savepoint unit opens, and on
+ * the commit path of a transaction TypeGraph owns, before its commit.
  */
 export function assertNativeTransactionLive(
   native: NativeTransactionState,

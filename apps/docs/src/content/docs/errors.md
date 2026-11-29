@@ -2522,23 +2522,54 @@ The refusal is not a retryable conflict: re-running the same overlap is refused 
 
 ### `TransactionDoomedError`
 
-The error for a call that ran inside a transaction that is rolling back: its statements were issued and
-none of them will commit. Its `cause` is the failure that rolled the transaction back, and it never
-replaces that failure for the transaction's owner or its retry owner. It is exported from
-`@nicia-ai/typegraph/errors`.
+The error for a call on a transaction that is rolling back: nothing TypeGraph wrote on it will commit.
+Its `cause` is the failure that doomed the transaction, and it never replaces that failure for the
+transaction's owner or its retry owner. It is exported from `@nicia-ai/typegraph/errors`.
 
-It is raised once a TypeGraph savepoint unit could not be rolled back: the unit's call fails with
-the recovery failure (`SavepointRecoveryFailure`), and the native transaction is doomed, since
-statements of a call reported as failed may still be applied on it. From then on every call on that
-transaction, through any transaction context over it, and the commit of a `store.transaction()`
-callback that caught the failure raise `TransactionDoomedError`, with the recovery failure as
-`cause` (`applyMergePlanInTransaction` raises a `MergeError` whose `cause` it is); the transaction
-then rolls back. The units are node `updateWhere` and `compareAndSet`,
-node and edge `bulkHardDelete`, `applyMergePlanInTransaction` and the savepoints an import takes. A
-transaction you commit yourself (`store.withTransaction()`) is not committed by TypeGraph: roll it
-back once a call on it has raised either error. Where TypeGraph cannot prove that two contexts run on one
-native transaction (see [Limitations](/limitations#overlapping-calls-inside-one-transaction)), the
-doom is seen only through the contexts it can prove share the unit's transaction.
+A transaction is doomed when a savepoint TypeGraph took for one of its own write units could not be
+rolled back cleanly, and the unit's call fails with the recovery failure (`SavepointRecoveryFailure`).
+Either the `ROLLBACK TO SAVEPOINT` itself failed, so statements of a call reported as failed may still
+be applied on the transaction, or the rollback left a recorded-capture scope it cannot restore (a scope
+that flushed inside the savepoint over writes it captured before the savepoint opened), so the live rows
+would survive without their history. A scope that had captured nothing when the savepoint opened loses
+nothing, and its unit recovers. The units are node `updateWhere` and `compareAndSet`, node and edge
+`bulkHardDelete`, `applyMergePlanInTransaction` (it raises a `MergeError` whose `cause` is the recovery
+failure) and the savepoints an import takes. Once a transaction is doomed:
+
+- Every later TypeGraph call on it, read or write, through any transaction context or adoption of the
+  same native transaction, is refused with this error before it issues any statement. A call that
+  returns a promise rejects it. `withTransaction()`, which returns its context synchronously, throws
+  it; the adapter may already have run its own connection probes (SQLite reads its bind limit) while
+  building the adoption's backend.
+- A transaction TypeGraph owns rolls back even when the callback catches the failure and returns
+  normally: `store.transaction()` and `store.transactionWithReceipt()` reject with this error, and a
+  call that opened its own transaction rejects with it too.
+- A transaction the caller owns (`withTransaction`, `withRecordedTransaction`,
+  `withEvolvedTransaction`) cannot be rolled back by TypeGraph. `withRecordedTransaction` and
+  `withEvolvedTransaction` reject with this error instead of flushing history, and every later call is
+  refused. **The owner must roll the transaction back.** Committing it can keep the failed call's
+  statements, or live rows without the history that records them.
+
+Sessions of one native transaction share this state where TypeGraph can prove they run on the same
+transaction (see [Limitations](/limitations#overlapping-calls-inside-one-transaction)); elsewhere the
+doom is seen only through the contexts proven to share the unit's transaction. Rolling back is the
+owner's job either way.
+
+```typescript
+try {
+  await store.transaction(async (tx) => {
+    try {
+      await doWork(tx);
+    } catch {
+      // Swallowing the failure does not let the transaction commit.
+    }
+  });
+} catch (error) {
+  if (error instanceof TransactionDoomedError) {
+    console.log(error.cause); // the savepoint recovery failure
+  }
+}
+```
 
 ### `TransactionConflictError`
 

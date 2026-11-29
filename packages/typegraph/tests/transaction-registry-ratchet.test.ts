@@ -112,6 +112,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "callback-context",
     reason: "The evolved callback's original Store: per binding/view.",
   },
+  "store/recorded-capture.ts#CAPTURE_RESTORE_FAILURES": {
+    keyedBy: "other",
+    reason:
+      "Marks the error objects a capture scope's restore raised, so the savepoint owner dooms the transaction only for that recovery failure; keyed by an error, never a transaction.",
+  },
   "store/runtime-port.ts#storeRuntimeTokens": {
     keyedBy: "other",
     reason:

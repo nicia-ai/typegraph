@@ -358,6 +358,7 @@ import {
   type MaterializeRemovalsResult,
 } from "./materialize-removals";
 import { ensureFocusedStatusTable } from "./materialize-shared";
+import { assertNativeTransactionLive } from "./native-transaction-state";
 import {
   countNeighbors as countNeighborsImpl,
   createNeighborCountRead,
@@ -384,7 +385,6 @@ import {
   type OperationBackend,
   type OperationEntry,
   operationEntryBackend,
-  type PortEntry,
   portOperationEntry,
   type StatementBackend,
   storeAdoptSchemaWriteTransaction,
@@ -1931,9 +1931,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ) => this.readIdentityAssertionPageAtTarget(target, mode, options),
       lockIdentityImportTarget: (target) =>
         this.lockIdentityImportTarget(target),
-      foldImportedIdentityNodes: (entry: PortEntry, references) =>
+      foldImportedIdentityNodes: (entry, references) =>
         this.foldImportedIdentityNodes(portOperationEntry(entry), references),
-      applyImportedNodeWindowEnd: (entry: PortEntry, input) => {
+      applyImportedNodeWindowEnd: (entry, input) => {
         const operation = portOperationEntry(entry);
         return applyIdentityWindowEnd(
           this.#identityWindowEndContext(),
@@ -1942,22 +1942,18 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           input,
         );
       },
-      detachDeletedImportedIdentityNode: (entry: PortEntry, reference) =>
+      detachDeletedImportedIdentityNode: (entry, reference) =>
         this.detachDeletedImportedIdentityNode(
           portOperationEntry(entry),
           reference,
         ),
-      importIdentityAssertionsAtTarget: (target: PortEntry, assertions, mode) =>
+      importIdentityAssertionsAtTarget: (target, assertions, mode) =>
         this.importIdentityAssertionsAtTarget(target, assertions, mode),
       readIdentityTransitionPageAtTarget: (target: OperationEntry, options) =>
         this.readIdentityTransitionPageAtTarget(target, options),
       identityTransitionRetentionAtTarget: (target: OperationEntry) =>
         this.identityTransitionRetentionAtTarget(target),
-      importIdentityTransitionsAtTarget: (
-        target: PortEntry,
-        transitions,
-        carriedCut,
-      ) =>
+      importIdentityTransitionsAtTarget: (target, transitions, carriedCut) =>
         this.importIdentityTransitionsAtTarget(target, transitions, carriedCut),
       applyIdentityMergeAtTarget: (
         target: OperationEntry,
@@ -2354,7 +2350,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
 
   /** @internal Applies identity interchange rows inside an import transaction. */
   importIdentityAssertionsAtTarget(
-    transaction: PortEntry,
+    transaction: OperationEntry,
     assertions: readonly IdentityTransferAssertion[],
     mode: "state" | "archival",
   ): Promise<IdentityImportSummary> {
@@ -2450,7 +2446,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
 
   /** @internal Restores archival identity transitions inside an import transaction. */
   importIdentityTransitionsAtTarget(
-    transaction: PortEntry,
+    transaction: OperationEntry,
     transitions: readonly IdentityTransitionTransfer[],
     carriedCut: IdentityTransitionCut | undefined,
   ): ReturnType<typeof importIdentityTransitionsIntoTarget> {
@@ -6052,22 +6048,27 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const base = {
       nodes,
       edges,
-      writeNodeUpsertBatch: <
+      // Async, so a refusal on entry (a doomed transaction) rejects.
+      writeNodeUpsertBatch: async <
         const Entries extends readonly HeterogeneousNodeUpsertInput<G>[],
       >(
         entries: Entries,
       ) => this.#writeNodeUpsertBatchCall(session, entries, receiptRecorder),
       ...this.#createTransactionReadSurface(txBackend, session, attempt),
-      assertUnchangedSince: (
+      // Runs on the context's own operation, so it checks the native
+      // transaction itself: refused once it is doomed, before any statement.
+      assertUnchangedSince: async (
         anchor: EngineRevision,
         scopes: readonly ReadSetScope<G>[],
-      ) =>
-        assertReadSetUnchangedSince(
+      ) => {
+        assertNativeTransactionLive(session.native);
+        return assertReadSetUnchangedSince(
           this.#readSetFenceContext(readOnly),
           session,
           anchor,
           scopes,
-        ),
+        );
+      },
       ...(receiptIdentity === undefined ? {} : { identity: receiptIdentity }),
       // Each read member is a read call of its own: one operation of the
       // session, counted as running until the member's promise settles.
@@ -6087,6 +6088,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ...(this.#captureEnabled || this.#engineNativeHistory ?
         {
           requestRecordedRevision: (): void => {
+            assertNativeTransactionLive(session.native);
             if (readOnly) {
               refuseReadOnlyTransactionWrite(
                 "tx.requestRecordedRevision()",

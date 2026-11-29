@@ -60,7 +60,10 @@ import {
   runInsertBatchReturning,
   runInsertNoReturn,
 } from "./insert-dispatch";
-import { doomNativeTransaction } from "./native-transaction-state";
+import {
+  assertNativeTransactionLive,
+  doomNativeTransaction,
+} from "./native-transaction-state";
 import {
   closeOperationUnit,
   enterOperation,
@@ -227,6 +230,17 @@ type RecordedCaptureCheckpoint = Readonly<{
   forcedGraphRevisions: ReadonlySet<string>;
   identityTransitionNotes: readonly IdentityTransitionNote[];
 }>;
+
+/** Whether a capture checkpoint holds nothing a flush would write. */
+function isEmptyCaptureCheckpoint(
+  checkpoint: RecordedCaptureCheckpoint,
+): boolean {
+  return (
+    checkpoint.touched.size === 0 &&
+    checkpoint.forcedGraphRevisions.size === 0 &&
+    checkpoint.identityTransitionNotes.length === 0
+  );
+}
 
 /**
  * One graph's outcome from a recorded-capture flush: the allocated recorded
@@ -548,7 +562,13 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
     },
 
     restore(checkpoint: RecordedCaptureCheckpoint): void {
-      if (sealed) throw recordedCaptureSealedError({});
+      if (sealed) {
+        // Nothing was pending when the checkpoint was taken, so everything
+        // the flush wrote history for lies inside the rolled-back savepoint
+        // and the engine discarded it with the live writes: no state is lost.
+        if (isEmptyCaptureCheckpoint(checkpoint)) return;
+        throw recordedCaptureSealedError({});
+      }
       touched.clear();
       for (const [key, entity] of checkpoint.touched) touched.set(key, entity);
       forcedGraphRevisions.clear();
@@ -798,6 +818,15 @@ export function guardRecordedSessionLifetime(
  * This is deliberately the only supported savepoint seam for recorded writes.
  * Savepoints issued directly through an adopted backend remain outside the
  * capture contract because TypeGraph cannot observe their rollback boundary.
+ *
+ * A unit whose recovery fails with `SavepointRecoveryFailure` dooms its
+ * native transaction (`doomNativeTransaction`): either the SQL rollback itself
+ * failed, so statements of a call reported as failed may still be applied, or
+ * the rollback left a capture scope it cannot restore (a scope that flushed
+ * inside the unit over writes it captured before the unit opened), so the
+ * transaction holds live writes without their history. No later call may run
+ * on it and no commit TypeGraph owns may commit it. A unit on a doomed
+ * transaction is refused before its savepoint statement.
  */
 export async function runRecordedTransactionSavepoint<T>(
   entry: OperationEntry,
@@ -809,6 +838,8 @@ export async function runRecordedTransactionSavepoint<T>(
   savepoint: string,
   fn: () => Promise<SavepointDecision<T>>,
 ): Promise<T> {
+  const native = operationEntrySession(entry)?.native;
+  if (native !== undefined) assertNativeTransactionLive(native);
   const binding = recordedSessionBinding(entry);
   binding?.assertOpen();
   const control = recordedControlStatementTarget(entry, binding, target);
@@ -819,7 +850,6 @@ export async function runRecordedTransactionSavepoint<T>(
   // Refused before the savepoint statement: beside another root call still
   // running on the session, or inside another root call's unit.
   openOperationUnit(entry);
-  const native = operationEntrySession(entry)?.native;
   try {
     return await withSavepointState(native, (restoreState) =>
       runSessionSavepoint(
@@ -1251,7 +1281,9 @@ export function createRecordedTransactionScope<
   //   history rows the flush wrote for them do not. `restore` refuses the
   //   sealed session, so the unit fails with `SavepointRecoveryFailure`
   //   rather than leaving a transaction that commits live writes without
-  //   their history.
+  //   their history. A scope that had captured nothing when the savepoint
+  //   opened has nothing outside it to lose, so its sealed session restores
+  //   to that empty checkpoint and the unit recovers.
   let flushed = false;
   let joining = true;
   const captureCheckpoint = (): (() => void) => {

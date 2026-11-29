@@ -36,9 +36,11 @@ export { registerConstraintFenceTransactionHealthTests } from "./constraint-fenc
 export { registerConstraintFenceVerificationIntegrationTests } from "./constraint-fence-verification";
 export { registerContributionDiagnosticIntegrationTests } from "./contribution-diagnostics";
 export { registerCrossBackendConsistencyTests } from "./cross-backend";
+export { registerCrossCopyInterchangeIntegrationTests } from "./cross-copy-interchange";
 export { registerDatabaseExpressionQueryIntegrationTests } from "./database-expression-queries";
 export { registerDateIndexExpressionIntegrationTests } from "./date-index-expressions";
 export { registerDatePredicateIntegrationTests } from "./date-predicates";
+export { registerDoomedTransactionIntegrationTests } from "./doomed-transaction";
 export { registerDurableEdgeMatchIdentityIntegrationTests } from "./durable-edge-match-identity";
 export { registerEdgeAcyclicityIntegrationTests } from "./edge-acyclicity";
 export { registerEdgeBulkHardDeleteIntegrationTests } from "./edge-bulk-hard-delete";
