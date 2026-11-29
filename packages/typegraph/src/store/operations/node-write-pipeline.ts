@@ -23,6 +23,7 @@ import {
   type BundleVerdictOf,
   type ClaimsVerdictThunk,
 } from "../../backend/capabilities/resolve";
+import { nodeSetUpdateBindParameterCount } from "../../backend/node-set-update-bindings";
 import {
   type EdgeRow,
   type LiveNodeRow,
@@ -48,6 +49,7 @@ import type { CompiledSelectSql } from "../../query/sql-intent";
 import { type KindRegistry } from "../../registry/kind-registry";
 import { canonicalEqual } from "../../schema/canonical";
 import { assertsStoredLowerBound } from "../../utils/date";
+import { requireDefined } from "../../utils/presence";
 import { claimSupport } from "../claims/backing";
 import { purgeEdgeClaims } from "../claims/edge-claims";
 import {
@@ -1106,96 +1108,62 @@ export function refuseNodeSetUpdateUnit(
 }
 
 /**
- * Applies a set-based node update: one UPDATE over every candidate row, then
- * validation of the rows it returned and a full rebuild of the sidecars those
- * rows oblige — all inside one rollback unit.
+ * What {@link refuseNodeSetUpdateTarget} decides with: the graph and the
+ * uniqueness verdict the probe, the purge and the re-claim bind off.
+ */
+export type NodeSetUpdateTargetContext = Pick<
+  NodeWriteContext,
+  "graphId" | "registry" | "uniqueSidecarBatch"
+>;
+
+/**
+ * THE refusals of a set update that the target it will run on decides: a
+ * member the statement, the claims or the sidecars need that the target
+ * lacks, and a statement that cannot fit the target's bound-parameter budget.
+ * Each refuses with a typed error and issues no statement.
  *
- * ## Why the capability refusals are HERE and not only at the entry point
+ * ## Why these refusals are decided on the frame's target
  *
  * The caller probes the backend it was handed before opening the transaction;
  * these probe the transaction target, which is a different object — a
  * backend may hand out a transaction handle that implements less than the
- * top-level one. They keep the entry point's error codes, so a caller that
- * refuses before the transaction and one that refuses inside it report the
- * same class. Every one of them runs before the unit opens and before the
- * first statement: a member found missing only after the row write would
- * refuse with the write already applied.
+ * top-level one, or advertise a smaller budget. They keep the entry point's
+ * error codes, so a caller that refuses before the transaction and one that
+ * refuses inside it report the same class. The write frame runs this before
+ * its first fence (`preflight`, `write-transaction.ts`), so a refused update
+ * has sent nothing; `applyNodeSetUpdate` runs it again on the target its
+ * session holds, which is the same object.
  *
- * ## Why the whole write is one unit, and validation follows the write
+ * ## The bound-parameter budget
  *
- * The statement rewrites whole rows without reading their before-images, so
- * the rows it wrote are known only once it returns them. What the Store
- * validates is exactly those rows — the schema, the uniqueness keys the key
- * owner derives from their stored props, the sidecar inputs — not a preview:
- * a concurrent writer the statement wrote over, or a PostgreSQL BEFORE UPDATE
- * trigger, is judged by the row the statement returned. A SQLite trigger that
- * rewrites the row after RETURNING took its values is not seen (pinned in
- * `set-update-unit.ts`). A refusal or failure after the
- * statement (that validation, the resolved-set uniqueness verdict, a key
- * another writer takes between the claim purge and the rebuild, a sidecar
- * write) throws out of {@link NodeSetUpdateRollbackUnit}, which rolls back
- * the row, the claims, the sidecars, recorded history, the receipt and the
- * revision clock together. Nothing is compensated step by step.
- *
- * ## Why the claim order is row -> probe -> drop -> re-claim
- *
- * Unlike every other node write, the uniqueness claim happens AFTER the row
- * write, for the reason above. The cross-kind re-check below re-probes every
- * changed key across the constraint's scope before a single entry is
- * dropped. The per-graph write fence (which a shared-scope constraint forces
- * this write to take) keeps a concurrent claim from landing between the
- * probe and the reinsert; for a kind-scoped constraint, a claim that lands
- * there anyway makes the re-claim refuse, and the unit takes the whole update
- * back.
- *
- * ## What bounds the result
- *
- * The statement's after-images are mapped row by row into arrays; nothing
- * spreads them into a call's arguments or joins them into one string, so the
- * only bound on the set size is memory. Every follow-up statement (the probe,
- * the purge, the re-claim, the sidecar batches) chunks its rows by the
- * backend's own batch budget.
+ * The count is that of the statement TypeGraph builds for this request on the
+ * target's dialect (`nodeSetUpdateBindParameterCount`): the candidate query's
+ * parameters, the patch's, the expectations' (a `null` or absent expectation
+ * binds none on SQLite), and the statement's own. It is held to the budget the
+ * target advertises (`capabilities.maxBindParameters`), the port the
+ * statement executes on. A custom port that implements the set-update members
+ * itself compiles a statement of its own, which this count does not describe;
+ * an engine refusal of that statement fails inside the unit and is rolled
+ * back whole.
  */
-export async function applyNodeSetUpdate(
-  ctx: NodeWriteContext,
+export function refuseNodeSetUpdateTarget(
+  ctx: NodeSetUpdateTargetContext,
   args: NodeSetUpdateWork,
   backend: Backend,
-  rollbackUnit: NodeSetUpdateRollbackUnit,
-): Promise<NodeSetUpdateResult> {
+): void {
   const { kind, schema, uniqueConstraints } = args;
-  const commonParams = {
-    graphId: ctx.graphId,
-    kind,
-    patch: args.patch,
-    unsetProperties: args.unsetProperties,
-    candidateIds: args.candidateIds,
-    candidateIdColumn: args.candidateIdColumn,
-  } as const;
-  let executeNodeSetUpdate: () => Promise<UpdateNodeSetResult>;
   if (args.operation === "compareAndSet") {
-    const compareAndSetNode = backend.compareAndSetNode;
-    if (compareAndSetNode === undefined) {
+    if (backend.compareAndSetNode === undefined) {
       throw new ConfigurationError(
         "The transaction backend does not support node compare-and-set",
         { code: "COMPARE_AND_SET_UNSUPPORTED", kind },
       );
     }
-    executeNodeSetUpdate = () =>
-      compareAndSetNode({
-        ...commonParams,
-        operation: "compareAndSet",
-        expected: args.expected,
-      });
-  } else {
-    const updateNodeSet = backend.updateNodeSet;
-    if (updateNodeSet === undefined) {
-      throw new ConfigurationError(
-        "The transaction backend does not support set-based node updates",
-        { code: "SET_UPDATE_UNSUPPORTED", kind },
-      );
-    }
-    executeNodeSetUpdate = () =>
-      updateNodeSet({ ...commonParams, operation: "updateWhere" });
+  } else if (backend.updateNodeSet === undefined) {
+    throw new ConfigurationError(
+      "The transaction backend does not support set-based node updates",
+      { code: "SET_UPDATE_UNSUPPORTED", kind },
+    );
   }
   // The probe, the purge and the re-claim each bind their member off this
   // same target and verdict, so checking all three here leaves none of them
@@ -1204,13 +1172,15 @@ export async function applyNodeSetUpdate(
   // per-row inserts when the port lacks `insertUniqueBatch` — right for a
   // plain create, not for this refuse operation.
   if (uniqueConstraints.length > 0) {
+    const uniqueness = createUniquenessContext(
+      ctx.graphId,
+      ctx.registry,
+      backend,
+      ctx.uniqueSidecarBatch,
+    );
     // The probe keeps its own pinned refusal code; it is bound first.
-    requireBatchProbe(uniquenessContext(ctx, backend));
-    if (
-      !resolvedNodeUniqueSidecarBatchIsReachable(
-        uniquenessContext(ctx, backend),
-      )
-    ) {
+    requireBatchProbe(uniqueness);
+    if (!resolvedNodeUniqueSidecarBatchIsReachable(uniqueness)) {
       throw new ConfigurationError(
         "The transaction backend lacks batched uniqueness operations",
         { code: "SET_UPDATE_UNIQUENESS_UNSUPPORTED", kind },
@@ -1255,6 +1225,96 @@ export async function applyNodeSetUpdate(
       { code: "SET_UPDATE_VECTOR_UNSUPPORTED", kind },
     );
   }
+  const bindBudget = backend.capabilities.maxBindParameters;
+  if (bindBudget === undefined) return;
+  const bindCount = nodeSetUpdateBindParameterCount(backend.dialect, {
+    candidateIds: args.candidateIds,
+    patch: args.patch,
+    unsetProperties: args.unsetProperties,
+    ...(args.operation === "compareAndSet" ? { expected: args.expected } : {}),
+  });
+  if (bindCount <= bindBudget) return;
+  throw new ConfigurationError(
+    `${args.operation}() cannot fit its statement in the backend's bound-parameter budget`,
+    { code: "SET_UPDATE_BIND_BUDGET_EXCEEDED", kind, bindCount, bindBudget },
+    {
+      suggestion:
+        "Reduce the number of predicates in the selection or the properties in the patch, or split the update into several calls.",
+    },
+  );
+}
+
+/**
+ * Applies a set-based node update: one UPDATE over every candidate row, then
+ * validation of the rows it returned and a full rebuild of the sidecars those
+ * rows oblige — all inside one rollback unit. The target's refusals
+ * ({@link refuseNodeSetUpdateTarget}) all come first, before the unit opens.
+ *
+ * ## Why the whole write is one unit, and validation follows the write
+ *
+ * The statement rewrites whole rows without reading their before-images, so
+ * the rows it wrote are known only once it returns them. What the Store
+ * validates is exactly those rows — the schema, the uniqueness keys the key
+ * owner derives from their stored props, the sidecar inputs — not a preview:
+ * a concurrent writer the statement wrote over, or a PostgreSQL BEFORE UPDATE
+ * trigger, is judged by the row the statement returned. A SQLite trigger that
+ * rewrites the row after RETURNING took its values is not seen (pinned in
+ * `set-update-unit.ts`). A refusal or failure after the
+ * statement (that validation, the resolved-set uniqueness verdict, a key
+ * another writer takes between the claim purge and the rebuild, a sidecar
+ * write) throws out of {@link NodeSetUpdateRollbackUnit}, which rolls back
+ * the row, the claims, the sidecars, recorded history, the receipt and the
+ * revision clock together. Nothing is compensated step by step.
+ *
+ * ## Why the claim order is row -> probe -> drop -> re-claim
+ *
+ * Unlike every other node write, the uniqueness claim happens AFTER the row
+ * write, for the reason above. The cross-kind re-check below re-probes every
+ * changed key across the constraint's scope before a single entry is
+ * dropped. The per-graph write fence (which a shared-scope constraint forces
+ * this write to take) keeps a concurrent claim from landing between the
+ * probe and the reinsert; for a kind-scoped constraint, a claim that lands
+ * there anyway makes the re-claim refuse, and the unit takes the whole update
+ * back.
+ *
+ * ## What bounds the result
+ *
+ * The statement's after-images are mapped row by row into arrays; nothing
+ * spreads them into a call's arguments or joins them into one string, so the
+ * only bound on the set size is memory. Every follow-up statement (the probe,
+ * the purge, the re-claim, the sidecar batches) chunks its rows by the
+ * backend's own batch budget.
+ */
+export async function applyNodeSetUpdate(
+  ctx: NodeWriteContext,
+  args: NodeSetUpdateWork,
+  backend: Backend,
+  rollbackUnit: NodeSetUpdateRollbackUnit,
+): Promise<NodeSetUpdateResult> {
+  const { kind, schema, uniqueConstraints } = args;
+  refuseNodeSetUpdateTarget(ctx, args, backend);
+  const commonParams = {
+    graphId: ctx.graphId,
+    kind,
+    patch: args.patch,
+    unsetProperties: args.unsetProperties,
+    candidateIds: args.candidateIds,
+    candidateIdColumn: args.candidateIdColumn,
+  } as const;
+  // Both members were found present above.
+  const executeNodeSetUpdate: () => Promise<UpdateNodeSetResult> =
+    args.operation === "compareAndSet" ?
+      () =>
+        requireDefined(backend.compareAndSetNode)({
+          ...commonParams,
+          operation: "compareAndSet",
+          expected: args.expected,
+        })
+    : () =>
+        requireDefined(backend.updateNodeSet)({
+          ...commonParams,
+          operation: "updateWhere",
+        });
 
   // Every refusal that depends only on the request and the target is behind
   // us. From the statement on, everything is one unit.

@@ -2,12 +2,7 @@ import { type SQL, sql } from "drizzle-orm";
 
 import { CompilerInvariantError } from "../../../errors";
 import { getDialect } from "../../../query/dialect";
-import type { DialectAdapter } from "../../../query/dialect/types";
-import { jsonPointer } from "../../../query/json-pointer";
-import {
-  sql as portableSql,
-  type SqlFragment,
-} from "../../../query/sql-fragment";
+import { sql as portableSql } from "../../../query/sql-fragment";
 import { resolveStampedValidityLowerBound } from "../../../utils/date";
 import type {
   AtomicNodeBatchEntry,
@@ -17,13 +12,16 @@ import type {
   AtomicNodeReplacementEntry,
   AtomicNodeResolvedUpdateEntry,
 } from "../../capabilities/atomic-mutation-program";
+import {
+  nodeSetUpdateExpectationPredicate,
+  nodeSetUpdatePatch,
+} from "../../node-set-update-bindings";
 import type {
   CompareAndSetNodeParams,
   DeleteNodeParams,
   HardDeleteNodeParams,
   HardDeleteNodesBatchParams,
   InsertNodeParams,
-  NodePropertyExpectation,
   ResolvedNodeUpdateBatchParams,
   SchemaWriteFenceParams,
   SqlDialect,
@@ -1071,19 +1069,6 @@ export function buildReadAtomicNodeMutationPostimages(
   `;
 }
 
-function buildNodeExpectationPredicate(
-  adapter: DialectAdapter,
-  propsColumn: SqlFragment,
-  property: string,
-  expectation: NodePropertyExpectation,
-): SqlFragment {
-  const pointer = jsonPointer([property]);
-  if (expectation.kind === "absent") {
-    return portableSql`NOT ${adapter.jsonHasPath(propsColumn, pointer)}`;
-  }
-  return adapter.jsonScalarPathEquals(propsColumn, pointer, expectation.value);
-}
-
 /**
  * The relations the set update introduces, by preferred name (see
  * {@link buildUpdateNodeSet}). They are resolved per schema through
@@ -1137,11 +1122,13 @@ export function buildUpdateNodeSet(
 ): SQL {
   const { nodes } = tables;
   const adapter = getDialect(dialect);
+  // The patch and the expectations are the shared fragments whose bindings
+  // `nodeSetUpdateBindParameterCount` counts (`../../node-set-update-bindings.ts`).
   const patchedProps = toDrizzleSql(
-    adapter.jsonSetProperties(
+    nodeSetUpdatePatch(
+      adapter,
       portableSql.identifier(nodes.props.name),
-      params.patch,
-      params.unsetProperties ?? [],
+      params,
     ),
     dialect,
   );
@@ -1150,7 +1137,7 @@ export function buildUpdateNodeSet(
     params.operation === "compareAndSet" ?
       Object.entries(params.expected).map(([property, expectation]) =>
         toDrizzleSql(
-          buildNodeExpectationPredicate(
+          nodeSetUpdateExpectationPredicate(
             adapter,
             propsColumn,
             property,

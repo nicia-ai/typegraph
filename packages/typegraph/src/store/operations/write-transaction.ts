@@ -657,6 +657,13 @@ export type WriteTransactionOptions<T> = Readonly<{
   didWrite?: (result: T) => boolean;
   fencesConstraintProbe?: ConstraintFenceReason | undefined;
   /**
+   * Refusals the frame's target decides, run on that target as the frame's
+   * first step: before the writer-slot check, the schema fence, the graph
+   * lock and the body, so a write it refuses issues no statement of the
+   * frame. It must issue none itself; it throws to refuse.
+   */
+  preflight?: ((target: StatementBackend) => void) | undefined;
+  /**
    * The row-work callback's first statement carries the schema fence itself.
    * This is a narrowly-scoped first-party insert optimization: callers must
    * take no graph or identity lock before that statement and must perform the
@@ -1303,6 +1310,7 @@ function runInWriteTransactionAttempt<T>(
     entry,
     async (frame: OperationEntry): Promise<T> => {
       const target = operationEntryBackend(frame);
+      options?.preflight?.(target);
       await ensureAdoptedConstraintWriterSlot(
         ctx,
         frame,
@@ -1431,7 +1439,7 @@ function runInWriteTransactionAttempt<T>(
       // the frame advances only there and only after every row/sidecar write
       // succeeded: after its body returns, or inside the body's rollback unit
       // when the body takes the advance there ({@link FrameRevisionAdvance}).
-      let advancedInBody = false;
+      const advanced = { inBody: false };
       const revisionAdvance: FrameRevisionAdvance | undefined =
         (
           session === undefined &&
@@ -1445,7 +1453,7 @@ function runInWriteTransactionAttempt<T>(
               ctx.graphId,
               ownsWriteLock,
             );
-            advancedInBody = true;
+            advanced.inBody = true;
           }
         : undefined;
       const result = await (acquiresLock ?
@@ -1459,7 +1467,7 @@ function runInWriteTransactionAttempt<T>(
       }
       if (
         revisionAdvance !== undefined &&
-        !advancedInBody &&
+        !advanced.inBody &&
         (options?.didWrite?.(result) ?? true)
       ) {
         await revisionAdvance();

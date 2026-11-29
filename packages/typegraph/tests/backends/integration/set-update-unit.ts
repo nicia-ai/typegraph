@@ -22,6 +22,7 @@ import { z } from "zod";
 import {
   createAdapterStoreWithSchema,
   createStore,
+  createStoreWithSchema,
   defineGraph,
   defineNode,
   type GraphBackend,
@@ -30,8 +31,13 @@ import {
 } from "../../../src";
 import {
   deriveBackend,
+  projectBackendWithout,
   projectGraphBackend,
 } from "../../../src/backend/derive-backend";
+import {
+  type NodeSetUpdateBindingParams,
+  nodeSetUpdateBindParameterCount,
+} from "../../../src/backend/node-set-update-bindings";
 import {
   type AdapterBackend,
   rowPropsToObject,
@@ -83,6 +89,38 @@ export const unitGraph = defineGraph({
 });
 
 const unitRegistry = buildKindRegistry(unitGraph);
+
+/** Nullable fields a `compareAndSet()` can expect `null` of. */
+const BUDGET_NULLABLE_FIELDS = [
+  "first",
+  "second",
+  "third",
+  "fourth",
+  "fifth",
+  "sixth",
+  "seventh",
+  "eighth",
+] as const;
+
+const BudgetItem = defineNode("BudgetItem", {
+  schema: z.object({
+    label: z.string(),
+    ...Object.fromEntries(
+      BUDGET_NULLABLE_FIELDS.map((field) => [field, z.string().nullish()]),
+    ),
+  }) as z.ZodObject<
+    { label: z.ZodString } & Record<
+      (typeof BUDGET_NULLABLE_FIELDS)[number],
+      z.ZodOptional<z.ZodNullable<z.ZodString>>
+    >
+  >,
+});
+
+const budgetGraph = defineGraph({
+  id: "set_update_bind_budget",
+  nodes: { BudgetItem: { type: BudgetItem } },
+  edges: {},
+});
 
 /** The claim row `email` keys under the account's unique constraint. */
 function emailClaimTarget(email: string) {
@@ -1279,6 +1317,189 @@ export function registerSetUpdateUnitIntegrationTests(
         });
       },
     );
+  });
+
+  // The refusals the frame's target decides — a claim member the target
+  // lacks, a statement over the target's bind budget — come before the frame
+  // takes any fence, so a refused update sends nothing to the transaction.
+  describe("a set update's target refusals come before the frame's first statement", () => {
+    const MISSING_MEMBERS = [
+      ["checkUniqueBatch", "RESOLVED_NODE_UNIQUENESS_UNSUPPORTED"],
+      ["hardDeleteUniquesByNodeIds", "SET_UPDATE_UNIQUENESS_UNSUPPORTED"],
+      ["insertUniqueBatch", "SET_UPDATE_UNIQUENESS_UNSUPPORTED"],
+    ] as const;
+    const RECEIVERS = ["the store", "store.transaction()"] as const;
+
+    for (const receiver of RECEIVERS) {
+      for (const [member, code] of MISSING_MEMBERS) {
+        it.for(SET_UPDATE_VERBS)(
+          `%s on ${receiver}, on a transaction target without ${member}, refuses with ${code} and no statement`,
+          async (verb) => {
+            const store = await context.createStore(unitGraph);
+            const account = await store.nodes.UnitAccount.create(
+              { email: "first@unit.example", plan: "free", bio: "giraffe" },
+              { id: "account" },
+            );
+            const gated = gatedBackend(
+              decorateTransactions(store.backend, (target) =>
+                projectBackendWithout(target, [member]),
+              ),
+              {},
+            );
+            // Schema-managed, so the frame takes its schema fence first.
+            const [narrowed] = await createStoreWithSchema(
+              unitGraph,
+              gated.backend,
+            );
+            const update = (accounts: UnitAccounts) =>
+              moveAccount(accounts, verb, account.id, "first@unit.example", {
+                email: "second@unit.example",
+              });
+
+            let statements: readonly string[] = [];
+            let refusal: string;
+            if (receiver === "the store") {
+              const mark = gated.trace.length;
+              refusal = refusalCode(
+                await settle(update(narrowed.nodes.UnitAccount)),
+              );
+              statements = gated.trace.slice(mark).map((call) => call.member);
+            } else {
+              refusal = await narrowed.transaction(async (tx) => {
+                const mark = gated.trace.length;
+                const outcome = refusalCode(
+                  await settle(update(tx.nodes.UnitAccount)),
+                );
+                statements = gated.trace.slice(mark).map((call) => call.member);
+                return outcome;
+              });
+            }
+
+            expect({
+              refusal,
+              statements,
+              state: await observeState(store, ["first@unit.example"], []),
+            }).toEqual({
+              refusal: `ConfigurationError:${code}`,
+              statements: [],
+              state: {
+                rows: [[account.id, "first@unit.example", "free", 1]],
+                claims: { "first@unit.example": account.id },
+                hits: {},
+              },
+            });
+          },
+        );
+      }
+
+      // The budget is the transaction target's, the port the statement runs
+      // on, and the count is the compiled statement's: a `null` expectation
+      // binds what its predicate binds (nothing on SQLite), and the patch and
+      // the statement's own parameters count. A statement at exactly the
+      // budget runs; one parameter over it is refused with nothing sent.
+      it.for(SET_UPDATE_VERBS)(
+        `%s on ${receiver} runs at exactly the executing port's bind budget and is refused one parameter over it`,
+        async (verb) => {
+          const store = await context.createStore(budgetGraph);
+          const item = await store.nodes.BudgetItem.create(
+            {
+              label: "before",
+              ...Object.fromEntries(
+                // eslint-disable-next-line unicorn/no-null -- stored nulls a null expectation matches.
+                BUDGET_NULLABLE_FIELDS.map((field) => [field, null]),
+              ),
+            },
+            { id: "item" },
+          );
+          let budget: number | undefined;
+          let captured: NodeSetUpdateBindingParams | undefined;
+          const gated = gatedBackend(
+            decorateTransactions(store.backend, (target) => {
+              const updateNodeSet = requireDefined(target.updateNodeSet);
+              const compareAndSetNode = requireDefined(
+                target.compareAndSetNode,
+              );
+              return deriveBackend(target, {
+                capabilities:
+                  budget === undefined ?
+                    target.capabilities
+                  : { ...target.capabilities, maxBindParameters: budget },
+                updateNodeSet: (params) => {
+                  captured = params;
+                  return updateNodeSet(params);
+                },
+                compareAndSetNode: (params) => {
+                  captured = params;
+                  return compareAndSetNode(params);
+                },
+              });
+            }),
+            {},
+          );
+          const budgeted = createStore(budgetGraph, gated.backend);
+          const run = async (label: string) => {
+            const call = (items: typeof budgeted.nodes.BudgetItem) =>
+              verb === "updateWhere" ?
+                items.updateWhere({
+                  patch: { label, first: label, second: label },
+                  where: (candidate) => candidate.id.eq(item.id),
+                })
+              : items.compareAndSet(item.id, {
+                  expected: Object.fromEntries(
+                    // eslint-disable-next-line unicorn/no-null -- a null expectation is the case.
+                    BUDGET_NULLABLE_FIELDS.map((field) => [field, null]),
+                  ),
+                  patch: { label },
+                });
+            if (receiver === "the store") {
+              const mark = gated.trace.length;
+              const outcome = refusalCode(
+                await settle(call(budgeted.nodes.BudgetItem)),
+              );
+              return {
+                outcome,
+                statements: gated.trace.length - mark,
+              };
+            }
+            return budgeted.transaction(async (tx) => {
+              const mark = gated.trace.length;
+              const outcome = refusalCode(
+                await settle(call(tx.nodes.BudgetItem)),
+              );
+              return { outcome, statements: gated.trace.length - mark };
+            });
+          };
+          // Learn the statement's count from a run with no budget.
+          const probe = await run("probe");
+          expect(probe.outcome).toBe("resolved");
+          const count = nodeSetUpdateBindParameterCount(
+            store.backend.dialect,
+            requireDefined(captured),
+          );
+
+          budget = count - 1;
+          const over = await run("over");
+          const afterOver = await store.nodes.BudgetItem.getById(item.id);
+          budget = count;
+          const exact = await run("exact");
+          const afterExact = await store.nodes.BudgetItem.getById(item.id);
+
+          expect({
+            over: over.outcome,
+            overStatements: over.statements,
+            afterOver: afterOver?.label,
+            exact: exact.outcome,
+            afterExact: afterExact?.label,
+          }).toEqual({
+            over: "ConfigurationError:SET_UPDATE_BIND_BUDGET_EXCEEDED",
+            overStatements: 0,
+            afterOver: "probe",
+            exact: "resolved",
+            afterExact: "exact",
+          });
+        },
+      );
+    }
   });
 
   // A unit whose savepoint cannot be rolled back has left statements of a

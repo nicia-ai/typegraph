@@ -336,7 +336,9 @@ import {
   type NodeDeleteRequest,
   nodeDeleteRequiresPortablePath,
   type NodeInsertSyncItem,
+  type NodeSetUpdateWork,
   readEdgesConnectedToNodes,
+  refuseNodeSetUpdateTarget,
   refuseNodeSetUpdateUnit,
 } from "./node-write-pipeline";
 import {
@@ -6695,13 +6697,6 @@ export async function executeNodeSetUpdate<G extends GraphDef>(
       normalizeCompareAndSetExpectations(schema, kind, request.expected)
     : createDataKeyedBag<NodePropertyExpectation>();
 
-  refuseNodeSetUpdateOverBindBudget(
-    backend,
-    kind,
-    operation,
-    candidateIds,
-    expected,
-  );
   // The whole call is one rollback unit. Refused here, before the first
   // statement, where the transaction it joins cannot provide one.
   const unitRefusal = resolveWriteUnitRefusal(ctx, backend);
@@ -6759,6 +6754,29 @@ export async function executeNodeSetUpdate<G extends GraphDef>(
     );
   }
 
+  const work: NodeSetUpdateWork =
+    operation === "compareAndSet" ?
+      {
+        operation: "compareAndSet",
+        kind,
+        schema,
+        uniqueConstraints,
+        patch,
+        unsetProperties,
+        candidateIds,
+        candidateIdColumn,
+        expected,
+      }
+    : {
+        operation: "updateWhere",
+        kind,
+        schema,
+        uniqueConstraints,
+        patch,
+        unsetProperties,
+        candidateIds,
+        candidateIdColumn,
+      };
   const hookContext = ctx.createBulkOperationContext(operation, kind);
   // Inside a caller's transaction the update takes a savepoint unit, so it
   // holds that unit from before its first statement (its locks and fences):
@@ -6778,78 +6796,24 @@ export async function executeNodeSetUpdate<G extends GraphDef>(
         entry,
         (session) =>
           session.reviseNodeSet(
-            operation === "compareAndSet" ?
-              {
-                operation: "compareAndSet",
-                kind,
-                schema,
-                uniqueConstraints,
-                patch,
-                unsetProperties,
-                candidateIds,
-                candidateIdColumn,
-                expected,
-              }
-            : {
-                operation: "updateWhere",
-                kind,
-                schema,
-                uniqueConstraints,
-                patch,
-                unsetProperties,
-                candidateIds,
-                candidateIdColumn,
-              },
+            work,
             // This path states no window — it patches properties — so the write
             // asserts no stored lower bound. The set UPDATE has no field to
             // carry one, so a future windowed set update is refused here rather
             // than run unfenced.
             { validityLowerBound: {} },
           ),
-        { didWrite: (result) => result.affectedCount > 0 },
+        {
+          didWrite: (result) => result.affectedCount > 0,
+          // The target's refusals (a missing member, a statement over the
+          // executing port's bind budget), decided on the frame's target
+          // before its first fence, so a refused update sends nothing.
+          preflight: (target) => {
+            refuseNodeSetUpdateTarget(ctx, work, target);
+          },
+        },
       ),
     ),
-  );
-}
-
-/**
- * Refuses a set update whose one statement cannot fit the backend's
- * bound-parameter budget (`capabilities.maxBindParameters`), before the unit
- * opens and before any statement: a decision the request alone makes.
- *
- * The statement binds every parameter of the candidate query, plus at least
- * one per expected value, so a request whose count already exceeds the budget
- * certainly cannot run. The patch and the parameters the backend's statement
- * adds of its own (graph, kind, timestamp) are not counted: their number
- * differs by dialect (PostgreSQL binds the whole patch as one value). A
- * request within that margin of the budget that the engine still refuses
- * fails inside the unit and is rolled back whole.
- */
-function refuseNodeSetUpdateOverBindBudget(
-  backend: StatementBackend,
-  kind: string,
-  operation: "updateWhere" | "compareAndSet",
-  candidateIds: CompiledSelectSql,
-  expected: Readonly<Record<string, NodePropertyExpectation>>,
-): void {
-  const bindBudget = backend.capabilities.maxBindParameters;
-  if (bindBudget === undefined) return;
-  const candidateBinds = candidateIds.chunks.filter(
-    (chunk) => chunk.kind === "parameter",
-  ).length;
-  const bindCount =
-    candidateBinds +
-    Object.values(expected).filter(
-      (expectation) => expectation.kind === "value",
-    ).length;
-  if (bindCount <= bindBudget) return;
-  throw new ConfigurationError(
-    `${operation}() cannot fit its statement in the backend's bound-parameter budget`,
-    { code: "SET_UPDATE_BIND_BUDGET_EXCEEDED", kind, bindCount, bindBudget },
-    {
-      suggestion:
-        "Reduce the number of predicates in the selection, or split the update into several calls.",
-    },
   );
 }
 
