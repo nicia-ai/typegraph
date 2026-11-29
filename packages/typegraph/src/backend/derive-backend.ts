@@ -119,6 +119,45 @@ function resolveDerivedCapabilities(
     : downgradeAtomicBatch(typed);
 }
 
+/**
+ * The members whose replacement must restate
+ * `capabilities.nodeUpdatePrecondition`: the node row writes that declaration
+ * is a promise about.
+ */
+const NODE_UPDATE_PRECONDITION_MEMBERS = [
+  "updateNode",
+  "updateResolvedNodesBatch",
+] as const;
+
+/**
+ * Withdraws `nodeUpdatePrecondition` from a derivation whose overlay replaces
+ * a node row write without restating `capabilities`. The declaration says the
+ * write applies the read-row predicate; a replacement may not, and a promise
+ * about a member the overlay swapped out is not the base's to make. An overlay
+ * that upholds it restates it by overriding `capabilities` as well.
+ */
+function withdrawUnrestatedNodeUpdatePrecondition(
+  capabilities: unknown,
+  overrides: object,
+  overridesCapabilities: boolean,
+): unknown {
+  if (overridesCapabilities) return capabilities;
+  if (
+    !NODE_UPDATE_PRECONDITION_MEMBERS.some((member) =>
+      Object.hasOwn(overrides, member),
+    )
+  ) {
+    return capabilities;
+  }
+  if (typeof capabilities !== "object" || capabilities === null) {
+    return capabilities;
+  }
+  if (!("nodeUpdatePrecondition" in capabilities)) return capabilities;
+  const { nodeUpdatePrecondition: _withdrawn, ...withdrawn } =
+    capabilities as BackendCapabilities;
+  return Object.freeze(withdrawn);
+}
+
 function deriveExecutionCapabilities(
   base: object,
   overrides: object,
@@ -129,10 +168,19 @@ function deriveExecutionCapabilities(
     overridesCapabilities ?
       (Reflect.get(overrides, "capabilities", overrides) as unknown)
     : (Reflect.get(base, "capabilities", base) as unknown);
-  return resolveDerivedCapabilities(
+  const resolved = resolveDerivedCapabilities(
     capabilities,
     preserveAtomicSession && !overridesCapabilities,
   );
+  const source = resolved ?? capabilities;
+  const derived = withdrawUnrestatedNodeUpdatePrecondition(
+    source,
+    overrides,
+    overridesCapabilities,
+  );
+  // Nothing withdrawn: `resolved` as before, where `undefined` keeps the proxy
+  // reading `capabilities` straight through to its source.
+  return derived === source ? resolved : derived;
 }
 
 /**

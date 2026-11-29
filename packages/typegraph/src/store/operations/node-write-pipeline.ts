@@ -94,6 +94,10 @@ import { type GraphWriteLock } from "../recorded-capture/clock";
 import { reviveStoredDateProps } from "../stored-date-revival";
 import { type NodeDeletePlan } from "../types";
 import { hardDeleteEdgeRows, softDeleteEdgeRows } from "./edge-write-pipeline";
+import {
+  assertRowVersionHonored,
+  nodeRowPrecondition,
+} from "./node-row-precondition";
 
 type Backend = StatementBackend;
 
@@ -657,66 +661,7 @@ function parseRowProps(row: NodeRow): Record<string, unknown> {
 }
 
 /**
- * Runs one node row UPDATE bound to the version of the row it was planned
- * from, and proves the backend honored the binding.
- *
- * Every store node update is a read-then-write pair: its props are merged
- * over, and its claim transition planned from, `existing`. Under PostgreSQL
- * READ COMMITTED another session can commit a write to the same row between
- * the read and the UPDATE, and an UPDATE predicated on identity alone then
- * writes props and claims decided from a superseded row — the lost update that
- * left a row holding one unique value while its claim named another. So the
- * UPDATE carries `existing.version` in its own `WHERE`
- * ({@link UpdateNodeParams.expectedVersion}): a row that moved matches
- * nothing, the claim transition compensates itself, and the caller's recovery
- * re-reads and decides again from the row that is really there. This is the
- * one place the version is taken from: the write is handed it, so no caller
- * can bind a write to a row other than the one its plan was read off.
- *
- * Whether the backend honored the binding is {@link assertRowVersionHonored}'s
- * to decide, once the transition is complete.
- */
-function rowVersionWrite(
-  existing: NodeRow,
-  write: (expectedVersion: number) => Promise<NodeRow>,
-): Promise<NodeRow> {
-  return write(existing.version);
-}
-
-/**
- * Refuses a row write a backend made without honoring
- * {@link UpdateNodeParams.expectedVersion}. Every store update increments the
- * version by one, so a returned row whose version is not exactly one past
- * `existing.version` was written over a newer row (or by a backend that does
- * not increment the version).
- *
- * Called AFTER the claim transition completes, never inside its gated write:
- * the row has been written, and a refusal from inside the gate would make the
- * transition give back the claims for the props the row now holds. Raised
- * here, the row and its claims agree with each other, and the error rolls the
- * write's transaction back unless the caller catches it.
- */
-function assertRowVersionHonored(existing: NodeRow, row: NodeRow): void {
-  if (row.version !== existing.version + 1) {
-    throw new ConfigurationError(
-      `The backend's updateNode wrote ${existing.kind} "${existing.id}" at version ${String(row.version)}, but the store planned the write from version ${String(existing.version)}: it did not apply UpdateNodeParams.expectedVersion, so the write may have replaced a newer row.`,
-      {
-        operation: "updateNode",
-        kind: existing.kind,
-        id: existing.id,
-        expectedVersion: existing.version,
-        returnedVersion: row.version,
-      },
-      {
-        suggestion:
-          "A custom backend's updateNode must add `version = expectedVersion` to its UPDATE's WHERE clause whenever UpdateNodeParams.expectedVersion is present.",
-      },
-    );
-  }
-}
-
-/**
- * The claims the node's row holds once its version-bound write missed, read
+ * The claims the node's row holds once its row-bound write missed, read
  * from the frame's own transaction target rather than the handle the write
  * ran through: the batched import leg writes through a validation overlay
  * whose rows were read before the peer that moved this one committed. Keyed by
@@ -843,6 +788,9 @@ export async function applyNodeUpdate(
   backend: Backend,
 ): Promise<NodeRow> {
   const { kind, id } = args.existing;
+  // What the write states of the row the plan below is read off; refused here,
+  // before the plan's probes, on a backend that cannot apply it.
+  const precondition = nodeRowPrecondition(backend, args.existing);
 
   // Read-only phase: decide the sidecar changes, refuse a conflict, write
   // nothing.
@@ -890,15 +838,13 @@ export async function applyNodeUpdate(
     () =>
       // The row the claim plan above was read off is the row this write lands
       // on, or it lands on nothing.
-      rowVersionWrite(args.existing, (expectedVersion) =>
-        backend.updateNode({
-          ...updateParams,
-          expectedVersion,
-          ...(args.clearValidTo === true ? { clearValidTo: true as const }
-          : args.validTo === undefined ? {}
-          : { validTo: args.validTo }),
-        }),
-      ),
+      backend.updateNode({
+        ...updateParams,
+        ...precondition,
+        ...(args.clearValidTo === true ? { clearValidTo: true as const }
+        : args.validTo === undefined ? {}
+        : { validTo: args.validTo }),
+      }),
     claimsTheRowHolds(ctx, kind, id, args.uniqueConstraints),
   );
   assertRowVersionHonored(args.existing, row);
@@ -1106,6 +1052,7 @@ export async function applyNodeResurrect(
   backend: Backend,
 ): Promise<NodeRow> {
   const { kind, id } = args.existing;
+  const precondition = nodeRowPrecondition(backend, args.existing);
   const props = parseRowProps(args.existing);
   // One unit, exactly as `applyNodeUpdate`, and for the same reason: the
   // resurrecting UPDATE carries `deleted_at IS NOT NULL`, so a peer that revived
@@ -1126,17 +1073,15 @@ export async function applyNodeResurrect(
     id,
     plan,
     () =>
-      rowVersionWrite(args.existing, (expectedVersion) =>
-        backend.updateNode({
-          graphId: ctx.graphId,
-          kind,
-          id,
-          props,
-          expectedVersion,
-          incrementVersion: true,
-          clearDeleted: true,
-        }),
-      ),
+      backend.updateNode({
+        graphId: ctx.graphId,
+        kind,
+        id,
+        props,
+        ...precondition,
+        incrementVersion: true,
+        clearDeleted: true,
+      }),
     claimsTheRowHolds(ctx, kind, id, args.uniqueConstraints),
   );
   assertRowVersionHonored(args.existing, row);

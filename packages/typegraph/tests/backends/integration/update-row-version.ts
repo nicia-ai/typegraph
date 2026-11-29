@@ -54,6 +54,30 @@
  * when the retry gives up or stops resurrecting; they guard the convergence,
  * as the reopen case does. The lost-race cases ("leaves the winner's claim
  * live") fail when compensation gives back every claimed key.
+ *
+ * A third construction, the SAME-MILLISECOND RECREATE: the row is hard deleted
+ * and created again under its id, holding the moved value, with the
+ * application clock pinned, so the new row equals the one read on id,
+ * version, created_at, updated_at and valid_from. On the PR head before the
+ * props predicate, every recreate case fails except `bulkReplaceById` and the
+ * same-props one; with only the props conjunct removed from
+ * `expectedNodeRowPredicate` the single-row cases fail, and with only the two
+ * batch statements' conjuncts removed the resolved `bulkUpsertById` cases
+ * fail.
+ *
+ * CONTROLS, labelled `control` in their names, pass on main and guard that
+ * they keep passing: the injected `bulkReplaceById` cases (it re-plans its
+ * claims from the row it replaces), the injected resolved `bulkUpsertById`
+ * move (its statement already gated on the version) and the same-props
+ * recreate. The SQLite two-connection cases in
+ * `tests/backends/sqlite/update-row-version-two-connections.test.ts` are
+ * controls too: SQLite's one writer refuses the other session busy.
+ *
+ * The undeclared-backend cases fail on the PR head before the declared
+ * capability (the refusal came after the write, and a caught one committed
+ * the stale row with its claim transition planned from the superseded row);
+ * the import-cache case aborts the import with a `UniquenessError` without
+ * `reconcileRefusedNodeUpdate`.
  */
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -68,6 +92,9 @@ import {
 import { deriveBackend } from "../../../src/backend/derive-backend";
 import {
   type CheckUniqueBatchParams,
+  type NodeRow,
+  rowPropsToJsonText,
+  rowPropsToObject,
   type TransactionBackend,
   type UpdateNodeParams,
 } from "../../../src/backend/types";
@@ -82,7 +109,6 @@ import {
 } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
 import { createGate } from "../../concurrency-utils";
-import { expectObservation } from "../../helpers/known-defect";
 import { type IntegrationTestContext } from "./test-context";
 
 const RvEvent = defineNode("RvEvent", {
@@ -280,6 +306,14 @@ type EntryPoint = Readonly<{
    * one its write is planned from.
    */
   plannedFromRead: number;
+  /**
+   * The injected schedules this entry point already survives on main: a case
+   * of one is a CONTROL, labelled so, which passes without the row-version
+   * change and guards that it keeps passing. The resolved `bulkUpsertById`
+   * statement already gated on the version; `bulkReplaceById` re-plans its
+   * claims from the row it replaces.
+   */
+  controls?: Readonly<{ move?: true; recreate?: true }>;
   run: (store: RvStore, shape: UniqueShape) => Promise<string>;
   expected: EntryExpectation;
 }>;
@@ -339,6 +373,7 @@ const ENTRY_POINTS: readonly EntryPoint[] = [
     rule: "re-applies its patch to the current row",
     appliesTo: () => true,
     plannedFromRead: 1,
+    controls: { move: true },
     run: (store, shape) =>
       outcome(() =>
         collection(store, shape.kind).bulkUpsertById([
@@ -371,6 +406,7 @@ const ENTRY_POINTS: readonly EntryPoint[] = [
     rule: "stores its whole row, with claims planned from the current row",
     appliesTo: () => true,
     plannedFromRead: 1,
+    controls: { move: true, recreate: true },
     run: (store, shape) =>
       outcome(() =>
         collection(store, shape.kind).bulkReplaceById([
@@ -638,6 +674,31 @@ function tombstoneRewrite(graphId: string, props: Record<string, unknown>) {
   };
 }
 
+/**
+ * Hard-deletes the row and creates it again under the same id holding the
+ * moved value, with its claim: what a `hardDelete` and a `create` by another
+ * session leave behind. The new row starts again at version 1.
+ */
+function recreateIntervention(graphId: string, shape: UniqueShape) {
+  return async (target: GraphBackend | TransactionBackend): Promise<void> => {
+    await target.hardDeleteNode({ graphId, kind: shape.kind, id: ROW_ID });
+    await target.insertNode({
+      graphId,
+      kind: shape.kind,
+      id: ROW_ID,
+      props: { name: "row", [shape.field]: shape.asJson(shape.after) },
+    });
+    await target.insertUnique({
+      graphId,
+      nodeKind: shape.kind,
+      constraintName: shape.constraintName,
+      key: keyOf(shape, shape.after),
+      concreteKind: shape.kind,
+      nodeId: ROW_ID,
+    });
+  };
+}
+
 function moveIntervention(graphId: string, shape: UniqueShape) {
   const claimRow = (value: unknown) => ({
     graphId,
@@ -709,15 +770,60 @@ async function raceAgainstHeldMove(
   return { holder: await holding, contender: await operating };
 }
 
+/** The columns, other than its props, that could tell two incarnations of a row apart. */
+type IncarnationFields = Readonly<{
+  id: string;
+  version: number;
+  created_at: string;
+  updated_at: string;
+  valid_from: string | undefined;
+}>;
+
+function incarnationFields(
+  row: Awaited<ReturnType<GraphBackend["getNode"]>>,
+): IncarnationFields {
+  const present = requireDefined(row);
+  return {
+    id: present.id,
+    version: present.version,
+    created_at: present.created_at,
+    updated_at: present.updated_at,
+    valid_from: present.valid_from,
+  };
+}
+
+/** Runs `run` with the application clock held at one instant. */
+async function withPinnedClock<T>(run: () => Promise<T>): Promise<T> {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-03-04T05:06:07.089Z"));
+  try {
+    return await run();
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 /**
- * A port whose `updateNode` drops `expectedVersion` before the statement: a
- * custom backend written before the predicate existed.
+ * A port whose `updateNode` drops the read-row predicate before the statement:
+ * a custom backend written before the predicate existed. `declares` is whether
+ * its overlay restates `capabilities` (and so the base's
+ * `nodeUpdatePrecondition`): restated, it is a backend that declares the
+ * capability and does not honor it; not restated, the derivation withdraws the
+ * declaration, as it does for any overlay that replaces `updateNode`.
  */
-function ignoringExpectedVersion(backend: GraphBackend): GraphBackend {
+function ignoringExpectedVersion(
+  backend: GraphBackend,
+  declares: boolean,
+): GraphBackend {
   function stripped<B extends GraphBackend | TransactionBackend>(target: B) {
     return deriveBackend(target, {
+      ...(declares ? { capabilities: target.capabilities } : {}),
       updateNode: (params: UpdateNodeParams) => {
-        const { expectedVersion: _ignored, ...unfenced } = params;
+        const {
+          expectedVersion: _ignoredVersion,
+          expectedProps: _ignoredProps,
+          ...unfenced
+        } = params;
         return target.updateNode(unfenced);
       },
     } as never);
@@ -728,15 +834,173 @@ function ignoringExpectedVersion(backend: GraphBackend): GraphBackend {
   });
 }
 
+/** An error's name and its `details.code`, or `"written"`. */
+async function refusal(write: () => Promise<unknown>): Promise<string> {
+  try {
+    await write();
+    return "written";
+  } catch (error) {
+    if (!(error instanceof Error)) return String(error);
+    const code = (error as { details?: { code?: unknown } }).details?.code;
+    return typeof code === "string" ? `${error.name}: ${code}` : error.name;
+  }
+}
+
+/** A row created holding `code-1`, and that row as the backend reads it. */
+async function seeded(
+  context: IntegrationTestContext,
+): Promise<
+  Readonly<{ graphId: string; backend: GraphBackend; read: NodeRow }>
+> {
+  const graphId = nextGraphId();
+  const [store] = await createStoreWithSchema(
+    buildGraph(graphId),
+    context.getBackend(),
+  );
+  await store.nodes.RvTag.create(
+    { name: "row", code: "code-1" },
+    { id: ROW_ID },
+  );
+  const backend = context.getBackend();
+  return {
+    graphId,
+    backend,
+    read: requireDefined(await backend.getNode(graphId, "RvTag", ROW_ID)),
+  };
+}
+
+async function replaceInPlace(
+  backend: GraphBackend,
+  graphId: string,
+): Promise<void> {
+  const nodes = createSqlSchema(backend.tableNames).nodesTable;
+  await requireDefined(backend.executeStatement)(
+    asCompiledStatementSql(sql`
+      UPDATE ${nodes}
+      SET props = ${JSON.stringify({ name: "row", code: "code-2" })}
+      WHERE graph_id = ${graphId} AND kind = 'RvTag' AND id = ${ROW_ID}
+    `),
+  );
+}
+
 export function registerUpdateRowVersionIntegrationTests(
   context: IntegrationTestContext,
 ): void {
+  // The declaration is data; what it promises is the statement. Each bundled
+  // backend and driver declares it, root and transaction alike, and its
+  // conditional writes are run here against rows that match, that moved
+  // (another version) and that were replaced in place (same version, other
+  // props — what a same-millisecond hard delete and recreate leaves).
+  describe("a bundled backend applies the node update precondition it declares", () => {
+    it("declares it on the root backend and on a transaction backend", async () => {
+      const backend = context.getBackend();
+      const inTransaction = await backend.transaction((tx) =>
+        Promise.resolve(tx.capabilities.nodeUpdatePrecondition),
+      );
+      expect({
+        root: backend.capabilities.nodeUpdatePrecondition,
+        transaction: inTransaction,
+      }).toEqual({
+        root: "version-and-props",
+        transaction: "version-and-props",
+      });
+    });
+
+    for (const target of [
+      { name: "the row it read", moves: "none" },
+      { name: "a row that moved to another version", moves: "version" },
+      {
+        name: "a row replaced in place at the same version",
+        moves: "props",
+      },
+    ] as const) {
+      it(`updateNode stated against ${target.name} ${target.moves === "none" ? "writes it" : "matches nothing"}`, async () => {
+        const { graphId, backend, read } = await seeded(context);
+        if (target.moves === "version") {
+          await backend.updateNode({
+            graphId,
+            kind: "RvTag",
+            id: ROW_ID,
+            props: { name: "row", code: "code-2" },
+            incrementVersion: true,
+          });
+        }
+        if (target.moves === "props") await replaceInPlace(backend, graphId);
+
+        const written = await refusal(() =>
+          backend.updateNode({
+            graphId,
+            kind: "RvTag",
+            id: ROW_ID,
+            props: { name: RENAMED, code: "code-1" },
+            expectedVersion: read.version,
+            expectedProps: rowPropsToJsonText(read.props),
+            incrementVersion: true,
+          }),
+        );
+        const stored = requireDefined(
+          await backend.getNode(graphId, "RvTag", ROW_ID),
+        );
+        expect({
+          written,
+          name: rowPropsToObject(stored.props)["name"],
+        }).toEqual(
+          target.moves === "none" ?
+            { written: "written", name: RENAMED }
+          : { written: "DatabaseOperationError", name: "row" },
+        );
+      });
+
+      it(`updateResolvedNodesBatch stated against ${target.name} ${target.moves === "none" ? "writes it" : "writes nothing"}`, async () => {
+        const { graphId, backend, read } = await seeded(context);
+        if (target.moves === "version") {
+          await backend.updateNode({
+            graphId,
+            kind: "RvTag",
+            id: ROW_ID,
+            props: { name: "row", code: "code-2" },
+            incrementVersion: true,
+          });
+        }
+        if (target.moves === "props") await replaceInPlace(backend, graphId);
+
+        const rows = await backend.transaction((tx) =>
+          requireDefined(tx.updateResolvedNodesBatch)({
+            entries: [
+              {
+                graphId,
+                kind: "RvTag",
+                id: ROW_ID,
+                props: { name: RENAMED, code: "code-1" },
+                expectedVersion: read.version,
+                expectedProps: rowPropsToJsonText(read.props),
+              },
+            ],
+          }),
+        );
+        const stored = requireDefined(
+          await backend.getNode(graphId, "RvTag", ROW_ID),
+        );
+        expect({
+          written: rows.length,
+          name: rowPropsToObject(stored.props)["name"],
+        }).toEqual(
+          target.moves === "none" ?
+            { written: 1, name: RENAMED }
+          : { written: 0, name: "row" },
+        );
+      });
+    }
+  });
+
   describe("a node update is bound to the row version it was planned from", () => {
-    it("a backend whose updateNode ignores expectedVersion is refused and nothing it wrote survives", async () => {
+    // The backstop: a backend that DECLARES the capability and ignores the
+    // predicate is caught by the returned row's version, after the write.
+    it("a backend that declares the precondition but ignores it is refused and nothing it wrote survives", async () => {
       const shape = requireDefined(SHAPES[0]);
       const graphId = nextGraphId();
       const interleaver = createReadInterleaver(
-        ignoringExpectedVersion(context.getBackend()),
+        ignoringExpectedVersion(context.getBackend(), true),
         moveIntervention(graphId, shape),
       );
       const [store] = await createStoreWithSchema(
@@ -774,141 +1038,212 @@ export function registerUpdateRowVersionIntegrationTests(
       });
     });
 
-    it("a refusal of a backend that ignores expectedVersion, caught inside a transaction that commits, leaves the row and its claims agreeing", async () => {
-      const shape = requireDefined(
-        SHAPES.find((candidate) => candidate.kind === "RvTag"),
-      );
-      const graphId = nextGraphId();
-      const interleaver = createReadInterleaver(
-        ignoringExpectedVersion(context.getBackend()),
-        moveIntervention(graphId, shape),
-      );
-      const [store] = await createStoreWithSchema(
-        buildGraph(graphId),
-        interleaver.backend,
-      );
-      await collection(store, shape.kind).create(
-        rowProps(shape, "row", shape.before) as never,
-        { id: ROW_ID },
-      );
+    // A backend that does not declare the capability is refused before the
+    // update issues a statement, so a caller that catches the refusal and
+    // commits commits nothing of it. A check of the returned row could not
+    // do that: it runs once the row is written. The unrelated-field patch is
+    // the shape that check let through: the stale write restores the old
+    // unique value with an empty claim transition, and the claim the moved row
+    // took stays live.
+    for (const patch of [
+      { name: "an unrelated field", props: { name: RENAMED } },
+      { name: "the unique field", props: { code: "code-3" } },
+    ] as const) {
+      it(`a node update through a backend that does not declare the precondition, patching ${patch.name}, is refused before any statement and a caught refusal commits nothing`, async () => {
+        const shape = requireDefined(
+          SHAPES.find((candidate) => candidate.kind === "RvTag"),
+        );
+        const graphId = nextGraphId();
+        const interleaver = createReadInterleaver(
+          ignoringExpectedVersion(context.getBackend(), false),
+          moveIntervention(graphId, shape),
+        );
+        const [store] = await createStoreWithSchema(
+          buildGraph(graphId),
+          interleaver.backend,
+        );
+        await collection(store, shape.kind).create(
+          rowProps(shape, "row", shape.before) as never,
+          { id: ROW_ID },
+        );
 
-      interleaver.arm(0);
-      const caught: { name?: string } = {};
-      await store.transaction(async (tx) => {
-        const nodes = tx.nodes.RvTag as unknown as RvCollection;
-        try {
-          await nodes.update(ROW_ID as never, { code: "code-3" } as never);
-        } catch (error) {
-          caught.name = error instanceof Error ? error.name : String(error);
-        }
+        interleaver.arm(0);
+        const caught: { outcome?: string } = {};
+        await store.transaction(async (tx) => {
+          const nodes = tx.nodes.RvTag as unknown as RvCollection;
+          caught.outcome = await refusal(() =>
+            nodes.update(ROW_ID as never, patch.props as never),
+          );
+        });
+
+        expect({
+          caught: caught.outcome,
+          // The row was never read: the armed interleaver is still armed.
+          readTheRow: interleaver.fired(),
+          ...(await survivingState(store, interleaver.backend, shape)),
+        }).toEqual({
+          caught: "ConfigurationError: NODE_UPDATE_PRECONDITION_UNSUPPORTED",
+          readTheRow: false,
+          ...expectedState(shape, {
+            value: "before",
+            name: "row",
+            outcome: "",
+          }),
+        });
       });
+    }
 
-      const nodes = collection(store, shape.kind);
-      const stored = requireDefined(await nodes.getById(ROW_ID as never));
-      expect({
-        caught: caught.name,
-        code: stored["code"],
-        claims: await liveClaims(interleaver.backend, graphId, "RvTag_code"),
-        duplicate: await outcome(() =>
-          nodes.create({ name: "duplicate", code: "code-3" } as never),
-        ),
-        vacated: await outcome(() =>
-          nodes.create({ name: "vacated", code: "code-2" } as never),
-        ),
-      }).toEqual({
-        caught: "ConfigurationError",
-        code: "code-3",
-        claims: [
-          {
-            constraint_name: "RvTag_code",
-            key: computeUniqueKey({ code: "code-3" }, ["code"], "binary"),
-            node_id: ROW_ID,
+    // A row hard-deleted and recreated under the same id between the update's
+    // read and its write starts again at version 1. With the application clock
+    // pinned, the recreated row matches the one the update read on id,
+    // version, created_at, updated_at and valid_from: no column the row
+    // carries tells the two incarnations apart. What the update's decisions
+    // were derived from is the stored props, so the write is conditioned on
+    // them too. A recreate holding different props makes the write miss and
+    // the patch re-applies to the row that is there; one holding the same
+    // props is, for every decision the update made, the row it read.
+    for (const recreate of [
+      {
+        name: "another unique value",
+        props: { name: "row", code: "code-2" },
+        expected: { value: "after", name: RENAMED, outcome: "" },
+      },
+      {
+        // CONTROL: passes on main and without the props predicate; it pins
+        // that the predicate does not refuse a row it has no reason to.
+        name: "the same props (control)",
+        props: { name: "row", code: "code-1" },
+        expected: { value: "before", name: RENAMED, outcome: "" },
+      },
+    ] as const) {
+      it(`a patch across a same-millisecond hard delete and recreate holding ${recreate.name} lands on the recreated row's props`, async () => {
+        const shape = requireDefined(
+          SHAPES.find((candidate) => candidate.kind === "RvTag"),
+        );
+        const graphId = nextGraphId();
+        const seen: {
+          read?: IncarnationFields;
+          recreated?: IncarnationFields;
+        } = {};
+        const interleaver = createReadInterleaver(
+          context.getBackend(),
+          async (target) => {
+            seen.read = incarnationFields(
+              await target.getNode(graphId, shape.kind, ROW_ID),
+            );
+            await target.hardDeleteNode({
+              graphId,
+              kind: shape.kind,
+              id: ROW_ID,
+            });
+            await target.insertNode({
+              graphId,
+              kind: shape.kind,
+              id: ROW_ID,
+              props: recreate.props,
+            });
+            await target.insertUnique({
+              graphId,
+              nodeKind: shape.kind,
+              constraintName: shape.constraintName,
+              key: keyOf(shape, recreate.props.code),
+              concreteKind: shape.kind,
+              nodeId: ROW_ID,
+            });
+            seen.recreated = incarnationFields(
+              await target.getNode(graphId, shape.kind, ROW_ID),
+            );
           },
-        ],
-        duplicate: "UniquenessError",
-        vacated: "written",
-      });
-    });
+        );
+        const [store] = await createStoreWithSchema(
+          buildGraph(graphId),
+          interleaver.backend,
+        );
+        const result = await withPinnedClock(async () => {
+          await collection(store, shape.kind).create(
+            rowProps(shape, "row", shape.before) as never,
+            { id: ROW_ID },
+          );
+          interleaver.arm(0);
+          return entryOutcome(store, shape);
+        });
 
-    // KNOWN DEFECT, pinned (main has it too): a row hard-deleted and recreated
-    // under the same id between the update's read and its write starts again
-    // at version 1, so a patch that read version 1 of the first incarnation
-    // still matches the second and writes the superseded unique value over it,
-    // with the second incarnation's claim left in place. The version
-    // identifies a row's writes, not its incarnation. Draft:
-    // fix-update-row-version-defect-incarnation-version.md.
-    it("a patch across a hard delete and recreate at the same version is not fenced (known defect)", async () => {
-      const shape = requireDefined(
-        SHAPES.find((candidate) => candidate.kind === "RvTag"),
-      );
-      const graphId = nextGraphId();
-      const interleaver = createReadInterleaver(
-        context.getBackend(),
-        async (target) => {
-          await target.hardDeleteNode({
-            graphId,
-            kind: shape.kind,
-            id: ROW_ID,
-          });
-          await target.insertNode({
-            graphId,
-            kind: shape.kind,
-            id: ROW_ID,
-            props: { name: "recreated", code: "code-2" },
-          });
-          await target.insertUnique({
-            graphId,
-            nodeKind: shape.kind,
-            constraintName: shape.constraintName,
-            key: keyOf(shape, shape.after),
-            concreteKind: shape.kind,
-            nodeId: ROW_ID,
-          });
-        },
-      );
-      const [store] = await createStoreWithSchema(
-        buildGraph(graphId),
-        interleaver.backend,
-      );
-      await collection(store, shape.kind).create(
-        rowProps(shape, "row", shape.before) as never,
-        { id: ROW_ID },
-      );
-
-      interleaver.arm(0);
-      const result = await entryOutcome(store, shape);
-
-      expect(interleaver.fired()).toBe(true);
-      expectObservation({
-        lane: { driver: context.driver },
-        observed: {
+        expect(interleaver.fired()).toBe(true);
+        expect(seen.recreated).toEqual(seen.read);
+        expect({
           outcome: result,
           ...(await survivingState(store, interleaver.backend, shape)),
-        },
-        correct: {
+        }).toEqual({
+          outcome: "written",
+          ...expectedState(shape, recreate.expected),
+        });
+      });
+    }
+
+    // The same schedule on two real connections: the update reads the row on
+    // one, and another session hard-deletes and recreates it, committed, on
+    // another before the update writes. SQLite refuses the second session
+    // busy instead (`tests/backends/sqlite/update-row-version-two-connections.test.ts`).
+    it.runIf(context.serverLaneConcurrency)(
+      "a patch across a same-millisecond hard delete and recreate committed by another session lands on the recreated row's props (two connections)",
+      async () => {
+        const shape = requireDefined(
+          SHAPES.find((candidate) => candidate.kind === "RvTag"),
+        );
+        const graphId = nextGraphId();
+        const [peer] = await createStoreWithSchema(
+          buildGraph(graphId),
+          context.getBackend(),
+        );
+        const seen: {
+          read?: IncarnationFields;
+          recreated?: IncarnationFields;
+        } = {};
+        const interleaver = createReadInterleaver(
+          context.getBackend(),
+          async (target) => {
+            seen.read = incarnationFields(
+              await target.getNode(graphId, shape.kind, ROW_ID),
+            );
+            await peer.nodes.RvTag.hardDelete(ROW_ID as never);
+            await peer.nodes.RvTag.create(
+              { name: "row", code: "code-2" },
+              { id: ROW_ID },
+            );
+            seen.recreated = incarnationFields(
+              await context.getBackend().getNode(graphId, shape.kind, ROW_ID),
+            );
+          },
+        );
+        const [store] = await createStoreWithSchema(
+          buildGraph(graphId),
+          interleaver.backend,
+        );
+        const result = await withPinnedClock(async () => {
+          await collection(store, shape.kind).create(
+            rowProps(shape, "row", shape.before) as never,
+            { id: ROW_ID },
+          );
+          interleaver.arm(0);
+          return entryOutcome(store, shape);
+        });
+
+        expect(interleaver.fired()).toBe(true);
+        expect(seen.recreated).toEqual(seen.read);
+        expect({
+          outcome: result,
+          ...(await survivingState(store, context.getBackend(), shape)),
+        }).toEqual({
           outcome: "written",
           ...expectedState(shape, {
             value: "after",
             name: RENAMED,
             outcome: "",
           }),
-        },
-        defects: [
-          {
-            label: "incarnation-version",
-            on: {},
-            today: {
-              outcome: "written",
-              name: RENAMED,
-              value: "code-1",
-              claims: [claimOf(shape, shape.after)],
-              duplicate: "written",
-              vacated: "UniquenessError",
-            },
-          },
-        ],
-      });
-    });
+        });
+        expect(await store.verifyConstraintFences()).toEqual([]);
+      },
+    );
 
     it("a provenance reopen across a concurrent write to the tombstone revives the props the row holds now", async () => {
       const graphId = nextGraphId();
@@ -1158,6 +1493,108 @@ export function registerUpdateRowVersionIntegrationTests(
         },
       },
     ] as const;
+    // An import slice primes a uniqueness cache before it writes, and a row it
+    // refuses because the row moved holds what the peer wrote, not what the
+    // cache primed: A, which the row gave up, is free, and B, which it took,
+    // is held. Creates of each later in the same slice must see that.
+    it("importGraph refusing a row a peer moved after the slice primed its uniqueness reads admits a create of the value the row gave up and refuses one of the value it took", async () => {
+      const shape = requireDefined(
+        SHAPES.find((candidate) => candidate.kind === "RvTag"),
+      );
+      const graphId = nextGraphId();
+      const interleaver = createProbeInterleaver(
+        context.getBackend(),
+        keyOf(shape, shape.after),
+        moveIntervention(graphId, shape),
+      );
+      const [store] = await createStoreWithSchema(
+        buildGraph(graphId),
+        interleaver.backend,
+      );
+      await collection(store, shape.kind).create(
+        rowProps(shape, "row", shape.before) as never,
+        { id: ROW_ID },
+      );
+
+      interleaver.arm();
+      const outcomeOf = await importGraph(
+        store,
+        {
+          formatVersion: FORMAT_VERSION,
+          exportedAt: new Date().toISOString(),
+          source: { type: "external", description: "update row version" },
+          nodes: [
+            {
+              kind: shape.kind,
+              id: ROW_ID,
+              properties: { name: RENAMED, code: "code-1" },
+            },
+            {
+              kind: shape.kind,
+              id: "gave-up",
+              properties: { name: "gave-up", code: "code-1" },
+            },
+            {
+              kind: shape.kind,
+              id: "taken",
+              properties: { name: "taken", code: "code-2" },
+            },
+          ],
+          edges: [],
+        },
+        { onConflict: "update", onUnknownProperty: "error" },
+      ).then(
+        (result) => ({
+          created: result.nodes.created,
+          updated: result.nodes.updated,
+          errors: result.errors.map((entry) => ({
+            id: entry.id,
+            code: entry.error.split(":")[0] ?? entry.error,
+          })),
+        }),
+        (error: unknown) => ({
+          aborted: error instanceof Error ? error.name : String(error),
+        }),
+      );
+
+      expect(interleaver.fired()).toBe(true);
+      const nodes = store.nodes.RvTag;
+      const row = await nodes.getById(ROW_ID as never);
+      const gaveUp = await nodes.getById("gave-up" as never);
+      expect({
+        outcome: outcomeOf,
+        row: row?.code,
+        gaveUp: gaveUp?.code,
+        taken: await nodes.getById("taken" as never),
+        claims: await liveClaims(interleaver.backend, graphId, "RvTag_code"),
+      }).toEqual({
+        outcome: {
+          created: 1,
+          updated: 0,
+          errors: [
+            { id: ROW_ID, code: "INTERCHANGE_NODE_UPDATE_TARGET_CHANGED" },
+            { id: "taken", code: 'Uniqueness violation on "RvTag"' },
+          ],
+        },
+        row: "code-2",
+        gaveUp: "code-1",
+        taken: undefined,
+        claims: [
+          {
+            constraint_name: "RvTag_code",
+            key: keyOf(shape, "code-1"),
+            node_id: "gave-up",
+          },
+          {
+            constraint_name: "RvTag_code",
+            key: keyOf(shape, "code-2"),
+            node_id: ROW_ID,
+          },
+        ],
+      });
+      expect(await store.verifyConstraintFences()).toEqual([]);
+    });
+
     for (const shape of SHAPES.filter((candidate) => candidate.importable)) {
       for (const move of MOVES) {
         it(`${move.name} that loses a race to the same move of ${shape.name} leaves the winner's claim live`, async () => {
@@ -1199,7 +1636,7 @@ export function registerUpdateRowVersionIntegrationTests(
       for (const entry of ENTRY_POINTS.filter((candidate) =>
         candidate.appliesTo(shape),
       )) {
-        it(`${entry.name} across a concurrent move of ${shape.name} ${entry.rule} (same session, injected)`, async () => {
+        it(`${entry.name} across a concurrent move of ${shape.name} ${entry.rule} (same session, injected${entry.controls?.move === true ? "; control" : ""})`, async () => {
           const graphId = nextGraphId();
           const interleaver = createReadInterleaver(
             context.getBackend(),
@@ -1216,6 +1653,39 @@ export function registerUpdateRowVersionIntegrationTests(
 
           interleaver.arm(entry.plannedFromRead);
           const result = await entry.run(store, shape);
+
+          expect(interleaver.fired()).toBe(true);
+          expect({
+            outcome: result,
+            ...(await survivingState(store, interleaver.backend, shape)),
+          }).toEqual({
+            outcome: entry.expected.outcome,
+            ...expectedState(shape, entry.expected),
+          });
+          expect(await store.verifyConstraintFences()).toEqual([]);
+        });
+
+        // The same entry point across a hard delete and recreate holding the
+        // moved value, within one millisecond: the recreated row matches the
+        // one read on version and every timestamp, and only its props differ.
+        it(`${entry.name} across a same-millisecond hard delete and recreate of ${shape.name} ${entry.rule} (same session, injected${entry.controls?.recreate === true ? "; control" : ""})`, async () => {
+          const graphId = nextGraphId();
+          const interleaver = createReadInterleaver(
+            context.getBackend(),
+            recreateIntervention(graphId, shape),
+          );
+          const [store] = await createStoreWithSchema(
+            buildGraph(graphId),
+            interleaver.backend,
+          );
+          const result = await withPinnedClock(async () => {
+            await collection(store, shape.kind).create(
+              rowProps(shape, "row", shape.before) as never,
+              { id: ROW_ID },
+            );
+            interleaver.arm(entry.plannedFromRead);
+            return entry.run(store, shape);
+          });
 
           expect(interleaver.fired()).toBe(true);
           expect({

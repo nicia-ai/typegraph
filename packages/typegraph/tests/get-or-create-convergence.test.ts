@@ -533,6 +533,8 @@ describe("getOrCreateByEndpoints convergence", () => {
             (target) =>
               fn(
                 deriveBackend(target, {
+                  // Restated: the counted updateNode forwards its params.
+                  capabilities: target.capabilities,
                   updateNode: async (params) => {
                     if (params.id === member.id) matchedUpdates += 1;
                     return target.updateNode(params);

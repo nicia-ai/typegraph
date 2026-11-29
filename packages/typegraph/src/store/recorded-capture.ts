@@ -1036,6 +1036,10 @@ function createRecordedTransactionBackend(
   };
 
   const overlay = deriveBackend(target, {
+    // Restated: the node row writes `buildRecordedWriteMembers` wraps hand
+    // their params unchanged to `target`, so the read-row predicate it
+    // declares it applies (`nodeUpdatePrecondition`) still is.
+    capabilities: target.capabilities,
     ...rawWriteGuards(target, "tx.backend"),
     ...buildRecordedWriteMembers(target, sink, hooks),
     commands: buildRecordedCommandsPort(target, sink, hooks),
@@ -1166,6 +1170,10 @@ export function createRecordedBackend(
 
   const projectedBackend = projectGraphBackend(backend);
   return deriveBackend(projectedBackend, {
+    // Restated: the `updateNode` and `updateResolvedNodesBatch` below hand
+    // their params unchanged to the captured target, so the read-row predicate
+    // the source declares it applies (`nodeUpdatePrecondition`) still is.
+    capabilities: projectedBackend.capabilities,
     ...rawWriteGuards(backend, "backend"),
 
     async insertNode(params) {

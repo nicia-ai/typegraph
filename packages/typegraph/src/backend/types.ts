@@ -447,6 +447,25 @@ export type BackendCapabilities = Readonly<{
    */
   clearValidTo?: boolean;
   /**
+   * What this backend's node row writes apply of the row their caller read.
+   * `"version-and-props"`: `updateNode` applies
+   * {@link UpdateNodeParams.expectedVersion} and
+   * {@link UpdateNodeParams.expectedProps} in its UPDATE's own `WHERE`, and
+   * `updateResolvedNodesBatch` applies each entry's `expectedVersion` and
+   * `expectedProps`, so a row that no longer holds what was read matches
+   * nothing.
+   *
+   * Every store node update is planned from a row it read and states both, so
+   * the store refuses a node update through a backend that does not declare
+   * this, with a `ConfigurationError` (`code: "NODE_UPDATE_PRECONDITION_UNSUPPORTED"`)
+   * raised before the write issues a statement. Absent: not declared. Backends
+   * built by the bundled factories declare it (`finalizeEngineCapabilities`).
+   * A backend derived through `deriveBackend` whose overlay replaces
+   * `updateNode` or `updateResolvedNodesBatch` does not inherit it: the overlay
+   * restates it by overriding `capabilities` too, or loses it.
+   */
+  nodeUpdatePrecondition?: "version-and-props";
+  /**
    * Whether the backend's `execute()` supports `UPDATE … RETURNING`. Absent or
    * `true` means supported (every engine TypeGraph ships — SQLite ≥ 3.35,
    * PostgreSQL ≥ 8.2 — supports it). A custom backend whose engine cannot run
@@ -895,15 +914,45 @@ export type UpdateNodeParams = Readonly<{
    * moved matches nothing and surfaces as the `no_row_returned`
    * `DatabaseOperationError`: the store's cue to re-read and decide again.
    *
-   * The store states it on every node update it plans from a read row, and
-   * checks that the returned row's `version` is exactly one past it. A backend
-   * MUST apply the predicate when it is present, on the same terms as
-   * {@link expectedValidFrom}; a store write through a backend that ignores it
-   * is refused with a `ConfigurationError` once the write's claim transition
-   * completes, so the row and its claims agree; uncaught, it rolls the write's
-   * transaction back.
+   * The version counts a row's writes, not its incarnations: a node hard
+   * deleted and created again under the same id starts again at version 1, so
+   * the store states {@link expectedProps} beside it.
+   *
+   * The store states it on every node update it plans from a read row, only
+   * through a backend that declares
+   * {@link BackendCapabilities.nodeUpdatePrecondition}, and checks that the
+   * returned row's `version` is exactly one past it. A backend that declares
+   * the capability MUST apply the predicate when it is present, on the same
+   * terms as {@link expectedValidFrom}.
    */
   expectedVersion?: number;
+  /**
+   * The stored `props` this write ASSERTS the target row still holds: the
+   * props of the row the caller read, as JSON text (`rowPropsToJsonText`).
+   *
+   * Everything a node update decides is derived from them: the patch it
+   * merges over them and the uniqueness claim transition it plans from them.
+   * With {@link expectedVersion} they make the write land only on a row that
+   * holds exactly what the decision read. A row hard-deleted and recreated
+   * under the same id with other props matches nothing, even when its version
+   * and every timestamp equal the row that was read (same-millisecond
+   * recreate); one recreated with the same props is, for every decision the
+   * write made, the row that was read.
+   *
+   * A backend that declares {@link BackendCapabilities.nodeUpdatePrecondition}
+   * MUST compare it with the stored column as the column's own type compares
+   * (SQLite text equality, PostgreSQL `jsonb` equality), so that a mismatch
+   * matches no row and surfaces as the `no_row_returned`
+   * `DatabaseOperationError`.
+   *
+   * SQLite drivers hand back the stored text, which is stated unchanged. The
+   * PostgreSQL drivers hand back the parsed value, which is stated
+   * re-serialized, and `jsonb` equality matches it for every value a
+   * JavaScript string, boolean or number holds. A stored number no JavaScript
+   * number represents exactly (written outside the store) makes the write
+   * match nothing every time: the update is refused, never misapplied.
+   */
+  expectedProps?: string;
   incrementVersion?: boolean;
   /** If true, clears deleted_at (un-deletes the node). Used by upsert. */
   clearDeleted?: boolean;
@@ -977,6 +1026,11 @@ export type ResolvedNodeUpdateBatchEntry = Readonly<{
   props: Readonly<Record<string, unknown>>;
   /** The preimage version the batch must still observe for every member. */
   expectedVersion: number;
+  /**
+   * The preimage's stored props, as JSON text, the batch must still observe
+   * for every member: see {@link UpdateNodeParams.expectedProps}.
+   */
+  expectedProps: string;
 }>;
 
 /**

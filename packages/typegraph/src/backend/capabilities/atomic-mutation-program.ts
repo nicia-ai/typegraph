@@ -417,6 +417,8 @@ export type AtomicNodeResolvedUpdateEntry = Readonly<{
   id: string;
   props: Readonly<Record<string, unknown>>;
   expectedVersion: number;
+  /** The preimage's stored props, as JSON text; see `UpdateNodeParams.expectedProps`. */
+  expectedProps: string;
   /** Complete derived-storage transitions owed by the written postimage. */
   projections?: readonly AtomicNodeProjection[];
 }>;

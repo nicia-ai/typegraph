@@ -17,6 +17,12 @@
  * The second connection waits for nothing (`timeout: 0`): better-sqlite3 is
  * synchronous, so a busy wait would block the one event loop both
  * connections share.
+ *
+ * CONTROLS: every case here passes without the row-version change, because
+ * the second session never reaches the window; they guard that SQLite keeps
+ * refusing it. The same holds for a hard delete and recreate of the row by
+ * the other session within the same application-clock millisecond, the case
+ * the props predicate exists for on the server lanes.
  */
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -24,7 +30,7 @@ import path from "node:path";
 
 import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -196,8 +202,70 @@ async function outcome(write: () => Promise<unknown>): Promise<string> {
 }
 
 describe("an update and a concurrent move on two SQLite connections", () => {
+  it("a same-millisecond hard delete and recreate is refused inside the update's window and the update's row and claim survive (control)", async () => {
+    const connections = await openTwoConnections();
+    const [peerStore] = await createStoreWithSchema(graph, connections.second);
+    const peer = peerStore.nodes.TwoTag;
+    const recreated: { outcome?: string } = {};
+    const interleaver = interleaveAfterRead(
+      connections.first,
+      "row",
+      async () => {
+        recreated.outcome = await peer
+          .hardDelete("row" as never)
+          .then(() =>
+            peer.create({ name: "row", code: "code-2" }, { id: "row" }),
+          )
+          .then(
+            () => "written",
+            (error: unknown) => sqliteCode(error) ?? String(error),
+          );
+      },
+    );
+    const [store] = await createStoreWithSchema(graph, interleaver.backend);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-03-04T05:06:07.089Z"));
+    const updated = await (async () => {
+      try {
+        await store.nodes.TwoTag.create(
+          { name: "row", code: "code-1" },
+          { id: "row" },
+        );
+        interleaver.arm();
+        return await outcome(() =>
+          store.nodes.TwoTag.update("row" as never, { name: "renamed" }),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    })();
+
+    const stored = requireDefined(
+      await store.nodes.TwoTag.getById("row" as never),
+    );
+    expect({
+      recreated: recreated.outcome,
+      updated,
+      name: stored.name,
+      code: stored.code,
+      duplicate: await outcome(() =>
+        store.nodes.TwoTag.create({ name: "dup", code: "code-1" }),
+      ),
+      vacated: await outcome(() =>
+        store.nodes.TwoTag.create({ name: "vacated", code: "code-2" }),
+      ),
+    }).toEqual({
+      recreated: "SQLITE_BUSY",
+      updated: "written",
+      name: "renamed",
+      code: "code-1",
+      duplicate: "UniquenessError",
+      vacated: "written",
+    });
+  });
+
   for (const shape of SHAPES) {
-    it(`the move is refused inside the update's window and the update's row and claim survive (${shape.name})`, async () => {
+    it(`the move is refused inside the update's window and the update's row and claim survive (${shape.name}; control)`, async () => {
       const connections = await openTwoConnections();
       const [moverStore] = await createStoreWithSchema(
         graph,

@@ -327,6 +327,10 @@ import {
 import { assertNodeDeletePlanExpected } from "./node-delete-expectation";
 import { lockNodeRow, lockNodeRows, lockNodeRowsById } from "./node-row-locks";
 import {
+  assertNodeUpdatePreconditionSupported,
+  nodeRowPrecondition,
+} from "./node-row-precondition";
+import {
   decideNodeDeleteBehavior,
   judgeNodeDeleteBehavior,
   nodeClaimTransition,
@@ -1243,6 +1247,17 @@ export function createNodeBatchValidationSeams(
     newProps: Record<string, unknown>,
     constraints: readonly UniqueConstraint[],
   ) => void;
+  /**
+   * Reconciles the caches with a row an in-slice update read and then
+   * refused because another session moved it: see
+   * {@link reconcileRefusedNodeUpdate}.
+   */
+  reconcileRefusedNodeUpdate: (
+    kind: string,
+    id: string,
+    readProps: Record<string, unknown>,
+    constraints: readonly UniqueConstraint[],
+  ) => Promise<void>;
   seedNodeRow: (kind: string, id: string, row: CachedNodeRow) => void;
   seedUniqueRow: (
     kind: string,
@@ -1443,6 +1458,35 @@ export function createNodeBatchValidationSeams(
     }
   }
 
+  /**
+   * An in-slice update whose write matched nothing because another session
+   * wrote the row after the slice read it leaves the caches describing the
+   * row it READ: its node entry, and the claims primed while the row held
+   * `readProps`. Those are now wrong in both directions — a value the row gave
+   * up reads as held, and one it took reads as free, so a later create of the
+   * first is refused for nothing and one of the second passes validation and
+   * collides at flush. This re-reads the row from the real target and moves
+   * the caches from what was read to what it holds now, by the same owner a
+   * landed update uses ({@link registerAppliedNodeUpdate}); a row that is gone
+   * or tombstoned holds no claim.
+   */
+  async function reconcileRefusedNodeUpdate(
+    kind: string,
+    id: string,
+    readProps: Record<string, unknown>,
+    constraints: readonly UniqueConstraint[],
+  ): Promise<void> {
+    const current = await backend.getNode(graphId, kind, id);
+    nodeCache.set(buildNodeCacheKey(graphId, kind, id), current);
+    registerAppliedNodeUpdate(
+      kind,
+      id,
+      readProps,
+      isLiveNodeRowPresent(current) ? rowPropsToObject(current.props) : {},
+      constraints,
+    );
+  }
+
   // Seed functions let batch preparation prime the caches from one
   // getNodes / checkUniqueBatch round trip instead of a per-row probe.
   // Seeding an absent result (`undefined`) is meaningful — it marks the
@@ -1477,6 +1521,7 @@ export function createNodeBatchValidationSeams(
     registerPendingNode,
     registerPendingUniqueEntries,
     registerAppliedNodeUpdate,
+    reconcileRefusedNodeUpdate,
     seedNodeRow,
     seedUniqueRow,
   };
@@ -2147,9 +2192,10 @@ const NODE_UPDATE_ATTEMPTS = 2;
  * statement carries beyond `(graph_id, kind, id)` can stop matching between the
  * two under PostgreSQL READ COMMITTED:
  *
- *  - `version` on both legs — a peer wrote the row after this update read it,
- *    so the props it merged and the claims it planned describe a superseded
- *    row (`rowVersionWrite`, `node-write-pipeline.ts`);
+ *  - `version` and `props` on both legs — a peer wrote the row after this
+ *    update read it, or hard-deleted and recreated it with other props, so
+ *    the props it merged and the claims it planned describe a superseded row
+ *    (`nodeRowPrecondition`, `node-row-precondition.ts`);
  *  - `deleted_at IS NOT NULL` on the resurrecting leg — a peer resurrected the
  *    tombstone first;
  *  - `expectedValidFrom` on the in-place leg — a peer hard-deleted and
@@ -2807,6 +2853,10 @@ export async function executeNodeReplacementBatch<G extends GraphDef>(
   entry: OperationEntry,
 ): Promise<ResolvedMutationSetAttempt<readonly Node[]>> {
   const backend = operationEntryBackend(entry);
+  // Every write this entry point makes is a node update planned from a read
+  // row: refused before any statement on a backend that cannot bind it to
+  // that row (`assertNodeUpdatePreconditionSupported`).
+  assertNodeUpdatePreconditionSupported(backend);
   if (items.length === 0) return appliedResolvedMutationSet([]);
   const program = resolveAtomicNodeReplacementBatchProgram({
     backend,
@@ -3318,9 +3368,9 @@ function isNodeUpdateNoRowError(
 
 /**
  * A create landing on a tombstone: the tombstone is rewritten with the
- * create's props. The write is bound to the tombstone's version
- * (`rowVersionWrite`), so a peer that wrote the row after it was read makes it
- * match nothing; the create then converges as an update does — a row a peer
+ * create's props. The write is bound to the tombstone's version and stored
+ * props (`nodeRowPrecondition`), so a peer that wrote the row after it was
+ * read makes it match nothing; the create then converges as an update does — a row a peer
  * brought back is the create's duplicate, and a tombstone still there is
  * resurrected again, from the row as it is now, within the same bounded
  * attempts.
@@ -6381,10 +6431,11 @@ export async function executeNodeUpdate<G extends GraphDef>(
   options?: Readonly<{ clearDeleted?: boolean }>,
 ): Promise<Node> {
   const backend = operationEntryBackend(entry);
-  // The capability refusal is taken on the backend the CALLER handed in, before
-  // the frame opens: a stated `clearValidTo` a backend does not promise to apply
-  // must be refused, never accepted and dropped, and no transaction is needed to
-  // read a capability. Same placement as `executeNodeUpsertUpdate`'s.
+  // The capability refusals are taken on the backend the CALLER handed in,
+  // before the frame opens: a stated `clearValidTo` a backend does not promise
+  // to apply must be refused, never accepted and dropped, and no transaction is
+  // needed to read a capability. Same placement as `executeNodeUpsertUpdate`'s.
+  assertNodeUpdatePreconditionSupported(backend);
   if (input.clearValidTo === true) {
     assertClearValidToSupported(backend, "node");
   }
@@ -6792,6 +6843,7 @@ export async function executeNodeUpsertUpdate<G extends GraphDef>(
   }>,
 ): Promise<Node> {
   const backend = operationEntryBackend(entry);
+  assertNodeUpdatePreconditionSupported(backend);
   if (input.clearValidTo === true) {
     assertClearValidToSupported(backend, "node");
   }
@@ -6967,7 +7019,7 @@ export async function executeNodeResolvedMutationSet<G extends GraphDef>(
       kind: entry.input.kind,
       id: entry.input.id,
       props: validatedProps,
-      expectedVersion: existing.version,
+      ...nodeRowPrecondition(backend, existing),
       projections: resolveAtomicNodeProjections(
         getNodeRegistration(ctx.graph, entry.input.kind).type.schema,
         validatedProps,
@@ -7017,6 +7069,10 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
   entry: OperationEntry,
 ): Promise<readonly Node[]> {
   const backend = operationEntryBackend(entry);
+  // Every write this entry point makes is a node update planned from a read
+  // row: refused before any statement on a backend that cannot bind it to
+  // that row (`assertNodeUpdatePreconditionSupported`).
+  assertNodeUpdatePreconditionSupported(backend);
   if (entries.length === 0) return [];
   for (const entry of entries) {
     if (entry.input.clearValidTo === true) {
@@ -7091,7 +7147,7 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
             kind: entry.input.kind,
             id: entry.input.id,
             props,
-            expectedVersion: existing.version,
+            ...nodeRowPrecondition(target, existing),
           };
         });
         const registration = getNodeRegistration(ctx.graph, first.input.kind);
@@ -7200,7 +7256,7 @@ async function executeAtomicNodeResolvedUpdates<G extends GraphDef>(
         kind: entry.input.kind,
         id: entry.input.id,
         props: validatedProps,
-        expectedVersion: row.version,
+        ...nodeRowPrecondition(backend, row),
         projections: resolveAtomicNodeProjections(
           getNodeRegistration(ctx.graph, entry.input.kind).type.schema,
           validatedProps,
@@ -7565,6 +7621,10 @@ export async function executeNodeRevive<G extends GraphDef>(
   entry: OperationEntry,
 ): Promise<void> {
   const backend = operationEntryBackend(entry);
+  // Every write this entry point makes is a node update planned from a read
+  // row: refused before any statement on a backend that cannot bind it to
+  // that row (`assertNodeUpdatePreconditionSupported`).
+  assertNodeUpdatePreconditionSupported(backend);
   const gate = await backend.getNode(ctx.graphId, kind, id);
   if (gate === undefined || !isTombstonedNodeRow(gate)) return;
 
@@ -7578,7 +7638,7 @@ export async function executeNodeRevive<G extends GraphDef>(
     entry,
     async (session, target): Promise<boolean> => {
       // The revival writes the tombstone's stored props back, bound to the
-      // version it read them at. A peer that wrote the row in between makes
+      // version and props it read (`nodeRowPrecondition`). A peer that wrote the row in between makes
       // that write match nothing; the revival then converges on the row that
       // is there: gone or live means there is nothing left to revive, and a
       // tombstone still is revived with the props it holds now.

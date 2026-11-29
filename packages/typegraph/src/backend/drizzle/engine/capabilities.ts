@@ -133,8 +133,10 @@ export function finalizeEngineCapabilities(
         deps.writeFenceConflict !== "commit-time"),
     execution: {
       ...declaredExecutionWithoutCommitOutcome,
-      ...(declaredCommitOutcome === undefined ||
-      !declared.execution.interactiveTransactions ?
+      ...((
+        declaredCommitOutcome === undefined ||
+        !declared.execution.interactiveTransactions
+      ) ?
         {}
       : { commitOutcome: declaredCommitOutcome }),
       atomicBatch,
@@ -172,6 +174,12 @@ export function finalizeEngineCapabilities(
         fulltext:
           declaredFulltext ?? buildFulltextCapabilities(deps.fulltextStrategy),
       }),
+    // A fact of the shared operation core, not of the profile: its
+    // `buildUpdateNode` and both resolved batch statements carry the read
+    // row's version and stored props (`expectedNodeRowPredicate`,
+    // `operations/nodes.ts`) and no profile field can replace them, so a
+    // declaration cannot loosen it.
+    nodeUpdatePrecondition: "version-and-props",
     contributions: {
       supported: true,
       probe: true,

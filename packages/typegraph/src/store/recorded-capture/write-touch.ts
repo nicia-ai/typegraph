@@ -657,6 +657,10 @@ export function createMutationWitness(): Readonly<{
     wrap(target: OperationBackend): OperationBackend {
       registerSavepointState(target, checkpoint);
       return deriveBackend(target, {
+        // Restated: the node row writes `buildRecordedWriteMembers` wraps
+        // hand their params unchanged to `target`, so the read-row predicate
+        // it declares it applies (`nodeUpdatePrecondition`) still is.
+        capabilities: target.capabilities,
         ...buildRecordedWriteMembers(target, sink),
         commands: buildRecordedCommandsPort(target, sink),
       });

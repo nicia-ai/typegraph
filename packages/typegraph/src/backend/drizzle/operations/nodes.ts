@@ -712,13 +712,11 @@ export function buildUpdateNode(
     nodes.validFrom,
     params.expectedValidFrom,
   );
-  // The version of the row the caller planned this write from — see
-  // `UpdateNodeParams.expectedVersion`. It rides on this UPDATE, so a write
-  // that meets no concurrent writer issues no statement it did not before.
-  const expectedVersion =
-    params.expectedVersion === undefined ?
-      sql.empty()
-    : sql` AND ${nodes.version} = ${params.expectedVersion}`;
+  // The version and stored props of the row the caller planned this write
+  // from — see `UpdateNodeParams.expectedVersion` / `expectedProps`. They
+  // ride on this UPDATE, so a write that meets no concurrent writer issues no
+  // statement it did not before.
+  const expectedRow = expectedNodeRowPredicate(nodes, params);
 
   if (params.clearDeleted) {
     return sql`
@@ -726,7 +724,7 @@ export function buildUpdateNode(
       SET ${setClause}
       WHERE ${nodes.graphId} = ${params.graphId}
         AND ${nodes.kind} = ${params.kind}
-        AND ${nodes.id} = ${params.id}${expectedValidFrom}${expectedVersion}
+        AND ${nodes.id} = ${params.id}${expectedValidFrom}${expectedRow}
         AND ${nodes.deletedAt} IS NOT NULL
       RETURNING *
     `;
@@ -737,7 +735,7 @@ export function buildUpdateNode(
     SET ${setClause}
     WHERE ${nodes.graphId} = ${params.graphId}
       AND ${nodes.kind} = ${params.kind}
-      AND ${nodes.id} = ${params.id}${expectedValidFrom}${expectedVersion}
+      AND ${nodes.id} = ${params.id}${expectedValidFrom}${expectedRow}
       AND ${nodes.deletedAt} IS NULL
     RETURNING *
   `;
@@ -771,7 +769,7 @@ export function buildAtomicNodeResolvedUpdateBatch(
   );
   const expectedRows = entries.map(
     (entry) =>
-      sql`(${nodes.id} = ${entry.id} AND ${nodes.version} = ${entry.expectedVersion})`,
+      sql`(${nodes.id} = ${entry.id}${expectedNodeRowPredicate(nodes, entry)})`,
   );
 
   return sql`
@@ -811,6 +809,36 @@ export function buildAtomicNodeResolvedUpdateBatch(
 }
 
 /**
+ * The conjunction a node row write carries for the row its caller read and
+ * decided it from: `version = <the version read>` and
+ * `props = <the stored props read>`, each when stated. The version alone does
+ * not identify a row across a hard delete and recreate under the same id, which
+ * starts again at version 1 (and, within one millisecond of the application
+ * clock, matches on every timestamp too); the props are what every decision
+ * the write carries — the merged patch, the uniqueness claim transition — was
+ * derived from, so a row that holds other props matches nothing.
+ *
+ * One owner for the single-row UPDATE and the atomic resolved batch, so no
+ * write that states a read row can drift into checking less of it; the
+ * portable resolved batch states the same two columns per member, joined from
+ * its `expected_updates` rows.
+ */
+function expectedNodeRowPredicate(
+  nodes: Tables["nodes"],
+  expected: Readonly<{ expectedVersion?: number; expectedProps?: string }>,
+): SQL {
+  const version =
+    expected.expectedVersion === undefined ?
+      sql.empty()
+    : sql` AND ${nodes.version} = ${expected.expectedVersion}`;
+  const props =
+    expected.expectedProps === undefined ?
+      sql.empty()
+    : sql` AND ${nodes.props} = ${castBoundValueForColumn(nodes.props, expected.expectedProps)}`;
+  return sql`${version}${props}`;
+}
+
+/**
  * Builds the portable half of a resolved update batch. Unlike the atomic
  * program form this deliberately has no schema fence: its caller already owns
  * the graph write transaction and may be capture-wrapped. The version count
@@ -830,10 +858,16 @@ export function buildResolvedNodeUpdateBatch(
   const id = sql.identifier("id");
   const props = sql.identifier("props");
   const expectedVersion = sql.identifier("expected_version");
-  const expectedColumns = sql.join([id, props, expectedVersion], sql`, `);
+  const expectedProps = sql.identifier("expected_props");
+  const expectedColumns = sql.join(
+    [id, props, expectedVersion, expectedProps],
+    sql`, `,
+  );
+  // The expected version and stored props ride as joined columns rather than
+  // through `expectedNodeRowPredicate`'s bound form: they differ per member.
   const expectedRows = entries.map(
     (entry) =>
-      sql`(${castBoundValueForColumn(tables.nodes.id, entry.id)}, ${castBoundValueForColumn(tables.nodes.props, JSON.stringify(entry.props))}, ${castBoundValueForColumn(tables.nodes.version, entry.expectedVersion)})`,
+      sql`(${castBoundValueForColumn(tables.nodes.id, entry.id)}, ${castBoundValueForColumn(tables.nodes.props, JSON.stringify(entry.props))}, ${castBoundValueForColumn(tables.nodes.version, entry.expectedVersion)}, ${castBoundValueForColumn(tables.nodes.props, entry.expectedProps)})`,
   );
   return sql`
     WITH ${expected} (${expectedColumns}) AS (
@@ -845,6 +879,7 @@ export function buildResolvedNodeUpdateBatch(
       JOIN ${expected}
         ON ${tables.nodes.id} = ${expected}.${id}
        AND ${tables.nodes.version} = ${expected}.${expectedVersion}
+       AND ${tables.nodes.props} = ${expected}.${expectedProps}
       WHERE ${tables.nodes.graphId} = ${first.graphId}
         AND ${tables.nodes.kind} = ${first.kind}
         AND ${tables.nodes.deletedAt} IS NULL
@@ -868,6 +903,7 @@ export function buildResolvedNodeUpdateBatch(
         FROM ${expected}
         WHERE ${expected}.${id} = ${tables.nodes.id}
           AND ${expected}.${expectedVersion} = ${tables.nodes.version}
+          AND ${expected}.${expectedProps} = ${tables.nodes.props}
       )
       AND (SELECT COUNT(*) FROM ${eligible}) = ${entries.length}
     RETURNING *

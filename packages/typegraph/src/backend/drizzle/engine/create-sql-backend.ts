@@ -341,6 +341,10 @@ function buildQueuedWriteUnits<TTx>(
   const overlay: Partial<Record<keyof AdapterBackend<TTx>, unknown>> =
     Object.fromEntries([
       ...queuedEntries,
+      // Restated: every queued member forwards its arguments unchanged, so
+      // the node row writes still apply the read-row predicate the backend
+      // declares (`nodeUpdatePrecondition`).
+      ["capabilities", backend.capabilities],
       ["close", close],
       [
         "adoptTransaction",
@@ -353,9 +357,10 @@ function buildQueuedWriteUnits<TTx>(
   // mutation-capable classes plus the transaction openers — and every value
   // either re-wraps that exact member's own function (same signature, same
   // return type), narrows `commands` to the identical `GraphCommandPort`
-  // shape, or (for `close`/`adoptTransaction`) implements the exact member
+  // shape, restates `capabilities` unchanged, or (for `close`/
+  // `adoptTransaction`) implements the exact member
   // signature `AdapterBackend<TTx>` declares. The cast states a fact the
-  // loop above and the two named entries already establish; it is not a
+  // loop above and the three named entries already establish; it is not a
   // widening.
   return overlay as unknown as ExactBackendOverlay<
     AdapterBackend<TTx>,

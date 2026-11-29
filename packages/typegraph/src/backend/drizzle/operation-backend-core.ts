@@ -1160,7 +1160,7 @@ type AtomicResolvedMutationSlot<TRow> =
 const ATOMIC_MUTATION_MAX_MUTATION_STATEMENTS = 32;
 const ATOMIC_RESOLVED_MUTATION_MAX_MEMBERS = 512;
 const ATOMIC_RESOLVED_MUTATION_FIXED_PARAM_COUNT = 12;
-const ATOMIC_NODE_RESOLVED_MUTATION_PARAMS_PER_ENTRY = 5;
+const ATOMIC_NODE_RESOLVED_MUTATION_PARAMS_PER_ENTRY = 6;
 const ATOMIC_EDGE_RESOLVED_MUTATION_PARAMS_PER_ENTRY = 14;
 
 function atomicResolvedMutationStatementChunkSize(
@@ -3909,8 +3909,9 @@ export function createCommonOperationBackend(
           schemaFenceLockClause,
         );
         // Each member binds its id in CASE, membership and preimage predicates,
-        // plus props and version. Leave a conservative fixed allowance for the
-        // graph/kind/fence/timestamp/count binds.
+        // plus its new props and its preimage's version and stored props. Leave
+        // a conservative fixed allowance for the graph/kind/fence/timestamp/count
+        // binds.
         const statementChunkSize = atomicResolvedMutationStatementChunkSize(
           maxBindParameters,
           ATOMIC_NODE_RESOLVED_MUTATION_PARAMS_PER_ENTRY,
