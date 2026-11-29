@@ -6,6 +6,7 @@
  */
 import { type GraphBackend } from "../backend/types";
 import { settleAll } from "../utils/settle-all";
+import { rootAdmitsConcurrentCalls } from "./root-savepoint-units";
 
 /**
  * Idempotently ensure a per-verb status table exists, preferring the
@@ -36,7 +37,11 @@ export async function ensureFocusedStatusTable(
  *
  * `stopOnError === true` runs sequentially in input order and
  * short-circuits after the first `failed` entry (returning the partial
- * results). Otherwise items are grouped by `bucketKey` and the groups run
+ * results). On a `backend` that admits one call at a time
+ * (`rootAdmitsConcurrentCalls`: an engine built over a caller's
+ * transaction), items run sequentially in input order too, every item
+ * included: a second bucket's build would otherwise be refused beside the
+ * first. Otherwise items are grouped by `bucketKey` and the groups run
  * concurrently with each group sequential — the shape Postgres requires
  * for `CREATE INDEX CONCURRENTLY` (one in-flight build per relation).
  * Results always come back in input order regardless of how the buckets
@@ -46,17 +51,19 @@ export async function runBucketedMaterialization<
   TItem,
   TEntry extends { status: string },
 >(
+  backend: GraphBackend,
   items: readonly TItem[],
   options: Readonly<{ stopOnError?: boolean }>,
   bucketKey: (item: TItem) => string,
   runOne: (item: TItem) => Promise<TEntry>,
 ): Promise<readonly TEntry[]> {
-  if (options.stopOnError === true) {
+  const stopOnError = options.stopOnError === true;
+  if (stopOnError || !rootAdmitsConcurrentCalls(backend)) {
     const results: TEntry[] = [];
     for (const item of items) {
       const entry = await runOne(item);
       results.push(entry);
-      if (entry.status === "failed") break;
+      if (stopOnError && entry.status === "failed") break;
     }
     return results;
   }

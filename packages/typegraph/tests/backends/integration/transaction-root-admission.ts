@@ -48,6 +48,7 @@ import { createPostgresBackend } from "../../../src/backend/postgres";
 import { createSqliteBackend } from "../../../src/backend/sqlite";
 import type { AdapterBackend } from "../../../src/backend/types";
 import { defineGraphExtension } from "../../../src/graph-extension";
+import { defineEdgeIndex, defineNodeIndex } from "../../../src/indexes";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import {
@@ -120,6 +121,31 @@ function buildGraph(fixedId?: string) {
 }
 
 type RaGraph = ReturnType<typeof buildGraph>;
+
+const RaTag = defineNode("RaTag", { schema: z.object({ label: z.string() }) });
+const raTagged = defineEdge("raTagged", {
+  schema: z.object({ weight: z.string() }),
+});
+
+/** A graph with one node index and one edge index: two index buckets. */
+function buildIndexedGraph() {
+  graphCounter += 1;
+  return defineGraph({
+    id: `transaction_root_admission_indexed_${graphCounter}`,
+    nodes: { RaTag: { type: RaTag } },
+    edges: { raTagged: { type: raTagged, from: [RaTag], to: [RaTag] } },
+    indexes: [
+      defineNodeIndex(RaTag, {
+        name: `ra_tag_label_${graphCounter}`,
+        fields: ["label"],
+      }),
+      defineEdgeIndex(raTagged, {
+        name: `ra_tagged_weight_${graphCounter}`,
+        fields: ["weight"],
+      }),
+    ],
+  });
+}
 
 const TABLE_NAMES = prefixedTableNames("tra");
 
@@ -1458,6 +1484,52 @@ export function registerTransactionRootAdmissionTests(
             removal: { fulfilled: true },
             pending: ["RaGadget", "RaGizmo"],
           });
+        } finally {
+          await lane.connection.close();
+        }
+      });
+
+      // One materializeIndexes() call builds a node index and an edge index,
+      // one bucket each. On a backend over the caller's transaction every
+      // member is a call of that transaction until it settles, so the buckets
+      // run one after another there (`rootAdmitsConcurrentCalls`): neither
+      // build is refused by the other.
+      it("materializes a node index and an edge index in one call on a Store over the caller's transaction", async () => {
+        const lane = await openLane();
+        try {
+          const indexed = buildIndexedGraph();
+          await createAdapterStoreWithSchema(indexed, lane.root);
+          const observed = await inCallerTransaction(
+            lane,
+            async (overCaller) => {
+              const store = createAdapterStore(indexed, overCaller);
+              return store.materializeIndexes().then(
+                ({ results }) =>
+                  results
+                    .map(
+                      (entry) =>
+                        `${entry.entity}:${entry.status}${entry.status === "failed" ? `(${JSON.stringify(typedErrorOf(entry.error))})` : ""}`,
+                    )
+                    .toSorted(),
+                (error: unknown) => typedErrorOf(error),
+              );
+            },
+          );
+          // PostgreSQL builds an index only on a root backend: over a
+          // caller's transaction the whole call is refused with that typed
+          // error, as on main, never with one bucket's build refusing the
+          // other's.
+          expect(observed).toEqual(
+            POSTGRES_DRIVERS.has(context.driver) ?
+              {
+                error: "ConfigurationError",
+                code: "CONFIGURATION_ERROR",
+                details: {
+                  code: "CATALOG_DROP_INVALID_INDEX_REQUIRES_ROOT_BACKEND",
+                },
+              }
+            : ["edge:created", "node:created"],
+          );
         } finally {
           await lane.connection.close();
         }

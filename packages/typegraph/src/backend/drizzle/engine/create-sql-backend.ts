@@ -13,6 +13,7 @@
  */
 import { ConfigurationError } from "../../../errors";
 import { WRITE_MEMBER_KEYS } from "../../../store/operations/write-members";
+import { markOneCallAtATimeRoot } from "../../../store/root-savepoint-units";
 import { requireDefined } from "../../../utils/presence";
 import { registerSerializationFailureClassifier } from "../../../utils/sql-errors";
 import {
@@ -531,9 +532,8 @@ export function createSqlBackend<TTx>(
   // hand-built profile whose `assembly` is not one of the two bundled
   // builders' own values throws here instead of silently producing a
   // half-assembled backend.
-  const { buildOperations, lateMembers, transactionRoot } = resolveEngineAssembly(
-    profile.assembly,
-  );
+  const { buildOperations, lateMembers, transactionRoot } =
+    resolveEngineAssembly(profile.assembly);
 
   // The contribution materializer's destructive rebuild runs under the SAME
   // per-graph fence a schema commit does — `late.fence.runSchemaWriteTransaction`
@@ -769,12 +769,13 @@ export function createSqlBackend<TTx>(
   // marks below for the same reason as the queue above: they key the exact
   // object this function returns.
   const queuedBackend: AdapterBackend<TTx> =
-    transactionRoot === undefined ?
-      serializedBackend
-    : deriveBackend(
+    transactionRoot === undefined ? serializedBackend : (
+      deriveBackend(
         serializedBackend,
         buildRootCallAdmissionOverlay(serializedBackend, transactionRoot),
-      );
+      )
+    );
+  if (transactionRoot !== undefined) markOneCallAtATimeRoot(queuedBackend);
 
   // Read off `queuedBackend`, not the `capabilities` local above: a root
   // atomic SQL/mutation program dispatches its whole multi-statement batch

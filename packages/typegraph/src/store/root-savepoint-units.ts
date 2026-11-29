@@ -44,6 +44,7 @@
  * TypeGraph calls and pass through no TypeGraph code, so they are never
  * refused: one issued while a unit is open runs inside its savepoint.
  */
+import { backendDerivationChain } from "../backend/derive-backend";
 import type { NativeHandle } from "../backend/native-transaction-handle";
 import { TransactionCallRefusedError } from "../errors";
 import {
@@ -290,4 +291,35 @@ export async function runRootSavepointUnit<T>(
   const refusal = engineSavepointRefusal(state, handle.handle, "unit");
   if (refusal !== undefined) throw refusal;
   return inFlightOn(state.engineSavepointLevels, handle, open);
+}
+
+/**
+ * The engines built over a caller's transaction whose every member is
+ * admitted as a call of that transaction (`root-call-admission.ts`), by the
+ * exact object `createSqlBackend` returns.
+ */
+const ONE_CALL_AT_A_TIME_ROOTS = new WeakSet<object>();
+
+/**
+ * Records `backend`, an engine whose members are admitted as calls of the
+ * caller's transaction it was built over: a member other than a read
+ * started beside another member is refused there. Called once, by
+ * `createSqlBackend`, on the backend it returns.
+ */
+export function markOneCallAtATimeRoot(backend: object): void {
+  ONE_CALL_AT_A_TIME_ROOTS.add(backend);
+}
+
+/**
+ * THE decision of whether library code may fan out calls on `backend`
+ * concurrently: `false` for an engine built over a caller's transaction, or
+ * any backend derived from one, where a member other than a read started
+ * beside another member is refused (`"siblings-in-flight"`), so a fan-out
+ * would refuse its own second branch. Every internal fan-out of root calls
+ * that may write runs its branches one after another where this is `false`.
+ */
+export function rootAdmitsConcurrentCalls(backend: object): boolean {
+  return !backendDerivationChain(backend).some((link) =>
+    ONE_CALL_AT_A_TIME_ROOTS.has(link),
+  );
 }

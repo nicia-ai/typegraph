@@ -401,6 +401,7 @@ export async function materializeIndexes(
   // relation. SQLite ignores the grouping (writes serialize at the
   // engine level either way).
   const results = await runBucketedMaterialization(
+    backend,
     candidates,
     options,
     (declaration) => parallelBucketKey(declaration),
@@ -1570,6 +1571,7 @@ export async function materializeSystemIndexes(
   // Same shape as the relational runner: one CONCURRENTLY build per
   // relation, so buckets key on the physical table.
   const results = await runBucketedMaterialization(
+    backend,
     candidates,
     options,
     (candidate) => candidate.physicalTable,

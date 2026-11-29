@@ -96,7 +96,7 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "backend/drizzle/engine/create-sql-backend.ts",
-    line: ": deriveBackend(",
+    line: "deriveBackend(",
     reason:
       "An engine built over a caller's transaction admits every member as a call of that transaction; deriving keeps every mark and proof the assembled root already carries, the native-transaction record among them.",
   },
