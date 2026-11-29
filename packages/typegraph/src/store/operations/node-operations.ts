@@ -221,7 +221,6 @@ import {
   type OperationEntry,
   operationEntryBackend,
   type OperationScoped,
-  runOperationUnit,
   type StatementBackend,
 } from "../operation-scope";
 import { collectRecordedIdentityTransitionNotes } from "../recorded-capture";
@@ -371,6 +370,7 @@ import {
   memoizeLeasedSchemaFence,
   refuseReadOnlyTransactionWrite,
   resolveWriteTransactionMode,
+  runFrameWriteCall,
   runFrameWritesAsUnit,
   runOwnedMutationSetTransaction,
   type WriteTransactionMode,
@@ -8006,9 +8006,10 @@ export async function executeNodeHardDeleteBatch<G extends GraphDef>(
   ids: readonly string[],
   entry: OperationEntry,
 ): Promise<void> {
-  // The batch takes a savepoint unit inside a caller's transaction, so it
-  // holds that unit from before its first statement (its gate read).
-  await runOperationUnit(entry, () =>
+  // Inside a caller's transaction the batch's writes take a savepoint unit
+  // where the backend can take one, so it holds that unit from before its
+  // first statement (its gate read); where it cannot, it holds none.
+  await runFrameWriteCall(ctx, entry, () =>
     hardDeleteNodeBatch(ctx, kind, ids, entry),
   );
 }

@@ -209,7 +209,6 @@ import {
   type OperationEntry,
   operationEntryBackend,
   type OperationScoped,
-  runOperationUnit,
   type StatementBackend,
 } from "../operation-scope";
 import { type GraphWriteLock } from "../recorded-capture/clock";
@@ -302,6 +301,7 @@ import {
   hasLeasedSchemaFence,
   lockSchemaVersionForStoreWrite,
   memoizeLeasedSchemaFence,
+  runFrameWriteCall,
   runFrameWritesAsUnit,
   runInWriteEntryTransaction,
   type WriteTransactionMode,
@@ -4462,9 +4462,10 @@ export async function executeEdgeHardDeleteBatch<G extends GraphDef>(
   ids: readonly string[],
   entry: OperationEntry,
 ): Promise<void> {
-  // The batch takes a savepoint unit inside a caller's transaction, so it
-  // holds that unit from before its first statement.
-  await runOperationUnit(entry, () =>
+  // Inside a caller's transaction the batch's writes take a savepoint unit
+  // where the backend can take one, so it holds that unit from before its
+  // first statement; where it cannot, it holds none.
+  await runFrameWriteCall(ctx, entry, () =>
     hardDeleteEdgeBatch(ctx, expectedKind, ids, entry),
   );
 }

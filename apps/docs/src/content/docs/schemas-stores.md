@@ -2413,6 +2413,8 @@ savepoint rolled back. TypeGraph refuses the overlap instead, with
   starts through a captured `tx` while an adopted merge apply runs;
 - a `bulkHardDelete` or adopted merge apply started while other calls are still running on the same
   transaction context is refused before its first statement (`details.reason: "siblings-in-flight"`).
+  On a backend whose Store executes no statements (a custom backend without `executeStatement`),
+  `bulkHardDelete` takes no savepoint, so it holds no unit and is not refused beside a running call.
 
 A read is a call like any other, and the rule has no exemption for it. Every member a transaction
 context offers, except `tx.sql` (below), is a call: collection reads (`getById`, `find`, `count`, …),

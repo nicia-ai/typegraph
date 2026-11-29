@@ -1414,6 +1414,72 @@ export function registerTransactionCallAdmissionTests(
       expect(await store.nodes.AdItem.getById(asNodeId("s3"))).toBeDefined();
     });
 
+    it("runs a bulk hard delete beside a running read where no savepoint can be taken, as it runs alone", async () => {
+      // Neither the root nor its transactions execute statements, so a
+      // frame's writes run without a savepoint, and a bulk hard delete
+      // takes no unit for a running read to refuse.
+      let hold: (() => Promise<void>) | undefined;
+      const root = projectBackendWithout(context.getBackend(), [
+        "executeStatement",
+      ]) as unknown as GraphBackend;
+      const gated = gatedBackend(root, {
+        withoutTransactionStatements: true,
+        after: Object.fromEntries(
+          GRAPH_BACKEND_PROJECTION_KEYS.map((key) => [
+            key,
+            () => {
+              const held = hold;
+              hold = undefined;
+              return held?.();
+            },
+          ]),
+        ),
+      });
+      // Operational Identity needs statement execution: a plain graph.
+      graphCounter += 1;
+      const graph = defineGraph({
+        id: `transaction_call_admission_plain_${graphCounter}`,
+        nodes: { AdItem: { type: AdItem } },
+        edges: { AdLink: { type: AdLink, from: [AdItem], to: [AdItem] } },
+      });
+      const [store] = await createStoreWithSchema(graph, gated.backend);
+      await store.nodes.AdItem.bulkCreate([
+        { props: { label: "s1", group: "g" }, id: "s1" },
+        { props: { label: "s2", group: "g" }, id: "s2" },
+        { props: { label: "s3", group: "g" }, id: "s3" },
+      ]);
+      await store.edges.AdLink.create(S1, S2, {}, { id: "l1" });
+      const observed = await store.transaction(async (tx) => {
+        const held = createGate();
+        const release = createGate();
+        hold = async () => {
+          held.open();
+          await release.opened;
+        };
+        const read = refusalOf(started(() => tx.nodes.AdItem.getById(S1_ID)));
+        await held.opened;
+        const nodeDelete = await refusalOf(
+          tx.nodes.AdItem.bulkHardDelete([asNodeId<typeof AdItem>("s3")]),
+        );
+        const edgeDelete = await refusalOf(
+          tx.edges.AdLink.bulkHardDelete([L1_ID]),
+        );
+        release.open();
+        return { nodeDelete, edgeDelete, read: await read };
+      });
+      expect({
+        ...observed,
+        s3: await store.nodes.AdItem.getById(asNodeId("s3")),
+        l1: await store.edges.AdLink.getById(L1_ID),
+      }).toEqual({
+        nodeDelete: { fulfilled: true },
+        edgeDelete: { fulfilled: true },
+        read: { fulfilled: true },
+        s3: undefined,
+        l1: undefined,
+      });
+    });
+
     it("releases a read whose statement handle fails to build, so a unit can open once it has rejected", async () => {
       // The transaction handle's `executeRaw` getter fails while armed, so a
       // hook-observed read that decorates the handle as it is entered (the
