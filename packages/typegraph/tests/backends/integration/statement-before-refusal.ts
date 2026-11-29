@@ -1111,7 +1111,7 @@ export function registerStatementBeforeRefusalIntegrationTests(
     // result: the set update validates, claims and indexes exactly the rows
     // the statement returned, and reports their count, so what it stored and
     // what its sidecars describe agree.
-    it("a set update whose rows a trigger suppresses applies to exactly the rows its statement returned", async () => {
+    it("control: a set update whose rows a trigger suppresses applies to exactly the rows its statement returned", async () => {
       const store = await context.createStore(suppressedGraph);
       await store.nodes.SbrSuppressed.create(
         { status: "draft" },

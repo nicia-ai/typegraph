@@ -412,7 +412,7 @@ export function registerSetUpdateConcurrencyTests(
     );
 
     it.runIf(context.serverLaneConcurrency).for(SET_UPDATE_VERBS)(
-      "%s: another session's move of the same node leaves the claim describing the stored value",
+      "control: %s: another session's move of the same node leaves the claim describing the stored value",
       async (verb) => {
         const store = await context.createStore(unitGraph);
         const account = await store.nodes.UnitAccount.create(

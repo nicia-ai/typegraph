@@ -475,7 +475,7 @@ export function registerSetUpdateUnitIntegrationTests(
         });
       });
 
-      it("claims the value the row stores when another writer moved the node after every check made before the statement", async () => {
+      it("control: claims the value the row stores when another writer moved the node after every check made before the statement", async () => {
         const store = await context.createStore(unitGraph);
         const account = await store.nodes.UnitAccount.create(
           { email: "first@unit.example", plan: "free", bio: "giraffe" },
@@ -901,7 +901,7 @@ export function registerSetUpdateUnitIntegrationTests(
     // returns what it stored, so the claims describe the stored value. SQLite
     // triggers cannot assign NEW, so this is PostgreSQL's case.
     it.for(SET_UPDATE_VERBS)(
-      "%s claims the unique value a BEFORE UPDATE trigger stored, so a duplicate of the stored value is refused",
+      "control: %s claims the unique value a BEFORE UPDATE trigger stored, so a duplicate of the stored value is refused",
       async (verb, testContext) => {
         const store = await context.createStore(unitGraph);
         if (store.backend.dialect !== "postgres") testContext.skip();
