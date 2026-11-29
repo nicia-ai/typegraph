@@ -429,6 +429,7 @@ export type AtomicNodeResolvedUpdateEntry = Readonly<{
     id: string;
     props: Readonly<Record<string, unknown>>;
     expectedVersion: number;
+    expectedProps: string;
     projections?: readonly AtomicNodeProjection[];
 }>;
 
@@ -505,6 +506,7 @@ export type BackendCapabilities = Readonly<{
     windowFunctions: boolean;
     orderedAggregates?: boolean;
     clearValidTo?: boolean;
+    nodeUpdatePrecondition?: "version-and-props";
     returning?: boolean;
     maxBindParameters?: number;
     readonly constraintClaims?: boolean;
@@ -3894,6 +3896,7 @@ export type ResolvedNodeUpdateBatchEntry = Readonly<{
     id: string;
     props: Readonly<Record<string, unknown>>;
     expectedVersion: number;
+    expectedProps: string;
 }>;
 
 // @public
@@ -5146,6 +5149,7 @@ export type UpdateNodeParams = Readonly<{
     validFrom?: string | null;
     expectedValidFrom?: string | null;
     expectedVersion?: number;
+    expectedProps?: string;
     incrementVersion?: boolean;
     clearDeleted?: boolean;
 }> & BackendValidityEndMutation;
