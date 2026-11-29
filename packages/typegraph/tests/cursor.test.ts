@@ -485,6 +485,52 @@ describe("encodeCursor", () => {
   });
 });
 
+/**
+ * A cursor carrying `valueJson` for the key `p.rank`, written as JSON text:
+ * `encodeCursor` cannot stringify a value nested as deep as a test needs.
+ */
+function cursorCarrying(valueJson: string): string {
+  return btoa(`{"v":1,"d":"f","vals":[${valueJson}],"cols":["p.rank"]}`)
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+}
+
+/** `"leaf"` inside `depth` nested arrays. */
+function nestedArrays(depth: number): unknown {
+  let value: unknown = "leaf";
+  for (let level = 0; level < depth; level += 1) value = [value];
+  return value;
+}
+
+describe("a cursor value nested past any depth a key holds", () => {
+  // A key of unknown type carries its JSON value, which may be an array or
+  // an object; one nested deeper than any stack walks must be refused as a
+  // cursor not issued for the query, not escape validation as a RangeError.
+  const unknownTypeKey: OrderSpec = {
+    field: { __type: "field_ref", alias: "p", path: ["props", "rank"] },
+    direction: "asc",
+  };
+  const depth = 200_000;
+
+  for (const [shape, open, close] of [
+    ["array", "[", "]"],
+    ["object", '{"key":', "}"],
+  ] as const) {
+    it(`refuses a deeply nested ${shape} with a ValidationError`, () => {
+      const cursor = cursorCarrying(
+        `${open.repeat(depth)}"leaf"${close.repeat(depth)}`,
+      );
+      expect(() =>
+        validateCursorColumns(decodeCursor(cursor), [unknownTypeKey], {
+          textAdmitsNul: true,
+          jsonIntegersReadAsInt64: false,
+        }),
+      ).toThrow(ValidationError);
+    });
+  }
+});
+
 describe("requireCursorFieldKeysCarriedExactly", () => {
   const key: OrderSpec = {
     field: { __type: "field_ref", alias: "p", path: ["props", "rank"] },
@@ -524,6 +570,18 @@ describe("requireCursorFieldKeysCarriedExactly", () => {
       ["issued", "issued"],
       ["issued", "issued"],
       ["issued", "issued"],
+    ]);
+  });
+
+  it("refuses a key nested deeper than a cursor's validation walks, on every engine", () => {
+    expect(
+      [1000, 1001].map((depth) => [
+        refusal(nestedArrays(depth), true),
+        refusal(nestedArrays(depth), false),
+      ]),
+    ).toEqual([
+      ["issued", "issued"],
+      ["CURSOR_KEY_UNREPRESENTABLE", "CURSOR_KEY_UNREPRESENTABLE"],
     ]);
   });
 });

@@ -366,9 +366,11 @@ export function cursorCarriesFieldKeyExactly(
 /**
  * Refuses, with a `ConfigurationError` whose `details.code` is
  * `CURSOR_KEY_UNREPRESENTABLE`, to issue a cursor for a row whose field key
- * a cursor cannot carry ({@link cursorCarriesFieldKeyExactly}), before the
- * page that would return it is returned. `values` are the field keys'
- * values, one per `orderSpecs` entry.
+ * a cursor cannot carry ({@link cursorCarriesFieldKeyExactly}), or nests
+ * deeper than a cursor's validation walks ({@link isBindableCursorText}),
+ * before the page that would return it is returned: the cursor's
+ * validation would refuse either. `values` are the field keys' values, one
+ * per `orderSpecs` entry.
  */
 export function requireCursorFieldKeysCarriedExactly(
   values: readonly unknown[],
@@ -377,8 +379,16 @@ export function requireCursorFieldKeysCarriedExactly(
 ): void {
   for (const [index, spec] of orderSpecs.entries()) {
     const value = values[index];
-    if (cursorCarriesFieldKeyExactly(value, capabilities)) continue;
     const columnId = buildColumnId(spec);
+    // The text a database returned binds unchanged; what the cursor's
+    // validation would refuse of it is a value nested too deep to walk.
+    if (!isBindableCursorText(value, { textAdmitsNul: true }))
+      throw new ConfigurationError(
+        `Cursor pagination cannot position a row whose ${columnId} key nests arrays or objects more than ${CURSOR_VALUE_MAX_NESTING} deep.`,
+        { code: "CURSOR_KEY_UNREPRESENTABLE", column: columnId },
+        { suggestion: "Page by a key that is not nested this deep." },
+      );
+    if (cursorCarriesFieldKeyExactly(value, capabilities)) continue;
     throw new ConfigurationError(
       `Cursor pagination cannot position a row whose ${columnId} key is ${String(value)}: ` +
         "the database holds an integer past Number.MAX_SAFE_INTEGER as a 64-bit integer, " +
@@ -451,6 +461,13 @@ export type CursorTextBinding = Readonly<{ textAdmitsNul: boolean }>;
 export type CursorFieldBinding = CursorTextBinding &
   Pick<DialectCapabilities, "jsonIntegersReadAsInt64">;
 
+/**
+ * The deepest nesting of arrays and objects a cursor's key value may hold,
+ * far deeper than any key a query sorts by, and shallow enough to walk
+ * without exhausting the stack.
+ */
+const CURSOR_VALUE_MAX_NESTING = 1000;
+
 /** A UTF-16 surrogate without its pair: text no database stores or returns. */
 const LONE_SURROGATE =
   /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
@@ -461,25 +478,34 @@ const LONE_SURROGATE =
  * lone surrogate on any dialect (a driver re-encodes it, or sends bytes
  * PostgreSQL refuses as invalid UTF-8, and no database returns one, so no
  * terminal issued it), and no NUL where the dialect's text cannot hold one.
+ * An array or object nested more than {@link CURSOR_VALUE_MAX_NESTING}
+ * deep is not: walking it further could exhaust the stack, so a cursor
+ * carrying one is refused rather than escaping validation as a
+ * `RangeError`, and no terminal issues one
+ * ({@link requireCursorFieldKeysCarriedExactly}).
  * The one owner of a cursor's text bindability, for field and relevance keys.
  */
 function isBindableCursorText(
   value: unknown,
   text: CursorTextBinding,
+  nesting = 0,
 ): boolean {
   if (typeof value === "string")
     return (
       !LONE_SURROGATE.test(value) &&
       (text.textAdmitsNul || !value.includes("\u0000"))
     );
+  if (typeof value !== "object" || value === null) return true;
+  if (nesting >= CURSOR_VALUE_MAX_NESTING) return false;
   if (Array.isArray(value))
-    return value.every((entry: unknown) => isBindableCursorText(entry, text));
-  if (typeof value === "object" && value !== null)
-    return Object.entries(value).every(
-      ([key, entry]) =>
-        isBindableCursorText(key, text) && isBindableCursorText(entry, text),
+    return value.every((entry: unknown) =>
+      isBindableCursorText(entry, text, nesting + 1),
     );
-  return true;
+  return Object.entries(value).every(
+    ([key, entry]) =>
+      isBindableCursorText(key, text) &&
+      isBindableCursorText(entry, text, nesting + 1),
+  );
 }
 
 /**
