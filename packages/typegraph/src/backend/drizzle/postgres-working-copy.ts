@@ -240,8 +240,9 @@ function ledgerIn(schema: string): LedgerRelation {
  * release, names none; it is still read and managed, and uses the ledger
  * `control`'s `search_path` resolves at the time of the call (the first schema
  * on the path that holds a ledger, or `control`'s current schema when none
- * does), as that release's unqualified ledger statements did. A version 2 locator without a schema name, or a version 1 locator with
- * one, is refused with a `BranchError`.
+ * does), as that release's unqualified ledger statements did. That schema must
+ * pass the same trust check. A version 2 locator without a schema name, or a
+ * version 1 locator with one, is refused with a `BranchError`.
  */
 export type PostgresWorkingCopyLocator = Readonly<{
   allocationId: string;
@@ -264,7 +265,8 @@ export type PostgresWorkingCopyLedgerOptions = Readonly<{
    * The schema holding the ledger, which the manager must trust (see
    * `PostgresWorkingCopyOptions.ledgerSchemas`). Absent, the ledger `control`'s
    * `search_path` resolves at the time of the call: the first schema on the
-   * path that holds a ledger, or `control`'s current schema when none does.
+   * path that holds a ledger, or `control`'s current schema when none does,
+   * which the manager must trust too.
    */
   ledgerSchema?: string;
 }>;
@@ -385,9 +387,8 @@ export type PostgresWorkingCopyOptions<G extends GraphDef> = Readonly<{
    * ledger row whose `schema_name` names another schema is removed or
    * reopened only when that schema is trusted too. A call that names no
    * schema (a version 1 locator, or a recovery call without the option) uses
-   * the ledger `control`'s `search_path` resolves at the time of the call; it
-   * is checked against this list when the list is given, and not checked
-   * otherwise.
+   * the ledger `control`'s `search_path` resolves at the time of the call,
+   * and that schema passes the same check, against the list or the default.
    *
    * A deployment whose ledgers live in more than one schema, or whose
    * `control` path no longer resolves an allocation's schema (a manager
@@ -1600,18 +1601,15 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
    * Without one (a version 1 locator, a recovery call without
    * `ledgerSchema`) the ledger is the one `control`'s `search_path`
    * resolves, as every release before the locator recorded it resolved it
-   * (see {@link observeControlLedger}); with `ledgerSchemas` configured,
-   * that ledger must pass the same check.
+   * (see {@link observeControlLedger}), and it must pass the same check:
+   * a descriptor's version is stored data too, so a version 2 locator
+   * rewritten to version 1 must not reach a ledger its schema would be
+   * refused for.
    */
   async function resolveLedger(ledgerSchema: unknown): Promise<LedgerRelation> {
     if (ledgerSchema === undefined) {
       const resolution = await observeControlLedger(control);
-      // A configured allowlist is exhaustive: the ledger the path resolves
-      // must be on it too, or a version 1 locator would reach a ledger that a
-      // version 2 locator naming the same schema is refused.
-      if (configuredLedgerSchemas !== undefined) {
-        await assertTrustedSchema(resolution.ledgerSchema, "ledger");
-      }
+      await assertTrustedSchema(resolution.ledgerSchema, "ledger");
       return ledgerIn(resolution.ledgerSchema);
     }
     if (typeof ledgerSchema !== "string" || ledgerSchema === "") {

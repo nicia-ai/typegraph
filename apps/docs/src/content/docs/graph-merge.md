@@ -2093,10 +2093,12 @@ it, with a `ConfigurationError` whose `details.code` is
 schema the manager can read cannot attest a caller's origin and point
 removal at the real allocation. A ledger row whose `schema_name` names a
 schema other than its ledger's (one corrected by hand after its tables were
-moved) is removed or reopened only when that schema is trusted too. A
-configured `ledgerSchemas` list is exhaustive: the ledger a version 1
-locator, or a recovery call without `ledgerSchema`, resolves through
-`control`'s path must be on it as well. A
+moved) is removed or reopened only when that schema is trusted too. The
+ledger a version 1 locator, or a recovery call without `ledgerSchema`,
+resolves through `control`'s path passes the same check, against the
+configured list or the default: a descriptor's version is stored data too, so
+a version 2 descriptor rewritten to version 1 cannot reach a ledger its
+schema would be refused for. A
 manager built afresh after `control`'s path stops resolving the
 allocation's schema therefore needs it in `ledgerSchemas`. So does a
 deployment whose ledgers live in more than one schema: list every schema that
