@@ -52,7 +52,6 @@ import {
 } from "../../../src/store/recorded-capture";
 import { storeBackend, storeRuntime } from "../../../src/store/runtime-port";
 import { requireDefined } from "../../../src/utils/presence";
-import { expectObservation } from "../../helpers/known-defect";
 import { savepointUnitChild } from "../../helpers/savepoint-unit";
 import {
   prefixedTableNames,
@@ -542,42 +541,78 @@ export function registerDoomedTransactionIntegrationTests(
       },
     );
 
-    it("pin: a unit opened through a second adoption does not restore a scope bound on the first", async () => {
+    // Capture checkpoints are registered on the native transaction's state,
+    // which every adoption of it shares, not on one adoption's binding: a
+    // unit opened through the second adoption checkpoints the scope the
+    // first bound, so its rollback over that scope's flush fails recovery and
+    // dooms the transaction instead of leaving the live row without history.
+    it("fails recovery of a unit opened through a second adoption over a scope the first bound, and dooms the transaction for both", async () => {
       await withFixture(context, async ({ root, doom, observe }) => {
         const [store] = await createAdapterStoreWithSchema(doomGraph, root);
         let unit: string | undefined;
+        let laterOnFirst: string | undefined;
+        let failure: unknown;
         await root
           .transactionWithNative(async (_target, native) => {
-            const failure = await doom(
-              enterTransactionOperation(store.withTransaction(native)),
+            const first = store.withTransaction(native);
+            failure = await doom(
+              enterTransactionOperation(first),
               enterTransactionOperation(store.withTransaction(native)),
             );
             unit =
               failure instanceof SavepointRecoveryFailure ?
                 "SavepointRecoveryFailure"
               : String(failure);
-            // The owner rolls back on a failure, as the docs instruct, and
-            // commits otherwise.
-            if (failure !== "recovered") throw new CallerRollback("roll back");
+            laterOnFirst = await refusalOf(failure, () =>
+              first.nodes.DoomNote.create({ body: "after" }, { id: "after" }),
+            );
+            // The owner rolls back on a failure, as the docs instruct.
+            throw new CallerRollback("roll back");
           })
           .catch((error: unknown) => {
             if (!(error instanceof CallerRollback)) throw error;
           });
-        expectObservation({
-          lane: { lane: context.lane },
-          observed: { unit, ...(await observe()) },
-          correct: { unit: "SavepointRecoveryFailure", live: [], recorded: 0 },
-          defects: [
-            {
-              label: "cross-adoption-capture-checkpoint",
-              on: {},
-              today: {
-                unit: "recovered",
-                live: ["captured-before"],
-                recorded: 0,
-              },
-            },
-          ],
+        expect({ unit, laterOnFirst, ...(await observe()) }).toEqual({
+          unit: "SavepointRecoveryFailure",
+          laterOnFirst: REFUSED,
+          live: [],
+          recorded: 0,
+        });
+      });
+    });
+
+    it("rolls back store.transaction() whose two adoptions of tx.sql doom it, when the callback catches the failure and returns", async () => {
+      await withFixture(context, async ({ root, doom, observe }) => {
+        const [store] = await createAdapterStoreWithSchema(doomGraph, root);
+        let failure: unknown;
+        const outcome = await store
+          .transaction(async (tx) => {
+            const native = requireDefined(
+              (tx as Readonly<{ sql?: unknown }>).sql,
+            );
+            failure = await doom(
+              enterTransactionOperation(store.withTransaction(native)),
+              enterTransactionOperation(store.withTransaction(native)),
+            );
+            return "returned normally";
+          })
+          .then(
+            () => "committed",
+            (error: unknown) => doomRejectionOf(error),
+          );
+        expect({
+          failure:
+            failure instanceof SavepointRecoveryFailure ?
+              "SavepointRecoveryFailure"
+            : String(failure),
+          outcome,
+          ...(await observe()),
+        }).toEqual({
+          failure: "SavepointRecoveryFailure",
+          outcome: "TransactionDoomedError(SavepointRecoveryFailure)",
+          // No live row survives without its history.
+          live: [],
+          recorded: 0,
         });
       });
     });

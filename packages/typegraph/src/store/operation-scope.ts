@@ -84,8 +84,8 @@ import {
   TransactionCallRefusedError,
 } from "../errors";
 import {
-  type NativeTransactionCalls,
   assertNativeTransactionLive,
+  type NativeTransactionCalls,
   type NativeTransactionState,
   resolveNativeTransactionState,
 } from "./native-transaction-state";
