@@ -55,6 +55,14 @@ function readsUnlocked(target: WriteFenceTarget, lock: NodeRowLock): boolean {
  * read misses an id, and reads only the missed ids; a read that finds every id
  * issues one statement as before. Every caller of the held read reports
  * absence from what this returns, so each inherits the second read.
+ *
+ * The second read takes its locks after the first read's, so in a read of
+ * several ids a missed id that sorts before a held one is locked out of id
+ * order. That needs the id recreated during the first read's wait and then
+ * locked by a third session that next waits on a row this read holds; there
+ * PostgreSQL aborts one of the two with a deadlock, where without the second
+ * read this one would have reported a present id absent. A read of one id
+ * cannot invert.
  */
 export async function lockNodeRows(
   backend: NodeRowLockMembers,

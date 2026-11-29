@@ -8,7 +8,8 @@
  *
  * The lock is a CTE of the first claim statement (`locked_owner_rows`),
  * consumed by a one-time filter before the claim insert produces a row, so it
- * adds no statement. A generated id cannot name an existing row and is not
+ * adds no statement. A folded lock is counted only where that filter reads
+ * it: PostgreSQL does not evaluate a CTE the statement never reads. A generated id cannot name an existing row and is not
  * locked.
  *
  * REVERT CHECK: with no owner-row lock collected (`operation-backend-core.ts`)
@@ -16,7 +17,9 @@
  * every caller-id case fails and the generated-id control passes. Without the
  * lock's binds in the first claim chunk's budget, both bind-budget cases are
  * refused (70 and 118 bound parameters against a limit of 60); without the
- * standalone lock statements the oversized case claims first.
+ * standalone lock statements the oversized case claims first. With the
+ * consuming filter replaced by `TRUE` (the CTE left in the text, unread),
+ * every folded case fails.
  */
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
@@ -85,6 +88,12 @@ function badgeIds(count: number): readonly string[] {
 
 const CLAIM_INSERT = /INSERT INTO "typegraph_node_uniques"/u;
 const NODE_ROW_LOCK = /FROM "typegraph_nodes" WHERE [^;]*?FOR NO KEY UPDATE/u;
+/**
+ * A CTE PostgreSQL only evaluates when the statement reads it: the folded lock
+ * counts as taken only where the claim insert's one-time filter consumes it.
+ */
+const CONSUMED_OWNER_ROW_LOCK =
+  /WHERE EXISTS \(SELECT 1 FROM "atomic_node_claim_schema_fence"\)(?: AND \(SELECT COUNT\(\*\) FROM "atomic_node_claim_locked_owner_rows_\d+"\) >= 0)+/u;
 
 /**
  * The acquisitions the statements make, in order: a node-row lock, a claim,
@@ -95,8 +104,10 @@ function acquisitions(
 ): readonly string[] {
   return statements.flatMap((recorded) => {
     const statement = recorded.sql.replaceAll(/\s+/gu, " ");
-    const locksRow = NODE_ROW_LOCK.test(statement);
     const claims = statement.includes('INSERT INTO "typegraph_node_uniques"');
+    const locksRow =
+      NODE_ROW_LOCK.test(statement) &&
+      (!claims || CONSUMED_OWNER_ROW_LOCK.test(statement));
     if (locksRow && claims) {
       return statement.search(NODE_ROW_LOCK) < statement.search(CLAIM_INSERT) ?
           ["node row lock", "claim"]
