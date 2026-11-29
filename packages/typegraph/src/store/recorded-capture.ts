@@ -40,6 +40,7 @@ import {
   type SchemaWriteFenceParams,
   type TransactionBackend,
 } from "../backend/types";
+import { type GraphDef } from "../core/define-graph";
 import { CompilerInvariantError, ConfigurationError } from "../errors";
 import { type IdentityTarget } from "../identity/sql-target";
 import { type IdentityAssertionStorageRow } from "../identity/storage-types";
@@ -114,7 +115,9 @@ import {
   type WriteMemberHooks,
   type WriteTouchSink,
 } from "./recorded-capture/write-touch";
+import { isOwnStore } from "./runtime-port";
 import { registerSavepointState, withSavepointState } from "./savepoint-state";
+import type { Store } from "./store";
 
 export {
   advanceRevisionClock,
@@ -394,16 +397,32 @@ export function withRecordedFlushObserver(
 }
 
 /**
- * @internal Attaches a {@link TransactionPreCommitHook} to transaction options.
- * It runs once per transaction attempt, after the capture flush for a
- * recorded-capture Store and after the write-transaction session otherwise (see
- * {@link claimTransactionPreCommitHook} and
+ * @internal Attaches a {@link TransactionPreCommitHook} to the options of a
+ * transaction `store` opens. It runs once per transaction attempt, after the
+ * capture flush for a recorded-capture Store and after the write-transaction
+ * session otherwise (see {@link claimTransactionPreCommitHook} and
  * {@link settleTransactionPreCommitHook}).
+ *
+ * The hook travels under this module's private key, which only a Store this
+ * copy of TypeGraph built reads. A Store another copy built would run the
+ * transaction without it and commit without the hook's writes, so it is
+ * refused here ({@link isOwnStore}) before the transaction opens.
  */
-export function withTransactionPreCommitHook(
+export function withTransactionPreCommitHook<G extends GraphDef>(
+  store: Store<G>,
   options: InternalTransactionOptions | undefined,
   hook: TransactionPreCommitHook,
 ): InternalTransactionOptions {
+  if (!isOwnStore(store)) {
+    throw new ConfigurationError(
+      "A transaction pre-commit hook cannot be attached to a Store another copy of TypeGraph built: that Store would commit without running it.",
+      { code: "STORE_FROM_ANOTHER_COPY" },
+      {
+        suggestion:
+          "Call this function from the copy of TypeGraph that built the Store.",
+      },
+    );
+  }
   return {
     ...options,
     [TRANSACTION_PRE_COMMIT_HOOK]: { hook, state: "pending" },

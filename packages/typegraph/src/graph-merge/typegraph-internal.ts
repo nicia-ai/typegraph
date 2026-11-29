@@ -160,6 +160,7 @@ export {
 } from "../store/recorded-capture/clock";
 export {
   hasScopedIdentityReads,
+  isOwnStore,
   storeBackend,
   storeCaptureEnabled,
   storeQueryBackend,

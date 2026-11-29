@@ -20,8 +20,13 @@
  *   transaction, and its first chunk transaction waits on the connection that
  *   snapshot holds. The pin bounds the wait and then cancels the export so
  *   the connection is released.
+ *
+ * A durable Store operation (`operateStore`) another copy runs over this
+ * copy's Store is refused before any statement: the evidence row is written
+ * by a pre-commit hook the Store only runs when its own copy attached it, so
+ * the other copy cannot prove the evidence commits with the mutation.
  */
-import { describe, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -35,6 +40,15 @@ import {
   projectGraphBackend,
 } from "../../../src/backend/derive-backend";
 import { ConfigurationError, TypeGraphError } from "../../../src/errors";
+import type * as GraphMergeModule from "../../../src/graph-merge";
+import {
+  captureStoreOperationTarget,
+  getStoreOperation,
+  operateStore,
+  type StoreOperationApply,
+  type StoreOperationRequest,
+} from "../../../src/graph-merge";
+import { isErr, unwrap } from "../../../src/graph-merge/result";
 import type * as InterchangeModule from "../../../src/interchange";
 import {
   exportGraphStream,
@@ -43,8 +57,10 @@ import {
   type GraphInterchangeChunk,
   type ImportOptions,
 } from "../../../src/interchange";
+import { requireDefined } from "../../../src/utils/presence";
 import { createGate } from "../../concurrency-utils";
 import { expectObservation } from "../../helpers/known-defect";
+import { prefixedTableNames } from "../../helpers/traced-connection";
 import type { IntegrationTestContext } from "./test-context";
 
 const CcTask = defineNode("CcTask", {
@@ -118,6 +134,36 @@ async function* acyclicChunks(): AsyncIterable<GraphInterchangeChunk> {
 async function loadOtherCopy(): Promise<typeof InterchangeModule> {
   vi.resetModules();
   return import("../../../src/interchange");
+}
+
+/** A fresh copy of the graph-merge module, as a second copy of the package loads it. */
+async function loadOtherGraphMergeCopy(): Promise<typeof GraphMergeModule> {
+  vi.resetModules();
+  return import("../../../src/graph-merge");
+}
+
+const operationGraph = defineGraph({
+  id: "cross_copy_operation",
+  nodes: { CcTask: { type: CcTask } },
+  edges: {},
+});
+
+const createTask: StoreOperationApply<typeof operationGraph> = async (
+  tx,
+  mutation,
+) => {
+  const command = z.object({ title: z.string() }).strict().parse(mutation);
+  const node = await tx.nodes.CcTask.create({ title: command.title });
+  return { id: node.id };
+};
+
+let operationTableSet = 0;
+
+function operationTableNames() {
+  operationTableSet += 1;
+  return prefixedTableNames(
+    `ccop_${String(process.pid)}_${String(operationTableSet)}`,
+  );
 }
 
 function refusalCode(error: unknown): string {
@@ -312,6 +358,99 @@ export function registerCrossCopyInterchangeIntegrationTests(
         });
       } finally {
         await serialized.close();
+      }
+    });
+
+    it("another copy's operateStore over this copy's Store is refused before any statement", async () => {
+      const other = await loadOtherGraphMergeCopy();
+      const connection = await context.openTracedConnection([
+        operationTableNames(),
+      ]);
+      try {
+        const [store] = await createStoreWithSchema(
+          operationGraph,
+          requireDefined(connection.backends[0]),
+          { history: true },
+        );
+        const input: StoreOperationRequest = {
+          target: await captureStoreOperationTarget(store),
+          idempotencyKey: "cross-copy",
+          metadata: { caller: "cross-copy" },
+          mutation: { title: "once" },
+        };
+        let applied = 0;
+        const apply: StoreOperationApply<typeof operationGraph> = (
+          tx,
+          mutation,
+        ) => {
+          applied += 1;
+          return createTask(tx, mutation);
+        };
+        connection.reset();
+        const first = await other.operateStore(store, input, apply);
+        const statements = connection.statements().length;
+        const replay = await other.operateStore(store, input, apply);
+        expect({
+          first:
+            isErr(first) ?
+              { code: first.error.code, details: first.error.details }
+            : first.data.outcome,
+          replay: isErr(replay) ? replay.error.code : replay.data.outcome,
+          statements,
+          applied,
+          tasks: await store.nodes.CcTask.count(),
+          evidence: unwrap(await getStoreOperation(store, input)),
+        }).toEqual({
+          first: {
+            code: "GRAPH_MERGE_OPERATION_UNSUPPORTED",
+            details: { state: "store-from-another-copy" },
+          },
+          replay: "GRAPH_MERGE_OPERATION_UNSUPPORTED",
+          statements: 0,
+          applied: 0,
+          tasks: 0,
+          evidence: undefined,
+        });
+      } finally {
+        await connection.close();
+      }
+    });
+
+    it("control: this copy's operateStore over its own Store commits the mutation with its evidence", async () => {
+      const connection = await context.openTracedConnection([
+        operationTableNames(),
+      ]);
+      try {
+        const [store] = await createStoreWithSchema(
+          operationGraph,
+          requireDefined(connection.backends[0]),
+          { history: true },
+        );
+        const input: StoreOperationRequest = {
+          target: await captureStoreOperationTarget(store),
+          idempotencyKey: "same-copy",
+          metadata: { caller: "cross-copy" },
+          mutation: { title: "once" },
+        };
+        const applied = unwrap(await operateStore(store, input, createTask));
+        const replayed = unwrap(
+          await operateStore(store, input, () => {
+            throw new Error("replay invoked the mutation");
+          }),
+        );
+        expect({
+          applied: applied.outcome,
+          replayed: replayed.outcome,
+          tasks: await store.nodes.CcTask.count(),
+          evidence: unwrap(await getStoreOperation(store, input)),
+        }).toEqual({
+          applied: "applied",
+          replayed: "replayed",
+          tasks: 1,
+          evidence: applied.evidence,
+        });
+      } finally {
+        await connection.close();
       }
     });
   });

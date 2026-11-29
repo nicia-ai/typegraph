@@ -883,9 +883,10 @@ other's Stores.
 Two copies of the same release share the port for Store operations only.
 Import, export and streaming interchange between two copies (`importGraph`,
 `importGraphStream` or `exportGraphStream` from one copy on a Store built by
-the other) are unsupported, and so is any step the importer runs behind a
-savepoint of its own. Run interchange with the copy that built the Store. Known
-failures between two copies:
+the other), any step the importer runs behind a savepoint of its own, and
+durable Store operations (`operateStore`) are unsupported. Run interchange and
+durable operations with the copy that built the Store. Known failures between
+two copies:
 
 - Into a history Store, a node update that states its `validTo`, a composition
   move (a part's attachment ended and the part re-attached to another whole)
@@ -902,6 +903,14 @@ failures between two copies:
   importer's first chunk waits for the connection the export's snapshot
   transaction holds, and that transaction ends only when the stream does: the
   import waits indefinitely.
+- A durable Store operation (`operateStore` from one copy on a Store built by
+  the other) is refused before any statement, and the mutation does not run.
+  The result's error is a `DurableOperationUnsupportedError`
+  (`GRAPH_MERGE_OPERATION_UNSUPPORTED`) whose `details.state` is
+  `"store-from-another-copy"`. The operation's evidence is written by a
+  pre-commit hook the Store runs only for its own copy, so the other copy
+  cannot commit the mutation together with its evidence. Run durable
+  operations with the copy that built the Store.
 
 **Solution:** Resolve every package to one TypeGraph version. Find the second
 copy with `npm ls @nicia-ai/typegraph` or `pnpm why @nicia-ai/typegraph`. Then

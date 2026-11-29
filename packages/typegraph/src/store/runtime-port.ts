@@ -595,6 +595,35 @@ export function storeRuntime<G extends GraphDef>(
   return runtime;
 }
 
+// Module-private: only the Store constructor adds a runtime, through
+// `registerOwnStoreRuntime`, and only `isOwnStore` reads the set.
+const ownStoreRuntimes = new WeakSet<object>();
+
+/**
+ * @internal Records `runtime` as the port of a Store this copy of TypeGraph
+ * built. Called once, by the Store constructor, on the port it assigns.
+ */
+export function registerOwnStoreRuntime<G extends GraphDef>(
+  runtime: StoreRuntime<G>,
+): void {
+  ownStoreRuntimes.add(runtime);
+}
+
+/**
+ * THE test of whether this copy of TypeGraph built `store`. Another copy of
+ * the same release reaches the Store through the port's global symbol, but
+ * its Store reads that copy's module-private option keys, so an option this
+ * copy attaches by its own key (a transaction pre-commit hook) is never seen
+ * there. A caller whose correctness rests on such an option refuses a Store
+ * this does not recognise rather than letting the Store run without it.
+ */
+export function isOwnStore<G extends GraphDef>(
+  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
+): boolean {
+  const runtime = store[STORE_RUNTIME];
+  return runtime !== undefined && ownStoreRuntimes.has(runtime);
+}
+
 export function storeBackend<G extends GraphDef>(
   store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
 ): GraphBackend {

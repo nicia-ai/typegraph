@@ -464,6 +464,7 @@ async function operateInAllocation<G extends GraphDef>(
   await store.transaction(
     run,
     withTransactionPreCommitHook(
+      store,
       ALLOCATION_LOCK_TRANSACTION_OPTIONS,
       recordEvidence,
     ),
