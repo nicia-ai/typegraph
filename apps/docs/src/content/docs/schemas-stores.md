@@ -2423,7 +2423,9 @@ from before the locks they take until their last support read. A read started wh
 is open is refused before its first statement, and a read is running from its call until its promise
 settles, so a unit that tries to open beside it is refused. A read that runs several statements at once
 stays running until every one of them has settled, even when one fails (or a backend member throws
-instead of returning a rejected promise), and then rejects with that statement's own failure. A refused read rejects its promise; no member that returns a promise throws its
+instead of returning a rejected promise), and then rejects with that statement's own failure. Code a read runs on its rows (a query's `select()` selector, a relation's
+`map()` mapper) runs inside the read's call, so a unit it tries to open is refused. A refused read rejects
+its promise; no member that returns a promise throws its
 refusal synchronously.
 
 A stream is a call page by page: each page it fetches is its own call, running only while that page's

@@ -571,6 +571,23 @@ const QUERY_TERMINALS: Readonly<Record<string, Disposition>> = {
         .project((fields) => ({ label: fields.item.label }))
         .count(),
   },
+  "relation.execute": {
+    read: (tx) =>
+      items(tx)
+        .project((fields) => ({ label: fields.item.label }))
+        .asRelation()
+        .map((row) => row.label)
+        .execute(),
+  },
+  "relation.prepared.execute": {
+    read: (tx) =>
+      items(tx)
+        .project((fields) => ({ label: fields.item.label }))
+        .asRelation()
+        .map((row) => row.label)
+        .prepare()
+        .execute({}),
+  },
 };
 
 /**
@@ -1149,7 +1166,7 @@ export function registerTransactionCallAdmissionTests(
       );
     });
 
-    it("runs a read's result selectors inside its call, so a unit a selector tries to open is refused", async () => {
+    it("runs a read's result selectors and relation mappers inside its call, so a unit one tries to open is refused", async () => {
       const { store, harness } = await setUp(context);
       // Whether a unit of another call could open, asked from inside the
       // selector each time it runs once the read's statement has resolved.
@@ -1164,9 +1181,22 @@ export function registerTransactionCallAdmissionTests(
             }
             return select.item.id;
           });
+        // A relation's mapper is a result selector too, run on each decoded row.
+        const mapping = () =>
+          items(loose(tx))
+            .project((ctx) => ({ label: ctx.item.label }))
+            .asRelation()
+            .map((row) => {
+              if (armedFor !== undefined) {
+                (observed[armedFor] ??= []).push(unitMayOpen(operation));
+              }
+              return row.label;
+            });
         const reads = {
           execute: () => selecting().execute(),
           batchOnce: () => tx.batchOnce(() => [selecting()] as const),
+          "relation execute": () => mapping().execute(),
+          "prepared relation execute": () => mapping().prepare().execute({}),
         } as const;
         for (const [name, read] of Object.entries(reads)) {
           harness.control.set(() => {
@@ -1177,13 +1207,24 @@ export function registerTransactionCallAdmissionTests(
           armedFor = undefined;
         }
       });
-      expect({
-        execute: selectorAnswers(observed["execute"]),
-        batchOnce: selectorAnswers(observed["batchOnce"]),
-      }).toEqual({
-        execute: { selectorRan: true, aUnitCouldOpen: false },
-        batchOnce: { selectorRan: true, aUnitCouldOpen: false },
-      });
+      const reads = [
+        "execute",
+        "batchOnce",
+        "relation execute",
+        "prepared relation execute",
+      ] as const;
+      expect(
+        Object.fromEntries(
+          reads.map((name) => [name, selectorAnswers(observed[name])]),
+        ),
+      ).toEqual(
+        Object.fromEntries(
+          reads.map((name) => [
+            name,
+            { selectorRan: true, aUnitCouldOpen: false },
+          ]),
+        ),
+      );
     });
 
     it("holds every read in flight from its first statement through its last, refusing a unit beside it at each", async () => {
