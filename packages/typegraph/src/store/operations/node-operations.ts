@@ -6809,7 +6809,7 @@ export async function executeNodeSetUpdate<G extends GraphDef>(
           // executing port's bind budget), decided on the frame's target
           // before its first fence, so a refused update sends nothing.
           preflight: (target) => {
-            refuseNodeSetUpdateTarget(ctx, work, target);
+            void refuseNodeSetUpdateTarget(ctx, work, target);
           },
         },
       ),

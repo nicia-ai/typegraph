@@ -49,7 +49,6 @@ import type { CompiledSelectSql } from "../../query/sql-intent";
 import { type KindRegistry } from "../../registry/kind-registry";
 import { canonicalEqual } from "../../schema/canonical";
 import { assertsStoredLowerBound } from "../../utils/date";
-import { requireDefined } from "../../utils/presence";
 import { claimSupport } from "../claims/backing";
 import { purgeEdgeClaims } from "../claims/edge-claims";
 import {
@@ -1120,7 +1119,9 @@ export type NodeSetUpdateTargetContext = Pick<
  * THE refusals of a set update that the target it will run on decides: a
  * member the statement, the claims or the sidecars need that the target
  * lacks, and a statement that cannot fit the target's bound-parameter budget.
- * Each refuses with a typed error and issues no statement.
+ * Each refuses with a typed error and issues no statement. Returns the
+ * statement call bound off the target's set-update member, so the member is
+ * read once, here.
  *
  * ## Why these refusals are decided on the frame's target
  *
@@ -1150,20 +1151,41 @@ export function refuseNodeSetUpdateTarget(
   ctx: NodeSetUpdateTargetContext,
   args: NodeSetUpdateWork,
   backend: Backend,
-): void {
+): () => Promise<UpdateNodeSetResult> {
   const { kind, schema, uniqueConstraints } = args;
+  const commonParams = {
+    graphId: ctx.graphId,
+    kind,
+    patch: args.patch,
+    unsetProperties: args.unsetProperties,
+    candidateIds: args.candidateIds,
+    candidateIdColumn: args.candidateIdColumn,
+  } as const;
+  let executeStatement: () => Promise<UpdateNodeSetResult>;
   if (args.operation === "compareAndSet") {
-    if (backend.compareAndSetNode === undefined) {
+    const compareAndSetNode = backend.compareAndSetNode;
+    if (compareAndSetNode === undefined) {
       throw new ConfigurationError(
         "The transaction backend does not support node compare-and-set",
         { code: "COMPARE_AND_SET_UNSUPPORTED", kind },
       );
     }
-  } else if (backend.updateNodeSet === undefined) {
-    throw new ConfigurationError(
-      "The transaction backend does not support set-based node updates",
-      { code: "SET_UPDATE_UNSUPPORTED", kind },
-    );
+    executeStatement = () =>
+      compareAndSetNode({
+        ...commonParams,
+        operation: "compareAndSet",
+        expected: args.expected,
+      });
+  } else {
+    const updateNodeSet = backend.updateNodeSet;
+    if (updateNodeSet === undefined) {
+      throw new ConfigurationError(
+        "The transaction backend does not support set-based node updates",
+        { code: "SET_UPDATE_UNSUPPORTED", kind },
+      );
+    }
+    executeStatement = () =>
+      updateNodeSet({ ...commonParams, operation: "updateWhere" });
   }
   // The probe, the purge and the re-claim each bind their member off this
   // same target and verdict, so checking all three here leaves none of them
@@ -1226,14 +1248,14 @@ export function refuseNodeSetUpdateTarget(
     );
   }
   const bindBudget = backend.capabilities.maxBindParameters;
-  if (bindBudget === undefined) return;
+  if (bindBudget === undefined) return executeStatement;
   const bindCount = nodeSetUpdateBindParameterCount(backend.dialect, {
     candidateIds: args.candidateIds,
     patch: args.patch,
     unsetProperties: args.unsetProperties,
     ...(args.operation === "compareAndSet" ? { expected: args.expected } : {}),
   });
-  if (bindCount <= bindBudget) return;
+  if (bindCount <= bindBudget) return executeStatement;
   throw new ConfigurationError(
     `${args.operation}() cannot fit its statement in the backend's bound-parameter budget`,
     { code: "SET_UPDATE_BIND_BUDGET_EXCEEDED", kind, bindCount, bindBudget },
@@ -1292,29 +1314,8 @@ export async function applyNodeSetUpdate(
   rollbackUnit: NodeSetUpdateRollbackUnit,
 ): Promise<NodeSetUpdateResult> {
   const { kind, schema, uniqueConstraints } = args;
-  refuseNodeSetUpdateTarget(ctx, args, backend);
-  const commonParams = {
-    graphId: ctx.graphId,
-    kind,
-    patch: args.patch,
-    unsetProperties: args.unsetProperties,
-    candidateIds: args.candidateIds,
-    candidateIdColumn: args.candidateIdColumn,
-  } as const;
-  // Both members were found present above.
-  const executeNodeSetUpdate: () => Promise<UpdateNodeSetResult> =
-    args.operation === "compareAndSet" ?
-      () =>
-        requireDefined(backend.compareAndSetNode)({
-          ...commonParams,
-          operation: "compareAndSet",
-          expected: args.expected,
-        })
-    : () =>
-        requireDefined(backend.updateNodeSet)({
-          ...commonParams,
-          operation: "updateWhere",
-        });
+  // The statement member, bound by the one owner of the target's refusals.
+  const executeNodeSetUpdate = refuseNodeSetUpdateTarget(ctx, args, backend);
 
   // Every refusal that depends only on the request and the target is behind
   // us. From the statement on, everything is one unit.
