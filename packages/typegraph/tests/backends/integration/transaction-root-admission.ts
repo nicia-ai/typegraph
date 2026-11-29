@@ -36,6 +36,12 @@ import {
   defineNode,
   partOf,
 } from "../../../src";
+import {
+  buildSqliteEngineProfile,
+  createSqlBackend,
+  type SqlEngineProfile,
+} from "../../../src/backend/drizzle/engine";
+import type { AnySqliteDatabase } from "../../../src/backend/drizzle/execution/sqlite-execution";
 import { createPostgresTables } from "../../../src/backend/drizzle/schema/postgres";
 import { createSqliteTables } from "../../../src/backend/drizzle/schema/sqlite";
 import { createPostgresBackend } from "../../../src/backend/postgres";
@@ -44,6 +50,10 @@ import type { AdapterBackend } from "../../../src/backend/types";
 import { defineGraphExtension } from "../../../src/graph-extension";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
+import {
+  instantiateGraphTemplate,
+  registerGraphTemplate,
+} from "../../../src/schema/graph-templates";
 import { requireDefined } from "../../../src/utils/presence";
 import { expectObservation } from "../../helpers/known-defect";
 import {
@@ -59,6 +69,7 @@ import type {
   IntegrationTestContext,
 } from "./test-context";
 import {
+  ADOPTED_UNDER_SAVEPOINT_REFUSAL,
   type Refusal,
   refusalOf,
   SAVEPOINT_OPEN_REFUSAL,
@@ -359,6 +370,19 @@ const CALL_PATHS: readonly CallPath[] = Object.entries(ROOT_MEMBERS).flatMap(
     "call" in disposition ? [{ path, kind: disposition.call }] : [],
 );
 
+/** The adoption members: refused inside another call's unit as an adoption. */
+const ADOPTION_PATHS: ReadonlySet<string> = new Set([
+  "adoptTransaction",
+  "adoptSchemaWriteTransaction",
+]);
+
+/** How a member started inside another call's unit on its handle is refused. */
+function refusalInsideUnit(path: string) {
+  return ADOPTION_PATHS.has(path) ?
+      ADOPTED_UNDER_SAVEPOINT_REFUSAL
+    : SAVEPOINT_OPEN_REFUSAL;
+}
+
 /** What one invocation did: how it settled, and whether synchronously. */
 type Invocation = Readonly<{ outcome: Refusal; threwSynchronously: boolean }>;
 
@@ -449,6 +473,44 @@ export function registerTransactionRootAdmissionTests(
       : (createPostgresBackend(native as never, {
           tables: createPostgresTables(TABLE_NAMES),
         }) as AdapterBackend<unknown>);
+  }
+
+  /**
+   * A backend over `native` built from a profile written the way an
+   * external author writes one: every field a bundled builder's profile
+   * carries, listed by name, and nothing more. The admission must come with
+   * the builder's opaque assembly, not with a field such an author could
+   * leave out. Only the SQLite builder accepts a caller's transaction
+   * handle; the public PostgreSQL builder refuses one
+   * (`TRANSACTION_REQUIRES_SCOPED_BACKEND`).
+   */
+  function overCustomProfile(native: unknown): AdapterBackend<unknown> {
+    const base = buildSqliteEngineProfile(native as AnySqliteDatabase, {
+      tables: createSqliteTables(TABLE_NAMES),
+      executionProfile: { transactionMode: "drizzle" },
+    });
+    const custom: SqlEngineProfile<AnySqliteDatabase> = {
+      dialect: base.dialect,
+      tableNames: base.tableNames,
+      execution: base.execution,
+      strategy: base.strategy,
+      fulltext: base.fulltext,
+      vector: base.vector,
+      declaredCapabilities: base.declaredCapabilities,
+      schemaProvisioning: base.schemaProvisioning,
+      resourceAudit: base.resourceAudit,
+      autocommit: base.autocommit,
+      provisioning: base.provisioning,
+      contributionRuntime: base.contributionRuntime,
+      identityRuntime: base.identityRuntime,
+      graphTemplateRuntime: base.graphTemplateRuntime,
+      baseSchemaRuntime: base.baseSchemaRuntime,
+      indexMaterializationRuntime: base.indexMaterializationRuntime,
+      kindRemovalRuntime: base.kindRemovalRuntime,
+      close: () => base.close(),
+      assembly: base.assembly,
+    };
+    return createSqlBackend(custom) as AdapterBackend<unknown>;
   }
 
   type Lane = Readonly<{
@@ -625,7 +687,7 @@ export function registerTransactionRootAdmissionTests(
                 }),
               );
               expected[call.path] = {
-                outcome: SAVEPOINT_OPEN_REFUSAL,
+                outcome: refusalInsideUnit(call.path),
                 threwSynchronously: call.kind === "synchronous",
                 statements: [],
               };
@@ -636,6 +698,55 @@ export function registerTransactionRootAdmissionTests(
         }
         expect(observed).toEqual(expected);
       });
+
+      // A profile an external author writes lists the fields a bundled
+      // builder's profile carries and nothing more: the admission must come
+      // with the builder's opaque assembly, not with a field such an author
+      // could leave out. Only the SQLite builder accepts a caller's
+      // transaction handle; the public PostgreSQL builder refuses one
+      // (`TRANSACTION_REQUIRES_SCOPED_BACKEND`).
+      it.runIf(context.driver === "libsql")(
+        "refuses every member of a backend built from a custom profile, started inside another call's unit, before any statement",
+        async () => {
+          const lane = await openLane();
+          const observed: Record<string, unknown> = {};
+          const expected: Record<string, unknown> = {};
+          try {
+            for (const call of CALL_PATHS) {
+              await inCallerTransaction(lane, async (_overCaller, fixture) => {
+                const backend = overCustomProfile(fixture.nativeTransaction);
+                if (!memberPathsOf(backend).includes(call.path)) return;
+                const store = createAdapterStore(lane.graph, backend);
+                await refusalOf(
+                  store.transaction(async () => {
+                    const mark = lane.connection.statements().length;
+                    const invocation = await invocationOf(() =>
+                      invokeMember(
+                        backend,
+                        call.path,
+                        argumentsOf(call.path, fixture),
+                      ),
+                    );
+                    observed[call.path] = {
+                      ...invocation,
+                      statements: lane.connection.statements().length - mark,
+                    };
+                    throw new Error("the other call's unit rolls back");
+                  }),
+                );
+                expected[call.path] = {
+                  outcome: refusalInsideUnit(call.path),
+                  threwSynchronously: call.kind === "synchronous",
+                  statements: 0,
+                };
+              });
+            }
+          } finally {
+            await lane.connection.close();
+          }
+          expect(observed).toEqual(expected);
+        },
+      );
 
       it("refuses a unit that tries to open while a read is in flight, and the read is not refused", async () => {
         const lane = await openLane();
@@ -926,6 +1037,171 @@ export function registerTransactionRootAdmissionTests(
           await lane.connection.close();
         }
       });
+
+      // The whole running operation is one admission: the public
+      // `instantiateGraphTemplate` (base-schema check, then the schema row and
+      // its contribution markers) beside a sibling started before it or at
+      // any one of its statements either completes, with the row and the
+      // markers both committed, or is refused, with neither. A reported
+      // refusal with a committed instance is the defect this pins.
+      it("commits a template instantiation whole or refuses it whole, beside a sibling started at any of its statements", async () => {
+        const lane = await openLane();
+        try {
+          const [source] = await createAdapterStoreWithSchema(
+            lane.graph,
+            lane.root,
+          );
+          const template = await registerGraphTemplate(lane.root, {
+            templateId: `ra_template_sweep_${lane.graph.id}`,
+            reconciled: source.reconciledSchema,
+          });
+          const markersOf = async (graphId: string) => {
+            const rows = await lane.root.execute<{ markers: number | string }>(
+              rowsOf(
+                `SELECT CAST(COUNT(*) AS INTEGER) AS markers FROM ${TABLE_NAMES.contributionMaterializations} WHERE graph_id = '${graphId}'`,
+              ),
+            );
+            return Number(requireDefined(rows[0]).markers);
+          };
+          const sourceMarkers = await markersOf(lane.graph.id);
+          // The public operation, and the backend member it runs alone.
+          type Entry = "operation" | "member";
+          const entries: readonly Entry[] = ["operation", "member"];
+          const instantiate = (
+            entry: Entry,
+            overCaller: AdapterBackend<unknown>,
+            graphId: string,
+          ): Promise<unknown> =>
+            entry === "operation" ?
+              instantiateGraphTemplate(overCaller, { template, graphId })
+            : requireDefined(overCaller.instantiateGraphTemplate)({
+                templateId: template.id,
+                templateSchemaHash:
+                  template.registryHash ?? template.schemaHash,
+                graphId,
+                schemaHash: template.schemaHash,
+              });
+          const aloneOf: Record<Entry, number> = { operation: 0, member: 0 };
+          for (const entry of entries) {
+            aloneOf[entry] = await inCallerTransaction(
+              lane,
+              async (overCaller) => {
+                lane.connection.reset();
+                await instantiate(entry, overCaller, `${lane.graph.id}_alone`);
+                return lane.connection.statements().length;
+              },
+            );
+          }
+          type Sibling = "unit" | "read" | "call";
+          const siblings: readonly Sibling[] = ["unit", "read", "call"];
+          const startSibling = (
+            sibling: Sibling,
+            overCaller: AdapterBackend<unknown>,
+            fixture: RootMemberFixture,
+            tag: string,
+          ): Promise<unknown> => {
+            switch (sibling) {
+              case "unit": {
+                return refusalOf(
+                  overCaller.transaction(() => Promise.resolve()),
+                );
+              }
+              case "read": {
+                return readOf(overCaller, fixture);
+              }
+              case "call": {
+                const [node] = argumentsOf("insertNode", fixture) as [
+                  Readonly<Record<string, unknown>>,
+                ];
+                return invocationOf(() =>
+                  invokeMember(overCaller, "insertNode", [
+                    { ...node, id: tag, props: { name: tag } },
+                  ]),
+                );
+              }
+            }
+          };
+          const cases: string[] = [];
+          const violations: Record<string, unknown> = {};
+          // `before`: the sibling is started, still running, when the
+          // instantiation starts. `after`: started in the same turn, right
+          // after the instantiation's call. A number: started at that
+          // statement of the instantiation.
+          type Timing = "before" | "after" | number;
+          let expectedCases = 0;
+          for (const entry of entries) {
+            const timings: readonly Timing[] = [
+              "before",
+              "after",
+              ...Array.from(
+                { length: aloneOf[entry] },
+                (_unused, index) => index + 1,
+              ),
+            ];
+            expectedCases += siblings.length * timings.length;
+            for (const sibling of siblings) {
+              for (const ordinal of timings) {
+                const tag = `${entry}_${sibling}_${ordinal}`;
+                const graphId = `${lane.graph.id}_${tag}`;
+                let instantiation: Refusal = "never called";
+                await lane.root.transactionWithNative(
+                  async (_target, native) => {
+                    const overCaller = overCallerTransaction(native);
+                    const fixture = lane.fixtureOf(native);
+                    let started: Promise<unknown> | undefined;
+                    lane.connection.reset();
+                    if (ordinal === "before") {
+                      started = startSibling(sibling, overCaller, fixture, tag);
+                    } else if (typeof ordinal === "number") {
+                      lane.connection.interleave(ordinal, () => {
+                        started = startSibling(
+                          sibling,
+                          overCaller,
+                          fixture,
+                          tag,
+                        );
+                      });
+                    }
+                    const running = refusalOf(
+                      instantiate(entry, overCaller, graphId),
+                    );
+                    if (ordinal === "after") {
+                      started = startSibling(sibling, overCaller, fixture, tag);
+                    }
+                    instantiation = await running;
+                    await started;
+                  },
+                );
+                cases.push(tag);
+                const committed = {
+                  instance:
+                    (await lane.root.getActiveSchema(graphId)) !== undefined,
+                  markers: await markersOf(graphId),
+                };
+                const fulfilled =
+                  typeof instantiation === "object" &&
+                  "fulfilled" in instantiation;
+                const whole =
+                  fulfilled ?
+                    committed.instance && committed.markers === sourceMarkers
+                  : !committed.instance && committed.markers === 0;
+                if (!whole) violations[tag] = { instantiation, ...committed };
+              }
+            }
+          }
+          expect({
+            sourceHasMarkers: sourceMarkers > 0,
+            cases: cases.length,
+            violations,
+          }).toEqual({
+            sourceHasMarkers: true,
+            cases: expectedCases,
+            violations: {},
+          });
+        } finally {
+          await lane.connection.close();
+        }
+      }, 120_000);
 
       it.runIf(context.driver === "libsql")(
         "commits a Store write over a libSQL transaction built without an execution profile",
@@ -1415,6 +1691,53 @@ export function registerTransactionRootAdmissionTests(
             write: SAVEPOINT_OPEN_REFUSAL,
             unit: "Error: the other call's unit rolls back",
             teams: ["t1", "t2"],
+          });
+        } finally {
+          await lane.connection.close();
+        }
+      });
+
+      // An adoption started inside a unit of a backend on the same handle is
+      // refused as an adoption, whichever backend the adopting Store is
+      // built on: over the pooled root, the Store's own adoption check
+      // decides; over the caller's transaction, the backend's adoption
+      // member is reached first and must decide the same way.
+      it("refuses withTransaction inside a unit of a backend on the same handle as an adoption, whichever backend the Store is built on", async () => {
+        const lane = await openLane();
+        try {
+          const observed: Record<string, unknown> = {};
+          await lane.root.transactionWithNative(async (_target, native) => {
+            const overCaller = overCallerTransaction(native);
+            const adopters = {
+              pooledRoot: createAdapterStore(lane.graph, lane.root),
+              callerTransaction: createAdapterStore(lane.graph, overCaller),
+            };
+            await refusalOf(
+              createAdapterStore(lane.graph, overCaller).transaction(
+                async () => {
+                  for (const [name, adopter] of Object.entries(adopters)) {
+                    const mark = lane.connection.statements().length;
+                    const adopted = await invocationOf(() =>
+                      adopter.withTransaction(native),
+                    );
+                    observed[name] = {
+                      ...adopted,
+                      statements: lane.connection.statements().length - mark,
+                    };
+                  }
+                  throw new Error("the other call's unit rolls back");
+                },
+              ),
+            );
+          });
+          const refused = {
+            outcome: ADOPTED_UNDER_SAVEPOINT_REFUSAL,
+            threwSynchronously: true,
+            statements: 0,
+          };
+          expect(observed).toEqual({
+            pooledRoot: refused,
+            callerTransaction: refused,
           });
         } finally {
           await lane.connection.close();

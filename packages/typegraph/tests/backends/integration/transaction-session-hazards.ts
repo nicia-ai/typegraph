@@ -279,7 +279,7 @@ export const SIBLINGS_IN_FLIGHT_REFUSAL: TypedError = {
  * The refusal of an adoption of a native transaction while another call's
  * savepoint unit is open on it, through any binding.
  */
-const ADOPTED_UNDER_SAVEPOINT_REFUSAL: TypedError = {
+export const ADOPTED_UNDER_SAVEPOINT_REFUSAL: TypedError = {
   error: "TransactionCallRefusedError",
   code: "TRANSACTION_CALL_REFUSED",
   details: { reason: "adopted-under-savepoint" },
