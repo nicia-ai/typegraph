@@ -60,7 +60,7 @@ export type StoredRendering = Readonly<{
 }>;
 
 /** A position a `Date` was rendered at. */
-export type DatePosition = Readonly<{
+type DatePosition = Readonly<{
   path: string;
   segments: readonly (string | number)[];
 }>;
