@@ -5648,6 +5648,7 @@ type NativeTransactionState = Readonly<{
     savepoints: SavepointRegistry;
     engineSavepointLevels: object[];
     engineReadsInFlight: object[];
+    engineCallsInFlight: object[];
 }>;
 
 // @public
@@ -9237,6 +9238,7 @@ type TransactionSession<Engine extends TransactionBackend = TransactionBackend> 
     heldGraphWriteLocks: Map<string, Promise<GraphWriteLock>>;
     managedWrite: ManagedWriteState;
     native: NativeTransactionState;
+    boundHandle: object | undefined;
     recorded: RecordedSessionState;
 }>>;
 

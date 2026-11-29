@@ -808,8 +808,12 @@ the application's statement with it, although the statement itself succeeded. Ru
 between TypeGraph calls, not beside them. A backend built over a TypeGraph savepoint's own handle (code
 running inside the call that opened it) is the call's own work and is not refused. The refusal relies on
 the driver proving which native transaction the handle runs in: PostgreSQL transaction objects and libSQL
-transaction handles do. A Drizzle-framed SQLite transaction handle whose driver offers no such proof gets
-no refusal, as before this check existed; await each call on a Store built over one.
+transaction handles do. On a Drizzle-framed SQLite transaction handle whose driver offers no such proof
+(`sqlite-proxy`, for example), backends built over the same handle object are checked against each
+other, but a backend over a different handle object of the same transaction, and a Store context adopted on
+the handle, are not; await each call on a Store built over one. A transaction TypeGraph opens on such a
+backend is a savepoint, which takes no transaction settings: an `isolationLevel` or `accessMode` passed
+to it is not applied, and the savepoint runs at the application's transaction's settings.
 
 ## Graph Analytics Limits
 

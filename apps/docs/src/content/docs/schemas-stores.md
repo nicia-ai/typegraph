@@ -2467,8 +2467,12 @@ fails inside the application's transaction) takes a savepoint on that transactio
 `store.transaction()`. Each such call is a unit of the application's transaction: a call on the same Store,
 or on another backend over the same transaction handle, started while one is open is refused before it
 issues any statement (`details.reason: "savepoint-open"`), a read included; so is a direct call to any
-member of such a backend, DDL and `ensureExtension` among them. A read there is a call until it settles: any
-call other than a read started beside one is refused (`details.reason: "siblings-in-flight"`).
+member of such a backend, DDL and `ensureExtension` among them. Every member there is a call until it
+settles: beside a running member other than a read, any call is refused, and beside a running read, any
+call other than a read is (`details.reason: "siblings-in-flight"`); reads may run side by side.
+`executeStatement` counts as a write. A context another Store adopted on the same transaction handle
+(`withTransaction(tx)`) is refused while such a savepoint is open on it, an adoption with
+`"adopted-under-savepoint"` and each operation with `"savepoint-open"`.
 Await each call on such a Store before starting the next.
 
 The rule holds across transaction contexts. The running calls and the open unit belong to the native
