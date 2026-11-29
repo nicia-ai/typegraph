@@ -56,10 +56,12 @@ import {
 } from "./errors";
 import { err, ok, type Result } from "./result";
 import {
+  assertOwnStore,
   type GraphDef,
   sha256Hex,
   type Store,
   storeBackend,
+  StoreFromAnotherCopyError,
   TransactionConflictError,
 } from "./typegraph-internal";
 
@@ -438,17 +440,28 @@ export async function getStoreOperation<G extends GraphDef>(
 /**
  * Atomically persists native transaction writes and their terminal outcome.
  * Identical requests replay before invoking apply; conflicting payloads refuse.
+ *
+ * A Store another copy of TypeGraph built is refused with
+ * {@link StoreFromAnotherCopyError} before any statement and before `apply`
+ * runs: the evidence row is written by a pre-commit hook attached under this
+ * copy's private option key, which that Store never reads.
  */
 export async function operateStore<G extends GraphDef>(
   store: Store<G>,
   input: StoreOperationRequest,
   apply: StoreOperationApply<NoInfer<G>>,
-): Promise<Result<StoreOperationOutcome, DurableOperationError>> {
+): Promise<
+  Result<
+    StoreOperationOutcome,
+    DurableOperationError | StoreFromAnotherCopyError
+  >
+> {
   const attemptState: {
     phase: StoreOperationError["phase"];
     commitBoundary: boolean;
   } = { phase: "preflight", commitBoundary: false };
   try {
+    assertOwnStore(store, "operateStore");
     assertStoreOperationSupport(store);
     const validated = requestSchema.safeParse(input);
     if (!validated.success)
@@ -473,6 +486,7 @@ export async function operateStore<G extends GraphDef>(
     }>;
     let pending: Pending | undefined;
     const options = withTransactionPreCommitHook(
+      store,
       { isolationLevel: "read_committed" },
       async () => {
         if (pending === undefined) return;
@@ -582,6 +596,12 @@ export async function operateStore<G extends GraphDef>(
         },
     );
   } catch (error) {
+    if (
+      attemptState.phase === "preflight" &&
+      !attemptState.commitBoundary &&
+      error instanceof StoreFromAnotherCopyError
+    )
+      return err(error);
     if (
       attemptState.phase === "preflight" &&
       !attemptState.commitBoundary &&

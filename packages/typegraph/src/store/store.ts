@@ -512,6 +512,7 @@ import {
   bindEvolvedTransactionStore,
   bindScopedTransactionRuntime,
   bindTransactionStore,
+  registerOwnStoreRuntime,
   runInTransactionContext,
   STORE_RUNTIME,
   type StoreRuntime,
@@ -1981,6 +1982,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       enumerable: false,
       writable: false,
     });
+    registerOwnStoreRuntime(this[STORE_RUNTIME]);
   }
 
   // === Accessors ===

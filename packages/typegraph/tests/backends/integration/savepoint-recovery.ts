@@ -654,7 +654,12 @@ export function registerSavepointRecoveryIntegrationTests(
       expect(await recordedCount()).toBe(before);
     });
 
-    it("fails the unit with SavepointRecoveryFailure when the scope captured a write before the unit, and the transaction commits nothing", async () => {
+    // A control, not a test of the doom guarantee: the failure escapes the
+    // raw backend transaction's callback, so the adapter rolls the whole
+    // transaction back whether or not the native transaction was doomed. The
+    // doom guarantee, a callback that catches the failure and still commits
+    // nothing, is exercised in `doomed-transaction.ts`.
+    it("control: fails the unit with SavepointRecoveryFailure when the scope captured a write before the unit, and the escaped failure rolls the transaction back", async () => {
       const { backend, statements, openScope, liveIds, recordedCount } =
         await prepareFlushedScopeFixture(context);
       const before = await recordedCount();
@@ -684,8 +689,8 @@ export function registerSavepointRecoveryIntegrationTests(
         }),
       ).rejects.toBeInstanceOf(SavepointRecoveryFailure);
 
-      // The recovery failure aborted the transaction: no live write survives
-      // without the history row that records it.
+      // The escaped failure made the adapter roll the transaction back: no
+      // live write survives without the history row that records it.
       expect(await liveIds(["captured-before", "rolled-back"])).toEqual([]);
       expect(await recordedCount()).toBe(before);
     });

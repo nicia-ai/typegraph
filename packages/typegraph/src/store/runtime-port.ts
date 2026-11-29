@@ -25,7 +25,11 @@ import {
   type NodeId,
   type NodeType,
 } from "../core/types";
-import { ConfigurationError } from "../errors";
+import {
+  ConfigurationError,
+  StoreFromAnotherCopyError,
+  type StoreFromAnotherCopyOperation,
+} from "../errors";
 import { type IdentityServiceContext } from "../identity/service-types";
 import {
   type IdentityDecisionProvenance,
@@ -593,6 +597,50 @@ export function storeRuntime<G extends GraphDef>(
     );
   }
   return runtime;
+}
+
+// Module-private: only the Store constructor adds a runtime, through
+// `registerOwnStoreRuntime`, and only `assertOwnStore` reads the set.
+const ownStoreRuntimes = new WeakSet<object>();
+
+/**
+ * @internal Records `runtime` as the port of a Store this copy of TypeGraph
+ * built. Called once, by the Store constructor, on the port it assigns.
+ */
+export function registerOwnStoreRuntime<G extends GraphDef>(
+  runtime: StoreRuntime<G>,
+): void {
+  ownStoreRuntimes.add(runtime);
+}
+
+/**
+ * THE refusal of a Store this copy of TypeGraph did not build, raised by
+ * every function whose correctness rests on state private to the copy that
+ * built the Store. Another copy of the same release reaches the Store through
+ * the port's global symbol, and the two share plain Store operations. They do
+ * not share the copy-private state the following rest on, so each refuses
+ * here, before its first statement:
+ *
+ * - interchange (`importGraph`, `importGraphStream`, `exportGraph`,
+ *   `exportGraphStream`, `trustedImportGraph`, `trustedImportGraphStream`):
+ *   the serialized-resource audits and stream-lease registry that keep an
+ *   import from waiting on an export's snapshot, the ingestion-branch
+ *   registry, and the importer's own savepoints through the Store's capture
+ *   surface;
+ * - durable Store operations and anything else that attaches a transaction
+ *   pre-commit hook: the hook travels under this copy's private option key,
+ *   which only a Store this copy built reads.
+ *
+ * A Store of an incompatible port version is refused first, by
+ * {@link storeRuntime}'s `TypeError`.
+ */
+export function assertOwnStore<G extends GraphDef>(
+  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
+  operation: StoreFromAnotherCopyOperation,
+): void {
+  if (!ownStoreRuntimes.has(storeRuntime(store))) {
+    throw new StoreFromAnotherCopyError(operation);
+  }
 }
 
 export function storeBackend<G extends GraphDef>(

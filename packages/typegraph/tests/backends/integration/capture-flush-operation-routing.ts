@@ -522,6 +522,7 @@ export function registerCaptureFlushOperationRoutingIntegrationTests(
         const routing = routeOperations();
         try {
           const options = withTransactionPreCommitHook(
+            store,
             undefined,
             async ({ backend: target }) => {
               routing.enter("pre-commit");

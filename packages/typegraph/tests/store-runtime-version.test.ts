@@ -9,7 +9,10 @@
  * is `store-runtime-v1` ({@link V1_PORT_COMMIT}), extracted from git and
  * loaded as a second module tree beside this one. Two copies of one version
  * are two evaluations of the same tree (`vi.resetModules()`), as an ES module
- * and a CommonJS build of one release are.
+ * and a CommonJS build of one release are. Two copies of this version share
+ * plain Store operations; interchange between them is refused with
+ * `StoreFromAnotherCopyError` before any statement. Two copies of v1, which
+ * predates that refusal, still interchange.
  *
  * The cross-version case needs each copy's own backend over the same engine,
  * so it cannot take the shared integration suite's one backend factory; it
@@ -453,21 +456,83 @@ describe.skipIf(SKIP_REASON !== undefined)(
           expect(await storedPersonIds(store)).toEqual(["a", "b"]);
         });
 
-        for (const [versionLabel, storeCopy, otherCopy] of [
-          ["this version", () => currentA, () => currentB],
-          ["v1", () => v1A, () => v1B],
+        it("refuses an importer of another copy of this version before any statement", async () => {
+          const { store, record } = await openHistoryStore(
+            engine,
+            currentA,
+            `port_version_import_this_version_${suffix}`,
+            identity,
+          );
+          const calls = record();
+
+          const refusal: unknown = await currentB.interchange
+            .importGraph(
+              store,
+              importPayload(currentB, identity),
+              IMPORT_OPTIONS,
+            )
+            .then(
+              () => "imported" as const,
+              (error: unknown) => error,
+            );
+
+          expect(refusal).toBeInstanceOf(
+            currentB.errors.StoreFromAnotherCopyError,
+          );
+          expect(refusal).toMatchObject({
+            code: "STORE_FROM_ANOTHER_COPY",
+            details: {
+              state: "store-from-another-copy",
+              operation: "importGraph",
+            },
+          });
+          expect(calls).toEqual([]);
+          expect(await storedPersonIds(store)).toEqual([]);
+        });
+
+        it("refuses an export stream of another copy of this version before any statement", async () => {
+          const { store, record } = await openHistoryStore(
+            engine,
+            currentA,
+            `port_version_export_this_version_${suffix}`,
+            identity,
+          );
+          await seed(currentA, store, identity);
+          const calls = record();
+
+          const refusal: unknown = await exportChunks(currentB, store).then(
+            () => "exported" as const,
+            (error: unknown) => error,
+          );
+
+          expect(refusal).toBeInstanceOf(
+            currentB.errors.StoreFromAnotherCopyError,
+          );
+          expect(refusal).toMatchObject({
+            code: "STORE_FROM_ANOTHER_COPY",
+            details: {
+              state: "store-from-another-copy",
+              operation: "exportGraphStream",
+            },
+          });
+          expect(calls).toEqual([]);
+        });
+
+        for (const [label, storeCopy, importerCopy] of [
+          ["one copy of this version", () => currentA, () => currentA],
+          ["two copies of v1", () => v1A, () => v1B],
         ] as const) {
-          it(`imports across two copies of ${versionLabel}`, async () => {
+          it(`imports within ${label}`, async () => {
             const { store } = await openHistoryStore(
               engine,
               storeCopy(),
-              `port_version_import_${versionLabel.replaceAll(" ", "_")}_${suffix}`,
+              `port_version_import_${label.replaceAll(" ", "_")}_${suffix}`,
               identity,
             );
 
-            const result = await otherCopy().interchange.importGraph(
+            const result = await importerCopy().interchange.importGraph(
               store,
-              importPayload(otherCopy(), identity),
+              importPayload(importerCopy(), identity),
               IMPORT_OPTIONS,
             );
 
@@ -487,16 +552,16 @@ describe.skipIf(SKIP_REASON !== undefined)(
             );
           });
 
-          it(`streams an export across two copies of ${versionLabel}`, async () => {
+          it(`streams an export within ${label}`, async () => {
             const { store } = await openHistoryStore(
               engine,
               storeCopy(),
-              `port_version_export_${versionLabel.replaceAll(" ", "_")}_${suffix}`,
+              `port_version_export_${label.replaceAll(" ", "_")}_${suffix}`,
               identity,
             );
             await seed(storeCopy(), store, identity);
 
-            const chunks = await exportChunks(otherCopy(), store);
+            const chunks = await exportChunks(importerCopy(), store);
 
             const exportedIds = chunks
               .flatMap((chunk) => (chunk.type === "nodes" ? chunk.nodes : []))

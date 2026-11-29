@@ -878,35 +878,56 @@ internal runtime port whose version is part of its key. Copies of one release,
 such as its ES module and CommonJS builds, share the port. Copies whose port
 versions differ do not, so the function refuses the Store before it runs any
 statement. A release on port version 2 and a release before it refuse each
-other's Stores.
-
-Two copies of the same release share the port for Store operations only.
-Import, export and streaming interchange between two copies (`importGraph`,
-`importGraphStream` or `exportGraphStream` from one copy on a Store built by
-the other) are unsupported, and so is any step the importer runs behind a
-savepoint of its own. Run interchange with the copy that built the Store. Known
-failures between two copies:
-
-- Into a history Store, a node update that states its `validTo`, a composition
-  move (a part's attachment ended and the part re-attached to another whole)
-  under `onConflict: "update"`, and an ordinary create of an edge whose kind is
-  `acyclic` are refused with a `ConfigurationError` whose code is
-  `RECORDED_CAPTURE_RAW_SQL_DISABLED`. The importer opens its savepoint through
-  the raw-SQL surface a Store withholds while it captures history.
-  `importGraph` then imports nothing. `importGraphStream` commits each chunk on
-  its own, so the chunks before the refused one stay committed: a partial
-  import, such as the nodes of a document without its edges.
-- A snapshot export streamed into another copy's `importGraphStream` over the
-  same serialized connection (one SQLite or PGlite connection, or a
-  single-connection pool) is not refused as it is within one copy. The
-  importer's first chunk waits for the connection the export's snapshot
-  transaction holds, and that transaction ends only when the stream does: the
-  import waits indefinitely.
+other's Stores. What two copies of one release share, and what they refuse, is described in
+the next section.
 
 **Solution:** Resolve every package to one TypeGraph version. Find the second
 copy with `npm ls @nicia-ai/typegraph` or `pnpm why @nicia-ai/typegraph`. Then
 align the version ranges, or deduplicate with `overrides` (npm),
 `pnpm.overrides` or `resolutions` (Yarn).
+
+### "received a Store that another copy of TypeGraph built"
+
+The error is a `StoreFromAnotherCopyError` (code `STORE_FROM_ANOTHER_COPY`,
+exported from `@nicia-ai/typegraph/errors`). Its `details.state` is
+`"store-from-another-copy"`, and `details.operation` names the function that
+refused.
+
+**Cause:** Two copies of the same release are loaded in one process, such as
+its ES module and CommonJS builds or two installed copies of one version, and
+a function from one copy received a Store the other copy built. The two
+copies share plain Store operations: collections, queries, transactions and
+the identity API on a Store work whichever copy's functions call them.
+
+Everything that rests on state private to the copy that built the Store is
+refused, before it issues any statement:
+
+- Interchange: `importGraph`, `importGraphStream`, `exportGraph`,
+  `exportGraphStream`, `trustedImportGraph` and `trustedImportGraphStream`.
+  Each copy keeps its own stream leases, serialized connection audits and
+  ingestion branches, and an importer opens its own savepoints on the Store.
+  A function that runs interchange internally on the Store, such as seeding a
+  working copy from another copy's Store, fails with the same error when it
+  reaches that step.
+- Durable Store operations: `operateStore` returns the error as its result's
+  error, and the mutation does not run. Its evidence is written by a
+  pre-commit hook that only the copy that built the Store can attach.
+
+**Upgrade note:** interchange across two copies of the package in one process
+is refused; load one copy. Before this release, `importGraph`,
+`importGraphStream`, `exportGraph`, `exportGraphStream`, and on a Store
+without history or identity `trustedImportGraph` and
+`trustedImportGraphStream`, ran across two copies of one release. They now
+fail with `STORE_FROM_ANOTHER_COPY`. A streamed import from another copy can
+no longer commit part of a document, or wait indefinitely on a serialized
+connection held by an export.
+
+**Solution:** Load one copy of `@nicia-ai/typegraph` in the process, or call
+interchange and durable operations from the copy that built the Store. Find a
+second installed copy with `npm ls @nicia-ai/typegraph` or
+`pnpm why @nicia-ai/typegraph`, and deduplicate it as for an incompatible
+version above. A process that loads both the ES module and the CommonJS build
+of one installation must import TypeGraph through one of them.
 
 ## Still Having Issues?
 

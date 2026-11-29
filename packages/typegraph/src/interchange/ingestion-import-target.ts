@@ -8,7 +8,7 @@
 
 import type { GraphDef } from "../core/define-graph";
 import { ConfigurationError } from "../errors";
-import { storeBackend } from "../store/runtime-port";
+import { assertOwnStore, storeBackend } from "../store/runtime-port";
 import type { Store } from "../store/store";
 
 declare const INGESTION_IMPORT_TARGET_BRAND: unique symbol;
@@ -28,15 +28,22 @@ export function registerIngestionImportTarget<G extends GraphDef>(
   INGESTION_IMPORT_TARGETS.set(handle, store);
 }
 
-/** Resolves an import target without making the hidden Store public. */
+/**
+ * Resolves an import target without making the hidden Store public. A Store
+ * another copy of TypeGraph built is refused ({@link assertOwnStore}) before
+ * the import issues any statement.
+ */
 export function resolveIngestionImportTarget<G extends GraphDef>(
   target: Store<G> | object,
+  operation: "importGraph" | "importGraphStream",
 ): Store<G> {
   const registeredStore = INGESTION_IMPORT_TARGETS.get(target);
-  if (registeredStore !== undefined) return registeredStore as Store<G>;
+  if (registeredStore !== undefined) {
+    assertOwnStore(registeredStore as Store<G>, operation);
+    return registeredStore as Store<G>;
+  }
   try {
     storeBackend(target);
-    return target as Store<G>;
   } catch (error) {
     throw new ConfigurationError(
       "Interchange import received an unrecognized ingestion target",
@@ -48,4 +55,6 @@ export function resolveIngestionImportTarget<G extends GraphDef>(
       },
     );
   }
+  assertOwnStore(target, operation);
+  return target as Store<G>;
 }
