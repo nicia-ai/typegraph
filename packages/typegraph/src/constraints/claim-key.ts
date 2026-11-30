@@ -105,10 +105,26 @@ type WalkMemo = Map<z.ZodType, Map<unknown, unknown>>;
  * The text one field value contributes to a unique key, before collation:
  * a string as itself, a number or boolean as its `toString()`, anything else
  * (a `Date`, an object, an array) as its JSON text.
+ *
+ * `heldAnObject` states that the value is a stored rendering's primitive for
+ * a field whose value was an object (`heldAnObjectValue` in
+ * `utils/stored-rendering`: a `Date` rendered as its ISO text): it is keyed
+ * as its JSON text, the text the object itself keys as, so a write keys its
+ * rendering exactly as it would have keyed the object. A boxed primitive is
+ * not rendered, so it keys as its JSON text, through its own coercion, as it
+ * always has.
+ *
+ * The value is a stored rendering or a row read back (or the walk's own
+ * `Date` revived from stored text, {@link claimKeyValue}), so no caller's
+ * `Date` is serialised here.
  */
-export function uniqueKeyValueText(value: unknown): string {
+export function uniqueKeyValueText(
+  value: unknown,
+  heldAnObject = false,
+): string {
   return (
-    typeof value === "string" ? value
+    heldAnObject ? jsonText(value)
+    : typeof value === "string" ? value
     : typeof value === "number" || typeof value === "boolean" ? value.toString()
     : jsonText(value)
   );

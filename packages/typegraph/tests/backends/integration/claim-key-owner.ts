@@ -520,9 +520,10 @@ export function registerClaimKeyOwnerIntegrationTests(
             { id: "row" },
           );
           const merged = await merge(store, [source]);
-          // The apply re-validates a branch node's stored props through the
-          // create schema, which refuses a date's stored text. The same on
-          // main; the key is not reached.
+          // The apply revives a branch node's stored date text before it
+          // re-validates the props through the create schema, but the
+          // revival does not follow `z.lazy()`, so a lazy date's stored text
+          // is still refused there. The key is not reached.
           expectObservation({
             lane: { driver: context.driver, kind: shape.kind },
             observed:
@@ -533,7 +534,7 @@ export function registerClaimKeyOwnerIntegrationTests(
             defects: [
               {
                 label: "merge apply re-validates a stored date",
-                on: { kind: ["CkoDate", "CkoLazyDate"] },
+                on: { kind: ["CkoLazyDate"] },
                 today: "MergeError",
               },
             ],
