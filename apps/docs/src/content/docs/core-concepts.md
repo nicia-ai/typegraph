@@ -123,6 +123,19 @@ returns, query rows and selected fields, `.project()` and aggregates,
 a transaction, and the nodes a [graph merge](/graph-merge) hands to `block()`
 and a `custom` similarity `score()`.
 
+Earlier releases returned the stored ISO text on all of these reads except
+`.project()` and aggregates. Code that compares such a property with a string
+now gets `false` every time (`node.at === "2024-01-01T00:00:00.000Z"`):
+compare `node.at.getTime()` with `Date.parse(text)`, or `node.at.toISOString()`
+with the text. Passing a read's properties back to a write
+(`update(id, node)`, `upsertById(id, node)`) stores the same text and takes
+the same uniqueness claim as before: a `Date` read back is keyed as the create
+keyed it, and a position that still reads as text is keyed as that text was.
+The `Date` a read returns is a plain `Date`, a new object on every read, and a
+write reads its instant without calling any of its methods.
+`update()` still parses the whole stored row again, so the caveats below are
+unchanged in this release.
+
 The stored form does not change. `JSON.stringify` of a read, an export
 document, a pagination cursor and a graph-merge plan hold the same text as
 before. A read runs no part of the schema: it applies no parse, transform or
