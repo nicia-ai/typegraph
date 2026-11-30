@@ -102,7 +102,12 @@ export function attestationOption(
     entry !== null &&
     typeof (entry as Record<string, unknown>)["kind"] === "string" &&
     typeof (entry as Record<string, unknown>)["constraintName"] === "string";
-  if (!Array.isArray(option) || !option.every((entry) => isRef(entry))) {
+  // Spreading reads a sparse array's holes as `undefined`, which
+  // `every()` would skip.
+  if (
+    !Array.isArray(option) ||
+    ![...(option as readonly unknown[])].every((entry) => isRef(entry))
+  ) {
     throw new ConfigurationError(
       "repairUniquenessClaims: `attestDeclarationWrote` must be an array of " +
         "{ kind, constraintName } pairs of strings. Nothing was read or " +

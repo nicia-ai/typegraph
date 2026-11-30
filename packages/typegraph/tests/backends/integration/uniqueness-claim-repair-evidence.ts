@@ -1641,6 +1641,9 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
             ...ATTEST_DATE.attestDeclarationWrote,
             { kind: "UceDate" },
           ])),
+          // A sparse array: `every()` skips its hole.
+          // eslint-disable-next-line unicorn/no-new-array -- the hole is the case
+          ...(await refusalOf(new Array(1))),
         ],
         claims: await claimRows(store.backend, store.graphId, DATE_CONSTRAINT),
       }).toEqual({
@@ -1648,7 +1651,14 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         missingKind: [unknown, unknown],
         described: [unneeded, unneeded],
         unaudited: [unneeded, unneeded],
-        malformed: [malformed, malformed, malformed, malformed],
+        malformed: [
+          malformed,
+          malformed,
+          malformed,
+          malformed,
+          malformed,
+          malformed,
+        ],
         claims: before,
       });
       // Repeating an applied statement once nothing is owed is accepted.
