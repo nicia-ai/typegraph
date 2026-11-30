@@ -2471,7 +2471,8 @@ job to await every graph write before committing.
 
 ### `TransactionDoomedError`
 
-The error for a call on a transaction that is rolling back: nothing TypeGraph wrote on it will commit.
+The error for a call on a doomed transaction: nothing TypeGraph wrote on it may commit, and the call is
+refused before it issues any statement.
 Its `cause` is the failure that doomed the transaction. It is exported from
 `@nicia-ai/typegraph/errors`.
 
