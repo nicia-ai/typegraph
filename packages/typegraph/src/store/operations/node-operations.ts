@@ -3572,6 +3572,101 @@ function partitionCreates(
   return { inserts, resurrections };
 }
 
+/**
+ * What a portable create batch's frame holds before its first claim
+ * ({@link holdCreateBatchRows}): the stored row of every paired update, and
+ * of every create landing on a tombstone, as the held read returned it.
+ */
+type HeldCreateBatchRows = Readonly<{
+  pairedUpdates: readonly NodeUpsertUpdateBatchEntry[];
+}>;
+
+/**
+ * THE owner of a portable create batch's row-before-claim order. Every stored
+ * row the frame will write without having minted it — each tombstone a create
+ * lands on, and each row a paired update (`NodeCreateBatchOptions`) is planned
+ * from when its caller read it unheld — is read here through the held read
+ * (`lockNodeRowsById` with `"update"`): kind by kind in code-point order, ids
+ * in code-point order within a kind, after the frame's fences and before the
+ * batch issues any claim. A writer that holds one of these rows while it
+ * waits on a key this batch would claim therefore finds the batch waiting on
+ * the row, not holding the key.
+ *
+ * Every decision that depends on those rows is then taken against them before
+ * the first write. A tombstone another session revived since preparation read
+ * it is refused as a create of an existing node, and one hard deleted since is
+ * refused as the resurrection's own disappeared-tombstone error. A paired
+ * update is returned planned from its held row (an entry whose row is gone
+ * carries none, and its preparation reports it missing), so the create
+ * batch's preflight of the paired updates judges the rows they will write.
+ *
+ * Where writers serialize the read takes no lock and the rows the caller read
+ * stand: the write transaction has held the writer slot since that read.
+ */
+async function holdCreateBatchRows<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  target: WriteTarget,
+  resurrections: readonly NodeCreatePrepared[],
+  pairedUpdates: readonly NodeUpsertUpdateBatchEntry[],
+  pairedUpdatesHeld: boolean,
+): Promise<HeldCreateBatchRows> {
+  const unheld = new Map<string, Map<string, BackendNodeRow>>();
+  function collect(row: BackendNodeRow): void {
+    const rows = unheld.get(row.kind) ?? new Map<string, BackendNodeRow>();
+    rows.set(row.id, row);
+    unheld.set(row.kind, rows);
+  }
+  for (const prepared of resurrections) {
+    collect(requireDefined(prepared.tombstone));
+  }
+  if (!pairedUpdatesHeld) {
+    for (const update of pairedUpdates) {
+      if (update.existing !== undefined) collect(update.existing);
+    }
+  }
+  if (unheld.size === 0) return { pairedUpdates };
+
+  const held = new Map<string, BackendNodeRow | undefined>();
+  for (const kind of [...unheld.keys()].toSorted((left, right) =>
+    compareCodePoints(left, right),
+  )) {
+    const rows = requireDefined(unheld.get(kind));
+    const locked = await lockNodeRowsById(
+      target,
+      ctx.graphId,
+      kind,
+      [...rows.keys()],
+      "update",
+      () => Promise.resolve(rows),
+    );
+    for (const id of rows.keys()) {
+      held.set(nodeRefKey({ kind, id }), locked.get(id));
+    }
+  }
+
+  for (const prepared of resurrections) {
+    const row = held.get(nodeRefKey(prepared));
+    if (row === undefined) {
+      throw new DatabaseOperationError(
+        `Node tombstone disappeared before resurrection: ${prepared.kind} ${prepared.id}`,
+        { operation: "update", entity: "node" },
+      );
+    }
+    if (row.deleted_at === undefined) {
+      throw createAlreadyExistsError("node", prepared.kind, prepared.id);
+    }
+  }
+  if (pairedUpdatesHeld) return { pairedUpdates };
+  return {
+    pairedUpdates: pairedUpdates.map((update) => {
+      if (update.existing === undefined) return update;
+      const { existing: _unheld, ...planned } = update;
+      const row = held.get(nodeRefKey(update.input));
+      return row === undefined ? planned : { ...planned, existing: row };
+    }),
+  };
+}
+
 function isNodeUpdateNoRowError(
   error: unknown,
 ): error is DatabaseOperationError {
@@ -6305,6 +6400,8 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
           ),
         );
       }
+      // The tombstones it lands on, held before the insert unit's claims.
+      await holdCreateBatchRows(ctx, target, partition.resurrections, [], true);
       const foldInserts = await prepareNodeCreatesFold(
         ctx,
         target,
@@ -6494,10 +6591,19 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
         target,
         partition.resurrections,
       );
-      if (pairedUpdates.length > 0) {
-        await prepareNodeUpdateSet(ctx, pairedUpdates, target, lock, {
+      // The tombstones and paired-update rows this frame writes, held
+      // before any claim and planned from as held.
+      const held = await holdCreateBatchRows(
+        ctx,
+        target,
+        partition.resurrections,
+        pairedUpdates,
+        options?.pairedUpdatesHeld === true,
+      );
+      if (held.pairedUpdates.length > 0) {
+        await prepareNodeUpdateSet(ctx, held.pairedUpdates, target, lock, {
           storedRows: new Map(
-            pairedUpdates.flatMap((entry) =>
+            held.pairedUpdates.flatMap((entry) =>
               entry.existing === undefined ?
                 []
               : [[entry.input.id, entry.existing]],

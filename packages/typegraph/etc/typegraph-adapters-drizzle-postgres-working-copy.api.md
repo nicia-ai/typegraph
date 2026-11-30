@@ -8669,6 +8669,9 @@ interface WriteTransactionSession {
     }>;
     // (undocumented)
     fenceEvidence: WriteTransactionFenceEvidence;
+    incomplete?: Readonly<{
+        error: unknown;
+    }>;
     // (undocumented)
     lock: GraphWriteLock | undefined;
     // (undocumented)

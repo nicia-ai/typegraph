@@ -54,6 +54,8 @@ import {
   rowPropsToObject,
   type TransactionBackend,
 } from "../../../src/backend/types";
+import { computeUniqueKey } from "../../../src/constraints";
+import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
@@ -66,6 +68,20 @@ const HrBadge = defineNode("HrBadge", {
 
 const HrNote = defineNode("HrNote", {
   schema: z.object({ name: z.string() }),
+});
+
+/** A range whose bounds must not cross: a cross-field refinement. */
+const HrRange = defineNode("HrRange", {
+  schema: z
+    .object({
+      name: z.string(),
+      code: z.string(),
+      min: z.number(),
+      max: z.number().optional(),
+    })
+    .refine((range) => range.max === undefined || range.min <= range.max, {
+      message: "min must not exceed max",
+    }),
 });
 
 function buildGraph(id: string) {
@@ -84,6 +100,17 @@ function buildGraph(id: string) {
         ],
       },
       HrNote: { type: HrNote },
+      HrRange: {
+        type: HrRange,
+        unique: [
+          {
+            name: "HrRange_code",
+            fields: ["code"],
+            scope: "kind",
+            collation: "binary",
+          },
+        ],
+      },
     },
     edges: {},
   });
@@ -229,6 +256,118 @@ async function storedRow(
 
 type HrGraph = ReturnType<typeof buildGraph>;
 type HrStore = Awaited<ReturnType<typeof createStoreWithSchema<HrGraph>>>[0];
+
+const FRESH_ID = "fresh";
+const FRESH_CODE = "code-fresh";
+
+/**
+ * A backend whose next in-transaction read of the row, once armed — the
+ * partition read a mixed `bulkUpsertById` decides its creates and updates
+ * from — returns and then runs `intervene` before the batch acts on it.
+ */
+function interveningAfterRead(
+  backend: GraphBackend,
+  intervene: (target: GraphBackend | TransactionBackend) => Promise<void>,
+) {
+  const state = { armed: false };
+  async function afterRead(
+    target: GraphBackend | TransactionBackend,
+    ids: readonly string[],
+  ): Promise<void> {
+    if (!state.armed || !ids.includes(ROW_ID)) return;
+    state.armed = false;
+    await intervene(target);
+  }
+  function overlaid<B extends GraphBackend | TransactionBackend>(target: B) {
+    const getNodes = target.getNodes;
+    return deriveBackend(target, {
+      capabilities: target.capabilities,
+      getNode: async (graphId: string, kind: string, id: string) => {
+        const row = await target.getNode(graphId, kind, id);
+        await afterRead(target, [id]);
+        return row;
+      },
+      ...(getNodes === undefined ?
+        {}
+      : {
+          getNodes: async (graphId: string, kind: string, ids: string[]) => {
+            const rows = await getNodes(graphId, kind, ids);
+            await afterRead(target, ids);
+            return rows;
+          },
+        }),
+    } as never);
+  }
+  return {
+    backend: deriveBackend(backend, {
+      transaction: (fn, options) =>
+        backend.transaction((tx) => fn(overlaid(tx)), options),
+    }),
+    arm: () => {
+      state.armed = true;
+    },
+    fired: () => !state.armed,
+  };
+}
+
+/** Every claim row of `code`, live or released. */
+async function claimRowsOf(
+  backend: GraphBackend,
+  graphId: string,
+  code: string,
+): Promise<readonly Readonly<{ node_id: string; live: boolean }>[]> {
+  const schema = createSqlSchema(backend.tableNames);
+  const rows = await backend.execute<{
+    node_id: string;
+    deleted_at: string | null;
+  }>(
+    asCompiledRowsSql(sql`
+      SELECT node_id, deleted_at FROM ${sql.identifier(schema.tables.uniques)}
+      WHERE graph_id = ${graphId}
+        AND constraint_name = ${"HrRange_code"}
+        AND key = ${computeUniqueKey({ code }, ["code"], "binary")}
+    `),
+  );
+  return rows.map((row) => ({
+    node_id: row.node_id,
+    live: row.deleted_at === null,
+  }));
+}
+
+/**
+ * A mixed `bulkUpsertById` inside `store.transaction()` that catches its own
+ * failure and commits: creates `fresh` and patches the row's `min` to 5.
+ */
+async function caughtMixedUpsert(
+  store: HrStore,
+  code: string,
+): Promise<string> {
+  let caught = "written";
+  await store.transaction(async (tx) => {
+    caught = await outcome(() =>
+      tx.nodes.HrRange.bulkUpsertById([
+        { id: FRESH_ID, props: { name: "fresh", code, min: 0 } },
+        { id: ROW_ID, props: { name: "row", code: "code-1", min: 5 } },
+      ]),
+    );
+  });
+  return caught;
+}
+
+/** What a mixed batch left: the fresh row, its claim rows, and the row. */
+async function mixedUpsertState(
+  backend: GraphBackend,
+  graphId: string,
+  freshCode: string,
+) {
+  const fresh = await backend.getNode(graphId, "HrRange", FRESH_ID);
+  const row = requireDefined(await backend.getNode(graphId, "HrRange", ROW_ID));
+  return {
+    fresh: fresh === undefined ? undefined : rowPropsToObject(fresh.props),
+    freshClaims: await claimRowsOf(backend, graphId, freshCode),
+    row: rowPropsToObject(row.props),
+  };
+}
 
 type SameSessionCase = Readonly<{
   name: string;
@@ -453,6 +592,289 @@ export function registerHeldReadConsequencesIntegrationTests(
             props: { name: "resurrected", code: "code-1" },
             live: true,
           },
+        });
+        expect(await store.verifyConstraintFences()).toEqual([]);
+      },
+    );
+  });
+
+  // A MIXED bulkUpsertById HOLDS ITS UPDATE ROWS BEFORE IT WRITES. The batch
+  // decides which ids to create and which to update from a read that holds
+  // nothing; another write can then narrow an update target (`max` 10 → 3)
+  // before the batch writes. The portable create batch holds the update
+  // half's rows after its fences and before its first claim, and validates
+  // the update half against them (`holdCreateBatchRows`), so the patch
+  // setting `min` to 5 is refused before any write and a caller that catches
+  // it inside `store.transaction()` commits neither half. Holding the rows
+  // first also takes them before the fresh rows' claims, the order an
+  // ordinary update takes them in, so the two no longer deadlock.
+  //
+  // REVERT CHECK: with the hold removed, the injected and two-connection
+  // refusal cases commit the fresh row and its claim, and the lock-order case
+  // ends in a PostgreSQL deadlock (40P01) for one of the two writers.
+  describe("a mixed bulkUpsertById holds its update rows before it writes either half", () => {
+    it("a mixed bulkUpsertById whose update target was narrowed after its partition read is refused before any write, and a caught refusal commits neither half (same session, injected)", async (testContext) => {
+      // Where writers serialize, the write transaction holds the writer slot
+      // from its partition read on, so no other write reaches the window this
+      // case injects into.
+      if (!holdsPlanningRead(context.getBackend())) testContext.skip();
+      const graphId = nextGraphId();
+      const intervening = interveningAfterRead(
+        context.getBackend(),
+        async (target) => {
+          await target.updateNode({
+            graphId,
+            kind: "HrRange",
+            id: ROW_ID,
+            props: { name: "row", code: "code-1", min: 1, max: 3 },
+            incrementVersion: true,
+          });
+        },
+      );
+      const [store] = await createStoreWithSchema(
+        buildGraph(graphId),
+        intervening.backend,
+      );
+      await store.nodes.HrRange.create(
+        { name: "row", code: "code-1", min: 1, max: 10 },
+        { id: ROW_ID },
+      );
+
+      intervening.arm();
+      const caught = await caughtMixedUpsert(store, FRESH_CODE);
+
+      expect(intervening.fired()).toBe(true);
+      expect({
+        caught,
+        ...(await mixedUpsertState(context.getBackend(), graphId, FRESH_CODE)),
+      }).toEqual({
+        caught: "ValidationError",
+        fresh: undefined,
+        freshClaims: [],
+        row: { name: "row", code: "code-1", min: 1, max: 3 },
+      });
+      expect(await store.verifyConstraintFences()).toEqual([]);
+    });
+
+    // The one refusal of the update half that can still follow the create
+    // half's write: a key another writer claims between the preflight and the
+    // update's own claim. Here the same session moves another node onto the
+    // key the update takes once the fresh row is written. The batch's error
+    // reaches the callback, which catches it; the transaction then refuses to
+    // commit (`runRefusingCommitOnFailure`) and rolls back, so neither half
+    // survives. REVERT CHECK: without the refusal the transaction commits the
+    // fresh row and its claim.
+    it("a mixed bulkUpsertById whose update half is refused after its create half wrote refuses the caller's commit (same session, injected)", async () => {
+      const graphId = nextGraphId();
+      const state = { armed: false };
+      const base = context.getBackend();
+      async function afterRead(
+        target: GraphBackend | TransactionBackend,
+        ids: readonly string[],
+      ): Promise<void> {
+        if (!state.armed || !ids.includes(ROW_ID)) return;
+        if ((await target.getNode(graphId, "HrRange", FRESH_ID)) === undefined)
+          return;
+        state.armed = false;
+        await target.updateNode({
+          graphId,
+          kind: "HrRange",
+          id: "other",
+          props: { name: "other", code: "code-3", min: 0 },
+          incrementVersion: true,
+        });
+        await target.insertUnique({
+          graphId,
+          nodeKind: "HrRange",
+          constraintName: "HrRange_code",
+          key: computeUniqueKey({ code: "code-3" }, ["code"], "binary"),
+          concreteKind: "HrRange",
+          nodeId: "other",
+        });
+      }
+      const intervening = deriveBackend(base, {
+        transaction: (fn, options) =>
+          base.transaction((tx) => {
+            const getNodes = tx.getNodes;
+            return fn(
+              deriveBackend(tx, {
+                capabilities: tx.capabilities,
+                getNode: async (graph: string, kind: string, id: string) => {
+                  const row = await tx.getNode(graph, kind, id);
+                  await afterRead(tx, [id]);
+                  return row;
+                },
+                lockNodes: async (
+                  ...args: Parameters<GraphBackend["lockNodes"]>
+                ): ReturnType<GraphBackend["lockNodes"]> => {
+                  const rows = await tx.lockNodes(...args);
+                  await afterRead(tx, args[2]);
+                  return rows;
+                },
+                ...(getNodes === undefined ?
+                  {}
+                : {
+                    getNodes: async (
+                      graph: string,
+                      kind: string,
+                      ids: string[],
+                    ) => {
+                      const rows = await getNodes(graph, kind, ids);
+                      await afterRead(tx, ids);
+                      return rows;
+                    },
+                  }),
+              } as never),
+            );
+          }, options),
+      });
+      const [store] = await createStoreWithSchema(
+        buildGraph(graphId),
+        intervening,
+      );
+      await store.nodes.HrRange.create(
+        { name: "row", code: "code-1", min: 1 },
+        { id: ROW_ID },
+      );
+      await store.nodes.HrRange.create(
+        { name: "other", code: "code-2", min: 0 },
+        { id: "other" },
+      );
+
+      state.armed = true;
+      let caught = "written";
+      const committed = await outcome(() =>
+        store.transaction(async (tx) => {
+          caught = await outcome(() =>
+            tx.nodes.HrRange.bulkUpsertById([
+              {
+                id: FRESH_ID,
+                props: { name: "fresh", code: FRESH_CODE, min: 0 },
+              },
+              { id: ROW_ID, props: { name: "row", code: "code-3", min: 1 } },
+            ]),
+          );
+        }),
+      );
+
+      expect(state.armed).toBe(false);
+      expect({
+        caught,
+        committed,
+        ...(await mixedUpsertState(base, graphId, FRESH_CODE)),
+      }).toEqual({
+        caught: "UniquenessError",
+        committed: "UniquenessError",
+        fresh: undefined,
+        freshClaims: [],
+        row: { name: "row", code: "code-1", min: 1 },
+      });
+      expect(await store.verifyConstraintFences()).toEqual([]);
+    });
+
+    it.runIf(context.serverLaneConcurrency)(
+      "a mixed bulkUpsertById whose update target another session narrowed after its partition read is refused before any write, and a caught refusal commits neither half (two connections)",
+      async () => {
+        const graphId = nextGraphId();
+        const [peerStore] = await createStoreWithSchema(
+          buildGraph(graphId),
+          context.getBackend(),
+        );
+        const intervening = interveningAfterRead(
+          context.getBackend(),
+          async () => {
+            // Another connection, autocommit: the batch holds nothing yet.
+            await peerStore.nodes.HrRange.update(ROW_ID as never, { max: 3 });
+          },
+        );
+        const [store] = await createStoreWithSchema(
+          buildGraph(graphId),
+          intervening.backend,
+        );
+        await store.nodes.HrRange.create(
+          { name: "row", code: "code-1", min: 1, max: 10 },
+          { id: ROW_ID },
+        );
+
+        intervening.arm();
+        const caught = await caughtMixedUpsert(store, FRESH_CODE);
+
+        expect(intervening.fired()).toBe(true);
+        expect({
+          caught,
+          ...(await mixedUpsertState(
+            context.getBackend(),
+            graphId,
+            FRESH_CODE,
+          )),
+        }).toEqual({
+          caught: "ValidationError",
+          fresh: undefined,
+          freshClaims: [],
+          row: { name: "row", code: "code-1", min: 1, max: 3 },
+        });
+        expect(await store.verifyConstraintFences()).toEqual([]);
+      },
+    );
+
+    it.runIf(context.serverLaneConcurrency)(
+      "a mixed bulkUpsertById against an update holding one of its rows while it takes the fresh row's key does not deadlock (two connections)",
+      async () => {
+        const graphId = nextGraphId();
+        const [store] = await createStoreWithSchema(
+          buildGraph(graphId),
+          context.getBackend(),
+        );
+        await store.nodes.HrRange.create(
+          { name: "row", code: "code-1", min: 1 },
+          { id: ROW_ID },
+        );
+        const pausing = pausingAfterHeldRead(context.getBackend());
+        const [peerStore] = await createStoreWithSchema(
+          buildGraph(graphId),
+          pausing.backend,
+        );
+
+        pausing.arm();
+        // Inside a transaction, so the update takes the portable path and
+        // holds its planning read while it then claims the new key.
+        const holding = outcome(() =>
+          peerStore.transaction((tx) =>
+            tx.nodes.HrRange.update(ROW_ID as never, { code: FRESH_CODE }),
+          ),
+        );
+        await pausing.paused.opened;
+        const contending = outcome(() =>
+          store.nodes.HrRange.bulkUpsertById([
+            {
+              id: FRESH_ID,
+              props: { name: "fresh", code: FRESH_CODE, min: 0 },
+            },
+            { id: ROW_ID, props: { name: "renamed", code: "code-1", min: 1 } },
+          ]),
+        );
+        try {
+          await oneSessionWaitsOnALock(context);
+        } finally {
+          pausing.resume.open();
+        }
+
+        expect({
+          holder: await holding,
+          contender: await contending,
+          ...(await mixedUpsertState(
+            context.getBackend(),
+            graphId,
+            FRESH_CODE,
+          )),
+        }).toEqual({
+          holder: "written",
+          // The batch waited on the row before any claim, so it finds the
+          // fresh row's key taken by the row and is refused before writing.
+          contender: "UniquenessError",
+          fresh: undefined,
+          freshClaims: [{ node_id: ROW_ID, live: true }],
+          row: { name: "row", code: FRESH_CODE, min: 1 },
         });
         expect(await store.verifyConstraintFences()).toEqual([]);
       },

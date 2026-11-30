@@ -1433,6 +1433,10 @@ leaves behind when the callback catches the error and the transaction commits de
   A refusal the method reaches before its first write leaves nothing, but a failure among its writes
   does; [Limitations](/limitations#a-bulk-refusal-caught-inside-storetransaction-can-keep-earlier-rows)
   lists which refusals each method reaches before writing and which can follow a write.
+- **Node `bulkUpsertById` and `bulkReplaceById`** that both create and update judge their update half
+  against the rows they hold before either half writes. A refusal of the update half that still follows
+  the create half's write (a key another session claims in between) refuses the commit: the transaction
+  rejects with that error once the callback returns and rolls back, so neither half is committed.
 
 Either way the failed call counts 0 in [transaction receipts](#transaction-receipts). To discard a
 partial batch, let the error leave the callback, so the whole transaction rolls back. A savepoint's

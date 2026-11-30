@@ -41,6 +41,13 @@ export interface WriteTransactionSession {
   lock: GraphWriteLock | undefined;
   wrote: boolean;
   aborted?: Readonly<{ error: unknown }>;
+  /**
+   * A store call of this session failed after it had already written part of
+   * its work, which it has no savepoint to take back: the session refuses to
+   * commit, with that call's error (`runRefusingCommitOnFailure` in
+   * `write-transaction.ts`).
+   */
+  incomplete?: Readonly<{ error: unknown }>;
 }
 
 /**

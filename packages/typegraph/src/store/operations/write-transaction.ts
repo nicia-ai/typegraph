@@ -158,6 +158,43 @@ export function markWriteTransactionAborted(
     session.aborted = { error };
 }
 
+/**
+ * Marks the write session of the session `operation` belongs to as unable to
+ * commit: a store call failed after it had written part of its work there,
+ * and it has no savepoint to take that part back. A caller that catches the
+ * call's error inside `store.transaction()` would otherwise commit the part;
+ * instead the transaction rejects with the same error once its callback
+ * returns, and rolls back. A savepoint the caller rolls back to, around the
+ * call, takes the mark back with the writes. A session TypeGraph does not
+ * manage (no write session) has nothing to mark: the call's own transaction,
+ * where it opened one, already rolls back on the error.
+ */
+function refuseWriteTransactionCommit(
+  operation: OperationEntry,
+  error: unknown,
+): void {
+  const session = managedWriteState(operation)?.writeSession;
+  if (session !== undefined && session.incomplete === undefined)
+    session.incomplete = { error };
+}
+
+/**
+ * Runs `write`, the part of a store call that follows writes the call has
+ * already made, and refuses the session's commit if it fails
+ * ({@link refuseWriteTransactionCommit}).
+ */
+export async function runRefusingCommitOnFailure<T>(
+  operation: OperationEntry,
+  write: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await write();
+  } catch (error) {
+    refuseWriteTransactionCommit(operation, error);
+    throw error;
+  }
+}
+
 /*
  * Schema fences deliberately do not normally memoize: PostgreSQL releases a
  * lock acquired after a savepoint when a caller rolls back to that savepoint.
@@ -492,18 +529,23 @@ export async function withWriteTransactionSession<T>(
   };
   state.writeSession = session;
   const unregister = registerSavepointState(target, () => {
-    const { wrote, lock, aborted } = session;
+    const { wrote, lock, aborted, incomplete } = session;
     return () => {
       session.wrote = wrote;
       session.lock = lock;
       if (aborted === undefined) delete session.aborted;
       else session.aborted = aborted;
+      if (incomplete === undefined) delete session.incomplete;
+      else session.incomplete = incomplete;
     };
   });
   try {
     const result = await (fenceEvidence === "reusable" ?
       withTransactionSchemaFenceLease(ctx, target, state, fn)
     : fn());
+    // A call that failed after writing part of its work refuses the commit
+    // (`refuseWriteTransactionCommit`): the transaction rolls back.
+    if (session.incomplete !== undefined) throw session.incomplete.error;
     if (session.aborted !== undefined) {
       // A caller with tx.sql may have rolled back a native savepoint after
       // catching the error. Check the pinned session itself: 25P02 means the

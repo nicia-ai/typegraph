@@ -771,6 +771,12 @@ What can still follow a write of the same batch:
   When such a writer moves a row's stored window, the batch converges as a
   single update does and prepares its remaining items again, after its
   earlier items wrote, so a refusal reached there follows those writes.
+  `bulkUpsertById` and `bulkReplaceById` are the exception: a refusal of
+  their update half that follows their create half's write refuses the
+  transaction's commit instead, so `store.transaction(...)` rejects with that
+  error once the callback returns and neither half is committed. Before
+  either half writes, both hold the rows their update half is planned from
+  (on PostgreSQL), so another writer cannot change one of them in between.
 - **An identity fold that depends on another restored row of the same
   batch.** A restored row's fold is judged against the identity state as
   stored, so a contradiction that only appears once another row of the batch

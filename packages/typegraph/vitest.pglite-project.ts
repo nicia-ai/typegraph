@@ -26,6 +26,7 @@ export const PGLITE_TEST_FILES = [
   "tests/constraint-claim-inventory.test.ts",
   "tests/constraint-write-fence.test.ts",
   "tests/contribution-rebuild-lock.test.ts",
+  "tests/create-batch-row-lock-order-pglite.test.ts",
   "tests/durable-edge-match-identity.test.ts",
   "tests/edge-acyclicity.test.ts",
   "tests/edge-convergence-command.test.ts",
