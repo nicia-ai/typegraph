@@ -364,6 +364,7 @@ import {
 import { ensureFocusedStatusTable } from "./materialize-shared";
 import {
   assertNativeTransactionLive,
+  holdTransactionEnd,
   settleTransactionCallback,
 } from "./native-transaction-state";
 import {
@@ -5425,6 +5426,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // `native-transaction-state.ts`), so nothing of an ended adoption stays
     // on it.
     const receiptRecorder = createTransactionReceiptRecorder();
+    // The native transaction's end waits for this adoption, its callback and
+    // its flush included, even when the code that owns that end did not
+    // await it (`holdTransactionEnd`).
+    const releaseTransactionEnd = holdTransactionEnd(session.native);
     try {
       const invoke = fn as (
         tx: AdapterTransactionContext<G, TNativeTransaction>,
@@ -5543,6 +5548,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       scope.release();
       releaseSavepointState(session.native, receiptRecorder.checkpoint);
       mutationWitness?.release(session);
+      releaseTransactionEnd();
     }
   }
 
@@ -6095,10 +6101,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                   this.graphId,
                   recordedGraphLockMemoOf(call),
                 );
-              } catch (error) {
-                failCall(call, error);
-                throw error;
               } finally {
+                // A lock of a read-only transaction: its failure once the
+                // callback settled dooms nothing.
                 exitCall(call);
               }
               return;

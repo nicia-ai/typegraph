@@ -2442,6 +2442,15 @@ export function buildSqliteEngineProfile(
         );
       }
 
+      // A backend built over a transaction's handle opens its transaction on
+      // that transaction's session: refused, as its statements are, once
+      // that transaction ended. The Drizzle-run path below admits it inside
+      // its unit, before its SAVEPOINT; every other path, before its first
+      // frame statement.
+      if (isSqliteTransactionHandle(db) && transactionMode !== "drizzle") {
+        await runHandleStatement(executionAdapter, () => Promise.resolve());
+      }
+
       // #134/#135: NO DDL or ensure here. The tx-scoped backend
       // exposes raw fulltext methods without self-ensure wrappers; the
       // single gate is `Store.transaction()`, which asserts the durable

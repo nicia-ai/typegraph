@@ -1272,6 +1272,9 @@ export function registerTransactionSessionHazardTests(
             insertNodesBatchReturning: async () => {
               nodesWritten.open();
               await callbackReturned.opened;
+              // A macrotask later: a ROLLBACK that did not wait for the
+              // create has been issued by then.
+              await new Promise((resolve) => setTimeout(resolve, 0));
             },
           },
         });
@@ -1762,6 +1765,48 @@ export function registerTransactionSessionHazardTests(
           cause: lateFailure,
           late: "rejected",
           items: ["s1"],
+        });
+      });
+
+      it("waits for a history adoption its callback did not await, flush included, before it commits", async () => {
+        const graph = buildGraph();
+        const backend = context.getBackend();
+        const [history] = await createAdapterStoreWithSchema(graph, backend, {
+          history: true,
+        });
+        const written = createGate();
+        const resume = createGate();
+        let adoption: Promise<Status> = Promise.resolve("rejected");
+        const transaction = await statusOf(
+          backend.transactionWithNative(async (_target, native) => {
+            adoption = statusOf(
+              history.withRecordedTransaction(native, async (tx) => {
+                await tx.nodes.HzItem.create({ label: "h1" }, { id: "h1" });
+                written.open();
+                await resume.opened;
+              }),
+            );
+            // Admitted, and its write done; it resumes a macrotask after the
+            // callback returned: the transaction's end must still be
+            // waiting for it.
+            await written.opened;
+            setTimeout(() => {
+              resume.open();
+            }, 0);
+          }),
+        );
+        expect({
+          transaction,
+          adoption: await adoption,
+          items: await ids(() => history.nodes.HzItem.find()),
+          history: await ids(() =>
+            history.asOf(new Date().toISOString()).nodes.HzItem.find(),
+          ),
+        }).toEqual({
+          transaction: "fulfilled",
+          adoption: "fulfilled",
+          items: ["h1"],
+          history: ["h1"],
         });
       });
 

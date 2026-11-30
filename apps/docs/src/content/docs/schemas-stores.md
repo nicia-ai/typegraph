@@ -2520,7 +2520,9 @@ its failure reaches its own promise.
 
 `withRecordedTransaction` and `withEvolvedTransaction` apply the same wait to their callback: once it
 settles, the context admits no new call, and the calls it left running finish before the receipt is
-sealed and capture is flushed. TypeGraph does not end the caller's transaction, so other contexts on it
+sealed and capture is flushed. An adoption the transaction's callback started is itself waited for, its
+callback and flush included, even when the callback did not await it; one not yet admitted when the
+callback settled is refused `"closed"`. TypeGraph does not end the caller's transaction, so other contexts on it
 stay open. `withTransaction(tx)` returns a context with no callback for TypeGraph to observe: the
 application that issues the native `COMMIT` owns the duty to await its TypeGraph calls first.
 

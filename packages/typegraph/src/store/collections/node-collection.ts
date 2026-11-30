@@ -900,10 +900,8 @@ export function createNodeCollection<
       const call = enterCall(enterOperation(writes, parent));
       try {
         return await executeNodeDeletePlan(kind, id, call);
-      } catch (error) {
-        failCall(call, error);
-        throw error;
       } finally {
+        // A read: its failure once the callback settled dooms nothing.
         exitCall(call);
       }
     },

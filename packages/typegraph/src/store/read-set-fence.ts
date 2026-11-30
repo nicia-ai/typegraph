@@ -24,7 +24,6 @@ import {
   enterCall,
   enterOperation,
   exitCall,
-  failCall,
   type TransactionSession,
 } from "./operation-scope";
 import { lockStoreWriteFence } from "./operations/write-fence-prelude";
@@ -158,10 +157,9 @@ export async function assertReadSetUnchangedSince<G extends GraphDef>(
       anchor,
       regions,
     );
-  } catch (error) {
-    failCall(operation, error);
-    throw error;
   } finally {
+    // A read: one that fails once its callback settled wrote nothing, so it
+    // does not doom the transaction (`failCall` is for writes).
     exitCall(operation);
   }
   if (delta.kind === "unbounded") {

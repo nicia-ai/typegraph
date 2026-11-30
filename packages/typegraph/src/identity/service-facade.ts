@@ -847,10 +847,9 @@ async function runIdentityRead<G extends GraphDef, T>(
       entry,
       ctx: source.callContext(operationEntryBackend(entry)),
     });
-  } catch (error) {
-    failCall(entry, error);
-    throw error;
   } finally {
+    // A read: one that fails once its callback settled wrote nothing, so it
+    // does not doom the transaction (`failCall` is for writes).
     exitCall(entry);
   }
 }

@@ -4727,6 +4727,7 @@ type NativeTransactionState = Readonly<{
         phase: "open" | "ending" | "ended";
         owned: boolean;
         statements: Set<Promise<void>>;
+        adoptionsRunning: number;
         waiters: (() => void)[];
     };
 }>;

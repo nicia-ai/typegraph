@@ -187,8 +187,13 @@ export type NativeTransactionState = Readonly<{
     /** Statements admitted through the transaction's view, not yet settled. */
     statements: Set<Promise<void>>;
     /**
-     * Resolvers of drains waiting for every call on the transaction to
-     * settle ({@link isNativeTransactionBalanced}).
+     * Adoptions of the transaction admitted and not yet settled
+     * ({@link holdTransactionEnd}).
+     */
+    adoptionsRunning: number;
+    /**
+     * Resolvers of drains waiting for every admitted call on the transaction
+     * to settle ({@link hasAdmittedWorkRunning}).
      */
     waiters: (() => void)[];
   };
@@ -210,6 +215,7 @@ function createNativeTransactionState(): NativeTransactionState {
       phase: "open",
       owned: false,
       statements: new Set<Promise<void>>(),
+      adoptionsRunning: 0,
       waiters: [],
     },
   };
@@ -370,7 +376,7 @@ function closeTransactionCalls(
   native: NativeTransactionState,
 ): Promise<void> | undefined {
   if (native.end.phase === "open") native.end.phase = "ending";
-  if (isNativeTransactionBalanced(native)) return undefined;
+  if (!hasAdmittedWorkRunning(native)) return undefined;
   return new Promise<void>((resolve) => {
     native.end.waiters.push(resolve);
   });
@@ -386,7 +392,7 @@ export function releaseNativeTransactionWork(
   native: NativeTransactionState,
 ): void {
   const waiters = native.end.waiters;
-  if (waiters.length === 0 || !isNativeTransactionBalanced(native)) return;
+  if (waiters.length === 0 || hasAdmittedWorkRunning(native)) return;
   native.end.waiters = [];
   for (const wake of waiters) wake();
 }
@@ -523,6 +529,44 @@ function isRetiredState(state: NativeTransactionState): boolean {
 }
 
 /**
+ * THE predicate the end of a transaction waits on: whether a call admitted on
+ * it is still running, a Store call, read or savepoint unit through any of
+ * its sessions, or an adoption of it that has not settled (its callback and
+ * its flush, {@link holdTransactionEnd}). An engine member, unit or read, and
+ * a transaction backend's own statement or member, are not calls: a
+ * statement of theirs is stopped by the transaction's view once it closes,
+ * and an engine savepoint whose callback awaits the transaction's end must
+ * not hold that end open.
+ */
+function hasAdmittedWorkRunning(state: NativeTransactionState): boolean {
+  return (
+    state.calls.inFlight > 0 ||
+    state.calls.unitDepth > 0 ||
+    state.end.adoptionsRunning > 0
+  );
+}
+
+/**
+ * Holds the end of the transaction of `native` open from now until the
+ * returned release is called: for an adoption of the transaction, from the
+ * moment it is admitted until its callback and its flush have settled. The
+ * adoption's own operation is not counted as a running call while its
+ * callback runs (each call the callback makes is a call of its own, and a
+ * unit it opens must not be refused beside the adoption), so this is what
+ * keeps a transaction from ending under an adoption it did not await.
+ */
+export function holdTransactionEnd(native: NativeTransactionState): () => void {
+  native.end.adoptionsRunning += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    native.end.adoptionsRunning -= 1;
+    releaseNativeTransactionWork(native);
+  };
+}
+
+/**
  * Whether nothing runs on the transaction of `state`: no call, read or unit
  * of a Store session, no engine member, unit or read, and no statement or
  * member of a transaction backend bound over a caller's handle. THE predicate
@@ -536,7 +580,8 @@ function isNativeTransactionBalanced(state: NativeTransactionState): boolean {
     state.engineReadsInFlight.length === 0 &&
     state.engineCallsInFlight.length === 0 &&
     state.storeCallsInFlight.length === 0 &&
-    state.bindingStatementsInFlight.length === 0
+    state.bindingStatementsInFlight.length === 0 &&
+    state.end.adoptionsRunning === 0
   );
 }
 
