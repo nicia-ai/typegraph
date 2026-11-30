@@ -1502,6 +1502,49 @@ export function registerSearchPaginationIntegrationTests(
       );
     });
 
+    for (const kind of SEARCH_KINDS) {
+      it(`${kind}: a cursor resumed under other candidate filters is ${kind === "hybrid" ? "refused, as the fused scores it carries rank another candidate set" : "positioned by its scores, which no candidate filter changes"}`, async (ctx) => {
+        const store = storeWith(context, ctx, kind);
+        await seedRanked(store);
+        // r2 (d), r3 (c) and r4 (b) are the 2nd, 3rd and 4th most relevant
+        // articles on every leg. Admitting r2 moves r3 and r4 down one
+        // ordinal in each leg, and so changes their fused scores, but not
+        // their full-text ranks or vector distances.
+        const filtered = (categories: readonly string[]) => () =>
+          searchArticles(store, { kind })
+            .whereNode("a", (a) => a.category.in([...categories]))
+            .select((row) => ({ id: row.a.id }));
+        const narrow = filtered(["c", "b"]);
+        const wide = filtered(["d", "c", "b"]);
+        expect(await executedIds(narrow())).toEqual(["r3", "r4"]);
+        expect(await executedIds(wide())).toEqual(["r2", "r3", "r4"]);
+        const first = await narrow().paginate({ first: 1 });
+        expect(first.data.map((row) => row.id)).toEqual(["r3"]);
+        const cursor = requireCursor(first.nextCursor);
+        // The cursor keeps positioning the search it was issued for.
+        expect(
+          await readOrRefusal(() => narrow().paginate({ after: cursor })),
+        ).toEqual(["r4"]);
+        // A hybrid score is a function of the candidate set, so a cursor
+        // carrying one positions nothing in another set's ranking (read
+        // there, it returned r3 again). A full-text rank and a vector
+        // distance are not, so the cursor reads the rows after its own.
+        const resumed = {
+          forward: await readOrRefusal(() =>
+            wide().paginate({ first: 10, after: cursor }),
+          ),
+          batched: await readOrRefusal(async () => {
+            const [page] = await store.batchOnce(() => [
+              wide().page({ first: 10, after: cursor }),
+            ]);
+            return page;
+          }),
+        };
+        const expected = kind === "hybrid" ? SEARCH_CURSOR_MISMATCH : ["r4"];
+        expect(resumed).toEqual({ forward: expected, batched: expected });
+      });
+    }
+
     it("refuses a search cursor issued by an identical query over another graph", async () => {
       const first = await context.createStore(scoredSearchGraph);
       const second = await context.createStore(

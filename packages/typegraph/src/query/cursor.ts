@@ -28,7 +28,10 @@ import {
   systemColumnSelectedPath,
 } from "./builder/order-by-field";
 import { type CompileQueryOptions } from "./compiler/index";
-import { getNodeKindsForAlias } from "./compiler/predicate-utils";
+import {
+  getHybridTargetAlias,
+  getNodeKindsForAlias,
+} from "./compiler/predicate-utils";
 import {
   extractFulltextMatchPredicates,
   extractVectorSimilarityPredicates,
@@ -39,6 +42,7 @@ import {
   resolveFulltextLanguage,
   resolveFulltextStrategy,
   resolveHybridFusion,
+  resolveSearchCandidateScope,
   resolveVectorSearchBranches,
 } from "./compiler/resolved-search";
 import { type DialectCapabilities } from "./dialect/types";
@@ -788,8 +792,14 @@ export const SEARCH_CURSOR_MISMATCH = "SEARCH_CURSOR_MISMATCH";
  * it; and the hybrid fusion constants, defaults applied. The search CTEs
  * compile from the same resolutions (`resolved-search.ts`). A cursor records
  * it, and a cursor recorded for another search is refused: its relevance
- * values are positions in another ranking. The query's other filters are not
- * part of it, as they are not part of a non-search cursor.
+ * values are positions in another ranking. A hybrid score fuses each match's
+ * ordinal in each leg, so it depends on the candidate set the legs rank: a
+ * hybrid search's fingerprint also records what decides that set
+ * (`resolveSearchCandidateScope`: the start, the traversals leading to the
+ * searched alias, the predicates their aliases hold, the temporal mode and
+ * the recorded-time read). A full-text rank and a vector distance do not
+ * depend on it, so a full-text or vector search's other filters are not part
+ * of its fingerprint, as they are not part of a non-search cursor.
  */
 export function searchCursorFingerprint(
   ast: QueryAst,
@@ -858,14 +868,38 @@ export function searchCursorFingerprint(
       ];
     },
   );
-  const fusion =
+  const hybridAlias = getHybridTargetAlias(
+    extractVectorSimilarityPredicates(ast.predicates)[0],
+    extractFulltextMatchPredicates(ast.predicates)[0],
+  );
+  const hybrid =
     fulltext.length > 0 && vector.length > 0 ?
-      Object.values(resolveHybridFusion(ast.fusion))
+      [
+        Object.values(resolveHybridFusion(ast.fusion)),
+        hybridAlias === undefined ? undefined : (
+          resolveSearchCandidateScope(ast, hybridAlias)
+        ),
+      ]
     : [];
   return sha256HexSync(
-    JSON.stringify([graphId, dialect, fulltext, vector, fusion]),
+    JSON.stringify(
+      [graphId, dialect, fulltext, vector, hybrid],
+      fingerprintJsonValue,
+    ),
     SEARCH_CURSOR_FINGERPRINT_BYTES,
   );
+}
+
+/**
+ * The JSON a fingerprint records of a value `JSON.stringify` would drop or
+ * refuse: a bigint as tagged text, a map or a set as its entries. A symbol
+ * (an expression's scope identity) carries no content and is dropped.
+ */
+function fingerprintJsonValue(_key: string, value: unknown): unknown {
+  if (typeof value === "bigint") return { bigint: value.toString() };
+  if (value instanceof Map) return { map: [...value.entries()] };
+  if (value instanceof Set) return { set: [...value.values()] };
+  return value;
 }
 
 /** The column identifier a cursor records for one keyset key. */

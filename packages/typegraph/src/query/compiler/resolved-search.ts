@@ -13,11 +13,17 @@ import {
   DEFAULT_RRF_WEIGHT,
   type FieldRef,
   type HybridFusionOptions,
+  type NodePredicate,
+  type QueryAst,
+  type QueryStart,
+  type TemporalOptions,
+  type Traversal,
 } from "../ast";
 import { getDialect } from "../dialect";
 import { type FulltextStrategy } from "../dialect/fulltext-strategy";
 import { type SqlDialect } from "../dialect/types";
 import { type VectorStrategy } from "../dialect/vector-strategy";
+import { buildPredicateIndex, getPredicatesForAlias } from "./predicate-utils";
 import {
   type VectorSlotDescriptor,
   vectorSlotKey,
@@ -148,4 +154,65 @@ export function resolveVectorSearchBranches(
       },
     ];
   });
+}
+
+/**
+ * What decides the candidate set a search on `alias` ranks. Each leg of the
+ * search reads its candidates from `alias`'s CTE (the scoped node ids every
+ * search CTE joins), which the start CTE and the traversal CTEs that lead to
+ * `alias` build: from the start, those traversals, the predicates each of
+ * their node and edge aliases holds (`getPredicatesForAlias`, the selection
+ * the CTE builders compile), the temporal mode and the recorded-time read. A
+ * traversal that does not lead to `alias`, and a predicate on the result
+ * rows, filters matches after they are ranked.
+ */
+export type SearchCandidateScope = Readonly<{
+  start: Pick<QueryStart, "alias" | "kinds">;
+  traversals: readonly Traversal[];
+  predicates: readonly (readonly NodePredicate[])[];
+  temporalMode: TemporalOptions;
+  recordedAsOf: string | undefined;
+}>;
+
+/**
+ * Resolves the {@link SearchCandidateScope} of a search on `alias` in `ast`.
+ * A hybrid score is the fusion of each match's ordinal in each leg, a
+ * function of the candidate set, so a hybrid cursor records this
+ * (`searchCursorFingerprint`); a full-text rank or a vector distance is not.
+ */
+export function resolveSearchCandidateScope(
+  ast: QueryAst,
+  alias: string,
+): SearchCandidateScope {
+  const predicateIndex = buildPredicateIndex(ast);
+  const traversals = traversalsLeadingTo(ast, alias);
+  return {
+    start: { alias: ast.start.alias, kinds: ast.start.kinds },
+    traversals,
+    predicates: [
+      getPredicatesForAlias(predicateIndex, ast.start.alias, "node"),
+      ...traversals.flatMap((traversal) => [
+        getPredicatesForAlias(predicateIndex, traversal.edgeAlias, "edge"),
+        getPredicatesForAlias(predicateIndex, traversal.nodeAlias, "node"),
+      ]),
+    ],
+    temporalMode: ast.temporalMode,
+    recordedAsOf: ast.recordedAsOf,
+  };
+}
+
+/**
+ * The traversals whose CTEs `alias`'s CTE is built over, from the start: the
+ * one that reaches `alias`, preceded by those that reach the alias it joins
+ * from. None for the start alias.
+ */
+function traversalsLeadingTo(
+  ast: QueryAst,
+  alias: string,
+): readonly Traversal[] {
+  const traversal = ast.traversals.find(
+    (candidate) => candidate.nodeAlias === alias,
+  );
+  if (traversal === undefined) return [];
+  return [...traversalsLeadingTo(ast, traversal.joinFromAlias), traversal];
 }
