@@ -145,6 +145,34 @@ export function fieldCursorKeyColumn(index: number): string {
 }
 
 /**
+ * The column a relevance-ordered statement compiled in the `cursor-keyed`
+ * shape carries the exact text of its `index`-th field sort key in (counted
+ * as for {@link fieldCursorKeyColumn}), rendered by
+ * `DialectAdapter.numberCursorKey.exactText`, when that key
+ * {@link carriesFieldCursorKeyExactText}.
+ */
+export function fieldCursorKeyExactTextColumn(index: number): string {
+  return `__tg_field_key_exact_${index}`;
+}
+
+/**
+ * Whether a keyset cursor over a full-text, vector or hybrid statement checks
+ * a field sort key against the exact text the statement projects of it
+ * ({@link fieldCursorKeyExactTextColumn}) before issuing a cursor: a
+ * property declared a number, which the database may hold as a value no
+ * JavaScript number is (PostgreSQL's `numeric`, SQLite's INTEGER). The one
+ * decision the projection and the page that reads it both make.
+ */
+export function carriesFieldCursorKeyExactText(spec: OrderSpec): boolean {
+  const { field } = spec;
+  return (
+    field.__type === "field_ref" &&
+    field.path[0] === "props" &&
+    field.valueType === "number"
+  );
+}
+
+/**
  * Whether a keyset cursor over a full-text, vector or hybrid statement reads
  * a field sort key from the statement's {@link fieldCursorKeyColumn}, the
  * value its ORDER BY term sorts by, rather than from the row it returns: a

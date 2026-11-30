@@ -43,8 +43,10 @@ import {
 } from "../compiler/index";
 import {
   carriesFieldCursorKey,
+  carriesFieldCursorKeyExactText,
   describeSelectionOrder,
   fieldCursorKeyColumn,
+  fieldCursorKeyExactTextColumn,
   relevanceCursorKeyColumn,
 } from "../compiler/relevance-order";
 import {
@@ -1774,12 +1776,25 @@ export class ExecutableQuery<
     relevanceRow: Record<string, unknown>,
     direction: "f" | "b",
   ): string {
+    const search = this.#searchCursorBinding();
+    const dialect = getDialect(this.#dialect());
     requireCursorFieldKeysCarriedExactly(
       fieldValues,
       this.#paginationOrderBy(),
-      getDialect(this.#dialect()).capabilities,
+      dialect.capabilities,
+      search === undefined ? undefined : (
+        {
+          // The exact text a search statement projects of each number key
+          // (`carriesFieldCursorKeyExactText`).
+          texts: this.#paginationOrderBy().map((spec, index) =>
+            carriesFieldCursorKeyExactText(spec) ?
+              relevanceRow[fieldCursorKeyExactTextColumn(index)]
+            : undefined,
+          ),
+          carries: dialect.numberCursorKey.carries,
+        }
+      ),
     );
-    const search = this.#searchCursorBinding();
     if (search === undefined)
       return buildCursorFromValues(
         fieldValues,
@@ -2039,6 +2054,11 @@ export class ExecutableQuery<
               ...paginationOrderBy.flatMap((spec, index) =>
                 carriesFieldCursorKey(spec) ?
                   [fieldCursorKeyColumn(index)]
+                : [],
+              ),
+              ...paginationOrderBy.flatMap((spec, index) =>
+                carriesFieldCursorKeyExactText(spec) ?
+                  [fieldCursorKeyExactTextColumn(index)]
                 : [],
               ),
             ]

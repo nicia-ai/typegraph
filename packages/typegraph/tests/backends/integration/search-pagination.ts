@@ -2988,6 +2988,70 @@ export function registerSearchPaginationIntegrationTests(
       });
     });
 
+    it("pages a search over a stored number key of the largest 64-bit integer exactly, or refuses to issue a cursor for it", async () => {
+      const store = await context.createStore(scoredSearchGraph);
+      if (store.backend.capabilities.fulltext?.supported !== true) return;
+      for (const index of [0, 1, 2]) {
+        await store.nodes.SpScored.create(
+          { title: "climate report", embedding: embeddingAt(0.4), weight: 1 },
+          { id: `x${index}` },
+        );
+      }
+      // Stored by SQL, as the plain-query case above stores it: JavaScript
+      // reads 9223372036854775807 as 2 ** 63, which compares above it.
+      const nodes = requireDefined(store.backend.tableNames).nodes;
+      const largest = "9223372036854775807";
+      await store.backend.execute(
+        asCompiledRowsSql(
+          sql.raw(
+            store.backend.dialect === "postgres" ?
+              `UPDATE "${nodes}" SET props = jsonb_set(props, '{weight}', '${largest}'::jsonb) WHERE kind = 'SpScored' RETURNING id`
+            : `UPDATE "${nodes}" SET props = json_set(props, '$.weight', ${largest}) WHERE kind = 'SpScored' RETURNING id`,
+          ),
+        ),
+      );
+      const query = () =>
+        store
+          .query()
+          .from("SpScored", "s")
+          .whereNode("s", (s) => s.$fulltext.matches("climate", 10))
+          .orderBy("s", "weight", "asc")
+          .select((row) => ({ id: row.s.id }));
+      const walked = query as unknown as () => SearchQuery;
+      const executed = await executedIds(walked());
+      expect([...executed].toSorted()).toEqual(["x0", "x1", "x2"]);
+      const outcomes: Record<string, unknown> = {};
+      for (const terminal of TERMINALS) {
+        for (const direction of ["forward", "backward"] as const) {
+          outcomes[`${terminal} ${direction}`] = await walk(
+            store as unknown as SearchStore,
+            walked,
+            terminal,
+            direction,
+            1,
+          ).then(
+            (ids) =>
+              ids.join(",") === executed.join(",") ? "exact or refused" : ids,
+            (error: unknown) =>
+              (
+                error instanceof ConfigurationError &&
+                error.details["code"] === "CURSOR_KEY_UNREPRESENTABLE"
+              ) ?
+                "exact or refused"
+              : failureName(error),
+          );
+        }
+      }
+      expectObservation({
+        lane: { driver: context.driver },
+        observed: outcomes,
+        correct: Object.fromEntries(
+          Object.keys(outcomes).map((key) => [key, "exact or refused"]),
+        ),
+        defects: [],
+      });
+    });
+
     it("pages a number key past 2^53 exactly, or refuses at the page that would issue a cursor it cannot carry", async () => {
       const store = await context.createStore(scoredSearchGraph);
       // 10 ** 17 + 16 is written to JSON as 100000000000000020, which SQLite

@@ -333,6 +333,26 @@ export interface DialectAdapter {
   ) => SqlFragment;
 
   /**
+   * How a full-text, vector or hybrid statement's cursor carries a key over a
+   * property declared a number exactly, or refuses at the page that would
+   * issue one it cannot. `exactText` renders the text of the value the
+   * statement sorts the key by, where a JavaScript number may not be that
+   * value: PostgreSQL's `numeric`, as its own exact decimal text, and
+   * SQLite's INTEGER, as its text. A SQLite REAL is a double, which a
+   * JavaScript number carries exactly, and renders NULL. `carries` says
+   * whether a cursor holding `value`, the key as the row returned it, binds
+   * exactly the key whose exact text is `exactText`. PostgreSQL binds a number
+   * as its shortest decimal text and compares it as a `numeric`, so the two
+   * decimals must be one value; SQLite binds the number's double, so the
+   * INTEGER must equal that double. A stored `9223372036854775807` reads
+   * back as `2 ** 63`, which neither carries.
+   */
+  readonly numberCursorKey: Readonly<{
+    exactText: (this: void, expression: SqlFragment) => SqlFragment;
+    carries: (this: void, value: number, exactText: string) => boolean;
+  }>;
+
+  /**
    * Builds the dialect's planner-statistics refresh for a temporary table.
    * Returns undefined when the engine plans temporary tables well enough
    * without an explicit refresh.

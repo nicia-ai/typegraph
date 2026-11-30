@@ -245,6 +245,17 @@ export const sqliteDialect: BuiltinDialectAdapter = {
   batchExactDouble: (expression) =>
     sql`CASE WHEN typeof(${expression}) = 'real' THEN ${sqliteExactDoubleText(expression)} END`,
 
+  numberCursorKey: {
+    exactText: (expression) =>
+      sql`CASE WHEN typeof(${expression}) = 'integer' THEN CAST(${expression} AS TEXT) END`,
+    // A driver binds a number as its double, which SQLite compares with an
+    // INTEGER exactly.
+    carries: (value, exactText) =>
+      Number.isInteger(value) &&
+      isSqliteIntegerLiteral(exactText) &&
+      BigInt(value) === BigInt(exactText),
+  },
+
   keyText(expression) {
     return sql`${expression} COLLATE BINARY`;
   },

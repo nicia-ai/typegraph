@@ -15,6 +15,7 @@ import { applyAggregateFilter } from "./aggregate-filter";
 import { tsvectorStrategy } from "./fulltext-strategy";
 import { likeEscapeClause } from "./like-escape";
 import {
+  decimalTextsDenoteOneValue,
   DOUBLE_OVERFLOW_BOUNDARY,
   isRepresentableNumericText,
   parseRepresentableDouble,
@@ -326,6 +327,14 @@ export const postgresDialect: BuiltinDialectAdapter = {
   // PostgreSQL's JSON renders a number as its own shortest exact text, so the
   // batch envelope carries every key exactly without a companion column.
   batchExactDouble: () => sql`NULL`,
+
+  numberCursorKey: {
+    exactText: (expression) => sql`CAST(${expression} AS text)`,
+    // Every driver binds a number as its shortest decimal text, which the
+    // comparison reads as a `numeric`.
+    carries: (value, exactText) =>
+      decimalTextsDenoteOneValue(String(value), exactText),
+  },
 
   keyText(expression) {
     return sql`${expression} COLLATE "default"`;

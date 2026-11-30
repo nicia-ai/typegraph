@@ -399,22 +399,55 @@ export function isCursorKeyRefusal(error: unknown): boolean {
 }
 
 /**
+ * The exact text a statement projected of each field key it sorts by, where
+ * it projects one (a full-text, vector or hybrid statement's number keys,
+ * `carriesFieldCursorKeyExactText`), and the dialect's test of whether a
+ * cursor carrying the key's JavaScript number binds exactly that value
+ * (`DialectAdapter.numberCursorKey.carries`).
+ */
+export type CursorFieldKeyExactTexts = Readonly<{
+  /** One per field key, `undefined` or NULL where none was projected. */
+  texts: readonly unknown[];
+  carries: (value: number, exactText: string) => boolean;
+}>;
+
+/**
  * Refuses, with a `ConfigurationError` whose `details.code` is
  * `CURSOR_KEY_UNREPRESENTABLE`, to issue a cursor for a row whose field key
- * a cursor cannot carry ({@link cursorCarriesFieldKeyExactly}), or nests
+ * a cursor cannot carry ({@link cursorCarriesFieldKeyExactly}, or, where the
+ * statement projected the key's exact text, `exact.carries`), or nests
  * deeper than a cursor's validation walks ({@link isBindableCursorText}),
  * before the page that would return it is returned: the cursor's
- * validation would refuse either. `values` are the field keys' values, one
- * per `orderSpecs` entry.
+ * validation would refuse the first and the last, and a cursor carrying a
+ * number that is not the stored key would repeat or skip the rows tied on
+ * it. `values` are the field keys' values, one per `orderSpecs` entry.
  */
 export function requireCursorFieldKeysCarriedExactly(
   values: readonly unknown[],
   orderSpecs: readonly OrderSpec[],
   capabilities: Pick<DialectCapabilities, "jsonIntegersReadAsInt64">,
+  exact?: CursorFieldKeyExactTexts,
 ): void {
   for (const [index, spec] of orderSpecs.entries()) {
     const value = values[index];
     const columnId = buildColumnId(spec);
+    const exactText = exact?.texts[index];
+    if (
+      exact !== undefined &&
+      typeof value === "number" &&
+      typeof exactText === "string" &&
+      !exact.carries(value, exactText)
+    )
+      throw new ConfigurationError(
+        `Cursor pagination cannot position a row whose ${columnId} key is ${exactText}: ` +
+          `a JavaScript number reads it as ${String(value)}, which the database compares as another value, ` +
+          "so the next page would repeat or skip the rows tied on it.",
+        { code: "CURSOR_KEY_UNREPRESENTABLE", column: columnId },
+        {
+          suggestion:
+            "Store numbers a JavaScript number holds exactly, or page by a key that holds none.",
+        },
+      );
     // The text a database returned binds unchanged; what the cursor's
     // validation would refuse of it is a value nested too deep to walk.
     if (!isBindableCursorText(value, { textAdmitsNul: true }))

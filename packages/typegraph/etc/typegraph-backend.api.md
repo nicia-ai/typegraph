@@ -1959,6 +1959,10 @@ export interface DialectAdapter {
     readonly like: (this: void, column: SqlFragment, pattern: SqlFragment) => SqlFragment;
     readonly name: SqlDialect;
     readonly nullSafeEquals: (this: void, left: SqlFragment, right: SqlFragment) => SqlFragment;
+    readonly numberCursorKey: Readonly<{
+        exactText: (this: void, expression: SqlFragment) => SqlFragment;
+        carries: (this: void, value: number, exactText: string) => boolean;
+    }>;
     readonly orderedRecordJsonArray: (this: void, options: Readonly<{
         fields: readonly Readonly<{
             name: string;

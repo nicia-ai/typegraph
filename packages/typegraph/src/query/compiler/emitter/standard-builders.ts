@@ -76,9 +76,11 @@ import {
 } from "../predicates";
 import {
   carriesFieldCursorKey,
+  carriesFieldCursorKeyExactText,
   describeRelevanceOrder,
   describeSelectionOrder,
   fieldCursorKeyColumn,
+  fieldCursorKeyExactTextColumn,
   relevanceCursorKeyColumn,
   type RelevanceSortKey,
   SELECTION_ORDER_COLUMN,
@@ -2124,7 +2126,18 @@ export function buildStandardRelevanceCursorKeyColumns(
       sql`${compileOrderSpecValue(valueInput, spec)} AS ${quoteIdentifier(outputName)}`,
     ];
   });
-  return [...relevanceKeys, ...fieldKeyColumns];
+  const fieldKeyExactTextColumns = fieldKeys.flatMap((spec, index) => {
+    if (!carriesFieldCursorKeyExactText(spec)) return [];
+    const outputName = declareResultColumn(
+      input.names,
+      fieldCursorKeyExactTextColumn(index),
+      `the exact text of field sort key ${index}`,
+    );
+    return [
+      sql`${input.dialect.numberCursorKey.exactText(compileOrderSpecValue(valueInput, spec))} AS ${quoteIdentifier(outputName)}`,
+    ];
+  });
+  return [...relevanceKeys, ...fieldKeyColumns, ...fieldKeyExactTextColumns];
 }
 
 /**

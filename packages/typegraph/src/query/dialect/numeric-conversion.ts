@@ -76,3 +76,47 @@ export function parseRepresentableDouble(text: string): number | undefined {
   if (value === 0 && !denotesZero(text)) return undefined;
   return value;
 }
+
+/**
+ * The value decimal float `text` denotes, as its significant digits and the
+ * power of ten of the last one (`"-1.50"` is `-15` and `-1`; zero is `"0"`
+ * and `0`), or `undefined` when the text is not decimal float text.
+ */
+function canonicalDecimal(
+  text: string,
+): Readonly<{ digits: string; exponent: bigint }> | undefined {
+  if (!DECIMAL_FLOAT_TEXT.test(text)) return undefined;
+  const negative = text.startsWith("-");
+  const [mantissa = "", exponentText = "0"] = text
+    .replace(/^[+-]/, "")
+    .toLowerCase()
+    .split("e");
+  const [integerPart = "", fractionPart = ""] = mantissa.split(".");
+  const allDigits = `${integerPart}${fractionPart}`.replace(/^0+/, "");
+  if (allDigits === "") return { digits: "0", exponent: 0n };
+  const significant = allDigits.replace(/0+$/, "");
+  const exponent =
+    BigInt(exponentText) -
+    BigInt(fractionPart.length) +
+    BigInt(allDigits.length - significant.length);
+  return { digits: `${negative ? "-" : ""}${significant}`, exponent };
+}
+
+/**
+ * Whether two decimal float texts denote the same value (`"1.0"` and `"1"`,
+ * `"1e+21"` and `"1000000000000000000000"`): PostgreSQL's `numeric`
+ * compares them equal. Text that is not decimal float text denotes no value
+ * and equals nothing.
+ */
+export function decimalTextsDenoteOneValue(
+  left: string,
+  right: string,
+): boolean {
+  const leftValue = canonicalDecimal(left);
+  const rightValue = canonicalDecimal(right);
+  if (leftValue === undefined || rightValue === undefined) return false;
+  return (
+    leftValue.digits === rightValue.digits &&
+    leftValue.exponent === rightValue.exponent
+  );
+}
