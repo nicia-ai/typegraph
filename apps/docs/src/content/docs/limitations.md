@@ -900,9 +900,12 @@ last.
    claim taken over, check each unaudited constraint by hand (the manual
    re-keying is described
    [above](#uniqueness-claims-keyed-in-another-form)),
-   and for each constraint in `attestationRequired` either establish that
-   this Store's declaration wrote its data and pass it in
-   `attestDeclarationWrote`, or leave it blocked.
+   and for each constraint in `attestationRequired` either confirm that
+   the declaration now loaded (its checks, overwrites, transforms and
+   defaults included) is the one that wrote its data and name it in
+   `attestDeclarationWrote`, or accept its dry-run finding unrepaired. The
+   persisted schema cannot confirm it for you: its hash records field types,
+   not what a declaration did to the values.
 6. Apply: `store.repairUniquenessClaims({ dryRun: false, … })`.
 7. Run `store.auditConstraintFences()` again and confirm that what remains
    is what step 5 accepted.
@@ -970,14 +973,14 @@ for (const duplicate of plan.duplicates) {
   console.warn(duplicate.target.constraintName, duplicate.owners);
 }
 for (const needed of plan.attestationRequired) {
-  // Nothing persisted ties this constraint's data to this Store's
-  // declaration (needed.reason). Its findings are blocked as
-  // "declarationUnattested" unless you state the declaration wrote it.
+  // The repair would write a claim derived from this Store's declaration,
+  // which nothing persisted proves wrote the data (needed.reason). Its
+  // findings are blocked as "declarationUnattested" until you name it.
   console.warn(needed.kind, needed.constraintName, needed.reason);
 }
 const applied = await store.repairUniquenessClaims({
   dryRun: false,
-  // Only constraints whose data you know this Store's declaration wrote.
+  // Only constraints whose data you have confirmed this declaration wrote.
   attestDeclarationWrote: [{ kind: "Event", constraintName: "Event_at" }],
 });
 // applied.attestedByOperator: constraints written on your statement alone
@@ -1041,14 +1044,13 @@ listed in `blocked` with a `reason`:
   surrogate). The claim column stores such a key with U+FFFD in its place,
   so a written claim would never match the key derived again, and every run
   would report it repaired.
-- `declarationUnattested`: the finding is otherwise repairable, but nothing
-  persisted establishes that this Store's declaration of the constraint is
-  the one that wrote its data, and the call did not state that it is (see
-  [below](#a-field-the-persisted-schema-does-not-describe)). That is so for
-  every constraint of a kind whose persisted schema does not describe its
-  fields, which any one field JSON Schema cannot express causes, whatever
-  type the constraint's own fields have. The constraint is listed in
-  `attestationRequired` with its reason.
+- `declarationUnattested`: the finding is otherwise repairable, but the
+  claim apply would write is derived from this Store's declaration, and the
+  call did not state that this declaration is the one that wrote the
+  constraint's data (see
+  [below](#every-repair-rests-on-the-operators-statement)). That is so for
+  every constraint the audit judges, whatever its fields' types. The
+  constraint is listed in `attestationRequired` with its reason.
 
 Some claims are reported and not repaired:
 
@@ -1122,65 +1124,64 @@ Some claims are reported and not repaired:
 - **Every constraint is unaudited on a backend that declares no
   `tableNames`**, because the claim relation is read by the name the backend
   declares and such a backend may store claims in another layout.
-<a id="a-field-the-persisted-schema-does-not-describe"></a>
+<a id="every-repair-rests-on-the-operators-statement"></a>
 
-- **A constraint the persisted schema does not tie to one declaration is
-  repaired only on the operator's statement.** The statement is required
-  per kind, not per field: it is triggered when the kind's persisted schema
-  does not describe its fields, which any one undescribable field on the
-  kind causes. A kind with any field JSON Schema cannot express (a
-  `z.date()`, a `z.bigint()`, a `z.custom()`, a `.transform()`) persists as
-  one placeholder, so its schema hash records none of its fields' types
-  (`reason: "persistedSchemaUndescribed"`), and every constraint of the
-  kind the audit judges needs the statement, including one over a
-  `z.string()` field beside an optional `z.date()`. A graph with no
-  persisted schema records no field at all (`reason: "noPersistedSchema"`).
-  Two Stores can then share one active schema over one graph while one
-  declares a unique field `z.string()` and the other `z.date()`. Where a
-  live claim contradicts this Store's declaration (a date's quoted key under
-  a string declaration) the holder is blocked as `unproven`, as above. The
-  reverse cannot be seen: a string declaration's claim of ISO text is
-  byte-identical to the unquoted claim an earlier release took for a date,
-  and the stored rows are identical too. So every finding of such a
-  constraint is blocked as `declarationUnattested`, and the constraint is
-  listed in `attestationRequired`, unless the call names it in
-  `attestDeclarationWrote`: the operator's statement that this Store's
-  declaration wrote the constraint's data. With the statement the repair
-  writes as for any other constraint and lists it in `attestedByOperator`,
-  because those claims rest on the statement, not on proof. A false
-  statement is the operator's: an applying run through the `z.date()`
-  Store over data the `z.string()` Store wrote gives each live string holder
-  of ISO text a second live claim, the text wrapped in literal quote
-  characters, and each soft-deleted one a released claim of the same form,
-  and the string Store's create of that quoted text (for example
-  `"2024-03-04T05:06:07.000Z"` with its quote characters) is then refused
-  with `UniquenessError`, although it is admitted without the repair. A
-  statement naming a constraint the graph does not declare is refused with
-  `ConfigurationError` (`UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNKNOWN`), and
-  one naming a constraint that needs none (the persisted schema describes
-  its kind, the audit does not judge it, or the Store is not bound to the
-  persisted schema) with `UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNNEEDED`,
-  and a value that is not an array of `{ kind, constraintName }` string
-  pairs with `UNIQUENESS_CLAIM_REPAIR_ATTESTATION_MALFORMED`, each before
-  anything is read or written.
-<a id="a-check-the-persisted-schema-does-not-record"></a>
+- **Every claim the repair writes rests on the operator's statement.** Each
+  write the repair plans (a release, a live take, a released take) is
+  derived from the loaded declaration: the key it derives from the stored
+  row, the `where` gate that decides whether a claim is owed, and the scope
+  that decides where it sits. Nothing persisted establishes that this
+  declaration is the one that wrote the data. The persisted schema hash
+  records each field's type, not a check, an overwrite, a transform or a
+  default, and a kind with a field JSON Schema cannot express (a
+  `z.date()`, a `z.bigint()`, a `z.custom()`) persists as one placeholder
+  that records no field's type at all. No write is proven by stored
+  evidence alone either: even an older-form released claim matches its
+  holder only through the key the loaded declaration derives from the
+  holder's row. So every otherwise repairable finding is blocked as
+  `declarationUnattested`, and its constraint is listed in
+  `attestationRequired` (`reason: "claimDerivedFromDeclaration"`), unless
+  the call names it in `attestDeclarationWrote`: the operator's statement
+  that the declaration now loaded wrote the constraint's data. With the
+  statement the repair writes as for any other constraint and lists it in
+  `attestedByOperator`, because those claims rest on the statement, not on
+  proof. Where a live claim contradicts this Store's declaration (a date's
+  quoted key under a string declaration) the holder is blocked as
+  `unproven` either way, as above.
 
-- **A check the persisted schema does not record is a known gap that this
-  repair does not guarantee against.** It needs two declarations of one
-  kind. Where the kind's persisted schema does describe its fields, the
-  hash records each field's type and not its checks, so a declaration
-  without a rewriting check and one with it share one schema hash
-  (`z.string()` and `z.string().overwrite(…)`, or `z.number().nullable()`
-  and the same number with a `.check()` that rewrites its value). A Store
-  of the declaration without the check is bound `active`, its audit judges
-  the constraint, and its repair asks for no statement, although the data
-  was written under the check. Verified on the number case: where the
-  writer's `.check()` turns a `where` gate of `0` into `Infinity`, its
-  create owes no claim and JSON stores `null`; the Store without the check
-  reads the gate as `null`, repairs the claim the writer did not owe, and
-  the writer's next create of that value is refused with `UniquenessError`.
-  Run the repair only from the declaration that wrote the data: there the
-  rewriting check leaves the constraint unaudited, and nothing is written.
+  A false statement is the operator's. Two shapes share one schema hash and
+  bind `active`:
+
+  - A declaration without the writer's rewriting check. Where the writer's
+    nullable number carries a `.check()` that turns a `where` gate of `0`
+    into `Infinity`, its create owes no claim and JSON stores `null`. A
+    later Store whose declaration dropped the check reads the gate as
+    `null`; without the statement it writes nothing and a later create of
+    that value is admitted, exactly as on a graph no repair ran over. On
+    the statement it writes the claim the writer did not owe, and that
+    create is refused with `UniquenessError`.
+  - A `z.date()` declaration over a `z.string()` writer's data. A string
+    claim of ISO text is byte-identical to the unquoted claim an earlier
+    release took for a date, and the stored rows are identical too. On the
+    statement, an applying run through the `z.date()` Store gives each live
+    string holder of ISO text a second live claim, the text wrapped in
+    literal quote characters, and each soft-deleted one a released claim of
+    the same form, and the string Store's create of that quoted text (for
+    example `"2024-03-04T05:06:07.000Z"` with its quote characters) is then
+    refused with `UniquenessError`, although it is admitted without the
+    repair.
+
+  A value that is not an array of `{ kind, constraintName }` string pairs
+  is refused with `ConfigurationError`
+  (`UNIQUENESS_CLAIM_REPAIR_ATTESTATION_MALFORMED`) before anything is
+  read. A statement naming a constraint the graph does not declare
+  (`UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNKNOWN`), or one the repair never
+  writes for because the audit does not judge it (it is unaudited, the
+  backend declares no `tableNames`, or the Store is not bound to the
+  persisted schema: `UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNNEEDED`), is
+  refused before any write. A statement naming a judged constraint with
+  nothing to repair on this run is accepted and authorizes no write, so a
+  run repeated after its repair is accepted.
 - **Nothing is judged through a Store not bound to the persisted schema.**
   The repair plans from the persisted active schema's declarations. A raw
   `createStore()` over a graph with a persisted schema, a Store a later
@@ -1193,8 +1194,8 @@ Some claims are reported and not repaired:
   schema hash records each default's value, so the audit's hash of the same
   graph differs from the one persisted. A graph
   with no persisted schema reports `unpersisted` and is judged by the
-  Store's own declarations, which it repairs only on the operator's
-  statement (above).
+  Store's own declarations, which, like every judged constraint, it
+  repairs only on the operator's statement (above).
 
 Follow the procedure [at the top of this section](#re-keying-claims-after-an-upgrade)
 to establish uniqueness before writes resume: the repair is meant to run with
