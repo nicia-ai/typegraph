@@ -41,8 +41,12 @@ export { registerDateClaimKeyUpgradeIntegrationTests } from "./date-claim-key-up
 export { registerDateIndexExpressionIntegrationTests } from "./date-index-expressions";
 export { registerDatePredicateIntegrationTests } from "./date-predicates";
 export { registerDatePropertyMergeIntegrationTests } from "./date-property-merges";
+export { registerDatePropertyReadIntegrationTests } from "./date-property-reads";
 export { registerDatePropertyWriteIntegrationTests } from "./date-property-writes";
+export { registerDateReadPositionIntegrationTests } from "./date-read-positions";
+export { registerDateReadWriteRoundTripIntegrationTests } from "./date-read-write-round-trips";
 export { registerDateSerializerIntegrationTests } from "./date-serializers-never-run";
+export { registerDateSessionZoneIntegrationTests } from "./date-session-zone";
 export { registerDurableEdgeMatchIdentityIntegrationTests } from "./durable-edge-match-identity";
 export { registerDurableLedgerSchemaIntegrationTests } from "./durable-ledger-schema";
 export { registerEdgeAcyclicityIntegrationTests } from "./edge-acyclicity";

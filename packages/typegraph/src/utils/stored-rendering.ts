@@ -465,6 +465,25 @@ export function storedRendering(value: unknown): unknown {
 }
 
 /**
+ * The stored form of props a read returned, which decoded stored text to a
+ * `Date` (`decodeStoredValue` in `store/stored-date-revival`): the same
+ * rendering as {@link storedRendering}, but recording nothing for the
+ * uniqueness key ({@link heldAnObjectValue}, {@link withRenderedDatesRevived})
+ * and returning `value` itself when it holds no `Date`. Each `Date` in it was
+ * stored text the row holds, not an object a caller wrote, so the result keys
+ * as the stored row does, exactly as before reads decoded it.
+ */
+export function storedRenderingOfRead(value: unknown): unknown {
+  const state: RenderState = {
+    unstorableDate: undefined,
+    datePositions: [],
+    objectValuedProperties: new Set(),
+  };
+  const rendered = renderValue(value, undefined, state);
+  return state.datePositions.length === 0 ? value : rendered;
+}
+
+/**
  * The first `Date` a props value holds that no backend can store as a date,
  * or `undefined` — {@link renderStoredValue}'s decision. PostgreSQL's
  * `timestamptz` cast refuses the text of a `Date` in year 0000, before the

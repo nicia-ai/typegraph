@@ -40,6 +40,8 @@ const PUBLISHED = new Date("2024-01-02T03:04:05.678Z");
 const REVIEWED = new Date("2024-02-03T04:05:06.789Z");
 const LATER = new Date("2025-06-01T00:00:00.000Z");
 const STORED = PUBLISHED.toISOString();
+/** What a read returns for the stored text: the `Date` of the same instant. */
+const READ = new Date(STORED);
 const CONSTRAINT = "serialized_date_doc_at";
 const DAY_MS = 86_400_000;
 
@@ -307,16 +309,8 @@ export function registerDateSerializerIntegrationTests(
         calls: 0,
         validationReads: parseCalls.validationReads,
         instantAfterWrite: PUBLISHED.getTime(),
-        created: [
-          STORED,
-          { at: STORED, by: "editor" },
-          [STORED, REVIEWED.toISOString()],
-        ],
-        stored: [
-          STORED,
-          { at: STORED, by: "editor" },
-          [STORED, REVIEWED.toISOString()],
-        ],
+        created: [READ, { at: READ, by: "editor" }, [READ, new Date(REVIEWED)]],
+        stored: [READ, { at: READ, by: "editor" }, [READ, new Date(REVIEWED)]],
         claims: [{ key: dateKey(PUBLISHED), node_id: "created" }],
         duplicate: "UniquenessError",
         found: "created",
@@ -408,14 +402,14 @@ export function registerDateSerializerIntegrationTests(
         claim: claims.find((claim) => claim.node_id === gotten.node.id)?.key,
       }).toEqual({
         calls: 0,
-        updated: STORED,
-        upserted: STORED,
-        bulk: STORED,
-        bulkUpserted: STORED,
-        gotten: ["created", STORED],
-        setUpdated: { at: STORED, by: "set" },
-        compareAndSet: [STORED],
-        edge: [STORED, STORED],
+        updated: READ,
+        upserted: READ,
+        bulk: READ,
+        bulkUpserted: READ,
+        gotten: ["created", READ],
+        setUpdated: { at: READ, by: "set" },
+        compareAndSet: [READ],
+        edge: [READ, READ],
         claim: dateKey(PUBLISHED),
       });
     });
@@ -468,7 +462,7 @@ export function registerDateSerializerIntegrationTests(
         }).toEqual({
           errors: [],
           calls: 0,
-          stored: [STORED, [STORED]],
+          stored: [READ, [READ]],
           claims: [{ key: dateKey(PUBLISHED), node_id: "imported" }],
           duplicate: "UniquenessError",
         });
@@ -493,7 +487,7 @@ export function registerDateSerializerIntegrationTests(
       expect({
         calls: calls.count,
         recorded: [recorded?.at, recorded?.seenAt],
-      }).toEqual({ calls: 0, recorded: [STORED, STORED] });
+      }).toEqual({ calls: 0, recorded: [READ, READ] });
     });
 
     it("findByEndpoints matches the instant it holds, running none of its serializers", async () => {
@@ -561,7 +555,7 @@ export function registerDateSerializerIntegrationTests(
       duplicate,
     }).toEqual({
       reads: 1,
-      stored: advanced.toISOString(),
+      stored: advanced,
       claims: [{ key: dateKey(advanced), node_id: "advanced" }],
       duplicate: "UniquenessError",
     });

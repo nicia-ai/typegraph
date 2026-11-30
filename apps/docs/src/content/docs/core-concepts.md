@@ -111,9 +111,102 @@ parse.
 #### Date properties
 
 Properties are stored as JSON, so a `z.date()` property's `Date` is stored as
-its canonical ISO-8601 text (`2024-01-01T00:00:00.000Z`), and a read returns
-that text, not a `Date`, even though the property is typed `Date`. Convert it
-with `new Date(value)` where you need a `Date`.
+its canonical ISO-8601 text (`2024-01-01T00:00:00.000Z`). Every read turns
+that text back into a `Date` wherever the property's schema output is a
+`Date`: a `z.date()`, a `z.coerce.date()`, or a pipe that ends in one
+(`z.string().pipe(z.coerce.date())`), inside `.optional()`, `.nullable()`,
+`.default()` and similar wrappers, a nested `z.object()`, a `z.array()` or a
+`z.record()`. That covers collection reads and the nodes and edges a write
+returns, query rows and selected fields, `.project()` and aggregates,
+`first()`, `paginate()` and `stream()`, traversals, `subgraph()`,
+`neighbors()`, search hits, `asOf()` and `asOfRecorded()` views, reads inside
+a transaction, and the nodes a [graph merge](/graph-merge) hands to `block()`
+and a `custom` similarity `score()`.
+
+Earlier releases returned the stored ISO text on all of these reads except
+`.project()` and aggregates. Code that compares such a property with a string
+now gets `false` every time (`node.at === "2024-01-01T00:00:00.000Z"`):
+compare `node.at.getTime()` with `Date.parse(text)`, or `node.at.toISOString()`
+with the text. Passing a read's properties back to a write
+(`update(id, node)`, `upsertById(id, node)`) stores the same text and takes
+the same uniqueness claim as before: a `Date` read back is keyed as the create
+keyed it, and a position that still reads as text is keyed as that text was.
+The `Date` a read returns is a plain `Date`, a new object on every read, and a
+write reads its instant without calling any of its methods.
+One shape does not round-trip: a `z.string().pipe(z.coerce.date())` property
+reads as a `Date`, which its string input refuses, so pass `toISOString()` of
+it back to `update()` or `upsertById()`. And for a selected field of an alias
+over kinds that disagree on whether it is a date, `first()` currently returns
+a `Date` for the dated kind while `execute()` returns the stored text.
+`update()` still parses the whole stored row again, so the caveats below are
+unchanged in this release.
+
+The stored form does not change. `JSON.stringify` of a read, an export
+document, a pagination cursor and a graph-merge plan hold the same text as
+before. A read runs no part of the schema: it applies no parse, transform or
+refinement. So these still read as stored:
+
+- A `z.string()` or `z.iso.datetime()`, whose output is a string.
+- A union with a date member (`z.union([z.date(), z.string()])`), a tuple, a
+  `z.lazy()` (even `z.lazy(() => z.date())`), the values an object's
+  `.catchall(z.date())` admits, and a `.transform()`, even one that returns a
+  `Date`. Declare `z.string().pipe(z.coerce.date())` rather than
+  `z.string().transform((text) => new Date(text))` when you want a `Date`.
+- A position a union's branches do not all type as a date. A union of
+  structured branches (`z.union([z.array(z.object({ at: z.date() })),
+  z.array(z.object({ at: z.string() }))])`) decodes only the positions every
+  branch types as a date, whichever branch comes first.
+- A position reached again through a recursive schema. In a getter-recursive
+  object (`get children() { return z.array(Tree) }`) the root's date
+  properties read as `Date`s, and everything under `children` reads as
+  stored.
+- A position one branch of a union types through an object and another
+  through a record (`z.object({ at: z.date() })` and
+  `z.record(z.enum(["at"]), z.date())`), in the union's schema and in a
+  `unionAll()` of projections of the two. The shared position reads as
+  stored text.
+- A selected field of an alias over several kinds (`from(["Event", "Log"],
+  "e")`) when the kinds disagree on whether the field is a date, for example
+  one declares `at` as a `z.date()` and another through a `.transform()`.
+  `select()` reads that field as stored text for every row. Selecting the
+  whole alias decodes each row for its own kind.
+- Stored text that is not the canonical form the store writes (years 0001 to
+  9999, UTC, milliseconds), for example text an older schema or raw SQL
+  wrote. A read returns it exactly as stored and never an `Invalid Date`, and
+  `validateStore()` reports it. On PostgreSQL, a selected field, a
+  `.project()` scalar, `$scalar()`, `min`/`max`, a `groupBy()` date key and
+  the elements of `expr.collect()` extract the date with a `timestamptz` cast,
+  so there text the engine can cast comes back as the `Date` the cast reads
+  (see the [parity matrix](/backend-setup#sqlite--postgresql-parity)).
+
+A date you state in a query rather than store, an `expr.literal()` or
+`expr.param()` date, comes back from `.project()`, `$scalar()`, a relation
+column or `expr.collect()` as the `Date` you stated, including one outside the
+years 0001 to 9999. So does a `coalesce()` or `when()` whose every branch is
+such a date. A composition that may yield a stored date is decoded as stored
+text. A `coalesce()` or `when()` of structured properties, and a
+`union()`, `unionAll()`, `intersect()` or `except()` of two relations,
+decode a column's date positions only where every branch or operand types
+them as dates, so a row from one operand is never decoded under the other's
+schema. Every date a query returns is the same value on SQLite and PostgreSQL
+whatever the PostgreSQL session `TimeZone` is: `expr.collect()` elements and
+the date columns of a `batchOnce()` payload are emitted as canonical UTC text
+on both, and a scalar date column PostgreSQL casts to `timestamptz` decodes
+as the instant the engine returns, whether the driver hands back a `Date` or
+offset-bearing text (postgres-js), including an offset to the second, which
+PostgreSQL renders for an instant before a zone adopted standard time
+(`+00:09:21` in `Europe/Paris` before 1891). Legacy stored text PostgreSQL
+casts to a BC date has no canonical text, so `expr.collect()` and
+`batchOnce()` return it on PostgreSQL as its era-bearing UTC text
+(`0001-06-01T00:00:00.000Z BC`), never as a `Date` of a CE instant.
+A late instant that PostgreSQL renders with a five-digit year in a session
+zone east of UTC (`9999-12-31T23:59:59.999Z` is `10000-01-01 13:59:59.999+14`
+in `Pacific/Kiritimati`) reads as that text in a scalar projection, while
+`batchOnce()` returns it as a `Date`. A `unionAll()` (or another set
+operation) of a relation projecting an `expr.literal()` date and one
+projecting a stored date property runs on SQLite, but PostgreSQL rejects it,
+as it did before reads decoded dates, because the two operands are `text` and
+`timestamptz`.
 
 A write that parses stored properties again first turns that stored text back
 into a `Date`, so an update that does not touch a date property leaves it as
@@ -171,10 +264,10 @@ distinct values for uniqueness although they store the same bytes; this
 long-standing mismatch is due to be repaired separately.
 `updateWhere()` and `compareAndSet()` accept a `Date` in their `patch`,
 at any depth of a nested object or array, and store the same text `create()`
-and `update()` store. They refuse a `Date` at a position whose schema would
-read that text back as something else, such as under a union, a record or
-`z.any()`, with a `ValidationError`, since the row would then hold a string
-where you wrote a `Date`. A `compareAndSet()` `expected` value may be a
+and `update()` store. They refuse a `Date` at a position where parsing the
+row again would not turn that text back into a `Date`, such as under a union,
+a record or `z.any()`, with a `ValidationError`, since the row would then hold
+a string where you wrote a `Date`. A `compareAndSet()` `expected` value may be a
 `Date`; it matches when the stored text is that `Date`'s ISO text. It is a
 comparison, not a write, so it is not parsed through the property's schema: a
 transform or `.overwrite()` there does not change the instant it compares.
@@ -184,6 +277,14 @@ same rule as the updates above
 a [graph merge](/graph-merge), whose plans carry each row's properties in their
 stored form: `applyMergePlan()`, `merge()`, candidate write sets and mutation
 plans all apply a dated write.
+
+Reads and these writes still disagree about two shapes. A `z.record()` of
+dates reads back as `Date`s, and a `z.date().transform(…)` reads back as the
+transform's output, but a write that parses the stored row again turns neither
+back into its input: an `update()` of another property of such a kind, and a
+graph-merge `branch()` of a store holding one, fail with a validation error.
+Keep such a property on a kind you do not update, or declare a nested
+`z.object()` or a pipe (`z.string().pipe(z.coerce.date())`) instead.
 
 ### Node Operations
 
