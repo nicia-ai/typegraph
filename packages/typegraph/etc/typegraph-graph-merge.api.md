@@ -10388,7 +10388,7 @@ type UniquenessWriterAttestation = UniqueConstraintRef & Readonly<{
 }>;
 
 // @public
-type UniquenessWriterAttestationReason = "persistedSchemaUndescribed" | "noPersistedSchema";
+type UniquenessWriterAttestationReason = "claimDerivedFromDeclaration";
 
 // @public
 type UniqueRow = Readonly<{

@@ -84,8 +84,6 @@ import {
 import { sql } from "../../query/sql-fragment";
 import { asCompiledRowsSql } from "../../query/sql-intent";
 import { type KindRegistry } from "../../registry/kind-registry";
-import { isUnprojectableSchemaProjection } from "../../schema/serializer";
-import { type SerializedSchema } from "../../schema/types";
 import { groupBy } from "../../utils/array";
 import { compareStrings } from "../../utils/compare";
 import { encodeTupleKey } from "../../utils/tuple-key";
@@ -185,14 +183,17 @@ export type UniquenessValueDuplicate = Readonly<{
  * - `unstorable`: the owed key is not well-formed text (it holds a lone
  *   UTF-16 surrogate), so the claim column stores it in another form and the
  *   written claim would never match the key derived again.
- * - `declarationUnattested`: nothing persisted establishes that this Store's
- *   declaration of the constraint is the one that wrote its data
- *   ({@link UniquenessWriterAttestationReason}), and the caller did not
- *   state that it is (`attestDeclarationWrote`). It is decided per kind:
- *   the kind's persisted schema does not describe its fields, which any one
- *   undescribable field on the kind causes, whatever the constraint's own
- *   fields are; or the graph has no persisted schema. The finding is otherwise
- *   repairable; `attestationRequired` names the constraint.
+ * - `declarationUnattested`: the repair would write a claim derived from
+ *   this Store's declaration of the constraint, and the caller did not
+ *   state that this declaration is the one that wrote the constraint's data
+ *   (`attestDeclarationWrote`). Every write the repair plans is derived
+ *   from the loaded declaration (the key, the `where` gate, the scope), and
+ *   nothing persisted records what the original writer's declaration did to
+ *   the values it stored (the persisted schema records no check,
+ *   overwrite, transform or default behaviour), so every otherwise
+ *   repairable finding of a judged constraint waits on it
+ *   ({@link UniquenessWriterAttestationReason}); `attestationRequired`
+ *   names the constraint.
  */
 export type UniquenessClaimBlockReason =
   | "duplicate"
@@ -208,83 +209,49 @@ export type UniqueConstraintRef = Readonly<{
 }>;
 
 /**
- * Why nothing persisted establishes which declaration of a constraint wrote
- * its data, so a repair writes for it only on the operator's statement:
+ * Why a repair writes for a constraint only on the operator's statement:
  *
- * - `persistedSchemaUndescribed`: the kind's persisted schema does not
- *   describe its fields. Any one field JSON Schema cannot spell (a
- *   `z.date()`, a bigint, a custom schema, …) anywhere on the kind stores
- *   the whole kind as a placeholder that records none of its field types, so
- *   every judged constraint of the kind carries this reason, one over a
- *   `z.string()` field included. A declaration of a field as a date and one
- *   as a string (or a union, a bigint, a custom schema) then share one
- *   schema hash, and the key this Store derives (a date's quoted ISO text)
- *   is not proven to be the key the writer claimed (the string's unquoted
- *   text). A kind the persisted document does not list carries it too.
- * - `noPersistedSchema`: the graph has no persisted schema at all, so no
- *   declaration of the field is recorded.
+ * - `claimDerivedFromDeclaration`: the repair would write a claim derived
+ *   from this Store's declaration of the constraint, and nothing persisted
+ *   establishes that this declaration is the one that wrote the data. The
+ *   persisted schema hash records each field's type, not what the writer's
+ *   declaration did to a value (a check, an overwrite such as `.trim()`, a
+ *   transform, a default), so two declarations that key one stored row
+ *   differently can share it, and no claim row or holder row proves a key
+ *   apart from the declaration that derives it.
  */
-export type UniquenessWriterAttestationReason =
-  "persistedSchemaUndescribed" | "noPersistedSchema";
+export type UniquenessWriterAttestationReason = "claimDerivedFromDeclaration";
 
 /** A constraint whose repair rests on the operator's statement, and why. */
 export type UniquenessWriterAttestation = UniqueConstraintRef &
   Readonly<{ reason: UniquenessWriterAttestationReason }>;
 
-/**
- * What establishes which declaration wrote each judged constraint's data:
- * the kinds whose persisted schema records their field types, and the
- * constraints the caller states this Store's declaration wrote.
- */
+/** The constraints the caller states this Store's declaration wrote. */
 export type UniquenessClaimWriterEvidence = Readonly<{
-  /**
-   * The kinds the persisted schema lists with a projection that describes
-   * their fields. Every other kind, whether the document stores it as the
-   * unprojectable placeholder or does not list it, is not established.
-   */
-  describedKinds: ReadonlySet<string>;
   /** The constraints the caller attests (`attestDeclarationWrote`). */
   attested: readonly UniqueConstraintRef[];
 }>;
 
 /**
- * The kinds of a persisted schema document whose stored projection describes
- * their fields, so the document records each field's type: every listed kind
- * but those stored as the unprojectable placeholder
- * ({@link isUnprojectableSchemaProjection}).
- */
-export function persistedSchemaDescribedKinds(
-  schema: SerializedSchema,
-): ReadonlySet<string> {
-  return new Set(
-    Object.entries(schema.nodes)
-      .filter(([, node]) => !isUnprojectableSchemaProjection(node.properties))
-      .map(([kind]) => kind),
-  );
-}
-
-/**
- * THE judgement of whether a repair of `kind`'s constraints needs the
- * operator's statement of which declaration wrote their data, and why;
- * `undefined` when the persisted schema establishes it. The judgement is per
- * kind: on a bound Store every judged constraint of a kind the persisted
- * schema does not describe needs it, a string-keyed one included, whichever
- * of the kind's fields left its schema undescribed. A kind the persisted
- * document does not list is not established either, so it needs the
- * statement too.
+ * THE judgement of whether a repair's write for a judged constraint needs
+ * the operator's statement that this Store's declaration wrote the
+ * constraint's data, and why; `undefined` only where nothing is judged
+ * (`mismatch`). Every write the repair plans (a release, a live take, a
+ * released take) is justified by keys, a `where` gate and probe axes that
+ * this Store's declaration derives from the stored rows, and nothing
+ * persisted records what the writer's declaration did to the values, for
+ * any field kind; so on a bound Store, and on a graph with no persisted
+ * schema, every write needs it. No write is established by stored evidence
+ * alone: even an older-form released claim matches its holder only through
+ * the key the loaded declaration derives from the holder's row.
  */
 export function writerAttestationReason(
-  ctx: Pick<UniquenessClaimAuditContext, "declaration" | "writerEvidence">,
-  kind: string,
+  declaration: UniquenessClaimDeclaration,
 ): UniquenessWriterAttestationReason | undefined {
-  switch (ctx.declaration.status) {
-    case "unpersisted": {
-      return "noPersistedSchema";
-    }
+  switch (declaration.status) {
+    case "unpersisted":
     case "active": {
-      return ctx.writerEvidence.describedKinds.has(kind) ?
-          undefined
-        : "persistedSchemaUndescribed";
+      return "claimDerivedFromDeclaration";
     }
     case "mismatch": {
       return undefined;
@@ -417,7 +384,7 @@ export type UniquenessClaimAuditContext = Readonly<{
   tableNames: SqlTableNames | undefined;
   /** Whether `graph` is the declaration that governs the database. */
   declaration: UniquenessClaimDeclaration;
-  /** What establishes which declaration wrote each constraint's data. */
+  /** The constraints the caller states this Store's declaration wrote. */
   writerEvidence: UniquenessClaimWriterEvidence;
 }>;
 
@@ -976,8 +943,10 @@ export async function planUniquenessClaimRepair(
   ): void => {
     findings.push({ finding, outcome: { kind: "repair", write } });
   };
-  // A finding the plan would repair waits, when nothing persisted establishes
-  // which declaration wrote the constraint's data, on the caller's statement.
+  // A finding the plan would repair waits on the caller's statement that
+  // this Store's declaration wrote the constraint's data: every write is
+  // derived from that declaration, and nothing persisted proves it the
+  // writer's.
   const attested = new Set(
     ctx.writerEvidence.attested.map((ref) => constraintRefKey(ref)),
   );
@@ -989,7 +958,7 @@ export async function planUniquenessClaimRepair(
     finding: UniquenessClaimFinding,
   ): boolean => {
     const kind = item.owner.concreteKind;
-    const reason = writerAttestationReason(ctx, kind);
+    const reason = writerAttestationReason(ctx.declaration);
     if (reason === undefined) return true;
     const ref = { kind, constraintName: item.constraintName };
     const key = constraintRefKey(ref);

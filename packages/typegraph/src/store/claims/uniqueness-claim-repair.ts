@@ -47,7 +47,6 @@ import {
   type UniquenessReleasedClaimTakeover,
   type UniquenessValueDuplicate,
   type UniquenessWriterAttestation,
-  writerAttestationReason,
 } from "./uniqueness-claim-audit";
 import { compareConstraintFenceViolations } from "./verify";
 
@@ -59,29 +58,35 @@ export type UniquenessClaimRepairOptions = Readonly<{
   dryRun?: boolean;
   /**
    * The constraints whose stored data the caller states THIS Store's
-   * declarations wrote, each by the kind that declares it and its name.
-   * Needed only for a constraint nothing persisted ties to one declaration
-   * (`attestationRequired` on a dry run lists them, with the reason): the
-   * repair otherwise blocks its findings `declarationUnattested`. What
-   * triggers it is the constraint's KIND, not the constraint's own fields:
-   * on a graph with no persisted schema every kind needs it, and otherwise
-   * every kind whose persisted schema does not describe its fields, which
-   * any one field JSON Schema cannot express (a `z.date()`, a bigint, a
-   * custom schema, …) anywhere on the kind causes. A constraint over a
-   * `z.string()` field beside an optional `z.date()` needs it too. With it,
-   * the repair writes for the constraint as for any other and lists it in
-   * `attestedByOperator`: the claims rest on the caller's statement, and a
-   * false one (the data was written by a declaration that keys it
-   * differently, such as a string where this Store declares a date) makes
-   * the repair reserve keys no create of that data owed.
+   * declarations wrote, each by the kind that declares it and its name. A
+   * repair writes a claim for a constraint only when it is named here: every
+   * claim the repair would write is derived from this Store's declaration
+   * (its key, its `where` gate, its scope), and nothing persisted
+   * establishes which declaration wrote the data. The persisted schema hash
+   * records each field's type, not a check, an overwrite (`.trim()`,
+   * `.toLowerCase()`), a transform or a default, so a declaration that
+   * dropped or added one binds `active` over data another declaration
+   * wrote. Without the statement, a constraint's otherwise repairable
+   * findings are blocked `declarationUnattested` and the constraint is
+   * listed in `attestationRequired` (a dry run reports each, with the
+   * repair it proposes in `blocked`). With it, the repair writes for the
+   * constraint and lists it in `attestedByOperator`: the claims rest on the
+   * caller's statement, and a false one (the data was written by a
+   * declaration that keys or gates it differently) makes the repair reserve
+   * keys no create of that data owed. Name a constraint only after
+   * confirming that the declaration now loaded is the one that wrote its
+   * data; otherwise leave the dry-run finding unrepaired.
    *
    * A value that is not an array of `{ kind, constraintName }` string pairs
    * (`UNIQUENESS_CLAIM_REPAIR_ATTESTATION_MALFORMED`), an entry naming a
    * constraint the graph does not declare
-   * (`UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNKNOWN`), or one that needs no
-   * statement (`UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNNEEDED`: the audit
-   * does not judge it, or the persisted schema describes its kind) is
-   * refused with `ConfigurationError` before anything is written.
+   * (`UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNKNOWN`), or one the repair never
+   * writes for (`UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNNEEDED`: the audit
+   * does not judge it, because it is unaudited, the backend declares no
+   * claim layout, or this Store is not bound to the persisted schema) is
+   * refused with `ConfigurationError` before any write. A judged constraint
+   * with nothing to repair on this run accepts the statement, which then
+   * authorizes no write, so a run repeated after its repair is accepted.
    */
   attestDeclarationWrote?: readonly UniqueConstraintRef[];
 }>;
@@ -174,13 +179,13 @@ export type UniquenessClaimRepairResult = Readonly<{
    */
   releasedClaimsTakenOver: readonly UniquenessReleasedClaimTakeover[];
   /**
-   * The constraints whose otherwise repairable findings wait on the caller's
-   * statement of which declaration wrote their data, each with why nothing
-   * persisted establishes it: their kind's persisted schema does not
-   * describe its fields (any one undescribable field on the kind does
-   * that), or the graph has no persisted schema. Each such finding is in `blocked` with reason
-   * `declarationUnattested`. Pass the constraints the caller can vouch for
-   * in `attestDeclarationWrote`.
+   * The constraints with an otherwise repairable finding whose claim would
+   * be derived from this Store's declaration, which the caller did not name
+   * in `attestDeclarationWrote`: nothing persisted establishes that this
+   * declaration wrote their data. Each such finding is in `blocked` with
+   * reason `declarationUnattested`; the repair writes nothing for it. Name a
+   * constraint in `attestDeclarationWrote` once the declaration now loaded
+   * is confirmed to be the one that wrote its data.
    */
   attestationRequired: readonly UniquenessWriterAttestation[];
   /**
@@ -258,12 +263,13 @@ function resultOf(
 
 /**
  * Refuses a statement the repair cannot honor: one naming a constraint the
- * graph does not declare, or one that needs no statement because the audit
- * does not judge it (an unaudited constraint, a backend declaring no claim
- * layout, a Store not bound to the persisted schema) or because the
- * persisted schema establishes its writer ({@link writerAttestationReason}).
- * Decided from the declarations alone, before anything is read, so a run
- * repeated with the same statement after its repair is accepted again.
+ * graph does not declare, or one the repair never writes for because the
+ * audit does not judge it (an unaudited constraint, a backend declaring no
+ * claim layout, a Store not bound to the persisted schema). Every judged
+ * constraint's writes need the statement (`writerAttestationReason`), so a
+ * statement naming one is applied to whatever the run writes for it.
+ * Decided from the declarations alone, before any write, so a run repeated
+ * with the same statement after its repair is accepted again.
  *
  * @throws ConfigurationError `UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNKNOWN`
  * @throws ConfigurationError `UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNNEEDED`
@@ -299,20 +305,13 @@ function assertAttestationsHonored(
         },
       );
     }
-    if (
-      !judged.has(constraintRefKey(ref)) ||
-      writerAttestationReason(ctx, ref.kind) === undefined
-    ) {
+    if (!judged.has(constraintRefKey(ref))) {
       throw new ConfigurationError(
         "repairUniquenessClaims: `attestDeclarationWrote` names a unique " +
-          `constraint (${ref.kind}.${ref.constraintName}) the repair needs ` +
-          "no statement for: the audit does not judge it (it is unaudited, " +
-          "the backend declares no claim layout, or this Store is not bound " +
-          "to the persisted schema), or its kind's persisted schema " +
-          "describes the kind's fields, which establishes which declaration " +
-          "wrote it. The statement is needed only for a kind with a field " +
-          "JSON Schema cannot express, or on a graph with no persisted " +
-          "schema. Nothing was written.",
+          `constraint (${ref.kind}.${ref.constraintName}) the repair never ` +
+          "writes for: the audit does not judge it (it is unaudited, the " +
+          "backend declares no claim layout, or this Store is not bound to " +
+          "the persisted schema). Nothing was written.",
         {
           code: "UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNNEEDED",
           graphId: ctx.graphId,
@@ -321,8 +320,8 @@ function assertAttestationsHonored(
         },
         {
           suggestion:
-            "Pass only constraints a dry run lists in attestationRequired " +
-            "or attestedByOperator.",
+            "Pass only judged constraints: those a dry run lists in " +
+            "attestationRequired or attestedByOperator.",
         },
       );
     }
@@ -440,8 +439,8 @@ function declarationMismatchError(
  *   a write changed the audited state while the run took its locks.
  * @throws ConfigurationError `UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNKNOWN` /
  *   `UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNNEEDED` when `attestDeclarationWrote`
- *   names a constraint the graph does not declare, or one that needs no
- *   statement.
+ *   names a constraint the graph does not declare, or one the audit does not
+ *   judge.
  * @throws UniquenessError when a concurrent write holds a key the run claims.
  */
 export async function applyUniquenessClaimRepair(

@@ -37,10 +37,7 @@ import {
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
-import {
-  isUnprojectableSchemaProjection,
-  serializeSchemaProperties,
-} from "../../../src/schema/serializer";
+import { getGraphDefinitionHash } from "../../../src/schema/serializer";
 import { type UniquenessClaimFinding } from "../../../src/store";
 import { createAdapterStore } from "../../../src/store/store";
 import { compareStrings } from "../../../src/utils/compare";
@@ -473,6 +470,13 @@ const ATTEST_NAME = {
   attestDeclarationWrote: [{ kind: "UceName", constraintName: "UceName_name" }],
 } as const;
 
+/** The gate-checked constraint, as a statement-requiring result lists it. */
+const GATE_CHECKED_ATTESTATION = {
+  kind: "UceGateChecked",
+  constraintName: "UceGateChecked_code",
+  reason: "claimDerivedFromDeclaration",
+} as const;
+
 /** Each finding's holder and the key it names. */
 function keysOf(
   findings: readonly UniquenessClaimFinding[],
@@ -660,38 +664,42 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
               store.graphId,
               "UceJudged_f",
             );
-            // A kind whose persisted schema is the placeholder is repaired
-            // only on the operator's statement; make it, so the property
-            // holds the repair itself to zero writes, not the refusal.
-            const statement =
-              (
-                isUnprojectableSchemaProjection(
-                  serializeSchemaProperties(schema),
-                )
-              ) ?
-                {
-                  attestDeclarationWrote: [
-                    { kind: "UceJudged", constraintName: "UceJudged_f" },
-                  ],
-                }
-              : {};
-            const dryRun = await store.repairUniquenessClaims(statement);
-            const applied = await store.repairUniquenessClaims({
-              dryRun: false,
-              ...statement,
-            });
+            // Every write a repair plans waits on the operator's statement.
+            // Run without it and with it, so the property holds the repair
+            // itself to zero writes, not only the refusal.
+            const statement = {
+              attestDeclarationWrote: [
+                { kind: "UceJudged", constraintName: "UceJudged_f" },
+              ],
+            };
+            const runs = [];
+            for (const options of [{}, statement]) {
+              const dryRun = await store.repairUniquenessClaims(options);
+              const applied = await store.repairUniquenessClaims({
+                dryRun: false,
+                ...options,
+              });
+              runs.push({
+                dryRun: [
+                  dryRun.repaired,
+                  dryRun.blocked,
+                  dryRun.unaudited,
+                  dryRun.attestationRequired,
+                  dryRun.attestedByOperator,
+                ],
+                applied: [
+                  applied.repaired,
+                  applied.blocked,
+                  applied.attestationRequired,
+                  applied.attestedByOperator,
+                ],
+              });
+            }
             const fenced = before.some((row) => !row.released);
             expect({
               schema: label,
               report: await store.verifyConstraintFences(),
-              dryRun: [
-                dryRun.repaired,
-                dryRun.blocked,
-                dryRun.unaudited,
-                dryRun.attestationRequired,
-                dryRun.attestedByOperator,
-              ],
-              applied: [applied.repaired, applied.blocked],
+              runs,
               claims: await claimRows(
                 store.backend,
                 store.graphId,
@@ -706,8 +714,10 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
             }).toEqual({
               schema: label,
               report: [],
-              dryRun: [[], [], [], [], []],
-              applied: [[], []],
+              runs: [0, 1].map(() => ({
+                dryRun: [[], [], [], [], []],
+                applied: [[], [], [], []],
+              })),
               claims: before,
               duplicate: fenced ? "UniquenessError" : "unfenced",
             });
@@ -1382,7 +1392,7 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       });
     });
 
-    it("asks for the statement for a string-keyed constraint whose kind has a date field elsewhere, since the statement is required per kind", async () => {
+    it("asks for the statement for a string-keyed constraint, and writes its claim only once the operator names it", async () => {
       const store = await context.createStore(
         buildWhenGraph(nextGraphId(), UceWhenText),
       );
@@ -1393,13 +1403,13 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         concreteKind: "UceWhen",
         nodeIds: ["a"],
       });
-      // `v` is a string, but the kind's optional `z.date()` field leaves its
-      // whole persisted schema the placeholder.
+      // `v` is a string: the claim is still derived from this Store's
+      // declaration, which nothing persisted proves the writer's.
       const required = [
         {
           kind: "UceWhen",
           constraintName: "UceWhen_v",
-          reason: "persistedSchemaUndescribed",
+          reason: "claimDerivedFromDeclaration",
         },
       ];
 
@@ -1460,12 +1470,13 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       }
       const before = await claimRows(text.backend, graphId, "UceWhen_v");
       // The kind's `z.date()` leaves its persisted schema the placeholder,
-      // so the string and the date declaration share one schema hash.
+      // so the string and the date declaration share one schema hash; the
+      // statement is needed whatever the hash records.
       const required = [
         {
           kind: "UceWhen",
           constraintName: "UceWhen_v",
-          reason: "persistedSchemaUndescribed",
+          reason: "claimDerivedFromDeclaration",
         },
       ];
       const owed = [
@@ -1564,7 +1575,7 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       });
     });
 
-    it("refuses a statement naming a constraint the graph does not declare, or one that needs none, and writes nothing", async () => {
+    it("refuses a statement naming a constraint the graph does not declare, or one the audit does not judge, accepts one for any judged constraint, and writes nothing unless the statement names the owed constraint", async () => {
       const store = await context.createStore(buildGraph(nextGraphId()));
       await store.nodes.UceDate.create(
         { name: "a", at: new Date(AT) },
@@ -1626,8 +1637,10 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         missingKind: await refusal([
           { kind: "UceGone", constraintName: DATE_CONSTRAINT },
         ]),
-        // A string kind's persisted schema records its field.
-        described: await refusal([
+        // A judged string constraint is written for only on the statement
+        // too, so naming it is accepted; with nothing owed, nothing is
+        // written (the date constraint is not named here).
+        judgedString: await refusalOf([
           { kind: "UceCode", constraintName: CODE_CONSTRAINT },
         ]),
         // The audit does not judge it.
@@ -1649,7 +1662,7 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       }).toEqual({
         missingConstraint: [unknown, unknown],
         missingKind: [unknown, unknown],
-        described: [unneeded, unneeded],
+        judgedString: ["accepted", "accepted"],
         unaudited: [unneeded, unneeded],
         malformed: [
           malformed,
@@ -1913,14 +1926,107 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       },
     );
 
-    // A documented limit, outside the repair's guarantee (limitations.md,
-    // "A check the persisted schema does not record"): the persisted schema
-    // hash records a field's type and not its checks, so a declaration
-    // without the writer's rewriting check binds `active`, is asked for no
-    // statement, and judges the writer's data by its own reading. Repairing
-    // from the declaration that wrote the data (the case above) writes
-    // nothing.
-    it("repairs, from a declaration without the writer's rewriting check, a claim the writer's create did not owe, since the persisted hash records no check", async () => {
+    // The persisted schema hash records a field's type and not its checks,
+    // so a declaration without the writer's rewriting check binds `active`.
+    // Nothing persisted establishes what the writer's declaration did to the
+    // values, so the repair writes nothing until the operator states that
+    // the loaded declaration is the writer's.
+    it("writes nothing through a later Store whose declaration dropped the writer's rewriting check until the operator names the constraint, so a create the control admits is still admitted", async () => {
+      const graphId = nextGraphId();
+      const checkedGraph = buildFieldCheckedGateGraph(
+        graphId,
+        FIELD_CHECKED_GATES.check,
+      );
+      const uncheckedGraph = buildFieldCheckedGateGraph(
+        graphId,
+        z.number().nullable(),
+      );
+      // The first process: the writer, with the check.
+      const writer = await context.createStore(checkedGraph);
+      const control = await context.createStore(
+        buildFieldCheckedGateGraph(nextGraphId(), FIELD_CHECKED_GATES.check),
+      );
+      // The check turns the gate into `Infinity`: set at the create, so no
+      // claim is owed, and `null` in storage.
+      for (const store of [writer, control]) {
+        await store.nodes.UceGateChecked.create(
+          { code: "x", gate: 0 },
+          { id: "a" },
+        );
+      }
+      const schemaOf = async () => {
+        const row = requireDefined(
+          await writer.backend.getActiveSchema(graphId),
+        );
+        return { version: row.version, hash: row.schema_hash };
+      };
+      const written = await schemaOf();
+      const before = await claimRows(
+        writer.backend,
+        graphId,
+        "UceGateChecked_code",
+      );
+
+      // The later process, its writers stopped: the check removed.
+      const later = await context.createStore(uncheckedGraph);
+      const dryRun = await later.repairUniquenessClaims();
+      const attestedDryRun = await later.repairUniquenessClaims({
+        attestDeclarationWrote: [
+          { kind: "UceGateChecked", constraintName: "UceGateChecked_code" },
+        ],
+      });
+      const applied = await later.repairUniquenessClaims({ dryRun: false });
+      expect({
+        sameHash:
+          (await getGraphDefinitionHash(checkedGraph)) ===
+          (await getGraphDefinitionHash(uncheckedGraph)),
+        schema: await schemaOf(),
+        declaration: dryRun.declaration.status,
+        dryRun: {
+          repaired: dryRun.repaired,
+          blocked: dryRun.blocked.map((entry) => [
+            entry.owner.nodeId,
+            entry.target.key,
+            entry.reason,
+          ]),
+          attestationRequired: dryRun.attestationRequired,
+        },
+        attestedDryRun: {
+          repaired: keysOf(attestedDryRun.repaired),
+          attestedByOperator: attestedDryRun.attestedByOperator,
+        },
+        applied: { ...applied, dryRun: true },
+        claims: await claimRows(writer.backend, graphId, "UceGateChecked_code"),
+        // The later process's create of a value the control graph admits.
+        create: await outcome(() =>
+          // eslint-disable-next-line unicorn/no-null -- the gate the where clause admits
+          later.nodes.UceGateChecked.create({ code: "x", gate: null }),
+        ),
+        control: await outcome(() =>
+          // eslint-disable-next-line unicorn/no-null -- the gate the where clause admits
+          control.nodes.UceGateChecked.create({ code: "x", gate: null }),
+        ),
+      }).toEqual({
+        sameHash: true,
+        schema: written,
+        declaration: "active",
+        dryRun: {
+          repaired: [],
+          blocked: [["a", "x", "declarationUnattested"]],
+          attestationRequired: [GATE_CHECKED_ATTESTATION],
+        },
+        attestedDryRun: {
+          repaired: [["a", "x"]],
+          attestedByOperator: [GATE_CHECKED_ATTESTATION],
+        },
+        applied: dryRun,
+        claims: before,
+        create: "written",
+        control: "written",
+      });
+    });
+
+    it("on the operator's statement, writes the claim a declaration without the writer's rewriting check derives, and records it as resting on that statement", async () => {
       const graphId = nextGraphId();
       const writer = await context.createStore(
         buildFieldCheckedGateGraph(graphId, FIELD_CHECKED_GATES.check),
@@ -1931,8 +2037,6 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       const control = await context.createStore(
         buildFieldCheckedGateGraph(nextGraphId(), FIELD_CHECKED_GATES.check),
       );
-      // The writer's check turns the gate into `Infinity`: set at the
-      // create, so no claim is owed, and `null` in storage.
       for (const store of [writer, control]) {
         await store.nodes.UceGateChecked.create(
           { code: "x", gate: 0 },
@@ -1940,10 +2044,17 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         );
       }
 
-      const repair = await unchecked.repairUniquenessClaims({ dryRun: false });
+      // The statement is false here, which is the operator's responsibility.
+      const repair = await unchecked.repairUniquenessClaims({
+        dryRun: false,
+        attestDeclarationWrote: [
+          { kind: "UceGateChecked", constraintName: "UceGateChecked_code" },
+        ],
+      });
       expect({
         declaration: repair.declaration.status,
         attestationRequired: repair.attestationRequired,
+        attestedByOperator: repair.attestedByOperator,
         unaudited: repair.unaudited,
         repaired: keysOf(repair.repaired),
         claims: await claimRows(writer.backend, graphId, "UceGateChecked_code"),
@@ -1959,6 +2070,7 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       }).toEqual({
         declaration: "active",
         attestationRequired: [],
+        attestedByOperator: [GATE_CHECKED_ATTESTATION],
         unaudited: [],
         repaired: [["a", "x"]],
         claims: [

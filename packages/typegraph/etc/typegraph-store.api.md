@@ -8499,7 +8499,7 @@ export type UniquenessWriterAttestation = UniqueConstraintRef & Readonly<{
 }>;
 
 // @public
-export type UniquenessWriterAttestationReason = "persistedSchemaUndescribed" | "noPersistedSchema";
+export type UniquenessWriterAttestationReason = "claimDerivedFromDeclaration";
 
 // @public
 type UniqueRow = Readonly<{

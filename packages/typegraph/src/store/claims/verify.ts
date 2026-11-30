@@ -248,7 +248,7 @@ export type VerifyConstraintFencesContext = Readonly<{
    */
   declaration: UniquenessClaimDeclaration;
   /**
-   * What establishes which declaration wrote each constraint's data. The
+   * The constraints the caller states this Store's declaration wrote. The
    * audit reports findings whatever it says; only a repair's outcomes read it.
    */
   writerEvidence: UniquenessClaimWriterEvidence;

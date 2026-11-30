@@ -1,66 +1,34 @@
 /**
- * Whether a bound Store's repair of a kind's constraints needs the
- * operator's statement of which declaration wrote their data. Only a kind
- * the persisted schema lists with its field types recorded is established:
- * a kind stored as the unprojectable placeholder is not, and neither is a
- * kind the persisted document does not list at all. No bound Store meets
- * the last while its hash matches the document, so the shared suite cannot
- * reach it; the judgement must still read it as not established.
+ * Whether a repair's write for a judged constraint needs the operator's
+ * statement that this Store's declaration wrote the constraint's data. Every
+ * write is derived from the loaded declaration, and the persisted schema
+ * records no check, overwrite, transform or default, so nothing persisted
+ * establishes the writer's declaration for any field kind: on a bound Store
+ * and on a graph with no persisted schema every write needs it. Only a Store
+ * whose declaration is not the persisted schema's (`mismatch`) judges
+ * nothing, so it has no write to ask about.
  *
- * REVERT CHECK: judging from the placeholder kinds alone (a kind is
- * established unless the document stores it as the placeholder) returns
- * `undefined` for the unlisted kind and fails the case below.
+ * REVERT CHECK: establishing a kind whose persisted projection describes its
+ * fields (the earlier per-kind judgement) returns `undefined` for the
+ * `active` case and fails below.
  */
 import { describe, expect, it } from "vitest";
-import { z } from "zod";
 
-import { defineGraph, defineNode } from "../src";
-import { serializeSchema } from "../src/schema/serializer";
-import {
-  persistedSchemaDescribedKinds,
-  writerAttestationReason,
-} from "../src/store/claims/uniqueness-claim-audit";
-
-const Tagged = defineNode("Tagged", {
-  schema: z.object({ tag: z.string() }),
-});
-/** A string field beside a date: the kind persists as the placeholder. */
-const Dated = defineNode("Dated", {
-  schema: z.object({ tag: z.string(), seen: z.date().optional() }),
-});
-
-const persisted = serializeSchema(
-  defineGraph({
-    id: "uniqueness_claim_writer_attestation",
-    nodes: { Tagged: { type: Tagged }, Dated: { type: Dated } },
-    edges: {},
-  }),
-  1,
-);
-
-function reasonFor(kind: string) {
-  return writerAttestationReason(
-    {
-      declaration: { status: "active", schemaVersion: 1 },
-      writerEvidence: {
-        describedKinds: persistedSchemaDescribedKinds(persisted),
-        attested: [],
-      },
-    },
-    kind,
-  );
-}
+import { writerAttestationReason } from "../src/store/claims/uniqueness-claim-audit";
 
 describe("writerAttestationReason", () => {
-  it("establishes only a kind the persisted schema lists with its fields described", () => {
+  it("asks for the statement for every write a bound or unpersisted Store's repair would make", () => {
     expect({
-      described: reasonFor("Tagged"),
-      placeholder: reasonFor("Dated"),
-      unlisted: reasonFor("Unlisted"),
+      active: writerAttestationReason({ status: "active", schemaVersion: 1 }),
+      unpersisted: writerAttestationReason({ status: "unpersisted" }),
+      mismatch: writerAttestationReason({
+        status: "mismatch",
+        schemaVersion: 2,
+      }),
     }).toEqual({
-      described: undefined,
-      placeholder: "persistedSchemaUndescribed",
-      unlisted: "persistedSchemaUndescribed",
+      active: "claimDerivedFromDeclaration",
+      unpersisted: "claimDerivedFromDeclaration",
+      mismatch: undefined,
     });
   });
 });

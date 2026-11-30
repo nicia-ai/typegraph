@@ -297,15 +297,15 @@ const ATTESTED = {
 } as const;
 
 /**
- * What a run records it relied on the operator's statement for: each date
- * kind's persisted schema is the placeholder a `z.date()` field leaves, so
- * nothing persisted ties its data to this Store's declaration.
+ * What a run records it relied on the operator's statement for: every claim
+ * the repair writes is derived from this Store's declaration, which nothing
+ * persisted ties to the data.
  */
 function attestedBy(...kinds: readonly ("UcrDate" | "UcrStamp")[]) {
   return kinds.map((kind) => ({
     kind,
     constraintName: kind === "UcrDate" ? DATE_CONSTRAINT : STAMP_CONSTRAINT,
-    reason: "persistedSchemaUndescribed",
+    reason: "claimDerivedFromDeclaration",
   }));
 }
 
