@@ -188,7 +188,10 @@ export type UniquenessValueDuplicate = Readonly<{
  * - `declarationUnattested`: nothing persisted establishes that this Store's
  *   declaration of the constraint is the one that wrote its data
  *   ({@link UniquenessWriterAttestationReason}), and the caller did not
- *   state that it is (`attestDeclarationWrote`). The finding is otherwise
+ *   state that it is (`attestDeclarationWrote`). It is decided per kind:
+ *   the kind's persisted schema does not describe its fields, which any one
+ *   undescribable field on the kind causes, whatever the constraint's own
+ *   fields are; or the graph has no persisted schema. The finding is otherwise
  *   repairable; `attestationRequired` names the constraint.
  */
 export type UniquenessClaimBlockReason =
@@ -208,13 +211,16 @@ export type UniqueConstraintRef = Readonly<{
  * Why nothing persisted establishes which declaration of a constraint wrote
  * its data, so a repair writes for it only on the operator's statement:
  *
- * - `persistedSchemaUndescribed`: the kind's persisted schema is the
- *   placeholder a kind with any field JSON Schema cannot spell (a `z.date()`,
- *   a bigint, a custom schema, …) is stored as. It records none of the kind's
- *   field types, so a declaration of the field as a date and one as a string
- *   (or a union, a bigint, a custom schema) share one schema hash, and the
- *   key this Store derives (a date's quoted ISO text) is not proven to be the
- *   key the writer claimed (the string's unquoted text).
+ * - `persistedSchemaUndescribed`: the kind's persisted schema does not
+ *   describe its fields. Any one field JSON Schema cannot spell (a
+ *   `z.date()`, a bigint, a custom schema, …) anywhere on the kind stores
+ *   the whole kind as a placeholder that records none of its field types, so
+ *   every judged constraint of the kind carries this reason, one over a
+ *   `z.string()` field included. A declaration of a field as a date and one
+ *   as a string (or a union, a bigint, a custom schema) then share one
+ *   schema hash, and the key this Store derives (a date's quoted ISO text)
+ *   is not proven to be the key the writer claimed (the string's unquoted
+ *   text). A kind the persisted document does not list carries it too.
  * - `noPersistedSchema`: the graph has no persisted schema at all, so no
  *   declaration of the field is recorded.
  */
@@ -227,36 +233,45 @@ export type UniquenessWriterAttestation = UniqueConstraintRef &
 
 /**
  * What establishes which declaration wrote each judged constraint's data:
- * the kinds whose persisted schema records no field type, and the
+ * the kinds whose persisted schema records their field types, and the
  * constraints the caller states this Store's declaration wrote.
  */
 export type UniquenessClaimWriterEvidence = Readonly<{
-  /** Kinds whose persisted schema is the unprojectable placeholder. */
-  undescribedKinds: ReadonlySet<string>;
+  /**
+   * The kinds the persisted schema lists with a projection that describes
+   * their fields. Every other kind, whether the document stores it as the
+   * unprojectable placeholder or does not list it, is not established.
+   */
+  describedKinds: ReadonlySet<string>;
   /** The constraints the caller attests (`attestDeclarationWrote`). */
   attested: readonly UniqueConstraintRef[];
 }>;
 
 /**
- * The kinds of a persisted schema document whose stored projection is the
- * unprojectable placeholder, so the document records none of their field
- * types ({@link isUnprojectableSchemaProjection}).
+ * The kinds of a persisted schema document whose stored projection describes
+ * their fields, so the document records each field's type: every listed kind
+ * but those stored as the unprojectable placeholder
+ * ({@link isUnprojectableSchemaProjection}).
  */
-export function persistedSchemaUndescribedKinds(
+export function persistedSchemaDescribedKinds(
   schema: SerializedSchema,
 ): ReadonlySet<string> {
   return new Set(
     Object.entries(schema.nodes)
-      .filter(([, node]) => isUnprojectableSchemaProjection(node.properties))
+      .filter(([, node]) => !isUnprojectableSchemaProjection(node.properties))
       .map(([kind]) => kind),
   );
 }
 
 /**
- * THE judgement of whether a repair of `kind`'s constraint needs the
- * operator's statement of which declaration wrote its data, and why;
- * `undefined` when the persisted schema establishes it. A kind the
- * persisted document does not list is not established either.
+ * THE judgement of whether a repair of `kind`'s constraints needs the
+ * operator's statement of which declaration wrote their data, and why;
+ * `undefined` when the persisted schema establishes it. The judgement is per
+ * kind: on a bound Store every judged constraint of a kind the persisted
+ * schema does not describe needs it, a string-keyed one included, whichever
+ * of the kind's fields left its schema undescribed. A kind the persisted
+ * document does not list is not established either, so it needs the
+ * statement too.
  */
 export function writerAttestationReason(
   ctx: Pick<UniquenessClaimAuditContext, "declaration" | "writerEvidence">,
@@ -267,9 +282,9 @@ export function writerAttestationReason(
       return "noPersistedSchema";
     }
     case "active": {
-      return ctx.writerEvidence.undescribedKinds.has(kind) ?
-          "persistedSchemaUndescribed"
-        : undefined;
+      return ctx.writerEvidence.describedKinds.has(kind) ?
+          undefined
+        : "persistedSchemaUndescribed";
     }
     case "mismatch": {
       return undefined;

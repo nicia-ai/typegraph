@@ -62,16 +62,26 @@ export type UniquenessClaimRepairOptions = Readonly<{
    * declarations wrote, each by the kind that declares it and its name.
    * Needed only for a constraint nothing persisted ties to one declaration
    * (`attestationRequired` on a dry run lists them, with the reason): the
-   * repair otherwise blocks its findings `declarationUnattested`. With it,
+   * repair otherwise blocks its findings `declarationUnattested`. What
+   * triggers it is the constraint's KIND, not the constraint's own fields:
+   * on a graph with no persisted schema every kind needs it, and otherwise
+   * every kind whose persisted schema does not describe its fields, which
+   * any one field JSON Schema cannot express (a `z.date()`, a bigint, a
+   * custom schema, …) anywhere on the kind causes. A constraint over a
+   * `z.string()` field beside an optional `z.date()` needs it too. With it,
    * the repair writes for the constraint as for any other and lists it in
    * `attestedByOperator`: the claims rest on the caller's statement, and a
    * false one (the data was written by a declaration that keys it
    * differently, such as a string where this Store declares a date) makes
    * the repair reserve keys no create of that data owed.
    *
-   * An entry naming a constraint the graph does not declare, or one that
-   * needs no statement (the audit does not judge it, or the persisted schema
-   * ties it to one declaration), is refused before anything is read.
+   * A value that is not an array of `{ kind, constraintName }` string pairs
+   * (`UNIQUENESS_CLAIM_REPAIR_ATTESTATION_MALFORMED`), an entry naming a
+   * constraint the graph does not declare
+   * (`UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNKNOWN`), or one that needs no
+   * statement (`UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNNEEDED`: the audit
+   * does not judge it, or the persisted schema describes its kind) is
+   * refused with `ConfigurationError` before anything is written.
    */
   attestDeclarationWrote?: readonly UniqueConstraintRef[];
 }>;
@@ -80,7 +90,8 @@ export type UniquenessClaimRepairOptions = Readonly<{
  * `attestDeclarationWrote` as given, refused unless it is absent or an array
  * of `{ kind, constraintName }` string pairs.
  *
- * @throws ConfigurationError when the option has another shape.
+ * @throws ConfigurationError `UNIQUENESS_CLAIM_REPAIR_ATTESTATION_MALFORMED`
+ *   when the option has another shape.
  */
 export function attestationOption(
   option: unknown,
@@ -94,8 +105,12 @@ export function attestationOption(
   if (!Array.isArray(option) || !option.every((entry) => isRef(entry))) {
     throw new ConfigurationError(
       "repairUniquenessClaims: `attestDeclarationWrote` must be an array of " +
-        "{ kind, constraintName } pairs.",
-      { option: "attestDeclarationWrote" },
+        "{ kind, constraintName } pairs of strings. Nothing was read or " +
+        "written.",
+      {
+        code: "UNIQUENESS_CLAIM_REPAIR_ATTESTATION_MALFORMED",
+        option: "attestDeclarationWrote",
+      },
     );
   }
   return option.map((entry: UniqueConstraintRef) => ({
@@ -156,7 +171,9 @@ export type UniquenessClaimRepairResult = Readonly<{
   /**
    * The constraints whose otherwise repairable findings wait on the caller's
    * statement of which declaration wrote their data, each with why nothing
-   * persisted establishes it. Each such finding is in `blocked` with reason
+   * persisted establishes it: their kind's persisted schema does not
+   * describe its fields (any one undescribable field on the kind does
+   * that), or the graph has no persisted schema. Each such finding is in `blocked` with reason
    * `declarationUnattested`. Pass the constraints the caller can vouch for
    * in `attestDeclarationWrote`.
    */
@@ -286,8 +303,11 @@ function assertAttestationsHonored(
           `constraint (${ref.kind}.${ref.constraintName}) the repair needs ` +
           "no statement for: the audit does not judge it (it is unaudited, " +
           "the backend declares no claim layout, or this Store is not bound " +
-          "to the persisted schema), or the persisted schema establishes " +
-          "which declaration wrote it. Nothing was written.",
+          "to the persisted schema), or its kind's persisted schema " +
+          "describes the kind's fields, which establishes which declaration " +
+          "wrote it. The statement is needed only for a kind with a field " +
+          "JSON Schema cannot express, or on a graph with no persisted " +
+          "schema. Nothing was written.",
         {
           code: "UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNNEEDED",
           graphId: ctx.graphId,

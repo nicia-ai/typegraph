@@ -1382,6 +1382,60 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
       });
     });
 
+    it("asks for the statement for a string-keyed constraint whose kind has a date field elsewhere, since the statement is required per kind", async () => {
+      const store = await context.createStore(
+        buildWhenGraph(nextGraphId(), UceWhenText),
+      );
+      await store.nodes.UceWhen.create({ v: "abc" }, { id: "a" });
+      // The holder's claim is lost, so its repair is owed.
+      await requireDefined(store.backend.hardDeleteUniquesByNodeIds)({
+        graphId: store.graphId,
+        concreteKind: "UceWhen",
+        nodeIds: ["a"],
+      });
+      // `v` is a string, but the kind's optional `z.date()` field leaves its
+      // whole persisted schema the placeholder.
+      const required = [
+        {
+          kind: "UceWhen",
+          constraintName: "UceWhen_v",
+          reason: "persistedSchemaUndescribed",
+        },
+      ];
+
+      const unattested = await store.repairUniquenessClaims();
+      const attested = await store.repairUniquenessClaims({
+        dryRun: false,
+        ...ATTEST_WHEN,
+      });
+      expect({
+        unattested: {
+          attestationRequired: unattested.attestationRequired,
+          blocked: unattested.blocked.map((entry) => [
+            entry.owner.nodeId,
+            entry.target.key,
+            entry.reason,
+          ]),
+          repaired: unattested.repaired,
+        },
+        attested: {
+          attestedByOperator: attested.attestedByOperator,
+          repaired: keysOf(attested.repaired),
+        },
+        claims: await claimRows(store.backend, store.graphId, "UceWhen_v"),
+      }).toEqual({
+        unattested: {
+          attestationRequired: required,
+          blocked: [["a", "abc", "declarationUnattested"]],
+          repaired: [],
+        },
+        attested: { attestedByOperator: required, repaired: [["a", "abc"]] },
+        claims: [
+          { axis: "UceWhen", key: "abc", node_id: "a", released: false },
+        ],
+      });
+    });
+
     it("writes no claim for a date Store over a string Store's ISO text unless the operator states the date declaration wrote it, and labels the claims it then writes as the operator's", async () => {
       const graphId = nextGraphId();
       const text = await context.createStore(
@@ -1529,21 +1583,16 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         store.graphId,
         DATE_CONSTRAINT,
       );
-      const refusal = async (
-        attestDeclarationWrote: readonly Readonly<{
-          kind: string;
-          constraintName: string;
-        }>[],
+      // The refusal code of a dry and of an applying run given `option`.
+      const refusalOf = async (
+        option: unknown,
       ): Promise<readonly unknown[]> => {
         const codes: unknown[] = [];
         for (const dryRun of [true, false]) {
           try {
             await store.repairUniquenessClaims({
               dryRun,
-              attestDeclarationWrote: [
-                ...ATTEST_DATE.attestDeclarationWrote,
-                ...attestDeclarationWrote,
-              ],
+              attestDeclarationWrote: option as readonly [],
             });
             codes.push("accepted");
           } catch (error) {
@@ -1556,8 +1605,19 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         }
         return codes;
       };
+      const refusal = (
+        attestDeclarationWrote: readonly Readonly<{
+          kind: string;
+          constraintName: string;
+        }>[],
+      ): Promise<readonly unknown[]> =>
+        refusalOf([
+          ...ATTEST_DATE.attestDeclarationWrote,
+          ...attestDeclarationWrote,
+        ]);
       const unknown = "UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNKNOWN";
       const unneeded = "UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNNEEDED";
+      const malformed = "UNIQUENESS_CLAIM_REPAIR_ATTESTATION_MALFORMED";
       expect({
         // No such constraint, and no such kind.
         missingConstraint: await refusal([
@@ -1574,18 +1634,21 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         unaudited: await refusal([
           { kind: "UceNested", constraintName: "UceNested_at" },
         ]),
-        malformed: await outcome(() =>
-          store.repairUniquenessClaims({
-            attestDeclarationWrote: "UceDate_at" as unknown as readonly [],
-          }),
-        ),
+        // Not an array, and an array whose entry is not a pair of strings.
+        malformed: [
+          ...(await refusalOf("UceDate_at")),
+          ...(await refusalOf([
+            ...ATTEST_DATE.attestDeclarationWrote,
+            { kind: "UceDate" },
+          ])),
+        ],
         claims: await claimRows(store.backend, store.graphId, DATE_CONSTRAINT),
       }).toEqual({
         missingConstraint: [unknown, unknown],
         missingKind: [unknown, unknown],
         described: [unneeded, unneeded],
         unaudited: [unneeded, unneeded],
-        malformed: "ConfigurationError",
+        malformed: [malformed, malformed, malformed, malformed],
         claims: before,
       });
       // Repeating an applied statement once nothing is owed is accepted.
@@ -1839,6 +1902,62 @@ export function registerUniquenessClaimRepairEvidenceIntegrationTests(
         });
       },
     );
+
+    // A documented limit, outside the repair's guarantee (limitations.md,
+    // "A check the persisted schema does not record"): the persisted schema
+    // hash records a field's type and not its checks, so a declaration
+    // without the writer's rewriting check binds `active`, is asked for no
+    // statement, and judges the writer's data by its own reading. Repairing
+    // from the declaration that wrote the data (the case above) writes
+    // nothing.
+    it("repairs, from a declaration without the writer's rewriting check, a claim the writer's create did not owe, since the persisted hash records no check", async () => {
+      const graphId = nextGraphId();
+      const writer = await context.createStore(
+        buildFieldCheckedGateGraph(graphId, FIELD_CHECKED_GATES.check),
+      );
+      const unchecked = await context.createStore(
+        buildFieldCheckedGateGraph(graphId, z.number().nullable()),
+      );
+      const control = await context.createStore(
+        buildFieldCheckedGateGraph(nextGraphId(), FIELD_CHECKED_GATES.check),
+      );
+      // The writer's check turns the gate into `Infinity`: set at the
+      // create, so no claim is owed, and `null` in storage.
+      for (const store of [writer, control]) {
+        await store.nodes.UceGateChecked.create(
+          { code: "x", gate: 0 },
+          { id: "a" },
+        );
+      }
+
+      const repair = await unchecked.repairUniquenessClaims({ dryRun: false });
+      expect({
+        declaration: repair.declaration.status,
+        attestationRequired: repair.attestationRequired,
+        unaudited: repair.unaudited,
+        repaired: keysOf(repair.repaired),
+        claims: await claimRows(writer.backend, graphId, "UceGateChecked_code"),
+        // The writer's create of a value the control graph admits.
+        create: await outcome(() =>
+          // eslint-disable-next-line unicorn/no-null -- the gate the where clause admits
+          writer.nodes.UceGateChecked.create({ code: "x", gate: null }),
+        ),
+        control: await outcome(() =>
+          // eslint-disable-next-line unicorn/no-null -- the gate the where clause admits
+          control.nodes.UceGateChecked.create({ code: "x", gate: null }),
+        ),
+      }).toEqual({
+        declaration: "active",
+        attestationRequired: [],
+        unaudited: [],
+        repaired: [["a", "x"]],
+        claims: [
+          { axis: "UceGateChecked", key: "x", node_id: "a", released: false },
+        ],
+        create: "UniquenessError",
+        control: "written",
+      });
+    });
 
     it("gives neither of two tombstones a claim when a wider lookup would read both", async () => {
       const store = await context.createStore(buildSiblingGraph(nextGraphId()));

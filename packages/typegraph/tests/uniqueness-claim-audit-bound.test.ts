@@ -98,7 +98,7 @@ describe("uniqueness claim audit bound", () => {
       backend: stubbedBackend(rows),
       tableNames: DEFAULT_SQL_SCHEMA.tables,
       declaration: { status: "unpersisted" },
-      writerEvidence: { undescribedKinds: new Set(), attested: [] },
+      writerEvidence: { describedKinds: new Set(), attested: [] },
     });
     const elapsed = performance.now() - started;
     expect({
