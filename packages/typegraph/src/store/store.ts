@@ -362,7 +362,10 @@ import {
   type MaterializeRemovalsResult,
 } from "./materialize-removals";
 import { ensureFocusedStatusTable } from "./materialize-shared";
-import { assertNativeTransactionLive } from "./native-transaction-state";
+import {
+  assertNativeTransactionLive,
+  settleTransactionCallback,
+} from "./native-transaction-state";
 import {
   countNeighbors as countNeighborsImpl,
   createNeighborCountRead,
@@ -382,6 +385,7 @@ import {
   type EntryScope,
   exitCall,
   exitReadCall,
+  failCall,
   markOwnSchemaWriteAdoption,
   openBoundTransactionSession,
   openRootTransaction,
@@ -391,6 +395,7 @@ import {
   type OperationEntry,
   operationEntryBackend,
   portOperationEntry,
+  settleAdoptedCallback,
   type StatementBackend,
   storeAdoptSchemaWriteTransaction,
   type StoreTransactionBackend,
@@ -4927,7 +4932,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               ),
               async (activeContext) => {
                 try {
-                  return await invoke(activeContext);
+                  // The transaction's end (`settleTransactionCallback`):
+                  // once the callback settles no new call is admitted, and
+                  // the calls it left running finish before the receipt is
+                  // sealed, so it counts what they wrote.
+                  return await settleTransactionCallback(
+                    session.native,
+                    () => invoke(activeContext),
+                    undefined,
+                    session.endScope,
+                  );
                 } finally {
                   receiptRecorder.seal();
                 }
@@ -5432,7 +5446,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             // the callback makes is a call of its own.
             exitCall(txOperation);
             try {
-              return await invoke(activeContext);
+              // Once the callback settles the adoption's session admits no
+              // new call, and the calls the callback left running finish
+              // before the receipt is sealed and the capture flushed
+              // (`settleAdoptedCallback`).
+              return await settleAdoptedCallback(session, () =>
+                invoke(activeContext),
+              );
             } finally {
               executionScope?.seal();
               // Under history capture the capture session owns the refusal (it
@@ -5468,9 +5488,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // A refused flush leaves the callback's captured writes live with
         // nothing recording them: the scope dooms the transaction for them
         // (`abandon`), as it does when the flush itself fails.
-        let flushCall: Operation;
+        //
+        // The flush is the adoption's own work, not a new call of the
+        // callback's: it is entered as a child of the adoption's operation,
+        // which the session, closed to new calls once the callback settled,
+        // still admits, and counted as that operation's call again.
         try {
-          flushCall = enterCall(enterOperation(session));
+          // Admitted as the child, counted as the adoption's own call.
+          enterOperation(session, txOperation);
+          enterCall(txOperation);
         } catch (error) {
           scope.abandon(error);
           throw error;
@@ -5482,7 +5508,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               await this.#engineRecordedFlushInstants(txBackend)
             : await scope.flush();
         } finally {
-          exitCall(flushCall);
+          exitCall(txOperation);
         }
         return transactionOutcome(
           result,
@@ -5704,6 +5730,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const call = enterCall(enterOperation(session, parent));
     try {
       return await this.#writeNodeUpsertBatch(call, entries, receiptRecorders);
+    } catch (error) {
+      failCall(call, error);
+      throw error;
     } finally {
       exitCall(call);
     }
@@ -6019,6 +6048,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 call,
                 { policy },
               );
+            } catch (error) {
+              failCall(call, error);
+              throw error;
             } finally {
               exitCall(call);
             }
@@ -6032,6 +6064,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 work.id,
                 call,
               );
+            } catch (error) {
+              failCall(call, error);
+              throw error;
             } finally {
               exitCall(call);
             }
@@ -6042,6 +6077,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             const call = enterCall(enterOperation(session, parent));
             try {
               await acquireManagedWriteFences(nodeOperationContext, call);
+            } catch (error) {
+              failCall(call, error);
+              throw error;
             } finally {
               exitCall(call);
             }
@@ -6057,6 +6095,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                   this.graphId,
                   recordedGraphLockMemoOf(call),
                 );
+              } catch (error) {
+                failCall(call, error);
+                throw error;
               } finally {
                 exitCall(call);
               }
@@ -6065,6 +6106,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             const call = enterCall(enterOperation(session, parent));
             try {
               await acquireManagedWriteFences(nodeOperationContext, call);
+            } catch (error) {
+              failCall(call, error);
+              throw error;
             } finally {
               exitCall(call);
             }

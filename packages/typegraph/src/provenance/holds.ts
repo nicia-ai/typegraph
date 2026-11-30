@@ -19,6 +19,7 @@ import {
   enterCall,
   enterTransactionOperation,
   exitCall,
+  failCall,
   type Operation,
 } from "../store/operation-scope";
 import { type TransactionContext } from "../store/types";
@@ -108,6 +109,9 @@ async function inOneCall<G extends GraphDef, T>(
   const operation = enterCall(enterTransactionOperation(tx));
   try {
     return await run(operation);
+  } catch (error) {
+    failCall(operation, error);
+    throw error;
   } finally {
     exitCall(operation);
   }

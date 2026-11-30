@@ -3647,10 +3647,14 @@ export class BackendDisposedError extends TypeGraphError {
  * ```
  *
  * leaves `b`'s remaining statements in flight when `a` fails. Those
- * statements have nowhere safe to go: the driver is about to emit `ROLLBACK`
- * on the same pinned connection and then hand it back to the pool, where a
- * late arrival would execute inside somebody else's transaction. TypeGraph
- * refuses them here instead.
+ * statements have nowhere safe to go: `ROLLBACK` is about to run on the same
+ * connection. On PostgreSQL the pool then hands that connection to somebody
+ * else; on SQLite the next transaction on it may already be open, or the
+ * statement would run in autocommit. Either way a late arrival would execute
+ * outside the transaction that issued it, so TypeGraph settles what was
+ * already running before the boundary and refuses everything after it — on
+ * every bundled driver, including a prepared query or stream kept past the
+ * callback.
  *
  * The error is normally invisible — `Promise.all` has already rejected with
  * the original failure, and discards this one.
@@ -3691,9 +3695,18 @@ export class TransactionClosedError extends TypeGraphError {
  *   `withEvolvedTransaction`) while another call has a savepoint unit open on
  *   it. The adoption is refused before its callback runs: everything it wrote
  *   would be lost if the unit rolled back, after it had returned its receipt.
+ * - `"closed"`: the refused call, or adoption, started after the transaction
+ *   callback it belongs to had settled (returned or rejected). From that
+ *   moment the transaction admits no new call: it waits for the calls already
+ *   running on it, then commits, rolls back or, for a callback over a
+ *   caller's transaction, returns. A call started then would run after the
+ *   transaction's outcome was decided.
  */
 export type TransactionCallRefusalReason =
-  "savepoint-open" | "siblings-in-flight" | "adopted-under-savepoint";
+  | "savepoint-open"
+  | "siblings-in-flight"
+  | "adopted-under-savepoint"
+  | "closed";
 
 const TRANSACTION_CALL_REFUSAL_MESSAGES = {
   "savepoint-open":
@@ -3702,6 +3715,8 @@ const TRANSACTION_CALL_REFUSAL_MESSAGES = {
     "A savepoint unit was about to open while other calls are still running on the same transaction. The call was refused before its savepoint.",
   "adopted-under-savepoint":
     "A transaction was adopted while another call's savepoint unit is open on it. The adoption was refused before its callback ran; TypeGraph issued no statement for it beyond the adapter's read-only bind probe.",
+  closed:
+    "A call was started on a transaction after its callback had settled. The transaction admits no new call once its callback returns or rejects; the call was refused before it issued any statement.",
 } as const satisfies Record<TransactionCallRefusalReason, string>;
 
 /** Details of a {@link TransactionCallRefusedError}. */
@@ -3753,7 +3768,9 @@ export class TransactionCallRefusedError extends TypeGraphError {
         category: "user",
         details: { reason },
         suggestion:
-          "Await each call inside the transaction before starting the next one, do not start a bulk hard delete or an adopted merge apply beside calls that are still running, and do not adopt the transaction while such a call is running.",
+          reason === "closed" ?
+            "Start and await every call inside the transaction callback, before it returns or rejects."
+          : "Await each call inside the transaction before starting the next one, do not start a bulk hard delete or an adopted merge apply beside calls that are still running, and do not adopt the transaction while such a call is running.",
         cause: options?.cause,
       },
     );

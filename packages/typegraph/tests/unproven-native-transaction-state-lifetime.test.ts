@@ -3,12 +3,13 @@
  * transaction for is the state of that object's binding, shared by identity
  * (`native-transaction-state.ts`): a hand-written backend whose
  * `transaction()` hands the same object to every transaction it runs gives
- * all of them one state. The rule pinned here: that state's call count and
- * open unit are balanced to zero when each transaction ends, however it
- * ends, so nothing a transaction counted outlives it and refuses a later
- * transaction's calls or units, and the savepoint checkpoints a transaction
- * registered (its receipt's, its mutation witness's) are released with it,
- * so a later transaction's unit restores none of them.
+ * all of them one state while each is open. Once a transaction on it has
+ * ended (its callback settled), that state admits no new call and a later
+ * transaction joins a state of its own. The rule pinned here: each
+ * transaction's state has its call count and open unit balanced to zero
+ * when the transaction ends, however it ends, so nothing a transaction
+ * counted outlives it, and the savepoint checkpoints a transaction
+ * registered (its receipt's, its mutation witness's) are released with it.
  *
  * Revert check: make `exitCall` (`operation-scope.ts`) leave the count
  * unreleased, and the later transaction's bulk hard delete is refused
@@ -78,12 +79,13 @@ async function reusingBackend(): Promise<
     executionProfile: { isSync: true },
     tables,
   });
-  // A transaction backend the engine bound once, kept past its transaction:
-  // its token has ended, so it proves no native transaction, and every later
-  // transaction runs its statements on whatever the connection has open.
-  const reused = await base.transaction((transaction) =>
-    Promise.resolve(transaction),
-  );
+  // A transaction backend bound once over the connection while no
+  // transaction is open on it: it proves no native transaction, its
+  // statement view is one no transaction's end closes, and every later
+  // transaction runs its statements on whatever the connection has open. (A
+  // backend kept past a transaction the engine opened would not do: that
+  // transaction's end closed its view.)
+  const reused = base.adoptTransaction(drizzle(connection));
   const run = async <T>(
     fn: (transaction: TransactionBackend) => Promise<T>,
   ): Promise<T> => {
@@ -149,28 +151,32 @@ for (const history of [false, true]) {
         throw new Error("the first transaction fails");
       })
       .then(() => "fulfilled", String);
-    const afterFailure = balance(reused);
+    const afterFailure = balanceOf(state);
 
     // A later transaction on the same object: its unit opens and commits.
+    // The first transaction's state ended with it, so the later one joins a
+    // state of its own (`native-transaction-state.ts`).
+    let laterState: NativeTransactionState | undefined;
     await store.transaction(async (tx) => {
+      laterState = resolveNativeTransactionState(reused);
       await tx.nodes.Note.create({ label: "c" }, { id: "c" });
       await tx.nodes.Note.bulkHardDelete([asNodeId("c")]);
       await tx.nodes.Note.create({ label: "d" }, { id: "d" });
     });
-    const afterSuccess = balance(reused);
+    const afterSuccess = balanceOf(requireDefined(laterState));
 
     const notes = await store.nodes.Note.find();
     expect({
       failed,
       afterFailure,
       afterSuccess,
-      sameState: resolveNativeTransactionState(reused) === state,
+      laterJoinedOwnState: laterState !== state,
       live: notes.map((note) => note.id),
     }).toEqual({
       failed: "Error: the first transaction fails",
       afterFailure: BALANCED,
       afterSuccess: BALANCED,
-      sameState: true,
+      laterJoinedOwnState: true,
       live: ["d"],
     });
   });

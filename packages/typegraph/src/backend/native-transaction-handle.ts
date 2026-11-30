@@ -197,8 +197,14 @@ function liveIdentity(identity: object): object | undefined {
   return identity;
 }
 
-/** The native transaction `handle` runs in, by the proof its kind offers. */
-function identifyNativeTransaction(handle: NativeHandle): object | undefined {
+/**
+ * The native transaction `handle` runs in, by the proof its kind offers;
+ * `undefined` without proof. A bind identifies its transaction once, with
+ * this, and records what it found ({@link recordBoundNativeTransaction}).
+ */
+export function identifyNativeTransaction(
+  handle: NativeHandle,
+): object | undefined {
   // Proof 1: a savepoint the engine opened.
   const enclosing = ENGINE_SAVEPOINTS.get(handle.handle);
   if (enclosing !== undefined) return liveIdentity(enclosing);
@@ -250,14 +256,27 @@ export function recordNativeTransactionHandle(
   backend: object,
   handle: NativeHandle,
 ): void {
-  const nativeTransaction =
+  recordBoundNativeTransaction(
+    backend,
     identifyNativeTransaction(handle) ??
-    identifyUnprovenConnectionHandle(handle);
+      identifyUnprovenConnectionHandle(handle),
+    handle.handle,
+  );
+}
+
+/**
+ * Records that `backend` runs on `nativeTransaction`, the identity its bind
+ * found ({@link recordNativeTransactionHandle}) or the token its opener is
+ * opening, bound over the exact driver handle `handle` (`undefined` for an
+ * opener's own bind). Records nothing for `undefined`.
+ */
+export function recordBoundNativeTransaction(
+  backend: object,
+  nativeTransaction: object | undefined,
+  handle: object | undefined,
+): void {
   if (nativeTransaction !== undefined) {
-    BOUND_NATIVE_TRANSACTIONS.set(backend, {
-      nativeTransaction,
-      handle: handle.handle,
-    });
+    BOUND_NATIVE_TRANSACTIONS.set(backend, { nativeTransaction, handle });
   }
 }
 
@@ -306,6 +325,14 @@ export function isConnectionTransactionIdentity(identity: object): boolean {
 }
 
 /**
+ * Whether `handle` is a savepoint the engine opened: a bind on it runs in the
+ * transaction it encloses, which another bind opened.
+ */
+export function isEngineSavepoint(handle: object): boolean {
+  return ENGINE_SAVEPOINTS.has(handle);
+}
+
+/**
  * Records that `backend` is the opener's own bind of the engine transaction
  * `token` identifies. Resolves only while the token is live.
  */
@@ -313,10 +340,7 @@ export function recordOpenedNativeTransaction(
   backend: object,
   token: object,
 ): void {
-  BOUND_NATIVE_TRANSACTIONS.set(backend, {
-    nativeTransaction: token,
-    handle: undefined,
-  });
+  recordBoundNativeTransaction(backend, token, undefined);
 }
 
 /**
@@ -392,6 +416,22 @@ export function resolveNativeTransactionHandle(
     if (bound !== undefined) return liveIdentity(bound.nativeTransaction);
   }
   return undefined;
+}
+
+/**
+ * Whether `backend`'s bind, the nearest record of its derivation chain, ran
+ * over a savepoint the engine opened ({@link recordEngineSavepoint}): a
+ * transaction it was handed by its opener is then a savepoint inside a
+ * transaction another bind owns, not a native transaction of its own.
+ */
+export function isEngineSavepointBinding(backend: object): boolean {
+  for (const link of backendDerivationChain(backend)) {
+    const bound = BOUND_NATIVE_TRANSACTIONS.get(link);
+    if (bound !== undefined) {
+      return bound.handle !== undefined && ENGINE_SAVEPOINTS.has(bound.handle);
+    }
+  }
+  return false;
 }
 
 /**

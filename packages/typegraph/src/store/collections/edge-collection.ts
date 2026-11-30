@@ -38,6 +38,7 @@ import {
   type EntryScope,
   exitCall,
   exitReadCall,
+  failCall,
   type Operation,
   type OperationEntry,
   operationEntryBackend,
@@ -511,6 +512,9 @@ export function createEdgeCollection<
       const result = await run(call);
       record();
       return result;
+    } catch (error) {
+      failCall(call, error);
+      throw error;
     } finally {
       exitCall(call);
     }

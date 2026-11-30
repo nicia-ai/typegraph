@@ -51,11 +51,13 @@
  * member of an engine built over them in flight (`root-savepoint-units.ts`),
  * and whether the transaction is doomed (`doom`): once a unit's savepoint
  * could not be rolled back, no session of the transaction may run a call or
- * commit through TypeGraph.
+ * commit through TypeGraph. And it holds where the transaction is in its end
+ * (`end`): {@link settleTransactionCallback} is the one owner of that.
  */
 import { backendDerivationRoot } from "../backend/derive-backend";
 import {
   isConnectionTransactionIdentity,
+  isEngineSavepointBinding,
   type NativeHandle,
   resolveNativeTransactionHandle,
   resolveNativeTransactionOfHandle,
@@ -157,6 +159,39 @@ export type NativeTransactionState = Readonly<{
    * on every entrypoint that renders the port.
    */
   doom: { failure: Readonly<{ cause: unknown }> | undefined };
+  /**
+   * Where the transaction is in its end, for every layer that binds it: the
+   * Store's call admission and the statement view of the transaction's
+   * owner (`transaction-view.ts`) read this one record. Written only by
+   * this module ({@link settleTransactionCallback},
+   * {@link endTransactionStatements}) and, for its statement set, by the
+   * view's admission. The type is inline for the reason `doom`'s is.
+   */
+  end: {
+    /**
+     * `open` admits calls and statements. `ending`: the callback that owns
+     * the transaction has settled, so no new call is admitted
+     * (`TransactionCallRefusedError`, `"closed"`), while the calls already
+     * running finish and their statements are still admitted. `ended`: the
+     * owner's runner has closed the transaction's statement view, which
+     * refuses every later statement (`TransactionClosedError`), before its
+     * `COMMIT` or `ROLLBACK`.
+     */
+    phase: "open" | "ending" | "ended";
+    /**
+     * Whether the bind that opened this transaction registered it as the
+     * transaction its runner ends (`openTransactionView`), so a proven
+     * adoption admits its statements through the same view.
+     */
+    owned: boolean;
+    /** Statements admitted through the transaction's view, not yet settled. */
+    statements: Set<Promise<void>>;
+    /**
+     * Resolvers of drains waiting for every call on the transaction to
+     * settle ({@link isNativeTransactionBalanced}).
+     */
+    waiters: (() => void)[];
+  };
 }>;
 
 function createNativeTransactionState(): NativeTransactionState {
@@ -171,6 +206,12 @@ function createNativeTransactionState(): NativeTransactionState {
     schemaWriteAdoptingCalls: [],
     bindingStatementsInFlight: [],
     doom: { failure: undefined },
+    end: {
+      phase: "open",
+      owned: false,
+      statements: new Set<Promise<void>>(),
+      waiters: [],
+    },
   };
 }
 
@@ -211,29 +252,208 @@ export function assertNativeTransactionLive(
 }
 
 /**
- * The commit gate of a transaction a bundled adapter opened: runs `work`,
- * everything the opener does on the transaction before its `COMMIT` (the
- * caller's callback and, where the adapter has one, the drain of its
- * statement queue), with `transaction` as the backend the opener bound on
- * it. When the native transaction is doomed ({@link doomNativeTransaction})
- * once `work` settles, rejects with the {@link TransactionDoomedError}
- * instead of returning, so the opener rolls the transaction back: a callback
- * that caught the failure that doomed it, through any session or adoption of
- * the transaction, cannot commit what that failure left applied.
+ * THE end of a transaction callback: the one owner of what happens between
+ * the moment the callback that owns a transaction settles (returns or
+ * rejects) and the moment its owner may commit, roll back or release the
+ * connection. Every end site calls it: the Store's transaction attempt, a
+ * call that opened its own transaction (`openRootTransaction`), and the
+ * runner of every transaction a bundled adapter opens
+ * ({@link settleOwnedTransaction}).
+ *
+ * Runs `callback`. When it settles, the transaction first admits no new call
+ * ({@link closeTransactionCalls}: a call started from then on is refused with
+ * `TransactionCallRefusedError`, `"closed"`, before any statement), then
+ * waits for every call already admitted on it, through any of its sessions,
+ * to settle, its child operations, savepoint rollback or release, receipt
+ * accounting and capture included. Nothing is queued or serialised: the wait
+ * only orders the end after work that was legitimately admitted. With no call
+ * running it adds no statement and no wait. Then `endStatements`, when given,
+ * closes the transaction's statement view ({@link endTransactionStatements}).
+ *
+ * When the callback rejected, its failure is what this rejects with, after
+ * the wait. When it returned, the transaction must still be able to honour
+ * what it reported: a doomed transaction ({@link doomNativeTransaction}),
+ * including one a drained call doomed by failing after the callback returned
+ * (`failCall`, `operation-scope.ts`), rejects with
+ * {@link TransactionDoomedError} instead, so the owner rolls back.
+ */
+export async function settleTransactionCallback<T>(
+  native: NativeTransactionState,
+  callback: () => Promise<T>,
+  endStatements?: () => Promise<void>,
+  ends: TransactionEndScope = "transaction",
+): Promise<T> {
+  let result: T;
+  try {
+    result = await callback();
+  } catch (error) {
+    await settleEnd(native, endStatements, ends);
+    throw error;
+  }
+  await settleEnd(native, endStatements, ends);
+  assertNativeTransactionLive(native);
+  return result;
+}
+
+/**
+ * What a runner's end ends: the native transaction itself, or a savepoint
+ * an engine opened inside a transaction another bind owns. A savepoint's end
+ * closes its own statement view and reads the doom of the transaction it is
+ * in, and never closes that transaction's call admission or waits for its
+ * calls: the enclosing transaction's owner does, at its own end, and the
+ * unit the savepoint runs as is itself one of the calls it would wait for.
+ */
+export type TransactionEndScope = "savepoint" | "transaction";
+
+/** The close and drain {@link settleTransactionCallback} runs once its callback settled. */
+async function settleEnd(
+  native: NativeTransactionState,
+  endStatements: (() => Promise<void>) | undefined,
+  ends: TransactionEndScope,
+): Promise<void> {
+  if (ends === "transaction") {
+    const draining = closeTransactionCalls(native);
+    if (draining !== undefined) await draining;
+  }
+  if (endStatements !== undefined) await endStatements();
+}
+
+/**
+ * {@link settleTransactionCallback} for the runner of a transaction a bundled
+ * adapter opened, or of a savepoint it opened inside one
+ * ({@link transactionEndScopeOf}): `work` is everything the runner does on the transaction
+ * before its `COMMIT` (the caller's callback), `transaction` the backend the
+ * runner bound on it, and `endStatements` the close of the transaction's
+ * statement view (`drainAndClose`). Rejects instead of returning when the
+ * transaction cannot commit, so the runner rolls it back: a callback that
+ * caught the failure that doomed it, through any session or adoption of the
+ * transaction, cannot commit what that failure left applied.
  *
  * The state is resolved before `work` runs, inside the open transaction, so
- * it is the state every session of this transaction joins: a doomed state a
- * later resolution would retire (`stateKeyedBy`) is still the one read here.
+ * it is the state every session of this transaction joins: a state a later
+ * resolution would retire (`stateKeyedBy`) is still the one read here.
  */
-export async function refuseDoomedCommit<T>(
+export function settleOwnedTransaction<T>(
   transaction: object,
+  endStatements: () => Promise<void>,
   work: () => Promise<T>,
 ): Promise<T> {
-  const native = resolveNativeTransactionState(transaction);
-  const result = await work();
-  const refusal = nativeTransactionDoomRefusal(native);
-  if (refusal !== undefined) throw refusal;
-  return result;
+  return settleTransactionCallback(
+    resolveNativeTransactionState(transaction),
+    work,
+    endStatements,
+    transactionEndScopeOf(transaction),
+  );
+}
+
+/**
+ * THE decision of what the end of `transaction`, a transaction backend an
+ * opener handed its callback, ends ({@link TransactionEndScope}): a savepoint
+ * when the engine recorded its bind as one over a savepoint it opened, the
+ * native transaction otherwise. Read by every end site
+ * ({@link settleOwnedTransaction}, the Store's `openRootTransaction` and
+ * transaction attempt, through `TransactionSession.endScope`).
+ */
+export function transactionEndScopeOf(
+  transaction: object,
+): TransactionEndScope {
+  return isEngineSavepointBinding(transaction) ? "savepoint" : "transaction";
+}
+
+/**
+ * Closes call admission on the transaction of `native` (`open` → `ending`;
+ * idempotent) and returns a promise that settles once every call admitted on
+ * it has settled, or `undefined` when none is running, so the common path
+ * awaits nothing. Only {@link settleTransactionCallback} calls it.
+ */
+function closeTransactionCalls(
+  native: NativeTransactionState,
+): Promise<void> | undefined {
+  if (native.end.phase === "open") native.end.phase = "ending";
+  if (isNativeTransactionBalanced(native)) return undefined;
+  return new Promise<void>((resolve) => {
+    native.end.waiters.push(resolve);
+  });
+}
+
+/**
+ * Wakes the drains waiting on `native` once nothing runs on it any more.
+ * Every writer of a running count calls it after it releases one (`exitCall`,
+ * `exitReadCall`, `closeOperationUnit`, the in-flight registrations of
+ * `root-savepoint-units.ts`).
+ */
+export function releaseNativeTransactionWork(
+  native: NativeTransactionState,
+): void {
+  const waiters = native.end.waiters;
+  if (waiters.length === 0 || !isNativeTransactionBalanced(native)) return;
+  native.end.waiters = [];
+  for (const wake of waiters) wake();
+}
+
+/**
+ * Whether the transaction of `native` admits a new call: `false` once the
+ * callback that owns it has settled ({@link settleTransactionCallback}). Read
+ * by the start predicate every binding shares (`root-savepoint-units.ts`).
+ */
+export function isNativeTransactionAdmitting(
+  native: NativeTransactionState,
+): boolean {
+  return native.end.phase === "open";
+}
+
+/**
+ * Closes the statement view of the transaction whose end record is `end`
+ * (`ending` or `open` → `ended`): every later statement is refused, and this
+ * settles once every statement admitted before has settled. Never rejects: a
+ * statement's outcome belongs to its own caller. Idempotent. Called by the
+ * view's owner (`transaction-view.ts`), from `endStatements` of
+ * {@link settleTransactionCallback}, after the drain of calls.
+ */
+export async function endTransactionStatements(
+  end: NativeTransactionState["end"],
+): Promise<void> {
+  end.phase = "ended";
+  // An admitted statement cannot admit another once ended, so the set only
+  // shrinks from here.
+  // Each entry never rejects (the view records a statement's settlement,
+  // not its outcome), so awaiting them one after another waits exactly as
+  // long as the slowest.
+  while (end.statements.size > 0) {
+    for (const settled of end.statements) await settled;
+  }
+}
+
+/**
+ * The end record of a statement view no native transaction state holds: a
+ * root queue's, a savepoint's, or an adoption proven to run on no
+ * transaction TypeGraph opened (`transaction-view.ts`).
+ */
+export function createDetachedTransactionEnd(): NativeTransactionState["end"] {
+  return createNativeTransactionState().end;
+}
+
+/**
+ * The state registered under `nativeTransaction`, the engine's identity of a
+ * transaction a bind is opening or adopting (`identifyNativeTransaction`, or
+ * an opener's token), created by the first caller: the state the Store's
+ * sessions of that transaction resolve, so its end record is the one their
+ * call admission reads (`openTransactionView`).
+ */
+export function nativeTransactionStateOfIdentity(
+  nativeTransaction: object,
+): NativeTransactionState {
+  return stateKeyedBy(nativeTransaction, false);
+}
+
+/**
+ * The state already registered under `nativeTransaction`, without creating
+ * one; `undefined` when no bind or session has registered one.
+ */
+export function existingNativeTransactionState(
+  nativeTransaction: object,
+): NativeTransactionState | undefined {
+  return nativeTransactionStates.get(nativeTransaction);
 }
 
 /**
@@ -280,7 +500,7 @@ function stateKeyedBy(
   const existing = nativeTransactionStates.get(key);
   if (
     existing !== undefined &&
-    !(outlivesTransaction && isRetiredDoomedState(existing))
+    !(outlivesTransaction && isRetiredState(existing))
   ) {
     return existing;
   }
@@ -289,10 +509,27 @@ function stateKeyedBy(
   return created;
 }
 
-/** A doomed state nothing runs on any more: no call, unit or engine member. */
-function isRetiredDoomedState(state: NativeTransactionState): boolean {
+/**
+ * A state whose transaction is over, doomed or past its callback's end
+ * ({@link settleTransactionCallback}), that nothing runs on any more: the
+ * sessions holding it stay refused, and a new session on a key that outlives
+ * the transaction gets a state of its own.
+ */
+function isRetiredState(state: NativeTransactionState): boolean {
   return (
-    state.doom.failure !== undefined &&
+    (state.doom.failure !== undefined || state.end.phase !== "open") &&
+    isNativeTransactionBalanced(state)
+  );
+}
+
+/**
+ * Whether nothing runs on the transaction of `state`: no call, read or unit
+ * of a Store session, no engine member, unit or read, and no statement or
+ * member of a transaction backend bound over a caller's handle. THE predicate
+ * a drain waits for and a retired state requires.
+ */
+function isNativeTransactionBalanced(state: NativeTransactionState): boolean {
+  return (
     state.calls.inFlight === 0 &&
     state.calls.unitDepth === 0 &&
     state.engineSavepointLevels.length === 0 &&

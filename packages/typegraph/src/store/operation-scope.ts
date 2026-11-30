@@ -80,10 +80,17 @@ import type {
   SqlCompilationBackend,
   TransactionBackend,
 } from "../backend/types";
+import { TransactionCallRefusedError } from "../errors";
 import {
   assertNativeTransactionLive,
+  doomNativeTransaction,
+  isNativeTransactionAdmitting,
   type NativeTransactionState,
+  releaseNativeTransactionWork,
   resolveNativeTransactionState,
+  settleTransactionCallback,
+  type TransactionEndScope,
+  transactionEndScopeOf,
 } from "./native-transaction-state";
 import type { ManagedWriteState } from "./operations/managed-write-state";
 import type { GraphWriteLock } from "./recorded-capture/clock";
@@ -290,6 +297,24 @@ export type TransactionSession<
      * a reader holds: owned by `recorded-capture.ts`.
      */
     recorded: RecordedSessionState;
+    /**
+     * Where the callback of an adoption this session is the binding of
+     * (`withRecordedTransaction`, `withEvolvedTransaction`) is in its end:
+     * whether the callback has settled, so the session admits no new root
+     * call (`"closed"`), how many of the session's root calls are running,
+     * and the drains waiting for them. Written only by this module
+     * ({@link settleAdoptedCallback}, {@link enterCall}, {@link exitCall},
+     * {@link enterReadCall}, {@link countReadCall}, {@link exitReadCall}). A
+     * transaction TypeGraph owns ends on {@link TransactionSession.native}
+     * instead, for every session of it at once.
+     */
+    end: { closed: boolean; inFlight: number; waiters: (() => void)[] };
+    /**
+     * What the end of the transaction this session holds ends, when the
+     * Store opened it (`transactionEndScopeOf`): a savepoint an engine
+     * built over a caller's transaction opened, or a native transaction.
+     */
+    endScope: TransactionEndScope;
   }>
 >;
 
@@ -373,6 +398,8 @@ export function openTransactionSession<
     native: resolveNativeTransactionState(transaction),
     boundHandle: resolveBoundTransactionHandle(transaction),
     recorded: { binding: undefined },
+    end: { closed: false, inFlight: 0, waiters: new Array<() => void>() },
+    endScope: transactionEndScopeOf(transaction),
   } as TransactionSession<Engine>;
   /* eslint-enable no-restricted-syntax */
 }
@@ -509,14 +536,18 @@ export function openRootTransaction<T>(
 ): Promise<T> {
   const member: SessionOpeningTransaction = root.transaction;
   const opener = member[SESSION_OPENER];
-  // The transaction is this Store's to commit: a unit whose savepoint could
-  // not be rolled back doomed it, so it rolls back even when `fn` caught that
-  // failure and returned.
-  const run = async (session: TransactionSession): Promise<T> => {
-    const result = await fn(session);
-    assertNativeTransactionLive(session.native);
-    return result;
-  };
+  // The transaction is this Store's to end: once `fn` settles it admits no
+  // new call and waits for the calls `fn` left running, and a unit whose
+  // savepoint could not be rolled back, or a drained call that failed after
+  // `fn` returned, doomed it, so it rolls back even when `fn` caught that
+  // failure and returned (`settleTransactionCallback`).
+  const run = (session: TransactionSession): Promise<T> =>
+    settleTransactionCallback(
+      session.native,
+      () => fn(session),
+      undefined,
+      session.endScope,
+    );
   if (opener !== undefined) return opener(run, options);
   return root.transaction(
     (transaction: StoreTransactionBackend) =>
@@ -640,6 +671,57 @@ export function exitCall(entry: OperationEntry): void {
 }
 
 /**
+ * Records that the root call `entry` counts ({@link enterCall}) failed with
+ * `error`. A call that fails once the callback it was admitted under has
+ * settled, as the end of that callback drains it
+ * (`settleTransactionCallback`, {@link settleAdoptedCallback}), dooms its
+ * native transaction with `error` as the cause ({@link doomNativeTransaction}):
+ * the callback has already returned, so the failure cannot reach it, and
+ * committing would hide a write that failed after the caller was told the
+ * callback succeeded. A failure while the callback still runs reaches the
+ * callback through the call's own promise and decides nothing here. Call it
+ * from the call's `catch`, before {@link exitCall} releases it.
+ */
+export function failCall(entry: OperationEntry, error: unknown): void {
+  if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
+    return;
+  }
+  const session = entry[OPERATION_SESSION];
+  if (session.end.closed || !isNativeTransactionAdmitting(session.native)) {
+    doomNativeTransaction(session.native, error);
+  }
+}
+
+/**
+ * THE end of an adoption's callback (`withRecordedTransaction`,
+ * `withEvolvedTransaction`), the Store's counterpart of
+ * `settleTransactionCallback` for a transaction the caller owns: runs
+ * `callback`, then closes `session` to new root calls (`"closed"`) and waits
+ * for every root call of `session` still running. TypeGraph does not end the
+ * caller's transaction, so the other sessions of it are not closed; a drained
+ * call that fails dooms the transaction ({@link failCall}), so the adoption's
+ * flush is refused and the adoption rejects, and the caller must roll back.
+ * The adoption's own work after the callback (its flush) is a call of the
+ * adoption's operation, entered as its child (`enterOperation` with that
+ * operation as `parent`), which the closed session still admits.
+ */
+export async function settleAdoptedCallback<T>(
+  session: TransactionSession,
+  callback: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await callback();
+  } finally {
+    session.end.closed = true;
+    if (session.end.inFlight > 0) {
+      await new Promise<void>((resolve) => {
+        session.end.waiters.push(resolve);
+      });
+    }
+  }
+}
+
+/**
  * Admits a read call on `scope` and returns what its statements go through:
  * the root backend as itself, or the session's transaction handle. A read is
  * a call like any other: it is refused here, before any statement, while a
@@ -760,6 +842,11 @@ function callRefusal(
   root: Operation | undefined,
   kind: "call" | "read" | "unit" = "call",
 ): Error | undefined {
+  // An adoption's callback has settled: a new root call of its session is
+  // refused, as one of a transaction that is ending is (rule 0 below).
+  if (session.end.closed && root === undefined) {
+    return new TransactionCallRefusedError("closed");
+  }
   return nativeTransactionStartRefusal(session.native, {
     layer: "store",
     kind,
@@ -776,19 +863,31 @@ function callRefusal(
  */
 function countRootCall(session: TransactionSession): void {
   session.native.calls.inFlight += 1;
+  session.end.inFlight += 1;
   if (session.boundHandle !== undefined) {
     session.native.storeCallsInFlight.push(session.boundHandle);
   }
 }
 
-/** Releases one root call {@link countRootCall} counted on `session`. */
+/**
+ * Releases one root call {@link countRootCall} counted on `session`, and
+ * wakes the drains of the session's adoption callback and of its native
+ * transaction once nothing they wait for runs any more.
+ */
 function releaseRootCall(session: TransactionSession): void {
   session.native.calls.inFlight -= 1;
+  session.end.inFlight -= 1;
   const bound = session.boundHandle;
   if (bound !== undefined) {
     const inFlight = session.native.storeCallsInFlight;
     inFlight.splice(inFlight.lastIndexOf(bound), 1);
   }
+  if (session.end.inFlight === 0 && session.end.waiters.length > 0) {
+    const waiters = session.end.waiters;
+    session.end.waiters = [];
+    for (const wake of waiters) wake();
+  }
+  releaseNativeTransactionWork(session.native);
 }
 
 /**
@@ -868,9 +967,11 @@ export async function runOperationUnit<T>(
 /** Closes the unit {@link openOperationUnit} opened for `entry`. */
 export function closeOperationUnit(entry: OperationEntry): void {
   if (!(OPERATION_SESSION in entry)) return;
-  const calls = entry[OPERATION_SESSION].native.calls;
+  const native = entry[OPERATION_SESSION].native;
+  const calls = native.calls;
   calls.unitDepth -= 1;
   if (calls.unitDepth === 0) calls.unitRoot = undefined;
+  releaseNativeTransactionWork(native);
 }
 
 /**

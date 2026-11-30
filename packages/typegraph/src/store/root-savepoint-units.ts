@@ -56,8 +56,10 @@ import {
   type SettledValues,
 } from "../utils/settle-all";
 import {
+  isNativeTransactionAdmitting,
   nativeTransactionDoomRefusal,
   type NativeTransactionState,
+  releaseNativeTransactionWork,
   resolveNativeTransactionState,
   resolveNativeTransactionStateOfHandle,
 } from "./native-transaction-state";
@@ -104,6 +106,14 @@ export type NativeTransactionStart =
  * units and adoptions alike. `undefined` admits it; otherwise the error to
  * refuse it with, before it issues any statement:
  *
+ * 0. {@link TransactionCallRefusedError} (`"closed"`), once the callback
+ *    that owns the transaction has settled (`settleTransactionCallback`),
+ *    for a new Store root call, read or adoption and an engine adoption: the
+ *    transaction then admits no new call. A unit, a child of an admitted
+ *    call, an engine member, statement or unit, and a transaction backend's
+ *    statement are not refused here: they are the work of calls the end is
+ *    waiting for, and a statement that slips past call admission is refused
+ *    by the transaction's view once it closes (`transaction-view.ts`).
  * 1. {@link TransactionDoomedError}, once the transaction is doomed, for
  *    every start but an engine's statement inside an admitted member and a
  *    transaction backend's statement (a Store call through it is refused at
@@ -143,6 +153,9 @@ export function nativeTransactionStartRefusal(
   start: NativeTransactionStart,
 ): Error | undefined {
   const engineKind = start.layer === "engine" ? start.kind : undefined;
+  if (!isNativeTransactionAdmitting(state) && startsNewCall(start)) {
+    return new TransactionCallRefusedError("closed");
+  }
   if (
     start.layer === "store" ||
     (engineKind !== undefined && engineKind !== "statement")
@@ -194,6 +207,23 @@ export function nativeTransactionStartRefusal(
     ) ?
       new TransactionCallRefusedError("siblings-in-flight")
     : undefined;
+}
+
+/** Rule 0 of {@link nativeTransactionStartRefusal}: whether `start` is a new call. */
+function startsNewCall(start: NativeTransactionStart): boolean {
+  switch (start.layer) {
+    case "binding": {
+      return false;
+    }
+    case "store": {
+      return start.kind === "adoption" || start.root === undefined;
+    }
+    case "engine": {
+      return (
+        start.kind === "adoption" || start.kind === "schema-write-adoption"
+      );
+    }
+  }
 }
 
 /** How many entries of `inFlight` are `at`. */
@@ -273,6 +303,7 @@ function engineStartRefusal(
  * settles (at once, when it throws synchronously).
  */
 async function inFlightAt<T>(
+  state: NativeTransactionState,
   inFlight: object[],
   at: object,
   run: () => Promise<T>,
@@ -282,16 +313,18 @@ async function inFlightAt<T>(
     return await run();
   } finally {
     inFlight.splice(inFlight.lastIndexOf(at), 1);
+    releaseNativeTransactionWork(state);
   }
 }
 
 /** {@link inFlightAt} at the exact handle object of `handle`. */
 function inFlightOn<T>(
+  state: NativeTransactionState,
   inFlight: object[],
   handle: NativeHandle,
   run: () => Promise<T>,
 ): Promise<T> {
-  return inFlightAt(inFlight, handle.handle, run);
+  return inFlightAt(state, inFlight, handle.handle, run);
 }
 
 /**
@@ -330,7 +363,7 @@ export function admitRootCall<T>(
   const state = resolveNativeTransactionStateOfHandle(handle);
   const refusal = engineStartRefusal(state, handle.handle, "call");
   if (refusal !== undefined) return Promise.reject(refusal);
-  return inFlightOn(state.engineCallsInFlight, handle, call);
+  return inFlightOn(state, state.engineCallsInFlight, handle, call);
 }
 
 /**
@@ -352,7 +385,7 @@ export function admitRootSchemaWriteAdoption<T>(
     "schema-write-adoption",
   );
   if (refusal !== undefined) return Promise.reject(refusal);
-  return inFlightOn(state.engineCallsInFlight, handle, adopt);
+  return inFlightOn(state, state.engineCallsInFlight, handle, adopt);
 }
 
 /**
@@ -391,7 +424,7 @@ export function admitRootRead<T>(
   const state = resolveNativeTransactionStateOfHandle(handle);
   const refusal = engineStartRefusal(state, handle.handle, "read");
   if (refusal !== undefined) return Promise.reject(refusal);
-  return inFlightOn(state.engineReadsInFlight, handle, read);
+  return inFlightOn(state, state.engineReadsInFlight, handle, read);
 }
 
 /**
@@ -434,7 +467,7 @@ export function admitBindingStatement<T>(
     at,
   });
   if (refusal !== undefined) return Promise.reject(refusal);
-  return inFlightAt(state.bindingStatementsInFlight, at, statement);
+  return inFlightAt(state, state.bindingStatementsInFlight, at, statement);
 }
 
 /**
@@ -451,11 +484,12 @@ export function admitBindingStatement<T>(
 export function holdBindingCall(backend: object, run: () => unknown): unknown {
   const at = resolveBoundTransactionHandle(backend);
   if (at === undefined) return run();
-  const inFlight =
-    resolveNativeTransactionState(backend).bindingStatementsInFlight;
+  const state = resolveNativeTransactionState(backend);
+  const inFlight = state.bindingStatementsInFlight;
   inFlight.push(at);
   const release = (): void => {
     inFlight.splice(inFlight.lastIndexOf(at), 1);
+    releaseNativeTransactionWork(state);
   };
   let returned: unknown;
   try {
@@ -493,7 +527,7 @@ export async function runRootSavepointUnit<T>(
   const state = resolveNativeTransactionStateOfHandle(handle);
   const refusal = engineStartRefusal(state, handle.handle, "unit");
   if (refusal !== undefined) throw refusal;
-  return inFlightOn(state.engineSavepointLevels, handle, open);
+  return inFlightOn(state, state.engineSavepointLevels, handle, open);
 }
 
 /**

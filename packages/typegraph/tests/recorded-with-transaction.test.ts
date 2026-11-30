@@ -197,16 +197,20 @@ describe("withRecordedTransaction (adopted-tx recorded capture)", () => {
     const store = createAdapterStore(graph, backend, { history: true });
 
     sqlite.exec("BEGIN");
-    // Smuggle the transaction context out of the callback. Capture flushed and
-    // sealed when the callback resolved, so a further write through this context
-    // — which would otherwise commit uncaptured and diverge history from live
-    // state — must fail loud rather than silently escape capture.
+    // Smuggle the transaction context out of the callback. Once the callback
+    // resolved the adoption admits no new call, and capture flushed and
+    // sealed, so a further write through this context — which would
+    // otherwise commit uncaptured and diverge history from live state — is
+    // refused at call admission, before any statement.
     const { result: escaped } = await store.withRecordedTransaction(db, (tx) =>
       Promise.resolve(tx),
     );
     await expect(
       escaped.nodes.Person.create({ name: "Escaped" }),
-    ).rejects.toThrow(/capture session is sealed/i);
+    ).rejects.toMatchObject({
+      code: "TRANSACTION_CALL_REFUSED",
+      details: { reason: "closed" },
+    });
     sqlite.exec("ROLLBACK");
 
     expect(await store.nodes.Person.find()).toEqual([]);
@@ -446,7 +450,10 @@ describe("withRecordedTransaction (adopted-tx recorded capture)", () => {
     // swallows the error and commits cannot leave an uncaptured row behind.
     await expect(
       escaped.nodes.Person.create({ name: "Escaped" }),
-    ).rejects.toThrow(/capture session is sealed/i);
+    ).rejects.toMatchObject({
+      code: "TRANSACTION_CALL_REFUSED",
+      details: { reason: "closed" },
+    });
     sqlite.exec("COMMIT");
 
     // The live write never happened — neither the row nor a recorded instant.
@@ -463,7 +470,12 @@ describe("withRecordedTransaction (adopted-tx recorded capture)", () => {
     );
     expect(() => {
       escaped.requestRecordedRevision();
-    }).toThrow(/sealed/i);
+    }).toThrow(
+      expect.objectContaining({
+        code: "TRANSACTION_CALL_REFUSED",
+        details: { reason: "closed" },
+      }),
+    );
     sqlite.exec("COMMIT");
 
     expect(await store.recordedNow()).toBeUndefined();

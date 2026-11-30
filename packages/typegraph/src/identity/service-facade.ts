@@ -13,6 +13,7 @@ import {
   enterOperation,
   type EntryScope,
   exitCall,
+  failCall,
   type OperationEntry,
   operationEntryBackend,
   type StatementBackend,
@@ -846,6 +847,9 @@ async function runIdentityRead<G extends GraphDef, T>(
       entry,
       ctx: source.callContext(operationEntryBackend(entry)),
     });
+  } catch (error) {
+    failCall(entry, error);
+    throw error;
   } finally {
     exitCall(entry);
   }
@@ -1476,6 +1480,9 @@ export function createIdentityFacade<G extends GraphDef>(
       );
       recordWrite?.(counter, count(result));
       return result;
+    } catch (error) {
+      failCall(entry, error);
+      throw error;
     } finally {
       exitCall(entry);
     }

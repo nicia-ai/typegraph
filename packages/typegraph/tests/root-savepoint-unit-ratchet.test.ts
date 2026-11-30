@@ -72,7 +72,6 @@ const SAVEPOINT_SITES: Readonly<Record<string, Site>> = {
     reason:
       "Durable Object storage's own transaction: never built over a caller's transaction handle",
   },
-  "drizzle/sqlite.ts#ctx.self().transaction": { count: 1, reason: MEMBER },
   "drizzle/execution/postgres-execution.ts#db.transaction": {
     count: 1,
     reason:
