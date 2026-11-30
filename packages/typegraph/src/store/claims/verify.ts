@@ -18,7 +18,7 @@
  * would actually contend for. A second spelling here would produce a report
  * about axes the fence does not use.
  *
- * `auditConstraintFences` is the reader: declarations in, violations out. It
+ * `auditClaimRelations` is the reader: declarations in, violations out. It
  * is the ONE implementation of every violation predicate, shared by
  * `verifyConstraintFences` (the graph-wide audit below) and by the
  * schema-tightening commit preflight (`src/schema/tightening-preflight.ts`),
@@ -44,7 +44,10 @@ import { subClassComponent } from "../../constraints";
 import { type GraphDef } from "../../core/define-graph";
 import { uniquenessScopeSpansSubclasses } from "../../core/unique-constraint-options";
 import { ConfigurationError } from "../../errors";
-import { createSqlSchema } from "../../query/compiler/schema";
+import {
+  createSqlSchema,
+  type SqlTableNames,
+} from "../../query/compiler/schema";
 import { getDialect } from "../../query/dialect";
 import { buildGraphEdgeKindFacts } from "../../registry/builders";
 import { expandEdgeEndpointAllowance } from "../../registry/edge-endpoint-allowance";
@@ -65,6 +68,7 @@ import {
 } from "../operations/composition-create";
 import {
   type ClaimOwner,
+  claimOwnerKey,
   type ClaimTarget,
   compareClaimTargets,
   DISJOINT_CONSTRAINT_NAME,
@@ -83,6 +87,28 @@ import {
   type EdgeCardinalityDirection,
   edgeCardinalitySpec,
 } from "./edge-claims";
+import {
+  planUniquenessClaimRepair,
+  type UnauditedUniqueConstraint,
+  type UniquenessClaimDeclaration,
+  type UniquenessClaimFinding,
+  type UniquenessClaimPlan,
+  type UniquenessClaimWriterEvidence,
+} from "./uniqueness-claim-audit";
+
+/**
+ * What the fence audit found, and what it judged: `violations` is every
+ * violation it found, `declaration` whether the declarations it judged the
+ * uniqueness claim families by are the persisted active schema's (on
+ * `mismatch` those families are not judged at all), and `unaudited` every
+ * unique constraint whose claim keys it did not judge. A clean `violations`
+ * list means a clean graph only for what was judged.
+ */
+export type ConstraintFenceReport = Readonly<{
+  violations: readonly ConstraintFenceViolation[];
+  declaration: UniquenessClaimDeclaration;
+  unaudited: readonly UnauditedUniqueConstraint[];
+}>;
 
 /**
  * One claim axis more than one live claimant holds, OR one edge kind whose
@@ -192,6 +218,7 @@ export type ConstraintFenceViolation =
       /** Live edges sitting outside all of them. */
       edges: readonly MisassignedEdgeEndpointRow[];
     }>
+  | UniquenessClaimFinding
   | EdgeAcyclicityViolation;
 
 /** What the audit needs to know: the graph, its registry, and where to read. */
@@ -210,6 +237,21 @@ export type VerifyConstraintFencesContext = Readonly<{
    * bundle declares instead of reaching a member it lacks.
    */
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>;
+  /**
+   * The physical table names the backend declares, which the uniqueness claim
+   * audit reads the claim relation by (see {@link planUniquenessClaimRepair}).
+   */
+  tableNames: SqlTableNames | undefined;
+  /**
+   * Whether `graph` is the declaration that governs the database. The
+   * uniqueness claim audit judges nothing on `mismatch`.
+   */
+  declaration: UniquenessClaimDeclaration;
+  /**
+   * The constraints the caller states this Store's declaration wrote. The
+   * audit reports findings whatever it says; only a repair's outcomes read it.
+   */
+  writerEvidence: UniquenessClaimWriterEvidence;
 }>;
 
 /**
@@ -547,6 +589,26 @@ type ClaimTargetedViolation = Extract<
   { target: ClaimTarget }
 >;
 
+/**
+ * The order claim-backed violations naming ONE target are reported in: the
+ * contention first, then the claim findings about that row. Two violations of
+ * different families can share a target only through the uniqueness claim
+ * audit, whose missing claim and value duplicate name the same owed row.
+ */
+const CLAIM_FAMILY_ORDER: readonly ClaimTargetedViolation["family"][] = [
+  "nodeUniqueness",
+  "nodeDisjointness",
+  "edgeCardinality",
+  "composition",
+  "nodeUniquenessClaimStale",
+  "nodeUniquenessClaimMissing",
+];
+
+/** The owner a claim finding names, so two findings on one row sort stably. */
+function claimViolationOwnerKey(violation: ClaimTargetedViolation): string {
+  return "owner" in violation ? claimOwnerKey(violation.owner) : "";
+}
+
 type UntargetedViolation = Exclude<
   ConstraintFenceViolation,
   ClaimTargetedViolation
@@ -586,13 +648,19 @@ function untargetedOrderKey(violation: UntargetedViolation): string {
  * `compositionExistence` by part kind, `compositionWindowOverlap` by part,
  * `edgeAcyclicity` by relation).
  */
-function compareConstraintFenceViolations(
+export function compareConstraintFenceViolations(
   left: ConstraintFenceViolation,
   right: ConstraintFenceViolation,
 ): number {
   if (hasClaimTarget(left)) {
     return hasClaimTarget(right) ?
-        compareClaimTargets(left.target, right.target)
+        compareClaimTargets(left.target, right.target) ||
+          CLAIM_FAMILY_ORDER.indexOf(left.family) -
+            CLAIM_FAMILY_ORDER.indexOf(right.family) ||
+          compareStrings(
+            claimViolationOwnerKey(left),
+            claimViolationOwnerKey(right),
+          )
       : -1;
   }
   if (hasClaimTarget(right)) return 1;
@@ -656,15 +724,21 @@ export type ConstraintFenceAuditPlan = Readonly<{
   registry: KindRegistry;
 }>;
 
-/** The narrow backend surface `auditConstraintFences` needs. */
+/** The narrow backend surface `auditClaimRelations` needs. */
 export type ConstraintFenceAuditBackend = Readonly<{
   readConstraintFenceViolations?: GraphBackend["readConstraintFenceViolations"];
 }>;
 
 /**
- * THE reader. Declarations in, violations out. One implementation of every
- * violation predicate, shared by `verifyConstraintFences` and by the
- * ontology-tightening commit preflight.
+ * THE claim-relation reader. Declarations in, violations out: what the
+ * backend's `readConstraintFenceViolations` port reads from the claim
+ * relations (contended uniqueness, disjointness and edge-cardinality claims)
+ * and from edge endpoint rows. One implementation of each of those violation
+ * predicates, shared by `verifyConstraintFences` and by the
+ * ontology-tightening commit preflight. It is narrower than
+ * `verifyConstraintFences` (the whole audit `store.auditConstraintFences()`
+ * runs): it does not re-derive a holder's uniqueness key from its stored row
+ * ({@link planUniquenessClaimRepair}), nor read acyclicity or composition.
  *
  * @throws ConfigurationError (`CONSTRAINT_FENCE_AUDIT_UNSUPPORTED`) when the
  *   backend cannot run the audit at all, and
@@ -673,7 +747,7 @@ export type ConstraintFenceAuditBackend = Readonly<{
  *   would be indistinguishable from a clean database, which is the one
  *   answer a diagnostic must never fabricate.
  */
-export async function auditConstraintFences(
+export async function auditClaimRelations(
   backend: ConstraintFenceAuditBackend,
   plan: ConstraintFenceAuditPlan,
 ): Promise<readonly ConstraintFenceViolation[]> {
@@ -738,8 +812,11 @@ export async function auditConstraintFences(
  * already carries more than one live claimant, every edge kind whose live
  * rows sit outside every declared endpoint pair, every acyclic relation
  * already carrying a cycle, every live required part with no live whole,
- * every composition row whose window starts or ends later than now, and every
- * part whose composition edges' valid-time windows overlap.
+ * every composition row whose window starts or ends later than now, every
+ * part whose composition edges' valid-time windows overlap, and every
+ * uniqueness claim that no longer fences its holder's value
+ * ({@link planUniquenessClaimRepair}, whose value duplicates join the
+ * `nodeUniqueness` family).
  *
  * The `edgeAcyclicity` family does NOT go through
  * `readConstraintFenceViolations` (the backend port every other family
@@ -752,8 +829,8 @@ export async function auditConstraintFences(
  */
 export async function verifyConstraintFences(
   context: VerifyConstraintFencesContext,
-): Promise<readonly ConstraintFenceViolation[]> {
-  const claimBacked = await auditConstraintFences(context.backend, {
+): Promise<ConstraintFenceReport> {
+  const audited = await auditClaimRelations(context.backend, {
     declarations: fenceDeclarations(
       context.graph,
       context.registry,
@@ -762,6 +839,8 @@ export async function verifyConstraintFences(
     uniquenessGroups: uniquenessAxisGroups(context.graph, context.registry),
     registry: context.registry,
   });
+  const uniquenessPlan = await planUniquenessClaimRepair(context);
+  const claimBacked = withUniquenessClaimAudit(audited, uniquenessPlan);
 
   const acyclicRelations = acyclicEdgeRelations(
     context.graph,
@@ -806,13 +885,60 @@ export async function verifyConstraintFences(
     context.registry.compositionEdgeKinds(),
   );
 
+  return {
+    violations: [
+      ...claimBacked,
+      ...acyclicity,
+      ...compositionExistence,
+      ...compositionFutureWindow,
+      ...compositionWindowOverlap,
+    ].toSorted(compareConstraintFenceViolations),
+    declaration: context.declaration,
+    unaudited: uniquenessPlan.unaudited,
+  };
+}
+
+/**
+ * Folds the uniqueness claim audit into the claim-relation audit's report:
+ * each value two live holders store becomes a `nodeUniqueness` violation (or
+ * joins the one the claim relation already shows for that row, owners
+ * merged), and every stale and missing claim is reported as its own finding.
+ */
+function withUniquenessClaimAudit(
+  audited: readonly ConstraintFenceViolation[],
+  plan: UniquenessClaimPlan,
+): readonly ConstraintFenceViolation[] {
+  const duplicateByTarget = new Map(
+    plan.duplicates.map((duplicate) => [
+      targetIdentity(duplicate.target),
+      duplicate,
+    ]),
+  );
+  const merged = audited.map((violation) => {
+    if (violation.family !== "nodeUniqueness") return violation;
+    const identity = targetIdentity(violation.target);
+    const duplicate = duplicateByTarget.get(identity);
+    if (duplicate === undefined) return violation;
+    duplicateByTarget.delete(identity);
+    const owners = [...violation.owners];
+    for (const owner of duplicate.owners) {
+      if (!owners.some((held) => isSameClaimOwner(held, owner)))
+        owners.push(owner);
+    }
+    return { ...violation, owners: sortedOwners(owners) };
+  });
   return [
-    ...claimBacked,
-    ...acyclicity,
-    ...compositionExistence,
-    ...compositionFutureWindow,
-    ...compositionWindowOverlap,
-  ].toSorted(compareConstraintFenceViolations);
+    ...merged,
+    ...[...duplicateByTarget.values()].map(
+      (duplicate): ConstraintFenceViolation => ({
+        family: "nodeUniqueness",
+        target: duplicate.target,
+        owners: duplicate.owners,
+      }),
+    ),
+    ...plan.findings.map((entry) => entry.finding),
+    ...plan.unowned,
+  ];
 }
 
 /**

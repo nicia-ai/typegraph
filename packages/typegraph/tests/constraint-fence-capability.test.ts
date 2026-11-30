@@ -238,6 +238,48 @@ describe("constrained writes on a backend that cannot fence them", () => {
       .all();
   }
 
+  it("refuses an applying uniqueness claim repair before it writes, and still plans one", async () => {
+    const store = createStore(graph, backend);
+    const account = await store.nodes.Account.create({
+      email: "a@example.com",
+    });
+    // The holder lost the claim a create derives. (A claim no rendering of
+    // the stored value explains in its place would block the write instead:
+    // it is evidence another declaration keyed the value.)
+    sqlite
+      .prepare(
+        "DELETE FROM typegraph_node_uniques WHERE node_id = ? AND constraint_name = 'own_email'",
+      )
+      .run(account.id);
+    const claims = () =>
+      sqlite
+        .prepare(
+          "SELECT key, node_id, deleted_at FROM typegraph_node_uniques WHERE constraint_name = 'own_email'",
+        )
+        .all();
+    const before = claims();
+
+    // The graph has no persisted schema, so the repair plans only on the
+    // statement that this Store's declaration wrote the constraint's data.
+    const statement = {
+      attestDeclarationWrote: [
+        { kind: "Account", constraintName: "own_email" },
+      ],
+    };
+    const plan = await store.repairUniquenessClaims(statement);
+    expect({
+      repaired: plan.repaired.map((finding) => finding.family),
+      blocked: plan.blocked.map((finding) => [finding.family, finding.reason]),
+    }).toEqual({
+      repaired: ["nodeUniquenessClaimMissing"],
+      blocked: [],
+    });
+    await expect(
+      store.repairUniquenessClaims({ dryRun: false, ...statement }),
+    ).rejects.toThrow(expectFenceRefusal("nodeUniquenessClaim"));
+    expect(claims()).toEqual(before);
+  });
+
   it("refuses an edge create whose cardinality it cannot enforce", async () => {
     const store = createStore(graph, backend);
     const alice = await store.nodes.Person.create({ name: "Alice" });

@@ -190,6 +190,7 @@ import {
   probeUniqueKey,
   refuseNodeCreateClaimError,
 } from "../claims/node-claims";
+import { releasedClaimNamesHolder } from "../claims/released-claim";
 import {
   resolvedNodeUniqueSidecarBatchIsReachable,
   resolvedNodeUpdatePreservesClaimKeys,
@@ -3499,35 +3500,6 @@ async function batchFindClaimCandidatesAcrossKinds(
 }
 
 /**
- * The constraint the claim's OWNER declares under the name being looked up,
- * provided its current scope still reads the axis the claim sits at — or
- * `undefined`, in which case the owner holds nothing under that name there.
- *
- * Related kinds may each declare a constraint of the same name over different
- * fields, collations or predicates, and a scope can change after a claim was
- * written. Whether the owner still holds a key is a question about the
- * owner's declaration, never the requesting kind's.
- */
-function ownerClaimConstraint<G extends GraphDef>(
-  ctx: NodeOperationContext<G>,
-  ownerKind: string,
-  constraintName: string,
-  axis: string,
-): UniqueConstraint | undefined {
-  if (!hasOwnKey(ctx.graph.nodes, ownerKind)) return undefined;
-  const constraint = getNodeRegistration(ctx.graph, ownerKind).unique?.find(
-    (candidate) => candidate.name === constraintName,
-  );
-  if (constraint === undefined) return undefined;
-  const coveredAxes = uniquenessProbeKinds(
-    ownerKind,
-    constraint.scope,
-    ctx.registry,
-  );
-  return coveredAxes.includes(axis) ? constraint : undefined;
-}
-
-/**
  * THE decision whether a claim candidate a constraint lookup found still
  * names the node it should act on — the row it returns — or is inert. Every
  * find and getOrCreate lookup reads it, through {@link resolveClaimedNode}.
@@ -3537,7 +3509,7 @@ function ownerClaimConstraint<G extends GraphDef>(
  * that changes the key releases the old key while its owner lives on, and a
  * tombstone can move off the key before its delete. So a released row names
  * its node only while that node — live or deleted — still holds this key
- * under its OWN declaration of the constraint ({@link ownerClaimConstraint}):
+ * under its OWN declaration of the constraint ({@link releasedClaimNamesHolder}):
  * a tombstone to revive, or a node a peer revived after the lookup read the
  * claim. Any other released row — owner gone, owner on another key, owner no
  * longer claiming here — is inert, which is what keeps a lookup from handing
@@ -3558,19 +3530,16 @@ function claimedNodeRow<G extends GraphDef>(
   if (candidate.claim.deleted_at === undefined || node === undefined) {
     return node;
   }
-  const ownerConstraint = ownerClaimConstraint(
-    ctx,
-    node.kind,
-    constraintName,
-    candidate.axis,
-  );
-  if (ownerConstraint === undefined) return undefined;
-  const heldKey = uniqueConstraintKey(
-    ownerConstraint,
-    getNodeRegistration(ctx.graph, node.kind).type.schema,
-    rowPropsToObject(node.props),
-  );
-  return heldKey === key ? node : undefined;
+  return (
+      releasedClaimNamesHolder(
+        ctx.graph,
+        ctx.registry,
+        { axis: candidate.axis, constraintName, key },
+        { kind: node.kind, props: rowPropsToObject(node.props) },
+      )
+    ) ?
+      node
+    : undefined;
 }
 
 /**

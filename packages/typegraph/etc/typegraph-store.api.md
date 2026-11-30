@@ -1068,6 +1068,13 @@ export type ConstrainedCardinality = Exclude<Cardinality, "many">;
 export type ConstrainedTargetCardinality = Exclude<TargetCardinality, "many">;
 
 // @public
+export type ConstraintFenceReport = Readonly<{
+    violations: readonly ConstraintFenceViolation[];
+    declaration: UniquenessClaimDeclaration;
+    unaudited: readonly UnauditedUniqueConstraint[];
+}>;
+
+// @public
 export type ConstraintFenceViolation = Readonly<{
     family: "nodeUniqueness" | "nodeDisjointness";
     target: ClaimTarget;
@@ -1118,7 +1125,7 @@ export type ConstraintFenceViolation = Readonly<{
     edgeKind: string;
     allowedPairs: readonly (readonly [string, string])[];
     edges: readonly MisassignedEdgeEndpointRow[];
-}> | EdgeAcyclicityViolation;
+}> | UniquenessClaimFinding | EdgeAcyclicityViolation;
 
 // @public
 type ConstraintFenceViolationRows = Readonly<{
@@ -6480,7 +6487,7 @@ type ResolvedSqlTableNames = Readonly<{
 }>;
 
 // @public
-export type ResolvedStoreCore<G extends GraphDef> = StoreCore<G> & AddedStoreReads<G> & Required<Pick<StoreCore<GraphDef>, "pruneRecordedInstants">> & Readonly<{
+export type ResolvedStoreCore<G extends GraphDef> = StoreCore<G> & AddedStoreReads<G> & Required<Pick<StoreCore<GraphDef>, "pruneRecordedInstants" | "repairUniquenessClaims" | "auditConstraintFences">> & Readonly<{
     rotateAllocationOwner: (expectedOwner: GraphAllocationOwner) => Promise<GraphAllocationOwner>;
 }>;
 
@@ -7118,6 +7125,8 @@ export type StoreCore<G extends GraphDef> = Readonly<{
     reembedVectorField: (kind: string, fieldPath: string, options?: ReembedVectorFieldOptions) => Promise<ReembedVectorFieldResult>;
     verifyContributions: () => Promise<readonly ContributionDiagnostic[]>;
     verifyConstraintFences: () => Promise<readonly ConstraintFenceViolation[]>;
+    auditConstraintFences?: () => Promise<ConstraintFenceReport>;
+    repairUniquenessClaims?: (options?: UniquenessClaimRepairOptions) => Promise<UniquenessClaimRepairResult>;
     repairContributions: () => Promise<ContributionRepairResult>;
     probeContributions: () => Promise<ContributionProbeResult>;
     rebuildContribution: (scope: ContributionRebuildScope, options?: RebuildContributionOptions) => Promise<ContributionRebuildResult>;
@@ -8163,6 +8172,12 @@ type TypeGraphRecordedReadSource = Readonly<{
 }> & RecordedReadSource;
 
 // @public
+export type UnauditedUniqueConstraint = Readonly<{
+    kind: string;
+    constraintName: string;
+}>;
+
+// @public
 export type UnboundLiveStoreOptions = LiveStoreOptions & Readonly<{
     recordedRead?: undefined;
 }>;
@@ -8388,6 +8403,12 @@ type UniqueConstraintPredicateBuilder<S extends z.ZodObject<z.ZodRawShape>> = Re
     [K in keyof z.infer<S>]-?: UniqueConstraintField;
 }>;
 
+// @public
+export type UniqueConstraintRef = Readonly<{
+    kind: string;
+    constraintName: string;
+}>;
+
 // @public (undocumented)
 export type UniqueIntrospection = Readonly<{
     name: string;
@@ -8397,7 +8418,88 @@ export type UniqueIntrospection = Readonly<{
 }>;
 
 // @public
+export type UniquenessClaimBlockedFinding = UniquenessClaimFinding & Readonly<{
+    reason: UniquenessClaimBlockReason;
+}>;
+
+// @public
+export type UniquenessClaimBlockReason = "duplicate" | "occupied" | "unproven" | "unstorable" | "declarationUnattested";
+
+// @public
+export type UniquenessClaimDeclaration = Readonly<{
+    status: "active";
+    schemaVersion: number;
+}> | Readonly<{
+    status: "unpersisted";
+}> | Readonly<{
+    status: "mismatch";
+    schemaVersion: number;
+}>;
+
+// @public
+export type UniquenessClaimFinding = UniquenessClaimStaleFinding | UniquenessClaimMissingFinding;
+
+// @public
+export type UniquenessClaimMissingFinding = Readonly<{
+    family: "nodeUniquenessClaimMissing";
+    target: ClaimTarget;
+    owner: ClaimOwner;
+    released: boolean;
+}>;
+
+// @public
+export type UniquenessClaimRepairOptions = Readonly<{
+    dryRun?: boolean;
+    attestDeclarationWrote?: readonly UniqueConstraintRef[];
+}>;
+
+// @public
+export type UniquenessClaimRepairResult = Readonly<{
+    dryRun: boolean;
+    declaration: UniquenessClaimDeclaration;
+    repaired: readonly UniquenessClaimFinding[];
+    duplicates: readonly UniquenessValueDuplicate[];
+    blocked: readonly UniquenessClaimBlockedFinding[];
+    unowned: readonly UniquenessClaimStaleFinding[];
+    unaudited: readonly UnauditedUniqueConstraint[];
+    releasedClaimsTakenOver: readonly UniquenessReleasedClaimTakeover[];
+    attestationRequired: readonly UniquenessWriterAttestation[];
+    attestedByOperator: readonly UniquenessWriterAttestation[];
+    assumedNoConcurrentWriters: true;
+}>;
+
+// @public
+export type UniquenessClaimStaleFinding = Readonly<{
+    family: "nodeUniquenessClaimStale";
+    target: ClaimTarget;
+    owner: ClaimOwner;
+    expectedKey: string | undefined;
+}>;
+
+// @public
+export type UniquenessReleasedClaimTakeover = Readonly<{
+    target: ClaimTarget;
+    owner: ClaimOwner;
+    by: ClaimOwner;
+}>;
+
+// @public
 type UniquenessScope = "kind" | "kindWithSubClasses";
+
+// @public
+export type UniquenessValueDuplicate = Readonly<{
+    family: "nodeUniqueness";
+    target: ClaimTarget;
+    owners: readonly ClaimOwner[];
+}>;
+
+// @public
+export type UniquenessWriterAttestation = UniqueConstraintRef & Readonly<{
+    reason: UniquenessWriterAttestationReason;
+}>;
+
+// @public
+export type UniquenessWriterAttestationReason = "claimDerivedFromDeclaration";
 
 // @public
 type UniqueRow = Readonly<{

@@ -238,6 +238,28 @@ export function uniqueConstraintKey(
 }
 
 /**
+ * The key a release before the canonical claim-key rendering derived for a
+ * constraint from a row AS STORED: each field's value exactly as the row holds
+ * it, with no walk through the field's schema, or `undefined` when the
+ * constraint's `where` predicate excludes the row. A date then keys as its
+ * unquoted ISO text, where a create keys the quoted text.
+ *
+ * No write takes this key today. The uniqueness claim audit reads it as
+ * evidence: a claim a holder took under it encodes the value the holder
+ * stores, so it fences that value under an older form rather than some other
+ * value the holder once held. Owned here, beside {@link uniqueConstraintKey},
+ * so the two renderings are the key owner's alone.
+ */
+export function storedRowLegacyConstraintKey(
+  constraint: UniqueConstraint,
+  props: Record<string, unknown>,
+): string | undefined {
+  return checkWherePredicate(constraint, props) ?
+      computeUniqueKey(props, constraint.fields, constraint.collation)
+    : undefined;
+}
+
+/**
  * Whether a write moves a node's claim under a uniqueness constraint: the
  * key it holds under `before` and the key it would hold under `after` differ,
  * an absent key (the `where` predicate excludes the props) included.

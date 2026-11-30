@@ -160,7 +160,7 @@ import {
 /**
  * One entry in a `nodeUniquenessComponent` probe: a `(constraint name,
  * merged component)` pair the proposal creates — the exact fold
- * `auditConstraintFences` (`src/store/claims/verify.ts`) uses to place a
+ * `auditClaimRelations` (`src/store/claims/verify.ts`) uses to place a
  * `uniques` row on an axis, minus the precomputed axis itself (the audit
  * derives that from `coveredKinds` through `uniquenessAxisGroupFor`).
  */

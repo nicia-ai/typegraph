@@ -153,7 +153,28 @@ export { defineSubgraphProject, indexSubgraph } from "./subgraph";
 
 // Store
 export type { ClaimOwner, ClaimTarget } from "./claims/axis";
-export type { ConstraintFenceViolation } from "./claims/verify";
+export type {
+  UnauditedUniqueConstraint,
+  UniqueConstraintRef,
+  UniquenessClaimBlockReason,
+  UniquenessClaimDeclaration,
+  UniquenessClaimFinding,
+  UniquenessClaimMissingFinding,
+  UniquenessClaimStaleFinding,
+  UniquenessReleasedClaimTakeover,
+  UniquenessValueDuplicate,
+  UniquenessWriterAttestation,
+  UniquenessWriterAttestationReason,
+} from "./claims/uniqueness-claim-audit";
+export type {
+  UniquenessClaimBlockedFinding,
+  UniquenessClaimRepairOptions,
+  UniquenessClaimRepairResult,
+} from "./claims/uniqueness-claim-repair";
+export type {
+  ConstraintFenceReport,
+  ConstraintFenceViolation,
+} from "./claims/verify";
 export type { HistoryStoreBackend } from "./history-store-backend";
 export type {
   MaterializeIndexesEntry,

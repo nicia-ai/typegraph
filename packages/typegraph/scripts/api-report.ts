@@ -1293,9 +1293,28 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // `KeptUniqueClaim`. `./backend` exports both; every entrypoint that renders
   // `GraphBackend` without exporting them gains exactly those two names (+2
   // apiece), and removing them reproduces each previous fingerprint.
+  // Uniqueness claim repair: `ConstraintFenceViolation` gains the
+  // `UniquenessClaimFinding` members (`UniquenessClaimStaleFinding`,
+  // `UniquenessClaimMissingFinding`), and `Store` gains
+  // `repairUniquenessClaims` (`UniquenessClaimRepairOptions`,
+  // `UniquenessClaimRepairResult`, `UniquenessValueDuplicate`,
+  // `UnauditedUniqueConstraint`), and the repair result names how it judged
+  // the declarations and why it left a finding (`UniquenessClaimDeclaration`,
+  // `UniquenessClaimBlockedFinding`, `UniquenessClaimBlockReason`). `./store`
+  // exports all ten; every other entrypoint that renders `Store` gains
+  // exactly those ten names (+10 apiece), and `./errors`, which renders
+  // `ConstraintFenceViolation` but not `Store`, gains the three finding names
+  // (+3). `Store` then gains `auditConstraintFences` (`ConstraintFenceReport`)
+  // and the repair result names the released claims a take replaces
+  // (`UniquenessReleasedClaimTakeover`): +2 more on every entrypoint that
+  // renders `Store` without exporting them. The repair's operator
+  // statement then adds `UniqueConstraintRef` (the option's element),
+  // `UniquenessWriterAttestation` and `UniquenessWriterAttestationReason`
+  // (the result's `attestationRequired` / `attestedByOperator`): +3 more on
+  // every entrypoint that renders `Store` without exporting them.
   ".": {
-    count: 1093,
-    sha256: "16893d3b27648d4ce64565f98d3b49c04a1ecf627a773ddb35a680482dfac92a",
+    count: 1108,
+    sha256: "14b8d5f3328a5534c0c0897d9f4f0a5af1a288534e60aebe83e437c94a1d1a1c",
   },
   // `CommonOperationStrategy.buildOwnerClaimKeys` takes
   // `OwnerClaimKeysParams` (the owner release's read for a constraint whose
@@ -1354,8 +1373,8 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // `./postgres/pglite` and `./sqlite/local` 972→975, `./profiler`
   // 968→971, `./provenance` 981→984).
   "./adapters/drizzle/postgres/working-copy": {
-    count: 1010,
-    sha256: "c6223d57e45b694007a48803757b23e4bd88f445ee0c23d7e03fe57f318ecd60",
+    count: 1025,
+    sha256: "724672812ec12887cfb8ea418d39ff2a4492a99365fe11bda1ef708c32c309e0",
   },
   "./adapters/drizzle/postgres/pglite": {
     count: 286,
@@ -1382,8 +1401,8 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
     sha256: "362c035581a11c7e4fe2da2e1b0d2e64b72c44fe5a9ac8a02bbc8ca33fa07c24",
   },
   "./errors": {
-    count: 63,
-    sha256: "85c010868ed349332ec19860b60db571e04acb67c1fac730a1e1e10aa1576ddd",
+    count: 66,
+    sha256: "3da309e023a58691061f5990c3159c5c9bc7f2d035ff3ca2f6195046d867699e",
   },
   // ExtensionIndexWhere makes NullCheckOp reachable through this entrypoint.
   "./graph-extension": {
@@ -1407,36 +1426,36 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // Exact apply receipts expose TransactionReceipt as a named export here:
   // measured forgotten-export debt drops from 874 to 873, with no new symbols.
   "./graph-merge": {
-    count: 993,
-    sha256: "d77ca169e0e281a6de944a63763a7b9d25d20be3a86d4596869b87d28dc83179",
+    count: 1008,
+    sha256: "705ce84c28c64796b09e5d78da554895652b2bb77b54b61214cf3efd9acc5afb",
   },
   "./identity": {
-    count: 962,
-    sha256: "bf2bf4f65d4fe611f37744ee1de16339235cb179ac6cd38d834a7270cea02156",
+    count: 977,
+    sha256: "3c5bfea30aef0dba1cc9f7f9dc23fa7f615c3b6c397e4662a12b8fe5eaf3f16e",
   },
   "./indexes": {
     count: 31,
     sha256: "ade8e22b2fbc66f14bbc5eb4a01414c226200488b56a3096e425668a1a7fb356",
   },
   "./interchange": {
-    count: 989,
-    sha256: "fc123e8418b876b49f67902ccc12e8f48d68c94782426ae2457ee8670b8f4079",
+    count: 1004,
+    sha256: "d4f99e8ff43c4700f68091192235eb4fcf61f3e2d5ddcf51f8eb1a888ec7b990",
   },
   "./maintenance": {
-    count: 997,
-    sha256: "1fdd23a583b9776359a438a108c05f8046efb2b98a3b36eb0dc292789073811e",
+    count: 1012,
+    sha256: "9314804fe11cbbf52e28587cac28eb4d16cc50ae045974851154b5912c78e26f",
   },
   "./postgres/pglite": {
-    count: 995,
-    sha256: "2da90df9377a7203eb08b45f13013c4dd61d3d9a110fbc3e7684edcee20a447b",
+    count: 1010,
+    sha256: "5bfeb27c5c1481644461eb1cbdbe32786fc675c76d0c8ef1639be411a741e88f",
   },
   "./profiler": {
-    count: 989,
-    sha256: "fc123e8418b876b49f67902ccc12e8f48d68c94782426ae2457ee8670b8f4079",
+    count: 1004,
+    sha256: "d4f99e8ff43c4700f68091192235eb4fcf61f3e2d5ddcf51f8eb1a888ec7b990",
   },
   "./provenance": {
-    count: 997,
-    sha256: "99422b581b8487d670f3162b7916780fa9a93ef50ac3f4ebe34f81cfe43ebd2c",
+    count: 1012,
+    sha256: "c98cef638391ce7d1210984cbc755be86d47994522dd36538c07ccc78126c29e",
   },
   // Declared-alias fragments (#863): `QueryFragment`'s call signature and
   // brand, and `composeFragments`' signature, are typed by private helpers in
@@ -1464,12 +1483,12 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // signature does. +1, only on `./schema` — the sole entrypoint that
   // names `ensureSchema`.
   "./schema": {
-    count: 994,
-    sha256: "a74be1c3fbdd424f8f1b005f44a0a281cad74b7d55631f2a1f956a9c7fa76441",
+    count: 1009,
+    sha256: "7e2a94dfe779f3829c732a29211c4b3e43fe7a71c1137b99a7285d9bcb9f3458",
   },
   "./sqlite/local": {
-    count: 995,
-    sha256: "2da90df9377a7203eb08b45f13013c4dd61d3d9a110fbc3e7684edcee20a447b",
+    count: 1010,
+    sha256: "5bfeb27c5c1481644461eb1cbdbe32786fc675c76d0c8ef1639be411a741e88f",
   },
   "./store": {
     count: 719,
