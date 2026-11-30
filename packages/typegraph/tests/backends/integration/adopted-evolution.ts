@@ -20,7 +20,6 @@ import { resolveGraphVectorSlots } from "../../../src/core";
 import {
   type MigrationErrorDetails,
   SchemaContentConflictError,
-  TransactionClosedError,
   UnsupportedBackendCapabilityError,
 } from "../../../src/errors-entry";
 import {
@@ -332,6 +331,15 @@ async function restoreSchemaDocument(
     `),
   );
 }
+
+/**
+ * A call through a context kept past its callback: refused at call
+ * admission once the callback settled, before any statement.
+ */
+const CALL_CLOSED = {
+  code: "TRANSACTION_CALL_REFUSED",
+  details: { reason: "closed" },
+} as const;
 
 export function registerAdoptedEvolutionIntegrationTests(
   context: IntegrationTestContext,
@@ -910,13 +918,13 @@ export function registerAdoptedEvolutionIntegrationTests(
         // The caller's SQL transaction is still open; the callback scope is sealed.
         await expect(
           Promise.resolve().then(() => requireDefined(escapedRead)()),
-        ).rejects.toThrow(TransactionClosedError);
+        ).rejects.toMatchObject(CALL_CLOSED);
         await expect(
           Promise.resolve().then(() => requireDefined(escapedPrepared)()),
-        ).rejects.toThrow(TransactionClosedError);
+        ).rejects.toMatchObject(CALL_CLOSED);
         await expect(
           Promise.resolve().then(() => requireDefined(escapedBatch)()),
-        ).rejects.toThrow(TransactionClosedError);
+        ).rejects.toMatchObject(CALL_CLOSED);
       });
 
       const caughtUp = await store.refreshSchema({ minVersion: 2 });
@@ -932,7 +940,7 @@ export function registerAdoptedEvolutionIntegrationTests(
       ).rejects.toThrow("callback failed");
       await expect(
         Promise.resolve().then(() => requireDefined(escapedRead)()),
-      ).rejects.toThrow(TransactionClosedError);
+      ).rejects.toMatchObject(CALL_CLOSED);
     });
 
     it("rechecks required-empty tightening against current rows", async () => {
