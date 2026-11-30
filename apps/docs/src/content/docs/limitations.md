@@ -881,14 +881,24 @@ last.
 1. Stop every writer of the graph.
 2. Through a Store from `createStoreWithSchema()`, run
    `store.auditConstraintFences()`.
-3. Examine `violations`, and `unaudited`: every constraint listed there was
-   not judged at all, so an empty `violations` says nothing about it.
+3. Confirm first that its `declaration.status` is `active` (or
+   `unpersisted`, on a graph with no persisted schema). On `mismatch` the
+   audit judged nothing: `violations`, `unaudited` and every list of the
+   dry run below are empty and would read as clean. Use a Store from
+   `createStoreWithSchema()`, or call `refreshSchema()`, and start again.
+   Then examine `violations`, and `unaudited`: every constraint listed
+   there was not judged at all, so an empty `violations` says nothing
+   about it.
 4. Run a dry repair, `store.repairUniquenessClaims()`, and examine its
-   `duplicates`, `blocked` (each with its `reason`), `unowned` and
-   `attestationRequired`.
+   `duplicates`, `blocked` (each with its `reason`), `unowned`,
+   `attestationRequired` and `releasedClaimsTakenOver`. Each entry of the
+   last is a soft-deleted node's released claim the apply replaces with a
+   live holder's claim, after which `getOrCreateByConstraint()` no longer
+   resurrects that node.
 5. Resolve or accept each entry: hard-delete one holder of each duplicate,
-   decide each blocked and unowned claim, check each unaudited constraint by
-   hand (the manual re-keying is described
+   decide each blocked and unowned claim, accept or prevent each released
+   claim taken over, check each unaudited constraint by hand (the manual
+   re-keying is described
    [above](#uniqueness-claims-keyed-in-another-form)),
    and for each constraint in `attestationRequired` either establish that
    this Store's declaration wrote its data and pass it in
@@ -1034,8 +1044,11 @@ listed in `blocked` with a `reason`:
 - `declarationUnattested`: the finding is otherwise repairable, but nothing
   persisted establishes that this Store's declaration of the constraint is
   the one that wrote its data, and the call did not state that it is (see
-  [below](#a-field-the-persisted-schema-does-not-describe)). The constraint
-  is listed in `attestationRequired` with its reason.
+  [below](#a-field-the-persisted-schema-does-not-describe)). That is so for
+  every constraint of a kind whose persisted schema does not describe its
+  fields, which any one field JSON Schema cannot express causes, whatever
+  type the constraint's own fields have. The constraint is listed in
+  `attestationRequired` with its reason.
 
 Some claims are reported and not repaired:
 
@@ -1112,11 +1125,16 @@ Some claims are reported and not repaired:
 <a id="a-field-the-persisted-schema-does-not-describe"></a>
 
 - **A constraint the persisted schema does not tie to one declaration is
-  repaired only on the operator's statement.** A kind with any field JSON
-  Schema cannot express (a `z.date()`, a `z.bigint()`, a `z.custom()`, a
-  `.transform()`) persists as one placeholder, so its schema hash records
-  no field's type (`reason: "persistedSchemaUndescribed"`), and a graph with
-  no persisted schema records none at all (`reason: "noPersistedSchema"`).
+  repaired only on the operator's statement.** The statement is required
+  per kind, not per field: it is triggered when the kind's persisted schema
+  does not describe its fields, which any one undescribable field on the
+  kind causes. A kind with any field JSON Schema cannot express (a
+  `z.date()`, a `z.bigint()`, a `z.custom()`, a `.transform()`) persists as
+  one placeholder, so its schema hash records none of its fields' types
+  (`reason: "persistedSchemaUndescribed"`), and every constraint of the
+  kind the audit judges needs the statement, including one over a
+  `z.string()` field beside an optional `z.date()`. A graph with no
+  persisted schema records no field at all (`reason: "noPersistedSchema"`).
   Two Stores can then share one active schema over one graph while one
   declares a unique field `z.string()` and the other `z.date()`. Where a
   live claim contradicts this Store's declaration (a date's quoted key under
@@ -1142,7 +1160,27 @@ Some claims are reported and not repaired:
   one naming a constraint that needs none (the persisted schema describes
   its kind, the audit does not judge it, or the Store is not bound to the
   persisted schema) with `UNIQUENESS_CLAIM_REPAIR_ATTESTATION_UNNEEDED`,
-  both before anything is read or written.
+  and a value that is not an array of `{ kind, constraintName }` string
+  pairs with `UNIQUENESS_CLAIM_REPAIR_ATTESTATION_MALFORMED`, each before
+  anything is read or written.
+<a id="a-check-the-persisted-schema-does-not-record"></a>
+
+- **A check the persisted schema does not record is a known gap that this
+  repair does not guarantee against.** It needs two declarations of one
+  kind. Where the kind's persisted schema does describe its fields, the
+  hash records each field's type and not its checks, so a declaration
+  without a rewriting check and one with it share one schema hash
+  (`z.string()` and `z.string().overwrite(…)`, or `z.number().nullable()`
+  and the same number with a `.check()` that rewrites its value). A Store
+  of the declaration without the check is bound `active`, its audit judges
+  the constraint, and its repair asks for no statement, although the data
+  was written under the check. Verified on the number case: where the
+  writer's `.check()` turns a `where` gate of `0` into `Infinity`, its
+  create owes no claim and JSON stores `null`; the Store without the check
+  reads the gate as `null`, repairs the claim the writer did not owe, and
+  the writer's next create of that value is refused with `UniquenessError`.
+  Run the repair only from the declaration that wrote the data: there the
+  rewriting check leaves the constraint unaudited, and nothing is written.
 - **Nothing is judged through a Store not bound to the persisted schema.**
   The repair plans from the persisted active schema's declarations. A raw
   `createStore()` over a graph with a persisted schema, a Store a later
