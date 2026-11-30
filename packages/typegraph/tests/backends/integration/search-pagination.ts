@@ -3057,7 +3057,23 @@ export function registerSearchPaginationIntegrationTests(
         correct: Object.fromEntries(
           Object.keys(outcomes).map((key) => [key, "exact or refused"]),
         ),
-        defects: [],
+        defects: [
+          {
+            label:
+              "known defect fix-search-pagination-fix7-libsql-unsafe-integer (libSQL's driver throws a RangeError reading a selected integer past Number.MAX_SAFE_INTEGER)",
+            on: { driver: ["libsql"] },
+            // A batched page reads its keys out of a JSON envelope, which
+            // the driver never decodes as an integer.
+            today: Object.fromEntries(
+              Object.keys(outcomes).map((key) => [
+                key,
+                key.startsWith("batchOnce") ? "exact or refused" : (
+                  "Error: RangeError: Received integer which cannot be safely represented as a JavaScript number"
+                ),
+              ]),
+            ),
+          },
+        ],
       });
     });
 
