@@ -1,5 +1,6 @@
 /**
- * Stored date text, revived to the `Date` a kind's schema accepts.
+ * Stored date text and the `Date` a kind's schema accepts: the one owner of
+ * both directions.
  *
  * The store persists props as JSON, so a `z.date()` property's `Date` is
  * written as its `toISOString()` text and read back as that text. A path that
@@ -16,8 +17,12 @@
  *    props object through `.optional()`, `.nullable()`, `.default()`,
  *    `.prefault()`, `.catch()`, `.readonly()` and `.nonoptional()` wrappers,
  *    the shape of a nested `z.object()`, or the element of a `z.array()`,
- *    with no `.overwrite()` check on the way (one rewrites its value on every
- *    parse, so it would rewrite the revived, untouched value);
+ *    with no `.overwrite()` check on the schema under those wrappers (one
+ *    rewrites its value on every parse, so it would rewrite the revived,
+ *    untouched value). An `.overwrite()` on a wrapper is not consulted: the
+ *    revived value is parsed through it, so a rewriting one changes an
+ *    untouched date on every update. That re-parse of values the caller did
+ *    not touch is the deferred update-validation design, not this one;
  *  - the stored value is portable timestamp text ({@link isPortableTimestamp}):
  *    exactly the text the store writes for a `Date` it accepts (canonical UTC
  *    ISO in the years 0001 to 9999), so the revived `Date` serializes back to
@@ -36,6 +41,18 @@
  * decide where a stored value compares as a date: `z.string().pipe(z.coerce.date())`
  * is a date there, but its input is a string that a revived `Date` would fail.
  *
+ * The same decision serves every document that carries props in their stored
+ * form: an interchange document `exportGraph` wrote, which `importGraph`
+ * revives before parsing it through the kind's schema, and a graph merge's
+ * planned writes, which carry the props the branch read.
+ *
+ * The opposite direction — a validated `Date` to the stored text — is the
+ * stored rendering (`storedRendering` in `utils/stored-rendering`), which
+ * every write applies once to its validated props.
+ * {@link encodeStoredDatesFor} applies it for a write that hands the backend
+ * JSON rather than props (the set-update patch and the `compareAndSet`
+ * expectation), and refuses a `Date` whose text would not read back as one.
+ *
  * Reads are unchanged: they return the stored text.
  */
 import { type z } from "zod";
@@ -47,6 +64,10 @@ import {
 } from "../core/schema-wrappers";
 import { isPortableTimestamp } from "../utils/date";
 import { isPlainObject } from "../utils/object";
+import {
+  type PropsDateValue,
+  renderStoredValue,
+} from "../utils/stored-rendering";
 
 type SchemaDef = Readonly<{ element?: z.ZodType }>;
 
@@ -112,4 +133,68 @@ export function reviveStoredDateProps(
   props: Record<string, unknown>,
 ): Record<string, unknown> {
   return reviveStoredDates(schema, props) as Record<string, unknown>;
+}
+
+/** A value encoded for storage, or the first `Date` it would not read back. */
+export type StoredDateEncoding =
+  | Readonly<{ kind: "encoded"; value: unknown }>
+  | Readonly<{ kind: "unstorable"; unstorable: PropsDateValue }>
+  | Readonly<{ kind: "not-revivable"; path: string }>;
+
+/** The value at `segments` below `root`, read from own data only. */
+function valueAt(
+  root: unknown,
+  segments: readonly (string | number)[],
+): unknown {
+  let current = root;
+  for (const segment of segments) {
+    if (
+      typeof current !== "object" ||
+      current === null ||
+      !Object.hasOwn(current, segment)
+    ) {
+      return undefined;
+    }
+    current = (current as Record<string | number, unknown>)[segment];
+  }
+  return current;
+}
+
+/**
+ * `value`, as a kind's schema output it, encoded for a write that hands the
+ * backend JSON: its stored rendering (`renderStoredValue`, read once, the
+ * encoding every write stores). Refused when a `Date` in it cannot be stored
+ * (`unstorable`, the rendering's own decision), or does not sit where
+ * {@link reviveStoredDates} reads the stored text back as that `Date`
+ * (`not-revivable`, with the path of the first such `Date`). Anywhere else (a
+ * union, a record, `z.any()`, an `.overwrite()`) the stored text would be
+ * read back as a string, so the row would hold a value the schema
+ * distinguishes from the `Date` that was written. Both decisions are taken
+ * from the one rendering, at the positions it rendered a `Date` at, so the
+ * caller's value is never read again (a getter could answer differently).
+ */
+export function encodeStoredDatesFor(
+  schema: z.ZodType,
+  value: unknown,
+  path: string,
+): StoredDateEncoding {
+  const rendering = renderStoredValue(value);
+  if (rendering.unstorableDate !== undefined) {
+    return { kind: "unstorable", unstorable: rendering.unstorableDate };
+  }
+  if (rendering.datePositions.length === 0) {
+    return { kind: "encoded", value: rendering.value };
+  }
+  const revived = reviveStoredDates(schema, rendering.value);
+  const unrevived = rendering.datePositions.find(
+    (position) => !(valueAt(revived, position.segments) instanceof Date),
+  );
+  if (unrevived === undefined) {
+    return { kind: "encoded", value: rendering.value };
+  }
+  const prefixed =
+    path === "" ? unrevived.path
+    : unrevived.path.startsWith("[") ? `${path}${unrevived.path}`
+    : `${path}.${unrevived.path}`;
+  return { kind: "not-revivable", path: prefixed };
 }
