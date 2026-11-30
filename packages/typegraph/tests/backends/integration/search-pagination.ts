@@ -884,18 +884,19 @@ export function registerSearchPaginationIntegrationTests(
           embedding: embeddingAt(0.05 * index),
         });
       }
-      // The category filter leaves 5 of 17 rows. An engine whose filtered
-      // approximate search does not guarantee a full page
-      // (`filteredApproximateSearch.guaranteesFullPage`) may return fewer
-      // than k; pagination reads whatever execute() selects, never more.
+      // The category filter leaves r2 (d), r3 (c) and r4 (b) of 17 rows, and
+      // k = 2 keeps the two nearest, r2 and r3, read in descending category.
+      // An engine whose filtered approximate search does not guarantee a
+      // full page (`filteredApproximateSearch.guaranteesFullPage`) may
+      // return fewer than k; pagination reads whatever execute() selects,
+      // never more. Each page after the first resumes a cursor under the
+      // filter, and the cursor must position the completed match, never
+      // narrow the candidates the filtered search ranks: a page whose search
+      // ranked only the categories at or below its cursor's would read r4.
       const query = () =>
-        searchArticles(store, {
-          kind: "vector",
-          k: 4,
-          approximate: true,
-          category: "c",
-        })
-          .orderBy("a", "category", "asc")
+        searchArticles(store, { kind: "vector", k: 2, approximate: true })
+          .whereNode("a", (a) => a.category.in(["b", "c", "d"]))
+          .orderBy("a", "category", "desc")
           .select((row) => ({ id: row.a.id }));
       const repeatability =
         store.backend.capabilities.vector?.repeatableApproximateSearch;
@@ -906,16 +907,24 @@ export function registerSearchPaginationIntegrationTests(
         return;
       }
       const executed = await executedIds(query());
-      expect(executed.length).toBeLessThanOrEqual(4);
+      expect(executed.length).toBeLessThanOrEqual(2);
       const guaranteesFullPage =
         store.backend.capabilities.vector?.filteredApproximateSearch
           .guaranteesFullPage === true;
-      // A full-page engine returns the one row the filter leaves.
-      expect(executed).toEqual(guaranteesFullPage ? ["r3"] : executed);
+      expect(executed).toEqual(guaranteesFullPage ? ["r2", "r3"] : executed);
+      // One row a page, so the walk resumes a filtered cursor.
+      expect(executed.length).toBeGreaterThan(1);
       expect({
         forward: await walk(store, query, "paginate", "forward", 1),
         backward: await walk(store, query, "paginate", "backward", 1),
-      }).toEqual({ forward: executed, backward: executed });
+        batched: await walk(store, query, "batchOnce", "forward", 1),
+        stream: await walk(store, query, "stream", "forward", 1),
+      }).toEqual({
+        forward: executed,
+        backward: executed,
+        batched: executed,
+        stream: executed,
+      });
 
       const wide = () =>
         searchArticles(store, { kind: "vector", k: 4, approximate: true })
