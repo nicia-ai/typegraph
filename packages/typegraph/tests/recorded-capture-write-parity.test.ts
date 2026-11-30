@@ -10,7 +10,7 @@ import {
   type SavepointDecision,
   SavepointRecoveryFailure,
 } from "../src/backend/session-savepoint";
-import { CompilerInvariantError } from "../src/errors";
+import { CompilerInvariantError, TransactionDoomedError } from "../src/errors";
 import { createSqlSchema } from "../src/query/compiler/schema";
 import {
   enterOperation,
@@ -197,7 +197,9 @@ describe("recorded-capture write-surface parity", () => {
     expect(statementExecution.supported).toBe(true);
     if (!statementExecution.supported) return;
 
-    await backend.transaction(async (target) => {
+    // The failed release dooms the transaction, which the backend opened, so
+    // it rolls back and rejects even though the callback returns normally.
+    const outcome = backend.transaction(async (target) => {
       const executeStatement = target.executeStatement;
       if (executeStatement === undefined) {
         throw new Error("Expected statement execution on the test target");
@@ -246,6 +248,7 @@ describe("recorded-capture write-surface parity", () => {
       ).rejects.toBeInstanceOf(SavepointRecoveryFailure);
       expect(await scope.flush()).toEqual(new Map());
     });
+    await expect(outcome).rejects.toBeInstanceOf(TransactionDoomedError);
   });
 
   it("refuses a session whose recorded slot holds a value recorded capture did not bind, instead of reading it as unbound", () => {
