@@ -44,6 +44,7 @@ export { registerDatePropertyMergeIntegrationTests } from "./date-property-merge
 export { registerDatePropertyReadIntegrationTests } from "./date-property-reads";
 export { registerDatePropertyWriteIntegrationTests } from "./date-property-writes";
 export { registerDateReadPositionIntegrationTests } from "./date-read-positions";
+export { registerDateReadWriteRoundTripIntegrationTests } from "./date-read-write-round-trips";
 export { registerDateSerializerIntegrationTests } from "./date-serializers-never-run";
 export { registerDateSessionZoneIntegrationTests } from "./date-session-zone";
 export { registerDurableEdgeMatchIdentityIntegrationTests } from "./durable-edge-match-identity";
