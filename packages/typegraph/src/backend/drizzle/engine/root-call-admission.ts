@@ -54,11 +54,20 @@ import {
   admitRootCall,
   admitRootRead,
   checkRootSchemaWriteAdoption,
+  holdBindingCall,
 } from "../../../store/root-savepoint-units";
-import type { ExactBackendOverlay } from "../../derive-backend";
+import { createDataKeyedBag } from "../../../utils/object";
+import {
+  deriveTransactionSessionBackend,
+  type ExactBackendOverlay,
+} from "../../derive-backend";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../../member-classes";
 import type { NativeHandle } from "../../native-transaction-handle";
-import type { AdapterBackend, GraphCommandPort } from "../../types";
+import type {
+  AdapterBackend,
+  GraphCommandPort,
+  TransactionBackend,
+} from "../../types";
 
 /** What an engine built over a caller's transaction admits its calls on. */
 export type RootCallAdmission = Readonly<{
@@ -206,4 +215,63 @@ export function buildRootCallAdmissionOverlay<TTx>(
   // signature (a probe bag and the command port keep their shape), so the
   // overlay names only members `backend` has.
   return Object.fromEntries(entries);
+}
+
+/**
+ * The function members of a transaction backend's nested operation ports,
+ * each of which issues statements as a member of the backend does.
+ */
+const BINDING_MEMBER_PORTS: ReadonlySet<PropertyKey> = new Set([
+  "commands",
+  "catalog",
+  "lineage",
+  "recordedTime",
+]);
+
+/** `port`, a nested operation port of `backend`, with its members held. */
+function holdBindingPort(backend: object, port: object): object {
+  const members = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
+  for (const key of Reflect.ownKeys(port)) {
+    const value: unknown = Reflect.get(port, key, port);
+    members[key] =
+      typeof value === "function" ?
+        (...args: readonly unknown[]) =>
+          holdBindingCall(backend, () => Reflect.apply(value, port, args))
+      : value;
+  }
+  return members;
+}
+
+/**
+ * `backend`, the transaction backend a backend's `adoptTransaction` returned
+ * over a caller's transaction handle, derived so each of its members, and
+ * each member of its nested operation ports, is held as running at that
+ * handle from its call until it settles (`holdBindingCall`, `root-savepoint-units.ts`): a batch
+ * insert between two of its chunks is still running, so a schema-write
+ * adoption that would open its probe savepoint there is refused rather than
+ * refusing the batch's next chunk after the first applied. Every bundled
+ * adapter's `adoptTransaction` returns its backend through here. The
+ * derivation keeps the session's own execution evidence (its atomic batch
+ * included); the adapter carries the session's atomic-program registrations
+ * onto it (`carryAtomicMutationSessionRegistration`), as it does for every
+ * derivation it hands out.
+ */
+export function holdBindingMembers<Backend extends TransactionBackend>(
+  backend: Backend,
+): Backend {
+  const overlay = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
+  for (const key of Reflect.ownKeys(backend)) {
+    const value: unknown = Reflect.get(backend, key, backend);
+    if (typeof value === "function") {
+      overlay[key] = (...args: readonly unknown[]) =>
+        holdBindingCall(backend, () => Reflect.apply(value, backend, args));
+    } else if (
+      BINDING_MEMBER_PORTS.has(key) &&
+      typeof value === "object" &&
+      value !== null
+    ) {
+      overlay[key] = holdBindingPort(backend, value);
+    }
+  }
+  return deriveTransactionSessionBackend(backend, overlay as Backend);
 }

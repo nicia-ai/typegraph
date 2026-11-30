@@ -6780,9 +6780,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // The adoption is `preflight`'s own work: it is refused beside any
         // other call running on the handle, not beside this one.
         const releaseOwnAdoption = markOwnSchemaWriteAdoption(preflight);
-        const adopted = await adopt(externalTx, this.graphId, {
-          waitBudgetMs,
-        }).finally(releaseOwnAdoption);
+        const adoption = (() => {
+          try {
+            return adopt(externalTx, this.graphId, { waitBudgetMs });
+          } catch (error) {
+            // An adapter that throws synchronously never returns the promise
+            // that would release the mark.
+            releaseOwnAdoption();
+            throw error;
+          }
+        })();
+        const adopted = await adoption.finally(releaseOwnAdoption);
         // The Store joins the caller's transaction as a schema writer here: the
         // session for this adoption, and the one operation the baseline check,
         // the preflight, provisioning and the commit run under. The recorded

@@ -77,7 +77,6 @@ import {
 import { refuseDoomedCommit } from "../../store/native-transaction-state";
 import {
   admitBindingStatement,
-  holdBindingMembers,
   rootStatementRefusal,
   runRootSavepointUnit,
 } from "../../store/root-savepoint-units";
@@ -243,6 +242,7 @@ import {
   type EngineOperationsContext,
   resolveSchemaProvisioning,
 } from "./engine/profile";
+import { holdBindingMembers } from "./engine/root-call-admission";
 import {
   buildMaterializationInsertValues,
   buildMaterializationOnConflictSet,

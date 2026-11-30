@@ -3373,6 +3373,55 @@ export function registerTransactionSessionHazardTests(
         });
       });
 
+      // withEvolvedTransaction marks its preflight call as the schema-write
+      // adoption's own before it calls the adapter; an adapter that throws
+      // synchronously must not leave that mark behind, or a later adoption
+      // on the transaction would discount an unrelated running call.
+      it.runIf(context.driver !== "libsql")(
+        "releases withEvolvedTransaction's own-adoption mark when the adapter's schema-write adoption throws synchronously",
+        async () => {
+          const graph = buildGraph();
+          const root = context.getBackend();
+          const throwing = deriveBackend(root, {
+            adoptSchemaWriteTransaction: () => {
+              throw new Error("the adapter throws synchronously");
+            },
+          } as never);
+          const extension = defineGraphExtension({
+            nodes: { HzTag: { properties: { label: { type: "string" } } } },
+          });
+          const [plain] = await createAdapterStoreWithSchema(graph, root);
+          const [adopter] = await createAdapterStoreWithSchema(graph, throwing);
+          const plan = await adopter.planEvolution(extension);
+          if (plan.status !== "change")
+            throw new Error("Expected change plan.");
+          class CallerRollback extends Error {}
+          let observed: Record<string, unknown> = {};
+          await root
+            .transactionWithNative(async (_target, native) => {
+              const evolved = await refusalOf(
+                adopter.withEvolvedTransaction(native, plan, () =>
+                  Promise.resolve("evolved"),
+                ),
+              );
+              observed = {
+                evolved,
+                marks: operationSession(
+                  enterTransactionOperation(plain.withTransaction(native)),
+                ).native.schemaWriteAdoptingCalls.length,
+              };
+              throw new CallerRollback();
+            })
+            .catch((error: unknown) => {
+              if (!(error instanceof CallerRollback)) throw error;
+            });
+          expect(observed).toEqual({
+            evolved: "Error: the adapter throws synchronously",
+            marks: 0,
+          });
+        },
+      );
+
       // The reviewer's shape: another binding takes a unit the first moment
       // no call is counted on the native transaction, while the evolution
       // runs up to its callback. Its admission is one call held from before

@@ -105,7 +105,6 @@ import {
 import {
   admitBindingStatement,
   admitRootSchemaWriteAdoption,
-  holdBindingMembers,
   rootStatementRefusal,
   runRootSavepointUnit,
 } from "../../store/root-savepoint-units";
@@ -293,6 +292,7 @@ import {
   type EngineOperationsContext,
   resolveSchemaProvisioning,
 } from "./engine/profile";
+import { holdBindingMembers } from "./engine/root-call-admission";
 import { runMarkedPostgresTransaction } from "./execution/postgres-commit-outcome";
 import {
   type AnyPgDatabase,
@@ -2895,8 +2895,10 @@ function buildPostgresEngineProfileInternal(
           // dialect-derivation fallback or the lazy schema-fence lease.
           // Each member holds its admission from its first statement to its
           // last (`holdBindingMembers`).
-          return holdBindingMembers(
-            bindTransactionBackend(externalTx, false).backend,
+          const adopted = bindTransactionBackend(externalTx, false).backend;
+          return carryAtomicMutationSessionRegistration(
+            adopted,
+            holdBindingMembers(adopted),
           );
         },
 

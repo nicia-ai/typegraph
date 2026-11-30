@@ -45,14 +45,11 @@
  * refused: one issued while a unit is open runs inside its savepoint.
  */
 import { backendDerivationChain } from "../backend/derive-backend";
-// eslint-disable-next-line no-restricted-syntax -- decorates an adopted transaction backend's members with their in-flight hold; capabilities and session evidence are preserved
-import { deriveBackend } from "../backend/derive-backend";
 import {
   type NativeHandle,
   resolveBoundTransactionHandle,
 } from "../backend/native-transaction-handle";
 import { TransactionCallRefusedError } from "../errors";
-import { createDataKeyedBag } from "../utils/object";
 import {
   settleAll,
   type SettleBranch,
@@ -441,17 +438,6 @@ export function admitBindingStatement<T>(
 }
 
 /**
- * The function members of a transaction backend's nested operation ports,
- * each of which issues statements as a member of the backend does.
- */
-const BINDING_MEMBER_PORTS: ReadonlySet<PropertyKey> = new Set([
-  "commands",
-  "catalog",
-  "lineage",
-  "recordedTime",
-]);
-
-/**
  * Holds `run`, one member of the transaction backend `backend`, as running
  * at the caller's handle `backend` is bound over from its call until what it
  * returns settles (at once, when it returns no promise or throws): a member
@@ -459,8 +445,10 @@ const BINDING_MEMBER_PORTS: ReadonlySet<PropertyKey> = new Set([
  * last, so a start refused beside a running statement
  * ({@link nativeTransactionStartRefusal}) is refused between two of them too.
  * Each statement is still admitted on its own ({@link admitBindingStatement}).
+ * Applied to every member of an adopted transaction backend by
+ * `holdBindingMembers` (`root-call-admission.ts`).
  */
-function holdBindingMember(backend: object, run: () => unknown): unknown {
+export function holdBindingCall(backend: object, run: () => unknown): unknown {
   const at = resolveBoundTransactionHandle(backend);
   if (at === undefined) return run();
   const inFlight =
@@ -481,50 +469,6 @@ function holdBindingMember(backend: object, run: () => unknown): unknown {
     return returned;
   }
   return returned.finally(release);
-}
-
-/** `port`, a nested operation port of `backend`, with its members held. */
-function holdBindingPort(backend: object, port: object): object {
-  const members = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
-  for (const key of Reflect.ownKeys(port)) {
-    const value: unknown = Reflect.get(port, key, port);
-    members[key] =
-      typeof value === "function" ?
-        (...args: readonly unknown[]) =>
-          holdBindingMember(backend, () => Reflect.apply(value, port, args))
-      : value;
-  }
-  return members;
-}
-
-/**
- * `backend`, the transaction backend a backend's `adoptTransaction` returned
- * over a caller's transaction handle, derived so each of its members, and
- * each member of its nested operation ports, is held as running at that
- * handle from its call until it settles ({@link holdBindingMember}): a batch
- * insert between two of its chunks is still running, so a schema-write
- * adoption that would open its probe savepoint there is refused rather than
- * refusing the batch's next chunk after the first applied. Every bundled
- * adapter's `adoptTransaction` returns its backend through here.
- */
-export function holdBindingMembers<Backend extends object>(
-  backend: Backend,
-): Backend {
-  const overlay = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
-  for (const key of Reflect.ownKeys(backend)) {
-    const value: unknown = Reflect.get(backend, key, backend);
-    if (typeof value === "function") {
-      overlay[key] = (...args: readonly unknown[]) =>
-        holdBindingMember(backend, () => Reflect.apply(value, backend, args));
-    } else if (
-      BINDING_MEMBER_PORTS.has(key) &&
-      typeof value === "object" &&
-      value !== null
-    ) {
-      overlay[key] = holdBindingPort(backend, value);
-    }
-  }
-  return deriveBackend(backend, overlay as Backend);
 }
 
 /**
