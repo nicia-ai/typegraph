@@ -133,6 +133,11 @@ the same uniqueness claim as before: a `Date` read back is keyed as the create
 keyed it, and a position that still reads as text is keyed as that text was.
 The `Date` a read returns is a plain `Date`, a new object on every read, and a
 write reads its instant without calling any of its methods.
+One shape does not round-trip: a `z.string().pipe(z.coerce.date())` property
+reads as a `Date`, which its string input refuses, so pass `toISOString()` of
+it back to `update()` or `upsertById()`. And for a selected field of an alias
+over kinds that disagree on whether it is a date, `first()` currently returns
+a `Date` for the dated kind while `execute()` returns the stored text.
 `update()` still parses the whole stored row again, so the caveats below are
 unchanged in this release.
 
