@@ -18,8 +18,10 @@ import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
+  asEdgeId,
   asNodeId,
   createAdapterStoreWithSchema,
+  defineEdge,
   defineGraph,
   defineNode,
 } from "../../../src";
@@ -50,7 +52,11 @@ import {
   createRecordedTransactionScope,
   runRecordedTransactionSavepoint,
 } from "../../../src/store/recorded-capture";
-import { storeBackend, storeRuntime } from "../../../src/store/runtime-port";
+import {
+  storeBackend,
+  storeRuntime,
+  transactionAcquireReadFences,
+} from "../../../src/store/runtime-port";
 import { requireDefined } from "../../../src/utils/presence";
 import { expectObservation } from "../../helpers/known-defect";
 import {
@@ -67,6 +73,15 @@ const doomGraph = defineGraph({
   id: "doomed_transaction",
   nodes: { DoomNote: { type: DoomNote } },
   edges: {},
+});
+
+const DoomLink = defineEdge("DoomLink", { schema: z.object({}) });
+
+/** {@link doomGraph} with an edge kind, for the edge collection's reads. */
+const doomLinkGraph = defineGraph({
+  id: doomGraph.id,
+  nodes: { DoomNote: { type: DoomNote } },
+  edges: { DoomLink: { type: DoomLink, from: [DoomNote], to: [DoomNote] } },
 });
 
 function doomNote(id: string) {
@@ -982,6 +997,170 @@ export function registerDoomedTransactionIntegrationTests(
           outcome: DOOMED_BY_RECOVERY,
           live: [],
           recorded: 0,
+        });
+      });
+    });
+
+    // A collection read member enters no operation of its own: each is
+    // admitted where it hands the context's held backend its first statement.
+    it("refuses every read member of a node and an edge collection on a doomed transaction, before any statement", async () => {
+      await withFixture(context, async ({ connection, root, observe }) => {
+        const faulted = refusingSavepointRollback(root);
+        const [store] = await createAdapterStoreWithSchema(
+          doomLinkGraph,
+          faulted.backend,
+        );
+        await store.nodes.DoomNote.bulkCreate([
+          { props: { body: "s1" }, id: "s1" },
+          { props: { body: "s2" }, id: "s2" },
+          { props: { body: "a1" }, id: "a1" },
+          { props: { body: "a2" }, id: "a2" },
+        ]);
+        const a1 = { kind: "DoomNote", id: "a1" } as const;
+        const a2 = { kind: "DoomNote", id: "a2" } as const;
+        await store.edges.DoomLink.create(a1, a2, {}, { id: "l1" });
+        let refusals: Readonly<Record<string, unknown>> | undefined;
+        const outcome = await store
+          .transaction(async (tx) => {
+            faulted.arm();
+            const failure = await tx.nodes.DoomNote.bulkHardDelete([
+              asNodeId("s1"),
+              asNodeId("s2"),
+            ]).then(
+              () => "deleted",
+              (error: unknown) => rejectionName(error),
+            );
+            connection.reset();
+            const nodes = tx.nodes.DoomNote;
+            const edges = tx.edges.DoomLink;
+            refusals = {
+              failure,
+              nodeGetById: await doomOutcomeOf(() =>
+                nodes.getById(asNodeId("a1")),
+              ),
+              nodeGetByIds: await doomOutcomeOf(() =>
+                nodes.getByIds([asNodeId("a1")]),
+              ),
+              nodeFind: await doomOutcomeOf(() => nodes.find()),
+              nodeCount: await doomOutcomeOf(() => nodes.count()),
+              // Reads the existing row before it enters its write.
+              nodeUpsertById: await doomOutcomeOf(() =>
+                nodes.upsertById("a1", { body: "after" }),
+              ),
+              edgeGetById: await doomOutcomeOf(() =>
+                edges.getById(asEdgeId("l1")),
+              ),
+              edgeGetByIds: await doomOutcomeOf(() =>
+                edges.getByIds([asEdgeId("l1")]),
+              ),
+              edgeFind: await doomOutcomeOf(() => edges.find()),
+              edgeCount: await doomOutcomeOf(() => edges.count()),
+              edgeFindFrom: await doomOutcomeOf(() => edges.findFrom(a1)),
+              edgeFindTo: await doomOutcomeOf(() => edges.findTo(a2)),
+              edgeBulkFindFrom: await doomOutcomeOf(() =>
+                edges.bulkFindFrom([a1]),
+              ),
+              edgeBulkFindTo: await doomOutcomeOf(() => edges.bulkFindTo([a2])),
+              edgeFindByEndpoints: await doomOutcomeOf(() =>
+                edges.findByEndpoints(a1, a2),
+              ),
+              statements: connection.statements().length,
+            };
+            return "returned normally";
+          })
+          .then(
+            () => "committed",
+            (error: unknown) => doomRejectionOf(error),
+          );
+        expect({ refusals, outcome, ...(await observe()) }).toEqual({
+          refusals: {
+            failure: "SavepointRecoveryFailure",
+            nodeGetById: DOOMED_BY_RECOVERY,
+            nodeGetByIds: DOOMED_BY_RECOVERY,
+            nodeFind: DOOMED_BY_RECOVERY,
+            nodeCount: DOOMED_BY_RECOVERY,
+            nodeUpsertById: DOOMED_BY_RECOVERY,
+            edgeGetById: DOOMED_BY_RECOVERY,
+            edgeGetByIds: DOOMED_BY_RECOVERY,
+            edgeFind: DOOMED_BY_RECOVERY,
+            edgeCount: DOOMED_BY_RECOVERY,
+            edgeFindFrom: DOOMED_BY_RECOVERY,
+            edgeFindTo: DOOMED_BY_RECOVERY,
+            edgeBulkFindFrom: DOOMED_BY_RECOVERY,
+            edgeBulkFindTo: DOOMED_BY_RECOVERY,
+            edgeFindByEndpoints: DOOMED_BY_RECOVERY,
+            statements: 0,
+          },
+          outcome: DOOMED_BY_RECOVERY,
+          live: ["a1", "a2", "s1", "s2"],
+          recorded: 0,
+        });
+      });
+    });
+
+    // The read-only branch of a read's fences runs on the context's own
+    // operation rather than entering one, so it is admitted itself.
+    it("refuses a read-only transaction's read fences once a unit's failed rollback dooms it, before any statement", async () => {
+      await withFixture(context, async ({ connection, root }) => {
+        const faulted = refusingSavepointRollback(root);
+        const [store] = await createAdapterStoreWithSchema(
+          doomGraph,
+          faulted.backend,
+        );
+        const statements = statementExecutionVerdict(root);
+        if (!statements.supported) {
+          throw new Error(
+            "Every integration lane provides statement execution.",
+          );
+        }
+        let unit: string | undefined;
+        let fences: string | undefined;
+        let fenceStatements: number | undefined;
+        const outcome = await store
+          .transaction(
+            async (tx) => {
+              const operation = enterTransactionOperation(tx);
+              faulted.armRollback();
+              unit = await runRecordedTransactionSavepoint(
+                operation,
+                operation.backend,
+                statements,
+                "test_read_only_unit",
+                () =>
+                  Promise.resolve({
+                    action: "rollback",
+                    value: undefined,
+                    cause: new Error("refused"),
+                  }),
+              ).then(
+                () => "rolled back",
+                (error: unknown) => rejectionName(error),
+              );
+              connection.reset();
+              fences = await doomOutcomeOf(() =>
+                transactionAcquireReadFences(tx),
+              );
+              fenceStatements = connection.statements().length;
+              return "returned normally";
+            },
+            { accessMode: "read_only" },
+          )
+          .then(
+            () => "committed",
+            (error: unknown) => doomRejectionOf(error),
+          );
+        expect({
+          unit,
+          refusedRollbacks: faulted.refused().length,
+          fences,
+          fenceStatements,
+          outcome,
+        }).toEqual({
+          unit: "SavepointRecoveryFailure",
+          refusedRollbacks: 1,
+          fences: DOOMED_BY_RECOVERY,
+          fenceStatements: 0,
+          outcome: DOOMED_BY_RECOVERY,
         });
       });
     });

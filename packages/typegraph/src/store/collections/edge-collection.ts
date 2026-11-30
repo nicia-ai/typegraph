@@ -31,6 +31,7 @@ import { requireDefined } from "../../utils/presence";
 import { encodeTupleKey } from "../../utils/tuple-key";
 import { getEdgeRowsByIds, groupEndpointIdsByKind } from "../edge-fetch";
 import {
+  admitEntryScopeCall,
   enterOperation,
   enterTargetOperation,
   type EntryScope,
@@ -444,7 +445,7 @@ export function createEdgeCollection<
   const {
     graphId,
     kind,
-    backend,
+    backend: heldBackend,
     writes,
     batchPointRead,
     defaultTemporalMode,
@@ -461,6 +462,18 @@ export function createEdgeCollection<
     executeHardDeleteBatch: executeEdgeHardDeleteBatch,
     temporalRowMatcher,
   } = config;
+
+  /**
+   * What a read member hands its statements: the held backend, once the call
+   * is admitted into `writes`. A read member enters no operation of its own,
+   * so this is where it enters: refused before any statement once the native
+   * transaction is doomed (`admitEntryScopeCall`). A write member enters its
+   * operation instead (`enterOperation`).
+   */
+  function readBackend(): StatementBackend {
+    admitEntryScopeCall(writes);
+    return heldBackend;
+  }
 
   const mapRows = (rows: readonly EdgeRow[]): Edge<E>[] =>
     rows.map((row) => narrowEdge<E>(rowToEdge(row)));
@@ -530,7 +543,7 @@ export function createEdgeCollection<
 
     const method = side === "from" ? "bulkFindFrom" : "bulkFindTo";
     const endpointReadBinding = endpointSetReadMembers(
-      backend,
+      readBackend(),
       config.endpointSetRead,
     );
     const endpointRead = endpointReadBinding.findEdgesByEndpointSet;
@@ -541,7 +554,7 @@ export function createEdgeCollection<
           `findEdgesByEndpointSet.`,
         {
           code: "ENDPOINT_SET_READ_UNSUPPORTED",
-          backend: backend.dialect,
+          backend: heldBackend.dialect,
           capability: "findEdgesByEndpointSet",
           kind,
           operation: method,
@@ -570,7 +583,7 @@ export function createEdgeCollection<
     // functions; otherwise the rows arrive uncapped and the JS slice below
     // (which every path applies) keeps the same leading edges.
     const limitPerEndpoint =
-      limitPerInput !== undefined && backend.capabilities.windowFunctions ?
+      limitPerInput !== undefined && heldBackend.capabilities.windowFunctions ?
         { limitPerEndpoint: limitPerInput }
       : {};
 
@@ -654,7 +667,7 @@ export function createEdgeCollection<
       id: string,
       options?: QueryOptions,
     ): Promise<Edge<E> | undefined> {
-      const row = await backend.getEdge(graphId, id);
+      const row = await readBackend().getEdge(graphId, id);
       if (!row) return undefined;
       if (row.kind !== kind) return undefined; // Edge is a different type
       if (!temporalRowMatcher(options)(row)) return undefined;
@@ -668,7 +681,7 @@ export function createEdgeCollection<
       if (ids.length === 0) return [];
 
       const rowsById = await getEdgeRowsByIds(
-        backend,
+        readBackend(),
         batchPointRead,
         graphId,
         ids,
@@ -697,11 +710,11 @@ export function createEdgeCollection<
     },
 
     async findFrom(from: NodeRef, options?: QueryOptions): Promise<Edge<E>[]> {
-      return findEdgesFrom(from, backend, options);
+      return findEdgesFrom(from, readBackend(), options);
     },
 
     async findTo(to: NodeRef, options?: QueryOptions): Promise<Edge<E>[]> {
-      return findEdgesTo(to, backend, options);
+      return findEdgesTo(to, readBackend(), options);
     },
 
     async bulkFindFrom(
@@ -812,7 +825,7 @@ export function createEdgeCollection<
       if (filter?.limit !== undefined) params.limit = filter.limit;
       if (filter?.offset !== undefined) params.offset = filter.offset;
 
-      const rows = await backend.findEdgesByKind(params);
+      const rows = await readBackend().findEdgesByKind(params);
       return mapRows(rows);
     },
 
@@ -840,7 +853,7 @@ export function createEdgeCollection<
       if (filter?.to?.kind !== undefined) params.toKind = filter.to.kind;
       if (filter?.to?.id !== undefined) params.toId = filter.to.id;
 
-      return backend.countEdgesByKind(params);
+      return readBackend().countEdgesByKind(params);
     },
 
     async bulkCreate(
@@ -882,7 +895,7 @@ export function createEdgeCollection<
           id: item.id,
         });
         if (item.clearValidTo === true) {
-          assertClearValidToSupported(backend, "edge");
+          assertClearValidToSupported(heldBackend, "edge");
         }
       }
 
@@ -1175,7 +1188,7 @@ export function createEdgeCollection<
       // is to say not at all, matching the atomicity it already cannot offer.
       const { results, mutations } = await runResolvedMutationSetConverging(
         "edge",
-        backend,
+        heldBackend,
         () =>
           runOwnedMutationSetTransaction(enterOperation(writes), (frame) =>
             upsertAll(frame),
@@ -1226,7 +1239,7 @@ export function createEdgeCollection<
         from.id,
         to.kind,
         to.id,
-        backend,
+        readBackend(),
         buildFindByEndpointsOptions(options, temporal),
       );
       return result === undefined ? undefined : narrowEdge<E>(result);

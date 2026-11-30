@@ -38,6 +38,7 @@ import { nowIso } from "../../utils/date";
 import { requireDefined } from "../../utils/presence";
 import { getNodeRowsByIds } from "../node-fetch";
 import {
+  admitEntryScopeCall,
   enterOperation,
   type EntryScope,
   type OperationEntry,
@@ -473,7 +474,7 @@ export function createNodeCollection<
   const {
     graphId,
     kind,
-    backend,
+    backend: heldBackend,
     writes,
     batchPointRead,
     defaultTemporalMode,
@@ -503,6 +504,18 @@ export function createNodeCollection<
     executeBulkFindByIndex,
   } = config;
 
+  /**
+   * What a read member hands its statements: the held backend, once the call
+   * is admitted into `writes`. A read member enters no operation of its own,
+   * so this is where it enters: refused before any statement once the native
+   * transaction is doomed (`admitEntryScopeCall`). A write member enters its
+   * operation instead (`enterOperation`).
+   */
+  function readBackend(): StatementBackend {
+    admitEntryScopeCall(writes);
+    return heldBackend;
+  }
+
   return {
     async create(
       props: z.input<N["schema"]>,
@@ -526,7 +539,7 @@ export function createNodeCollection<
       id: NodeId<N>,
       options?: QueryOptions,
     ): Promise<Node<N> | undefined> {
-      const row = await backend.getNode(graphId, kind, id);
+      const row = await readBackend().getNode(graphId, kind, id);
       if (!row) return undefined;
       if (!temporalRowMatcher(options)(row)) return undefined;
       return narrowNode<N>(rowToNode(row));
@@ -539,7 +552,7 @@ export function createNodeCollection<
       if (ids.length === 0) return [];
 
       const rowsById = await getNodeRowsByIds(
-        backend,
+        readBackend(),
         batchPointRead,
         graphId,
         kind,
@@ -623,7 +636,7 @@ export function createNodeCollection<
       const candidateQuery = params.candidates;
       if (candidateQuery !== undefined) {
         const selection = candidateQuery.toNodeCandidateSelection();
-        const expectedTarget = backendDerivationRoot(backend);
+        const expectedTarget = backendDerivationRoot(heldBackend);
         if (selection.graphId !== graphId) {
           throw new ConfigurationError(
             "updateWhere() candidates must belong to the same graph as the collection.",
@@ -866,7 +879,7 @@ export function createNodeCollection<
       if (filter?.limit !== undefined) params.limit = filter.limit;
       if (filter?.offset !== undefined) params.offset = filter.offset;
 
-      const rows = await backend.findNodesByKind(params);
+      const rows = await readBackend().findNodesByKind(params);
       return rows.map((row) => narrowNode<N>(rowToNode(row)));
     },
 
@@ -879,7 +892,7 @@ export function createNodeCollection<
         kind,
         ...resolveTemporalReadParams(temporal, defaultTemporalMode),
       };
-      return backend.countNodesByKind(params);
+      return readBackend().countNodesByKind(params);
     },
 
     async upsertById(
@@ -901,9 +914,9 @@ export function createNodeCollection<
         id,
       });
       if (options?.clearValidTo === true) {
-        assertClearValidToSupported(backend, "node");
+        assertClearValidToSupported(heldBackend, "node");
       }
-      const existing = await backend.getNode(graphId, kind, id);
+      const existing = await readBackend().getNode(graphId, kind, id);
 
       // Coalesce a value-identical replay: skip the write entirely (no
       // updateNode, no recorded capture, no revision advance, no hooks) and
@@ -1042,7 +1055,7 @@ export function createNodeCollection<
       }
       const results = await runResolvedMutationSetConverging(
         "node",
-        backend,
+        heldBackend,
         () =>
           runOwnedMutationSetTransaction(entry, async (frame) => {
             const rows = await getNodeRowsByIds(
@@ -1111,7 +1124,7 @@ export function createNodeCollection<
           id: item.id,
         });
         if (item.clearValidTo === true) {
-          assertClearValidToSupported(backend, "node");
+          assertClearValidToSupported(heldBackend, "node");
         }
       }
 
@@ -1375,7 +1388,7 @@ export function createNodeCollection<
 
       const { results, mutations } = await runResolvedMutationSetConverging(
         "node",
-        backend,
+        heldBackend,
         () =>
           runOwnedMutationSetTransaction(enterOperation(writes), (frame) =>
             upsertAll(frame),
@@ -1429,7 +1442,7 @@ export function createNodeCollection<
         kind,
         constraintName,
         props,
-        backend,
+        readBackend(),
       );
       return result === undefined ? undefined : narrowNode<N>(result);
     },
@@ -1450,7 +1463,7 @@ export function createNodeCollection<
         kind,
         constraintName,
         mappedItems,
-        backend,
+        readBackend(),
       );
       return results.map((result) =>
         result === undefined ? undefined : narrowNode<N>(result),
@@ -1474,7 +1487,7 @@ export function createNodeCollection<
         kind,
         indexName,
         mappedItems,
-        backend,
+        readBackend(),
         options,
       );
       return results.map((bucket) => narrowNodes<N>(bucket));

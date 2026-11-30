@@ -334,10 +334,7 @@ import {
   type RefreshSchemaOptions,
   withAdoptedTransactionScope,
 } from "./evolution";
-import {
-  guardDoomedTransactionExecution,
-  scopeBackendExecution,
-} from "./execution-lifetime";
+import { scopeBackendExecution } from "./execution-lifetime";
 import { assertFixedSchemaWorkingCopyAllows } from "./fixed-schema-working-copy";
 import { repopulateFulltextInTransaction } from "./fulltext-rebuild";
 import { getSearchableFields } from "./fulltext-sync";
@@ -375,6 +372,7 @@ import {
 } from "./neighbors";
 import { readNodeByReference } from "./node-reference-read";
 import {
+  admitEntryScopeCall,
   decorateOperation,
   enterOperation,
   enterTargetOperation,
@@ -5751,12 +5749,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // read fences, the immediate hook runners) hold for the life of the
     // transaction.
     const contextOperation = enterOperation(session);
-    // Those parts are refused once the native transaction is doomed, before
-    // they issue any statement, as a call that enters an operation is.
-    const txBackend = guardDoomedTransactionExecution(
-      contextOperation.backend,
-      session,
-    );
+    // Held, not guarded: every call this context offers is admitted where it
+    // enters (an operation it enters, a collection read's admission, the
+    // explicit checks below), so a doomed native transaction is refused
+    // there, before any statement, without a wrapper every statement of the
+    // transaction would pass through.
+    const txBackend = contextOperation.backend;
     const runHooks = bufferedHooks ?? this.#immediateHookRunner(txBackend);
     const runBulkHooks =
       bufferedBulkHooks ?? this.#immediateBulkHookRunner(txBackend);
@@ -5846,6 +5844,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           },
           acquireReadFences: async () => {
             if (readOnly) {
+              // Runs on the context's own operation, so it is admitted here.
+              admitEntryScopeCall(session);
               await lockRecordedGraphWrite(
                 txBackend,
                 this.graphId,
@@ -5928,7 +5928,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         anchor: EngineRevision,
         scopes: readonly ReadSetScope<G>[],
       ) => {
-        assertNativeTransactionLive(session.native);
+        admitEntryScopeCall(session);
         return assertReadSetUnchangedSince(
           this.#readSetFenceContext(readOnly),
           contextOperation,
@@ -5948,7 +5948,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ...(this.#captureEnabled || this.#engineNativeHistory ?
         {
           requestRecordedRevision: (): void => {
-            assertNativeTransactionLive(session.native);
+            admitEntryScopeCall(session);
             if (readOnly) {
               refuseReadOnlyTransactionWrite(
                 "tx.requestRecordedRevision()",

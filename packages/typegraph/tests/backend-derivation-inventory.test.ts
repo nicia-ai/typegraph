@@ -84,9 +84,9 @@ type InventoryEntry = Readonly<{
 const INVENTORY: readonly InventoryEntry[] = [
   {
     file: "store/execution-lifetime.ts",
-    line: "return deriveBackend(sourceBackend, guardedMembers as T);",
+    line: "const backend = deriveBackend(sourceBackend, guardedMembers as T);",
     reason:
-      "The one member guard: an evolved callback refuses every execution member once sealed, and a transaction context refuses every member once its native transaction is doomed, both preserving the transaction/resource provenance.",
+      "The evolved callback guards every execution member while preserving its transaction/resource provenance, and its session's recorded binding takes the same lifetime.",
   },
   {
     file: "backend/drizzle/engine/create-sql-backend.ts",

@@ -489,6 +489,26 @@ export function openRootTransaction<T>(
 }
 
 /**
+ * THE admission of a public call into `session`: a doomed native transaction
+ * admits no further call, through any of its sessions, so the call is refused
+ * before it issues any statement (`assertNativeTransactionLive`). One field
+ * read; it allocates nothing.
+ */
+function admitSessionCall(session: TransactionSession): void {
+  assertNativeTransactionLive(session.native);
+}
+
+/**
+ * The admission of a public call that runs on a backend its surface holds
+ * rather than entering an {@link Operation} (a collection's read members):
+ * {@link admitSessionCall} when `scope` is a session, nothing for the root.
+ * Call it where the call hands the held backend its first statement.
+ */
+export function admitEntryScopeCall(scope: EntryScope): void {
+  if (SESSION_TRANSACTION in scope) admitSessionCall(scope);
+}
+
+/**
  * The mint at a public Store member: the root backend as itself, or a new
  * {@link Operation} of the session.
  */
@@ -498,9 +518,7 @@ export function enterOperation<Engine extends TransactionBackend>(
 export function enterOperation(scope: EntryScope): OperationEntry;
 export function enterOperation(scope: EntryScope): OperationEntry {
   if (!(SESSION_TRANSACTION in scope)) return scope;
-  // A doomed native transaction admits no further call, through any of its
-  // sessions: refused before the call issues any statement.
-  assertNativeTransactionLive(scope.native);
+  admitSessionCall(scope);
   /* eslint-disable no-restricted-syntax -- This module is the mint: an operation of a session is built here and nowhere else. */
   return {
     [OPERATION_SESSION]: scope,
@@ -670,7 +688,7 @@ export function portOperationEntry(entry: OperationEntry): OperationEntry {
   // doomed native transaction admits it no more than a call this copy
   // entered (`enterOperation`), refused before the member issues any
   // statement.
-  assertNativeTransactionLive(session.native);
+  admitSessionCall(session);
   /* eslint-disable no-restricted-syntax -- This module is the mint: an operation of a session is built here and nowhere else. */
   return {
     [OPERATION_SESSION]: session,

@@ -5,9 +5,7 @@ import { GRAPH_BACKEND_PROJECTION_KEYS } from "../backend/graph-backend-keys";
 import type { GraphBackend } from "../backend/types";
 import { TransactionClosedError } from "../errors";
 import { createDataKeyedBag } from "../utils/object";
-import { assertNativeTransactionLive } from "./native-transaction-state";
 import type {
-  OperationBackend,
   StoreTransactionBackend,
   TransactionSession,
 } from "./operation-scope";
@@ -29,14 +27,24 @@ const NESTED_OPERATION_PORTS = new Set<PropertyKey>([
 ]);
 
 /**
- * THE guard of every operation member of a backend: a derivation of
- * `sourceBackend` whose function members, and the function members of its
- * nested operation ports, call `assertExecutable` before they run, so a
- * refusal comes before the member issues any statement.
+ * Decorates an adopted session before any callback views are constructed.
+ * A deferred operation keeps this backend, so its execution checks the scope
+ * even if its query or collection was built while the callback was active.
+ *
+ * `session` is the session the decorated backend is the surface of: its
+ * recorded binding takes the same lifetime, so a recorded control statement
+ * or identity write one of its operations issues beneath the surface is
+ * refused once the scope is sealed, as the surface's own members are.
  */
-function guardBackendExecution<
+export function scopeBackendExecution<
   T extends GraphBackend | StoreTransactionBackend,
->(sourceBackend: T, assertExecutable: () => void): T {
+>(sourceBackend: T, session: TransactionSession): ScopedExecutionBackend<T> {
+  let active = true;
+
+  function assertActive(): void {
+    if (!active) throw new TransactionClosedError();
+  }
+
   function guardOperationPort(port: object): object {
     const members = createDataKeyedBag<unknown>() as Record<
       PropertyKey,
@@ -47,7 +55,7 @@ function guardBackendExecution<
       members[key] =
         typeof value === "function" ?
           (...args: readonly unknown[]) => {
-            assertExecutable();
+            assertActive();
             return Reflect.apply(value, undefined, args) as unknown;
           }
         : value;
@@ -67,7 +75,7 @@ function guardBackendExecution<
     const value: unknown = Reflect.get(sourceBackend, key, sourceBackend);
     if (typeof value === "function") {
       guardedMembers[key] = (...args: readonly unknown[]) => {
-        assertExecutable();
+        assertActive();
         return Reflect.apply(value, undefined, args) as unknown;
       };
     } else if (
@@ -79,29 +87,7 @@ function guardBackendExecution<
     }
   }
 
-  return deriveBackend(sourceBackend, guardedMembers as T);
-}
-
-/**
- * Decorates an adopted session before any callback views are constructed.
- * A deferred operation keeps this backend, so its execution checks the scope
- * even if its query or collection was built while the callback was active.
- *
- * `session` is the session the decorated backend is the surface of: its
- * recorded binding takes the same lifetime, so a recorded control statement
- * or identity write one of its operations issues beneath the surface is
- * refused once the scope is sealed, as the surface's own members are.
- */
-export function scopeBackendExecution<
-  T extends GraphBackend | StoreTransactionBackend,
->(sourceBackend: T, session: TransactionSession): ScopedExecutionBackend<T> {
-  let active = true;
-
-  function assertActive(): void {
-    if (!active) throw new TransactionClosedError();
-  }
-
-  const backend = guardBackendExecution(sourceBackend, assertActive);
+  const backend = deriveBackend(sourceBackend, guardedMembers as T);
   guardRecordedSessionLifetime(session, assertActive);
   return {
     backend,
@@ -109,21 +95,4 @@ export function scopeBackendExecution<
       active = false;
     },
   };
-}
-
-/**
- * The backend a transaction context holds for the calls that do not enter an
- * operation of their own (its reads, its query terminals, its runtime port):
- * `sourceBackend` with every operation member refused, before it issues any
- * statement, once the native transaction of `session` is doomed
- * (`native-transaction-state.ts`). Calls that enter an operation are refused
- * where they enter it (`enterOperation`).
- */
-export function guardDoomedTransactionExecution(
-  sourceBackend: OperationBackend,
-  session: TransactionSession,
-): OperationBackend {
-  return guardBackendExecution(sourceBackend, () => {
-    assertNativeTransactionLive(session.native);
-  });
 }
