@@ -3065,7 +3065,10 @@ pages (pgvector declares this one: the planner can take an exact scan instead of
 settings change which candidates it reads); `{ repeatable: false, reason }` makes paging an approximate search a
 typed refusal naming the reason. A strategy that
 declares nothing resolves to `repeatable: false` (`resolveRepeatableApproximateSearch`), so it is refused rather than
-assumed repeatable. A strategy whose `buildSearch` is exact (`searchIsExact: true`) serves the exact and the
+assumed repeatable. Paging reads the declaration the backend advertises in `capabilities.vector`, which a backend
+derives from its strategy unless a `capabilities.vector` override sets its own, so an override that declares
+`repeatable: false` refuses paging an approximate search even over a strategy that declares it repeatable. A
+strategy whose `buildSearch` is exact (`searchIsExact: true`) serves the exact and the
 approximate search through it and never retrieves approximately, so paging its searches is not refused whatever it
 declares. A strategy's `buildSearch` must also break distance ties by node id, in byte order, wherever its engine
 takes an order (`compileRelevanceCandidateOrder(distance, "asc", { nodeKind: undefined, nodeId }, dialect)`, which

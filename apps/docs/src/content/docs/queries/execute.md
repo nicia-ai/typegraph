@@ -248,7 +248,15 @@ skip it going backward. Instead, the page that would issue such a cursor is refu
 such a key is refused with a `ValidationError`. A page that returns no cursor positioned at such a
 row (a first page holding every row, or a last forward page ending on one) is returned as usual.
 Store such integers as strings, or page by a key that holds none. PostgreSQL compares a number
-property as the double the row holds, and pages these keys exactly.
+property as the `numeric` its JSON holds, and a cursor binds its number as the shortest decimal
+text that reads back as it, so these keys page exactly there.
+
+A full-text, vector or hybrid query also checks each number key against the exact value the
+database holds before issuing a cursor for it. A number another writer stored that no JavaScript
+number is, such as `9223372036854775807`, which JavaScript reads as `2 ** 63`, would compare as
+another value and repeat or skip the rows tied on it. The page that would issue such a cursor is
+refused with `CURSOR_KEY_UNREPRESENTABLE` on every dialect. A query without a search does not make
+this check yet.
 
 ### Pagination with Traversals
 
@@ -338,7 +346,9 @@ An approximate `similarTo(..., { approximate: true })` pages the candidates its 
 returns, including a short result where the backend's filtered approximate search can under-fill
 (`backend.capabilities.vector.filteredApproximateSearch.guaranteesFullPage` is `false`). That
 needs a search that returns the same candidates on every run, which
-`backend.capabilities.vector.repeatableApproximateSearch` declares. sqlite-vec is always
+`backend.capabilities.vector.repeatableApproximateSearch` declares: the backend's own
+declaration, which a backend may set over its strategy's (a `capabilities.vector` override), is the
+one every paged statement and every search nested in it is checked against. sqlite-vec is always
 repeatable (its KNN takes tied neighbors in its storage order rather than by node id). pgvector is
 repeatable for an unchanged plan (`holds: "for-unchanged-plan"`): the planner can switch between
 the index scan and an exact scan, and `hnsw.ef_search`, `ivfflat.probes` and the other index
@@ -373,6 +383,13 @@ backend resolve it: the graph, each predicate's query text or embedding, `k`, mi
 approximate retrieval, the strategy that ranks it, each searched kind's metric (the one requested,
 else the one its embedding slot declares), the slot's dimensions and index type, the language a
 full-text query is parsed in, and the hybrid fusion constants with their defaults applied. A
+hybrid score fuses each match's rank among the candidates of each leg, so a hybrid search's cursor
+also records what decides those candidates: the query's start and the traversals that lead to the
+searched alias, the filters on each of their aliases, the temporal mode and a recorded-time read. A
+hybrid cursor resumed under another candidate filter is refused. A full-text rank and a vector
+distance do not depend on which other rows are candidates, so a full-text or vector search's
+cursor, like a cursor of a query without a search, does not record its filters and reads the rows
+after its own position under another filter. A
 strategy is identified by its `name`, so a custom strategy that changes how it ranks should change
 its `name` too, or its old cursors are accepted.
 `paginate()` and `page()` refuse a cursor issued for another search, over another graph or under
