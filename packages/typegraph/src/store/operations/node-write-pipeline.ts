@@ -45,7 +45,7 @@ import {
   RestrictedDeleteError,
   ValidationError,
 } from "../../errors";
-import { validateNodeProps } from "../../errors/validation";
+import { validateStoredNodeProps } from "../../errors/validation";
 import type { CompiledSelectSql } from "../../query/sql-intent";
 import { type KindRegistry } from "../../registry/kind-registry";
 import { canonicalEqual } from "../../schema/canonical";
@@ -1262,7 +1262,7 @@ export async function applyNodeSetUpdate(
 
   const sidecarItems = result.rows.map((row) => {
     const props = rowPropsToObject(row.props);
-    const validatedProps = validateNodeProps(
+    const validatedProps = validateStoredNodeProps(
       schema,
       reviveStoredDateProps(schema, props),
       {

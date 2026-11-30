@@ -59,7 +59,7 @@ import {
 } from "../../errors";
 import {
   unrecognizedOptionKeyIssues,
-  validateEdgeProps,
+  validateStoredEdgeProps,
 } from "../../errors/validation";
 import {
   type CompositionPair,
@@ -1163,7 +1163,7 @@ type SatisfiedAttachmentEdge = Pick<
  * never dropped.
  *
  * `props` omitted: nothing stated, nothing to compare. `props` stated: run
- * through {@link validateEdgeProps} against `pair.viaEdgeKind`'s own schema —
+ * through {@link validateStoredEdgeProps} against `pair.viaEdgeKind`'s own schema —
  * the same owner `validateAndPrepareEdgeCreate` calls for a fresh attach, so
  * an invalid value is refused here exactly as it would be on create, never
  * silently accepted because the caller happens not to write. (That refusal is
@@ -1188,7 +1188,7 @@ function judgeSatisfiedAttachment(
       registry.getEdgeType(pair.viaEdgeKind),
       `getEdgeType(${pair.viaEdgeKind}) is undefined for a resolved composition pair's own realizing edge kind`,
     );
-    const validatedProps = validateEdgeProps(
+    const validatedProps = validateStoredEdgeProps(
       edgeType.schema,
       attachment.props,
       { kind: pair.viaEdgeKind, operation: "create" },

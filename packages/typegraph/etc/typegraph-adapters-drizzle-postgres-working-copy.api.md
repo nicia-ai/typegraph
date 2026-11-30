@@ -762,7 +762,7 @@ const compareAndSetAbsent: unique symbol;
 
 // @public
 type CompareAndSetExpected<Props> = Readonly<{
-    [Property in keyof Props]?: Extract<Exclude<Props[Property], undefined>, JsonScalar> | CompareAndSetAbsent;
+    [Property in keyof Props]?: Extract<Exclude<Props[Property], undefined>, JsonScalar | Date> | CompareAndSetAbsent;
 }>;
 
 // @public (undocumented)
@@ -5529,11 +5529,18 @@ export type PostgresUnsealedAllocation = Readonly<{
     allocationId: string;
     createdAt: string;
     state: "allocating" | "ephemeral";
+    ledgerSchema: string;
+}>;
+
+// @public
+export type PostgresWorkingCopyLedgerOptions = Readonly<{
+    ledgerSchema?: string;
 }>;
 
 // @public
 export type PostgresWorkingCopyLocator = Readonly<{
     allocationId: string;
+    ledgerSchema?: string;
 }>;
 
 // @public (undocumented)
@@ -5544,8 +5551,8 @@ export type PostgresWorkingCopyManager<G extends GraphDef> = Readonly<{
     listUnsealedAllocations: (options?: Readonly<{
         after?: string;
         limit?: number;
-    }>) => Promise<readonly PostgresUnsealedAllocation[]>;
-    abortAllocation: (allocationId: string) => Promise<void>;
+    }> & PostgresWorkingCopyLedgerOptions) => Promise<readonly PostgresUnsealedAllocation[]>;
+    abortAllocation: (allocationId: string, options?: PostgresWorkingCopyLedgerOptions) => Promise<void>;
 }>;
 
 // @public
@@ -5565,6 +5572,7 @@ export type PostgresWorkingCopyOptions<G extends GraphDef> = Readonly<{
     refreshStatistics?: boolean;
     cleanupLockTimeoutMs?: number;
     operations?: PostgresWorkingCopyOperations<G>;
+    ledgerSchemas?: readonly string[];
 }>;
 
 // @public

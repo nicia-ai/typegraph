@@ -1,5 +1,6 @@
-import { canonicalDateOperandText, type PropsDateValue } from "../utils/date";
+import { canonicalDateOperandText } from "../utils/date";
 import { hasOwnKey } from "../utils/object";
+import { type PropsDateValue } from "../utils/stored-rendering";
 import { type JsonPointer, parseJsonPointer } from "./json-pointer";
 import { type FieldTypeInfo } from "./schema-introspector";
 

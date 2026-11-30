@@ -37,9 +37,14 @@ export { registerConstraintFenceVerificationIntegrationTests } from "./constrain
 export { registerContributionDiagnosticIntegrationTests } from "./contribution-diagnostics";
 export { registerCrossBackendConsistencyTests } from "./cross-backend";
 export { registerDatabaseExpressionQueryIntegrationTests } from "./database-expression-queries";
+export { registerDateClaimKeyUpgradeIntegrationTests } from "./date-claim-key-upgrade";
 export { registerDateIndexExpressionIntegrationTests } from "./date-index-expressions";
 export { registerDatePredicateIntegrationTests } from "./date-predicates";
+export { registerDatePropertyMergeIntegrationTests } from "./date-property-merges";
+export { registerDatePropertyWriteIntegrationTests } from "./date-property-writes";
+export { registerDateSerializerIntegrationTests } from "./date-serializers-never-run";
 export { registerDurableEdgeMatchIdentityIntegrationTests } from "./durable-edge-match-identity";
+export { registerDurableLedgerSchemaIntegrationTests } from "./durable-ledger-schema";
 export { registerEdgeAcyclicityIntegrationTests } from "./edge-acyclicity";
 export { registerEdgeBulkHardDeleteIntegrationTests } from "./edge-bulk-hard-delete";
 export { registerEdgeCardinalityTighteningIntegrationTests } from "./edge-cardinality-tightening";
@@ -76,6 +81,7 @@ export { registerIdentityOperationRoutingIntegrationTests } from "./identity-ope
 export { registerIdentityRefusalBeforeEntryIntegrationTests } from "./identity-refusal-before-entry";
 export { registerIdentityReplayIntegrationTests } from "./identity-replay";
 export { registerIdentitySeparationIntegrationTests } from "./identity-separation";
+export { registerImportClaimKeyDefectIntegrationTests } from "./import-claim-key-defects";
 export { registerImportCompositionMoveIntegrationTests } from "./import-composition-moves";
 export { registerImportDuplicateEdgeOrderIntegrationTests } from "./import-duplicate-edge-order";
 export { registerImportRequiredPartPurgeIntegrationTests } from "./import-required-part-purge";
@@ -146,6 +152,7 @@ export { registerSqlIdentifierIdentityIntegrationTests } from "./sql-identifier-
 export { registerStoreAnalysisIntegrationTests } from "./store-analysis";
 export { registerStoreOperationIntegrationTests } from "./store-operation";
 export { registerStoreViewIntegrationTests } from "./store-view";
+export { registerStoredDateOverwriteMatrixIntegrationTests } from "./stored-date-overwrite-matrix";
 export { registerStoredDateRevalidationIntegrationTests } from "./stored-date-revalidation";
 export { registerStoredValueClaimIntegrationTests } from "./stored-value-claims";
 export { registerSubgraphIntegrationTests } from "./subgraph";
@@ -155,6 +162,7 @@ export { registerTemporalOracleIntegrationTests } from "./temporal-oracle";
 export type { IntegrationTestContext } from "./test-context";
 export { registerTransactionBoundaryIntegrationTests } from "./transaction-boundaries";
 export { registerTransactionCommitOutcomeIntegrationTests } from "./transaction-commit-outcome";
+export { registerTransactionLocalSettingIntegrationTests } from "./transaction-local-settings";
 export { registerTransactionReceiptIntegrationTests } from "./transaction-receipt";
 export { registerTransactionSessionHazardTests } from "./transaction-session-hazards";
 export { registerTransactionPortCallBudgetTests } from "./transaction-statement-budget";
