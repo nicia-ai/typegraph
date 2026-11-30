@@ -487,4 +487,80 @@ export function registerDateReadWriteRoundTripIntegrationTests(
       },
     );
   });
+
+  // Open regressions the self-review reproduced. Each case states the
+  // behaviour main has and fails on this branch, so it is declared with
+  // `it.fails`; it turns red the day the behaviour is restored.
+  describe("open: reproduced, not fixed on this branch", () => {
+    it.fails(
+      "a read's props of a z.string().pipe(z.coerce.date()) property handed back to update() and upsertById() are accepted, as on main",
+      async () => {
+        const PipedDocument = defineNode("RoundTripPipedDoc", {
+          schema: z.object({
+            title: z.string(),
+            at: z.string().pipe(z.coerce.date()),
+          }),
+        });
+        const store = await context.createStore(
+          defineGraph({
+            id: "date_round_trip_piped",
+            nodes: { RoundTripPipedDoc: { type: PipedDocument } },
+            edges: {},
+          }),
+        );
+        const pipedDocuments = store.nodes.RoundTripPipedDoc;
+        await pipedDocuments.create(
+          { title: "piped", at: CREATED.toISOString() },
+          { id: "piped" },
+        );
+        const read = readProps(await pipedDocuments.getById("piped" as never));
+        // Main read the stored text here, which the string input accepts; this
+        // branch reads a `Date`, which `z.string()` refuses.
+        await pipedDocuments.update("piped" as never, read);
+        await pipedDocuments.upsertById("piped", read as never);
+      },
+    );
+
+    it.fails(
+      "first() of a selected field over kinds that disagree on its date-ness returns what execute() returns",
+      async () => {
+        const DatedEvent = defineNode("RoundTripDatedEvent", {
+          schema: z.object({ label: z.string(), at: z.date() }),
+        });
+        const TransformedEvent = defineNode("RoundTripTransformedEvent", {
+          schema: z.object({
+            label: z.string(),
+            at: z.string().transform((text) => new Date(text)),
+          }),
+        });
+        const store = await context.createStore(
+          defineGraph({
+            id: "date_round_trip_alias_terminals",
+            nodes: {
+              RoundTripDatedEvent: { type: DatedEvent },
+              RoundTripTransformedEvent: { type: TransformedEvent },
+            },
+            edges: {},
+          }),
+        );
+        await store.nodes.RoundTripDatedEvent.create({
+          label: "a",
+          at: new Date(CREATED),
+        });
+        await store.nodes.RoundTripTransformedEvent.create({
+          label: "b",
+          at: CREATED.toISOString(),
+        });
+        const query = () =>
+          store
+            .query()
+            .from(["RoundTripDatedEvent", "RoundTripTransformedEvent"], "e")
+            .orderBy("e", "label", "asc")
+            .select((ctx) => ({ at: ctx.e.at }));
+        const [executed] = await query().execute();
+        const first = await query().first();
+        expect(readDate(first?.at)).toEqual(readDate(executed?.at));
+      },
+    );
+  });
 }
