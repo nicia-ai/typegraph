@@ -89,7 +89,6 @@ import {
   releaseNativeTransactionWork,
   resolveNativeTransactionState,
   settleTransactionCallback,
-  type TransactionEndScope,
   transactionEndScopeOf,
 } from "./native-transaction-state";
 import type { ManagedWriteState } from "./operations/managed-write-state";
@@ -313,8 +312,10 @@ export type TransactionSession<
      * What the end of the transaction this session holds ends, when the
      * Store opened it (`transactionEndScopeOf`): a savepoint an engine
      * built over a caller's transaction opened, or a native transaction.
+     * Inline, not the named `TransactionEndScope`, for the reason
+     * `NativeTransactionState.doom`'s type is.
      */
-    endScope: TransactionEndScope;
+    endScope: "savepoint" | "transaction";
   }>
 >;
 

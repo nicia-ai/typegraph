@@ -2504,12 +2504,25 @@ apply on the same context holds its savepoint runs inside that savepoint, report
 back with the unit. Await every call that takes a unit before issuing statements through `tx.sql`, and do
 not issue them from a hook while such a call is running.
 
-The refusal also does not wait for a call still in flight when the callback returns. A callback that
-catches the first rejection of a `Promise.all` and returns while a `bulkHardDelete` in it is still
-running lets the transaction commit beside the delete: the receipt does not count its rows, and a failure
-after the commit cannot roll them back. Await every call the callback started before returning, for
-example with `Promise.allSettled`; see
-[Limitations](/limitations#overlapping-calls-inside-one-transaction).
+A transaction also waits for the calls its callback admitted before it ends. When the callback returns
+or rejects, the transaction first admits no new call: a call started from then on, through any context
+of it, is refused with `TransactionCallRefusedError` (`details.reason: "closed"`) before any statement.
+It then waits for every call already running, its savepoint rollback or release, receipt count and
+history capture included, and only then commits or rolls back. Nothing is queued: the wait only orders
+the end of the transaction after work that was admitted while the callback ran, and with no call running
+it adds no statement and no wait. A call still running when the callback returns is therefore committed
+with the transaction and counted in its receipt. If such a call fails after the callback returned, the
+callback can no longer see the failure, so the transaction rolls back and rejects with
+`TransactionDoomedError` whose `cause` is that failure: committing would hide a write that failed after
+the callback reported success. A callback that rejects keeps its own error; the calls it left running
+finish before the `ROLLBACK`. A read that fails while it is waited for wrote nothing and decides nothing;
+its failure reaches its own promise.
+
+`withRecordedTransaction` and `withEvolvedTransaction` apply the same wait to their callback: once it
+settles, the context admits no new call, and the calls it left running finish before the receipt is
+sealed and capture is flushed. TypeGraph does not end the caller's transaction, so other contexts on it
+stay open. `withTransaction(tx)` returns a context with no callback for TypeGraph to observe: the
+application that issues the native `COMMIT` owns the duty to await its TypeGraph calls first.
 
 The rule holds across transaction contexts. The running calls and the open unit belong to the native
 transaction, not to a context, so two contexts over one native transaction (a history Store's

@@ -807,12 +807,16 @@ a `bulkHardDelete` or adopted merge apply on the same context holds its savepoin
 savepoint and is rolled back with the unit although it reported success. Await every call that takes a
 unit before issuing statements through `tx.sql`.
 
-Nor does the transaction yet wait for a call still in flight when its callback returns. A callback that
-starts a `bulkHardDelete` beside work of its own under `Promise.all`, catches the first rejection and
-returns lets the transaction commit while the delete holds its savepoint: the receipt counts none of the
-delete's rows, and when the delete resumes and fails, its savepoint is already gone, so its rollback
-cannot restore the rows it deleted. Await every call a callback starts before the callback returns,
-including after a sibling rejects (`Promise.allSettled` waits for all of them).
+A transaction TypeGraph ends waits for the calls its callback admitted (see
+[Overlapping calls in one transaction](/schemas-stores#overlapping-calls-in-one-transaction)); a
+transaction the application ends does not. On a context from `withTransaction(tx)`, or a Store built over
+the application's own transaction handle, the application's native `COMMIT` or `ROLLBACK` is the end, and
+a TypeGraph call still running then runs past it. Await every call before ending the transaction yourself.
+The wait covers Store calls: a member called directly on a transaction backend (the one
+`backend.transaction(fn)` hands `fn`, or one `adoptTransaction` returns) is not a call, and is stopped
+statement by statement by the transaction's view instead, so one that issues several statements can be cut
+part way. A `store.transaction()` on a Store over a backend built on the application's
+transaction is a savepoint inside it, and ends without waiting for calls the callback left running.
 
 A Store over a backend built on the application's own transaction (`createPostgresTransactionBackend(tx)`)
 takes a savepoint on that transaction for each write, and refuses a TypeGraph call that would overlap one,

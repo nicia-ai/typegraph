@@ -4930,6 +4930,12 @@ type NativeTransactionState = Readonly<{
             cause: unknown;
         }> | undefined;
     };
+    end: {
+        phase: "open" | "ending" | "ended";
+        owned: boolean;
+        statements: Set<Promise<void>>;
+        waiters: (() => void)[];
+    };
 }>;
 
 // @public
@@ -8247,6 +8253,12 @@ type TransactionSession<Engine extends TransactionBackend = TransactionBackend> 
     native: NativeTransactionState;
     boundHandle: object | undefined;
     recorded: RecordedSessionState;
+    end: {
+        closed: boolean;
+        inFlight: number;
+        waiters: (() => void)[];
+    };
+    endScope: "savepoint" | "transaction";
 }>>;
 
 // @public (undocumented)

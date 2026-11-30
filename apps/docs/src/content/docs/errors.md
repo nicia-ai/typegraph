@@ -2569,6 +2569,7 @@ statement of a member that has already applied its first.
 | `"savepoint-open"` | any call, read or write (each stream page is its own call) | another call's unit is open on the transaction. Refused before the call issues any statement. |
 | `"siblings-in-flight"` | `bulkHardDelete`, adopted merge apply; on a backend over the application's transaction, any call other than a read; a call through a context adopted on that transaction's handle | other calls, reads included, are still running on the transaction (on that backend, a read on the same handle; for a member of that backend, also a call of a context adopted on the handle; for a call of such a context, a member of that backend other than a read). Refused before the call's first statement. |
 | `"adopted-under-savepoint"` | `withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction`; a backend's `adoptSchemaWriteTransaction`, and on a backend over the application's transaction its `adoptTransaction` | another call's unit is open on the native transaction being adopted. Refused before the adoption's callback runs. TypeGraph issues no statement for it; on better-sqlite3 the adapter's bind of the transaction has read the connection's compile options (`PRAGMA compile_options`), one read-only probe. |
+| `"closed"` | any call, read or write, and any adoption of the transaction (`withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction`) | the callback that owns the transaction (`store.transaction()` and its variants, or the callback of `withRecordedTransaction` / `withEvolvedTransaction` for its own context) has returned or rejected. The transaction admits no new call while it waits for the calls already running, then commits or rolls back. Refused before the call issues any statement. |
 
 A refused call that returns a promise rejects it; the refusal is never thrown synchronously. The
 synchronous adoptions throw it: a backend's `adoptTransaction`, and `withTransaction`, which is also
@@ -2621,6 +2622,13 @@ the flush `withRecordedTransaction` (or a schema commit's preflight) sends after
 refused, for example because another call's savepoint unit is still open, or it fails. The captured
 writes are then live with nothing recording them, and the cause is the flush's refusal or failure. A
 scope that captured no write (nothing, or only a `requestRecordedRevision()`) dooms nothing.
+
+A transaction is also doomed when a call its callback left running fails after the callback settled.
+The end of the transaction waits for such a call (see `"closed"` under `TransactionCallRefusedError`);
+the callback has already returned, so the failure cannot reach it, and committing would hide a write
+that failed after the callback reported success. The cause is the call's own failure, whether its unit
+rolled back cleanly or not. A read that fails then dooms nothing. A callback that rejected keeps its own
+error: the transaction rolls back with it.
 
 A PostgreSQL atomic mutation program (an eligible `bulkUpsertById`, say) runs inside a savepoint of the
 backend's own. If its rollback fails, the call raises `CompilerInvariantError` with the

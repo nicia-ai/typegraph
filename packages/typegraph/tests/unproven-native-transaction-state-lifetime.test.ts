@@ -64,7 +64,7 @@ afterEach(() => {
  * A hand-written backend over one better-sqlite3 connection whose every
  * transaction is a caller `BEGIN` handed the same transaction object.
  */
-async function reusingBackend(): Promise<
+function reusingBackend(): Promise<
   Readonly<{
     backend: GraphBackend;
     reused: TransactionBackend;
@@ -109,7 +109,7 @@ async function reusingBackend(): Promise<
       ) => Promise<unknown>,
     ) => run((transaction) => fn(transaction, undefined)),
   } as never);
-  return { backend, reused };
+  return Promise.resolve({ backend, reused });
 }
 
 function balance(reused: TransactionBackend) {

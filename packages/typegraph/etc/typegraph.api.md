@@ -5657,6 +5657,12 @@ type NativeTransactionState = Readonly<{
             cause: unknown;
         }> | undefined;
     };
+    end: {
+        phase: "open" | "ending" | "ended";
+        owned: boolean;
+        statements: Set<Promise<void>>;
+        waiters: (() => void)[];
+    };
 }>;
 
 // @public
@@ -9105,7 +9111,7 @@ const TRANSACTION_RUNTIME: unique symbol;
 type TransactionBackend = Readonly<BackendIdentity & GraphEntityReadBackend & GraphEntityWriteBackend & UniqueConstraintBackend & Pick<GraphBackend, "claimEdgeCardinality" | "claimEdgeCardinalityGuarded" | "claimEdgeCardinalityBatch" | "purgeEdgeClaims"> & SchemaReadBackend & SchemaWriteFenceBackend & VectorOperationBackend & FulltextOperationBackend & IndexMaterializationBackend & CatalogBackend & LineageBackend & RecordedTimeBackend & ContributionMaterializationBackend & RemovalMaterializationBackend & GraphLifecycleBackend & QueryExecutionBackend & RawQueryExecutionBackend & RawStatementExecutionBackend>;
 
 // @public
-export type TransactionCallRefusalReason = "savepoint-open" | "siblings-in-flight" | "adopted-under-savepoint";
+export type TransactionCallRefusalReason = "savepoint-open" | "siblings-in-flight" | "adopted-under-savepoint" | "closed";
 
 // @public
 export class TransactionCallRefusedError extends TypeGraphError {
@@ -9252,6 +9258,12 @@ type TransactionSession<Engine extends TransactionBackend = TransactionBackend> 
     native: NativeTransactionState;
     boundHandle: object | undefined;
     recorded: RecordedSessionState;
+    end: {
+        closed: boolean;
+        inFlight: number;
+        waiters: (() => void)[];
+    };
+    endScope: "savepoint" | "transaction";
 }>>;
 
 // @public (undocumented)
