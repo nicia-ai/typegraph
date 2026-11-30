@@ -15,6 +15,7 @@ import { z } from "zod";
 import {
   ConfigurationError,
   createStore,
+  defineEdge,
   defineGraph,
   defineNode,
   embedding,
@@ -89,6 +90,26 @@ const scoredSearchGraph = defineGraph({
   id: "search_pagination_scored",
   nodes: { SpScored: { type: SearchScored } },
   edges: {},
+});
+
+/**
+ * A searchable, embedded kind linked to itself, for a hybrid search whose
+ * full-text leg ranks the start alias and whose vector leg ranks the
+ * traversal's target.
+ */
+const SearchLinked = defineNode("SpLinked", {
+  schema: z.object({
+    title: searchable({ language: "english" }),
+    embedding: embedding(4),
+  }),
+});
+const searchLink = defineEdge("spLink", { schema: z.object({}) });
+const linkedSearchGraph = defineGraph({
+  id: "search_pagination_linked",
+  nodes: { SpLinked: { type: SearchLinked } },
+  edges: {
+    spLink: { type: searchLink, from: [SearchLinked], to: [SearchLinked] },
+  },
 });
 
 /**
@@ -1553,6 +1574,53 @@ export function registerSearchPaginationIntegrationTests(
         expect(resumed).toEqual({ forward: expected, batched: expected });
       });
     }
+
+    it("hybrid with its legs on two aliases: a cursor resumed under another candidate filter on either leg's alias is refused", async () => {
+      const store = await context.createStore(linkedSearchGraph);
+      const { fulltext, vector } = store.backend.capabilities;
+      if (fulltext?.supported !== true || vector?.supported !== true) return;
+      await store.nodes.SpLinked.create(
+        { title: "climate report", embedding: embeddingAt(1.4) },
+        { id: "a0" },
+      );
+      // b1 is the nearest target, then b2 and b3.
+      for (const [index, angle] of [0.1, 0.2, 0.3].entries()) {
+        const target = await store.nodes.SpLinked.create(
+          { title: "shipping lanes", embedding: embeddingAt(angle) },
+          { id: `b${index + 1}` },
+        );
+        await store.edges.spLink.create(
+          { kind: "SpLinked", id: "a0" },
+          target,
+          {},
+        );
+      }
+      const linked = (targets: readonly string[]) => () =>
+        store
+          .query()
+          .from("SpLinked", "a")
+          .whereNode("a", (a) => a.$fulltext.matches("climate", 10))
+          .traverse("spLink", "l")
+          .to("SpLinked", "b")
+          .whereNode("b", (b) => b.embedding.similarTo(QUERY_VECTOR, 10))
+          .whereNode("b", (b) => b.id.in([...targets]))
+          .select((row) => ({ id: row.b.id }));
+      const narrow = linked(["b2", "b3"]);
+      const wide = linked(["b1", "b2", "b3"]);
+      const walked = narrow as unknown as () => SearchQuery;
+      expect(await executedIds(walked())).toEqual(["b2", "b3"]);
+      // Admitting b1 moves b2 and b3 down one vector ordinal, and so changes
+      // their fused scores.
+      const first = await narrow().paginate({ first: 1 });
+      expect(first.data.map((row) => row.id)).toEqual(["b2"]);
+      const cursor = requireCursor(first.nextCursor);
+      expect({
+        same: await readOrRefusal(() => narrow().paginate({ after: cursor })),
+        widened: await readOrRefusal(() =>
+          wide().paginate({ first: 10, after: cursor }),
+        ),
+      }).toEqual({ same: ["b3"], widened: SEARCH_CURSOR_MISMATCH });
+    });
 
     it("refuses a search cursor issued by an identical query over another graph", async () => {
       const first = await context.createStore(scoredSearchGraph);

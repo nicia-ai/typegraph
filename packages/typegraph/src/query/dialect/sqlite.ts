@@ -143,6 +143,8 @@ const SQLITE_INFINITY_LITERALS: ReadonlyMap<string, string> = new Map([
 
 /** Nonzero decimal integer text without a sign or leading zero, up to 19 digits. */
 const SQLITE_INTEGER_TEXT = /^-?[1-9]\d{0,18}$/;
+/** The text SQLite renders an INTEGER as: `0`, or nonzero digits with an optional `-`. */
+const SQLITE_INTEGER_KEY_TEXT = /^(?:0|-?[1-9]\d{0,18})$/;
 const SQLITE_INTEGER_MINIMUM = -(2n ** 63n);
 const SQLITE_INTEGER_MAXIMUM = 2n ** 63n - 1n;
 
@@ -250,9 +252,10 @@ export const sqliteDialect: BuiltinDialectAdapter = {
       sql`CASE WHEN typeof(${expression}) = 'integer' THEN CAST(${expression} AS TEXT) END`,
     // A driver binds a number as its double, which SQLite compares with an
     // INTEGER exactly.
+    // `exactText` is INTEGER text, zero included.
     carries: (value, exactText) =>
       Number.isInteger(value) &&
-      isSqliteIntegerLiteral(exactText) &&
+      SQLITE_INTEGER_KEY_TEXT.test(exactText) &&
       BigInt(value) === BigInt(exactText),
   },
 

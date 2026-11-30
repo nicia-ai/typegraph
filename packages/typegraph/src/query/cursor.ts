@@ -28,10 +28,7 @@ import {
   systemColumnSelectedPath,
 } from "./builder/order-by-field";
 import { type CompileQueryOptions } from "./compiler/index";
-import {
-  getHybridTargetAlias,
-  getNodeKindsForAlias,
-} from "./compiler/predicate-utils";
+import { getNodeKindsForAlias } from "./compiler/predicate-utils";
 import {
   extractFulltextMatchPredicates,
   extractVectorSimilarityPredicates,
@@ -827,9 +824,9 @@ export const SEARCH_CURSOR_MISMATCH = "SEARCH_CURSOR_MISMATCH";
  * it, and a cursor recorded for another search is refused: its relevance
  * values are positions in another ranking. A hybrid score fuses each match's
  * ordinal in each leg, so it depends on the candidate set the legs rank: a
- * hybrid search's fingerprint also records what decides that set
- * (`resolveSearchCandidateScope`: the start, the traversals leading to the
- * searched alias, the predicates their aliases hold, the temporal mode and
+ * hybrid search's fingerprint also records what decides that set for each
+ * alias a leg searches (`resolveSearchCandidateScope`: the start, the
+ * traversals leading to the searched alias, the predicates their aliases hold, the temporal mode and
  * the recorded-time read). A full-text rank and a vector distance do not
  * depend on it, so a full-text or vector search's other filters are not part
  * of its fingerprint, as they are not part of a non-search cursor.
@@ -901,17 +898,24 @@ export function searchCursorFingerprint(
       ];
     },
   );
-  const hybridAlias = getHybridTargetAlias(
-    extractVectorSimilarityPredicates(ast.predicates)[0],
-    extractFulltextMatchPredicates(ast.predicates)[0],
-  );
+  // A hybrid score fuses each leg's ordinals, so it depends on the candidate
+  // set of every alias a leg ranks, whether the legs share one alias or not.
+  const searchedAliases = [
+    ...new Set(
+      [
+        ...extractFulltextMatchPredicates(ast.predicates),
+        ...extractVectorSimilarityPredicates(ast.predicates),
+      ].map((predicate) => predicate.field.alias),
+    ),
+  ].toSorted();
   const hybrid =
     fulltext.length > 0 && vector.length > 0 ?
       [
         Object.values(resolveHybridFusion(ast.fusion)),
-        hybridAlias === undefined ? undefined : (
-          resolveSearchCandidateScope(ast, hybridAlias)
-        ),
+        searchedAliases.map((alias) => [
+          alias,
+          resolveSearchCandidateScope(ast, alias),
+        ]),
       ]
     : [];
   return sha256HexSync(

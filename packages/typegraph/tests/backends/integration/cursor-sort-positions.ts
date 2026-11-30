@@ -59,14 +59,15 @@ const sortPositionGraph = defineGraph({
 
 /**
  * Five rows whose keys tie in pairs on every field, so a cursor that
- * positions a tie wrongly repeats or skips a row.
+ * positions a tie wrongly repeats or skips a row. A weight of zero is an
+ * INTEGER key on SQLite, whose exact text a search page checks.
  */
 const ROWS = [
   { weight: 2, at: "2024-03-01T00:00:00.000Z", label: "b", flag: true },
-  { weight: 1, at: "2024-01-01T00:00:00.000Z", label: "a", flag: false },
+  { weight: 0, at: "2024-01-01T00:00:00.000Z", label: "a", flag: false },
   { weight: 2, at: "2024-03-01T00:00:00.000Z", label: "b", flag: true },
   { weight: 3.5, at: "2024-05-01T12:30:00.000Z", label: "c", flag: false },
-  { weight: 1, at: "2024-01-01T00:00:00.000Z", label: "a", flag: true },
+  { weight: 0, at: "2024-01-01T00:00:00.000Z", label: "a", flag: true },
 ] as const;
 
 type Row = Readonly<{ id: string }>;
@@ -275,7 +276,7 @@ export function registerCursorSortPositionIntegrationTests(
       });
     }
 
-    it("refuses, before any read, a sort by an array or object property or by a database expression", async () => {
+    it("refuses a sort by an array or object property or by a database expression with a typed error on every terminal", async () => {
       const store = await context.createStore(sortPositionGraph);
       await store.nodes.SortSource.create(
         {

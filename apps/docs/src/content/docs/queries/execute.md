@@ -384,8 +384,8 @@ approximate retrieval, the strategy that ranks it, each searched kind's metric (
 else the one its embedding slot declares), the slot's dimensions and index type, the language a
 full-text query is parsed in, and the hybrid fusion constants with their defaults applied. A
 hybrid score fuses each match's rank among the candidates of each leg, so a hybrid search's cursor
-also records what decides those candidates: the query's start and the traversals that lead to the
-searched alias, the filters on each of their aliases, the temporal mode and a recorded-time read. A
+also records what decides those candidates for each alias a leg searches: the query's start and the
+traversals that lead to that alias, the filters on each of their aliases, the temporal mode and a recorded-time read. A
 hybrid cursor resumed under another candidate filter is refused. A full-text rank and a vector
 distance do not depend on which other rows are candidates, so a full-text or vector search's
 cursor, like a cursor of a query without a search, does not record its filters and reads the rows

@@ -139,20 +139,22 @@ describe("numberCursorKey.carries", () => {
     const sqlite = getDialect("sqlite").numberCursorKey.carries;
     // PostgreSQL binds the shortest decimal text, compared as numeric.
     expect([
+      postgres(0, "0"),
       postgres(1, "1.0"),
       postgres(0.30000000000000004, "0.30000000000000004"),
       postgres(10 ** 17 + 16, "100000000000000020"),
       postgres(2 ** 63, "9223372036854775807"),
       postgres(0.1, "0.1000000000000000055511151231257827"),
       postgres(Number.POSITIVE_INFINITY, `1${"0".repeat(400)}`),
-    ]).toEqual([true, true, true, false, false, false]);
+    ]).toEqual([true, true, true, true, false, false, false]);
     // SQLite binds the double, compared with the INTEGER exactly.
     expect([
+      sqlite(0, "0"),
       sqlite(5, "5"),
       sqlite(-(2 ** 53), "-9007199254740992"),
       sqlite(2 ** 63, "9223372036854775807"),
       sqlite(10 ** 17 + 16, "100000000000000020"),
       sqlite(1.5, "1"),
-    ]).toEqual([true, true, false, false, false]);
+    ]).toEqual([true, true, true, false, false, false]);
   });
 });
