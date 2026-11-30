@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
-import { ValidationError } from "../../src/errors";
+import { CompilerInvariantError, ValidationError } from "../../src/errors";
 import { type FieldRef, type OrderSpec } from "../../src/query/ast";
 import type {
   AliasMap,
@@ -654,14 +654,21 @@ describe("Cursor Predicate Properties", () => {
 
 describe("Cursor Column Validation Properties", () => {
   it("accepts matching columns", () => {
-    const orderBy = [
-      createOrderSpec("p", ["id"], "asc"),
-      createOrderSpec("p", ["name"], "asc"),
+    // Every sort position an orderBy() resolves declares its value type.
+    const orderBy: OrderSpec[] = [
+      {
+        field: { ...createFieldRef("p", ["id"]), valueType: "string" },
+        direction: "asc",
+      },
+      {
+        field: { ...createFieldRef("p", ["name"]), valueType: "string" },
+        direction: "asc",
+      },
     ];
     const cursorData: CursorData = {
       v: 1,
       d: "f",
-      vals: [1, "test"],
+      vals: ["1", "test"],
       cols: ["p.id", "p.name"],
     };
 
@@ -671,6 +678,16 @@ describe("Cursor Column Validation Properties", () => {
         jsonIntegersReadAsInt64: false,
       });
     }).not.toThrow();
+  });
+
+  it("refuses a system sort position that declares no value type as a compiler invariant", () => {
+    expect(() => {
+      validateCursorColumns(
+        { v: 1, d: "f", vals: ["1"], cols: ["p.id"] },
+        [createOrderSpec("p", ["id"], "asc")],
+        { textAdmitsNul: true, jsonIntegersReadAsInt64: false },
+      );
+    }).toThrow(CompilerInvariantError);
   });
 
   it("rejects column count mismatch", () => {

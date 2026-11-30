@@ -52,6 +52,7 @@ import {
   buildCursorFromValues,
   buildKeysetCursor,
   type CursorData,
+  cursorKeyValueType,
   decodeCursor,
   extractCursorValue,
   type KeysetKey,
@@ -74,14 +75,13 @@ import {
   containsSelectableAliasObject,
   createStreamIterable,
   createTrackingContext,
-  decodeSelectedValue,
+  decodeSelectedValueOfType,
   executeSchemaCheckedRead,
   FieldAccessTracker,
   getStreamBatchSize,
   mapResults,
   mapSelectiveResults,
   MissingSelectiveFieldError,
-  nullToUndefined,
   transformPathColumns,
 } from "../execution";
 import { parseJsonPointer } from "../json-pointer";
@@ -1547,8 +1547,9 @@ export class ExecutableQuery<
             container = created;
           }
         }
-        container[requireDefined(location.at(-1))] = nullToUndefined(
+        container[requireDefined(location.at(-1))] = decodeSelectedValueOfType(
           row[outputName],
+          cursorKeyValueType(spec.field),
         );
         continue;
       }
@@ -1579,16 +1580,12 @@ export class ExecutableQuery<
 
       const aliasObject = this.#getOrCreateAliasObject(cursorContext, alias);
 
-      const kindNames = this.#getNodeKindNamesForAlias(alias);
-      const typeInfo =
-        kindNames ?
-          this.#config.schemaIntrospector.getSharedFieldTypeInfo(
-            kindNames,
-            topField,
-          )
-        : undefined;
-
-      const decoded = decodeSelectedValue(row[outputName], typeInfo);
+      // Decoded by the position's declared type, the lookup the cursor's
+      // validation reads: a node's or an edge's property alike.
+      const decoded = decodeSelectedValueOfType(
+        row[outputName],
+        cursorKeyValueType(spec.field),
+      );
 
       if (segments.length === 1) {
         aliasObject[topField] = decoded;
@@ -1629,13 +1626,6 @@ export class ExecutableQuery<
     >;
     cursorContext[alias] = created;
     return created;
-  }
-
-  #getNodeKindNamesForAlias(alias: string): readonly string[] | undefined {
-    if (alias === this.#state.startAlias) {
-      return this.#state.startKinds;
-    }
-    return this.#state.traversals.find((t) => t.nodeAlias === alias)?.nodeKinds;
   }
 
   /**

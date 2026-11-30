@@ -8,6 +8,7 @@
  */
 
 import {
+  CompilerInvariantError,
   ConfigurationError,
   UnsupportedPredicateError,
   ValidationError,
@@ -19,6 +20,7 @@ import {
   type NumericRelevanceSortSource,
   type OrderSpec,
   type QueryAst,
+  type ValueType,
 } from "./ast";
 import {
   assertComparedOperand,
@@ -579,6 +581,30 @@ function canonicalCursorFieldValue(
 }
 
 /**
+ * The declared value type of the sort position `field` names, as the query
+ * resolved it when it was ordered (`resolveAliasOrderSpec` for a node or an
+ * edge property and a system column, `missingRowIdentityOrder` for the row
+ * identity it appends). The one lookup both reads of a cursor key make: the
+ * terminal that decodes the key a row returned into the value its cursor
+ * carries, and the validation that holds a cursor's value to the position
+ * ({@link canonicalCursorFieldValue}). A system column always declares one;
+ * a property declares `"unknown"` only where its kinds share no declared
+ * type, so it may hold any JSON value. Relevance keys are not field
+ * positions (a search's cursor carries them as the text its dialect
+ * rendered), and an ordering by a database expression is refused before a
+ * cursor reads it (`requireCursorField`).
+ */
+export function cursorKeyValueType(field: FieldRef): ValueType {
+  if (field.path[0] === "props") return field.valueType ?? "unknown";
+  if (field.valueType === undefined)
+    throw new CompilerInvariantError(
+      `The sort position ${field.alias}.${field.path.join(".")} declares no value type`,
+      { phase: "cursor-key-type" },
+    );
+  return field.valueType;
+}
+
+/**
  * The value of `reference`'s JSON type that `value` is, in its canonical
  * form, or `undefined` when it is a value of another type.
  */
@@ -586,7 +612,7 @@ function canonicalCursorFieldScalar(
   value: unknown,
   reference: FieldRef,
 ): Readonly<{ value: unknown }> | undefined {
-  switch (reference.valueType) {
+  switch (cursorKeyValueType(reference)) {
     case "string":
     case "date": {
       if (typeof value !== "string") return undefined;
@@ -607,8 +633,7 @@ function canonicalCursorFieldScalar(
     case "array":
     case "object":
     case "embedding":
-    case "unknown":
-    case undefined: {
+    case "unknown": {
       return { value };
     }
   }
