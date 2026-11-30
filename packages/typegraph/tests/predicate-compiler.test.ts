@@ -108,7 +108,7 @@ function literal(
 function createContext(cteColumnPrefix?: string): PredicateCompilerContext {
   const base: PredicateCompilerContext = {
     dialect: sqliteDialect,
-    paging: "unpaged",
+    paging: { kind: "unpaged" },
     schema: DEFAULT_SQL_SCHEMA,
     compileQuery: () => sql`SELECT 1`,
     windowFunctions: true,
@@ -1283,7 +1283,7 @@ describe("subquery predicates", () => {
   it("compiles EXISTS subquery", () => {
     const ctx: PredicateCompilerContext = {
       dialect: sqliteDialect,
-      paging: "unpaged",
+      paging: { kind: "unpaged" },
       schema: DEFAULT_SQL_SCHEMA,
       compileQuery: () => sql`SELECT 1 FROM users WHERE active = 1`,
       windowFunctions: true,
@@ -1302,7 +1302,7 @@ describe("subquery predicates", () => {
   it("compiles NOT EXISTS subquery", () => {
     const ctx: PredicateCompilerContext = {
       dialect: sqliteDialect,
-      paging: "unpaged",
+      paging: { kind: "unpaged" },
       schema: DEFAULT_SQL_SCHEMA,
       compileQuery: () => sql`SELECT 1 FROM deleted_users`,
       windowFunctions: true,
@@ -1321,7 +1321,7 @@ describe("subquery predicates", () => {
   it("compiles IN subquery", () => {
     const ctx: PredicateCompilerContext = {
       dialect: sqliteDialect,
-      paging: "unpaged",
+      paging: { kind: "unpaged" },
       schema: DEFAULT_SQL_SCHEMA,
       compileQuery: () => sql`SELECT user_id FROM admins`,
       windowFunctions: true,
@@ -1341,7 +1341,7 @@ describe("subquery predicates", () => {
   it("compiles IN subquery with type-aware field extraction", () => {
     const ctx: PredicateCompilerContext = {
       dialect: postgresDialect,
-      paging: "unpaged",
+      paging: { kind: "unpaged" },
       schema: DEFAULT_SQL_SCHEMA,
       compileQuery: () => sql`SELECT score FROM scores`,
       windowFunctions: true,
@@ -1374,7 +1374,7 @@ describe("subquery predicates", () => {
   it("compiles NOT IN subquery", () => {
     const ctx: PredicateCompilerContext = {
       dialect: sqliteDialect,
-      paging: "unpaged",
+      paging: { kind: "unpaged" },
       schema: DEFAULT_SQL_SCHEMA,
       compileQuery: () => sql`SELECT blocked_id FROM blocklist`,
       windowFunctions: true,
@@ -1394,7 +1394,7 @@ describe("subquery predicates", () => {
   it("rejects IN subqueries that project more than one column", () => {
     const ctx: PredicateCompilerContext = {
       dialect: sqliteDialect,
-      paging: "unpaged",
+      paging: { kind: "unpaged" },
       schema: DEFAULT_SQL_SCHEMA,
       compileQuery: () => sql`SELECT user_id, role FROM admins`,
       windowFunctions: true,
@@ -1430,7 +1430,7 @@ describe("subquery predicates", () => {
   it("rejects IN subqueries with known scalar type mismatches", () => {
     const ctx: PredicateCompilerContext = {
       dialect: postgresDialect,
-      paging: "unpaged",
+      paging: { kind: "unpaged" },
       schema: DEFAULT_SQL_SCHEMA,
       compileQuery: () => sql`SELECT name FROM people`,
       windowFunctions: true,
@@ -1462,7 +1462,7 @@ describe("subquery predicates", () => {
   it("rejects IN subqueries with non-scalar value types", () => {
     const ctx: PredicateCompilerContext = {
       dialect: sqliteDialect,
-      paging: "unpaged",
+      paging: { kind: "unpaged" },
       schema: DEFAULT_SQL_SCHEMA,
       compileQuery: () => sql`SELECT profile FROM people`,
       windowFunctions: true,
@@ -1496,7 +1496,7 @@ describe("subquery predicates", () => {
   it("throws when graphId is not specified on EXISTS subquery", () => {
     const ctx: PredicateCompilerContext = {
       dialect: sqliteDialect,
-      paging: "unpaged",
+      paging: { kind: "unpaged" },
       schema: DEFAULT_SQL_SCHEMA,
       compileQuery: () => sql`SELECT 1`,
       windowFunctions: true,

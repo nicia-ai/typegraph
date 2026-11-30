@@ -36,7 +36,10 @@ import { isAggregatedStatement } from "../compiler/aggregated-statement";
 import {
   compileNameCheckedQuery,
   type CompileQueryOptions,
+  pagedStatement,
   selectionOrderColumn,
+  type StatementPaging,
+  UNPAGED_STATEMENT,
 } from "../compiler/index";
 import {
   carriesFieldCursorKey,
@@ -617,6 +620,16 @@ export class ExecutableQuery<
     });
   }
 
+  /**
+   * The paging of a cursor page of this query: checked against the vector
+   * capabilities of the backend its statement compiles for (the backend
+   * whose strategy `#compileOptions()` compiles with), as that backend
+   * declares them.
+   */
+  #pagedStatement(): StatementPaging {
+    return pagedStatement(this.#config.backend?.capabilities.vector);
+  }
+
   #dialect(): SqlDialect {
     return this.#config.dialect ?? "sqlite";
   }
@@ -1139,7 +1152,7 @@ export class ExecutableQuery<
         this.#compileOptions(),
         "wrapped",
         shape,
-        carriesCursor ? "paged" : "unpaged",
+        carriesCursor ? this.#pagedStatement() : UNPAGED_STATEMENT,
       ),
       provenance: {
         graphId: this.#config.graphId,
@@ -2201,7 +2214,7 @@ export class ExecutableQuery<
       this.#compileOptions(),
       "decoded",
       this.#searchCursorBinding() === undefined ? "rows" : "cursor-keyed",
-      "paged",
+      this.#pagedStatement(),
     );
     const rawRows = await backend.execute<Record<string, unknown>>(compiled);
     const dialect = this.#config.dialect ?? "sqlite";

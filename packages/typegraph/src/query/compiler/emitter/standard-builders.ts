@@ -1,7 +1,4 @@
-import {
-  type RepeatableApproximateSearch,
-  type VectorIndexType,
-} from "../../../backend/types";
+import { type VectorIndexType } from "../../../backend/types";
 import {
   CompilerInvariantError,
   UnsupportedBackendCapabilityError,
@@ -26,7 +23,6 @@ import {
 } from "../../dialect/types";
 import {
   assertApproximateMetricSupported,
-  resolveRepeatableApproximateSearch,
   vectorDefinedDistanceConditions,
   vectorMinScoreCondition,
   vectorScoreExpression,
@@ -1460,18 +1456,14 @@ function assertRepeatableApproximateSearch(
   input: Readonly<{
     paging: StatementPaging;
     approximateRetrieval: boolean;
-    repeatability: RepeatableApproximateSearch;
     engine: string;
     nodeKind: string;
     fieldPath: string;
   }>,
 ): void {
-  if (
-    input.paging !== "paged" ||
-    !input.approximateRetrieval ||
-    input.repeatability.repeatable
-  )
-    return;
+  if (input.paging.kind !== "paged" || !input.approximateRetrieval) return;
+  const repeatability = input.paging.repeatableApproximateSearch;
+  if (repeatability.repeatable) return;
   throw new UnsupportedBackendCapabilityError(
     "Cursor pagination of an approximate vector search",
     "vector.repeatableApproximateSearch",
@@ -1479,9 +1471,9 @@ function assertRepeatableApproximateSearch(
       engine: input.engine,
       nodeKind: input.nodeKind,
       fieldPath: input.fieldPath,
-      reason: input.repeatability.reason,
+      reason: repeatability.reason,
     },
-    `Drop approximate: true to page the exact search, or read the approximate search with execute() alone: ${input.repeatability.reason}.`,
+    `Drop approximate: true to page the exact search, or read the approximate search with execute() alone: ${repeatability.reason}.`,
   );
 }
 
@@ -1610,9 +1602,6 @@ export function buildStandardEmbeddingsCte(
         approximateRetrieval: engineFormIsApproximate(
           vectorStrategy,
           annSlot.indexType,
-        ),
-        repeatability: resolveRepeatableApproximateSearch(
-          vectorStrategy.capabilities,
         ),
         engine: vectorStrategy.name,
         nodeKind: kind,

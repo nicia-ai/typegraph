@@ -96,7 +96,7 @@ function createContext(
   dialect: PredicateCompilerContext["dialect"] = sqliteDialect,
 ): PredicateCompilerContext {
   return {
-    paging: "unpaged",
+    paging: { kind: "unpaged" },
     dialect,
     schema: DEFAULT_SQL_SCHEMA,
     compileQuery: () => sql`SELECT 1`,

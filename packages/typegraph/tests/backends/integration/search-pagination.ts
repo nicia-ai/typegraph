@@ -497,6 +497,16 @@ function encodeCursorJson(json: unknown): string {
     .replace(/=+$/, "");
 }
 
+/** A refusal to page an approximate search, as `refused: <reason>`; any other failure is thrown. */
+function repeatabilityRefusal(error: unknown): string {
+  if (
+    error instanceof UnsupportedBackendCapabilityError &&
+    error.details["capability"] === "vector.repeatableApproximateSearch"
+  )
+    return `refused: ${String(error.details["reason"])}`;
+  throw error;
+}
+
 async function expectApproximatePagingRefusal(
   query: () => SearchQuery,
   reason: string,
@@ -1027,6 +1037,88 @@ export function registerSearchPaginationIntegrationTests(
             ).then(() => executed)
           : await walkOneByOne(approximate);
         expect(walked).toEqual(executed);
+      }
+    });
+
+    it("reads an approximate search's repeatability from the backend's effective declaration, not its strategy's, for a search, a nested search and a batched page", async (ctx) => {
+      const laneStore = storeWith(context, ctx, "vector");
+      const laneBackend = laneStore.backend;
+      const strategy = laneBackend.vectorStrategy;
+      const laneVector = laneBackend.capabilities.vector;
+      if (strategy === undefined || laneVector === undefined) {
+        ctx.skip();
+        return;
+      }
+      await seedRanked(laneStore);
+      // The backend advertises an approximate search it cannot repeat, over
+      // a strategy that declares one it can: the backend's declaration is
+      // the one a caller reads, so it is the one paging honors.
+      const reason =
+        "this backend declares its approximate search unrepeatable";
+      const backend = deriveBackend(laneBackend, {
+        capabilities: {
+          ...laneBackend.capabilities,
+          vector: {
+            ...laneVector,
+            repeatableApproximateSearch: { repeatable: false, reason },
+          },
+        },
+      });
+      expect(backend.capabilities.vector?.repeatableApproximateSearch).toEqual({
+        repeatable: false,
+        reason,
+      });
+      expect(backend.vectorStrategy).toBe(strategy);
+      const store = createStore(integrationTestGraph, backend);
+      const direct = () =>
+        searchArticles(store, { kind: "vector", approximate: true })
+          .orderBy("a", "category", "asc")
+          .select((row) => ({ id: row.a.id }));
+      const nested = () =>
+        store
+          .query()
+          .from("Article", "a")
+          .where((expressions) =>
+            expressions.$exists((subquery, outer) =>
+              subquery
+                .from("Article", "x")
+                .whereNode("x", (x) =>
+                  x.embedding.similarTo(QUERY_VECTOR, 3, { approximate: true }),
+                )
+                .whereNode("x", (_x, inner) => expr.eq(inner.x.id, outer.a.id))
+                .project((inner) => ({ id: inner.x.id })),
+            ),
+          )
+          .orderBy("a", "category", "asc")
+          .orderBy("a", "id", "asc")
+          .select((row) => ({ id: row.a.id }));
+      // An engine form that retrieves exactly (`searchIsExact`) is never
+      // refused, whatever the backend declares.
+      const retrievesApproximately = strategy.searchIsExact !== true;
+      const refused = `refused: ${reason}`;
+      for (const query of [direct, nested]) {
+        const executed = await executedIds(query());
+        expect(executed.length).toBeGreaterThan(0);
+        const expected = retrievesApproximately ? refused : executed;
+        expect({
+          paginate: await walk(store, query, "paginate", "forward", 2).catch(
+            repeatabilityRefusal,
+          ),
+          page: await walk(store, query, "page", "backward", 2).catch(
+            repeatabilityRefusal,
+          ),
+          batched: await walk(store, query, "batchOnce", "forward", 2).catch(
+            repeatabilityRefusal,
+          ),
+          stream: await walk(store, query, "stream", "forward", 2).catch(
+            repeatabilityRefusal,
+          ),
+        }).toEqual({
+          paginate: expected,
+          page: expected,
+          batched: expected,
+          stream: expected,
+        });
       }
     });
 

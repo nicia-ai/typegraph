@@ -10,6 +10,10 @@ import {
   type RecursiveTraversalVerdict,
 } from "../../backend/capabilities/recursive-traversal";
 import {
+  type RepeatableApproximateSearch,
+  type VectorCapabilities,
+} from "../../backend/types";
+import {
   CompilerInvariantError,
   UnsupportedPredicateError,
 } from "../../errors";
@@ -39,6 +43,7 @@ import {
   nullIfTrailingLikeEscape,
 } from "../dialect/like-escape";
 import { type DialectAdapter } from "../dialect/types";
+import { resolveRepeatableApproximateSearch } from "../dialect/vector-strategy";
 import { type VectorStrategy } from "../dialect/vector-strategy";
 import type { DatabaseExpression } from "../expressions";
 import {
@@ -479,14 +484,48 @@ function compileParameterizedStringPattern(
 
 /**
  * Whether a compiled query is read a cursor page at a time (`paged`: the
- * `paginate()`, `page()` and `stream()` terminals) or in one read
- * (`unpaged`). Each page re-runs the whole query, nested statements included,
- * so a paged query compiles every search it holds under the cursor page's
- * checks (an approximate vector search the engine cannot repeat is refused).
- * It is a property of the query, not of one statement's shape: a page of a
- * query without an outer search compiles in the `rows` shape.
+ * `paginate()`, `page()` and `stream()` terminals, and a `batchOnce()` page
+ * that carries a cursor) or in one read (`unpaged`). Each page re-runs the
+ * whole query, nested statements included, so a paged query compiles every
+ * search it holds under the cursor page's checks: an approximate vector
+ * search is refused unless `repeatableApproximateSearch`, what the backend
+ * running the page declares ({@link pagedStatement}), says it repeats. It is
+ * a property of the query, not of one statement's shape: a page of a query
+ * without an outer search compiles in the `rows` shape.
  */
-export type StatementPaging = "paged" | "unpaged";
+export type StatementPaging =
+  | Readonly<{ kind: "unpaged" }>
+  | Readonly<{
+      kind: "paged";
+      repeatableApproximateSearch: RepeatableApproximateSearch;
+    }>;
+
+/** The paging of a query read in one read, every statement's default. */
+export const UNPAGED_STATEMENT: StatementPaging = { kind: "unpaged" };
+
+/**
+ * The paging of a cursor page read from a backend whose effective vector
+ * capabilities are `vector` (`backend.capabilities.vector`, the declaration
+ * a caller reads, which a backend may set over its strategy's): the one
+ * source of the repeatability the page's approximate searches are checked
+ * against, read once per page and shared by every statement nested in it. A
+ * backend that declares no vector capabilities declares no repeatable
+ * approximate search.
+ */
+export function pagedStatement(
+  vector: VectorCapabilities | undefined,
+): StatementPaging {
+  return {
+    kind: "paged",
+    repeatableApproximateSearch:
+      vector === undefined ?
+        {
+          repeatable: false,
+          reason: "the backend declares no vector capabilities",
+        }
+      : resolveRepeatableApproximateSearch(vector),
+  };
+}
 
 /**
  * Compiler context passed to recursive compilation functions.

@@ -127,7 +127,7 @@ function makePipelineContext(
   dialect: DialectAdapter = getDialect("sqlite"),
 ): PredicateCompilerContext {
   return {
-    paging: "unpaged",
+    paging: { kind: "unpaged" },
     dialect,
     schema: DEFAULT_SQL_SCHEMA,
     compileQuery: () => sql`SELECT 1`,

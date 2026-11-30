@@ -19,8 +19,10 @@ export {
   compileFieldColumn,
   compileFieldValue,
   compilePredicateExpression,
+  pagedStatement,
   type PredicateCompilerContext,
   type StatementPaging,
+  UNPAGED_STATEMENT,
 } from "./predicates";
 export {
   compileVariableLengthQuery,
@@ -142,6 +144,7 @@ import {
   compileFieldValue,
   type PredicateCompilerContext,
   type StatementPaging,
+  UNPAGED_STATEMENT,
 } from "./predicates";
 import {
   compileVariableLengthQuery,
@@ -339,7 +342,7 @@ export function compileNameCheckedQuery(
   options: CompileQueryOptions | SqlDialect,
   usage: SqlNameUsage,
   shape: StatementShape = "rows",
-  paging: StatementPaging = "unpaged",
+  paging: StatementPaging = UNPAGED_STATEMENT,
 ): CompiledSelectSql {
   const { compiled, names } = compileQueryWithSqlNames(
     ast,
@@ -362,7 +365,7 @@ export function compileQueryWithSqlNames(
   graphId: string,
   options: CompileQueryOptions | SqlDialect,
   shape: StatementShape = "rows",
-  paging: StatementPaging = "unpaged",
+  paging: StatementPaging = UNPAGED_STATEMENT,
 ): Readonly<{ compiled: CompiledSelectSql; names?: SqlStatementNames }> {
   // Every compile from outside the compiler enters here, with the aliases the
   // caller wrote; the compiler's own compiles of parts of a statement (which
@@ -578,7 +581,7 @@ function compileQueryInExpressionContext(
     return asCompiledSelectSql(compiled);
   }
 
-  if (shape === "cursor-keyed" && paging !== "paged")
+  if (shape === "cursor-keyed" && paging.kind !== "paged")
     throw new CompilerInvariantError(
       "A statement in the cursor-keyed shape was compiled for a query that is not paged",
       { phase: "relevance-cursor-key" },
