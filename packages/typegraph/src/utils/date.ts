@@ -14,6 +14,45 @@ import {
 } from "../errors";
 
 /**
+ * The time value a `Date` holds, read from the object itself rather than
+ * through any `getTime` it carries. A caller's `Date` can carry its own
+ * `getTime`, `toISOString` or `toJSON` (an own property, a subclass, a
+ * polyfill), so calling those on the value lets it state an instant other
+ * than the one it holds; `Date.prototype`'s own method reads the time value: `NaN` for an invalid `Date` and for an
+ * object that inherits from `Date.prototype` without holding a time value.
+ */
+export function dateTimeValue(date: Date): number {
+  try {
+    return Date.prototype.getTime.call(date);
+  } catch {
+    return Number.NaN;
+  }
+}
+
+/**
+ * The UTC ISO text of the instant a valid `Date` holds — the one encoder of a
+ * `Date` to text for every write, predicate and binding. Never the value's own
+ * `toJSON` or `toISOString`, which a caller's object can override to name a
+ * different instant: a `compareAndSet` expectation then matched a row holding
+ * the instant it named, and a create stored it. The caller has refused an
+ * invalid `Date` first (`dateTimeValue` is `NaN`); this throws `RangeError`
+ * for one, as `toISOString` does.
+ */
+export function dateInstantText(date: Date): string {
+  return timeValueText(dateTimeValue(date));
+}
+
+/**
+ * The UTC ISO text of a time value already read from a `Date`
+ * ({@link dateTimeValue}): the text {@link dateInstantText} gives, for a caller
+ * that must read the instant once and decide on it more than once. Throws
+ * `RangeError` for `NaN`.
+ */
+export function timeValueText(time: number): string {
+  return Date.prototype.toISOString.call(new Date(time));
+}
+
+/**
  * ISO 8601 datetime pattern.
  * Matches formats like:
  * - 2024-01-15T10:30:00.000Z
@@ -225,9 +264,9 @@ const YEAR_ZERO_PREFIX = "0000-";
 export function canonicalDateOperandText(operand: unknown): string | undefined {
   const text =
     operand instanceof Date ?
-      Number.isNaN(operand.getTime()) ?
+      Number.isNaN(dateTimeValue(operand)) ?
         undefined
-      : operand.toISOString()
+      : dateInstantText(operand)
     : operand;
   if (typeof text !== "string" || !isCanonicalIsoDate(text)) return undefined;
   return text.startsWith(YEAR_ZERO_PREFIX) ? undefined : text;
@@ -258,48 +297,6 @@ export function isPortableTimestamp(value: string): boolean {
   );
 }
 
-/** A value inside a props object, with its path from the props root. */
-export type PropsDateValue = Readonly<{ path: string; value: unknown }>;
-
-function propsPath(parent: string, key: string | number): string {
-  if (typeof key === "number") return `${parent}[${key}]`;
-  return parent === "" ? key : `${parent}.${key}`;
-}
-
-/**
- * The first `Date` a props value holds that no backend can store as a date
- * — one {@link canonicalDateOperandText} refuses — or `undefined`. The store
- * writes a `Date` as its `toISOString()` text wherever it appears in props,
- * so this walks every array element and plain-object value. PostgreSQL's
- * `timestamptz` cast refuses the text of a `Date` in year 0000, before the
- * common era (`-000001-…`) or after 9999 (`+010000-…`), so once stored, every
- * date predicate, ordering or typed read of that property failed there while
- * SQLite answered (and sorted the latter two out of chronological order).
- */
-export function findUnstorableDate(
-  value: unknown,
-  path = "",
-): PropsDateValue | undefined {
-  if (value instanceof Date) {
-    return canonicalDateOperandText(value) === undefined ?
-        { path, value }
-      : undefined;
-  }
-  if (Array.isArray(value)) {
-    for (const [index, element] of (value as readonly unknown[]).entries()) {
-      const found = findUnstorableDate(element, propsPath(path, index));
-      if (found !== undefined) return found;
-    }
-    return undefined;
-  }
-  if (typeof value !== "object" || value === null) return undefined;
-  for (const [key, element] of Object.entries(value)) {
-    const found = findUnstorableDate(element, propsPath(path, key));
-    if (found !== undefined) return found;
-  }
-  return undefined;
-}
-
 /** What {@link isCanonicalDateOperand} accepts, as a refusal names it. */
 export const CANONICAL_DATE_OPERAND_EXPECTATION =
   "a Date or a canonical UTC ISO-8601 string (YYYY-MM-DDTHH:mm:ss.sssZ) in the years 0001 to 9999";
@@ -314,8 +311,8 @@ export const CANONICAL_DATE_OPERAND_EXPECTATION =
  */
 export function describeDateOperand(operand: unknown): string {
   if (operand instanceof Date) {
-    return Number.isNaN(operand.getTime()) ? "an invalid Date" : (
-        `the Date ${operand.toISOString()}`
+    return Number.isNaN(dateTimeValue(operand)) ? "an invalid Date" : (
+        `the Date ${dateInstantText(operand)}`
       );
   }
   return `${typeof operand} ${operandText(operand)}`;

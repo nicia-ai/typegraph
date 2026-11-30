@@ -124,8 +124,13 @@ import {
   ValidationError,
 } from "../../errors";
 import {
+  parseNodeProps,
+  parseStoredNodeProps,
+  throwUnstorableDate,
   unrecognizedOptionKeyIssues,
-  validateNodeProps,
+  unstorableDateIssue,
+  unstorableDateIssueOf,
+  validateStoredNodeProps,
 } from "../../errors/validation";
 import { type IdentityFoldPlan } from "../../identity/service";
 import { type IdentityTarget } from "../../identity/sql-target";
@@ -156,6 +161,7 @@ import { compareCodePoints, compareStrings } from "../../utils/compare";
 import {
   assertOrderedValidityWindow,
   assertWritableValidityWindow,
+  dateInstantText,
   nowIso,
   preservesImmutableLowerBound,
   resolveStampedValidityLowerBound,
@@ -234,7 +240,10 @@ import {
   unsupportedResolvedMutationSet,
 } from "../resolved-mutation-set";
 import { type NodeRow, rowToEdge, rowToNode } from "../row-mappers";
-import { reviveStoredDateProps } from "../stored-date-revival";
+import {
+  encodeStoredDatesFor,
+  reviveStoredDateProps,
+} from "../stored-date-revival";
 import {
   type BulkOperationHookContext,
   compareAndSetAbsent,
@@ -1499,7 +1508,7 @@ export function createNodeBatchValidationSeams(
  * surface.
  */
 type NodeCreateInternalOptions = Readonly<{
-  /** `input.props` is already the output of `validateNodeProps`. */
+  /** `input.props` is already the output of `validateStoredNodeProps`. */
   propsPreValidated?: boolean;
 }>;
 
@@ -1537,7 +1546,7 @@ function draftNodeCreate<G extends GraphDef>(
   const validatedProps =
     options?.propsPreValidated === true ?
       input.props
-    : validateNodeProps(nodeKind.schema, input.props, {
+    : validateStoredNodeProps(nodeKind.schema, input.props, {
         kind,
         operation: "create",
       });
@@ -1833,7 +1842,7 @@ function computeNodeUpdate<G extends GraphDef>(
 ) {
   const registration = getNodeRegistration(ctx.graph, kind);
   const schema = registration.type.schema;
-  const validatedProps = validateNodeProps(
+  const validatedProps = validateStoredNodeProps(
     schema,
     { ...reviveStoredDateProps(schema, existingProps), ...inputProps },
     { kind, operation: "update", id },
@@ -2768,7 +2777,7 @@ export function prepareNodeReplacement<G extends GraphDef>(
   props: Record<string, unknown>,
 ): Record<string, unknown> {
   const schema = getNodeRegistration(ctx.graph, kind).type.schema;
-  return validateNodeProps(schema, props, { kind, operation: "update" });
+  return validateStoredNodeProps(schema, props, { kind, operation: "update" });
 }
 
 /**
@@ -4701,10 +4710,16 @@ function resolveExistingGetOrCreateLeg<G extends GraphDef>(
   };
 }
 
-/** One constraint match on an existing row, with the leg it resolved to. */
+/**
+ * One constraint match on an existing row, with the leg it resolved to.
+ * `updateProps` is the update a revising leg applies: the schema's output for
+ * the stated props (`parseStoredNodeProps`), not their stored rendering,
+ * because the update re-parses its input through the kind's schema, where
+ * `z.date()` refuses the stored text. The update stores its own rendering.
+ */
 type ExistingGetOrCreateMatch = Readonly<{
   existing: BackendNodeRow;
-  validatedProps: Record<string, unknown>;
+  updateProps: Record<string, unknown>;
   leg: ExistingGetOrCreateLeg;
 }>;
 
@@ -4723,7 +4738,7 @@ async function writeOwedExistingGetOrCreateLeg<G extends GraphDef>(
   entry: OperationEntry,
   match: ExistingGetOrCreateMatch,
 ): Promise<GetOrCreateResult> {
-  const { existing, validatedProps, leg } = match;
+  const { existing, updateProps, leg } = match;
   if (leg.leg === "found") {
     await runCompositionAttachmentWritePlan(
       ctx,
@@ -4742,7 +4757,7 @@ async function writeOwedExistingGetOrCreateLeg<G extends GraphDef>(
     {
       kind: existing.kind,
       id: existing.id as UpdateNodeInput["id"],
-      props: validatedProps,
+      props: updateProps,
     },
     entry,
     {
@@ -4935,7 +4950,7 @@ async function assertGetOrCreateBatchApplicable<G extends GraphDef>(
 
       const moves: DecidedAttachmentMove[] = [];
       const transitions: NodeClaimTransition[] = [];
-      for (const { existing, validatedProps, leg } of owed) {
+      for (const { existing, updateProps, leg } of owed) {
         const { kind, id } = existing;
         // Re-read under the lock: the row the leg was resolved from was read
         // lock-free.
@@ -4969,7 +4984,7 @@ async function assertGetOrCreateBatchApplicable<G extends GraphDef>(
         }
         if (leg.leg === "revise") {
           const { registration, validatedProps: nextProps } =
-            resolveNodeUpdateProps(ctx, current, validatedProps);
+            resolveNodeUpdateProps(ctx, current, updateProps);
           transitions.push(
             nodeClaimTransition(current, nextProps, registration.unique ?? []),
           );
@@ -6422,11 +6437,82 @@ function validateNodePropertySubset(
   const suppliedProperties = Object.fromEntries(
     Object.keys(properties).map((property) => [property, true as const]),
   );
-  return validateNodeProps(
+  // Parsed only: the storability of a `Date` is decided by the encoder, from
+  // the one rendering it writes (`encodeSetUpdateValue`).
+  return parseNodeProps(
     z.object(schema.shape).pick(suppliedProperties).partial(),
     properties,
     context,
   );
+}
+
+/**
+ * A set update's validated patch or expectation value, encoded as the JSON the
+ * backend receives (`encodeStoredDatesFor`). A `Date` its property's schema
+ * would not read back as a `Date` is refused: the after-image would hold a
+ * string where the caller stated a `Date`, and the uniqueness claim rebuilt
+ * from it would not match the one a create takes for that `Date`.
+ */
+function encodeSetUpdateValue(
+  schema: z.ZodObject<z.ZodRawShape>,
+  kind: string,
+  property: string,
+  value: unknown,
+): unknown {
+  // Encoded as a one-property props object, so the kind schema states the
+  // property's position and the reported path starts at the property.
+  const encoding = encodeStoredDatesFor(schema, { [property]: value }, "");
+  if (encoding.kind === "encoded") {
+    return (encoding.value as Record<string, unknown>)[property];
+  }
+  if (encoding.kind === "unstorable") {
+    throwUnstorableDate(unstorableDateIssueOf(encoding.unstorable), {
+      entityType: "node",
+      kind,
+      operation: "update",
+    });
+  }
+  throw new ValidationError(
+    `Set update property "${property}" holds a Date at ${encoding.path} that its schema does not read back as a Date`,
+    {
+      entityType: "node",
+      kind,
+      operation: "update",
+      issues: [
+        {
+          path: encoding.path,
+          message:
+            "A set update stores a Date as its ISO text, which only a position whose schema accepts nothing but a Date reads back as a Date",
+        },
+      ],
+    },
+  );
+}
+
+/**
+ * The stored text a `compareAndSet()` expectation's `Date` compares as: the
+ * instant the caller stated, encoded by the encoder every write uses
+ * (`encodeSetUpdateValue`). Only its type is validated: it must be a
+ * storable `Date` (`unstorableDateIssue`, the decision every write makes)
+ * at a position the store reads back as a `Date`. A schema's transforms and
+ * `.overwrite()` checks decide what a WRITE stores; applying one here would
+ * compare a different instant than the caller stated, so an expectation of
+ * noon matched a row holding the midnight a normalizing schema writes.
+ */
+function expectedDateText(
+  schema: z.ZodObject<z.ZodRawShape>,
+  kind: string,
+  property: string,
+  value: Date,
+): JsonScalar {
+  const unstorable = unstorableDateIssue({ [property]: value });
+  if (unstorable !== undefined) {
+    throw new ValidationError(
+      `compareAndSet() expected property "${property}": ${unstorable.path}: ${unstorable.message}`,
+      { entityType: "node", kind, operation: "update", issues: [unstorable] },
+    );
+  }
+  return encodeSetUpdateValue(schema, kind, property, value) as JsonScalar;
 }
 
 function normalizeCompareAndSetExpectations(
@@ -6469,9 +6555,20 @@ function normalizeCompareAndSetExpectations(
       expected[property] = { kind: "absent" };
       continue;
     }
+    // A `Date` is the one object an expectation may state. It names an
+    // instant to compare, not a value to write, so it is not parsed through
+    // the property's schema: a transform or `.overwrite()` there would turn
+    // it into a different instant than the caller stated.
+    if (value instanceof Date) {
+      expected[property] = {
+        kind: "value",
+        value: expectedDateText(schema, kind, property, value),
+      };
+      continue;
+    }
     if (value === undefined || (typeof value === "object" && value !== null)) {
       throw new ValidationError(
-        `compareAndSet() expected property "${property}" must be a JSON scalar or compareAndSetAbsent`,
+        `compareAndSet() expected property "${property}" must be a JSON scalar, a Date, or compareAndSetAbsent`,
         {
           entityType: "node",
           kind,
@@ -6480,7 +6577,7 @@ function normalizeCompareAndSetExpectations(
             {
               path: property,
               message:
-                "Expected a string, number, boolean, null, or compareAndSetAbsent",
+                "Expected a string, number, boolean, null, Date, or compareAndSetAbsent",
             },
           ],
         },
@@ -6489,13 +6586,19 @@ function normalizeCompareAndSetExpectations(
     scalarExpectedInput[property] = value;
   }
 
+  if (Object.keys(scalarExpectedInput).length === 0) return expected;
   const parsedExpected = validateNodePropertySubset(
     schema,
     scalarExpectedInput,
     { kind, operation: "update" },
   );
   for (const property of Object.keys(scalarExpectedInput)) {
-    const value = parsedExpected[property];
+    const value = encodeSetUpdateValue(
+      schema,
+      kind,
+      property,
+      parsedExpected[property],
+    );
     if (value === undefined || (typeof value === "object" && value !== null)) {
       throw new ValidationError(
         `compareAndSet() expected property "${property}" did not resolve to a JSON scalar`,
@@ -6598,8 +6701,11 @@ export async function executeNodeSetUpdate<G extends GraphDef>(
       unsetProperties.push(property);
       continue;
     }
-    assertJsonValue(value, property, `Node "${kind}" ${operation} patch`);
-    patch[property] = value as JsonValue;
+    // The backend receives JSON, so a validated `Date` is encoded here as the
+    // text every other write stores for it; anything else non-JSON is refused.
+    const encoded = encodeSetUpdateValue(schema, kind, property, value);
+    assertJsonValue(encoded, property, `Node "${kind}" ${operation} patch`);
+    patch[property] = encoded as JsonValue;
   }
   if (Object.keys(patch).length === 0 && unsetProperties.length === 0) {
     throw new ValidationError(
@@ -8147,10 +8253,11 @@ export async function executeNodeGetOrCreateByConstraint<G extends GraphDef>(
 
   const registration = getNodeRegistration(ctx.graph, kind);
   const nodeKind = registration.type;
-  const validatedProps = validateNodeProps(nodeKind.schema, props, {
-    kind,
-    operation: "create",
-  });
+  const { stored: validatedProps, output } = parseStoredNodeProps(
+    nodeKind.schema,
+    props,
+    { kind, operation: "create" },
+  );
 
   const constraint = resolveConstraint(ctx.graph, kind, constraintName);
 
@@ -8210,7 +8317,7 @@ export async function executeNodeGetOrCreateByConstraint<G extends GraphDef>(
 
     return applyExistingGetOrCreateLeg(ctx, entry, {
       existing: existingRow,
-      validatedProps,
+      updateProps: output,
       leg: resolveExistingGetOrCreateLeg(ctx, existingRow, {
         ifExists,
         partOf,
@@ -8239,7 +8346,7 @@ export async function executeNodeFindByConstraint<G extends GraphDef>(
 ): Promise<Node | undefined> {
   const registration = getNodeRegistration(ctx.graph, kind);
   const nodeKind = registration.type;
-  const validatedProps = validateNodeProps(nodeKind.schema, props, {
+  const validatedProps = validateStoredNodeProps(nodeKind.schema, props, {
     kind,
     operation: "create",
   });
@@ -8289,23 +8396,29 @@ function validateAndComputeKeys(
   kind: string,
   constraint: UniqueConstraint,
   items: readonly Readonly<{ props: Record<string, unknown> }>[],
-): { validatedProps: Record<string, unknown>; key: string | undefined }[] {
+): {
+  validatedProps: Record<string, unknown>;
+  output: Record<string, unknown>;
+  key: string | undefined;
+}[] {
   const validated: {
     validatedProps: Record<string, unknown>;
+    output: Record<string, unknown>;
     key: string | undefined;
   }[] = [];
 
   for (const item of items) {
-    const validatedProps = validateNodeProps(nodeKind.schema, item.props, {
-      kind,
-      operation: "create",
-    });
+    const { stored: validatedProps, output } = parseStoredNodeProps(
+      nodeKind.schema,
+      item.props,
+      { kind, operation: "create" },
+    );
     const key = uniqueConstraintKey(
       constraint,
       nodeKind.schema,
       validatedProps,
     );
-    validated.push({ validatedProps, key });
+    validated.push({ validatedProps, output, key });
   }
 
   return validated;
@@ -8517,7 +8630,7 @@ type ProbeScalar = string | number | boolean | Date;
  * string normalize identically — and produce identical predicates).
  */
 function normalizeProbeScalar(value: ProbeScalar): string | number | boolean {
-  return value instanceof Date ? value.toISOString() : value;
+  return value instanceof Date ? dateInstantText(value) : value;
 }
 
 const PROBE_NULL_TAG = 0;
@@ -8865,11 +8978,15 @@ export async function executeNodeBulkGetOrCreateByConstraint<
       candidates: readonly ClaimCandidate[];
       key: string;
       validatedProps: Record<string, unknown>;
+      output: Record<string, unknown>;
     }[] = [];
     const duplicateOf: { index: number; sourceIndex: number }[] = [];
     const seenKeys = new Map<string, number>();
 
-    for (const [index, { validatedProps, key }] of validated.entries()) {
+    for (const [
+      index,
+      { validatedProps, output, key },
+    ] of validated.entries()) {
       if (key === undefined) {
         toCreate.push({
           index,
@@ -8893,7 +9010,7 @@ export async function executeNodeBulkGetOrCreateByConstraint<
           input: createInputWithPartOf(kind, validatedProps, partOfAt(index)),
         });
       } else {
-        toFetch.push({ index, candidates, key, validatedProps });
+        toFetch.push({ index, candidates, key, validatedProps, output });
       }
     }
 
@@ -8906,7 +9023,7 @@ export async function executeNodeBulkGetOrCreateByConstraint<
     // (`resolveExistingGetOrCreateLeg`), shared with the single-item path.
     // A match whose node row is gone joins the creates.
     const matches: (ExistingGetOrCreateMatch & { index: number })[] = [];
-    for (const { index, candidates, key, validatedProps } of toFetch) {
+    for (const { index, candidates, key, validatedProps, output } of toFetch) {
       const existing = await resolveClaimedNode(
         ctx,
         target,
@@ -8924,7 +9041,7 @@ export async function executeNodeBulkGetOrCreateByConstraint<
       matches.push({
         index,
         existing,
-        validatedProps,
+        updateProps: output,
         leg: resolveExistingGetOrCreateLeg(ctx, existing, {
           ifExists,
           partOf: partOfAt(index),

@@ -217,11 +217,15 @@ function proposedClaims(
       concreteKind: upsert.kind,
       nodeId: upsert.id,
     };
+    // The props as given, never a copy: a stored rendering's key record
+    // (`heldAnObjectValue`) belongs to the rendering object itself, so a copy
+    // would key a `Date` field the stored text's way, not the way the claim
+    // writer below keys it.
     const entries = nodeClaimEntries(
       ctx.registry,
       upsert.kind,
       upsert.id,
-      { ...upsert.props },
+      upsert.props,
       upsert.constraints,
       "create",
     );
@@ -477,7 +481,7 @@ export async function applyResolvedNodeClaims<Output>(
     upserts.map((upsert) => ({
       kind: upsert.kind,
       id: upsert.id,
-      props: { ...upsert.props },
+      props: upsert.props,
       constraints: upsert.constraints,
     })),
     backend,
