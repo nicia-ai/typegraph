@@ -96,7 +96,11 @@ import {
   type TombstonedNodeRow,
   type UniqueRow,
 } from "../../backend/types";
-import { checkDisjointness, uniqueConstraintKey } from "../../constraints";
+import {
+  checkDisjointness,
+  uniqueConstraintKey,
+  uniqueConstraintKeyMoves,
+} from "../../constraints";
 import { type GraphDef } from "../../core/define-graph";
 import { assertJsonValue } from "../../core/json-value";
 import {
@@ -120,9 +124,13 @@ import {
   ValidationError,
 } from "../../errors";
 import {
+  parseNodeProps,
+  parseStoredNodeProps,
+  throwUnstorableDate,
   unrecognizedOptionKeyIssues,
   unstorableDateIssue,
-  validateNodeProps,
+  unstorableDateIssueOf,
+  validateStoredNodeProps,
 } from "../../errors/validation";
 import { type IdentityFoldPlan } from "../../identity/service";
 import { type IdentityTarget } from "../../identity/sql-target";
@@ -157,7 +165,6 @@ import {
   nowIso,
   preservesImmutableLowerBound,
   resolveStampedValidityLowerBound,
-  storedJsonText,
   validateOptionalCanonicalIsoDate,
   validateStatedValidityLowerBound,
 } from "../../utils/date";
@@ -176,6 +183,7 @@ import {
   isUniquenessClaimEntry,
   nodeClaimEntries,
   type NodeClaimItem,
+  nodeClaimKeySchema,
   type NodeClaimTransition,
   type NodeCreateClaimPlan,
   planNodeCreateClaims,
@@ -1242,7 +1250,7 @@ export function createNodeBatchValidationSeams(
   registerAppliedNodeUpdate: (
     kind: string,
     id: string,
-    oldProps: Record<string, unknown>,
+    storedProps: Record<string, unknown>,
     newProps: Record<string, unknown>,
     constraints: readonly UniqueConstraint[],
   ) => void;
@@ -1261,6 +1269,21 @@ export function createNodeBatchValidationSeams(
   // under different kinds are two claimants, and an id-keyed cache reads them
   // as one.
   const pendingUniqueOwners = new Map<string, ClaimOwner>();
+  // Per (constraint, owner) an in-slice update gave its claims back for: the
+  // key it kept, if any. The update released BY OWNER, so every other claim
+  // that owner holds under the constraint reads as free, whatever its key.
+  const releasedOwners = new Map<string, string | undefined>();
+
+  function releasedByOwner(row: UniqueRow): boolean {
+    const release = encodeTupleKey([
+      row.constraint_name,
+      row.concrete_kind,
+      row.node_id,
+    ]);
+    return (
+      releasedOwners.has(release) && releasedOwners.get(release) !== row.key
+    );
+  }
 
   async function getNodeCached(
     lookupGraphId: string,
@@ -1277,6 +1300,13 @@ export function createNodeBatchValidationSeams(
   }
 
   async function checkUniqueCached(
+    params: Parameters<GraphBackend["checkUnique"]>[0],
+  ): Promise<CachedUniqueRow> {
+    const row = await lookupUniqueCached(params);
+    return row !== undefined && releasedByOwner(row) ? undefined : row;
+  }
+
+  async function lookupUniqueCached(
     params: Parameters<GraphBackend["checkUnique"]>[0],
   ): Promise<CachedUniqueRow> {
     const cacheKey = buildUniqueCacheKey(
@@ -1307,7 +1337,7 @@ export function createNodeBatchValidationSeams(
       graph_id: params.graphId,
       kind: params.kind,
       id: params.id,
-      props: storedJsonText(params.props),
+      props: JSON.stringify(params.props),
       version: 1,
       // The simulated cached row only needs a NodeRow-shaped valid_from
       // (string | undefined, never null) for existence/uniqueness checks,
@@ -1361,76 +1391,65 @@ export function createNodeBatchValidationSeams(
   // create either (a) claims a value this update just freed yet gets rejected
   // against the stale reservation, or (b) passes the stale "free" cache for a
   // value this update just took and then violates the real constraint at
-  // flush, aborting the whole import. Mirrors the claim transition's key diff:
-  // for each constraint whose key changed, the released old key becomes free
-  // and the reserved new key becomes owned by this node AT ITS AXIS — the one
-  // row the transition actually wrote — while the remaining kinds the probe
-  // reads are recorded as vacant, which they are: the probe that let this
-  // update through visited every one of them.
+  // flush, aborting the whole import. Mirrors the claim transition: for each
+  // constraint whose key moved (`uniqueConstraintKeyMoves`, the decision the
+  // transition itself makes from the same stored and new props), the update
+  // gave back every other claim its owner held under it — by owner, so the
+  // overlay frees them by owner too, never by a key recomputed from the row it
+  // replaced — and holds the new key AT ITS AXIS, the one row the transition
+  // wrote, while the remaining kinds the probe reads are recorded as vacant,
+  // which they are: the probe that let this update through visited every one
+  // of them. A constraint whose key did not move was not touched, and neither
+  // is its overlay.
   function registerAppliedNodeUpdate(
     kind: string,
     id: string,
-    oldProps: Record<string, unknown>,
+    storedProps: Record<string, unknown>,
     newProps: Record<string, unknown>,
     constraints: readonly UniqueConstraint[],
   ): void {
     const owner: ClaimOwner = { concreteKind: kind, nodeId: id };
-    const oldEntries = new Map(
-      nodeClaimEntries(registry, kind, id, oldProps, constraints, "update").map(
-        (entry) => [entry.constraintName, entry],
-      ),
-    );
     const newEntries = new Map(
       nodeClaimEntries(registry, kind, id, newProps, constraints, "update").map(
         (entry) => [entry.constraintName, entry],
       ),
     );
 
+    const schema =
+      constraints.length === 0 ? undefined : nodeClaimKeySchema(registry, kind);
     for (const constraint of constraints) {
-      const oldEntry = oldEntries.get(constraint.name);
+      if (
+        schema === undefined ||
+        !uniqueConstraintKeyMoves(constraint, schema, storedProps, newProps)
+      ) {
+        continue;
+      }
       const newEntry = newEntries.get(constraint.name);
-      if (oldEntry?.key === newEntry?.key) continue;
-
-      const kindsToCheck = uniquenessProbeKinds(
+      releasedOwners.set(
+        encodeTupleKey([constraint.name, kind, id]),
+        newEntry?.key,
+      );
+      if (newEntry === undefined) continue;
+      for (const kindToCheck of uniquenessProbeKinds(
         kind,
         constraint.scope,
         registry,
-      );
-
-      if (oldEntry !== undefined) {
-        for (const kindToCheck of kindsToCheck) {
-          const cacheKey = buildUniqueCacheKey(
-            graphId,
-            kindToCheck,
-            constraint.name,
-            oldEntry.key,
-          );
-          // This node released the key on the real backend, so it is now
-          // free. Clear any pending reservation and record the known-free
-          // state (overwriting a stale seeded owner) so a later create's
-          // pre-check sees a vacancy instead of a redundant backend read.
-          pendingUniqueOwners.delete(cacheKey);
-          uniqueCache.set(cacheKey, undefined);
+      )) {
+        const cacheKey = buildUniqueCacheKey(
+          graphId,
+          kindToCheck,
+          constraint.name,
+          newEntry.key,
+        );
+        if (kindToCheck === newEntry.axis) {
+          // This node now holds the key on the real backend. A pending owner
+          // shadows the seeded uniqueCache entry (checkUniqueCached consults
+          // it first), matching registerPendingUniqueEntries' reservation.
+          pendingUniqueOwners.set(cacheKey, owner);
+          continue;
         }
-      }
-      if (newEntry !== undefined) {
-        for (const kindToCheck of kindsToCheck) {
-          const cacheKey = buildUniqueCacheKey(
-            graphId,
-            kindToCheck,
-            constraint.name,
-            newEntry.key,
-          );
-          if (kindToCheck === newEntry.axis) {
-            // This node now holds the key on the real backend. A pending owner
-            // shadows the seeded uniqueCache entry (checkUniqueCached consults
-            // it first), matching registerPendingUniqueEntries' reservation.
-            pendingUniqueOwners.set(cacheKey, owner);
-            continue;
-          }
-          pendingUniqueOwners.delete(cacheKey);
-          uniqueCache.set(cacheKey, undefined);
-        }
+        pendingUniqueOwners.delete(cacheKey);
+        uniqueCache.set(cacheKey, undefined);
       }
     }
   }
@@ -1491,7 +1510,7 @@ export function createNodeBatchValidationSeams(
  * surface.
  */
 type NodeCreateInternalOptions = Readonly<{
-  /** `input.props` is already the output of `validateNodeProps`. */
+  /** `input.props` is already the output of `validateStoredNodeProps`. */
   propsPreValidated?: boolean;
 }>;
 
@@ -1529,7 +1548,7 @@ function draftNodeCreate<G extends GraphDef>(
   const validatedProps =
     options?.propsPreValidated === true ?
       input.props
-    : validateNodeProps(nodeKind.schema, input.props, {
+    : validateStoredNodeProps(nodeKind.schema, input.props, {
         kind,
         operation: "create",
       });
@@ -1825,7 +1844,7 @@ function computeNodeUpdate<G extends GraphDef>(
 ) {
   const registration = getNodeRegistration(ctx.graph, kind);
   const schema = registration.type.schema;
-  const validatedProps = validateNodeProps(
+  const validatedProps = validateStoredNodeProps(
     schema,
     { ...reviveStoredDateProps(schema, existingProps), ...inputProps },
     { kind, operation: "update", id },
@@ -2302,7 +2321,7 @@ async function prepareNodeUpdateSet<G extends GraphDef>(
     transitions.push({
       kind: created.kind,
       id: created.id,
-      heldProps: undefined,
+      restores: true,
       props: created.validatedProps,
       constraints: created.uniqueConstraints,
     });
@@ -2769,7 +2788,7 @@ export function prepareNodeReplacement<G extends GraphDef>(
   props: Record<string, unknown>,
 ): Record<string, unknown> {
   const schema = getNodeRegistration(ctx.graph, kind).type.schema;
-  return validateNodeProps(schema, props, { kind, operation: "update" });
+  return validateStoredNodeProps(schema, props, { kind, operation: "update" });
 }
 
 /**
@@ -3535,6 +3554,10 @@ function ownerClaimConstraint<G extends GraphDef>(
  * longer claiming here — is inert, which is what keeps a lookup from handing
  * back, or rewriting, a node the key no longer belongs to. Read rather than
  * written away because databases already carry such rows.
+ *
+ * The node's key is derived from the value it stores, through its OWN kind's
+ * schema by the key owner, never a re-parse, which would key a value the row
+ * does not hold.
  */
 function claimedNodeRow<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
@@ -3555,6 +3578,7 @@ function claimedNodeRow<G extends GraphDef>(
   if (ownerConstraint === undefined) return undefined;
   const heldKey = uniqueConstraintKey(
     ownerConstraint,
+    getNodeRegistration(ctx.graph, node.kind).type.schema,
     rowPropsToObject(node.props),
   );
   return heldKey === key ? node : undefined;
@@ -4703,10 +4727,16 @@ function resolveExistingGetOrCreateLeg<G extends GraphDef>(
   };
 }
 
-/** One constraint match on an existing row, with the leg it resolved to. */
+/**
+ * One constraint match on an existing row, with the leg it resolved to.
+ * `updateProps` is the update a revising leg applies: the schema's output for
+ * the stated props (`parseStoredNodeProps`), not their stored rendering,
+ * because the update re-parses its input through the kind's schema, where
+ * `z.date()` refuses the stored text. The update stores its own rendering.
+ */
 type ExistingGetOrCreateMatch = Readonly<{
   existing: BackendNodeRow;
-  validatedProps: Record<string, unknown>;
+  updateProps: Record<string, unknown>;
   leg: ExistingGetOrCreateLeg;
 }>;
 
@@ -4725,7 +4755,7 @@ async function writeOwedExistingGetOrCreateLeg<G extends GraphDef>(
   entry: OperationEntry,
   match: ExistingGetOrCreateMatch,
 ): Promise<GetOrCreateResult> {
-  const { existing, validatedProps, leg } = match;
+  const { existing, updateProps, leg } = match;
   if (leg.leg === "found") {
     await runCompositionAttachmentWritePlan(
       ctx,
@@ -4747,7 +4777,7 @@ async function writeOwedExistingGetOrCreateLeg<G extends GraphDef>(
     {
       kind: existing.kind,
       id: existing.id as UpdateNodeInput["id"],
-      props: validatedProps,
+      props: updateProps,
     },
     entry,
     {
@@ -4943,7 +4973,7 @@ async function assertGetOrCreateBatchApplicable<G extends GraphDef>(
 
       const moves: DecidedAttachmentMove[] = [];
       const transitions: NodeClaimTransition[] = [];
-      for (const { existing, validatedProps, leg } of owed) {
+      for (const { existing, updateProps, leg } of owed) {
         const { kind, id } = existing;
         // Re-read under the lock: the row the leg was resolved from was read
         // lock-free.
@@ -4977,7 +5007,7 @@ async function assertGetOrCreateBatchApplicable<G extends GraphDef>(
         }
         if (leg.leg === "revise") {
           const { registration, validatedProps: nextProps } =
-            resolveNodeUpdateProps(ctx, current, validatedProps);
+            resolveNodeUpdateProps(ctx, current, updateProps);
           transitions.push(
             nodeClaimTransition(current, nextProps, registration.unique ?? []),
           );
@@ -5031,7 +5061,7 @@ function newRowClaimTransitions<G extends GraphDef>(
   return creates.map((input) => ({
     kind: input.kind,
     id: generateId(),
-    heldProps: undefined,
+    restores: true,
     props: input.props,
     constraints: getNodeRegistration(ctx.graph, input.kind).unique ?? [],
   }));
@@ -6440,7 +6470,9 @@ function validateNodePropertySubset(
   const suppliedProperties = Object.fromEntries(
     Object.keys(properties).map((property) => [property, true as const]),
   );
-  return validateNodeProps(
+  // Parsed only: the storability of a `Date` is decided by the encoder, from
+  // the one rendering it writes (`encodeSetUpdateValue`).
+  return parseNodeProps(
     z.object(schema.shape).pick(suppliedProperties).partial(),
     properties,
     context,
@@ -6465,6 +6497,13 @@ function encodeSetUpdateValue(
   const encoding = encodeStoredDatesFor(schema, { [property]: value }, "");
   if (encoding.kind === "encoded") {
     return (encoding.value as Record<string, unknown>)[property];
+  }
+  if (encoding.kind === "unstorable") {
+    throwUnstorableDate(unstorableDateIssueOf(encoding.unstorable), {
+      entityType: "node",
+      kind,
+      operation: "update",
+    });
   }
   throw new ValidationError(
     `Set update property "${property}" holds a Date at ${encoding.path} that its schema does not read back as a Date`,
@@ -8256,14 +8295,15 @@ export async function executeNodeGetOrCreateByConstraint<G extends GraphDef>(
 
   const registration = getNodeRegistration(ctx.graph, kind);
   const nodeKind = registration.type;
-  const validatedProps = validateNodeProps(nodeKind.schema, props, {
-    kind,
-    operation: "create",
-  });
+  const { stored: validatedProps, output } = parseStoredNodeProps(
+    nodeKind.schema,
+    props,
+    { kind, operation: "create" },
+  );
 
   const constraint = resolveConstraint(ctx.graph, kind, constraintName);
 
-  const key = uniqueConstraintKey(constraint, validatedProps);
+  const key = uniqueConstraintKey(constraint, nodeKind.schema, validatedProps);
   if (key === undefined) {
     const node = await executeNodeCreate(
       ctx,
@@ -8319,7 +8359,7 @@ export async function executeNodeGetOrCreateByConstraint<G extends GraphDef>(
 
     return applyExistingGetOrCreateLeg(ctx, entry, {
       existing: existingRow,
-      validatedProps,
+      updateProps: output,
       leg: resolveExistingGetOrCreateLeg(ctx, existingRow, {
         ifExists,
         partOf,
@@ -8348,13 +8388,13 @@ export async function executeNodeFindByConstraint<G extends GraphDef>(
 ): Promise<Node | undefined> {
   const registration = getNodeRegistration(ctx.graph, kind);
   const nodeKind = registration.type;
-  const validatedProps = validateNodeProps(nodeKind.schema, props, {
+  const validatedProps = validateStoredNodeProps(nodeKind.schema, props, {
     kind,
     operation: "create",
   });
 
   const constraint = resolveConstraint(ctx.graph, kind, constraintName);
-  const key = uniqueConstraintKey(constraint, validatedProps);
+  const key = uniqueConstraintKey(constraint, nodeKind.schema, validatedProps);
   if (key === undefined) return undefined;
 
   const kindsToCheck = uniquenessProbeKinds(
@@ -8398,19 +8438,29 @@ function validateAndComputeKeys(
   kind: string,
   constraint: UniqueConstraint,
   items: readonly Readonly<{ props: Record<string, unknown> }>[],
-): { validatedProps: Record<string, unknown>; key: string | undefined }[] {
+): {
+  validatedProps: Record<string, unknown>;
+  output: Record<string, unknown>;
+  key: string | undefined;
+}[] {
   const validated: {
     validatedProps: Record<string, unknown>;
+    output: Record<string, unknown>;
     key: string | undefined;
   }[] = [];
 
   for (const item of items) {
-    const validatedProps = validateNodeProps(nodeKind.schema, item.props, {
-      kind,
-      operation: "create",
-    });
-    const key = uniqueConstraintKey(constraint, validatedProps);
-    validated.push({ validatedProps, key });
+    const { stored: validatedProps, output } = parseStoredNodeProps(
+      nodeKind.schema,
+      item.props,
+      { kind, operation: "create" },
+    );
+    const key = uniqueConstraintKey(
+      constraint,
+      nodeKind.schema,
+      validatedProps,
+    );
+    validated.push({ validatedProps, output, key });
   }
 
   return validated;
@@ -8975,11 +9025,15 @@ export async function executeNodeBulkGetOrCreateByConstraint<
       candidates: readonly ClaimCandidate[];
       key: string;
       validatedProps: Record<string, unknown>;
+      output: Record<string, unknown>;
     }[] = [];
     const duplicateOf: { index: number; sourceIndex: number }[] = [];
     const seenKeys = new Map<string, number>();
 
-    for (const [index, { validatedProps, key }] of validated.entries()) {
+    for (const [
+      index,
+      { validatedProps, output, key },
+    ] of validated.entries()) {
       if (key === undefined) {
         toCreate.push({
           index,
@@ -9003,7 +9057,7 @@ export async function executeNodeBulkGetOrCreateByConstraint<
           input: createInputWithPartOf(kind, validatedProps, partOfAt(index)),
         });
       } else {
-        toFetch.push({ index, candidates, key, validatedProps });
+        toFetch.push({ index, candidates, key, validatedProps, output });
       }
     }
 
@@ -9016,7 +9070,7 @@ export async function executeNodeBulkGetOrCreateByConstraint<
     // (`resolveExistingGetOrCreateLeg`), shared with the single-item path.
     // A match whose node row is gone joins the creates.
     const matches: (ExistingGetOrCreateMatch & { index: number })[] = [];
-    for (const { index, candidates, key, validatedProps } of toFetch) {
+    for (const { index, candidates, key, validatedProps, output } of toFetch) {
       const existing = await resolveClaimedNode(
         ctx,
         target,
@@ -9034,7 +9088,7 @@ export async function executeNodeBulkGetOrCreateByConstraint<
       matches.push({
         index,
         existing,
-        validatedProps,
+        updateProps: output,
         leg: resolveExistingGetOrCreateLeg(ctx, existing, {
           ifExists,
           partOf: partOfAt(index),

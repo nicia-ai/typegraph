@@ -9,6 +9,7 @@ import {
 import { recordedInstantOwner } from "../core/temporal";
 import { parseRecordedInstant } from "../core/temporal";
 import { IdentityEndpointValidityError } from "../errors";
+import { validateStoredNodeProps } from "../errors/validation";
 import type { EvolutionPlan } from "../schema/evolution-plan";
 import {
   enterTransactionOperation,
@@ -26,6 +27,7 @@ import { groupBy } from "../utils/array";
 import { nowIso } from "../utils/date";
 import { createDataKeyedBag, hasOwnKey } from "../utils/object";
 import { requireDefined } from "../utils/presence";
+import { storedRendering } from "../utils/stored-rendering";
 import {
   assertMergeTransactionPristine,
   withAdoptedMergeApplySavepoint,
@@ -806,6 +808,7 @@ async function generateAllCandidates<G extends GraphDef>(
           resolveConfig,
           uniqueConstraints,
           ctx.propsReader,
+          target.graph.nodes[kind]?.type.schema,
         );
         const keylessConfig = keylessConfigFor(resolveConfig);
         const scope: SourceScope = {
@@ -2437,11 +2440,33 @@ async function applyNodeRows<G extends GraphDef>(
       for (const [key, value] of Object.entries(item.props)) {
         if (value !== undefined) props[key] = value;
       }
-      // Revived as the store's own update revives the row it overwrites, so
-      // a uniqueness claim over a date is keyed as that write keys it.
+      // Revived as the store's own update revives the row it overwrites,
+      // then validated into the stored rendering that write stores, so the
+      // claim is keyed from the value the row holds: keyed from the revived
+      // props, a schema that rewrites its value on every parse (an
+      // `.overwrite()` on a wrapper) reserved a date the row never holds,
+      // beside the claim the row write took for the date it stored.
+      // Parsed from a data-keyed copy: on an ordinary object an absent
+      // field named after an `Object.prototype` member (`toString`) would
+      // read as the inherited function.
+      // Parsed from an independent copy: the planned props already hold the
+      // revived `Date`s the row write parses, so an `.overwrite()` that
+      // advances its `Date` in place would otherwise shift it here and again
+      // in that write, and the claim would reserve a date no row holds.
+      const schema = nodeSchemaFor(target, kind);
+      const revived = revivedPlannedProps(schema, props);
       afterImages.set(
         mergeKey(kind, item.id),
-        revivedPlannedProps(nodeSchemaFor(target, kind), props),
+        schema === undefined ? revived : (
+          validateStoredNodeProps(
+            schema,
+            Object.assign(
+              createDataKeyedBag<unknown>(),
+              structuredClone(revived),
+            ),
+            { kind, operation: "update", id: item.id },
+          )
+        ),
       );
     }
   }
@@ -6804,8 +6829,17 @@ function analyzeRevalidatingWrite(
   if (!currentParsed.success || !mergedParsed.success) {
     return { status: "invalid" };
   }
-  const normalizedCurrent = currentParsed.data as Record<string, unknown>;
-  const normalizedMerged = mergedParsed.data as Record<string, unknown>;
+  // Compared in the stored rendering the write stores, so a `Date` the
+  // schema returns is compared as the text of its instant and no serializer
+  // of its own runs.
+  const normalizedCurrent = storedRendering(currentParsed.data) as Record<
+    string,
+    unknown
+  >;
+  const normalizedMerged = storedRendering(mergedParsed.data) as Record<
+    string,
+    unknown
+  >;
   return {
     status: "valid",
     storageWouldChange:

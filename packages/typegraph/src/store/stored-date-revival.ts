@@ -46,11 +46,12 @@
  * revives before parsing it through the kind's schema, and a graph merge's
  * planned writes, which carry the props the branch read.
  *
- * The opposite direction — a validated `Date` to the stored text — is
- * {@link encodeStoredDatesFor}, for a write that hands the backend JSON
- * rather than props for the backend to serialize (the set-update patch and
- * the `compareAndSet` expectation). Both encode a `Date` with the one encoder
- * every stored text comes from, `dateInstantText`.
+ * The opposite direction — a validated `Date` to the stored text — is the
+ * stored rendering (`storedRendering` in `utils/stored-rendering`), which
+ * every write applies once to its validated props.
+ * {@link encodeStoredDatesFor} applies it for a write that hands the backend
+ * JSON rather than props (the set-update patch and the `compareAndSet`
+ * expectation), and refuses a `Date` whose text would not read back as one.
  *
  * Reads ask a different question — not "does this position's input accept
  * only a `Date`" but "is this position's OUTPUT a `Date`" — and the query
@@ -76,52 +77,26 @@ import { type z } from "zod";
 
 import { objectSchemaShape } from "../core/kind-schema";
 import {
+  hasOverwriteCheck,
+  unwrapTransparentWrappers,
+} from "../core/schema-wrappers";
+import {
   type FieldTypeInfo,
   kindShapeTypeInfo,
 } from "../query/schema-introspector";
 import { type KindRegistry } from "../registry/kind-registry";
 import {
   canonicalizeEngineTimestamp,
-  dateInstantText,
   isPortableTimestamp,
 } from "../utils/date";
 import { isPlainObject } from "../utils/object";
+import {
+  type PropsDateValue,
+  renderStoredValue,
+  storedRenderingOfRead,
+} from "../utils/stored-rendering";
 
-/** The schema wrappers whose input is their inner schema's input. */
-const TRANSPARENT_WRAPPER_TYPES: ReadonlySet<string> = new Set([
-  "optional",
-  "nullable",
-  "default",
-  "prefault",
-  "catch",
-  "readonly",
-  "nonoptional",
-]);
-
-type SchemaDef = Readonly<{
-  innerType?: z.ZodType;
-  element?: z.ZodType;
-  checks?: readonly Readonly<{
-    _zod: Readonly<{ def: Readonly<{ check: string }> }>;
-  }>[];
-}>;
-
-/**
- * Whether a schema carries an `.overwrite()` check: one that replaces the
- * value on every parse, so parsing a revived stored value again would rewrite
- * the untouched property instead of keeping it.
- */
-function hasOverwriteCheck(schema: z.ZodType): boolean {
-  const checks = (schema.def as SchemaDef).checks ?? [];
-  return checks.some((check) => check._zod.def.check === "overwrite");
-}
-
-function unwrapTransparentWrappers(schema: z.ZodType): z.ZodType {
-  const inner = (schema.def as SchemaDef).innerType;
-  return TRANSPARENT_WRAPPER_TYPES.has(schema.type) && inner !== undefined ?
-      unwrapTransparentWrappers(inner)
-    : schema;
-}
+type SchemaDef = Readonly<{ element?: z.ZodType }>;
 
 function reviveObject(
   shape: Readonly<Record<string, z.ZodType>>,
@@ -187,110 +162,68 @@ export function reviveStoredDateProps(
   return reviveStoredDates(schema, props) as Record<string, unknown>;
 }
 
-/**
- * `value`, as validated by a kind's schema, with every `Date` it holds —
- * itself, an array element, or a plain-object value at any depth — replaced
- * by the text the store persists for it: the ISO text of the instant it
- * holds (`dateInstantText`), exactly what the backends write for a `Date` on
- * the single-row write paths (`storedJsonText`), so a set update's encoded
- * patch stores the same bytes. The inverse
- * of {@link reviveStoredDates} for every `Date` the store accepts (the
- * validation boundary refuses an invalid or unstorable `Date` first).
- *
- * Every other value is returned untouched — a `Map`, a class instance or a
- * non-finite number is left for the caller's JSON check to refuse — and
- * `value` itself is returned when it holds no `Date`.
- */
-function encodeStoredDates(value: unknown): unknown {
-  if (value instanceof Date) return dateInstantText(value);
-  if (Array.isArray(value)) {
-    const items = value as readonly unknown[];
-    const encoded = items.map((item) => encodeStoredDates(item));
-    return encoded.some((item, index) => item !== items[index]) ? encoded : (
-        value
-      );
-  }
-  if (!isPlainObject(value)) return value;
-  const entries = Object.entries(value).map(
-    ([key, element]) => [key, encodeStoredDates(element)] as const,
-  );
-  const changed = entries.some(([key, element]) => element !== value[key]);
-  // `Object.fromEntries` defines own data properties, so a `__proto__` key
-  // stays a property rather than reaching the setter.
-  return changed ? Object.fromEntries(entries) : value;
-}
-
 /** A value encoded for storage, or the first `Date` it would not read back. */
 export type StoredDateEncoding =
   | Readonly<{ kind: "encoded"; value: unknown }>
+  | Readonly<{ kind: "unstorable"; unstorable: PropsDateValue }>
   | Readonly<{ kind: "not-revivable"; path: string }>;
 
-function propsPath(parent: string, key: string | number): string {
-  if (typeof key === "number") return `${parent}[${key}]`;
-  return parent === "" ? key : `${parent}.${key}`;
-}
-
-/** The first position where `original` holds a `Date` and `revived` does not. */
-function findUnrevivedDate(
-  original: unknown,
-  revived: unknown,
-  path: string,
-): string | undefined {
-  if (original instanceof Date) {
-    return revived instanceof Date ? undefined : path;
-  }
-  if (Array.isArray(original)) {
-    const revivedItems = revived as readonly unknown[];
-    for (const [index, item] of (original as readonly unknown[]).entries()) {
-      const found = findUnrevivedDate(
-        item,
-        revivedItems[index],
-        propsPath(path, index),
-      );
-      if (found !== undefined) return found;
+/** The value at `segments` below `root`, read from own data only. */
+function valueAt(
+  root: unknown,
+  segments: readonly (string | number)[],
+): unknown {
+  let current = root;
+  for (const segment of segments) {
+    if (
+      typeof current !== "object" ||
+      current === null ||
+      !Object.hasOwn(current, segment)
+    ) {
+      return undefined;
     }
-    return undefined;
+    current = (current as Record<string | number, unknown>)[segment];
   }
-  if (!isPlainObject(original)) return undefined;
-  const revivedObject = revived as Record<string, unknown>;
-  for (const [key, element] of Object.entries(original)) {
-    const found = findUnrevivedDate(
-      element,
-      revivedObject[key],
-      propsPath(path, key),
-    );
-    if (found !== undefined) return found;
-  }
-  return undefined;
+  return current;
 }
 
 /**
- * `value`, validated by `schema`, encoded for a write that hands the backend
- * JSON ({@link encodeStoredDates}) — but only when every `Date` it holds sits
- * where {@link reviveStoredDates} revives the stored text as that `Date` when
- * the row is parsed through its schema again. Anywhere else (a union, a
- * record, `z.any()`, an `.overwrite()`) the stored text would be re-parsed as
- * a string — whatever a read returns there — so the row would hold a value the
- * schema distinguishes from the `Date` that was written, and a uniqueness
- * claim rebuilt from it would not match the claim a create takes for that
- * `Date`. Such a value is reported with the path of the first such `Date`, for
- * the caller to refuse.
+ * `value`, as a kind's schema output it, encoded for a write that hands the
+ * backend JSON: its stored rendering (`renderStoredValue`, read once, the
+ * encoding every write stores). Refused when a `Date` in it cannot be stored
+ * (`unstorable`, the rendering's own decision), or does not sit where
+ * {@link reviveStoredDates} reads the stored text back as that `Date`
+ * (`not-revivable`, with the path of the first such `Date`). Anywhere else (a
+ * union, a record, `z.any()`, an `.overwrite()`) the stored text would be
+ * read back as a string, so the row would hold a value the schema
+ * distinguishes from the `Date` that was written. Both decisions are taken
+ * from the one rendering, at the positions it rendered a `Date` at, so the
+ * caller's value is never read again (a getter could answer differently).
  */
 export function encodeStoredDatesFor(
   schema: z.ZodType,
   value: unknown,
   path: string,
 ): StoredDateEncoding {
-  const encoded = encodeStoredDates(value);
-  if (encoded === value) return { kind: "encoded", value };
-  const unrevived = findUnrevivedDate(
-    value,
-    reviveStoredDates(schema, encoded),
-    path,
+  const rendering = renderStoredValue(value);
+  if (rendering.unstorableDate !== undefined) {
+    return { kind: "unstorable", unstorable: rendering.unstorableDate };
+  }
+  if (rendering.datePositions.length === 0) {
+    return { kind: "encoded", value: rendering.value };
+  }
+  const revived = reviveStoredDates(schema, rendering.value);
+  const unrevived = rendering.datePositions.find(
+    (position) => !(valueAt(revived, position.segments) instanceof Date),
   );
-  return unrevived === undefined ?
-      { kind: "encoded", value: encoded }
-    : { kind: "not-revivable", path: unrevived };
+  if (unrevived === undefined) {
+    return { kind: "encoded", value: rendering.value };
+  }
+  const prefixed =
+    path === "" ? unrevived.path
+    : unrevived.path.startsWith("[") ? `${path}${unrevived.path}`
+    : `${path}.${unrevived.path}`;
+  return { kind: "not-revivable", path: prefixed };
 }
 
 /**
@@ -600,10 +533,13 @@ export function storedPropsReaders(registry: KindRegistry): StoredPropsReaders {
  * {@link decodeStoredValue} for a read's own output. For a consumer whose
  * contract is the stored form — graph merge compares, fingerprints and
  * re-writes a committed row's props as JSON — and that reads the row through
- * the public read surface. Returns `props` itself when it holds no `Date`.
+ * the public read surface. The stored rendering every write applies (the one
+ * owner of a value's stored form, `storedRenderingOfRead`), so it never runs
+ * a method of a `Date` and keys as the stored row does. Returns `props`
+ * itself when it holds no `Date`.
  */
 export function storedFormOfReadProps(
   props: Record<string, unknown>,
 ): Record<string, unknown> {
-  return encodeStoredDates(props) as Record<string, unknown>;
+  return storedRenderingOfRead(props) as Record<string, unknown>;
 }

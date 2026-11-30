@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 import { readOwnProperty } from "../utils/object";
 import { requireDefined } from "../utils/presence";
 import { callbackNode } from "./callback-node";
@@ -48,7 +50,7 @@ import type {
   StoredPropsReader,
   UniqueIntrospection,
 } from "./typegraph-internal";
-import { computeUniqueKey } from "./typegraph-internal";
+import { uniqueFieldsKey } from "./typegraph-internal";
 import type { ResolveConfig } from "./types";
 
 /**
@@ -103,6 +105,9 @@ export function uniqueConstraintNameForBucket(key: string): string | undefined {
     );
 }
 
+/** A props schema declaring no field: every value keys as given. */
+const NO_DECLARED_FIELDS: z.ZodType = z.object({});
+
 /**
  * Builds the exact-match signature for one unique constraint from a node's
  * field values, or `undefined` when ANY of the constraint's fields is `null` /
@@ -112,22 +117,25 @@ export function uniqueConstraintNameForBucket(key: string): string | undefined {
  * over-merging two distinct rows that the database would treat as a non-match;
  * a genuine non-partial null collision still surfaces loudly at commit).
  *
- * The signature delegates to {@link computeUniqueKey} — the SAME key the store
- * enforces uniqueness with — so a blocking bucket co-buckets EXACTLY the values
- * the commit-time uniqueness check treats as equal. Hand-rolling a separate
- * canonical encoding here drifted from enforcement: it distinguished the number
- * `1` from the string `"1"` (which `computeUniqueKey` collapses, so the merge
- * aborted with a `UniquenessError`) and key-sorted object values (which
- * `computeUniqueKey` does not, so distinct rows were silently over-merged).
+ * The signature delegates to {@link uniqueFieldsKey} — the SAME key owner the
+ * store enforces uniqueness with, through the same kind schema — so a blocking
+ * bucket co-buckets EXACTLY the values the commit-time uniqueness check treats
+ * as equal, a staged node's stored date text and a `Date` included.
+ * Hand-rolling a separate canonical encoding here drifted from enforcement: it
+ * distinguished the number `1` from the string `"1"` (which the key collapses,
+ * so the merge aborted with a `UniquenessError`) and key-sorted object values
+ * (which the key orders by the schema's shape instead, so distinct rows were
+ * silently over-merged).
  */
 function constraintSignature(
   node: Node<NodeType>,
   constraint: UniqueIntrospection,
+  keySchema: z.ZodType,
 ): string | undefined {
   const props = node as unknown as Record<string, unknown>;
   for (const field of constraint.fields) {
     // Own-key read: a constraint over a prototype-named field ("toString")
-    // must see an absent value as absent here, exactly as computeUniqueKey
+    // must see an absent value as absent here, exactly as uniqueFieldsKey
     // below does — a raw read would mint a signature for a value the
     // commit-time uniqueness check treats as missing.
     const value = readOwnProperty(props, field);
@@ -135,7 +143,8 @@ function constraintSignature(
       return undefined;
     }
   }
-  return `${constraint.name}${KEY_PART_SEPARATOR}${computeUniqueKey(
+  return `${constraint.name}${KEY_PART_SEPARATOR}${uniqueFieldsKey(
+    keySchema,
     props,
     constraint.fields,
     constraint.collation,
@@ -158,6 +167,7 @@ function bucketKeysFor(
   block: ResolveConfig["block"],
   constraints: readonly UniqueIntrospection[],
   propsReader: StoredPropsReader,
+  keySchema: z.ZodType,
 ): readonly string[] {
   const keys: string[] = [];
 
@@ -170,7 +180,7 @@ function bucketKeysFor(
   }
 
   for (const constraint of constraints) {
-    const signature = constraintSignature(node, constraint);
+    const signature = constraintSignature(node, constraint, keySchema);
     if (signature !== undefined) {
       keys.push(`${UNIQUE_KEY_PREFIX}${KEY_PART_SEPARATOR}${signature}`);
     }
@@ -193,6 +203,10 @@ function bucketKeysFor(
  *   should rely on `block()` alone.
  * @param propsReader How a read decodes the kind's stored props: `block()`
  *   receives each node decoded by it (`callbackNode`).
+ * @param keySchema The kind's props schema, through which the key owner reads
+ *   each unique field, exactly as the store keys the kind's claims. Omitted
+ *   only for nodes whose fields need no schema to key (the key then reads
+ *   every value as given).
  * @returns A map from bucket key → that bucket's nodes. Iteration order of the
  *   returned map is the lexicographic order of bucket keys, and each bucket's
  *   node list is sorted by `node.id`, so the result is a pure, order-independent
@@ -204,6 +218,7 @@ export function blockNodes<K extends NodeType>(
   resolveConfig: Pick<ResolveConfig, "block">,
   uniqueConstraints: readonly UniqueIntrospection[],
   propsReader: StoredPropsReader,
+  keySchema: z.ZodType = NO_DECLARED_FIELDS,
 ): Map<string, Node<K>[]> {
   const buckets = new Map<string, Node<K>[]>();
 
@@ -213,6 +228,7 @@ export function blockNodes<K extends NodeType>(
       resolveConfig.block,
       uniqueConstraints,
       propsReader,
+      keySchema,
     )) {
       const bucket = buckets.get(key);
       if (bucket === undefined) {

@@ -213,14 +213,38 @@ property you omit that declares a `.default()` or `.catch()` takes that value
 rather than the stored one.
 
 Every write stores a `Date` you state the same way: as the ISO text of the
-instant it holds, read from the `Date` itself, never from a `toJSON()` or
-`toISOString()` the object carries (an own property or a subclass), so a
-`Date` cannot be stored, matched or compared as an instant other than its
-own. This holds for every node and edge write on the built-in backends, a
-uniqueness constraint, an endpoint match, `importGraph()` and
-`trustedImportGraph()` of an in-memory document, a `compareAndSet()`
-expectation, an index lookup, and a predicate or parameter compared with a
-date. `updateWhere()` and `compareAndSet()` accept a `Date` in their `patch`,
+instant it holds, read once through the built-in `Date.prototype.getTime`,
+before anything is serialized. TypeGraph never calls the instance's own
+`getTime()`, `toJSON()`, `toISOString()` or `valueOf()` (an own property or a
+subclass), so a `Date` cannot be stored, matched or compared as an instant
+other than its own, and a serializer that changes or throws has no effect.
+Your schema's validation still runs on it: `z.date()` calls the input's own
+`getTime()` to check the date is valid, and TypeGraph reads the instant that
+call left, so the stored text and the uniqueness claim agree. That one text
+is what the row, its uniqueness claims, history and search sidecars receive.
+This holds
+for every node and edge write on the built-in backends, a uniqueness
+constraint, an endpoint match, `importGraph()` and `trustedImportGraph()` of
+an in-memory document, a graph merge apply, a `compareAndSet()` expectation,
+an index lookup, and a predicate or parameter compared with a date. An invalid
+`Date` anywhere in the properties, such as under `z.any()`, is refused with a
+`ValidationError` before anything is written. Only a `Date` is treated this
+way: every other value is stored and keyed exactly as `JSON.stringify` writes
+it, as before, so a boxed `Number` or `String` goes through its own
+`valueOf()` or `toString()`, and an object that has its own `toJSON()` is
+stored as that `toJSON()` returns; TypeGraph does not look inside it. A
+uniqueness constraint keys a `Date` at a top-level field as its JSON-quoted
+ISO text, whatever the field's schema, as earlier releases did, so no
+existing claim's key changes, with one intentional exception: a claim written
+from a `Date` whose own `toJSON()` or `toISOString()` answered something other
+than its instant (a subclass or an own override, at the field or nested inside
+its value) no longer matches, since the value is now keyed by its actual
+instant. Where the schema reads the stored text back as a string
+(`z.union([z.date(), z.string()])`, `z.any()`, `z.unknown()`), a create of
+that ISO text claims the unquoted text, so there a `Date` and its text are
+distinct values for uniqueness although they store the same bytes; this
+long-standing mismatch is due to be repaired separately.
+`updateWhere()` and `compareAndSet()` accept a `Date` in their `patch`,
 at any depth of a nested object or array, and store the same text `create()`
 and `update()` store. They refuse a `Date` at a position where parsing the
 row again would not turn that text back into a `Date`, such as under a union,
@@ -969,6 +993,44 @@ TypeScript requires both `scope` and `collation`. An untyped caller that omits
 
 - `"binary"`: Case-sensitive comparison
 - `"caseInsensitive"`: Case-insensitive comparison
+
+### How a unique value is claimed and released
+
+A node reserves each unique value it holds as a claim row keyed by the value
+the row stores, by one function, on every path that claims or looks up a
+value: create, update, upsert, import, `updateWhere()`, graph merge,
+resurrection, `findByConstraint()` and `getOrCreateByConstraint()`. That
+function reads each unique field through the kind's schema and keys one
+canonical rendering of its value, so a write's validated props and the same
+row read back from storage key identically:
+
+- **A date** keys the same as a `Date` and as its stored ISO text: at a
+  top-level field as the JSON-quoted ISO text, nested inside an object or array
+  as the ISO text in that value's JSON. This holds through `.optional()`,
+  `.nullable()`, `.default()` and similar wrappers, `z.lazy()`, a pipe whose
+  output is a date (`z.string().pipe(z.coerce.date())`), and a union whose
+  other branches are `null` or `undefined`.
+- **An object** at a `z.object()` position keys with its declared keys in the
+  schema's order, then its undeclared keys, whatever order it was given in
+  (including a `.default()` literal and a PostgreSQL `jsonb` column's
+  order).
+
+Nothing is parsed through the schema again, so a transform never runs twice.
+A union branch that structurally cannot hold the value (a primitive of another
+type, or an object whose required `z.literal()` or `z.enum()` discriminator
+does not match) has no say in how the union reads it. A value under a
+`.transform()`, a `z.record()`, or a union whose remaining branches read it
+differently keys as given.
+
+A claim is released by the node that holds it. An update gives back every
+claim the node holds under the constraint other than the key it now claims,
+and a delete gives back all of them, without recomputing the key an earlier
+write took. A claim keyed in an older form is released the same way. An update
+compares each constraint's key under the row as stored with its key under the
+props it writes, and leaves a constraint whose key, and whether it applies,
+are the same alone, issuing no statement for it. The cases this does not
+repair are described in
+[Limitations](/limitations#uniqueness-claims-keyed-in-another-form).
 
 ## Type Inference
 

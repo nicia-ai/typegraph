@@ -320,6 +320,19 @@ export function registerStoredDateOverwriteMatrixIntegrationTests(
         onConflict: "error",
         onUnknownProperty: "error",
       });
+      // `allow` keeps a row's stored bytes only on the branch that runs for a
+      // row carrying a property its schema does not declare. A row of
+      // declared properties alone is parsed and stored as `error` parses it,
+      // as main's import has always done, so it takes the same codes.
+      const allowTarget = await context.createStore(
+        buildMatrixGraph("stored_date_overwrite_matrix_import_allow"),
+      );
+      const allowImported = await importGraph(
+        allowTarget,
+        await exportGraph(source),
+        { onConflict: "error", onUnknownProperty: "allow" },
+      );
+      const allowCodes: Record<string, string> = {};
 
       const observed: Record<string, CaseCodes> = {};
       for (const { name } of CASES) {
@@ -355,7 +368,21 @@ export function registerStoredDateOverwriteMatrixIntegrationTests(
           );
         observed[name] =
           `${update} ${updateWhere} ${report.violations.length} ${importCode}`;
+        const allowRefused = allowImported.errors.some(
+          (error) => error.entityType === "node" && error.kind === kind,
+        );
+        const allowRows = await collectionOf(allowTarget.nodes, name).find();
+        allowCodes[name] =
+          allowRefused ? "R" : storedCode(allowRows[0]?.["at"], created[name]);
       }
+      expect(allowCodes).toEqual(
+        Object.fromEntries(
+          CASES.map(({ name }) => [
+            name,
+            requireDefined(observed[name]).split(" ")[3],
+          ]),
+        ),
+      );
 
       expect(observed).toEqual(
         Object.fromEntries(
@@ -371,7 +398,7 @@ export function registerStoredDateOverwriteMatrixIntegrationTests(
       expect(deviations).toEqual([]);
     });
 
-    it("an update that states a rewriting date stores what its schema makes of it", async () => {
+    it("control: an update that states a rewriting date stores what its schema makes of it", async () => {
       const store = await context.createStore(
         buildMatrixGraph("stored_date_overwrite_matrix_restated"),
       );

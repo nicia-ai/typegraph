@@ -141,7 +141,7 @@ import {
   UnsupportedBackendCapabilityError,
   ValidationError,
 } from "../errors";
-import { validateNodeProps } from "../errors/validation";
+import { validateStoredNodeProps } from "../errors/validation";
 import {
   buildIncompatibleChangeError,
   classifyModifications,
@@ -5539,11 +5539,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         );
       }
       seen.add(key);
-      const props = validateNodeProps(registration.type.schema, entry.props, {
-        kind: entry.kind,
-        id: entry.id,
-        operation: "create",
-      });
+      const props = validateStoredNodeProps(
+        registration.type.schema,
+        entry.props,
+        {
+          kind: entry.kind,
+          id: entry.id,
+          operation: "create",
+        },
+      );
       return {
         kind: entry.kind,
         id: entry.id,

@@ -1975,9 +1975,9 @@ export interface DialectAdapter {
     readonly quoteIdentifier: (this: void, name: string) => string;
     readonly rowValueComparison?: (this: void, operator: ">" | "<", left: readonly SqlFragment[], right: readonly SqlFragment[]) => SqlFragment;
     readonly safeNumericConversion: (this: void, expression: SqlFragment) => SqlFragment;
-    readonly setTransactionWorkingMemory: (this: void, workingMemory: string) => SqlFragment | undefined;
     readonly supportsVectors: boolean;
     readonly textJsonArray: (this: void, values: readonly SqlFragment[]) => SqlFragment;
+    readonly transactionWorkingMemory: (this: void, workingMemory: string) => DialectTransactionSetting | undefined;
     unboundedLimit(): SqlFragment;
     readonly wrapSetOperationOperand: (this: void, inner: SqlFragment) => SqlFragment;
 }
@@ -2006,6 +2006,12 @@ export type DialectStandardQueryStrategy = "cte_project";
 
 // @public
 export type DialectSubgraphMembershipStrategy = "materialized-ids" | "inline-cte";
+
+// @public
+export type DialectTransactionSetting = Readonly<{
+    name: string;
+    value: string;
+}>;
 
 // @public
 export type DialectVectorPredicateStrategy = "native" | "unsupported";
@@ -2777,6 +2783,7 @@ export type GraphBackend = Readonly<{
     insertUnique: (this: void, params: InsertUniqueParams) => Promise<void>;
     insertUniqueBatch?: (this: void, entries: readonly InsertUniqueParams[]) => Promise<void>;
     deleteUnique: (this: void, params: DeleteUniqueParams) => Promise<void>;
+    releaseUniquesByOwner: (this: void, params: ReleaseUniquesByOwnerParams) => Promise<void>;
     hardDeleteUniquesByNodeIds?: (this: void, params: HardDeleteUniquesByNodeIdsParams) => Promise<void>;
     hardDeleteUniquesByConcreteKind?: (this: void, params: HardDeleteUniquesByConcreteKindParams) => Promise<void>;
     checkUnique: (this: void, params: CheckUniqueParams) => Promise<UniqueRow | undefined>;
@@ -3322,6 +3329,12 @@ export type JsonValue = JsonScalar | readonly JsonValue[] | Readonly<{
 }>;
 
 // @public
+export type KeptUniqueClaim = Readonly<{
+    constraintName: string;
+    key: string;
+}>;
+
+// @public
 export type KindAnnotations = Readonly<Record<string, JsonValue>>;
 
 // @public
@@ -3585,6 +3598,14 @@ export type OptionalKeys<T> = {
 }[keyof T];
 
 // @public
+export type OwnerClaimKeysParams = Readonly<{
+    graphId: string;
+    concreteKind: string;
+    nodeId: string;
+    constraintName: string;
+}>;
+
+// @public
 export type PartialBundleBinding<M extends OptionalGraphBackendMember> = Readonly<Partial<Pick<GraphBackend, M>>> & Readonly<{
     [BUNDLE_BINDING]: true;
 }>;
@@ -3792,6 +3813,15 @@ export type RelationalIndexMethod = "btree" | "gin" | "trigram";
 export type ReleaseIndexMaterializationClaimParams = Readonly<{
     indexName: string;
     token: string;
+}>;
+
+// @public
+export type ReleaseUniquesByOwnerParams = Readonly<{
+    graphId: string;
+    concreteKind: string;
+    nodeId: string;
+    constraintNames: readonly string[];
+    keep: readonly KeptUniqueClaim[];
 }>;
 
 // @public (undocumented)
@@ -5074,7 +5104,7 @@ export const UNIQUE_SIDECAR_BATCH: {
 };
 
 // @public (undocumented)
-export type UniqueConstraintBackend = Pick<GraphBackend, "insertUnique" | "insertUniqueBatch" | "deleteUnique" | "hardDeleteUniquesByNodeIds" | "hardDeleteUniquesByConcreteKind" | "checkUnique" | "checkUniqueBatch">;
+export type UniqueConstraintBackend = Pick<GraphBackend, "insertUnique" | "insertUniqueBatch" | "deleteUnique" | "releaseUniquesByOwner" | "hardDeleteUniquesByNodeIds" | "hardDeleteUniquesByConcreteKind" | "checkUnique" | "checkUniqueBatch">;
 
 // @public
 export type UniquenessScope = "kind" | "kindWithSubClasses";
