@@ -1885,6 +1885,172 @@ describe("Bulk Operations (SQLite)", () => {
         ),
       ).toBeUndefined();
     });
+
+    it("preserves bulkUpsertById updates and resurrections for pre-existing legacy empty-ID edges", async () => {
+      const alice = await store.nodes.Person.create({ name: "Alice" });
+      const acme = await store.nodes.Company.create({ name: "Acme Inc" });
+      const techCorp = await store.nodes.Company.create({ name: "TechCorp" });
+
+      // Seed a legacy empty-ID edge directly via the backend to simulate a
+      // pre-existing database created before empty edge IDs were rejected.
+      await backend.insertEdge({
+        graphId: testGraph.id,
+        id: "",
+        kind: "worksAt",
+        fromKind: "Person",
+        fromId: alice.id,
+        toKind: "Company",
+        toId: acme.id,
+        props: { role: "Legacy Engineer" },
+      });
+
+      // Standalone update (fused atomic resolved update path)
+      const [standaloneUpdated] = await store.edges.worksAt.bulkUpsertById([
+        {
+          id: "",
+          from: alice,
+          to: acme,
+          props: { role: "Staff Engineer" },
+        },
+      ]);
+      expect(requireDefined(standaloneUpdated).id).toBe("");
+      expect(requireDefined(standaloneUpdated).role).toBe("Staff Engineer");
+
+      // Mixed batch (fused executeEdgeResolvedMutationSet path)
+      const mixedResults = await store.edges.worksAt.bulkUpsertById([
+        {
+          id: "",
+          from: alice,
+          to: acme,
+          props: { role: "Principal Engineer" },
+        },
+        {
+          id: "edge:mixed-sibling",
+          from: alice,
+          to: techCorp,
+          props: { role: "Advisor" },
+        },
+      ]);
+      expect(mixedResults).toHaveLength(2);
+      expect(requireDefined(mixedResults[0]).id).toBe("");
+      expect(requireDefined(mixedResults[0]).role).toBe("Principal Engineer");
+      expect(requireDefined(mixedResults[1]).id).toBe("edge:mixed-sibling");
+      expect(requireDefined(mixedResults[1]).role).toBe("Advisor");
+
+      // Inside a transaction
+      const [txUpdated] = await store.transaction(async (tx) =>
+        tx.edges.worksAt.bulkUpsertById([
+          {
+            id: "",
+            from: alice,
+            to: acme,
+            props: { role: "Tx Engineer" },
+          },
+        ]),
+      );
+      expect(requireDefined(txUpdated).id).toBe("");
+      expect(requireDefined(txUpdated).role).toBe("Tx Engineer");
+
+      // Via dynamic edge collection
+      const [dynamicUpdated] = await store
+        .getEdgeCollectionOrThrow("worksAt")
+        .bulkUpsertById([
+          {
+            id: "",
+            from: alice,
+            to: acme,
+            props: { role: "Dynamic Engineer" },
+          },
+        ]);
+      expect(requireDefined(dynamicUpdated).id).toBe("");
+      expect(
+        (requireDefined(dynamicUpdated) as Readonly<{ role?: string }>).role,
+      ).toBe("Dynamic Engineer");
+
+      // Coalescing unchanged update on a pre-existing legacy empty-ID edge
+      const coalescingStore = createStore(testGraph, backend, {
+        coalesceUnchangedUpserts: true,
+      });
+      const [coalesced] = await coalescingStore.edges.worksAt.bulkUpsertById([
+        {
+          id: "",
+          from: alice,
+          to: acme,
+          props: { role: "Dynamic Engineer" },
+        },
+      ]);
+      expect(requireDefined(coalesced).id).toBe("");
+      expect(requireDefined(coalesced).role).toBe("Dynamic Engineer");
+
+      // Resurrecting a soft-deleted legacy empty-ID edge in a mixed batch
+      // exercises the portable writeEdgeUpdateSet + executeEdgeCreateBatch path.
+      await backend.deleteEdge({
+        graphId: testGraph.id,
+        id: "",
+        kind: "worksAt",
+      });
+      expect(await store.edges.worksAt.count()).toBe(1);
+
+      const resurrectedBatch = await store.edges.worksAt.bulkUpsertById([
+        {
+          id: "",
+          from: alice,
+          to: acme,
+          props: { role: "Resurrected Engineer" },
+        },
+        {
+          id: "edge:after-resurrect",
+          from: alice,
+          to: techCorp,
+          props: { role: "Board Member" },
+        },
+      ]);
+      expect(resurrectedBatch).toHaveLength(2);
+      expect(requireDefined(resurrectedBatch[0]).id).toBe("");
+      expect(requireDefined(resurrectedBatch[0]).role).toBe(
+        "Resurrected Engineer",
+      );
+      expect(requireDefined(resurrectedBatch[1]).id).toBe(
+        "edge:after-resurrect",
+      );
+      expect(await store.edges.worksAt.count()).toBe(3);
+
+      const resurrectedRow = await backend.getEdge(testGraph.id, "");
+      expect(resurrectedRow?.deleted_at).toBeUndefined();
+
+      // Once hard-deleted, creating a missing empty-ID edge is rejected
+      // atomically without writing any sibling items.
+      await backend.hardDeleteEdge({
+        graphId: testGraph.id,
+        id: "",
+        kind: "worksAt",
+      });
+      await expect(
+        store.edges.worksAt.bulkUpsertById([
+          {
+            id: "edge:should-not-create-after-hard-delete",
+            from: alice,
+            to: techCorp,
+            props: { role: "Should Not Persist" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: acme,
+            props: { role: "Should Reject" },
+          },
+        ]),
+      ).rejects.toThrow(ValidationError);
+
+      expect(await backend.getEdge(testGraph.id, "")).toBeUndefined();
+      expect(
+        await backend.getEdge(
+          testGraph.id,
+          "edge:should-not-create-after-hard-delete",
+        ),
+      ).toBeUndefined();
+      expect(await store.edges.worksAt.count()).toBe(2);
+    });
   });
 
   describe("store.edges.*.bulkDelete()", () => {

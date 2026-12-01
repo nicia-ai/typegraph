@@ -880,10 +880,6 @@ export function createEdgeCollection<
       if (items.length === 0) return [];
 
       for (const item of items) {
-        assertNonEmptyId(item.id, "id", {
-          entityType: "edge",
-          kind,
-        });
         assertValidityEndMutation(item, {
           entityType: "edge",
           kind,
@@ -972,6 +968,12 @@ export function createEdgeCollection<
           const inputProps = item.props ?? {};
 
           if (pendingEntry === undefined && original === undefined) {
+            // Reject empty IDs only when minting a new edge row; pre-existing
+            // legacy rows with `id: ""` remain updatable/resurrectable in place.
+            assertNonEmptyId(item.id, "id", {
+              entityType: "edge",
+              kind,
+            });
             toCreate.push({
               index: itemIndex,
               input: buildCreateEdgeInput(
