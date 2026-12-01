@@ -9,7 +9,7 @@ function laneArguments(args: readonly string[]): readonly string[] {
   const directory = mkdtempSync(path.join(tmpdir(), "typegraph-lane-args-"));
   try {
     const executable = path.join(directory, "vitest");
-    writeFileSync(executable, '#!/bin/bash\nprintf "%s\\n" "$@"\n');
+    writeFileSync(executable, '#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n');
     chmodSync(executable, 0o755);
     const result = spawnSync(
       "bash",

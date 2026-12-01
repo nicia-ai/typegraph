@@ -16,7 +16,7 @@ const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
 // Bump when the shared record or any of its payloads changes incompatibly.
 // That includes NativeTransactionState as later slices add or reinterpret
 // fields, as well as the kind and meaning of the identity evidence in each map.
-const REGISTRY_LAYOUT = 4;
+const REGISTRY_LAYOUT = 6;
 
 export type SavepointCleanupEvidence = Readonly<{
   binding: object;
@@ -70,7 +70,10 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     publishedTokens: new WeakMap<object, object>(),
     observedConnectionIntervals: new WeakMap<object, object>(),
     transactionStates: new WeakMap<object, object>(),
-    adoptionClassifiers: new WeakMap<object, (handle: object) => NativeHandle>(),
+    adoptionClassifiers: new WeakMap<
+      object,
+      (handle: object) => NativeHandle
+    >(),
     activeAdoptions: new WeakMap<object, ActiveAdoption>(),
   });
 }

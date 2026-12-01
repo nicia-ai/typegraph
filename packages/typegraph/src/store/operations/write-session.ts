@@ -48,6 +48,7 @@ import {
   type ClaimsVerdictThunk,
 } from "../../backend/capabilities/resolve";
 import { executeAuthoritativeGraphCommand } from "../../backend/command-contract";
+import type { UpdateNodeSetResult } from "../../backend/types";
 import {
   type BackendIdentity,
   type ClaimEdgeCardinalityParams,
@@ -76,7 +77,11 @@ import {
   type VectorOperationBackend,
 } from "../../backend/types";
 import { type DeleteBehavior, type UniqueConstraint } from "../../core/types";
-import { CompilerInvariantError, ConfigurationError } from "../../errors";
+import {
+  CompilerInvariantError,
+  ConfigurationError,
+  UnsupportedBackendCapabilityError,
+} from "../../errors";
 import { type KindRegistry } from "../../registry/kind-registry";
 import { type Assert, type Equal } from "../../utils/type-assert";
 import {
@@ -91,19 +96,23 @@ import {
   withNodeCreateClaims,
   withNodeCreateClaimsBatch,
 } from "../claims/node-claims";
+import { getEmbeddingFields } from "../embedding-sync";
+import { getSearchableFields } from "../fulltext-sync";
 import {
   edgeInsertDispatch,
   nodeInsertDispatch,
+  observeNodeInsert,
   runInsertBatch,
   runInsertBatchReturning,
   runInsertIfAbsent,
   runInsertNoReturn,
 } from "../insert-dispatch";
-import type {
-  OperationEntry,
-  OperationScoped,
-  StatementBackend,
-  StoreTransactionBackend,
+import {
+  observeOperationEffectDispatch,
+  type OperationEntry,
+  type OperationScoped,
+  type StatementBackend,
+  type StoreTransactionBackend,
 } from "../operation-scope";
 import { type GraphWriteLock } from "../recorded-capture/clock";
 import { AutocommitWriteRequiresTransaction } from "./autocommit-single-statement";
@@ -130,12 +139,15 @@ import {
   applyResolvedNodeUpdateBatch,
   createNodeWriteContext,
   deleteEdgesById,
+  NODE_SET_UPDATE_SAVEPOINT,
   type NodeDeleteMode,
   type NodeDeletePolicy,
   type NodeHardDeleteBatchWork,
   type NodeSetUpdateResult,
   type NodeSetUpdateWork,
   type NodeUpdateTarget,
+  refuseNodeSetUpdateTarget,
+  refuseNodeSetUpdateUnit,
 } from "./node-write-pipeline";
 import {
   applyWriteFences,
@@ -148,6 +160,12 @@ import {
   type NodeUpdateFences,
 } from "./write-fences";
 import { type WriteMemberKey } from "./write-members";
+import {
+  type FrameRevisionAdvance,
+  runWritesAsRollbackUnit,
+  type WriteTransactionContext,
+  type WriteTransactionMode,
+} from "./write-transaction";
 
 /**
  * The backend handle row work receives: a FACET COMPOSITION of the read
@@ -239,14 +257,11 @@ export function nestedManagedWriteTarget(
   return frame;
 }
 
-/** Refuses a root fallback that would split a fused row and projection write. */
-function assertPortableNodeFallbackCanRun(
+/** Refuses a portable row-plus-projection write without a transaction. */
+function refusePortableNodeProjections(
   target: WriteTarget,
   params: InsertNodeParams,
-  projections: readonly NodeInsertProjection[],
-): void {
-  if (projections.length === 0 || !("transaction" in unfencedTarget(target)))
-    return;
+): never {
   if (target.capabilities.execution.interactiveTransactions) {
     throw new AutocommitWriteRequiresTransaction();
   }
@@ -308,6 +323,13 @@ export type NodeCreateWork = Readonly<{
   sideEffects: NodeInsertSideEffects;
   projections: readonly NodeInsertProjection[];
 }>;
+
+function hasPortableProjection({ sideEffects }: NodeCreateWork): boolean {
+  return (
+    getSearchableFields(sideEffects.schema).length > 0 ||
+    getEmbeddingFields(sideEffects.schema).length > 0
+  );
+}
 
 /** Refuses an insert-if-absent unit that would silently drop a node claim. */
 function assertClaimFreeInsertIfAbsentWork(
@@ -431,8 +453,14 @@ export type NodeWriteSession = Readonly<{
     schemaFence: SchemaWriteFenceParams,
   ) => Promise<NodeRow | undefined>;
   createNodeNoReturn: (work: NodeCreateWork) => Promise<void>;
-  createNodes: (work: readonly NodeCreateWork[]) => Promise<readonly NodeRow[]>;
-  createNodesNoReturn: (work: readonly NodeCreateWork[]) => Promise<void>;
+  createNodes: (
+    work: readonly NodeCreateWork[],
+    hasFrameObligations?: boolean,
+  ) => Promise<readonly NodeRow[]>;
+  createNodesNoReturn: (
+    work: readonly NodeCreateWork[],
+    hasFrameObligations?: boolean,
+  ) => Promise<void>;
   reviseNode: (
     work: NodeUpdateWork,
     fences: NodeUpdateFences,
@@ -471,6 +499,7 @@ export type NodeWriteSession = Readonly<{
   reviseNodeSet: (
     work: NodeSetUpdateWork,
     fences: NodeSetUpdateFences,
+    execute?: () => Promise<UpdateNodeSetResult>,
   ) => Promise<NodeSetUpdateResult>;
   reviseResolvedNodes: (
     work: ResolvedNodeUpdateBatchWork,
@@ -528,12 +557,19 @@ type _sessionNamesAreDisjointFromTheBan = Assert<
  * this composes take the raw union and probe optional members on it. `lock` is
  * the compile-time evidence that the per-graph write-lock discipline was
  * satisfied before any row work; the session performs no locking of its own.
+ * `transactionMode` is the boundary the executor opened the frame at, which a
+ * write that runs as one rollback unit (`reviseNodeSet`) takes its unit from,
+ * and `revisionAdvance` the frame's revision-clock advance, which such a
+ * write runs as the last step inside its unit.
  */
 export function createWriteSession(
-  ctx: WriteSessionContext,
+  ctx: WriteSessionContext &
+    Pick<WriteTransactionContext, "statementExecution">,
   target: StatementBackend,
   lock: GraphWriteLock,
   frame: OperationEntry,
+  transactionMode: WriteTransactionMode,
+  revisionAdvance: FrameRevisionAdvance | undefined,
 ): WriteSession {
   const writeContext = createNodeWriteContext(
     ctx.graphId,
@@ -543,7 +579,43 @@ export function createWriteSession(
     ctx.uniqueSidecarBatch,
     frame,
   );
-  const dispatch = nodeInsertDispatch(target);
+  const dispatch = nodeInsertDispatch(target, frame);
+  function batchInsertDispatch(
+    work: readonly NodeCreateWork[],
+    hasFrameObligations: boolean,
+  ) {
+    return nodeInsertDispatch(
+      target,
+      frame,
+      hasFrameObligations ||
+        work.some(
+          (item) =>
+            item.claimPlan.entries.length > 0 || hasPortableProjection(item),
+        ),
+    );
+  }
+
+  function assertPortableCreate(work: readonly NodeCreateWork[]): void {
+    if (transactionMode !== "none") return;
+    const first = work[0];
+    if (first === undefined) return;
+    if (work.some((item) => hasPortableProjection(item))) {
+      refusePortableNodeProjections(target, first.params);
+    }
+    // Existing claim-fence admission owns pre-insert claim refusals.
+    const claims = first.claimPlan.entries;
+    const postInsertClaims =
+      claims.length > 0 &&
+      claims.every((claim) => claim.placement === "post-insert");
+    if (work.length <= 1 && !postInsertClaims) return;
+    if (target.capabilities.execution.interactiveTransactions)
+      throw new AutocommitWriteRequiresTransaction();
+    throw new UnsupportedBackendCapabilityError(
+      "node.create",
+      "interactive transactions",
+      { graphId: first.params.graphId, kind: first.params.kind },
+    );
+  }
   const edgeContext = createEdgeWriteContext(
     ctx.graphId,
     lock,
@@ -566,10 +638,12 @@ export function createWriteSession(
         projections: work.projections,
         allowNonTransactionalClaims: work.allowNonTransactionalClaims,
       });
-      const insertPortableNode = (): Promise<NodeRow> =>
-        withNodeCreateClaims(writeContext, work.claim, target, () =>
+      const insertPortableNode = (): Promise<NodeRow> => {
+        assertPortableCreate([work]);
+        return withNodeCreateClaims(writeContext, work.claim, target, () =>
           dispatch.one(work.params),
         );
+      };
       const insertPlannedNode = async (): Promise<
         Readonly<{ row: NodeRow; projectionsFused: boolean }>
       > => {
@@ -593,11 +667,6 @@ export function createWriteSession(
             command,
           );
           if (result.outcome === "unsupported") {
-            assertPortableNodeFallbackCanRun(
-              target,
-              work.params,
-              work.projections,
-            );
             return {
               row: await insertPortableNode(),
               projectionsFused: false,
@@ -613,6 +682,7 @@ export function createWriteSession(
               },
             );
           }
+          observeOperationEffectDispatch(frame);
           return { row: result.row, projectionsFused: true };
         } catch (error) {
           refuseNodeCreateClaimError(error, claimPlan);
@@ -634,6 +704,7 @@ export function createWriteSession(
 
     createNodeIfAbsent: async (work) => {
       assertClaimFreeInsertIfAbsentWork(ctx, work);
+      assertPortableCreate([work]);
       const row = await runInsertIfAbsent(dispatch, work.params);
       if (row === undefined) return;
       await applyNodeInsertSyncFans(writeContext, work.sideEffects, target);
@@ -644,7 +715,14 @@ export function createWriteSession(
       assertClaimFreeInsertIfAbsentWork(ctx, work);
       const insert = target.insertNodeIfAbsentWithSchemaFence;
       if (insert === undefined) return;
-      const row = await insert(work.params, schemaFence);
+      assertPortableCreate([work]);
+      const row = await observeNodeInsert(
+        frame,
+        [work.params],
+        insert,
+        () => insert(work.params, schemaFence),
+        { didWrite: (row) => row !== undefined },
+      );
       if (row === undefined) return;
       await applyNodeInsertSyncFans(writeContext, work.sideEffects, target);
       return row;
@@ -661,7 +739,14 @@ export function createWriteSession(
         const insertPortableNode = async (): Promise<NodeRow | undefined> => {
           const insert = target.insertNodeWithSchemaFence;
           if (insert === undefined) return;
-          return insert(work.params, schemaFence);
+          assertPortableCreate([work]);
+          return observeNodeInsert(
+            frame,
+            [work.params],
+            insert,
+            () => insert(work.params, schemaFence),
+            { didWrite: (row) => row !== undefined },
+          );
         };
         if (projectionFusionEligible) {
           const command: NodeCreateCommand = {
@@ -688,16 +773,12 @@ export function createWriteSession(
                 return { row: undefined, projectionsFused: false };
               }
               if (result.outcome === "unsupported") {
-                assertPortableNodeFallbackCanRun(
-                  target,
-                  work.params,
-                  work.projections,
-                );
                 return {
                   row: await insertPortableNode(),
                   projectionsFused: false,
                 };
               }
+              observeOperationEffectDispatch(frame);
               return { row: result.row, projectionsFused: true };
             },
           );
@@ -718,20 +799,22 @@ export function createWriteSession(
     },
 
     createNodeNoReturn: async (work) => {
+      assertPortableCreate([work]);
       await withNodeCreateClaims(writeContext, work.claim, target, () =>
         runInsertNoReturn(dispatch, work.params),
       );
       await applyNodeInsertSyncFans(writeContext, work.sideEffects, target);
     },
 
-    createNodes: async (work) => {
+    createNodes: async (work, hasFrameObligations = false) => {
+      assertPortableCreate(work);
       const rows = await withNodeCreateClaimsBatch(
         writeContext,
         work.map((item) => item.claim),
         target,
         () =>
           runInsertBatchReturning(
-            dispatch,
+            batchInsertDispatch(work, hasFrameObligations),
             work.map((item) => item.params),
           ),
       );
@@ -743,14 +826,15 @@ export function createWriteSession(
       return rows;
     },
 
-    createNodesNoReturn: async (work) => {
+    createNodesNoReturn: async (work, hasFrameObligations = false) => {
+      assertPortableCreate(work);
       await withNodeCreateClaimsBatch(
         writeContext,
         work.map((item) => item.claim),
         target,
         () =>
           runInsertBatch(
-            dispatch,
+            batchInsertDispatch(work, hasFrameObligations),
             work.map((item) => item.params),
           ),
       );
@@ -777,10 +861,12 @@ export function createWriteSession(
 
     reviveNode: (work) => applyNodeResurrect(writeContext, work, target),
 
-    deleteCompositionEdges: (edgeIds, mode) =>
-      deleteEdgesById(writeContext, target, mode, edgeIds),
+    deleteCompositionEdges: (edgeIds, mode) => {
+      if (edgeIds.length > 0) observeOperationEffectDispatch(frame);
+      return deleteEdgesById(writeContext, target, mode, edgeIds);
+    },
 
-    reviseNodeSet: (work, fences) => {
+    reviseNodeSet: (work, fences, execute) => {
       // The fences are applied for their REFUSAL, not for their contribution:
       // this kind's one applier throws for a stated bound and writes nothing
       // for an empty one, so a draft that survives the call is provably empty
@@ -791,7 +877,30 @@ export function createWriteSession(
         fences,
         createWriteParamsDraft(),
       );
-      return applyNodeSetUpdate(writeContext, work, target);
+      const executeUpdate =
+        execute ?? refuseNodeSetUpdateTarget(writeContext, work, target);
+      return applyNodeSetUpdate(
+        writeContext,
+        work,
+        target,
+        executeUpdate,
+        (writes) =>
+          runWritesAsRollbackUnit(
+            ctx,
+            frame,
+            target,
+            transactionMode,
+            NODE_SET_UPDATE_SAVEPOINT,
+            async () => {
+              const result = await writes();
+              // The frame's clock advance is the unit's last step: a failure
+              // there rolls back the rows it would have stamped.
+              if (result.affectedCount > 0) await revisionAdvance?.();
+              return result;
+            },
+            (state) => refuseNodeSetUpdateUnit(work.kind, state),
+          ),
+      );
     },
 
     reviseResolvedNodes: (work) =>
@@ -903,7 +1012,10 @@ export function createWriteSession(
 
     retireEdges: (work) => applyEdgeSoftDeleteBatch(edgeContext, work, target),
 
-    purgeEdge: (work) => applyEdgeHardDelete(edgeContext, work, target),
+    purgeEdge: (work) => {
+      observeOperationEffectDispatch(frame);
+      return applyEdgeHardDelete(edgeContext, work, target);
+    },
 
     purgeEdges: (work) => applyEdgeHardDeleteBatch(edgeContext, work, target),
   };

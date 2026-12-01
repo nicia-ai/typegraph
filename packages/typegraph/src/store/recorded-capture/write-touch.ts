@@ -678,6 +678,7 @@ export function createMutationWitness(): Readonly<{
       return deriveBackend(
         target,
         sessionSurfaceMembers(owner, {
+          capabilities: target.capabilities,
           ...buildRecordedWriteMembers(target, sink),
           commands: buildRecordedCommandsPort(target, sink),
         }),

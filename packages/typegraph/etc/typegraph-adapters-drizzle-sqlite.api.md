@@ -48,6 +48,7 @@ type BackendCapabilities = Readonly<{
     windowFunctions: boolean;
     orderedAggregates?: boolean;
     clearValidTo?: boolean;
+    nodeUpdatePrecondition?: "version-and-props" | "held-read";
     returning?: boolean;
     maxBindParameters?: number;
     readonly constraintClaims?: boolean;
@@ -6101,7 +6102,7 @@ type NodeRow = Readonly<{
 }>;
 
 // @public
-type NodeRowLock = "edgeEndpoint" | "delete";
+type NodeRowLock = "edgeEndpoint" | "delete" | "update";
 
 // @public
 export const nodes: drizzle_orm_sqlite_core.SQLiteTableWithColumns<{
@@ -7243,6 +7244,7 @@ type ResolvedNodeUpdateBatchEntry = Readonly<{
     id: string;
     props: Readonly<Record<string, unknown>>;
     expectedVersion: number;
+    expectedProps: string;
 }>;
 
 // @public
@@ -11832,6 +11834,8 @@ type UpdateNodeParams = Readonly<{
     props: Readonly<Record<string, unknown>>;
     validFrom?: string | null;
     expectedValidFrom?: string | null;
+    expectedVersion?: number;
+    expectedProps?: string;
     incrementVersion?: boolean;
     clearDeleted?: boolean;
 }> & BackendValidityEndMutation;

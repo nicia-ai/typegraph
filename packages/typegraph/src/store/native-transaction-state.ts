@@ -94,6 +94,15 @@ interface NativeTransactionCalls {
    * it with `===`), so no operation can be read back out of the state.
    */
   unitRoot: object | undefined;
+  /**
+   * Counted root that took a unit and has not yet published its outcome and
+   * left the call. Unit admission excludes a second root until this one
+   * leaves, even after its last SQL savepoint closes.
+   */
+  pendingUnit?: {
+    root: object;
+    completion?: { promise: Promise<void>; resolve: () => void };
+  };
 }
 
 /** State every session of one native transaction shares. */
@@ -110,6 +119,10 @@ export type NativeTransactionState = Readonly<{
    * `root-savepoint-units.ts`.
    */
   engineSavepointLevels: object[];
+  /** Acquired driver savepoints still responsible for rolling back their scope. */
+  engineSavepointRecoveries: {
+    failure: Readonly<{ cause: unknown }> | undefined;
+  }[];
   /**
    * The handles of this transaction on which a read of an engine built over
    * that handle is in flight, one entry per read, from its call until its
@@ -165,6 +178,7 @@ function createNativeTransactionState(): NativeTransactionState {
     calls: { inFlight: 0, unitDepth: 0, unitRoot: undefined },
     savepoints: createSavepointRegistry(),
     engineSavepointLevels: [],
+    engineSavepointRecoveries: [],
     engineReadsInFlight: [],
     engineCallsInFlight: [],
     storeCallsInFlight: [],
@@ -300,6 +314,7 @@ function isRetiredDoomedState(state: NativeTransactionState): boolean {
     state.calls.inFlight === 0 &&
     state.calls.unitDepth === 0 &&
     state.engineSavepointLevels.length === 0 &&
+    state.engineSavepointRecoveries.length === 0 &&
     state.engineReadsInFlight.length === 0 &&
     state.engineCallsInFlight.length === 0 &&
     state.storeCallsInFlight.length === 0 &&

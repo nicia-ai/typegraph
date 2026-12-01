@@ -7,7 +7,6 @@ import {
   defineEdge,
   defineGraph,
   defineNode,
-  TransactionRolledBackError,
 } from "../src";
 import { claimsVerdict } from "../src/backend/capabilities/resolve";
 import { graphCommandExecutionContext } from "../src/backend/command-contract";
@@ -19,7 +18,10 @@ import {
   type InsertEdgeParams,
   type TransactionBackend,
 } from "../src/backend/types";
-import { CompilerInvariantError } from "../src/errors-entry";
+import {
+  CompilerInvariantError,
+  TransactionDoomedError,
+} from "../src/errors-entry";
 import { createSqlSchema } from "../src/query/compiler/schema";
 import { sql } from "../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../src/query/sql-intent";
@@ -30,6 +32,7 @@ import {
   edgeCardinalityClaims,
 } from "../src/store/claims/edge-claims";
 import { requireDefined } from "../src/utils/presence";
+import { errorChain } from "../src/utils/sql-errors";
 import {
   type EdgeClaimRow,
   expectOnlyClaimsOf,
@@ -574,13 +577,13 @@ describe("guarded edge cardinality claim", () => {
           graphCommandExecutionContext("transaction"),
         ),
       ).rejects.toBeDefined();
-      // The duplicate is caught inside the caller's transaction. On
-      // PostgreSQL the failed statement aborted that transaction, so it
-      // rejects rather than reporting a commit; either way SQL statement
-      // atomicity must leave the incumbent claim as the only one.
+      // The callback catches the statement failure. The owning transaction
+      // must preserve the original duplicate and roll back its new claim.
     });
-    await expect(transaction).rejects.toBeInstanceOf(
-      TransactionRolledBackError,
+    const outcome = await transaction.catch((error: unknown) => error);
+    expect(outcome).toBeInstanceOf(TransactionDoomedError);
+    expect([...errorChain(outcome)]).toContainEqual(
+      expect.objectContaining({ code: "23505" }),
     );
 
     expect(await fixture.store.edges.one.find()).toHaveLength(1);

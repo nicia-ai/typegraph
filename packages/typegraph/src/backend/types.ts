@@ -514,6 +514,47 @@ export type BackendCapabilities = Readonly<{
    */
   clearValidTo?: boolean;
   /**
+   * What protects a node update between the read it is planned from and its
+   * row write. Two levels, each a promise about this backend's members:
+   *
+   * - `"version-and-props"`: the write is the only fence. `updateNode`
+   *   applies {@link UpdateNodeParams.expectedVersion} and
+   *   {@link UpdateNodeParams.expectedProps} in its UPDATE's own `WHERE`, and
+   *   `updateResolvedNodesBatch` applies each entry's `expectedVersion` and
+   *   `expectedProps`, so a row that no longer holds the version and props
+   *   that were read matches nothing. That closes every decision derived from
+   *   those two columns alone (the merged patch). It does not close one
+   *   derived from state beside the row (a uniqueness claim plan and its
+   *   probes): a peer that moves the row's claims and then restores the
+   *   row's version and props in between is not seen. So the store runs no
+   *   update of a kind with a unique constraint at this level: it is refused
+   *   before any statement, with `NODE_UPDATE_CLAIMS_REQUIRE_HELD_READ` on
+   *   an interactive backend and `CONSTRAINT_WRITE_FENCE_UNSUPPORTED` on
+   *   one without transactions. The bundled transactionless backends declare
+   *   this level.
+   * - `"held-read"`: the above, and the read is held to the write as well:
+   *   inside one transaction, {@link GraphBackend.lockNodes} with `"update"`
+   *   keeps every other session from writing the row until that transaction
+   *   ends (PostgreSQL `FOR NO KEY UPDATE`, a fence row under a `row` write
+   *   fence), or the declared write fence admits one writer at a time and
+   *   holds the writer slot before the read (SQLite `BEGIN IMMEDIATE`). The
+   *   predicate is then a backstop. The bundled backends with interactive
+   *   transactions declare this level.
+   *
+   * Every store node update is planned from a row it read and states both
+   * columns, so the store refuses a node update through a backend that
+   * declares neither level, with a `ConfigurationError`
+   * (`code: "NODE_UPDATE_PRECONDITION_UNSUPPORTED"`) raised before the write
+   * issues a statement. Absent: not declared. Backends built by the bundled
+   * factories declare it (`finalizeEngineCapabilities`). A backend derived
+   * through `deriveBackend` whose overlay replaces `updateNode` or
+   * `updateResolvedNodesBatch` does not inherit it, and one whose overlay
+   * replaces `lockNodes` inherits `"held-read"` only as
+   * `"version-and-props"`: the overlay restates it by overriding
+   * `capabilities` too.
+   */
+  nodeUpdatePrecondition?: "version-and-props" | "held-read";
+  /**
    * Whether the backend's `execute()` supports `UPDATE … RETURNING`. Absent or
    * `true` means supported (every engine TypeGraph ships — SQLite ≥ 3.35,
    * PostgreSQL ≥ 8.2 — supports it). A custom backend whose engine cannot run
@@ -949,6 +990,58 @@ export type UpdateNodeParams = Readonly<{
    * zero rows and surfaces as a `no_row_returned` `DatabaseOperationError`.
    */
   expectedValidFrom?: string | null;
+  /**
+   * The row `version` this write ASSERTS the target row still carries: the
+   * version of the row the caller read and decided this write from.
+   *
+   * A node update is a read-then-write pair. Its props are merged over, and its
+   * uniqueness claims planned from, the row it read; under PostgreSQL READ
+   * COMMITTED another session can commit a write to the same row between the
+   * two. An UPDATE predicated on identity alone then writes props computed from
+   * a superseded row over the newer one, and leaves claims planned for neither.
+   * Stating the version puts it in the UPDATE's own `WHERE`, where a row that
+   * moved matches nothing and surfaces as the `no_row_returned`
+   * `DatabaseOperationError`: the store's cue to re-read and decide again.
+   *
+   * The version counts a row's writes, not its incarnations: a node hard
+   * deleted and created again under the same id starts again at version 1, so
+   * the store states {@link expectedProps} beside it.
+   *
+   * The store states it on every node update it plans from a read row, only
+   * through a backend that declares
+   * {@link BackendCapabilities.nodeUpdatePrecondition}, and checks that the
+   * returned row's `version` is exactly one past it. A backend that declares
+   * the capability MUST apply the predicate when it is present, on the same
+   * terms as {@link expectedValidFrom}.
+   */
+  expectedVersion?: number;
+  /**
+   * The stored `props` this write ASSERTS the target row still holds: the
+   * props of the row the caller read, as JSON text (`rowPropsToJsonText`).
+   *
+   * Everything a node update decides is derived from them: the patch it
+   * merges over them and the uniqueness claim transition it plans from them.
+   * With {@link expectedVersion} they make the write land only on a row that
+   * holds exactly what the decision read. A row hard-deleted and recreated
+   * under the same id with other props matches nothing, even when its version
+   * and every timestamp equal the row that was read (same-millisecond
+   * recreate); one recreated with the same props is, for every decision the
+   * write made, the row that was read.
+   *
+   * A backend that declares {@link BackendCapabilities.nodeUpdatePrecondition}
+   * MUST compare it with the stored column as the column's own type compares
+   * (SQLite text equality, PostgreSQL `jsonb` equality), so that a mismatch
+   * matches no row and surfaces as the `no_row_returned`
+   * `DatabaseOperationError`.
+   *
+   * SQLite drivers hand back the stored text, which is stated unchanged. The
+   * PostgreSQL drivers hand back the parsed value, which is stated
+   * re-serialized, and `jsonb` equality matches it for every value a
+   * JavaScript string, boolean or number holds. A stored number no JavaScript
+   * number represents exactly (written outside the store) makes the write
+   * match nothing every time: the update is refused, never misapplied.
+   */
+  expectedProps?: string;
   incrementVersion?: boolean;
   /** If true, clears deleted_at (un-deletes the node). Used by upsert. */
   clearDeleted?: boolean;
@@ -1022,6 +1115,11 @@ export type ResolvedNodeUpdateBatchEntry = Readonly<{
   props: Readonly<Record<string, unknown>>;
   /** The preimage version the batch must still observe for every member. */
   expectedVersion: number;
+  /**
+   * The preimage's stored props, as JSON text, the batch must still observe
+   * for every member: see {@link UpdateNodeParams.expectedProps}.
+   */
+  expectedProps: string;
 }>;
 
 /**
@@ -1057,12 +1155,21 @@ export type DeleteNodeParams = Readonly<{
  *   edge write holds, so the edge read that follows sees that edge once it
  *   commits. PostgreSQL spells it `FOR UPDATE`.
  *
+ * - `"update"`: a node update's planning read, the read its merged props,
+ *   uniqueness claim plan and uniqueness probes are all derived from. It is
+ *   held to the update's row write, so no other session can update, move,
+ *   soft-delete or hard-delete the row in between: every other writer of the
+ *   row takes `"update"` or `"delete"`, or writes the row, and waits. It does
+ *   not wait on endpoint locks, which never change the row. PostgreSQL spells
+ *   it `FOR NO KEY UPDATE`, the lock its own `UPDATE` of a non-key column
+ *   takes.
+ *
  * An engine that admits one writer at a time (SQLite) already serializes the
- * two writes, so it takes neither lock. An engine with no row locks (declared
- * `writeFence: { mechanism: "row" }`) takes one keyed fence row per node for
- * both purposes, before the read and in the same transaction.
+ * writes, so it takes none of these locks. An engine with no row locks
+ * (declared `writeFence: { mechanism: "row" }`) takes one keyed fence row per
+ * node for every purpose, before the read and in the same transaction.
  */
-export type NodeRowLock = "edgeEndpoint" | "delete";
+export type NodeRowLock = "edgeEndpoint" | "delete" | "update";
 
 /**
  * Parameters for inserting an edge.

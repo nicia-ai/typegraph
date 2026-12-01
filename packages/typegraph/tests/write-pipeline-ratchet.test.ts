@@ -80,17 +80,12 @@ const RATCHET = {
    * narrower `nestedManagedWriteTarget`). Each remaining escape has a contract
    * owner in `UNFENCED_TARGET_ESCAPE_INVENTORY`.
    */
-  unfencedTargetEscapes: 6,
+  unfencedTargetEscapes: 5,
 } as const;
 
 /**
- * The permanent widening sites. The bulk convergence leg re-enters the
- * executor; the fused-create receiver checks must inspect the exact row-work
- * backend before allowing it to carry the schema fence; and the portable
- * projection fallback checks whether that same receiver exposes a transaction
- * before it splits the row and projection writes. Narrowing any check to
- * `WriteTarget` would make an adopted or custom transaction wrapper bypass the
- * fallback it owns.
+ * Bulk convergence re-enters the executor. Fused-create receiver checks
+ * inspect the exact row-work backend before it may carry the schema fence.
  */
 const UNFENCED_TARGET_ESCAPE_INVENTORY = [
   {
@@ -103,12 +98,6 @@ const UNFENCED_TARGET_ESCAPE_INVENTORY = [
     file: "store/operations/node-operations.ts",
     count: 1,
     reason: "the schema-fenced receiver check",
-  },
-  {
-    file: "store/operations/write-session.ts",
-    count: 1,
-    reason:
-      "the portable projection fallback's transaction check (the nested managed-write re-entry seam now hands back the frame's entry and widens nothing)",
   },
 ] as const;
 
@@ -161,7 +150,7 @@ function relativeToPackage(file: string): string {
   return path.relative(PACKAGE_ROOT, file).replaceAll(path.sep, "/");
 }
 
-/** The rule's four selectors, as an AST walk. */
+/** The write restrictions, as an AST walk. */
 function scanFile(file: string, banned: ReadonlySet<string>): Violation[] {
   const source = ts.createSourceFile(
     file,
@@ -219,6 +208,22 @@ function scanFile(file: string, banned: ReadonlySet<string>): Violation[] {
       banned.has(node.initializer.name.text)
     ) {
       record(node, node.initializer.name.text);
+    }
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isObjectBindingPattern(node.name) &&
+      node.initializer !== undefined &&
+      ts.isIdentifier(node.initializer)
+    ) {
+      for (const binding of node.name.elements) {
+        const key = binding.propertyName ?? binding.name;
+        if (
+          ts.isIdentifier(key) &&
+          key.text !== "commands" &&
+          banned.has(key.text)
+        )
+          record(binding, key.text);
+      }
     }
     // 3. requireDefined wrap: requireDefined(backend.insertNodesBatch)(params)
     if (
@@ -470,7 +475,7 @@ describe("write-pipeline ratchet", () => {
 
   it("catches a violation the exemption list does not cover", () => {
     // The scanner is itself load-bearing: one that matched nothing would pass
-    // every assertion above. Each of the rule's four spellings is exercised
+    // every assertion above. Each covered spelling is exercised
     // against source text, in a file path no exemption covers.
     const probe = path.join(SOURCE_ROOT, "store", "ratchet-probe.ts");
     const write = (body: string): readonly Violation[] => {
@@ -486,6 +491,7 @@ describe("write-pipeline ratchet", () => {
       write("export const go = (b: B) => b.insertNode(p);\n"),
     ).toHaveLength(1);
     expect(write("const insertNode = backend.insertNode;\n")).toHaveLength(1);
+    expect(write("const { insertNode: write } = backend;\n")).toHaveLength(1);
     expect(
       write("export const go = () => requireDefined(b.insertNodesBatch)(p);\n"),
     ).toHaveLength(1);
@@ -569,10 +575,10 @@ describe("write-pipeline lint blocks", () => {
     expect(inScheme).toHaveLength(2);
     expect(exempt).toHaveLength(2);
     for (const block of inScheme) {
-      expect(block.rules["no-restricted-syntax"].length).toBe(1 + 1 + 7 + 1);
+      expect(block.rules["no-restricted-syntax"].length).toBe(1 + 1 + 8 + 1);
     }
     for (const block of exempt) {
-      expect(block.rules["no-restricted-syntax"].length).toBe(1 + 1 + 7 + 1);
+      expect(block.rules["no-restricted-syntax"].length).toBe(1 + 1 + 8 + 1);
     }
   });
 

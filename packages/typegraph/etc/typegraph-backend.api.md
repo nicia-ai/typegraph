@@ -429,6 +429,7 @@ export type AtomicNodeResolvedUpdateEntry = Readonly<{
     id: string;
     props: Readonly<Record<string, unknown>>;
     expectedVersion: number;
+    expectedProps: string;
     projections?: readonly AtomicNodeProjection[];
 }>;
 
@@ -505,6 +506,7 @@ export type BackendCapabilities = Readonly<{
     windowFunctions: boolean;
     orderedAggregates?: boolean;
     clearValidTo?: boolean;
+    nodeUpdatePrecondition?: "version-and-props" | "held-read";
     returning?: boolean;
     maxBindParameters?: number;
     readonly constraintClaims?: boolean;
@@ -3586,7 +3588,7 @@ export type NodeRow = Readonly<{
 }>;
 
 // @public
-export type NodeRowLock = "edgeEndpoint" | "delete";
+export type NodeRowLock = "edgeEndpoint" | "delete" | "update";
 
 // @public
 export type NormalizedColumnKind = "integer" | "text" | "timestamp-with-time-zone" | "other";
@@ -3938,6 +3940,7 @@ export type ResolvedNodeUpdateBatchEntry = Readonly<{
     id: string;
     props: Readonly<Record<string, unknown>>;
     expectedVersion: number;
+    expectedProps: string;
 }>;
 
 // @public
@@ -5192,6 +5195,8 @@ export type UpdateNodeParams = Readonly<{
     props: Readonly<Record<string, unknown>>;
     validFrom?: string | null;
     expectedValidFrom?: string | null;
+    expectedVersion?: number;
+    expectedProps?: string;
     incrementVersion?: boolean;
     clearDeleted?: boolean;
 }> & BackendValidityEndMutation;

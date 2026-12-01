@@ -550,27 +550,55 @@ export function registerCrossCopyInterchangeIntegrationTests(
             target,
             exportGraphStream(source),
           ),
-        ).rejects.toMatchObject({
-          details: { code: "INTERCHANGE_SHARED_SERIALIZED_BACKEND_SNAPSHOT" },
-        });
+        ).rejects.toMatchObject(
+          serialized.backend.trustedImport === undefined ?
+            {
+              code: "TRUSTED_IMPORT_ERROR",
+              details: {
+                reason: "backend_unsupported",
+                dialect: serialized.backend.dialect,
+              },
+            }
+          : {
+              details: {
+                code: "INTERCHANGE_SHARED_SERIALIZED_BACKEND_SNAPSHOT",
+              },
+            },
+        );
         expect(snapshotOpens).toBe(0);
       } finally {
         await serialized.close();
       }
     });
 
-    it("commits another copy's trusted import into a plain Store", async () => {
+    it("honors the target's trusted import capability when called by another copy", async () => {
       const store = await context.createStore(streamTargetGraph);
+      const backend = context.getBackend();
+      const supported = backend.trustedImport !== undefined;
       const copy = await loadOtherCopy();
-      const result = await copy.interchange.trustedImportGraph(store, {
-        ...ENVELOPE,
-        nodes: NODES,
-        edges: [],
-      });
-      expect(result).toEqual({ nodes: 2, edges: 0 });
+      const result = await copy.interchange
+        .trustedImportGraph(store, {
+          ...ENVELOPE,
+          nodes: NODES,
+          edges: [],
+        })
+        .catch((error: unknown) => error);
+      expect(result).toMatchObject(
+        supported ?
+          { nodes: 2, edges: 0 }
+        : {
+            code: "TRUSTED_IMPORT_ERROR",
+            details: {
+              reason: "backend_unsupported",
+              dialect: backend.dialect,
+            },
+          },
+      );
       const first = await store.nodes.CcTask.getById(asNodeId("cc-a"));
       const second = await store.nodes.CcTask.getById(asNodeId("cc-b"));
-      expect([first?.title, second?.title]).toEqual(["a", "b"]);
+      expect([first?.title, second?.title]).toEqual(
+        supported ? ["a", "b"] : [undefined, undefined],
+      );
     });
 
     it("a wrapped snapshot export streamed into another copy's own Store on one serialized connection is refused for the held connection before its first chunk transaction", async () => {

@@ -162,6 +162,7 @@ type AtomicNodeResolvedUpdateEntry = Readonly<{
     id: string;
     props: Readonly<Record<string, unknown>>;
     expectedVersion: number;
+    expectedProps: string;
     projections?: readonly AtomicNodeProjection[];
 }>;
 
@@ -182,6 +183,7 @@ type BackendCapabilities = Readonly<{
     windowFunctions: boolean;
     orderedAggregates?: boolean;
     clearValidTo?: boolean;
+    nodeUpdatePrecondition?: "version-and-props" | "held-read";
     returning?: boolean;
     maxBindParameters?: number;
     readonly constraintClaims?: boolean;
@@ -411,7 +413,13 @@ type CommonOperationStrategy = Readonly<{
     buildInsertNodesBatchWithSchemaFence: (params: readonly InsertNodeParams[], timestamp: string, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
     buildAtomicNodeBatchWithSchemaFence: (entries: readonly AtomicNodeBatchEntry[], timestamp: string, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL, resultMode: AtomicNodeBatchResultMode, writeGate?: SQL) => SQL;
     buildAtomicNodeReplacementBatchWithSchemaFence: (entries: readonly AtomicNodeReplacementEntry[], timestamp: string, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL, writeGate?: SQL) => SQL;
-    buildAtomicNodeClaimUpsertWithSchemaFence: (entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[], schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
+    buildAtomicNodeClaimUpsertWithSchemaFence: (entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[], schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL, ownerRowLock?: Readonly<{
+        owners: readonly Readonly<{
+            kind: string;
+            id: string;
+        }>[];
+        rowLock: RowLockClause;
+    }>) => SQL;
     buildAtomicNodeClaimGatePredicateWithSchemaFence: (entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[], schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
     buildAtomicNodeClaimCleanupWithSchemaFence: (entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[], schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
     buildAtomicDeletedNodeClaimReleaseWithSchemaFence: (input: Readonly<{
@@ -425,6 +433,14 @@ type CommonOperationStrategy = Readonly<{
         kind: string;
         ids: readonly string[];
         timestamp: string;
+        ownerRowLock?: RowLockClause;
+    }>, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
+    buildAtomicNodeReplacementClaimReleaseKeepingWithSchemaFence?: (input: Readonly<{
+        graphId: string;
+        kind: string;
+        ids: readonly string[];
+        timestamp: string;
+        kept: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[];
     }>, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
     buildGetNode: (graphId: string, kind: string, id: string) => SQL;
     buildGetNodes: (graphId: string, kind: string, ids: readonly string[]) => SQL;
@@ -10056,7 +10072,7 @@ type NodeRow = Readonly<{
 }>;
 
 // @public
-type NodeRowLock = "edgeEndpoint" | "delete";
+type NodeRowLock = "edgeEndpoint" | "delete" | "update";
 
 // @public
 type NodeRowLockClauses = Readonly<Record<NodeRowLock, RowLockClause>>;
@@ -10343,6 +10359,7 @@ type ResolvedNodeUpdateBatchEntry = Readonly<{
     id: string;
     props: Readonly<Record<string, unknown>>;
     expectedVersion: number;
+    expectedProps: string;
 }>;
 
 // @public
@@ -10808,6 +10825,8 @@ type UpdateNodeParams = Readonly<{
     props: Readonly<Record<string, unknown>>;
     validFrom?: string | null;
     expectedValidFrom?: string | null;
+    expectedVersion?: number;
+    expectedProps?: string;
     incrementVersion?: boolean;
     clearDeleted?: boolean;
 }> & BackendValidityEndMutation;

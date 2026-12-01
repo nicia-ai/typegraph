@@ -1464,10 +1464,10 @@ export function registerTransactionCallAdmissionTests(
       expect(await store.nodes.AdItem.getById(asNodeId("s3"))).toBeDefined();
     });
 
-    it("runs a bulk hard delete beside a running read where no savepoint can be taken, as it runs alone", async () => {
-      // Neither the root nor its transactions execute statements, so a
-      // frame's writes run without a savepoint, and a bulk hard delete
-      // takes no unit for a running read to refuse.
+    it("keeps ordinary overlap available while refusing hard deletes without rollback control", async () => {
+      // Neither root nor transaction can open a savepoint. The hard-delete
+      // unit refuses for its missing rollback boundary, while an ordinary
+      // write can still run alongside the held read.
       let hold: (() => Promise<void>) | undefined;
       const root = projectBackendWithout(context.getBackend(), [
         "executeStatement",
@@ -1514,20 +1514,31 @@ export function registerTransactionCallAdmissionTests(
         const edgeDelete = await refusalOf(
           tx.edges.AdLink.bulkHardDelete([L1_ID]),
         );
+        const ordinary = await refusalOf(
+          tx.nodes.AdItem.create(
+            { label: "ordinary", group: "g" },
+            { id: "ordinary" },
+          ),
+        );
         release.open();
-        return { nodeDelete, edgeDelete, read: await read };
+        return { nodeDelete, edgeDelete, ordinary, read: await read };
       });
-      expect({
-        ...observed,
-        s3: await store.nodes.AdItem.getById(asNodeId("s3")),
-        l1: await store.edges.AdLink.getById(L1_ID),
-      }).toEqual({
-        nodeDelete: { fulfilled: true },
-        edgeDelete: { fulfilled: true },
+      const missingRollback = {
+        error: "UnsupportedBackendCapabilityError",
+        code: "UNSUPPORTED_BACKEND_CAPABILITY",
+        details: { capability: "transaction rollback control" },
+      };
+      expect(observed).toEqual({
+        nodeDelete: missingRollback,
+        edgeDelete: missingRollback,
+        ordinary: { fulfilled: true },
         read: { fulfilled: true },
-        s3: undefined,
-        l1: undefined,
       });
+      expect(await store.nodes.AdItem.getById(asNodeId("s3"))).toBeDefined();
+      expect(await store.edges.AdLink.getById(L1_ID)).toBeDefined();
+      expect(
+        await store.nodes.AdItem.getById(asNodeId("ordinary")),
+      ).toBeDefined();
     });
 
     it("releases a read whose statement handle fails to build, so a unit can open once it has rejected", async () => {

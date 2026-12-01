@@ -73,6 +73,7 @@ import {
   resolveBoundTransactionHandle,
   usesObservedAdoptionInterval,
 } from "../backend/native-transaction-handle";
+import type { SavepointDecision } from "../backend/session-savepoint";
 import type {
   AdapterBackend,
   AdoptedSchemaWriteTransaction,
@@ -87,6 +88,7 @@ import { TransactionDoomedError } from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
   assertNativeTransactionLive,
+  doomNativeTransaction,
   type NativeTransactionState,
   resolveNativeTransactionState,
 } from "./native-transaction-state";
@@ -213,6 +215,12 @@ const SESSION_TRANSACTION: unique symbol = Symbol("typegraph.session");
 const OPERATION_SESSION: unique symbol = Symbol("typegraph.operation");
 const SESSION_CONTROL: unique symbol = Symbol("typegraph.sessionControl");
 const OPERATION_ROOT: unique symbol = Symbol("typegraph.operationRoot");
+const OPERATION_EFFECT_DISPATCH: unique symbol = Symbol(
+  "typegraph.operationEffectDispatch",
+);
+const OPERATION_ROLLBACK_RECOVERY: unique symbol = Symbol(
+  "typegraph.operationRollbackRecovery",
+);
 const OPERATION_PARENT: unique symbol = Symbol("typegraph.operationParent");
 const OPERATION_IN_FLIGHT: unique symbol = Symbol(
   "typegraph.operationInFlight",
@@ -323,6 +331,10 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
        * its session and {@link exitCall} has not yet released it.
        */
       [OPERATION_IN_FLIGHT]: boolean;
+      /** The acquired rollback callback currently owned by this call root. */
+      [OPERATION_ROLLBACK_RECOVERY]:
+        { failure: Readonly<{ cause: unknown }> | undefined } | undefined;
+      [OPERATION_EFFECT_DISPATCH]?: (() => void) | undefined;
     } & Readonly<{
       [OPERATION_SESSION]: TransactionSession<Engine>;
       /**
@@ -579,6 +591,7 @@ export function enterOperation(
     [OPERATION_ROOT]: undefined,
     [OPERATION_PARENT]: parent,
     [OPERATION_IN_FLIGHT]: false,
+    [OPERATION_ROLLBACK_RECOVERY]: undefined,
     backend: session[SESSION_TRANSACTION],
     control: session[SESSION_CONTROL],
   } as unknown as MintedOperation;
@@ -646,6 +659,22 @@ function noRelease(): void {
   // Nothing was marked.
 }
 
+/** Waits for an already-admitted root that owns or owned a rollback unit. */
+export function waitForTransactionOperationUnit(
+  session: TransactionSession,
+): Promise<void> | undefined {
+  const pending = session.native.calls.pendingUnit;
+  if (pending === undefined) return undefined;
+  if (pending.completion !== undefined) return pending.completion.promise;
+
+  let resolveCompletion = noRelease;
+  const promise = new Promise<void>((resolve) => {
+    resolveCompletion = resolve;
+  });
+  pending.completion = { promise, resolve: resolveCompletion };
+  return promise;
+}
+
 /** Releases a call {@link enterCall} counted as running; idempotent. */
 export function exitCall(entry: OperationEntry): void {
   if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
@@ -654,7 +683,14 @@ export function exitCall(entry: OperationEntry): void {
   const root = entry[OPERATION_ROOT];
   if (!root[OPERATION_IN_FLIGHT]) return;
   root[OPERATION_IN_FLIGHT] = false;
-  releaseRootCall(entry[OPERATION_SESSION]);
+  const session = entry[OPERATION_SESSION];
+  releaseRootCall(session);
+  const calls = session.native.calls;
+  const pending = calls.pendingUnit;
+  if (pending?.root === root) {
+    delete calls.pendingUnit;
+    pending.completion?.resolve();
+  }
 }
 
 /**
@@ -799,6 +835,11 @@ function callRefusal(
   root: Operation | undefined,
   kind: "call" | "read" | "unit" = "call",
 ): Error | undefined {
+  const recovery = root?.[OPERATION_ROLLBACK_RECOVERY];
+  const recoveryFailure = recovery?.failure;
+  if (recoveryFailure !== undefined) {
+    return new TransactionDoomedError({ cause: recoveryFailure.cause });
+  }
   return nativeTransactionStartRefusal(session.native, {
     layer: "store",
     kind,
@@ -898,6 +939,7 @@ export function openOperationUnit(entry: OperationEntry): void {
   if (refusal !== undefined) throw refusal;
   calls.unitDepth += 1;
   calls.unitRoot = root;
+  if (root[OPERATION_IN_FLIGHT]) calls.pendingUnit ??= { root };
 }
 
 /**
@@ -1015,8 +1057,8 @@ function isRootBackend(
 // ---------------------------------------------------------------------------
 
 // Module-private: only `transactionRuntimeSession` puts a session on a
-// transaction context's runtime, and only `enterTransactionOperation` reads
-// one back.
+// transaction context's runtime, and only `enterTransactionOperation` and
+// `transactionContextNativeState` read one back.
 const RUNTIME_SESSION: unique symbol = Symbol("typegraph.runtimeSession");
 
 /**
@@ -1083,6 +1125,25 @@ export function enterTransactionOperation(
 }
 
 /**
+ * The native transaction state of the session a transaction context's runtime
+ * carries, read WITHOUT entering an operation: for a call whose refusal is
+ * decided on that state (provenance's section, `src/provenance/section.ts`)
+ * and which, per {@link enterTransactionOperation}, enters its operation only
+ * after its refusals. A runtime without a session resolves the state its
+ * transaction's engine record gives, which is the state the session
+ * `enterTransactionOperation` would open for it carries.
+ */
+export function transactionContextNativeState(
+  transaction: SessionCarryingContext,
+): NativeTransactionState {
+  const runtime = requireTransactionRuntime(transaction);
+  return (
+    runtime[RUNTIME_SESSION]?.native ??
+    resolveNativeTransactionState(runtime.backend)
+  );
+}
+
+/**
  * The mint where an operation's own work decorates its handle (recorded
  * capture's overlay over a schema-commit preflight's transaction): the same
  * call's operation, of the same session, whose statements go through
@@ -1107,6 +1168,7 @@ export function decorateOperation<Engine extends TransactionBackend>(
     [OPERATION_ROOT]: operation[OPERATION_ROOT],
     [OPERATION_PARENT]: operation[OPERATION_PARENT],
     [OPERATION_IN_FLIGHT]: false,
+    [OPERATION_ROLLBACK_RECOVERY]: undefined,
     backend: decorated,
     control,
   } as Operation;
@@ -1152,6 +1214,7 @@ export function portOperationEntry(entry: OperationEntry): OperationEntry {
     [OPERATION_ROOT]: undefined,
     [OPERATION_PARENT]: undefined,
     [OPERATION_IN_FLIGHT]: false,
+    [OPERATION_ROLLBACK_RECOVERY]: undefined,
     backend: entry.backend,
     control: session[SESSION_CONTROL],
   } as unknown as MintedOperation;
@@ -1233,6 +1296,71 @@ export function operationEntrySession(
   entry: OperationEntry,
 ): TransactionSession | undefined {
   return OPERATION_SESSION in entry ? entry[OPERATION_SESSION] : undefined;
+}
+
+/**
+ * Only an actual savepoint callback can accept a possible write failure.
+ * Merely reserving an operation unit does not prove that it can roll back.
+ */
+export async function withOperationRollbackRecovery<T>(
+  entry: OperationEntry,
+  run: () => Promise<SavepointDecision<T>>,
+): Promise<SavepointDecision<T>> {
+  if (!(OPERATION_SESSION in entry)) return run();
+  const root = entry[OPERATION_ROOT];
+  const enclosing = root[OPERATION_ROLLBACK_RECOVERY];
+  const recovery: NonNullable<Operation[typeof OPERATION_ROLLBACK_RECOVERY]> = {
+    failure: undefined,
+  };
+  root[OPERATION_ROLLBACK_RECOVERY] = recovery;
+  try {
+    const decision = await run();
+    if (decision.action === "release" && recovery.failure !== undefined) {
+      throw recovery.failure.cause;
+    }
+    return decision;
+  } finally {
+    root[OPERATION_ROLLBACK_RECOVERY] = enclosing;
+  }
+}
+
+/** Records a rejected write whose effects the caller cannot rule out. */
+export function recordPossibleOperationEffects(
+  entry: OperationEntry,
+  cause: unknown,
+): void {
+  if (!(OPERATION_SESSION in entry)) return;
+  const recovery = entry[OPERATION_ROOT][OPERATION_ROLLBACK_RECOVERY];
+  if (recovery === undefined)
+    doomNativeTransaction(entry[OPERATION_SESSION].native, cause);
+  else recovery.failure ??= { cause };
+}
+
+/** Marks the first write at its actual member-dispatch boundary. */
+export function observeOperationEffectDispatch(entry: OperationEntry): void {
+  if (OPERATION_SESSION in entry) entry[OPERATION_EFFECT_DISPATCH]?.();
+}
+
+/** Holds effect evidence through row work, sidecars, and revision advancement. */
+export async function withOperationEffectBoundary<T>(
+  entry: OperationEntry,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (!(OPERATION_SESSION in entry)) return run();
+  const enclosing = entry[OPERATION_EFFECT_DISPATCH];
+  const effect = { possiblyApplied: false };
+  entry[OPERATION_EFFECT_DISPATCH] = () => {
+    effect.possiblyApplied = true;
+    enclosing?.();
+  };
+  try {
+    return await run();
+  } catch (error) {
+    if (effect.possiblyApplied) recordPossibleOperationEffects(entry, error);
+    throw error;
+  } finally {
+    entry[OPERATION_EFFECT_DISPATCH] = enclosing;
+  }
 }
 
 /** What `entry`'s statements go through: the root, or the operation's handle. */

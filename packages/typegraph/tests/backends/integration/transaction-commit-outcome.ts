@@ -48,6 +48,8 @@ import {
   deriveBackend,
   projectGraphBackend,
 } from "../../../src/backend/derive-backend";
+import { createPostgresTables } from "../../../src/backend/drizzle/schema/postgres";
+import { createPostgresTransactionBackend } from "../../../src/backend/postgres";
 import {
   type AdapterBackend,
   type BackendCapabilities,
@@ -55,7 +57,10 @@ import {
   type NodeRow,
   type TransactionBackend,
 } from "../../../src/backend/types";
-import { TransactionDoomedError } from "../../../src/errors";
+import {
+  TransactionCallRefusedError,
+  TransactionDoomedError,
+} from "../../../src/errors";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
@@ -475,6 +480,101 @@ export function registerTransactionCommitOutcomeIntegrationTests(
         await connection.close();
       }
     });
+
+    it.runIf(
+      context.driver === "node-postgres" ||
+        context.driver === "postgres-js" ||
+        context.driver === "pglite",
+    )(
+      "recovers an engine-owned savepoint after its callback catches the duplicate",
+      async () => {
+        const names = prefixedTableNames("nested_947");
+        const connection = await context.openTracedConnection([names]);
+        const root = requireDefined(connection.backends[0]);
+        try {
+          const [store] = await createAdapterStoreWithSchema(
+            outcomeGraph,
+            root,
+          );
+          const from = await store.nodes.OutcomeNote.create({ body: "from" });
+          const to = await store.nodes.OutcomeNote.create({ body: "to" });
+          const id = asEdgeId<typeof outcomeLink>("nested-duplicate");
+          await store.edges.outcomeLink.create(from, to, {}, { id });
+          await root.transactionWithNative(async (_target, native) => {
+            const enclosing = store.withTransaction(native);
+            await enclosing.nodes.OutcomeNote.create(
+              { body: "outer" },
+              { id: "nested-outer" },
+            );
+            const nested = createAdapterStore(
+              outcomeGraph,
+              createPostgresTransactionBackend(native as never, {
+                tables: createPostgresTables(names),
+              }),
+            );
+            let firstCause: unknown;
+            const unit = nested.transaction(async (tx) => {
+              await tx.nodes.OutcomeNote.create(
+                { body: "nested" },
+                { id: "nested-before" },
+              );
+              const mark = connection.statements().length;
+              await expect(
+                enclosing.nodes.OutcomeNote.create(
+                  { body: "sibling" },
+                  { id: "nested-sibling" },
+                ),
+              ).rejects.toBeInstanceOf(TransactionCallRefusedError);
+              expect(connection.statements().slice(mark)).toEqual([]);
+              const duplicate = await tx.edges.outcomeLink
+                .create(from, to, {}, { id })
+                .catch((error: unknown) => error);
+              expect(duplicate).toBeInstanceOf(ValidationError);
+              expect(engineCodeOf(duplicate)).toBe("23505");
+              const after = connection.statements().length;
+              const refusedRead = await tx.nodes.OutcomeNote.count().catch(
+                (error: unknown) => error,
+              );
+              const refusedWrite = await tx.nodes.OutcomeNote.create(
+                { body: "nested" },
+                { id: "nested-after" },
+              ).catch((error: unknown) => error);
+              expect(refusedRead).toBeInstanceOf(TransactionDoomedError);
+              expect(refusedWrite).toBeInstanceOf(TransactionDoomedError);
+              expect(connection.statements().slice(after)).toEqual([]);
+              firstCause =
+                refusedRead instanceof TransactionDoomedError ?
+                  refusedRead.cause
+                : undefined;
+              expect(engineCodeOf(firstCause)).toBe("23505");
+              expect(
+                refusedWrite instanceof TransactionDoomedError &&
+                  refusedWrite.cause === firstCause,
+              ).toBe(true);
+            });
+            const settlement = await unit.catch((error: unknown) => error);
+            expect(
+              settlement instanceof TransactionDoomedError &&
+                settlement.cause === firstCause,
+            ).toBe(true);
+            await enclosing.nodes.OutcomeNote.create(
+              { body: "after" },
+              { id: "nested-outer-after" },
+            );
+          });
+          expect(await noteBody(store, "nested-before")).toBeUndefined();
+          expect(await noteBody(store, "nested-after")).toBeUndefined();
+          expect(await noteBody(store, "nested-sibling")).toBeUndefined();
+          expect(await noteBody(store, "nested-outer")).toBe("outer");
+          expect(await noteBody(store, "nested-outer-after")).toBe("after");
+          expect(await store.edges.outcomeLink.getById(id)).toMatchObject({
+            id,
+          });
+        } finally {
+          await connection.close();
+        }
+      },
+    );
 
     it("rejects after a caught failing read on PostgreSQL, and commits on SQLite", async () => {
       const store = await context.createStore(outcomeGraph);
@@ -1509,12 +1609,15 @@ export function registerTransactionCommitOutcomeIntegrationTests(
           })),
       );
 
-      // The capture flush after the callback meets the aborted session and is
-      // refused with 25P02; that refusal is reported as the rollback, with the
-      // duplicate as its cause, never as a raw driver error.
+      // A classified duplicate marks the native generation before capture
+      // flush. Settlement refuses with the first driver error and no receipt.
       expect(outcome).toEqual(
         marked ?
-          rolledBack("23505")
+          {
+            kind: "rejected",
+            errorName: TransactionDoomedError.name,
+            engineCode: "23505",
+          }
         : {
             kind: "committed",
             value: {

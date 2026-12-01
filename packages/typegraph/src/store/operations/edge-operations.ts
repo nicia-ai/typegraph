@@ -119,6 +119,7 @@ import {
   EdgeMatchIdentityConflictError,
   EdgeNotFoundError,
   KindNotFoundError,
+  UnsupportedBackendCapabilityError,
   ValidationError,
 } from "../../errors";
 import {
@@ -308,8 +309,8 @@ import {
   hasLeasedSchemaFence,
   lockSchemaVersionForStoreWrite,
   memoizeLeasedSchemaFence,
+  runBulkHardDeleteWrites,
   runFrameWriteCall,
-  runFrameWritesAsUnit,
   runInWriteEntryTransaction,
   type WriteTransactionMode,
 } from "./write-transaction";
@@ -4405,7 +4406,18 @@ export async function executeEdgeHardDelete<G extends GraphDef>(
     opContext,
     edgeWritePlan(edgeDetachNeedsConstraintFence(ctx.registry, expectedKind)),
     entry,
-    async (session, target, _overlaidSession, lock) => {
+    async (session, target, _overlaidSession, lock, transactionMode) => {
+      const holdsCardinalityClaim = edgeHardDeleteReleasesClaim(
+        ctx,
+        expectedKind,
+      );
+      if (transactionMode === "none" && holdsCardinalityClaim) {
+        throw new UnsupportedBackendCapabilityError(
+          "edge.hardDelete",
+          "interactive transactions",
+          { kind: expectedKind, graphId: ctx.graphId },
+        );
+      }
       // See executeEdgeDelete's identical check.
       const judged = await readEdgeDetachVerdictRow(
         ctx,
@@ -4426,9 +4438,10 @@ export async function executeEdgeHardDelete<G extends GraphDef>(
       await session.purgeEdge({
         id,
         kind: expectedKind,
-        holdsCardinalityClaim: edgeHardDeleteReleasesClaim(ctx, expectedKind),
+        holdsCardinalityClaim,
       });
     },
+    { trackEffectDispatch: true },
   );
 }
 
@@ -4476,9 +4489,7 @@ export async function executeEdgeHardDeleteBatch<G extends GraphDef>(
   ids: readonly string[],
   entry: OperationEntry,
 ): Promise<void> {
-  // Inside a caller's transaction the batch's writes take a savepoint unit
-  // where the backend can take one, so it holds that unit from before its
-  // first statement; where it cannot, it holds none.
+  // Reserve an eligible savepoint unit before the gate read.
   await runFrameWriteCall(ctx, entry, () =>
     hardDeleteEdgeBatch(ctx, expectedKind, ids, entry),
   );
@@ -4496,7 +4507,15 @@ async function hardDeleteEdgeBatch<G extends GraphDef>(
     ctx,
     edgeWritePlan(edgeDetachNeedsConstraintFence(ctx.registry, expectedKind)),
     entry,
-    async (session, target, _overlaidSession, lock, transactionMode, frame) => {
+    async (
+      session,
+      target,
+      _overlaidSession,
+      lock,
+      transactionMode,
+      frame,
+      revisionAdvance,
+    ) => {
       const rowsById = await getEdgeRowsByIds(
         target,
         ctx.batchPointRead,
@@ -4526,12 +4545,35 @@ async function hardDeleteEdgeBatch<G extends GraphDef>(
       // Every refusal is behind us; what is left is the rows and their claim
       // releases, which a caller catching a failure among them inside its own
       // transaction must not keep half of.
-      await runFrameWritesAsUnit(ctx, frame, target, transactionMode, () =>
-        session.purgeEdges(purges),
+      if (purges.length === 0) return 0;
+      const onlyPurge = purges[0];
+      if (
+        transactionMode === "none" &&
+        purges.length === 1 &&
+        onlyPurge !== undefined &&
+        !holdsCardinalityClaim &&
+        !ctx.revisionTrackingEnabled
+      ) {
+        await session.purgeEdge(onlyPurge);
+        return 1;
+      }
+      await runBulkHardDeleteWrites(
+        ctx,
+        frame,
+        transactionMode,
+        "edge.bulkHardDelete",
+        expectedKind,
+        async () => {
+          await session.purgeEdges(purges);
+          await revisionAdvance?.();
+        },
       );
       return purges.length;
     },
-    { didWrite: (affectedCount) => affectedCount > 0 },
+    {
+      advanceRevisionInsideUnit: true,
+      didWrite: (affectedCount) => affectedCount > 0,
+    },
   );
 }
 

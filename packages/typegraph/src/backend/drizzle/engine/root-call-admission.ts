@@ -63,6 +63,7 @@ import {
 } from "../../derive-backend";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../../member-classes";
 import type { NativeHandle } from "../../native-transaction-handle";
+import { registerAdmittedNodeInsertMember } from "../../node-insert-refusal";
 import type {
   AdapterBackend,
   GraphCommandPort,
@@ -214,7 +215,11 @@ export function buildRootCallAdmissionOverlay<TTx>(
   // Every entry re-wraps that exact member of `backend` with the same
   // signature (a probe bag and the command port keep their shape), so the
   // overlay names only members `backend` has.
-  return Object.fromEntries(entries);
+  // The admission wrappers forward every row predicate and lock argument.
+  return Object.fromEntries([
+    ...entries,
+    ["capabilities", backend.capabilities],
+  ]);
 }
 
 /**
@@ -263,8 +268,10 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
   for (const key of Reflect.ownKeys(backend)) {
     const value: unknown = Reflect.get(backend, key, backend);
     if (typeof value === "function") {
-      overlay[key] = (...args: readonly unknown[]) =>
+      const admitted = (...args: readonly unknown[]) =>
         holdBindingCall(backend, () => Reflect.apply(value, backend, args));
+      registerAdmittedNodeInsertMember(key, admitted, value);
+      overlay[key] = admitted;
     } else if (
       BINDING_MEMBER_PORTS.has(key) &&
       typeof value === "object" &&

@@ -58,7 +58,7 @@ export type NodeRowLockTarget = Readonly<{ kind: string; id: string }>;
  * The fence-row acquisitions that lock `nodes`, deduplicated and in (kind, id)
  * code-point order — the order every node-row lock statement takes its rows
  * in, so concurrent acquirers of overlapping sets cannot each hold one row
- * while waiting on the other. Both `NodeRowLock` purposes take the same row:
+ * while waiting on the other. Every `NodeRowLock` purpose takes the same row:
  * a fence row has no shared mode.
  */
 export function nodeRowFenceAcquisitions(

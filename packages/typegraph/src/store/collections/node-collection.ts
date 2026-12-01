@@ -54,9 +54,11 @@ import {
   readNodeDeleteOptions,
   refuseNodeDeleteArguments,
 } from "../operations/node-delete-expectation";
+import { lockNodeRowsById } from "../operations/node-row-locks";
 import {
   runInWriteEntryTransaction,
   runOwnedMutationSetTransaction,
+  runRefusingCommitOnFailure,
 } from "../operations/write-transaction";
 import {
   type ResolvedMutationSetAttempt,
@@ -251,6 +253,13 @@ export type NodeCreateBatchOptions = Readonly<{
    * this batch's rows are stored.
    */
   pairedUpdates?: readonly NodeUpsertUpdateBatchEntry[];
+  /**
+   * Every paired update's `existing` row was read through the held read
+   * (`lockNodeRowsById` with `"update"`) inside this batch's transaction,
+   * after its fences. Without it the batch holds those rows itself before
+   * its first claim and plans the paired updates from the rows it holds.
+   */
+  pairedUpdatesHeld?: true;
 }>;
 
 /**
@@ -328,6 +337,14 @@ export type NodeCollectionConfig = Readonly<{
       Readonly<{ created: readonly Node[]; updated: readonly Node[] }>
     >
   >;
+  /** See `NodeOperations.assertUpdateSupported`. */
+  assertUpdateSupported: (kind: string, backend: StatementBackend) => void;
+  /** See `NodeOperations.runReplacementPartition`. */
+  runReplacementPartition: <T>(
+    kind: string,
+    entry: OperationEntry,
+    rowWork: (frame: OperationEntry) => Promise<T>,
+  ) => Promise<T>;
   prepareReplacement: (
     kind: string,
     props: Record<string, unknown>,
@@ -515,6 +532,8 @@ export function createNodeCollection<
     executeNodeSetUpdate,
     executeUpsertUpdateBatch: executeNodeUpsertUpdateBatch,
     executeResolvedMutationSet: executeNodeResolvedMutationSet,
+    assertUpdateSupported,
+    runReplacementPartition,
     prepareReplacement,
     executeReplacementBatch: executeNodeReplacementBatch,
     executeReparent: executeNodeReparent,
@@ -1148,60 +1167,93 @@ export function createNodeCollection<
         id: item.id,
         props: prepareReplacement(kind, item.props),
       }));
-      return runWrite("bulkReplaceById", [items], async (call) => {
-        const attempt = await executeNodeReplacementBatch(kind, prepared, call);
+      return runWrite("bulkReplaceById", [items], async (entry) => {
+        const attempt = await executeNodeReplacementBatch(
+          kind,
+          prepared,
+          entry,
+        );
         if (attempt.outcome === "applied") {
           await config.maybeRefreshStatisticsAfterBulk?.(attempt.value.length);
           return narrowNodes<N>(attempt.value);
         }
+        // The portable path plans its updates from the rows its partition
+        // reads: refused before any statement of it where that read cannot be
+        // held for a claimed kind (`assertUpdateSupported`).
+        assertUpdateSupported(kind, operationEntryBackend(entry));
         const results = await runResolvedMutationSetConverging(
           "node",
           heldBackend,
           () =>
-            runOwnedMutationSetTransaction(call, async (frame) => {
-              const rows = await getNodeRowsByIds(
-                operationEntryBackend(frame),
-                batchPointRead,
-                graphId,
-                kind,
-                prepared.map((item) => item.id),
-              );
-              const results = new Map<string, Node<N>>();
-              const creates = prepared.filter((item) => !rows.has(item.id));
-              const updateEntries = prepared
-                .filter((item) => rows.has(item.id))
-                .map((item) => {
-                  const existing = requireDefined(rows.get(item.id));
-                  return {
-                    input: buildUpsertUpdateInput(kind, item.id, item.props),
-                    clearDeleted: existing.deleted_at !== undefined,
-                    existing,
-                    replacementProps: item.props,
-                  };
-                });
-              if (creates.length > 0) {
-                const created = await executeNodeCreateBatch(
-                  creates.map((item) =>
-                    buildCreateInput(kind, item.props, { id: item.id }),
-                  ),
-                  frame,
-                  { propsPreValidated: true, pairedUpdates: updateEntries },
+            runOwnedMutationSetTransaction(entry, (unit) =>
+              runReplacementPartition(kind, unit, async (frame) => {
+                // The partition read decides each item's leg and the row its
+                // update is planned from, so it is the update's planning read:
+                // locked until this transaction ends (`lockNodeRowsById`), and
+                // taken only after this frame's schema and graph write fences,
+                // in the one lock order every write takes
+                // (`runNodeReplacementPartitionFrame`).
+                const target = operationEntryBackend(frame);
+                const ids = prepared.map((item) => item.id);
+                const rows = await lockNodeRowsById(
+                  target,
+                  graphId,
+                  kind,
+                  ids,
+                  "update",
+                  () =>
+                    getNodeRowsByIds(
+                      target,
+                      batchPointRead,
+                      graphId,
+                      kind,
+                      ids,
+                    ),
+                  batchPointRead,
                 );
-                for (const row of created)
-                  results.set(row.id, narrowNode<N>(row));
-              }
-              if (updateEntries.length > 0) {
-                const updated = await executeNodeUpsertUpdateBatch(
-                  updateEntries,
-                  frame,
+                const results = new Map<string, Node<N>>();
+                const creates = prepared.filter((item) => !rows.has(item.id));
+                const updateEntries = prepared
+                  .filter((item) => rows.has(item.id))
+                  .map((item) => {
+                    const existing = requireDefined(rows.get(item.id));
+                    return {
+                      input: buildUpsertUpdateInput(kind, item.id, item.props),
+                      clearDeleted: existing.deleted_at !== undefined,
+                      existing,
+                      replacementProps: item.props,
+                    };
+                  });
+                if (creates.length > 0) {
+                  const created = await executeNodeCreateBatch(
+                    creates.map((item) =>
+                      buildCreateInput(kind, item.props, { id: item.id }),
+                    ),
+                    frame,
+                    {
+                      propsPreValidated: true,
+                      pairedUpdates: updateEntries,
+                      pairedUpdatesHeld: true,
+                    },
+                  );
+                  for (const row of created)
+                    results.set(row.id, narrowNode<N>(row));
+                }
+                if (updateEntries.length > 0) {
+                  // See the same step of `bulkUpsertById`.
+                  const writeUpdates = () =>
+                    executeNodeUpsertUpdateBatch(updateEntries, frame);
+                  const updated = await (creates.length > 0 ?
+                    runRefusingCommitOnFailure(frame, writeUpdates)
+                  : writeUpdates());
+                  for (const row of updated)
+                    results.set(row.id, narrowNode<N>(row));
+                }
+                return prepared.map((item) =>
+                  requireDefined(results.get(item.id)),
                 );
-                for (const row of updated)
-                  results.set(row.id, narrowNode<N>(row));
-              }
-              return prepared.map((item) =>
-                requireDefined(results.get(item.id)),
-              );
-            }),
+              }),
+            ),
           { isMovement: isNodeReplacementPartitionMovement },
         );
         await config.maybeRefreshStatisticsAfterBulk?.(results.length);
@@ -1442,6 +1494,13 @@ export function createNodeCollection<
           clearDeleted: entry.clearDeleted,
           ...(entry.existing === undefined ? {} : { existing: entry.existing }),
         }));
+        // The update partition is refused before the create partition writes
+        // on a backend that cannot bind a node update to the row it read, or
+        // cannot hold that read for a claimed kind, so a caller that catches
+        // the refusal commits no half of the batch.
+        if (updateEntries.length > 0) {
+          assertUpdateSupported(kind, operationEntryBackend(frame));
+        }
         const mutationAttempt = await executeNodeResolvedMutationSet(
           createInputs,
           updateEntries,
@@ -1460,10 +1519,17 @@ export function createNodeCollection<
           }
 
           if (toUpdate.length > 0) {
-            const updated = await executeNodeUpsertUpdateBatch(
-              updateEntries,
-              frame,
-            );
+            // Every refusal of the update half that a read reaches came
+            // before the create half wrote (its `pairedUpdates` preflight,
+            // against the rows it holds). One that still follows it, a claim
+            // another session takes between that preflight and this write,
+            // refuses the caller's commit instead of leaving the created rows
+            // committed without the updates (`runRefusingCommitOnFailure`).
+            const writeUpdates = () =>
+              executeNodeUpsertUpdateBatch(updateEntries, frame);
+            const updated = await (toCreate.length > 0 ?
+              runRefusingCommitOnFailure(frame, writeUpdates)
+            : writeUpdates());
             for (const [updateIndex, entry] of toUpdate.entries()) {
               const result = requireDefined(updated[updateIndex]);
               results[entry.index] = narrowNode<N>(result);

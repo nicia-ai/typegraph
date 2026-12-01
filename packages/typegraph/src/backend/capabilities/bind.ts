@@ -209,6 +209,17 @@ export function claimsMembers(
   return bindCore(port, verdict, CLAIMS);
 }
 
+/** Whether a supported statement-execution verdict can bind to this port. */
+export function statementExecutionMembersReachable(
+  port: Readonly<Partial<Pick<GraphBackend, "executeStatement">>>,
+  verdict: Extract<
+    BundleVerdictOf<typeof STATEMENT_EXECUTION>,
+    { supported: true }
+  >,
+): boolean {
+  return findMissingPortMember(port, verdict.members) === undefined;
+}
+
 export function statementExecutionMembers(
   port: Readonly<
     Partial<Pick<GraphBackend, (typeof STATEMENT_EXECUTION)["core"][number]>>

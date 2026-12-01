@@ -20,6 +20,7 @@
  * the rest of the transaction.
  */
 import type { CompiledStatementSql } from "../query/sql-intent";
+import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
   backendDerivationChain,
   backendDerivationRoot,
@@ -237,4 +238,18 @@ export function resolveDriverSavepointScope(
     if (enterDriverScope !== undefined) return enterDriverScope;
   }
   return undefined;
+}
+
+const SAVEPOINTLESS_SESSION = typeGraphGlobalSymbol("savepointless-session-v1");
+
+/** Records a session whose engine forbids SQL savepoint control. */
+export function registerSavepointlessSession(backend: object): void {
+  Object.defineProperty(backend, SAVEPOINTLESS_SESSION, { value: true });
+}
+
+export function isSavepointlessSession(target: object): boolean {
+  for (const source of backendDerivationChain(target)) {
+    if (Object.hasOwn(source, SAVEPOINTLESS_SESSION)) return true;
+  }
+  return false;
 }

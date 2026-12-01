@@ -287,21 +287,14 @@ describe("constrained writes on a backend that cannot fence them", () => {
   });
 
   it("refuses an UPDATE whose own-kind claim precedes the row it gates", async () => {
-    // T2, the other half of the pair T4 opens. Same kind, same backend, same
-    // single `scope: "kind"` constraint — and the opposite verdict, decided
-    // only by the claim's PLACEMENT. A transition claims the new key BEFORE the
-    // gated row write for every scope (that is the only sequence in which a
-    // refused write leaves zero net effect), so an update reserves a row with
-    // nothing to undo it here: no transaction, no rollback, and no repair path
-    // for a reservation that outlives a write that never landed. The reason is
-    // `nodeUniquenessClaim` rather than `nodeUniquenessScope` because the scope
-    // is not the problem — the reservation row is.
-    const store = createStore(graph, backend);
-    // The create is accepted (T4), which is what makes this update reachable.
-    const account = await store.nodes.Account.create({
+    // The update reserves the new key before writing the node. Its claim
+    // placement requires a fence even though the uniqueness scope is one kind.
+    const control = createStore(graph, createSqliteBackend(drizzle(sqlite)));
+    const account = await control.nodes.Account.create({
       email: "t2-before@example.com",
     });
 
+    const store = createStore(graph, backend);
     await expect(
       store.nodes.Account.update(account.id, { email: "t2-after@example.com" }),
     ).rejects.toThrow(expectFenceRefusal("nodeUniquenessClaim"));
@@ -318,6 +311,25 @@ describe("constrained writes on a backend that cannot fence them", () => {
         )
         .get(),
     ).toEqual({ total: 0 });
+  });
+
+  it("refuses a portable create with a post-insert claim before writing the node", async () => {
+    const store = createStore(graph, backend);
+
+    await expect(
+      store.nodes.Account.create({ email: "own@example.com" }),
+    ).rejects.toMatchObject({
+      name: "UnsupportedBackendCapabilityError",
+      details: matchingObject({
+        operation: "node.create",
+        capability: "interactive transactions",
+        graphId: graph.id,
+        kind: "Account",
+      }),
+    });
+
+    await expect(store.nodes.Account.find()).resolves.toEqual([]);
+    expect(liveClaimOwners()).toEqual([]);
   });
 
   it("refuses an import into a graph whose kinds owe a claim before their row", async () => {
@@ -557,29 +569,6 @@ describe("constrained writes on a backend that cannot fence them", () => {
       const store = createStore(graph, backend);
       const created = await store.nodes.Person.create({ name: "P" });
       expect(created.name).toBe("P");
-    });
-
-    it("creates a node whose unique is scoped to its own kind", async () => {
-      // T4, the guard against OVER-refusing. Two reasons this create is
-      // accepted, and the second is the one that keeps it accepted now that
-      // claims can precede their rows: the uniques primary key IS the fence for
-      // a `kind` scope, so nothing here depends on serialization; and that
-      // claim's PLACEMENT is post-insert, so this write opens no window in
-      // which a live reservation could outlive a row that never landed. The
-      // refusal is keyed on the pre-insert group precisely so this case stays
-      // green — its sibling below (the same kind's UPDATE, whose claim precedes
-      // its row) is refused, and only the placement separates them.
-      const store = createStore(graph, backend);
-      const created = await store.nodes.Account.create({
-        email: "own@example.com",
-      });
-      expect(created.email).toBe("own@example.com");
-
-      // The reservation landed: the create was fenced by its own key, not
-      // silently unfenced.
-      expect(liveClaimOwners()).toEqual([
-        { concrete_kind: "Account", node_id: created.id },
-      ]);
     });
 
     it("creates into, and imports into, a graph that owes no claim at all", async () => {

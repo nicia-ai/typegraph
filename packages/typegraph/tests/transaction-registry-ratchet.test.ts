@@ -192,6 +192,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     reason:
       "Process-wide. Both module formats must identify the source backend before a direct export opens its snapshot.",
   },
+  "provenance/section.ts#operations": {
+    keyedBy: "other",
+    reason:
+      "Admitted provenance calls for one graph, held by the native transaction generation's section. The entry is removed when the call exits.",
+  },
   "provenance/scope.ts#evolvedScopes": {
     keyedBy: "other",
     reason: "Keyed by a Store (an evolved view).",
@@ -252,7 +257,9 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
 const TRANSACTION_BINDING_KEYED_BASELINE = 2;
 
 /** `"transaction" in x` probes in the Store layers. May only decrease. */
-const TRANSACTION_MEMBER_PROBE_BASELINE = 5;
+// Portable node creation now takes its transaction disposition from the
+// admitted write frame rather than probing the backend surface.
+const TRANSACTION_MEMBER_PROBE_BASELINE = 4;
 
 const PRIMITIVE_FLAGS =
   ts.TypeFlags.StringLike |

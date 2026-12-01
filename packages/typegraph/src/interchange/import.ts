@@ -171,7 +171,15 @@ import {
   type NodeCreateDraft,
   primeBatchValidationCaches,
 } from "../store/operations/node-operations";
-import { lockNodeRows } from "../store/operations/node-row-locks";
+import {
+  holdNodeRowsByKind,
+  lockNodeRow,
+  lockNodeRows,
+} from "../store/operations/node-row-locks";
+import {
+  assertNodeUpdatePreconditionSupported,
+  nodeUpdateClaimReads,
+} from "../store/operations/node-row-precondition";
 import {
   type OverlaidSessionMint,
   runWritePlan,
@@ -732,6 +740,25 @@ async function importGraphData<G extends GraphDef>(
       constraintFenceRefusal({ graphId }, backend, owedLockOnlyReason)
     );
   if (lockOnlyRefusal !== undefined) throw lockOnlyRefusal;
+
+  // An `onConflict: "update"` import updates existing rows of the kinds it
+  // names, and an update of a kind with uniqueness claims runs only where the
+  // read it is planned from is held (`assertNodeUpdatePreconditionSupported`):
+  // refused here, before the first chunk, rather than per row once a chunk
+  // has committed. Per graph, for the reason the claim question above is.
+  if (options.onConflict === "update") {
+    for (const [kind, registration] of Object.entries(graph.nodes)) {
+      const claimReads = nodeUpdateClaimReads(
+        graphId,
+        registry,
+        kind,
+        registration.unique ?? [],
+      );
+      if (claimReads !== undefined) {
+        assertNodeUpdatePreconditionSupported(backend, claimReads);
+      }
+    }
+  }
 
   // Build lookup maps for schema validation
   const nodeSchemas = buildNodeSchemaMap(graph);
@@ -2023,6 +2050,29 @@ async function processNodes(
 ): Promise<void> {
   const batchSize = options.batchSize;
 
+  // Under `onConflict: "update"` each slice's prime holds the rows that slice
+  // updates (`primeBatchValidationCaches`), after the slices ahead of it took
+  // their claims. An update holding a later slice's row while it waits on one
+  // of those keys would close a cycle with this import, so a document of more
+  // than one slice holds every row it names first, before the first slice
+  // claims anything, in the one order every node writer takes rows in
+  // (`holdNodeRowsByKind`). The slices' primes then re-read rows this
+  // transaction holds.
+  if (options.onConflict === "update" && nodes.length > batchSize) {
+    const idsByKind = new Map<string, Map<string, undefined>>();
+    for (const node of nodes) {
+      const ids = idsByKind.get(node.kind) ?? new Map<string, undefined>();
+      ids.set(node.id, undefined);
+      idsByKind.set(node.kind, ids);
+    }
+    await holdNodeRowsByKind(
+      frame.operation,
+      graphId,
+      idsByKind,
+      frame.batchPointRead,
+    );
+  }
+
   for (let index = 0; index < nodes.length; index += batchSize) {
     const batch = nodes.slice(index, index + batchSize);
     await processNodeSlice(
@@ -2200,6 +2250,8 @@ async function processNodeSlice(
     registerPendingNode,
     registerPendingUniqueEntries,
     registerAppliedNodeUpdate,
+    reconcileRefusedNodeUpdate,
+    forgetAttemptedNodeClaims,
     seedNodeRow,
     seedUniqueRow,
   } = createNodeBatchValidationSeams(graphId, registry, frame.target);
@@ -2213,6 +2265,9 @@ async function processNodeSlice(
     candidates.map((candidate) => candidate.draft),
     frame.target,
     { seedNodeRow, seedUniqueRow },
+    // Under `onConflict: "update"` a primed existing row is the row its
+    // update is planned from, so the prime is that update's locked read.
+    options.onConflict === "update" ? "update" : "create",
   );
 
   // The in-slice update leg runs on a session over the pending-aware overlay,
@@ -2266,7 +2321,7 @@ async function processNodeSlice(
             record(node, { status: "error", error: updateWindow.error });
             break;
           }
-          const updateError = await updateImportedNode(overlaidSession, node, {
+          const update = await updateImportedNode(overlaidSession, node, {
             existing,
             schema: schemaEntry.registration.type.schema,
             validatedProps: props,
@@ -2274,24 +2329,47 @@ async function processNodeSlice(
             windowFence: updateWindow.value,
             windowEndFrame: frame,
           });
-          if (updateError === undefined) {
-            // The update mutated the real backend's uniqueness rows directly;
-            // reconcile the shared prime caches so a later create in this
-            // slice sees the post-update reservation state (matching the
-            // sequential path). See registerAppliedNodeUpdate.
-            registerAppliedNodeUpdate(
-              node.kind,
-              node.id,
-              rowPropsToObject(existing.props),
-              props,
-              uniqueConstraints,
-            );
+          // Whatever the outcome, the real backend's uniqueness rows may no
+          // longer match what the slice primed for this row; reconcile the
+          // shared prime caches so a later create in this slice sees the
+          // reservations as they stand (matching the sequential path, which
+          // reads them afresh). A refusal wrote nothing, but the claim that
+          // refused it may be another session's, primed here as free.
+          switch (update.outcome) {
+            case "updated": {
+              registerAppliedNodeUpdate(
+                node.kind,
+                node.id,
+                rowPropsToObject(existing.props),
+                props,
+                uniqueConstraints,
+              );
+              break;
+            }
+            case "target-changed": {
+              await reconcileRefusedNodeUpdate(
+                node.kind,
+                node.id,
+                rowPropsToObject(existing.props),
+                uniqueConstraints,
+              );
+              break;
+            }
+            case "refused": {
+              forgetAttemptedNodeClaims(
+                node.kind,
+                node.id,
+                props,
+                uniqueConstraints,
+              );
+              break;
+            }
           }
           record(
             node,
-            updateError === undefined ?
+            update.outcome === "updated" ?
               { status: "updated" }
-            : { status: "error", error: updateError },
+            : { status: "error", error: update.error },
           );
           break;
         }
@@ -2616,6 +2694,18 @@ async function catchEdgeCreateRefusalWithSavepoint<T>(
 const NODE_UPDATE_TARGET_CHANGED_CODE =
   "INTERCHANGE_NODE_UPDATE_TARGET_CHANGED";
 
+/**
+ * What one import node update did. `target-changed` is the row having moved
+ * after the import read it (its write matched nothing), told apart from every
+ * other per-row refusal because the row then holds what another session
+ * wrote, not what this import read: a caller holding state primed from the
+ * read must reconcile it.
+ */
+type ImportedNodeUpdate =
+  | Readonly<{ outcome: "updated" }>
+  | Readonly<{ outcome: "refused"; error: string }>
+  | Readonly<{ outcome: "target-changed"; error: string }>;
+
 /** The slice of an import write frame a node update that states `validTo` reads. */
 type NodeWindowEndFrame = Pick<
   ImportWriteFrame,
@@ -2719,7 +2809,7 @@ async function updateImportedNode(
     windowFence: ValidityLowerBoundFence;
     windowEndFrame: NodeWindowEndFrame;
   }>,
-): Promise<string | undefined> {
+): Promise<ImportedNodeUpdate> {
   try {
     // The widened guard wraps a WRITE here, not a probe, so what it recovers
     // from is worth stating: `reviseNode` raises neither a `DisjointError` nor a
@@ -2728,7 +2818,7 @@ async function updateImportedNode(
     // path's claim set carries uniqueness entries only. Widening the guard
     // therefore changes nothing here today; it is listed because a changed
     // contract re-audits its consumers.
-    return await updateNodeUnderWindowEnd(
+    const rowError = await updateNodeUnderWindowEnd(
       args.windowEndFrame,
       node,
       async () => {
@@ -2751,20 +2841,28 @@ async function updateImportedNode(
         return result.ok ? undefined : result.error;
       },
     );
+    return rowError === undefined ?
+        { outcome: "updated" }
+      : { outcome: "refused", error: rowError };
   } catch (error) {
-    if (error instanceof IdentityEndpointValidityError) return error.message;
+    if (error instanceof IdentityEndpointValidityError) {
+      return { outcome: "refused", error: error.message };
+    }
     if (
       !(error instanceof DatabaseOperationError) ||
       error.details.reason !== "no_row_returned"
     ) {
       throw error;
     }
-    return (
-      `${NODE_UPDATE_TARGET_CHANGED_CODE}: Node "${node.kind}:${node.id}" was ` +
-      "not updated: no live node matching the id and the validity bound this " +
-      "import checked remained when the write ran, so the row changed or was " +
-      "removed after it was checked. Re-export the source and retry."
-    );
+    return {
+      outcome: "target-changed",
+      error:
+        `${NODE_UPDATE_TARGET_CHANGED_CODE}: Node "${node.kind}:${node.id}" was ` +
+        "not updated: no live node matching the id, the version and props it " +
+        "was read with, and the validity bound this import checked remained " +
+        "when the write ran, so the row changed or was removed after it was " +
+        "checked. Re-export the source and retry.",
+    };
   }
 }
 
@@ -3226,8 +3324,12 @@ async function processNode(
   const { registration } = schemaEntry;
   const uniqueConstraints = registration.unique ?? [];
 
-  // Check if node already exists
-  const existing = await frame.target.getNode(graphId, node.kind, node.id);
+  // Check if node already exists. Under `onConflict: "update"` this is the
+  // update's planning read, locked until the import's transaction ends.
+  const existing =
+    options.onConflict === "update" ?
+      await lockNodeRow(frame.target, graphId, node.kind, node.id, "update")
+    : await frame.target.getNode(graphId, node.kind, node.id);
 
   if (existing) {
     switch (options.onConflict) {
@@ -3264,7 +3366,8 @@ async function processNode(
         // claim, both of which precede the row write (and the claim compensates
         // itself), and a write that landed on nothing wrote nothing by
         // definition.
-        const updateError = await updateImportedNode(frame.session, node, {
+        // This path keeps no cache to reconcile: every row reads afresh.
+        const update = await updateImportedNode(frame.session, node, {
           existing,
           schema: registration.type.schema,
           validatedProps: propsResult.data,
@@ -3272,10 +3375,9 @@ async function processNode(
           windowFence: updateWindow.value,
           windowEndFrame: frame,
         });
-        if (updateError !== undefined) {
-          return { status: "error", error: updateError };
-        }
-        return { status: "updated" };
+        return update.outcome === "updated" ?
+            { status: "updated" }
+          : { status: "error", error: update.error };
       }
     }
   }

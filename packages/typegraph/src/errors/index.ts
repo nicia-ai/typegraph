@@ -1906,12 +1906,12 @@ export type TransactionConflictErrorDetails = Readonly<{
 }>;
 
 /**
- * Thrown when a transaction was aborted by a serialization failure or
- * deadlock on every attempt available to it.
+ * Thrown when every available transaction attempt encountered a conflict.
+ * A driver may report a serialization failure or deadlock. TypeGraph may
+ * refuse to wait for a lock out of order and require a fresh transaction.
  *
- * The failing driver error — the last attempt's — is preserved as `cause`.
- * PostgreSQL's own protocol for both conditions is to re-run the whole
- * transaction from the top, which is what exhausted the attempt budget here.
+ * The last attempt's failure is kept as `cause`. Retry the whole transaction
+ * from the top.
  */
 export class TransactionConflictError extends TypeGraphError {
   declare readonly details: TransactionConflictErrorDetails;
@@ -1921,7 +1921,7 @@ export class TransactionConflictError extends TypeGraphError {
     options?: { cause?: unknown },
   ) {
     super(
-      `Transaction conflict on ${details.operation}: aborted by a serialization failure or deadlock after ${details.attempts} attempt(s)`,
+      `Transaction conflict on ${details.operation}: the transaction must restart after ${details.attempts} attempt(s)`,
       "TRANSACTION_CONFLICT",
       {
         details,

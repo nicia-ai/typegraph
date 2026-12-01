@@ -222,6 +222,7 @@ type BackendCapabilities = Readonly<{
     windowFunctions: boolean;
     orderedAggregates?: boolean;
     clearValidTo?: boolean;
+    nodeUpdatePrecondition?: "version-and-props" | "held-read";
     returning?: boolean;
     maxBindParameters?: number;
     readonly constraintClaims?: boolean;
@@ -4576,6 +4577,13 @@ const NATIVE_TRANSACTION_STATE: unique symbol;
 // @public
 interface NativeTransactionCalls {
     inFlight: number;
+    pendingUnit?: {
+        root: object;
+        completion?: {
+            promise: Promise<void>;
+            resolve: () => void;
+        };
+    };
     unitDepth: number;
     unitRoot: object | undefined;
 }
@@ -4586,6 +4594,11 @@ type NativeTransactionState = Readonly<{
     calls: NativeTransactionCalls;
     savepoints: SavepointRegistry;
     engineSavepointLevels: object[];
+    engineSavepointRecoveries: {
+        failure: Readonly<{
+            cause: unknown;
+        }> | undefined;
+    }[];
     engineReadsInFlight: object[];
     engineCallsInFlight: object[];
     storeCallsInFlight: object[];
@@ -5035,7 +5048,7 @@ type NodeRow = Readonly<{
 }>;
 
 // @public
-type NodeRowLock = "edgeEndpoint" | "delete";
+type NodeRowLock = "edgeEndpoint" | "delete" | "update";
 
 // @public
 type NodeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
@@ -5211,6 +5224,12 @@ type OntologyRelation = Readonly<{
 // @public
 type Operation<Engine extends TransactionBackend = TransactionBackend> = OperationScoped<{
     [OPERATION_IN_FLIGHT]: boolean;
+    [OPERATION_ROLLBACK_RECOVERY]: {
+        failure: Readonly<{
+            cause: unknown;
+        }> | undefined;
+    } | undefined;
+    [OPERATION_EFFECT_DISPATCH]?: (() => void) | undefined;
 } & Readonly<{
     [OPERATION_SESSION]: TransactionSession<Engine>;
     [OPERATION_ROOT]: Operation;
@@ -5220,10 +5239,16 @@ type Operation<Engine extends TransactionBackend = TransactionBackend> = Operati
 }>>;
 
 // @public (undocumented)
+const OPERATION_EFFECT_DISPATCH: unique symbol;
+
+// @public (undocumented)
 const OPERATION_IN_FLIGHT: unique symbol;
 
 // @public (undocumented)
 const OPERATION_PARENT: unique symbol;
+
+// @public (undocumented)
+const OPERATION_ROLLBACK_RECOVERY: unique symbol;
 
 // @public (undocumented)
 const OPERATION_ROOT: unique symbol;
@@ -6330,6 +6355,7 @@ type ResolvedNodeUpdateBatchEntry = Readonly<{
     id: string;
     props: Readonly<Record<string, unknown>>;
     expectedVersion: number;
+    expectedProps: string;
 }>;
 
 // @public
@@ -7868,7 +7894,7 @@ type TransactionRuntime = Readonly<{
         operation: string;
         suggestion: string;
     }>) => void;
-    acquireReadFences: () => Promise<void>;
+    acquireReadFences: (operation: string) => Promise<void>;
     assertWritable: (operation: string) => void;
 }>;
 
@@ -8277,6 +8303,8 @@ type UpdateNodeParams = Readonly<{
     props: Readonly<Record<string, unknown>>;
     validFrom?: string | null;
     expectedValidFrom?: string | null;
+    expectedVersion?: number;
+    expectedProps?: string;
     incrementVersion?: boolean;
     clearDeleted?: boolean;
 }> & BackendValidityEndMutation;

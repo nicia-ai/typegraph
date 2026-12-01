@@ -9,7 +9,10 @@
  * or relation that does not exist still fails the same way every time, which
  * is all the golden needs.
  */
-import type { IdentityTableNames } from "../../../src/backend/types";
+import type {
+  IdentityTableNames,
+  ResolvedNodeUpdateBatchParams,
+} from "../../../src/backend/types";
 import { sql } from "../../../src/query/sql-fragment";
 import {
   asCompiledRowsSql,
@@ -285,9 +288,10 @@ export const ROOT_MEMBER_ARGUMENTS: Readonly<
           id: "t1",
           props: { name: "t1b" },
           expectedVersion: 1,
+          expectedProps: JSON.stringify(team(f, "t1").props),
         },
       ],
-    },
+    } satisfies ResolvedNodeUpdateBatchParams,
   ],
   compareAndSetNode: (f) => [
     {

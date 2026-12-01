@@ -30,6 +30,7 @@
  * the one helper every TypeGraph unit (hard-delete batches, import rounds,
  * merge apply) runs through.
  */
+import { setImmediate as nextEventLoopTurn } from "node:timers/promises";
 import { inspect, isDeepStrictEqual } from "node:util";
 
 import type { Database as BetterSqlite3 } from "better-sqlite3";
@@ -41,9 +42,13 @@ import { z } from "zod";
 import {
   asNodeId,
   createAdapterStoreWithSchema,
+  createStore,
   createStoreWithSchema,
+  defineEdge,
   defineGraph,
   defineNode,
+  partOf,
+  searchable,
 } from "../../../src";
 import { statementExecutionVerdict } from "../../../src/backend/capabilities/resolve";
 import {
@@ -63,6 +68,8 @@ import {
   TransactionCallRefusedError,
   TransactionDoomedError,
   TypeGraphError,
+  UnsupportedBackendCapabilityError,
+  ValidationError,
 } from "../../../src/errors";
 import { defineGraphExtension } from "../../../src/graph-extension";
 import { branch } from "../../../src/graph-merge/branch";
@@ -71,6 +78,7 @@ import {
   planMerge,
 } from "../../../src/graph-merge/merge";
 import { asBranchId } from "../../../src/graph-merge/types";
+import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
 import {
   asCompiledRowsSql,
@@ -86,6 +94,8 @@ import {
   operationSession,
 } from "../../../src/store/operation-scope";
 import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
+import { readRecordedClock } from "../../../src/store/recorded-capture/clock";
+import { transactionReviveNode } from "../../../src/store/runtime-port";
 import type { StoreHooks } from "../../../src/store/types";
 import { requireDefined } from "../../../src/utils/presence";
 import { unwrap } from "../../../src/utils/result";
@@ -95,7 +105,11 @@ import {
   expectObservation,
   type KnownDefect,
 } from "../../helpers/known-defect";
-import { savepointUnitEntry, unitMayOpen } from "../../helpers/savepoint-unit";
+import {
+  savepointUnitChild,
+  savepointUnitEntry,
+  unitMayOpen,
+} from "../../helpers/savepoint-unit";
 import {
   prefixedTableNames,
   type TracedConnection,
@@ -539,7 +553,11 @@ export function gatedBackend(
         return result;
       };
     }
-    return deriveBackend(target, overrides as never);
+    // Each traced method delegates its original arguments, including held reads and row predicates.
+    return deriveBackend(target, {
+      ...overrides,
+      capabilities: target.capabilities,
+    });
   }
   const transaction: GraphBackend["transaction"] = (
     callback,
@@ -674,7 +692,7 @@ async function runCallerStatement(
  * `createSqliteBackend(tx)` with the Drizzle transaction mode, which issues
  * savepoints on the handle instead of framing it with `BEGIN`.
  */
-function callerTransactionBackendOn(
+export function callerTransactionBackendOn(
   driver: IntegrationLaneDriver,
   native: unknown,
 ): AdapterBackend<unknown> {
@@ -917,6 +935,724 @@ export function registerTransactionSessionHazardTests(
   context: IntegrationTestContext,
 ): void {
   describe("transaction session hazards", () => {
+    it("row 5: a caught fulltext sidecar reply failure restores the searchable node", async () => {
+      const HzSearch = defineNode("HzSearch", {
+        schema: z.object({ title: searchable({ language: "english" }) }),
+      });
+      const graph = defineGraph({
+        id: buildGraph().id,
+        nodes: { HzSearch: { type: HzSearch } },
+        edges: {},
+      });
+      const failure = new Error("injected fulltext delete reply failure");
+      let armed = false;
+      let sidecarDeleted = false;
+      const gated = gatedBackend(context.getBackend(), {
+        after: {
+          deleteFulltext: () => {
+            if (!armed) return;
+            sidecarDeleted = true;
+            throw failure;
+          },
+        },
+      });
+      const [store] = await createStoreWithSchema(graph, gated.backend);
+      const item = await store.nodes.HzSearch.create({
+        title: "Climate report",
+      });
+      const matches = () =>
+        store
+          .query()
+          .from("HzSearch", "item")
+          .whereNode("item", (node) => node.$fulltext.matches("climate", 10))
+          .select((row) => row.item)
+          .execute();
+      expect(await matches()).toHaveLength(1);
+      await expect(
+        store.transaction(async (tx) => {
+          armed = true;
+          try {
+            await expect(tx.nodes.HzSearch.delete(item.id)).rejects.toBe(
+              failure,
+            );
+          } finally {
+            armed = false;
+          }
+          await expect(tx.nodes.HzSearch.count()).rejects.toMatchObject({
+            code: "TRANSACTION_DOOMED",
+            cause: failure,
+          });
+        }),
+      ).rejects.toMatchObject({ code: "TRANSACTION_DOOMED", cause: failure });
+      expect(sidecarDeleted).toBe(true);
+      expect(await store.nodes.HzSearch.getById(item.id)).toMatchObject({
+        title: "Climate report",
+      });
+      expect(await matches()).toHaveLength(1);
+    });
+
+    it("row 5: a caught identity detach reply failure restores the assertion and node", async () => {
+      const graph = defineGraph({
+        id: buildGraph().id,
+        nodes: { HzNote: { type: HzNote } },
+        edges: {},
+        identity: { sameIdAcrossKinds: "ignore" },
+      });
+      const failure = new Error("injected identity detach reply failure");
+      let armed = false;
+      let assertionEndWritten = false;
+      const gated = gatedBackend(context.getBackend(), {
+        after: {
+          executeStatement: (_args, index) => {
+            const statement = gated.trace[index]?.rendered;
+            if (
+              !armed ||
+              statement === undefined ||
+              !statement.includes("ended_by_kind") ||
+              !statement.includes("UPDATE")
+            )
+              return;
+            assertionEndWritten = true;
+            throw failure;
+          },
+        },
+      });
+      const [store] = await createStoreWithSchema(graph, gated.backend);
+      const first = await store.nodes.HzNote.create({ body: "first" });
+      const second = await store.nodes.HzNote.create({ body: "second" });
+      const left = { kind: "HzNote", id: first.id } as const;
+      const right = { kind: "HzNote", id: second.id } as const;
+      await store.identity.assertSame(left, right);
+      const originalAssertions = await store.identity.assertionsOf(left);
+      expect(originalAssertions).toHaveLength(1);
+      await expect(
+        store.transaction(async (tx) => {
+          armed = true;
+          try {
+            await expect(tx.nodes.HzNote.delete(first.id)).rejects.toBe(
+              failure,
+            );
+          } finally {
+            armed = false;
+          }
+          await expect(tx.nodes.HzNote.count()).rejects.toMatchObject({
+            code: "TRANSACTION_DOOMED",
+            cause: failure,
+          });
+        }),
+      ).rejects.toMatchObject({ code: "TRANSACTION_DOOMED", cause: failure });
+      expect(assertionEndWritten).toBe(true);
+      expect(await store.nodes.HzNote.getById(first.id)).toMatchObject({
+        body: "first",
+      });
+      expect(await store.identity.assertionsOf(left)).toEqual(
+        originalAssertions,
+      );
+    });
+
+    it.each(["first reply", "claim release"] as const)(
+      "row 5: a caught soft delete failure at %s leaves no partial write",
+      async (leg) => {
+        const graph = buildGraph();
+        const failure = new Error("injected row 5 refusal");
+        let armed = false;
+        const fail = () => {
+          if (!armed) return;
+          throw failure;
+        };
+        const gated = gatedBackend(context.getBackend(), {
+          ...(leg === "first reply" ?
+            { after: { deleteNode: fail } }
+          : { before: { releaseUniquesByOwner: fail } }),
+        });
+        const [store] = await createStoreWithSchema(graph, gated.backend);
+        const row = await store.nodes.HzItem.create({ label: "held" });
+        let caught: unknown;
+        let subsequent: unknown;
+        const outer = await store
+          .transaction(async (tx) => {
+            armed = true;
+            try {
+              caught = await tx.nodes.HzItem.delete(row.id).catch(
+                (error: unknown) => error,
+              );
+            } finally {
+              armed = false;
+            }
+            subsequent = await tx.nodes.HzItem.count().catch(
+              (error: unknown) => error,
+            );
+            return "callback returned";
+          })
+          .catch((error: unknown) => error);
+        expect(caught).toBe(failure);
+        const live = await store.nodes.HzItem.getById(row.id);
+        const claims = await liveClaims(context.getBackend(), graph.id, [
+          row.id,
+        ]);
+        expect({
+          label: live?.label,
+          claims: claims[row.id],
+          outer:
+            typeof outer === "string" ? outer
+            : outer instanceof TransactionDoomedError ? outer.code
+            : outer,
+          subsequent:
+            typeof subsequent === "number" ? subsequent
+            : subsequent instanceof TransactionDoomedError ? subsequent.code
+            : subsequent,
+        }).toEqual(
+          outer === "callback returned" ?
+            { label: "held", claims: 1, outer, subsequent: 1 }
+          : {
+              label: "held",
+              claims: 1,
+              outer: "TRANSACTION_DOOMED",
+              subsequent: "TRANSACTION_DOOMED",
+            },
+        );
+      },
+    );
+
+    it("row 5: an owned savepoint rolls back a caught mutation failure before reuse", async () => {
+      const backend = context.getBackend();
+      const graph = buildGraph();
+      const failure = new Error("injected failure after tombstone");
+      let armed = false;
+      const gated = gatedBackend(backend, {
+        after: {
+          deleteNode: () => {
+            if (armed) throw failure;
+          },
+        },
+      });
+      const [store] = await createStoreWithSchema(graph, gated.backend);
+      const row = await store.nodes.HzItem.create({ label: "held" });
+      await store.transaction(async (tx) => {
+        const [operation, target] = savepointUnitEntry(tx);
+        await expect(
+          runRecordedTransactionSavepoint(
+            operation,
+            target,
+            savepointStatements(backend),
+            "hazard_row_5",
+            async () => {
+              armed = true;
+              try {
+                const child = savepointUnitChild(tx, operation);
+                await expect(child.nodes.HzItem.delete(row.id)).rejects.toBe(
+                  failure,
+                );
+              } finally {
+                armed = false;
+              }
+              const child = savepointUnitChild(tx, operation);
+              const mark = gated.trace.length;
+              await expect(child.nodes.HzItem.count()).rejects.toMatchObject({
+                code: "TRANSACTION_DOOMED",
+                cause: failure,
+              });
+              await expect(
+                tx.nodes.HzNote.create({ body: "unrelated" }),
+              ).rejects.toMatchObject({
+                code: "TRANSACTION_CALL_REFUSED",
+              });
+              expect(gated.trace.slice(mark)).toEqual([]);
+              return { action: "release", value: undefined };
+            },
+          ),
+        ).rejects.toBe(failure);
+        await tx.nodes.HzNote.create(
+          { body: "after recovery" },
+          { id: "after" },
+        );
+      });
+      const live = await store.nodes.HzItem.getById(row.id);
+      const claims = await liveClaims(backend, graph.id, [row.id]);
+      expect(live?.label).toBe("held");
+      expect(claims[row.id]).toBe(1);
+      expect(await ids(() => store.nodes.HzNote.find())).toEqual(["after"]);
+    });
+
+    it("row 5: a validation refusal has no effect and ordinary sibling writes can commit", async () => {
+      const [store] = await createStoreWithSchema(
+        buildGraph(),
+        context.getBackend(),
+      );
+      const outcome = await store.transaction(async (tx) => {
+        const invalid = tx.nodes.HzItem.create({ label: 0 as never }).catch(
+          (error: unknown) => error,
+        );
+        const coworkers = Promise.all([
+          tx.nodes.HzNote.create({ body: "first" }, { id: "first" }),
+          tx.nodes.HzNote.create({ body: "second" }, { id: "second" }),
+        ]);
+        await coworkers;
+        return invalid;
+      });
+      expect(outcome).toBeInstanceOf(ValidationError);
+      expect(await ids(() => store.nodes.HzNote.find())).toEqual([
+        "first",
+        "second",
+      ]);
+    });
+
+    it("row 5: caught reopen failure restores the tombstone and released claim", async () => {
+      const backend = context.getBackend();
+      const graph = buildGraph();
+      const failure = new Error("injected reopen reply failure");
+      let armed = false;
+      const gated = gatedBackend(backend, {
+        after: {
+          updateNode: () => {
+            if (armed) throw failure;
+          },
+        },
+      });
+      const [store] = await createStoreWithSchema(graph, gated.backend);
+      const row = await store.nodes.HzItem.create({ label: "reopen" });
+      await store.nodes.HzItem.delete(row.id);
+
+      const transaction = store.transaction(async (tx) => {
+        armed = true;
+        const refused = await transactionReviveNode(tx, {
+          kind: "HzItem",
+          id: row.id,
+        }).catch((error: unknown) => error);
+        armed = false;
+        expect(refused).toBe(failure);
+        await expect(tx.nodes.HzItem.count()).rejects.toMatchObject({
+          code: "TRANSACTION_DOOMED",
+          cause: failure,
+        });
+      });
+      await expect(transaction).rejects.toMatchObject({
+        code: "TRANSACTION_DOOMED",
+        cause: failure,
+      });
+      expect(await store.nodes.HzItem.getById(row.id)).toBeUndefined();
+      const claimsAfterRollback = await liveClaims(backend, graph.id, [row.id]);
+      expect(claimsAfterRollback[row.id]).toBe(0);
+
+      await store.transaction((tx) =>
+        transactionReviveNode(tx, { kind: "HzItem", id: row.id }),
+      );
+      expect(await store.nodes.HzItem.getById(row.id)).toMatchObject({
+        label: "reopen",
+      });
+      const claimsAfterRevival = await liveClaims(backend, graph.id, [row.id]);
+      expect(claimsAfterRevival[row.id]).toBe(1);
+    });
+
+    it("row 5: a transactionless portable delete refuses a multi-step mutation before its tombstone", async () => {
+      const root = context.getBackend();
+      const graph = buildGraph();
+      const [seed] = await createStoreWithSchema(graph, root);
+      const constrained = await seed.nodes.HzItem.create({ label: "held" });
+      const simple = await seed.nodes.HzNote.create({ body: "ordinary" });
+      const calls: string[] = [];
+      const withoutTransactions = deriveBackend(root, {
+        capabilities: {
+          ...root.capabilities,
+          execution: {
+            ...root.capabilities.execution,
+            interactiveTransactions: false,
+          },
+        },
+        async deleteNode(params) {
+          calls.push(params.id);
+          await root.deleteNode(params);
+        },
+      });
+      const store = createStore(graph, withoutTransactions);
+      await expect(
+        store.nodes.HzItem.delete(constrained.id),
+      ).rejects.toBeInstanceOf(UnsupportedBackendCapabilityError);
+      expect(calls).toEqual([]);
+      expect(await seed.nodes.HzItem.getById(constrained.id)).toMatchObject({
+        label: "held",
+      });
+      const claims = await liveClaims(root, graph.id, [constrained.id]);
+      expect(claims[constrained.id]).toBe(1);
+      await store.nodes.HzNote.delete(simple.id);
+      expect(calls).toEqual([simple.id]);
+      expect(await seed.nodes.HzNote.getById(simple.id)).toBeUndefined();
+    });
+
+    it.for(["delete", "hardDelete"] as const)(
+      "row 5: caught %s cascade failure restores the earlier part and attachment",
+      async (verb) => {
+        const root = context.getBackend();
+        const attachment = defineEdge("hzAttachment", { schema: z.object({}) });
+        const graph = defineGraph({
+          id: "row5_composition_cascade",
+          nodes: { HzItem: { type: HzItem }, HzNote: { type: HzNote } },
+          edges: {
+            hzAttachment: {
+              type: attachment,
+              from: [HzItem],
+              to: [HzNote],
+              cardinality: "one",
+            },
+          },
+          ontology: [
+            partOf(HzItem, HzNote, { via: attachment, existence: "optional" }),
+          ],
+        });
+        const failure = new Error("injected before deleting the whole");
+        let armed = false;
+        let completedPart = false;
+        const member = verb === "delete" ? "deleteNode" : "hardDeleteNode";
+        const gated = gatedBackend(root, {
+          before: {
+            [member]: ([params]) => {
+              if (
+                armed &&
+                Reflect.get(
+                  requireDefined(params as object | undefined),
+                  "id",
+                ) === "row5-whole"
+              )
+                throw failure;
+            },
+          },
+          after: {
+            [member]: ([params]) => {
+              if (
+                armed &&
+                Reflect.get(
+                  requireDefined(params as object | undefined),
+                  "id",
+                ) === "row5-part"
+              )
+                completedPart = true;
+            },
+          },
+        });
+        const [store] = await createStoreWithSchema(graph, gated.backend);
+        const part = await store.nodes.HzItem.create(
+          { label: "part" },
+          { id: "row5-part" },
+        );
+        const whole = await store.nodes.HzNote.create(
+          { body: "whole" },
+          { id: "row5-whole" },
+        );
+        const edge = await store.edges.hzAttachment.create(part, whole, {});
+        await expect(
+          store.transaction(async (tx) => {
+            armed = true;
+            await expect(tx.nodes.HzNote[verb](whole.id)).rejects.toBe(failure);
+            armed = false;
+          }),
+        ).rejects.toMatchObject({ code: "TRANSACTION_DOOMED", cause: failure });
+        expect(completedPart).toBe(true);
+        expect(await store.nodes.HzItem.getById(part.id)).toMatchObject({
+          label: "part",
+        });
+        expect(await store.nodes.HzNote.getById(whole.id)).toMatchObject({
+          body: "whole",
+        });
+        expect(await store.edges.hzAttachment.getById(edge.id)).toMatchObject({
+          id: edge.id,
+        });
+        await store.nodes.HzNote[verb](whole.id);
+        await expect(
+          store.nodes.HzItem.getById(part.id),
+        ).resolves.toBeUndefined();
+      },
+    );
+
+    it("row 5: caught constrained edge hardDelete cleanup failure restores the edge", async () => {
+      const attachment = defineEdge("hzAttachment", { schema: z.object({}) });
+      const graph = defineGraph({
+        id: "row5_hard_delete_edge",
+        nodes: { HzItem: { type: HzItem }, HzNote: { type: HzNote } },
+        edges: {
+          hzAttachment: {
+            type: attachment,
+            from: [HzItem],
+            to: [HzNote],
+            cardinality: "one",
+          },
+        },
+      });
+      const failure = new Error("injected after deleting the constrained edge");
+      let armed = false;
+      let removed = false;
+      const gated = gatedBackend(context.getBackend(), {
+        after: {
+          hardDeleteEdge: () => {
+            if (armed) removed = true;
+          },
+        },
+        before: {
+          purgeEdgeClaims: () => {
+            if (armed) throw failure;
+          },
+        },
+      });
+      const [store] = await createStoreWithSchema(graph, gated.backend);
+      const part = await store.nodes.HzItem.create({ label: "part" });
+      const whole = await store.nodes.HzNote.create({ body: "whole" });
+      const edge = await store.edges.hzAttachment.create(part, whole, {});
+      let caught: unknown;
+      let subsequent: unknown;
+      const outcome = await store
+        .transaction(async (tx) => {
+          armed = true;
+          try {
+            caught = await tx.edges.hzAttachment
+              .hardDelete(edge.id)
+              .catch((error: unknown) => error);
+          } finally {
+            armed = false;
+          }
+          subsequent = await tx.nodes.HzNote.count().catch(
+            (error: unknown) => error,
+          );
+        })
+        .catch((error: unknown) => error);
+      expect(removed).toBe(true);
+      expect(caught).toBe(failure);
+      expect(subsequent).toMatchObject({
+        code: "TRANSACTION_DOOMED",
+        cause: failure,
+      });
+      expect(outcome).toMatchObject({
+        code: "TRANSACTION_DOOMED",
+        cause: failure,
+      });
+      await expect(
+        store.edges.hzAttachment.getById(edge.id),
+      ).resolves.toMatchObject({ id: edge.id });
+      await store.edges.hzAttachment.hardDelete(edge.id);
+      await expect(
+        store.edges.hzAttachment.getById(edge.id),
+      ).resolves.toBeUndefined();
+    });
+
+    it("row 5: bulk hardDelete refuses incapable profiles before dispatch", async () => {
+      const root = context.getBackend();
+      const links = defineEdge("hzLinks", { schema: z.object({}) });
+      const graph = defineGraph({
+        id: "row5_bulk_hard_delete",
+        nodes: { HzItem: { type: HzItem }, HzNote: { type: HzNote } },
+        edges: {
+          hzLinks: {
+            type: links,
+            from: [HzItem],
+            to: [HzNote],
+            cardinality: "many",
+          },
+        },
+      });
+      const [seed] = await createStoreWithSchema(graph, root);
+      const part = await seed.nodes.HzItem.create({ label: "part" });
+      const first = await seed.nodes.HzNote.create({ body: "first" });
+      const second = await seed.nodes.HzNote.create({ body: "second" });
+      const linked = await seed.nodes.HzNote.create({ body: "linked" });
+      const left = await seed.edges.hzLinks.create(part, linked, {});
+      const otherLinked = await seed.nodes.HzNote.create({
+        body: "other linked",
+      });
+      const right = await seed.edges.hzLinks.create(part, otherLinked, {});
+      const calls: string[] = [];
+      const transactionless = deriveBackend(root, {
+        capabilities: {
+          ...root.capabilities,
+          execution: {
+            ...root.capabilities.execution,
+            interactiveTransactions: false,
+          },
+        },
+        async hardDeleteNode(params) {
+          calls.push("hardDeleteNode");
+          await root.hardDeleteNode(params);
+        },
+        async hardDeleteEdge(params) {
+          calls.push("hardDeleteEdge");
+          return root.hardDeleteEdge(params);
+        },
+        async hardDeleteNodesBatch(params) {
+          calls.push("hardDeleteNodesBatch");
+          return requireDefined(root.hardDeleteNodesBatch)(params);
+        },
+        async hardDeleteEdgesBatch(params) {
+          calls.push("hardDeleteEdgesBatch");
+          return requireDefined(root.hardDeleteEdgesBatch)(params);
+        },
+      });
+      const direct = createStore(graph, transactionless);
+      await expect(
+        direct.nodes.HzNote.hardDelete(first.id),
+      ).rejects.toBeInstanceOf(UnsupportedBackendCapabilityError);
+      await expect(
+        direct.nodes.HzNote.bulkHardDelete([first.id, second.id]),
+      ).rejects.toBeInstanceOf(UnsupportedBackendCapabilityError);
+      await expect(
+        direct.edges.hzLinks.bulkHardDelete([left.id, right.id]),
+      ).rejects.toBeInstanceOf(UnsupportedBackendCapabilityError);
+      expect(calls).toEqual([]);
+      await direct.edges.hzLinks.bulkHardDelete([left.id]);
+      expect(calls).toEqual(["hardDeleteEdge"]);
+
+      const gated = gatedBackend(root, { withoutTransactionStatements: true });
+      const narrowed = createStore(graph, gated.backend);
+      await narrowed.transaction(async (tx) => {
+        const mark = gated.calls.length;
+        expect(
+          await refusalOf(
+            tx.nodes.HzNote.bulkHardDelete([first.id, second.id]),
+          ),
+        ).toEqual(STATEMENT_EXECUTION_REFUSAL);
+        expect(
+          await refusalOf(tx.edges.hzLinks.bulkHardDelete([right.id])),
+        ).toEqual(STATEMENT_EXECUTION_REFUSAL);
+        expect(
+          gated.calls
+            .slice(mark)
+            .filter((call) => call.startsWith("hardDelete")),
+        ).toEqual([]);
+        await expect(tx.nodes.HzNote.count()).resolves.toBe(4);
+      });
+      await expect(
+        seed.edges.hzLinks.getById(left.id),
+      ).resolves.toBeUndefined();
+      await expect(seed.edges.hzLinks.getById(right.id)).resolves.toMatchObject(
+        { id: right.id },
+      );
+    });
+
+    it.for(["node", "edge"] as const)(
+      "row 5: adopted %s bulkHardDelete rolls back when the revision reply fails",
+      async (entity) => {
+        const root = context.getBackend();
+        const links = defineEdge("hzLinks", { schema: z.object({}) });
+        const graph = defineGraph({
+          id: "row5_hard_delete_revision",
+          nodes: {
+            HzItem: { type: HzItem },
+            HzNote: { type: HzNote, onDelete: "cascade" },
+          },
+          edges: {
+            hzLinks: {
+              type: links,
+              from: [HzItem],
+              to: [HzNote],
+              cardinality: "one",
+            },
+          },
+        });
+        const failure = new Error("injected after revision statement");
+        let armed = false;
+        let applied = false;
+        const adapter = deriveBackend(root, {
+          adoptTransaction: (native: unknown) => {
+            const target = root.adoptTransaction(native);
+            const execute = requireDefined(target.executeStatement);
+            return deriveBackend(target, {
+              executeStatement: async (statement) => {
+                await execute(statement);
+                if (
+                  armed &&
+                  JSON.stringify(statement).includes(
+                    "revision = excluded.revision",
+                  )
+                ) {
+                  applied = true;
+                  throw failure;
+                }
+              },
+            });
+          },
+        });
+        const [store] = await createAdapterStoreWithSchema(graph, adapter, {
+          revisionTracking: true,
+        });
+        const part = await store.nodes.HzItem.create({ label: "part" });
+        const whole = await store.nodes.HzNote.create({ body: "whole" });
+        const edge = await store.edges.hzLinks.create(part, whole, {});
+        const revision = await store.revisionNow();
+
+        await root.transactionWithNative(async (_target, native) => {
+          const tx = store.withTransaction(native);
+          armed = true;
+          try {
+            const deletion =
+              entity === "node" ?
+                tx.nodes.HzNote.bulkHardDelete([whole.id])
+              : tx.edges.hzLinks.bulkHardDelete([edge.id]);
+            await expect(deletion).rejects.toBe(failure);
+          } finally {
+            armed = false;
+          }
+          await expect(
+            tx.nodes.HzNote.getById(whole.id),
+          ).resolves.toMatchObject({ id: whole.id });
+          await expect(
+            tx.edges.hzLinks.getById(edge.id),
+          ).resolves.toMatchObject({ id: edge.id });
+        });
+        expect(applied).toBe(true);
+        await expect(store.revisionNow()).resolves.toEqual(revision);
+        await expect(
+          store.edges.hzLinks.getById(edge.id),
+        ).resolves.toMatchObject({ id: edge.id });
+      },
+    );
+
+    it("row 5: caught revision failure after an adopted tombstone dooms the native generation", async () => {
+      const root = context.getBackend();
+      const graph = buildGraph();
+      const failure = new Error("injected revision reply failure");
+      let armed = false;
+      let tombstoned = false;
+      const gated = gatedBackend(root, {
+        adoptions: true,
+        after: {
+          deleteNode() {
+            if (armed) tombstoned = true;
+          },
+          executeStatement(_args, index) {
+            if (
+              armed &&
+              tombstoned &&
+              requireDefined(gated.trace[index]).rendered.includes(
+                "recorded_clock",
+              )
+            )
+              throw failure;
+          },
+        },
+      });
+      const [store] = await createAdapterStoreWithSchema(
+        graph,
+        gated.backend as AdapterBackend<unknown>,
+        { revisionTracking: true },
+      );
+      const note = await store.nodes.HzNote.create({ body: "same revision" });
+      const schema = createSqlSchema(root.tableNames);
+      const before = await readRecordedClock(root, schema, graph.id);
+      await expect(
+        root.transactionWithNative(async (_target, native) => {
+          const tx = store.withTransaction(native);
+          armed = true;
+          await expect(tx.nodes.HzNote.delete(note.id)).rejects.toBe(failure);
+          armed = false;
+          await expect(tx.nodes.HzNote.count()).rejects.toMatchObject({
+            code: "TRANSACTION_DOOMED",
+            cause: failure,
+          });
+        }),
+      ).rejects.toMatchObject({ code: "TRANSACTION_DOOMED", cause: failure });
+      expect(tombstoned).toBe(true);
+      expect(await readRecordedClock(root, schema, graph.id)).toEqual(before);
+      expect(await store.nodes.HzNote.getById(note.id)).toMatchObject({
+        body: "same revision",
+      });
+    });
+
     describe("a re-adopted binding of a read-only transaction", () => {
       it("cannot write through store.withTransaction(tx.sql)", async () => {
         const graph = buildGraph();
@@ -1126,6 +1862,14 @@ export function registerTransactionSessionHazardTests(
           { props: { label: "s2" }, id: "s2" },
           { props: { label: "s3" }, id: "s3" },
         ]);
+        expect(await ids(() => store.nodes.HzItem.find())).toEqual([
+          "s1",
+          "s2",
+          "s3",
+        ]);
+        expect(
+          await liveClaims(context.getBackend(), graph.id, ["s1", "s2"]),
+        ).toEqual({ s1: 1, s2: 1 });
         let late: Promise<Status> = Promise.resolve("rejected");
         let transaction: TransactionSettlement | undefined;
         const unhandled = await unhandledRejectionsDuring(async () => {
@@ -1183,30 +1927,6 @@ export function registerTransactionSessionHazardTests(
             ],
           ),
           ACCEPTED,
-          [
-            {
-              label: "hazard 2c",
-              on: { driver: ["better-sqlite3", "libsql"] },
-              today: {
-                transaction: { status: "fulfilled", receiptTotal: 0 },
-                late: "fulfilled",
-                items: ["s3"],
-                claims: { s1: 0, s2: 0 },
-                unhandled: [],
-              },
-            },
-            {
-              label: "hazard 2c",
-              on: { driver: ["postgres-js"] },
-              today: {
-                transaction: { status: "fulfilled", receiptTotal: 0 },
-                late: "rejected",
-                items: ["s3"],
-                claims: { s1: 0, s2: 0 },
-                unhandled: [],
-              },
-            },
-          ],
         );
       });
 
@@ -1293,25 +2013,94 @@ export function registerTransactionSessionHazardTests(
             ],
           ),
           ACCEPTED,
-          [
-            {
-              // The session-lifecycle slice: a call still in flight when its
-              // callback returns is not yet waited for, so the transaction
-              // commits the delete's rows without their count, and the
-              // delete's own failure cannot roll them back.
-              label: "hazard 2c",
-              on: ON_EVERY_DRIVER,
-              today: {
-                transaction: { status: "fulfilled", receiptTotal: 0 },
-                late: "rejected",
-                items: ["s3"],
-                claims: { s1: 0, s2: 0 },
-                unhandled: [],
-              },
-            },
-          ],
         );
       });
+
+      it.each(["before", "after"] as const)(
+        "keeps callback-close admission sealed %s the engine opens the savepoint",
+        async (when) => {
+          const graph = buildGraph();
+          const parked = createGate();
+          const resume = createGate();
+          const returned = createGate();
+          let armed = false;
+          let parkedAtBoundary = false;
+          const park = async () => {
+            if (!armed) return;
+            armed = false;
+            parkedAtBoundary = true;
+            parked.open();
+            await settledOrAfter(resume, 2000);
+          };
+          const gated = gatedBackend(context.getBackend(), {
+            after:
+              when === "before" ?
+                { getNodes: park, getNode: park }
+              : { hardDeleteNodesBatch: park },
+          });
+          const [store] = await createStoreWithSchema(graph, gated.backend);
+          await store.nodes.HzItem.bulkCreate([
+            { props: { label: "s1" }, id: "s1" },
+            { props: { label: "s2" }, id: "s2" },
+            { props: { label: "s3" }, id: "s3" },
+          ]);
+          let admitted: Promise<Status> | undefined;
+          let startLate: (() => Promise<Refusal>) | undefined;
+          armed = true;
+          const transaction = settlementOf(
+            store.transactionWithReceipt(
+              openingOnReturn(returned, async (tx) => {
+                admitted = statusOf(
+                  tx.nodes.HzItem.bulkHardDelete([
+                    asNodeId("s1"),
+                    asNodeId("s2"),
+                  ]),
+                );
+                startLate = () =>
+                  refusalOf(tx.nodes.HzItem.bulkHardDelete([asNodeId("s3")]));
+                await settledOrAfter(parked, 2000);
+              }),
+            ),
+          );
+          await returned.opened;
+          // Let the callback finish unwinding while the driver hook still
+          // holds the pre-savepoint read or the protected delete's reply.
+          await nextEventLoopTurn();
+          const late = await startLate?.();
+          resume.open();
+          expect(parkedAtBoundary).toBe(true);
+          expect(late).toMatchObject({
+            error: "ConfigurationError",
+            code: "CONFIGURATION_ERROR",
+          });
+          const observation = {
+            admitted: await admitted,
+            transaction: await transaction,
+            items: await ids(() => store.nodes.HzItem.find()),
+            claims: await liveClaims(context.getBackend(), graph.id, [
+              "s1",
+              "s2",
+              "s3",
+            ]),
+          };
+          expect(
+            acceptedOr(observation, [
+              {
+                admitted: "fulfilled",
+                transaction: { status: "fulfilled", receiptTotal: 2 },
+                items: ["s3"],
+                claims: { s1: 0, s2: 0, s3: 1 },
+              },
+              {
+                admitted: "rejected",
+                transaction: { status: "fulfilled", receiptTotal: 0 },
+                items: ["s1", "s2", "s3"],
+                claims: { s1: 1, s2: 1, s3: 1 },
+              },
+            ]),
+          ).toBe(ACCEPTED);
+        },
+      );
 
       it("never lands in the next transaction on the connection", async () => {
         const graph = buildGraph();
@@ -4094,7 +4883,7 @@ export function registerTransactionSessionHazardTests(
         });
       });
 
-      it("bulkHardDelete keeps nothing of a failure after its first write when the root lacks it", async () => {
+      it("bulkHardDelete refuses before dispatch when the root lacks statement execution", async () => {
         const graph = buildGraph();
         const backend = context.getBackend();
         const [setup] = await createStoreWithSchema(graph, backend);
@@ -4119,30 +4908,19 @@ export function registerTransactionSessionHazardTests(
             tx.nodes.HzItem.bulkHardDelete([asNodeId("s1"), asNodeId("s2")]),
           ),
         );
-        expectOnLane(
-          context,
-          {
-            attempt,
-            items: await ids(() => setup.nodes.HzItem.find()),
-            claims: await liveClaims(backend, graph.id, ["s1", "s2"]),
-          },
-          {
-            attempt: "rejected",
-            items: ["s1", "s2"],
-            claims: { s1: 1, s2: 1 },
-          },
-          [
-            {
-              label: "hazard 6b",
-              on: ON_EVERY_DRIVER,
-              today: {
-                attempt: "rejected",
-                items: [],
-                claims: { s1: 0, s2: 0 },
-              },
-            },
-          ],
-        );
+        expect({
+          attempt,
+          items: await ids(() => setup.nodes.HzItem.find()),
+          claims: await liveClaims(backend, graph.id, ["s1", "s2"]),
+          rowWrites: gated.calls.filter((member) =>
+            member.startsWith("hardDelete"),
+          ),
+        }).toEqual({
+          attempt: "rejected",
+          items: ["s1", "s2"],
+          claims: { s1: 1, s2: 1 },
+          rowWrites: [],
+        });
       });
 
       it("merge apply refuses before any statement when the transaction target lacks it", async () => {

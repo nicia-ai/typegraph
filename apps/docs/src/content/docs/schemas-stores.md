@@ -778,7 +778,10 @@ generated, caller-supplied, or mixed IDs can run as one schema-fenced atomic
 program when there is no Operational Identity, history, or revision work. The
 program composes fulltext/vector projections with its supported uniqueness and
 disjointness claim envelope. Session-capable PostgreSQL pins the program to one transaction;
-Neon HTTP, D1, and libSQL submit one transport batch. `bulkCreate()` restores
+Neon HTTP, D1, and libSQL submit one transport batch. On PostgreSQL the
+program's first claim statement locks the node row of every caller-supplied
+ID (a tombstone it would resurrect) before it takes any claim, the order an
+update takes the row and its claims in. `bulkCreate()` restores
 rows to input order. Multiple claims, hierarchy-wide uniqueness scopes,
 generated/caller ID mixtures, and claim-plus-projection work share the program;
 compatibility probes preserve legacy claim-axis rows. Identity,
@@ -1033,6 +1036,72 @@ store.nodes.Person.update(
 ): Promise<Node<Person>>;
 ```
 
+**Concurrent writers.** An update reads the row, merges `props` over it, plans
+its uniqueness claims from it and probes the keys it will take, and then
+writes. Where the backend holds a transaction, that read is held to the
+write: on PostgreSQL it locks the row (`FOR NO KEY UPDATE`) until the update
+commits, so another session's update, soft delete or hard delete of the row
+waits for it and then applies to the row this update wrote; SQLite admits one
+writer at a time and the update's transaction takes that slot before it reads.
+An update whose read waited on a row the other session deleted and created
+again reads it once more, on a fresh statement, and applies to the recreated
+row instead of reporting it missing.
+The write is also predicated on the `version` and the stored `props` of the
+row it read, as a backstop: it lands only on a row that still holds what its
+decisions were derived from. On a backend without transactions (D1, Neon
+HTTP) that predicate is the only fence, and the store runs no update there
+whose decision depends on more than the row's props
+([Node updates and concurrent writers](/backend-setup#node-updates-and-concurrent-writers)).
+When the predicate does refuse a write, what happens next depends on what the
+entry point promises. A hard delete and a create under the same id count as a
+change too: the new row starts again at version 1, so the version alone could
+not tell them apart; its props can. A row recreated with exactly the props
+that were read is, for everything the merge decided, the row it read.
+
+- `update()`, `upsertById()`, `upsertByIdFromRecord()` and `bulkUpsertById()`
+  name the fields they change, so they re-read the row and apply those fields
+  to it again, with claims planned from the row as it is now. The other
+  session's write survives in every field the call does not name. Merge apply
+  writes through `upsertByIdFromRecord()` and follows the same rule.
+- `bulkReplaceById()` states the whole row, so it re-reads only to plan its
+  claims from the row it replaces, and stores the row it was given. Where the
+  backend runs it as one atomic submission with no read first, the submission
+  gives back the node's previous claims again after its row write, so a claim
+  the other session took is released along with the rest; on PostgreSQL it
+  locks the node rows before it touches a claim, the order an update takes
+  them in.
+- A provenance reopen, and a `create()` landing on a tombstone, re-read the
+  row and start again from it: a row another session brought back is left as
+  it is (for `create()`, an already-exists error), and a row still deleted is
+  revived from what it holds now.
+- `importGraph()` with `onConflict: "update"` does not retry: the row is
+  reported with `INTERCHANGE_NODE_UPDATE_TARGET_CHANGED` and keeps the other
+  session's write (see [Interchange](/interchange)).
+
+A call that retries does so once. If the row moves again before the second
+write, the call fails with a `DatabaseOperationError` saying the row could not
+be applied to a stable row, and nothing it planned for that row is written.
+For a batch method that is one row of the batch: rows it wrote before that one
+are kept or discarded by the [batch failure contract](#batch-methods-and-failures),
+so a caller that catches the error inside `store.transaction()` and commits
+keeps them. Before this predicate the second writer's full props were written
+over the first writer's change, and its claims were planned for neither row:
+the row could store a unique value no claim reserved, so a duplicate of it was
+admitted.
+
+A custom backend must declare `capabilities.nodeUpdatePrecondition`
+(`"held-read"` or `"version-and-props"`) to take node updates; the store
+refuses an update through one that does not with a `ConfigurationError`
+(`NODE_UPDATE_PRECONDITION_UNSUPPORTED`) before the update writes anything.
+`update()` and `bulkReplaceById()` refuse before any statement; every other
+entry point (`upsertById()`, `bulkUpsertById()`, a `create()` that lands on a
+tombstone, a provenance reopen, an import or merge row) refuses once the read
+it makes to find the row finds one to update. An update of a kind with a
+unique constraint additionally needs `"held-read"`: at `"version-and-props"`
+it is refused before it writes (`NODE_UPDATE_CLAIMS_REQUIRE_HELD_READ` on an
+interactive backend, `CONSTRAINT_WRITE_FENCE_UNSUPPORTED` without
+transactions). See [Backend authoring](/backend-authoring).
+
 #### `compareAndSet(id, params)`
 
 Applies a patch only while the current live row still has the supplied exact
@@ -1130,8 +1199,25 @@ selectors. The patch is shallow: values replace top-level properties, explicit
 `null` is preserved, and `undefined` removes an optional property. TypeGraph
 validates every complete after-image and updates uniqueness, fulltext, vector,
 history, and revision state in the same transaction. If any row or sidecar is
-invalid, the whole update rolls back. Backends without transactional set-write
-and batched sidecar support reject the operation before writing.
+invalid, the whole update rolls back. This applies to `compareAndSet()` as
+well. Validation uses the rows returned by the update statement. SQLite
+`AFTER UPDATE` triggers run after the returned rows have been determined, so
+avoid using them to rewrite fields the schema, claims or sidecars depend on.
+
+Inside an existing transaction, the update owns a savepoint from its row
+write through validation, sidecars and any revision advance it owes. Await
+the update before issuing other work on the same native transaction, even
+through a separate store binding. A refused update rolls back before its
+error reaches the caller. Other successful work in that transaction can
+still commit.
+
+A transaction that cannot take a savepoint refuses the update before its
+first statement with `SET_UPDATE_UNIT_UNAVAILABLE`. This includes a
+Cloudflare Durable Object storage transaction. Call the update on the Store
+outside that transaction so it can open its own rollback boundary.
+The built-in update statements also refuse `SET_UPDATE_BIND_BUDGET_EXCEEDED`
+when the candidate, patch and expectations exceed the executing port's
+parameter budget. Reduce the statement's bound values before retrying.
 
 The selectors are evaluated once, against the snapshot of the one statement
 that also writes, and the write applies only to a row whose stored version is
@@ -1197,6 +1283,7 @@ an instant before the delete, the recorded identity assertions and transition lo
 the revision journal keeps the node's kind and ID, and a branch forked earlier keeps its own copy.
 See [Soft Delete vs Hard Delete](/core-concepts#soft-delete-vs-hard-delete) for the table per
 store configuration, and [Deleting is not erasure](/limitations#deleting-is-not-erasure).
+The operation requires interactive transactions to remove the row and its dependent data together.
 
 ```typescript
 store.nodes.Person.hardDelete(id: NodeId<Person>): Promise<void>;
@@ -1358,18 +1445,36 @@ leaves behind when the callback catches the error and the transaction commits de
 
 - **Node and edge `bulkHardDelete`** run their writes behind a savepoint. A failure among them rolls the
   savepoint back before the error reaches the callback, so the commit keeps none of the call's writes.
-- **Every other batch method** takes no savepoint. The statements it ran before the failure stay in the
-  transaction, and the commit keeps them: a node `bulkCreate` whose second row write fails commits the
-  first row, and an edge `bulkDelete` whose second delete fails commits the first delete.
-  A refusal the method reaches before its first write leaves nothing, but a failure among its writes
-  does; [Limitations](/limitations#a-bulk-refusal-caught-inside-storetransaction-can-keep-earlier-rows)
-  lists which refusals each method reaches before writing and which can follow a write.
+  The operation refuses before writing when the existing transaction cannot provide a savepoint.
+- **Single-node and single-edge `hardDelete`** doom an existing transaction if the operation fails
+  after it may have written. A TypeGraph-owned transaction then rejects and rolls back even if its
+  callback catches the original failure. Roll back a native transaction you own after such a refusal.
+- **Node `bulkCreate` and `bulkInsert`** take no routine savepoint. A positively classified
+  later-row refusal can leave earlier complete row-only inserts in the transaction. If a row might
+  have been left without its claim, projection, or other required follow-up, or an insert reply was
+  lost, the callback gets the original failure and the transaction refuses commit with
+  [`TransactionDoomedError`](/errors#transactiondoomederror). The same rule applies to a single
+  node create. A transactionless backend refuses a portable multi-step create before writing.
+  A manual SQL `ROLLBACK TO SAVEPOINT` can restore the driver connection while TypeGraph still
+  considers the transaction doomed. Roll back the outer transaction and retry in a fresh one.
+- **Other batch methods** generally take no savepoint. Earlier complete writes can stay in the
+  transaction after a later refusal. See
+  [Limitations](/limitations#a-bulk-refusal-caught-inside-storetransaction-can-keep-earlier-rows).
+- **Node `bulkUpsertById` and `bulkReplaceById`** that both create and update judge their update half
+  against the rows they hold before either half writes, and **node `bulkGetOrCreateByConstraint`** holds
+  every row it updates or resurrects before its first leg writes. A refusal that still follows an earlier
+  write of the batch (for example, because another session claims a key in between) reaches the
+  caller as its original error. If the callback catches it, further TypeGraph calls reject with
+  [`TransactionDoomedError`](/errors#transactiondoomederror). The transaction rolls back and rejects
+  with that error, preserving the original failure as its cause.
 
-Either way the failed call counts 0 in [transaction receipts](#transaction-receipts). To discard a
-partial batch, let the error leave the callback, so the whole transaction rolls back. A savepoint's
-rollback also undoes other calls on the same transaction that overlap it, so await a `bulkHardDelete`
-before starting other work on that transaction (see
-[Overlapping calls in one transaction](#overlapping-calls-in-one-transaction)).
+A failed call counts 0 in [transaction receipts](#transaction-receipts). To discard
+earlier rows from a batch that permits a partial result, let the error leave the
+callback. Await a `bulkHardDelete` before starting other TypeGraph work on the same
+transaction. TypeGraph refuses overlap with
+[`TransactionCallRefusedError`](/errors#transactioncallrefusederror), using
+`"savepoint-open"` for a call that enters while the unit is open and
+`"siblings-in-flight"` for a unit started beside a running call.
 
 #### `bulkCreate(items)`
 
@@ -1511,18 +1616,10 @@ On its own the call is one write transaction. Inside `store.transaction()` it
 runs in the caller's transaction, and its writes sit behind a savepoint: if one
 of them fails and the callback catches the error, the commit keeps none of the
 call's writes (see [Batch methods and failures](#batch-methods-and-failures)).
-Await the call before starting other work on the same transaction: the
-savepoint's rollback also undoes calls that overlap it (see
+TypeGraph refuses overlapping calls on the same transaction (see
 [Overlapping calls in one transaction](#overlapping-calls-in-one-transaction)).
-On a raw store over a driver without interactive transactions
-(Cloudflare D1, `drizzle-orm/neon-http`) the statements run separately; every
-refusal still comes before the first delete, but a failure in a later statement
-leaves the earlier ones applied. As in `hardDelete()`, a node's row is removed
-only after its uniqueness, fulltext and connected-edge rows, so repeating the
-call after such a failure finishes the delete and frees the node's unique keys.
-A schema-managed store on those drivers refuses
-the call before it writes, as it refuses every write it cannot fence (see
-[Backend support](#backend-support)).
+The call requires interactive transactions and refuses before writing when the
+backend cannot open one. An existing transaction must also support savepoints.
 
 Claim rows still held by a removed node's soft-deleted edges are left in place,
 as `hardDelete()` leaves them.
@@ -1956,7 +2053,7 @@ store.edges.worksAt.delete(id: EdgeId<worksAt>): Promise<void>;
 
 Removes an edge's row. The store cannot undo it, but on a `history: true` store the edge's recorded
 versions, with their properties, stay readable with `asOfRecorded(T)` at an instant before the
-delete.
+delete. Removing an edge that owes claim cleanup requires interactive transactions.
 
 ```typescript
 store.edges.worksAt.hardDelete(id: EdgeId<worksAt>): Promise<void>;
@@ -2053,16 +2150,12 @@ On its own the call is one write transaction. Inside `store.transaction()` it
 runs in the caller's transaction, and its deletes and claim releases sit behind
 a savepoint: if one of them fails and the callback catches the error, the
 commit keeps none of the call's writes (see
-[Batch methods and failures](#batch-methods-and-failures)). Await the call
-before starting other work on the same transaction: the savepoint's rollback
-also undoes calls that overlap it (see
+[Batch methods and failures](#batch-methods-and-failures)). TypeGraph refuses
+overlapping calls on the same transaction (see
 [Overlapping calls in one transaction](#overlapping-calls-in-one-transaction)).
-On a raw store over a driver without
-interactive transactions (Cloudflare D1, `drizzle-orm/neon-http`) the chunks
-run as separate statements, so a failure in a later chunk leaves the earlier
-chunks deleted; a schema-managed store on those drivers refuses the call before
-it writes, as it refuses every write it cannot fence (see
-[Backend support](#backend-support)).
+A nonempty call on an existing transaction requires savepoint control. On a
+transactionless backend, a call resolving to one unconstrained edge can use the
+single-edge DELETE. Other nonempty calls refuse before writing.
 
 #### `bulkUpsertById(items)`
 
@@ -2427,8 +2520,10 @@ savepoint rolled back. TypeGraph refuses the overlap instead, with
   recording them, so a refused flush over captured writes, like one that fails, dooms the native
   transaction ([`TransactionDoomedError`](/errors#transactiondoomederror)): roll it back.
 
-On a backend whose Store executes no statements (a custom backend without `executeStatement`),
-`bulkHardDelete` takes no savepoint, so it holds no unit and is not refused beside a running call.
+Inside an existing transaction, `bulkHardDelete` requires savepoint control and refuses before writing
+when the executing port cannot provide it. Run the call on a Store that can open and roll back its own
+transaction. Outside a transaction, a transactionless backend can only bulk hard-delete one
+unconstrained edge, using the single-edge operation.
 
 A read is a call like any other, and the rule has no exemption for it. Every member a transaction
 context offers, except `tx.sql` (below), is a call: collection reads (`getById`, `find`, `count`, …),
@@ -2505,12 +2600,11 @@ apply on the same context holds its savepoint runs inside that savepoint, report
 back with the unit. Await every call that takes a unit before issuing statements through `tx.sql`, and do
 not issue them from a hook while such a call is running.
 
-The refusal also does not wait for a call still in flight when the callback returns. A callback that
-catches the first rejection of a `Promise.all` and returns while a `bulkHardDelete` in it is still
-running lets the transaction commit beside the delete: the receipt does not count its rows, and a failure
-after the commit cannot roll them back. Await every call the callback started before returning, for
-example with `Promise.allSettled`; see
-[Limitations](/limitations#overlapping-calls-inside-one-transaction).
+When a Store-owned transaction callback returns with an admitted savepoint operation still running,
+the Store waits for that operation to settle before finalizing the transaction and its receipt. The
+callback's context is closed to new writes while the Store waits. Await every call the callback starts,
+including after a sibling rejects, to observe each result. For example, use `Promise.allSettled`.
+See [Limitations](/limitations#overlapping-calls-inside-one-transaction).
 
 The rule holds across transaction contexts. The running calls and the open unit belong to the native
 transaction, not to a context, so two contexts over one native transaction (a history Store's
@@ -2601,7 +2695,13 @@ recorded commit instant allocated for this store's graph by this transaction. It
 is `undefined` when history capture is off, the transaction is read-only, or no
 captured writes or revision request were flushed. Writes
 that bypass the transaction collection surface — direct backend writes, raw SQL,
-and import helpers — are not counted. `store.withRecordedTransaction()` — the
+and import helpers — are not counted. The node deletions and revivals TypeGraph
+itself makes on the transaction outside the collections are counted, each as one
+write of its node kind: a node that graph-merge apply deletes, including the
+delete half of a recreation, through `applyMergePlan()` (in the receipt its
+report carries) or `applyMergePlanInTransaction()` (in the caller's receipt),
+and a fact that a [provenance retraction verb](/provenance) closes or reopens
+on the transaction. `store.withRecordedTransaction()` — the
 adopted-commit path for history stores — returns the same `TransactionOutcome`,
 so the exactly-once cursor pattern gets a receipt too (see
 [Recorded time](/queries/temporal/#raw-sql-under-history-capture)); only
@@ -2813,6 +2913,14 @@ transaction from the top. By default `store.transaction()` and
 surfaces as `TransactionConflictError` (code `TRANSACTION_CONFLICT`, with the
 driver error as `cause`) instead of the raw error, and `details.attempts` is
 `1`.
+
+A batch can also require a fresh transaction after a concurrent delete and
+recreate. If the batch already locked a higher ID and a missed lower ID is
+visible again, TypeGraph raises `TransactionConflictError` before taking the
+lower lock. Let the error leave the callback so TypeGraph can retry a fresh
+transaction within the configured budget. If you catch the error, further
+TypeGraph calls on the same transaction fail with `TransactionDoomedError`.
+If you began the native transaction, roll it back before retrying the batch.
 
 Pass `retry: { attempts }` to have TypeGraph re-run the callback itself, up to
 `attempts` times total, whenever a conflict is detected. A conflict the callback

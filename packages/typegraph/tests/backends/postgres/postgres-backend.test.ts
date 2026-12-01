@@ -48,7 +48,10 @@ import type {
   TransactionOptions,
 } from "../../../src/backend/types";
 import { rowPropsToObject } from "../../../src/backend/types";
-import { NodeConstraintNotFoundError } from "../../../src/errors-entry";
+import {
+  NodeConstraintNotFoundError,
+  TransactionDoomedError,
+} from "../../../src/errors-entry";
 import { sql as portableSql } from "../../../src/query/sql-fragment";
 import {
   asCompiledRowsSql,
@@ -62,7 +65,10 @@ import {
 } from "../../../src/store";
 import * as idUtilities from "../../../src/utils/id";
 import { requireDefined } from "../../../src/utils/presence";
-import { isSerializationFailure } from "../../../src/utils/sql-errors";
+import {
+  errorChain,
+  isSerializationFailure,
+} from "../../../src/utils/sql-errors";
 import {
   createGate,
   raceTimeout,
@@ -644,7 +650,7 @@ describe("PostgreSQL Backend - Adapter Specific", () => {
       ).toBe(0);
     });
 
-    it("commits after a caught generated-ID collision is rolled back to a native savepoint", async (ctx) => {
+    it("keeps a failed portable create doomed after a manual SQL rollback to savepoint", async (ctx) => {
       const { db } = requirePostgres(ctx);
       const backend = createPostgresBackend(db, {
         capabilities: { atomicNodeInsertClaims: false },
@@ -658,37 +664,54 @@ describe("PostgreSQL Backend - Adapter Specific", () => {
         { id: "savepoint-collision" },
       );
 
+      const sentinelId = asNodeId<typeof SavepointPerson>("savepoint-sentinel");
       const generatedId = vi
         .spyOn(idUtilities, "generateId")
         .mockReturnValue("savepoint-collision");
+      let collision: unknown;
       try {
-        await store.transaction(async (tx) => {
+        const transaction = store.transaction(async (tx) => {
           if (tx.sqlAvailability !== "available")
             throw new Error("PostgreSQL transaction did not expose native SQL");
 
+          await tx.nodes.SavepointPerson.create(
+            { email: "sentinel@example.com" },
+            { id: sentinelId },
+          );
           await tx.sql.execute(sql.raw("SAVEPOINT collision_recovery"));
-          await expect(
-            tx.nodes.SavepointPerson.bulkCreate([
-              { props: { email: "colliding@example.com" } },
-            ]),
-          ).rejects.toBeInstanceOf(ValidationError);
+          collision = await tx.nodes.SavepointPerson.bulkCreate([
+            { props: { email: "colliding@example.com" } },
+          ]).catch((error: unknown) => error);
+          expect(collision).toBeInstanceOf(ValidationError);
+          expect([...errorChain(collision)]).toContainEqual(
+            expect.objectContaining({ code: "23505" }),
+          );
+          // The native handle accepts the rollback. Only a TypeGraph-owned
+          // unit can also restore the Store's pending work.
           await tx.sql.execute(
             sql.raw("ROLLBACK TO SAVEPOINT collision_recovery"),
           );
-          await tx.nodes.SavepointPerson.create(
-            { email: "survivor@example.com" },
-            { id: "savepoint-survivor" },
-          );
+          const later = await tx.nodes.SavepointPerson.getById(
+            sentinelId,
+          ).catch((error: unknown) => error);
+          expect(later).toBeInstanceOf(TransactionDoomedError);
+          expect(later).toHaveProperty("cause", collision);
         });
+        const outcome = await transaction.catch((error: unknown) => error);
+        expect(outcome).toBeInstanceOf(TransactionDoomedError);
+        expect(outcome).toHaveProperty("cause", collision);
       } finally {
         generatedId.mockRestore();
       }
 
       expect(
-        await store.nodes.SavepointPerson.getById(
-          "savepoint-survivor" as never,
-        ),
-      ).toBeDefined();
+        await store.nodes.SavepointPerson.getById(sentinelId),
+      ).toBeUndefined();
+      const successor = await store.nodes.SavepointPerson.create(
+        { email: "colliding@example.com" },
+        { id: sentinelId },
+      );
+      expect(successor.id).toBe(sentinelId);
     });
   });
 
@@ -1207,7 +1230,7 @@ describe("Store with PostgreSQL Backend", () => {
     expect(updated.meta.version).toBe(2);
   });
 
-  it("falls back without a partial resolved batch after concurrent row updates", async (ctx) => {
+  it("plans a resolved batch from a concurrent writer's committed row, never writing a partial batch", async (ctx) => {
     requirePostgres(ctx);
     const batchStatements: string[] = [];
     const batchPool = new Pool({ connectionString: TEST_DATABASE_URL });
@@ -1236,6 +1259,8 @@ describe("Store with PostgreSQL Backend", () => {
           (tx) =>
             fn(
               deriveBackend(tx, {
+                // Restated: the counted batch forwards its entries unchanged.
+                capabilities: tx.capabilities,
                 async getNodes(graphId, kind, ids) {
                   const rows = await requireDefined(tx.getNodes)(
                     graphId,
@@ -1301,15 +1326,20 @@ describe("Store with PostgreSQL Backend", () => {
       await writerUpdated.opened;
       releaseSnapshot.open();
 
-      // The batch statement has read both version-1 rows, then blocks on the
-      // second row's writer lock. It must not update the uncontended first row
-      // after the second row's eligibility moves.
+      // The batch has read both version-1 rows for its partition, then blocks
+      // at its planning read, which locks the rows it plans from
+      // (`lockNodeRowsById` with `"update"`), on the second row's writer lock.
+      // It must not update the uncontended first row while the second row
+      // moves.
       expect(await raceTimeout(batch, 200)).toBe(TIMEOUT_SENTINEL);
       releaseWriter.open();
       await writer;
 
+      // Once the writer commits, the planning read returns the writer's row,
+      // so the resolved batch is planned from it and lands whole on its first
+      // statement: no gate miss, no fallback, no partial write.
       const result = await batch;
-      expect(resolvedBatchResultSizes).toEqual([0]);
+      expect(resolvedBatchResultSizes).toEqual([2]);
       const resolvedBatchStatement = batchStatements.find((statement) =>
         statement.includes("expected_updates"),
       );

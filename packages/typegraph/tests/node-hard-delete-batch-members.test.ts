@@ -266,10 +266,38 @@ describe("hardDeleteNodesBatch", () => {
   // MUTATION CHECK: scope the sidecar and edge deletes to the node DELETE's
   // RETURNING ids again — q's uniqueness and fulltext rows and eq6 survive.
 
-  it("leaves a retry able to clear the node's claims when a sidecar delete fails, on a store without interactive transactions", async () => {
+  it("refuses nonempty bulk hard deletes without rollback control before writing", async () => {
+    const { backend, client } = await createSeededBackend();
+    const store = createStore(graph, disableTransactions(backend));
+    const prepared = vi.spyOn(client, "prepare");
+
+    try {
+      await expect(
+        store.nodes.Person.bulkHardDelete(["p3"] as never),
+      ).rejects.toMatchObject({
+        name: "UnsupportedBackendCapabilityError",
+        details: {
+          operation: "node.bulkHardDelete",
+          capability: "transaction rollback control",
+          graphId: GRAPH_ID,
+          kind: "Person",
+          state: "no-transaction",
+        },
+      });
+      expect(
+        prepared.mock.calls.filter(([source]) =>
+          /\b(DELETE|INSERT|UPDATE)\b/i.test(source),
+        ),
+      ).toEqual([]);
+    } finally {
+      prepared.mockRestore();
+    }
+  });
+
+  it("rolls back a failed sidecar cleanup and releases the key on retry", async () => {
     const { backend, client } = await createSeededBackend();
     const schema = createSqlSchema(backend.tableNames);
-    const store = createStore(graph, disableTransactions(backend));
+    const store = createStore(graph, backend);
     const uniquesTable = schema.tables.uniques;
     const realPrepare = client.prepare.bind(client);
     const failing = vi.spyOn(client, "prepare").mockImplementation((source) => {
@@ -286,6 +314,17 @@ describe("hardDeleteNodesBatch", () => {
       failing.mockRestore();
     }
 
+    await expect(
+      store.nodes.Person.getById("p3" as never),
+    ).resolves.toBeDefined();
+    expect(
+      await readIds(
+        backend,
+        sql.identifier(uniquesTable),
+        "concrete_kind || ':' || node_id",
+      ),
+    ).toContain("Person:p3");
+
     await store.nodes.Person.bulkHardDelete(["p3"] as never);
     expect(
       await readIds(
@@ -301,10 +340,6 @@ describe("hardDeleteNodesBatch", () => {
     );
     expect(replacement.id).toBe("p3-new");
   });
-  // MUTATION CHECK: run the node DELETE first in `hardDeleteNodesBatch` (the
-  // original order) — the failure leaves p3's uniqueness row behind a removed
-  // node, the retry finds no node and does nothing, and the replacement is
-  // refused with a uniqueness violation.
 });
 
 describe("findEdgesConnectedToNodes", () => {

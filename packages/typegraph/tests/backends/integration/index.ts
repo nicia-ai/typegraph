@@ -76,6 +76,7 @@ export { registerGraphMergeReviewV2IntegrationTests } from "./graph-merge-review
 export { registerGraphMergeTargetCardinalityIntegrationTests } from "./graph-merge-target-cardinality";
 export { registerGraphStorageIntegrationTests } from "./graph-storage";
 export { registerGroupedSearchIntegrationTests } from "./grouped-search";
+export { registerHeldReadConsequencesIntegrationTests } from "./held-read-consequences";
 export { registerIdentityIntegrationTests } from "./identity";
 export { registerCurrentIdentityTraversalTests } from "./identity-current-traversal";
 export { registerHistoricalIdentityTraversalTests } from "./identity-historical-traversal";
@@ -105,6 +106,7 @@ export { registerMultiRootSubgraphBatchIntegrationTests } from "./multi-root-sub
 export { registerMutationPlanningIntegrationTests } from "./mutation-planning";
 export { registerNativeTransactionHandleProbeTests } from "./native-transaction-handle-probes";
 export { registerNodeBulkHardDeleteIntegrationTests } from "./node-bulk-hard-delete";
+export { registerPortableNodeCreateIntegrityTests } from "./node-create-portable-integrity";
 export { registerNodeHardDeleteClaimReleaseIntegrationTests } from "./node-hard-delete-claim-release";
 export { registerOntologyEquivalenceIntegrationTests } from "./ontology-equivalence";
 export { registerOntologyTighteningIntegrationTests } from "./ontology-tightening";
@@ -181,6 +183,7 @@ export { registerTraversalLimitPushdownIntegrationTests } from "./traversal-limi
 export { registerTraversalIntegrationTests } from "./traversals";
 export { registerTrustedImportIntegrationTests } from "./trusted-import";
 export { registerUniquenessClaimGateIntegrationTests } from "./uniqueness-claim-gate";
+export { registerUpdateRowVersionIntegrationTests } from "./update-row-version";
 export { registerValidityEndClearingIntegrationTests } from "./validity-end-clearing";
 export { registerValidityLowerBoundIntegrationTests } from "./validity-lower-bound";
 export { registerVectorSearchFreshSessionIntegrationTests } from "./vector-search-fresh-session";

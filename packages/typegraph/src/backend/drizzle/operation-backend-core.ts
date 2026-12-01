@@ -101,6 +101,11 @@ import {
   resolveEdgeEndpointIds,
   resolveHeterogeneousEdgeRead,
 } from "../edge-endpoint-sets";
+import {
+  type NativeNodeInsertAttempt,
+  recordNodeInsertStatementRefusal,
+} from "../node-insert-refusal";
+import { markBundledNodeSetUpdateMember } from "../node-set-update-bindings";
 import { resolvedNodeUpdateBatchFitsBindBudget } from "../resolved-node-update-batch";
 import { nowIso as defaultNowIso } from "../row-mappers";
 import { countSchemaKindRows } from "../schema-kind-emptiness";
@@ -179,9 +184,10 @@ import type {
 } from "../types";
 import { edgeMatchIdentityUniqueIndexName } from "./ddl";
 import { type CompiledSqlQuery, type ExecutableSql } from "./execution/types";
-import type {
-  AtomicNodeClaimEntry,
-  AtomicNodeClaimOwnerRow,
+import {
+  type AtomicNodeClaimEntry,
+  type AtomicNodeClaimOwnerRow,
+  atomicNodeOwnerRowLockGroups,
 } from "./operations/atomic-node-claims";
 import type { AtomicContributionEvidence } from "./operations/contribution-evidence";
 import {
@@ -214,6 +220,13 @@ const ATOMIC_EDGE_CLAIM_FIXED_PARAM_COUNT = 3;
 const ATOMIC_EDGE_CONVERGENCE_PARAM_COUNT = 14;
 const ATOMIC_EDGE_CONVERGENCE_FIXED_PARAM_COUNT = 2;
 const ATOMIC_NODE_CLAIM_INPUT_PARAM_COUNT = 6;
+/** A replacement release's own binds: schema fence (2), graph, kind, timestamp. */
+const ATOMIC_NODE_RELEASE_FIXED_PARAM_COUNT = 5;
+/**
+ * An owner-row lock's own binds per kind (graph, kind), in the first release of
+ * an atomic replacement and the first claim statement of an atomic create.
+ */
+const ATOMIC_NODE_OWNER_LOCK_FIXED_PARAM_COUNT = 2;
 const ATOMIC_NODE_INSERT_PARAM_COUNT = 9;
 const ATOMIC_NODE_WRITE_FIXED_PARAM_COUNT = 4;
 // The bundled fulltext lowering is the widest projection statement today.
@@ -341,7 +354,9 @@ function planOwnerClaimRelease(
   }));
   return {
     statements,
-    readFirst: constraints.filter((constraint) => weightOf(constraint) > budget),
+    readFirst: constraints.filter(
+      (constraint) => weightOf(constraint) > budget,
+    ),
   };
 }
 
@@ -1016,6 +1031,7 @@ async function withDuplicateKeyClassification<T>(
     relation: PrimaryKeyRelation;
     attempted: readonly AttemptedInsert[];
     observeAbort?: ((error: unknown) => void) | undefined;
+    nodeInsertAttempt?: NativeNodeInsertAttempt;
     matchIdentities?: readonly AttemptedEdgeMatchIdentity[] | undefined;
   }>,
 ): Promise<T> {
@@ -1025,11 +1041,17 @@ async function withDuplicateKeyClassification<T>(
     const duplicate = classifyDuplicatePrimaryKeyError(error, context.relation);
     if (duplicate !== undefined) {
       if (duplicate.abortsTransaction) context.observeAbort?.(error);
-      throw duplicateKeyOperationError(
+      const classified = duplicateKeyOperationError(
         context.entity,
         context.attempted,
         error,
       );
+      if (
+        !duplicate.abortsTransaction &&
+        context.nodeInsertAttempt !== undefined
+      )
+        recordNodeInsertStatementRefusal(classified, context.nodeInsertAttempt);
+      throw classified;
     }
     if (
       context.matchIdentities !== undefined &&
@@ -1162,7 +1184,7 @@ type AtomicResolvedMutationSlot<TRow> =
 const ATOMIC_MUTATION_MAX_MUTATION_STATEMENTS = 32;
 const ATOMIC_RESOLVED_MUTATION_MAX_MEMBERS = 512;
 const ATOMIC_RESOLVED_MUTATION_FIXED_PARAM_COUNT = 12;
-const ATOMIC_NODE_RESOLVED_MUTATION_PARAMS_PER_ENTRY = 5;
+const ATOMIC_NODE_RESOLVED_MUTATION_PARAMS_PER_ENTRY = 6;
 const ATOMIC_EDGE_RESOLVED_MUTATION_PARAMS_PER_ENTRY = 14;
 
 function atomicResolvedMutationStatementChunkSize(
@@ -2192,7 +2214,7 @@ export function createCommonOperationBackend(
           return row === undefined ? undefined : rowMappers.toNodeRow(row);
         },
 
-        async insertNodeWithSchemaFence(
+        insertNodeWithSchemaFence: async function insertNodeWithSchemaFence(
           params: InsertNodeParams,
           schemaFence: SchemaWriteFenceParams,
         ): Promise<NodeRow | undefined> {
@@ -2209,6 +2231,10 @@ export function createCommonOperationBackend(
               entity: "node",
               relation: operationStrategy.primaryKeyConstraints.nodes,
               attempted: attemptedInserts([params]),
+              nodeInsertAttempt: {
+                member: insertNodeWithSchemaFence,
+                params: [params],
+              },
             },
           );
           return row === undefined ? undefined : rowMappers.toNodeRow(row);
@@ -2392,6 +2418,7 @@ export function createCommonOperationBackend(
               entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[];
               rows: readonly AtomicNodeClaimOwnerRow[];
             }>
+          | Readonly<{ kind: "ownerRowLock" }>
           | Readonly<{ kind: "cleanup" }>
           | AtomicNodeProjectionSlot
           | Readonly<{ kind: "assertion" }>
@@ -2559,16 +2586,97 @@ export function createCommonOperationBackend(
                     atomicSchemaFenceLockClause,
                   );
             }
-            const claimChunks = chunkArray(claimEntries, claimChunkSize);
+            // Every caller-supplied id's node row is locked before the first
+            // claim, where the engine takes row locks: a resurrecting update
+            // holds the tombstone (its planning read) and then claims, so a
+            // create that claimed first and then waited on the tombstone in
+            // its node statement could deadlock with it. Generated ids name no
+            // existing row. The lock rides the first claim statement as a CTE
+            // (no statement of its own); an id with no row costs one index
+            // probe and locks nothing. A submission whose lock alone exceeds
+            // that statement's bind budget takes it in schema-fenced lock
+            // statements of its own instead, still before the first claim.
+            const ownerRowLockTargets: readonly NodeRowLockTarget[] =
+              nodeRowLocks.kind === "row-lock" ?
+                input.entries
+                  .filter((entry) => entry.idSource === "caller")
+                  .map((entry) => ({
+                    kind: entry.params.kind,
+                    id: entry.params.id,
+                  }))
+              : [];
+            const ownerRowLockGroups =
+              atomicNodeOwnerRowLockGroups(ownerRowLockTargets);
+            const ownerRowLockBinds = ownerRowLockGroups.reduce(
+              (total, group) =>
+                total +
+                ATOMIC_NODE_OWNER_LOCK_FIXED_PARAM_COUNT +
+                group.ids.length,
+              0,
+            );
+            const firstClaimChunkSize = Math.floor(
+              (options.maxBindParameters - 2 - ownerRowLockBinds) /
+                ATOMIC_NODE_CLAIM_INPUT_PARAM_COUNT,
+            );
+            const foldsOwnerRowLock =
+              ownerRowLockGroups.length > 0 && firstClaimChunkSize >= 1;
+            const claimChunks =
+              foldsOwnerRowLock ?
+                [
+                  claimEntries.slice(0, firstClaimChunkSize),
+                  ...chunkArray(
+                    claimEntries.slice(firstClaimChunkSize),
+                    claimChunkSize,
+                  ),
+                ]
+              : chunkArray(claimEntries, claimChunkSize);
+            const ownerRowLockSlots: AtomicSqlProgram<
+              AtomicNodeProgramSlot,
+              unknown
+            >["slots"] =
+              foldsOwnerRowLock ?
+                []
+              : ownerRowLockGroups.flatMap(({ kind, ids }) =>
+                  chunkArray(
+                    ids,
+                    Math.max(
+                      1,
+                      options.maxBindParameters -
+                        2 -
+                        ATOMIC_NODE_OWNER_LOCK_FIXED_PARAM_COUNT,
+                    ),
+                  ).map((chunk) => ({
+                    statement: execution.compile(
+                      operationStrategy.buildLockNodesForAtomicDeleteWithSchemaFence(
+                        {
+                          graphId: input.schemaFence.graphId,
+                          kind,
+                          ids: chunk,
+                          schemaFence: input.schemaFence,
+                        },
+                        atomicSchemaFenceLockClause,
+                        nodeRowLockClauses.update,
+                      ),
+                    ),
+                    cardinality: "many" as const,
+                    decode: () => ({ kind: "ownerRowLock" as const }),
+                  })),
+                );
             const claimSlots: AtomicSqlProgram<
               AtomicNodeProgramSlot,
               unknown
-            >["slots"] = claimChunks.map((chunk) => ({
+            >["slots"] = claimChunks.map((chunk, index) => ({
               statement: execution.compile(
                 operationStrategy.buildAtomicNodeClaimUpsertWithSchemaFence(
                   chunk,
                   input.schemaFence,
                   atomicSchemaFenceLockClause,
+                  foldsOwnerRowLock && index === 0 ?
+                    {
+                      owners: ownerRowLockTargets,
+                      rowLock: nodeRowLockClauses.update,
+                    }
+                  : undefined,
                 ),
               ),
               cardinality: "many" as const,
@@ -2662,6 +2770,7 @@ export function createCommonOperationBackend(
               });
               const program = {
                 slots: [
+                  ...ownerRowLockSlots,
                   ...claimSlots,
                   ...nodeSlots,
                   ...cleanupSlots,
@@ -2728,6 +2837,7 @@ export function createCommonOperationBackend(
             });
             const program = {
               slots: [
+                ...ownerRowLockSlots,
                 ...claimSlots,
                 ...nodeSlots,
                 ...cleanupSlots,
@@ -2980,6 +3090,12 @@ export function createCommonOperationBackend(
           });
         }
 
+        // The replacement's second release, after its row statements; see
+        // `buildAtomicNodeReplacementClaimReleaseWithSchemaFence`.
+        const releaseKeeping =
+          operationStrategy.buildAtomicNodeReplacementClaimReleaseKeepingWithSchemaFence?.bind(
+            operationStrategy,
+          );
         function acceptsAtomicNodeReplacementEntries(
           entries: readonly AtomicNodeReplacementEntry[],
         ): boolean {
@@ -3087,29 +3203,92 @@ export function createCommonOperationBackend(
               })),
             }),
           }));
-          const releaseChunkSize = Math.max(1, options.maxBindParameters - 5);
-          const releaseSlots: AtomicSqlProgram<
-            AtomicNodeProgramSlot,
-            unknown
-          >["slots"] =
-            input.releaseClaims ?
-              chunkArray(input.entries, releaseChunkSize).map((chunk) => ({
+          // Each release statement binds the graph, kind, timestamp and the
+          // schema fence once, one id per member, and every claim the member
+          // keeps. Where the first release locks the owners' rows
+          // (`ownerRowLock`) it binds the graph, the kind and every id once
+          // more. Members are packed under the bind budget in code-point order
+          // of id, so the chunks lock the owner rows in one order across the
+          // whole submission, the order every other node-row lock takes them
+          // in; releasing in that order changes nothing else.
+          const locksOwnerRows = nodeRowLocks.kind === "row-lock";
+          const releaseFixedBinds =
+            ATOMIC_NODE_RELEASE_FIXED_PARAM_COUNT +
+            (locksOwnerRows ? ATOMIC_NODE_OWNER_LOCK_FIXED_PARAM_COUNT : 0);
+          const releaseChunks: AtomicNodeReplacementEntry[][] = [];
+          let releaseChunkBinds = 0;
+          for (const entry of input.entries.toSorted((left, right) =>
+            compareCodePoints(left.params.id, right.params.id),
+          )) {
+            const entryBinds =
+              1 +
+              (locksOwnerRows ? 1 : 0) +
+              (entry.claims?.length ?? 0) * ATOMIC_NODE_CLAIM_INPUT_PARAM_COUNT;
+            const current = releaseChunks.at(-1);
+            if (
+              current === undefined ||
+              releaseChunkBinds + entryBinds >
+                options.maxBindParameters - releaseFixedBinds
+            ) {
+              releaseChunks.push([entry]);
+              releaseChunkBinds = entryBinds;
+            } else {
+              current.push(entry);
+              releaseChunkBinds += entryBinds;
+            }
+          }
+          // Two passes over the same owners. The first, before the claims,
+          // keeps nothing: it frees the keys one member gives up for another
+          // member of this submission to take. The second, after the row
+          // statements, keeps the claims this submission took: see
+          // `buildAtomicNodeReplacementClaimReleaseWithSchemaFence` for the
+          // concurrent update's claim only it can see.
+          function releaseSlotsFor(
+            pass: "beforeClaims" | "afterRows",
+          ): AtomicSqlProgram<AtomicNodeProgramSlot, unknown>["slots"] {
+            if (!input.releaseClaims) return [];
+            return releaseChunks.map((chunk) => {
+              const members = new Set<AtomicNodePostimageEntry>(chunk);
+              const owners = {
+                graphId: requireDefined(chunk[0]).params.graphId,
+                kind: requireDefined(chunk[0]).params.kind,
+                ids: chunk.map((entry) => entry.params.id),
+                timestamp,
+              };
+              return {
                 statement: execution.compile(
-                  operationStrategy.buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
-                    {
-                      graphId: requireDefined(chunk[0]).params.graphId,
-                      kind: requireDefined(chunk[0]).params.kind,
-                      ids: chunk.map((entry) => entry.params.id),
-                      timestamp,
-                    },
-                    input.schemaFence,
-                    atomicSchemaFenceLockClause,
-                  ),
+                  pass === "beforeClaims" ?
+                    operationStrategy.buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
+                      // The program's first statement takes the owners' node
+                      // rows before any claim row, as a node update's planning
+                      // read does, so the two cannot each hold one while
+                      // waiting on the other. Where the engine takes no row
+                      // locks there is nothing to order.
+                      locksOwnerRows ?
+                        { ...owners, ownerRowLock: nodeRowLockClauses.update }
+                      : owners,
+                      input.schemaFence,
+                      atomicSchemaFenceLockClause,
+                    )
+                  : requireDefined(
+                      releaseKeeping,
+                      "a replacement releasing claims requires the keeping release builder",
+                    )(
+                      {
+                        ...owners,
+                        kept: claimEntries.filter((item) =>
+                          members.has(item.entry),
+                        ),
+                      },
+                      input.schemaFence,
+                      atomicSchemaFenceLockClause,
+                    ),
                 ),
                 cardinality: "none" as const,
                 decode: () => ({ kind: "cleanup" as const }),
-              }))
-            : [];
+              };
+            });
+          }
           function claimGateForChunk(
             chunk: readonly AtomicNodeReplacementEntry[],
           ): SQL | undefined {
@@ -3180,9 +3359,10 @@ export function createCommonOperationBackend(
           }));
           const program = {
             slots: [
-              ...releaseSlots,
+              ...releaseSlotsFor("beforeClaims"),
               ...claimSlots,
               ...nodeSlots,
+              ...releaseSlotsFor("afterRows"),
               ...projectionSlots,
               ...projectionEvidenceSlots,
               ...assertionSlots,
@@ -3262,7 +3442,11 @@ export function createCommonOperationBackend(
               claimed: ATOMIC_RESOLVED_MUTATION_MAX_MEMBERS,
             }),
             projectionSupport,
-            releasedClaimFamilies: claimSupport.families,
+            // Without the keeping release the submission cannot release a
+            // concurrent update's claim, so it declares no released family
+            // and a kind with claims is not offered it.
+            releasedClaimFamilies:
+              releaseKeeping === undefined ? [] : claimSupport.families,
           },
         );
         return {
@@ -3855,8 +4039,9 @@ export function createCommonOperationBackend(
           schemaFenceLockClause,
         );
         // Each member binds its id in CASE, membership and preimage predicates,
-        // plus props and version. Leave a conservative fixed allowance for the
-        // graph/kind/fence/timestamp/count binds.
+        // plus its new props and its preimage's version and stored props. Leave
+        // a conservative fixed allowance for the graph/kind/fence/timestamp/count
+        // binds.
         const statementChunkSize = atomicResolvedMutationStatementChunkSize(
           maxBindParameters,
           ATOMIC_NODE_RESOLVED_MUTATION_PARAMS_PER_ENTRY,
@@ -5101,7 +5286,9 @@ export function createCommonOperationBackend(
       Math.floor(batchConfig.getEdgesChunkSize / 2),
     );
     for (const run of chunkArray(ordered, targetChunkSize)) {
-      await execution.execAll(lockOrder.buildLockEdgeClaimTargets(graphId, run));
+      await execution.execAll(
+        lockOrder.buildLockEdgeClaimTargets(graphId, run),
+      );
     }
   }
 
@@ -5125,7 +5312,7 @@ export function createCommonOperationBackend(
   const buildFindActiveEdgesBySourceV1 =
     operationStrategy.buildFindActiveEdgesBySourceV1;
 
-  return {
+  const members = {
     tableExists,
 
     ...schemaFenceMembers,
@@ -5154,7 +5341,9 @@ export function createCommonOperationBackend(
       await execution.execRun(query);
     },
 
-    async insertNode(params: InsertNodeParams): Promise<NodeRow> {
+    insertNode: async function insertNode(
+      params: InsertNodeParams,
+    ): Promise<NodeRow> {
       const timestamp = nowIso();
       const query = operationStrategy.buildInsertNode(params, timestamp);
       const row = await withDuplicateKeyClassification(
@@ -5163,6 +5352,7 @@ export function createCommonOperationBackend(
           entity: "node",
           relation: operationStrategy.primaryKeyConstraints.nodes,
           attempted: attemptedInserts([params]),
+          nodeInsertAttempt: { member: insertNode, params: [params] },
         },
       );
       if (!row)
@@ -5185,7 +5375,9 @@ export function createCommonOperationBackend(
       return row === undefined ? undefined : rowMappers.toNodeRow(row);
     },
 
-    async insertNodeNoReturn(params: InsertNodeParams): Promise<void> {
+    insertNodeNoReturn: async function insertNodeNoReturn(
+      params: InsertNodeParams,
+    ): Promise<void> {
       const timestamp = nowIso();
       const query = operationStrategy.buildInsertNodeNoReturn(
         params,
@@ -5195,10 +5387,13 @@ export function createCommonOperationBackend(
         entity: "node",
         relation: operationStrategy.primaryKeyConstraints.nodes,
         attempted: attemptedInserts([params]),
+        nodeInsertAttempt: { member: insertNodeNoReturn, params: [params] },
       });
     },
 
-    async insertNodesBatch(params: readonly InsertNodeParams[]): Promise<void> {
+    insertNodesBatch: async function insertNodesBatch(
+      params: readonly InsertNodeParams[],
+    ): Promise<void> {
       if (params.length === 0) {
         return;
       }
@@ -5209,11 +5404,12 @@ export function createCommonOperationBackend(
           entity: "node",
           relation: operationStrategy.primaryKeyConstraints.nodes,
           attempted: attemptedInserts(chunk),
+          nodeInsertAttempt: { member: insertNodesBatch, params: chunk },
         });
       }
     },
 
-    async insertNodesBatchReturning(
+    insertNodesBatchReturning: async function insertNodesBatchReturning(
       params: readonly InsertNodeParams[],
     ): Promise<readonly NodeRow[]> {
       if (params.length === 0) {
@@ -5232,6 +5428,10 @@ export function createCommonOperationBackend(
             entity: "node",
             relation: operationStrategy.primaryKeyConstraints.nodes,
             attempted: attemptedInserts(chunk),
+            nodeInsertAttempt: {
+              member: insertNodesBatchReturning,
+              params: chunk,
+            },
           },
         );
         allRows.push(...rows.map((row) => rowMappers.toNodeRow(row)));
@@ -5357,9 +5557,9 @@ export function createCommonOperationBackend(
       return rows.map((row) => rowMappers.toNodeRow(row));
     },
 
-    async updateNodeSet(
+    updateNodeSet: async (
       params: UpdateNodeSetParams,
-    ): Promise<UpdateNodeSetResult> {
+    ): Promise<UpdateNodeSetResult> => {
       if (
         Object.keys(params.patch).length === 0 &&
         (params.unsetProperties?.length ?? 0) === 0
@@ -5378,9 +5578,9 @@ export function createCommonOperationBackend(
       return executeNodeSetUpdate(params);
     },
 
-    async compareAndSetNode(
+    compareAndSetNode: async (
       params: CompareAndSetNodeParams,
-    ): Promise<UpdateNodeSetResult> {
+    ): Promise<UpdateNodeSetResult> => {
       if (
         Object.keys(params.patch).length === 0 &&
         (params.unsetProperties?.length ?? 0) === 0
@@ -6415,5 +6615,8 @@ export function createCommonOperationBackend(
         preserveContributionMaterializations: true,
       });
     },
-  };
+  } satisfies CommonOperationBackend;
+  markBundledNodeSetUpdateMember(members.updateNodeSet);
+  markBundledNodeSetUpdateMember(members.compareAndSetNode);
+  return members;
 }

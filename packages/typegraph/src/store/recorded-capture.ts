@@ -85,6 +85,7 @@ import {
   type StatementBackend,
   type StoreTransactionBackend,
   type TransactionSession,
+  withOperationRollbackRecovery,
   withSessionOpener,
 } from "./operation-scope";
 import {
@@ -136,6 +137,7 @@ export {
   readRevisionOrigin,
   recordedClockAdvisoryLockSql,
   recordedGraphWriteAdvisoryLockSql,
+  recordedGraphWriteLockWrites,
   resetRevisionOrigin,
 } from "./recorded-capture/clock";
 export { closeRecordedHardDeletedKind } from "./recorded-capture/flush";
@@ -911,7 +913,7 @@ export async function runRecordedTransactionSavepoint<T>(
             guardSavepoint: resolveSavepointGuard(control),
           },
           savepoint,
-          fn,
+          () => withOperationRollbackRecovery(entry, fn),
           restoreState,
         );
       } catch (error) {
@@ -1232,6 +1234,7 @@ function createRecordedTransactionBackend(
   const overlay = deriveBackend(
     target,
     sessionSurfaceMembers(owner, {
+      capabilities: target.capabilities,
       ...rawWriteGuards(target, "tx.backend"),
       ...buildRecordedWriteMembers(target, sink, hooks),
       commands: buildRecordedCommandsPort(target, sink, hooks),
@@ -1530,6 +1533,10 @@ export function createRecordedBackend(
 
   const projectedBackend = projectGraphBackend(backend);
   return deriveBackend(projectedBackend, {
+    // Restated: the `updateNode` and `updateResolvedNodesBatch` below hand
+    // their params unchanged to the captured target, so the read-row predicate
+    // the source declares it applies (`nodeUpdatePrecondition`) still is.
+    capabilities: projectedBackend.capabilities,
     ...rawWriteGuards(backend, "backend"),
 
     async insertNode(params) {

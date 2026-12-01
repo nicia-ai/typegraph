@@ -7,10 +7,12 @@ import { z } from "zod";
 const require = createRequire(import.meta.url);
 const esm = {
   graph: await import("@nicia-ai/typegraph"),
+  backend: await import("@nicia-ai/typegraph/backend"),
   sqlite: await import("@nicia-ai/typegraph/adapters/drizzle/sqlite"),
 };
 const cjs = {
   graph: require("@nicia-ai/typegraph"),
+  backend: require("@nicia-ai/typegraph/backend"),
   sqlite: require("@nicia-ai/typegraph/adapters/drizzle/sqlite"),
 };
 const { createLocalSqliteBackend } =
@@ -97,5 +99,71 @@ async function checkSessionSharing(owner, adopter) {
   }
 }
 
+// Force a real duplicate in the second SQLite INSERT. A read-only overlay
+// hides the incumbent during preflight, and a 16-bind native budget fits
+// only one of these nine-bind rows in each chunk.
+async function checkCompleteInsertPrefix(adapter, owner) {
+  const local = createLocalSqliteBackend();
+  const { decorateBackend } = adapter.backend;
+  const base = adapter.sqlite.createSqliteBackend(local.db, {
+    capabilities: { maxBindParameters: 16 },
+  });
+  try {
+    const [seed] = await owner.graph.createStoreWithSchema(graph, base);
+    await seed.nodes.Note.create({ text: "incumbent" }, { id: "occupied" });
+
+    let incumbentHidden = false;
+    const backend = decorateBackend(base, {
+      transaction(callback, options) {
+        return base.transaction(
+          (raw) =>
+            callback(
+              decorateBackend(raw, {
+                async getNodes(graphId, kind, ids) {
+                  const rows = await raw.getNodes(graphId, kind, ids);
+                  return rows.filter((row) => {
+                    if (row.id !== "occupied") return true;
+                    incumbentHidden = true;
+                    return false;
+                  });
+                },
+              }),
+            ),
+          options,
+        );
+      },
+    });
+    const store = owner.graph.createStore(graph, backend);
+    await store.transaction(async (tx) => {
+      await assert.rejects(
+        tx.nodes.Note.bulkCreate([
+          { id: "prefix", props: { text: "complete" } },
+          { id: "occupied", props: { text: "duplicate" } },
+        ]),
+        (error) => {
+          const refusal =
+            error.details?.reason === "duplicate_key" ? error : error.cause;
+          assert.equal(refusal?.details?.reason, "duplicate_key");
+          assert.deepEqual(refusal.details.attempted, [
+            { kind: "Note", id: "occupied" },
+          ]);
+          return true;
+        },
+      );
+      await tx.nodes.Note.create({ text: "continued" }, { id: "continued" });
+    });
+    assert.equal(incumbentHidden, true);
+    const rows = await seed.nodes.Note.find();
+    assert.deepEqual(
+      Object.fromEntries(rows.map(({ id, text }) => [id, text])),
+      { continued: "continued", occupied: "incumbent", prefix: "complete" },
+    );
+  } finally {
+    await local.backend.close();
+  }
+}
+
 await checkSessionSharing(esm, cjs);
 await checkSessionSharing(cjs, esm);
+await checkCompleteInsertPrefix(esm, cjs);
+await checkCompleteInsertPrefix(cjs, esm);

@@ -63,7 +63,6 @@ import {
   type STATEMENT_EXECUTION,
   UNIQUE_SIDECAR_BATCH,
 } from "../../backend/capabilities/bundle-registry";
-import { resolveBackendFulltext } from "../../backend/capabilities/fulltext";
 import {
   rephaseAtomicNodeClaimPlan,
   supportsNodeCreatePlan,
@@ -121,6 +120,7 @@ import {
   NodeNotFoundError,
   RestrictedDeleteError,
   UniquenessError,
+  UnsupportedBackendCapabilityError,
   ValidationError,
 } from "../../errors";
 import {
@@ -212,21 +212,16 @@ import {
   nodeWriteNeedsConstraintFence,
 } from "../constraints";
 import {
-  getEmbeddingFields,
   resolveNodeEmbeddingProjections,
   resolveNodeEmbeddingProjectionTransitions,
 } from "../embedding-sync";
-import {
-  assertFulltextMember,
-  getSearchableFields,
-  refuseFulltextUnavailable,
-  resolveNodeFulltextProjection,
-} from "../fulltext-sync";
+import { resolveNodeFulltextProjection } from "../fulltext-sync";
 import { getNodeRowsByIds } from "../node-fetch";
 import {
   type OperationEntry,
   operationEntryBackend,
   type OperationScoped,
+  runOperationUnit,
   type StatementBackend,
 } from "../operation-scope";
 import { collectRecordedIdentityTransitionNotes } from "../recorded-capture";
@@ -278,6 +273,7 @@ import {
 } from "./already-exists";
 import {
   assertAtomicDeleteSchemaFenceMatched,
+  nodeProjectionFamilies,
   resolveAtomicNodeBatchExecutor,
   resolveAtomicNodeDeleteBatchExecutor,
   resolveAtomicNodeReplacementBatchProgram,
@@ -335,8 +331,21 @@ import {
   validateAndPrepareEdgeCreate,
 } from "./edge-operations";
 import { assertNodeDeletePlanExpected } from "./node-delete-expectation";
-import { lockNodeRow, lockNodeRows, lockNodeRowsById } from "./node-row-locks";
 import {
+  groupNodeRowsByKind,
+  holdNodeRowsByKind,
+  lockNodeRow,
+  lockNodeRows,
+  lockNodeRowsById,
+} from "./node-row-locks";
+import {
+  assertNodeUpdatePreconditionSupported,
+  nodeRowPrecondition,
+  type NodeUpdateClaimReads,
+  nodeUpdateClaimReads,
+} from "./node-row-precondition";
+import {
+  assertNodeSetUpdateSidecars,
   decideNodeDeleteBehavior,
   judgeNodeDeleteBehavior,
   nodeClaimTransition,
@@ -345,7 +354,10 @@ import {
   type NodeDeleteRequest,
   nodeDeleteRequiresPortablePath,
   type NodeInsertSyncItem,
+  type NodeSetUpdateWork,
   readEdgesConnectedToNodes,
+  refuseNodeSetUpdateTarget,
+  refuseNodeSetUpdateUnit,
 } from "./node-write-pipeline";
 import {
   atomicResolvedUpdateAttemptBudget,
@@ -379,9 +391,11 @@ import {
   memoizeLeasedSchemaFence,
   refuseReadOnlyTransactionWrite,
   resolveWriteTransactionMode,
+  resolveWriteUnitRefusal,
+  runBulkHardDeleteWrites,
   runFrameWriteCall,
-  runFrameWritesAsUnit,
   runOwnedMutationSetTransaction,
+  runRefusingCommitOnFailure,
   type WriteTransactionMode,
 } from "./write-transaction";
 
@@ -588,6 +602,47 @@ function nodeFencesConstraintProbe<G extends GraphDef>(
     kind,
     getNodeRegistration(ctx.graph, kind).unique ?? [],
     operation,
+  );
+}
+
+/**
+ * Whether an update of any of `kinds` decides uniqueness claims
+ * ({@link NodeUpdateClaimReads}), for the update entry points' refusal
+ * ({@link assertNodeUpdatePreconditionSupported}): the first such kind, or
+ * `undefined`. A kind this graph does not define answers `undefined`, as
+ * {@link nodeFencesConstraintProbe} does, so the refusal never becomes the
+ * thing that reports an unknown kind.
+ */
+function nodeKindsClaimReads<G extends GraphDef>(
+  ctx: Pick<NodeOperationContext<G>, "graph" | "graphId" | "registry">,
+  kinds: Iterable<string>,
+): NodeUpdateClaimReads | undefined {
+  for (const kind of kinds) {
+    if (!hasOwnKey(ctx.graph.nodes, kind)) continue;
+    const reads = nodeUpdateClaimReads(
+      ctx.graphId,
+      ctx.registry,
+      kind,
+      getNodeRegistration(ctx.graph, kind).unique ?? [],
+    );
+    if (reads !== undefined) return reads;
+  }
+  return undefined;
+}
+
+/**
+ * The collection's partition-time refusal for an update of `kind` through
+ * `backend`: {@link assertNodeUpdatePreconditionSupported} with the kind's
+ * claim dependence, so a collection names no claim classification itself.
+ */
+export function assertNodeKindUpdateSupported<G extends GraphDef>(
+  ctx: Pick<NodeOperationContext<G>, "graph" | "graphId" | "registry">,
+  kind: string,
+  backend: StatementBackend,
+): void {
+  assertNodeUpdatePreconditionSupported(
+    backend,
+    nodeKindsClaimReads(ctx, [kind]),
   );
 }
 
@@ -1266,6 +1321,27 @@ export function createNodeBatchValidationSeams(
     newProps: Record<string, unknown>,
     constraints: readonly UniqueConstraint[],
   ) => void;
+  /**
+   * Reconciles the caches with a row an in-slice update read and then
+   * refused because another session moved it: see
+   * {@link reconcileRefusedNodeUpdate}.
+   */
+  reconcileRefusedNodeUpdate: (
+    kind: string,
+    id: string,
+    readProps: Record<string, unknown>,
+    constraints: readonly UniqueConstraint[],
+  ) => Promise<void>;
+  /**
+   * Reconciles the caches with an in-slice update refused for a declared
+   * constraint after it was planned: see {@link forgetAttemptedNodeClaims}.
+   */
+  forgetAttemptedNodeClaims: (
+    kind: string,
+    id: string,
+    attemptedProps: Record<string, unknown>,
+    constraints: readonly UniqueConstraint[],
+  ) => void;
   seedNodeRow: (kind: string, id: string, row: CachedNodeRow) => void;
   seedUniqueRow: (
     kind: string,
@@ -1466,6 +1542,98 @@ export function createNodeBatchValidationSeams(
     }
   }
 
+  /**
+   * An in-slice update whose write matched nothing because another session
+   * wrote the row after the slice read it leaves the caches describing the
+   * row it READ: its node entry, and the claims primed while the row held
+   * `readProps`. Those are now wrong in both directions — a value the row gave
+   * up reads as held, and one it took reads as free, so a later create of the
+   * first is refused for nothing and one of the second passes validation and
+   * collides at flush. This re-reads the row from the real target and moves
+   * the caches from what was read to what it holds now, by the same owner a
+   * landed update uses ({@link registerAppliedNodeUpdate}); a row that is gone
+   * or tombstoned holds no claim. The keys the row was read holding are then
+   * dropped from the cache, so their next probe reads the target: the same
+   * session that moved the row may have given such a key to another node,
+   * whose claim the release by owner does not mask.
+   */
+  async function reconcileRefusedNodeUpdate(
+    kind: string,
+    id: string,
+    readProps: Record<string, unknown>,
+    constraints: readonly UniqueConstraint[],
+  ): Promise<void> {
+    const current = await backend.getNode(graphId, kind, id);
+    nodeCache.set(buildNodeCacheKey(graphId, kind, id), current);
+    registerAppliedNodeUpdate(
+      kind,
+      id,
+      readProps,
+      isLiveNodeRowPresent(current) ? rowPropsToObject(current.props) : {},
+      constraints,
+    );
+    forgetCachedClaimProbes(kind, id, readProps, constraints);
+  }
+
+  /**
+   * An in-slice update refused by a declared constraint wrote nothing (its
+   * claim transition is all-or-nothing), so the row still holds the claims
+   * the caches primed for it. What may be wrong is the caches' answer for a
+   * key the update tried to take: the claim that refused it can belong to
+   * another session, committed after the slice primed the key as free. The
+   * keys of `attemptedProps` are dropped from the cache, so their next probe
+   * reads the target and a later create of one is refused per row instead of
+   * colliding at flush.
+   */
+  function forgetAttemptedNodeClaims(
+    kind: string,
+    id: string,
+    attemptedProps: Record<string, unknown>,
+    constraints: readonly UniqueConstraint[],
+  ): void {
+    forgetCachedClaimProbes(kind, id, attemptedProps, constraints);
+  }
+
+  /**
+   * Drops the cached probe of every key `props` claims, at every kind the
+   * key is probed at, so the next probe of each reads the target.
+   */
+  function forgetCachedClaimProbes(
+    kind: string,
+    id: string,
+    props: Record<string, unknown>,
+    constraints: readonly UniqueConstraint[],
+  ): void {
+    const constraintsByName = new Map(
+      constraints.map((constraint) => [constraint.name, constraint] as const),
+    );
+    for (const entry of nodeClaimEntries(
+      registry,
+      kind,
+      id,
+      props,
+      constraints,
+      "update",
+    )) {
+      const constraint = constraintsByName.get(entry.constraintName);
+      if (constraint === undefined) continue;
+      for (const kindToCheck of uniquenessProbeKinds(
+        kind,
+        constraint.scope,
+        registry,
+      )) {
+        uniqueCache.delete(
+          buildUniqueCacheKey(
+            graphId,
+            kindToCheck,
+            entry.constraintName,
+            entry.key,
+          ),
+        );
+      }
+    }
+  }
+
   // Seed functions let batch preparation prime the caches from one
   // getNodes / checkUniqueBatch round trip instead of a per-row probe.
   // Seeding an absent result (`undefined`) is meaningful — it marks the
@@ -1500,6 +1668,8 @@ export function createNodeBatchValidationSeams(
     registerPendingNode,
     registerPendingUniqueEntries,
     registerAppliedNodeUpdate,
+    reconcileRefusedNodeUpdate,
+    forgetAttemptedNodeClaims,
     seedNodeRow,
     seedUniqueRow,
   };
@@ -1976,8 +2146,12 @@ async function prepareNodeUpdate<G extends GraphDef>(
 
   assertValidityEndMutation(input, { entityType: "node", kind, id });
 
+  // The planning read: locked for the update until its write transaction
+  // ends (`lockNodeRow`). A caller that hands `resolvedExisting` read
+  // it through the same owner, inside the same transaction.
   const existing =
-    resolvedExisting ?? (await target.getNode(ctx.graphId, kind, id));
+    resolvedExisting ??
+    (await lockNodeRow(target, ctx.graphId, kind, id, "update"));
   if (!existing) throw new NodeNotFoundError(kind, id);
 
   const { registration, validatedProps } =
@@ -2100,9 +2274,17 @@ async function prepareNodeUpdate<G extends GraphDef>(
       resurrectionInstant === undefined ? existing.deleted_at : undefined,
   };
 
-  // A resurrecting upsert (clearDeleted) may target a tombstoned row; a plain
-  // update must prove the row live — see NodeUpdateTarget.
-  if (options?.clearDeleted) {
+  // A resurrecting upsert (clearDeleted) whose read found a tombstone takes the
+  // resurrecting leg. One whose read found the row LIVE (a peer resurrected it
+  // between the collection's probe and here) is an in-place update: its claim
+  // transition was planned for a live row, so the write must land only on a
+  // live row. The resurrecting leg's `deleted_at IS NOT NULL` would match a
+  // row the peer soft-deleted again before the UPDATE — a soft delete keeps
+  // the version and props and releases the claims — and bring it back holding
+  // a unique value no claim reserves. The in-place leg's `deleted_at IS NULL`
+  // misses it instead, and the recovery re-reads the tombstone and resurrects
+  // from it.
+  if (options?.clearDeleted === true && resurrectionInstant !== undefined) {
     // Keyed on the SAME condition the verdict was, because only that condition
     // produces a verdict to state. With `resurrectionInstant` defined this is
     // the DECISION, never an absence: omitting the key would let
@@ -2111,26 +2293,13 @@ async function prepareNodeUpdate<G extends GraphDef>(
     // do — the #413 hazard, one layer out. `null` is how `UpdateNodeParams`
     // spells "store no lower bound", which is what this decision resolves to for
     // a resurrection that ends at or before the instant it judged.
-    //
-    // With it UNDEFINED this read found the row live — a peer resurrected it
-    // between the collection's probe and here — so the verdict judged the row's
-    // stored bound and stamped nothing. There is no decision to state, and
-    // stating one anyway would write away a `validFrom` the guard just ACCEPTED
-    // as equal to that stored bound. The statement usually matches no row
-    // (`deleted_at IS NOT NULL`) and the recovery below re-reads, but a peer that
-    // re-tombstones before the UPDATE makes it match, so this leg carries the
-    // stated bound exactly as the in-place leg does.
-    const resurrectionLowerBound =
-      resurrectionInstant === undefined ?
-        validFrom !== undefined && { validFrom }
-        // eslint-disable-next-line unicorn/no-null -- `validFrom: null` means "store NULL"; omitting the key means "decide for me", and this path has already decided. See UpdateNodeParams.validFrom.
-      : { validFrom: resurrectionBound ?? null };
     return {
       work: {
         ...shared,
         existing,
         clearDeleted: true,
-        ...resurrectionLowerBound,
+        // eslint-disable-next-line unicorn/no-null -- `validFrom: null` means "store NULL"; omitting the key means "decide for me", and this path has already decided. See UpdateNodeParams.validFrom.
+        validFrom: resurrectionBound ?? null,
       },
       fences,
       claimTransition,
@@ -2157,9 +2326,10 @@ async function prepareNodeUpdate<G extends GraphDef>(
 
 /**
  * How many probe-and-write rounds a node update gets before it stops trying to
- * converge. One retry: enough to absorb a single concurrent recreate, bounded
- * so a peer that keeps replacing the row cannot livelock this caller (the same
- * shape, and the same reasoning, as `getOrCreateByEndpoints`'s bounded loop).
+ * converge. One retry: enough to absorb a single concurrent write to the row —
+ * an update that moved its version, or a recreate — bounded so a peer that
+ * keeps rewriting the row cannot livelock this caller (the same shape, and the
+ * same reasoning, as `getOrCreateByEndpoints`'s bounded loop).
  */
 const NODE_UPDATE_ATTEMPTS = 2;
 
@@ -2167,17 +2337,21 @@ const NODE_UPDATE_ATTEMPTS = 2;
  * Runs a node update and CONVERGES on the row that is actually there when a
  * predicated UPDATE matches nothing.
  *
- * `performNodeUpdate` is a probe-and-write pair, and both of the predicates its
+ * `performNodeUpdate` is a probe-and-write pair, and every predicate its
  * statement carries beyond `(graph_id, kind, id)` can stop matching between the
  * two under PostgreSQL READ COMMITTED:
  *
+ *  - `version` and `props` on both legs — a peer wrote the row after this
+ *    update read it, or hard-deleted and recreated it with other props, so
+ *    the props it merged and the claims it planned describe a superseded row
+ *    (`nodeRowPrecondition`, `node-row-precondition.ts`);
  *  - `deleted_at IS NOT NULL` on the resurrecting leg — a peer resurrected the
  *    tombstone first;
  *  - `expectedValidFrom` on the in-place leg — a peer hard-deleted and
  *    recreated the row, so the bound this update's window verdict was computed
  *    against is gone.
  *
- * Both are the SAME event from the caller's side: the row moved under a
+ * All are the SAME event from the caller's side: the row moved under a
  * decision already made. Neither may surface as the zero-row
  * `DatabaseOperationError` the backend raises, which is an internal sentinel
  * and names nothing a caller can act on. So this re-reads and re-derives:
@@ -2206,16 +2380,20 @@ async function performNodeUpdateWithResurrectionRecovery<G extends GraphDef>(
   options?: NodeUpdateExecutionOptions,
   resolvedExisting?: BackendNodeRow,
 ): Promise<Node> {
+  // Whether the next attempt may resurrect. A retry that finds the row live
+  // converges as an ordinary update; one that finds it still deleted — a peer
+  // revived, wrote and deleted it again after this call read it, so the write
+  // missed on the version — resurrects it again when this call was allowed to.
+  const attemptState = { resurrects: options?.clearDeleted === true };
   for (let attempt = 1; attempt <= NODE_UPDATE_ATTEMPTS; attempt += 1) {
     try {
-      // Only the FIRST attempt may resurrect: reaching a retry means the row is
-      // live, and an ordinary update is what converges on it.
       return await performNodeUpdate(
         ctx,
         input,
         session,
         target,
         attempt === 1 ? options
+        : attemptState.resurrects ? { ...options, clearDeleted: true }
         : options?.replacementProps === undefined ? undefined
         : { replacementProps: options.replacementProps },
         attempt === 1 ? resolvedExisting : undefined,
@@ -2225,9 +2403,14 @@ async function performNodeUpdateWithResurrectionRecovery<G extends GraphDef>(
         throw nodeUpdateRaceError(input, error);
       }
       const current = await target.getNode(ctx.graphId, input.kind, input.id);
-      if (current === undefined || current.deleted_at !== undefined) {
+      if (current === undefined) {
         throw new NodeNotFoundError(input.kind, input.id);
       }
+      if (current.deleted_at !== undefined && !attemptState.resurrects) {
+        throw new NodeNotFoundError(input.kind, input.id);
+      }
+      attemptState.resurrects =
+        attemptState.resurrects && current.deleted_at !== undefined;
     }
   }
   // Unreachable: the loop either returns or throws on its last attempt.
@@ -2345,7 +2528,7 @@ async function prepareNodeUpdateSet<G extends GraphDef>(
     const stored =
       projection === undefined ?
         (sources.storedRows?.get(ref.id) ??
-        (await target.getNode(ctx.graphId, ref.kind, ref.id)))
+        (await lockNodeRow(target, ctx.graphId, ref.kind, ref.id, "update")))
       : undefined;
     const update = await prepareNodeUpdate(
       ctx,
@@ -2401,11 +2584,11 @@ async function prepareNodeUpdateSet<G extends GraphDef>(
  * Writes a set of node updates, every one of them prepared before the first
  * is written ({@link prepareNodeUpdateSet}), and CONVERGES as
  * {@link performNodeUpdateWithResurrectionRecovery} does for one: when an
- * entry's predicated UPDATE matched nothing and its row is still live, the
+ * entry's predicated UPDATE matched nothing and its row is still there, the
  * entries not yet written are prepared again — all of them, before the next
  * write — against the rows actually there, the moved entry as an ordinary
- * update (only a first attempt may resurrect), and the set carries on from
- * it. Each entry gets the one retry the single-row path gives it.
+ * update when its row is live, or as a resurrection again when it was one and
+ * its row is still deleted, and the set carries on from it. Each entry gets the one retry the single-row path gives it.
  */
 async function writeNodeUpdateSet<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
@@ -2417,19 +2600,22 @@ async function writeNodeUpdateSet<G extends GraphDef>(
   storedRows: ReadonlyMap<string, BackendNodeRow> | undefined,
 ): Promise<readonly Node[]> {
   const nodes: Node[] = [];
-  const retriedEntries = new Set<number>();
+  // Per retried entry, whether its retry still resurrects: only an entry
+  // allowed to, whose row a peer left deleted again after it was read.
+  const retriedEntries = new Map<number, boolean>();
   // `let` earns its place: once a row moved, the rows read before the first
   // write no longer describe the entries still to be written.
   let rows = storedRows;
   while (nodes.length < entries.length) {
     const written = nodes.length;
-    const remaining = entries
-      .slice(written)
-      .map((entry, offset) =>
-        retriedEntries.has(written + offset) ?
-          { ...entry, clearDeleted: false }
-        : entry,
-      );
+    const remaining = entries.slice(written).map((entry, offset) =>
+      retriedEntries.has(written + offset) ?
+        {
+          ...entry,
+          clearDeleted: retriedEntries.get(written + offset) === true,
+        }
+      : entry,
+    );
     const prepared = await prepareNodeUpdateSet(
       ctx,
       remaining,
@@ -2480,10 +2666,17 @@ async function writeNodeUpdateSet<G extends GraphDef>(
       if (retriedEntries.has(movedIndex))
         throw nodeUpdateRaceError(moved, error);
       const current = await target.getNode(ctx.graphId, moved.kind, moved.id);
-      if (current === undefined || current.deleted_at !== undefined) {
+      const resurrects = requireDefined(entries[movedIndex]).clearDeleted;
+      if (
+        current === undefined ||
+        (current.deleted_at !== undefined && !resurrects)
+      ) {
         throw new NodeNotFoundError(moved.kind, moved.id);
       }
-      retriedEntries.add(movedIndex);
+      retriedEntries.set(
+        movedIndex,
+        resurrects && current.deleted_at !== undefined,
+      );
       rows = undefined;
     }
   }
@@ -2501,12 +2694,12 @@ async function writeNodeUpdateSet<G extends GraphDef>(
  * missing node — the node is present, it just is not staying still.
  */
 function nodeUpdateRaceError(
-  input: UpsertUpdateNodeInput,
+  input: Readonly<{ kind: string; id: string }>,
   error: unknown,
 ): unknown {
   if (!isNodeUpdateNoRowError(error)) return error;
   return new DatabaseOperationError(
-    `Node update for ${input.kind} "${input.id}" could not be applied to a stable row after ${NODE_UPDATE_ATTEMPTS} attempts: the row was removed and recreated between each read and its write. A concurrent writer is replacing this node faster than it can be read; serialize the writers, or retry.`,
+    `Node update for ${input.kind} "${input.id}" could not be applied to a stable row after ${NODE_UPDATE_ATTEMPTS} attempts: the row was written by another session, or removed and recreated, between each read and its write. A concurrent writer is rewriting this node faster than it can be read; serialize the writers, or retry.`,
     {
       operation: "update",
       entity: "node",
@@ -2549,13 +2742,19 @@ export async function primeBatchValidationCaches(
       row: CachedUniqueRow,
     ) => void;
   }>,
+  /**
+   * `"update"` when an existing row the drafts name is updated from the row
+   * primed here (import's `onConflict: "update"`): the prime is then that
+   * update's planning read, taken through {@link lockNodeRowsById}.
+   */
+  purpose: "create" | "update" = "create",
 ): Promise<void> {
   const boundGetNodes = bindExtraIfReachable(
     backend,
     ctx.batchPointRead.extras.getNodes,
     BATCH_POINT_READ.id,
   );
-  if (boundGetNodes !== undefined) {
+  if (boundGetNodes !== undefined || purpose === "update") {
     const idsByKind = new Map<string, Set<string>>();
     for (const draft of drafts) {
       // Generated ids follow the same insert-first contract as the singleton
@@ -2570,8 +2769,37 @@ export async function primeBatchValidationCaches(
     }
     for (const [kind, ids] of idsByKind) {
       const orderedIds = [...ids];
-      const rows = await boundGetNodes.getNodes(ctx.graphId, kind, orderedIds);
-      const rowsById = new Map(rows.map((row) => [row.id, row]));
+      const readRows = async (): Promise<
+        ReadonlyMap<string, BackendNodeRow>
+      > => {
+        if (boundGetNodes === undefined) {
+          return getNodeRowsByIds(
+            backend,
+            ctx.batchPointRead,
+            ctx.graphId,
+            kind,
+            orderedIds,
+          );
+        }
+        const rows = await boundGetNodes.getNodes(
+          ctx.graphId,
+          kind,
+          orderedIds,
+        );
+        return new Map(rows.map((row) => [row.id, row]));
+      };
+      const rowsById =
+        purpose === "update" ?
+          await lockNodeRowsById(
+            backend,
+            ctx.graphId,
+            kind,
+            orderedIds,
+            "update",
+            readRows,
+            ctx.batchPointRead,
+          )
+        : await readRows();
       for (const id of orderedIds) {
         seams.seedNodeRow(kind, id, rowsById.get(id));
       }
@@ -2811,6 +3039,60 @@ export function prepareNodeReplacement<G extends GraphDef>(
 }
 
 /**
+ * The frame the portable `bulkReplaceById` runs in: its partition read, which
+ * locks every member row it finds for the update planned from it
+ * (`lockNodeRowsById` with `"update"`), runs as this frame's row work, after
+ * the frame has taken the fences.
+ *
+ * ## The one lock order
+ *
+ * Schema-version fence, then the per-graph write fence, then the identity
+ * lock, then node row locks — the order every managed write takes
+ * (`write-transaction.ts`, "Lock order"). An ordinary update takes the graph
+ * fence in its frame before its planning read locks its row; a replacement
+ * that locked its rows first and reached the graph fence only when its create
+ * or update batch opened its frame held a row while waiting for the fence
+ * that update held, and the update waited for the row: a deadlock. Here the
+ * fences come first, and the batches the row work runs join this frame's
+ * session and work under the graph fence token it acquired.
+ *
+ * The plan folds every fence a member's write can owe — a create, an update,
+ * and the restore a tombstone's resurrection owes — so the frame takes the
+ * graph fence exactly when one of the batches it runs would; identity
+ * participates whenever the graph has identity, since every member states its
+ * id.
+ */
+export function runNodeReplacementPartitionFrame<G extends GraphDef, T>(
+  ctx: NodeOperationContext<G>,
+  kind: string,
+  entry: OperationEntry,
+  rowWork: (frame: OperationEntry) => Promise<T>,
+): Promise<T> {
+  return runWritePlan(
+    nodeWritePlanContext(ctx),
+    nodeBatchWritePlan(
+      [
+        nodeRestoreNeedsConstraintFence(ctx.registry, kind),
+        nodeFencesConstraintProbe(ctx, kind, "create"),
+        nodeFencesConstraintProbe(ctx, kind, "update"),
+      ],
+      nodeRequiresIdentityLock(ctx),
+    ),
+    entry,
+    (_session, _target, _overlaidSession, _lock, _mode, frame) =>
+      rowWork(frame),
+    // The frame itself writes nothing: each batch its row work runs is a
+    // frame of its own and reports its own write, so this one must not
+    // advance the revision clock a second time.
+    { didWrite: frameWritesNothing },
+  );
+}
+
+function frameWritesNothing(): boolean {
+  return false;
+}
+
+/**
  * Attempts one read-free, schema-fenced replacement program.
  *
  * `unsupported` proves that no SQL ran; the collection then enters the full
@@ -2823,6 +3105,14 @@ export async function executeNodeReplacementBatch<G extends GraphDef>(
   entry: OperationEntry,
 ): Promise<ResolvedMutationSetAttempt<readonly Node[]>> {
   const backend = operationEntryBackend(entry);
+  // Every write this entry point makes is a node update planned from a read
+  // row: refused before any statement on a backend that cannot bind it to
+  // that row (`assertNodeUpdatePreconditionSupported`). The program reads
+  // nothing before it writes and decides its claims inside its one atomic
+  // submission, so a claimed kind needs no held read here; the portable
+  // fallback, which does read first, is refused for one by the collection
+  // (`assertUpdateSupported`) before its partition read.
+  assertNodeUpdatePreconditionSupported(backend);
   if (items.length === 0) return appliedResolvedMutationSet([]);
   const program = resolveAtomicNodeReplacementBatchProgram({
     backend,
@@ -3321,6 +3611,88 @@ function partitionCreates(
   return { inserts, resurrections };
 }
 
+/**
+ * What a portable create batch's frame holds before its first claim
+ * ({@link holdCreateBatchRows}): the stored row of every paired update, and
+ * of every create landing on a tombstone, as the held read returned it.
+ */
+type HeldCreateBatchRows = Readonly<{
+  pairedUpdates: readonly NodeUpsertUpdateBatchEntry[];
+}>;
+
+/**
+ * THE owner of a portable create batch's row-before-claim order. Every stored
+ * row the frame will write without having minted it — each tombstone a create
+ * lands on, and each row a paired update (`NodeCreateBatchOptions`) is planned
+ * from when its caller read it unheld — is read here through the held read
+ * (`lockNodeRowsById` with `"update"`): kind by kind in code-point order, ids
+ * in code-point order within a kind, after the frame's fences and before the
+ * batch issues any claim. A writer that holds one of these rows while it
+ * waits on a key this batch would claim therefore finds the batch waiting on
+ * the row, not holding the key.
+ *
+ * Every decision that depends on those rows is then taken against them before
+ * the first write. A tombstone another session revived since preparation read
+ * it is refused as a create of an existing node, and one hard deleted since is
+ * refused as the resurrection's own disappeared-tombstone error. A paired
+ * update is returned planned from its held row (an entry whose row is gone
+ * carries none, and its preparation reports it missing), so the create
+ * batch's preflight of the paired updates judges the rows they will write.
+ *
+ * Where writers serialize the read takes no lock and the rows the caller read
+ * stand: the write transaction has held the writer slot since that read.
+ */
+async function holdCreateBatchRows<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  frame: OperationEntry,
+  resurrections: readonly NodeCreatePrepared[],
+  pairedUpdates: readonly NodeUpsertUpdateBatchEntry[],
+  pairedUpdatesHeld: boolean,
+): Promise<HeldCreateBatchRows> {
+  const unheld = groupNodeRowsByKind([
+    ...resurrections.map((prepared) => requireDefined(prepared.tombstone)),
+    ...(pairedUpdatesHeld ?
+      []
+    : pairedUpdates.flatMap((update) =>
+        update.existing === undefined ? [] : [update.existing],
+      )),
+  ]);
+  if (unheld.size === 0) return { pairedUpdates };
+
+  const heldByKind = await holdNodeRowsByKind(
+    frame,
+    ctx.graphId,
+    unheld,
+    ctx.batchPointRead,
+  );
+  const held = {
+    get: (ref: Readonly<{ kind: string; id: string }>) =>
+      heldByKind.get(ref.kind)?.get(ref.id),
+  };
+
+  for (const prepared of resurrections) {
+    const row = held.get(prepared);
+    if (row === undefined) {
+      throw new DatabaseOperationError(
+        `Node tombstone disappeared before resurrection: ${prepared.kind} ${prepared.id}`,
+        { operation: "update", entity: "node" },
+      );
+    }
+    if (row.deleted_at === undefined) {
+      throw createAlreadyExistsError("node", prepared.kind, prepared.id);
+    }
+  }
+  if (pairedUpdatesHeld) return { pairedUpdates };
+  return {
+    pairedUpdates: pairedUpdates.map((update) => {
+      if (update.existing === undefined) return update;
+      const { existing: _unheld, ...planned } = update;
+      const row = held.get(update.input);
+      return row === undefined ? planned : { ...planned, existing: row };
+    }),
+  };
+}
+
 function isNodeUpdateNoRowError(
   error: unknown,
 ): error is DatabaseOperationError {
@@ -3332,13 +3704,46 @@ function isNodeUpdateNoRowError(
   );
 }
 
+/**
+ * A create landing on a tombstone: the tombstone is rewritten with the
+ * create's props. The write is bound to the tombstone's version and stored
+ * props (`nodeRowPrecondition`), so a peer that wrote the row after it was
+ * read makes it match nothing; the create then converges as an update does — a row a peer
+ * brought back is the create's duplicate, and a tombstone still there is
+ * resurrected again, from the row as it is now, within the same bounded
+ * attempts.
+ */
 async function resurrectPreparedNode<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   session: NodeWriteSession,
   target: WriteTarget,
   prepared: NodeCreatePrepared,
 ): Promise<BackendNodeRow> {
-  const current = await target.getNode(ctx.graphId, prepared.kind, prepared.id);
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await resurrectPreparedNodeOnce(ctx, session, target, prepared);
+    } catch (error) {
+      if (!isNodeUpdateNoRowError(error) || attempt >= NODE_UPDATE_ATTEMPTS) {
+        throw nodeUpdateRaceError(prepared, error);
+      }
+    }
+  }
+}
+
+async function resurrectPreparedNodeOnce<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  session: NodeWriteSession,
+  target: WriteTarget,
+  prepared: NodeCreatePrepared,
+): Promise<BackendNodeRow> {
+  // The resurrection's planning read, locked as every node update's is.
+  const current = await lockNodeRow(
+    target,
+    ctx.graphId,
+    prepared.kind,
+    prepared.id,
+    "update",
+  );
   if (current === undefined) {
     throw new DatabaseOperationError(
       `Node tombstone disappeared before resurrection: ${prepared.kind} ${prepared.id}`,
@@ -4977,6 +5382,13 @@ async function assertGetOrCreateBatchApplicable<G extends GraphDef>(
       _transactionMode,
       frame,
     ) => {
+      // Hold every existing row before the first revising leg can claim a key.
+      await holdNodeRowsByKind(
+        frame,
+        ctx.graphId,
+        groupNodeRowsByKind(revisions.map(({ existing }) => existing)),
+        ctx.batchPointRead,
+      );
       await assertRestoredRequiredPartsAttached(
         { graphId: ctx.graphId, registry: ctx.registry, lock },
         target,
@@ -5520,6 +5932,28 @@ async function runCompositionAttachmentWritePlan<G extends GraphDef>(
   );
 }
 
+/** Refuses additional frame writes when no rollback boundary was acquired. */
+function assertCreateBoundary<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  creates: readonly NodeCreatePrepared[],
+  pairedUpdate: boolean,
+): void {
+  const first = creates[0];
+  if (first === undefined) return;
+  if (
+    ctx.revisionTrackingEnabled ||
+    pairedUpdate ||
+    (creates.length > 1 && creates.some((item) => item.tombstone !== undefined))
+  )
+    throw new UnsupportedBackendCapabilityError(
+      "node.create",
+      "interactive transactions",
+      { kind: first.kind, graphId: ctx.graphId },
+    );
+  if (first.tombstone !== undefined)
+    assertAtomicNodeMutation(ctx, "reopen", first.kind, false);
+}
+
 async function executeNodeCreateInternal<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   input: CreateNodeInput,
@@ -5708,6 +6142,8 @@ async function executeNodeCreateInternal<G extends GraphDef>(
     };
 
     const existing = prepared.tombstone;
+    if (transactionMode === "none")
+      assertCreateBoundary(ctx, [prepared], false);
     if (existing !== undefined) {
       const resurrected = await resurrectPreparedNode(
         ctx,
@@ -5831,8 +6267,11 @@ async function executeNodeCreateInternal<G extends GraphDef>(
       // schema commit) — it is simply a write shape that cannot fuse, the
       // same plain limitation an ineligible write kind or a derived backend
       // reaches through this same call.
-      if (fuseSchemaFenceInFirstWrite && transactionMode === "none") {
-        await lockSchemaVersionForStoreWrite(ctx, frame);
+      if (transactionMode === "none") {
+        if (fuseSchemaFenceInFirstWrite) {
+          await lockSchemaVersionForStoreWrite(ctx, frame);
+        }
+        assertAtomicNodeMutation(ctx, "reopen", prepared.kind, false);
       }
       const resurrected = await resurrectPreparedNode(
         ctx,
@@ -5887,7 +6326,7 @@ async function executeNodeCreateInternal<G extends GraphDef>(
       plan,
       autocommitBackend,
       rowWork,
-      { didWrite: writeResultAlwaysChanges },
+      { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
     );
   }
   return runHookedWritePlan(
@@ -5898,6 +6337,7 @@ async function executeNodeCreateInternal<G extends GraphDef>(
     rowWork,
     {
       schemaFenceInFirstWrite,
+      trackEffectDispatch: true,
       didWrite: writeResultAlwaysChanges,
     },
   );
@@ -6016,16 +6456,26 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
       nodeBatchCreateRequiresIdentityLock(ctx, inputs),
     ),
     entry,
-    async (
-      session,
-      target,
-      _overlaidSession,
-      lock,
-      _transactionMode,
-      frame,
-    ) => {
+    async (session, target, _overlaidSession, lock, transactionMode, frame) => {
       const preparedCreates = await prepareBatchCreates(ctx, inputs, target);
       const partition = partitionCreates(preparedCreates);
+      if (transactionMode === "none") {
+        assertCreateBoundary(ctx, preparedCreates, false);
+      }
+      // A resurrection is a node update planned from the tombstone it read:
+      // refused here, before the insert unit writes, on a target that cannot
+      // bind it to that row (`assertNodeUpdatePreconditionSupported`).
+      if (partition.resurrections.length > 0) {
+        assertNodeUpdatePreconditionSupported(
+          operationEntryBackend(frame),
+          nodeKindsClaimReads(
+            ctx,
+            partition.resurrections.map((prepared) => prepared.kind),
+          ),
+        );
+      }
+      // The tombstones it lands on, held before the insert unit's claims.
+      await holdCreateBatchRows(ctx, frame, partition.resurrections, [], true);
       const foldInserts = await prepareNodeCreatesFold(
         ctx,
         frame,
@@ -6065,6 +6515,10 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
       await withAlreadyExistsTranslation("node", () =>
         session.createNodesNoReturn(
           partition.inserts.map((prepared) => nodeCreateWork(prepared)),
+          ctx.identity !== undefined ||
+            ctx.revisionTrackingEnabled ||
+            partition.resurrections.length > 0 ||
+            preparedCompositionEdges.length > 0,
         ),
       );
       for (const prepared of partition.resurrections) {
@@ -6078,7 +6532,7 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
         preparedCompositionEdges,
       );
     },
-    { didWrite: writeResultAlwaysChanges },
+    { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
   );
 }
 
@@ -6186,14 +6640,7 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
       nodeRequiresIdentityLock(ctx),
     ),
     entry,
-    async (
-      session,
-      target,
-      _overlaidSession,
-      lock,
-      _transactionMode,
-      frame,
-    ) => {
+    async (session, target, _overlaidSession, lock, transactionMode, frame) => {
       const preparedCreates = await prepareBatchCreates(
         ctx,
         inputs,
@@ -6201,6 +6648,22 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
         options,
       );
       const partition = partitionCreates(preparedCreates);
+      if (transactionMode === "none") {
+        assertCreateBoundary(ctx, preparedCreates, pairedUpdates.length > 0);
+      }
+      // A resurrection, or an update paired with this create batch, is a node
+      // update planned from a read row: refused here, before the insert unit
+      // writes, on a target that cannot bind it to that row
+      // (`assertNodeUpdatePreconditionSupported`).
+      if (partition.resurrections.length > 0 || pairedUpdates.length > 0) {
+        assertNodeUpdatePreconditionSupported(
+          operationEntryBackend(frame),
+          nodeKindsClaimReads(ctx, [
+            ...partition.resurrections.map((prepared) => prepared.kind),
+            ...pairedUpdates.map((update) => update.input.kind),
+          ]),
+        );
+      }
       const foldInserts = await prepareNodeCreatesFold(
         ctx,
         frame,
@@ -6213,17 +6676,33 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
         target,
         partition.resurrections,
       );
-      if (pairedUpdates.length > 0) {
-        await prepareNodeUpdateSet(ctx, pairedUpdates, frame, target, lock, {
-          storedRows: new Map(
-            pairedUpdates.flatMap((entry) =>
-              entry.existing === undefined ?
-                []
-              : [[entry.input.id, entry.existing]],
+      // The tombstones and paired-update rows this frame writes, held
+      // before any claim and planned from as held.
+      const held = await holdCreateBatchRows(
+        ctx,
+        frame,
+        partition.resurrections,
+        pairedUpdates,
+        options?.pairedUpdatesHeld === true,
+      );
+      if (held.pairedUpdates.length > 0) {
+        await prepareNodeUpdateSet(
+          ctx,
+          held.pairedUpdates,
+          frame,
+          target,
+          lock,
+          {
+            storedRows: new Map(
+              held.pairedUpdates.flatMap((entry) =>
+                entry.existing === undefined ?
+                  []
+                : [[entry.input.id, entry.existing]],
+              ),
             ),
-          ),
-          pendingCreates: preparedCreates,
-        });
+            pendingCreates: preparedCreates,
+          },
+        );
       }
 
       // See `prepareBatchCompositionCreateEdges`'s docblock.
@@ -6241,6 +6720,11 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
       const inserted = await withAlreadyExistsTranslation("node", () =>
         session.createNodes(
           partition.inserts.map((prepared) => nodeCreateWork(prepared)),
+          ctx.identity !== undefined ||
+            ctx.revisionTrackingEnabled ||
+            partition.resurrections.length > 0 ||
+            preparedCompositionEdges.length > 0 ||
+            pairedUpdates.length > 0,
         ),
       );
       const resurrected: BackendNodeRow[] = [];
@@ -6271,7 +6755,7 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
 
       return rows.map((row) => rowToNode(row));
     },
-    { didWrite: writeResultAlwaysChanges },
+    { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
   );
 }
 
@@ -6409,10 +6893,17 @@ export async function executeNodeUpdate<G extends GraphDef>(
   options?: Readonly<{ clearDeleted?: boolean }>,
 ): Promise<Node> {
   const backend = operationEntryBackend(entry);
-  // The capability refusal is taken on the backend the CALLER handed in, before
-  // the frame opens: a stated `clearValidTo` a backend does not promise to apply
-  // must be refused, never accepted and dropped, and no transaction is needed to
-  // read a capability. Same placement as `executeNodeUpsertUpdate`'s.
+  // The capability refusals are taken on the backend the CALLER handed in,
+  // before the frame opens: a stated `clearValidTo` a backend does not promise
+  // to apply must be refused, never accepted and dropped, and no transaction is
+  // needed to read a capability. Same placement as `executeNodeUpsertUpdate`'s.
+  // A kind with uniqueness claims is refused here too, on the transaction
+  // target itself when the caller runs inside `store.transaction()`, unless it
+  // holds the read (`assertNodeUpdatePreconditionSupported`).
+  assertNodeUpdatePreconditionSupported(
+    backend,
+    nodeKindsClaimReads(ctx, [input.kind]),
+  );
   if (input.clearValidTo === true) {
     assertClearValidToSupported(backend, "node");
   }
@@ -6495,7 +6986,7 @@ export async function executeNodeUpdate<G extends GraphDef>(
       await foldRestored?.("restore");
       return node;
     },
-    { didWrite: writeResultAlwaysChanges },
+    { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
   );
 }
 
@@ -6720,6 +7211,8 @@ export async function executeNodeSetUpdate<G extends GraphDef>(
       { code: "SET_UPDATE_TRANSACTIONS_REQUIRED", kind },
     );
   }
+  const unitRefusal = resolveWriteUnitRefusal(ctx, backend);
+  if (unitRefusal !== undefined) refuseNodeSetUpdateUnit(kind, unitRefusal);
   if (operation === "updateWhere" && backend.updateNodeSet === undefined) {
     throw new ConfigurationError(
       "This backend does not support set-based node updates",
@@ -6813,87 +7306,46 @@ export async function executeNodeSetUpdate<G extends GraphDef>(
       { code: "SET_UPDATE_UNIQUENESS_UNSUPPORTED", kind },
     );
   }
-  if (getSearchableFields(schema).length > 0) {
-    // A fulltext-off backend (`resolveBackendFulltext` returns `false`) gets
-    // the same typed capability refusal every other fulltext entry point
-    // raises, rather than the member-presence assertions below — those are
-    // for a backend that DOES have fulltext but lacks one of the four
-    // members the write plan calls, mirroring the batched-uniqueness and
-    // batched-vector checks around it.
-    if (resolveBackendFulltext(backend) === false) {
-      refuseFulltextUnavailable(backend, kind);
-    }
-    // Fulltext is available, so a missing batch member here is not an
-    // availability decision but a backend contract violation — the same
-    // invariant `syncFulltextBatchForKind` asserts on its own members.
-    assertFulltextMember(backend.upsertFulltext, "upsertFulltext", backend);
-    assertFulltextMember(backend.deleteFulltext, "deleteFulltext", backend);
-    assertFulltextMember(
-      backend.upsertFulltextBatch,
-      "upsertFulltextBatch",
-      backend,
-    );
-    assertFulltextMember(
-      backend.deleteFulltextBatch,
-      "deleteFulltextBatch",
-      backend,
-    );
-  }
-  if (
-    getEmbeddingFields(schema).length > 0 &&
-    (backend.upsertEmbedding === undefined ||
-      backend.deleteEmbedding === undefined ||
-      backend.upsertEmbeddingBatch === undefined ||
-      backend.deleteEmbeddingBatch === undefined)
-  ) {
-    throw new ConfigurationError(
-      "updateWhere() requires batched vector sidecar operations for embedded nodes",
-      { code: "SET_UPDATE_VECTOR_UNSUPPORTED", kind },
-    );
-  }
+  assertNodeSetUpdateSidecars(kind, schema, backend);
 
+  const work: NodeSetUpdateWork = {
+    kind,
+    schema,
+    uniqueConstraints,
+    patch,
+    unsetProperties,
+    candidateIds,
+    candidateIdColumn,
+    ...(operation === "compareAndSet" ?
+      { operation, expected }
+    : { operation }),
+  };
   const hookContext = ctx.createBulkOperationContext(operation, kind);
-  return ctx.withBulkOperationHooks(hookContext, () =>
-    runWritePlan(
-      nodeWritePlanContext(ctx),
-      // The set update re-checks every changed unique key across the
-      // constraint's scope before rebuilding the sidecars, so a shared-scope
-      // constraint makes it a constrained write like any other update.
-      // Identity does not participate: a set update rewrites props, and no
-      // patch can change a node's kind.
-      nodeWritePlan(nodeFencesConstraintProbe(ctx, kind, "update"), false),
-      entry,
-      (session) =>
-        session.reviseNodeSet(
-          operation === "compareAndSet" ?
-            {
-              operation: "compareAndSet",
-              kind,
-              schema,
-              uniqueConstraints,
-              patch,
-              unsetProperties,
-              candidateIds,
-              candidateIdColumn,
-              expected,
+  let execute: ReturnType<typeof refuseNodeSetUpdateTarget> | undefined;
+  return runOperationUnit(entry, () =>
+    ctx.withBulkOperationHooks(hookContext, () =>
+      runWritePlan(
+        nodeWritePlanContext(ctx),
+        nodeWritePlan(nodeFencesConstraintProbe(ctx, kind, "update"), false),
+        entry,
+        (session) =>
+          session.reviseNodeSet(
+            work,
+            { validityLowerBound: {} },
+            requireDefined(execute, "set update target was not checked"),
+          ),
+        {
+          preflight: (target, mode) => {
+            const refusal = resolveWriteUnitRefusal(ctx, target);
+            if (mode === "existing" && refusal !== undefined) {
+              refuseNodeSetUpdateUnit(kind, refusal);
             }
-          : {
-              operation: "updateWhere",
-              kind,
-              schema,
-              uniqueConstraints,
-              patch,
-              unsetProperties,
-              candidateIds,
-              candidateIdColumn,
-            },
-          // This path states no window — it patches properties — so the write
-          // asserts no stored lower bound. The set UPDATE has no field to
-          // carry one, so a future windowed set update is refused here rather
-          // than run unfenced.
-          { validityLowerBound: {} },
-        ),
-      { didWrite: (result) => result.affectedCount > 0 },
+            execute = refuseNodeSetUpdateTarget(ctx, work, target);
+          },
+          advanceRevisionInsideUnit: true,
+          didWrite: (result) => result.affectedCount > 0,
+        },
+      ),
     ),
   );
 }
@@ -6923,6 +7375,10 @@ export async function executeNodeUpsertUpdate<G extends GraphDef>(
   }>,
 ): Promise<Node> {
   const backend = operationEntryBackend(entry);
+  assertNodeUpdatePreconditionSupported(
+    backend,
+    nodeKindsClaimReads(ctx, [input.kind]),
+  );
   if (input.clearValidTo === true) {
     assertClearValidToSupported(backend, "node");
   }
@@ -7106,7 +7562,11 @@ export async function executeNodeResolvedMutationSet<G extends GraphDef>(
       kind: entry.input.kind,
       id: entry.input.id,
       props: validatedProps,
-      expectedVersion: existing.version,
+      ...nodeRowPrecondition(
+        backend,
+        existing,
+        nodeKindsClaimReads(ctx, [existing.kind]),
+      ),
       projections: resolveAtomicNodeProjections(
         getNodeRegistration(ctx.graph, entry.input.kind).type.schema,
         validatedProps,
@@ -7156,6 +7616,17 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
   entry: OperationEntry,
 ): Promise<readonly Node[]> {
   const backend = operationEntryBackend(entry);
+  // Every write this entry point makes is a node update planned from a read
+  // row: refused before any statement on a backend that cannot bind it to
+  // that row, or cannot hold the read a claimed kind's plan is decided from
+  // (`assertNodeUpdatePreconditionSupported`).
+  assertNodeUpdatePreconditionSupported(
+    backend,
+    nodeKindsClaimReads(
+      ctx,
+      entries.map((entry) => entry.input.kind),
+    ),
+  );
   if (entries.length === 0) return [];
   for (const entry of entries) {
     if (entry.input.clearValidTo === true) {
@@ -7195,17 +7666,28 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
       // A restoring entry never takes the resolved batch statement below; the
       // row-by-row writer judges it, with every other entry, before its
       // first write (`prepareNodeUpdateSet`).
+      // The set's planning read, every row locked in id order until the
+      // write transaction ends (`lockNodeRowsById`).
       const resolvedRows =
         (
           target.capabilities.execution.interactiveTransactions &&
           distinctIds.size === entries.length
         ) ?
-          await getNodeRowsByIds(
+          await lockNodeRowsById(
             target,
-            ctx.batchPointRead,
             ctx.graphId,
             first.input.kind,
             [...distinctIds],
+            "update",
+            () =>
+              getNodeRowsByIds(
+                target,
+                ctx.batchPointRead,
+                ctx.graphId,
+                first.input.kind,
+                [...distinctIds],
+              ),
+            ctx.batchPointRead,
           )
         : undefined;
       const canBatchResolvedUpdates =
@@ -7237,7 +7719,11 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
             kind: entry.input.kind,
             id: entry.input.id,
             props,
-            expectedVersion: existing.version,
+            ...nodeRowPrecondition(
+              operationEntryBackend(frame),
+              existing,
+              nodeKindsClaimReads(ctx, [existing.kind]),
+            ),
           };
         });
         const registration = getNodeRegistration(ctx.graph, first.input.kind);
@@ -7347,7 +7833,11 @@ async function executeAtomicNodeResolvedUpdates<G extends GraphDef>(
         kind: entry.input.kind,
         id: entry.input.id,
         props: validatedProps,
-        expectedVersion: row.version,
+        ...nodeRowPrecondition(
+          backend,
+          row,
+          nodeKindsClaimReads(ctx, [row.kind]),
+        ),
         projections: resolveAtomicNodeProjections(
           getNodeRegistration(ctx.graph, entry.input.kind).type.schema,
           validatedProps,
@@ -7456,6 +7946,29 @@ function nodeDeleteOperationFacts(
   return { cascadedParts: outcome.cascadedParts };
 }
 
+/** A transactionless mutation may submit only the single primary write. */
+function assertAtomicNodeMutation<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  operation: "delete" | "reopen",
+  kind: string,
+  hasOtherRows: boolean,
+): void {
+  const registration = getNodeRegistration(ctx.graph, kind);
+  if (
+    !hasOtherRows &&
+    (registration.unique?.length ?? 0) === 0 &&
+    nodeProjectionFamilies(registration).length === 0 &&
+    ctx.identity === undefined &&
+    !ctx.revisionTrackingEnabled
+  )
+    return;
+  throw new UnsupportedBackendCapabilityError(
+    `node.${operation}`,
+    "interactive transactions",
+    { kind, graphId: ctx.graphId },
+  );
+}
+
 /**
  * Soft-deletes one node, cascading through its composition parts.
  *
@@ -7536,7 +8049,7 @@ export async function executeNodeDelete<G extends GraphDef>(
       target,
       _overlaidSession,
       lock,
-      _transactionMode,
+      transactionMode,
       frame,
     ): Promise<NodeDeleteOutcome> => {
       // This preflight is NOT removable round-trip fat: the soft-delete
@@ -7572,13 +8085,25 @@ export async function executeNodeDelete<G extends GraphDef>(
         lock,
         policy,
         effects,
-        { judgeRoot: expect !== undefined, lockMembers: true },
+        {
+          judgeRoot: expect !== undefined || transactionMode === "none",
+          lockMembers: true,
+        },
       );
       if (expect !== undefined) {
         assertNodeDeletePlanExpected(
           { kind, id },
           expect,
           nodeDeletePlanOf(cascadePlan, effects),
+        );
+      }
+      if (transactionMode === "none") {
+        assertAtomicNodeMutation(
+          ctx,
+          "delete",
+          kind,
+          effects.removedEdgeIds.size > 0 ||
+            cascadeWritesBeforeRoot(cascadePlan),
         );
       }
       return {
@@ -7597,6 +8122,7 @@ export async function executeNodeDelete<G extends GraphDef>(
       };
     },
     {
+      trackEffectDispatch: true,
       didWrite: nodeDeleteWrote,
       operationFacts: nodeDeleteOperationFacts,
     },
@@ -7715,6 +8241,14 @@ export async function executeNodeRevive<G extends GraphDef>(
   entry: OperationEntry,
 ): Promise<void> {
   const backend = operationEntryBackend(entry);
+  // Every write this entry point makes is a node update planned from a read
+  // row: refused before any statement on a backend that cannot bind it to
+  // that row, or cannot hold the read a claimed kind's plan is decided from
+  // (`assertNodeUpdatePreconditionSupported`).
+  assertNodeUpdatePreconditionSupported(
+    backend,
+    nodeKindsClaimReads(ctx, [kind]),
+  );
   const gate = await backend.getNode(ctx.graphId, kind, id);
   if (gate === undefined || !isTombstonedNodeRow(gate)) return;
 
@@ -7731,17 +8265,42 @@ export async function executeNodeRevive<G extends GraphDef>(
       target,
       _overlaidSession,
       _lock,
-      _transactionMode,
+      transactionMode,
       frame,
     ): Promise<boolean> => {
-      const existing = await target.getNode(ctx.graphId, kind, id);
-      if (existing === undefined || !isTombstonedNodeRow(existing)) {
-        return false;
+      // The revival writes the tombstone's stored props back, bound to the
+      // version and props it read (`nodeRowPrecondition`). A peer that wrote the row in between makes
+      // that write match nothing; the revival then converges on the row that
+      // is there: gone or live means there is nothing left to revive, and a
+      // tombstone still is revived with the props it holds now.
+      for (let attempt = 1; ; attempt += 1) {
+        // The revival's planning read, locked as every node update's is.
+        const existing = await lockNodeRow(
+          target,
+          ctx.graphId,
+          kind,
+          id,
+          "update",
+        );
+        if (existing === undefined || !isTombstonedNodeRow(existing)) {
+          return false;
+        }
+        if (transactionMode === "none")
+          assertAtomicNodeMutation(ctx, "reopen", kind, false);
+        try {
+          await reviveNodeRowInFrame(ctx, session, frame, target, existing);
+          return true;
+        } catch (error) {
+          if (
+            !isNodeUpdateNoRowError(error) ||
+            attempt >= NODE_UPDATE_ATTEMPTS
+          ) {
+            throw nodeUpdateRaceError({ kind, id }, error);
+          }
+        }
       }
-      await reviveNodeRowInFrame(ctx, session, frame, target, existing);
-      return true;
     },
-    { didWrite: (revived) => revived },
+    { trackEffectDispatch: true, didWrite: (revived) => revived },
   );
 }
 
@@ -7851,7 +8410,7 @@ export async function executeNodeDeleteBatch<G extends GraphDef>(
       target,
       _overlaidSession,
       lock,
-      _transactionMode,
+      transactionMode,
       frame,
     ): Promise<NodeDeleteBatchOutcome> => {
       // Reads first, for the WHOLE batch: every item's live pre-image, its
@@ -7894,9 +8453,25 @@ export async function executeNodeDeleteBatch<G extends GraphDef>(
             lock,
             undefined,
             effects,
-            { judgeRoot: ids.length > 1, lockMembers: true },
+            {
+              judgeRoot: ids.length > 1 || transactionMode === "none",
+              lockMembers: true,
+            },
           ),
         });
+      }
+
+      if (transactionMode === "none" && plannedDeletes.length > 0) {
+        assertAtomicNodeMutation(
+          ctx,
+          "delete",
+          kind,
+          plannedDeletes.length > 1 ||
+            effects.removedEdgeIds.size > 0 ||
+            plannedDeletes.some(({ cascadePlan }) =>
+              cascadeWritesBeforeRoot(cascadePlan),
+            ),
+        );
       }
 
       let affectedCount = 0;
@@ -7920,7 +8495,10 @@ export async function executeNodeDeleteBatch<G extends GraphDef>(
 
       return { affectedCount, cascadedParts };
     },
-    { didWrite: (result) => result.affectedCount > 0 },
+    {
+      trackEffectDispatch: true,
+      didWrite: (result) => result.affectedCount > 0,
+    },
   );
   ctx.recordCascadedParts?.(outcome.cascadedParts);
 }
@@ -8021,9 +8599,19 @@ export async function executeNodeHardDelete<G extends GraphDef>(
       target,
       _overlaidSession,
       lock,
-      _transactionMode,
+      transactionMode,
       frame,
     ): Promise<NodeDeleteOutcome> => {
+      // The portable hard-delete member itself removes dependents in
+      // separate statements. It needs a transaction even without a cascade.
+      if (transactionMode === "none") {
+        throw new UnsupportedBackendCapabilityError(
+          "node.hardDelete",
+          "interactive transactions",
+          { kind, graphId: ctx.graphId },
+        );
+      }
+
       // The delete lock, before the delete-behavior check reads connected
       // edges. Its row is not needed (unlike soft delete, whose pipeline
       // consumes the pre-image for uniqueness-key cleanup): every hard
@@ -8067,7 +8655,7 @@ export async function executeNodeHardDelete<G extends GraphDef>(
     // No `didWrite`: a hard delete reports no authoritative mutation verdict
     // (its statements are id-keyed and idempotent), so `onOperationEnd`'s
     // outcome stays `"unknown"` exactly as it always has.
-    { operationFacts: nodeDeleteOperationFacts },
+    { trackEffectDispatch: true, operationFacts: nodeDeleteOperationFacts },
   );
   ctx.recordCascadedParts?.(outcome.cascadedParts);
 }
@@ -8099,7 +8687,7 @@ type PlannedNodeHardDelete =
  * ({@link planCascadingNodeDelete}); every other node is judged by
  * {@link decideNodeDeleteBehavior} over one set-wise connected-edge read. The
  * writes then run in the same order behind the frame's savepoint seam
- * ({@link runFrameWritesAsUnit}): each consecutive run of the second kind as
+ * ({@link runBulkHardDeleteWrites}): each consecutive run of the second kind as
  * set-wise statements (`session.purgeNodes`), each node of the first kind
  * through {@link deleteRootWithCascade}, the single path's own write half.
  *
@@ -8112,9 +8700,7 @@ export async function executeNodeHardDeleteBatch<G extends GraphDef>(
   ids: readonly string[],
   entry: OperationEntry,
 ): Promise<void> {
-  // Inside a caller's transaction the batch's writes take a savepoint unit
-  // where the backend can take one, so it holds that unit from before its
-  // first statement (its gate read); where it cannot, it holds none.
+  // Reserve an eligible savepoint unit before the gate read.
   await runFrameWriteCall(ctx, entry, () =>
     hardDeleteNodeBatch(ctx, kind, ids, entry),
   );
@@ -8154,6 +8740,7 @@ async function hardDeleteNodeBatch<G extends GraphDef>(
       lock,
       transactionMode,
       frame,
+      revisionAdvance,
     ): Promise<NodeDeleteBatchOutcome> => {
       // One delete-lock statement for the whole batch, in id order, before
       // any connected-edge read — as the soft batch takes it.
@@ -8173,24 +8760,32 @@ async function hardDeleteNodeBatch<G extends GraphDef>(
       );
       // Every refusal is behind us. What is left are writes a caller catching
       // a failure among them inside its own transaction must keep none of.
-      const cascadedParts = await runFrameWritesAsUnit(
+      if (planned.length === 0) return { affectedCount: 0, cascadedParts: [] };
+      const cascadedParts = await runBulkHardDeleteWrites(
         ctx,
         frame,
-        target,
         transactionMode,
-        () =>
-          applyPlannedNodeHardDeletes(
+        "node.bulkHardDelete",
+        kind,
+        async () => {
+          const cascaded = await applyPlannedNodeHardDeletes(
             ctx,
             session,
             frame,
             target,
             kind,
             planned,
-          ),
+          );
+          await revisionAdvance?.();
+          return cascaded;
+        },
       );
       return { affectedCount: planned.length, cascadedParts };
     },
-    { didWrite: (result) => result.affectedCount > 0 },
+    {
+      advanceRevisionInsideUnit: true,
+      didWrite: (result) => result.affectedCount > 0,
+    },
   );
   ctx.recordCascadedParts?.(outcome.cascadedParts);
 }
@@ -9200,6 +9795,17 @@ export async function executeNodeBulkGetOrCreateByConstraint<
       target,
       matches,
     );
+    // A revising leg (an update, or a resurrection under any `ifExists`) is a
+    // node update planned from a read row: refused here, once the legs are
+    // partitioned and before any of them writes, on a target that cannot bind
+    // it to that row (`assertNodeUpdatePreconditionSupported`), so a found
+    // leg's attachment written first cannot survive a caught refusal.
+    if (owed.some((match) => match.leg.leg === "revise")) {
+      assertNodeUpdatePreconditionSupported(
+        target,
+        nodeKindsClaimReads(ctx, [kind]),
+      );
+    }
     if (
       getOrCreateBatchDecidesBeforeWriting(owed.length, createInputs.length)
     ) {
@@ -9216,11 +9822,16 @@ export async function executeNodeBulkGetOrCreateByConstraint<
         action: "found",
       };
     }
+    // A refusal that follows a write of this batch (a key or a row another
+    // writer the fence does not exclude took in between) refuses the
+    // caller's commit, so a caught refusal commits none of the batch
+    // (`runRefusingCommitOnFailure`); before the first write nothing needs
+    // taking back.
+    const afterWrites = <T>(write: () => Promise<T>): Promise<T> =>
+      progress.wrote ? runRefusingCommitOnFailure(frame, write) : write();
     for (const match of owed) {
-      results[match.index] = await writeOwedExistingGetOrCreateLeg(
-        ctx,
-        frame,
-        match,
+      results[match.index] = await afterWrites(() =>
+        writeOwedExistingGetOrCreateLeg(ctx, frame, match),
       );
       progress.wrote = true;
     }
@@ -9233,11 +9844,10 @@ export async function executeNodeBulkGetOrCreateByConstraint<
     // keys, their attachments), so none of them is raised here after the
     // matched items wrote.
     if (createInputs.length > 0) {
-      const createdNodes = await executeNodeCreateBatch(
-        ctx,
-        createInputs,
-        frame,
-        { propsPreValidated: true },
+      const createdNodes = await afterWrites(() =>
+        executeNodeCreateBatch(ctx, createInputs, frame, {
+          propsPreValidated: true,
+        }),
       );
       for (const [batchIndex, entry] of toCreate.entries()) {
         results[entry.index] = {

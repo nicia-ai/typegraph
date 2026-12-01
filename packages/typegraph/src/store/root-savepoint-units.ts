@@ -50,7 +50,7 @@ import {
   resolveBoundTransactionHandle,
 } from "../backend/native-transaction-handle";
 import { takeOwnedSavepointCleanup } from "../backend/session-savepoint";
-import { TransactionCallRefusedError } from "../errors";
+import { TransactionCallRefusedError, TransactionDoomedError } from "../errors";
 import {
   settleAll,
   type SettleBranch,
@@ -184,17 +184,20 @@ export function nativeTransactionStartRefusal(
     (state.bindingStatementsInFlight.includes(at) ||
       entriesAt(state.storeCallsInFlight, at) >
         entriesAt(state.schemaWriteAdoptingCalls, at));
-  return (
-      siblingsInFlight(start, {
-        engineCall,
-        engineRead,
-        otherLayer,
-        otherLayerBesideAdoption,
-        storeSiblings,
-      })
-    ) ?
-      new TransactionCallRefusedError("siblings-in-flight")
-    : undefined;
+  if (
+    siblingsInFlight(start, {
+      engineCall,
+      engineRead,
+      otherLayer,
+      otherLayerBesideAdoption,
+      storeSiblings,
+    })
+  )
+    return new TransactionCallRefusedError("siblings-in-flight");
+  const pending = state.engineSavepointRecoveries.at(-1)?.failure;
+  return pending === undefined || admittedCleanup ?
+      undefined
+    : new TransactionDoomedError({ cause: pending.cause });
 }
 
 /** How many entries of `inFlight` are `at`. */

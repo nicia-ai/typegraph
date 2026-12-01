@@ -1,0 +1,111 @@
+/**
+ * A custom operation strategy without the keeping claim release is not offered
+ * the atomic replacement of a kind with claims.
+ *
+ * The atomic node replacement releases a node's claims twice: before its
+ * claims (keeping nothing), and after its row statements, keeping the claims
+ * it took. The second pass is what releases a claim a concurrent update of the
+ * same node committed while the first pass waited (see
+ * `buildAtomicNodeReplacementClaimReleaseWithSchemaFence`). A strategy written
+ * before that pass existed has no builder for it, so its replacement executor
+ * declares no released claim family, and the store's eligibility owner then
+ * sends a kind with claims down the portable replacement path, whose release
+ * follows its row write.
+ *
+ * REVERT CHECK: declaring `claimSupport.families` regardless of the member
+ * fails the first case.
+ */
+import { sql } from "drizzle-orm";
+import { describe, expect, it } from "vitest";
+
+import { type AtomicSqlProgramExecutor } from "../src/backend/capabilities/atomic-sql-program";
+import {
+  createCommonOperationBackend,
+  type OperationBackendBatchConfig,
+} from "../src/backend/drizzle/operation-backend-core";
+import {
+  type CommonOperationStrategy,
+  createSqliteOperationStrategy,
+} from "../src/backend/drizzle/operations/strategy";
+import { createSqliteTables } from "../src/backend/drizzle/schema/sqlite";
+import { requireDefined } from "../src/utils/presence";
+
+const BATCH_CONFIG: OperationBackendBatchConfig = {
+  checkUniqueBatchChunkSize: 10,
+  edgeInsertBatchSize: 10,
+  edgeSchemaFencedInsertBatchSize: 10,
+  findEdgesEndpointChunkSize: 10,
+  getEdgesChunkSize: 10,
+  getNodesChunkSize: 10,
+  nodeInsertBatchSize: 10,
+  nodeSchemaFencedInsertBatchSize: 10,
+  uniqueDeleteChunkSize: 10,
+  uniqueInsertBatchSize: 10,
+};
+
+const NO_PROGRAM: AtomicSqlProgramExecutor = {
+  execute: () => {
+    throw new Error("No program expected");
+  },
+};
+
+function replacementExecutor(strategy: CommonOperationStrategy) {
+  const backend = createCommonOperationBackend({
+    batchConfig: BATCH_CONFIG,
+    commandSession: "root",
+    nodeRowLocks: { kind: "row-lock" },
+    execution: {
+      compile: () => {
+        throw new Error("No SQL expected");
+      },
+      execAll: () => Promise.resolve([]),
+      execGet: () => Promise.resolve(undefined),
+      execRun: () => Promise.resolve(),
+    },
+    atomicSqlProgramExecutor: NO_PROGRAM,
+    schemaFenceLockClause: sql.raw(""),
+    maxBindParameters: 999,
+    operationStrategy: strategy,
+    rowMappers: {
+      toEdgeRow: () => {
+        throw new Error("No edge rows expected");
+      },
+      toNodeRow: () => {
+        throw new Error("No node rows expected");
+      },
+      toSchemaVersionRow: () => {
+        throw new Error("No schema rows expected");
+      },
+      toUniqueRow: () => {
+        throw new Error("No unique rows expected");
+      },
+    },
+  });
+  return requireDefined(backend.executeAtomicNodeReplacementBatch);
+}
+
+describe("the atomic replacement's keeping claim release", () => {
+  const bundled = createSqliteOperationStrategy(
+    createSqliteTables(),
+    undefined,
+  );
+
+  it("a strategy without it declares no released claim family", () => {
+    const {
+      buildAtomicNodeReplacementClaimReleaseKeepingWithSchemaFence: _keeping,
+      ...legacy
+    } = bundled;
+    const legacyStrategy: CommonOperationStrategy = legacy;
+
+    expect(replacementExecutor(legacyStrategy).releasedClaimFamilies).toEqual(
+      [],
+    );
+  });
+
+  it("a strategy with it declares every family its claims support", () => {
+    const executor = replacementExecutor(bundled);
+    const families = requireDefined(executor.claimSupport).families;
+    expect(executor.releasedClaimFamilies).toEqual(families);
+    expect(families.length).toBeGreaterThan(0);
+  });
+});

@@ -737,10 +737,18 @@ for the worked example.
 
 ### A bulk refusal caught inside `store.transaction` can keep earlier rows
 
-A bulk method called on the store runs in its own transaction, so a refused
-batch rolls back entirely. The same method called on `tx` runs on the
-caller's transaction and has no savepoint of its own, so it reaches every
-verdict its items can raise by reading before its first write instead:
+A batch that runs in a Store-owned transaction rolls back if it fails.
+Inside a caller's existing transaction, node and edge `bulkHardDelete`
+use a savepoint and roll back the call's writes before returning a failure.
+They refuse before writing if the executing transaction lacks savepoint
+control. A failure in a single `hardDelete` after a possible write dooms
+the transaction. A TypeGraph-owned transaction then rolls back even if
+its callback caught the error. Roll back a native transaction you own.
+
+A row-only bulk operation that documents partial completion can leave
+earlier successful rows in its caller's transaction. Other bulk methods
+without a savepoint reach their read-based refusals before dispatch where
+the method can determine them. For example,
 `bulkUpsertById` and `bulkReplaceById` judge the update half (merged
 properties, the validity window, unique keys, a restore's disjointness,
 composition and identity verdicts, an edge resurrection's or reopen's
@@ -771,11 +779,26 @@ What can still follow a write of the same batch:
   When such a writer moves a row's stored window, the batch converges as a
   single update does and prepares its remaining items again, after its
   earlier items wrote, so a refusal reached there follows those writes.
+  `bulkUpsertById`, `bulkReplaceById` and `bulkGetOrCreateByConstraint` are
+  the exception: a refusal that follows an earlier write of the same batch
+  (the create half's, or an earlier leg's) reaches the callback as the
+  original error. If the callback catches it, further TypeGraph calls reject
+  with [`TransactionDoomedError`](/errors#transactiondoomederror) and
+  `store.transaction(...)` rolls back and rejects with that error, preserving
+  the original failure as its cause. Before their first write they hold the
+  rows they update (on PostgreSQL), so
+  another writer cannot change one of them in between.
 - **An identity fold that depends on another restored row of the same
   batch.** A restored row's fold is judged against the identity state as
   stored, so a contradiction that only appears once another row of the batch
   has been restored is raised when the batch reaches that row: before the
   row itself is written, after the rows ahead of it.
+
+A node create can leave an earlier complete row-only insert in the transaction
+when the engine confirms that a later insert statement was refused and the
+transaction remains usable. A possible incomplete row or a lost insert reply
+instead refuses commit, so a row cannot persist without its required claim or
+projection.
 
 Let the refusal propagate so the transaction rolls back, or rethrow after
 handling it. See
@@ -807,12 +830,10 @@ a `bulkHardDelete` or adopted merge apply on the same context holds its savepoin
 savepoint and is rolled back with the unit although it reported success. Await every call that takes a
 unit before issuing statements through `tx.sql`.
 
-Nor does the transaction yet wait for a call still in flight when its callback returns. A callback that
-starts a `bulkHardDelete` beside work of its own under `Promise.all`, catches the first rejection and
-returns lets the transaction commit while the delete holds its savepoint: the receipt counts none of the
-delete's rows, and when the delete resumes and fails, its savepoint is already gone, so its rollback
-cannot restore the rows it deleted. Await every call a callback starts before the callback returns,
-including after a sibling rejects (`Promise.allSettled` waits for all of them).
+A Store-owned transaction waits for a running, admitted savepoint operation after its callback returns,
+so the operation can finish or roll back before the transaction settles. Await every call the callback
+starts, including after a sibling rejects, to observe errors and ensure other operations have
+finished too (`Promise.allSettled` waits for all of them).
 
 A Store over a backend built on the application's own transaction (`createPostgresTransactionBackend(tx)`)
 takes a savepoint on that transaction for each write, and refuses a TypeGraph call that would overlap one,

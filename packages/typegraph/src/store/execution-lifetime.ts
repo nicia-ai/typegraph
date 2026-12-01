@@ -88,6 +88,16 @@ export function scopeBackendExecution<
     }
   }
 
+  // Restated: every guarded member forwards its arguments unchanged, so the
+  // node row writes still apply the read-row predicate the source declares
+  // (`nodeUpdatePrecondition`).
+  if (Reflect.has(sourceBackend, "capabilities")) {
+    guardedMembers["capabilities"] = Reflect.get(
+      sourceBackend,
+      "capabilities",
+      sourceBackend,
+    );
+  }
   const backend = deriveBackend(sourceBackend, guardedMembers as T);
   guardTransactionSessionLifetime(session, assertActive);
   guardRecordedSessionLifetime(session, assertActive);

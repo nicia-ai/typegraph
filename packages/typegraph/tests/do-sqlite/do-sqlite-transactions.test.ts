@@ -596,6 +596,132 @@ describe("#140 do-sqlite transactions (Durable Objects, real workerd)", () => {
     });
   });
 
+  it("refuses a set update inside a storage transaction, which cannot hold its savepoint, and runs it whole outside one", async () => {
+    await inObject("set-update-unit", async ({ store }) => {
+      const doc = await store.nodes.Doc.create({ title: "before" });
+      const refusals = await store.transaction(async (tx) => {
+        const outcomes: unknown[] = [];
+        for (const call of [
+          () =>
+            tx.nodes.Doc.updateWhere({
+              patch: { title: "inside" },
+              where: (candidate) => candidate.id.eq(doc.id),
+            }),
+          () =>
+            tx.nodes.Doc.compareAndSet(doc.id, {
+              expected: { title: "before" },
+              patch: { title: "inside" },
+            }),
+        ]) {
+          outcomes.push(
+            await call().then(
+              () => "resolved",
+              (error: unknown) =>
+                error instanceof Error ?
+                  [
+                    error.name,
+                    (error as { details?: Record<string, unknown> }).details?.[
+                      "code"
+                    ],
+                    (error as { details?: Record<string, unknown> }).details?.[
+                      "state"
+                    ],
+                  ]
+                : String(error),
+            ),
+          );
+        }
+        return outcomes;
+      });
+      const afterRefusal = (await store.nodes.Doc.getById(doc.id))?.title;
+      const applied = await store.nodes.Doc.updateWhere({
+        patch: { title: "outside" },
+        where: (candidate) => candidate.id.eq(doc.id),
+      });
+      const stored = await store.nodes.Doc.getById(doc.id);
+
+      expect({
+        refusals,
+        afterRefusal,
+        applied,
+        stored: [stored?.title, stored?.meta.version],
+      }).toEqual({
+        refusals: [0, 1].map(() => [
+          "ConfigurationError",
+          "SET_UPDATE_UNIT_UNAVAILABLE",
+          "transaction-without-savepoints",
+        ]),
+        afterRefusal: "before",
+        applied: { affectedCount: 1 },
+        stored: ["outside", 2],
+      });
+    });
+  });
+
+  it("refuses a set update on a caller-owned storage transaction adopted through withTransaction(), and runs it whole outside one", async () => {
+    await inObject(
+      "set-update-unit-adopted",
+      async ({ db, store }, storage) => {
+        const doc = await store.nodes.Doc.create({ title: "before" });
+        const refusals = await storage.transaction(async () => {
+          const txStore = store.withTransaction(db);
+          const outcomes: unknown[] = [];
+          for (const call of [
+            () =>
+              txStore.nodes.Doc.updateWhere({
+                patch: { title: "inside" },
+                where: (candidate) => candidate.id.eq(doc.id),
+              }),
+            () =>
+              txStore.nodes.Doc.compareAndSet(doc.id, {
+                expected: { title: "before" },
+                patch: { title: "inside" },
+              }),
+          ]) {
+            outcomes.push(
+              await call().then(
+                () => "resolved",
+                (error: unknown) =>
+                  error instanceof Error ?
+                    [
+                      error.name,
+                      (error as { details?: Record<string, unknown> })
+                        .details?.["code"],
+                      (error as { details?: Record<string, unknown> })
+                        .details?.["state"],
+                    ]
+                  : String(error),
+              ),
+            );
+          }
+          return outcomes;
+        });
+        const afterRefusal = await store.nodes.Doc.getById(doc.id);
+        const applied = await store.nodes.Doc.updateWhere({
+          patch: { title: "outside" },
+          where: (candidate) => candidate.id.eq(doc.id),
+        });
+        const stored = await store.nodes.Doc.getById(doc.id);
+
+        expect({
+          refusals,
+          afterRefusal: [afterRefusal?.title, afterRefusal?.meta.version],
+          applied,
+          stored: [stored?.title, stored?.meta.version],
+        }).toEqual({
+          refusals: [0, 1].map(() => [
+            "ConfigurationError",
+            "SET_UPDATE_UNIT_UNAVAILABLE",
+            "transaction-without-savepoints",
+          ]),
+          afterRefusal: ["before", 1],
+          applied: { affectedCount: 1 },
+          stored: ["outside", 2],
+        });
+      },
+    );
+  });
+
   it("B) caller-owned ctx.storage.transaction()+withTransaction(): throw rolls back BOTH; prior committed work survives", async () => {
     await inObject("B-rollback", async ({ db, store }, storage) => {
       const seeded = await store.transaction(async (tx) =>

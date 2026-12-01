@@ -1779,6 +1779,13 @@ ontology checks around it raise these `ConfigurationError` codes:
 | `SET_UPDATE_CANDIDATE_MULTIPLE_KINDS_UNSUPPORTED` | The candidate query of `updateWhere()` selects more than one concrete node kind (`details.candidateKinds`), typically because its source expands through subclasses. Pass `{ expansion: "exact" }` to `from()` or run one `updateWhere()` per kind. |
 | `EMPTY_KIND_SET` | `toKindSet()` was given no kinds. An empty set would compile to a filter nothing matches. |
 
+#### Set update rollback and budget codes
+
+| `details.code` | Raised when |
+| --- | --- |
+| `SET_UPDATE_UNIT_UNAVAILABLE` | An existing transaction cannot protect `updateWhere()` or `compareAndSet()` with a savepoint. `details.state` describes the missing transaction support. Use a transaction that supports savepoints or run the update on a Store that can open its own transaction. |
+| `SET_UPDATE_BIND_BUDGET_EXCEEDED` | The built-in statement would exceed the executing transaction port's budget. `details.bindCount` and `details.bindBudget` give the required and available counts. Reduce the bound values in the selection, patch or expectations. |
+
 #### Composition read and write guard codes
 
 | `details.code` | Raised when |
@@ -2620,12 +2627,12 @@ try {
 
 ### `TransactionConflictError`
 
-Thrown when a transaction was aborted by a serialization failure or deadlock
-on every attempt available to it. `details.operation` names the transaction
-that failed, `details.attempts` the number tried, and `cause` is the last
-attempt's driver error — PostgreSQL's own protocol for both conditions is to
-re-run the whole transaction from the top, which is what this error reports
-as exhausted.
+Thrown when every available transaction attempt encountered a conflict.
+PostgreSQL can report a serialization failure or deadlock. TypeGraph also
+requires a fresh transaction when a batch would have to lock a recreated
+lower ID after it already locked a higher one. `details.operation` names
+the failed operation, `details.attempts` gives the number tried, and
+`cause` preserves the last failure. Retry the whole transaction.
 
 `store.transaction()` and `store.transactionWithReceipt()` raise it with
 `attempts: 1` for a conflict on their single attempt; passing
@@ -3020,7 +3027,7 @@ try {
 | `INTERCHANGE_EXPORT_STREAM_IDLE_TIMEOUT` | `ExportStreamIdleTimeoutError` | user | An export stream's consumer left a delivered chunk unacknowledged past its configured `idleTimeoutMs`; the export settled its snapshot and lease before reporting the timeout |
 | `READ_SET_CHANGED` | `ReadSetChangedError` | system | A scope declared to `tx.assertUnchangedSince()` changed after the anchor. `details.changes` lists each changed scope and its keys |
 | `READ_SET_UNVERIFIABLE` | `ReadSetUnverifiableError` | system | The lineage source could not prove the span since the anchor, so "unchanged" cannot be established |
-| `TRANSACTION_CONFLICT` | `TransactionConflictError` | system | A transaction was aborted by a serialization failure or deadlock on every attempt available to it. `details.attempts` is the number tried; `cause` is the last driver error |
+| `TRANSACTION_CONFLICT` | `TransactionConflictError` | system | Every available transaction attempt encountered a conflict. `details.attempts` gives the number tried and `cause` preserves the last failure |
 | `TRANSACTION_ROLLED_BACK` | `TransactionRolledBackError` | system | A PostgreSQL transaction TypeGraph opened, whose callback never read `tx.sql`, was rolled back although its callback returned, typically after a failed statement the callback caught. Nothing it wrote was saved; `cause` is the first error the database reported, and `details.conflict` says whether any of them was a serialization failure or deadlock |
 | `TRANSACTION_OUTCOME_UNKNOWN` | `TransactionOutcomeUnknownError` | system | A PostgreSQL transaction whose callback read `tx.sql` did not commit: it was ended by a statement TypeGraph did not issue (`details.reason` `"transaction-ended"`), or it was aborted or hit a conflict (`"native-handle-released"`, `cause` is the failure). TypeGraph cannot tell what was saved. Never retried automatically, even on a conflict |
 

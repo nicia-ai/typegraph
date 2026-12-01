@@ -66,6 +66,7 @@ import {
   SchemaFenceTimeoutError,
   StaleVersionError,
   TransactionCallRefusedError,
+  TransactionDoomedError,
 } from "../../errors";
 import {
   adjacencyIndexAdoptionDdl,
@@ -101,6 +102,7 @@ import {
   doomNativeTransaction,
   refuseDoomedCommit,
   resolveNativeTransactionState,
+  resolveNativeTransactionStateOfHandle,
 } from "../../store/native-transaction-state";
 import {
   admitBindingStatement,
@@ -201,6 +203,7 @@ import {
   registerSavepointGuard,
   runSessionSavepoint,
   type SavepointGuard,
+  SavepointRecoveryFailure,
 } from "../session-savepoint";
 import {
   recordTypeGraphOwnedTransaction,
@@ -1225,12 +1228,41 @@ function openPostgresEngineTransaction<T>(
   // has none to apply. A transaction handle is classified by itself; only a
   // connection's classification reads a serialized-resource declaration.
   const handle = postgresNativeHandle(db, undefined);
-  return runRootSavepointUnit(handle, () =>
-    db.transaction((tx) => {
-      recordEngineSavepoint(tx, handle);
-      return body(tx);
-    }),
-  );
+  return runRootSavepointUnit(handle, async () => {
+    const state = resolveNativeTransactionStateOfHandle(handle);
+    const recovery: (typeof state.engineSavepointRecoveries)[number] = {
+      failure: undefined,
+    };
+    const rollbackSignal = new Error("Roll back the failed PostgreSQL savepoint");
+    let escaped: Readonly<{ cause: unknown }> | undefined;
+    try {
+      return await db.transaction(async (tx) => {
+        recordEngineSavepoint(tx, handle);
+        state.engineSavepointRecoveries.push(recovery);
+        try {
+          const result = await body(tx);
+          if (recovery.failure !== undefined) {
+            throw new TransactionDoomedError({ cause: recovery.failure.cause });
+          }
+          return result;
+        } catch (error) {
+          if (recovery.failure === undefined) throw error;
+          escaped = { cause: error };
+          // Drizzle rethrows this signal only after its native rollback succeeds.
+          throw rollbackSignal;
+        }
+      });
+    } catch (error) {
+      if (escaped === undefined) throw error;
+      if (error === rollbackSignal) throw escaped.cause;
+      const failure = new SavepointRecoveryFailure(escaped.cause, error);
+      doomNativeTransaction(state, failure);
+      throw failure;
+    } finally {
+      const index = state.engineSavepointRecoveries.indexOf(recovery);
+      if (index !== -1) state.engineSavepointRecoveries.splice(index, 1);
+    }
+  });
 }
 
 /**
@@ -4756,15 +4788,12 @@ function createTransactionBackend(
   const txOperationBackend = createPostgresOperationBackend({
     observeEdgeInsertAbort(error) {
       const native = resolveNativeTransactionState(backend);
-      // These owners still have the authority to restore this statement's
-      // failure. Their existing cleanup dooms the generation if recovery fails.
-      if (
-        native.calls.unitDepth > 0 ||
-        native.engineSavepointLevels.length > 0
-      ) {
-        return;
-      }
-      doomNativeTransaction(native, error);
+      // The Store savepoint owns its inner rollback. Otherwise quarantine a
+      // failed engine scope until Drizzle proves its rollback completed.
+      if (native.calls.unitDepth > 0) return;
+      const recovery = native.engineSavepointRecoveries.at(-1);
+      if (recovery === undefined) doomNativeTransaction(native, error);
+      else recovery.failure ??= { cause: error };
     },
     db: options.db,
     executionAdapter: txExecutionAdapter,

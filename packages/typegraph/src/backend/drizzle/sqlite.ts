@@ -131,6 +131,7 @@ import {
   runWithSerializedQueue,
   type SerializedExecutionQueue,
 } from "../serialized-execution-queue";
+import { registerSavepointlessSession } from "../session-savepoint";
 import {
   engineSerializedWriterSlotStatement,
   withOwnedSqliteWriterSlot,
@@ -2250,6 +2251,7 @@ export function buildSqliteEngineProfile(
         isFirstParty: txIsFirstParty,
         nativeTransaction,
       });
+      if (transactionMode === "do-sqlite") registerSavepointlessSession(txBackend);
       return gateFulltext(
         txBackend,
         ctx.contributionMaterializer.assertInitialized,
