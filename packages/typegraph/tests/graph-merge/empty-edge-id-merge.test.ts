@@ -18,10 +18,12 @@ import { z } from "zod";
 
 import {
   CardinalityError,
+  CompositionExistenceError,
   createStoreWithSchema,
   defineEdge,
   defineGraph,
   defineNode,
+  partOf,
   ValidationError,
 } from "../../src";
 import { createLocalSqliteBackend } from "../../src/backend/sqlite/local";
@@ -41,6 +43,7 @@ import {
 import { emptyEdgeIdArtifactConflict } from "../../src/graph-merge/plan-structure";
 import { isErr, unwrap } from "../../src/graph-merge/result";
 import { asBranchId, type GraphBranch } from "../../src/graph-merge/types";
+import { exportGraph, importGraph } from "../../src/interchange";
 import { storeBackend } from "../../src/store/runtime-port";
 import { requireDefined } from "../../src/utils/presence";
 
@@ -631,5 +634,200 @@ describe("legacy empty-ID edges in graph-merge", () => {
     });
     expect(neutralDeleteModifyError?.details).not.toHaveProperty("edge");
     expect(neutralDeleteModifyError?.suggestion).not.toMatch(/edges\./);
+  });
+
+  it("recovers a required composition edge via both exportGraph({ includeTemporal: true }) + importGraph (preserving branch base) and transactional hardDelete + create({ partOf })", async () => {
+    const Order = defineNode("Order", {
+      schema: z.object({ number: z.string() }),
+    });
+    const LineItem = defineNode("LineItem", {
+      schema: z.object({ sku: z.string() }),
+    });
+    const inOrder = defineEdge("inOrder", {
+      schema: z.object({ position: z.number() }),
+    });
+    const compositionGraph = defineGraph({
+      id: "empty_edge_id_required_composition",
+      nodes: {
+        Order: { type: Order },
+        LineItem: { type: LineItem },
+      },
+      edges: {
+        inOrder: {
+          type: inOrder,
+          from: [LineItem],
+          to: [Order],
+          cardinality: "one",
+        },
+      },
+      ontology: [
+        partOf(LineItem, Order, { via: inOrder, existence: "required" }),
+      ],
+    });
+
+    const edgeValidFrom = "2024-03-01T00:00:00.000Z";
+    const partValidFrom = "2024-02-01T00:00:00.000Z";
+
+    async function seedRequiredCompositionBranch() {
+      const [target] = await createStoreWithSchema(
+        compositionGraph,
+        openBackend(),
+        { history: true },
+      );
+      const order = await target.nodes.Order.create(
+        { number: "ORD-1" },
+        { id: "order-1" },
+      );
+
+      const forked = unwrap(
+        await branch(target, () => Promise.resolve(openBackend()), {
+          id: asBranchId("branch-composition"),
+        }),
+      );
+      const source: GraphBranch<typeof compositionGraph> = {
+        id: forked.id,
+        base: forked.base,
+        store: forked.store,
+        close: () => forked.close(),
+      };
+
+      // Seed a branch-only required part attached by a legacy empty-ID edge.
+      const branchBackend = storeBackend(source.store);
+      await branchBackend.insertNode({
+        graphId: source.store.graphId,
+        kind: "LineItem",
+        id: "item-1",
+        props: { sku: "SKU-1" },
+        validFrom: partValidFrom,
+      });
+      await branchBackend.insertEdge({
+        graphId: source.store.graphId,
+        id: "",
+        kind: "inOrder",
+        fromKind: "LineItem",
+        fromId: "item-1",
+        toKind: "Order",
+        toId: order.id,
+        props: { position: 1 },
+        validFrom: edgeValidFrom,
+      });
+
+      return { target, source, order };
+    }
+
+    // Recipe A: exportGraph(..., { includeTemporal: true }) -> re-key empty edge ID -> importGraph -> planMerge preserving source.base
+    {
+      const { target, source, order } = await seedRequiredCompositionBranch();
+
+      const initialPlan = await planMerge(target, [source]);
+      expect(isErr(initialPlan)).toBe(true);
+      if (isErr(initialPlan)) {
+        expect(initialPlan.error).toBeInstanceOf(InvalidMergePlanError);
+        expect(initialPlan.error.suggestion).toMatch(/includeTemporal: true/);
+        expect(initialPlan.error.suggestion).toMatch(/partOf:/);
+        expect(initialPlan.error.suggestion).not.toMatch(/attachTo/);
+      }
+
+      // Direct edge delete/hardDelete fails with CompositionExistenceError.
+      const legacyEdges = await source.store.edges.inOrder.find({
+        to: order,
+      });
+      const legacy = requireDefined(legacyEdges.find((edge) => edge.id === ""));
+      await expect(
+        source.store.edges.inOrder.delete(legacy.id),
+      ).rejects.toThrow(CompositionExistenceError);
+      await expect(
+        source.store.edges.inOrder.hardDelete(legacy.id),
+      ).rejects.toThrow(CompositionExistenceError);
+
+      const exported = await exportGraph(source.store, {
+        includeTemporal: true,
+      });
+      const rewritten = {
+        ...exported,
+        edges: exported.edges.map((edge) =>
+          edge.id === "" ? { ...edge, id: "edge:rekeyed-export" } : edge,
+        ),
+      };
+      const [freshStore] = await createStoreWithSchema(
+        compositionGraph,
+        openBackend(),
+        { history: true },
+      );
+      const importResult = await importGraph(freshStore, rewritten, {
+        onConflict: "error",
+        onUnknownProperty: "error",
+      });
+      expect(importResult.errors).toEqual([]);
+
+      const rekeyedBranch: GraphBranch<typeof compositionGraph> = {
+        id: source.id,
+        base: source.base,
+        store: freshStore,
+        close: () => freshStore.close(),
+      };
+
+      const plan = unwrap(await planMerge(target, [rekeyedBranch]));
+      expect(plan.anchors.branches[0]?.baseVersion).toBe(source.base);
+      unwrap(await applyMergePlan(target, plan));
+
+      const landedEdges = await target.edges.inOrder.find({ to: order });
+      expect(landedEdges).toHaveLength(1);
+      expect(landedEdges[0]?.id).toBe("edge:rekeyed-export");
+      expect(landedEdges[0]?.position).toBe(1);
+      expect(landedEdges[0]?.meta.validFrom).toBe(edgeValidFrom);
+      expect(landedEdges[0]?.meta.validTo).toBeUndefined();
+    }
+
+    // Recipe B: transactional hardDelete(part.id) + nodes.LineItem.create(..., { partOf }) in place on source.store
+    {
+      const { target, source, order } = await seedRequiredCompositionBranch();
+
+      await source.store.transaction(async (tx) => {
+        const legacyEdges = await tx.edges.inOrder.find({ to: order });
+        const legacy = requireDefined(
+          legacyEdges.find((edge) => edge.id === ""),
+        );
+        const part = requireDefined(
+          await tx.nodes.LineItem.getById(legacy.fromId),
+        );
+        await tx.nodes.LineItem.hardDelete(part.id);
+        await tx.nodes.LineItem.create(
+          { sku: part.sku },
+          {
+            id: part.id,
+            validFrom: part.meta.validFrom ?? null,
+            ...(part.meta.validTo === undefined ?
+              {}
+            : { validTo: part.meta.validTo }),
+            partOf: {
+              whole: order,
+              via: inOrder,
+              props: { position: legacy.position },
+              validFrom: legacy.meta.validFrom ?? null,
+              ...(legacy.meta.validTo === undefined ?
+                {}
+              : { validTo: legacy.meta.validTo }),
+            },
+          },
+        );
+      });
+
+      const plan = unwrap(await planMerge(target, [source]));
+      expect(plan.anchors.branches[0]?.baseVersion).toBe(source.base);
+      unwrap(await applyMergePlan(target, plan));
+
+      const landedEdges = await target.edges.inOrder.find({ to: order });
+      expect(landedEdges).toHaveLength(1);
+      expect(landedEdges[0]?.id.length).toBeGreaterThan(0);
+      expect(landedEdges[0]?.position).toBe(1);
+      expect(landedEdges[0]?.meta.validFrom).toBe(edgeValidFrom);
+      expect(landedEdges[0]?.meta.validTo).toBeUndefined();
+      const landedPart = await target.nodes.LineItem.getById(
+        requireDefined(landedEdges[0]).fromId,
+      );
+      expect(landedPart?.sku).toBe("SKU-1");
+      expect(landedPart?.meta.validFrom).toBe(partValidFrom);
+    }
   });
 });

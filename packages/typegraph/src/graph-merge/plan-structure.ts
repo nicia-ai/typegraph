@@ -352,8 +352,9 @@ function emptyEdgeIdSuggestion(kind: string): string {
     `For constrained non-composition edges (such as oneActive/unique cardinality or matchIdentity, excluding required composition edges), run inside store.transaction(): ` +
     `remove the legacy row first (delete(edge.id) for oneActive, or hardDelete(edge.id) when unique/one/matchIdentity slots include soft-deleted rows) ` +
     `and then recreate it via edges.${kind}.create() with the captured props, validFrom: edge.meta.validFrom ?? null, and validTo. ` +
-    `For required composition edges (where deleting the attachment directly throws CompositionExistenceError), re-key the branch via exportGraph() (replacing the empty edge ID) and importGraph() into a fresh branch store, ` +
-    `or recreate the attached part node with its attachTo edge carrying the captured props, validFrom: edge.meta.validFrom ?? null, and validTo inside store.transaction(). ` +
+    `For required composition edges (where deleting the attachment directly throws CompositionExistenceError), either ` +
+    `export the branch with exportGraph(branch.store, { includeTemporal: true }), replace the empty edge ID, import into a fresh store with importGraph(), and merge with the original branch base; ` +
+    `or inside store.transaction() hardDelete the attached part node and recreate it via nodes.<Part>.create() with its original id, props, validity bounds, and partOf: { whole, via, props, validFrom: edge.meta.validFrom ?? null, validTo: edge.meta.validTo } (reattaching any other edges on that part). ` +
     `Then plan or run the merge again.`
   );
 }
