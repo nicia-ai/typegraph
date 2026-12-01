@@ -1732,6 +1732,159 @@ describe("Bulk Operations (SQLite)", () => {
         await store.edges.worksAt.getById(updatedPlain.id),
       ).toBeUndefined();
     });
+
+    it("rejects empty string IDs atomically without writing any rows on store, tx, or dynamic collection", async () => {
+      const alice = await store.nodes.Person.create({ name: "Alice" });
+      const acme = await store.nodes.Company.create({ name: "Acme Inc" });
+      const techCorp = await store.nodes.Company.create({ name: "TechCorp" });
+
+      const existing = await store.edges.worksAt.create(
+        alice,
+        acme,
+        { role: "Engineer" },
+        { id: "edge:existing" },
+      );
+
+      async function expectEmptyIdValidationError(
+        operation: Promise<unknown>,
+      ): Promise<void> {
+        const caught: unknown = await operation.then(
+          () => {
+            throw new Error("Expected empty id validation error");
+          },
+          (error: unknown) => error,
+        );
+        expect(caught).toBeInstanceOf(ValidationError);
+        const validationError = caught as ValidationError;
+        expect(validationError.message).toBe("id must be a non-empty string.");
+        expect(validationError.details.entityType).toBe("edge");
+        expect(validationError.details.kind).toBe("worksAt");
+        expect(validationError.details.issues).toEqual([
+          { path: "id", message: "Expected a non-empty string." },
+        ]);
+      }
+
+      // Single empty-ID create on store
+      await expectEmptyIdValidationError(
+        store.edges.worksAt.bulkUpsertById([
+          {
+            id: "",
+            from: alice,
+            to: techCorp,
+            props: { role: "Advisor" },
+          },
+        ]),
+      );
+
+      // Mixed batch (valid update + valid create + empty ID) refuses atomically
+      await expectEmptyIdValidationError(
+        store.edges.worksAt.bulkUpsertById([
+          {
+            id: existing.id,
+            from: alice,
+            to: acme,
+            props: { role: "Should Not Update" },
+          },
+          {
+            id: "edge:new-valid",
+            from: alice,
+            to: techCorp,
+            props: { role: "Should Not Create" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: techCorp,
+            props: { role: "Invalid" },
+          },
+        ]),
+      );
+
+      // Same refusal inside a transaction
+      await expectEmptyIdValidationError(
+        store.transaction(async (tx) => {
+          return tx.edges.worksAt.bulkUpsertById([
+            {
+              id: existing.id,
+              from: alice,
+              to: acme,
+              props: { role: "Should Not Update In Tx" },
+            },
+            {
+              id: "",
+              from: alice,
+              to: techCorp,
+              props: { role: "Invalid In Tx" },
+            },
+          ]);
+        }),
+      );
+
+      // Same refusal via dynamic edge collection
+      await expectEmptyIdValidationError(
+        store.getEdgeCollectionOrThrow("worksAt").bulkUpsertById([
+          {
+            id: "",
+            from: alice,
+            to: techCorp,
+            props: { role: "Invalid Dynamic" },
+          },
+        ]),
+      );
+
+      // Same refusal across direct edge creation methods
+      await expectEmptyIdValidationError(
+        store.edges.worksAt.create(
+          alice,
+          techCorp,
+          { role: "Invalid Create" },
+          { id: "" },
+        ),
+      );
+      await expectEmptyIdValidationError(
+        store.edges.worksAt.bulkCreate([
+          {
+            id: "edge:bulk-create-valid",
+            from: alice,
+            to: techCorp,
+            props: { role: "Should Not Create" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: techCorp,
+            props: { role: "Invalid Bulk Create" },
+          },
+        ]),
+      );
+      await expectEmptyIdValidationError(
+        store.edges.worksAt.bulkInsert([
+          {
+            id: "edge:bulk-insert-valid",
+            from: alice,
+            to: techCorp,
+            props: { role: "Should Not Insert" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: techCorp,
+            props: { role: "Invalid Bulk Insert" },
+          },
+        ]),
+      );
+
+      // Verify zero unintended writes occurred
+      expect(await store.edges.worksAt.count()).toBe(1);
+      expect(
+        requireDefined(await store.edges.worksAt.getById(existing.id)).role,
+      ).toBe("Engineer");
+      expect(
+        await store.edges.worksAt.getById(
+          asEdgeId<typeof worksAt>("edge:new-valid"),
+        ),
+      ).toBeUndefined();
+    });
   });
 
   describe("store.edges.*.bulkDelete()", () => {

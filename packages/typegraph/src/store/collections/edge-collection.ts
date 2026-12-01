@@ -19,7 +19,11 @@ import {
   rowPropsToObject,
 } from "../../backend/types";
 import { type GraphDef } from "../../core/define-graph";
-import { type AnyEdgeType, type TemporalMode } from "../../core/types";
+import {
+  type AnyEdgeType,
+  assertNonEmptyId,
+  type TemporalMode,
+} from "../../core/types";
 import {
   ConfigurationError,
   UnsupportedPredicateError,
@@ -876,6 +880,10 @@ export function createEdgeCollection<
       if (items.length === 0) return [];
 
       for (const item of items) {
+        assertNonEmptyId(item.id, "id", {
+          entityType: "edge",
+          kind,
+        });
         assertValidityEndMutation(item, {
           entityType: "edge",
           kind,

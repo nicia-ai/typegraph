@@ -979,6 +979,100 @@ export function registerEdgeOperationIntegrationTests(
       );
       expect(storedAliceEdge?.role).toBe("Engineer");
     });
+
+    it("rejects empty IDs in edges.*.bulkUpsertById atomically on store and transaction", async () => {
+      const store = context.getStore();
+      const alice = await store.nodes.Person.create({ name: "Alice" });
+      const acme = await store.nodes.Company.create({ name: "Acme Corp" });
+      const beta = await store.nodes.Company.create({ name: "Beta Inc" });
+
+      const existing = await store.edges.worksAt.create(
+        alice,
+        acme,
+        { role: "Engineer" },
+        { id: "edge:existing-empty-id-guard" },
+      );
+
+      async function expectEmptyIdError(
+        operation: Promise<unknown>,
+      ): Promise<void> {
+        const caught: unknown = await operation.then(
+          () => {
+            throw new Error("Expected empty edge id ValidationError");
+          },
+          (error: unknown) => error,
+        );
+        expect(caught).toBeInstanceOf(ValidationError);
+        const validationError = caught as ValidationError;
+        expect(validationError.message).toBe("id must be a non-empty string.");
+        expect(validationError.details.entityType).toBe("edge");
+        expect(validationError.details.kind).toBe("worksAt");
+        expect(validationError.details.issues).toEqual([
+          { path: "id", message: "Expected a non-empty string." },
+        ]);
+      }
+
+      // Standalone empty-ID create
+      await expectEmptyIdError(
+        store.edges.worksAt.bulkUpsertById([
+          {
+            id: "",
+            from: alice,
+            to: beta,
+            props: { role: "Advisor" },
+          },
+        ]),
+      );
+
+      // Mixed batch (existing update + new valid create + empty ID) refuses atomically
+      await expectEmptyIdError(
+        store.edges.worksAt.bulkUpsertById([
+          {
+            id: existing.id,
+            from: alice,
+            to: acme,
+            props: { role: "Updated Should Rollback" },
+          },
+          {
+            id: "edge:new-sibling-empty-id-guard",
+            from: alice,
+            to: beta,
+            props: { role: "Created Should Not Persist" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: beta,
+            props: { role: "Invalid" },
+          },
+        ]),
+      );
+
+      // Same atomic refusal inside a transaction
+      await expectEmptyIdError(
+        store.transaction(async (tx) =>
+          tx.edges.worksAt.bulkUpsertById([
+            {
+              id: existing.id,
+              from: alice,
+              to: acme,
+              props: { role: "Tx Updated Should Rollback" },
+            },
+            {
+              id: "",
+              from: alice,
+              to: beta,
+              props: { role: "Tx Invalid" },
+            },
+          ]),
+        ),
+      );
+
+      const edges = await store.edges.worksAt.findFrom(alice);
+      expect(edges).toHaveLength(1);
+      expect(requireDefined(edges[0]).id).toBe(existing.id);
+      expect(requireDefined(edges[0]).role).toBe("Engineer");
+    });
   });
 
   describe("deleting a node touches exactly its own edges", () => {

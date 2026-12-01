@@ -110,7 +110,11 @@ import {
 } from "../../backend/types";
 import { validateEdgeEndpoints } from "../../constraints";
 import { type GraphDef } from "../../core/define-graph";
-import { type KindEntity, type TemporalMode } from "../../core/types";
+import {
+  assertNonEmptyId,
+  type KindEntity,
+  type TemporalMode,
+} from "../../core/types";
 import {
   CardinalityError,
   CompilerInvariantError,
@@ -509,6 +513,10 @@ export async function validateAndPrepareEdgeCreate<G extends GraphDef>(
   // Validate kind exists and get registration
   const registration = getEdgeRegistration(ctx.graph, kind);
   const edgeKind = registration.type;
+  assertNonEmptyId(id, "id", {
+    entityType: "edge",
+    kind,
+  });
   assertEdgeMatchIdentityBackendSupport(
     registration.matchIdentity,
     backend.capabilities,

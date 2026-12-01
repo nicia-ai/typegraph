@@ -50,7 +50,14 @@ declare const __nodeId: unique symbol;
 /** Brand symbol for EdgeId */
 declare const __edgeId: unique symbol;
 
-function assertNonEmptyId(value: string, path: string): void {
+export function assertNonEmptyId(
+  value: string,
+  path: string,
+  context?: Readonly<{
+    entityType?: KindEntity;
+    kind?: string;
+  }>,
+): void {
   if (value.length > 0) {
     return;
   }
@@ -58,6 +65,7 @@ function assertNonEmptyId(value: string, path: string): void {
   throw new ValidationError(
     `${path} must be a non-empty string.`,
     {
+      ...context,
       issues: [
         {
           path,
