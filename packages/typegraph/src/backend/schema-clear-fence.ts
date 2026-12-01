@@ -43,7 +43,20 @@ export type SchemaClearFence = (
   target: object,
 ) => Promise<void>;
 
+/**
+ * Shared write-side counterpart of {@link SchemaClearFence} for unversioned
+ * graphs (where `schema_versions` has no active row to lock `FOR SHARE`).
+ *
+ * Ordinary unversioned writes take this shared fence (e.g.
+ * `pg_advisory_xact_lock_shared(hashtext(graphId))` under `advisory`, or the
+ * portable schema-commit fence row under `row`) so concurrent unversioned
+ * writes still run concurrently with each other while serializing cleanly
+ * against `store.clear()` / `tx.clear()` (preventing torn multi-table clears).
+ */
+export type UnversionedWriteFence = (graphId: string) => Promise<void>;
+
 const SCHEMA_CLEAR_FENCES = new WeakMap<object, SchemaClearFence>();
+const UNVERSIONED_WRITE_FENCES = new WeakMap<object, UnversionedWriteFence>();
 
 /**
  * Registers the transaction-scoped schema-clear fence for one transaction
@@ -67,6 +80,32 @@ export function resolveSchemaClearFence(
 ): SchemaClearFence | undefined {
   for (const link of backendDerivationChain(target)) {
     const fence = SCHEMA_CLEAR_FENCES.get(link);
+    if (fence !== undefined) return fence;
+  }
+  return undefined;
+}
+
+/**
+ * Registers the transaction-scoped shared write fence for unversioned graphs
+ * on one transaction backend instance.
+ */
+export function registerUnversionedWriteFence(
+  backend: object,
+  fence: UnversionedWriteFence,
+): void {
+  UNVERSIONED_WRITE_FENCES.set(backend, fence);
+}
+
+/**
+ * Resolves the transaction-scoped unversioned write fence along `target`'s
+ * derivation chain, or `undefined` when the backend needs no separate shared
+ * fence against concurrent `clear()`.
+ */
+export function resolveUnversionedWriteFence(
+  target: object,
+): UnversionedWriteFence | undefined {
+  for (const link of backendDerivationChain(target)) {
+    const fence = UNVERSIONED_WRITE_FENCES.get(link);
     if (fence !== undefined) return fence;
   }
   return undefined;

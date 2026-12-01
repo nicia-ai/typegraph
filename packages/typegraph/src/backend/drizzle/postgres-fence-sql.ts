@@ -104,11 +104,22 @@ export function advisoryLockSingleExpression(key: string): SqlFragment {
 }
 
 /**
+ * Shared twin of {@link advisoryLockSingleExpression}: takes the one-argument
+ * `pg_advisory_xact_lock_shared(hashtext($key))` so unversioned PostgreSQL
+ * writes run concurrently with each other while mutually excluding concurrent
+ * `clear()` and schema commits (which take the exclusive one-argument form).
+ */
+export function advisoryLockSingleSharedExpression(key: string): SqlFragment {
+  return sql`pg_advisory_xact_lock_shared(hashtext(${key}))`;
+}
+
+/**
  * Non-blocking twin of {@link advisoryLockSingleExpression} for lock-upgrade
  * paths that already hold a lower-order lock (such as `tx.clear()` after an
- * earlier write took `FOR SHARE` on `schema_versions`). Returns `true` when
- * the lock was acquired immediately (or already held by this transaction) and
- * `false` when another transaction holds it, avoiding a deadlock cycle.
+ * earlier write took `FOR SHARE` on `schema_versions` or the shared
+ * unversioned write fence). Returns `true` when the lock was acquired
+ * immediately (or upgraded cleanly with no competing holder) and `false` when
+ * another transaction holds it, avoiding a deadlock cycle.
  */
 export function tryAdvisoryLockSingleExpression(key: string): SqlFragment {
   return sql`pg_try_advisory_xact_lock(hashtext(${key}))`;

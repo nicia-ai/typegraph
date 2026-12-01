@@ -140,6 +140,7 @@ import {
 } from "../capabilities/retried-unit";
 import { markSchemaFencedInsertEligibleUnderFence } from "../capabilities/schema-fenced-insert";
 import {
+  fenceRowKey,
   markFirstPartyFactory,
   registerFirstPartyProfile,
   requireWriteFence,
@@ -186,6 +187,7 @@ import {
 } from "../row-mappers";
 import {
   registerSchemaClearFence,
+  registerUnversionedWriteFence,
   type SchemaClearFenceParams,
 } from "../schema-clear-fence";
 import {
@@ -343,6 +345,7 @@ import {
 } from "./postgres-allocation-schema";
 import {
   advisoryLockSingleExpression,
+  advisoryLockSingleSharedExpression,
   postgresDdlLockStatement,
   postgresFenceSql,
   tryAdvisoryLockSingleExpression,
@@ -4366,6 +4369,75 @@ function createPostgresOperationBackend(
     });
   }
 
+  function resolveClearFencePlan(): WriteFencePlan {
+    const resolvedPlan = resolveWriteFencePlan(fenceTarget);
+    return resolvedPlan;
+  }
+
+  /**
+   * The shared write-side fence for unversioned PostgreSQL graphs.
+   *
+   * When a graph has no active `schema_versions` row to lock `FOR SHARE`,
+   * ordinary writes still need a shared fence against `clear()` so a clear's
+   * multi-table deletes cannot interleave with a concurrent writer's commit
+   * (for example deleting an edge while leaving its newly inserted endpoints).
+   *
+   * Under `advisory` (`plan.kind === "lock"`), ordinary writes take the
+   * shared one-argument advisory lock `pg_advisory_xact_lock_shared(hashtext(graphId))`,
+   * so unversioned writers stay concurrent with each other while serializing
+   * cleanly against `clear()` and schema commits (which take the exclusive
+   * one-argument form). Under `row`, writers take the same portable
+   * `SCHEMA_COMMIT_FENCE_NAMESPACE` fence row that `clear()` and schema
+   * commits take.
+   */
+  async function lockUnversionedGraphWrite(graphId: string): Promise<void> {
+    if (!transactionScoped) {
+      throw new ConfigurationError(
+        "The unversioned graph write fence requires an explicit PostgreSQL transaction.",
+        {
+          code: "SCHEMA_WRITE_FENCE_TRANSACTION_REQUIRED",
+          graphId,
+        },
+      );
+    }
+    const resolvedPlan = resolveClearFencePlan();
+    if (resolvedPlan.kind === "unfenced") {
+      return;
+    }
+    const plan = requireWriteFence(
+      resolvedPlan,
+      "The PostgreSQL unversioned write fence",
+      "keyed",
+    );
+    switch (plan.kind) {
+      case "lock": {
+        await execRun(
+          toDrizzleSql(
+            portableSql`SELECT ${advisoryLockSingleSharedExpression(graphId)}`,
+            "postgres",
+          ),
+        );
+        return;
+      }
+      case "row": {
+        await execRun(
+          toDrizzleSql(
+            plan.sql.acquireKeyed(SCHEMA_COMMIT_FENCE_NAMESPACE, graphId),
+            "postgres",
+          ),
+        );
+        return;
+      }
+      case "engine-serialized":
+      case "caller-serialized": {
+        return;
+      }
+      default: {
+        plan satisfies never;
+      }
+    }
+  }
+
   /**
    * The exclusive schema fence for clearing a graph on PostgreSQL.
    *
@@ -4379,13 +4451,14 @@ function createPostgresOperationBackend(
    * deadlocking.
    *
    * When an earlier write in the SAME transaction may already hold a shared
-   * schema fence (`FOR SHARE`) or lower-order lock (`mode: "upgrade"`),
-   * blocking to acquire the advisory lock or `FOR UPDATE` could form a
-   * deadlock cycle with a concurrent clear, schema commit, or writer. The
-   * upgrade path therefore uses `pg_try_advisory_xact_lock` and
-   * `FOR UPDATE NOWAIT` (inside a savepoint so `55P03` leaves the enclosing
-   * transaction usable if caught) and reports contention immediately as
-   * {@link TransactionConflictError}.
+   * schema fence (`FOR SHARE`), shared unversioned write fence, or lower-order
+   * lock (`mode: "upgrade"`), blocking to acquire the advisory lock, `FOR UPDATE`,
+   * or portable fence row could form a deadlock cycle with a concurrent clear,
+   * schema commit, or writer. The upgrade path therefore acquires nonblockingly
+   * (`pg_try_advisory_xact_lock` + `FOR UPDATE NOWAIT` under `lock`;
+   * `FOR UPDATE NOWAIT` on the existing fence row or a 1ms savepoint-bounded
+   * `lock_timeout` on a first-time insert under `row`) and reports contention
+   * immediately as retryable {@link TransactionConflictError}.
    */
   async function lockSchemaVersionForClear(
     params: SchemaClearFenceParams,
@@ -4400,7 +4473,7 @@ function createPostgresOperationBackend(
         },
       );
     }
-    const resolvedPlan = resolveWriteFencePlan(fenceTarget);
+    const resolvedPlan = resolveClearFencePlan();
     if (
       resolvedPlan.kind === "unfenced" &&
       params.expectedVersion === undefined
@@ -4523,15 +4596,72 @@ function createPostgresOperationBackend(
         });
       }
       case "row": {
-        await execRun(
-          toDrizzleSql(
-            plan.sql.acquireKeyed(
-              SCHEMA_COMMIT_FENCE_NAMESPACE,
-              params.graphId,
-            ),
-            "postgres",
-          ),
+        const acquireStatement = toDrizzleSql(
+          plan.sql.acquireKeyed(SCHEMA_COMMIT_FENCE_NAMESPACE, params.graphId),
+          "postgres",
         );
+        if (params.mode === "upgrade") {
+          const fenceKey = fenceRowKey(
+            SCHEMA_COMMIT_FENCE_NAMESPACE,
+            params.graphId,
+          );
+          try {
+            await runSessionSavepoint(
+              {
+                executeControl: (statement) => execRun(sql.raw(statement)),
+                enterDriverScope: resolveDriverSavepointScope(target),
+                guardSavepoint: resolveSavepointGuard(target),
+              },
+              "typegraph_clear_schema_fence",
+              async () => {
+                // Nonblocking lock on an already-committed fence row: fails
+                // immediately with 55P03 if another transaction holds it.
+                const fencesTable = sql.identifier(
+                  requireDefined(tableNames.fences),
+                );
+                const locked = await execGet<{ generation: number }>(sql`
+                  SELECT generation
+                  FROM ${fencesTable}
+                  WHERE key = ${fenceKey}
+                  FOR UPDATE NOWAIT
+                `);
+                if (locked !== undefined) {
+                  await execRun(acquireStatement);
+                  return { action: "release", value: undefined };
+                }
+                // No committed fence row exists yet in our snapshot. A
+                // competing transaction may have inserted it uncommitted; bound
+                // XactLockTableWait with a 1ms local lock_timeout inside this
+                // savepoint so contention surfaces as 55P03 instead of a 40P01
+                // deadlock, and restore the caller's lock_timeout on success.
+                const setting = await execGet<{ value: string }>(
+                  sql`SELECT current_setting('lock_timeout') AS value`,
+                );
+                const previousTimeout = setting?.value;
+                await execRun(
+                  sql`SELECT set_config('lock_timeout', '1ms', true)`,
+                );
+                await execRun(acquireStatement);
+                if (previousTimeout !== undefined) {
+                  await execRun(
+                    sql`SELECT set_config('lock_timeout', ${previousTimeout}, true)`,
+                  );
+                }
+                return { action: "release", value: undefined };
+              },
+            );
+          } catch (error) {
+            if (!isPostgresLockTimeout(error)) throw error;
+            throw markRetryableConflictError(
+              new TransactionConflictError(
+                { operation: "tx.clear()", attempts: 1 },
+                { cause: error },
+              ),
+            );
+          }
+        } else {
+          await execRun(acquireStatement);
+        }
         if (params.expectedVersion === undefined) return;
         const active = await commonOperationMembers.getActiveSchema(
           params.graphId,
@@ -4694,6 +4824,7 @@ function createPostgresOperationBackend(
   };
   if (transactionScoped) {
     registerSchemaClearFence(result, lockSchemaVersionForClear);
+    registerUnversionedWriteFence(result, lockUnversionedGraphWrite);
   }
   return result;
 }

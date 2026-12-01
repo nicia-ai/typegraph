@@ -293,7 +293,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     line: "const resolvedPlan = resolveWriteFencePlan(fenceTarget);",
     site: "J28",
     reason:
-      "lockSchemaVersionForClear resolves the exclusive PostgreSQL schema-clear fence (effective read_committed check, advisory lock / FOR UPDATE or nonblocking upgrade, or portable fence row).",
+      "resolveClearFencePlan resolves the shared PostgreSQL clear/unversioned-write fence plan (exclusive clear fence with read_committed check, advisory lock / FOR UPDATE or nonblocking upgrade, portable fence row, and the shared unversioned write fence).",
   },
 ];
 

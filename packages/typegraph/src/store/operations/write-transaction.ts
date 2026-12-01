@@ -76,6 +76,7 @@ import {
   isFirstPartyFactory,
   resolveWriteFencePlan,
 } from "../../backend/capabilities/write-fence";
+import { resolveUnversionedWriteFence } from "../../backend/schema-clear-fence";
 import { engineSerializedWriterSlotStatement } from "../../backend/sqlite-writer-slot";
 import { type GraphBackend } from "../../backend/types";
 import {
@@ -176,8 +177,13 @@ export function markWriteTransactionAborted(
  * transaction's success.
  */
 
-function schemaFenceLeaseKey(graphId: string, expectedVersion: number): string {
-  return `${graphId}\u0000${expectedVersion}`;
+function schemaFenceLeaseKey(
+  graphId: string,
+  expectedVersion: number | undefined,
+): string {
+  return expectedVersion === undefined ?
+      `${graphId}\u0000unversioned`
+    : `${graphId}\u0000${expectedVersion}`;
 }
 
 /** The schema-fence leases of the session `entry` belongs to, if it holds any. */
@@ -217,22 +223,20 @@ export function memoizeLeasedSchemaFence(
 
 /**
  * Marks a `"reusable"` TypeGraph-owned transaction session as eligible for
- * lazy schema-fence leasing. The first managed write acquires the fence;
- * read-only transactions pay nothing and retain their existing
- * visibility/locking behavior.
+ * lazy schema-fence (and unversioned clear-write fence) leasing. The first
+ * managed write acquires the fence; read-only transactions pay nothing and
+ * retain their existing visibility/locking behavior.
  *
  * Custom transaction backends deliberately take the callback unchanged: their
  * savepoint/connection lifetime has not been audited by TypeGraph, so their
  * managed writes retain the conservative per-call fence behavior.
  */
 async function withTransactionSchemaFenceLease<T>(
-  ctx: Pick<WriteTransactionContext, "graphId" | "schemaVersion">,
   target: OperationBackend,
   state: ManagedWriteState,
   fn: () => Promise<T>,
 ): Promise<T> {
-  const expectedVersion = ctx.schemaVersion;
-  if (expectedVersion === undefined || !isFirstPartyFactory(target)) {
+  if (!isFirstPartyFactory(target)) {
     return fn();
   }
 
@@ -534,7 +538,7 @@ export async function withWriteTransactionSession<T>(
   });
   try {
     const result = await (fenceEvidence === "reusable" ?
-      withTransactionSchemaFenceLease(ctx, target, state, fn)
+      withTransactionSchemaFenceLease(target, state, fn)
     : fn());
     if (session.aborted !== undefined) {
       // A caller with tx.sql may have rolled back a native savepoint after
@@ -569,13 +573,35 @@ export async function lockSchemaVersionForStoreWrite(
   entry: OperationEntry,
 ): Promise<void> {
   const expectedVersion = ctx.schemaVersion;
-  if (expectedVersion === undefined) return;
+  const backend = operationEntryBackend(entry);
+  if (expectedVersion === undefined) {
+    const unversionedFence = resolveUnversionedWriteFence(backend);
+    if (unversionedFence === undefined) return;
+
+    markNativeTransactionLowerOrderLock(
+      operationEntrySession(entry)?.native,
+      ctx.graphId,
+    );
+    const leases = schemaFenceLeases(entry);
+    const leaseKey = schemaFenceLeaseKey(ctx.graphId, undefined);
+    const existingLease = leases?.get(leaseKey);
+    if (existingLease !== undefined) return existingLease;
+
+    const acquisition = unversionedFence(ctx.graphId);
+    leases?.set(leaseKey, acquisition);
+    try {
+      await acquisition;
+    } catch (error) {
+      if (leases?.get(leaseKey) === acquisition) leases.delete(leaseKey);
+      throw error;
+    }
+    return;
+  }
 
   markNativeTransactionLowerOrderLock(
     operationEntrySession(entry)?.native,
     ctx.graphId,
   );
-  const backend = operationEntryBackend(entry);
   const leases = schemaFenceLeases(entry);
   const leaseKey = schemaFenceLeaseKey(ctx.graphId, expectedVersion);
   const existingLease = leases?.get(leaseKey);
