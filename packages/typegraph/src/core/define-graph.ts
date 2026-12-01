@@ -32,10 +32,12 @@ import {
   assertGraphAnnotations,
   cloneAndFreezeGraphAnnotations,
 } from "./json-value";
+import { objectSchemaShape } from "./kind-schema";
 import { assertNodeKindNameSafe } from "./node";
 import {
   type AnyEdgeRegistration,
   type AnyEdgeType,
+  type AnyNodeType,
   type DeleteBehavior,
   type EdgeRegistration,
   type EdgeTargets,
@@ -46,7 +48,6 @@ import {
   isEdgeTypeWithEndpoints,
   type KindEntity,
   type NodeRegistration,
-  type NodeType,
   type TemporalMode,
 } from "./types";
 import {
@@ -89,11 +90,11 @@ export type NormalizedEdges<
   : TEdges[K] extends AnyEdgeType ?
     EdgeRegistration<
       TEdges[K],
-      TEdges[K]["from"] extends readonly (infer N extends NodeType)[] ? N
+      TEdges[K]["from"] extends readonly (infer N extends AnyNodeType)[] ? N
       : TNodes[keyof TNodes]["type"],
-      TEdges[K]["to"] extends readonly (infer N extends NodeType)[] ? N
+      TEdges[K]["to"] extends readonly (infer N extends AnyNodeType)[] ? N
       : TEdges[K]["to"] extends (
-        Record<string, readonly (infer N extends NodeType)[]>
+        Record<string, readonly (infer N extends AnyNodeType)[]>
       ) ?
         N
       : TNodes[keyof TNodes]["type"],
@@ -146,19 +147,17 @@ function validateConstraintNarrowing(
       builtInIsMap ?
         new Set<string>(
           (edgeType.to[fromNode.kind] ?? []).map(
-            (node: NodeType): string => node.kind,
+            (node: AnyNodeType): string => node.kind,
           ),
         )
       : new Set<string>(
-          (edgeType.to as readonly NodeType[]).map(
-            (node: NodeType): string => node.kind,
-          ),
+          edgeType.to.map((node: AnyNodeType): string => node.kind),
         );
 
-    const declaredTargets: readonly NodeType[] =
+    const declaredTargets: readonly AnyNodeType[] =
       registrationIsMap ?
         (registration.to[fromNode.kind] ?? [])
-      : (registration.to as readonly NodeType[]);
+      : (registration.to as readonly AnyNodeType[]);
 
     for (const targetNode of declaredTargets) {
       if (!allowedTargets.has(targetNode.kind)) {
@@ -192,7 +191,7 @@ function validateConstraintNarrowing(
 function normalizeEdgeEntry(
   name: string,
   entry: EdgeEntry,
-  allNodeTypes: readonly NodeType[],
+  allNodeTypes: readonly AnyNodeType[],
 ): AnyEdgeRegistration {
   if (isEdgeType(entry)) {
     if (isEdgeTypeWithEndpoints(entry)) {
@@ -255,11 +254,7 @@ function canonicalizeMatchIdentity(
     );
   }
 
-  const rawShape = (registration.type.schema as { shape?: unknown }).shape;
-  const shape =
-    typeof rawShape === "object" && rawShape !== null ?
-      (rawShape as Readonly<Record<string, unknown>>)
-    : undefined;
+  const shape = objectSchemaShape(registration.type.schema);
   if (shape === undefined) {
     throw new ConfigurationError(
       `Edge "${edgeName}" match identity cannot be validated because its schema is not an object schema.`,
@@ -368,7 +363,7 @@ function isPortableMatchIdentityFieldSchema(fieldSchema: unknown): boolean {
  */
 function normalizeEdges(
   edges: Record<string, EdgeEntry>,
-  allNodeTypes: readonly NodeType[],
+  allNodeTypes: readonly AnyNodeType[],
 ): Record<string, AnyEdgeRegistration> {
   const result = createDataKeyedBag<AnyEdgeRegistration>();
   for (const [name, entry] of Object.entries(edges)) {
@@ -581,7 +576,7 @@ export type AllEdgeTypes<G extends GraphDef> = {
  * ```
  */
 export function defineGraph<
-  const TNodes extends Record<string, NodeRegistration<NodeType>>,
+  const TNodes extends Record<string, NodeRegistration<AnyNodeType>>,
   const TEdges extends Record<string, EdgeEntry>,
   const TOntology extends readonly OntologyRelation[] = readonly [],
   const TIdentity extends GraphIdentityConfig | undefined = undefined,
@@ -598,7 +593,7 @@ export function defineGraph<
 }
 
 function defineGraphUnchecked<
-  const TNodes extends Record<string, NodeRegistration<NodeType>>,
+  const TNodes extends Record<string, NodeRegistration<AnyNodeType>>,
   const TEdges extends Record<string, EdgeEntry>,
   const TOntology extends readonly OntologyRelation[] = readonly [],
   const TIdentity extends GraphIdentityConfig | undefined = undefined,
@@ -679,7 +674,7 @@ function defineGraphUnchecked<
  * anything it cannot prove it owns.
  */
 export function defineInternalGraph<
-  const TNodes extends Record<string, NodeRegistration<NodeType>>,
+  const TNodes extends Record<string, NodeRegistration<AnyNodeType>>,
   const TEdges extends Record<string, EdgeEntry>,
   const TOntology extends readonly OntologyRelation[] = readonly [],
   const TIdentity extends GraphIdentityConfig | undefined = undefined,
@@ -829,11 +824,7 @@ function assertUniqueConstraintsAreDeclared(
     const constraints = registration.unique;
     if (constraints === undefined || constraints.length === 0) continue;
 
-    const rawShape = (registration.type.schema as { shape?: unknown }).shape;
-    const shape =
-      typeof rawShape === "object" && rawShape !== null ?
-        (rawShape as Readonly<Record<string, unknown>>)
-      : undefined;
+    const shape = objectSchemaShape(registration.type.schema);
 
     for (const constraint of constraints) {
       // A schema exposing no `.shape` is not an object schema, so there is no

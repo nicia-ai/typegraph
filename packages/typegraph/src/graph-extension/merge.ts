@@ -3,11 +3,11 @@ import { defineEdge } from "../core/edge";
 import { mergeGraphAnnotations } from "../core/json-value";
 import {
   type AnyEdgeType,
+  type AnyNodeType,
   type EdgeRegistration,
   type EdgeTargetMap,
   type KindEntity,
   type NodeRegistration,
-  type NodeType,
 } from "../core/types";
 import { ConfigurationError, KindNotFoundError } from "../errors";
 import {
@@ -129,7 +129,7 @@ export function mergeGraphExtension<G extends GraphDef>(
   const { nodes: runtimeNodeNames, edges: runtimeEdgeNames } =
     extensionKindNames(existingDocument);
 
-  const nodeKinds = new Map<string, NodeType>();
+  const nodeKinds = new Map<string, AnyNodeType>();
   for (const registration of Object.values(graph.nodes)) {
     if (runtimeNodeNames.has(registration.type.kind)) continue;
     nodeKinds.set(registration.type.kind, registration.type);
@@ -190,7 +190,7 @@ export function mergeGraphExtension<G extends GraphDef>(
           side: "to",
         })
       : resolveTargetMap(
-          edgeTo as Readonly<Record<string, readonly (NodeType | string)[]>>,
+          edgeTo as Readonly<Record<string, readonly (AnyNodeType | string)[]>>,
           nodeKinds,
           {
             graphId: graph.id,
@@ -220,7 +220,7 @@ export function mergeGraphExtension<G extends GraphDef>(
             description: edge.description,
             annotations: edge.annotations,
             from,
-            to: to as Record<string, readonly [NodeType, ...NodeType[]]>,
+            to: to as Record<string, readonly [AnyNodeType, ...AnyNodeType[]]>,
           }),
         );
     mergedEdges[edge.kindName] = compactUndefined<EdgeRegistration>({
@@ -368,7 +368,7 @@ function assertUniqueIndexNames(
 
 function compileGraphExtensionRelationalIndexes(
   documents: readonly ExtensionIndex[],
-  nodeKinds: ReadonlyMap<string, NodeType>,
+  nodeKinds: ReadonlyMap<string, AnyNodeType>,
   mergedEdges: Readonly<Record<string, EdgeRegistration>>,
   graphId: string,
 ): readonly IndexDeclaration[] {
@@ -386,7 +386,7 @@ function compileGraphExtensionRelationalIndexes(
       }
       const declaration = defineNodeIndex(
         node,
-        toNodeIndexConfig(document) as NodeIndexConfig<NodeType>,
+        toNodeIndexConfig(document) as NodeIndexConfig<AnyNodeType>,
       );
       result.push(Object.freeze({ ...declaration, origin: "runtime" }));
       continue;
@@ -590,10 +590,10 @@ function assertNoCollision(
 }
 
 function resolveEndpoints(
-  entries: readonly (NodeType | string)[],
-  nodeKinds: ReadonlyMap<string, NodeType>,
+  entries: readonly (AnyNodeType | string)[],
+  nodeKinds: ReadonlyMap<string, AnyNodeType>,
   context: Readonly<{ graphId: string; edgeKind: string; side: "from" | "to" }>,
-): readonly NodeType[] {
+): readonly AnyNodeType[] {
   return entries.map((entry) => {
     if (typeof entry !== "string") return entry;
     const resolved = nodeKinds.get(entry);
@@ -610,11 +610,11 @@ function resolveEndpoints(
 }
 
 function resolveTargetMap(
-  map: Readonly<Record<string, readonly (NodeType | string)[]>>,
-  nodeKinds: ReadonlyMap<string, NodeType>,
+  map: Readonly<Record<string, readonly (AnyNodeType | string)[]>>,
+  nodeKinds: ReadonlyMap<string, AnyNodeType>,
   context: Readonly<{ graphId: string; edgeKind: string }>,
 ): EdgeTargetMap {
-  const result = createDataKeyedBag<readonly NodeType[]>();
+  const result = createDataKeyedBag<readonly AnyNodeType[]>();
   for (const [sourceKind, targets] of Object.entries(map)) {
     result[sourceKind] = resolveEndpoints(targets, nodeKinds, {
       graphId: context.graphId,
@@ -627,7 +627,7 @@ function resolveTargetMap(
 
 function resolveOntologyEndpoints(
   relation: OntologyRelation,
-  nodeKinds: ReadonlyMap<string, NodeType>,
+  nodeKinds: ReadonlyMap<string, AnyNodeType>,
   edgeKinds: Readonly<Record<string, EdgeRegistration>>,
   graphId: string,
 ): OntologyRelation {

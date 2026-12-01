@@ -1,5 +1,3 @@
-import { type z } from "zod";
-
 import { assertClaimAxisSafe } from "../store/claims/axis";
 import {
   assertSchemaKeysAreFree,
@@ -7,7 +5,7 @@ import {
 } from "../store/reserved-keys";
 import { assertPathTokenSafeKind } from "../utils/path";
 import { assertJsonValue } from "./json-value";
-import { assertKindSchemaIsObject } from "./kind-schema";
+import { assertKindSchemaIsObject, type KindSchema } from "./kind-schema";
 import { type KindAnnotations, NODE_TYPE_BRAND, type NodeType } from "./types";
 
 // ============================================================
@@ -17,7 +15,7 @@ import { type KindAnnotations, NODE_TYPE_BRAND, type NodeType } from "./types";
 /**
  * Options for defining a node type.
  */
-export type DefineNodeOptions<S extends z.ZodObject<z.ZodRawShape>> = Readonly<{
+export type DefineNodeOptions<S extends KindSchema> = Readonly<{
   /** Zod schema for node properties */
   schema: S;
   /** Optional description for documentation */
@@ -36,10 +34,7 @@ export type DefineNodeOptions<S extends z.ZodObject<z.ZodRawShape>> = Readonly<{
 // Node Factory
 // ============================================================
 
-function validateSchemaKeys(
-  schema: z.ZodObject<z.ZodRawShape>,
-  name: string,
-): void {
+function validateSchemaKeys(schema: KindSchema, name: string): void {
   assertSchemaKeysAreFree("Node", name, schema, RESERVED_NODE_KEYS);
 }
 
@@ -67,10 +62,10 @@ export function assertNodeKindNameSafe(name: string): void {
  * });
  * ```
  */
-export function defineNode<
-  K extends string,
-  S extends z.ZodObject<z.ZodRawShape>,
->(name: K, options: DefineNodeOptions<S>): NodeType<K, S> {
+export function defineNode<K extends string, S extends KindSchema>(
+  name: K,
+  options: DefineNodeOptions<S>,
+): NodeType<K, S> {
   assertNodeKindNameSafe(name);
   assertKindSchemaIsObject("Node", name, options.schema);
   validateSchemaKeys(options.schema, name);

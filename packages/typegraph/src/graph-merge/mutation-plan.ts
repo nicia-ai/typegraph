@@ -21,7 +21,11 @@ import {
   assertEdgeIdentityMatches,
   edgeIdentityFromRow,
 } from "../store/operations/edge-identity";
-import { type ValidityEndMutation } from "../store/types";
+import {
+  type PartialPropsInput,
+  type PropsInput,
+  type ValidityEndMutation,
+} from "../store/types";
 import {
   dateInstantText,
   isInvertedValidityWindow,
@@ -121,19 +125,19 @@ export type MutationPlanBuilder<G extends GraphDef> = Readonly<{
   createNode: <K extends NodeKinds<G>>(
     kind: K,
     id: string,
-    props: z.input<G["nodes"][K]["type"]["schema"]>,
+    props: PropsInput<G["nodes"][K]["type"]["schema"]>,
     options?: MutationCreateOptions,
   ) => MutationPlanBuilder<G>;
   updateNode: <K extends NodeKinds<G>>(
     kind: K,
     id: string,
-    props: Partial<z.input<G["nodes"][K]["type"]["schema"]>>,
+    props: PartialPropsInput<G["nodes"][K]["type"]["schema"]>,
     options?: ValidityEndMutation,
   ) => MutationPlanBuilder<G>;
   replaceNode: <K extends NodeKinds<G>>(
     kind: K,
     id: string,
-    props: z.input<G["nodes"][K]["type"]["schema"]>,
+    props: PropsInput<G["nodes"][K]["type"]["schema"]>,
   ) => MutationPlanBuilder<G>;
   deleteNode: <K extends NodeKinds<G>>(
     kind: K,
@@ -144,13 +148,13 @@ export type MutationPlanBuilder<G extends GraphDef> = Readonly<{
     id: string,
     from: Parameters<Store<G>["edges"][K]["create"]>[0],
     to: Parameters<Store<G>["edges"][K]["create"]>[1],
-    props: z.input<G["edges"][K]["type"]["schema"]>,
+    props: PropsInput<G["edges"][K]["type"]["schema"]>,
     options?: MutationCreateOptions,
   ) => MutationPlanBuilder<G>;
   updateEdge: <K extends EdgeKinds<G>>(
     kind: K,
     id: string,
-    props: Partial<z.input<G["edges"][K]["type"]["schema"]>>,
+    props: PartialPropsInput<G["edges"][K]["type"]["schema"]>,
     options?: ValidityEndMutation,
   ) => MutationPlanBuilder<G>;
   deleteEdge: <K extends EdgeKinds<G>>(

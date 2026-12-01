@@ -78,9 +78,11 @@ export {
 
 // Core types
 export type { GraphAllocationOwner } from "./allocation-owner";
+export type { KindSchema } from "./kind-schema";
 export {
   type AnyEdgeRegistration,
   type AnyEdgeType,
+  type AnyNodeType,
   asEdgeId,
   asNodeId,
   type Cardinality,

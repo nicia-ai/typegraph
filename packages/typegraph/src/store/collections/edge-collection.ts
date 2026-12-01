@@ -3,8 +3,6 @@
  *
  * Provides an ergonomic API for CRUD operations on a specific edge type.
  */
-import { type z } from "zod";
-
 import { endpointSetReadMembers } from "../../backend/capabilities/bind";
 import {
   type BATCH_POINT_READ,
@@ -75,6 +73,8 @@ import {
   type GetOrCreateAction,
   type IfExistsMode,
   type NodeRef,
+  type PartialPropsInput,
+  type PropsInput,
   type QueryOptions,
   type ValidityEndMutation,
 } from "../types";
@@ -709,7 +709,7 @@ export function createEdgeCollection<
     async create(
       from: NodeRef,
       to: NodeRef,
-      props?: z.input<E["schema"]>,
+      props?: PropsInput<E["schema"]>,
       options?: Readonly<{
         id?: string;
         validFrom?: string | null;
@@ -773,7 +773,7 @@ export function createEdgeCollection<
 
     async update(
       id: string,
-      props: Partial<z.input<E["schema"]>>,
+      props: PartialPropsInput<E["schema"]>,
       options?: ValidityEndMutation,
     ): Promise<Edge<E>> {
       return runWrite("update", [], async (call) => {
@@ -957,7 +957,7 @@ export function createEdgeCollection<
       input: readonly Readonly<{
         from: NodeRef;
         to: NodeRef;
-        props?: z.input<E["schema"]>;
+        props?: PropsInput<E["schema"]>;
         id?: string;
         validFrom?: string | null;
         validTo?: string;
@@ -979,7 +979,7 @@ export function createEdgeCollection<
         id: string;
         from: NodeRef;
         to: NodeRef;
-        props?: z.input<E["schema"]>;
+        props?: PropsInput<E["schema"]>;
         validFrom?: string | null;
         validTo?: string;
         clearValidTo?: true;
@@ -1308,7 +1308,7 @@ export function createEdgeCollection<
       input: readonly Readonly<{
         from: NodeRef;
         to: NodeRef;
-        props?: z.input<E["schema"]>;
+        props?: PropsInput<E["schema"]>;
         id?: string;
         validFrom?: string | null;
         validTo?: string;
@@ -1370,7 +1370,7 @@ export function createEdgeCollection<
     async getOrCreateByEndpoints(
       from: NodeRef,
       to: NodeRef,
-      props: z.input<E["schema"]>,
+      props: PropsInput<E["schema"]>,
       options?: EdgeGetOrCreateByEndpointsOptions<E>,
     ): Promise<EdgeGetOrCreateByEndpointsResult<E>> {
       assertValidityEndMutation(options ?? {}, {
@@ -1413,7 +1413,7 @@ export function createEdgeCollection<
       input: readonly Readonly<{
         from: NodeRef;
         to: NodeRef;
-        props: z.input<E["schema"]>;
+        props: PropsInput<E["schema"]>;
         validFrom?: string | null;
         validTo?: string;
         clearValidTo?: true;

@@ -84,11 +84,11 @@ import {
   mergeKey,
 } from "./node-key";
 import type {
+  AnyNodeType,
   EdgeId,
   GraphDef,
   JsonValue,
   NodeId,
-  NodeType,
   ValidityEndMutation,
 } from "./typegraph-internal";
 import type {
@@ -99,7 +99,7 @@ import type {
 import { resolveEndClaims } from "./valid-window";
 
 /** A node id in its untyped (`NodeType`-default) branded form. */
-type AnyNodeId = NodeId<NodeType>;
+type AnyNodeId = NodeId<AnyNodeType>;
 
 /** Reason recorded on a {@link DroppedItem} for an edge to a deleted endpoint. */
 export const ENDPOINT_DELETED_DROP_REASON = "edge:endpoint-deleted" as const;

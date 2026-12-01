@@ -17,12 +17,16 @@
  *    props object through `.optional()`, `.nullable()`, `.default()`,
  *    `.prefault()`, `.catch()`, `.readonly()` and `.nonoptional()` wrappers,
  *    the shape of a nested `z.object()`, or the element of a `z.array()`,
- *    with no `.overwrite()` check on the schema under those wrappers (one
- *    rewrites its value on every parse, so it would rewrite the revived,
- *    untouched value). An `.overwrite()` on a wrapper is not consulted: the
- *    revived value is parsed through it, so a rewriting one changes an
- *    untouched date on every update. That re-parse of values the caller did
- *    not touch is the deferred update-validation design, not this one;
+ *    with no `.overwrite()` check on the schema under those wrappers, and no
+ *    `.overwrite()` check on a root `.readonly()` kind-schema wrapper (such as
+ *    `z.object(...).readonly().overwrite(...)` or a stacked `.readonly()` root
+ *    chain — one rewrites the whole props object on every parse, just like
+ *    `z.object(...).overwrite(...)`). An `.overwrite()` on a nested wrapper is
+ *    not consulted: the revived value is parsed through it, matching pre-PR
+ *    behavior for nested wrappers (such as sorting a nested
+ *    `z.array(z.date()).readonly().overwrite(...)`); a rewriting nested
+ *    wrapper still changes an untouched date on every update, which is the
+ *    deferred update-validation design, not this one;
  *  - the stored value is portable timestamp text ({@link isPortableTimestamp}):
  *    exactly the text the store writes for a `Date` it accepts (canonical UTC
  *    ISO in the years 0001 to 9999), so the revived `Date` serializes back to
@@ -60,6 +64,7 @@ import { type z } from "zod";
 import { objectSchemaShape } from "../core/kind-schema";
 import {
   hasOverwriteCheck,
+  hasOverwriteCheckInWrapperChain,
   unwrapTransparentWrappers,
 } from "../core/schema-wrappers";
 import { isPortableTimestamp } from "../utils/date";
@@ -80,7 +85,7 @@ function reviveObject(
     return [
       key,
       propertySchema === undefined ? element : (
-        reviveStoredDates(propertySchema, element)
+        reviveStoredDatesInner(propertySchema, element)
       ),
     ] as const;
   });
@@ -90,12 +95,7 @@ function reviveObject(
   return changed ? Object.fromEntries(entries) : value;
 }
 
-/**
- * `value`, as stored for a position whose schema is `schema`, with every
- * stored date text that position's schema accepts only as a `Date` revived
- * to that `Date`. Returns `value` itself when nothing is revived.
- */
-export function reviveStoredDates(schema: z.ZodType, value: unknown): unknown {
+function reviveStoredDatesInner(schema: z.ZodType, value: unknown): unknown {
   const unwrapped = unwrapTransparentWrappers(schema);
   // A schema that rewrites its value on every parse — on the date itself or on
   // an object or array holding it — would rewrite a revived stored value, so
@@ -115,12 +115,32 @@ export function reviveStoredDates(schema: z.ZodType, value: unknown): unknown {
     const element = def.element;
     if (element === undefined || !Array.isArray(value)) return value;
     const items = value as readonly unknown[];
-    const revived = items.map((item) => reviveStoredDates(element, item));
+    const revived = items.map((item) => reviveStoredDatesInner(element, item));
     return revived.some((item, index) => item !== items[index]) ? revived : (
         value
       );
   }
   return value;
+}
+
+/**
+ * `value`, as stored for a position whose schema is `schema`, with every
+ * stored date text that position's schema accepts only as a `Date` revived
+ * to that `Date`. Returns `value` itself when nothing is revived.
+ */
+export function reviveStoredDates(schema: z.ZodType, value: unknown): unknown {
+  // Root kind schemas newly accept `.readonly()` wrappers; an `.overwrite()`
+  // attached to that root wrapper chain (such as `.readonly().overwrite(...)`
+  // or stacked `.readonly()` chains) runs over every re-parse of the props
+  // object just like `z.object(...).overwrite(...)`, so refuse revival at the
+  // root while keeping nested wrapper recursion identical to plain schemas.
+  if (
+    objectSchemaShape(schema) !== undefined &&
+    hasOverwriteCheckInWrapperChain(schema)
+  ) {
+    return value;
+  }
+  return reviveStoredDatesInner(schema, value);
 }
 
 /**

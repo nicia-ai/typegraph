@@ -1,5 +1,5 @@
 import { type GraphIdentityConfig } from "../core/define-graph";
-import { type AnyEdgeType, type NodeType } from "../core/types";
+import { type AnyEdgeType, type AnyNodeType } from "../core/types";
 import {
   computeTransitiveClosure,
   invertClosure,
@@ -119,7 +119,7 @@ function disjointPairMembers(label: string): readonly [string, string] {
  * guarantees every member observes byte-identical ordering.
  */
 function computeSubClassComponents(
-  nodeKinds: ReadonlyMap<string, NodeType>,
+  nodeKinds: ReadonlyMap<string, AnyNodeType>,
   ancestors: ReadonlyMap<string, ReadonlySet<string>>,
   descendants: ReadonlyMap<string, ReadonlySet<string>>,
 ): ReadonlyMap<string, readonly string[]> {
@@ -177,7 +177,7 @@ export type RegistryClosures = Readonly<{
  */
 export class KindRegistry {
   // === Node & Edge Kinds ===
-  readonly nodeKinds: ReadonlyMap<string, NodeType>;
+  readonly nodeKinds: ReadonlyMap<string, AnyNodeType>;
   readonly edgeKinds: ReadonlyMap<string, AnyEdgeType>;
   /**
    * Durable graph identity capability; supplies the identity defaults for
@@ -252,7 +252,7 @@ export class KindRegistry {
   readonly edgeImplyingClosure: ReadonlyMap<string, ReadonlySet<string>>;
 
   constructor(
-    nodeKinds: ReadonlyMap<string, NodeType>,
+    nodeKinds: ReadonlyMap<string, AnyNodeType>,
     edgeKinds: ReadonlyMap<string, AnyEdgeType>,
     closures: RegistryClosures,
     identity?: GraphIdentityConfig,
@@ -806,7 +806,7 @@ export class KindRegistry {
   /**
    * Gets a node kind by name.
    */
-  getNodeType(name: string): NodeType | undefined {
+  getNodeType(name: string): AnyNodeType | undefined {
     return this.nodeKinds.get(name);
   }
 
@@ -1332,7 +1332,7 @@ export function computeClosuresFromNamedOntology(
 /**
  * Gets the name from a NodeType, EdgeType, or string.
  */
-function getKindName(kindOrIri: NodeType | AnyEdgeType | string): string {
+function getKindName(kindOrIri: AnyNodeType | AnyEdgeType | string): string {
   if (typeof kindOrIri === "string") {
     return kindOrIri;
   }

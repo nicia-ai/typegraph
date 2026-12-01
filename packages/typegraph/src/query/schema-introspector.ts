@@ -1,7 +1,7 @@
 import { type z } from "zod";
 
 import { getEmbeddingDimensions } from "../core/embedding";
-import { objectSchemaShape } from "../core/kind-schema";
+import { objectSchemaShape, unwrapKindObjectSchema } from "../core/kind-schema";
 import {
   getSearchableMetadata,
   type SearchableMetadata,
@@ -520,10 +520,11 @@ export function createSchemaIntrospector(
  * type for `z.looseObject`, `.passthrough()` and `.catchall()`.
  */
 function isClosedObjectSchema(schema: z.ZodType | undefined): boolean {
-  if (schema === undefined || objectSchemaShape(schema) === undefined) {
+  const objectSchema = unwrapKindObjectSchema(schema);
+  if (objectSchema === undefined) {
     return false;
   }
-  const { catchall } = schema.def as Readonly<{ catchall?: z.ZodType }>;
+  const catchall = objectSchema.def.catchall as z.ZodType | undefined;
   return catchall === undefined || catchall.type === "never";
 }
 

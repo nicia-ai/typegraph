@@ -8,13 +8,13 @@ import {
   kindOf,
   mergeKey,
 } from "./node-key";
-import type { JsonValue, NodeId, NodeType } from "./typegraph-internal";
+import type { AnyNodeType, JsonValue, NodeId } from "./typegraph-internal";
 import type { SimilarityStrategy } from "./types";
 
 /** A complete graph-merge node identity. */
 export type EntityRef = Readonly<{
   kind: string;
-  id: NodeId<NodeType>;
+  id: NodeId<AnyNodeType>;
 }>;
 
 /** Structured attribution for one candidate-recall path. */

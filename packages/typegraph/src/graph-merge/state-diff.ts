@@ -36,6 +36,7 @@ import {
 import { assertionIdentityKey, assertionTruthKey } from "./merge-identity";
 import { compareStrings, type MergeKey, mergeKey } from "./node-key";
 import type {
+  AnyNodeType,
   EdgeId,
   EntityKey,
   GraphBackend,
@@ -43,7 +44,6 @@ import type {
   IdentityTransferAssertion,
   LineageDelta,
   NodeId,
-  NodeType,
   Store,
 } from "./typegraph-internal";
 import {
@@ -105,7 +105,7 @@ const ENUMERATION_PAGE_SIZE = 1000;
  * re-parsing.
  */
 export type ModifiedNode = Readonly<{
-  id: NodeId<NodeType>;
+  id: NodeId<AnyNodeType>;
   kind: string;
   baseProps: Readonly<Record<string, unknown>>;
   forkProps: Readonly<Record<string, unknown>>;
@@ -114,7 +114,7 @@ export type ModifiedNode = Readonly<{
 
 /** A node present and live only on one side of the diff. */
 export type ChangedNode = Readonly<{
-  id: NodeId<NodeType>;
+  id: NodeId<AnyNodeType>;
   kind: string;
   props: Readonly<Record<string, unknown>>;
   row: NodeRow;
@@ -122,7 +122,7 @@ export type ChangedNode = Readonly<{
 
 /** Identifier of a node that the fork removed (live in base, gone in fork). */
 export type DeletedNode = Readonly<{
-  id: NodeId<NodeType>;
+  id: NodeId<AnyNodeType>;
   kind: string;
   /**
    * The instant the fork soft-deleted the node, read from its own row, or
@@ -175,8 +175,8 @@ const EXPLICIT_RETRACTION: RetractionCause = { kind: "explicit" };
 export type ChangedEdge = Readonly<{
   id: EdgeId;
   kind: string;
-  fromId: NodeId<NodeType>;
-  toId: NodeId<NodeType>;
+  fromId: NodeId<AnyNodeType>;
+  toId: NodeId<AnyNodeType>;
   fromKind: string;
   toKind: string;
   props: Readonly<Record<string, unknown>>;
@@ -187,8 +187,8 @@ export type ChangedEdge = Readonly<{
 export type ModifiedEdge = Readonly<{
   id: EdgeId;
   kind: string;
-  fromId: NodeId<NodeType>;
-  toId: NodeId<NodeType>;
+  fromId: NodeId<AnyNodeType>;
+  toId: NodeId<AnyNodeType>;
   fromKind: string;
   toKind: string;
   baseProps: Readonly<Record<string, unknown>>;
@@ -228,7 +228,7 @@ export type ValidWindow = Readonly<{
  * this bucket (`reopensValidity`), because it asserts the opposite of a delete.
  */
 export type WindowedNode = Readonly<{
-  id: NodeId<NodeType>;
+  id: NodeId<AnyNodeType>;
   kind: string;
   base: ValidWindow;
   fork: ValidWindow;
@@ -250,8 +250,8 @@ export type WindowedNode = Readonly<{
 export type WindowedEdge = Readonly<{
   id: EdgeId;
   kind: string;
-  fromId: NodeId<NodeType>;
-  toId: NodeId<NodeType>;
+  fromId: NodeId<AnyNodeType>;
+  toId: NodeId<AnyNodeType>;
   fromKind: string;
   toKind: string;
   props: Readonly<Record<string, unknown>>;
@@ -677,7 +677,7 @@ function diffNodeKind(
     const forkProps = parseRowProps(forkRow.props);
     if (baseRow === undefined || !isLive(baseRow)) {
       created.push({
-        id: forkRow.id as NodeId<NodeType>,
+        id: forkRow.id as NodeId<AnyNodeType>,
         kind,
         props: forkProps,
         row: forkRow,
@@ -687,7 +687,7 @@ function diffNodeKind(
     const baseProps = parseRowProps(baseRow.props);
     if (canonicalizeProps(baseProps) !== canonicalizeProps(forkProps)) {
       modified.push({
-        id: forkRow.id as NodeId<NodeType>,
+        id: forkRow.id as NodeId<AnyNodeType>,
         kind,
         baseProps,
         forkProps,
@@ -698,7 +698,7 @@ function diffNodeKind(
     const forkWindow = validWindowOf(forkRow);
     if (windowsDiffer(baseWindow, forkWindow)) {
       windowed.push({
-        id: forkRow.id as NodeId<NodeType>,
+        id: forkRow.id as NodeId<AnyNodeType>,
         kind,
         base: baseWindow,
         fork: forkWindow,
@@ -713,7 +713,7 @@ function diffNodeKind(
     const forkRow = forkIndex.get(baseRow.id);
     if (forkRow === undefined || !isLive(forkRow)) {
       deleted.push({
-        id: baseRow.id as NodeId<NodeType>,
+        id: baseRow.id as NodeId<AnyNodeType>,
         kind,
         deletedAt:
           forkRow === undefined ? undefined : (
@@ -758,8 +758,8 @@ function diffEdgeKind(
       created.push({
         id: forkRow.id as EdgeId,
         kind,
-        fromId: forkRow.from_id as NodeId<NodeType>,
-        toId: forkRow.to_id as NodeId<NodeType>,
+        fromId: forkRow.from_id as NodeId<AnyNodeType>,
+        toId: forkRow.to_id as NodeId<AnyNodeType>,
         fromKind: forkRow.from_kind,
         toKind: forkRow.to_kind,
         props: forkProps,
@@ -772,8 +772,8 @@ function diffEdgeKind(
       modified.push({
         id: forkRow.id as EdgeId,
         kind,
-        fromId: forkRow.from_id as NodeId<NodeType>,
-        toId: forkRow.to_id as NodeId<NodeType>,
+        fromId: forkRow.from_id as NodeId<AnyNodeType>,
+        toId: forkRow.to_id as NodeId<AnyNodeType>,
         fromKind: forkRow.from_kind,
         toKind: forkRow.to_kind,
         baseProps,
@@ -787,8 +787,8 @@ function diffEdgeKind(
       windowed.push({
         id: forkRow.id as EdgeId,
         kind,
-        fromId: forkRow.from_id as NodeId<NodeType>,
-        toId: forkRow.to_id as NodeId<NodeType>,
+        fromId: forkRow.from_id as NodeId<AnyNodeType>,
+        toId: forkRow.to_id as NodeId<AnyNodeType>,
         fromKind: forkRow.from_kind,
         toKind: forkRow.to_kind,
         props: forkProps,

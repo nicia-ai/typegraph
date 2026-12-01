@@ -8,10 +8,10 @@ import { ConfigurationError } from "../errors";
 import { compareStrings } from "../utils/compare";
 import { createDataKeyedBag, hasOwnKey } from "../utils/object";
 import {
+  type AnyNodeType,
   type EdgeTargetMap,
   type EdgeTargets,
   isNodeType,
-  type NodeType,
 } from "./types";
 
 /**
@@ -32,10 +32,10 @@ export function isEdgeTargetMap(value: unknown): value is EdgeTargetMap {
 /**
  * Projects all target node types into a deduplicated flat array.
  */
-export function projectTargetNodes(to: EdgeTargets): readonly NodeType[] {
+export function projectTargetNodes(to: EdgeTargets): readonly AnyNodeType[] {
   const seen = new Set<string>();
-  const result: NodeType[] = [];
-  const lists: readonly (readonly NodeType[])[] =
+  const result: AnyNodeType[] = [];
+  const lists: readonly (readonly AnyNodeType[])[] =
     Array.isArray(to) ? [to] : Object.values(to);
   for (const targets of lists) {
     for (const node of targets) {
@@ -67,14 +67,14 @@ export type EndpointPair = Readonly<{
  * Extracts and canonicalizes (deduplicates and sorts) all valid endpoint pairs for an edge.
  */
 export function getEdgeEndpointPairs(
-  from: readonly NodeType[],
+  from: readonly AnyNodeType[],
   to: EdgeTargets,
 ): readonly EndpointPair[] {
   const pairs: EndpointPair[] = [];
   const seen = new Set<string>();
 
   if (Array.isArray(to)) {
-    const toArray: readonly NodeType[] = to;
+    const toArray: readonly AnyNodeType[] = to;
     for (const fromNode of from) {
       for (const toNode of toArray) {
         const key = `${fromNode.kind}\0${toNode.kind}`;
@@ -115,10 +115,10 @@ export function formatEndpointPairs(pairs: readonly EndpointPair[]): string {
  * Normalizes a target map by deduplicating target nodes by kind.
  */
 export function normalizeTargetMap(to: EdgeTargetMap): EdgeTargetMap {
-  const result = createDataKeyedBag<readonly NodeType[]>();
+  const result = createDataKeyedBag<readonly AnyNodeType[]>();
   for (const [key, targets] of Object.entries(to)) {
     const seen = new Set<string>();
-    const uniqueTargets: NodeType[] = [];
+    const uniqueTargets: AnyNodeType[] = [];
     for (const t of targets) {
       if (!seen.has(t.kind)) {
         seen.add(t.kind);
@@ -135,7 +135,7 @@ export function normalizeTargetMap(to: EdgeTargetMap): EdgeTargetMap {
  */
 export function validateTargetMapEntries(
   name: string,
-  from: readonly NodeType[] | undefined,
+  from: readonly AnyNodeType[] | undefined,
   to: unknown,
 ): asserts to is EdgeTargetMap {
   if (!Array.isArray(from) || from.length === 0) {
@@ -156,7 +156,7 @@ export function validateTargetMapEntries(
   }
 
   const declaredSourceKinds = new Set<string>(
-    from.map((node: NodeType): string => node.kind),
+    from.map((node: AnyNodeType): string => node.kind),
   );
   const declaredSourceList = [...declaredSourceKinds];
   const mapKeys = Object.keys(to);

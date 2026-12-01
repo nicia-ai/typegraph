@@ -111,6 +111,47 @@ describe("reviveStoredDates", () => {
     expect(reviveStoredDateProps(schema, stored)).toBe(stored);
   });
 
+  it("revives nothing under a root .readonly().overwrite(...) object or stacked wrapper chain", () => {
+    const readonlyOverwrite = z
+      .object({ label: z.string(), at: z.date() })
+      .readonly()
+      .overwrite((value) => ({
+        ...value,
+        at: new Date(value.at.getTime() + 1),
+      }));
+    const stackedReadonlyOverwrite = readonlyOverwrite.readonly();
+
+    const stored = { label: "a", at: TEXT };
+    expect(reviveStoredDateProps(readonlyOverwrite, stored)).toBe(stored);
+    expect(reviveStoredDateProps(stackedReadonlyOverwrite, stored)).toBe(
+      stored,
+    );
+  });
+
+  it("revives dates inside nested .readonly().overwrite(...) fields on a plain root schema", () => {
+    const EARLIER_TEXT = "2023-05-06T07:08:09.000Z";
+    const EARLIER_DATE = new Date(EARLIER_TEXT);
+    const schema = z.object({
+      label: z.string(),
+      dates: z
+        .array(z.date())
+        .readonly()
+        .overwrite((dates) =>
+          [...dates].toSorted(
+            (left, right) => left.getTime() - right.getTime(),
+          ),
+        ),
+    });
+
+    const stored = { label: "a", dates: [TEXT, EARLIER_TEXT] };
+    const revived = reviveStoredDateProps(schema, stored);
+    expect(revived).toEqual({ label: "a", dates: [DATE, EARLIER_DATE] });
+    expect(schema.safeParse(revived)).toEqual({
+      success: true,
+      data: { label: "a", dates: [EARLIER_DATE, DATE] },
+    });
+  });
+
   it("revives through a refined object schema", () => {
     const schema = z
       .object({ from: z.date(), to: z.date() })

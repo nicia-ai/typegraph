@@ -12,6 +12,7 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { defineGraph } from "../src/core/define-graph";
+import { objectSchemaShape } from "../src/core/kind-schema";
 import { defineNode } from "../src/core/node";
 import { type NodeType } from "../src/core/types";
 import { GraphExtensionUnresolvedEndpointError } from "../src/graph-extension";
@@ -77,7 +78,7 @@ describe("graph-extension persistence — loader rewire", () => {
     expect(registry.hasNodeType("Person")).toBe(true);
     expect(registry.hasNodeType("Tag")).toBe(true);
     const tagType = registry.getNodeType("Tag");
-    expect(tagType?.schema.shape["name"]).toBeDefined();
+    expect(objectSchemaShape(tagType?.schema)?.["name"]).toBeDefined();
   });
 
   it("re-serializing the merged graph reproduces the same canonical hash", async () => {

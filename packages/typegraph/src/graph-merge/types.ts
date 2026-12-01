@@ -3,7 +3,7 @@
  *
  * Finalized against TypeGraph's real generic machinery: the design's illustrative
  * `Node<G, K>` / `NodeId<NodeKinds<G>>` collapse onto TypeGraph's public
- * `Node` / `Edge` / `NodeId<NodeType>` / `EdgeId` (which are themselves branded
+ * `Node` / `Edge` / `NodeId<AnyNodeType>` / `EdgeId` (which are themselves branded
  * over `NodeType` / `EdgeType`). The merge surface is parameterized over
  * `G extends GraphDef` so `Store<G>` and `GraphBranch<G>` thread the caller's
  * concrete graph definition end-to-end.
@@ -22,6 +22,7 @@ import type {
   MatchSource,
 } from "./evidence";
 import type {
+  AnyNodeType,
   EdgeId,
   EngineRevision,
   GetNodeType,
@@ -31,7 +32,6 @@ import type {
   Node,
   NodeId,
   NodeKinds,
-  NodeType,
   Store,
 } from "./typegraph-internal";
 
@@ -227,7 +227,7 @@ export type Embedder = (
  */
 export type SimilarityStrategy<
   G extends GraphDef = GraphDef,
-  K extends NodeType = NodeType,
+  K extends AnyNodeType = AnyNodeType,
 > =
   | Readonly<{
       kind: "hybrid";
@@ -254,7 +254,7 @@ export type SimilarityStrategy<
  */
 export type ResolveConfig<
   G extends GraphDef = GraphDef,
-  K extends NodeType = NodeType,
+  K extends AnyNodeType = AnyNodeType,
 > = Readonly<{
   /**
    * Cheap exact-equality blocking key, evaluated before similarity to bound the
@@ -308,7 +308,7 @@ export type ResolveConfig<
  * survivor.
  */
 export type ResolvedCluster = Readonly<{
-  members: readonly NodeId<NodeType>[];
+  members: readonly NodeId<AnyNodeType>[];
 }>;
 
 /**
@@ -414,7 +414,7 @@ export type MergeOptions<G extends GraphDef = GraphDef> = Readonly<{
    * Deterministic survivor selection within a cluster. Default: the member with
    * the lexicographically-minimal node id.
    */
-  canonical?: (cluster: ResolvedCluster) => NodeId<NodeType>;
+  canonical?: (cluster: ResolvedCluster) => NodeId<AnyNodeType>;
   /** Populate the report-only provenance index. Default `true`. */
   provenance?: boolean;
   /**
@@ -484,8 +484,8 @@ export type MergeIncrementalArgs<G extends GraphDef = GraphDef> = Readonly<{
  * Records that a set of fork node ids resolved to a single canonical survivor.
  */
 export type EntityResolution = Readonly<{
-  canonicalId: NodeId<NodeType>;
-  memberIds: readonly NodeId<NodeType>[];
+  canonicalId: NodeId<AnyNodeType>;
+  memberIds: readonly NodeId<AnyNodeType>[];
   /**
    * The kind the canonical survivor is written under: its staged kind, or,
    * when `reconcileTypes: "ontology"` retypes the cluster, the reconciled
@@ -513,7 +513,7 @@ export type ConflictingValue = Readonly<{
  * policy selected.
  */
 export type PropertyConflict<G extends GraphDef = GraphDef> = Readonly<{
-  entityId: NodeId<NodeType> | EdgeId;
+  entityId: NodeId<AnyNodeType> | EdgeId;
   kind: string;
   property: string;
   values: readonly ConflictingValue[];
@@ -529,7 +529,7 @@ export type PropertyConflict<G extends GraphDef = GraphDef> = Readonly<{
  * {@link NodeId} for a node conflict and an {@link EdgeId} for an edge conflict.
  */
 export type DeleteModifyConflict = Readonly<{
-  entityId: NodeId<NodeType> | EdgeId;
+  entityId: NodeId<AnyNodeType> | EdgeId;
   kind: string;
   deletedBy: BranchId;
   modifiedBy: BranchId;
@@ -541,7 +541,7 @@ export type DeleteModifyConflict = Readonly<{
  * canonical (most-specific) type via ontology reconciliation.
  */
 export type TypeReconciliation = Readonly<{
-  entityId: NodeId<NodeType>;
+  entityId: NodeId<AnyNodeType>;
   fromTypes: readonly string[];
   toType: string;
   /** Accepted ontology-retype witness, when emitted by graph merge. */
@@ -558,7 +558,7 @@ export type TypeReconciliation = Readonly<{
  * assertion id (it is not a graph entity and carries no brand).
  */
 export type DroppedItem =
-  | Readonly<{ kind: "node"; id: NodeId<NodeType>; reason: string }>
+  | Readonly<{ kind: "node"; id: NodeId<AnyNodeType>; reason: string }>
   | Readonly<{ kind: "edge"; id: EdgeId; reason: string }>
   | Readonly<{ kind: "identity"; id: string; reason: string }>;
 
@@ -641,7 +641,7 @@ export type ValidityEndResolution = Readonly<{
  */
 export type ReportNodeIdentity = Readonly<{
   kind: string;
-  id: NodeId<NodeType>;
+  id: NodeId<AnyNodeType>;
 }>;
 
 /**
@@ -667,7 +667,7 @@ export type BaseAmbiguity = Readonly<{
  * no on-graph prop tagging (deferred to the AgentFS phase).
  */
 export type BranchProvenance = Readonly<{
-  nodeIds: readonly NodeId<NodeType>[];
+  nodeIds: readonly NodeId<AnyNodeType>[];
   edgeIds: readonly EdgeId[];
 }>;
 

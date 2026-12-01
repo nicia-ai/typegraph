@@ -17,7 +17,7 @@ import { MAX_PG_IDENTIFIER_LENGTH } from "../constants";
 import type { EdgeKinds, GraphDef, NodeKinds } from "../core/define-graph";
 import { type RecordedInstant, resolveReadCoordinate } from "../core/temporal";
 import type { KindEntity } from "../core/types";
-import type { AnyEdgeType, NodeType, TemporalMode } from "../core/types";
+import type { AnyEdgeType, AnyNodeType, TemporalMode } from "../core/types";
 import {
   CompositionConfigurationError,
   ConfigurationError,
@@ -185,7 +185,7 @@ export type SubsetEdge<G extends GraphDef, K extends EdgeKinds<G>> = {
 
 export type EmptyShape = Readonly<Record<never, never>>;
 
-export type NodeProjectionPropertyKey<N extends NodeType> = Exclude<
+export type NodeProjectionPropertyKey<N extends AnyNodeType> = Exclude<
   keyof Node<N>,
   "id" | "kind" | "meta"
 > &
@@ -197,7 +197,7 @@ export type EdgeProjectionPropertyKey<E extends AnyEdgeType> = Exclude<
 > &
   string;
 
-export type SubgraphNodeProjectionField<N extends NodeType = NodeType> =
+export type SubgraphNodeProjectionField<N extends AnyNodeType = AnyNodeType> =
   NodeProjectionPropertyKey<N> | "meta";
 
 export type SubgraphEdgeProjectionField<E extends AnyEdgeType = AnyEdgeType> =
@@ -275,7 +275,7 @@ export type HasMeta<Selection extends readonly string[] | undefined> =
   : false;
 
 export type SelectedNodeProps<
-  N extends NodeType,
+  N extends AnyNodeType,
   Selection extends readonly string[] | undefined,
 > =
   Selection extends readonly string[] ?
@@ -291,7 +291,7 @@ export type SelectedEdgeProps<
   : EmptyShape;
 
 export type ProjectedNodeResult<
-  N extends NodeType,
+  N extends AnyNodeType,
   Selection extends readonly string[] | undefined,
 > = Readonly<Pick<Node<N>, "id" | "kind">> &
   Readonly<SelectedNodeProps<N, Selection>> &

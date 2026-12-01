@@ -1,4 +1,4 @@
-import type { NodeId, NodeType } from "@nicia-ai/typegraph";
+import type { NodeId } from "@nicia-ai/typegraph";
 import type { JsonValue } from "@nicia-ai/typegraph/core";
 import { generateId } from "@nicia-ai/typegraph/core";
 import { describe, expect, it } from "vitest";
@@ -24,7 +24,7 @@ import type {
 import { asBranchId } from "../../src/graph-merge/types";
 import { requireDefined } from "../../src/utils/presence";
 
-type AnyNodeId = NodeId<NodeType>;
+type AnyNodeId = NodeId;
 
 /** A bare node id — for ClusterMember ids and the public bare-id ResolvedCluster. */
 function nodeId(value: string): AnyNodeId {

@@ -284,6 +284,7 @@ import type {
 import type { ReconcileClusterInput } from "./type-reconcile";
 import { mostSpecificCommonKind, reconcileTypes } from "./type-reconcile";
 import type {
+  AnyNodeType,
   CompositionWindowVerdict,
   Edge,
   EdgeId,
@@ -298,7 +299,6 @@ import type {
   NodeDeletePolicy,
   NodeId,
   NodeRow,
-  NodeType,
   Store,
   TransactionDeleteNodeWithPolicy,
   TransactionOptions,
@@ -370,7 +370,7 @@ import type { ValidToChange } from "./valid-window";
 import { resolveValidWindows } from "./valid-window";
 
 /** A node id in its untyped (`NodeType`-default) branded form. */
-type AnyNodeId = NodeId<NodeType>;
+type AnyNodeId = NodeId<AnyNodeType>;
 
 /** Reserved synthetic branch id for the live target in `mergeIncremental()`. */
 
@@ -378,14 +378,14 @@ type AnyNodeId = NodeId<NodeType>;
  * Materializes a {@link Node}-shaped object from a staged new node's parsed
  * props. The blocking (T5) and similarity (T6) phases read schema fields directly
  * off the node (`node.name`), so the props must be spread at the top level with
- * `kind`/`id` alongside — exactly the runtime shape `Node<NodeType>` carries.
+ * `kind`/`id` alongside — exactly the runtime shape `Node<AnyNodeType>` carries.
  */
-function asNode(staged: StagedNewNode): Node<NodeType> {
+function asNode(staged: StagedNewNode): Node<AnyNodeType> {
   return {
     kind: staged.node.kind,
     id: staged.node.id,
     ...staged.node.props,
-  } as unknown as Node<NodeType>;
+  } as unknown as Node<AnyNodeType>;
 }
 
 /**

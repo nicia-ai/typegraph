@@ -19,8 +19,8 @@ import {
 } from "../../core/temporal";
 import {
   type AnyEdgeType,
+  type AnyNodeType,
   type EdgeType,
-  type NodeType,
   type TemporalMode,
 } from "../../core/types";
 import {
@@ -2503,7 +2503,7 @@ export class QueryBuilder<
     return buildFieldBuilderForTypeInfo(ref, typeInfo);
   }
 
-  #createNodeAccessor(alias: string): NodeAccessor<NodeType> {
+  #createNodeAccessor(alias: string): NodeAccessor<AnyNodeType> {
     const kindNames = this.#getKindNamesForAlias(alias);
     const idAccessor = stringField(
       fieldRef(alias, ["id"], { valueType: "string" }),
@@ -2534,11 +2534,11 @@ export class QueryBuilder<
             kindNames,
             "node",
           ),
-      } as unknown as NodeAccessor<NodeType>;
+      } as unknown as NodeAccessor<AnyNodeType>;
     }
 
     // Use a Proxy to provide flattened property access
-    return new Proxy({} as NodeAccessor<NodeType>, {
+    return new Proxy({} as NodeAccessor<AnyNodeType>, {
       get: (_, property: string | symbol) => {
         // Handle symbols and special properties to avoid infinite loops
         if (typeof property === "symbol") return;

@@ -3,8 +3,6 @@
  *
  * Provides an ergonomic API for CRUD operations on a specific node type.
  */
-import { type z } from "zod";
-
 import { bindExtraIfReachable } from "../../backend/capabilities/bind";
 import { BATCH_POINT_READ } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
@@ -15,8 +13,8 @@ import {
 } from "../../backend/types";
 import { type GraphDef } from "../../core/define-graph";
 import {
+  type AnyNodeType,
   type NodeId,
-  type NodeType,
   type TemporalMode,
 } from "../../core/types";
 import {
@@ -87,6 +85,8 @@ import {
   type NodeGetOrCreateByConstraintResult,
   type NodeReparentOptions,
   type NodeReparentResult,
+  type PartialPropsInput,
+  type PropsInput,
   type QueryOptions,
   type UpdateNodeInput,
   type ValidityEndMutation,
@@ -140,19 +140,19 @@ export type NodeSetUpdateRequest =
  * Narrows unparameterized Node to Node<N>.
  * Safe: props are validated by Zod at creation/update boundaries.
  */
-function narrowNode<N extends NodeType>(node: Node): Node<N> {
+function narrowNode<N extends AnyNodeType>(node: Node): Node<N> {
   return node as Node<N>;
 }
 
 /**
  * Narrows a readonly Node array to Node<N>[].
  */
-function narrowNodes<N extends NodeType>(nodes: readonly Node[]): Node<N>[] {
+function narrowNodes<N extends AnyNodeType>(nodes: readonly Node[]): Node<N>[] {
   return nodes as Node<N>[];
 }
 
 /** Adapts a schema-shaped typed callback to the runtime dynamic accessor. */
-type NodeCollectionPredicateAccessor<N extends NodeType> =
+type NodeCollectionPredicateAccessor<N extends AnyNodeType> =
   string extends N["kind"] ? DynamicNodeAccessor : NodeAccessor<N>;
 
 /** Supports both dynamic `.field(name)` and a typed property named `field`. */
@@ -175,7 +175,7 @@ function createFieldMember(
   });
 }
 
-function evaluateNodePredicate<N extends NodeType>(
+function evaluateNodePredicate<N extends AnyNodeType>(
   accessor: DynamicNodeAccessor,
   predicate: (accessor: NodeCollectionPredicateAccessor<N>) => Predicate,
 ): Predicate {
@@ -582,7 +582,7 @@ export function createNodeCollection<
 
   return {
     async create(
-      props: z.input<N["schema"]>,
+      props: PropsInput<N["schema"]>,
       options?: NodeCreateOptions,
     ): Promise<Node<N>> {
       return this.createFromRecord(props, options);
@@ -648,7 +648,7 @@ export function createNodeCollection<
 
     async update(
       id: NodeId<N>,
-      props: Partial<z.input<N["schema"]>>,
+      props: PartialPropsInput<N["schema"]>,
       options?: ValidityEndMutation,
     ): Promise<Node<N>> {
       return runWrite("update", [], async (call) => {
@@ -1008,7 +1008,7 @@ export function createNodeCollection<
 
     async upsertById(
       id: string,
-      props: z.input<N["schema"]>,
+      props: PropsInput<N["schema"]>,
       options?: NodeUpsertOptions,
     ): Promise<Node<N>> {
       return this.upsertByIdFromRecord(id, props, options);
@@ -1127,7 +1127,7 @@ export function createNodeCollection<
     },
 
     async bulkCreate(
-      input: readonly (Readonly<{ props: z.input<N["schema"]> }> &
+      input: readonly (Readonly<{ props: PropsInput<N["schema"]> }> &
         NodeCreateOptions)[],
     ): Promise<Node<N>[]> {
       // One read of the input: its refusals, rows and receipt count all
@@ -1144,7 +1144,7 @@ export function createNodeCollection<
     async bulkReplaceById(
       input: readonly Readonly<{
         id: string;
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
       }>[],
     ): Promise<Node<N>[]> {
       // One read of the input: its refusals, rows and receipt count all
@@ -1268,7 +1268,7 @@ export function createNodeCollection<
     async bulkUpsertById(
       input: readonly Readonly<{
         id: string;
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
         validFrom?: string | null;
         validTo?: string;
         clearValidTo?: true;
@@ -1581,7 +1581,7 @@ export function createNodeCollection<
 
     async bulkInsert(
       input: readonly Readonly<{
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
         id?: string;
         validFrom?: string | null;
         validTo?: string;
@@ -1628,7 +1628,7 @@ export function createNodeCollection<
 
     async findByConstraint(
       constraintName: string,
-      props: z.input<N["schema"]>,
+      props: PropsInput<N["schema"]>,
     ): Promise<Node<N> | undefined> {
       enterReadCall(writes, parent);
       try {
@@ -1647,7 +1647,7 @@ export function createNodeCollection<
     async bulkFindByConstraint(
       constraintName: string,
       items: readonly Readonly<{
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
       }>[],
     ): Promise<(Node<N> | undefined)[]> {
       if (items.length === 0) return [];
@@ -1675,7 +1675,7 @@ export function createNodeCollection<
     async bulkFindByIndex(
       indexName: string,
       items: readonly Readonly<{
-        props: Partial<z.input<N["schema"]>>;
+        props: PartialPropsInput<N["schema"]>;
       }>[],
       options?: NodeBulkFindByIndexOptions,
     ): Promise<readonly Node<N>[][]> {
@@ -1702,7 +1702,7 @@ export function createNodeCollection<
 
     async getOrCreateByConstraint(
       constraintName: string,
-      props: z.input<N["schema"]>,
+      props: PropsInput<N["schema"]>,
       options?: NodeGetOrCreateByConstraintOptions,
     ): Promise<NodeGetOrCreateByConstraintResult<N>> {
       // No enclosing transaction: the found path is a pure read and must not
@@ -1725,7 +1725,7 @@ export function createNodeCollection<
     async bulkGetOrCreateByConstraint(
       constraintName: string,
       input: readonly NodeBulkGetOrCreateByConstraintItem<
-        z.input<N["schema"]>
+        PropsInput<N["schema"]>
       >[],
       options?: NodeBulkGetOrCreateByConstraintOptions,
     ): Promise<NodeGetOrCreateByConstraintResult<N>[]> {
