@@ -342,7 +342,7 @@ describe("managed write exchange inventory", () => {
               props: { role: "Mixed Edge Update" },
             },
             {
-              id: "mixed-edge-create" as never,
+              id: "mixed-edge-create",
               from,
               to,
               props: { role: "Mixed Edge Create" },

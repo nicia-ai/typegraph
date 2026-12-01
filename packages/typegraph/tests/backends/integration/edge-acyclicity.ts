@@ -396,7 +396,7 @@ export function registerEdgeAcyclicityIntegrationTests(
 
         const refusals = await refusalNamesWithin(store, (edges) =>
           edges.bulkUpsertById([
-            { id: "fresh-a-b" as never, from: a, to: b, props: {} },
+            { id: "fresh-a-b", from: a, to: b, props: {} },
             { id: back.id, from: b, to: a, props: {} },
           ]),
         );

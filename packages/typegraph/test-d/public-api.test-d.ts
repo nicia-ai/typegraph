@@ -948,6 +948,61 @@ expectError(store.edges.worksAt.batchFindTo(personRef));
 expectError(store.edges.worksAt.batchFindByEndpoints(companyRef, personRef));
 
 // ============================================================
+// Edge bulkUpsertById accepts plain string and branded EdgeId
+// ============================================================
+
+declare const worksAtEdgeId: EdgeId<typeof worksAt>;
+declare const knowsEdgeId: EdgeId<typeof knows>;
+
+expectType<Promise<WorksAtEdge[]>>(
+  store.edges.worksAt.bulkUpsertById([
+    {
+      id: "edge:plain",
+      from: personRef,
+      to: companyRef,
+      props: { role: "Engineer" },
+    },
+    {
+      id: worksAtEdgeId,
+      from: personRef,
+      to: companyRef,
+      props: { role: "Staff" },
+    },
+  ]),
+);
+expectType<Promise<WorksAtEdge[]>>(
+  transactionContext.edges.worksAt.bulkUpsertById([
+    {
+      id: "edge:plain",
+      from: personRef,
+      to: companyRef,
+      props: { role: "Engineer" },
+    },
+    {
+      id: worksAtEdgeId,
+      from: personRef,
+      to: companyRef,
+      props: { role: "Staff" },
+    },
+  ]),
+);
+
+// ID-referencing edge operations stay branded on Store and TransactionContext
+expectError(store.edges.worksAt.getById("edge:plain"));
+expectError(store.edges.worksAt.getByIds(["edge:plain"]));
+expectError(store.edges.worksAt.update("edge:plain", { role: "Lead" }));
+expectError(store.edges.worksAt.delete("edge:plain"));
+expectError(store.edges.worksAt.hardDelete("edge:plain"));
+expectError(store.edges.worksAt.bulkDelete(["edge:plain"]));
+expectError(store.edges.worksAt.bulkHardDelete(["edge:plain"]));
+expectError(store.edges.worksAt.getById(knowsEdgeId));
+expectError(transactionContext.edges.worksAt.getById("edge:plain"));
+expectError(
+  transactionContext.edges.worksAt.update("edge:plain", { role: "Lead" }),
+);
+expectError(transactionContext.edges.worksAt.delete("edge:plain"));
+
+// ============================================================
 // Dynamic collection — ID parameters accept plain string
 // ============================================================
 

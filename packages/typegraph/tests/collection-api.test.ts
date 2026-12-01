@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
+  asEdgeId,
   defineEdge,
   defineGraph,
   defineNode,
@@ -1555,13 +1556,13 @@ describe("Bulk Operations (SQLite)", () => {
 
       const edges = await store.edges.worksAt.bulkUpsertById([
         {
-          id: "edge-1" as EdgeId<typeof worksAt>,
+          id: "edge-1",
           from: alice,
           to: acme,
           props: { role: "Engineer" },
         },
         {
-          id: "edge-2" as EdgeId<typeof worksAt>,
+          id: "edge-2",
           from: alice,
           to: techCorp,
           props: { role: "Consultant" },
@@ -1589,7 +1590,7 @@ describe("Bulk Operations (SQLite)", () => {
 
       const edges = await store.edges.worksAt.bulkUpsertById([
         {
-          id: "edge-1" as EdgeId<typeof worksAt>,
+          id: "edge-1",
           from: alice,
           to: acme,
           props: { role: "Senior Engineer" },
@@ -1614,13 +1615,13 @@ describe("Bulk Operations (SQLite)", () => {
 
       const edges = await store.edges.worksAt.bulkUpsertById([
         {
-          id: "edge-existing" as EdgeId<typeof worksAt>,
+          id: "edge-existing",
           from: alice,
           to: acme,
           props: { role: "Lead Engineer" },
         },
         {
-          id: "edge-new" as EdgeId<typeof worksAt>,
+          id: "edge-new",
           from: alice,
           to: techCorp,
           props: { role: "Advisor" },
@@ -1657,7 +1658,7 @@ describe("Bulk Operations (SQLite)", () => {
 
       const edges = await store.edges.worksAt.bulkUpsertById([
         {
-          id: "edge-del" as EdgeId<typeof worksAt>,
+          id: "edge-del",
           from: alice,
           to: acme,
           props: { role: "Engineer Reborn" },
@@ -1671,6 +1672,65 @@ describe("Bulk Operations (SQLite)", () => {
       const fetched = await store.edges.worksAt.getById(edge.id);
       expect(fetched).toBeDefined();
       expect(requireDefined(fetched).role).toBe("Engineer Reborn");
+    });
+
+    it("accepts plain string and branded IDs on store and transaction, returning branded edge IDs", async () => {
+      const alice = await store.nodes.Person.create({ name: "Alice" });
+      const acme = await store.nodes.Company.create({ name: "Acme Inc" });
+      const techCorp = await store.nodes.Company.create({ name: "TechCorp" });
+
+      const brandedId = asEdgeId<typeof worksAt>("edge:branded");
+      const [plainCreated, brandedCreated] =
+        await store.edges.worksAt.bulkUpsertById([
+          {
+            id: "edge:plain",
+            from: alice,
+            to: acme,
+            props: { role: "Engineer" },
+          },
+          {
+            id: brandedId,
+            from: alice,
+            to: techCorp,
+            props: { role: "Advisor" },
+          },
+        ]);
+
+      const plainEdge = requireDefined(plainCreated);
+      const brandedEdge = requireDefined(brandedCreated);
+      expect(plainEdge.id).toBe("edge:plain");
+      expect(brandedEdge.id).toBe("edge:branded");
+
+      // Returned IDs keep their EdgeId brand and pass directly to ID-referencing operations.
+      const fetched = await store.edges.worksAt.getById(plainEdge.id);
+      expect(requireDefined(fetched).role).toBe("Engineer");
+
+      const txResults = await store.transaction(async (tx) => {
+        return tx.edges.worksAt.bulkUpsertById([
+          {
+            id: "edge:plain",
+            from: alice,
+            to: acme,
+            props: { role: "Staff Engineer" },
+          },
+          {
+            id: brandedEdge.id,
+            from: alice,
+            to: techCorp,
+            props: { role: "Principal Advisor" },
+          },
+        ]);
+      });
+
+      const updatedPlain = requireDefined(txResults[0]);
+      const updatedBranded = requireDefined(txResults[1]);
+      expect(updatedPlain.role).toBe("Staff Engineer");
+      expect(updatedBranded.role).toBe("Principal Advisor");
+
+      await store.edges.worksAt.delete(updatedPlain.id);
+      expect(
+        await store.edges.worksAt.getById(updatedPlain.id),
+      ).toBeUndefined();
     });
   });
 

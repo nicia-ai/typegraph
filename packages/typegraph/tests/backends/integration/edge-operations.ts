@@ -181,7 +181,7 @@ export function registerEdgeOperationIntegrationTests(
       await expectEdgeIdentityMismatch(
         store.edges.worksAt.bulkUpsertById([
           {
-            id: edge.id as never,
+            id: edge.id,
             from: alice,
             to: bob as never,
             props: { role: "Engineer" },
@@ -308,13 +308,13 @@ export function registerEdgeOperationIntegrationTests(
       await expect(
         store.edges.knows.bulkUpsertById([
           {
-            id: "endpoint-new" as never,
+            id: "endpoint-new",
             from,
             to: originalTo,
             props: { since: "2020" },
           },
           {
-            id: "endpoint-new" as never,
+            id: "endpoint-new",
             from,
             to: differentTo,
             props: { since: "2021" },

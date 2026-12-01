@@ -256,7 +256,9 @@ export type EdgeId<E extends AnyEdgeType = AnyEdgeType> = string &
  * Use this when a persisted edge id has round-tripped through untyped storage
  * or an external boundary and must be passed back to read/update/delete
  * surfaces such as `getById`, `getByIds`, `update`, or `delete`.
- * Write surfaces that mint ids intentionally accept plain strings.
+ * Write surfaces that mint or claim ids, such as `create(..., { id })`,
+ * `bulkCreate`, `bulkInsert`, and `bulkUpsertById`, intentionally accept
+ * plain strings.
  *
  * @throws {ValidationError} when `value` is empty.
  */
