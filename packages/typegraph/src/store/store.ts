@@ -82,7 +82,6 @@ import {
 } from "../backend/row-mappers";
 import { resolveSchemaClearFence } from "../backend/schema-clear-fence";
 import { schemaKindHasRows } from "../backend/schema-kind-emptiness";
-import { settingScopeOfTransaction } from "../backend/transaction-local-settings";
 import {
   type AdapterBackend,
   type BackendCapabilities,
@@ -371,8 +370,9 @@ import {
 } from "./materialize-removals";
 import { ensureFocusedStatusTable } from "./materialize-shared";
 import {
-  hasNativeTransactionLowerOrderLock,
+  markNativeTransactionExternalSqlExposed,
   markNativeTransactionLowerOrderLock,
+  resolveTransactionClearFenceMode,
 } from "./native-transaction-state";
 import {
   countNeighbors as countNeighborsImpl,
@@ -1519,13 +1519,23 @@ async function reconcileTransactionClearState(
   return true;
 }
 
-function runBeforeWrite<T>(
-  beforeWrite: ((entry: OperationEntry) => Promise<void>) | undefined,
+type TransactionWriteHook = Readonly<{
+  before: (entry: OperationEntry) => Promise<void>;
+  after: (entry: OperationEntry) => void;
+}>;
+
+async function runBeforeWrite<T>(
+  writeHook: TransactionWriteHook | undefined,
   entry: OperationEntry,
   run: () => Promise<T>,
 ): Promise<T> {
-  if (beforeWrite === undefined) return run();
-  return beforeWrite(entry).then(() => run());
+  if (writeHook === undefined) return run();
+  await writeHook.before(entry);
+  try {
+    return await run();
+  } finally {
+    writeHook.after(entry);
+  }
 }
 
 /**
@@ -3184,7 +3194,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
 
   #buildNodeOperations(
     ctx: NodeOperationContext<G>,
-    beforeWrite?: (entry: OperationEntry) => Promise<void>,
+    beforeWrite?: TransactionWriteHook,
   ): NodeOperations {
     return {
       defaultTemporalMode: this.#graph.defaults.temporalMode,
@@ -3345,7 +3355,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
 
   #buildEdgeOperations(
     ctx: EdgeOperationContext<G>,
-    beforeWrite?: (entry: OperationEntry) => Promise<void>,
+    beforeWrite?: TransactionWriteHook,
   ): EdgeOperations {
     return {
       defaultTemporalMode: this.#graph.defaults.temporalMode,
@@ -5890,14 +5900,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       );
       return cleared ? undefined : this.#schemaMetadata.schemaVersion;
     };
-    const beforeTransactionWrite = async (
-      entry: OperationEntry,
-    ): Promise<void> => {
-      await reconcileSchemaVersion(operationEntryBackend(entry));
-      markNativeTransactionLowerOrderLock(
-        operationEntrySession(entry)?.native,
-        this.graphId,
-      );
+    const transactionWriteHook: TransactionWriteHook = {
+      before: async (entry: OperationEntry): Promise<void> => {
+        await reconcileSchemaVersion(operationEntryBackend(entry));
+      },
+      after: (entry: OperationEntry): void => {
+        markNativeTransactionLowerOrderLock(
+          operationEntrySession(entry)?.native,
+          this.graphId,
+        );
+      },
     };
     // No statistics auto-refresh inside a caller-provided transaction:
     // ANALYZE from another connection cannot see the uncommitted rows,
@@ -5923,7 +5935,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       const nodeOperations: NodeOperations = {
         ...this.#buildNodeOperations(
           nodeOperationContext,
-          beforeTransactionWrite,
+          transactionWriteHook,
         ),
         createQuery: () =>
           this.#createQueryForBackend(
@@ -5942,7 +5954,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             attempt,
             currentSchemaVersion,
           ),
-          beforeTransactionWrite,
+          transactionWriteHook,
         ),
         createQuery: () =>
           this.#createQueryForBackend(
@@ -5963,23 +5975,25 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           backend: txBackend,
           deleteNodeWithPolicy: async (work, policy) => {
             const operation = enterOperation(session);
-            await beforeTransactionWrite(operation);
-            return executeNodeDelete(
-              nodeOperationContext,
-              work.kind,
-              work.id,
-              operation,
-              { policy },
+            return runBeforeWrite(transactionWriteHook, operation, () =>
+              executeNodeDelete(
+                nodeOperationContext,
+                work.kind,
+                work.id,
+                operation,
+                { policy },
+              ),
             );
           },
           reviveNode: async (work) => {
             const operation = enterOperation(session);
-            await beforeTransactionWrite(operation);
-            return executeNodeRevive(
-              nodeOperationContext,
-              work.kind,
-              work.id,
-              operation,
+            return runBeforeWrite(transactionWriteHook, operation, () =>
+              executeNodeRevive(
+                nodeOperationContext,
+                work.kind,
+                work.id,
+                operation,
+              ),
             );
           },
           acquireWriteFences: async (refusal) => {
@@ -5991,8 +6005,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               );
             }
             const operation = enterOperation(session);
-            await beforeTransactionWrite(operation);
-            await acquireManagedWriteFences(nodeOperationContext, operation);
+            await runBeforeWrite(transactionWriteHook, operation, () =>
+              acquireManagedWriteFences(nodeOperationContext, operation),
+            );
           },
           acquireReadFences: async () => {
             if (readOnly) {
@@ -6001,8 +6016,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               return;
             }
             const operation = enterOperation(session);
-            await beforeTransactionWrite(operation);
-            await acquireManagedWriteFences(nodeOperationContext, operation);
+            await runBeforeWrite(transactionWriteHook, operation, () =>
+              acquireManagedWriteFences(nodeOperationContext, operation),
+            );
           },
           assertWritable: (operation) => {
             for (const recorder of receiptRecorders) {
@@ -6075,13 +6091,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ) => {
         const operation = enterOperation(session);
         const schemaVersion = await reconcileSchemaVersion(operation.backend);
-        markNativeTransactionLowerOrderLock(session.native, this.graphId);
-        return this.#writeNodeUpsertBatch(
-          operation,
-          entries,
-          receiptRecorder,
-          schemaVersion,
-        );
+        try {
+          return await this.#writeNodeUpsertBatch(
+            operation,
+            entries,
+            receiptRecorder,
+            schemaVersion,
+          );
+        } finally {
+          markNativeTransactionLowerOrderLock(session.native, this.graphId);
+        }
       },
       ...this.#createTransactionReadSurface(txBackend, session, attempt),
       assertUnchangedSince: async (
@@ -6200,6 +6219,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             // anything through it.
             get sql(): TNativeTransaction {
               activeClearState.externalSqlExposed = true;
+              markNativeTransactionExternalSqlExposed(session.native);
               return releaseNativeTransaction(exposedSql);
             },
             sqlAvailability: "available",
@@ -6592,14 +6612,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // SQL was exposed (`tx.sql` or transaction adoption), or TypeGraph did
       // not open this transaction itself (e.g. a transaction-scoped backend),
       // prior lock ownership is unknown — use nonblocking `"upgrade"` instead.
-      const priorLockOwnershipUnknown =
-        execution.externalSqlExposed ||
-        settingScopeOfTransaction(controlTarget) !== "transaction" ||
-        hasNativeTransactionLowerOrderLock(
-          operationEntrySession(entry)?.native,
-          this.graphId,
-        );
-      const fenceMode = priorLockOwnershipUnknown ? "upgrade" : "acquire";
+      const fenceMode = resolveTransactionClearFenceMode(
+        controlTarget,
+        operationEntrySession(entry)?.native,
+        this.graphId,
+        execution.externalSqlExposed,
+      );
       await schemaClearFence(
         {
           graphId: this.graphId,

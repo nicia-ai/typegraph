@@ -1310,5 +1310,162 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
         "Row Upgrade Retried Winner",
       ]);
     });
+
+    it("uses nonblocking shared unversioned write acquisition after schema-managed writes or raw SQL so mixed-store transactions never deadlock with clear()", async () => {
+      const { poolA: firstPool, poolB: secondPool } = requirePools();
+      const dbA = drizzle(firstPool);
+      const backendA = createPostgresBackend(dbA);
+      const backendB = createPostgresBackend(drizzle(secondPool));
+
+      // Subcase 1 & 2: Caller-owned transaction writes through a schema-managed
+      // Store (retaining FOR SHARE on schema_versions), concurrent clear takes
+      // the Position 0 exclusive advisory lock and blocks on schema_versions,
+      // then the first transaction writes through an unversioned Store for the
+      // same graph. Nonblocking pg_try_advisory_xact_lock_shared must fail fast
+      // with TransactionConflictError instead of deadlocking (40P01).
+      for (const clearMode of ["store.clear", "tx.clear"] as const) {
+        const graph = graphNamed(
+          `pg_mixed_managed_then_unversioned_${clearMode.replace(".", "_")}`,
+        );
+        const [managedStoreA] = await createAdapterStoreWithSchema(
+          graph,
+          backendA,
+        );
+        const [managedStoreB] = await createAdapterStoreWithSchema(
+          graph,
+          backendB,
+        );
+        const unversionedStoreA = createAdapterStore(graph, backendA);
+        await managedStoreA.nodes.Person.create({ name: "Seed Mixed" });
+
+        const managedWrote = createGate();
+        const releaseUnversionedWrite = createGate();
+
+        const mixedTxErrorPromise = dbA
+          .transaction(async (nativeTx) => {
+            const managedTx = managedStoreA.withTransaction(nativeTx);
+            await managedTx.nodes.Person.create({ name: "Managed First" });
+            managedWrote.release();
+            await releaseUnversionedWrite.promise;
+            const unversionedTx = unversionedStoreA.withTransaction(nativeTx);
+            await unversionedTx.nodes.Person.create({
+              name: "Unversioned Second",
+            });
+          })
+          .catch((error: unknown) => error);
+
+        await managedWrote.promise;
+
+        const clearPromise =
+          clearMode === "store.clear" ?
+            managedStoreB.clear()
+          : managedStoreB.transaction(async (tx) => {
+              await tx.clear();
+              await tx.nodes.Person.create({ name: "Tx Clear Winner" });
+            });
+
+        // Let Connection B take Position 0 exclusive advisory lock and block on
+        // FOR UPDATE on schema_versions behind Connection A's FOR SHARE lock.
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        releaseUnversionedWrite.release();
+
+        const mixedError = await mixedTxErrorPromise;
+        expect(hasPostgresDeadlockCode(mixedError)).toBe(false);
+        expect(mixedError).toBeInstanceOf(TransactionConflictError);
+
+        await expect(clearPromise).resolves.toBeUndefined();
+        const remaining = await managedStoreB.nodes.Person.find();
+        expect(remaining.map((person) => person.name)).toEqual(
+          clearMode === "store.clear" ? [] : ["Tx Clear Winner"],
+        );
+      }
+
+      // Subcase 3: store.transaction() exposing tx.sql takes raw FOR SHARE on
+      // schema_versions before an unversioned write while clear() waits on
+      // schema_versions — must fail fast with TransactionConflictError, not 40P01.
+      const rawSqlGraph = graphNamed("pg_tx_sql_share_then_unversioned_write");
+      const [schemaSeedStore] = await createAdapterStoreWithSchema(
+        rawSqlGraph,
+        backendA,
+      );
+      const [clearStoreB] = await createAdapterStoreWithSchema(
+        rawSqlGraph,
+        backendB,
+      );
+      const unversionedSqlStoreA = createAdapterStore(rawSqlGraph, backendA);
+      await schemaSeedStore.nodes.Person.create({ name: "Seed Raw SQL Mixed" });
+
+      const rawLocked = createGate();
+      const releaseRawWrite = createGate();
+      let caughtInTxSql: unknown;
+
+      const rawSqlErrorPromise = unversionedSqlStoreA
+        .transaction(async (tx) => {
+          if (tx.sqlAvailability !== "available") {
+            throw new Error("expected PostgreSQL adapter tx.sql");
+          }
+          await tx.sql.execute(drizzleSql`
+            SELECT version
+            FROM "typegraph_schema_versions"
+            WHERE graph_id = ${rawSqlGraph.id} AND is_active = TRUE
+            FOR SHARE
+          `);
+          rawLocked.release();
+          await releaseRawWrite.promise;
+          try {
+            await tx.nodes.Person.create({ name: "Unversioned After Raw SQL" });
+          } catch (error) {
+            caughtInTxSql = error;
+            throw error;
+          }
+        })
+        .catch((error: unknown) => error);
+
+      await rawLocked.promise;
+      const clearAfterRawSql = clearStoreB.clear();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      releaseRawWrite.release();
+
+      const rawSqlError = await rawSqlErrorPromise;
+      expect(hasPostgresDeadlockCode(rawSqlError)).toBe(false);
+      expect(hasPostgresDeadlockCode(caughtInTxSql)).toBe(false);
+      expect(caughtInTxSql).toBeInstanceOf(TransactionConflictError);
+      await expect(clearAfterRawSql).resolves.toBeUndefined();
+      expect(await clearStoreB.nodes.Person.count()).toBe(0);
+
+      // Subcase 4: A transaction that ALREADY holds Position 0 exclusively via
+      // tx.clear() can still perform an unversioned write afterward even while
+      // another store.clear() is queued waiting for Position 0.
+      const postClearGraph = graphNamed("pg_post_tx_clear_write_with_waiter");
+      const postClearStoreA = createStore(postClearGraph, backendA, {
+        revisionTracking: true,
+      });
+      const postClearStoreB = createStore(postClearGraph, backendB, {
+        revisionTracking: true,
+      });
+      await postClearStoreA.nodes.Person.create({ name: "Before Clear" });
+
+      const clearedFirst = createGate();
+      const releasePostClearWrite = createGate();
+      const txWithPostClearWrite = postClearStoreA.transaction(async (tx) => {
+        await tx.clear();
+        clearedFirst.release();
+        await releasePostClearWrite.promise;
+        await tx.nodes.Person.create({ name: "After Clear Before Commit" });
+      });
+
+      await clearedFirst.promise;
+      let queuedClearFinished = false;
+      const queuedClear = postClearStoreB.clear().then(() => {
+        queuedClearFinished = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(queuedClearFinished).toBe(false);
+      releasePostClearWrite.release();
+
+      await expect(txWithPostClearWrite).resolves.toBeUndefined();
+      await expect(queuedClear).resolves.toBeUndefined();
+      expect(await postClearStoreB.nodes.Person.count()).toBe(0);
+    });
   },
 );

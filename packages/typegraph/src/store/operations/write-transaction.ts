@@ -94,7 +94,10 @@ import {
 } from "../../utils/sql-errors";
 import { CONSTRAINT_FENCE_DECIDES_UNDER_LOCK_ONLY } from "../claims/backing";
 import { type ConstraintFenceReason } from "../constraints";
-import { markNativeTransactionLowerOrderLock } from "../native-transaction-state";
+import {
+  markNativeTransactionLowerOrderLock,
+  resolveTransactionClearFenceMode,
+} from "../native-transaction-state";
 import {
   enterOperation,
   openTransactionSession,
@@ -578,16 +581,23 @@ export async function lockSchemaVersionForStoreWrite(
     const unversionedFence = resolveUnversionedWriteFence(backend);
     if (unversionedFence === undefined) return;
 
-    markNativeTransactionLowerOrderLock(
-      operationEntrySession(entry)?.native,
-      ctx.graphId,
-    );
     const leases = schemaFenceLeases(entry);
     const leaseKey = schemaFenceLeaseKey(ctx.graphId, undefined);
     const existingLease = leases?.get(leaseKey);
     if (existingLease !== undefined) return existingLease;
 
-    const acquisition = unversionedFence(ctx.graphId);
+    const nativeState = operationEntrySession(entry)?.native;
+    const fenceMode = resolveTransactionClearFenceMode(
+      backend,
+      nativeState,
+      ctx.graphId,
+    );
+    markNativeTransactionLowerOrderLock(nativeState, ctx.graphId);
+
+    const acquisition = unversionedFence({
+      graphId: ctx.graphId,
+      mode: fenceMode,
+    });
     leases?.set(leaseKey, acquisition);
     try {
       await acquisition;
@@ -1278,7 +1288,7 @@ function runInWriteTransactionAttempt<T>(
       if (acquisition !== undefined)
         held?.set(ctx.graphId, acquisition.promise);
       const expectedSchemaVersion = ctx.schemaVersion;
-      if (expectedSchemaVersion !== undefined || needsGraphWriteLock) {
+      if (expectedSchemaVersion !== undefined) {
         markNativeTransactionLowerOrderLock(
           operationEntrySession(frame)?.native,
           ctx.graphId,
@@ -1306,6 +1316,12 @@ function runInWriteTransactionAttempt<T>(
         if (combinedSchemaGraphFence?.acquire === undefined) {
           if (!options?.schemaFenceInFirstWrite) {
             await lockSchemaVersionForStoreWrite(ctx, frame);
+          }
+          if (needsGraphWriteLock) {
+            markNativeTransactionLowerOrderLock(
+              operationEntrySession(frame)?.native,
+              ctx.graphId,
+            );
           }
           if (!acquiresLock) {
             const heldEvidence =

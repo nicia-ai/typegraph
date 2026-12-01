@@ -66,6 +66,7 @@ import {
   SchemaFenceTimeoutError,
   StaleVersionError,
   TransactionConflictError,
+  UnsupportedBackendCapabilityError,
 } from "../../errors";
 import {
   adjacencyIndexAdoptionDdl,
@@ -141,6 +142,7 @@ import {
 import { markSchemaFencedInsertEligibleUnderFence } from "../capabilities/schema-fenced-insert";
 import {
   fenceRowKey,
+  isFirstPartyFactory,
   markFirstPartyFactory,
   registerFirstPartyProfile,
   requireWriteFence,
@@ -189,6 +191,7 @@ import {
   registerSchemaClearFence,
   registerUnversionedWriteFence,
   type SchemaClearFenceParams,
+  type UnversionedWriteFenceParams,
 } from "../schema-clear-fence";
 import {
   registerDriverSavepointScope,
@@ -349,6 +352,7 @@ import {
   postgresDdlLockStatement,
   postgresFenceSql,
   tryAdvisoryLockSingleExpression,
+  tryAdvisoryLockSingleSharedExpression,
 } from "./postgres-fence-sql";
 import {
   createPostgresTables as buildPostgresTables,
@@ -4386,17 +4390,25 @@ function createPostgresOperationBackend(
    * shared one-argument advisory lock `pg_advisory_xact_lock_shared(hashtext(graphId))`,
    * so unversioned writers stay concurrent with each other while serializing
    * cleanly against `clear()` and schema commits (which take the exclusive
-   * one-argument form). Under `row`, writers take the same portable
-   * `SCHEMA_COMMIT_FENCE_NAMESPACE` fence row that `clear()` and schema
-   * commits take.
+   * one-argument form). When prior lock ownership is unknown or a lower-order
+   * lock (such as a schema-managed Store's `FOR SHARE` on `schema_versions`)
+   * may already be held (`mode: "upgrade"`), acquiring the shared advisory lock
+   * blockingly would invert the lock order against a concurrent `clear()`
+   * waiting on `schema_versions`; the upgrade path therefore uses
+   * `pg_try_advisory_xact_lock_shared(hashtext(graphId))` and reports
+   * contention immediately as retryable {@link TransactionConflictError}. Under
+   * `row`, writers take the same portable `SCHEMA_COMMIT_FENCE_NAMESPACE` fence
+   * row that `clear()`, schema-managed writes, and schema commits take.
    */
-  async function lockUnversionedGraphWrite(graphId: string): Promise<void> {
+  async function lockUnversionedGraphWrite(
+    params: UnversionedWriteFenceParams,
+  ): Promise<void> {
     if (!transactionScoped) {
       throw new ConfigurationError(
         "The unversioned graph write fence requires an explicit PostgreSQL transaction.",
         {
           code: "SCHEMA_WRITE_FENCE_TRANSACTION_REQUIRED",
-          graphId,
+          graphId: params.graphId,
         },
       );
     }
@@ -4411,9 +4423,26 @@ function createPostgresOperationBackend(
     );
     switch (plan.kind) {
       case "lock": {
+        if (params.mode === "upgrade") {
+          const lockResult = await execGet<{ acquired: boolean }>(
+            toDrizzleSql(
+              portableSql`SELECT ${tryAdvisoryLockSingleSharedExpression(params.graphId)} AS acquired`,
+              "postgres",
+            ),
+          );
+          if (lockResult?.acquired !== true) {
+            throw markRetryableConflictError(
+              new TransactionConflictError({
+                operation: "unversioned graph write fence",
+                attempts: 1,
+              }),
+            );
+          }
+          return;
+        }
         await execRun(
           toDrizzleSql(
-            portableSql`SELECT ${advisoryLockSingleSharedExpression(graphId)}`,
+            portableSql`SELECT ${advisoryLockSingleSharedExpression(params.graphId)}`,
             "postgres",
           ),
         );
@@ -4422,7 +4451,10 @@ function createPostgresOperationBackend(
       case "row": {
         await execRun(
           toDrizzleSql(
-            plan.sql.acquireKeyed(SCHEMA_COMMIT_FENCE_NAMESPACE, graphId),
+            plan.sql.acquireKeyed(
+              SCHEMA_COMMIT_FENCE_NAMESPACE,
+              params.graphId,
+            ),
             "postgres",
           ),
         );
@@ -4600,7 +4632,30 @@ function createPostgresOperationBackend(
           plan.sql.acquireKeyed(SCHEMA_COMMIT_FENCE_NAMESPACE, params.graphId),
           "postgres",
         );
-        if (params.mode === "upgrade") {
+        if (plan.conflict === "commit-time" || params.mode === "acquire") {
+          // Optimistic (`conflict: "commit-time"`) engines resolve conflicts at
+          // commit without blocking row-lock waits, and fresh `"acquire"` calls
+          // hold no lower-order lock; both use the portable fence upsert
+          // without PostgreSQL-only `FOR UPDATE NOWAIT` or `lock_timeout`.
+          await execRun(acquireStatement);
+        } else {
+          // Wait-mode nonblocking row-fence upgrade requires PostgreSQL's
+          // `FOR UPDATE NOWAIT` and `lock_timeout` primitives. The portable
+          // `row` profile does not guarantee those primitives on derived
+          // PostgreSQL-wire engines, so refuse before issuing unsupported SQL.
+          if (!isFirstPartyFactory(fenceTarget)) {
+            throw new UnsupportedBackendCapabilityError(
+              "tx.clear()",
+              "nonblocking row-fence lock upgrade",
+              {
+                code: "ROW_FENCE_UPGRADE_UNSUPPORTED",
+                graphId: params.graphId,
+                mechanism: "row",
+                conflict: plan.conflict,
+              },
+              'A derived writeFence: { mechanism: "row", conflict: "wait" } profile does not guarantee PostgreSQL FOR UPDATE NOWAIT or lock_timeout primitives required to safely upgrade an in-progress wait-mode transaction without deadlocking. Run tx.clear() as the first operation in a TypeGraph-owned transaction, use store.clear(), or declare conflict: "commit-time" for an optimistic engine.',
+            );
+          }
           const fenceKey = fenceRowKey(
             SCHEMA_COMMIT_FENCE_NAMESPACE,
             params.graphId,
@@ -4659,8 +4714,6 @@ function createPostgresOperationBackend(
               ),
             );
           }
-        } else {
-          await execRun(acquireStatement);
         }
         if (params.expectedVersion === undefined) return;
         const active = await commonOperationMembers.getActiveSchema(

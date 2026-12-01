@@ -23,7 +23,7 @@ import { backendDerivationChain } from "./derive-backend";
  *   fence therefore attempts a non-blocking upgrade and fails fast with
  *   `TransactionConflictError` on contention instead of deadlocking.
  */
-type SchemaClearFenceMode = "acquire" | "upgrade";
+export type SchemaClearFenceMode = "acquire" | "upgrade";
 
 export type SchemaClearFenceParams = Readonly<{
   graphId: string;
@@ -43,6 +43,19 @@ export type SchemaClearFence = (
   target: object,
 ) => Promise<void>;
 
+export type UnversionedWriteFenceParams = Readonly<{
+  graphId: string;
+  /**
+   * `"acquire"` when this transaction is known to hold no lower-order lock, or
+   * `"upgrade"` when prior lock ownership is unknown (e.g. a caller-owned
+   * transaction, `tx.sql` exposure, or an earlier schema-managed write on the
+   * same native transaction that already holds `FOR SHARE` on
+   * `schema_versions`), requiring non-blocking shared acquisition to prevent a
+   * lock-order inversion deadlock against a concurrent clear.
+   */
+  mode: SchemaClearFenceMode;
+}>;
+
 /**
  * Shared write-side counterpart of {@link SchemaClearFence} for unversioned
  * graphs (where `schema_versions` has no active row to lock `FOR SHARE`).
@@ -53,7 +66,9 @@ export type SchemaClearFence = (
  * writes still run concurrently with each other while serializing cleanly
  * against `store.clear()` / `tx.clear()` (preventing torn multi-table clears).
  */
-export type UnversionedWriteFence = (graphId: string) => Promise<void>;
+export type UnversionedWriteFence = (
+  params: UnversionedWriteFenceParams,
+) => Promise<void>;
 
 const SCHEMA_CLEAR_FENCES = new WeakMap<object, SchemaClearFence>();
 const UNVERSIONED_WRITE_FENCES = new WeakMap<object, UnversionedWriteFence>();

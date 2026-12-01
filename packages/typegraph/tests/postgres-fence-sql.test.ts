@@ -24,7 +24,13 @@
 import { describe, expect, it } from "vitest";
 
 import { resolveFenceStatements } from "../src/backend/capabilities/write-fence";
-import { postgresFenceSql } from "../src/backend/drizzle/postgres-fence-sql";
+import {
+  advisoryLockSingleExpression,
+  advisoryLockSingleSharedExpression,
+  postgresFenceSql,
+  tryAdvisoryLockSingleExpression,
+  tryAdvisoryLockSingleSharedExpression,
+} from "../src/backend/drizzle/postgres-fence-sql";
 import { renderPostgres, sql } from "../src/query/sql-fragment";
 import { requireDefined } from "../src/utils/presence";
 
@@ -265,5 +271,28 @@ describe("postgresFenceSql: every lock site's real call, pinned", () => {
       "SELECT current_setting('transaction_isolation') AS transaction_isolation",
     );
     expect(rendered.params).toEqual([]);
+  });
+
+  it("single-argument schema/clear/unversioned advisory lock expressions render exact PostgreSQL forms", () => {
+    expect(renderPostgres(advisoryLockSingleExpression("graph-1"))).toEqual({
+      sql: "pg_advisory_xact_lock(hashtext($1))",
+      params: ["graph-1"],
+    });
+    expect(
+      renderPostgres(advisoryLockSingleSharedExpression("graph-1")),
+    ).toEqual({
+      sql: "pg_advisory_xact_lock_shared(hashtext($1))",
+      params: ["graph-1"],
+    });
+    expect(renderPostgres(tryAdvisoryLockSingleExpression("graph-1"))).toEqual({
+      sql: "pg_try_advisory_xact_lock(hashtext($1))",
+      params: ["graph-1"],
+    });
+    expect(
+      renderPostgres(tryAdvisoryLockSingleSharedExpression("graph-1")),
+    ).toEqual({
+      sql: "pg_try_advisory_xact_lock_shared(hashtext($1))",
+      params: ["graph-1"],
+    });
   });
 });

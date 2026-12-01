@@ -114,6 +114,21 @@ export function advisoryLockSingleSharedExpression(key: string): SqlFragment {
 }
 
 /**
+ * Non-blocking twin of {@link advisoryLockSingleSharedExpression} for
+ * unversioned writes on transactions whose prior lock ownership is unknown or
+ * that already hold a lower-order lock (such as a schema-managed Store's
+ * `FOR SHARE` on `schema_versions` in a mixed-Store transaction). Returns
+ * `true` when the shared lock was acquired immediately and `false` when
+ * another transaction holds the exclusive clear/schema-commit lock, avoiding
+ * a deadlock cycle.
+ */
+export function tryAdvisoryLockSingleSharedExpression(
+  key: string,
+): SqlFragment {
+  return sql`pg_try_advisory_xact_lock_shared(hashtext(${key}))`;
+}
+
+/**
  * Non-blocking twin of {@link advisoryLockSingleExpression} for lock-upgrade
  * paths that already hold a lower-order lock (such as `tx.clear()` after an
  * earlier write took `FOR SHARE` on `schema_versions` or the shared

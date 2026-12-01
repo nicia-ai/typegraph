@@ -1,10 +1,15 @@
 /**
  * Tests for store.clear() API.
  */
+import {
+  PGlite,
+  type Transaction as PgliteTransactionHandle,
+} from "@electric-sql/pglite";
 import Database from "better-sqlite3";
 import { sql as drizzleSql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/better-sqlite3";
-import { beforeEach, describe, expect, it } from "vitest";
+import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -21,6 +26,12 @@ import {
   deriveBackend,
   projectBackendWithout,
 } from "../src/backend/derive-backend";
+import { generateVectorlessPostgresMigrationSQL } from "../src/backend/drizzle/ddl";
+import {
+  createSqlBackend,
+  deriveEngineProfile,
+} from "../src/backend/drizzle/engine";
+import { buildPostgresEngineProfile } from "../src/backend/drizzle/postgres";
 import { createSqliteBackend, generateSqliteDDL } from "../src/backend/sqlite";
 import type {
   EngineRevision,
@@ -1164,6 +1175,291 @@ describe("tx.clear() edge cases", () => {
     } finally {
       await backend.close();
       sqlite.close();
+    }
+  });
+});
+
+const UNSUPPORTED_ROW_UPGRADE_PRIMITIVE = /\bNOWAIT\b|\block_timeout\b/i;
+
+function instrumentPgliteRejectingPostgresLockPrimitives(
+  client: PGlite,
+  capturedSql: string[],
+): void {
+  function guardSql(sqlText: unknown): void {
+    if (typeof sqlText !== "string") return;
+    capturedSql.push(sqlText);
+    if (UNSUPPORTED_ROW_UPGRADE_PRIMITIVE.test(sqlText)) {
+      throw new Error(
+        `Portable row-fence engine rejected unsupported PostgreSQL lock primitive: ${sqlText}`,
+      );
+    }
+  }
+
+  function wrapTx(tx: PgliteTransactionHandle): PgliteTransactionHandle {
+    return new Proxy(tx, {
+      get(target, property) {
+        const value: unknown = Reflect.get(target, property, target);
+        if (typeof value !== "function") return value;
+        const bound = (value as (...args: unknown[]) => unknown).bind(target);
+        if (property !== "query") return bound;
+        return (...args: unknown[]) => {
+          guardSql(args[0]);
+          return bound(...args);
+        };
+      },
+    });
+  }
+
+  const originalQuery = client.query.bind(client);
+  vi.spyOn(client, "query").mockImplementation(
+    (...args: unknown[]): ReturnType<PGlite["query"]> => {
+      guardSql(args[0]);
+      return (
+        originalQuery as (
+          ...queryArguments: unknown[]
+        ) => ReturnType<PGlite["query"]>
+      )(...args);
+    },
+  );
+
+  const originalTransaction = client.transaction.bind(client);
+  vi.spyOn(client, "transaction").mockImplementation(
+    (
+      callback: (tx: PgliteTransactionHandle) => Promise<unknown>,
+    ): ReturnType<PGlite["transaction"]> =>
+      (
+        originalTransaction as (
+          fn: (tx: PgliteTransactionHandle) => Promise<unknown>,
+        ) => ReturnType<PGlite["transaction"]>
+      )((tx: PgliteTransactionHandle) => callback(wrapTx(tx))),
+  );
+}
+
+describe("row-mechanism clear fence profile portability", () => {
+  it("uses the portable fence upsert for write-then-tx.clear() on a commit-time row profile without emitting NOWAIT or lock_timeout", async () => {
+    const client = await PGlite.create();
+    const capturedSql: string[] = [];
+    try {
+      await client.exec(generateVectorlessPostgresMigrationSQL());
+      instrumentPgliteRejectingPostgresLockPrimitives(client, capturedSql);
+
+      const db = drizzlePglite(client);
+      const baseProfile = buildPostgresEngineProfile(db, { vector: false });
+      const commitTimeProfile = deriveEngineProfile(baseProfile, {
+        declaredCapabilities: {
+          ...baseProfile.declaredCapabilities,
+          writeFence: {
+            mechanism: "row",
+            drain: "quiescent",
+            conflict: "commit-time",
+          },
+        },
+        fenceSql: undefined,
+      });
+      const backend = createSqlBackend(commitTimeProfile);
+      const rowGraph = defineGraph({
+        id: "row_commit_time_write_then_clear",
+        nodes: { Person: { type: Person } },
+        edges: {},
+      });
+
+      const [managedStore] = await createAdapterStoreWithSchema(
+        rowGraph,
+        backend,
+      );
+      await managedStore.nodes.Person.create({
+        email: "seed@example.com",
+        name: "Seed",
+      });
+
+      // Managed write followed by tx.clear() and another write in the same
+      // transaction must use the portable fence upsert (no NOWAIT/lock_timeout).
+      capturedSql.length = 0;
+      await managedStore.transaction(async (tx) => {
+        await tx.nodes.Person.create({
+          email: "pre@example.com",
+          name: "Before Clear",
+        });
+        await tx.clear();
+        await tx.nodes.Person.create({
+          email: "post@example.com",
+          name: "After Clear",
+        });
+      });
+
+      expect(
+        capturedSql.some((statement) =>
+          /INSERT\s+INTO\s+"typegraph_fences"[\s\S]*ON\s+CONFLICT/i.test(
+            statement,
+          ),
+        ),
+      ).toBe(true);
+      expect(
+        capturedSql.some((statement) =>
+          UNSUPPORTED_ROW_UPGRADE_PRIMITIVE.test(statement),
+        ),
+      ).toBe(false);
+      const afterManaged = await managedStore.nodes.Person.find();
+      expect(afterManaged.map((person) => person.name)).toEqual([
+        "After Clear",
+      ]);
+
+      // Adopted caller-owned transaction (mode: "upgrade") also stays portable.
+      capturedSql.length = 0;
+      const unversionedStore = createAdapterStore(rowGraph, backend);
+      await db.transaction(async (nativeTx) => {
+        const adopted = unversionedStore.withTransaction(nativeTx);
+        await adopted.nodes.Person.create({
+          email: "adopted-pre@example.com",
+          name: "Adopted Pre",
+        });
+        await adopted.clear();
+        await adopted.nodes.Person.create({
+          email: "adopted-post@example.com",
+          name: "Adopted Post",
+        });
+      });
+
+      expect(
+        capturedSql.some((statement) =>
+          UNSUPPORTED_ROW_UPGRADE_PRIMITIVE.test(statement),
+        ),
+      ).toBe(false);
+      const afterAdopted = await unversionedStore.nodes.Person.find();
+      expect(afterAdopted.map((person) => person.name)).toEqual([
+        "Adopted Post",
+      ]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("refuses write-then-tx.clear() upgrades on a derived wait-mode row profile before issuing NOWAIT or lock_timeout while allowing fresh acquire clears", async () => {
+    const client = await PGlite.create();
+    const capturedSql: string[] = [];
+    try {
+      await client.exec(generateVectorlessPostgresMigrationSQL());
+      instrumentPgliteRejectingPostgresLockPrimitives(client, capturedSql);
+
+      const db = drizzlePglite(client);
+      const baseProfile = buildPostgresEngineProfile(db, { vector: false });
+      const waitProfile = deriveEngineProfile(baseProfile, {
+        declaredCapabilities: {
+          ...baseProfile.declaredCapabilities,
+          writeFence: {
+            mechanism: "row",
+            drain: "quiescent",
+            conflict: "wait",
+          },
+        },
+        fenceSql: undefined,
+      });
+      const backend = createSqlBackend(waitProfile);
+      const rowGraph = defineGraph({
+        id: "row_wait_derived_upgrade_refusal",
+        nodes: { Person: { type: Person } },
+        edges: {},
+      });
+
+      const store = createAdapterStore(rowGraph, backend);
+      await store.nodes.Person.create({
+        email: "seed@example.com",
+        name: "Seed",
+      });
+
+      // Fresh tx.clear() (mode: "acquire") succeeds cleanly with portable SQL.
+      capturedSql.length = 0;
+      await store.transaction(async (tx) => {
+        await tx.clear();
+        await tx.nodes.Person.create({
+          email: "fresh@example.com",
+          name: "Fresh Winner",
+        });
+      });
+      expect(
+        capturedSql.some((statement) =>
+          UNSUPPORTED_ROW_UPGRADE_PRIMITIVE.test(statement),
+        ),
+      ).toBe(false);
+      const freshPeople = await store.nodes.Person.find();
+      expect(freshPeople.map((person) => person.name)).toEqual([
+        "Fresh Winner",
+      ]);
+
+      // Write followed by tx.clear() (mode: "upgrade") on a derived wait-mode
+      // row profile must refuse cleanly BEFORE issuing NOWAIT or lock_timeout.
+      capturedSql.length = 0;
+      let caughtUpgrade: unknown;
+      await store.transaction(async (tx) => {
+        await tx.nodes.Person.create({
+          email: "keep@example.com",
+          name: "Keep Me",
+        });
+        try {
+          await tx.clear();
+        } catch (error) {
+          caughtUpgrade = error;
+        }
+      });
+
+      expect(caughtUpgrade).toBeInstanceOf(UnsupportedBackendCapabilityError);
+      expect(
+        (caughtUpgrade as UnsupportedBackendCapabilityError).details,
+      ).toMatchObject({
+        code: "ROW_FENCE_UPGRADE_UNSUPPORTED",
+        graphId: rowGraph.id,
+        mechanism: "row",
+        conflict: "wait",
+      });
+      expect(
+        capturedSql.some((statement) =>
+          UNSUPPORTED_ROW_UPGRADE_PRIMITIVE.test(statement),
+        ),
+      ).toBe(false);
+      const surviving = await store.nodes.Person.find();
+      expect(surviving.map((person) => person.name).toSorted()).toEqual([
+        "Fresh Winner",
+        "Keep Me",
+      ]);
+
+      // Adopted transaction clear (mode: "upgrade") refuses the same way
+      // before issuing unsupported SQL.
+      capturedSql.length = 0;
+      let caughtAdopted: unknown;
+      await db.transaction(async (nativeTx) => {
+        const adopted = store.withTransaction(nativeTx);
+        try {
+          await adopted.clear();
+        } catch (error) {
+          caughtAdopted = error;
+        }
+      });
+      expect(caughtAdopted).toBeInstanceOf(UnsupportedBackendCapabilityError);
+      expect(
+        (caughtAdopted as UnsupportedBackendCapabilityError).details,
+      ).toMatchObject({
+        code: "ROW_FENCE_UPGRADE_UNSUPPORTED",
+        graphId: rowGraph.id,
+        mechanism: "row",
+        conflict: "wait",
+      });
+      expect(
+        capturedSql.some((statement) =>
+          UNSUPPORTED_ROW_UPGRADE_PRIMITIVE.test(statement),
+        ),
+      ).toBe(false);
+
+      // store.clear() (mode: "acquire") succeeds cleanly with portable SQL.
+      capturedSql.length = 0;
+      await store.clear();
+      expect(
+        capturedSql.some((statement) =>
+          UNSUPPORTED_ROW_UPGRADE_PRIMITIVE.test(statement),
+        ),
+      ).toBe(false);
+      expect(await store.nodes.Person.count()).toBe(0);
+    } finally {
+      await client.close();
     }
   });
 });
