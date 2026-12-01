@@ -1206,6 +1206,86 @@ export function registerEdgeOperationIntegrationTests(
         ),
       ).toBeUndefined();
     });
+
+    it("reports empty-ID ValidationError before missing-endpoint errors across bulkCreate, bulkInsert, and bulkUpsertById", async () => {
+      const store = context.getStore();
+      const alice = await store.nodes.Person.create({ name: "Alice" });
+      const acme = await store.nodes.Company.create({ name: "Acme Corp" });
+      const missingPerson = {
+        kind: "Person" as const,
+        id: "person:missing-endpoint" as typeof alice.id,
+      };
+
+      async function expectEmptyIdError(
+        operation: Promise<unknown>,
+      ): Promise<void> {
+        const caught: unknown = await operation.then(
+          () => {
+            throw new Error("Expected empty edge id ValidationError");
+          },
+          (error: unknown) => error,
+        );
+        expect(caught).toBeInstanceOf(ValidationError);
+        const validationError = caught as ValidationError;
+        expect(validationError.message).toBe("id must be a non-empty string.");
+        expect(validationError.details.entityType).toBe("edge");
+        expect(validationError.details.kind).toBe("worksAt");
+        expect(validationError.details.issues).toEqual([
+          { path: "id", message: "Expected a non-empty string." },
+        ]);
+      }
+
+      await expectEmptyIdError(
+        store.edges.worksAt.bulkCreate([
+          {
+            from: missingPerson,
+            to: acme,
+            props: { role: "Missing Endpoint" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: acme,
+            props: { role: "Empty Id" },
+          },
+        ]),
+      );
+
+      await expectEmptyIdError(
+        store.edges.worksAt.bulkInsert([
+          {
+            from: missingPerson,
+            to: acme,
+            props: { role: "Missing Endpoint" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: acme,
+            props: { role: "Empty Id" },
+          },
+        ]),
+      );
+
+      await expectEmptyIdError(
+        store.edges.worksAt.bulkUpsertById([
+          {
+            id: "edge:missing-endpoint-precedence",
+            from: missingPerson,
+            to: acme,
+            props: { role: "Missing Endpoint" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: acme,
+            props: { role: "Empty Id" },
+          },
+        ]),
+      );
+
+      expect(await store.edges.worksAt.count()).toBe(0);
+    });
   });
 
   describe("deleting a node touches exactly its own edges", () => {

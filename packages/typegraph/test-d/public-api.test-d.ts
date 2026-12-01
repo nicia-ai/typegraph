@@ -28,6 +28,7 @@ import type {
   DynamicNode,
   DynamicNodeCollection,
   DynamicNodeReference,
+  EdgeBulkUpsertItem,
   AdapterHistoryStore,
   AdapterHistoryTransactionContext,
   AdapterRecordedReadStore,
@@ -953,6 +954,31 @@ expectError(store.edges.worksAt.batchFindByEndpoints(companyRef, personRef));
 
 declare const worksAtEdgeId: EdgeId<typeof worksAt>;
 declare const knowsEdgeId: EdgeId<typeof knows>;
+
+// EdgeBulkUpsertItem preserves its 4-parameter signature (E, Pairs, Id, G)
+type WorksAtPair = { from: typeof Person; to: typeof Company };
+type WorksAtStringUpsertItem = EdgeBulkUpsertItem<
+  typeof worksAt,
+  WorksAtPair,
+  string,
+  typeof graph
+>;
+type WorksAtBrandedUpsertItem = EdgeBulkUpsertItem<
+  typeof worksAt,
+  WorksAtPair,
+  EdgeId<typeof worksAt>,
+  typeof graph
+>;
+declare const worksAtStringUpsertItem: WorksAtStringUpsertItem;
+declare const worksAtBrandedUpsertItem: WorksAtBrandedUpsertItem;
+expectType<string>(worksAtStringUpsertItem.id);
+expectType<EdgeId<typeof worksAt>>(worksAtBrandedUpsertItem.id);
+expectAssignable<
+  Parameters<typeof store.edges.worksAt.bulkUpsertById>[0][number]
+>(worksAtStringUpsertItem);
+expectAssignable<
+  Parameters<typeof store.edges.worksAt.bulkUpsertById>[0][number]
+>(worksAtBrandedUpsertItem);
 
 expectType<Promise<WorksAtEdge[]>>(
   store.edges.worksAt.bulkUpsertById([

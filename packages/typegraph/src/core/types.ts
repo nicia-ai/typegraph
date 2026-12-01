@@ -50,6 +50,10 @@ declare const __nodeId: unique symbol;
 /** Brand symbol for EdgeId */
 declare const __edgeId: unique symbol;
 
+export function isNonEmptyId(value: string): boolean {
+  return value.length > 0;
+}
+
 export function assertNonEmptyId(
   value: string,
   path: string,
@@ -58,7 +62,7 @@ export function assertNonEmptyId(
     kind?: string;
   }>,
 ): void {
-  if (value.length > 0) {
+  if (isNonEmptyId(value)) {
     return;
   }
 

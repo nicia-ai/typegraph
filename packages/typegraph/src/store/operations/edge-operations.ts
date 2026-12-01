@@ -2131,6 +2131,22 @@ function assertDurableBatchRows(
 }
 
 /**
+ * Validates every caller-supplied ID in an edge batch before executor
+ * selection or any database read, so both the native/fused and portable paths
+ * throw the same `ValidationError` regardless of earlier endpoint failures.
+ */
+function assertBatchSuppliedEdgeIds(inputs: readonly CreateEdgeInput[]): void {
+  for (const input of inputs) {
+    if (input.id !== undefined) {
+      assertNonEmptyId(input.id, "id", {
+        entityType: "edge",
+        kind: input.kind,
+      });
+    }
+  }
+}
+
+/**
  * Executes batched edge creates without returning inserted edge payloads.
  *
  * Note: `withOperationHooks` is intentionally skipped for batch throughput.
@@ -2145,6 +2161,7 @@ export async function executeEdgeCreateNoReturnBatch<G extends GraphDef>(
   if (inputs.length === 0) {
     return;
   }
+  assertBatchSuppliedEdgeIds(inputs);
 
   const atomicExecutor = resolveAtomicEdgeBatchExecutor({
     backend,
@@ -2311,6 +2328,7 @@ async function executeDecidedEdgeCreateBatch<G extends GraphDef>(
   if (inputs.length === 0) {
     return { edges: [], compositionWindows: undefined };
   }
+  assertBatchSuppliedEdgeIds(inputs);
 
   const pairedUpdates = options?.pairedUpdates ?? [];
   // The native program issues its inserts in the statement that decides
@@ -3877,6 +3895,7 @@ export async function executeEdgeResolvedMutationSet<G extends GraphDef>(
   // cardinality claim. Preparation normalizes that proven shape; a claim here
   // is contradictory evidence between the classifier and claim planner, not a
   // late unsupported verdict that may silently enter another execution path.
+  assertBatchSuppliedEdgeIds(creates);
   const preparation = await prepareAtomicEdgeBatchCreates(
     ctx,
     creates,

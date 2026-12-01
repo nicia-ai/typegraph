@@ -2162,11 +2162,12 @@ export type EdgeBulkCreateItem<
 export type EdgeBulkUpsertItem<
   E extends AnyEdgeType,
   Pairs extends EdgeEndpointPairTypes,
+  Id extends string,
   G extends GraphDef,
 > =
   Pairs extends EdgeEndpointPairTypes ?
     Readonly<{
-      id: string;
+      id: Id;
       from: EdgeEndpointRef<G, Pairs["from"]>;
       to: EdgeEndpointRef<G, Pairs["to"]>;
       props?: z.input<E["schema"]>;
@@ -2496,7 +2497,7 @@ export type EdgeCollection<
    * (free the slot, then claim it) or to apply those items individually.
    */
   bulkUpsertById: (
-    items: readonly EdgeBulkUpsertItem<E, Pairs, G>[],
+    items: readonly EdgeBulkUpsertItem<E, Pairs, string, G>[],
   ) => Promise<EdgeInGraph<G, E, From, To>[]>;
 
   /**

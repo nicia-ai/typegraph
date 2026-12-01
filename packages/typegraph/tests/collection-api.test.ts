@@ -3,6 +3,7 @@
  *
  * Tests the ergonomic store.nodes and store.edges collection APIs.
  */
+import { createClient } from "@libsql/client";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -15,19 +16,25 @@ import {
   type EdgeId,
   type NodeId,
 } from "../src";
+import { resolveBundledRootAtomicMutationPrograms } from "../src/backend/capabilities/atomic-mutation-program";
 import {
   deriveBackend,
   type ExactBackendOverlay,
   projectBackendWithout,
 } from "../src/backend/derive-backend";
 import { createSqliteBackend } from "../src/backend/sqlite";
+import { createLibsqlBackend } from "../src/backend/sqlite/libsql";
 import type {
   GraphBackend,
   NodeRowLock,
   TransactionBackend,
 } from "../src/backend/types";
 import { ValidationError } from "../src/errors";
-import { createStore } from "../src/store";
+import {
+  createStore,
+  createStoreWithSchema,
+  createVerifiedStore,
+} from "../src/store";
 import { requireDefined } from "../src/utils/presence";
 import { createTestBackend, createTestDatabase } from "./test-utils";
 
@@ -2050,6 +2057,143 @@ describe("Bulk Operations (SQLite)", () => {
         ),
       ).toBeUndefined();
       expect(await store.edges.worksAt.count()).toBe(2);
+    });
+
+    it("gives identical empty-ID ValidationError precedence over missing endpoints on both native/fused and portable batch paths", async () => {
+      // Native/fused path: transactionless libsql SQLite backend with verified
+      // schema activates resolveAtomicEdgeBatchExecutor (createEdges) and
+      // resolveAtomicEdgeResolvedMutationSetExecutor (mutateEdges).
+      const libsqlClient = createClient({ url: "file::memory:" });
+      try {
+        const { backend: setupBackend, db } =
+          await createLibsqlBackend(libsqlClient);
+        await createStoreWithSchema(testGraph, setupBackend);
+        const fusedBackend = createSqliteBackend(db, {
+          executionProfile: { isSync: false, transactionMode: "none" },
+        });
+        expect(
+          resolveBundledRootAtomicMutationPrograms(fusedBackend)?.createEdges,
+        ).toBeDefined();
+        expect(
+          resolveBundledRootAtomicMutationPrograms(fusedBackend)?.mutateEdges,
+        ).toBeDefined();
+        const [nativeStore] = await createVerifiedStore(
+          testGraph,
+          fusedBackend,
+        );
+
+        // Portable path 1: standard local SQLite backend (no fused edge batch
+        // executor registered) with unmanaged store.
+        const portableBackend = createTestBackend();
+        expect(
+          resolveBundledRootAtomicMutationPrograms(portableBackend)
+            ?.createEdges,
+        ).toBeUndefined();
+        const portableStore = createStore(testGraph, portableBackend);
+
+        // Portable path 2: schema-managed store with history enabled (always
+        // routes through the portable batch frame).
+        const historyBackend = createTestBackend();
+        const [historyStore] = await createStoreWithSchema(
+          testGraph,
+          historyBackend,
+          { history: true },
+        );
+
+        for (const candidateStore of [
+          nativeStore,
+          portableStore,
+          historyStore,
+        ]) {
+          const alice = await candidateStore.nodes.Person.create({
+            name: "Alice",
+          });
+          const acme = await candidateStore.nodes.Company.create({
+            name: "Acme Inc",
+          });
+          const missingPerson = {
+            kind: "Person" as const,
+            id: "person:does-not-exist" as NodeId<typeof Person>,
+          };
+
+          async function expectEmptyIdError(
+            operation: Promise<unknown>,
+          ): Promise<void> {
+            const caught: unknown = await operation.then(
+              () => {
+                throw new Error("Expected empty edge id ValidationError");
+              },
+              (error: unknown) => error,
+            );
+            expect(caught).toBeInstanceOf(ValidationError);
+            const validationError = caught as ValidationError;
+            expect(validationError.message).toBe(
+              "id must be a non-empty string.",
+            );
+            expect(validationError.details.entityType).toBe("edge");
+            expect(validationError.details.kind).toBe("worksAt");
+            expect(validationError.details.issues).toEqual([
+              { path: "id", message: "Expected a non-empty string." },
+            ]);
+          }
+
+          // Item 0 has a missing endpoint, item 1 has id: "".
+          // Both native/fused and portable paths must report the empty-ID
+          // ValidationError rather than diverging on NodeNotFoundError.
+          await expectEmptyIdError(
+            candidateStore.edges.worksAt.bulkCreate([
+              {
+                from: missingPerson,
+                to: acme,
+                props: { role: "Missing Endpoint" },
+              },
+              {
+                id: "",
+                from: alice,
+                to: acme,
+                props: { role: "Empty Id" },
+              },
+            ]),
+          );
+
+          await expectEmptyIdError(
+            candidateStore.edges.worksAt.bulkInsert([
+              {
+                from: missingPerson,
+                to: acme,
+                props: { role: "Missing Endpoint" },
+              },
+              {
+                id: "",
+                from: alice,
+                to: acme,
+                props: { role: "Empty Id" },
+              },
+            ]),
+          );
+
+          await expectEmptyIdError(
+            candidateStore.edges.worksAt.bulkUpsertById([
+              {
+                id: "edge:missing-endpoint",
+                from: missingPerson,
+                to: acme,
+                props: { role: "Missing Endpoint" },
+              },
+              {
+                id: "",
+                from: alice,
+                to: acme,
+                props: { role: "Empty Id" },
+              },
+            ]),
+          );
+
+          expect(await candidateStore.edges.worksAt.count()).toBe(0);
+        }
+      } finally {
+        libsqlClient.close();
+      }
     });
   });
 
