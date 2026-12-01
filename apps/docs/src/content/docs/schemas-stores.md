@@ -3808,23 +3808,37 @@ pinned coordinate.
 
 ### Dynamic Props Schema Access
 
-Returns the live `z.ZodObject` the store uses internally to validate `.create()` /
-`.update()` props. Same accessor for compile-time and graph-extension kinds. Useful
-for MCP tool wrappers that want to validate inputs against the same schema as the
-store, and for producing richer JSON Schema (refinements, formats, branded
-`searchable()` / `embedding()` types) than `introspect().properties` exposes.
+Returns the live `KindSchema` (`z.ZodObject<z.ZodRawShape> | z.ZodReadonly<z.ZodObject<z.ZodRawShape>>`)
+the store uses internally to validate `.create()` / `.update()` props. Same accessor
+for compile-time and graph-extension kinds. Useful for MCP tool wrappers that want
+to validate inputs against the same schema as the store, and for producing richer
+JSON Schema (refinements, formats, branded `searchable()` / `embedding()` types)
+than `introspect().properties` exposes.
 
 ```typescript
-store.getNodePropsSchema(kind: string): z.ZodObject<z.ZodRawShape> | undefined;
-store.getNodePropsSchemaOrThrow(kind: string): z.ZodObject<z.ZodRawShape>;
-store.getEdgePropsSchema(kind: string): z.ZodObject<z.ZodRawShape> | undefined;
-store.getEdgePropsSchemaOrThrow(kind: string): z.ZodObject<z.ZodRawShape>;
+// Known compile-time kinds preserve their declared schema type (including `.shape`
+// on plain `z.object(...)` kinds). Dynamic `string` lookups return `KindSchema`:
+store.getNodePropsSchema(kind: string): KindSchema | undefined;
+store.getNodePropsSchemaOrThrow(kind: string): KindSchema;
+store.getEdgePropsSchema(kind: string): KindSchema | undefined;
+store.getEdgePropsSchemaOrThrow(kind: string): KindSchema;
 ```
 
 `Object.hasOwn`-gated lookup matches `getNodeCollection` (no prototype-name leakage).
 The `OrThrow` variants throw `KindNotFoundError` with `kindName`, `entity`, and host
 `graphId` when the kind is not registered. Identity holds for compile-time kinds:
 `store.getNodePropsSchema("Person") === Person.schema`.
+
+When working with a dynamic `KindSchema` (or a `.readonly()` kind) and you need
+object-specific properties like `.shape`, narrow the readonly wrapper first:
+
+```typescript
+import { z } from "zod";
+
+const schema = store.getNodePropsSchemaOrThrow(kind);
+const objectSchema = schema instanceof z.ZodReadonly ? schema.unwrap() : schema;
+const fieldNames = Object.keys(objectSchema.shape);
+```
 
 ```typescript
 import { z } from "zod";
