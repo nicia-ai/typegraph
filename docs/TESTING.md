@@ -550,6 +550,11 @@ only SQLite unit/property tests). The jobs are:
 | **Build artifacts** | `turbo run build` in parallel with the test jobs |
 | **Build** | Final required gate that succeeds only after the build and every test job above pass |
 
+CI uses standard GitHub-hosted Ubuntu runners, which are free for this public
+repository. When changing shard counts, compare queue time and time to the
+final `Build` check. Additional shards share the organization's runner
+concurrency limit.
+
 A separate scheduled workflow,
 [`.github/workflows/property-deep.yml`](../.github/workflows/property-deep.yml),
 runs `test:property` nightly with `TYPEGRAPH_PROPERTY_RUNS_SCALE=10`, which
