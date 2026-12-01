@@ -172,6 +172,7 @@ import {
   type NativeHandle,
   recordEngineSavepoint,
   recordNativeTransactionHandle,
+  refuseEndedNativeAdoption,
   registerNativeAdoptionClassifier,
 } from "../native-transaction-handle";
 import {
@@ -249,6 +250,7 @@ import {
   type SchemaWriteTransactionBackend,
   type TableState,
   type TransactionBackend,
+  type TransactionOptions,
   type TrustedImportOptions,
   type TrustedImportSession,
   type VectorSearchParams,
@@ -1205,6 +1207,51 @@ function postgresNativeHandle(
         isOpen: () =>
           (pinned as Readonly<{ closed?: unknown }>).closed !== true,
       };
+}
+
+/** A savepoint shares the transaction's settings. Observe its actual session. */
+async function assertPostgresSavepointOptions(
+  target: TransactionBackend,
+  isolationLevel: TransactionOptions["isolationLevel"],
+  accessMode: TransactionOptions["accessMode"],
+): Promise<void> {
+  const isolation = requireDefined(postgresFenceSql.isolationFactExpression);
+  const [observed] = await target.execute<{
+    isolation_level: unknown;
+    access_mode: unknown;
+  }>(
+    asCompiledRowsSql(portableSql`
+      SELECT replace(${isolation()}, ' ', '_') AS isolation_level,
+             CASE current_setting('transaction_read_only')
+               WHEN 'on' THEN 'read_only'
+               WHEN 'off' THEN 'read_write'
+             END AS access_mode
+    `),
+  );
+  if (
+    (isolationLevel === undefined || observed?.isolation_level === isolationLevel) &&
+    (accessMode === undefined || observed?.access_mode === accessMode)
+  ) {
+    return;
+  }
+  throw new ConfigurationError(
+    "The PostgreSQL savepoint's requested settings do not match the enclosing transaction.",
+    {
+      code: "NESTED_TRANSACTION_OPTIONS_MISMATCH",
+      requested: {
+        ...(isolationLevel === undefined ? {} : { isolationLevel }),
+        ...(accessMode === undefined ? {} : { accessMode }),
+      },
+      effective: {
+        isolationLevel: observed?.isolation_level,
+        accessMode: observed?.access_mode,
+      },
+    },
+    {
+      suggestion:
+        "Set the requested isolation level and access mode when opening the enclosing transaction.",
+    },
+  );
 }
 
 /**
@@ -2887,13 +2934,21 @@ function buildPostgresEngineProfileInternal(
               options?.accessMode === "read_only" ?
                 carryAtomicMutationSessionRegistration(txBackend, holdBindingMembers(txBackend))
               : txBackend;
+            const invoke = () =>
+              fn(
+                markSchemaFencedInsertEligibleUnderFence(target, fencePlan),
+                nativeHandleForCallback(tx, options),
+              );
             return refuseDoomedCommit(
               txBackend,
-              () =>
-                fn(
-                  markSchemaFencedInsertEligibleUnderFence(target, fencePlan),
-                  nativeHandleForCallback(tx, options),
-                ),
+              transactionScoped && txConfig !== undefined ?
+                () =>
+                  assertPostgresSavepointOptions(
+                    txBackend,
+                    options?.isolationLevel,
+                    temporaryWrites ? "read_write" : options?.accessMode,
+                  ).then(invoke)
+              : invoke,
               drainAndClose,
             );
           });
@@ -2923,6 +2978,9 @@ function buildPostgresEngineProfileInternal(
             externalTx,
             isPostgresTransactionHandle,
             "postgres",
+          );
+          refuseEndedNativeAdoption(
+            postgresNativeHandle(externalTx, serializedResource),
           );
           // The caller owns BEGIN/COMMIT/ROLLBACK via its own
           // `db.transaction(...)`. We adopt the literal `tx` client and run
@@ -2964,6 +3022,11 @@ function buildPostgresEngineProfileInternal(
                   isPostgresTransactionHandle,
                   "postgres",
                 );
+                const adoptedHandle = postgresNativeHandle(
+                  externalTx,
+                  serializedResource,
+                );
+                refuseEndedNativeAdoption(adoptedHandle);
                 if (
                   !Number.isSafeInteger(options.waitBudgetMs) ||
                   options.waitBudgetMs <= 0
@@ -2995,10 +3058,6 @@ function buildPostgresEngineProfileInternal(
                 // inside its savepoint, and its rollback would release the fence
                 // under the privileged backend this returns. The probe is this
                 // call's own unit.
-                const adoptedHandle = postgresNativeHandle(
-                  externalTx,
-                  serializedResource,
-                );
                 return admitRootSchemaWriteAdoption(adoptedHandle, async () => {
                   // SAVEPOINT refuses outside an explicit transaction. Release it
                   // immediately: this proves the literal pinned session is active,

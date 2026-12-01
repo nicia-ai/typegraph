@@ -1239,13 +1239,14 @@ describe("ContributionUnavailableError", () => {
 });
 
 describe("TransactionClosedError", () => {
-  it("is a user error naming the released connection and the fix", () => {
+  it("names the callback and transaction boundaries and how to await outstanding work", () => {
     const error = new TransactionClosedError();
 
     expect(error.code).toBe("TRANSACTION_CLOSED");
     expect(error.name).toBe("TransactionClosedError");
     expect(error.category).toBe("user");
-    expect(error.message).toContain("transaction boundary returned");
+    expect(error.message).toContain("callback settled");
+    expect(error.message).toContain("transaction ended");
     expect(error.message).toContain("was not run");
     expect(error.suggestion).toContain("Promise.allSettled");
   });

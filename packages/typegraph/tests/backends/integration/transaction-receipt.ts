@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
-  ConfigurationError,
   createStoreWithSchema,
   defineEdge,
   defineGraph,
@@ -17,7 +16,10 @@ import {
   recordedInstantRevision,
 } from "../../../src/core";
 import { RECORDED_MAX_REVISION } from "../../../src/core/temporal";
-import { EndpointPairError } from "../../../src/errors-entry";
+import {
+  EndpointPairError,
+  TransactionClosedError,
+} from "../../../src/errors-entry";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql, type SqlFragment } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
@@ -1126,16 +1128,16 @@ export function registerTransactionReceiptIntegrationTests(
 
         await expect(
           handle.nodes.Person.create({ name: "Late" }),
-        ).rejects.toBeInstanceOf(ConfigurationError);
+        ).rejects.toBeInstanceOf(TransactionClosedError);
         await expect(
           handle.nodes.Person.update(seed.id, { name: "Changed" }),
-        ).rejects.toBeInstanceOf(ConfigurationError);
+        ).rejects.toBeInstanceOf(TransactionClosedError);
         await expect(
           handle.nodes.Person.delete(seed.id),
-        ).rejects.toBeInstanceOf(ConfigurationError);
+        ).rejects.toBeInstanceOf(TransactionClosedError);
         await expect(
           handle.edges.knows.create(seed, other, { since: "2020" }),
-        ).rejects.toBeInstanceOf(ConfigurationError);
+        ).rejects.toBeInstanceOf(TransactionClosedError);
 
         const people = await store.nodes.Person.find();
         expect(people.map((person) => person.name).toSorted()).toEqual([
@@ -1195,7 +1197,7 @@ export function registerTransactionReceiptIntegrationTests(
 
         await expect(
           requireDefined(retained).nodes.Person.create({ name: "Late" }),
-        ).rejects.toBeInstanceOf(ConfigurationError);
+        ).rejects.toBeInstanceOf(TransactionClosedError);
 
         expect(outcome.receipt.writes.total).toBe(1);
         expect(outcome.receipt.writes.nodes).toEqual({ Person: 1 });
@@ -1213,7 +1215,7 @@ export function registerTransactionReceiptIntegrationTests(
 
         await expect(
           requireDefined(scopedHandle).nodes.Person.create({ name: "Late" }),
-        ).rejects.toBeInstanceOf(ConfigurationError);
+        ).rejects.toBeInstanceOf(TransactionClosedError);
         expect(await store.nodes.Person.find()).toHaveLength(0);
       });
     });

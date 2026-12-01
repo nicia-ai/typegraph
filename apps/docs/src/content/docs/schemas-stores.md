@@ -2614,6 +2614,17 @@ A failed read does not doom the transaction. Await each call to observe its indi
 including after a sibling rejects. For example, use `Promise.allSettled`.
 See [Limitations](/limitations#overlapping-calls-inside-one-transaction).
 
+PostgreSQL savepoints inherit the outer transaction's isolation and access
+mode. When opening a nested transaction, omit those options to inherit them
+or request settings that match the pinned session. A mismatch raises
+`ConfigurationError` with `details.code === "NESTED_TRANSACTION_OPTIONS_MISMATCH"`
+before the callback runs. Set different requirements on the outer transaction.
+
+When the driver reports that a retained native transaction handle has ended, the adapter refuses
+adoption with `TransactionClosedError` before it sends SQL. This applies to the per-transaction
+libSQL and PGlite handles whether TypeGraph or the application opened the transaction. The libSQL
+adapter has no schema-write adoption entry point.
+
 The rule holds across transaction contexts. The running calls and the open unit belong to the native
 transaction, not to a context, so two contexts over one native transaction (a history Store's
 `withRecordedTransaction` beside a plain Store's `withTransaction` on the same `sql` transaction, or

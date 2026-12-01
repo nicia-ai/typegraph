@@ -65,6 +65,7 @@ import {
 import { nativeTransactionRegistry } from "../backend/native-transaction-registry";
 import {
   ConfigurationError,
+  TransactionCallRefusedError,
   TransactionDoomedError,
   UnsupportedBackendCapabilityError,
 } from "../errors";
@@ -104,10 +105,34 @@ interface NativeTransactionCalls {
   unitRoot: object | undefined;
   /** Active Store read-only scopes on this native generation. */
   readOnlyScopes?: { graphId: string }[];
+  /** Independent recording scopes active on this generation, by graph. */
+  recordedGraphCaptures?: Set<string>;
   /** Running adoptions, including the time between their callback and flush. */
   adoptionsInFlight?: number;
   /** Present after the exact native transaction's owning callback settles. */
   ending?: { drain?: Promise<void>; resolve?: () => void };
+}
+
+/**
+ * Two independent captures cannot pick the same graph's next recorded anchor
+ * or flush each other's live postimages. Hold across capture's callback and
+ * flush. Other graphs on the same transaction retain separate ownership.
+ */
+export function holdRecordedGraphCapture(
+  state: NativeTransactionState,
+  graphId: string,
+): () => void {
+  const captures = (state.calls.recordedGraphCaptures ??= new Set());
+  if (captures.has(graphId))
+    throw new TransactionCallRefusedError("recorded-capture-active");
+  captures.add(graphId);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    captures.delete(graphId);
+    if (captures.size === 0) delete state.calls.recordedGraphCaptures;
+  };
 }
 
 /** Hold the access mode of a Store-owned callback on its native generation. */

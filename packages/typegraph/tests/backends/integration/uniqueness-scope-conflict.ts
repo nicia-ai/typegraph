@@ -230,9 +230,8 @@ export function registerUniquenessScopeConflictIntegrationTests(
           graphId: compatibleTarget,
         }),
       ).resolves.toMatchObject({ status: "ready" });
-      expect((await getActiveSchema(backend, compatibleTarget))?.version).toBe(
-        1,
-      );
+      const installed = await getActiveSchema(backend, compatibleTarget);
+      expect(installed?.version).toBe(1);
     });
 
     it("keeps a database that already persists the pair readable, and refuses its writes in either order", async () => {

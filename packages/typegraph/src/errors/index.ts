@@ -3647,7 +3647,7 @@ export class TransactionClosedError extends TypeGraphError {
       {
         category: "user",
         suggestion:
-          "Await every write started inside store.transaction(...) before the " +
+          "Await each operation started inside store.transaction(...) before the " +
           "callback returns. Prefer awaiting a Promise.allSettled(...) over a " +
           "Promise.all(...) whose rejection would orphan its siblings.",
         cause: options?.cause,
@@ -3674,9 +3674,15 @@ export class TransactionClosedError extends TypeGraphError {
  *   `withEvolvedTransaction`) while another call has a savepoint unit open on
  *   it. The adoption is refused before its callback runs: everything it wrote
  *   would be lost if the unit rolled back, after it had returned its receipt.
+ * - `"recorded-capture-active"`: an independent capture already owns this
+ *   graph's recorded time on the native transaction. Await its callback
+ *   and flush before adopting another capture for the same graph.
  */
 export type TransactionCallRefusalReason =
-  "savepoint-open" | "siblings-in-flight" | "adopted-under-savepoint";
+  | "savepoint-open"
+  | "siblings-in-flight"
+  | "adopted-under-savepoint"
+  | "recorded-capture-active";
 
 const TRANSACTION_CALL_REFUSAL_MESSAGES = {
   "savepoint-open":
@@ -3685,6 +3691,8 @@ const TRANSACTION_CALL_REFUSAL_MESSAGES = {
     "A savepoint unit was about to open while other calls are still running on the same transaction. The call was refused before its savepoint.",
   "adopted-under-savepoint":
     "A transaction was adopted while another call's savepoint unit is open on it. The adoption was refused before its callback ran; TypeGraph issued no statement for it beyond the adapter's read-only bind probe.",
+  "recorded-capture-active":
+    "Another capture scope is recording the same graph on this transaction. Wait for that scope to settle before starting a new recording callback.",
 } as const satisfies Record<TransactionCallRefusalReason, string>;
 
 /** Details of a {@link TransactionCallRefusedError}. */

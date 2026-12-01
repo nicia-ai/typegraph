@@ -74,7 +74,7 @@
  * `postgresNativeHandle`), with the one transaction-object classifier its
  * adoption boundaries use.
  */
-import { ConfigurationError } from "../errors";
+import { ConfigurationError, TransactionClosedError } from "../errors";
 import { backendDerivationChain } from "./derive-backend";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
 
@@ -230,6 +230,19 @@ export function resolveNativeTransactionOfHandle(
     identifyNativeTransaction(handle) ??
     identifyUnprovenConnectionHandle(handle)
   );
+}
+
+/**
+ * Refuse a pinned native handle whose own driver says the transaction ended.
+ * A connection-level flag alone cannot identify which transaction ended.
+ */
+export function refuseEndedNativeAdoption(handle: NativeHandle): void {
+  if (
+    handle.kind === "pinned" &&
+    identifyNativeTransaction(handle) === undefined
+  ) {
+    throw new TransactionClosedError();
+  }
 }
 
 /** Registers the adapter's statement-free classifier on its root. */

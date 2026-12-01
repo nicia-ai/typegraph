@@ -37,6 +37,7 @@ import { backendDerivationRoot } from "../../../src/backend/derive-backend";
 import { createPostgresBackend } from "../../../src/backend/drizzle/postgres";
 import { sharesSerializedTransactionResource } from "../../../src/backend/transaction-resource";
 import type { AdapterBackend } from "../../../src/backend/types";
+import { TransactionClosedError } from "../../../src/errors";
 import type { NativeTransactionState } from "../../../src/store/native-transaction-state";
 import {
   enterTransactionOperation,
@@ -68,17 +69,6 @@ const POSTGRES_DRIVERS: ReadonlySet<IntegrationLaneDriver> = new Set([
  */
 const CALLER_SAVEPOINT_PROOF_DRIVERS: ReadonlySet<IntegrationLaneDriver> =
   new Set(["better-sqlite3", "libsql", "pglite"]);
-
-/**
- * Drivers whose per-transaction handle reports its transaction closed once it
- * has ended (libSQL's transaction handle, PGlite's transaction client), so a
- * handle retained past its transaction resolves no state at all.
- * node-postgres and postgres-js report nothing on the Drizzle transaction
- * object, which keeps resolving the transaction it was opened for.
- */
-const ENDED_HANDLE_SIGNAL_DRIVERS: ReadonlySet<IntegrationLaneDriver> = new Set(
-  ["libsql", "pglite"],
-);
 
 /** A native transaction handle's own Drizzle `transaction()`. */
 type CallerTransactionHandle = Readonly<{
@@ -256,47 +246,54 @@ export function registerNativeTransactionHandleProbeTests(
           state: stateOf(plain.withTransaction(native)),
         }),
       );
+      const observeRetained = () => {
+        try {
+          return stateOf(plain.withTransaction(first.native));
+        } catch (error) {
+          if (error instanceof TransactionClosedError) return "closed";
+          throw error;
+        }
+      };
       const second = await backend.transactionWithNative((_target, native) =>
         Promise.resolve({
           current: stateOf(plain.withTransaction(native)),
-          retained: stateOf(plain.withTransaction(first.native)),
+          retained: observeRetained(),
         }),
       );
-      const afterwards = [
-        stateOf(plain.withTransaction(first.native)),
-        stateOf(plain.withTransaction(first.native)),
-      ];
+      const afterwards = [observeRetained(), observeRetained()];
       const perBegin = PER_BEGIN_NATIVE_DRIVERS.has(context.driver);
-      // A handle that reports its transaction ended resolves no state once it
-      // has; a per-BEGIN object that reports nothing still names the
-      // transaction it was opened for, never another.
-      const namesEnded =
-        perBegin && !ENDED_HANDLE_SIGNAL_DRIVERS.has(context.driver);
+      // With TypeGraph as owner, native callback settlement also proves the
+      // end on server PostgreSQL. The SQLite connection itself is reusable.
+      const refusesEnded = perBegin;
       expect(second.current).not.toBe(first.state);
       // On better-sqlite3 the retained handle is the database, which inside
       // the next transaction is that transaction's handle.
       expect({
         driver: context.driver,
+        refusedEnded: second.retained === "closed",
         retainedIsFirst: second.retained === first.state,
         retainedIsCurrent: second.retained === second.current,
       }).toEqual({
         driver: context.driver,
-        retainedIsFirst: namesEnded,
+        refusedEnded: refusesEnded,
+        retainedIsFirst: false,
         retainedIsCurrent: !perBegin,
       });
       // After both ended: the database object, outside any transaction the
-      // engine opened, identifies none, and neither does a handle that
-      // reported its end: each binding gets a state of its own.
+      // engine opened, identifies none. Pinned drivers still refuse the
+      // ended native generation before creating a binding.
       expect({
         driver: context.driver,
         firstTransaction: afterwards.map((state) => state === first.state),
         secondTransaction: afterwards.map((state) => state === second.current),
-        shared: afterwards[0] === afterwards[1],
+        refusedEnded: afterwards.map((state) => state === "closed"),
+        shared: afterwards[0] !== "closed" && afterwards[0] === afterwards[1],
       }).toEqual({
         driver: context.driver,
-        firstTransaction: [namesEnded, namesEnded],
+        firstTransaction: [false, false],
         secondTransaction: [false, false],
-        shared: namesEnded,
+        refusedEnded: [refusesEnded, refusesEnded],
+        shared: false,
       });
     });
   });

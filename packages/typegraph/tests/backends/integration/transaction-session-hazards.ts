@@ -445,7 +445,7 @@ async function liveClaims(
 
 async function countRows(
   backend: GraphBackend,
-  table: "nodes" | "recordedNodes",
+  table: "nodes" | "recordedNodes" | "recordedAnchors",
   graphId: string,
 ): Promise<number> {
   const tables = requireDefined(backend.tableNames);
@@ -3829,6 +3829,231 @@ export function registerTransactionSessionHazardTests(
               details: { code: "SCHEMA_REFRESH_VERSION_UNAVAILABLE" },
             },
           });
+        });
+      });
+
+      it.each([
+        { phase: "callback", callerBegun: false },
+        { phase: "flush", callerBegun: false },
+        ...(context.driver === "better-sqlite3" ?
+          [{ phase: "callback", callerBegun: true }]
+        : []),
+      ])(
+        "refuses a second same-graph recorded capture during $phase (raw caller $callerBegun)",
+        async ({ phase, callerBegun }) => {
+          await withTracedRoot(context, async (connection, backend) => {
+            const graph = buildGraph();
+            const otherGraph = buildGraph();
+            const paused = createGate();
+            const resume = createGate();
+            let writingRecordedRows = false;
+            const gated = gatedBackend(backend, {
+              adoptions: true,
+              before: {
+                execute: (args) => {
+                  if (
+                    !writingRecordedRows ||
+                    !inspect(args, { depth: 8 }).includes(
+                      HAZARD_TABLES.recordedNodes,
+                    )
+                  )
+                    return;
+                  paused.open();
+                  return resume.opened;
+                },
+              },
+            });
+            const [firstStore] = await createAdapterStoreWithSchema(
+              graph,
+              gated.backend as AdapterBackend<unknown>,
+              { history: true },
+            );
+            const [secondStore] = await createAdapterStoreWithSchema(
+              graph,
+              deriveBackend(backend, {}),
+              { history: true },
+            );
+            const [otherStore] = await createAdapterStoreWithSchema(
+              otherGraph,
+              backend,
+              { history: true },
+            );
+
+            await inCallerTransaction(
+              context,
+              backend,
+              callerBegun,
+              async (native) => {
+                const first = firstStore.withRecordedTransaction(
+                  native,
+                  async (tx) => {
+                    await tx.nodes.HzNote.create(
+                      { body: "first" },
+                      { id: "first" },
+                    );
+                    if (phase === "callback") {
+                      paused.open();
+                      await resume.opened;
+                    } else {
+                      writingRecordedRows = true;
+                    }
+                  },
+                );
+                const settledFirst = statusOf(first);
+                try {
+                  await Promise.race([
+                    paused.opened,
+                    settledFirst.then(() => {
+                      throw new Error(
+                        "Recording settled before the test boundary",
+                      );
+                    }),
+                  ]);
+                  const alias =
+                    callerBegun ?
+                      drizzleBetterSqlite3(
+                        (native as Readonly<{ $client: BetterSqlite3 }>)
+                          .$client,
+                      )
+                    : native;
+                  const mark = connection.statements().length;
+                  const refused = await refusalOf(
+                    secondStore.withRecordedTransaction(alias, async (tx) =>
+                      tx.nodes.HzNote.create(
+                        { body: "refused" },
+                        { id: "refused" },
+                      ),
+                    ),
+                  );
+                  expect(refused).toEqual({
+                    error: "TransactionCallRefusedError",
+                    code: "TRANSACTION_CALL_REFUSED",
+                    details: { reason: "recorded-capture-active" },
+                  });
+                  expect(
+                    connection
+                      .statements()
+                      .slice(mark)
+                      .map((statement) => statement.text),
+                  ).toEqual(ADAPTER_BIND_PROBES[context.driver]);
+
+                  // A different graph on this generation can record its own
+                  // write while the first graph's callback is paused.
+                  const other =
+                    phase === "callback" ?
+                      await otherStore.withRecordedTransaction(native, (tx) =>
+                        tx.nodes.HzNote.create(
+                          { body: "other graph" },
+                          { id: "other" },
+                        ),
+                      )
+                    : undefined;
+                  expect(other?.receipt.recorded !== undefined).toBe(
+                    phase === "callback",
+                  );
+                } finally {
+                  resume.open();
+                  await settledFirst;
+                }
+                const firstOutcome = await first;
+                expect(firstOutcome.receipt.recorded).toBeDefined();
+                const later = await secondStore.withRecordedTransaction(
+                  native,
+                  async (tx) =>
+                    tx.nodes.HzNote.create(
+                      { body: "after settlement" },
+                      { id: "later" },
+                    ),
+                );
+                expect(later.receipt.recorded).toBeDefined();
+              },
+            );
+
+            expect(await ids(() => secondStore.nodes.HzNote.find())).toEqual([
+              "first",
+              "later",
+            ]);
+            expect(await countRows(backend, "recordedNodes", graph.id)).toBe(2);
+            expect(await countRows(backend, "recordedAnchors", graph.id)).toBe(
+              2,
+            );
+          });
+        },
+      );
+
+      it("refuses an adopted capture while the owner records the same graph", async () => {
+        await withTracedRoot(context, async (connection, backend) => {
+          const graph = buildGraph();
+          let liveNative: unknown;
+          const capturing = deriveBackend(backend, {
+            transaction: (callback, options) =>
+              backend.transactionWithNative((target, native) => {
+                liveNative = native;
+                return callback(target);
+              }, options),
+          });
+          const [initial] = await createAdapterStoreWithSchema(graph, backend, {
+            history: true,
+          });
+          const installed = defineGraphExtension({
+            nodes: {
+              HzExisting: { properties: { label: { type: "string" } } },
+            },
+          });
+          const adopter = await initial.evolve(installed);
+          const [owner] = await createAdapterStoreWithSchema(graph, capturing, {
+            history: true,
+          });
+          const noop = await adopter.planEvolution(installed);
+          expect(noop.status).toBe("noop");
+          const change = await adopter.planEvolution(
+            defineGraphExtension({
+              nodes: { HzTag: { properties: { label: { type: "string" } } } },
+            }),
+          );
+          expect(change.status).toBe("change");
+          const version = await activeSchemaVersion(backend, graph.id);
+          await owner.transaction(async (tx) => {
+            await tx.nodes.HzNote.create({ body: "owner" }, { id: "owner" });
+            await expect(
+              adopter.withRecordedTransaction(
+                requireDefined(liveNative),
+                async (alias) =>
+                  alias.nodes.HzNote.create(
+                    { body: "refused" },
+                    { id: "refused" },
+                  ),
+              ),
+            ).rejects.toMatchObject({
+              code: "TRANSACTION_CALL_REFUSED",
+              details: { reason: "recorded-capture-active" },
+            });
+            // On libSQL, the genuine changed plan has its older capability
+            // refusal. Other lanes reach the independent capture guard.
+            const plans = context.driver === "libsql" ? [noop] : [noop, change];
+            for (const plan of plans) {
+              const before = connection.statements().length;
+              await expect(
+                adopter.withEvolvedTransaction(
+                  requireDefined(liveNative),
+                  plan,
+                  () => Promise.resolve("evolved"),
+                ),
+              ).rejects.toMatchObject({
+                code: "TRANSACTION_CALL_REFUSED",
+                details: { reason: "recorded-capture-active" },
+              });
+              expect(
+                connection
+                  .statements()
+                  .slice(before)
+                  .map((statement) => statement.text),
+              ).toEqual(ADAPTER_BIND_PROBES[context.driver]);
+            }
+          });
+          expect(await activeSchemaVersion(backend, graph.id)).toBe(version);
+          expect(await ids(() => owner.nodes.HzNote.find())).toEqual(["owner"]);
+          expect(await countRows(backend, "recordedAnchors", graph.id)).toBe(1);
         });
       });
 

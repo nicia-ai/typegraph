@@ -367,6 +367,7 @@ import {
   doomNativeTransaction,
   holdNativeTransactionEnd,
   holdReadOnlyTransaction,
+  holdRecordedGraphCapture,
   nativeReadOnlyGraphId,
 } from "./native-transaction-state";
 import {
@@ -1748,7 +1749,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       : externalRecordedRead;
     this.#backend =
       this.#captureEnabled ?
-        asGraphWriteBackend(createRecordedBackend(backend, resolvedSchema))
+        asGraphWriteBackend(
+          createRecordedBackend(backend, resolvedSchema, graph.id),
+        )
       : asGraphWriteBackend(backend);
     this.#claimsVerdict = createClaimsVerdictThunk(this.#backend);
     this.#batchPointRead = batchPointReadVerdict(this.#backend);
@@ -5407,6 +5410,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // The capture scope's release, once the binder has built it: a binder
     // that fails after that withdraws its checkpoint here.
     let releaseCapture: (() => void) | undefined;
+    let releaseGraphCapture: (() => void) | undefined;
     const {
       session,
       binding: {
@@ -5442,6 +5446,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         const txBackend = txOperation.backend;
         if (this.#captureEnabled) {
           refuseNativeReadOnlyWrite(opened, "store.withRecordedTransaction()");
+          // An evolved adoption already held the capture before its preflight.
+          if (admission === undefined) {
+            releaseGraphCapture = this.#holdRecordedGraphCapture(opened);
+          }
           await assertRecordedCaptureTransactionIsolation(txBackend);
           await lockSchemaVersionForStoreWrite(
             {
@@ -5517,6 +5525,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       } catch (error) {
         exitCall(txOperation);
         releaseCapture?.();
+        releaseGraphCapture?.();
         throw error;
       }
     });
@@ -5653,8 +5662,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       scope.release();
       releaseSavepointState(session.native, receiptRecorder.checkpoint);
       mutationWitness?.release(session);
+      releaseGraphCapture?.();
       releaseNativeEnd();
     }
+  }
+
+  #holdRecordedGraphCapture(
+    session: TransactionSession,
+  ): (() => void) | undefined {
+    if (!this.#captureEnabled) return undefined;
+    return holdRecordedGraphCapture(session.native, this.graphId);
   }
 
   /**
@@ -6878,10 +6895,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       );
       const target = baselineOperation.backend;
       let outcome: TransactionOutcome<T>;
+      let releaseGraphCapture: (() => void) | undefined;
       try {
         refuseNativeReadOnlyWrite(
           operationSession(baselineOperation),
           "store.withEvolvedTransaction()",
+        );
+        releaseGraphCapture = this.#holdRecordedGraphCapture(
+          operationSession(baselineOperation),
         );
         await lockSchemaVersionForStoreWrite(
           {
@@ -6905,6 +6926,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         );
       } finally {
         exitCall(baselineOperation);
+        releaseGraphCapture?.();
       }
       return {
         ...outcome,
@@ -6981,11 +7003,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         ),
       ),
     );
+    let releaseGraphCapture: (() => void) | undefined;
     const { adoptedBackend, committed } = await (async () => {
       try {
         refuseNativeReadOnlyWrite(
           operationSession(preflight),
           "store.withEvolvedTransaction()",
+        );
+        releaseGraphCapture = this.#holdRecordedGraphCapture(
+          operationSession(preflight),
         );
         await assertRecordedCaptureTransactionIsolation(preflight.backend);
         // The adoption is `preflight`'s own work: it is refused beside any
@@ -7073,6 +7099,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         return { adoptedBackend, committed };
       } catch (error) {
         exitCall(preflight);
+        releaseGraphCapture?.();
         throw error;
       }
     })();
@@ -7089,6 +7116,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       );
     } finally {
       exitCall(preflight);
+      releaseGraphCapture?.();
     }
     return {
       ...outcome,

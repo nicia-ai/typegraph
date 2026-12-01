@@ -495,7 +495,11 @@ export function registerAdoptedEvolutionIntegrationTests(
 
       await expect(
         adopt(endedTransaction, graph.id, { waitBudgetMs: 1000 }),
-      ).rejects.toBeInstanceOf(ConfigurationError);
+      ).rejects.toBeInstanceOf(
+        backend.dialect === "postgres" ?
+          TransactionClosedError
+        : ConfigurationError,
+      );
 
       const person = await store.nodes.AdoptedPerson.create({
         name: "after the refused adoption",

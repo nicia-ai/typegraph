@@ -36,6 +36,7 @@ import {
   defineNode,
   partOf,
 } from "../../../src";
+import { deriveBackend } from "../../../src/backend/derive-backend";
 import {
   buildSqliteEngineProfile,
   createSqlBackend,
@@ -47,7 +48,10 @@ import { createSqliteTables } from "../../../src/backend/drizzle/schema/sqlite";
 import { resolveBoundTransactionHandle } from "../../../src/backend/native-transaction-handle";
 import { createPostgresBackend } from "../../../src/backend/postgres";
 import { createSqliteBackend } from "../../../src/backend/sqlite";
-import type { AdapterBackend } from "../../../src/backend/types";
+import type {
+  AdapterBackend,
+  TransactionOptions,
+} from "../../../src/backend/types";
 import { defineGraphExtension } from "../../../src/graph-extension";
 import { defineEdgeIndex, defineNodeIndex } from "../../../src/indexes";
 import { sql } from "../../../src/query/sql-fragment";
@@ -612,6 +616,7 @@ export function registerTransactionRootAdmissionTests(
       overCaller: AdapterBackend<unknown>,
       fixture: RootMemberFixture,
     ) => Promise<T>,
+    options?: TransactionOptions,
   ): Promise<T> {
     let observed: { value: T } | undefined;
     await lane.root
@@ -623,7 +628,7 @@ export function registerTransactionRootAdmissionTests(
           ),
         };
         throw new CallerRollback();
-      })
+      }, options)
       .catch((error: unknown) => {
         if (!(error instanceof CallerRollback)) throw error;
       });
@@ -1650,58 +1655,193 @@ export function registerTransactionRootAdmissionTests(
         }
       });
 
-      // A transaction a backend on a caller's transaction opens is a savepoint
-      // of that transaction, which takes no transaction settings. A requested
-      // isolation level or access mode is neither applied nor refused: the
-      // savepoint runs at the caller's settings. Start-ref behaviour, pinned.
+      it
+        .runIf(POSTGRES_DRIVERS.has(context.driver))
+        .each([
+          "adapter",
+          "native adapter",
+          "store",
+          "derived adapter",
+        ] as const)(
+        "checks explicit savepoint settings on the pinned session (%s)",
+        async (surface) => {
+          const lane = await openLane();
+          try {
+            await inCallerTransaction(
+              lane,
+              async (overCaller) => {
+                const backend =
+                  surface === "derived adapter" ?
+                    deriveBackend(overCaller, {})
+                  : overCaller;
+                const store = createAdapterStore(lane.graph, backend);
+                let entered = 0;
+                const callback = () => {
+                  entered += 1;
+                  return Promise.resolve("entered");
+                };
+                const call = (options?: TransactionOptions) =>
+                  surface === "store" ? store.transaction(callback, options)
+                  : surface === "native adapter" ?
+                    backend.transactionWithNative(callback, options)
+                  : backend.transaction(callback, options);
+                const settingsReads = () =>
+                  lane.connection
+                    .statements()
+                    .filter(
+                      (statement) =>
+                        statement.text.includes("transaction_isolation") &&
+                        statement.text.includes("transaction_read_only"),
+                    );
+
+                lane.connection.reset();
+                await expect(call()).resolves.toBe("entered");
+                expect(settingsReads()).toHaveLength(0);
+
+                await expect(
+                  call({ isolationLevel: "serializable" }),
+                ).rejects.toMatchObject({
+                  code: "CONFIGURATION_ERROR",
+                  details: {
+                    code: "NESTED_TRANSACTION_OPTIONS_MISMATCH",
+                    requested: { isolationLevel: "serializable" },
+                    effective: {
+                      isolationLevel: "read_committed",
+                      accessMode: "read_write",
+                    },
+                  },
+                });
+                await expect(
+                  call({ accessMode: "read_only" }),
+                ).rejects.toMatchObject({
+                  code: "CONFIGURATION_ERROR",
+                  details: {
+                    code: "NESTED_TRANSACTION_OPTIONS_MISMATCH",
+                    requested: { accessMode: "read_only" },
+                    effective: {
+                      isolationLevel: "read_committed",
+                      accessMode: "read_write",
+                    },
+                  },
+                });
+                expect(entered).toBe(1);
+                expect(settingsReads()).toHaveLength(2);
+
+                await expect(
+                  call({
+                    isolationLevel: "read_committed",
+                    accessMode: "read_write",
+                  }),
+                ).resolves.toBe("entered");
+                expect(settingsReads()).toHaveLength(3);
+
+                expect(entered).toBe(2);
+
+                // A settings refusal rolls back only its savepoint. The caller
+                // transaction can immediately admit another matching one.
+                await expect(
+                  call({ isolationLevel: "read_committed" }),
+                ).resolves.toBe("entered");
+                expect(settingsReads()).toHaveLength(4);
+              },
+              { isolationLevel: "read_committed", accessMode: "read_write" },
+            );
+          } finally {
+            await lane.connection.close();
+          }
+        },
+      );
+
       it.runIf(POSTGRES_DRIVERS.has(context.driver))(
-        "applies or refuses the settings requested of a transaction opened on a caller's transaction",
+        "honors a captured read-only Store session and refuses a looser isolation request",
         async () => {
           const lane = await openLane();
           try {
-            const observed = await inCallerTransaction(
+            const root = createAdapterStore(lane.graph, lane.root);
+            await root.transaction(
+              async (tx) => {
+                if (tx.sqlAvailability !== "available")
+                  throw new Error("Expected native transaction");
+                const overCaller = overCallerTransaction(tx.sql);
+                const nested = createAdapterStore(lane.graph, overCaller);
+                const options = {
+                  isolationLevel: "repeatable_read",
+                  accessMode: "read_only",
+                } as const;
+                await expect(
+                  nested.transaction(
+                    async (view) => view.nodes.RaPerson.count(),
+                    options,
+                  ),
+                ).resolves.toBe(2);
+
+                let entered = false;
+                await expect(
+                  nested.transaction(
+                    () => {
+                      entered = true;
+                      return Promise.resolve();
+                    },
+                    {
+                      ...options,
+                      isolationLevel: "read_committed",
+                    },
+                  ),
+                ).rejects.toMatchObject({
+                  details: {
+                    code: "NESTED_TRANSACTION_OPTIONS_MISMATCH",
+                    requested: {
+                      isolationLevel: "read_committed",
+                      accessMode: "read_only",
+                    },
+                    effective: {
+                      isolationLevel: "repeatable_read",
+                      accessMode: "read_only",
+                    },
+                  },
+                });
+                expect(entered).toBe(false);
+                await expect(tx.nodes.RaPerson.count()).resolves.toBe(2);
+              },
+              { isolationLevel: "repeatable_read", accessMode: "read_only" },
+            );
+          } finally {
+            await lane.connection.close();
+          }
+        },
+      );
+
+      it.runIf(POSTGRES_DRIVERS.has(context.driver))(
+        "refuses a writable request on a native caller's read-only transaction",
+        async () => {
+          const lane = await openLane();
+          try {
+            await inCallerTransaction(
               lane,
               async (overCaller) => {
-                const settled = await overCaller
-                  .transaction(
-                    async (target) => {
-                      const rows = await requireDefined(target.execute)<{
-                        isolation: string;
-                        readOnly: string;
-                      }>(
-                        rowsOf(
-                          `SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS "readOnly"`,
-                        ),
-                      );
-                      return requireDefined(rows[0]);
+                let entered = false;
+                await expect(
+                  overCaller.transactionWithNative(
+                    () => {
+                      entered = true;
+                      return Promise.resolve();
                     },
-                    { isolationLevel: "serializable", accessMode: "read_only" },
-                  )
-                  .then(
-                    (settings) => ({ ran: settings }),
-                    (error: unknown) => ({ refused: typedErrorOf(error) }),
-                  );
-                return "refused" in settled ?
-                    { refused: typeof settled.refused === "object" }
-                  : settled;
-              },
-            );
-            expectObservation<unknown>({
-              lane: { driver: context.driver },
-              observed,
-              correct: { refused: true },
-              defects: [
-                {
-                  label: "savepoint drops requested transaction settings",
-                  on: { driver: [...POSTGRES_DRIVERS] },
-                  // Drizzle's nested transaction takes no config, so the
-                  // savepoint runs at the caller's transaction's settings.
-                  today: {
-                    ran: { isolation: "read committed", readOnly: "off" },
+                    { accessMode: "read_write" },
+                  ),
+                ).rejects.toMatchObject({
+                  details: {
+                    code: "NESTED_TRANSACTION_OPTIONS_MISMATCH",
+                    requested: { accessMode: "read_write" },
+                    effective: {
+                      isolationLevel: "read_committed",
+                      accessMode: "read_only",
+                    },
                   },
-                },
-              ],
-            });
+                });
+                expect(entered).toBe(false);
+              },
+              { isolationLevel: "read_committed", accessMode: "read_only" },
+            );
           } finally {
             await lane.connection.close();
           }

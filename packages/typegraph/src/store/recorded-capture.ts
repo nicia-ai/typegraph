@@ -65,6 +65,7 @@ import {
 import {
   assertNativeTransactionLive,
   doomNativeTransaction,
+  holdRecordedGraphCapture,
   type NativeTransactionState,
 } from "./native-transaction-state";
 import {
@@ -1425,6 +1426,7 @@ function doomUnflushedCapture(
 async function runCapturedAutocommit<T>(
   backend: GraphBackend,
   schema: SqlSchema | undefined,
+  graphId: string | undefined,
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
   fn: (target: OperationBackend) => Promise<T>,
   options?: InternalTransactionOptions,
@@ -1435,24 +1437,30 @@ async function runCapturedAutocommit<T>(
     // the write and the flush run as one operation of it.
     const operation = enterOperation(openTransactionSession(transaction));
     const target = operation.backend;
-    await assertRecordedCaptureTransactionIsolation(target);
-    // The bundled transaction opened BEGIN IMMEDIATE, so the write lock is held.
-    const scope = createRecordedTransactionScope(
-      operation,
-      target,
-      batchPointRead,
-      schema,
-      true,
-    );
-    // A write or flush that fails leaves the scope unflushed: its checkpoint
-    // is withdrawn here, since the native transaction's state can outlive
-    // this transaction (`native-transaction-state.ts`).
+    const releaseGraphCapture =
+      graphId === undefined ? undefined : (
+        holdRecordedGraphCapture(operationSession(operation).native, graphId)
+      );
     try {
-      const result = await fn(scope.backend);
-      await scope.flush();
-      return result;
+      await assertRecordedCaptureTransactionIsolation(target);
+      // The bundled transaction opened BEGIN IMMEDIATE, so it owns the writer slot.
+      const scope = createRecordedTransactionScope(
+        operation,
+        target,
+        batchPointRead,
+        schema,
+        true,
+      );
+      try {
+        const result = await fn(scope.backend);
+        await scope.flush();
+        return result;
+      } finally {
+        // Failing writes must withdraw the capture's savepoint checkpoint.
+        scope.release();
+      }
     } finally {
-      scope.release();
+      releaseGraphCapture?.();
     }
   }, options);
 }
@@ -1460,6 +1468,7 @@ async function runCapturedAutocommit<T>(
 export function createRecordedBackend(
   backend: GraphBackend,
   schema?: SqlSchema,
+  graphId?: string,
 ): GraphBackend {
   assertCapturableBackend(backend);
   // Resolved ONCE, here, into a closure local threaded to every capture path
@@ -1468,7 +1477,8 @@ export function createRecordedBackend(
   const batchPointRead = batchPointReadVerdict(backend);
   const capture = <T>(
     fn: (target: OperationBackend) => Promise<T>,
-  ): Promise<T> => runCapturedAutocommit(backend, schema, batchPointRead, fn);
+  ): Promise<T> =>
+    runCapturedAutocommit(backend, schema, graphId, batchPointRead, fn);
 
   /**
    * The capture overlay's transaction: it opens the transaction and its one
@@ -1489,44 +1499,52 @@ export function createRecordedBackend(
     const backendOptions = stripRecordedFlushOptions(options);
     assertRequestedRecordedIsolation(backend, backendOptions);
     return backend.transaction(async (transaction: StoreTransactionBackend) => {
-      const {
-        session,
-        binding: { operation, scope },
-      } = await openBoundTransactionSession(
-        transaction,
-        async (opened, held) => {
-          const operation = enterOperation(opened);
-          await assertRecordedCaptureTransactionIsolation(
-            operation.backend,
-            backendOptions,
-          );
-          const readOnly = backendOptions?.accessMode === "read_only";
-          const scope = createRecordedTransactionScope(
-            operation,
-            held,
-            batchPointRead,
-            schema,
-            !readOnly,
-          );
-          return { statements: scope.backend, binding: { operation, scope } };
-        },
-      );
-      // A callback or flush that fails leaves the scope unflushed: its
-      // checkpoint is withdrawn here, since the native transaction's state
-      // can outlive this transaction (`native-transaction-state.ts`).
+      let releaseGraphCapture: (() => void) | undefined;
       try {
-        const result = await fn(session, scope.backend);
-        // This transaction is TypeGraph's to commit, whoever called the
-        // overlay's `transaction` member (another copy of TypeGraph among
-        // them): a unit whose savepoint could not be rolled back doomed it, so
-        // it rolls back, with no flush, even when `fn` caught that failure.
-        assertNativeTransactionLive(session.native);
-        const instants = await scope.flush();
-        observer?.(instants);
-        await firePreCommitHook?.(operation);
-        return result;
+        const {
+          session,
+          binding: { operation, scope },
+        } = await openBoundTransactionSession(
+          transaction,
+          async (opened, held) => {
+            const operation = enterOperation(opened);
+            const readOnly = backendOptions?.accessMode === "read_only";
+            if (!readOnly && graphId !== undefined) {
+              releaseGraphCapture = holdRecordedGraphCapture(
+                opened.native,
+                graphId,
+              );
+            }
+            await assertRecordedCaptureTransactionIsolation(
+              operation.backend,
+              backendOptions,
+            );
+            const scope = createRecordedTransactionScope(
+              operation,
+              held,
+              batchPointRead,
+              schema,
+              !readOnly,
+            );
+            return { statements: scope.backend, binding: { operation, scope } };
+          },
+        );
+        // A callback or flush that fails leaves the scope unflushed. Its
+        // native savepoint checkpoint is withdrawn whichever way it settles.
+        try {
+          const result = await fn(session, scope.backend);
+          // The owned transaction rolls back when a savepoint failure doomed
+          // it, even if the callback caught the original error.
+          assertNativeTransactionLive(session.native);
+          const instants = await scope.flush();
+          observer?.(instants);
+          await firePreCommitHook?.(operation);
+          return result;
+        } finally {
+          scope.release();
+        }
       } finally {
-        scope.release();
+        releaseGraphCapture?.();
       }
     }, backendOptions);
   }

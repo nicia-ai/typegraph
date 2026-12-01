@@ -9163,7 +9163,7 @@ const TRANSACTION_RUNTIME: unique symbol;
 type TransactionBackend = Readonly<BackendIdentity & GraphEntityReadBackend & GraphEntityWriteBackend & UniqueConstraintBackend & Pick<GraphBackend, "claimEdgeCardinality" | "claimEdgeCardinalityGuarded" | "claimEdgeCardinalityBatch" | "purgeEdgeClaims"> & SchemaReadBackend & SchemaWriteFenceBackend & VectorOperationBackend & FulltextOperationBackend & IndexMaterializationBackend & CatalogBackend & LineageBackend & RecordedTimeBackend & ContributionMaterializationBackend & RemovalMaterializationBackend & GraphLifecycleBackend & QueryExecutionBackend & RawQueryExecutionBackend & RawStatementExecutionBackend>;
 
 // @public
-export type TransactionCallRefusalReason = "savepoint-open" | "siblings-in-flight" | "adopted-under-savepoint";
+export type TransactionCallRefusalReason = "savepoint-open" | "siblings-in-flight" | "adopted-under-savepoint" | "recorded-capture-active";
 
 // @public
 export class TransactionCallRefusedError extends TypeGraphError {
