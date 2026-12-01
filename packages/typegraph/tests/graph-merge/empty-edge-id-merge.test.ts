@@ -17,6 +17,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
+  CardinalityError,
   createStoreWithSchema,
   defineEdge,
   defineGraph,
@@ -346,5 +347,158 @@ describe("legacy empty-ID edges in graph-merge", () => {
     expect(rowPropsToObject(requireDefined(updated).props)).toEqual({
       since: "2025",
     });
+  });
+
+  it("surfaces a typed InvalidMergePlanError when a branch-only empty-ID edge is dropped into review.dropped by a sibling endpoint delete", async () => {
+    const {
+      target,
+      source: branchWithEmptyEdge,
+      bob,
+    } = await seedTargetAndBranchWithEmptyIdEdge();
+
+    const siblingFork = unwrap(
+      await branch(target, () => Promise.resolve(openBackend()), {
+        id: asBranchId("branch-delete-bob"),
+      }),
+    );
+    const siblingBranch: GraphBranch<typeof graph> = {
+      id: siblingFork.id,
+      base: siblingFork.base,
+      store: siblingFork.store,
+      close: () => siblingFork.close(),
+    };
+    await siblingBranch.store.nodes.Person.delete(bob.id);
+
+    // No edge upsert is emitted because bob was deleted by the sibling branch,
+    // so the empty-ID edge lands in review.dropped. Artifact construction must
+    // still surface InvalidMergePlanError rather than a generic MergeError.
+    const planned = await planMerge(target, [
+      branchWithEmptyEdge,
+      siblingBranch,
+    ]);
+    expect(isErr(planned)).toBe(true);
+    if (isErr(planned)) {
+      expect(planned.error).toBeInstanceOf(InvalidMergePlanError);
+      expect(planned.error.code).toBe(MERGE_ERROR_CODES.planInvalid);
+      expect(planned.error.cause).toBeInstanceOf(ValidationError);
+      expect(planned.error.details).toMatchObject({
+        reason: "emptyEdgeId",
+        section: "review.dropped",
+        edge: { edgeId: "" },
+      });
+    }
+  });
+
+  it("guides and supports transactional re-key recovery for a oneActive-constrained edge while preserving props and validity window", async () => {
+    const primaryMentor = defineEdge("primaryMentor", {
+      schema: z.object({ topic: z.string() }),
+    });
+    const constrainedGraph = defineGraph({
+      id: "empty_edge_id_constrained_merge",
+      nodes: { Person: { type: Person } },
+      edges: {
+        primaryMentor: {
+          type: primaryMentor,
+          from: [Person],
+          to: [Person],
+          cardinality: "oneActive",
+        },
+      },
+    });
+
+    const [target] = await createStoreWithSchema(
+      constrainedGraph,
+      openBackend(),
+      { history: true },
+    );
+    const alice = await target.nodes.Person.create(
+      { name: "Alice" },
+      { id: "alice" },
+    );
+    const bob = await target.nodes.Person.create(
+      { name: "Bob" },
+      { id: "bob" },
+    );
+
+    const forked = unwrap(
+      await branch(target, () => Promise.resolve(openBackend()), {
+        id: asBranchId("branch-constrained"),
+      }),
+    );
+    const source: GraphBranch<typeof constrainedGraph> = {
+      id: forked.id,
+      base: forked.base,
+      store: forked.store,
+      close: () => forked.close(),
+    };
+
+    const validFrom = "2024-01-15T00:00:00.000Z";
+    await storeBackend(source.store).insertEdge({
+      graphId: source.store.graphId,
+      id: "",
+      kind: "primaryMentor",
+      fromKind: "Person",
+      fromId: alice.id,
+      toKind: "Person",
+      toId: bob.id,
+      props: { topic: "graphs" },
+      validFrom,
+    });
+
+    const initialPlan = await planMerge(target, [source]);
+    expect(isErr(initialPlan)).toBe(true);
+    if (isErr(initialPlan)) {
+      expect(initialPlan.error).toBeInstanceOf(InvalidMergePlanError);
+      expect(initialPlan.error.suggestion).toMatch(/For unconstrained edges/);
+      expect(initialPlan.error.suggestion).toMatch(/For constrained edges/);
+      expect(initialPlan.error.suggestion).toMatch(/store\.transaction\(\)/);
+      expect(initialPlan.error.suggestion).toMatch(/validFrom/);
+      expect(initialPlan.error.suggestion).toMatch(/validTo/);
+    }
+
+    // Creating before deleting fails under oneActive cardinality because the
+    // legacy active row still occupies the slot.
+    await expect(
+      source.store.edges.primaryMentor.create(
+        alice,
+        bob,
+        { topic: "graphs" },
+        { id: "edge:too-early", validFrom },
+      ),
+    ).rejects.toThrow(CardinalityError);
+
+    // Follow the documented constrained-edge recovery path in one transaction:
+    // read -> delete legacy row -> recreate preserving props & validity window.
+    const recreated = await source.store.transaction(async (tx) => {
+      const branchEdges = await tx.edges.primaryMentor.find({
+        from: alice,
+        to: bob,
+      });
+      const legacy = requireDefined(branchEdges.find((edge) => edge.id === ""));
+      await tx.edges.primaryMentor.delete(legacy.id);
+      return tx.edges.primaryMentor.create(
+        alice,
+        bob,
+        { topic: legacy.topic },
+        {
+          id: "edge:rekeyed-constrained",
+          ...(legacy.meta.validFrom === undefined ?
+            {}
+          : { validFrom: legacy.meta.validFrom }),
+          ...(legacy.meta.validTo === undefined ?
+            {}
+          : { validTo: legacy.meta.validTo }),
+        },
+      );
+    });
+
+    const plan = unwrap(await planMerge(target, [source]));
+    const report = unwrap(await applyMergePlan(target, plan));
+    expect(report.merged.edges).toBe(1);
+
+    const landed = await target.edges.primaryMentor.getById(recreated.id);
+    expect(landed?.topic).toBe("graphs");
+    expect(landed?.meta.validFrom).toBe(validFrom);
+    expect(landed?.meta.validTo).toBeUndefined();
   });
 });

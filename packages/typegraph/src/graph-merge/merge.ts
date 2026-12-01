@@ -4420,7 +4420,12 @@ async function resolvedMergeArtifact<G extends GraphDef>(
 ): Promise<MergePlanArtifactV3> {
   const { plan, options } = resolved;
   const writes = resolvedMergeWrites(plan);
-  const emptyEdgeIdError = emptyEdgeIdArtifactConflict(writes);
+  const emptyEdgeIdError = emptyEdgeIdArtifactConflict(writes, {
+    dropped: plan.dropped,
+    validityEnds: plan.validityEnds,
+    conflicts: plan.propertyConflicts,
+    deleteModifyConflicts: plan.deleteModifyConflicts,
+  });
   if (emptyEdgeIdError !== undefined) {
     throw emptyEdgeIdError;
   }
