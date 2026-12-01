@@ -32,6 +32,7 @@ import {
   uniqueConstraintKey,
   uniqueConstraintKeyMoves,
 } from "../../constraints";
+import { type GraphDef } from "../../core/define-graph";
 import { type UniqueConstraint } from "../../core/types";
 import {
   type ConfigurationError,
@@ -43,7 +44,11 @@ import { type KindRegistry } from "../../registry/kind-registry";
 import { requireDefined } from "../../utils/presence";
 import { isPostgresFailedTransactionError } from "../../utils/sql-errors";
 import { encodeTupleKey } from "../../utils/tuple-key";
-import type { OperationEntry, StatementBackend } from "../operation-scope";
+import {
+  observeOperationEffectDispatch,
+  type OperationEntry,
+  type StatementBackend,
+} from "../operation-scope";
 import {
   constraintFenceRefusal,
   markWriteTransactionAborted,
@@ -63,11 +68,16 @@ import {
   type NodeClaimOperation,
   nodeClaimSites,
 } from "./sites";
+import {
+  graphUniquenessScopeConflicts,
+  uniquenessScopeConflictError,
+} from "./uniqueness-scope-conflict";
 
 /**
  * Context for node claim operations.
  */
 export type UniquenessContext = Readonly<{
+  graph: GraphDef;
   graphId: string;
   registry: KindRegistry;
   backend: StatementBackend;
@@ -84,6 +94,7 @@ export type UniquenessContext = Readonly<{
  * satisfies this one, so a writer passes its own context unchanged.
  */
 export type UniquenessProbeContext = Readonly<{
+  graph: GraphDef;
   graphId: string;
   registry: KindRegistry;
   backend: Pick<UniqueConstraintBackend, "checkUnique">;
@@ -100,17 +111,15 @@ export type UniquenessProbeContext = Readonly<{
 export function createUniquenessContext<
   T extends Pick<UniqueConstraintBackend, "checkUnique">,
 >(
-  graphId: string,
-  registry: KindRegistry,
+  {
+    graph,
+    graphId,
+    registry,
+    uniqueSidecarBatch,
+  }: Omit<UniquenessContext, "backend">,
   backend: T,
-  uniqueSidecarBatch: BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH>,
-): Readonly<{
-  graphId: string;
-  registry: KindRegistry;
-  backend: T;
-  uniqueSidecarBatch: BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH>;
-}> {
-  return { graphId, registry, backend, uniqueSidecarBatch };
+) {
+  return { graph, graphId, registry, backend, uniqueSidecarBatch } as const;
 }
 
 /** One claim a node row owes, decided but not written. */
@@ -123,7 +132,7 @@ export type NodeClaimEntry = Readonly<{
   key: string;
   /**
    * WHEN this claim is issued relative to the row write it gates — carried
-   * through from the entry's {@link NodeClaimSite}, which is the one owner of
+   * through from the entry's claim site, which is the one owner of
    * the decision. The claim seam issues the two groups on either side of its
    * gated write, and {@link claimFenceRefusal} is keyed on the pre-insert group
    * alone.
@@ -218,6 +227,38 @@ export function nodeClaimEntries(
           },
         ];
   });
+}
+
+/** Only proposed acquisitions consult scope compatibility. Existing claims can
+ * still be read and released while an operator corrects a legacy schema. */
+export function nodeClaimsToAcquire(
+  ctx: Pick<NodeClaimContext, "graph" | "registry">,
+  kind: string,
+  id: string,
+  props: Record<string, unknown>,
+  constraints: readonly UniqueConstraint[],
+  operation: NodeClaimOperation,
+): readonly NodeClaimEntry[] {
+  const entries = nodeClaimEntries(
+    ctx.registry,
+    kind,
+    id,
+    props,
+    constraints,
+    operation,
+  );
+  if (constraints.length === 0 || entries.length === 0) return entries;
+  const conflict = graphUniquenessScopeConflicts(ctx.graph, ctx.registry).find(
+    (pair) =>
+      pair.kinds.includes(kind) &&
+      entries.some(
+        (entry) =>
+          entry.refusal.kind === "uniqueness" &&
+          entry.constraintName === pair.constraintName,
+      ),
+  );
+  if (conflict !== undefined) throw uniquenessScopeConflictError(conflict);
+  return entries;
 }
 
 /** An entry whose family is disjointness — the one family that needs mapping. */
@@ -554,8 +595,8 @@ export async function checkUniquenessConstraints(
   // for a uniqueness site — says nothing about what is read. The disjointness
   // entries the create extent also carries belong to the other probe, which
   // reads node rows rather than claim rows.
-  for (const entry of nodeClaimEntries(
-    ctx.registry,
+  for (const entry of nodeClaimsToAcquire(
+    ctx,
     kind,
     id,
     props,
@@ -584,6 +625,7 @@ export async function checkUniquenessConstraints(
  * on a second, parallel context only that one caller would build.
  */
 export type NodeClaimContext = Readonly<{
+  graph: GraphDef;
   graphId: string;
   registry: KindRegistry;
   lock: GraphWriteLock;
@@ -691,12 +733,12 @@ function claimInsertParams(
 }
 
 function placedNodeCreateClaims(
-  ctx: Pick<NodeClaimContext, "graphId" | "registry">,
+  ctx: Pick<NodeClaimContext, "graph" | "graphId" | "registry">,
   items: readonly NodeClaimItem[],
 ): readonly PlacedClaim[] {
   return items.flatMap((item) =>
-    nodeClaimEntries(
-      ctx.registry,
+    nodeClaimsToAcquire(
+      ctx,
       item.kind,
       item.id,
       item.props,
@@ -716,7 +758,7 @@ function placedNodeCreateClaims(
  * same canonical target order standalone claim statements use.
  */
 export function planNodeCreateClaims(
-  ctx: Pick<NodeClaimContext, "graphId" | "registry">,
+  ctx: Pick<NodeClaimContext, "graph" | "graphId" | "registry">,
   item: NodeClaimItem,
 ): NodeCreateClaimPlan {
   const placed = placedNodeCreateClaims(ctx, [item]).toSorted((left, right) => {
@@ -837,12 +879,21 @@ async function claimGroupThenWrite<T>(
   gatedWrite: () => Promise<T>,
 ): Promise<T> {
   const issued: PlacedClaim[] = [];
+  let issuing = true;
   try {
     await issue(ctx, gating, (landed) => {
       issued.push(...landed);
     });
+    issuing = false;
     return await gatedWrite();
   } catch (error) {
+    // A classified claim refusal leaves no new reservation. A lost reply
+    // during issuance can leave a reservation missing from `issued`.
+    if (
+      issuing &&
+      !(error instanceof UniquenessError || error instanceof DisjointError)
+    )
+      observeOperationEffectDispatch(operation);
     try {
       for (const claim of issued.toReversed()) {
         await releaseClaimedUniqueKeys(ctx, claim.item.kind, claim.item.id, [
@@ -854,6 +905,7 @@ async function claimGroupThenWrite<T>(
         ]);
       }
     } catch (compensationError) {
+      observeOperationEffectDispatch(operation);
       // PostgreSQL has already doomed the transaction. Rollback removes the
       // reservations, and its 25P02 must not replace the insert's diagnosis.
       if (!isPostgresFailedTransactionError(compensationError))
@@ -895,12 +947,7 @@ async function withNodeCreateClaimsIssuedBy<T>(
   issue: ClaimIssuer,
   gatedInsert: () => Promise<T>,
 ): Promise<T> {
-  const claimContext = createUniquenessContext(
-    ctx.graphId,
-    ctx.registry,
-    backend,
-    ctx.uniqueSidecarBatch,
-  );
+  const claimContext = createUniquenessContext(ctx, backend);
   const claims = placedNodeCreateClaims(ctx, items);
 
   const refusal = claimFenceRefusal(
@@ -1189,8 +1236,8 @@ export async function planNodeClaimTransition(
   const constraints = transitionConstraints(ctx.registry, transition);
   const claims: NodeClaimEntry[] = [];
   const keep: KeptUniqueClaim[] = [];
-  for (const entry of nodeClaimEntries(
-    ctx.registry,
+  for (const entry of nodeClaimsToAcquire(
+    ctx,
     kind,
     id,
     props,
@@ -1362,6 +1409,42 @@ async function releaseClaimedUniqueKeys(
  * owner of THAT reservation must surface as `DisjointError`, not the raw
  * `UniquenessError` `insertUnique` reports for every family alike.
  */
+/**
+ * The claims the node's row holds as it stands now, read after its write
+ * missed: every claim a live row with its props owes, keyed by the one key
+ * owner; none for a row that is gone or tombstoned.
+ */
+export type ClaimsTheRowHolds = () => Promise<readonly NodeClaimEntry[]>;
+
+function claimIdentity(
+  claim: Readonly<{ axis: string; constraintName: string; key: string }>,
+): string {
+  return encodeTupleKey([claim.axis, claim.constraintName, claim.key]);
+}
+
+/**
+ * The reservations a transition whose row write missed gives back: those it
+ * claimed that the row, as it stands now, does not hold.
+ *
+ * A key the probe found free can be taken for THIS node by a peer that commits
+ * a write of the same row before the claim statement runs (PostgreSQL READ
+ * COMMITTED: two updates moving the node to the same key). The claim then
+ * reports this node as the owner, and the write that follows misses on the
+ * row version because the peer moved the row. Giving that key back would
+ * release the claim the peer's committed row holds, leaving the row with a
+ * unique value no claim reserves. Without `heldByRow` every claimed key is
+ * given back, which is exact when no such peer can exist.
+ */
+async function claimsToGiveBack(
+  claimed: readonly ClaimedKey[],
+  heldByRow: ClaimsTheRowHolds | undefined,
+): Promise<readonly ClaimedKey[]> {
+  if (heldByRow === undefined || claimed.length === 0) return claimed;
+  const heldEntries = await heldByRow();
+  const held = new Set(heldEntries.map((entry) => claimIdentity(entry)));
+  return claimed.filter((claim) => !held.has(claimIdentity(claim)));
+}
+
 async function claimUniqueKeysThen<T>(
   ctx: UniquenessContext,
   operation: OperationEntry,
@@ -1369,10 +1452,12 @@ async function claimUniqueKeysThen<T>(
   id: string,
   plan: UniquenessUpdatePlan,
   gatedWrite: () => Promise<T>,
+  heldByRow: ClaimsTheRowHolds | undefined,
 ): Promise<T> {
   const claimed: ClaimedKey[] = [];
   try {
     for (const claim of plan.claims) {
+      observeOperationEffectDispatch(operation);
       await issuingClaims([claim], () =>
         ctx.backend.insertUnique({
           graphId: ctx.graphId,
@@ -1418,7 +1503,12 @@ async function claimUniqueKeysThen<T>(
     // catches — the enclosing transaction aborts, which is the only honest
     // outcome left.
     try {
-      await releaseClaimedUniqueKeys(ctx, kind, id, claimed);
+      await releaseClaimedUniqueKeys(
+        ctx,
+        kind,
+        id,
+        await claimsToGiveBack(claimed, heldByRow),
+      );
     } catch (compensationError) {
       if (!isPostgresFailedTransactionError(compensationError))
         throw compensationError;
@@ -1477,6 +1567,7 @@ export async function withNodeClaimTransition<T>(
   id: string,
   plan: UniquenessUpdatePlan,
   gatedWrite: () => Promise<T>,
+  heldByRow?: ClaimsTheRowHolds,
 ): Promise<T> {
   const refusal = claimFenceRefusal(ctx, ctx.backend, plan.claims);
   if (refusal !== undefined) throw refusal;
@@ -1488,6 +1579,7 @@ export async function withNodeClaimTransition<T>(
     id,
     plan,
     gatedWrite,
+    heldByRow,
   );
   await releaseOwnerClaims(ctx, kind, id, plan.release);
   return result;

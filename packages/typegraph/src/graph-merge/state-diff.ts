@@ -1,5 +1,6 @@
 import type { StatementBackend } from "../store/operation-scope";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 import type { CandidateIdentityScope } from "./candidate-identity-closure";
 /**
  * State-diff engine: compute the per-fork delta (new / modified / deleted nodes
@@ -959,18 +960,21 @@ export async function diffAgainstBase<G extends GraphDef>(
   // their `endedBy` stamps without treating assertions that were already ended
   // at the base as branch retractions. A same-store diff reads one shared
   // state snapshot to preserve its identical-snapshot contract.
-  const baseIdentityPromise =
+  const readBaseIdentity = () =>
     baseReader === undefined ?
       scopedIdentity === undefined ?
         storeRuntime(baseStore).readCurrentIdentityAssertions("state")
       : Promise.resolve(scopedIdentity.baseState)
     : baseReader.readIdentity("state");
-  const [baseIdentity, forkIdentity] = await Promise.all([
-    baseIdentityPromise,
-    sameStore ? baseIdentityPromise : (
-      storeRuntime(forkStore).readCurrentIdentityAssertions("archival")
-    ),
+  // A same-store diff reads the shared snapshot once, for both sides.
+  const [baseIdentity, forkOwnIdentity] = await settleAll([
+    () => readBaseIdentity(),
+    () =>
+      sameStore ? undefined : (
+        storeRuntime(forkStore).readCurrentIdentityAssertions("archival")
+      ),
   ]);
+  const forkIdentity = forkOwnIdentity ?? baseIdentity;
   const baseIdentityById = new Map(
     baseIdentity.map((assertion) => [assertion.id, assertion]),
   );

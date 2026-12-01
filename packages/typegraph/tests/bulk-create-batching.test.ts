@@ -143,6 +143,10 @@ function withCallCounts(backend: GraphBackend): {
         return (original as (...a: unknown[]) => unknown).apply(target, args);
       };
     }
+    // Restated: every counted member forwards its arguments unchanged, so
+    // the node row writes still apply the read-row predicate the target
+    // declares.
+    overrides["capabilities"] = target.capabilities;
     return deriveBackend<T, Partial<T>>(
       target,
       overrides as ExactBackendOverlay<T, Partial<T>>,

@@ -83,7 +83,7 @@ describe("schema-fence lease savepoint checkpoint", () => {
         await withLeaseScope(scope, session, operation, async () => {
           // The managed session leases lazily: its first write acquires.
           memoizeLeasedSchemaFence(SEEDED, operation);
-          await withSavepointState(operation.backend, (restore) => {
+          await withSavepointState(session.native, (restore) => {
             memoizeLeasedSchemaFence(ADDED, operation);
             leasedInsideUnit = hasLeasedSchemaFence(ADDED, operation);
             restore(new Error("the unit rolled back"));

@@ -247,7 +247,9 @@ to `isNull` / `isNotNull` (the only operations round-trippable through
 the persisted form). An omitted `scope` is `"kind"` and an omitted `collation`
 is `"binary"`. Adding or reshaping a constraint on a kind that already holds
 rows is refused with `IncompatibleChangeError` (`ADD_UNIQUE_ON_POPULATED`),
-because no existing row holds a claim for it.
+because no existing row holds a claim for it. Removing a constraint on a populated
+kind raises `IncompatibleChangeError` (`REMOVE_UNIQUE_ON_POPULATED`). Delete
+the kind’s rows under the old declaration to release their reservations before evolving.
 
 ### Relational indexes
 
@@ -471,11 +473,17 @@ apply, so retry by rolling back the whole caller transaction and replanning
 outside it.
 
 Use `withEvolvedTransaction(nativeTx, plan, callback, { waitBudgetMs })` when
-the schema change, TypeGraph writes, and application SQL must share the
-caller's commit. Enter this boundary before other TypeGraph callbacks on the
-same native transaction. The callback receives an evolved transaction context,
-including its reads, collections, and supported composition operations. It
-does not receive a replacement root Store.
+the schema change, TypeGraph writes, and application SQL must commit together.
+On node-postgres and postgres-js, open the outer transaction with the writer
+backend’s `transactionWithNative` method. Enter this boundary before other TypeGraph callbacks on the
+same native transaction. It is refused with `TransactionCallRefusedError`
+(`details.reason: "adopted-under-savepoint"`) before the schema fence and before
+its callback runs while another TypeGraph call holds a savepoint unit open on
+that transaction (see
+[Overlapping calls in one transaction](/schemas-stores#overlapping-calls-in-one-transaction)).
+The callback receives an evolved transaction context, including its reads,
+collections, and supported composition operations. It does not receive a
+replacement root Store.
 
 ```ts
 const cachedStore = store;
@@ -483,7 +491,7 @@ const ref = { current: cachedStore };
 const plan = await cachedStore.planEvolution(proposal);
 const writerStore = cachedStore.withBackend(writerBackend);
 
-const provisional = await db.transaction(async (nativeTx) => {
+const provisional = await writerBackend.transactionWithNative(async (_target, nativeTx) => {
   const outcome = await writerStore.withEvolvedTransaction(
     nativeTx,
     plan,
@@ -509,10 +517,12 @@ const refreshed = await cachedStore.refreshSchema({
 
 The callback and receipt finish before the outer SQL transaction commits.
 The receipt's schema version/hash and recorded anchor are provisional until
-that commit succeeds. A callback failure must reject the outer transaction;
-catching it and committing does not prove rollback. Callback contexts and
-queries built from them expire when the callback returns, including after a
-failure. Use `refreshSchema()` only after awaiting a successful outer commit.
+that commit succeeds. If the callback rejects, TypeGraph marks its transaction
+doomed, even if the callback appeared to do no work. Existing TypeGraph
+transaction contexts refuse further calls with `TransactionDoomedError`.
+Let the rejection roll back the native transaction or roll it back yourself if
+you catch the error. Callback contexts and queries built from them expire when the
+callback returns, including after a failure. Use `refreshSchema()` only after awaiting a successful outer commit.
 When the cached Store already matches `minVersion`, refresh returns it
 without a read; that shortcut does not check for a newer database version.
 Otherwise refresh reads the active schema, accepts a newer committed version,
@@ -544,7 +554,7 @@ behind the named snapshot; matching versions make this refresh a cached read:
 ```typescript
 if (plan.status === "noop") {
   const current = await store.refreshSchema({ minVersion: plan.baseline.version });
-  await db.transaction((nativeTx) =>
+  await writerBackend.transactionWithNative((_target, nativeTx) =>
     current.withRecordedTransaction(nativeTx, async (tx) => {
       await tx.nodes.Person.create({ name: "Ada" });
     }),

@@ -106,6 +106,7 @@ import {
   type GraphReadBackend,
   type InsertEdgeParams,
   type NodeRow,
+  readOptionsForTransactionOpen,
   rowPropsToObject,
 } from "../../backend/types";
 import { validateEdgeEndpoints } from "../../constraints";
@@ -120,6 +121,7 @@ import {
   EdgeMatchIdentityConflictError,
   EdgeNotFoundError,
   KindNotFoundError,
+  UnsupportedBackendCapabilityError,
   ValidationError,
 } from "../../errors";
 import {
@@ -144,6 +146,7 @@ import {
 import { generateId } from "../../utils/id";
 import { hasOwnKey, readOwnProperty } from "../../utils/object";
 import { requireDefined } from "../../utils/presence";
+import { settleAll } from "../../utils/settle-all";
 import { storedRendering } from "../../utils/stored-rendering";
 import { encodeTupleKey, nodeRefKey } from "../../utils/tuple-key";
 import {
@@ -215,7 +218,10 @@ import {
   type OperationScoped,
   type StatementBackend,
 } from "../operation-scope";
-import { type GraphWriteLock } from "../recorded-capture/clock";
+import {
+  type GraphWriteLock,
+  graphWriteLockCoordinationFor,
+} from "../recorded-capture/clock";
 import {
   appliedResolvedMutationSet,
   type ResolvedMutationSetAttempt,
@@ -305,7 +311,8 @@ import {
   hasLeasedSchemaFence,
   lockSchemaVersionForStoreWrite,
   memoizeLeasedSchemaFence,
-  runFrameWritesAsUnit,
+  runBulkHardDeleteWrites,
+  runFrameWriteCall,
   runInWriteEntryTransaction,
   type WriteTransactionMode,
 } from "./write-transaction";
@@ -1358,13 +1365,20 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
               entity: "edge" as const,
               dimensions: ["convergence"] as const,
             }
-          : await withAlreadyExistsTranslation("edge", () =>
-              executeAuthoritativeGraphCommand(
-                target.commands,
+          : await withAlreadyExistsTranslation("edge", () => {
+              const commands = target.commands;
+              const coordination = graphWriteLockCoordinationFor(
+                target,
+                ctx.graphId,
+                lock,
+                commands,
+              );
+              return executeAuthoritativeGraphCommand(
+                commands,
                 command,
-                lock.coordination ?? "none",
-              ),
-            );
+                coordination ?? "none",
+              );
+            });
         if (result.outcome === "created") {
           // Durable identity and cardinality are separate authorities. The
           // converge command owns the former; retain the latter's claim row
@@ -1876,8 +1890,8 @@ async function readAtomicEdgeBatchEndpointRows<G extends GraphDef>(
     string,
     Awaited<ReturnType<GraphBackend["getNode"]>>
   >();
-  await Promise.all(
-    [...idsByKind].map(async ([kind, ids]) => {
+  await settleAll(
+    [...idsByKind].map(([kind, ids]) => async () => {
       const orderedIds = [...ids];
       if (readNodes !== undefined) {
         const rows = await readNodes(kind, orderedIds);
@@ -1887,8 +1901,8 @@ async function readAtomicEdgeBatchEndpointRows<G extends GraphDef>(
         }
         return;
       }
-      const rows = await Promise.all(
-        orderedIds.map((id) => backend.getNode(ctx.graphId, kind, id)),
+      const rows = await settleAll(
+        orderedIds.map((id) => () => backend.getNode(ctx.graphId, kind, id)),
       );
       for (const [index, id] of orderedIds.entries()) {
         rowsByEndpoint.set(edgeEndpointRowKey(kind, id), rows[index]);
@@ -1982,8 +1996,8 @@ async function assertAtomicEdgeBatchCardinality<G extends GraphDef>(
     preparedCreates,
     ATOMIC_EDGE_SCALAR_DIAGNOSTIC_WINDOW_SIZE,
   )) {
-    const errors = await Promise.all(
-      window.map(async (prepared) => {
+    const errors = await settleAll(
+      window.map((prepared) => async () => {
         try {
           await checkEdgeCardinalityConstraints(
             constraintContext,
@@ -4394,7 +4408,18 @@ export async function executeEdgeHardDelete<G extends GraphDef>(
     opContext,
     edgeWritePlan(edgeDetachNeedsConstraintFence(ctx.registry, expectedKind)),
     entry,
-    async (session, target, _overlaidSession, lock) => {
+    async (session, target, _overlaidSession, lock, transactionMode) => {
+      const holdsCardinalityClaim = edgeHardDeleteReleasesClaim(
+        ctx,
+        expectedKind,
+      );
+      if (transactionMode === "none" && holdsCardinalityClaim) {
+        throw new UnsupportedBackendCapabilityError(
+          "edge.hardDelete",
+          "interactive transactions",
+          { kind: expectedKind, graphId: ctx.graphId },
+        );
+      }
       // See executeEdgeDelete's identical check.
       const judged = await readEdgeDetachVerdictRow(
         ctx,
@@ -4415,9 +4440,10 @@ export async function executeEdgeHardDelete<G extends GraphDef>(
       await session.purgeEdge({
         id,
         kind: expectedKind,
-        holdsCardinalityClaim: edgeHardDeleteReleasesClaim(ctx, expectedKind),
+        holdsCardinalityClaim,
       });
     },
+    { trackEffectDispatch: true },
   );
 }
 
@@ -4465,12 +4491,33 @@ export async function executeEdgeHardDeleteBatch<G extends GraphDef>(
   ids: readonly string[],
   entry: OperationEntry,
 ): Promise<void> {
+  // Reserve an eligible savepoint unit before the gate read.
+  await runFrameWriteCall(ctx, entry, () =>
+    hardDeleteEdgeBatch(ctx, expectedKind, ids, entry),
+  );
+}
+
+/** {@link executeEdgeHardDeleteBatch} once its unit is held. */
+async function hardDeleteEdgeBatch<G extends GraphDef>(
+  ctx: EdgeOperationContext<G>,
+  expectedKind: string,
+  ids: readonly string[],
+  entry: OperationEntry,
+): Promise<void> {
   const holdsCardinalityClaim = edgeHardDeleteReleasesClaim(ctx, expectedKind);
   await runWritePlan(
     ctx,
     edgeWritePlan(edgeDetachNeedsConstraintFence(ctx.registry, expectedKind)),
     entry,
-    async (session, target, _overlaidSession, lock, transactionMode) => {
+    async (
+      session,
+      target,
+      _overlaidSession,
+      lock,
+      transactionMode,
+      frame,
+      revisionAdvance,
+    ) => {
       const rowsById = await getEdgeRowsByIds(
         target,
         ctx.batchPointRead,
@@ -4500,12 +4547,35 @@ export async function executeEdgeHardDeleteBatch<G extends GraphDef>(
       // Every refusal is behind us; what is left is the rows and their claim
       // releases, which a caller catching a failure among them inside its own
       // transaction must not keep half of.
-      await runFrameWritesAsUnit(ctx, target, transactionMode, () =>
-        session.purgeEdges(purges),
+      if (purges.length === 0) return 0;
+      const onlyPurge = purges[0];
+      if (
+        transactionMode === "none" &&
+        purges.length === 1 &&
+        onlyPurge !== undefined &&
+        !holdsCardinalityClaim &&
+        !ctx.revisionTrackingEnabled
+      ) {
+        await session.purgeEdge(onlyPurge);
+        return 1;
+      }
+      await runBulkHardDeleteWrites(
+        ctx,
+        frame,
+        transactionMode,
+        "edge.bulkHardDelete",
+        expectedKind,
+        async () => {
+          await session.purgeEdges(purges);
+          await revisionAdvance?.();
+        },
       );
       return purges.length;
     },
-    { didWrite: (affectedCount) => affectedCount > 0 },
+    {
+      advanceRevisionInsideUnit: true,
+      didWrite: (affectedCount) => affectedCount > 0,
+    },
   );
 }
 
@@ -4817,7 +4887,7 @@ export async function executeEdgeGetOrCreateByEndpoints<G extends GraphDef>(
     return runInWriteEntryTransaction(
       entry,
       (frame) => findCandidates(operationEntryBackend(frame)),
-      { transaction: { accessMode: "read_only" } },
+      readOptionsForTransactionOpen(backend, { accessMode: "read_only" }),
     );
   }
 
@@ -5749,10 +5819,18 @@ export async function executeEdgeBulkGetOrCreateByEndpoints<G extends GraphDef>(
           // the same freshness contract as the single-item command before the
           // first create. Existing-only batches never reach this gate.
           if (lock.coordination !== undefined) {
+            const commands = target.commands;
             assertGraphCommandConvergenceIsolation(
-              target.commands,
+              commands,
               ctx.graphId,
-              lock.coordination,
+              requireDefined(
+                graphWriteLockCoordinationFor(
+                  target,
+                  ctx.graphId,
+                  lock,
+                  commands,
+                ),
+              ),
             );
           }
           const createInputs = toCreate.map((entry) => entry.input);

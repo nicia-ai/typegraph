@@ -320,6 +320,7 @@ type BackendCapabilities = Readonly<{
     windowFunctions: boolean;
     orderedAggregates?: boolean;
     clearValidTo?: boolean;
+    nodeUpdatePrecondition?: "version-and-props" | "held-read";
     returning?: boolean;
     maxBindParameters?: number;
     readonly constraintClaims?: boolean;
@@ -744,6 +745,9 @@ type CheckedReadScope<G extends GraphDef> = CheckedReadScopeBoundary<G> & Requir
 type CheckedReadScopeBoundary<G extends GraphDef> = Readonly<{
     query?: () => InitialQueryBuilder<G, "open">;
 }>;
+
+// @public
+type Checkpoint = () => () => void;
 
 // @public
 type CheckUniqueBatchParams = Readonly<{
@@ -2924,7 +2928,7 @@ class ExecutableProjectionQuery<Fields extends DatabaseProjection, Context, Resu
     }>;
 }
 
-// @public
+// @public (undocumented)
 export class ExecutableQuery<G extends GraphDef, Aliases extends AliasMap, EdgeAliases extends EdgeAliasMap = {}, RecursiveAliases extends RecursiveAliasMap = {}, R = unknown> {
     constructor(config: QueryBuilderConfig, state: QueryBuilderState, selectFunction: (context: SelectContext<Aliases, EdgeAliases, RecursiveAliases>) => R);
     // @internal
@@ -4315,6 +4319,7 @@ type GraphWriteFenceAcquisition = Readonly<{
 type GraphWriteLock = Readonly<{
     [GRAPH_WRITE_LOCK_BRAND]: true;
     coordination: GraphCommandCoordination | undefined;
+    graphLocks: RecordedGraphLockMemo | undefined;
 }>;
 
 // @public
@@ -5650,8 +5655,42 @@ export function narrower<B extends AnyNodeType, N extends AnyNodeType>(broaderCo
 const NATIVE_TRANSACTION_STATE: unique symbol;
 
 // @public
+interface NativeTransactionCalls {
+    adoptionsInFlight?: number;
+    ending?: {
+        drain?: Promise<void>;
+        resolve?: () => void;
+    };
+    inFlight: number;
+    readOnlyScopes?: {
+        graphId: string;
+    }[];
+    recordedGraphCaptures?: Set<string>;
+    unitDepth: number;
+    unitRoot: object | undefined;
+}
+
+// @public
 type NativeTransactionState = Readonly<{
     [NATIVE_TRANSACTION_STATE]: true;
+    calls: NativeTransactionCalls;
+    savepoints: SavepointRegistry;
+    engineSavepointLevels: object[];
+    engineSavepointRecoveries: {
+        failure: Readonly<{
+            cause: unknown;
+        }> | undefined;
+    }[];
+    engineReadsInFlight: object[];
+    engineCallsInFlight: object[];
+    storeCallsInFlight: object[];
+    schemaWriteAdoptingCalls: object[];
+    bindingStatementsInFlight: object[];
+    doom: {
+        failure: Readonly<{
+            cause: unknown;
+        }> | undefined;
+    };
 }>;
 
 // @public
@@ -6117,7 +6156,7 @@ type NodeRow = Readonly<{
 }>;
 
 // @public
-type NodeRowLock = "edgeEndpoint" | "delete";
+type NodeRowLock = "edgeEndpoint" | "delete" | "update";
 
 // @public
 export type NodeType<K extends string = string, S extends KindSchema = z.ZodObject<z.ZodRawShape>> = Readonly<{
@@ -6317,10 +6356,36 @@ type OntologyRelation = Readonly<{
 type OpaqueTypeLevelValue = string | number | bigint | boolean | symbol | Date | RegExp | Error | Promise<unknown> | ReadonlyMap<unknown, unknown> | ReadonlySet<unknown> | ((...args: never[]) => unknown);
 
 // @public
-type Operation<Engine extends TransactionBackend = TransactionBackend> = OperationScoped<Readonly<{
+type Operation<Engine extends TransactionBackend = TransactionBackend> = OperationScoped<{
+    [OPERATION_IN_FLIGHT]: boolean;
+    [OPERATION_ROLLBACK_RECOVERY]: {
+        failure: Readonly<{
+            cause: unknown;
+        }> | undefined;
+    } | undefined;
+    [OPERATION_EFFECT_DISPATCH]?: (() => void) | undefined;
+} & Readonly<{
     [OPERATION_SESSION]: TransactionSession<Engine>;
+    [OPERATION_ROOT]: Operation;
+    [OPERATION_PARENT]: Operation | undefined;
     backend: OperationScoped<Engine>;
+    control: OperationScoped<Engine>;
 }>>;
+
+// @public (undocumented)
+const OPERATION_EFFECT_DISPATCH: unique symbol;
+
+// @public (undocumented)
+const OPERATION_IN_FLIGHT: unique symbol;
+
+// @public (undocumented)
+const OPERATION_PARENT: unique symbol;
+
+// @public (undocumented)
+const OPERATION_ROLLBACK_RECOVERY: unique symbol;
+
+// @public (undocumented)
+const OPERATION_ROOT: unique symbol;
 
 // @public (undocumented)
 const OPERATION_SCOPED: unique symbol;
@@ -6525,7 +6590,7 @@ export type Predicate = Readonly<{
 }>;
 
 // @public
-type PredicateExpression = ComparisonPredicate | TupleComparisonPredicate | StringPredicate | NullPredicate | BetweenPredicate | ArrayPredicate | ObjectPredicate | AndPredicate | OrPredicate | NotPredicate | AggregateComparisonPredicate | ExistsSubquery | InSubquery | VectorSimilarityPredicate | FulltextMatchPredicate | DatabaseExpressionPredicate;
+type PredicateExpression = ComparisonPredicate | TupleComparisonPredicate | StringPredicate | NullPredicate | BetweenPredicate | ArrayPredicate | ObjectPredicate | AndPredicate | OrPredicate | NotPredicate | AggregateComparisonPredicate | ExistsSubquery | InSubquery | VectorSimilarityPredicate | FulltextMatchPredicate | RelevanceComparisonPredicate | DatabaseExpressionPredicate;
 
 // @public (undocumented)
 type PreparedBindings<Parameters extends PreparedParameterDeclaration> = {
@@ -6572,6 +6637,7 @@ type ProjectedField = Readonly<{
     outputName: string;
     source: AggregateExpr | DatabaseExpression | FieldRef;
     cteAlias?: string;
+    batchExactDouble?: true;
 }>;
 
 // @public (undocumented)
@@ -6674,6 +6740,7 @@ type QueryAst = Readonly<{
     temporalMode: TemporalOptions;
     recordedAsOf?: string;
     orderBy?: readonly OrderSpec[];
+    reverseSelectionOrder?: true;
     limit?: number;
     offset?: number;
     groupBy?: GroupBySpec;
@@ -6812,6 +6879,7 @@ type QueryBuilderState = Readonly<{
     resultPredicate?: PredicateExpression;
     projection: readonly ProjectedField[];
     orderBy: readonly OrderSpec[];
+    reverseSelectionOrder?: true;
     aggregateOrderBy: readonly AggregateOrderSpec[];
     limit: number | undefined;
     offset: number | undefined;
@@ -7070,6 +7138,9 @@ type RecordedAdjacencyPage<T> = Readonly<{
 }>;
 
 // @public
+type RecordedGraphLockMemo = Map<string, Promise<GraphWriteFenceAcquisition>>;
+
+// @public
 type RecordedHeterogeneousNodeWriteBatch<G extends GraphDef> = Readonly<{
     writeNodeUpsertBatch: <const Entries extends readonly HeterogeneousNodeUpsertInput<G>[]>(entries: Entries) => Promise<HeterogeneousNodeUpsertResult<G, Entries>>;
 }>;
@@ -7139,6 +7210,11 @@ type RecordedScanPage<T> = Readonly<{
     nextCursor: string | undefined;
     hasNextPage: boolean;
 }>;
+
+// @public
+interface RecordedSessionState {
+    binding: unknown;
+}
 
 // @public
 type RecordedSourceTable = "nodes" | "edges" | "identityAssertions";
@@ -7403,8 +7479,36 @@ type ReleaseUniquesByOwnerParams = Readonly<{
     keep: readonly KeptUniqueClaim[];
 }>;
 
+// @public
+type RelevanceComparisonPredicate = Readonly<{
+    __type: "relevance_comparison";
+    source: RelevanceSortSource;
+    op: "eq" | "gt" | "lt";
+    value: string | number;
+}> | Readonly<{
+    __type: "relevance_comparison";
+    source: RelevanceSortSource;
+    op: "isNull" | "isNotNull";
+}>;
+
+// @public
+type RelevanceSortSource = "fulltext_rank" | "vector_distance" | "hybrid_score" | "hybrid_node_id";
+
 // @public (undocumented)
 type RemovalMaterializationBackend = Pick<GraphBackend, "ensureKindRemovalsTable" | "getPendingKindRemovals" | "getAllKindRemovals" | "recordKindRemoval" | "ensureReconciliationMarkersTable" | "getReconciliationMarker" | "setReconciliationMarker">;
+
+// @public
+type RepeatableApproximateSearch = Readonly<{
+    repeatable: true;
+    holds: "always";
+}> | Readonly<{
+    repeatable: true;
+    holds: "for-unchanged-plan";
+    holdConstant: string;
+}> | Readonly<{
+    repeatable: false;
+    reason: string;
+}>;
 
 // @public (undocumented)
 interface RequiredEdgeCollectionLookup<G extends GraphDef = GraphDef> {
@@ -7462,6 +7566,7 @@ type ResolvedNodeUpdateBatchEntry = Readonly<{
     id: string;
     props: Readonly<Record<string, unknown>>;
     expectedVersion: number;
+    expectedProps: string;
 }>;
 
 // @public
@@ -7593,6 +7698,34 @@ type RuntimeNodeReferenceFor<T extends RuntimeNodeKind> = T extends RuntimeNodeK
 
 // @public
 type RuntimeNodeTypeFor<T extends RuntimeNodeKind> = T extends RuntimeNodeKind<infer K, infer S> ? NodeType<K, S> : never;
+
+// @public (undocumented)
+type SavepointEffect = Readonly<{
+    publish: () => void;
+    discard: (cause: unknown) => void;
+}>;
+
+// @public
+interface SavepointRegistry {
+    // (undocumented)
+    readonly checkpoints: Set<Checkpoint>;
+    // (undocumented)
+    scope: SavepointScope | undefined;
+}
+
+// @public (undocumented)
+interface SavepointScope {
+    // (undocumented)
+    parent: SavepointScope | undefined;
+    // (undocumented)
+    pending: SavepointEffect[];
+    // (undocumented)
+    restores: (() => void)[];
+    // (undocumented)
+    rollback: Readonly<{
+        cause: unknown;
+    }> | undefined;
+}
 
 // @public (undocumented)
 type ScalarExpressionSubqueryRelation<T> = ExpressionSubqueryRelation<readonly [ExpressionProjectionEntry<T>]>;
@@ -7947,6 +8080,9 @@ type SerializedUniqueConstraint = Readonly<{
     scope: UniquenessScope;
     collation: Collation;
 }>;
+
+// @public (undocumented)
+const SESSION_CONTROL: unique symbol;
 
 // @public (undocumented)
 const SESSION_TRANSACTION: unique symbol;
@@ -8526,20 +8662,20 @@ type StoreRuntime<G extends GraphDef> = Readonly<{
         done: boolean;
     }>>;
     lockIdentityImportTarget: (target: Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>) => Promise<void>;
-    foldImportedIdentityNodes: (target: Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, references: readonly Readonly<{
+    foldImportedIdentityNodes: (entry: OperationEntry, references: readonly Readonly<{
         kind: string;
         id: string;
     }>[]) => Promise<void>;
-    applyImportedNodeWindowEnd: (target: Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, input: Readonly<{
+    applyImportedNodeWindowEnd: (entry: OperationEntry, input: Readonly<{
         kind: string;
         id: string;
         validTo?: string;
     }>) => Promise<void>;
-    detachDeletedImportedIdentityNode: (target: Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, reference: Readonly<{
+    detachDeletedImportedIdentityNode: (entry: OperationEntry, reference: Readonly<{
         kind: string;
         id: string;
     }>) => Promise<void>;
-    importIdentityAssertionsAtTarget: (target: Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, assertions: readonly Readonly<{
+    importIdentityAssertionsAtTarget: (entry: OperationEntry, assertions: readonly Readonly<{
         id: string;
         relation: "same" | "different";
         a: Readonly<{
@@ -8569,7 +8705,7 @@ type StoreRuntime<G extends GraphDef> = Readonly<{
         done: boolean;
     }>>;
     identityTransitionRetentionAtTarget: (target: OperationEntry) => Promise<IdentityTransitionRetention>;
-    importIdentityTransitionsAtTarget: (target: Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, transitions: readonly IdentityTransitionTransfer[], carriedCut: IdentityTransitionCut | undefined) => Promise<Readonly<{
+    importIdentityTransitionsAtTarget: (entry: OperationEntry, transitions: readonly IdentityTransitionTransfer[], carriedCut: IdentityTransitionCut | undefined) => Promise<Readonly<{
         created: number;
     }>>;
     applyIdentityMergeAtTarget: (target: OperationEntry, retractions: readonly Readonly<{
@@ -9077,6 +9213,23 @@ const TRANSACTION_RUNTIME: unique symbol;
 type TransactionBackend = Readonly<BackendIdentity & GraphEntityReadBackend & GraphEntityWriteBackend & UniqueConstraintBackend & Pick<GraphBackend, "claimEdgeCardinality" | "claimEdgeCardinalityGuarded" | "claimEdgeCardinalityBatch" | "purgeEdgeClaims"> & SchemaReadBackend & SchemaWriteFenceBackend & VectorOperationBackend & FulltextOperationBackend & IndexMaterializationBackend & CatalogBackend & LineageBackend & RecordedTimeBackend & ContributionMaterializationBackend & RemovalMaterializationBackend & GraphLifecycleBackend & QueryExecutionBackend & RawQueryExecutionBackend & RawStatementExecutionBackend>;
 
 // @public
+export type TransactionCallRefusalReason = "savepoint-open" | "siblings-in-flight" | "adopted-under-savepoint" | "recorded-capture-active";
+
+// @public
+export class TransactionCallRefusedError extends TypeGraphError {
+    constructor(reason: TransactionCallRefusalReason, options?: {
+        cause?: unknown;
+    });
+    // (undocumented)
+    readonly details: TransactionCallRefusedErrorDetails;
+}
+
+// @public
+export type TransactionCallRefusedErrorDetails = Readonly<{
+    reason: TransactionCallRefusalReason;
+}>;
+
+// @public
 type TransactionCollections<G extends GraphDef> = Readonly<{
     [TRANSACTION_RUNTIME]: TransactionRuntime;
     nodes: GraphNodeCollections<G>;
@@ -9189,7 +9342,11 @@ type TransactionRuntime = Readonly<{
         operation: string;
         suggestion: string;
     }>) => Promise<void>;
-    acquireReadFences: () => Promise<void>;
+    refuseReadOnlyWriteFences?: (refusal: Readonly<{
+        operation: string;
+        suggestion: string;
+    }>) => void;
+    acquireReadFences: (operation: string) => Promise<void>;
     assertWritable: (operation: string) => void;
 }>;
 
@@ -9197,9 +9354,12 @@ type TransactionRuntime = Readonly<{
 type TransactionSession<Engine extends TransactionBackend = TransactionBackend> = OperationScoped<{
     [SESSION_TRANSACTION]: OperationScoped<Engine>;
 } & Readonly<{
+    [SESSION_CONTROL]: OperationScoped<Engine>;
     heldGraphWriteLocks: Map<string, Promise<GraphWriteLock>>;
     managedWrite: ManagedWriteState;
     native: NativeTransactionState;
+    boundHandle: object | undefined;
+    recorded: RecordedSessionState;
 }>>;
 
 // @public (undocumented)
@@ -9584,7 +9744,7 @@ type UniqueIntrospection = Readonly<{
 
 // @public
 type UniquenessClaimGate = Readonly<{
-    cause: "constraint-added" | "constraint-reshaped";
+    cause: "constraint-added" | "constraint-reshaped" | "constraint-removed";
     kind: string;
     constraintName: string;
     axis: string;
@@ -9656,6 +9816,8 @@ type UpdateNodeParams = Readonly<{
     props: Readonly<Record<string, unknown>>;
     validFrom?: string | null;
     expectedValidFrom?: string | null;
+    expectedVersion?: number;
+    expectedProps?: string;
     incrementVersion?: boolean;
     clearDeleted?: boolean;
 }> & BackendValidityEndMutation;
@@ -9813,6 +9975,7 @@ type VectorCapabilities = Readonly<{
     maxDimensions: number;
     filteredApproximateSearch: FilteredApproximateSearch;
     searchFrontierTuning: VectorSearchFrontierTuning;
+    repeatableApproximateSearch?: RepeatableApproximateSearch;
 }>;
 
 // @public

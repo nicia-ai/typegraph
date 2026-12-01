@@ -1,5 +1,6 @@
 import { createDataKeyedBag } from "../utils/object";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 /**
  * Candidate SOURCES (design §4 / §6.1) — the RECALL layer of candidate generation.
  *
@@ -633,8 +634,8 @@ export const baseUniqueSource: CandidateSource = {
     // schema — throws a typegraph error. Surface it as a typed MergeError carrying the
     // kind + constraint, rather than letting an opaque throw be masked as the generic
     // "Merge failed while staging or committing" wrapper downstream.
-    const matchesByConstraint = await Promise.all(
-      constraints.map(async (constraint) => {
+    const matchesByConstraint = await settleAll(
+      constraints.map((constraint) => async () => {
         try {
           return await collection.bulkFindByConstraint(constraint.name, items);
         } catch (error) {

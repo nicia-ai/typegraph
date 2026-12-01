@@ -28,6 +28,20 @@ export function decodeSelectedValue(
   return decodeByValueType(normalized, typeInfo.valueType);
 }
 
+/**
+ * {@link decodeSelectedValue} for a value whose declared type is
+ * `valueType`: a selected cursor key, decoded by its position's declared
+ * type (`cursorKeyValueType`).
+ */
+export function decodeSelectedValueOfType(
+  value: unknown,
+  valueType: ValueType,
+): unknown {
+  const normalized = nullToUndefined(value);
+  if (normalized === undefined) return undefined;
+  return decodeByValueType(normalized, valueType);
+}
+
 function decodeByValueType(value: unknown, valueType: ValueType): unknown {
   switch (valueType) {
     case "boolean": {

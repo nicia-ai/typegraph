@@ -138,10 +138,11 @@ below both require:
   the caller commits, so recorded-time capture could not seal. Use
   `withRecordedTransaction` instead.
 
-**Async drivers (Postgres / libsql)** open the boundary with `db.transaction`:
+**PostgreSQL and libSQL.** Keep the adapter backend used to create the Store. Its
+`transactionWithNative` callback supplies the handle for the cursor write and recorded graph work:
 
 ```typescript
-const receipt = await db.transaction(async (dbTx) => {
+const receipt = await backend.transactionWithNative(async (_target, dbTx) => {
   const outcome = await store.withRecordedTransaction(dbTx, async (tx) => {
     for (const change of batch.changes) {
       await projectChange(tx, change);
@@ -361,7 +362,7 @@ drop signal.
 
 `withRecordedTransaction` flushes recorded-time capture and resolves **before**
 the caller's commit, so `outcome.receipt.recorded` is already known inside the
-`db.transaction` callback. Write the cursor advance **and** its replay anchor
+`backend.transactionWithNative` callback. Write the cursor advance **and** its replay anchor
 through `dbTx` there, in the same commit as the graph writes. Persisting the
 anchor after the commit — as a separate step — would reopen the exactly-once gap
 the adopted transaction exists to close: a crash between the commit and the
@@ -374,7 +375,7 @@ no entity changes, request an explicit revision in the callback. Await the
 returned anchor through the still-open native transaction before its commit:
 
 ```typescript
-await db.transaction(async (dbTx) => {
+await backend.transactionWithNative(async (_target, dbTx) => {
   const { receipt } = await store.withRecordedTransaction(dbTx, async (tx) => {
     tx.requestRecordedRevision();
     await projectBatch(tx, batch);
@@ -390,7 +391,7 @@ await db.transaction(async (dbTx) => {
 ```typescript
 let lastAnchor: RecordedInstant | undefined = await loadLastAnchor(); // on resume
 
-lastAnchor = await db.transaction(async (dbTx) => {
+lastAnchor = await backend.transactionWithNative(async (_target, dbTx) => {
   const outcome = await store.withRecordedTransaction(dbTx, async (tx) => {
     for (const change of batch.changes) {
       // The projector writes through the scoped context, so `projected`

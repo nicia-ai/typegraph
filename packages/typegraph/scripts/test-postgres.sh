@@ -119,6 +119,7 @@ vitest_args+=(
   # costs nothing visible — its Postgres leg just never executes anywhere
   # (#386) — so `tests/postgres-lane-coverage.test.ts` fails when a suite that
   # resolves its URL through `provisionPostgresTestDatabase` is missing here.
+  tests/atomic-program-savepoint-recovery.test.ts
   tests/backends/l2-score-scale-parity.test.ts
   tests/hybrid-single-statement.test.ts
   tests/identity-frontier-bounded.test.ts

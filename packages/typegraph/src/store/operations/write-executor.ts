@@ -41,6 +41,7 @@ import {
   type WriteTarget,
 } from "./write-session";
 import {
+  type FrameRevisionAdvance,
   type HookedWriteOperationContext,
   runHookedWriteOperation,
   runInWriteTransaction,
@@ -168,6 +169,7 @@ export type WriteRowWork<K extends RowWorkKind, T> = (
   lock: GraphWriteLock,
   transactionMode: WriteTransactionMode,
   frame: OperationEntry,
+  revisionAdvance: FrameRevisionAdvance | undefined,
 ) => Promise<T>;
 
 /**
@@ -189,6 +191,7 @@ function planFrame<K extends RowWorkKind, T>(
     lock: GraphWriteLock,
     transactionMode: WriteTransactionMode,
     frame: OperationEntry,
+    revisionAdvance: FrameRevisionAdvance | undefined,
   ): Promise<T> => {
     if (plan.requiresIdentityLock) {
       const acquireIdentityLock = requireDefined(
@@ -203,7 +206,14 @@ function planFrame<K extends RowWorkKind, T>(
     // spelling applied to a decorated target — the decoration is the ONLY
     // difference between them, and the frame's own session pays for no proxy.
     const mintSessionOver = (sessionTarget: StatementBackend): WriteSession =>
-      createWriteSession(ctx, sessionTarget, lock, frame);
+      createWriteSession(
+        ctx,
+        sessionTarget,
+        lock,
+        frame,
+        transactionMode,
+        revisionAdvance,
+      );
     const mintOverlaidSession: OverlaidSessionMint<K> = (reads) =>
       mintSessionOver(deriveBackend(target, reads)) as WriteSessionFor<K>;
     // The two handles are the SAME object: the session closes over the raw
@@ -217,6 +227,7 @@ function planFrame<K extends RowWorkKind, T>(
       lock,
       transactionMode,
       frame,
+      revisionAdvance,
     );
   };
 }
@@ -332,6 +343,8 @@ export function runAutocommitSingleStatementWritePlan<K extends RowWorkKind, T>(
           uncapturedGraphWriteLock(),
           "none",
           backend,
+          // Proven to owe no revision statement (see above).
+          undefined,
         );
       } catch (error) {
         if (!(error instanceof AutocommitWriteRequiresTransaction)) throw error;

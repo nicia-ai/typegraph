@@ -14,7 +14,7 @@
  * every call, so reference equality is never the right check for them.
  */
 import { sql } from "drizzle-orm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { AtomicSqlProgramExecutor } from "../src/backend/capabilities/atomic-sql-program";
 import type { ContributionMaterializer } from "../src/backend/drizzle/contribution-materializations";
@@ -80,10 +80,14 @@ const EXECUTION: CommonOperationOptionsDeps["execution"] = {
 const SCHEMA_FENCE_LOCK_CLAUSE: CommonOperationOptionsDeps["schemaFenceLockClause"] =
   sql.raw("FOR SHARE");
 
+const OBSERVE_EDGE_INSERT_ABORT =
+  vi.fn<NonNullable<CommonOperationOptionsDeps["observeEdgeInsertAbort"]>>();
+
 /** The keys `buildCommonOperationOptions` sets on every call, regardless of dialect or scope. */
 const SHARED_KEYS = [
   "batchConfig",
   "commandSession",
+  "observeEdgeInsertAbort",
   "execution",
   "nowIso",
   "maxBindParameters",
@@ -102,6 +106,7 @@ function baseDeps(
   return {
     batchConfig: BATCH_CONFIG,
     commandSession: "root",
+    observeEdgeInsertAbort: OBSERVE_EDGE_INSERT_ABORT,
     execution: EXECUTION,
     atomicSqlProgramExecutor: ATOMIC_SQL_PROGRAM_EXECUTOR,
     nowIso: () => "2026-01-01T00:00:00.000Z",
@@ -151,6 +156,7 @@ function assertSharedValuesPassedThrough(
   options: ReturnType<typeof buildCommonOperationOptions>,
 ): void {
   expect(options.batchConfig).toBe(BATCH_CONFIG);
+  expect(options.observeEdgeInsertAbort).toBe(OBSERVE_EDGE_INSERT_ABORT);
   expect(options.rowMappers).toBe(ROW_MAPPERS);
   expect(options.operationStrategy).toBe(OPERATION_STRATEGY);
   expect(options.schemaFenceLockClause).toBe(SCHEMA_FENCE_LOCK_CLAUSE);

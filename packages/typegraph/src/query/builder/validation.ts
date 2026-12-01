@@ -218,7 +218,8 @@ function validateStructuralPredicatePlacement(
     case "exists":
     case "in_subquery":
     case "vector_similarity":
-    case "fulltext_match": {
+    case "fulltext_match":
+    case "relevance_comparison": {
       return;
     }
   }
@@ -340,6 +341,39 @@ export function validateHybridFusionOptions(
       }
     }
   }
+}
+
+/**
+ * The fusion options a query keeps: each supported option read once, by
+ * property access, into a fresh plain object. Property access reads a value
+ * however the caller's object holds it (an own property, or a getter on a
+ * class's prototype, which a structured clone drops), and the copy keeps the
+ * query's options from following a caller object mutated later. Options this
+ * type does not name are not carried.
+ */
+export function snapshotHybridFusionOptions(
+  options: HybridFusionOptions,
+): HybridFusionOptions {
+  // Each option is read once: a getter may return another value when read
+  // again.
+  const { method, k, weights } = options;
+  const weightsSnapshot =
+    weights === undefined ? undefined : snapshotFusionWeights(weights);
+  return {
+    ...(method === undefined ? {} : { method }),
+    ...(k === undefined ? {} : { k }),
+    ...(weightsSnapshot === undefined ? {} : { weights: weightsSnapshot }),
+  };
+}
+
+function snapshotFusionWeights(
+  weights: NonNullable<HybridFusionOptions["weights"]>,
+): NonNullable<HybridFusionOptions["weights"]> {
+  const { vector, fulltext } = weights;
+  return {
+    ...(vector === undefined ? {} : { vector }),
+    ...(fulltext === undefined ? {} : { fulltext }),
+  };
 }
 
 /** One owner for non-negative SQL result bounds on every builder. */
@@ -603,7 +637,8 @@ function findRelevancePredicate(
     case "database_expression_predicate":
     case "aggregate_comparison":
     case "exists":
-    case "in_subquery": {
+    case "in_subquery":
+    case "relevance_comparison": {
       return undefined;
     }
   }

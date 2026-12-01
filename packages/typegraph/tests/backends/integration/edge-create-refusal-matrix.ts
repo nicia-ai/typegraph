@@ -30,6 +30,7 @@
 import { describe, expect, it } from "vitest";
 
 import { asNodeId } from "../../../src";
+import { TransactionDoomedError } from "../../../src/errors";
 import { FORMAT_VERSION, importGraph } from "../../../src/interchange";
 import {
   buildEdgeCreatePathGraph,
@@ -97,8 +98,7 @@ function d2ClaimResidue(
  * D7 (not in the design note): on PostgreSQL a duplicate-id INSERT fails
  * inside the caller's transaction with no savepoint around it, so catching
  * the refusal cannot keep the transaction: the sentinel is lost. The
- * transaction reports it, rejecting with `TransactionRolledBackError` on
- * every driver.
+ * single-edge insert reports shared doom before subsequent Store work.
  */
 const D7_POISONED_TRANSACTION: readonly CreateDefect[] = [
   {
@@ -109,7 +109,7 @@ const D7_POISONED_TRANSACTION: readonly CreateDefect[] = [
     },
     today: {
       error: DUPLICATE_ID,
-      commit: "TransactionRolledBackError[TRANSACTION_ROLLED_BACK]",
+      commit: "TransactionDoomedError[TRANSACTION_DOOMED]",
       sentinel: "lost",
     },
   },
@@ -707,15 +707,47 @@ export function registerEdgeCreateRefusalMatrixIntegrationTests(
           );
           await seedEdgeCreatePathGraph(store);
           await matrixCase.prepare?.(store);
+          const lane = caseLane(context, receiver);
+          const inspectDuplicate =
+            receiver === "transaction" &&
+            matrixCase.causes.length === 1 &&
+            matrixCase.causes[0] === "dupId";
+          let next: readonly unknown[] | undefined;
+          async function run(surface: EdgeCreatePathSurface) {
+            try {
+              return await matrixCase.run(surface);
+            } catch (error) {
+              if (inspectDuplicate) {
+                next = [
+                  await surface.nodes.MxItem.count().then(
+                    () => "read",
+                    (error_: unknown) => error_,
+                  ),
+                  await surface.nodes.MxItem.create(
+                    {},
+                    { id: "after-duplicate" },
+                  ).then(
+                    () => "wrote",
+                    (error_: unknown) => error_,
+                  ),
+                ];
+              }
+              throw error;
+            }
+          }
           const observation = await observeCreate(
             context.getBackend(),
             graphId,
             store,
             receiver,
-            matrixCase.run,
+            run,
           );
+          const doom = expect.any(TransactionDoomedError) as unknown;
+          const isPg = lane["dialect"] === "postgres";
+          const expectedNext = isPg ? [doom, doom] : ["read", "wrote"];
+          expect(next).toEqual(inspectDuplicate ? expectedNext : undefined);
           expectCreateOutcome({
-            lane: caseLane(context, receiver),
+            lane,
             receiver,
             observation,
             correct: { error: matrixCase.wins },

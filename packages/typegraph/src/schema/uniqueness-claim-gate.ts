@@ -4,14 +4,14 @@
  *
  * A uniqueness constraint is enforced by claim rows: each node write reserves
  * `(axis, constraint, key)` and probes the axes its scope covers. A schema
- * commit rewrites no claim rows, so two kinds of transition strand existing
- * rows outside the fence:
+ * commit rewrites no claim rows, so a changed declaration or hierarchy can strand rows or reservations:
  *
  * - A constraint that is added or reshaped has no claim row for any existing
  *   node, so pre-existing duplicates stay and a new node duplicating an old
  *   value is accepted. This holds for a kind the commit adds as well: rows a
  *   dropped kind left behind (`discardDroppedKindRows`) become live again under
  *   a re-added kind of the same name, with no claim.
+ * - Removing a declaration can leave its old reservation blocking another kind.
  * - A `kindWithSubClasses` constraint writes at the code-point minimum of the
  *   kind's subclass component and probes that component. Claims of one kind
  *   can sit at any axis of any component it belonged to while populated: a
@@ -23,7 +23,7 @@
  *   hold its claims: the kind is always in its own component, so every axis it
  *   was ever written at is at or before the kind.
  *
- * Neither can be repaired inside a schema commit, so both are refused while
+ * Such transitions are refused while
  * the kind holds rows. A kind with no rows has no claims to strand and is
  * unaffected.
  */
@@ -47,14 +47,14 @@ import { type SchemaCommitTransition } from "./types";
 import { type SerializedUniqueConstraint } from "./types";
 import {
   type UniqueConstraintEnforcementChange,
-  uniqueConstraintEnforcementChange,
+  uniqueConstraintTransitions,
 } from "./unique-constraint-change";
 
 /**
  * One uniqueness constraint a schema transition can only publish while the
  * kind declaring it holds no rows.
  *
- * `axis` is the claim axis the proposed schema writes the constraint at.
+ * `axis` is the claim axis the proposed schema writes the constraint at, or its prior axis for a removal.
  * `lostKinds`, on a moved axis, are the members of the kind's subclass
  * component under the previous schema that sort before the kind and are no
  * longer in it: claims of existing rows may sit at any of their axes, which the
@@ -62,7 +62,7 @@ import {
  */
 export type UniquenessClaimGate =
   | Readonly<{
-      cause: "constraint-added" | "constraint-reshaped";
+      cause: "constraint-added" | "constraint-reshaped" | "constraint-removed";
       kind: string;
       constraintName: string;
       axis: string;
@@ -75,7 +75,7 @@ export type UniquenessClaimGate =
       lostKinds: readonly string[];
     }>;
 
-/** A unique constraint a node kind declares in `after`. */
+/** A declaration a node kind has after the change, or loses in the change. */
 type DeclaredKindConstraint = Readonly<{
   kind: string;
   constraint: SerializedUniqueConstraint;
@@ -83,8 +83,8 @@ type DeclaredKindConstraint = Readonly<{
 }>;
 
 /**
- * Every unique constraint `after` declares on a node kind, with how its
- * declaration changed. A kind `before` lacks has no declaration to compare, so
+ * Every declaration in either snapshot with its transition. A kind
+ * that appears only in the new snapshot has no baseline declaration, so
  * each of its constraints reads as added: the kind may still own rows a
  * previous removal left in the table.
  */
@@ -92,23 +92,23 @@ export function declaredKindUniqueConstraints(
   before: OntologySnapshot,
   after: OntologySnapshot,
 ): readonly DeclaredKindConstraint[] {
-  return Object.entries(after.nodes)
-    .toSorted(([left], [right]) => compareStrings(left, right))
-    .flatMap(([kind, afterDef]) => {
-      const existing =
+  const kinds = new Set([
+    ...Object.keys(after.nodes),
+    ...Object.keys(before.nodes),
+  ]);
+  return [...kinds]
+    .toSorted(compareStrings)
+    .flatMap((kind) =>
+      uniqueConstraintTransitions(
         hasOwnKey(before.nodes, kind) ?
           (before.nodes[kind]?.uniqueConstraints ?? [])
-        : [];
-      return afterDef.uniqueConstraints.map((constraint) => ({
-        kind,
-        constraint,
-        change: uniqueConstraintEnforcementChange(
-          existing,
-          constraint,
-          NODE_UNIQUE_CONSTRAINT_DEFAULTS,
-        ),
-      }));
-    });
+        : [],
+        hasOwnKey(after.nodes, kind) ?
+          (after.nodes[kind]?.uniqueConstraints ?? [])
+        : [],
+        NODE_UNIQUE_CONSTRAINT_DEFAULTS,
+      ).map((entry) => ({ ...entry, kind })),
+    );
 }
 
 /**
@@ -148,14 +148,20 @@ export function uniquenessClaimGates(
 ): readonly UniquenessClaimGate[] {
   return constraints.flatMap(
     ({ kind, constraint, change }): readonly UniquenessClaimGate[] => {
-      const axis = uniquenessClaimAxis(kind, constraint.scope, afterRegistry);
+      const axis = uniquenessClaimAxis(
+        kind,
+        constraint.scope,
+        change === "removed" ? beforeRegistry : afterRegistry,
+      );
       const named = { kind, constraintName: constraint.name, axis };
       if (change !== undefined) {
         return [
           {
             ...named,
             cause:
-              change === "added" ? "constraint-added" : "constraint-reshaped",
+              change === "added" ? "constraint-added"
+              : change === "removed" ? "constraint-removed"
+              : "constraint-reshaped",
           },
         ];
       }
@@ -179,6 +185,8 @@ function describeGate(gate: UniquenessClaimGate): string {
   if (gate.cause === "claim-axis-moved") {
     return `${subject} (no longer shares a subclass component with ${gate.lostKinds.map((lost) => `"${lost}"`).join(", ")}; claim axis "${gate.axis}")`;
   }
+  if (gate.cause === "constraint-removed")
+    return `${subject} (removed, previous claim axis "${gate.axis}")`;
   return `${subject} (${gate.cause === "constraint-added" ? "added" : "reshaped"}, claim axis "${gate.axis}")`;
 }
 
@@ -206,9 +214,9 @@ export async function assertUniquenessClaimGatesOpen(
   const closed = gates.filter((gate) => populatedKinds.has(gate.kind));
   if (closed.length === 0) return;
   throw new MigrationError(
-    `Schema change refused: it would leave a uniqueness constraint unenforced over existing rows of ${[...populatedKinds].map((kind) => `"${kind}"`).join(", ")}. ` +
+    `Schema change refused: uniqueness enforcement requires these kinds to be empty: ${[...populatedKinds].map((kind) => `"${kind}"`).join(", ")}. ` +
       `${closed.map((gate) => describeGate(gate)).join("; ")}. ` +
-      "A schema commit does not validate existing rows against a unique constraint or rebuild its claims. " +
+      "A schema commit does not rewrite uniqueness claims or release reservations owned by existing rows. " +
       "Declare the constraint, and the subclass hierarchy it spans, before the kind holds rows; " +
       "otherwise delete the kind's rows (for a re-added kind, run store.materializeRemovals() to reclaim rows its removal left), commit the schema, then write them again.",
     {

@@ -271,17 +271,15 @@ describe("engine binds on better-sqlite3", () => {
     await expect(attempt).rejects.toThrow("no transaction is active");
   });
 
-  it("gives each binding of a caller-opened transaction, and of its savepoint, a state of its own: a better-sqlite3 transaction object runs on whatever transaction the connection has", () => {
+  it("shares one state for every SQLite binding in the observed open interval, including a caller savepoint", () => {
     const database = drizzle(openClient());
     const backend = createSqliteBackend(database);
     database.transaction((transaction) => {
       const first = stateOfAdoption(backend, transaction);
-      expect(stateOfAdoption(backend, transaction)).not.toBe(first);
-      expect(stateOfAdoption(backend, database)).not.toBe(first);
+      expect(stateOfAdoption(backend, transaction)).toBe(first);
+      expect(stateOfAdoption(backend, database)).toBe(first);
       transaction.transaction((savepoint) => {
-        expect(stateOfAdoption(backend, savepoint)).not.toBe(
-          stateOfAdoption(backend, savepoint),
-        );
+        expect(stateOfAdoption(backend, savepoint)).toBe(first);
       });
     });
   });
@@ -341,11 +339,9 @@ describe("engine binds on better-sqlite3", () => {
         graph.id,
         { waitBudgetMs: 1000 },
       );
-      // A caller-opened transaction on a connection-level handle: no proof,
-      // so no adoption shares a state with another.
-      expect(stateOf(adopted.backend)).not.toBe(
-        stateOfAdoption(backend, foreign),
-      );
+      // Both bindings see the same observed open interval on the detected
+      // connection, regardless of the wrapper's copy of Drizzle.
+      expect(stateOf(adopted.backend)).toBe(stateOfAdoption(backend, foreign));
     } finally {
       client.exec("ROLLBACK");
     }
@@ -568,7 +564,7 @@ describe("engine binds on libsql, transaction ended by the engine", () => {
     const { backend, db } = await createLibsqlBackend(client);
     const observed: {
       caller?: NativeTransactionState;
-      afterEnd?: NativeTransactionState;
+      afterEnd?: unknown;
       insert?: unknown;
       next?: unknown;
     } = {};
@@ -579,7 +575,9 @@ describe("engine binds on libsql, transaction ended by the engine", () => {
         observed.insert = await rejectionOf(() =>
           transaction.run(drizzleSql`INSERT INTO guarded VALUES (1)`),
         );
-        observed.afterEnd = stateOfAdoption(backend, transaction);
+        observed.afterEnd = await rejectionOf(() =>
+          Promise.resolve(stateOfAdoption(backend, transaction)),
+        );
         observed.next = await rejectionOf(() =>
           transaction.run(drizzleSql`SELECT 1`),
         );
@@ -587,7 +585,7 @@ describe("engine binds on libsql, transaction ended by the engine", () => {
     );
     expect(causeChainText(observed.insert)).toContain("refused by trigger");
     expect(observed.caller).toBeDefined();
-    expect(observed.afterEnd).not.toBe(observed.caller);
+    expect(observed.afterEnd).toMatchObject({ code: "TRANSACTION_CLOSED" });
     expect(causeChainText(observed.next)).toContain("TRANSACTION_CLOSED");
     expect(causeChainText(outcome)).toContain("TRANSACTION_CLOSED");
   });

@@ -1906,12 +1906,12 @@ export type TransactionConflictErrorDetails = Readonly<{
 }>;
 
 /**
- * Thrown when a transaction was aborted by a serialization failure or
- * deadlock on every attempt available to it.
+ * Thrown when every available transaction attempt encountered a conflict.
+ * A driver may report a serialization failure or deadlock. TypeGraph may
+ * refuse to wait for a lock out of order and require a fresh transaction.
  *
- * The failing driver error — the last attempt's — is preserved as `cause`.
- * PostgreSQL's own protocol for both conditions is to re-run the whole
- * transaction from the top, which is what exhausted the attempt budget here.
+ * The last attempt's failure is kept as `cause`. Retry the whole transaction
+ * from the top.
  */
 export class TransactionConflictError extends TypeGraphError {
   declare readonly details: TransactionConflictErrorDetails;
@@ -1921,7 +1921,7 @@ export class TransactionConflictError extends TypeGraphError {
     options?: { cause?: unknown },
   ) {
     super(
-      `Transaction conflict on ${details.operation}: aborted by a serialization failure or deadlock after ${details.attempts} attempt(s)`,
+      `Transaction conflict on ${details.operation}: the transaction must restart after ${details.attempts} attempt(s)`,
       "TRANSACTION_CONFLICT",
       {
         details,
@@ -3634,37 +3634,20 @@ export class BackendDisposedError extends TypeGraphError {
 }
 
 /**
- * Thrown when a statement is issued on a transaction-scoped backend after
- * its transaction boundary has already returned.
- *
- * The usual source is a callback that lets work escape it. `Promise.all`
- * rejects on its first rejection while its siblings keep running, so
- *
- * ```typescript
- * await store.transaction(async (tx) => {
- *   await Promise.all([tx.nodes.Doc.create(a), tx.nodes.Doc.create(b)]);
- * });
- * ```
- *
- * leaves `b`'s remaining statements in flight when `a` fails. Those
- * statements have nowhere safe to go: the driver is about to emit `ROLLBACK`
- * on the same pinned connection and then hand it back to the pool, where a
- * late arrival would execute inside somebody else's transaction. TypeGraph
- * refuses them here instead.
- *
- * The error is normally invisible — `Promise.all` has already rejected with
- * the original failure, and discards this one.
+ * A fresh call tried to enter a Store callback view after the callback settled,
+ * or a statement reached a transaction-scoped backend after its owner closed
+ * it. The call or statement is refused before it issues SQL.
  */
 export class TransactionClosedError extends TypeGraphError {
   constructor(options?: { cause?: unknown }) {
     super(
-      "Statement issued on a transaction-scoped backend after its transaction " +
-        "boundary returned. The connection has been released; the statement was not run.",
+      "The transaction-scoped view is sealed because its callback settled " +
+        "or its transaction ended. The work was not run.",
       "TRANSACTION_CLOSED",
       {
         category: "user",
         suggestion:
-          "Await every write started inside store.transaction(...) before the " +
+          "Await each operation started inside store.transaction(...) before the " +
           "callback returns. Prefer awaiting a Promise.allSettled(...) over a " +
           "Promise.all(...) whose rejection would orphan its siblings.",
         cause: options?.cause,
@@ -3672,6 +3655,143 @@ export class TransactionClosedError extends TypeGraphError {
     );
     this.name = "TransactionClosedError";
   }
+}
+
+/**
+ * Why a call on a transaction was refused before it issued any statement.
+ *
+ * - `"savepoint-open"`: another call on the same native transaction has a
+ *   TypeGraph savepoint unit open (a hard-delete batch, an adopted merge
+ *   apply), through this Store's binding of it or another Store's. A call
+ *   started then would run inside that savepoint, and its writes would be
+ *   lost if the unit rolled back.
+ * - `"siblings-in-flight"`: the refused call was about to open such a unit
+ *   while other calls it did not start, through any binding of the native
+ *   transaction, were still running on it. Their statements would land
+ *   inside the savepoint.
+ * - `"adopted-under-savepoint"`: the refused call adopts the native
+ *   transaction (`withTransaction`, `withRecordedTransaction`,
+ *   `withEvolvedTransaction`) while another call has a savepoint unit open on
+ *   it. The adoption is refused before its callback runs: everything it wrote
+ *   would be lost if the unit rolled back, after it had returned its receipt.
+ * - `"recorded-capture-active"`: an independent capture already owns this
+ *   graph's recorded time on the native transaction. Await its callback
+ *   and flush before adopting another capture for the same graph.
+ */
+export type TransactionCallRefusalReason =
+  | "savepoint-open"
+  | "siblings-in-flight"
+  | "adopted-under-savepoint"
+  | "recorded-capture-active";
+
+const TRANSACTION_CALL_REFUSAL_MESSAGES = {
+  "savepoint-open":
+    "A call was started while another call's savepoint unit is open on the same transaction. The call was refused before it issued any statement.",
+  "siblings-in-flight":
+    "A savepoint unit was about to open while other calls are still running on the same transaction. The call was refused before its savepoint.",
+  "adopted-under-savepoint":
+    "A transaction was adopted while another call's savepoint unit is open on it. The adoption was refused before its callback ran; TypeGraph issued no statement for it beyond the adapter's read-only bind probe.",
+  "recorded-capture-active":
+    "Another capture scope is recording the same graph on this transaction. Wait for that scope to settle before starting a new recording callback.",
+} as const satisfies Record<TransactionCallRefusalReason, string>;
+
+/** Details of a {@link TransactionCallRefusedError}. */
+export type TransactionCallRefusedErrorDetails = Readonly<{
+  reason: TransactionCallRefusalReason;
+}>;
+
+/**
+ * Thrown when a TypeGraph call inside a transaction is refused because it
+ * would interleave its statements with another call's savepoint unit on the
+ * same transaction session.
+ *
+ * The calls of one transaction share one database session. A savepoint unit
+ * rolls back everything the session wrote since the unit opened, so a call
+ * that overlapped another call's unit could report success for a write the
+ * unit's rollback then removed. TypeGraph refuses the overlap instead of
+ * queueing it: a queued call deadlocks when the unit's own callback awaits
+ * it.
+ *
+ * ```typescript
+ * await store.transaction(async (tx) => {
+ *   // The create may start while the hard delete's unit is open, or the
+ *   // unit may open while the create is still running: one is refused.
+ *   await Promise.all([
+ *     tx.nodes.Doc.bulkHardDelete(ids),
+ *     tx.nodes.Doc.create(props),
+ *   ]);
+ * });
+ * ```
+ *
+ * A `"savepoint-open"` refusal is raised before the refused call issues any
+ * statement. A `"siblings-in-flight"` refusal of a bulk hard delete or an
+ * adopted merge apply is also raised before its first statement, as is an
+ * `"adopted-under-savepoint"` refusal of an adoption. Await the calls in
+ * sequence inside the transaction, and adopt a transaction only while no
+ * TypeGraph call on it is running a savepoint unit.
+ */
+export class TransactionCallRefusedError extends TypeGraphError {
+  declare readonly details: TransactionCallRefusedErrorDetails;
+
+  constructor(
+    reason: TransactionCallRefusalReason,
+    options?: { cause?: unknown },
+  ) {
+    super(
+      TRANSACTION_CALL_REFUSAL_MESSAGES[reason],
+      "TRANSACTION_CALL_REFUSED",
+      {
+        category: "user",
+        details: { reason },
+        suggestion:
+          "Await each call inside the transaction before starting the next one, do not start a bulk hard delete or an adopted merge apply beside calls that are still running, and do not adopt the transaction while such a call is running.",
+        cause: options?.cause,
+      },
+    );
+    this.name = "TransactionCallRefusedError";
+  }
+}
+
+/**
+ * A failure makes a transaction unsafe to commit. A doomed transaction
+ * refuses later TypeGraph calls before they issue statements. A transaction
+ * TypeGraph owns rolls back. A caller who owns the native transaction must
+ * roll it back. The failure that doomed the transaction is its `cause`.
+ */
+export class TransactionDoomedError extends TypeGraphError {
+  constructor(options?: { cause?: unknown }) {
+    super(
+      "The transaction is doomed after a failure and cannot safely commit. TypeGraph refuses any later call before it issues any statement.",
+      "TRANSACTION_DOOMED",
+      {
+        category: "user",
+        suggestion:
+          "Inspect the cause for the failure that doomed the transaction. A transaction TypeGraph opened rolls back; if you own the transaction (withTransaction, withRecordedTransaction, withEvolvedTransaction), roll it back yourself, because committing it can keep part of a failed write.",
+        cause: options?.cause,
+      },
+    );
+    this.name = "TransactionDoomedError";
+  }
+}
+
+/**
+ * Whether `error` is a refusal of a call by its transaction's state: a
+ * {@link TransactionCallRefusedError} (an overlap with another call's
+ * savepoint unit) or a {@link TransactionDoomedError} (a transaction no call
+ * may run on). The one decision of which errors a call boundary that wraps
+ * its failures in an error of its own (an adopted merge apply's `MergeError`)
+ * passes through as themselves, so a caller can branch on their type: on a
+ * doomed caller-owned transaction, the signal to roll it back.
+ *
+ * @internal
+ */
+export function isTransactionStateRefusal(
+  error: unknown,
+): error is TransactionCallRefusedError | TransactionDoomedError {
+  return (
+    error instanceof TransactionCallRefusedError ||
+    error instanceof TransactionDoomedError
+  );
 }
 
 // ============================================================

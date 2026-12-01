@@ -40,6 +40,7 @@ import {
 } from "../../query/sql-intent";
 import { sortedReplacer } from "../../schema/canonical";
 import { sha256Hex } from "../../utils/hash";
+import { settleAll } from "../../utils/settle-all";
 import { errorChain, isMissingTableError } from "../../utils/sql-errors";
 import {
   isOptimisticRetryTier,
@@ -1041,8 +1042,8 @@ export function createContributionMaterializer(
     graphId: string,
     contributions: readonly StrategyTableContribution[],
   ): Promise<readonly ResolvedContribution[]> {
-    return Promise.all(
-      contributions.map(async (contribution) => {
+    return settleAll(
+      contributions.map((contribution) => async () => {
         const markerId = markerGraphId(graphId, contribution);
         const key = contributionKey(markerId, contribution);
         const cacheRevision = currentCacheRevision(key);
@@ -1255,8 +1256,8 @@ export function createContributionMaterializer(
         const deploymentReady =
           options?.force !== true &&
           options?.bypassCache !== true &&
-          (await Promise.all(
-            deploymentContributions.map(async (contribution) => {
+          (await settleAll(
+            deploymentContributions.map((contribution) => async () => {
               const signature = await resolveContributionSignature(
                 contributionKey(graphId, contribution),
                 contribution,

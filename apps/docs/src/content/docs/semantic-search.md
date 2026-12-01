@@ -549,6 +549,40 @@ to keep approximate retrieval, or drop `approximate` to scan exactly under
 the overriding metric. A slot declared `indexType: "none"` is not refused:
 there is no ANN structure to be bound to a metric.
 
+**Repeatability.** An approximate search returns the same rows on every
+execution over an unchanged database where
+`backend.capabilities.vector.repeatableApproximateSearch.repeatable` is
+`true`, under the condition its `holds` states. sqlite-vec's KNN holds
+`"always"`: it is one deterministic scan. pgvector holds
+`"for-unchanged-plan"`: an HNSW or IVFFlat index scan is a deterministic
+walk, but the planner can take an exact scan instead, and the index's search
+settings change which candidates the walk reaches, so the rows repeat only
+while the vector indexes, the table's planner statistics and the session
+settings that choose or tune the plan (`enable_indexscan`,
+`enable_seqscan`, the cost settings, `hnsw.ef_search`,
+`hnsw.iterative_scan`, `ivfflat.probes` and the rest
+`holdConstant` lists) stay as they were. A page walk that changes one of
+them between pages, or reads its pages on sessions configured differently,
+can rank a different candidate set on a later page and skip or repeat rows;
+nothing detects it. Neighbors tied on distance at the `k` cut are taken in
+kind, then node-id order, in byte order (pgvector, over every tied neighbor its index scan returns,
+and every exact scan) or in the
+engine's storage order (sqlite-vec's KNN, whose cut takes no tiebreak).
+Reading every tied neighbor has a cost on pgvector: where many rows share one
+embedding, each execution and each page materializes the whole set tied at
+the `k`-th distance before it breaks the tie. libSQL's DiskANN
+declares `repeatable: false`: `vector_top_k` starts each search from a
+randomly chosen node, so two `execute()` calls of one approximate search can
+return different neighbors. Cursor pagination needs a repeatable search, so
+`paginate()`, `page()` and `stream()` refuse an approximate search there
+with an `UnsupportedBackendCapabilityError` whose `details.capability` is
+`vector.repeatableApproximateSearch`, before the first page is read; the
+refusal also covers an approximate search inside an `$exists()`,
+`$scalar()` or `inSubquery()` subquery of the paged query, since each page
+re-runs it and it decides which rows the page keeps. Drop `approximate` to
+page the exact search. See
+[Paging a full-text, vector or hybrid query](/queries/execute#paging-a-full-text-vector-or-hybrid-query).
+
 Note the deliberate asymmetry with the facade. `store.search.vector` and
 `store.search.hybrid` refuse **every** metric override that differs from
 the declared one, whether or not `approximate` was stated — their rule is
@@ -712,6 +746,11 @@ const personalizedSearch = await store
   .execute();
 ```
 
+On an `optionalTraverse()` target, `.similarTo()` (alone or fused with `$fulltext.matches()`) filters
+the optional side and keeps every start row: a start row with no target in the top-k comes back once with
+that side absent, and sorts after every matched row. See
+[Optional Traversals](/queries/traverse#optional-traversals).
+
 `.similarTo()` and `$fulltext.matches()` on an alias a recursive traversal walks from or to are
 refused with `UnsupportedPredicateError`, unless that traversal is the query's only one and is one
 hop (`minHops` and `maxHops` both 1, with no `depth`, `path` or `stopExpansion()`): the ranked top-k set has no
@@ -739,6 +778,14 @@ await store.nodes.Document.create({
   embedding: normalize(rawEmbedding),
 });
 ```
+
+### Zero embeddings never match a cosine search
+
+A zero-norm embedding has no direction, so its cosine distance to any vector
+is undefined. It never matches a cosine `.similarTo()`, `store.search.vector`
+or the vector leg of a hybrid search, on any backend and in every search form,
+and a zero query embedding under cosine matches nothing. Storing one is still
+accepted, since l2 and inner-product distances to it are defined.
 
 ### Use Consistent Embedding Models
 

@@ -32,6 +32,7 @@ import {
   GRAPH_BACKEND_PROJECTION_KEYS,
   type ProjectedGraphBackendKey,
 } from "./graph-backend-keys";
+import { nativeTransactionRegistry } from "./native-transaction-registry";
 import { carryBackendResourceAudit } from "./transaction-resource";
 import {
   type AdapterBackend,
@@ -41,10 +42,8 @@ import {
   type TransactionBackend,
 } from "./types";
 
-const BACKEND_DERIVATION_SOURCES = new WeakMap<object, object>();
-
 function recordBackendDerivation(derived: object, source: object): void {
-  BACKEND_DERIVATION_SOURCES.set(derived, source);
+  nativeTransactionRegistry.derivationSources.set(derived, source);
 }
 
 /**
@@ -57,11 +56,11 @@ export function backendDerivationChain(
 ): readonly [object, ...object[]] {
   const chain: [object, ...object[]] = [backend];
   const visited = new Set<object>(chain);
-  let source = BACKEND_DERIVATION_SOURCES.get(backend);
+  let source = nativeTransactionRegistry.derivationSources.get(backend);
   while (source !== undefined && !visited.has(source)) {
     chain.push(source);
     visited.add(source);
-    source = BACKEND_DERIVATION_SOURCES.get(source);
+    source = nativeTransactionRegistry.derivationSources.get(source);
   }
   return chain;
 }
@@ -119,6 +118,63 @@ function resolveDerivedCapabilities(
     : downgradeAtomicBatch(typed);
 }
 
+/**
+ * The members whose replacement must restate
+ * `capabilities.nodeUpdatePrecondition`: the node row writes that declaration
+ * is a promise about.
+ */
+const NODE_UPDATE_PRECONDITION_MEMBERS = [
+  "updateNode",
+  "updateResolvedNodesBatch",
+] as const;
+
+/**
+ * The member whose replacement must restate the `"held-read"` level of
+ * `capabilities.nodeUpdatePrecondition`: the lock that holds the read.
+ */
+const NODE_UPDATE_HELD_READ_MEMBER = "lockNodes";
+
+/**
+ * Withdraws `nodeUpdatePrecondition` from a derivation whose overlay replaces
+ * a node row write without restating `capabilities`, and lowers `"held-read"`
+ * to `"version-and-props"` from one whose overlay replaces `lockNodes`. The
+ * declaration says the write applies the read-row predicate and, at its
+ * higher level, that the read is held to the write; a replacement may do
+ * neither, and a promise about a member the overlay swapped out is not the
+ * base's to make. An overlay that upholds it restates it by overriding
+ * `capabilities` as well.
+ */
+function withdrawUnrestatedNodeUpdatePrecondition(
+  capabilities: unknown,
+  overrides: object,
+  overridesCapabilities: boolean,
+): unknown {
+  if (overridesCapabilities) return capabilities;
+  if (typeof capabilities !== "object" || capabilities === null) {
+    return capabilities;
+  }
+  if (!("nodeUpdatePrecondition" in capabilities)) return capabilities;
+  const typed = capabilities as BackendCapabilities;
+  if (
+    NODE_UPDATE_PRECONDITION_MEMBERS.some((member) =>
+      Object.hasOwn(overrides, member),
+    )
+  ) {
+    const { nodeUpdatePrecondition: _withdrawn, ...withdrawn } = typed;
+    return Object.freeze(withdrawn);
+  }
+  if (
+    typed.nodeUpdatePrecondition === "held-read" &&
+    Object.hasOwn(overrides, NODE_UPDATE_HELD_READ_MEMBER)
+  ) {
+    return Object.freeze({
+      ...typed,
+      nodeUpdatePrecondition: "version-and-props",
+    } satisfies BackendCapabilities);
+  }
+  return capabilities;
+}
+
 function deriveExecutionCapabilities(
   base: object,
   overrides: object,
@@ -129,10 +185,22 @@ function deriveExecutionCapabilities(
     overridesCapabilities ?
       (Reflect.get(overrides, "capabilities", overrides) as unknown)
     : (Reflect.get(base, "capabilities", base) as unknown);
-  return resolveDerivedCapabilities(
+  const resolved = resolveDerivedCapabilities(
     capabilities,
     preserveAtomicSession && !overridesCapabilities,
   );
+  // The internal binding wrapper forwards the original lock and write
+  // arguments, so its admission bookkeeping leaves the base evidence intact.
+  if (preserveAtomicSession && !overridesCapabilities) return resolved;
+  const source = resolved ?? capabilities;
+  const derived = withdrawUnrestatedNodeUpdatePrecondition(
+    source,
+    overrides,
+    overridesCapabilities,
+  );
+  // Nothing withdrawn: `resolved` as before, where `undefined` keeps the proxy
+  // reading `capabilities` straight through to its source.
+  return derived === source ? resolved : derived;
 }
 
 /**
@@ -292,6 +360,8 @@ export function deriveBackend<
  * registrations to the returned object before exposing it to Store code. A
  * capabilities override still downgrades the declaration: this seam preserves
  * evidence from the base session; it never accepts replacement evidence.
+ * Member wrappers must forward the underlying predicate and lock arguments
+ * unchanged so the base node-update precondition remains valid.
  *
  * @internal
  */

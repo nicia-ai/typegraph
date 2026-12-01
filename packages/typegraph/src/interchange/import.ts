@@ -118,7 +118,6 @@ import {
   IDENTITY_IMPORT_PROGRESS,
   isIdentityTransitionRestore,
 } from "../identity/service";
-import { type IdentityTarget } from "../identity/sql-target";
 import { identityTransitionLogUnavailableError } from "../identity/transition-log";
 import { type SqlSchema } from "../query/compiler/schema";
 import { orientCompositionEndpoints } from "../registry/composition-relation";
@@ -154,6 +153,7 @@ import {
   edgeMatchIdentityUpdateRefusal,
   resolveEdgeMatchIdentityStorage,
 } from "../store/edge-match-key";
+import { type OperationEntry } from "../store/operation-scope";
 import { compositionRowEndpoints } from "../store/operations/composition-cascade";
 import {
   assertCompositionExistencePreserved,
@@ -172,7 +172,15 @@ import {
   type NodeCreateDraft,
   primeBatchValidationCaches,
 } from "../store/operations/node-operations";
-import { lockNodeRows } from "../store/operations/node-row-locks";
+import {
+  holdNodeRowsByKind,
+  lockNodeRow,
+  lockNodeRows,
+} from "../store/operations/node-row-locks";
+import {
+  assertNodeUpdatePreconditionSupported,
+  nodeUpdateClaimReads,
+} from "../store/operations/node-row-precondition";
 import {
   type OverlaidSessionMint,
   runWritePlan,
@@ -299,7 +307,13 @@ export async function importGraph<G extends GraphDef>(
   data: GraphData,
   rawOptions: ImportOptions,
 ): Promise<ImportResult> {
-  const store = resolveIngestionImportTarget<G>(target);
+  const resolved = resolveIngestionImportTarget<G>(target);
+  // A Store another copy of TypeGraph built is imported into by that copy:
+  // the write transaction, its savepoints and capture session are its own.
+  if (resolved.copy === "another-copy") {
+    return resolved.interchange.importGraph(data, rawOptions);
+  }
+  const store = resolved.store;
   // Parse ONCE at the public boundary: schema defaults (batchSize, ...)
   // only exist after parsing, and every internal stage reads them
   // directly.
@@ -418,6 +432,8 @@ type RequiredPartLedger = Readonly<{
 
 type ImportWriteFrame = Readonly<{
   session: WriteSession;
+  /** The operation the write frame runs under; `target` is its handle. */
+  operation: OperationEntry;
   target: WriteTarget;
   allocateEdgeSavepoint: () => string;
   transactionMode: WriteTransactionMode;
@@ -543,6 +559,9 @@ export type ImportAttemptInputs<G extends GraphDef> = Readonly<{
 export async function runImportWritePlanAttempt<G extends GraphDef>(
   inputs: ImportAttemptInputs<G>,
   session: WriteSession,
+  // The operation the import's write frame runs under: its recorded control
+  // statements and identity writes go through it.
+  operation: OperationEntry,
   target: WriteTarget,
   overlaidSession: OverlaidSessionMint<"mixed">,
   transactionMode: WriteTransactionMode,
@@ -576,6 +595,7 @@ export async function runImportWritePlanAttempt<G extends GraphDef>(
   let nextEdgeSavepointId = 0;
   const frame: ImportWriteFrame = {
     session,
+    operation,
     target,
     allocateEdgeSavepoint: () =>
       `typegraph_import_edge_row_${++nextEdgeSavepointId}`,
@@ -588,7 +608,7 @@ export async function runImportWritePlanAttempt<G extends GraphDef>(
     graph: inputs.graph,
     schema: inputs.schema,
     applyNodeWindowEnd: (input) =>
-      inputs.runtime.applyImportedNodeWindowEnd(target, input),
+      inputs.runtime.applyImportedNodeWindowEnd(operation, input),
     endpointLiveness: new Map<string, boolean>(),
     endpointLocksContend: !serializesWriters(resolveWriteFencePlan(target)),
   };
@@ -605,7 +625,7 @@ export async function runImportWritePlanAttempt<G extends GraphDef>(
     requiredPartLedger,
   );
   await inputs.runtime.foldImportedIdentityNodes(
-    target,
+    operation,
     inputs.data.nodes
       .filter((node) => importedNodeIds.has(makeNodeKey(node.kind, node.id)))
       .map((node) => ({ kind: node.kind, id: node.id })),
@@ -644,7 +664,7 @@ export async function runImportWritePlanAttempt<G extends GraphDef>(
   if (inputs.data.identity !== undefined) {
     await importIdentitySection(
       inputs.runtime,
-      target,
+      operation,
       inputs.graphId,
       inputs.data.identity,
       result,
@@ -722,6 +742,25 @@ async function importGraphData<G extends GraphDef>(
     );
   if (lockOnlyRefusal !== undefined) throw lockOnlyRefusal;
 
+  // An `onConflict: "update"` import updates existing rows of the kinds it
+  // names, and an update of a kind with uniqueness claims runs only where the
+  // read it is planned from is held (`assertNodeUpdatePreconditionSupported`):
+  // refused here, before the first chunk, rather than per row once a chunk
+  // has committed. Per graph, for the reason the claim question above is.
+  if (options.onConflict === "update") {
+    for (const [kind, registration] of Object.entries(graph.nodes)) {
+      const claimReads = nodeUpdateClaimReads(
+        graphId,
+        registry,
+        kind,
+        registration.unique ?? [],
+      );
+      if (claimReads !== undefined) {
+        assertNodeUpdatePreconditionSupported(backend, claimReads);
+      }
+    }
+  }
+
   // Build lookup maps for schema validation
   const nodeSchemas = buildNodeSchemaMap(graph);
   const edgeSchemas = buildEdgeSchemaMap(graph);
@@ -759,6 +798,7 @@ async function importGraphData<G extends GraphDef>(
   // comment.
   const { result, errors } = await runWritePlan(
     {
+      graph,
       graphId,
       registry,
       // Interning (`createClaimsVerdictThunk`'s `WeakMap`) makes this the SAME
@@ -793,10 +833,11 @@ async function importGraphData<G extends GraphDef>(
     // behavior byte-for-byte.
     mixedWritePlan(owedLockOnlyReason, true),
     backend,
-    (session, target, overlaidSession, lock, transactionMode) =>
+    (session, target, overlaidSession, lock, transactionMode, operation) =>
       runImportWritePlanAttempt(
         attemptInputs,
         session,
+        operation,
         target,
         overlaidSession,
         transactionMode,
@@ -877,7 +918,13 @@ export async function importGraphStream<G extends GraphDef>(
   chunks: AsyncIterable<GraphInterchangeChunk>,
   rawOptions: ImportOptions,
 ): Promise<ImportResult> {
-  const store = resolveIngestionImportTarget<G>(target);
+  const resolved = resolveIngestionImportTarget<G>(target);
+  // As in `importGraph`: that copy also holds the connection lease and each
+  // chunk transaction.
+  if (resolved.copy === "another-copy") {
+    return resolved.interchange.importGraphStream(chunks, rawOptions);
+  }
+  const store = resolved.store;
   const options = parseInterchangeOptions(
     "importGraphStream",
     ImportOptionsSchema,
@@ -1633,7 +1680,7 @@ function isIdentityAssertionValidationError(
  */
 async function importIdentitySection<G extends GraphDef>(
   runtime: ReturnType<typeof storeRuntime<G>>,
-  target: IdentityTarget,
+  operation: OperationEntry,
   graphId: string,
   identity: NonNullable<GraphData["identity"]>,
   result: ImportResult,
@@ -1641,7 +1688,7 @@ async function importIdentitySection<G extends GraphDef>(
 ): Promise<void> {
   try {
     const summary = await runtime.importIdentityAssertionsAtTarget(
-      target,
+      operation,
       identity.assertions,
       identity.mode,
     );
@@ -1655,7 +1702,7 @@ async function importIdentitySection<G extends GraphDef>(
     result.identity.skipped += progress.skipped;
     errors.push(entry);
   }
-  await importIdentityTransitionsSection(runtime, target, identity);
+  await importIdentityTransitionsSection(runtime, operation, identity);
 }
 
 /**
@@ -1669,7 +1716,7 @@ async function importIdentitySection<G extends GraphDef>(
  */
 async function importIdentityTransitionsSection<G extends GraphDef>(
   runtime: ReturnType<typeof storeRuntime<G>>,
-  target: IdentityTarget,
+  operation: OperationEntry,
   identity: NonNullable<GraphData["identity"]>,
 ): Promise<void> {
   const { transitions = [], retention } = identity;
@@ -1681,7 +1728,7 @@ async function importIdentityTransitionsSection<G extends GraphDef>(
   )
     return;
   await runtime.importIdentityTransitionsAtTarget(
-    target,
+    operation,
     transitions,
     retention === undefined ? undefined : (
       {
@@ -2006,6 +2053,29 @@ async function processNodes(
 ): Promise<void> {
   const batchSize = options.batchSize;
 
+  // Under `onConflict: "update"` each slice's prime holds the rows that slice
+  // updates (`primeBatchValidationCaches`), after the slices ahead of it took
+  // their claims. An update holding a later slice's row while it waits on one
+  // of those keys would close a cycle with this import, so a document of more
+  // than one slice holds every row it names first, before the first slice
+  // claims anything, in the one order every node writer takes rows in
+  // (`holdNodeRowsByKind`). The slices' primes then re-read rows this
+  // transaction holds.
+  if (options.onConflict === "update" && nodes.length > batchSize) {
+    const idsByKind = new Map<string, Map<string, undefined>>();
+    for (const node of nodes) {
+      const ids = idsByKind.get(node.kind) ?? new Map<string, undefined>();
+      ids.set(node.id, undefined);
+      idsByKind.set(node.kind, ids);
+    }
+    await holdNodeRowsByKind(
+      frame.operation,
+      graphId,
+      idsByKind,
+      frame.batchPointRead,
+    );
+  }
+
   for (let index = 0; index < nodes.length; index += batchSize) {
     const batch = nodes.slice(index, index + batchSize);
     await processNodeSlice(
@@ -2183,6 +2253,8 @@ async function processNodeSlice(
     registerPendingNode,
     registerPendingUniqueEntries,
     registerAppliedNodeUpdate,
+    reconcileRefusedNodeUpdate,
+    forgetAttemptedNodeClaims,
     seedNodeRow,
     seedUniqueRow,
   } = createNodeBatchValidationSeams(graphId, registry, frame.target);
@@ -2196,6 +2268,9 @@ async function processNodeSlice(
     candidates.map((candidate) => candidate.draft),
     frame.target,
     { seedNodeRow, seedUniqueRow },
+    // Under `onConflict: "update"` a primed existing row is the row its
+    // update is planned from, so the prime is that update's locked read.
+    options.onConflict === "update" ? "update" : "create",
   );
 
   // The in-slice update leg runs on a session over the pending-aware overlay,
@@ -2249,7 +2324,7 @@ async function processNodeSlice(
             record(node, { status: "error", error: updateWindow.error });
             break;
           }
-          const updateError = await updateImportedNode(overlaidSession, node, {
+          const update = await updateImportedNode(overlaidSession, node, {
             existing,
             schema: schemaEntry.registration.type.schema,
             validatedProps: props,
@@ -2257,24 +2332,47 @@ async function processNodeSlice(
             windowFence: updateWindow.value,
             windowEndFrame: frame,
           });
-          if (updateError === undefined) {
-            // The update mutated the real backend's uniqueness rows directly;
-            // reconcile the shared prime caches so a later create in this
-            // slice sees the post-update reservation state (matching the
-            // sequential path). See registerAppliedNodeUpdate.
-            registerAppliedNodeUpdate(
-              node.kind,
-              node.id,
-              rowPropsToObject(existing.props),
-              props,
-              uniqueConstraints,
-            );
+          // Whatever the outcome, the real backend's uniqueness rows may no
+          // longer match what the slice primed for this row; reconcile the
+          // shared prime caches so a later create in this slice sees the
+          // reservations as they stand (matching the sequential path, which
+          // reads them afresh). A refusal wrote nothing, but the claim that
+          // refused it may be another session's, primed here as free.
+          switch (update.outcome) {
+            case "updated": {
+              registerAppliedNodeUpdate(
+                node.kind,
+                node.id,
+                rowPropsToObject(existing.props),
+                props,
+                uniqueConstraints,
+              );
+              break;
+            }
+            case "target-changed": {
+              await reconcileRefusedNodeUpdate(
+                node.kind,
+                node.id,
+                rowPropsToObject(existing.props),
+                uniqueConstraints,
+              );
+              break;
+            }
+            case "refused": {
+              forgetAttemptedNodeClaims(
+                node.kind,
+                node.id,
+                props,
+                uniqueConstraints,
+              );
+              break;
+            }
           }
           record(
             node,
-            updateError === undefined ?
+            update.outcome === "updated" ?
               { status: "updated" }
-            : { status: "error", error: updateError },
+            : { status: "error", error: update.error },
           );
           break;
         }
@@ -2299,7 +2397,7 @@ async function processNodeSlice(
     // this is the half that must not.
     const constraintResult = await catchDeclaredConstraintRefusal(async () => {
       await checkUniquenessConstraints(
-        { graphId, registry, backend: validationBackend },
+        { graph: frame.graph, graphId, registry, backend: validationBackend },
         node.kind,
         node.id,
         props,
@@ -2334,6 +2432,7 @@ async function processNodeSlice(
     await frame.session.createNodesNoReturn(
       accepted.map((candidate) =>
         importNodeCreateWork(
+          frame.graph,
           graphId,
           registry,
           candidate.node,
@@ -2390,6 +2489,7 @@ function buildImportInsertParams(
  * drift — and the shape in which a path forgets one of them entirely.
  */
 function importNodeCreateWork(
+  graph: GraphDef,
   graphId: string,
   registry: KindRegistry,
   node: InterchangeNode,
@@ -2405,7 +2505,7 @@ function importNodeCreateWork(
   return {
     params: buildImportInsertParams(graphId, node, props),
     claim,
-    claimPlan: planNodeCreateClaims({ graphId, registry }, claim),
+    claimPlan: planNodeCreateClaims({ graph, graphId, registry }, claim),
     sideEffects: {
       kind: node.kind,
       id: node.id,
@@ -2534,6 +2634,7 @@ async function catchEdgeCreateRefusal<T>(
 async function catchEdgeCreateRefusalWithSavepoint<T>(
   frame: Pick<
     ImportWriteFrame,
+    | "operation"
     | "target"
     | "allocateEdgeSavepoint"
     | "transactionMode"
@@ -2570,12 +2671,18 @@ async function catchEdgeCreateRefusalWithSavepoint<T>(
   const statementExecution = frame.statementExecution;
   const result = await runRecordedTransactionSavepoint<
     EdgeCreateGuardResult<T>
-  >(target, statementExecution, frame.allocateEdgeSavepoint(), async () => {
-    const guarded = await catchEdgeCreateRefusal(fn);
-    return guarded.ok ?
-        { action: "release", value: guarded }
-      : { action: "rollback", value: guarded, cause: guarded.cause };
-  });
+  >(
+    frame.operation,
+    target,
+    statementExecution,
+    frame.allocateEdgeSavepoint(),
+    async () => {
+      const guarded = await catchEdgeCreateRefusal(fn);
+      return guarded.ok ?
+          { action: "release", value: guarded }
+        : { action: "rollback", value: guarded, cause: guarded.cause };
+    },
+  );
   return { result, rollbackProtection: "savepoint" };
 }
 
@@ -2592,9 +2699,22 @@ async function catchEdgeCreateRefusalWithSavepoint<T>(
 const NODE_UPDATE_TARGET_CHANGED_CODE =
   "INTERCHANGE_NODE_UPDATE_TARGET_CHANGED";
 
+/**
+ * What one import node update did. `target-changed` is the row having moved
+ * after the import read it (its write matched nothing), told apart from every
+ * other per-row refusal because the row then holds what another session
+ * wrote, not what this import read: a caller holding state primed from the
+ * read must reconcile it.
+ */
+type ImportedNodeUpdate =
+  | Readonly<{ outcome: "updated" }>
+  | Readonly<{ outcome: "refused"; error: string }>
+  | Readonly<{ outcome: "target-changed"; error: string }>;
+
 /** The slice of an import write frame a node update that states `validTo` reads. */
 type NodeWindowEndFrame = Pick<
   ImportWriteFrame,
+  | "operation"
   | "target"
   | "allocateEdgeSavepoint"
   | "transactionMode"
@@ -2642,6 +2762,7 @@ async function updateNodeUnderWindowEnd(
     return write();
   }
   return runRecordedTransactionSavepoint<string | undefined>(
+    frame.operation,
     frame.target,
     frame.statementExecution,
     frame.allocateEdgeSavepoint(),
@@ -2693,7 +2814,7 @@ async function updateImportedNode(
     windowFence: ValidityLowerBoundFence;
     windowEndFrame: NodeWindowEndFrame;
   }>,
-): Promise<string | undefined> {
+): Promise<ImportedNodeUpdate> {
   try {
     // The widened guard wraps a WRITE here, not a probe, so what it recovers
     // from is worth stating: `reviseNode` raises neither a `DisjointError` nor a
@@ -2702,7 +2823,7 @@ async function updateImportedNode(
     // path's claim set carries uniqueness entries only. Widening the guard
     // therefore changes nothing here today; it is listed because a changed
     // contract re-audits its consumers.
-    return await updateNodeUnderWindowEnd(
+    const rowError = await updateNodeUnderWindowEnd(
       args.windowEndFrame,
       node,
       async () => {
@@ -2725,20 +2846,28 @@ async function updateImportedNode(
         return result.ok ? undefined : result.error;
       },
     );
+    return rowError === undefined ?
+        { outcome: "updated" }
+      : { outcome: "refused", error: rowError };
   } catch (error) {
-    if (error instanceof IdentityEndpointValidityError) return error.message;
+    if (error instanceof IdentityEndpointValidityError) {
+      return { outcome: "refused", error: error.message };
+    }
     if (
       !(error instanceof DatabaseOperationError) ||
       error.details.reason !== "no_row_returned"
     ) {
       throw error;
     }
-    return (
-      `${NODE_UPDATE_TARGET_CHANGED_CODE}: Node "${node.kind}:${node.id}" was ` +
-      "not updated: no live node matching the id and the validity bound this " +
-      "import checked remained when the write ran, so the row changed or was " +
-      "removed after it was checked. Re-export the source and retry."
-    );
+    return {
+      outcome: "target-changed",
+      error:
+        `${NODE_UPDATE_TARGET_CHANGED_CODE}: Node "${node.kind}:${node.id}" was ` +
+        "not updated: no live node matching the id, the version and props it " +
+        "was read with, and the validity bound this import checked remained " +
+        "when the write ran, so the row changed or was removed after it was " +
+        "checked. Re-export the source and retry.",
+    };
   }
 }
 
@@ -3200,8 +3329,12 @@ async function processNode(
   const { registration } = schemaEntry;
   const uniqueConstraints = registration.unique ?? [];
 
-  // Check if node already exists
-  const existing = await frame.target.getNode(graphId, node.kind, node.id);
+  // Check if node already exists. Under `onConflict: "update"` this is the
+  // update's planning read, locked until the import's transaction ends.
+  const existing =
+    options.onConflict === "update" ?
+      await lockNodeRow(frame.target, graphId, node.kind, node.id, "update")
+    : await frame.target.getNode(graphId, node.kind, node.id);
 
   if (existing) {
     switch (options.onConflict) {
@@ -3238,7 +3371,8 @@ async function processNode(
         // claim, both of which precede the row write (and the claim compensates
         // itself), and a write that landed on nothing wrote nothing by
         // definition.
-        const updateError = await updateImportedNode(frame.session, node, {
+        // This path keeps no cache to reconcile: every row reads afresh.
+        const update = await updateImportedNode(frame.session, node, {
           existing,
           schema: registration.type.schema,
           validatedProps: propsResult.data,
@@ -3246,10 +3380,9 @@ async function processNode(
           windowFence: updateWindow.value,
           windowEndFrame: frame,
         });
-        if (updateError !== undefined) {
-          return { status: "error", error: updateError };
-        }
-        return { status: "updated" };
+        return update.outcome === "updated" ?
+            { status: "updated" }
+          : { status: "error", error: update.error };
       }
     }
   }
@@ -3268,7 +3401,7 @@ async function processNode(
   // the previous one from the same transaction.
   const constraintResult = await catchDeclaredConstraintRefusal(async () => {
     await checkUniquenessConstraints(
-      { graphId, registry, backend: frame.target },
+      { graph: frame.graph, graphId, registry, backend: frame.target },
       node.kind,
       node.id,
       propsResult.data,
@@ -3288,6 +3421,7 @@ async function processNode(
   // that is the statement this leg emitted before the migration.
   await frame.session.createNode(
     importNodeCreateWork(
+      frame.graph,
       graphId,
       registry,
       node,
@@ -3773,6 +3907,7 @@ async function assertImportedRequiredPartsAttached<G extends GraphDef>(
 async function purgeAsUnit(
   frame: Pick<
     ImportWriteFrame,
+    | "operation"
     | "target"
     | "allocateEdgeSavepoint"
     | "transactionMode"
@@ -3785,6 +3920,7 @@ async function purgeAsUnit(
     return PURGED;
   }
   return runRecordedTransactionSavepoint<PurgeOutcome>(
+    frame.operation,
     frame.target,
     frame.statementExecution,
     frame.allocateEdgeSavepoint(),
@@ -3863,7 +3999,7 @@ async function purgeUnattachedRequiredPart<G extends GraphDef>(
     });
     return false;
   }
-  await runtime.detachDeletedImportedIdentityNode(frame.target, {
+  await runtime.detachDeletedImportedIdentityNode(frame.operation, {
     kind: part.kind,
     id: part.id,
   });
@@ -5347,6 +5483,7 @@ async function settleEdgeRounds(
       return;
     }
     const refusals = await runRecordedTransactionSavepoint<EdgeRoundRefusals>(
+      frame.operation,
       frame.target,
       frame.statementExecution,
       frame.allocateEdgeSavepoint(),
@@ -5464,6 +5601,7 @@ async function settleCompositionMoves(
     const outcome =
       frame.statementExecution.supported ?
         await runRecordedTransactionSavepoint<CompositionMovePass>(
+          frame.operation,
           frame.target,
           frame.statementExecution,
           frame.allocateEdgeSavepoint(),

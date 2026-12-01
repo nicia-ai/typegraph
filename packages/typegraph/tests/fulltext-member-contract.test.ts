@@ -9,14 +9,8 @@
  * surface that as a `ConfigurationError` naming the missing member, never
  * as the "unsupported capability" refusal a fulltext-off backend gets.
  *
- * The fixture below uses `executionProfile: { transactionMode: "none" }`
- * so `runOptionallyInTransaction` runs the write directly against the
- * exact backend object this test builds (the "sequential" fallback in
- * `src/backend/types.ts`) rather than against a transaction-scoped backend
- * freshly synthesized from the underlying engine profile — a real
- * interactive-transaction write always re-derives its transaction backend
- * from the closed-over fulltext strategy, which would silently heal the
- * `projectBackendWithout` omission below before `syncFulltext` ever saw it.
+ * Omit the member and decline projection fusion on the transaction target
+ * so Store create reaches portable fulltext sync with rollback available.
  */
 import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
@@ -24,7 +18,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { defineGraph, defineNode, searchable } from "../src";
-import { projectBackendWithout } from "../src/backend/derive-backend";
+import {
+  deriveBackend,
+  projectBackendWithout,
+} from "../src/backend/derive-backend";
 import { generateSqliteDDL } from "../src/backend/drizzle/ddl";
 import { createSqliteBackend, tables } from "../src/backend/drizzle/sqlite";
 import {
@@ -55,18 +52,31 @@ describe("assertFulltextMember on the write path", () => {
     for (const statement of generateSqliteDDL(tables)) {
       sqlite.exec(statement);
     }
-    const base = createSqliteBackend(drizzle(sqlite), {
-      executionProfile: { isSync: true, transactionMode: "none" },
-      tables,
+    const base = createSqliteBackend(drizzle(sqlite), { tables });
+    const backend = deriveBackend(base, {
+      transaction: (run, options) =>
+        base.transaction((target) => {
+          const portable = deriveBackend(
+            projectBackendWithout(target, ["upsertFulltext"]),
+            {
+              commands: {
+                session: target.commands.session,
+                execute: () =>
+                  Promise.resolve({
+                    outcome: "unsupported" as const,
+                    entity: "node" as const,
+                    dimensions: ["projections"] as const,
+                  }),
+              },
+            },
+          );
+          expect(portable.capabilities.fulltext).toBeDefined();
+          expect(Reflect.get(portable, "upsertFulltext")).toBeUndefined();
+          return run(portable);
+        }, options),
     });
-    expect(base.capabilities.fulltext).toBeDefined();
-    expect(base.capabilities.execution.interactiveTransactions).toBe(false);
 
-    const missingUpsert = projectBackendWithout(base, ["upsertFulltext"]);
-    expect(missingUpsert.capabilities.fulltext).toBeDefined();
-    expect(Reflect.get(missingUpsert, "upsertFulltext")).toBeUndefined();
-
-    const store = createStore(SearchableGraph, missingUpsert);
+    const store = createStore(SearchableGraph, backend);
 
     const attempt = store.nodes.Document.create({ title: "hello world" });
 
@@ -80,5 +90,6 @@ describe("assertFulltextMember on the write path", () => {
         missingMember: "upsertFulltext",
       },
     });
+    await expect(store.nodes.Document.find()).resolves.toEqual([]);
   });
 });

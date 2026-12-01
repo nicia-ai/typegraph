@@ -58,6 +58,7 @@ import {
   validityWindowsOverlap,
 } from "../../utils/date";
 import { requireDefined } from "../../utils/presence";
+import { settleAll } from "../../utils/settle-all";
 import { encodeTupleKey, nodeRefKey } from "../../utils/tuple-key";
 import type { OperationBackend } from "../operation-scope";
 import {
@@ -432,13 +433,14 @@ async function readConnectedRowsPerPart(
   graphId: string,
   parts: readonly CompositionNodeRef[],
 ): Promise<readonly EdgeRow[]> {
-  const perPart = await Promise.all(
-    parts.map((part) =>
-      backend.findEdgesConnectedTo({
-        graphId,
-        nodeKind: part.kind,
-        nodeId: part.id,
-      }),
+  const perPart = await settleAll(
+    parts.map(
+      (part) => () =>
+        backend.findEdgesConnectedTo({
+          graphId,
+          nodeKind: part.kind,
+          nodeId: part.id,
+        }),
     ),
   );
   return perPart.flat();

@@ -241,13 +241,15 @@ export function registerCapabilityMemberDropMatrixIntegrationTests(
       );
       expect(registryRow?.disposition.kind).toBe("refuse");
 
+      const graph = defineGraph({ id: "test-graph", nodes: {}, edges: {} });
       const ctx = createUniquenessContext(
-        "test-graph",
-        buildKindRegistry(
-          defineGraph({ id: "test-graph", nodes: {}, edges: {} }),
-        ),
+        {
+          graph,
+          graphId: graph.id,
+          registry: buildKindRegistry(graph),
+          uniqueSidecarBatch: uniqueSidecarBatchVerdict(dropped),
+        },
         dropped,
-        uniqueSidecarBatchVerdict(dropped),
       );
       await expect(
         hardDeleteClaimsByNodeIds(ctx, "SomeKind", ["id-1"]),

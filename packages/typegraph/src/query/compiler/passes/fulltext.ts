@@ -1,10 +1,8 @@
-import {
-  UnsupportedBackendCapabilityError,
-  UnsupportedPredicateError,
-} from "../../../errors";
+import { UnsupportedPredicateError } from "../../../errors";
 import type { FulltextMatchPredicate, QueryAst } from "../../ast";
 import type { DialectAdapter } from "../../dialect";
 import { extractFulltextMatchPredicates } from "../predicates";
+import { assertFulltextSearchAvailable } from "../search-paging";
 
 export type FulltextPredicatePassResult = Readonly<{
   fulltextPredicate: FulltextMatchPredicate | undefined;
@@ -34,14 +32,10 @@ export function runFulltextPredicatePass(
     return { fulltextPredicate: undefined };
   }
 
-  if (!dialect.capabilities.supportsFulltext) {
-    throw new UnsupportedBackendCapabilityError(
-      "$fulltext.matches()",
-      "fulltext",
-      { dialect: dialect.name, reason: "fulltext_unsupported" },
-      "This backend declares no fulltext capability: it was created with `fulltext: false`, or it omits `capabilities.fulltext`.",
-    );
-  }
+  assertFulltextSearchAvailable(
+    dialect.capabilities.supportsFulltext,
+    dialect.name,
+  );
 
   const strategy = dialect.fulltext;
   if (strategy === undefined) {

@@ -8,6 +8,7 @@ import {
   DEFAULT_PAGINATION_LIMIT,
   DEFAULT_STREAM_BATCH_SIZE,
 } from "../../constants";
+import { CompilerInvariantError } from "../../errors";
 import { requireDefined } from "../../utils/presence";
 import {
   type FieldRef,
@@ -26,14 +27,18 @@ import type {
   SelectContext,
   StreamOptions,
 } from "../builder/types";
-import { requireCursorField } from "../cursor";
+import { type RelevanceSortKey } from "../compiler/relevance-order";
+import { isCursorKeyRefusal, requireCursorField } from "../cursor";
 import {
   buildCursorFromRow,
   type CursorData,
+  type CursorFieldBinding,
+  cursorsPositionSameRow,
   decodeCursor,
+  type KeysetKey,
   validateCursorColumns,
 } from "../cursor";
-import { resolveNullOrdering } from "../order";
+import { resolveNullOrdering, reverseOrder } from "../order";
 
 /**
  * Parses pagination options into internal format.
@@ -58,15 +63,17 @@ export function parsePaginateOptions(options: PaginateOptions): {
 }
 
 /**
- * Validates cursor data against ORDER BY columns.
+ * Validates cursor data against ORDER BY columns, returning it in canonical
+ * form ({@link validateCursorColumns}).
  */
 export function validateCursor(
   cursorData: CursorData | undefined,
   orderBy: readonly OrderSpec[],
-): void {
-  if (cursorData) {
-    validateCursorColumns(cursorData, orderBy);
-  }
+  text: CursorFieldBinding,
+): CursorData | undefined {
+  return cursorData === undefined ? undefined : (
+      validateCursorColumns(cursorData, orderBy, text)
+    );
 }
 
 /**
@@ -79,11 +86,7 @@ export function adjustOrderByForDirection(
   if (direction === "forward") {
     return orderBy;
   }
-  return orderBy.map((spec) => ({
-    ...spec,
-    direction: spec.direction === "asc" ? ("desc" as const) : ("asc" as const),
-    nulls: resolveNullOrdering(spec) === "first" ? "last" : "first",
-  }));
+  return orderBy.map((spec) => reverseOrder(spec));
 }
 
 /**
@@ -96,64 +99,159 @@ export function buildCursorPredicate(
   direction: "forward" | "backward",
   targetAlias: string,
 ): NodePredicate {
-  const values = cursorData.vals;
-
   const tupleComparison = buildTupleComparisonPredicate(
-    values,
+    cursorData.vals,
     orderBy,
     direction,
   );
   if (tupleComparison !== undefined) {
     return { targetAlias, expression: tupleComparison };
   }
-
-  // Build OR of progressively longer AND conditions
-  const orConditions: PredicateExpression[] = [];
-
-  for (let index = 0; index < orderBy.length; index++) {
-    const andConditions: PredicateExpression[] = [];
-
-    // All preceding columns must be equal
-    for (let index_ = 0; index_ < index; index_++) {
-      const spec = requireDefined(orderBy[index_]);
-      const value = values[index_];
-      andConditions.push(
-        buildEqualityPredicate(requireCursorField(spec.field), value),
-      );
-    }
-
-    // Current column uses comparison
-    const currentSpec = requireDefined(orderBy[index]);
-    const comparison = buildPositionPredicate(
-      requireCursorField(currentSpec.field),
-      currentSpec,
-      values[index],
-      direction === "forward" ? "after" : "before",
-    );
-    if (comparison === undefined) continue;
-    andConditions.push(comparison);
-
-    // Combine with AND
-    if (andConditions.length === 1) {
-      orConditions.push(requireDefined(andConditions[0]));
-    } else {
-      orConditions.push({ __type: "and", predicates: andConditions });
-    }
-  }
-
-  // Combine with OR
-  const expression: PredicateExpression =
-    orConditions.length === 0 ?
-      buildImpossiblePredicate(
-        requireCursorField(requireDefined(orderBy[0]).field),
-      )
-    : orConditions.length === 1 ? requireDefined(orConditions[0])
-    : { __type: "or", predicates: orConditions };
-
   return {
     targetAlias,
-    expression,
+    expression: buildKeysetPosition(
+      cursorData.vals,
+      orderBy.map((spec) => ({ kind: "field", spec }) as const),
+      direction,
+    ),
   };
+}
+
+/**
+ * "Strictly after (or before) the cursor" over `keys` in order: the OR of
+ * progressively longer ANDs, each holding the keys before one key equal to
+ * the cursor's values and that key past its value. The one owner of the
+ * lexicographic keyset position, for field and relevance keys alike.
+ */
+function buildKeysetPosition(
+  values: readonly unknown[],
+  keys: readonly KeysetKey[],
+  direction: "forward" | "backward",
+): PredicateExpression {
+  const position = direction === "forward" ? "after" : "before";
+  const orConditions: PredicateExpression[] = [];
+
+  for (const [index, currentKey] of keys.entries()) {
+    const comparison = buildKeyPositionPredicate(
+      currentKey,
+      values[index],
+      position,
+    );
+    if (comparison === undefined) continue;
+    // All preceding keys must be equal
+    const andConditions = [
+      ...keys
+        .slice(0, index)
+        .map((key, keyIndex) =>
+          buildKeyEqualityPredicate(key, values[keyIndex]),
+        ),
+      comparison,
+    ];
+    orConditions.push(
+      andConditions.length === 1 ?
+        requireDefined(andConditions[0])
+      : { __type: "and", predicates: andConditions },
+    );
+  }
+
+  if (orConditions.length === 0) {
+    // Only NULL keys sorted last leave nothing past the cursor.
+    const operand = keysetOperand(requireDefined(keys[0]));
+    return { __type: "and", predicates: [operand.isNull, operand.isNotNull] };
+  }
+  return orConditions.length === 1 ?
+      requireDefined(orConditions[0])
+    : { __type: "or", predicates: orConditions };
+}
+
+/**
+ * What a keyset position compares for one key: the predicates that test the
+ * key for NULL and compare it with a cursor value. A field key reads its
+ * field; a relevance key reads the per-match value its statement computes.
+ */
+type KeysetOperand = Readonly<{
+  isNull: PredicateExpression;
+  isNotNull: PredicateExpression;
+  compare: (op: "eq" | "gt" | "lt", value: unknown) => PredicateExpression;
+}>;
+
+function fieldOperand(field: FieldRef): KeysetOperand {
+  return {
+    isNull: { __type: "null_check", op: "isNull", field },
+    isNotNull: { __type: "null_check", op: "isNotNull", field },
+    compare: (op, value) => ({
+      __type: "comparison",
+      op,
+      left: field,
+      right: { __type: "literal", value: value as string | number | boolean },
+    }),
+  };
+}
+
+function relevanceOperand(key: RelevanceSortKey): KeysetOperand {
+  const { source } = key;
+  return {
+    isNull: { __type: "relevance_comparison", source, op: "isNull" },
+    isNotNull: { __type: "relevance_comparison", source, op: "isNotNull" },
+    compare: (op, value) => {
+      if (typeof value !== "string" && typeof value !== "number")
+        throw new CompilerInvariantError(
+          `A cursor reached the keyset without a value for the ${source} relevance key`,
+          { phase: "relevance-cursor-key" },
+        );
+      return { __type: "relevance_comparison", source, op, value };
+    },
+  };
+}
+
+function keysetOperand(key: KeysetKey): KeysetOperand {
+  return key.kind === "field" ?
+      fieldOperand(requireCursorField(key.spec.field))
+    : relevanceOperand(key.key);
+}
+
+function keysetOrder(key: KeysetKey): OrderSpec | RelevanceSortKey {
+  return key.kind === "field" ? key.spec : key.key;
+}
+
+function buildKeyEqualityPredicate(
+  key: KeysetKey,
+  value: unknown,
+): PredicateExpression {
+  return buildOperandEquality(keysetOperand(key), value);
+}
+
+function buildKeyPositionPredicate(
+  key: KeysetKey,
+  value: unknown,
+  position: "after" | "before",
+): PredicateExpression | undefined {
+  return buildOperandPosition(
+    keysetOperand(key),
+    keysetOrder(key),
+    value,
+    position,
+  );
+}
+
+/**
+ * Applies a cursor to a full-text, vector or hybrid query: the keyset
+ * position over `keys` (`describeSelectionOrder`, relevance keys included) is
+ * ANDed into the completed-match predicate, after the relevance relations are
+ * computed. It never filters a node alias: the start alias's rows are the
+ * candidates the search ranks and limits to its top k, so a position pushed
+ * into them would rank a different candidate set on every page.
+ */
+export function applyRelevanceCursorFilter(
+  resultPredicate: PredicateExpression | undefined,
+  values: readonly unknown[],
+  keys: readonly KeysetKey[],
+  direction: "forward" | "backward",
+): PredicateExpression {
+  const position = buildKeysetPosition(values, keys, direction);
+  return resultPredicate === undefined ? position : (
+      { __type: "and", predicates: [resultPredicate, position] }
+    );
 }
 
 /** The parts of a query a cursor is applied to. */
@@ -339,62 +437,58 @@ function buildEqualityPredicate(
   field: FieldRef,
   value: unknown,
 ): PredicateExpression {
-  if (value === null || value === undefined) {
-    return { __type: "null_check", op: "isNull", field };
-  }
-  return {
-    __type: "comparison",
-    op: "eq",
-    left: field,
-    right: { __type: "literal", value: value as string | number | boolean },
-  };
+  return buildOperandEquality(fieldOperand(field), value);
 }
 
 /**
- * Builds a comparison predicate for cursor pagination.
+ * "Equal to the cursor's value" for one keyset key: NULL matches NULL. The
+ * one owner of keyset equality, for field and relevance keys alike.
  */
-function buildPositionPredicate(
-  field: FieldRef,
-  spec: OrderSpec,
+function buildOperandEquality(
+  operand: KeysetOperand,
+  value: unknown,
+): PredicateExpression {
+  if (value === null || value === undefined) return operand.isNull;
+  return operand.compare("eq", value);
+}
+
+/**
+ * "Strictly after (or before) the cursor's value" for one keyset key, in the
+ * key's direction and null placement (`resolveNullOrdering`, the placement
+ * its ORDER BY term compiles with): a NULL value sits before or after every
+ * value, so a NULL cursor value leaves either every non-NULL row or none,
+ * and a non-NULL one admits the NULL rows on their side. `undefined` when no
+ * row can be strictly past it. The one owner of the keyset's null handling,
+ * for field and relevance keys alike.
+ */
+function buildOperandPosition(
+  operand: KeysetOperand,
+  order: Readonly<{
+    direction: OrderSpec["direction"];
+    nulls?: "first" | "last" | undefined;
+  }>,
   value: unknown,
   position: "after" | "before",
 ): PredicateExpression | undefined {
-  const nulls = resolveNullOrdering(spec);
+  const nulls = resolveNullOrdering(order);
   if (value === null || value === undefined) {
     const nonNullValuesMatch =
       (position === "after" && nulls === "first") ||
       (position === "before" && nulls === "last");
-    return nonNullValuesMatch ?
-        { __type: "null_check", op: "isNotNull", field }
-      : undefined;
+    return nonNullValuesMatch ? operand.isNotNull : undefined;
   }
 
-  const isAscending = spec.direction === "asc";
-  const comparison: PredicateExpression = {
-    __type: "comparison",
-    op: isAscending === (position === "after") ? "gt" : "lt",
-    left: field,
-    right: { __type: "literal", value: value as string | number | boolean },
-  };
+  const isAscending = order.direction === "asc";
+  const comparison = operand.compare(
+    isAscending === (position === "after") ? "gt" : "lt",
+    value,
+  );
   const nullValuesMatch =
     (position === "after" && nulls === "last") ||
     (position === "before" && nulls === "first");
   return nullValuesMatch ?
-      {
-        __type: "or",
-        predicates: [comparison, { __type: "null_check", op: "isNull", field }],
-      }
+      { __type: "or", predicates: [comparison, operand.isNull] }
     : comparison;
-}
-
-function buildImpossiblePredicate(field: FieldRef): PredicateExpression {
-  return {
-    __type: "and",
-    predicates: [
-      { __type: "null_check", op: "isNull", field },
-      { __type: "null_check", op: "isNotNull", field },
-    ],
-  };
 }
 
 /**
@@ -442,7 +536,41 @@ export function buildPaginatedResult<
 }
 
 /**
+ * The forward cursor of a page's last row, built only for the advancement
+ * check of a page that does not return it; `undefined` where no cursor can
+ * carry the row's key (`isCursorKeyRefusal`), which the check then reads as
+ * advanced. Cursor validation refuses a cursor carrying such a key, so the
+ * row's key is not the key the cursor the page was read past carries; and
+ * the page returns no next cursor, so nothing follows it and no walk can
+ * repeat it (which also holds for a PostgreSQL session whose inexact float
+ * output refuses the cursor's own row).
+ */
+function advancementCursor<Row>(
+  row: Row,
+  buildCursor: (row: Row, direction: "f" | "b") => string,
+): string | undefined {
+  try {
+    return buildCursor(row, "f");
+  } catch (error) {
+    if (isCursorKeyRefusal(error)) return undefined;
+    throw error;
+  }
+}
+
+/**
  * Constructs a paginated result from rows and a caller-owned cursor encoder.
+ *
+ * The one owner of a page's cursors, and so of the guarantee that paging
+ * advances: a page read past `cursor` whose furthest row (the last row
+ * forward, the first backward) positions the row `cursor` positions
+ * (`cursorsPositionSameRow`, whichever direction either was issued for,
+ * read through `cursorPosition`, the query's own canonical cursor
+ * validation, where the terminal passes it)
+ * returned the cursor's own row again, and following its cursor would read the same page
+ * forever (`stream()` would never end). That page is refused with a
+ * `CompilerInvariantError` rather than returned. `buildCursor` runs only for
+ * a cursor the page returns or that check reads, so a refusal to encode a
+ * row's key fails only a page that needs its cursor.
  */
 export function buildPaginatedResultFromRows<R, Row>(
   data: readonly R[],
@@ -451,21 +579,45 @@ export function buildPaginatedResultFromRows<R, Row>(
   isBackward: boolean,
   cursor: string | undefined,
   buildCursor: (row: Row, direction: "f" | "b") => string,
+  cursorPosition?: (cursor: string) => CursorData,
 ): PaginatedResult<R> {
   const firstRow = orderedRows[0];
   const lastRow = orderedRows.at(-1);
+  // A cursor is built only where the page returns it or the advancement
+  // check reads it: building one can refuse (a key no cursor carries), and a
+  // page must not fail over a cursor it would discard. A page read past a
+  // cursor always returns its previous cursor, which a backward page's check
+  // reads; a forward page's check reads its next cursor.
+  const returnsNextCursor = hasMore || isBackward;
+  const returnsPreviousCursor = cursor !== undefined || (isBackward && hasMore);
+  const checksForwardAdvancement = cursor !== undefined && !isBackward;
   const previousCursor =
-    firstRow === undefined ? undefined : buildCursor(firstRow, "b");
+    firstRow !== undefined && returnsPreviousCursor ?
+      buildCursor(firstRow, "b")
+    : undefined;
   const nextCursor =
-    lastRow === undefined ? undefined : buildCursor(lastRow, "f");
+    lastRow === undefined ? undefined
+    : returnsNextCursor ? buildCursor(lastRow, "f")
+    : checksForwardAdvancement ? advancementCursor(lastRow, buildCursor)
+    : undefined;
+  const advancedTo = isBackward ? previousCursor : nextCursor;
+  // Compared by position, not text: a cursor issued for the other direction
+  // (a prevCursor passed as `after`) positions the same row under another
+  // direction tag.
+  if (
+    cursor !== undefined &&
+    advancedTo !== undefined &&
+    cursorsPositionSameRow(advancedTo, cursor, cursorPosition)
+  )
+    throw new CompilerInvariantError(
+      "A cursor page did not advance: its furthest row is the row the cursor positions, so following its cursor would repeat the page forever",
+      { phase: "keyset-pagination", direction: isBackward ? "b" : "f" },
+    );
 
   return {
     data,
-    nextCursor: hasMore || isBackward ? nextCursor : undefined,
-    prevCursor:
-      cursor !== undefined || (isBackward && hasMore) ?
-        previousCursor
-      : undefined,
+    nextCursor: returnsNextCursor ? nextCursor : undefined,
+    prevCursor: returnsPreviousCursor ? previousCursor : undefined,
     hasNextPage: isBackward ? cursor !== undefined : hasMore,
     hasPrevPage: isBackward ? hasMore : cursor !== undefined,
   };

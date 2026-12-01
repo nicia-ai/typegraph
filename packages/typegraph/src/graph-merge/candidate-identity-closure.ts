@@ -17,6 +17,7 @@ import type { OperationEntry } from "../store/operation-scope";
 import { hasScopedIdentityReads, storeRuntime } from "../store/runtime-port";
 import type { Store } from "../store/store";
 import { compareCodePoints } from "../utils/compare";
+import { settleAll } from "../utils/settle-all";
 import { CandidateWriteSetError } from "./errors";
 
 export type CandidateIdentityReference = Readonly<{
@@ -140,21 +141,23 @@ export async function readCandidateIdentityClosure<G extends GraphDef>(
     needsExpansion = hasPendingReference || hasPendingId;
   }
 
-  const [baseScope, cloneScope] = await Promise.all([
-    readStateIdentityProjection(
-      store,
-      target,
-      input.references,
-      assertionIds,
-      true,
-    ),
-    readStateIdentityProjection(
-      store,
-      target,
-      input.references,
-      assertionIds,
-      false,
-    ),
+  const [baseScope, cloneScope] = await settleAll([
+    () =>
+      readStateIdentityProjection(
+        store,
+        target,
+        input.references,
+        assertionIds,
+        true,
+      ),
+    () =>
+      readStateIdentityProjection(
+        store,
+        target,
+        input.references,
+        assertionIds,
+        false,
+      ),
   ]);
 
   return {

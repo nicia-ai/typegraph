@@ -148,6 +148,7 @@ export {
   mintsOriginNamespacedAnchor,
   readRecordedClock,
   readRevisionOrigin,
+  recordedGraphLockMemoOf,
   recordedRelationsLineage,
   resolveLineage,
   withRecordedIdentityDecision,
@@ -159,11 +160,13 @@ export {
 } from "../store/recorded-capture/clock";
 export {
   hasScopedIdentityReads,
+  isOwnStore,
   storeBackend,
   storeCaptureEnabled,
   storeQueryBackend,
   storeRuntime,
   transactionAssertWritable,
+  transactionChildSurface,
   type TransactionDeleteNodeWithPolicy,
   transactionDeleteNodeWithPolicy,
 } from "../store/runtime-port";

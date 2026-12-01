@@ -17,18 +17,35 @@ SQLite is ideal for development, testing, single-server deployments, and embedde
 
 ### Quick Setup
 
-For development and testing, use the convenience function that owns the
-connection and provisions TypeGraph's base tables:
+For local Node.js applications that do not need the underlying connection, use
+the managed SQLite Store. Install both of its runtime peers in your application:
+
+```bash
+npm install @nicia-ai/typegraph zod drizzle-orm better-sqlite3
+```
+
+```typescript
+import { createLocalSqliteStore } from "@nicia-ai/typegraph/sqlite/local";
+
+// Omit path for an in-memory database.
+const store = await createLocalSqliteStore(graph, { path: "./app.db" });
+// Call await store.close() during shutdown.
+```
+
+The managed entrypoint provisions the schema and returns a Store without
+exposing Drizzle types. It still uses Drizzle and the native `better-sqlite3`
+addon at runtime. If your package manager blocks dependency build scripts,
+allow the build for `better-sqlite3` so the addon can load.
+
+### Local SQLite with a Drizzle handle
+
+When you need the underlying Drizzle connection, use the explicit adapter.
+It requires the same install command as the managed Store.
 
 ```typescript
 import { createLocalSqliteBackend } from "@nicia-ai/typegraph/adapters/drizzle/sqlite/local";
 import { createStore } from "@nicia-ai/typegraph";
 
-// In-memory database (resets on restart)
-const { backend } = createLocalSqliteBackend();
-const store = createStore(graph, backend);
-
-// File-based database (persisted)
 const { backend, db } = createLocalSqliteBackend({ path: "./app.db" });
 const store = createStore(graph, backend);
 ```
@@ -475,11 +492,11 @@ addon. It's ideal for local development, embedded apps, and running the real
 Postgres dialect (including pgvector) in tests without Docker.
 
 `@electric-sql/pglite` is an optional peer dependency. Vector support additionally
-needs `@electric-sql/pglite-pgvector` (PGlite ≥ 0.5 ships pgvector as a separate
-package):
+uses a separate `@electric-sql/pglite-pgvector` package. Install the extension
+version whose peer matches your PGlite version. For PGlite 0.6.0:
 
 ```bash
-npm install @electric-sql/pglite @electric-sql/pglite-pgvector
+npm install @electric-sql/pglite@0.6.0 @electric-sql/pglite-pgvector@0.1.0
 ```
 
 The batteries-included helper constructs the engine, loads pgvector, runs the
@@ -735,7 +752,8 @@ statement memory. For a high-cardinality stream of SQL text, use
 ### Adopted schema transactions
 
 `store.withEvolvedTransaction(nativeTx, plan, callback, { waitBudgetMs })`
-requires an initialized adapter Store and a live caller-owned transaction.
+requires an initialized adapter Store and a live native transaction. On
+node-postgres and postgres-js, obtain it from `backend.transactionWithNative`.
 Plan the extension outside that transaction with `store.planEvolution()`.
 For change plans, the default exclusive schema-fence wait budget is 5,000 ms; a `SchemaFenceTimeoutError`
 requires rollback and retry of the complete application transaction. Omit
@@ -996,20 +1014,25 @@ const backend = createPostgresBackend(db, { fulltext: false });
 
 #### `createPostgresTransactionBackend(tx, options?)`
 
-Creates a full backend on a Drizzle PostgreSQL transaction opened by the
-application. Use it when TypeGraph's tables share a transaction with other
+Creates a full backend on a live Drizzle PostgreSQL transaction. For server
+PostgreSQL drivers, including node-postgres, postgres-js and the Neon WebSocket
+Pool, supply the native handle from a TypeGraph transaction callback. PGlite
+also accepts a live external handle because its driver reports when it closes. Use it when
+TypeGraph's tables share a transaction with other
 application tables, especially when TypeGraph uses prefixed table names. Pass
 the same `PostgresBackendOptions` as `createPostgresBackend`:
 
 ```typescript
 import {
+  createPostgresBackend,
   createPostgresTransactionBackend,
   createPostgresTables,
 } from "@nicia-ai/typegraph/adapters/drizzle/postgres";
 
 const graphTables = createPostgresTables({ nodes: "app_graph_nodes" });
+const root = createPostgresBackend(db, { tables: graphTables });
 
-await db.transaction(async (tx) => {
+await root.transactionWithNative(async (_target, tx) => {
   const backend = createPostgresTransactionBackend(tx, {
     tables: graphTables,
   });
@@ -1020,18 +1043,35 @@ await db.transaction(async (tx) => {
 The factory requires a transaction handle and serializes TypeGraph statements
 on its single pinned connection, including concurrent reads started by the
 same Store operation. Backends created for the same transaction handle share
-one queue. The application owns commit and rollback and must await all work
-using these backends before its transaction callback returns.
+one queue. Await all work before returning from the callback. The outer
+transaction opener owns commit and rollback.
+Every transaction this backend opens for a Store call (each write, and each
+`store.transaction()`) is a savepoint on the application's transaction, and a
+savepoint's rollback undoes everything issued on that transaction since it was
+taken. So while one call's savepoint is open, another TypeGraph call on the
+same transaction handle is refused before it issues any statement, with
+[`TransactionCallRefusedError`](/errors#transactioncallrefusederror)
+(`details.reason: "savepoint-open"`). That covers every member of the
+backend, not only Store calls: DDL (`executeDdl`, `ensureExtension`, the
+`ensure*` provisioning members), statistics, template instantiation, schema
+adoption and the catalog probes. A read on the handle is a call until its
+promise settles, and any call other than a read started while one is still
+running is refused with `details.reason: "siblings-in-flight"`. Await each
+call before starting the next, rather than running them under `Promise.all`. Statements the application
+issues on `tx` itself are not refused; one issued while a TypeGraph call's
+savepoint is open runs inside that savepoint and is rolled back if the call
+fails (see
+[Overlapping calls inside one transaction](/limitations#overlapping-calls-inside-one-transaction)).
+
 TypeGraph leaves the transaction's settings as it found them: a unit that sets
 a transaction-local setting for itself (an algorithm's `workingMemory`, a
 working-copy manager's `lock_timeout` and allocation `search_path`, a vector
 search's index parameters) reads the caller's value in the statement that sets
 it and restores it before returning. A unit that fails rolls back to its
 savepoint, or leaves the transaction aborted for the application to roll back,
-and either rollback discards the setting. The queue orders statements, not
-units, so await each such call before starting other work on the same
-transaction: two overlapping calls can interleave their set and restore
-statements, and the transaction can then keep one call's value.
+and either rollback discards the setting. Await each call before starting another
+that needs a savepoint on the same transaction.
+
 `createPostgresBackend(tx)` also routes a PostgreSQL transaction handle to the
 transaction-scoped backend automatically. Use `createPostgresTransactionBackend`
 when you want the transaction-scoped intent to be explicit; a regular database
@@ -1585,7 +1625,7 @@ TypeGraph exposes Drizzle adapters through public entrypoints:
 
 - `@nicia-ai/typegraph/adapters/drizzle/indexes` — Drizzle schema-builder helpers for TypeGraph index declarations
 - `@nicia-ai/typegraph/adapters/drizzle/sqlite` — Generic SQLite adapter (any Drizzle SQLite driver)
-- `@nicia-ai/typegraph/adapters/drizzle/sqlite/local` — Batteries-included better-sqlite3 wrapper (Node.js only)
+- `@nicia-ai/typegraph/adapters/drizzle/sqlite/local` — Local Node.js SQLite backend (requires `drizzle-orm` and `better-sqlite3`)
 - `@nicia-ai/typegraph/adapters/drizzle/sqlite/libsql` — Batteries-included libsql wrapper (Node.js, Workers, browser)
 - `@nicia-ai/typegraph/adapters/drizzle/postgres` — PostgreSQL adapter (any Drizzle Postgres driver)
 - `@nicia-ai/typegraph/adapters/drizzle/postgres/working-copy` — PostgreSQL table-backed working-copy manager
@@ -2102,9 +2142,11 @@ backend that omits the member retains the exact per-pair fallback.
 
 Every `GraphBackend` implements the required
 `lockNodes(graphId, kind, ids, lock)` member. The store's portable edge writes
-check endpoint liveness through it, and its portable node deletes take their
+check endpoint liveness through it, its portable node deletes take their
 preflight through it (see
-[Edge endpoints and concurrent node deletes](#edge-endpoints-and-concurrent-node-deletes)).
+[Edge endpoints and concurrent node deletes](#edge-endpoints-and-concurrent-node-deletes)),
+and its portable node updates read the row they are planned from through it
+(see [Node updates and concurrent writers](#node-updates-and-concurrent-writers)).
 Single-statement commands and closed atomic programs take the same locks inside
 their own SQL. The contract:
 
@@ -2114,16 +2156,20 @@ their own SQL. The contract:
 - Hold them locked until the surrounding transaction ends: `"edgeEndpoint"`
   takes a lock that admits other endpoint locks and ordinary row updates but
   waits on a delete's lock (PostgreSQL `FOR KEY SHARE`); `"delete"` takes a lock
-  that waits on every endpoint lock (PostgreSQL `FOR UPDATE`).
+  that waits on every endpoint lock (PostgreSQL `FOR UPDATE`); `"update"`, a
+  node update's planning read, takes a lock that waits on, and is waited on by,
+  every other writer of the row, delete included, but not an endpoint lock
+  (PostgreSQL `FOR NO KEY UPDATE`).
 - On an engine whose writers serialize — the backend declares
   `writeFence: { mechanism: "engine-serialized" }`, or `"caller-serialized"` —
   the plain ordered read is a complete implementation, because no other writer
-  can hold either lock.
+  can hold any of the locks. The store does not call it for `"update"` there;
+  it reads the row with `getNode` / `getNodes` inside its write transaction.
 - On an engine with no row locks — the backend declares
   `writeFence: { mechanism: "row" }` — take an exclusive per-node lock before
   the plain ordered read, in the caller's transaction. The bundled operation
   layer takes one keyed fence row per id, in the same code-point order, for
-  both purposes.
+  every purpose.
 
 The bundled backends implement it on every driver. There is no fallback: the
 store calls it unconditionally.
@@ -2134,6 +2180,47 @@ check both endpoints live and take the `"edgeEndpoint"` lock on both rows
 (`FOR KEY SHARE`, a fence row under a `row` write fence, or equivalent), in
 (kind, id) code-point order, until the transaction ends. A port that cannot returns `unsupported` with the
 `endpointPredicate` dimension, and the store's portable path takes the lock.
+
+### Node updates and concurrent writers
+
+A node update reads its row, merges the patch over it, plans its uniqueness
+claim transition from it and probes the keys it will take, then writes. Every
+one of those decisions depends on the row and on the claims beside it, so the
+store protects the read through the write, and conditions the write on the
+row's `version` and stored `props` as a backstop
+(`capabilities.nodeUpdatePrecondition`). What protects the window, per bundled
+backend:
+
+| Backend | What holds the planning read to the write | `nodeUpdatePrecondition` |
+| ------- | ----------------------------------------- | ------------------------ |
+| PostgreSQL (`pg`, `postgres-js`, PGlite, Neon serverless) | The planning read is `lockNodes(…, "update")`, `SELECT … FOR NO KEY UPDATE`, inside the update's transaction and held until it commits: another session's update, move, soft delete or hard delete of the row waits for it. Sets of rows lock in id order. | `"held-read"` |
+| SQLite family (better-sqlite3, libSQL) | The update's write transaction is `BEGIN IMMEDIATE`, which takes the database's one writer slot before the planning read runs, also for a call made outside `store.transaction()` (the store opens that transaction for the call). Inside a transaction the caller began `DEFERRED`, SQLite refuses the write (`SQLITE_BUSY`) if another connection committed after the read's snapshot. | `"held-read"` |
+| Transactionless (D1, Neon HTTP) | Nothing holds the read. The write's `version` + `props` predicate is the only fence: it refuses a write whose row no longer holds what was read, which closes the merged patch, the only decision such a backend runs: a schema-managed store's portable update is refused there (`SCHEMA_WRITE_FENCE_UNSUPPORTED`), and any update of a kind with a unique constraint is refused before any statement (`CONSTRAINT_WRITE_FENCE_UNSUPPORTED`), because the predicate would not close a decision derived from the claims beside the row. | `"version-and-props"` |
+
+A kind with no unique constraint, no identity, history or revision tracking
+updates through the atomic resolved program where the backend has one (the
+PostgreSQL drivers, libSQL, D1): its read is not held, and its only decision
+is the merged patch, which the program's own predicate compares. The atomic
+`bulkReplaceById()` submission reads nothing first; on PostgreSQL its first
+statement locks the node rows (`FOR NO KEY UPDATE`) before it releases any
+claim, so it and an ordinary update of the same node take the row before
+the claims, in one order. The atomic resolved update batch states each
+member's preimage on the UPDATE's own target row, so a member whose row
+another writer changed while the batch waited for it is excluded by the
+row recheck, and the program's terminal assertion then fails the whole
+submission rather than committing part of it.
+
+The portable `bulkReplaceById()` path (revision tracking or history, or a
+backend without the atomic replacement) locks the rows its partition read
+finds, and takes the schema-version and graph write fences before that
+read: every write takes them in one order — schema fence, graph write
+fence, identity lock, node rows — so it cannot deadlock against an
+ordinary update of the same node.
+
+A custom backend at `"version-and-props"` runs no update of a kind with a
+unique constraint: the store refuses it before any statement
+(`NODE_UPDATE_CLAIMS_REQUIRE_HELD_READ`), because only a held read closes a
+claim decision. See [Backend authoring](/backend-authoring).
 
 ### Validity-end clearing capability
 
@@ -2988,6 +3075,7 @@ TypeGraph choosing separate query semantics per backend:
 | Vector index type `ivfflat`                            | ✗                                                 | ✓                                          | Index declaration is **skipped** on SQLite (`indexTypes`: `hnsw`/`none` vs `hnsw`/`ivfflat`/`none`)                       |
 | Declared index over a date property (`capabilities.dateIndexExpressions`) | ✓                                    | ✗ every driver                             | Refused, never attempted: `store.materializeIndexes()` (and eager `store.evolve()`, before its schema commit), `prepareNamespaceForkTarget()` against its target, `createPostgresTables({ indexes })`, `generateIndexDDL(index, "postgres")` and the PostgreSQL Drizzle index builders throw `UnsupportedBackendCapabilityError` (`details.capability` `dateIndexExpressions`, with `kind`, `indexName`, `field` and `position`) before any DDL when a node or edge index reads a `z.date()` property in a key, covering column or partial-index `where`. The index expression casts the stored text to `timestamptz`, which PostgreSQL does not allow in an index because the cast depends on the session time zone. An array of dates under `method: "gin"` is unaffected (it indexes the JSON value). Declaring the index in `defineGraph` and opening the store still succeed, since neither knows or touches the engine's index DDL |
 | Filtered approximate search **guarantees** a full page | ✓ `sqlite-vec` / ✗ `libsql-native`                | ✗ (`pgvector` recovers, but is bounded)    | Only `sqlite-vec` guarantees it; the others can return **fewer than `limit`** rows under heavy filtering — see below      |
+| Repeatable approximate search (`vector.repeatableApproximateSearch`) | ✓ `sqlite-vec` (`holds: "always"`) / ✗ `libsql-native` | ✓ (`pgvector`, `holds: "for-unchanged-plan"`: hold the vector indexes, planner statistics and planner and index search settings constant between pages) | libSQL's DiskANN starts each search from a random node, so an approximate `execute()` can return different neighbors on an unchanged database. `paginate()`, `page()` and `stream()` refuse an approximate search there, including one inside a subquery of the paged query, with `UnsupportedBackendCapabilityError` (`details.capability` `vector.repeatableApproximateSearch`); exact search pages on every backend |
 | Per-query fulltext `language` override                 | ✗                                                 | ✓                                          | Throws on SQLite — FTS5's tokenizer is fixed at table-create time; `tsvector` accepts a regconfig per query               |
 | HNSW `efSearch` query tuning                           | ✗                                                 | ✓ transactional HNSW drivers               | Refused, never ignored: `UnsupportedBackendCapabilityError` with `details.capability` `vector.searchFrontierTuning` on **any** SQLite backend (vector and hybrid alike — neither `sqlite-vec`'s `vec0` KNN nor `libsql-native`'s DiskANN has a per-search frontier), and on transaction-less Postgres or a non-HNSW slot |
 | Bounded planner-statistics sampling                    | ✓ standard connections / ✗ D1 and Durable Objects | Native `ANALYZE` sampling                  | Restricted SQLite skips `analysis_limit` but still attempts scoped `ANALYZE`. Performance only — same results             |
@@ -3002,10 +3090,12 @@ TypeGraph choosing separate query semantics per backend:
 | Eligible registered managed writes                    | ✓ bundled SQLite roots, including D1 and libSQL     | ✓ bundled PostgreSQL roots, including neon-http | Eligible singleton generated-ID nodes and `cardinality: "many"` edges use one authoritative create statement. Eligible node updates may carry fulltext/vector replacements; unconstrained non-durable-identity edge updates, direct edge deletes, and plain restricted node deletes use one authoritative read/gate plus one registered atomic mutation. Generated-, caller-, or mixed-ID node `bulkInsert`/`bulkCreate` batches compose supported multi-claim/cross-scope claim sets with projections in one schema-fenced native program; direct edge programs also maintain durable match identity and cardinality claims. Direct edge `bulkDelete` and plain restricted node `bulkDelete` use the same mutation profile. Eligible mixed `bulkUpsertById` sets, including node projections, use the profile on serverless roots and on exact bundled PostgreSQL transaction sessions; a generic derived backend still loses the evidence. A custom backend may opt in per family only after registering its exact transport and semantic executor. Unregistered or otherwise ineligible families, projected/identity-enabled node deletes, over-budget claimed members, cascade/disconnect deletes, and other managed writes retain the existing path |
 | Edge write racing a delete of its endpoint            | ✓ writers serialize on the writer slot            | ✓ for READ COMMITTED deletes; ✗ for a REPEATABLE READ / SERIALIZABLE delete whose snapshot predates the edge's commit, unless both writers run at SERIALIZABLE | The open case commits a tombstone under the edge — see [Edge endpoints and concurrent node deletes](#edge-endpoints-and-concurrent-node-deletes) |
 | Typed constraint error above READ COMMITTED            | n/a (no such isolation mode)                      | ✗ at `REPEATABLE READ` / `SERIALIZABLE`    | PostgreSQL raises `40001` from the claim's upsert instead of resolving the conflict, so the loser retries a serialization failure rather than reading `UniquenessError` |
+| Node update planning read held to its write (`capabilities.nodeUpdatePrecondition`) | ✓ `BEGIN IMMEDIATE` writer slot / ✗ D1 | ✓ `FOR NO KEY UPDATE` row lock / ✗ Neon HTTP | Without a transaction the write's `version` + `props` predicate is the only fence; see [Node updates and concurrent writers](#node-updates-and-concurrent-writers). |
 | Claim row lock released before end of transaction      | ✗                                                 | ✗                                          | Held to commit/rollback on both dialects, refusal included — a caller that catches a constraint error blocks other writers of that axis for the rest of its transaction |
 | Recursive traversal (`capabilities.recursiveTraversal`) | ✓                                                 | ✓                                          | Identical on both bundled backends. A third-party backend declaring `{ supported: false, reason }` refuses the five recursion-dependent operations with `ConfigurationError` code `RECURSIVE_TRAVERSAL_UNSUPPORTED`; `weightedShortestPath` degrades to a predecessor walk instead — see above. Unweighted `shortestPath` is unaffected — it never emits a recursive CTE |
 | Edge acyclicity probe (`acyclic: true`)                 | ✓ index-only scan of `typegraph_edges_from_idx`   | ✓ index-only scan of `typegraph_edges_from_idx` | Both engines enforce the check identically — the same recursive-reachability builder, `UNION` set semantics, and no depth bound. Both refuse without transactions (`CONSTRAINT_WRITE_FENCE_UNSUPPORTED`, `edgeAcyclicity`) and both raise `RECURSIVE_TRAVERSAL_UNSUPPORTED` if `recursiveTraversal` is declared unsupported. No new system index is required |
 | Write fence (`capabilities.writeFence`)           | ✓ `engine-serialized` (single writer slot)        | ✓ `lock` (advisory + table locks)          | Identical guarantee, different mechanism. A custom backend that declares no `writeFence` resolves `unfenced` and is refused at construction for Operational Identity or TypeGraph-owned recorded-clock allocation |
+| Read-only `provenance.holding(tx)` under a declared `row` write fence | ✗ refused before any statement | ✗ refused before any statement | Identical: the graph write lock under a `row` fence is an upsert of the fence row, which a read-only transaction does not run, so the call throws `UnsupportedBackendCapabilityError` (capability `write transaction access`, `accessMode: "read_only"`) and the transaction stays usable. Use `holding()`, which answers on both dialects. `holding(tx)` in a transaction that can write answers on PostgreSQL only: on SQLite a `row` fence is a keyed fence whose acquisition cannot report the session's isolation (`unknown`), so the call is refused for its snapshot freshness with `UnsupportedBackendCapabilityError` (capability `observedReadCommittedIsolation`) before any read. The bundled backends' default fences (SQLite's writer slot, PostgreSQL's advisory lock) write no row, so the read-only form answers there. See [Provenance](/provenance#locking-and-transactions) |
 | Capability bundles (`CAPABILITY_BUNDLES`)               | Identical                                         | Identical                                  | Both bundled backends implement every pilot bundle's core/extra members on both dialects it scopes to. A third-party backend with a port gap refuses (gated core, or a `refuse`-disposition extra) or degrades (a `fallback`-disposition extra) per that bundle's own registry row |
 | Engine-native lineage (`backend.lineage`)               | ✗ (recorded-relations lineage via `history`)      | ✗ (recorded-relations lineage via `history`) | Neither bundled profile declares its own `lineage`. `resolveLineage` derives it from the store's recorded relations whenever `history: true` is on, identically on both dialects, so a graph-merge diff against such a store is pruned the same way regardless of backend. Without `history`, no lineage source resolves and the diff is full; the anchor is the durable revision anchor when `revisionTracking: true`, otherwise the compatibility content fingerprint |
 | Engine-native recorded time (`backend.recordedTime`)    | ✗ (TypeGraph-owned recorded relations via `history`) | ✗ (TypeGraph-owned recorded relations via `history`) | Neither bundled profile declares `recordedTime`, so `resolveRecordedTimeOwnership` derives `"typegraph-relations"` for both — `history: true` captures into TypeGraph's own recorded relations and clock, identically on both dialects, and every recorded-time integration suite and the parity snapshot run unchanged. A backend that supplies `recordedTime` (and the co-required `lineage`) reads and writes recorded time through its own engine instead: no TypeGraph capture, clock, or recorded relations, `RecordedInstant` anchors in the `e1:` form, and several TypeGraph-relation-specific surfaces refused — see [Engine-native recorded time](/queries/temporal#engine-native-recorded-time) and [Supplying `recordedTime`](/backend-authoring#supplying-recordedtime). No bundled backend implements this today; the capability is proven by a PostgreSQL-family simulation (shared by the always-running `tests/backends/postgres/pglite-engine-native-recorded-time.test.ts` and the `POSTGRES_URL`-gated `tests/backends/postgres/engine-native-recorded-time.test.ts`, both built on `engine-native-recorded-time-simulation.ts`) that dresses TypeGraph's own recorded relations as a temporal-table expression, labeled as a simulation rather than a real third engine |
@@ -3053,6 +3143,31 @@ Vector and fulltext capabilities are populated from the configured strategy, so 
 bundled strategies (`sqlite-vec`/`libsql-native`/`pgvector`, `fts5`/`tsvector`). A custom strategy advertising
 different `metrics`/`indexTypes`/`filteredApproximateSearch`/`searchFrontierTuning` shifts these rows accordingly —
 always check `backend.capabilities` at runtime rather than hard-coding the dialect.
+
+A search cursor identifies a strategy by its `name`, so a strategy whose ranking changes should change its `name`,
+or cursors issued under the old ranking are accepted.
+A strategy should also declare `repeatableApproximateSearch`, which cursor pagination of an approximate search needs.
+`{ repeatable: true, holds: "always" }` promises that it returns the same rows on every execution over an unchanged
+database; `{ repeatable: true, holds: "for-unchanged-plan", holdConstant }` promises that only while the plan and
+the settings that tune it stay as they were, and names in `holdConstant` what a caller must hold constant between
+pages (pgvector declares this one: the planner can take an exact scan instead of the index, and the index search
+settings change which candidates it reads); `{ repeatable: false, reason }` makes paging an approximate search a
+typed refusal naming the reason. A strategy that
+declares nothing resolves to `repeatable: false` (`resolveRepeatableApproximateSearch`), so it is refused rather than
+assumed repeatable. Paging reads the declaration the backend advertises in `capabilities.vector`, which a backend
+derives from its strategy unless a `capabilities.vector` override sets its own, so an override that declares
+`repeatable: false` refuses paging an approximate search even over a strategy that declares it repeatable. A
+strategy whose `buildSearch` is exact (`searchIsExact: true`) serves the exact and the
+approximate search through it and never retrieves approximately, so paging its searches is not refused whatever it
+declares. A strategy's `buildSearch` must also break distance ties by node id, in byte order, wherever its engine
+takes an order (`compileRelevanceCandidateOrder(distance, "asc", { nodeKind: undefined, nodeId }, dialect)`, which
+compares the id through `dialect.binaryText`: it scans one kind's table, so the kind the query compiler's own cuts
+also order by is constant there) and keep zero-norm embeddings out of a cosine search
+(`vectorDefinedDistanceConditions`), as the bundled strategies do. A read an ANN index serves should order by the
+distance alone and keep every row tied with the last one it needs, breaking the tie in a sort over those candidates:
+a second key on the index scan's own ORDER BY, or a range condition on the distance, can cost the planner off the
+index. pgvector's bundled strategy reads `ORDER BY distance FETCH FIRST n ROWS WITH TIES` and applies the tiebreak
+and the defined-distance condition in a materialized wrapper.
 
 `searchFrontierTuning` is **required** on a vector strategy's capabilities, so a strategy must state whether it has a
 per-search ANN frontier knob rather than inheriting silence. It is a discriminated union: `{ tunable: true, parameter,

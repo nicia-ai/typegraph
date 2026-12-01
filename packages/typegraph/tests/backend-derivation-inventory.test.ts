@@ -83,16 +83,28 @@ type InventoryEntry = Readonly<{
 
 const INVENTORY: readonly InventoryEntry[] = [
   {
+    file: "backend/drizzle/engine/root-call-admission.ts",
+    line: "return deriveTransactionSessionBackend(backend, overlay as Backend);",
+    reason:
+      "The transaction backend an adapter's adoptTransaction returns, with each member held as running at its bound handle from its call until it settles; deriving keeps its session, resource and native-transaction records.",
+  },
+  {
     file: "store/execution-lifetime.ts",
     line: "const backend = deriveBackend(sourceBackend, guardedMembers as T);",
     reason:
-      "The evolved callback guards every execution member while preserving its transaction/resource provenance and explicitly carrying capture bindings.",
+      "The evolved callback guards every execution member while preserving its transaction/resource provenance, and its session's recorded binding takes the same lifetime.",
   },
   {
     file: "backend/drizzle/engine/create-sql-backend.ts",
     line: "return deriveBackend(backend, buildQueuedWriteUnits(backend, queue));",
     reason:
       "A caller-serialized root decorates its own write members and transaction openers with the per-backend serialized queue; deriving keeps every mark and proof the assembled root already carries.",
+  },
+  {
+    file: "backend/drizzle/engine/create-sql-backend.ts",
+    line: "deriveBackend(",
+    reason:
+      "An engine built over a caller's transaction admits every member as a call of that transaction; deriving keeps every mark and proof the assembled root already carries, the native-transaction record among them.",
   },
   {
     file: "backend/derive-backend.ts",
@@ -216,7 +228,7 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "store/recorded-capture.ts",
-    line: "const overlay = deriveBackend(target, {",
+    line: "const overlay = deriveBackend(",
     reason:
       "Recorded capture intercepts the write members of a transaction target to append recorded rows in the same frame as the write they record.",
   },
@@ -234,7 +246,7 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "store/recorded-capture/write-touch.ts",
-    line: "return deriveBackend(target, {",
+    line: "return deriveBackend(",
     reason:
       "The engine-native mutation witness: the same write-member overlay recorded-time capture installs, wrapping a transaction target so every write member is observed at the point it changed a row (or did not), reported through a boolean sink instead of capture's after-image one.",
   },

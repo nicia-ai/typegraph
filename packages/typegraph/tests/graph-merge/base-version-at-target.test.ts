@@ -53,7 +53,7 @@ async function commitWithPreCommitBase(store: Store<typeof graph>) {
     async (transaction) => {
       await transaction.nodes.Person.create({ name: "Alice" });
     },
-    withTransactionPreCommitHook(undefined, async (operation) => {
+    withTransactionPreCommitHook(store, undefined, async (operation) => {
       hookCalls += 1;
       observed.push(await computeBaseVersionAtTarget(store, operation));
     }),
@@ -86,7 +86,7 @@ describe.each(MODES)("$label", ({ options }) => {
   it("fires the hook once for every transaction that reuses the same options", async () => {
     const store = createModeStore(options);
     let hookCalls = 0;
-    const reusedOptions = withTransactionPreCommitHook(undefined, () => {
+    const reusedOptions = withTransactionPreCommitHook(store, undefined, () => {
       hookCalls += 1;
       return Promise.resolve();
     });
@@ -105,7 +105,7 @@ describe.each(MODES)("$label", ({ options }) => {
         async (transaction) => {
           await transaction.nodes.Person.create({ name: "Alice" });
         },
-        withTransactionPreCommitHook(undefined, () =>
+        withTransactionPreCommitHook(store, undefined, () =>
           Promise.reject(new Error("pre-commit refused")),
         ),
       ),
@@ -124,7 +124,7 @@ describe("the pre-commit hook's single firing owner", () => {
   it("fires an unclaimed hook exactly once when the Store settles it", async () => {
     let hookCalls = 0;
     const attempt = beginPreCommitHookAttempt(
-      withTransactionPreCommitHook(undefined, () => {
+      withTransactionPreCommitHook(createModeStore({}), undefined, () => {
         hookCalls += 1;
         return Promise.resolve();
       }),
@@ -145,7 +145,7 @@ describe("the pre-commit hook's single firing owner", () => {
   it("leaves a claimed hook to its claimant and refuses a second firing", async () => {
     let hookCalls = 0;
     const attempt = beginPreCommitHookAttempt(
-      withTransactionPreCommitHook(undefined, () => {
+      withTransactionPreCommitHook(createModeStore({}), undefined, () => {
         hookCalls += 1;
         return Promise.resolve();
       }),

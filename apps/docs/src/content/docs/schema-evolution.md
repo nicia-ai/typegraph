@@ -395,9 +395,8 @@ version compare-and-swap is invisible to it.
 ## Unique constraints need an empty kind
 
 A unique constraint is enforced by claim rows written alongside each node
-write. A schema commit does not validate existing rows against a constraint
-and does not rebuild claims, so a commit that would leave a constraint
-unenforced over rows that already exist is refused. Two kinds of change are
+write. Schema activation preserves existing claim rows. Changes that could leave a
+row unenforced or a reservation without its declaring constraint are
 gated, on every path that publishes a version — `createStoreWithSchema()` /
 `ensureSchema()`, `migrateSchema()`, `Store.evolve()`,
 `Store.withEvolvedTransaction()`, `Store.removeKinds()` and
@@ -412,6 +411,10 @@ gated, on every path that publishes a version — `createStoreWithSchema()` /
   previous drop left in the table (`migrateSchema()` with
   `discardDroppedKindRows: true`) become live again under a re-added kind of
   the same name, with no claim.
+- **Removing a unique constraint** requires its declaring kind to be empty. A
+  live owner could otherwise keep a key reserved after the declaration disappears,
+  including a key another kind in the hierarchy should be able to acquire.
+  The same rule applies when removing the declaring kind itself.
 - **Dropping a member from the subclass component of a
   `kindWithSubClasses` constraint** a populated kind declares. Such a
   constraint keeps each claim under one kind of the subclass hierarchy (the
@@ -427,8 +430,9 @@ gated, on every path that publishes a version — `createStoreWithSchema()` /
 
 The check is one existence probe (a count that stops at the first row) per
 affected kind, inside the schema-commit transaction. It looks at every row that
-is not deleted, including rows whose validity period has ended. A kind with no
-rows is unaffected, and removing a unique constraint is never gated.
+is not deleted, including rows whose validity period has ended. A row outside a conditional
+constraint’s predicate still counts. Delete rows under the current declaration
+to release their reservations. Soft-deleted rows permit the schema change.
 
 A refused commit throws `MigrationError`:
 
@@ -448,9 +452,9 @@ try {
 ```
 
 Each entry names the `kind` that must be empty, the `constraintName`, the
-`cause` (`"constraint-added"`, `"constraint-reshaped"` or
-`"claim-axis-moved"`) and the `axis` the proposed schema writes the
-constraint's claims at; a shrunken component also carries `lostKinds`, the
+`cause` (`"constraint-added"`, `"constraint-reshaped"`, `"constraint-removed"` or
+`"claim-axis-moved"`) and the claim `axis` (the previous schema’s axis for a removal); a shrunken
+component also carries `lostKinds`, the
 members of the kind's subclass component that sort before it and that it no
 longer has.
 
@@ -996,7 +1000,7 @@ console.log("Current version:", active?.version);
 | Change property type           | Breaking       | No             |
 | Change onDelete behavior       | Warning        | Yes            |
 | Add or reshape a unique constraint | Warning (refused while the kind holds rows, a re-added kind included) | Yes, if the kind is empty |
-| Remove a unique constraint     | Warning        | Yes            |
+| Remove a unique constraint | Warning (refused while the declaring kind holds rows) | Yes, if the kind is empty |
 | Change edge cardinality (source-side, `cardinality`) | Warning (data-checked if tightened) | Yes, if the check passes |
 | Change edge target cardinality (`targetCardinality`) | Warning (data-checked if tightened) | Yes, if the check passes |
 | Widen edge endpoint kinds      | Warning        | Yes            |
@@ -1024,7 +1028,7 @@ version does not (a `disjointWith`, `acyclic: true`, or a tighter
 `cardinality`, for example), existing rows are validated under the same schema
 fence as the switch, and a violation refuses the rollback with the same
 `MigrationError` a forward migration would raise. A target version that
-declares a unique constraint the active one lacks or shapes differently, or
+adds, removes or reshapes a unique constraint, or
 whose hierarchy drops an earlier-sorting member of a `kindWithSubClasses` component, is refused while the
 affected kind holds rows
 ([Unique constraints need an empty kind](#unique-constraints-need-an-empty-kind)).

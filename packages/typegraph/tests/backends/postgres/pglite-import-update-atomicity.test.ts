@@ -79,11 +79,17 @@ function spoofProbedValidFrom(backend: GraphBackend, spoofed: string): void {
     runTransaction(async (target) => {
       const readNode = target.getNode;
       const readNodes = target.getNodes;
+      const lockNodes = target.lockNodes;
       return run({
         ...target,
         getNode: async (graphId, kind, id) => {
           const row = await readNode(graphId, kind, id);
           return row === undefined ? row : spoofRow(row, spoofed);
+        },
+        // An `onConflict: "update"` import reads its rows locked on PostgreSQL.
+        lockNodes: async (graphId, kind, ids, lock) => {
+          const rows = await lockNodes(graphId, kind, ids, lock);
+          return rows.map((row) => spoofRow(row, spoofed));
         },
         ...(readNodes === undefined ?
           {}

@@ -1,0 +1,283 @@
+/**
+ * THE RATCHET for transactions and savepoints the backend layer opens.
+ *
+ * On an engine built over a caller's transaction every transaction it opens
+ * is a savepoint of the caller's transaction, a unit of it, and must be
+ * opened through the one unit owner (`runRootSavepointUnit`,
+ * `src/store/root-savepoint-units.ts`): otherwise a call that opened one
+ * beside another call's unit nests inside it, reports success, and loses its
+ * effect when the other call rolls back.
+ *
+ * The invariant: every `X.transaction(...)` / `X.transactionSync(...)` call
+ * and every savepoint-control SQL literal under `src/backend` is listed in
+ * {@link SAVEPOINT_SITES} with how many there are and why each is routed
+ * through the owner or exempt from it. The match is multiset EQUALITY, both
+ * directions: a new opener fails until it is listed (and routed, or exempted
+ * with its reason), and a removed one must be delisted.
+ *
+ * The scan parses each file's syntax tree, so a comment or an error message
+ * naming `store.transaction()` is not a site.
+ */
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
+
+import ts from "typescript";
+import { describe, expect, it } from "vitest";
+
+const BACKEND_ROOT = path.resolve(import.meta.dirname, "../src/backend");
+
+/** The one unit owner every routed opener must reach. */
+const UNIT_OWNER = "runRootSavepointUnit";
+
+type Site = Readonly<{
+  count: number;
+  reason: string;
+  /**
+   * The call every occurrence must sit inside: {@link UNIT_OWNER} itself, or
+   * a wrapper declared in the same file whose body calls it. Unset for a site
+   * that is exempt rather than routed.
+   */
+  routedBy?: string;
+  /**
+   * A transaction-handle classifier: an occurrence in the branch an
+   * `if (!classifier(...))` guards runs on a database (a BEGIN of its own,
+   * never a savepoint), and needs no routing.
+   */
+  databaseGuard?: string;
+}>;
+
+const OWNER =
+  "the unit owner's own opener: a BEGIN on a database, and on a transaction handle inside runRootSavepointUnit";
+const MEMBER =
+  "a backend member: on an engine built over a caller's transaction the member is admitted as a call (root-call-admission.ts) and opens its savepoint through the unit owner";
+const SESSION_SAVEPOINT =
+  "runSessionSavepoint: a savepoint a transaction session opens on its own handle, under the session's savepoint bookkeeping (operation-scope.ts); the schema-adoption probe runs it inside runRootSavepointUnit";
+
+/** Every site, by `file#receiver.member` or `file#SQL <statement>`. */
+const SAVEPOINT_SITES: Readonly<Record<string, Site>> = {
+  "drizzle/postgres.ts#db.transaction": {
+    count: 2,
+    reason: `openPostgresEngineTransaction, ${OWNER}`,
+    routedBy: UNIT_OWNER,
+    databaseGuard: "isPostgresTransactionHandle",
+  },
+  "drizzle/sqlite.ts#db.transaction": {
+    count: 2,
+    reason:
+      "the Drizzle-framed transaction openers, each inside runSqliteEngineTransaction(db, ...), which opens it through runRootSavepointUnit on a transaction object",
+    routedBy: "runSqliteEngineTransaction",
+  },
+  "drizzle/sqlite.ts#storage.transaction": {
+    count: 1,
+    reason:
+      "Durable Object storage's own transaction: never built over a caller's transaction handle",
+  },
+  "drizzle/sqlite.ts#ctx.self().transaction": { count: 1, reason: MEMBER },
+  "drizzle/execution/postgres-execution.ts#db.transaction": {
+    count: 1,
+    reason:
+      "the interactive atomic batch, opened only on a recognized database (isRecognizedInteractivePostgresDatabase): a BEGIN of its own, never a savepoint",
+  },
+  "drizzle/execution/postgres-execution.ts#neonHttpClient.transaction": {
+    count: 1,
+    reason: "neon-http's one-request batch: no session and no savepoint",
+  },
+  "drizzle/execution/postgres-transaction-session.ts#current().db.transaction":
+    {
+      count: 1,
+      reason:
+        "the postgres-js driver savepoint scope of a transaction session, entered only from runSessionSavepoint on that session's own handle",
+    },
+  "session-savepoint.ts#SQL SAVEPOINT": { count: 1, reason: SESSION_SAVEPOINT },
+  "session-savepoint.ts#SQL RELEASE SAVEPOINT": {
+    count: 2,
+    reason: SESSION_SAVEPOINT,
+  },
+  "session-savepoint.ts#SQL ROLLBACK TO SAVEPOINT": {
+    count: 1,
+    reason: SESSION_SAVEPOINT,
+  },
+  "conformance/exact-root-provenance.ts#backend.transaction": {
+    count: 1,
+    reason: MEMBER,
+  },
+  "drizzle/postgres-working-copy-operations.ts#allocation.transaction": {
+    count: 1,
+    reason: MEMBER,
+  },
+  "drizzle/postgres-working-copy-operations.ts#store.transaction": {
+    count: 1,
+    reason: "a Store's transaction: opens through its backend's member",
+  },
+  "drizzle/postgres-working-copy.ts#backend.transaction": {
+    count: 1,
+    reason: MEMBER,
+  },
+  "drizzle/postgres-working-copy.ts#control.transaction": {
+    count: 1,
+    reason: MEMBER,
+  },
+  "migrate-recorded-time.ts#options.backend.transaction": {
+    count: 2,
+    reason: MEMBER,
+  },
+  "types.ts#backend.transaction": { count: 1, reason: MEMBER },
+};
+
+function sourceFiles(directory: string): readonly string[] {
+  return readdirSync(directory).flatMap((name) => {
+    const entry = path.join(directory, name);
+    if (statSync(entry).isDirectory()) return sourceFiles(entry);
+    return entry.endsWith(".ts") ? [entry] : [];
+  });
+}
+
+const SAVEPOINT_CONTROL =
+  /^\s*(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT)\s/iu;
+
+function isTextLiteral(node: ts.Node): node is ts.LiteralLikeNode {
+  return (
+    ts.isStringLiteral(node) ||
+    ts.isNoSubstitutionTemplateLiteral(node) ||
+    ts.isTemplateHead(node)
+  );
+}
+
+/** Whether `node` is a call of the function named `name`. */
+function isCallOf(node: ts.Node, name: string): boolean {
+  return (
+    ts.isCallExpression(node) &&
+    ts.isIdentifier(node.expression) &&
+    node.expression.text === name
+  );
+}
+
+/** Whether `node` sits inside a call to `owner` (an argument of it). */
+function isInsideCall(node: ts.Node, owner: string): boolean {
+  let current: ts.Node = node;
+  while (!ts.isSourceFile(current)) {
+    current = current.parent;
+    if (isCallOf(current, owner)) return true;
+  }
+  return false;
+}
+
+/** Whether `node` sits in the branch an `if (!guard(...))` guards. */
+function isInsideNegatedGuard(node: ts.Node, guard: string): boolean {
+  let current: ts.Node = node;
+  while (!ts.isSourceFile(current)) {
+    const child = current;
+    current = current.parent;
+    if (
+      ts.isIfStatement(current) &&
+      current.thenStatement === child &&
+      ts.isPrefixUnaryExpression(current.expression) &&
+      current.expression.operator === ts.SyntaxKind.ExclamationToken &&
+      isCallOf(current.expression.operand, guard)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Whether `source` declares a function `name` whose body calls {@link UNIT_OWNER}. */
+function declaresRoutingWrapper(source: ts.SourceFile, name: string): boolean {
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === name) {
+      const inBody = (inner: ts.Node): void => {
+        if (isCallOf(inner, UNIT_OWNER)) found = true;
+        ts.forEachChild(inner, inBody);
+      };
+      if (node.body !== undefined) inBody(node.body);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
+/**
+ * Every site under `src/backend`, counted by its {@link SAVEPOINT_SITES} key,
+ * and each occurrence of a routed site that is not inside its owner.
+ */
+function scanSites(): Readonly<{
+  counts: Readonly<Record<string, number>>;
+  unrouted: readonly string[];
+}> {
+  const counts: Record<string, number> = {};
+  const unrouted: string[] = [];
+  for (const file of sourceFiles(BACKEND_ROOT)) {
+    const relative = path
+      .relative(BACKEND_ROOT, file)
+      .split(path.sep)
+      .join("/");
+    const source = ts.createSourceFile(
+      file,
+      readFileSync(file, "utf8"),
+      ts.ScriptTarget.Latest,
+      true,
+    );
+    const visit = (node: ts.Node): void => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        (node.expression.name.text === "transaction" ||
+          node.expression.name.text === "transactionSync")
+      ) {
+        const key = `${relative}#${node.expression.expression.getText(source)}.${node.expression.name.text}`;
+        counts[key] = (counts[key] ?? 0) + 1;
+        const site = SAVEPOINT_SITES[key];
+        const owner = site?.routedBy;
+        if (
+          owner !== undefined &&
+          !isInsideCall(node, owner) &&
+          (site?.databaseGuard === undefined ||
+            !isInsideNegatedGuard(node, site.databaseGuard))
+        ) {
+          const { line } = source.getLineAndCharacterOfPosition(
+            node.getStart(),
+          );
+          unrouted.push(`${relative}:${String(line + 1)} outside ${owner}`);
+        }
+        if (
+          owner !== undefined &&
+          owner !== UNIT_OWNER &&
+          !declaresRoutingWrapper(source, owner)
+        ) {
+          unrouted.push(`${relative}: ${owner} does not call ${UNIT_OWNER}`);
+        }
+      }
+      if (isTextLiteral(node)) {
+        const control = SAVEPOINT_CONTROL.exec(node.text);
+        if (control !== null) {
+          const key = `${relative}#SQL ${requireMatch(control[1]).toUpperCase()}`;
+          counts[key] = (counts[key] ?? 0) + 1;
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+  return { counts, unrouted };
+}
+
+function requireMatch(group: string | undefined): string {
+  if (group === undefined) throw new Error("the pattern has one group");
+  return group;
+}
+
+describe("transactions and savepoints the backend layer opens", () => {
+  it("lists every opener under src/backend with its reason, and only those", () => {
+    expect(scanSites().counts).toEqual(
+      Object.fromEntries(
+        Object.entries(SAVEPOINT_SITES).map(([key, site]) => [key, site.count]),
+      ),
+    );
+  });
+
+  it("opens every routed site inside its owner", () => {
+    expect(scanSites().unrouted).toEqual([]);
+  });
+});

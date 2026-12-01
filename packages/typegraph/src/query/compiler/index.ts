@@ -38,6 +38,11 @@ export {
   type SqlTableNames,
 } from "./schema";
 export {
+  pagedStatement,
+  type StatementPaging,
+  UNPAGED_STATEMENT,
+} from "./search-paging";
+export {
   compileTemporalFilter,
   extractTemporalOptions,
   type TemporalFilterOptions,
@@ -107,11 +112,13 @@ import {
   buildStandardHybridCandidateCte,
   buildStandardOrderBy,
   buildStandardProjection,
+  buildStandardRelevanceCursorKeyColumns,
   buildStandardRelevanceOrderBy,
   buildStandardResultWhere,
   buildStandardSelectionOrderColumn,
   buildStandardStartCte,
   buildStandardTraversalCte,
+  compileRelevanceComparison,
   compileStandardProjectedOutputValue,
   describeProjectedField,
   LATE_MAT_TOPK_CTE_ALIAS,
@@ -147,6 +154,7 @@ import {
   SELECTION_ORDER_COLUMN,
 } from "./relevance-order";
 import { refuseReservedQueryAliases } from "./reserved-aliases";
+import { resolveFulltextStrategy } from "./resolved-search";
 import {
   DEFAULT_SQL_SCHEMA,
   type RecordedReadBinding,
@@ -155,6 +163,7 @@ import {
   type SqlSchema,
   type VectorSlotMap,
 } from "./schema";
+import { type StatementPaging, UNPAGED_STATEMENT } from "./search-paging";
 import {
   compileSetOperation as compileSetOp,
   type SetOperandResultNames,
@@ -175,7 +184,7 @@ import {
   shouldMaterializeTraversalCte,
 } from "./standard-pass-pipeline";
 import {
-  findSelectivePropsFieldForFieldRef,
+  findSelectiveFieldHoldingOrderValue,
   isAggregateExpr,
   isIdFieldRef,
   mapSelectiveSystemFieldToColumn,
@@ -331,12 +340,14 @@ export function compileNameCheckedQuery(
   options: CompileQueryOptions | SqlDialect,
   usage: SqlNameUsage,
   shape: StatementShape = "rows",
+  paging: StatementPaging = UNPAGED_STATEMENT,
 ): CompiledSelectSql {
   const { compiled, names } = compileQueryWithSqlNames(
     ast,
     graphId,
     options,
     shape,
+    paging,
   );
   if (names !== undefined) refuseConflictingSqlNames(names, usage);
   return compiled;
@@ -352,12 +363,13 @@ export function compileQueryWithSqlNames(
   graphId: string,
   options: CompileQueryOptions | SqlDialect,
   shape: StatementShape = "rows",
+  paging: StatementPaging = UNPAGED_STATEMENT,
 ): Readonly<{ compiled: CompiledSelectSql; names?: SqlStatementNames }> {
   // Every compile from outside the compiler enters here, with the aliases the
   // caller wrote; the compiler's own compiles of parts of a statement (which
   // may carry aliases it renamed into the reserved namespace) do not.
   refuseReservedQueryAliases(ast);
-  return compileQueryPart(ast, graphId, options, shape);
+  return compileQueryPart(ast, graphId, options, shape, paging);
 }
 
 /**
@@ -369,7 +381,8 @@ function compileQueryPart(
   ast: QueryAst,
   graphId: string,
   options: CompileQueryOptions | SqlDialect,
-  shape: StatementShape = "rows",
+  shape: StatementShape,
+  paging: StatementPaging,
 ): Readonly<{ compiled: CompiledSelectSql; names?: SqlStatementNames }> {
   // The check covers the subqueries nested in the statement while their
   // aliases are still the caller's, before `compileExpressionSubquery`
@@ -381,6 +394,7 @@ function compileQueryPart(
     options,
     { aliasScopes: new Map(), depth: 0 },
     shape,
+    paging,
   );
 }
 
@@ -395,7 +409,8 @@ function compileQueryInExpressionContext(
     /** The caller's name of each alias renamed for this subquery. */
     callerAliases?: ReadonlyMap<string, string>;
   }>,
-  shape: StatementShape = "rows",
+  shape: StatementShape,
+  paging: StatementPaging,
 ): Readonly<{ compiled: CompiledSelectSql; names?: SqlStatementNames }> {
   // Support legacy signature: compileQuery(ast, graphId, dialect)
   const options_: CompileQueryOptions =
@@ -453,6 +468,7 @@ function compileQueryInExpressionContext(
   const annIndexTypes = new Set<string>();
   const ctx: PredicateCompilerContext = {
     dialect: adapter,
+    paging,
     schema,
     annIndexTypes,
     readInstant: options_.readInstant ?? "literal",
@@ -465,11 +481,15 @@ function compileQueryInExpressionContext(
     ...(options_.identityRegisteredKinds === undefined ?
       {}
     : { identityRegisteredKinds: options_.identityRegisteredKinds }),
+    // A nested statement is read with the query it belongs to: page by page
+    // when that query is paged.
     compileQuery: (subAst, subGraphId) =>
       compileQueryPart(
         inheritRecordedAsOf(subAst, ast.recordedAsOf),
         subGraphId,
         propagateOptions(options_),
+        "rows",
+        paging,
       ).compiled,
     compileExpressionSubquery(subAst) {
       if (subAst.graphId === undefined)
@@ -494,6 +514,8 @@ function compileQueryInExpressionContext(
           recursiveResultAliases,
           callerAliases: namespaced.callerAliases,
         },
+        "rows",
+        paging,
       ).compiled;
     },
     compileExpressionOuterReference(
@@ -557,6 +579,20 @@ function compileQueryInExpressionContext(
     return asCompiledSelectSql(compiled);
   }
 
+  if (shape === "cursor-keyed" && paging.kind !== "paged")
+    throw new CompilerInvariantError(
+      "A statement in the cursor-keyed shape was compiled for a query that is not paged",
+      { phase: "relevance-cursor-key" },
+    );
+  if (
+    (ast.reverseSelectionOrder === true || shape === "cursor-keyed") &&
+    selectionOrderColumn(ast) === undefined
+  )
+    throw new CompilerInvariantError(
+      "A reversed selection order or a relevance cursor key was requested for a statement without a relevance order",
+      { phase: "relevance-cursor-key" },
+    );
+
   // Check for variable-length traversals
   if (standardAst === undefined) {
     const recursive =
@@ -597,9 +633,12 @@ function standardStatementAst(ast: QueryAst): QueryAst | undefined {
  * The shape of a compiled statement: its rows alone (`rows`), or, for a
  * statement another statement wraps and reads in the order it selects its
  * rows, those rows plus the selection-order column when it has one
- * ({@link selectionOrderColumn}).
+ * ({@link selectionOrderColumn}). `cursor-keyed` is `selection-ordered` plus,
+ * for a relevance-ordered statement, the value of each relevance sort key as
+ * a keyset cursor carries it (`relevanceCursorKeyColumn`): the shape cursor
+ * pagination reads a page of a full-text, vector or hybrid query in.
  */
-export type StatementShape = "rows" | "selection-ordered";
+export type StatementShape = "rows" | "selection-ordered" | "cursor-keyed";
 
 /**
  * The column a statement compiled for `ast` in the `selection-ordered` shape
@@ -744,13 +783,11 @@ function resolveDialectAdapter(
       fulltext: undefined,
     };
   }
-  if (
-    fulltextStrategy === undefined ||
-    fulltextStrategy === baseAdapter.fulltext
-  ) {
-    return baseAdapter;
-  }
-  return { ...baseAdapter, fulltext: fulltextStrategy };
+  // The strategy a search cursor's fingerprint also records.
+  const resolved = resolveFulltextStrategy(dialect, fulltextStrategy);
+  return resolved === baseAdapter.fulltext ?
+      baseAdapter
+    : { ...baseAdapter, fulltext: resolved };
 }
 
 /**
@@ -1492,7 +1529,7 @@ function resolveLateMaterializationPlan(
   const orderReferenced = new Set<SelectiveField>();
   for (const orderSpec of orderBy) {
     if (orderSpec.field.__type !== "field_ref") return undefined;
-    const matched = findSelectivePropsFieldForFieldRef(
+    const matched = findSelectiveFieldHoldingOrderValue(
       selectiveFields,
       orderSpec.field,
     );
@@ -1668,7 +1705,6 @@ function selectStandardOrderBy(
       ast,
       dialect,
       fusion,
-      keys: relevanceKeys,
     });
   }
   return buildStandardOrderBy({
@@ -1849,14 +1885,13 @@ function compileStandardQueryWithCteStrategy(
     ...(vectorPredicate === undefined ? {} : { vectorPredicate }),
     ...(fulltextPredicate === undefined ? {} : { fulltextPredicate }),
   });
+  const relevanceSortValueInput = { aggregated, ast, dialect, fusion };
+  const selectionOrdered =
+    shape !== "rows" && selectionOrderColumn(ast) !== undefined;
   const selectionOrder =
-    shape === "selection-ordered" && selectionOrderColumn(ast) !== undefined ?
+    selectionOrdered ?
       buildStandardSelectionOrderColumn({
-        aggregated,
-        ast,
-        dialect,
-        fusion,
-        keys: relevanceKeys,
+        ...relevanceSortValueInput,
         names,
         compileOutputValue: (outputName) =>
           compileStandardProjectedOutputValue({
@@ -1869,7 +1904,25 @@ function compileStandardQueryWithCteStrategy(
           }),
       })
     : undefined;
-  const where = buildStandardResultWhere({ ast, ctx });
+  const relevanceCursorKeys =
+    selectionOrdered && shape === "cursor-keyed" ?
+      buildStandardRelevanceCursorKeyColumns({
+        ...relevanceSortValueInput,
+        collapsedTraversalCteAlias,
+        names,
+      })
+    : [];
+  const where = buildStandardResultWhere({
+    ast,
+    ctx:
+      relevanceKeys.length === 0 ?
+        ctx
+      : {
+          ...ctx,
+          compileRelevanceComparison: (predicate) =>
+            compileRelevanceComparison(predicate, relevanceSortValueInput),
+        },
+  });
   const groupBy = buildStandardGroupBy({ ast, dialect });
   const having = buildStandardHaving({ ast, ctx });
 
@@ -1897,9 +1950,13 @@ function compileStandardQueryWithCteStrategy(
     ...(orderBy === undefined ? {} : { orderBy }),
     ...(limitOffset === undefined ? {} : { limitOffset }),
     logicalPlan,
-    projection:
-      selectionOrder === undefined ? projection : (
-        sql`${projection}, ${selectionOrder}`
-      ),
+    projection: sql.join(
+      [
+        projection,
+        ...(selectionOrder === undefined ? [] : [selectionOrder]),
+        ...relevanceCursorKeys,
+      ],
+      sql`, `,
+    ),
   });
 }

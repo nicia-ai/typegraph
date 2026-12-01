@@ -73,31 +73,21 @@ fault not reached: the next generated id is the occupied item-a
 => ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_FENCE_UNSUPPORTED]
 
 ### node.update
-hook start update node:Item item-a
-hook error update node ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
-=> ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
+=> ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_FENCE_UNSUPPORTED]
 
 ### node.update clearValidTo on a missing row
-hook start update node:Item item-missing
-hook error update node ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
-=> ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
+=> ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_FENCE_UNSUPPORTED]
 
 ### node.update clearValidTo on a live row
-hook start update node:Item item-a
-hook error update node ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
-=> ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
+=> ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_FENCE_UNSUPPORTED]
 
 ### node.update after a schema bump
-hook start update node:Item item-a
-hook error update node ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
-=> ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
+=> ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_FENCE_UNSUPPORTED]
 
 ### node.upsertById live row
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
     ["<graph1>","Item","item-a"]
-hook start update node:Item item-a
-hook error update node ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
-=> ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
+=> ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_FENCE_UNSUPPORTED]
 
 ### node.upsertById absent row
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
@@ -109,9 +99,7 @@ hook error create node ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_F
 ### node.upsertById tombstone
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
     ["<graph1>","Item","item-dead"]
-hook start update node:Item item-dead
-hook error update node ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
-=> ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
+=> ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_FENCE_UNSUPPORTED]
 
 ### node.upsertById coalesced
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
@@ -123,9 +111,7 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
 ### node.upsertByIdFromRecord live row
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
     ["<graph1>","Item","item-a"]
-hook start update node:Item item-a
-hook error update node ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
-=> ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
+=> ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_FENCE_UNSUPPORTED]
 
 ### node.bulkUpsertById with a repeated id
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" IN (?, ?, ?)
@@ -138,8 +124,6 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
 => ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_FENCE_UNSUPPORTED]
 
 ### node.bulkReplaceById
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" IN (?, ?)
-    ["<graph1>","Item","item-a","item-new"]
 => ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_FENCE_UNSUPPORTED]
 
 ### node.compareAndSet match
@@ -229,14 +213,14 @@ sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph
     ["<graph1>","Item","item_name","item-a"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
     ["<graph1>","Item","item-a"]
-=> ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
+=> ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_FENCE_UNSUPPORTED]
 
 ### node.getOrCreateByConstraint ifExists update found coalescing
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" = ? AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" = ?
     ["<graph1>","Item","item_name","item-a"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
     ["<graph1>","Item","item-a"]
-=> ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
+=> ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_FENCE_UNSUPPORTED]
 
 ### node.bulkGetOrCreateByConstraint ifExists update live, retired and fresh
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" = ? AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?, ?, ?)

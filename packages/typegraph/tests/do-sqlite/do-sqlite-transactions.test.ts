@@ -47,12 +47,21 @@ import {
   defineNode,
   searchable,
 } from "../../src";
-import { ContributionUnavailableError } from "../../src/errors-entry";
+import type { TransactionBackend } from "../../src/backend/types";
+import {
+  ContributionUnavailableError,
+  TransactionDoomedError,
+} from "../../src/errors-entry";
 import { defineGraphExtension } from "../../src/graph-extension";
 import { createSqliteBackend } from "../../src/backend/drizzle/sqlite";
 import { tables as defaultTables } from "../../src/backend/sqlite";
 import { DURABLE_OBJECT_MAX_BIND_PARAMETERS } from "../../src/backend/types";
+import {
+  doomNativeTransaction,
+  resolveNativeTransactionState,
+} from "../../src/store/native-transaction-state";
 import { RECORDED_EDGE_COLUMNS } from "../../src/store/recorded-capture";
+import { requireDefined } from "../../src/utils/presence";
 import {
   errorChain,
   isSqliteNotAuthorizedError,
@@ -211,6 +220,74 @@ function expectMissingFulltextError(error: unknown): void {
 }
 
 describe("#140 do-sqlite transactions (Durable Objects, real workerd)", () => {
+  // Every opener of the storage transaction consults the doom decision
+  // before it lets the storage runner commit: once a session of the
+  // transaction is doomed (as a TypeGraph savepoint unit whose rollback
+  // failed dooms it), a callback that returns normally still rolls back, and
+  // the call rejects with the doom.
+  it("rolls back transaction(), transactionWithNative() and schemaWriteTransaction() once a session of the transaction doomed it", async () => {
+    await inObject("doomed-commit", async ({ backend, store }) => {
+      const cause = new Error("a savepoint unit's rollback failed");
+      async function doomAfterWrite(
+        transaction: TransactionBackend,
+        id: string,
+      ): Promise<string> {
+        await transaction.insertNode({
+          graphId: DocGraph.id,
+          kind: "Doc",
+          id,
+          props: { title: id },
+        });
+        doomNativeTransaction(
+          resolveNativeTransactionState(transaction),
+          cause,
+        );
+        return "returned normally";
+      }
+      function outcomeOf(call: Promise<unknown>): Promise<string> {
+        return call.then(
+          () => "committed",
+          (error: unknown) =>
+            error instanceof TransactionDoomedError && error.cause === cause ?
+              "TransactionDoomedError"
+            : `rejected: ${String(error)}`,
+        );
+      }
+      const outcomes = {
+        transaction: await outcomeOf(
+          backend.transaction((transaction) =>
+            doomAfterWrite(transaction, "through-transaction"),
+          ),
+        ),
+        transactionWithNative: await outcomeOf(
+          backend.transactionWithNative(async (_transaction, native) => {
+            await store
+              .withTransaction(native)
+              .nodes.Doc.create(
+                { title: "adopted" },
+                { id: "through-adoption" },
+              );
+            return doomAfterWrite(_transaction, "through-native");
+          }),
+        ),
+        schemaWriteTransaction: await outcomeOf(
+          requireDefined(backend.schemaWriteTransaction)(
+            DocGraph.id,
+            (transaction) => doomAfterWrite(transaction, "through-schema"),
+          ),
+        ),
+      };
+      expect({ outcomes, docs: await store.nodes.Doc.count() }).toEqual({
+        outcomes: {
+          transaction: "TransactionDoomedError",
+          transactionWithNative: "TransactionDoomedError",
+          schemaWriteTransaction: "TransactionDoomedError",
+        },
+        docs: 0,
+      });
+    });
+  });
+
   it("types a missing fulltext table on searchable writes and rolls back the node", async () => {
     await inObject("missing-fulltext-write", async ({ db, store }) => {
       await db.run(sql.raw(`DROP TABLE ${FULLTEXT_TABLE}`));
@@ -517,6 +594,132 @@ describe("#140 do-sqlite transactions (Durable Objects, real workerd)", () => {
       expect(await store.nodes.Doc.count()).toBe(1);
       expect((await db.select().from(docVersions)).length).toBe(1);
     });
+  });
+
+  it("refuses a set update inside a storage transaction, which cannot hold its savepoint, and runs it whole outside one", async () => {
+    await inObject("set-update-unit", async ({ store }) => {
+      const doc = await store.nodes.Doc.create({ title: "before" });
+      const refusals = await store.transaction(async (tx) => {
+        const outcomes: unknown[] = [];
+        for (const call of [
+          () =>
+            tx.nodes.Doc.updateWhere({
+              patch: { title: "inside" },
+              where: (candidate) => candidate.id.eq(doc.id),
+            }),
+          () =>
+            tx.nodes.Doc.compareAndSet(doc.id, {
+              expected: { title: "before" },
+              patch: { title: "inside" },
+            }),
+        ]) {
+          outcomes.push(
+            await call().then(
+              () => "resolved",
+              (error: unknown) =>
+                error instanceof Error ?
+                  [
+                    error.name,
+                    (error as { details?: Record<string, unknown> }).details?.[
+                      "code"
+                    ],
+                    (error as { details?: Record<string, unknown> }).details?.[
+                      "state"
+                    ],
+                  ]
+                : String(error),
+            ),
+          );
+        }
+        return outcomes;
+      });
+      const afterRefusal = (await store.nodes.Doc.getById(doc.id))?.title;
+      const applied = await store.nodes.Doc.updateWhere({
+        patch: { title: "outside" },
+        where: (candidate) => candidate.id.eq(doc.id),
+      });
+      const stored = await store.nodes.Doc.getById(doc.id);
+
+      expect({
+        refusals,
+        afterRefusal,
+        applied,
+        stored: [stored?.title, stored?.meta.version],
+      }).toEqual({
+        refusals: [0, 1].map(() => [
+          "ConfigurationError",
+          "SET_UPDATE_UNIT_UNAVAILABLE",
+          "transaction-without-savepoints",
+        ]),
+        afterRefusal: "before",
+        applied: { affectedCount: 1 },
+        stored: ["outside", 2],
+      });
+    });
+  });
+
+  it("refuses a set update on a caller-owned storage transaction adopted through withTransaction(), and runs it whole outside one", async () => {
+    await inObject(
+      "set-update-unit-adopted",
+      async ({ db, store }, storage) => {
+        const doc = await store.nodes.Doc.create({ title: "before" });
+        const refusals = await storage.transaction(async () => {
+          const txStore = store.withTransaction(db);
+          const outcomes: unknown[] = [];
+          for (const call of [
+            () =>
+              txStore.nodes.Doc.updateWhere({
+                patch: { title: "inside" },
+                where: (candidate) => candidate.id.eq(doc.id),
+              }),
+            () =>
+              txStore.nodes.Doc.compareAndSet(doc.id, {
+                expected: { title: "before" },
+                patch: { title: "inside" },
+              }),
+          ]) {
+            outcomes.push(
+              await call().then(
+                () => "resolved",
+                (error: unknown) =>
+                  error instanceof Error ?
+                    [
+                      error.name,
+                      (error as { details?: Record<string, unknown> })
+                        .details?.["code"],
+                      (error as { details?: Record<string, unknown> })
+                        .details?.["state"],
+                    ]
+                  : String(error),
+              ),
+            );
+          }
+          return outcomes;
+        });
+        const afterRefusal = await store.nodes.Doc.getById(doc.id);
+        const applied = await store.nodes.Doc.updateWhere({
+          patch: { title: "outside" },
+          where: (candidate) => candidate.id.eq(doc.id),
+        });
+        const stored = await store.nodes.Doc.getById(doc.id);
+
+        expect({
+          refusals,
+          afterRefusal: [afterRefusal?.title, afterRefusal?.meta.version],
+          applied,
+          stored: [stored?.title, stored?.meta.version],
+        }).toEqual({
+          refusals: [0, 1].map(() => [
+            "ConfigurationError",
+            "SET_UPDATE_UNIT_UNAVAILABLE",
+            "transaction-without-savepoints",
+          ]),
+          afterRefusal: ["before", 1],
+          applied: { affectedCount: 1 },
+          stored: ["outside", 2],
+        });
+      },
+    );
   });
 
   it("B) caller-owned ctx.storage.transaction()+withTransaction(): throw rolls back BOTH; prior committed work survives", async () => {

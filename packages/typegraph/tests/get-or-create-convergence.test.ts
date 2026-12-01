@@ -38,7 +38,10 @@ import {
   type FindEdgesByKindParams,
   type GraphBackend,
 } from "../src/backend/types";
-import { DatabaseOperationError } from "../src/errors-entry";
+import {
+  DatabaseOperationError,
+  TransactionDoomedError,
+} from "../src/errors-entry";
 import { createStore } from "../src/store";
 import { type OperationHookContext } from "../src/store/types";
 import { requireDefined } from "../src/utils/presence";
@@ -511,7 +514,8 @@ describe("getOrCreateByEndpoints convergence", () => {
     // reservation lost after a matched item's update landed (a racing peer
     // the fence does not exclude) must therefore surface, not be retried:
     // the retry would write the update a second time inside the caller's
-    // transaction, which keeps the first.
+    // transaction. A caught failure dooms the transaction so the first
+    // update rolls back too.
     //
     // MUTATION CHECK: drop the `progress.wrote` condition from the retry in
     // `executeNodeBulkGetOrCreateByConstraint`
@@ -533,6 +537,8 @@ describe("getOrCreateByEndpoints convergence", () => {
             (target) =>
               fn(
                 deriveBackend(target, {
+                  // Restated: the counted updateNode forwards its params.
+                  capabilities: target.capabilities,
                   updateNode: async (params) => {
                     if (params.id === member.id) matchedUpdates += 1;
                     return target.updateNode(params);
@@ -561,26 +567,31 @@ describe("getOrCreateByEndpoints convergence", () => {
     );
 
     let caught: unknown;
-    await store.transaction(async (tx) => {
-      try {
-        await tx.nodes.Member.bulkGetOrCreateByConstraint(
-          "member_email",
-          [
-            { props: { email: "a@example.com", note: "after" } },
-            { props: { email: "new@example.com" } },
-          ],
-          { ifExists: "update" },
-        );
-      } catch (error) {
-        caught = error;
-      }
-    });
+    const commit = await store
+      .transaction(async (tx) => {
+        try {
+          await tx.nodes.Member.bulkGetOrCreateByConstraint(
+            "member_email",
+            [
+              { props: { email: "a@example.com", note: "after" } },
+              { props: { email: "new@example.com" } },
+            ],
+            { ifExists: "update" },
+          );
+        } catch (error) {
+          caught = error;
+        }
+      })
+      .catch((error: unknown) => error);
 
     expect(reported).toBe(true);
     expect(caught).toBeInstanceOf(UniquenessError);
+    expect(commit).toBeInstanceOf(TransactionDoomedError);
+    expect(commit).toMatchObject({ cause: caught });
     expect(matchedUpdates).toBe(1);
     const after = requireDefined(await setup.nodes.Member.getById(member.id));
-    expect(after.meta.version).toBe(member.meta.version + 1);
+    expect(after.meta.version).toBe(member.meta.version);
+    expect(after.note).toBe("before");
   });
 
   it("re-runs the node bulk constraint path in a transaction of its own after a matched update wrote", async () => {

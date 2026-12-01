@@ -81,19 +81,23 @@ export function registerPgliteIntegrationLane(
       // for a test that needs this shared engine to declare a non-default
       // write fence.
       createSerializedBackend: (overrides) => {
+        const serializedArguments = [
+          overrides?.capabilities,
+          overrides?.schemaProvisioning,
+          overrides?.tableNames === undefined ?
+            undefined
+          : createPostgresTables(overrides.tableNames),
+        ] as const;
         const makeSerializedBackend = () =>
-          engine.makeBackend(
-            overrides?.capabilities,
-            overrides?.schemaProvisioning,
-            overrides?.tableNames === undefined ?
-              undefined
-            : createPostgresTables(overrides.tableNames),
-          );
+          engine.makeBackend(...serializedArguments);
         return Promise.resolve({
           backend: makeSerializedBackend(),
           // The factory again over the same PGlite instance: a second
           // wrapper, not a derivation of `backend`.
           createWrapper: () => Promise.resolve(makeSerializedBackend()),
+          // The same, through the factory module the registry resolves now.
+          createWrapperOfLoadedCopy: () =>
+            engine.makeBackendOfLoadedCopy(...serializedArguments),
           close: () => Promise.resolve(),
         });
       },
