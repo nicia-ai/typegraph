@@ -3458,7 +3458,7 @@ type GraphEdgeCollections<G extends GraphDef> = {
 };
 
 // @public
-type GraphEdgeForKinds<G extends GraphDef, K extends EdgeKinds<G>> = {
+type GraphEdgeForKinds<G extends GraphDef, K extends EdgeKinds<G> = EdgeKinds<G>> = {
     [P in K]: EdgeInGraph<G, G["edges"][P]["type"], G["edges"][P]["from"][number], G["edges"][P]["to"] extends readonly (infer N extends AnyNodeType)[] ? N : G["edges"][P]["to"] extends (Record<string, readonly (infer N extends AnyNodeType)[]>) ? N : AnyNodeType>;
 }[K];
 
@@ -3495,7 +3495,7 @@ type GraphNodeCollections<G extends GraphDef> = {
 };
 
 // @public
-type GraphNodeForKinds<G extends GraphDef, K extends NodeKinds<G>> = {
+type GraphNodeForKinds<G extends GraphDef, K extends NodeKinds<G> = NodeKinds<G>> = {
     [P in K]: Node<G["nodes"][P]["type"]>;
 }[K];
 
@@ -4498,6 +4498,9 @@ type LiveStoreOptions = BaseStoreOptions & Readonly<{
 export type LocalSqliteJournalMode = "wal" | "delete" | "truncate" | "persist" | "memory" | "off";
 
 // @public
+export type LocalSqliteOpenMode = "create" | "existing";
+
+// @public
 export type LocalSqlitePragmaOptions = Readonly<{
     journalMode?: LocalSqliteJournalMode;
     synchronous?: LocalSqliteSynchronousMode;
@@ -4510,6 +4513,7 @@ export type LocalSqlitePragmaOptions = Readonly<{
 // @public
 export type LocalSqliteStoreOptions<TStoreOptions extends StoreOptions = StoreOptions> = Readonly<{
     path?: string;
+    openMode?: LocalSqliteOpenMode;
     pragmas?: LocalSqlitePragmaOptions | false;
     capabilities?: BundledBackendCapabilityOverrides;
     fulltext?: FulltextStrategy | false;

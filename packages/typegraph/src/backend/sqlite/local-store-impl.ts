@@ -55,6 +55,7 @@ export async function createLocalSqliteStoreImpl<G extends GraphDef>(
     : createSqliteTables(options.store.schema.tables);
   const { backend } = createLocalSqliteBackend({
     ...(options.path === undefined ? {} : { path: options.path }),
+    ...(options.openMode === undefined ? {} : { openMode: options.openMode }),
     ...(options.pragmas === undefined ? {} : { pragmas: options.pragmas }),
     ...(options.capabilities === undefined ?
       {}

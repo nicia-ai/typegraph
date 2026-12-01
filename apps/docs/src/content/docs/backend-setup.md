@@ -37,6 +37,32 @@ exposing Drizzle types. It still uses Drizzle and the native `better-sqlite3`
 addon at runtime. If your package manager blocks dependency build scripts,
 allow the build for `better-sqlite3` so the addon can load.
 
+### Opening an existing SQLite file
+
+For a CLI command that accepts a database path, `openMode: "existing"` makes
+a typo fail without creating a database.
+
+```typescript
+const store = await createLocalSqliteStore(graph, {
+  path: graphPath,
+  openMode: "existing",
+});
+try {
+  const claims = await store.nodes.Claim.find();
+  console.log(claims.length);
+} finally {
+  await store.close();
+}
+```
+
+Both local factories accept this option. It requires a non-empty file path and
+refuses an omitted path or `":memory:"`. If the file is missing, they report a
+`ConfigurationError` with `details.code` set to
+`LOCAL_SQLITE_DATABASE_NOT_FOUND`. Existing mode still opens in the usual
+write-capable mode, including applying pragmas and provisioning or migrating
+the schema. The default, `openMode: "create"`, opens or creates a file and
+supports in-memory databases.
+
 ### Local SQLite with a Drizzle handle
 
 When you need the underlying Drizzle connection, use the explicit adapter.
@@ -206,6 +232,7 @@ Creates a SQLite backend with automatic database and schema setup.
 ```typescript
 function createLocalSqliteBackend(options?: {
   path?: string; // Database path, defaults to ":memory:"
+  openMode?: "create" | "existing";
   tables?: SqliteTables;
   /**
    * Override the fulltext strategy. Defaults to `fts5Strategy` (SQLite's

@@ -584,6 +584,22 @@ export type ValidityWindow = Readonly<{
   validTo?: string | undefined;
 }>;
 
+type ComparableValidityWindow = Readonly<{
+  validFrom?: string | null | undefined;
+  validTo?: string | undefined;
+}>;
+
+/**
+ * Whether either bound differs between two canonical windows. For interchange,
+ * a confirmed open lower bound (`null`) differs from an omitted bound.
+ */
+export function validityWindowsDiffer(
+  left: ComparableValidityWindow,
+  right: ComparableValidityWindow,
+): boolean {
+  return left.validFrom !== right.validFrom || left.validTo !== right.validTo;
+}
+
 /**
  * Whether some canonical instant belongs to both half-open windows — the
  * interval reading of {@link validityWindowContainsInstant}. Windows that only

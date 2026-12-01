@@ -6,6 +6,7 @@
  *
  * - Export graph data for backup or transfer
  * - Exchange data between TypeGraph instances and external systems
+ * - Compare graph snapshots
  *
  * @example
  * ```typescript
@@ -84,6 +85,12 @@ export {
 // Functions
 // ============================================================
 
+export {
+  diffGraphs,
+  type DiffGraphsOptions,
+  type GraphDiff,
+  GraphDiffSchema,
+} from "./diff";
 export { exportGraph, exportGraphStream } from "./export";
 export { importGraph, importGraphStream, type ImportTarget } from "./import";
 export type { IngestionImportTarget } from "./ingestion-import-target";

@@ -1332,9 +1332,10 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // `PropsInput`, `PartialPropsInput`, and the four `*PropsSchemaLookup`
   // interfaces are exported from `./store`. Entrypoints rendering `Store` or
   // core types without re-exporting them pick up those names transitively.
+  // The root exports `GraphEdgeForKinds` and `GraphNodeForKinds` (#1027).
   ".": {
-    count: 1112,
-    sha256: "5266dfc15d540e20c1e5fe129515a850bbaf3bcd53651f1b5dc75e9e089746eb",
+    count: 1110,
+    sha256: "6b3fae08edf5c44e5643b989c7cf59a9c539f7e3be6b18dd90c065fbe39e1f2e",
   },
   // `CommonOperationStrategy.buildOwnerClaimKeys` takes
   // `OwnerClaimKeysParams` (the owner release's read for a constraint whose
