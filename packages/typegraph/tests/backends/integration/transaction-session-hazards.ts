@@ -2396,59 +2396,58 @@ export function registerTransactionSessionHazardTests(
       );
 
       it("never lands in the next transaction on the connection", async () => {
-        const graph = buildGraph();
-        const firstReturned = createGate();
-        const secondSubmitted = createGate();
-        let armed = true;
-        const gated = gatedBackend(context.getBackend(), {
-          after: {
-            lockSchemaVersionForWrite: async () => {
-              if (!armed) return;
-              armed = false;
-              await secondSubmitted.opened;
+        await withTracedRoot(context, async (_connection, backend) => {
+          const graph = buildGraph();
+          const writeParked = createGate();
+          const firstReturned = createGate();
+          const secondSubmitted = createGate();
+          const gated = gatedBackend(backend, {
+            before: {
+              insertNodesBatchReturning: async () => {
+                writeParked.open();
+                await secondSubmitted.opened;
+              },
             },
-          },
-        });
-        const [store] = await createStoreWithSchema(graph, gated.backend);
-        let late: Promise<Status> = Promise.resolve("rejected");
-        const first = statusOf(
-          store.transaction(
-            openingOnReturn(firstReturned, (tx) => {
-              late = statusOf(
-                tx.nodes.HzItem.bulkCreate([
-                  { props: { label: "n1" }, id: "n1" },
-                  { props: { label: "n2" }, id: "n2" },
-                ]),
-              );
-              return Promise.resolve();
-            }),
-          ),
-        );
-        // The second transaction is asked for as soon as the first callback
-        // returns, whether or not the first transaction has settled; the late
-        // call resumes only once it has been asked for.
-        await firstReturned.opened;
-        const abort = new Error("the second transaction rolls back");
-        let seenInSecond: readonly string[] | undefined;
-        const second = store.transaction(async (tx) => {
-          await late;
-          seenInSecond = await ids(() => tx.nodes.HzItem.find());
-          throw abort;
-        });
-        secondSubmitted.open();
-        await expect(second).rejects.toBe(abort);
-        // Where the late call's rows landed: seen by the second transaction
-        // and gone after its rollback means they were written inside it.
-        expect({
-          first: await first,
-          late: await late,
-          seenInSecond,
-          items: await ids(() => store.nodes.HzItem.find()),
-        }).toEqual({
-          first: "fulfilled",
-          late: "fulfilled",
-          seenInSecond: ["n1", "n2"],
-          items: ["n1", "n2"],
+          });
+          const [store] = await createStoreWithSchema(graph, gated.backend);
+          let late: Promise<Status> = Promise.resolve("rejected");
+          const first = settlementOf(
+            store.transactionWithReceipt(
+              openingOnReturn(firstReturned, async (tx) => {
+                late = statusOf(
+                  tx.nodes.HzItem.bulkCreate([
+                    { props: { label: "n1" }, id: "n1" },
+                    { props: { label: "n2" }, id: "n2" },
+                  ]),
+                );
+                await Promise.race([writeParked.opened, late]);
+              }),
+            ),
+          );
+          await Promise.race([firstReturned.opened, first]);
+          // Both requests use one physical connection. The second can be
+          // submitted now, but its callback can read only after the first ends.
+          const abort = new Error("the second transaction rolls back");
+          let seenInSecond: readonly string[] | undefined;
+          const second = store.transaction(async (tx) => {
+            seenInSecond = await ids(() => tx.nodes.HzItem.find());
+            throw abort;
+          });
+          secondSubmitted.open();
+          await expect(second).rejects.toBe(abort);
+          expect({
+            first: await first,
+            late: await late,
+            reachedInsert: gated.calls.includes("insertNodesBatchReturning"),
+            seenInSecond,
+            items: await ids(() => store.nodes.HzItem.find()),
+          }).toEqual({
+            first: { status: "fulfilled", receiptTotal: 2 },
+            late: "fulfilled",
+            reachedInsert: true,
+            seenInSecond: ["n1", "n2"],
+            items: ["n1", "n2"],
+          });
         });
       });
     });
