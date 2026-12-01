@@ -365,6 +365,9 @@ import { ensureFocusedStatusTable } from "./materialize-shared";
 import {
   assertNativeTransactionLive,
   doomNativeTransaction,
+  holdNativeTransactionEnd,
+  holdReadOnlyTransaction,
+  nativeReadOnlyGraphId,
 } from "./native-transaction-state";
 import {
   countNeighbors as countNeighborsImpl,
@@ -377,6 +380,7 @@ import {
 import { readNodeByReference } from "./node-reference-read";
 import {
   admitAdoptedSession,
+  assertTransactionSessionAdmitting,
   assertTransactionSessionOpen,
   countReadCall,
   decorateOperation,
@@ -386,6 +390,7 @@ import {
   type EntryScope,
   exitCall,
   exitReadCall,
+  failWriteCall,
   markOwnSchemaWriteAdoption,
   openBoundTransactionSession,
   openRootTransaction,
@@ -394,14 +399,15 @@ import {
   type OperationBackend,
   type OperationEntry,
   operationEntryBackend,
+  operationSession,
   portOperationEntry,
   resumeAdoptionForFlush,
+  settleStoreTransactionCallback,
   type StatementBackend,
   storeAdoptSchemaWriteTransaction,
   type StoreTransactionBackend,
   transactionRuntimeSession,
   type TransactionSession,
-  waitForTransactionOperationUnit,
 } from "./operation-scope";
 import {
   applyIdentityWindowEnd,
@@ -498,6 +504,7 @@ import {
   mintsOriginNamespacedAnchor,
   readRecordedClock,
   recordedCaptureRequiresCallbackTransactionError,
+  recordedCaptureSealedError,
   type RecordedFlushInstants,
   recordedGraphLockMemoOf,
   recordedGraphWriteLockWrites,
@@ -1855,6 +1862,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         );
         return applyResolvedNodeClaims(
           {
+            graph: this.#graph,
             graphId: this.graphId,
             registry: this.#registry,
             lock,
@@ -4810,9 +4818,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // backend sees; every other field forwards verbatim. This is the one
     // place that strips it.
     const { retry, ...backendOptions } = options ?? {};
-    // THE read-only fact of this transaction: the receipt recorder's write
-    // gate refuses every write the context offers with it, and the context's
-    // fence and preview paths read the same value.
+    // The requested mode is published on the generation when the driver
+    // admits this attempt. The owning receipt also retains the restriction.
     const writeAccess: TransactionWriteAccess =
       backendOptions.accessMode === "read_only" ?
         { readOnly: true, graphId: this.graphId }
@@ -4870,6 +4877,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       const receiptRecorder = (
         createReceiptRecorder ?? createTransactionReceiptRecorder
       )(writeAccess);
+      let releaseReadOnly: (() => void) | undefined;
       let recordedByGraph: RecordedFlushInstants | undefined;
       const transactionOptions = beginPreCommitHookAttempt(
         receiptRequested && this.#captureEnabled ?
@@ -4943,6 +4951,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           }: AttemptSession,
           nativeTransaction: TNativeTransaction | undefined,
         ): Promise<T> => {
+          releaseReadOnly =
+            writeAccess.readOnly ?
+              holdReadOnlyTransaction(session.native, this.graphId)
+            : undefined;
           const runHooks = this.#createBufferedHookRunner(pending, session);
           const runBulkHooks = this.#createBufferedBulkHookRunner(
             pending,
@@ -4962,13 +4974,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               ),
               async (activeContext) => {
                 try {
-                  return await invoke(activeContext);
+                  return await settleStoreTransactionCallback(
+                    session,
+                    () => invoke(activeContext),
+                    { closesNativeTransaction: true },
+                  );
                 } finally {
                   receiptRecorder.seal();
-                  // An admitted rollback unit must finish before its owner
-                  // can advance revision, snapshot the receipt, or commit.
-                  const draining = waitForTransactionOperationUnit(session);
-                  if (draining !== undefined) await draining;
                 }
               },
             );
@@ -5076,6 +5088,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           }
         }
         throw error;
+      } finally {
+        releaseReadOnly?.();
       }
     };
 
@@ -5427,6 +5441,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       try {
         const txBackend = txOperation.backend;
         if (this.#captureEnabled) {
+          refuseNativeReadOnlyWrite(opened, "store.withRecordedTransaction()");
           await assertRecordedCaptureTransactionIsolation(txBackend);
           await lockSchemaVersionForStoreWrite(
             {
@@ -5513,6 +5528,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // `native-transaction-state.ts`), so nothing of an ended adoption stays
     // on it.
     const receiptRecorder = createTransactionReceiptRecorder();
+    const releaseNativeEnd = holdNativeTransactionEnd(session.native);
     try {
       const invoke = fn as (
         tx: AdapterTransactionContext<G, TNativeTransaction>,
@@ -5534,7 +5550,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             // the callback makes is a call of its own.
             exitCall(txOperation);
             try {
-              return await invoke(activeContext);
+              return await settleStoreTransactionCallback(
+                session,
+                () => invoke(activeContext),
+                {
+                  refusal:
+                    this.#captureEnabled ?
+                      () =>
+                        recordedCaptureSealedError({ graphId: this.graphId })
+                    : undefined,
+                },
+              );
             } catch (error) {
               // An adopted callback may have changed data or schema on the
               // native transaction. Reject it intact and leave rollback to
@@ -5544,9 +5570,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               throw error;
             } finally {
               executionScope?.seal();
-              // Under history capture the capture session owns the refusal (it
-              // seals on flush and its guard throws before the live write).
-              if (!this.#captureEnabled) receiptRecorder.seal();
+              // History adoption retains the capture scope's sealed diagnostic.
+              if (!this.#captureEnabled) {
+                receiptRecorder.seal();
+              }
             }
           },
         );
@@ -5626,6 +5653,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       scope.release();
       releaseSavepointState(session.native, receiptRecorder.checkpoint);
       mutationWitness?.release(session);
+      releaseNativeEnd();
     }
   }
 
@@ -5634,9 +5662,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    *
    * Attribution is structural: a scope is one more RECORDER, and the scoped
    * context's write surface is rebuilt against the whole recorder CHAIN (every
-   * recorder already covering `context`, plus the scope's), then wrapped once
-   * per recorder in it. A write through the scoped context therefore counts in
-   * the scope and in every receipt enclosing it, while a write through the
+   * recorder already covering `context`, plus the scope's), then uses the
+   * write gate for the resulting surface. A write through the scoped context
+   * counts in that scope and in every enclosing receipt, while a write through the
    * outer `context` never reaches the scope recorder. Overlapping and
    * concurrent measures are safe by construction — each holds its own
    * recorder, and no dynamic "currently measuring" state exists to leak
@@ -5670,6 +5698,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const measure: ScopedMeasure<
       MeasurableAdapterTransactionContext<G, TNativeTransaction>
     > = async (fn) => {
+      assertTransactionSessionAdmitting(session);
       const scopeRecorder = createTransactionReceiptRecorder();
       const chain = [...recorders, scopeRecorder];
       const surface = buildSurface(chain);
@@ -5677,7 +5706,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         nodes: scopedNodes,
         edges: scopedEdges,
         identity,
-      } = wrapSurfaceForRecorders(surface, chain);
+      } = wrapTransactionWriteSurface(surface);
       // The internal delete and revive ports travel with the surface too.
       // They run `executeNodeDelete` / `executeNodeRevive` against a node
       // operation context directly and never touch `surface.nodes`, so the
@@ -5809,6 +5838,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const call = enterCall(enterOperation(session, parent));
     try {
       return await this.#writeNodeUpsertBatch(call, entries, receiptRecorders);
+    } catch (error) {
+      failWriteCall(call, error);
+      throw error;
     } finally {
       exitCall(call);
     }
@@ -5823,10 +5855,6 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     receiptRecorders: readonly TransactionReceiptRecorder[],
   ): Promise<HeterogeneousNodeUpsertResult<G, Entries>> {
     const txBackend = operation.backend;
-    // The transaction's write gate first, as every collection write passes it.
-    for (const recorder of receiptRecorders) {
-      recorder.assertWritable("tx.writeNodeUpsertBatch()");
-    }
     if (entries.length === 0)
       return [] as HeterogeneousNodeUpsertResult<G, Entries>;
     if (!this.#captureEnabled) {
@@ -6026,7 +6054,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // factory is the only caller that supplies anything else.
     attempt = 1,
     // The transaction was opened with `accessMode: "read_only"`.
-    readOnly = false,
+    openedReadOnly = false,
     measurable = receiptRecorder !== undefined,
   ): AdapterTransactionContext<G, TNativeTransaction> {
     // The session's statement handle, as an operation of the session holds
@@ -6038,6 +6066,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // the identity facade's context, the read fences, the immediate hook
     // runners): refused once the native transaction is doomed, before they
     // issue any statement, as a call that enters an operation is.
+    const readOnly = (): boolean =>
+      openedReadOnly || nativeReadOnlyGraphId(session.native) !== undefined;
     const sessionHandle = enterOperation(session).backend;
     const txBackend = sessionHandle;
     const runHooks = bufferedHooks ?? this.#immediateHookRunner(session);
@@ -6066,7 +6096,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const refuseReadOnlyWriteFences = (
       refusal: Readonly<{ operation: string; suggestion: string }>,
     ): void => {
-      if (readOnly) {
+      if (readOnly()) {
         refuseReadOnlyTransactionWrite(
           refusal.operation,
           this.graphId,
@@ -6111,6 +6141,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           ),
         maybeRefreshStatisticsAfterBulk: undefined,
       };
+      const assertWritable = (operation: string): void => {
+        for (const recorder of receiptRecorders) {
+          recorder.assertWritable(operation);
+        }
+        refuseNativeReadOnlyWrite(session, operation);
+      };
       return {
         // The session travels with the runtime, so a privileged internal handed
         // this context (provenance, a working copy's durable operation) enters
@@ -6119,6 +6155,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           ...transactionRuntimeSession(session),
           backend: txBackend,
           deleteNodeWithPolicy: async (work, policy) => {
+            assertWritable("tx.deleteNodeWithPolicy()");
             const call = enterCall(enterOperation(session, parent));
             try {
               await executeNodeDelete(
@@ -6129,11 +6166,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 { policy },
               );
               recordPortNodeWrite(receiptRecorders, work.kind);
+            } catch (error) {
+              failWriteCall(call, error);
+              throw error;
             } finally {
               exitCall(call);
             }
           },
           reviveNode: async (work) => {
+            assertWritable("tx.reviveNode()");
             const call = enterCall(enterOperation(session, parent));
             try {
               await executeNodeRevive(
@@ -6143,6 +6184,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 call,
               );
               recordPortNodeWrite(receiptRecorders, work.kind);
+            } catch (error) {
+              failWriteCall(call, error);
+              throw error;
             } finally {
               exitCall(call);
             }
@@ -6162,7 +6206,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             }
           },
           acquireReadFences: async (operation) => {
-            if (readOnly) {
+            if (readOnly()) {
               if (recordedGraphWriteLockWrites(txBackend)) {
                 refuseReadOnlyTransactionWrite(
                   operation,
@@ -6195,14 +6239,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               exitCall(call);
             }
           },
-          assertWritable: (operation) => {
-            for (const recorder of receiptRecorders) {
-              recorder.assertWritable(operation);
-            }
-          },
+          assertWritable,
           ...transactionChildSurfaceCarrier((child) => {
             const surface = buildSurface(receiptRecorders, child);
-            const wrapped = wrapSurfaceForRecorders(surface, receiptRecorders);
+            const wrapped = wrapTransactionWriteSurface(surface);
             return {
               nodes: wrapped.nodes,
               edges: wrapped.edges,
@@ -6243,13 +6283,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           }),
         // Built with the surface, so a measure scope's batch records into the
         // scope's own receipt chain rather than the transaction's alone.
-        writeNodeUpsertBatch: (entries) =>
-          this.#writeNodeUpsertBatchCall(
+        writeNodeUpsertBatch: async (entries) => {
+          assertWritable("tx.writeNodeUpsertBatch()");
+          return this.#writeNodeUpsertBatchCall(
             session,
             entries,
             receiptRecorders,
             parent,
-          ),
+          );
+        },
       };
     };
 
@@ -6260,7 +6302,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       nodes,
       edges,
       identity: receiptIdentity,
-    } = wrapSurfaceForRecorders(outerSurface, outerRecorders);
+    } = wrapTransactionWriteSurface(outerSurface);
 
     // Honest capability discriminant for `tx.sql`. Capture/revision tracking
     // take precedence because they replace `tx.sql` with a fail-loud guard even
@@ -6282,10 +6324,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         anchor: EngineRevision,
         scopes: readonly ReadSetScope<G>[],
       ) => {
+        assertTransactionSessionAdmitting(session);
         assertTransactionSessionOpen(session);
         assertNativeTransactionLive(session.native);
         return assertReadSetUnchangedSince(
-          this.#readSetFenceContext(readOnly),
+          this.#readSetFenceContext(readOnly()),
           session,
           anchor,
           scopes,
@@ -6310,9 +6353,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ...(this.#captureEnabled || this.#engineNativeHistory ?
         {
           requestRecordedRevision: (): void => {
+            assertTransactionSessionAdmitting(session);
             assertTransactionSessionOpen(session);
             assertNativeTransactionLive(session.native);
-            if (readOnly) {
+            if (readOnly()) {
               refuseReadOnlyTransactionWrite(
                 "tx.requestRecordedRevision()",
                 this.graphId,
@@ -6835,6 +6879,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       const target = baselineOperation.backend;
       let outcome: TransactionOutcome<T>;
       try {
+        refuseNativeReadOnlyWrite(
+          operationSession(baselineOperation),
+          "store.withEvolvedTransaction()",
+        );
         await lockSchemaVersionForStoreWrite(
           {
             graphId: this.graphId,
@@ -6935,6 +6983,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     );
     const { adoptedBackend, committed } = await (async () => {
       try {
+        refuseNativeReadOnlyWrite(
+          operationSession(preflight),
+          "store.withEvolvedTransaction()",
+        );
         await assertRecordedCaptureTransactionIsolation(preflight.backend);
         // The adoption is `preflight`'s own work: it is refused beside any
         // other call running on the handle, not beside this one.
@@ -8698,13 +8750,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     runBulkHooks: BulkOperationHookRunner = this.#immediateBulkHookRunner(),
     attempt = 1,
     receiptRecorders: readonly TransactionReceiptRecorder[] = [],
-    readOnlyTransaction = false,
+    isReadOnlyTransaction?: () => boolean,
   ): NodeOperationContext<G> {
     const identityConfig = this.#graph.identity;
     return {
       graph: this.#graph,
       graphId: this.graphId,
-      readOnlyTransaction,
+      isReadOnlyTransaction,
       schemaVersion: this.#schemaMetadata.schemaVersion,
       historyEnabled: this.#captureEnabled,
       revisionTrackingEnabled: this.#revisionTrackingEnabled,
@@ -9509,7 +9561,7 @@ type TransactionWriteSurface<G extends GraphDef> = Readonly<{
 
 /**
  * Counts one node write made through a transaction runtime port, which the
- * collection wrappers of {@link wrapSurfaceForRecorders} never see, in every
+ * collection wrappers of {@link wrapTransactionWriteSurface} never see, in every
  * receipt of the surface the port belongs to.
  */
 function recordPortNodeWrite(
@@ -9519,29 +9571,42 @@ function recordPortNodeWrite(
   for (const recorder of recorders) recorder.recordNode(kind, 1);
 }
 
-/**
- * Wraps a write surface's collections and identity facade once per recorder,
- * innermost first, so every recorder in the chain counts each write.
- */
-function wrapSurfaceForRecorders<G extends GraphDef>(
+function refuseNativeReadOnlyWrite(
+  session: TransactionSession,
+  operation: string,
+): void {
+  const graphId = nativeReadOnlyGraphId(session.native);
+  if (graphId !== undefined) {
+    refuseReadOnlyTransactionWrite(
+      operation,
+      graphId,
+      'Open the transaction without accessMode: "read_only" when it must write.',
+    );
+  }
+}
+
+/** Gate every collection write through the same runtime access check. */
+function wrapTransactionWriteSurface<G extends GraphDef>(
   surface: TransactionWriteSurface<G>,
-  recorders: readonly TransactionReceiptRecorder[],
 ): Readonly<{
   nodes: GraphNodeCollections<G>;
   edges: GraphEdgeCollections<G>;
   identity: IdentityFacade<G> | undefined;
 }> {
-  let nodes = surface.nodes;
-  let edges = surface.edges;
-  let identity = surface.identity;
-  for (const recorder of recorders) {
-    ({ nodes, edges } = wrapTransactionCollections(nodes, edges, recorder));
-    identity =
-      identity === undefined ? undefined : (
-        wrapTransactionIdentity(identity, recorder)
-      );
-  }
-  return { nodes, edges, identity };
+  const gate = surface.runtime;
+  const { nodes, edges } = wrapTransactionCollections(
+    surface.nodes,
+    surface.edges,
+    gate,
+  );
+  return {
+    nodes,
+    edges,
+    identity:
+      surface.identity === undefined ?
+        undefined
+      : wrapTransactionIdentity(surface.identity, gate),
+  };
 }
 
 export type AdapterRecordedReadStore<

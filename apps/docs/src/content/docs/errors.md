@@ -1848,6 +1848,7 @@ registration, the values the store has always enforced for an omitted member:
 | `details.code` | Raised when |
 | --- | --- |
 | `UNIQUE_CONSTRAINT_OPTION_INVALID` | `scope` is not `"kind"` or `"kindWithSubClasses"`, or `collation` is not `"binary"` or `"caseInsensitive"`. `details.option` names the option, `details.value` is what was stated, `details.kind` is the node kind and `details.constraintName` the constraint. |
+| `UNIQUE_CONSTRAINT_SCOPE_CONFLICT` | Two declarations of the same unique constraint have overlapping, unequal scopes. `details.constraintName` names the constraint. `details.kinds` and `details.scopes` pair each kind with its scope. Definition, schema installation, evolution, rollback and graph template instantiation check this rule. On an existing graph with conflicting scopes, a write raises this error when it would acquire a claim for the conflicting constraint. For correction options, see [Scope Options](/core-concepts#scope-options). |
 
 #### Export temporal-field codes
 
@@ -2461,33 +2462,13 @@ traversal. `having()` and `whereEdge()` throw it when they are called with a pre
 
 ### `TransactionClosedError`
 
-Thrown when a statement reaches a transaction-scoped backend after its
-transaction boundary has already returned.
+Thrown when a fresh call starts through a closed Store transaction view or a statement reaches
+a transaction-scoped backend after its owner ended it. The refused call or statement sends no SQL.
 
-A transaction pins one database connection, which carries one statement at a
-time. When `store.transaction(...)` resolves or rejects, the driver emits
-`COMMIT` or `ROLLBACK` on that connection and hands it back to the pool. Any
-statement still in flight then has nowhere safe to go — it would execute inside
-somebody else's transaction — so TypeGraph refuses it.
-
-The usual source is a callback that lets work escape it. `Promise.all` rejects
-on its first rejection while its siblings keep running:
-
-```typescript
-await store.transaction(async (tx) => {
-  // If `a` fails, `b`'s remaining statements are orphaned.
-  await Promise.all([tx.nodes.Doc.create(a), tx.nodes.Doc.create(b)]);
-});
-```
-
-You will normally never see this error: `Promise.all` has already rejected with
-the original failure and discards the orphan's. It surfaces only if you await
-the orphaned promise yourself. To avoid orphaning writes at all, use
-`Promise.allSettled` and inspect the results, or await the writes in sequence.
-
-`adoptTransaction()` never closes its queue — only the caller knows when their
-transaction ends — so this error cannot arise there. It remains the caller's
-job to await every graph write before committing.
+A Store callback view closes to new calls as soon as the callback settles. TypeGraph then lets
+calls it already admitted finish before releasing the connection. An adopted recorded callback
+retains its capture-sealed configuration error for a call started through that closed view.
+If you opened the native transaction yourself, await your graph operations before committing it.
 
 ### `TransactionCallRefusedError`
 

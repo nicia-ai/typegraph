@@ -52,14 +52,22 @@
  * could not be rolled back, no session of the transaction may run a call or
  * commit through TypeGraph.
  */
-import { backendDerivationRoot } from "../backend/derive-backend";
 import {
+  backendDerivationChain,
+  backendDerivationRoot,
+} from "../backend/derive-backend";
+import {
+  isEngineSavepointBinding,
   type NativeHandle,
   resolveNativeTransactionHandle,
   resolveNativeTransactionOfHandle,
 } from "../backend/native-transaction-handle";
 import { nativeTransactionRegistry } from "../backend/native-transaction-registry";
-import { ConfigurationError, TransactionDoomedError } from "../errors";
+import {
+  ConfigurationError,
+  TransactionDoomedError,
+  UnsupportedBackendCapabilityError,
+} from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
   createSavepointRegistry,
@@ -94,15 +102,92 @@ interface NativeTransactionCalls {
    * it with `===`), so no operation can be read back out of the state.
    */
   unitRoot: object | undefined;
-  /**
-   * Counted root that took a unit and has not yet published its outcome and
-   * left the call. Unit admission excludes a second root until this one
-   * leaves, even after its last SQL savepoint closes.
-   */
-  pendingUnit?: {
-    root: object;
-    completion?: { promise: Promise<void>; resolve: () => void };
+  /** Active Store read-only scopes on this native generation. */
+  readOnlyScopes?: { graphId: string }[];
+  /** Running adoptions, including the time between their callback and flush. */
+  adoptionsInFlight?: number;
+  /** Present after the exact native transaction's owning callback settles. */
+  ending?: { drain?: Promise<void>; resolve?: () => void };
+}
+
+/** Hold the access mode of a Store-owned callback on its native generation. */
+export function holdReadOnlyTransaction(
+  state: NativeTransactionState,
+  graphId: string,
+): () => void {
+  const scopes = (state.calls.readOnlyScopes ??= []);
+  const scope = { graphId };
+  scopes.push(scope);
+  nativeTransactionRegistry.activeReadOnlyScopes.count += 1;
+  return () => {
+    const index = scopes.indexOf(scope);
+    if (index === -1) return;
+    scopes.splice(index, 1);
+    nativeTransactionRegistry.activeReadOnlyScopes.count -= 1;
+    if (scopes.length === 0) delete state.calls.readOnlyScopes;
   };
+}
+
+export function nativeReadOnlyGraphId(
+  state: NativeTransactionState,
+): string | undefined {
+  return state.calls.readOnlyScopes?.at(-1)?.graphId;
+}
+
+/** The typed refusal shared by Store and backend write admission. */
+export function transactionWriteAccessRefusal(
+  operation: string,
+  graphId: string,
+  suggestion: string,
+): UnsupportedBackendCapabilityError {
+  return new UnsupportedBackendCapabilityError(
+    operation,
+    "write transaction access",
+    { graphId, accessMode: "read_only" },
+    suggestion,
+  );
+}
+
+export function nativeReadOnlyWriteRefusal(
+  state: NativeTransactionState,
+  operation: string | undefined,
+): UnsupportedBackendCapabilityError | undefined {
+  if (operation === undefined) return undefined;
+  const graphId = nativeReadOnlyGraphId(state);
+  return graphId === undefined ? undefined : (
+      transactionWriteAccessRefusal(
+        operation,
+        graphId,
+        'Open the transaction without accessMode: "read_only" when it must write.',
+      )
+    );
+}
+
+/** Identifies a full engine built over a caller's proven transaction. */
+export function recordReadOnlyEngineHandle(
+  target: object,
+  handle: NativeHandle,
+): void {
+  nativeTransactionRegistry.readOnlyEngineHandles.set(target, handle);
+}
+
+/** Access evidence for a bound adapter that bypasses member admission. */
+export function nativeBackendReadOnlyGraph(target: object): string | undefined {
+  if (nativeTransactionRegistry.activeReadOnlyScopes.count === 0) {
+    return undefined;
+  }
+  const binding = resolveNativeTransactionHandle(target);
+  if (binding !== undefined)
+    return nativeReadOnlyGraphId(stateKeyedBy(binding, false));
+  for (const backend of backendDerivationChain(target)) {
+    const handle = nativeTransactionRegistry.readOnlyEngineHandles.get(backend);
+    if (handle !== undefined) {
+      return nativeReadOnlyGraphId(
+        resolveNativeTransactionStateOfHandle(handle),
+      );
+    }
+  }
+  return undefined;
 }
 
 /** State every session of one native transaction shares. */
@@ -224,29 +309,92 @@ export function assertNativeTransactionLive(
   if (refusal !== undefined) throw refusal;
 }
 
+/** Whether the native owner has closed the transaction to new Store calls. */
+export function isNativeTransactionEnding(
+  native: NativeTransactionState,
+): boolean {
+  return native.calls.ending !== undefined;
+}
+
+function hasRunningStoreWork(calls: NativeTransactionCalls): boolean {
+  return (
+    calls.inFlight > 0 ||
+    calls.unitDepth > 0 ||
+    (calls.adoptionsInFlight ?? 0) > 0
+  );
+}
+
+/** Wakes the owning callback once its Store calls and adoptions have finished. */
+export function releaseNativeTransactionWork(
+  native: NativeTransactionState,
+): void {
+  const ending = native.calls.ending;
+  if (ending?.drain === undefined || hasRunningStoreWork(native.calls)) return;
+  ending.resolve?.();
+  delete ending.resolve;
+  delete ending.drain;
+}
+
+/** An admitted adoption holds the transaction open through its capture flush. */
+export function holdNativeTransactionEnd(
+  native: NativeTransactionState,
+): () => void {
+  const calls = native.calls;
+  calls.adoptionsInFlight = (calls.adoptionsInFlight ?? 0) + 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const remaining = (calls.adoptionsInFlight ?? 1) - 1;
+    if (remaining === 0) delete calls.adoptionsInFlight;
+    else calls.adoptionsInFlight = remaining;
+    releaseNativeTransactionWork(native);
+  };
+}
+
 /**
- * The commit gate of a transaction a bundled adapter opened: runs `work`,
- * everything the opener does on the transaction before its `COMMIT` (the
- * caller's callback and, where the adapter has one, the drain of its
- * statement queue), with `transaction` as the backend the opener bound on
- * it. When the native transaction is doomed ({@link doomNativeTransaction})
- * once `work` settles, rejects with the {@link TransactionDoomedError}
- * instead of returning, so the opener rolls the transaction back: a callback
- * that caught the failure that doomed it, through any session or adoption of
- * the transaction, cannot commit what that failure left applied.
- *
- * The state is resolved before `work` runs, inside the open transaction, so
- * it is the state every session of this transaction joins: a doomed state a
- * later resolution would retire (`stateKeyedBy`) is still the one read here.
+ * Closes the known native transaction, leaving a driver's nested savepoint
+ * and unproven or reused bindings alone.
+ */
+export function closeNativeTransactionCalls(
+  transaction: object,
+  native: NativeTransactionState,
+): Promise<void> | undefined {
+  if (
+    resolveNativeTransactionHandle(transaction) === undefined ||
+    isEngineSavepointBinding(transaction)
+  ) {
+    return undefined;
+  }
+  const ending = (native.calls.ending ??= {});
+  if (!hasRunningStoreWork(native.calls)) return undefined;
+  return (ending.drain ??= new Promise<void>((resolve) => {
+    ending.resolve = resolve;
+  }));
+}
+
+/**
+ * Commit gate of a bundled driver. An owned native transaction stops
+ * admitting new Store calls once its callback settles. Earlier calls and
+ * adoptions may finish before its statement queue closes and it commits or
+ * rolls back. A nested driver savepoint leaves admission to the enclosing
+ * owner and must not wait on that owner's pending work.
  */
 export async function refuseDoomedCommit<T>(
   transaction: object,
   work: () => Promise<T>,
+  endStatements?: () => Promise<void>,
 ): Promise<T> {
   const native = resolveNativeTransactionState(transaction);
-  const result = await work();
-  const refusal = nativeTransactionDoomRefusal(native);
-  if (refusal !== undefined) throw refusal;
+  let result: T;
+  try {
+    result = await work();
+  } finally {
+    const draining = closeNativeTransactionCalls(transaction, native);
+    if (draining !== undefined) await draining;
+    if (endStatements !== undefined) await endStatements();
+  }
+  assertNativeTransactionLive(native);
   return result;
 }
 
@@ -313,6 +461,7 @@ function isRetiredDoomedState(state: NativeTransactionState): boolean {
     state.doom.failure !== undefined &&
     state.calls.inFlight === 0 &&
     state.calls.unitDepth === 0 &&
+    (state.calls.adoptionsInFlight ?? 0) === 0 &&
     state.engineSavepointLevels.length === 0 &&
     state.engineSavepointRecoveries.length === 0 &&
     state.engineReadsInFlight.length === 0 &&

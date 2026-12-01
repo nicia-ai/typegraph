@@ -49,6 +49,7 @@
  * transactions call on it (`EngineAssemblyContext.self()`) are the
  * unadmitted originals: a unit's own work is never refused by the unit.
  */
+import { hasWriteIntent } from "../../../query/sql-intent";
 import {
   admitRootAdoption,
   admitRootCall,
@@ -61,6 +62,7 @@ import {
   deriveTransactionSessionBackend,
   type ExactBackendOverlay,
 } from "../../derive-backend";
+import { backendMemberAccess } from "../../member-access";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../../member-classes";
 import type { NativeHandle } from "../../native-transaction-handle";
 import { registerAdmittedNodeInsertMember } from "../../node-insert-refusal";
@@ -69,6 +71,31 @@ import type {
   GraphCommandPort,
   TransactionBackend,
 } from "../../types";
+
+function backendWriteOperation(key: PropertyKey): string | undefined {
+  return typeof key === "string" && backendMemberAccess(key) === "write" ?
+    `backend.${key}()`
+  : undefined;
+}
+
+function admittedWriteOperation(
+  key: PropertyKey,
+  writeOperation: string | undefined,
+  args: readonly unknown[],
+): string | undefined {
+  if (key === "transaction" || key === "transactionWithNative") {
+    const options = args[1] as Readonly<{ accessMode?: unknown }> | undefined;
+    if (options?.accessMode === "read_only") return undefined;
+  }
+  if (
+    typeof key === "string" &&
+    backendMemberAccess(key) === "raw" &&
+    hasWriteIntent(args[0])
+  ) {
+    return `backend.${key}()`;
+  }
+  return writeOperation;
+}
 
 /** What an engine built over a caller's transaction admits its calls on. */
 export type RootCallAdmission = Readonly<{
@@ -152,7 +179,7 @@ function admittedCommandPort(
   return {
     session: port.session,
     execute: (command, context) =>
-      admitRootCall(handle, () => port.execute(command, context)),
+      admitRootCall(handle, () => port.execute(command, context), "backend.commands.execute()"),
   };
 }
 
@@ -189,12 +216,21 @@ function admittedMember(
         : checkRootSchemaWriteAdoption(adopted, () => member(...args));
     };
   }
+  const writeOperation = backendWriteOperation(key);
   if (ROOT_READ_MEMBER_KEYS.has(key)) {
     return (...args: readonly unknown[]) =>
-      admitRootRead(admission.handle, () => member(...args));
+      admitRootRead(
+        admission.handle,
+        () => member(...args),
+        admittedWriteOperation(key, writeOperation, args),
+      );
   }
   return (...args: readonly unknown[]) =>
-    admitRootCall(admission.handle, () => member(...args));
+    admitRootCall(
+      admission.handle,
+      () => member(...args),
+      admittedWriteOperation(key, writeOperation, args),
+    );
 }
 
 /**
@@ -234,14 +270,18 @@ const BINDING_MEMBER_PORTS: ReadonlySet<PropertyKey> = new Set([
 ]);
 
 /** `port`, a nested operation port of `backend`, with its members held. */
-function holdBindingPort(backend: object, port: object): object {
+function holdBindingPort(
+  backend: object,
+  port: object,
+  writeOperation: string | undefined,
+): object {
   const members = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
   for (const key of Reflect.ownKeys(port)) {
     const value: unknown = Reflect.get(port, key, port);
     members[key] =
       typeof value === "function" ?
         (...args: readonly unknown[]) =>
-          holdBindingCall(backend, () => Reflect.apply(value, port, args))
+          holdBindingCall(backend, () => Reflect.apply(value, port, args), writeOperation)
       : value;
   }
   return members;
@@ -267,9 +307,10 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
   const overlay = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
   for (const key of Reflect.ownKeys(backend)) {
     const value: unknown = Reflect.get(backend, key, backend);
+    const writeOperation = backendWriteOperation(key);
     if (typeof value === "function") {
       const admitted = (...args: readonly unknown[]) =>
-        holdBindingCall(backend, () => Reflect.apply(value, backend, args));
+        holdBindingCall(backend, () => Reflect.apply(value, backend, args), admittedWriteOperation(key, writeOperation, args));
       registerAdmittedNodeInsertMember(key, admitted, value);
       overlay[key] = admitted;
     } else if (
@@ -277,7 +318,7 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
       typeof value === "object" &&
       value !== null
     ) {
-      overlay[key] = holdBindingPort(backend, value);
+      overlay[key] = holdBindingPort(backend, value, writeOperation);
     }
   }
   return deriveTransactionSessionBackend(backend, overlay as Backend);

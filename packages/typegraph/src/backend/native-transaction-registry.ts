@@ -16,9 +16,9 @@ const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
 // Bump when the shared record or any of its payloads changes incompatibly.
 // That includes NativeTransactionState as later slices add or reinterpret
 // fields, as well as the kind and meaning of the identity evidence in each map.
-const REGISTRY_LAYOUT = 6;
+const REGISTRY_LAYOUT = 7;
 
-export type SavepointCleanupEvidence = Readonly<{
+type SavepointCleanupEvidence = Readonly<{
   binding: object;
   generation: object;
 }>;
@@ -27,7 +27,7 @@ export type SavepointCleanupEvidence = Readonly<{
  * What one bind records: the native transaction (or token) it runs on, and
  * the exact driver handle it was bound over, when the bind had one.
  */
-export type BoundNativeTransaction = Readonly<{
+type BoundNativeTransaction = Readonly<{
   nativeTransaction: object;
   handle: object | undefined;
 }>;
@@ -54,6 +54,8 @@ type NativeTransactionRegistry = Readonly<{
   transactionStates: WeakMap<object, object>;
   adoptionClassifiers: WeakMap<object, (handle: object) => NativeHandle>;
   activeAdoptions: WeakMap<object, ActiveAdoption>;
+  readOnlyEngineHandles: WeakMap<object, NativeHandle>;
+  activeReadOnlyScopes: { count: number };
 }>;
 
 function createNativeTransactionRegistry(): NativeTransactionRegistry {
@@ -75,6 +77,8 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
       (handle: object) => NativeHandle
     >(),
     activeAdoptions: new WeakMap<object, ActiveAdoption>(),
+    readOnlyEngineHandles: new WeakMap<object, NativeHandle>(),
+    activeReadOnlyScopes: { count: 0 },
   });
 }
 
@@ -86,6 +90,13 @@ function isCompatibleRegistry(
     value !== null &&
     "layout" in value &&
     value.layout === REGISTRY_LAYOUT &&
+    "readOnlyEngineHandles" in value &&
+    value.readOnlyEngineHandles instanceof WeakMap &&
+    "activeReadOnlyScopes" in value &&
+    typeof value.activeReadOnlyScopes === "object" &&
+    value.activeReadOnlyScopes !== null &&
+    "count" in value.activeReadOnlyScopes &&
+    typeof value.activeReadOnlyScopes.count === "number" &&
     "derivationSources" in value &&
     value.derivationSources instanceof WeakMap &&
     "boundTransactions" in value &&

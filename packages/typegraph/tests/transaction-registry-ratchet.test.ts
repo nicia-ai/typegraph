@@ -69,6 +69,11 @@ type Allowance = Readonly<{
  */
 const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
   // --- keyed by a transaction binding -----------------------------------
+  "store/claims/uniqueness-scope-conflict.ts#conflictsByGraph": {
+    keyedBy: "other",
+    reason:
+      "Caches the scope checks for a graph definition. Every cache miss recomputes from the graph declarations and ontology.",
+  },
   "store/claims/composition-windows.ts#openCompositionWindowVerdicts": {
     keyedBy: "transaction-binding",
     reason:

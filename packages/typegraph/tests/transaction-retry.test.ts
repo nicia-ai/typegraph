@@ -789,6 +789,7 @@ describe.each(ENGINES)("import write-plan attempt state (%s)", (engine) => {
       () =>
         runWritePlan(
           {
+            graph: store.graph,
             graphId,
             registry,
             claimsVerdict: createClaimsVerdictThunk(backend),

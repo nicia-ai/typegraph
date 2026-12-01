@@ -74,7 +74,11 @@ import {
   asCompiledRowsSql,
   type CompiledRowsSql,
 } from "../../query/sql-intent";
-import { refuseDoomedCommit } from "../../store/native-transaction-state";
+import {
+  nativeReadOnlyWriteRefusal,
+  refuseDoomedCommit,
+  resolveNativeTransactionStateOfHandle,
+} from "../../store/native-transaction-state";
 import {
   admitBindingStatement,
   rootStatementRefusal,
@@ -120,6 +124,7 @@ import {
   recordNativeTransactionHandle,
   recordOpenedNativeTransaction,
   registerNativeAdoptionClassifier,
+  resolveNativeTransactionOfHandle,
 } from "../native-transaction-handle";
 import {
   REVISION_JOURNAL_ENTITY,
@@ -2311,6 +2316,12 @@ export function buildSqliteEngineProfile(
             );
           }
 
+          const callback =
+            writeTransaction ? fn : (
+              (target: TransactionBackend, native: AnySqliteDatabase) =>
+                fn(holdBindingMembers(target), native)
+            );
+
           // #134/#135: NO DDL or ensure here. The tx-scoped backend
           // exposes raw fulltext methods without self-ensure wrappers; the
           // single gate is `Store.transaction()`, which asserts the durable
@@ -2374,8 +2385,8 @@ export function buildSqliteEngineProfile(
                     );
                     const result = await refuseDoomedCommit(txBackend, () =>
                       writeTransaction ?
-                        withOwnedSqliteWriterSlot(target, () => fn(target, db))
-                      : fn(target, db),
+                        withOwnedSqliteWriterSlot(target, () => callback(target, db))
+                      : callback(target, db),
                     );
                     await runFrameStatement(sql`COMMIT`);
                     return result;
@@ -2403,8 +2414,8 @@ export function buildSqliteEngineProfile(
               );
               return refuseDoomedCommit(txBackend, () =>
                 writeTransaction ?
-                    withOwnedSqliteWriterSlot(target, () => fn(target, db))
-                  : fn(target, db),
+                    withOwnedSqliteWriterSlot(target, () => callback(target, db))
+                  : callback(target, db),
               );
             });
           }
@@ -2432,8 +2443,8 @@ export function buildSqliteEngineProfile(
                     // Doomed by any session of it, Drizzle rolls it back.
                     return refuseDoomedCommit(txBackend, () =>
                       reservedWriter ?
-                          withOwnedSqliteWriterSlot(target, () => fn(target, tx))
-                        : fn(target, tx),
+                          withOwnedSqliteWriterSlot(target, () => callback(target, tx))
+                        : callback(target, tx),
                     );
                   },
                   {
@@ -2518,6 +2529,14 @@ export function buildSqliteEngineProfile(
                     },
                   );
                 }
+
+                const readOnly = nativeReadOnlyWriteRefusal(
+                  resolveNativeTransactionStateOfHandle(
+                    sqliteNativeHandle(externalTx, serializedResource),
+                  ),
+                  "backend.adoptSchemaWriteTransaction()",
+                );
+                if (readOnly !== undefined) throw readOnly;
 
                 const backend = bindPrivilegedTransactionBackend(externalTx);
                 if (!(await backend.tableExists(tableNames.nodes))) {
@@ -2782,7 +2801,8 @@ export function buildSqliteEngineProfile(
       buildOperations,
       lateMembers,
       transactionRoot:
-        isSqliteTransactionHandle(db) ?
+        isSqliteTransactionHandle(db) ||
+        resolveNativeTransactionOfHandle(sqliteNativeHandle(db, serializedResource)) !== undefined ?
           {
             handle: sqliteNativeHandle(db, serializedResource),
             handleOf: (transaction: unknown) =>

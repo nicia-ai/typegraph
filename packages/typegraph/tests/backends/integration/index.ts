@@ -63,6 +63,7 @@ export { registerEdgeTargetCardinalityIntegrationTests } from "./edge-target-car
 export { registerEdgeTargetCardinalityTemporalIntegrationTests } from "./edge-target-cardinality-temporal";
 export { registerErasureAuditIntegrationTests } from "./erasure-audit";
 export { registerExpressionSubqueryQueryIntegrationTests } from "./expression-subquery-queries";
+export { registerFirstSchemaInstallIntegrationTests } from "./first-schema-install";
 export type { IntegrationStore } from "./fixtures";
 export { integrationTestGraph } from "./fixtures";
 export { registerFreshCommandPortIntegrationTests } from "./fresh-command-port";
@@ -183,6 +184,7 @@ export { registerTraversalLimitPushdownIntegrationTests } from "./traversal-limi
 export { registerTraversalIntegrationTests } from "./traversals";
 export { registerTrustedImportIntegrationTests } from "./trusted-import";
 export { registerUniquenessClaimGateIntegrationTests } from "./uniqueness-claim-gate";
+export { registerUniquenessScopeConflictIntegrationTests } from "./uniqueness-scope-conflict";
 export { registerUpdateRowVersionIntegrationTests } from "./update-row-version";
 export { registerValidityEndClearingIntegrationTests } from "./validity-end-clearing";
 export { registerValidityLowerBoundIntegrationTests } from "./validity-lower-bound";

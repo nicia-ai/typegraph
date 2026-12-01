@@ -12,6 +12,7 @@
  * only what genuinely differs between engines.
  */
 import { ConfigurationError } from "../../../errors";
+import { recordReadOnlyEngineHandle } from "../../../store/native-transaction-state";
 import { WRITE_MEMBER_KEYS } from "../../../store/operations/write-members";
 import { markOneCallAtATimeRoot } from "../../../store/root-savepoint-units";
 import { requireDefined } from "../../../utils/presence";
@@ -780,7 +781,10 @@ export function createSqlBackend<TTx>(
         buildRootCallAdmissionOverlay(serializedBackend, transactionRoot),
       )
     );
-  if (transactionRoot !== undefined) markOneCallAtATimeRoot(queuedBackend);
+  if (transactionRoot !== undefined) {
+    markOneCallAtATimeRoot(queuedBackend);
+    recordReadOnlyEngineHandle(queuedBackend, transactionRoot.handle);
+  }
 
   // Read off `queuedBackend`, not the `capabilities` local above: a root
   // atomic SQL/mutation program dispatches its whole multi-statement batch

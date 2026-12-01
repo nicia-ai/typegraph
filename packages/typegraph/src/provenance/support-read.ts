@@ -258,7 +258,7 @@ function currencyRowsOf(
  * flags say, shared by {@link loadSupportGraph} and a transition's re-read of
  * the availability it decided from.
  */
-export async function readCurrentSourceRows(
+async function readCurrentSourceRows(
   backend: GraphReadBackend,
   graphId: string,
   config: NormalizedConfig,

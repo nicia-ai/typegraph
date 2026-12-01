@@ -461,11 +461,11 @@ export type RecordedTransactionScope = Readonly<{
   abandon: (cause: unknown) => void;
 }>;
 
-function recordedCaptureSealedError(
+export function recordedCaptureSealedError(
   details: Record<string, unknown>,
 ): ConfigurationError {
   return new ConfigurationError(
-    "Recorded-time capture session is sealed: a graph write happened after the transaction's capture was flushed.",
+    "Recorded-time capture session is sealed: it cannot admit more graph work.",
     details,
     {
       suggestion:

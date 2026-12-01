@@ -830,10 +830,10 @@ a `bulkHardDelete` or adopted merge apply on the same context holds its savepoin
 savepoint and is rolled back with the unit although it reported success. Await every call that takes a
 unit before issuing statements through `tx.sql`.
 
-A Store-owned transaction waits for a running, admitted savepoint operation after its callback returns,
-so the operation can finish or roll back before the transaction settles. Await every call the callback
-starts, including after a sibling rejects, to observe errors and ensure other operations have
-finished too (`Promise.allSettled` waits for all of them).
+A Store-owned transaction waits for admitted reads and writes to finish after its callback settles.
+The callback view refuses fresh calls with `TransactionClosedError`. Keep awaiting every call the
+callback starts, including after a sibling rejects, to observe each result. `Promise.allSettled`
+waits for all of them.
 
 A Store over a backend built on the application's own transaction (`createPostgresTransactionBackend(tx)`)
 takes a savepoint on that transaction for each write, and refuses a TypeGraph call that would overlap one,
@@ -1178,3 +1178,17 @@ Automatic migrations (`createStoreWithSchema`) only handle additive changes:
 | Change property type | No |
 
 Breaking changes throw `MigrationError` and require manual migration.
+
+### Installing the first schema over raw writes is offline
+
+A raw Store (`createStore()` or `createAdapterStore()` without `{ reconciled }`) takes no
+schema-version fence. Its writes can race the first schema installation. The first schema
+also starts without a prior version to compare for uniqueness changes. If a raw Store wrote
+`BOB` under a `"binary"` constraint and the first schema declares it `"caseInsensitive"`,
+the managed Store can accept `bob` because the existing claim keeps its original key.
+
+1. Stop all raw writers for the graph and let in-flight writes finish.
+2. Install the first schema using the same uniqueness fields, scope, collation, and predicate as
+   the raw writers. Make changes in a later schema commit, where the
+   [empty-kind gate](/schema-evolution#unique-constraints-need-an-empty-kind) checks existing rows.
+3. Resume writes through managed Stores.

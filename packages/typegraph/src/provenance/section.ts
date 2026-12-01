@@ -3,6 +3,7 @@ import {
   enterCall,
   enterTransactionOperation,
   exitCall,
+  failWriteCall,
   type Operation,
   transactionContextNativeState,
 } from "../store/operation-scope";
@@ -92,6 +93,9 @@ export async function runInProvenanceSection<T>(
   sections.set(call.graphId, holders);
   try {
     return await fn(entry);
+  } catch (error) {
+    if (call.mode === "exclusive") failWriteCall(entry, error);
+    throw error;
   } finally {
     holders.operations.delete(entry);
     if (holders.operations.size === 0) sections.delete(call.graphId);

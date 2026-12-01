@@ -76,6 +76,7 @@ import {
   type UniqueConstraintBackend,
   type VectorOperationBackend,
 } from "../../backend/types";
+import { type GraphDef } from "../../core/define-graph";
 import { type DeleteBehavior, type UniqueConstraint } from "../../core/types";
 import {
   CompilerInvariantError,
@@ -277,6 +278,7 @@ function refusePortableNodeProjections(
 
 /** The graph-scoped state every session method's step modules need. */
 export type WriteSessionContext = Readonly<{
+  graph: GraphDef;
   graphId: string;
   registry: KindRegistry;
   /**
@@ -333,7 +335,7 @@ function hasPortableProjection({ sideEffects }: NodeCreateWork): boolean {
 
 /** Refuses an insert-if-absent unit that would silently drop a node claim. */
 function assertClaimFreeInsertIfAbsentWork(
-  ctx: Pick<WriteSessionContext, "graphId" | "registry">,
+  ctx: Pick<WriteSessionContext, "graph" | "graphId" | "registry">,
   work: NodeCreateWork,
 ): void {
   const derivedPlan = planNodeCreateClaims(ctx, work.claim);
@@ -571,14 +573,7 @@ export function createWriteSession(
   transactionMode: WriteTransactionMode,
   revisionAdvance: FrameRevisionAdvance | undefined,
 ): WriteSession {
-  const writeContext = createNodeWriteContext(
-    ctx.graphId,
-    ctx.registry,
-    lock,
-    ctx.claimsVerdict,
-    ctx.uniqueSidecarBatch,
-    frame,
-  );
+  const writeContext = createNodeWriteContext(ctx, lock, frame);
   const dispatch = nodeInsertDispatch(target, frame);
   function batchInsertDispatch(
     work: readonly NodeCreateWork[],

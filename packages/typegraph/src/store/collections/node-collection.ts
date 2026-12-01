@@ -45,6 +45,7 @@ import {
   type EntryScope,
   exitCall,
   exitReadCall,
+  failWriteCall,
   type Operation,
   type OperationEntry,
   operationEntryBackend,
@@ -571,6 +572,9 @@ export function createNodeCollection<
       const result = await run(call);
       record();
       return result;
+    } catch (error) {
+      failWriteCall(call, error);
+      throw error;
     } finally {
       exitCall(call);
     }

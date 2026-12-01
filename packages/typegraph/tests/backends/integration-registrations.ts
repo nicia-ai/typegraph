@@ -81,6 +81,7 @@ import {
   registerEdgeTargetCardinalityTemporalIntegrationTests,
   registerErasureAuditIntegrationTests,
   registerExpressionSubqueryQueryIntegrationTests,
+  registerFirstSchemaInstallIntegrationTests,
   registerFreshCommandPortIntegrationTests,
   registerFulltextIntegrationTests,
   registerGraphAnnotationsIntegrationTests,
@@ -194,6 +195,7 @@ import {
   registerTraversalLimitPushdownIntegrationTests,
   registerTrustedImportIntegrationTests,
   registerUniquenessClaimGateIntegrationTests,
+  registerUniquenessScopeConflictIntegrationTests,
   registerUpdateRowVersionIntegrationTests,
   registerValidityEndClearingIntegrationTests,
   registerValidityLowerBoundIntegrationTests,
@@ -415,6 +417,8 @@ export const INTEGRATION_REGISTRATIONS: readonly IntegrationRegistration[] = [
   { register: registerDurableEdgeMatchIdentityIntegrationTests, weight: 1 },
   { register: registerTrustedImportIntegrationTests, weight: 1 },
   { register: registerWriteFenceConformanceIntegrationTests, weight: 20 },
+  { register: registerFirstSchemaInstallIntegrationTests },
+  { register: registerUniquenessScopeConflictIntegrationTests },
 ];
 
 function assertValidSlice(slice: IntegrationSuiteSlice): void {

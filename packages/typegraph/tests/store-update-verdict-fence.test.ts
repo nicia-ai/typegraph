@@ -703,11 +703,14 @@ describe("store update verdict fence", () => {
     await expect(
       applyNodeResurrect(
         createNodeWriteContext(
-          graph.id,
-          buildKindRegistry(graph),
+          {
+            graph,
+            graphId: graph.id,
+            registry: buildKindRegistry(graph),
+            claimsVerdict: createClaimsVerdictThunk(backend),
+            uniqueSidecarBatch: uniqueSidecarBatchVerdict(backend),
+          },
           {} as never,
-          createClaimsVerdictThunk(backend),
-          uniqueSidecarBatchVerdict(backend),
           backend,
         ),
         {

@@ -18,6 +18,7 @@ import {
   enterCall,
   enterTransactionOperation,
   exitCall,
+  failWriteCall,
   type Operation,
   type OperationBackend,
   runOperationUnit,
@@ -6502,6 +6503,9 @@ export async function applyMergePlanInTransaction<G extends GraphDef>(
         );
         return reportFromArtifact(artifact, applied, artifact.review.warnings);
       });
+    } catch (error) {
+      failWriteCall(operation, error);
+      throw error;
     } finally {
       exitCall(operation);
     }

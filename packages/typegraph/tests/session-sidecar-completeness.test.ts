@@ -279,6 +279,7 @@ function withCallCounts(backend: GraphBackend): Readonly<{
 
 function writeContext(backend: GraphBackend): WritePlanContext {
   return {
+    graph,
     graphId: GRAPH_ID,
     registry,
     schemaVersion: undefined,
@@ -308,7 +309,10 @@ function createWork(id: string): NodeCreateWork {
   return {
     params: { graphId: GRAPH_ID, kind: "Doc", id, props: documentProps(id) },
     claim,
-    claimPlan: planNodeCreateClaims({ graphId: GRAPH_ID, registry }, claim),
+    claimPlan: planNodeCreateClaims(
+      { graph, graphId: GRAPH_ID, registry },
+      claim,
+    ),
     sideEffects: {
       kind: "Doc",
       id,
@@ -326,7 +330,10 @@ function claimFreeCreateWork(id: string): NodeCreateWork {
   return {
     ...work,
     claim,
-    claimPlan: planNodeCreateClaims({ graphId: GRAPH_ID, registry }, claim),
+    claimPlan: planNodeCreateClaims(
+      { graph, graphId: GRAPH_ID, registry },
+      claim,
+    ),
   };
 }
 

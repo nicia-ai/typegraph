@@ -51,6 +51,10 @@ import {
   withRecordedRelationsPrecondition,
 } from "../../utils/sql-errors";
 import {
+  nativeBackendReadOnlyGraph,
+  transactionWriteAccessRefusal,
+} from "../native-transaction-state";
+import {
   isSessionStatementSurface,
   type TransactionSession,
 } from "../operation-scope";
@@ -938,6 +942,16 @@ export async function ensureRevisionOrigin(
   schema: SqlSchema,
   graphId: string,
 ): Promise<string> {
+  const readOnlyGraph = nativeBackendReadOnlyGraph(target);
+  if (readOnlyGraph !== undefined) {
+    const existing = await readRevisionOrigin(target, schema, graphId);
+    if (existing !== undefined) return existing;
+    throw transactionWriteAccessRefusal(
+      "store.allocationOwner()",
+      readOnlyGraph,
+      "Initialize the allocation owner outside the read-only transaction.",
+    );
+  }
   await ensureRevisionOriginsRelation(target, verdict);
   return ensureRevisionOriginRow(target, schema, graphId);
 }

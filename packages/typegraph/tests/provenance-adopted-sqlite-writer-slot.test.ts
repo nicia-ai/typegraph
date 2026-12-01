@@ -49,13 +49,18 @@ import {
   defineGraph,
   defineNode,
 } from "../src";
+import { deriveBackend } from "../src/backend/derive-backend";
 import { generateSqliteDDL } from "../src/backend/drizzle/ddl";
 import { createSqliteBackend } from "../src/backend/drizzle/sqlite";
 import { tables } from "../src/backend/sqlite";
+import { engineSerializedWriterSlotStatement } from "../src/backend/sqlite-writer-slot";
 import { createLibsqlBackend } from "../src/backend/sqlite/libsql";
+import { type TransactionBackend } from "../src/backend/types";
 import { TransactionConflictError } from "../src/errors";
 import { createRetractionCapability } from "../src/provenance";
+import { createSqlSchema } from "../src/query/compiler/schema";
 import type { AdapterHistoryStore } from "../src/store/store";
+import { requireDefined } from "../src/utils/presence";
 
 const Source = defineNode("Source", {
   schema: z.object({
@@ -427,6 +432,67 @@ describe.each(DRIVERS)(
 );
 
 describe("provenance verbs in a transaction TypeGraph opened on SQLite (better-sqlite3)", () => {
+  it.each(["fresh", "adopted"] as const)(
+    "refuses the writer-slot UPDATE before SQL on the %s read-only adapter",
+    async (binding) => {
+      const statements: string[] = [];
+      const connection = new Database(":memory:", {
+        verbose: (statement) => statements.push(String(statement)),
+      });
+      cleanups.push(() => {
+        connection.close();
+      });
+      for (const statement of generateSqliteDDL(tables))
+        connection.exec(statement);
+      const backend = createSqliteBackend(drizzle(connection), { tables });
+      let opened: TransactionBackend | undefined;
+      const observed = deriveBackend(backend, {
+        transactionWithNative: (callback, options) =>
+          backend.transactionWithNative((target, native) => {
+            opened = target;
+            return callback(target, native);
+          }, options),
+      });
+      const [store] = await createAdapterStoreWithSchema(graph, observed);
+      const writerSlot = engineSerializedWriterSlotStatement(
+        createSqlSchema(backend.tableNames).nodesTable,
+      );
+
+      await store.transaction(
+        async (tx) => {
+          if (tx.sqlAvailability !== "available")
+            throw new Error("Expected a native view");
+          const target =
+            binding === "fresh" ?
+              requireDefined(opened)
+            : backend.adoptTransaction(tx.sql);
+          const before = statements.length;
+          const execute = requireDefined(target.executeStatement);
+          await expect(execute(writerSlot)).rejects.toMatchObject({
+            code: "UNSUPPORTED_BACKEND_CAPABILITY",
+            details: {
+              capability: "write transaction access",
+              accessMode: "read_only",
+            },
+          });
+          expect(statements).toHaveLength(before);
+          expect(await tx.nodes.Fact.count()).toBe(0);
+        },
+        { accessMode: "read_only" },
+      );
+
+      await store.transaction(async () => {
+        const execute = requireDefined(requireDefined(opened).executeStatement);
+        await execute(writerSlot);
+      });
+      expect(
+        statements.filter((statement) =>
+          statement.includes(WRITER_SLOT_STATEMENT),
+        ),
+      ).toHaveLength(1);
+    },
+  );
+
   it("issue no writer-slot statement: BEGIN IMMEDIATE already holds the slot", async () => {
     const harness = await betterSqlite3Harness();
     const { provenance } = await seed(harness);

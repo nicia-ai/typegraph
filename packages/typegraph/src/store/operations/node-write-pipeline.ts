@@ -17,12 +17,7 @@
  */
 import { type z } from "zod";
 
-import type { UNIQUE_SIDECAR_BATCH } from "../../backend/capabilities/bundle-registry";
 import { resolveBackendFulltext } from "../../backend/capabilities/fulltext";
-import {
-  type BundleVerdictOf,
-  type ClaimsVerdictThunk,
-} from "../../backend/capabilities/resolve";
 import {
   isBundledNodeSetUpdateMember,
   nodeSetUpdateBindParameterCount,
@@ -49,7 +44,6 @@ import {
 } from "../../errors";
 import { validateStoredNodeProps } from "../../errors/validation";
 import type { CompiledSelectSql } from "../../query/sql-intent";
-import { type KindRegistry } from "../../registry/kind-registry";
 import { canonicalEqual } from "../../schema/canonical";
 import { assertsStoredLowerBound } from "../../utils/date";
 import { claimSupport } from "../claims/backing";
@@ -123,14 +117,18 @@ export type NodeWriteContext = NodeClaimContext;
 
 /** Builds a {@link NodeWriteContext} — the one constructor every call site shares. */
 export function createNodeWriteContext(
-  graphId: string,
-  registry: KindRegistry,
+  {
+    graph,
+    graphId,
+    registry,
+    claimsVerdict,
+    uniqueSidecarBatch,
+  }: Omit<NodeWriteContext, "operation" | "lock">,
   lock: GraphWriteLock,
-  claimsVerdict: ClaimsVerdictThunk,
-  uniqueSidecarBatch: BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH>,
   operation: OperationEntry,
 ): NodeWriteContext {
   return {
+    graph,
     graphId,
     registry,
     lock,
@@ -252,12 +250,7 @@ export function nodeDeleteRequiresPortablePath(
 }
 
 function uniquenessContext(ctx: NodeWriteContext, backend: Backend) {
-  return createUniquenessContext(
-    ctx.graphId,
-    ctx.registry,
-    backend,
-    ctx.uniqueSidecarBatch,
-  );
+  return createUniquenessContext(ctx, backend);
 }
 
 /**
@@ -939,12 +932,7 @@ export async function applyResolvedNodeUpdateBatch(
   });
   if (args.uniqueConstraints.length > 0) {
     await validateResolvedNodeClaims(
-      createUniquenessContext(
-        ctx.graphId,
-        ctx.registry,
-        backend,
-        ctx.uniqueSidecarBatch,
-      ),
+      createUniquenessContext(ctx, backend),
       items,
       [],
     );
@@ -1209,7 +1197,7 @@ export function refuseNodeSetUpdateUnit(
  */
 export type NodeSetUpdateTargetContext = Pick<
   NodeWriteContext,
-  "graphId" | "registry" | "uniqueSidecarBatch"
+  "graph" | "graphId" | "registry" | "uniqueSidecarBatch"
 >;
 
 /** Checks the fulltext and vector members that set updates require. */
@@ -1344,12 +1332,7 @@ export function refuseNodeSetUpdateTarget(
   // per-row inserts when the port lacks `insertUniqueBatch` — right for a
   // plain create, not for this refuse operation.
   if (uniqueConstraints.length > 0) {
-    const uniqueness = createUniquenessContext(
-      ctx.graphId,
-      ctx.registry,
-      backend,
-      ctx.uniqueSidecarBatch,
-    );
+    const uniqueness = createUniquenessContext(ctx, backend);
     // The probe keeps its own pinned refusal code; it is bound first.
     requireBatchProbe(uniqueness);
     if (!resolvedNodeUniqueSidecarBatchIsReachable(uniqueness)) {
@@ -1461,12 +1444,7 @@ export async function applyNodeSetUpdate(
       // by every intermediate one. One owner of that verdict, shared with the
       // graph merge.
       await validateResolvedNodeClaims(
-        createUniquenessContext(
-          ctx.graphId,
-          ctx.registry,
-          backend,
-          ctx.uniqueSidecarBatch,
-        ),
+        createUniquenessContext(ctx, backend),
         claimItems,
         [],
       );

@@ -29,6 +29,7 @@ import {
 } from "../core/define-graph";
 import { resolveGraphVectorSlots } from "../core/embedding";
 import { type KindEntity } from "../core/types";
+import { serializedUniquenessScopeDeclarations } from "../core/unique-constraint-options";
 import {
   ConfigurationError,
   DatabaseOperationError,
@@ -52,6 +53,10 @@ import {
 } from "../query/compiler/schema";
 import { buildKindRegistry } from "../registry";
 import {
+  assertGraphUniquenessScopesCompatible,
+  assertUniquenessScopesCompatible,
+} from "../store/claims/uniqueness-scope-conflict";
+import {
   enterOperation,
   openTransactionSession,
   type Operation,
@@ -66,6 +71,7 @@ import { freezeDeep } from "../utils/object";
 import { settleAll } from "../utils/settle-all";
 import { isMissingTableError } from "../utils/sql-errors";
 import { canonicalEqual } from "./canonical";
+import { buildRegistryFromSerializedSchema } from "./deserializer";
 import {
   computeSchemaDiff,
   getMigrationActions,
@@ -1191,8 +1197,10 @@ async function initializeSchemaImpl<G extends GraphDef>(
   // Structural gates (e.g. endpoint-incompatible implies() relations)
   // must reject before the schema is durably committed, not only when a
   // Store is later constructed against it — buildKindRegistry throws the
-  // same ConfigurationError a Store construction would, just earlier.
-  buildKindRegistry(graph);
+  // same ConfigurationError a Store construction would, just earlier. The
+  // unique-constraint scope check is the one every activation runs
+  // (`prepareNewSchemaVersion` runs it for every later version).
+  assertGraphUniquenessScopesCompatible(graph, buildKindRegistry(graph));
 
   if (!options.baseSchemaPrepared) {
     // Base storage belongs to the running library version, not to this graph
@@ -2105,6 +2113,13 @@ function prepareRollbackPreflight(
   | undefined {
   const before = parseSerializedSchema(active.schemaDoc);
   const after = parseSerializedSchema(target.schemaDoc);
+  // Reactivating a version is an activation like any commit: a version
+  // written before the scope check existed may declare one unique constraint
+  // name at conflicting scopes, and is refused the way a new one would be.
+  assertUniquenessScopesCompatible(
+    serializedUniquenessScopeDeclarations(after.nodes),
+    () => buildRegistryFromSerializedSchema(after),
+  );
   const tightening = prepareSchemaTighteningPreflight({
     graphId,
     fromVersion: active.version,

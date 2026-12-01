@@ -1,6 +1,7 @@
 /** Shared semantic preparation for managed and adopted schema-version writes. */
 import type { GraphDef } from "../core/define-graph";
 import { buildKindRegistry } from "../registry";
+import { assertGraphUniquenessScopesCompatible } from "../store/claims/uniqueness-scope-conflict";
 import {
   computeSchemaHash,
   serializeSchema,
@@ -19,8 +20,10 @@ export async function prepareNewSchemaVersion<G extends GraphDef>(
   currentVersion: number,
   previous: SerializedSchema | undefined,
 ): Promise<PreparedSchemaVersion> {
-  // Reject invalid graph relations before a schema row can be written.
-  buildKindRegistry(graph);
+  // Reject invalid graph relations, and same-named unique constraints whose
+  // scopes would make their enforcement depend on insertion order, before a
+  // schema row can be written.
+  assertGraphUniquenessScopesCompatible(graph, buildKindRegistry(graph));
   const version = currentVersion + 1;
   const schemaDocument =
     previous === undefined ?

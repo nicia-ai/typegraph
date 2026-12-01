@@ -23,6 +23,7 @@ type TypeGraphGlobalSymbolName =
   | "export-stream-source-v1"
   | "typegraph-recorded-read-source-v1"
   | "engine-recorded-read-source-v1"
+  | "transaction-callback-end-v1"
   | "transaction-runtime-v1"
   | "transaction-view-lifetime-v1";
 

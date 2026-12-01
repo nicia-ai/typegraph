@@ -50,13 +50,19 @@ import {
   resolveBoundTransactionHandle,
 } from "../backend/native-transaction-handle";
 import { takeOwnedSavepointCleanup } from "../backend/session-savepoint";
-import { TransactionCallRefusedError, TransactionDoomedError } from "../errors";
+import {
+  TransactionCallRefusedError,
+  TransactionClosedError,
+  TransactionDoomedError,
+} from "../errors";
 import {
   settleAll,
   type SettleBranch,
   type SettledValues,
 } from "../utils/settle-all";
 import {
+  isNativeTransactionEnding,
+  nativeReadOnlyWriteRefusal,
   nativeTransactionDoomRefusal,
   type NativeTransactionState,
   resolveNativeTransactionState,
@@ -150,6 +156,14 @@ export function nativeTransactionStartRefusal(
   ) {
     const doomed = nativeTransactionDoomRefusal(state);
     if (doomed !== undefined) return doomed;
+  }
+  if (
+    isNativeTransactionEnding(state) &&
+    ((start.layer === "store" && start.root === undefined) ||
+      engineKind === "adoption" ||
+      engineKind === "schema-write-adoption")
+  ) {
+    return new TransactionClosedError();
   }
   const adoption =
     engineKind === "adoption" ||
@@ -330,10 +344,12 @@ export function rootStatementRefusal(handle: NativeHandle): Error | undefined {
 export function admitRootCall<T>(
   handle: NativeHandle,
   call: () => Promise<T>,
+  writeOperation?: string,
 ): Promise<T> {
   const state = resolveNativeTransactionStateOfHandle(handle);
   const refusal = engineStartRefusal(state, handle.handle, "call");
-  if (refusal !== undefined) return Promise.reject(refusal);
+  const error = refusal ?? nativeReadOnlyWriteRefusal(state, writeOperation);
+  if (error !== undefined) return Promise.reject(error);
   return inFlightOn(state.engineCallsInFlight, handle, call);
 }
 
@@ -355,7 +371,10 @@ export function admitRootSchemaWriteAdoption<T>(
     handle.handle,
     "schema-write-adoption",
   );
-  if (refusal !== undefined) return Promise.reject(refusal);
+  const error =
+    refusal ??
+    nativeReadOnlyWriteRefusal(state, "backend.adoptSchemaWriteTransaction()");
+  if (error !== undefined) return Promise.reject(error);
   return inFlightOn(state.engineCallsInFlight, handle, adopt);
 }
 
@@ -371,12 +390,16 @@ export function checkRootSchemaWriteAdoption<T>(
   handle: NativeHandle,
   adopt: () => Promise<T>,
 ): Promise<T> {
+  const state = resolveNativeTransactionStateOfHandle(handle);
   const refusal = engineStartRefusal(
-    resolveNativeTransactionStateOfHandle(handle),
+    state,
     handle.handle,
     "schema-write-adoption",
   );
-  return refusal === undefined ? adopt() : Promise.reject(refusal);
+  const error =
+    refusal ??
+    nativeReadOnlyWriteRefusal(state, "backend.adoptSchemaWriteTransaction()");
+  return error === undefined ? adopt() : Promise.reject(error);
 }
 
 /**
@@ -391,10 +414,12 @@ export function checkRootSchemaWriteAdoption<T>(
 export function admitRootRead<T>(
   handle: NativeHandle,
   read: () => Promise<T>,
+  writeOperation?: string,
 ): Promise<T> {
   const state = resolveNativeTransactionStateOfHandle(handle);
   const refusal = engineStartRefusal(state, handle.handle, "read");
-  if (refusal !== undefined) return Promise.reject(refusal);
+  const error = refusal ?? nativeReadOnlyWriteRefusal(state, writeOperation);
+  if (error !== undefined) return Promise.reject(error);
   return inFlightOn(state.engineReadsInFlight, handle, read);
 }
 
@@ -455,11 +480,18 @@ export function admitBindingStatement<T>(
  * Applied to every member of an adopted transaction backend by
  * `holdBindingMembers` (`root-call-admission.ts`).
  */
-export function holdBindingCall(backend: object, run: () => unknown): unknown {
+export function holdBindingCall(
+  backend: object,
+  run: () => unknown,
+  writeOperation?: string,
+): unknown {
   const at = resolveBoundTransactionHandle(backend);
+  if (at === undefined && writeOperation === undefined) return run();
+  const state = resolveNativeTransactionState(backend);
+  const refusal = nativeReadOnlyWriteRefusal(state, writeOperation);
+  if (refusal !== undefined) return Promise.reject(refusal);
   if (at === undefined) return run();
-  const inFlight =
-    resolveNativeTransactionState(backend).bindingStatementsInFlight;
+  const inFlight = state.bindingStatementsInFlight;
   inFlight.push(at);
   const release = (): void => {
     inFlight.splice(inFlight.lastIndexOf(at), 1);

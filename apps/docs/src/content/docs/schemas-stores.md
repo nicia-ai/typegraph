@@ -2480,11 +2480,16 @@ every node and edge collection write, every `tx.identity` write, `tx.writeNodeUp
 store on every backend, so the transaction stays usable: reads after it run, and the transaction
 commits.
 
-The refusal covers what TypeGraph writes. A statement issued through the native `tx.sql` handle is
-not checked: PostgreSQL rejects a write there and aborts the transaction (which then rejects with
-`TransactionOutcomeUnknownError`, even if the callback caught the refusal, since the callback read
-`tx.sql`), while SQLite, whose
-transaction is not read-only at the engine, runs it and commits it.
+Re-adopting the same handle with `store.withTransaction(tx.sql)` or
+`store.withRecordedTransaction(tx.sql, fn)` preserves read-only access. An adoption that must acquire
+write fences, including history capture and schema evolution, is refused before its first statement.
+Bundled transaction backends adopted or built over that handle apply the same access check to
+mutation members and TypeGraph's write programs.
+
+Caller-authored SQL goes directly to the database through `tx.sql` or a backend's raw SQL methods.
+For a transaction the engine opened read-only, PostgreSQL refuses that SQL when it tries to write.
+SQLite leaves such SQL to the caller because the Store enforces read-only access at its own
+operation boundary.
 
 #### Overlapping calls in one transaction
 
@@ -2600,10 +2605,13 @@ apply on the same context holds its savepoint runs inside that savepoint, report
 back with the unit. Await every call that takes a unit before issuing statements through `tx.sql`, and do
 not issue them from a hook while such a call is running.
 
-When a Store-owned transaction callback returns with an admitted savepoint operation still running,
-the Store waits for that operation to settle before finalizing the transaction and its receipt. The
-callback's context is closed to new writes while the Store waits. Await every call the callback starts,
-including after a sibling rejects, to observe each result. For example, use `Promise.allSettled`.
+When a Store-owned transaction callback settles, TypeGraph closes the callback view to new calls
+and waits for admitted reads and writes before committing or rolling back. Successful writes
+finish their receipt accounting and history capture before the transaction ends. If the callback
+rejects, its original error is kept. If it returns successfully and an admitted write subsequently
+fails, the transaction rolls back with `TransactionDoomedError` and the write failure as its cause.
+A failed read does not doom the transaction. Await each call to observe its individual result,
+including after a sibling rejects. For example, use `Promise.allSettled`.
 See [Limitations](/limitations#overlapping-calls-inside-one-transaction).
 
 The rule holds across transaction contexts. The running calls and the open unit belong to the native
@@ -2659,12 +2667,12 @@ affected:
 - Single-row methods count 1 on resolve — including `delete` of an absent id and
   `getOrCreate*` that found an existing row. Consumers that need "did anything
   actually change" semantics apply their own per-operation policy.
-- A method that rejects counts 0 — even when the backend applied part of a bulk
-  input before failing. On SQLite a failed statement does not abort the
-  surrounding transaction, so a caller that catches the rejection and commits
-  can persist rows the receipt never counted. Do not read the receipt as
-  rows-affected in that scenario (see
-  [Batch methods and failures](#batch-methods-and-failures)).
+- A method that rejects counts 0. For example, a row-only bulk create can
+  insert complete rows before a later recoverable refusal. If the caller
+  catches that refusal and commits, those rows persist and the rejected call
+  contributes zero to the receipt. A failure that could leave a row without
+  a required claim or projection instead requires rollback. See
+  [Batch methods and failures](#batch-methods-and-failures).
 - A node `delete` under `cascade` / `disconnect` removes connected edges through
   the backend, not the edge-collection surface; those removals do not appear in
   `edges`.

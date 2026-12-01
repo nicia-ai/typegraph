@@ -797,6 +797,7 @@ async function importGraphData<G extends GraphDef>(
   // comment.
   const { result, errors } = await runWritePlan(
     {
+      graph,
       graphId,
       registry,
       // Interning (`createClaimsVerdictThunk`'s `WeakMap`) makes this the SAME
@@ -2394,7 +2395,7 @@ async function processNodeSlice(
     // this is the half that must not.
     const constraintResult = await catchDeclaredConstraintRefusal(async () => {
       await checkUniquenessConstraints(
-        { graphId, registry, backend: validationBackend },
+        { graph: frame.graph, graphId, registry, backend: validationBackend },
         node.kind,
         node.id,
         props,
@@ -2429,6 +2430,7 @@ async function processNodeSlice(
     await frame.session.createNodesNoReturn(
       accepted.map((candidate) =>
         importNodeCreateWork(
+          frame.graph,
           graphId,
           registry,
           candidate.node,
@@ -2485,6 +2487,7 @@ function buildImportInsertParams(
  * drift — and the shape in which a path forgets one of them entirely.
  */
 function importNodeCreateWork(
+  graph: GraphDef,
   graphId: string,
   registry: KindRegistry,
   node: InterchangeNode,
@@ -2500,7 +2503,7 @@ function importNodeCreateWork(
   return {
     params: buildImportInsertParams(graphId, node, props),
     claim,
-    claimPlan: planNodeCreateClaims({ graphId, registry }, claim),
+    claimPlan: planNodeCreateClaims({ graph, graphId, registry }, claim),
     sideEffects: {
       kind: node.kind,
       id: node.id,
@@ -3396,7 +3399,7 @@ async function processNode(
   // the previous one from the same transaction.
   const constraintResult = await catchDeclaredConstraintRefusal(async () => {
     await checkUniquenessConstraints(
-      { graphId, registry, backend: frame.target },
+      { graph: frame.graph, graphId, registry, backend: frame.target },
       node.kind,
       node.id,
       propsResult.data,
@@ -3416,6 +3419,7 @@ async function processNode(
   // that is the statement this leg emitted before the migration.
   await frame.session.createNode(
     importNodeCreateWork(
+      frame.graph,
       graphId,
       registry,
       node,

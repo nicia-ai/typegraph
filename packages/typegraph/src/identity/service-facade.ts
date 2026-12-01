@@ -13,6 +13,7 @@ import {
   enterOperation,
   type EntryScope,
   exitCall,
+  failWriteCall,
   type OperationEntry,
   operationEntryBackend,
   type StatementBackend,
@@ -1476,6 +1477,9 @@ export function createIdentityFacade<G extends GraphDef>(
       );
       recordWrite?.(counter, count(result));
       return result;
+    } catch (error) {
+      failWriteCall(entry, error);
+      throw error;
     } finally {
       exitCall(entry);
     }

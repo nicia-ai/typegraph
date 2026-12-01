@@ -6450,14 +6450,15 @@ const NATIVE_TRANSACTION_STATE: unique symbol;
 
 // @public
 interface NativeTransactionCalls {
-    inFlight: number;
-    pendingUnit?: {
-        root: object;
-        completion?: {
-            promise: Promise<void>;
-            resolve: () => void;
-        };
+    adoptionsInFlight?: number;
+    ending?: {
+        drain?: Promise<void>;
+        resolve?: () => void;
     };
+    inFlight: number;
+    readOnlyScopes?: {
+        graphId: string;
+    }[];
     unitDepth: number;
     unitRoot: object | undefined;
 }

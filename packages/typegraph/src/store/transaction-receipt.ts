@@ -1,6 +1,6 @@
 import { type GraphDef } from "../core/define-graph";
 import { type AnyEdgeType, type NodeType } from "../core/types";
-import { ConfigurationError } from "../errors";
+import { TransactionClosedError } from "../errors";
 import {
   type IdentityFacade,
   type IdentityReadFacade,
@@ -110,7 +110,7 @@ export type TransactionReceiptRecorder = Readonly<{
   /**
    * The one gate in front of every write a transaction context offers, named
    * by `operation` (`tx.nodes.<Kind>.create()`, `tx.identity.assertSame()`,
-   * …). Throws {@link ConfigurationError} once {@link seal} has been called,
+   * …). Throws {@link TransactionClosedError} once {@link seal} has been called,
    * and refuses every write of a transaction opened with
    * `accessMode: "read_only"` (`refuseReadOnlyTransactionWrite`). Invoked
    * at the top of every wrapped write method, before the live write issues
@@ -325,16 +325,7 @@ export function createTransactionReceiptRecorder(
     },
 
     assertWritable(operation): void {
-      if (sealed) {
-        throw new ConfigurationError(
-          "Transaction context is sealed: a write happened through the receipt-tracked collections after the transaction callback returned.",
-          {},
-          {
-            suggestion:
-              "Perform all writes inside the transactionWithReceipt / withRecordedTransaction callback; do not reuse the transaction context after it returns.",
-          },
-        );
-      }
+      if (sealed) throw new TransactionClosedError();
       if (access.readOnly) {
         refuseReadOnlyTransactionWrite(
           operation,
@@ -348,7 +339,7 @@ export function createTransactionReceiptRecorder(
 
 export function wrapTransactionIdentity<G extends GraphDef>(
   identity: IdentityFacade<G>,
-  recorder: TransactionReceiptRecorder,
+  recorder: Pick<TransactionReceiptRecorder, "assertWritable">,
 ): IdentityFacade<G> {
   // The write gate only: each write counts itself into the surface's receipt
   // chain inside its own call (`createIdentityFacade`'s `recordWrite`).
@@ -571,7 +562,7 @@ function wrapCollections<T extends object>(
 export function wrapTransactionCollections<G extends GraphDef>(
   nodes: GraphNodeCollections<G>,
   edges: GraphEdgeCollections<G>,
-  recorder: TransactionReceiptRecorder,
+  recorder: Pick<TransactionReceiptRecorder, "assertWritable">,
 ): Readonly<{
   nodes: GraphNodeCollections<G>;
   edges: GraphEdgeCollections<G>;

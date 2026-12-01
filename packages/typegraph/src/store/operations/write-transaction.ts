@@ -100,6 +100,7 @@ import { type ConstraintFenceReason } from "../constraints";
 import {
   assertNativeTransactionLive,
   doomNativeTransaction,
+  transactionWriteAccessRefusal,
 } from "../native-transaction-state";
 import {
   enterOperation,
@@ -977,12 +978,7 @@ export function refuseReadOnlyTransactionWrite(
   graphId: string,
   suggestion: string,
 ): never {
-  throw new UnsupportedBackendCapabilityError(
-    operation,
-    "write transaction access",
-    { graphId, accessMode: "read_only" },
-    suggestion,
-  );
+  throw transactionWriteAccessRefusal(operation, graphId, suggestion);
 }
 
 /**

@@ -411,7 +411,7 @@ export type NodeOperationContext<G extends GraphDef> = Readonly<{
    * Operations that would take a write lock there refuse up front instead
    * (`refuseReadOnlyTransactionWrite`).
    */
-  readOnlyTransaction: boolean;
+  isReadOnlyTransaction: (() => boolean) | undefined;
   schemaVersion: number | undefined;
   historyEnabled: boolean;
   revisionTrackingEnabled: boolean;
@@ -1779,29 +1779,20 @@ async function finishNodeCreatePreparation<G extends GraphDef>(
   const { kind, id, validatedProps, uniqueConstraints } = draft;
   const claimPlan =
     preparedClaimPlan ??
-    planNodeCreateClaims(
-      { graphId: ctx.graphId, registry: ctx.registry },
-      { kind, id, props: validatedProps, constraints: uniqueConstraints },
-    );
+    planNodeCreateClaims(ctx, {
+      kind,
+      id,
+      props: validatedProps,
+      constraints: uniqueConstraints,
+    });
 
-  // Claim-free caller ids are the one safe shape for an insert-first path. A
-  // pre-insert claim would have to be compensated when `DO NOTHING` reports an
-  // occupied row; keep that larger transition out of this optimization until it
-  // has its own atomic claim outcome. `nodeClaimEntries` is the single owner of
-  // whether either uniqueness or disjointness applies, so this does not grow a
-  // second spelling of the constraint decision.
+  // A caller-provided ID can use insert-first only when the resolved plan
+  // owes no claims. A claim-bearing resurrection must arbitrate its sidecars.
   const insertIfAbsent =
     allowInsertIfAbsent &&
     draft.idProvided &&
     backend.insertNodeIfAbsent !== undefined &&
-    nodeClaimEntries(
-      ctx.registry,
-      kind,
-      id,
-      validatedProps,
-      uniqueConstraints,
-      "create",
-    ).length === 0;
+    claimPlan.entries.length === 0;
 
   // Generated ids are fresh by construction on the ordinary path. The atomic
   // path deliberately skips this read for caller ids too: its backend program
@@ -1837,12 +1828,7 @@ async function finishNodeCreatePreparation<G extends GraphDef>(
     }
 
     await checkUniquenessConstraints(
-      createUniquenessContext(
-        ctx.graphId,
-        ctx.registry,
-        backend,
-        ctx.uniqueSidecarBatch,
-      ),
+      createUniquenessContext(ctx, backend),
       kind,
       id,
       validatedProps,
@@ -2569,12 +2555,7 @@ async function prepareNodeUpdateSet<G extends GraphDef>(
   );
   await ctx.identity?.assertFoldable(frame, target, restored);
   await assertNodeClaimTransitionsAvailable(
-    createUniquenessContext(
-      ctx.graphId,
-      ctx.registry,
-      target,
-      ctx.uniqueSidecarBatch,
-    ),
+    createUniquenessContext(ctx, target),
     transitions,
   );
   return prepared;
@@ -2925,15 +2906,12 @@ async function prepareAtomicBatchCreates<G extends GraphDef>(
 
   return settleAll(
     drafts.map((draft) => async () => {
-      const claimPlan = planNodeCreateClaims(
-        { graphId: ctx.graphId, registry: ctx.registry },
-        {
-          kind: draft.kind,
-          id: draft.id,
-          props: draft.validatedProps,
-          constraints: draft.uniqueConstraints,
-        },
-      );
+      const claimPlan = planNodeCreateClaims(ctx, {
+        kind: draft.kind,
+        id: draft.id,
+        props: draft.validatedProps,
+        constraints: draft.uniqueConstraints,
+      });
       return finishNodeCreatePreparation(
         ctx,
         draft,
@@ -3391,12 +3369,7 @@ async function diagnoseAtomicNodeUniqueness<G extends GraphDef>(
     ctx.uniqueSidecarBatch.extras.checkUniqueBatch,
     UNIQUE_SIDECAR_BATCH.id,
   );
-  const uniquenessContext = createUniquenessContext(
-    ctx.graphId,
-    ctx.registry,
-    backend,
-    ctx.uniqueSidecarBatch,
-  );
+  const uniquenessContext = createUniquenessContext(ctx, backend);
   if (boundCheckUniqueBatch === undefined) {
     return captureAtomicNodeClaimDiagnosticVerdicts(
       preparedCreates,
@@ -5459,12 +5432,7 @@ async function assertGetOrCreateBatchApplicable<G extends GraphDef>(
         moves,
       );
       await assertNodeClaimTransitionsAvailable(
-        createUniquenessContext(
-          ctx.graphId,
-          ctx.registry,
-          target,
-          ctx.uniqueSidecarBatch,
-        ),
+        createUniquenessContext(ctx, target),
         [...transitions, ...newRowClaimTransitions(ctx, creates)],
       );
     },
@@ -6054,15 +6022,12 @@ async function executeNodeCreateInternal<G extends GraphDef>(
       await lockSchemaVersionForStoreWrite(ctx, frame);
     }
     const draft = draftNodeCreate(ctx, input, id, options);
-    const claimPlan = planNodeCreateClaims(
-      { graphId: ctx.graphId, registry: ctx.registry },
-      {
-        kind: draft.kind,
-        id: draft.id,
-        props: draft.validatedProps,
-        constraints: draft.uniqueConstraints,
-      },
-    );
+    const claimPlan = planNodeCreateClaims(ctx, {
+      kind: draft.kind,
+      id: draft.id,
+      props: draft.validatedProps,
+      constraints: draft.uniqueConstraints,
+    });
     const projections = resolveNodeInsertProjections(
       draft.nodeKind.schema,
       draft.validatedProps,
@@ -7731,12 +7696,7 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
           registration.unique === undefined ||
           registration.unique.length === 0 ||
           resolvedNodeUniqueSidecarBatchIsReachable(
-            createUniquenessContext(
-              ctx.graphId,
-              ctx.registry,
-              target,
-              ctx.uniqueSidecarBatch,
-            ),
+            createUniquenessContext(ctx, target),
           );
         const preservesClaimKeys = resolvedEntries.every((entry) => {
           const existing = requireDefined(resolvedRows.get(entry.id));
@@ -8159,7 +8119,7 @@ export async function executeNodeDeletePlan<G extends GraphDef>(
   entry: OperationEntry,
 ): Promise<NodeDeletePlan | undefined> {
   const backend = operationEntryBackend(entry);
-  if (ctx.readOnlyTransaction) {
+  if (ctx.isReadOnlyTransaction?.() === true) {
     refuseReadOnlyTransactionWrite(
       `tx.nodes.${kind}.planDelete()`,
       ctx.graphId,

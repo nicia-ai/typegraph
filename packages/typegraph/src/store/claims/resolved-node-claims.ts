@@ -35,9 +35,11 @@ import {
 } from "./axis";
 import {
   alreadyAppliedRowWrite,
+  createUniquenessContext,
   isUniquenessClaimEntry,
   type NodeClaimContext,
   nodeClaimEntries,
+  nodeClaimsToAcquire,
   type UniquenessClaimEntry,
   type UniquenessContext,
   withNodeCreateClaimsBatch,
@@ -221,8 +223,8 @@ function proposedClaims(
     // (`heldAnObjectValue`) belongs to the rendering object itself, so a copy
     // would key a `Date` field the stored text's way, not the way the claim
     // writer below keys it.
-    const entries = nodeClaimEntries(
-      ctx.registry,
+    const entries = nodeClaimsToAcquire(
+      ctx,
       upsert.kind,
       upsert.id,
       upsert.props,
@@ -468,12 +470,7 @@ export async function applyResolvedNodeClaims<Output>(
   releases: readonly ResolvedNodeRelease[],
   apply: () => Promise<Output>,
 ): Promise<Output> {
-  const claimContext: UniquenessContext = {
-    graphId: ctx.graphId,
-    registry: ctx.registry,
-    backend,
-    uniqueSidecarBatch: ctx.uniqueSidecarBatch,
-  };
+  const claimContext = createUniquenessContext(ctx, backend);
   await prepareResolvedNodeClaims(claimContext, upserts, releases);
   const result = await apply();
   await withNodeCreateClaimsBatch(

@@ -426,6 +426,15 @@ export function resolveNativeTransactionHandle(
   return undefined;
 }
 
+/** Whether the backend is bound over a driver's savepoint, rather than its transaction. */
+export function isEngineSavepointBinding(backend: object): boolean {
+  const handle = resolveBoundTransactionHandle(backend);
+  return (
+    handle !== undefined &&
+    nativeTransactionRegistry.engineSavepoints.has(handle)
+  );
+}
+
 /**
  * The exact driver handle `backend`'s bind ran over (a caller's transaction
  * object, or a savepoint handle of it), read from the same record as

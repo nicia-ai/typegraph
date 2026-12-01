@@ -84,12 +84,15 @@ import type {
   SqlCompilationBackend,
   TransactionBackend,
 } from "../backend/types";
-import { TransactionDoomedError } from "../errors";
+import { TransactionClosedError, TransactionDoomedError } from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
   assertNativeTransactionLive,
+  closeNativeTransactionCalls,
   doomNativeTransaction,
+  isNativeTransactionEnding,
   type NativeTransactionState,
+  releaseNativeTransactionWork,
   resolveNativeTransactionState,
 } from "./native-transaction-state";
 import type { ManagedWriteState } from "./operations/managed-write-state";
@@ -210,6 +213,9 @@ type EngineEvidence<Engine extends TransactionBackend> =
 // operation from a root backend except through the functions below.
 const SESSION_LIFETIME: unique symbol = typeGraphGlobalSymbol(
   "transaction-view-lifetime-v1",
+);
+const SESSION_CALLBACK: unique symbol = typeGraphGlobalSymbol(
+  "transaction-callback-end-v1",
 );
 const SESSION_TRANSACTION: unique symbol = Symbol("typegraph.session");
 const OPERATION_SESSION: unique symbol = Symbol("typegraph.operation");
@@ -604,7 +610,7 @@ export function enterOperation(
  * callback view. It still has to earn admission on the native transaction.
  */
 export function resumeAdoptionForFlush(operation: Operation): Operation {
-  const refusal = callRefusal(operation[OPERATION_SESSION], undefined);
+  const refusal = callRefusal(operation[OPERATION_SESSION], operation);
   if (refusal !== undefined) throw refusal;
   return enterCall(operation);
 }
@@ -659,20 +665,56 @@ function noRelease(): void {
   // Nothing was marked.
 }
 
-/** Waits for an already-admitted root that owns or owned a rollback unit. */
-export function waitForTransactionOperationUnit(
-  session: TransactionSession,
-): Promise<void> | undefined {
-  const pending = session.native.calls.pendingUnit;
-  if (pending === undefined) return undefined;
-  if (pending.completion !== undefined) return pending.completion.promise;
+/**
+ * Closes this callback's view to fresh calls and waits for the calls it already
+ * admitted to publish their results. Existing operations can still run child
+ * calls and finish their receipt and savepoint bookkeeping.
+ */
+export async function settleStoreTransactionCallback<T>(
+  session: SessionCallbackView,
+  invoke: () => Promise<T>,
+  options: Readonly<{
+    closesNativeTransaction?: true;
+    refusal?: (() => Error) | undefined;
+  }> = {},
+): Promise<T> {
+  // The callback is the first code that can start a call on this view.
+  // An adoption has released its setup call before reaching this boundary.
+  const end: CallbackEnd = { inFlight: 0 };
+  session[SESSION_CALLBACK] = end;
+  let result: T;
+  try {
+    result = await invoke();
+  } finally {
+    end.refusal = options.refusal ?? closedCallbackError;
+    const nativeDrain =
+      options.closesNativeTransaction === true ?
+        closeNativeTransactionCalls(session[SESSION_CONTROL], session.native)
+      : undefined;
+    if (nativeDrain !== undefined) {
+      await nativeDrain;
+    } else if (end.inFlight > 0) {
+      await new Promise<void>((resolve) => {
+        end.drained = resolve;
+      });
+    }
+  }
+  assertNativeTransactionLive(session.native);
+  return result;
+}
 
-  let resolveCompletion = noRelease;
-  const promise = new Promise<void>((resolve) => {
-    resolveCompletion = resolve;
-  });
-  pending.completion = { promise, resolve: resolveCompletion };
-  return promise;
+/** Prevents a normally returned callback from committing a late failed write. */
+export function failWriteCall(entry: OperationEntry, failure: unknown): void {
+  if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
+    return;
+  }
+  const session: SessionCallbackView = entry[OPERATION_SESSION];
+  if (
+    session[SESSION_CALLBACK]?.refusal !== undefined ||
+    isNativeTransactionEnding(session.native)
+  ) {
+    doomNativeTransaction(session.native, failure);
+  }
 }
 
 /** Releases a call {@link enterCall} counted as running; idempotent. */
@@ -683,14 +725,7 @@ export function exitCall(entry: OperationEntry): void {
   const root = entry[OPERATION_ROOT];
   if (!root[OPERATION_IN_FLIGHT]) return;
   root[OPERATION_IN_FLIGHT] = false;
-  const session = entry[OPERATION_SESSION];
-  releaseRootCall(session);
-  const calls = session.native.calls;
-  const pending = calls.pendingUnit;
-  if (pending?.root === root) {
-    delete calls.pendingUnit;
-    pending.completion?.resolve();
-  }
+  releaseRootCall(entry[OPERATION_SESSION]);
 }
 
 /**
@@ -768,6 +803,7 @@ export function admitCall(
       "A child operation must be entered on its parent's session.",
     );
   }
+  if (parent === undefined) assertTransactionSessionAdmitting(scope);
   assertTransactionSessionOpen(scope);
   const refusal = callRefusal(scope, parent?.[OPERATION_ROOT], kind);
   if (refusal !== undefined) throw refusal;
@@ -804,6 +840,29 @@ export function exitReadCall(scope: EntryScope, parent?: Operation): void {
 type SessionLifetimeView = TransactionSession & {
   [SESSION_LIFETIME]?: () => void;
 };
+
+/** A Store adoption closes only its own context, not the surrounding driver. */
+interface CallbackEnd {
+  inFlight: number;
+  refusal?: () => Error;
+  drained?: () => void;
+}
+
+type SessionCallbackView = TransactionSession & {
+  [SESSION_CALLBACK]?: CallbackEnd;
+};
+
+/** Refuses a fresh call before it reaches a closed callback's statement view. */
+export function assertTransactionSessionAdmitting(
+  session: SessionCallbackView,
+): void {
+  const refusal = session[SESSION_CALLBACK]?.refusal;
+  if (refusal !== undefined) throw refusal();
+}
+
+function closedCallbackError(): TransactionClosedError {
+  return new TransactionClosedError();
+}
 
 /** Binds one callback view's lifetime before handing it to the caller. */
 export function guardTransactionSessionLifetime(
@@ -854,7 +913,9 @@ function callRefusal(
  * {@link NativeTransactionCalls.inFlight}, which a Store unit reads, and at
  * the handle the session is bound over, which an engine member there reads.
  */
-function countRootCall(session: TransactionSession): void {
+function countRootCall(session: SessionCallbackView): void {
+  const end = session[SESSION_CALLBACK];
+  if (end !== undefined) end.inFlight += 1;
   session.native.calls.inFlight += 1;
   if (session.boundHandle !== undefined) {
     session.native.storeCallsInFlight.push(session.boundHandle);
@@ -862,13 +923,23 @@ function countRootCall(session: TransactionSession): void {
 }
 
 /** Releases one root call {@link countRootCall} counted on `session`. */
-function releaseRootCall(session: TransactionSession): void {
+function releaseRootCall(session: SessionCallbackView): void {
   session.native.calls.inFlight -= 1;
   const bound = session.boundHandle;
   if (bound !== undefined) {
     const inFlight = session.native.storeCallsInFlight;
     inFlight.splice(inFlight.lastIndexOf(bound), 1);
   }
+  const end = session[SESSION_CALLBACK];
+  if (end !== undefined) {
+    end.inFlight -= 1;
+    if (end.inFlight === 0 && end.drained !== undefined) {
+      const notifyDrained = end.drained;
+      delete end.drained;
+      notifyDrained();
+    }
+  }
+  releaseNativeTransactionWork(session.native);
 }
 
 /**
@@ -939,7 +1010,6 @@ export function openOperationUnit(entry: OperationEntry): void {
   if (refusal !== undefined) throw refusal;
   calls.unitDepth += 1;
   calls.unitRoot = root;
-  if (root[OPERATION_IN_FLIGHT]) calls.pendingUnit ??= { root };
 }
 
 /**
@@ -966,7 +1036,10 @@ export function closeOperationUnit(entry: OperationEntry): void {
   if (!(OPERATION_SESSION in entry)) return;
   const calls = entry[OPERATION_SESSION].native.calls;
   calls.unitDepth -= 1;
-  if (calls.unitDepth === 0) calls.unitRoot = undefined;
+  if (calls.unitDepth === 0) {
+    calls.unitRoot = undefined;
+    releaseNativeTransactionWork(entry[OPERATION_SESSION].native);
+  }
 }
 
 /**

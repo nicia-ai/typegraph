@@ -101,7 +101,6 @@ import { requireDefined } from "../../../src/utils/presence";
 import { unwrap } from "../../../src/utils/result";
 import { createGate, type Gate } from "../../concurrency-utils";
 import {
-  type DefectScope,
   expectObservation,
   type KnownDefect,
 } from "../../helpers/known-defect";
@@ -155,13 +154,6 @@ function buildGraph() {
   });
 }
 
-const ALL_DRIVERS: readonly IntegrationLaneDriver[] = [
-  "better-sqlite3",
-  "libsql",
-  "pglite",
-  "node-postgres",
-  "postgres-js",
-];
 const POSTGRES_DRIVERS: ReadonlySet<IntegrationLaneDriver> = new Set([
   "pglite",
   "node-postgres",
@@ -176,9 +168,6 @@ const CALLER_TRANSACTION_DRIVERS: readonly IntegrationLaneDriver[] = [
   ...POSTGRES_DRIVERS,
   "libsql",
 ];
-
-/** The scope of a known defect every driver shows today. */
-const ON_EVERY_DRIVER: DefectScope = { driver: ALL_DRIVERS };
 
 /**
  * Asserts a case's one observation on this lane: the correct value, or the
@@ -1654,48 +1643,290 @@ export function registerTransactionSessionHazardTests(
     });
 
     describe("a re-adopted binding of a read-only transaction", () => {
-      it("cannot write through store.withTransaction(tx.sql)", async () => {
-        const graph = buildGraph();
-        const [store] = await createAdapterStoreWithSchema(
-          graph,
-          context.getBackend(),
-        );
-        let aliasWrite: Status | undefined;
-        // PostgreSQL refuses the alias's statement itself, and postgres-js
-        // then rejects the transaction too: its outcome is not the question.
-        await statusOf(
-          store.transaction(
+      it.each(["direct", "callback"] as const)(
+        "refuses a write through a %s alias before SQL",
+        async (mode) => {
+          const graph = buildGraph();
+          const gated = gatedBackend(context.getBackend(), { adoptions: true });
+          const [store] = await createAdapterStoreWithSchema(
+            graph,
+            gated.backend as AdapterBackend<unknown>,
+          );
+          const expectedRefusal = {
+            error: "UnsupportedBackendCapabilityError",
+            code: "UNSUPPORTED_BACKEND_CAPABILITY",
+            details: { capability: "write transaction access" },
+          };
+
+          await store.transaction(
             async (tx) => {
-              const alias = store.withTransaction(
-                requireDefined((tx as Readonly<{ sql?: unknown }>).sql),
+              const native = requireDefined(
+                (tx as Readonly<{ sql?: unknown }>).sql,
               );
-              aliasWrite = await statusOf(
-                alias.nodes.HzNote.create(
+              const exercise = async (alias: Pick<typeof tx, "nodes">) => {
+                const previousCalls = gated.calls.length;
+                const create = alias.nodes.HzNote.create(
                   { body: "through the alias" },
                   { id: "alias" },
-                ),
-              );
+                );
+                expect(await refusalOf(create)).toEqual(expectedRefusal);
+                expect(gated.calls.slice(previousCalls)).toEqual([]);
+                expect(await alias.nodes.HzNote.count()).toBe(0);
+              };
+              if (mode === "direct") {
+                await exercise(store.withTransaction(native));
+              } else {
+                await store.withRecordedTransaction(native, exercise);
+              }
+              expect(await tx.nodes.HzNote.count()).toBe(0);
             },
             { accessMode: "read_only" },
-          ),
+          );
+
+          await store.transaction(async (tx) => {
+            await tx.nodes.HzNote.create(
+              { body: "next generation" },
+              { id: "fresh" },
+            );
+          });
+          expect(await ids(() => store.nodes.HzNote.find())).toEqual(["fresh"]);
+        },
+      );
+
+      it.each(["success", "error"] as const)(
+        "keeps native write aliases read-only while the %s callback drains an admitted read",
+        (outcome) =>
+          withTracedRoot(context, async (connection, adapter) => {
+            const graph = buildGraph();
+            const started = createGate();
+            const returned = createGate();
+            const release = createGate();
+            const problem = new Error("read-only callback failed");
+            let armed = false;
+            let captured: TransactionBackend | undefined;
+            const observed = deriveBackend(adapter, {
+              transactionWithNative: (callback, options) =>
+                adapter.transactionWithNative((backend, native) => {
+                  captured = backend;
+                  return callback(
+                    deriveBackend(backend, {
+                      async getNode(graphId, kind, id) {
+                        const row = await backend.getNode(graphId, kind, id);
+                        if (armed && id === "held") {
+                          armed = false;
+                          started.open();
+                          await release.opened;
+                        }
+                        return row;
+                      },
+                    }),
+                    native,
+                  );
+                }, options),
+            });
+            const [store] = await createAdapterStoreWithSchema(graph, observed);
+            await store.nodes.HzNote.create({ body: "seed" }, { id: "held" });
+            armed = true;
+            let adopted: TransactionBackend | undefined;
+            let admitted: Promise<unknown> | undefined;
+            let fresh: (() => Promise<unknown>) | undefined;
+            let settled = false;
+            const attempt = store.transactionWithReceipt(
+              openingOnReturn(returned, async (tx) => {
+                const native = requireDefined(
+                  (tx as Readonly<{ sql?: unknown }>).sql,
+                );
+                adopted = adapter.adoptTransaction(native);
+                admitted = tx.nodes.HzNote.getById(asNodeId("held"));
+                fresh = () => tx.nodes.HzNote.getById(asNodeId("fresh-read"));
+                await started.opened;
+                if (outcome === "error") throw problem;
+                return "completed";
+              }),
+              { accessMode: "read_only" },
+            );
+            const settlement = attempt.then(
+              (value) => {
+                settled = true;
+                return {
+                  result: value.result,
+                  writes: value.receipt.writes.total,
+                };
+              },
+              (error: unknown) => {
+                settled = true;
+                return { originalError: error === problem };
+              },
+            );
+            const callbackStarted = await Promise.race([
+              returned.opened.then(() => true),
+              settlement.then(() => false),
+            ]);
+            expect(callbackStarted).toBe(true);
+            await nextEventLoopTurn();
+            try {
+              expect(settled).toBe(false);
+              for (const [kind, backend] of [
+                ["captured", requireDefined(captured)],
+                ["adopted", requireDefined(adopted)],
+              ] as const) {
+                const id = `forbidden-${kind}`;
+                const insert = requireDefined(
+                  backend.insertNodesBatchReturning,
+                );
+                await expect(
+                  insert([
+                    {
+                      graphId: graph.id,
+                      kind: "HzNote",
+                      id,
+                      props: { body: "never written" },
+                    },
+                  ]),
+                ).rejects.toMatchObject({
+                  name: "UnsupportedBackendCapabilityError",
+                  code: "UNSUPPORTED_BACKEND_CAPABILITY",
+                  details: {
+                    capability: "write transaction access",
+                    accessMode: "read_only",
+                  },
+                });
+                expect(
+                  tracedStatementsMentioning(connection.statements(), id),
+                ).toEqual([]);
+              }
+              await expect(requireDefined(fresh)()).rejects.toMatchObject({
+                name: "TransactionClosedError",
+                code: "TRANSACTION_CLOSED",
+              });
+              expect(
+                tracedStatementsMentioning(
+                  connection.statements(),
+                  "fresh-read",
+                ),
+              ).toEqual([]);
+            } finally {
+              release.open();
+              await settlement;
+            }
+            await expect(requireDefined(admitted)).resolves.toMatchObject({
+              id: "held",
+            });
+            expect(await settlement).toEqual(
+              outcome === "error" ?
+                { originalError: true }
+              : { result: "completed", writes: 0 },
+            );
+
+            await store.transaction((tx) =>
+              tx.nodes.HzNote.create(
+                { body: "new generation" },
+                { id: "later" },
+              ),
+            );
+            expect(await ids(() => store.nodes.HzNote.find())).toEqual([
+              "held",
+              "later",
+            ]);
+          }),
+      );
+
+      it("refuses history adoption before capturing its write fences", async () => {
+        const graph = buildGraph();
+        const gated = gatedBackend(context.getBackend(), { adoptions: true });
+        const [plain] = await createAdapterStoreWithSchema(
+          graph,
+          gated.backend as AdapterBackend<unknown>,
         );
-        expectOnLane(
-          context,
-          { aliasWrite, notes: await ids(() => store.nodes.HzNote.find()) },
-          { aliasWrite: "rejected", notes: [] },
-          [
-            {
-              label: "hazard 1",
-              on: { driver: ["better-sqlite3", "libsql"] },
-              today: { aliasWrite: "fulfilled", notes: ["alias"] },
-            },
-          ],
+        const [history] = await createAdapterStoreWithSchema(
+          graph,
+          gated.backend as AdapterBackend<unknown>,
+          {
+            history: true,
+          },
+        );
+        const callback = vi.fn(() => Promise.resolve());
+
+        await plain.transaction(
+          async (tx) => {
+            const native = requireDefined(
+              (tx as Readonly<{ sql?: unknown }>).sql,
+            );
+            const previousCalls = gated.calls.length;
+            expect(
+              await refusalOf(
+                history.withRecordedTransaction(native, callback),
+              ),
+            ).toEqual({
+              error: "UnsupportedBackendCapabilityError",
+              code: "UNSUPPORTED_BACKEND_CAPABILITY",
+              details: { capability: "write transaction access" },
+            });
+            expect(gated.calls.slice(previousCalls)).toEqual([]);
+            expect(callback).not.toHaveBeenCalled();
+            expect(await tx.nodes.HzNote.count()).toBe(0);
+          },
+          { accessMode: "read_only" },
         );
       });
+
+      it.each(["adopted", "built", "captured"] as const)(
+        "refuses a write through a %s backend while allowing reads",
+        async (mode) => {
+          const graph = buildGraph();
+          const adapter = context.getBackend();
+          let captured: TransactionBackend | undefined;
+          const observed = deriveBackend(adapter, {
+            transactionWithNative: (callback, options) =>
+              adapter.transactionWithNative((backend, native) => {
+                captured = backend;
+                return callback(backend, native);
+              }, options),
+          });
+          const [store] = await createAdapterStoreWithSchema(graph, observed);
+
+          await store.transaction(
+            async (tx) => {
+              const native = requireDefined(
+                (tx as Readonly<{ sql?: unknown }>).sql,
+              );
+              const backend =
+                mode === "adopted" ? adapter.adoptTransaction(native)
+                : mode === "captured" ? requireDefined(captured)
+                : adapter.dialect === "sqlite" ?
+                  createSqliteBackend(native as never)
+                : createPostgresBackend(native as never);
+              const insert = requireDefined(backend.insertNodesBatchReturning);
+              const refusal = await refusalOf(
+                insert([
+                  {
+                    graphId: graph.id,
+                    kind: "HzNote",
+                    id: "backend-alias",
+                    props: { body: "through a backend" },
+                  },
+                ]),
+              );
+              expect(refusal).toEqual({
+                error: "UnsupportedBackendCapabilityError",
+                code: "UNSUPPORTED_BACKEND_CAPABILITY",
+                details: { capability: "write transaction access" },
+              });
+              expect(
+                await backend.getNode(graph.id, "HzNote", "backend-alias"),
+              ).toBeUndefined();
+              expect(await tx.nodes.HzNote.count()).toBe(0);
+            },
+            { accessMode: "read_only" },
+          );
+
+          expect(await store.nodes.HzNote.count()).toBe(0);
+        },
+      );
     });
 
     describe("a call that outlives its callback", () => {
-      it("commits all of a create cut between its node and claim statements, counted, or none of it", async () => {
+      it("commits all of a create still running when its callback returns, counted", async () => {
         const graph = buildGraph();
         const nodesWritten = createGate();
         const callbackReturned = createGate();
@@ -1704,6 +1935,7 @@ export function registerTransactionSessionHazardTests(
             insertNodesBatchReturning: async () => {
               nodesWritten.open();
               await callbackReturned.opened;
+              await nextEventLoopTurn();
             },
           },
         });
@@ -1726,58 +1958,22 @@ export function registerTransactionSessionHazardTests(
           );
           await late;
         });
-        expectOnLane(
-          context,
-          acceptedOr(
-            {
-              transaction,
-              late: await late,
-              items: await ids(() => store.nodes.HzItem.find()),
-              n1Free: await labelIsFree(store, "n1"),
-              unhandled,
-            },
-            [
-              {
-                transaction: { status: "fulfilled", receiptTotal: 2 },
-                late: "fulfilled",
-                items: ["n1", "n2"],
-                n1Free: false,
-                unhandled: [],
-              },
-              {
-                transaction: { status: "fulfilled", receiptTotal: 0 },
-                late: "rejected",
-                items: [],
-                n1Free: true,
-                unhandled: [],
-              },
-              {
-                transaction: { status: "rejected" },
-                late: "rejected",
-                items: [],
-                n1Free: true,
-                unhandled: [],
-              },
-            ],
-          ),
-          ACCEPTED,
-          [
-            {
-              label: "hazard 2a",
-              on: { driver: ["better-sqlite3", "libsql"] },
-              today: {
-                transaction: { status: "fulfilled", receiptTotal: 0 },
-                late: "fulfilled",
-                items: ["n1", "n2"],
-                n1Free: false,
-                unhandled: [],
-              },
-            },
-          ],
-        );
+        expect({
+          transaction,
+          late: await late,
+          items: await ids(() => store.nodes.HzItem.find()),
+          n1Free: await labelIsFree(store, "n1"),
+          unhandled,
+        }).toEqual({
+          transaction: { status: "fulfilled", receiptTotal: 2 },
+          late: "fulfilled",
+          items: ["n1", "n2"],
+          n1Free: false,
+          unhandled: [],
+        });
       });
 
-      it("commits nothing of a create orphaned by a Promise.all whose sibling rejected", async () => {
+      it("drains a create orphaned by a rejected callback, then rolls it back with that error", async () => {
         const graph = buildGraph();
         const nodesWritten = createGate();
         const callbackReturned = createGate();
@@ -1786,62 +1982,159 @@ export function registerTransactionSessionHazardTests(
             insertNodesBatchReturning: async () => {
               nodesWritten.open();
               await callbackReturned.opened;
+              await nextEventLoopTurn();
             },
           },
         });
         const [store] = await createStoreWithSchema(graph, gated.backend);
         let late: Promise<Status> = Promise.resolve("rejected");
-        let transaction: Status | undefined;
-        const unhandled = await unhandledRejectionsDuring(async () => {
-          transaction = await statusOf(
-            store.transaction(
-              openingOnReturn(callbackReturned, async (tx) => {
-                const work = tx.nodes.HzItem.bulkCreate([
-                  { props: { label: "n1" }, id: "n1" },
-                  { props: { label: "n2" }, id: "n2" },
-                ]);
-                late = statusOf(work);
-                await Promise.all([
-                  work,
-                  nodesWritten.opened.then(() => {
-                    throw new Error("a sibling rejects");
-                  }),
-                ]);
+        const callbackFailure = new Error("a sibling rejects");
+        const attempt = store.transaction(
+          openingOnReturn(callbackReturned, async (tx) => {
+            const work = tx.nodes.HzItem.bulkCreate([
+              { props: { label: "n1" }, id: "n1" },
+              { props: { label: "n2" }, id: "n2" },
+            ]);
+            late = statusOf(work);
+            await Promise.all([
+              work,
+              nodesWritten.opened.then(() => {
+                throw callbackFailure;
               }),
-            ),
-          );
-          await late;
-        });
-        expectOnLane(
-          context,
-          {
-            transaction,
-            late: await late,
-            items: await ids(() => store.nodes.HzItem.find()),
-            n1Free: await labelIsFree(store, "n1"),
-            unhandled,
-          },
-          {
-            transaction: "rejected",
-            late: "rejected",
-            items: [],
-            n1Free: true,
-            unhandled: [],
-          },
-          [
-            {
-              label: "hazard 2b",
-              on: ON_EVERY_DRIVER,
-              today: {
-                transaction: "rejected",
-                late: "fulfilled",
-                items: [],
-                n1Free: true,
-                unhandled: [],
-              },
-            },
-          ],
+            ]);
+          }),
         );
+
+        await expect(attempt).rejects.toBe(callbackFailure);
+        await expect(late).resolves.toBe("fulfilled");
+        expect(await ids(() => store.nodes.HzItem.find())).toEqual([]);
+        expect(await labelIsFree(store, "n1")).toBe(true);
+      });
+
+      it("drains an admitted read and refuses a fresh read after the callback settles", async () => {
+        const graph = buildGraph();
+        const reading = createGate();
+        const returned = createGate();
+        const resume = createGate();
+        let armed = false;
+        const gated = gatedBackend(context.getBackend(), {
+          after: {
+            getNode: async (args) => {
+              if (!armed || args[2] !== "held-read") return;
+              armed = false;
+              reading.open();
+              await resume.opened;
+            },
+          },
+        });
+        const [store] = await createStoreWithSchema(graph, gated.backend);
+        await store.nodes.HzItem.create({ label: "row" }, { id: "held-read" });
+        armed = true;
+        let read: Promise<unknown> | undefined;
+        let fresh: (() => Promise<unknown>) | undefined;
+        let settled = false;
+        const transaction = store
+          .transaction(
+            openingOnReturn(returned, async (tx) => {
+              read = tx.nodes.HzItem.getById(asNodeId("held-read"));
+              fresh = () => tx.nodes.HzItem.getById(asNodeId("fresh-read"));
+              await reading.opened;
+            }),
+          )
+          .finally(() => {
+            settled = true;
+          });
+
+        await returned.opened;
+        await nextEventLoopTurn();
+        try {
+          expect(settled).toBe(false);
+          await expect(requireDefined(fresh)()).rejects.toMatchObject({
+            name: "TransactionClosedError",
+          });
+          expect(statementsMentioning(gated.trace, "fresh-read")).toEqual([]);
+        } finally {
+          resume.open();
+          await transaction;
+        }
+        await expect(requireDefined(fresh)()).rejects.toMatchObject({
+          name: "TransactionClosedError",
+          code: "TRANSACTION_CLOSED",
+        });
+        await expect(requireDefined(read)).resolves.toMatchObject({
+          id: "held-read",
+        });
+      });
+
+      it("rolls back and preserves a write failure after the callback returned", async () => {
+        const graph = buildGraph();
+        const writing = createGate();
+        const returned = createGate();
+        const lateFailure = new Error("the drained write failed");
+        const gated = gatedBackend(context.getBackend(), {
+          after: {
+            insertNodesBatchReturning: async (args) => {
+              if (!JSON.stringify(args).includes("late-failure")) return;
+              writing.open();
+              await returned.opened;
+              await nextEventLoopTurn();
+              throw lateFailure;
+            },
+          },
+        });
+        const [store] = await createStoreWithSchema(graph, gated.backend);
+        let late: Promise<unknown> | undefined;
+        const transaction = store.transaction(
+          openingOnReturn(returned, async (tx) => {
+            await tx.nodes.HzItem.create(
+              { label: "earlier" },
+              { id: "earlier" },
+            );
+            late = tx.nodes.HzItem.bulkCreate([
+              { props: { label: "late-failure" }, id: "late-failure" },
+            ]).catch((error: unknown) => error);
+            await writing.opened;
+          }),
+        );
+
+        await expect(transaction).rejects.toMatchObject({
+          name: "TransactionDoomedError",
+          cause: lateFailure,
+        });
+        await expect(requireDefined(late)).resolves.toBe(lateFailure);
+        expect(await ids(() => store.nodes.HzItem.find())).toEqual([]);
+      });
+
+      it("waits for an unawaited history adoption and its flush before the native owner commits", async () => {
+        const graph = buildGraph();
+        const backend = context.getBackend();
+        const [history] = await createAdapterStoreWithSchema(graph, backend, {
+          history: true,
+        });
+        const written = createGate();
+        const returned = createGate();
+        let adoption: Promise<Status> | undefined;
+        const transaction = backend.transactionWithNative(
+          async (_target, native) => {
+            adoption = statusOf(
+              history.withRecordedTransaction(native, async (tx) => {
+                await tx.nodes.HzItem.create({ label: "h1" }, { id: "h1" });
+                written.open();
+                await returned.opened;
+                await nextEventLoopTurn();
+              }),
+            );
+            await written.opened;
+            returned.open();
+          },
+        );
+        await transaction;
+        await expect(requireDefined(adoption)).resolves.toBe("fulfilled");
+        expect(await ids(() => history.nodes.HzItem.find())).toEqual(["h1"]);
+        const recorded = requireDefined(await history.recordedNow());
+        await expect(
+          history.asOfRecorded(recorded).nodes.HzItem.getById(asNodeId("h1")),
+        ).resolves.toMatchObject({ id: "h1" });
       });
 
       it("commits all of a bulkHardDelete cut inside its savepoint, counted, or none of it", async () => {
@@ -2070,8 +2363,8 @@ export function registerTransactionSessionHazardTests(
           resume.open();
           expect(parkedAtBoundary).toBe(true);
           expect(late).toMatchObject({
-            error: "ConfigurationError",
-            code: "CONFIGURATION_ERROR",
+            error: "TransactionClosedError",
+            code: "TRANSACTION_CLOSED",
           });
           const observation = {
             admitted: await admitted,
@@ -2146,50 +2439,17 @@ export function registerTransactionSessionHazardTests(
         await expect(second).rejects.toBe(abort);
         // Where the late call's rows landed: seen by the second transaction
         // and gone after its rollback means they were written inside it.
-        expectOnLane(
-          context,
-          acceptedOr(
-            {
-              first: await first,
-              late: await late,
-              seenInSecond,
-              items: await ids(() => store.nodes.HzItem.find()),
-            },
-            [
-              {
-                first: "fulfilled",
-                late: "rejected",
-                seenInSecond: [],
-                items: [],
-              },
-              {
-                first: "fulfilled",
-                late: "fulfilled",
-                seenInSecond: ["n1", "n2"],
-                items: ["n1", "n2"],
-              },
-              {
-                first: "rejected",
-                late: "rejected",
-                seenInSecond: [],
-                items: [],
-              },
-            ],
-          ),
-          ACCEPTED,
-          [
-            {
-              label: "hazard 2d",
-              on: { driver: ["better-sqlite3"] },
-              today: {
-                first: "fulfilled",
-                late: "fulfilled",
-                seenInSecond: ["n1", "n2"],
-                items: [],
-              },
-            },
-          ],
-        );
+        expect({
+          first: await first,
+          late: await late,
+          seenInSecond,
+          items: await ids(() => store.nodes.HzItem.find()),
+        }).toEqual({
+          first: "fulfilled",
+          late: "fulfilled",
+          seenInSecond: ["n1", "n2"],
+          items: ["n1", "n2"],
+        });
       });
     });
 
@@ -5133,42 +5393,23 @@ export function registerTransactionSessionHazardTests(
           await iterator.next();
           return { prepared: query().prepare(), stream: iterator };
         });
-        const seen: unknown[] = [];
         const abort = new Error("the later transaction rolls back");
+        const closedView = {
+          name: "TransactionClosedError",
+          code: "TRANSACTION_CLOSED",
+        };
         await expect(
           store.transaction(async (tx) => {
             await tx.nodes.HzItem.create({ label: "x1" }, { id: "x1" });
-            await prepared.execute().then(
-              (rows) => seen.push(...rows),
-              () => 0,
-            );
-            for (;;) {
-              // A refused advance ends the stream, as exhaustion does.
-              const next = await stream.next().then(
-                (result) => result,
-                (): IteratorResult<unknown> => ({
-                  done: true,
-                  value: undefined,
-                }),
-              );
-              if (next.done === true) break;
-              seen.push(next.value);
-            }
+            await expect(prepared.execute()).rejects.toMatchObject(closedView);
+            await expect(stream.next()).rejects.toMatchObject(closedView);
             throw abort;
           }),
         ).rejects.toBe(abort);
-        expectOnLane(
-          context,
-          { sawUncommittedRow: seen.includes("x1") },
-          { sawUncommittedRow: false },
-          [
-            {
-              label: "hazard 7b",
-              on: { driver: ["better-sqlite3"] },
-              today: { sawUncommittedRow: true },
-            },
-          ],
-        );
+        expect(await ids(() => store.nodes.HzItem.find())).toEqual([
+          "s1",
+          "s2",
+        ]);
       });
     });
   });

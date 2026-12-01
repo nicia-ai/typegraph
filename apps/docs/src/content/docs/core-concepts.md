@@ -900,6 +900,22 @@ across a hierarchy, declare the constraint on every kind in it with the same
 each kind's writes then claim the same key and probe the others' rows. Declared
 with `scope: "kind"`, the same constraint on each kind is uniqueness per kind.
 
+One constraint name declared on kinds of one hierarchy must use one scope on
+all of them. A `"kind"` declaration reads only its own kind while a
+`"kindWithSubClasses"` declaration reads the whole hierarchy, so with the two
+mixed, whether a value held by both kinds is refused can depend on which node
+was written first. `defineGraph` refuses such a graph with `ConfigurationError`
+(`UNIQUE_CONSTRAINT_SCOPE_CONFLICT`), naming both kinds, the constraint and the
+two scopes. The exact rule: the kinds each declaration reads (its own kind for
+`"kind"`, the whole hierarchy for `"kindWithSubClasses"`) must be the same set
+or share no kind. The same name at `"kind"` on two kinds, or at either scope on
+kinds of two unrelated hierarchies, is unaffected.
+
+TypeGraph checks the same rule when activating a schema, including when
+`instantiateGraphTemplate()` installs a template in a new graph. If a template
+carries conflicting declarations from an older graph, the error names both
+declarations and the destination stays uninitialized.
+
 TypeScript requires both `scope` and `collation`. An untyped caller that omits
 `scope` gets `"kindWithSubClasses"`, and one that omits `collation` gets
 `"binary"`. A [graph extension](/graph-extensions) that omits `scope` gets

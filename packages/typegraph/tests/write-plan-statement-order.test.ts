@@ -713,6 +713,7 @@ describe("the executor's own frame keeps that order", () => {
 
     await runWritePlan(
       {
+        graph,
         graphId: graph.id,
         registry: buildKindRegistry(graph),
         schemaVersion: store.introspect().schemaVersion,
@@ -746,7 +747,7 @@ describe("the executor's own frame keeps that order", () => {
             constraints: [],
           },
           claimPlan: planNodeCreateClaims(
-            { graphId: graph.id, registry: buildKindRegistry(graph) },
+            { graph, graphId: graph.id, registry: buildKindRegistry(graph) },
             {
               kind: "Plain",
               id: "executor-node",
@@ -807,6 +808,7 @@ describe("the executor's own frame keeps that order", () => {
 
     await runWritePlan(
       {
+        graph,
         graphId: graph.id,
         registry: buildKindRegistry(graph),
         schemaVersion: store.introspect().schemaVersion,
@@ -833,7 +835,7 @@ describe("the executor's own frame keeps that order", () => {
             constraints: [],
           },
           claimPlan: planNodeCreateClaims(
-            { graphId: graph.id, registry: buildKindRegistry(graph) },
+            { graph, graphId: graph.id, registry: buildKindRegistry(graph) },
             {
               kind: "Plain",
               id: "executor-fallback-node",
