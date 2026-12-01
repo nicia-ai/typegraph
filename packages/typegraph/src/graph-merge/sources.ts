@@ -57,11 +57,11 @@ import type { CandidateEdge, CandidatePair } from "./scoring";
 import { FORCED_MATCH_SCORE } from "./scoring";
 import { fieldText } from "./similarity";
 import type {
+  AnyNodeType,
   GraphDef,
   JsonValue,
   Node,
   NodeId,
-  NodeType,
   UniqueIntrospection,
 } from "./typegraph-internal";
 import type { ResolveConfig } from "./types";
@@ -75,7 +75,7 @@ import { UnionFind } from "./union-find";
  * for staged-only sources (`exactKey`, `unique`).
  */
 export type BaseMember = Readonly<{
-  id: NodeId<NodeType>;
+  id: NodeId<AnyNodeType>;
   kind: string;
   props: Readonly<Record<string, JsonValue>>;
   origin: "base";
@@ -107,7 +107,7 @@ export type BaseNodeLookup = Readonly<{
   bulkFindByConstraint: (
     constraintName: string,
     items: readonly Readonly<{ props: Record<string, unknown> }>[],
-  ) => Promise<readonly (Node<NodeType> | undefined)[]>;
+  ) => Promise<readonly (Node<AnyNodeType> | undefined)[]>;
   /**
    * The non-unique sibling (typegraph 0.30): for each item, the live committed nodes
    * sharing its declared-INDEX key (computed from props), returned per item in input
@@ -120,7 +120,7 @@ export type BaseNodeLookup = Readonly<{
     indexName: string,
     items: readonly Readonly<{ props: Record<string, unknown> }>[],
     options?: Readonly<{ limitPerInput?: number }>,
-  ) => Promise<readonly (readonly Node<NodeType>[])[]>;
+  ) => Promise<readonly (readonly Node<AnyNodeType>[])[]>;
 }>;
 
 /** Runtime, kind-string-keyed view of a store's node collections for base lookups. */
@@ -141,8 +141,8 @@ export type BaseLookupStore = Readonly<{
  */
 export type SourceScope = Readonly<{
   kind: string;
-  blocks: ReadonlyMap<string, readonly Node<NodeType>[]>;
-  nodes?: readonly Node<NodeType>[];
+  blocks: ReadonlyMap<string, readonly Node<AnyNodeType>[]>;
+  nodes?: readonly Node<AnyNodeType>[];
   uniqueConstraints?: readonly UniqueIntrospection[];
   blockIndex?: string;
   /** When set, `exactKey` bounds the no-key (`"unblocked"`) bucket by sorted-
@@ -168,7 +168,7 @@ export type CandidateSource = Readonly<{
  * being proposed as the same endpoint. Guarantees every proposal has a single
  * canonical `(a, b)` representation regardless of enumeration order.
  */
-function orderEndpoints<K extends NodeType>(
+function orderEndpoints<K extends AnyNodeType>(
   left: Node<K>,
   right: Node<K>,
   sources: readonly MatchSource[],
@@ -181,7 +181,7 @@ function orderEndpoints<K extends NodeType>(
 }
 
 /** Sorts a bucket's members by ascending node id (defensive — blocking already does). */
-function sortMembersById<K extends NodeType>(
+function sortMembersById<K extends AnyNodeType>(
   members: readonly Node<K>[],
 ): readonly Node<K>[] {
   return [...members].sort((left, right) => compareStrings(left.id, right.id));
@@ -189,7 +189,7 @@ function sortMembersById<K extends NodeType>(
 
 /** Visits the blocked buckets in sorted-key order. */
 function sortedBucketKeys(
-  blocks: ReadonlyMap<string, readonly Node<NodeType>[]>,
+  blocks: ReadonlyMap<string, readonly Node<AnyNodeType>[]>,
 ): readonly string[] {
   return [...blocks.keys()].sort((left, right) => compareStrings(left, right));
 }
@@ -203,7 +203,7 @@ const NODE_SYSTEM_FIELDS: ReadonlySet<string> = new Set(["id", "kind", "meta"]);
  * base lookup's props from a staged node and a {@link BaseMember}'s props from the
  * returned committed node — without a second fetch or any knowledge of the schema.
  */
-function nodeProps(node: Node<NodeType>): Record<string, JsonValue> {
+function nodeProps(node: Node<AnyNodeType>): Record<string, JsonValue> {
   // Data-keyed: schema property names spread onto the public node.
   const props = createDataKeyedBag<JsonValue>();
   for (const [key, value] of Object.entries(
@@ -239,7 +239,7 @@ export type KeylessConfig = Readonly<{
  * so both honour `ResolveConfig.keyless` identically rather than the helper silently
  * ignoring it.
  */
-export function keylessConfigFor<G extends GraphDef, K extends NodeType>(
+export function keylessConfigFor<G extends GraphDef, K extends AnyNodeType>(
   resolveConfig: ResolveConfig<G, K>,
 ): KeylessConfig | undefined {
   if (resolveConfig.keyless === undefined) {
@@ -260,7 +260,7 @@ export function keylessConfigFor<G extends GraphDef, K extends NodeType>(
  * neighbours. O(n·window) instead of O(n²); `window ≥ n-1` degenerates to all-vs-all.
  */
 function windowedPairs(
-  members: readonly Node<NodeType>[],
+  members: readonly Node<AnyNodeType>[],
   config: KeylessConfig,
 ): readonly CandidatePair[] {
   const keyed = members.map((node) => ({
@@ -299,7 +299,7 @@ function windowedPairs(
  * (they are already bounded by the key). Unset preserves all-vs-all for every bucket.
  */
 export function pairsFromBlocks(
-  blocks: ReadonlyMap<string, readonly Node<NodeType>[]>,
+  blocks: ReadonlyMap<string, readonly Node<AnyNodeType>[]>,
   keyless?: KeylessConfig,
 ): readonly CandidatePair[] {
   const pairs: CandidatePair[] = [];
@@ -347,7 +347,7 @@ export function pairsFromBlocks(
  * Cross-bucket / cross-constraint duplicates are left for the scoring stage to dedup.
  */
 export function forcedEdgesFromBlocks(
-  blocks: ReadonlyMap<string, readonly Node<NodeType>[]>,
+  blocks: ReadonlyMap<string, readonly Node<AnyNodeType>[]>,
 ): readonly CandidateEdge[] {
   const edges: CandidateEdge[] = [];
   for (const bucketKey of sortedBucketKeys(blocks)) {
@@ -779,7 +779,7 @@ export const baseKeySource: CandidateSource = {
     // Like `bulkFindByConstraint`, an unknown index name / type-incompatible field
     // throws a typegraph error; surface it as a typed MergeError carrying the index +
     // kind rather than letting it be masked as the generic "Merge failed" wrapper.
-    let matchesByNode: readonly (readonly Node<NodeType>[])[];
+    let matchesByNode: readonly (readonly Node<AnyNodeType>[])[];
     try {
       matchesByNode = await collection.bulkFindByIndex(blockIndex, items);
     } catch (error) {

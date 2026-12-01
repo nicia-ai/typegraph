@@ -1,5 +1,5 @@
 import { type GraphDef } from "../core/define-graph";
-import { type AnyEdgeType, type NodeType } from "../core/types";
+import { type AnyEdgeType, type AnyNodeType } from "../core/types";
 import { ConfigurationError } from "../errors";
 import {
   type IdentityFacade,
@@ -30,11 +30,14 @@ type EdgeWriteMethodName = (typeof EDGE_WRITE_NAMES)[number];
 // surface that defines NodeWrites / EdgeWrites.
 // eslint-disable-next-line @typescript-eslint/no-unused-vars -- compile-time assertion
 type _receiptNodeSurfaceIsComplete = Assert<
-  Equal<NodeWriteMethodName, keyof NodeWrites<NodeType, string>>
+  Equal<NodeWriteMethodName, keyof NodeWrites<AnyNodeType, string>>
 >;
 // eslint-disable-next-line @typescript-eslint/no-unused-vars -- compile-time assertion
 type _receiptEdgeSurfaceIsComplete = Assert<
-  Equal<EdgeWriteMethodName, keyof EdgeWrites<AnyEdgeType, NodeType, NodeType>>
+  Equal<
+    EdgeWriteMethodName,
+    keyof EdgeWrites<AnyEdgeType, AnyNodeType, AnyNodeType>
+  >
 >;
 // wrapTransactionIdentity re-implements the facade method by method, so a new
 // IdentityFacade method that nobody adds here would silently bypass both the

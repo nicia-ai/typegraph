@@ -24,7 +24,7 @@ import {
   keylessConfigFor,
   pairsFromBlocks,
 } from "./sources";
-import type { Node, NodeType } from "./typegraph-internal";
+import type { AnyNodeType, Node } from "./typegraph-internal";
 import type { ComparisonCeilingPolicy, ResolveConfig } from "./types";
 
 export type { CandidateEdge, CandidateGenResult } from "./scoring";
@@ -44,14 +44,14 @@ export type { CandidateEdge, CandidateGenResult } from "./scoring";
  * @returns `ok({ edges, warnings })`, or `err(...)` when the `"error"` ceiling
  *   fires or a `vector`/`hybrid` guard trips.
  */
-export function generateCandidates<K extends NodeType>(
+export function generateCandidates<K extends AnyNodeType>(
   blocks: ReadonlyMap<string, readonly Node<K>[]>,
   resolveConfig: ResolveConfig,
   ctx: SimilarityContext,
   ceilingPolicy: ComparisonCeilingPolicy,
   maxComparisonsPerKind?: number,
 ): Result<CandidateGenResult, MergeError> {
-  const widened = blocks as ReadonlyMap<string, readonly Node<NodeType>[]>;
+  const widened = blocks as ReadonlyMap<string, readonly Node<AnyNodeType>[]>;
   return scoreCandidates(
     {
       pairs: pairsFromBlocks(widened, keylessConfigFor(resolveConfig)),

@@ -13,8 +13,8 @@ import {
 } from "../../backend/types";
 import { type GraphDef } from "../../core/define-graph";
 import {
+  type AnyNodeType,
   type NodeId,
-  type NodeType,
   type TemporalMode,
 } from "../../core/types";
 import {
@@ -124,19 +124,19 @@ export type NodeSetUpdateRequest =
  * Narrows unparameterized Node to Node<N>.
  * Safe: props are validated by Zod at creation/update boundaries.
  */
-function narrowNode<N extends NodeType>(node: Node): Node<N> {
+function narrowNode<N extends AnyNodeType>(node: Node): Node<N> {
   return node as Node<N>;
 }
 
 /**
  * Narrows a readonly Node array to Node<N>[].
  */
-function narrowNodes<N extends NodeType>(nodes: readonly Node[]): Node<N>[] {
+function narrowNodes<N extends AnyNodeType>(nodes: readonly Node[]): Node<N>[] {
   return nodes as Node<N>[];
 }
 
 /** Adapts a schema-shaped typed callback to the runtime dynamic accessor. */
-type NodeCollectionPredicateAccessor<N extends NodeType> =
+type NodeCollectionPredicateAccessor<N extends AnyNodeType> =
   string extends N["kind"] ? DynamicNodeAccessor : NodeAccessor<N>;
 
 /** Supports both dynamic `.field(name)` and a typed property named `field`. */
@@ -159,7 +159,7 @@ function createFieldMember(
   });
 }
 
-function evaluateNodePredicate<N extends NodeType>(
+function evaluateNodePredicate<N extends AnyNodeType>(
   accessor: DynamicNodeAccessor,
   predicate: (accessor: NodeCollectionPredicateAccessor<N>) => Predicate,
 ): Predicate {

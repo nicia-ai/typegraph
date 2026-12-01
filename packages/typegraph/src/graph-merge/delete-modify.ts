@@ -48,11 +48,11 @@ import type {
 } from "./staging";
 import type { DeletedEdge, ValidWindow } from "./state-diff";
 import type {
+  AnyNodeType,
   EdgeId,
   GraphDef,
   JsonValue,
   NodeId,
-  NodeType,
 } from "./typegraph-internal";
 import type {
   BranchId,
@@ -65,7 +65,7 @@ import type {
 import { reopensValidity } from "./valid-window";
 
 /** A node id in its untyped (`NodeType`-default) branded form. */
-type AnyNodeId = NodeId<NodeType>;
+type AnyNodeId = NodeId<AnyNodeType>;
 /** The `(kind, id)` of a node the delete/modify resolution finally deletes. */
 type DeletedNodeRef = Readonly<{ id: AnyNodeId; kind: string }>;
 type BranchTagged = Readonly<{ branchId: BranchId }>;

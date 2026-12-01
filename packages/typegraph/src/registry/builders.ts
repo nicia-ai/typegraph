@@ -13,8 +13,8 @@ import {
 import { effectiveTargetCardinality } from "../core/edge-integrity-options";
 import {
   type AnyEdgeType,
+  type AnyNodeType,
   type EdgeRegistration,
-  type NodeType,
 } from "../core/types";
 import { type NamedOntologyRelation } from "../ontology/validation";
 import { structuralSubtypeProjection } from "../schema/structural-subtype-projection";
@@ -126,8 +126,8 @@ export function buildGraphEdgeKindFacts(
  */
 function extractNodeTypes<G extends GraphDef>(
   graph: G,
-): ReadonlyMap<string, NodeType> {
-  const result = new Map<string, NodeType>();
+): ReadonlyMap<string, AnyNodeType> {
+  const result = new Map<string, AnyNodeType>();
 
   for (const typeName of getNodeKinds(graph)) {
     const registration = graph.nodes[typeName];

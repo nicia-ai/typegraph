@@ -8,11 +8,11 @@ import { normalizeTargetMap, validateTargetMapEntries } from "./edge-endpoints";
 import { assertJsonValue } from "./json-value";
 import { assertKindSchemaIsObject, type KindSchema } from "./kind-schema";
 import {
+  type AnyNodeType,
   EDGE_TYPE_BRAND,
   type EdgeTargets,
   type EdgeType,
   type KindAnnotations,
-  type NodeType,
 } from "./types";
 
 // ============================================================
@@ -24,7 +24,7 @@ import {
  */
 export type DefineEdgeOptions<
   S extends KindSchema,
-  From extends readonly NodeType[] | undefined = undefined,
+  From extends readonly AnyNodeType[] | undefined = undefined,
   To extends EdgeTargets | undefined = undefined,
 > = Readonly<{
   /** Zod schema for edge properties (defaults to empty object) */
@@ -101,8 +101,8 @@ export function defineEdge<K extends string>(name: K): EdgeType<K, EmptySchema>;
 export function defineEdge<
   K extends string,
   S extends KindSchema,
-  From extends readonly NodeType[],
-  To extends readonly NodeType[],
+  From extends readonly AnyNodeType[],
+  To extends readonly AnyNodeType[],
 >(
   name: K,
   options: DefineEdgeOptions<S, From, To> & { from: From; to: To },
@@ -112,8 +112,11 @@ export function defineEdge<
 export function defineEdge<
   K extends string,
   S extends KindSchema,
-  From extends readonly NodeType[],
-  To extends Record<From[number]["kind"], readonly [NodeType, ...NodeType[]]>,
+  From extends readonly AnyNodeType[],
+  To extends Record<
+    From[number]["kind"],
+    readonly [AnyNodeType, ...AnyNodeType[]]
+  >,
 >(
   name: K,
   options: DefineEdgeOptions<S, From, To> & { from: From; to: To },
@@ -129,7 +132,7 @@ export function defineEdge<K extends string, S extends KindSchema>(
 export function defineEdge<
   K extends string,
   S extends KindSchema,
-  From extends readonly NodeType[] | undefined,
+  From extends readonly AnyNodeType[] | undefined,
   To extends EdgeTargets | undefined,
 >(
   name: K,

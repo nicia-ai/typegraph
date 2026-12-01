@@ -82,6 +82,7 @@ export type { KindSchema } from "./kind-schema";
 export {
   type AnyEdgeRegistration,
   type AnyEdgeType,
+  type AnyNodeType,
   asEdgeId,
   asNodeId,
   type Cardinality,

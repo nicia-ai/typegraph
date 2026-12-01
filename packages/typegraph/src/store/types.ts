@@ -29,6 +29,7 @@ import type {
 import { type RecordedInstant } from "../core/temporal";
 import {
   type AnyEdgeType,
+  type AnyNodeType,
   type EdgeId,
   type EdgeRegistration,
   type EdgeType,
@@ -36,7 +37,6 @@ import {
   type KindEntity,
   type NodeId,
   type NodeRegistration,
-  type NodeType,
   type TemporalMode,
 } from "../core/types";
 import type { IdentityFacade, IdentityWriteSummary } from "../identity/types";
@@ -102,7 +102,7 @@ import type {
  * Recursively widens mutable arrays, tuples, and plain objects to accept
  * `readonly` equivalents at write-input boundaries while preserving primitives,
  * non-plain objects (`Date`, `Uint8Array`, `ArrayBuffer`, `RegExp`, `Map`,
- * `Set`, `WeakMap`, `WeakSet`, `Error`, `Promise`, functions), branded types
+ * `Set`, `WeakMap`, `WeakSet`, `Promise`, functions), branded types
  * (including `EmbeddingValue` and Zod `.brand()`), unions, and exact optional
  * properties unchanged.
  */
@@ -118,7 +118,6 @@ export type DeepReadonlyInput<T> =
       | undefined
       | Date
       | RegExp
-      | Error
       | ArrayBufferLike
       | ArrayBufferView
       | Promise<unknown>
@@ -248,7 +247,7 @@ export type NodeMeta = MapRowToMeta<NodeRow, TemporalMetaFieldMap> &
  * - `node.name` instead of `node.props.name`
  * - System metadata is under `node.meta.*`
  */
-export type Node<N extends NodeType = NodeType> = Readonly<{
+export type Node<N extends AnyNodeType = AnyNodeType> = Readonly<{
   kind: N["kind"];
   id: NodeId<N>;
   meta: NodeMeta;
@@ -441,7 +440,7 @@ export type NodeReparentResult<
 /**
  * Input for creating a node.
  */
-export type CreateNodeInput<N extends NodeType = NodeType> = Readonly<{
+export type CreateNodeInput<N extends AnyNodeType = AnyNodeType> = Readonly<{
   kind: N["kind"];
   id?: string; // Optional - will generate ULID if not provided
   props: z.infer<N["schema"]>;
@@ -483,7 +482,9 @@ export type HeterogeneousNodeUpsertInput<
   G extends GraphDef,
   K extends NodeKinds<G> = NodeKinds<G>,
 > = {
-  [P in K]: G["nodes"][P] extends Readonly<{ type: infer N extends NodeType }> ?
+  [P in K]: G["nodes"][P] extends (
+    Readonly<{ type: infer N extends AnyNodeType }>
+  ) ?
     Readonly<{
       kind: P;
       id: NodeId<N>;
@@ -496,7 +497,8 @@ export type HeterogeneousNodeForKind<
   G extends GraphDef,
   K extends NodeKinds<G>,
 > =
-  G["nodes"][K] extends Readonly<{ type: infer N extends NodeType }> ? Node<N>
+  G["nodes"][K] extends Readonly<{ type: infer N extends AnyNodeType }> ?
+    Node<N>
   : never;
 
 /** Ordered postimages returned by the recorded heterogeneous batch. */
@@ -516,7 +518,7 @@ export type HeterogeneousNodeUpsertResult<
 /**
  * Input for updating a node.
  */
-export type UpdateNodeInput<N extends NodeType = NodeType> = Readonly<{
+export type UpdateNodeInput<N extends AnyNodeType = AnyNodeType> = Readonly<{
   kind: N["kind"];
   id: NodeId<N>;
   props: Partial<z.infer<N["schema"]>>;
@@ -542,8 +544,8 @@ export type EdgeMeta = MapRowToMeta<EdgeRow, TemporalMetaFieldMap>;
  */
 export type Edge<
   E extends AnyEdgeType = EdgeType,
-  From extends NodeType = NodeType,
-  To extends NodeType = NodeType,
+  From extends AnyNodeType = AnyNodeType,
+  To extends AnyNodeType = AnyNodeType,
 > = Readonly<{
   id: EdgeId<E>;
   kind: E["kind"];
@@ -1135,10 +1137,11 @@ export type GetOrCreateAction = "created" | "found" | "updated" | "resurrected";
 /**
  * Result of a node getOrCreateByConstraint operation.
  */
-export type NodeGetOrCreateByConstraintResult<N extends NodeType> = Readonly<{
-  node: Node<N>;
-  action: GetOrCreateAction;
-}>;
+export type NodeGetOrCreateByConstraintResult<N extends AnyNodeType> =
+  Readonly<{
+    node: Node<N>;
+    action: GetOrCreateAction;
+  }>;
 
 /**
  * Options for node getOrCreateByConstraint operations.
@@ -1274,8 +1277,8 @@ export type GraphNodeReference<G extends GraphDef> = {
  * stated: when the same id exists under two kinds, a mislabelled reference
  * names the other kind's node.
  */
-export type PolymorphicNodeReference<N extends NodeType> =
-  N extends NodeType ?
+export type PolymorphicNodeReference<N extends AnyNodeType> =
+  N extends AnyNodeType ?
     Readonly<{ kind: string; id: NodeId<PolymorphicNodeType<N>> }>
   : never;
 
@@ -1309,12 +1312,12 @@ export type GraphEdgeForKinds<G extends GraphDef, K extends EdgeKinds<G>> = {
     G,
     G["edges"][P]["type"],
     G["edges"][P]["from"][number],
-    G["edges"][P]["to"] extends readonly (infer N extends NodeType)[] ? N
+    G["edges"][P]["to"] extends readonly (infer N extends AnyNodeType)[] ? N
     : G["edges"][P]["to"] extends (
-      Record<string, readonly (infer N extends NodeType)[]>
+      Record<string, readonly (infer N extends AnyNodeType)[]>
     ) ?
       N
-    : NodeType
+    : AnyNodeType
   >;
 }[K];
 
@@ -1400,8 +1403,8 @@ export type BulkFindEdgesToResult<
  */
 export type EdgeGetOrCreateByEndpointsResult<
   E extends AnyEdgeType,
-  From extends NodeType = NodeType,
-  To extends NodeType = NodeType,
+  From extends AnyNodeType = AnyNodeType,
+  To extends AnyNodeType = AnyNodeType,
 > = Readonly<{
   edge: Edge<E, From, To>;
   action: GetOrCreateAction;
@@ -1492,7 +1495,7 @@ export type EdgeGetOrCreateByEndpointsOptions<E extends AnyEdgeType> =
  * `Whole` is expected.
  */
 export type NodeCollection<
-  N extends NodeType,
+  N extends AnyNodeType,
   CN extends string = string,
   Whole extends CompositionWholeInput = CompositionWholeInput,
 > = Readonly<{
@@ -2110,14 +2113,14 @@ export type NodeCollection<
  * This provides compile-time checking that edge endpoints match the
  * allowed node kinds defined in the edge registration.
  */
-export type NodeRef<N extends NodeType = NodeType> =
+export type NodeRef<N extends AnyNodeType = AnyNodeType> =
   Node<N> | Readonly<{ kind: N["kind"]; id: string }>;
 
 export type KindNodeTypes<G extends GraphDef, K> =
   K extends keyof G["nodes"] ? G["nodes"][K]["type"] : never;
 
-export type AssignableNodeTypes<G extends GraphDef, N extends NodeType> =
-  N extends NodeType ?
+export type AssignableNodeTypes<G extends GraphDef, N extends AnyNodeType> =
+  N extends AnyNodeType ?
     KindNodeTypes<G, Exclude<AssignableNodeKinds<G, N["kind"]>, N["kind"]>>
   : never;
 
@@ -2133,7 +2136,7 @@ export type AssignableNodeTypes<G extends GraphDef, N extends NodeType> =
  * reads the `(kind, id)` pair as stated and refuses a kind the edge does not
  * admit with `EndpointError`.
  */
-export type EdgeEndpointRef<G extends GraphDef, N extends NodeType> =
+export type EdgeEndpointRef<G extends GraphDef, N extends AnyNodeType> =
   | NodeRef<N | AssignableNodeTypes<G, N>>
   | PolymorphicNodeReference<N | AssignableNodeTypes<G, N>>;
 
@@ -2146,8 +2149,8 @@ export type EdgeEndpointRef<G extends GraphDef, N extends NodeType> =
 export type EdgeInGraph<
   G extends GraphDef,
   E extends AnyEdgeType,
-  From extends NodeType,
-  To extends NodeType,
+  From extends AnyNodeType,
+  To extends AnyNodeType,
 > = Edge<E, SubsumedNodeType<G, From>, SubsumedNodeType<G, To>>;
 
 /**
@@ -2205,8 +2208,8 @@ export type EdgeCreateArguments<E extends AnyEdgeType> =
  * ```
  */
 export type EdgeEndpointPairTypes = Readonly<{
-  from: NodeType;
-  to: NodeType;
+  from: AnyNodeType;
+  to: AnyNodeType;
 }>;
 
 export type EdgeBulkCreateItem<
@@ -2322,8 +2325,8 @@ export type EdgeGetOrCreateByEndpointsArguments<
  */
 export type EdgeCollection<
   E extends AnyEdgeType,
-  From extends NodeType = NodeType,
-  To extends NodeType = NodeType,
+  From extends AnyNodeType = AnyNodeType,
+  To extends AnyNodeType = AnyNodeType,
   Pairs extends EdgeEndpointPairTypes = { from: From; to: To },
   InputId extends string = EdgeId<E>,
   G extends GraphDef = GraphWithoutOntology,
@@ -2727,8 +2730,8 @@ export type EdgeFromTypes<R extends EdgeRegistration> =
   R["from"] extends readonly (infer N)[] ? N : never;
 
 export type ExtractTargets<T> =
-  T extends readonly (infer N extends NodeType)[] ? N
-  : T extends Record<string, readonly (infer N extends NodeType)[]> ? N
+  T extends readonly (infer N extends AnyNodeType)[] ? N
+  : T extends Record<string, readonly (infer N extends AnyNodeType)[]> ? N
   : never;
 
 /**
@@ -2737,25 +2740,27 @@ export type ExtractTargets<T> =
 export type EdgeToTypes<R extends EdgeRegistration> = ExtractTargets<R["to"]>;
 
 export type ExtractAllowedPairs<From, To> =
-  To extends readonly (infer ToNode extends NodeType)[] ?
+  To extends readonly (infer ToNode extends AnyNodeType)[] ?
     {
-      from: From extends readonly (infer FromNode extends NodeType)[] ? FromNode
-      : NodeType;
+      from: From extends readonly (infer FromNode extends AnyNodeType)[] ?
+        FromNode
+      : AnyNodeType;
       to: ToNode;
     }
-  : To extends Record<string, readonly NodeType[]> ?
+  : To extends Record<string, readonly AnyNodeType[]> ?
     {
       [K in keyof To & string]: {
         from: Extract<
-          From extends readonly (infer FromNode extends NodeType)[] ? FromNode
-          : NodeType,
+          From extends readonly (infer FromNode extends AnyNodeType)[] ?
+            FromNode
+          : AnyNodeType,
           { kind: K }
         >;
-        to: To[K] extends readonly (infer ToNode extends NodeType)[] ? ToNode
-        : NodeType;
+        to: To[K] extends readonly (infer ToNode extends AnyNodeType)[] ? ToNode
+        : AnyNodeType;
       };
     }[keyof To & string]
-  : { from: NodeType; to: NodeType };
+  : { from: AnyNodeType; to: AnyNodeType };
 
 /**
  * Extract the allowed endpoint pairs from an EdgeRegistration.
@@ -2766,10 +2771,10 @@ export type EdgeAllowedPairs<R extends EdgeRegistration> = ExtractAllowedPairs<
 >;
 
 export type EdgeFromNodeTypes<R extends EdgeRegistration> =
-  EdgeFromTypes<R> extends NodeType ? EdgeFromTypes<R> : NodeType;
+  EdgeFromTypes<R> extends AnyNodeType ? EdgeFromTypes<R> : AnyNodeType;
 
 export type EdgeToNodeTypes<R extends EdgeRegistration> =
-  EdgeToTypes<R> extends NodeType ? EdgeToTypes<R> : NodeType;
+  EdgeToTypes<R> extends AnyNodeType ? EdgeToTypes<R> : AnyNodeType;
 
 /**
  * Create a type-safe EdgeCollection from an EdgeRegistration.
@@ -2820,7 +2825,7 @@ export type GraphEdgeCollections<G extends GraphDef> = {
 
 /** Temporal-aware node reads — a {@link StoreView} pins these. */
 export type NodeTemporalReads<
-  N extends NodeType,
+  N extends AnyNodeType,
   CN extends string = string,
 > = Pick<NodeCollection<N, CN>, (typeof NODE_TEMPORAL_READ_NAMES)[number]>;
 
@@ -2830,13 +2835,13 @@ export type NodeTemporalReads<
  * and refuses them on a temporal pin.
  */
 export type NodeCurrentReads<
-  N extends NodeType,
+  N extends AnyNodeType,
   CN extends string = string,
 > = Pick<NodeCollection<N, CN>, (typeof CURRENT_ONLY_READ_NAMES)[number]>;
 
 /** Node writes — never available on a read-only {@link StoreView}. */
 export type NodeWrites<
-  N extends NodeType,
+  N extends AnyNodeType,
   CN extends string = string,
   Whole extends CompositionWholeInput = CompositionWholeInput,
 > = Pick<NodeCollection<N, CN, Whole>, (typeof NODE_WRITE_NAMES)[number]>;
@@ -2844,8 +2849,8 @@ export type NodeWrites<
 /** Temporal-aware edge reads — a {@link StoreView} pins these. */
 export type EdgeTemporalReads<
   E extends AnyEdgeType,
-  From extends NodeType = NodeType,
-  To extends NodeType = NodeType,
+  From extends AnyNodeType = AnyNodeType,
+  To extends AnyNodeType = AnyNodeType,
   Pairs extends EdgeEndpointPairTypes = { from: From; to: To },
   InputId extends string = EdgeId<E>,
   G extends GraphDef = GraphWithoutOntology,
@@ -2860,8 +2865,8 @@ export type EdgeTemporalReads<
  */
 export type EdgeBatchReads<
   E extends AnyEdgeType,
-  From extends NodeType = NodeType,
-  To extends NodeType = NodeType,
+  From extends AnyNodeType = AnyNodeType,
+  To extends AnyNodeType = AnyNodeType,
   Pairs extends EdgeEndpointPairTypes = { from: From; to: To },
   InputId extends string = EdgeId<E>,
   G extends GraphDef = GraphWithoutOntology,
@@ -2873,8 +2878,8 @@ export type EdgeBatchReads<
 /** Edge writes — never available on a read-only {@link StoreView}. */
 export type EdgeWrites<
   E extends AnyEdgeType,
-  From extends NodeType = NodeType,
-  To extends NodeType = NodeType,
+  From extends AnyNodeType = AnyNodeType,
+  To extends AnyNodeType = AnyNodeType,
   Pairs extends EdgeEndpointPairTypes = { from: From; to: To },
   InputId extends string = EdgeId<E>,
   G extends GraphDef = GraphWithoutOntology,
@@ -2892,7 +2897,7 @@ export type EdgeWrites<
  * pinned form of {@link NodeTemporalReads}.
  */
 export type StoreViewNodeCollection<
-  N extends NodeType,
+  N extends AnyNodeType,
   CN extends string = string,
 > = Readonly<{
   /** Get a node by ID at the view's pinned coordinate. */
@@ -2925,8 +2930,8 @@ export type StoreViewNodeCollection<
  */
 export type StoreViewEdgeCollection<
   E extends AnyEdgeType,
-  From extends NodeType = NodeType,
-  To extends NodeType = NodeType,
+  From extends AnyNodeType = AnyNodeType,
+  To extends AnyNodeType = AnyNodeType,
   Pairs extends EdgeEndpointPairTypes = {
     from: From;
     to: To;
@@ -3070,7 +3075,7 @@ export type RecordedScanPage<T> = Readonly<{
 }>;
 
 /** Recorded-time reconstructing reads for one node kind. */
-export type RecordedStoreViewNodeCollection<N extends NodeType> = Pick<
+export type RecordedStoreViewNodeCollection<N extends AnyNodeType> = Pick<
   StoreViewNodeCollection<N>,
   (typeof RECORDED_POINT_READ_NAMES)[number]
 > &
@@ -3082,8 +3087,8 @@ export type RecordedStoreViewNodeCollection<N extends NodeType> = Pick<
 /** Recorded-time reconstructing reads for one edge kind. */
 export type RecordedStoreViewEdgeCollection<
   E extends AnyEdgeType,
-  From extends NodeType = NodeType,
-  To extends NodeType = NodeType,
+  From extends AnyNodeType = AnyNodeType,
+  To extends AnyNodeType = AnyNodeType,
   Pairs extends EdgeEndpointPairTypes = {
     from: From;
     to: To;
@@ -3537,9 +3542,9 @@ export type WidenBrandedIds<T> = {
 
 /** Replace a branded ID with `string`, recursing one level into arrays. */
 export type UnbrandParam<T> =
-  T extends NodeId<NodeType> ? string
+  T extends NodeId<AnyNodeType> ? string
   : T extends EdgeId<AnyEdgeType> ? string
-  : T extends readonly NodeId<NodeType>[] ? readonly string[]
+  : T extends readonly NodeId<AnyNodeType>[] ? readonly string[]
   : T extends readonly EdgeId<AnyEdgeType>[] ? readonly string[]
   : T extends readonly (infer Item extends Record<string, unknown>)[] ?
     readonly UnbrandRecord<Item>[]
@@ -3547,7 +3552,7 @@ export type UnbrandParam<T> =
 
 /** Replace branded ID values in object properties (does not recurse into nested structures). */
 export type UnbrandRecord<T extends Record<string, unknown>> = {
-  readonly [K in keyof T]: T[K] extends NodeId<NodeType> ? string
+  readonly [K in keyof T]: T[K] extends NodeId<AnyNodeType> ? string
   : T[K] extends EdgeId<AnyEdgeType> ? string
   : T[K];
 };
@@ -3582,9 +3587,9 @@ export type DynamicNodeCollection<K extends string = string> = WidenBrandedIds<
 export type DynamicEdgeCollection<E extends AnyEdgeType = AnyEdgeType> = Omit<
   EdgeCollection<
     E,
-    NodeType,
-    NodeType,
-    { from: NodeType; to: NodeType },
+    AnyNodeType,
+    AnyNodeType,
+    { from: AnyNodeType; to: AnyNodeType },
     string
   >,
   "create"
@@ -3634,7 +3639,8 @@ export type RuntimeNodeReferenceFor<T extends RuntimeNodeKind> =
 
 /** An edge value narrowed to the edge token that licensed its read. */
 export type RuntimeEdgeFor<T extends RuntimeEdgeKind> =
-  T extends RuntimeEdgeKind ? Edge<RuntimeEdgeTypeFor<T>, NodeType, NodeType>
+  T extends RuntimeEdgeKind ?
+    Edge<RuntimeEdgeTypeFor<T>, AnyNodeType, AnyNodeType>
   : never;
 
 /** Input for {@link Store.bulkFindRuntimeEdgesFrom}. */

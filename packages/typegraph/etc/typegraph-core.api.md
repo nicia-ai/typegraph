@@ -26,22 +26,25 @@ export type AllNodeTypes<G extends GraphDef> = {
 }[NodeKinds<G>];
 
 // @public
-export type AnyEdgeRegistration = EdgeRegistration<AnyEdgeType, NodeType, NodeType, EdgeTargets>;
+export type AnyEdgeRegistration = EdgeRegistration<AnyEdgeType, AnyNodeType, AnyNodeType, EdgeTargets>;
 
 // @public
-export type AnyEdgeType = EdgeType<string, KindSchema, readonly NodeType[] | undefined, EdgeTargets | undefined>;
+export type AnyEdgeType = EdgeType<string, KindSchema, readonly AnyNodeType[] | undefined, EdgeTargets | undefined>;
+
+// @public
+export type AnyNodeType = NodeType<string, KindSchema>;
 
 // @public
 export function asEdgeId<E extends AnyEdgeType = AnyEdgeType>(value: string): EdgeId<E>;
 
 // @public
-export function asNodeId<N extends NodeType = NodeType>(value: string): NodeId<N>;
+export function asNodeId<N extends AnyNodeType = AnyNodeType>(value: string): NodeId<N>;
 
 // @public
 export function asRecordedInstant(value: string): RecordedInstant;
 
 // @public
-function broader<N extends NodeType, B extends NodeType>(narrowerConcept: N, broaderConcept: B): TypedOntologyRelation<typeof META_EDGE_BROADER, N, B>;
+function broader<N extends AnyNodeType, B extends AnyNodeType>(narrowerConcept: N, broaderConcept: B): TypedOntologyRelation<typeof META_EDGE_BROADER, N, B>;
 
 // @public
 export type Cardinality = "many" | "one" | "unique" | "oneActive";
@@ -186,13 +189,13 @@ export const DEFAULT_SEARCHABLE_LANGUAGE: "english";
 export function defineEdge<K extends string>(name: K): EdgeType<K, EmptySchema>;
 
 // @public (undocumented)
-export function defineEdge<K extends string, S extends KindSchema, From extends readonly NodeType[], To extends readonly NodeType[]>(name: K, options: DefineEdgeOptions<S, From, To> & {
+export function defineEdge<K extends string, S extends KindSchema, From extends readonly AnyNodeType[], To extends readonly AnyNodeType[]>(name: K, options: DefineEdgeOptions<S, From, To> & {
     from: From;
     to: To;
 }): EdgeType<K, S, From, To>;
 
 // @public (undocumented)
-export function defineEdge<K extends string, S extends KindSchema, From extends readonly NodeType[], To extends Record<From[number]["kind"], readonly [NodeType, ...NodeType[]]>>(name: K, options: DefineEdgeOptions<S, From, To> & {
+export function defineEdge<K extends string, S extends KindSchema, From extends readonly AnyNodeType[], To extends Record<From[number]["kind"], readonly [AnyNodeType, ...AnyNodeType[]]>>(name: K, options: DefineEdgeOptions<S, From, To> & {
     from: From;
     to: To;
 }): EdgeType<K, S, From, To>;
@@ -201,7 +204,7 @@ export function defineEdge<K extends string, S extends KindSchema, From extends 
 export function defineEdge<K extends string, S extends KindSchema>(name: K, options: DefineEdgeOptions<S, undefined, undefined>): EdgeType<K, S>;
 
 // @public
-export type DefineEdgeOptions<S extends KindSchema, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
+export type DefineEdgeOptions<S extends KindSchema, From extends readonly AnyNodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
     schema?: S;
     description?: string;
     annotations?: KindAnnotations;
@@ -210,7 +213,7 @@ export type DefineEdgeOptions<S extends KindSchema, From extends readonly NodeTy
 }>;
 
 // @public
-export function defineGraph<const TNodes extends Record<string, NodeRegistration<NodeType>>, const TEdges extends Record<string, EdgeEntry>, const TOntology extends readonly OntologyRelation[] = readonly [], const TIdentity extends GraphIdentityConfig | undefined = undefined>(config: GraphDefConfig<TNodes, TEdges, TOntology, TIdentity>): GraphDef<TNodes, NormalizedEdges<TNodes, TEdges>, TOntology, TIdentity>;
+export function defineGraph<const TNodes extends Record<string, NodeRegistration<AnyNodeType>>, const TEdges extends Record<string, EdgeEntry>, const TOntology extends readonly OntologyRelation[] = readonly [], const TIdentity extends GraphIdentityConfig | undefined = undefined>(config: GraphDefConfig<TNodes, TEdges, TOntology, TIdentity>): GraphDef<TNodes, NormalizedEdges<TNodes, TEdges>, TOntology, TIdentity>;
 
 // @public
 export function defineNode<K extends string, S extends KindSchema>(name: K, options: DefineNodeOptions<S>): NodeType<K, S>;
@@ -226,7 +229,7 @@ export type DefineNodeOptions<S extends KindSchema> = Readonly<{
 export type DeleteBehavior = "restrict" | "cascade" | "disconnect";
 
 // @public
-function disjointWith<A extends NodeType, B extends NodeType>(kindA: A, kindB: B): TypedOntologyRelation<typeof META_EDGE_DISJOINT_WITH, A, B>;
+function disjointWith<A extends AnyNodeType, B extends AnyNodeType>(kindA: A, kindB: B): TypedOntologyRelation<typeof META_EDGE_DISJOINT_WITH, A, B>;
 
 // @public
 const EDGE_TYPE_BRAND: "__edgeType";
@@ -274,7 +277,7 @@ export type EdgeMatchIdentity<E extends AnyEdgeType = AnyEdgeType> = Readonly<{
 export type EdgeProps<E extends AnyEdgeType> = z.infer<E["schema"]>;
 
 // @public
-export type EdgeRegistration<E extends AnyEdgeType = AnyEdgeType, FromTypes extends NodeType = NodeType, ToTypes extends NodeType = NodeType, ToDef extends EdgeTargets = [NodeType] extends [ToTypes] ? EdgeTargets : readonly ToTypes[]> = Readonly<{
+export type EdgeRegistration<E extends AnyEdgeType = AnyEdgeType, FromTypes extends AnyNodeType = AnyNodeType, ToTypes extends AnyNodeType = AnyNodeType, ToDef extends EdgeTargets = [AnyNodeType] extends [ToTypes] ? EdgeTargets : readonly ToTypes[]> = Readonly<{
     type: E;
     from: readonly FromTypes[];
     to: ToDef;
@@ -286,13 +289,13 @@ export type EdgeRegistration<E extends AnyEdgeType = AnyEdgeType, FromTypes exte
 }>;
 
 // @public
-export type EdgeTargetMap = Readonly<Record<string, readonly NodeType[]>>;
+export type EdgeTargetMap = Readonly<Record<string, readonly AnyNodeType[]>>;
 
 // @public
-export type EdgeTargets = readonly NodeType[] | EdgeTargetMap;
+export type EdgeTargets = readonly AnyNodeType[] | EdgeTargetMap;
 
 // @public
-export type EdgeType<K extends string = string, S extends KindSchema = KindSchema, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
+export type EdgeType<K extends string = string, S extends KindSchema = z.ZodObject<z.ZodRawShape>, From extends readonly AnyNodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
     [EDGE_TYPE_BRAND]: true;
     kind: K;
     schema: S;
@@ -303,7 +306,7 @@ export type EdgeType<K extends string = string, S extends KindSchema = KindSchem
 }>;
 
 // @public
-export type EdgeTypeWithEndpoints = EdgeType<string, KindSchema, readonly NodeType[], EdgeTargets>;
+export type EdgeTypeWithEndpoints = EdgeType<string, KindSchema, readonly AnyNodeType[], EdgeTargets>;
 
 // @public
 export function embedding<D extends number>(dimensions: D, options?: EmbeddingIndexOptions): EmbeddingSchema<D>;
@@ -366,16 +369,16 @@ export type EngineRecordedInstantParts = Readonly<{
 }>;
 
 // @public
-function equivalentTo<A extends NodeType, B extends NodeType>(kindA: A, kindB: B & EquivalentToCheck<A, B>): TypedOntologyRelation<typeof META_EDGE_EQUIVALENT_TO, A, B>;
+function equivalentTo<A extends AnyNodeType, B extends AnyNodeType>(kindA: A, kindB: B & EquivalentToCheck<A, B>): TypedOntologyRelation<typeof META_EDGE_EQUIVALENT_TO, A, B>;
 
 // @public (undocumented)
-function equivalentTo<A extends NodeType | AnyEdgeType>(kindA: A, kindBOrIri: string): TypedOntologyRelation<typeof META_EDGE_EQUIVALENT_TO, A, string>;
+function equivalentTo<A extends AnyNodeType | AnyEdgeType>(kindA: A, kindBOrIri: string): TypedOntologyRelation<typeof META_EDGE_EQUIVALENT_TO, A, string>;
 
 // @public (undocumented)
-function equivalentTo<A extends AnyEdgeType, B extends NodeType>(kindA: A, kindB: B): TypedOntologyRelation<typeof META_EDGE_EQUIVALENT_TO, A, B>;
+function equivalentTo<A extends AnyEdgeType, B extends AnyNodeType>(kindA: A, kindB: B): TypedOntologyRelation<typeof META_EDGE_EQUIVALENT_TO, A, B>;
 
 // @public
-export type EquivalentToCheck<A extends NodeType, B extends NodeType> = [
+export type EquivalentToCheck<A extends AnyNodeType, B extends AnyNodeType> = [
 IncompatibleKeys<NodeProps<A>, NodeProps<B>>
 ] extends [never] ? [
 IncompatibleKeys<NodeProps<B>, NodeProps<A>>
@@ -549,7 +552,7 @@ export function formatEndpointPairs(pairs: readonly EndpointPair[]): string;
 export function generateId(): string;
 
 // @public
-export function getEdgeEndpointPairs(from: readonly NodeType[], to: EdgeTargets): readonly EndpointPair[];
+export function getEdgeEndpointPairs(from: readonly AnyNodeType[], to: EdgeTargets): readonly EndpointPair[];
 
 // @public
 export function getEdgeKinds<G extends GraphDef>(graph: G): readonly (keyof G["edges"] & string)[];
@@ -639,7 +642,7 @@ export type GraphIdentityConfig = Readonly<{
 }>;
 
 // @public
-function hasPart<Whole extends NodeType, Part extends NodeType>(whole: Whole, part: Part, options: CompositionOptions): TypedOntologyRelation<typeof META_EDGE_HAS_PART, Whole, Part>;
+function hasPart<Whole extends AnyNodeType, Part extends AnyNodeType>(whole: Whole, part: Part, options: CompositionOptions): TypedOntologyRelation<typeof META_EDGE_HAS_PART, Whole, Part>;
 
 // @public
 function implies<A extends AnyEdgeType, B extends AnyEdgeType>(edgeA: A, edgeB: B): TypedOntologyRelation<typeof META_EDGE_IMPLIES, A, B>;
@@ -759,7 +762,7 @@ export function isGraphDef(value: unknown): value is GraphDef;
 export function isMetaEdge(value: unknown): value is MetaEdge;
 
 // @public
-export function isNodeType(value: unknown): value is NodeType;
+export function isNodeType(value: unknown): value is AnyNodeType;
 
 // @public (undocumented)
 export function isSearchableSchema(value: unknown): value is SearchableSchema;
@@ -785,7 +788,7 @@ export type KindEntity = "node" | "edge";
 
 // @public
 export class KindRegistry {
-    constructor(nodeKinds: ReadonlyMap<string, NodeType>, edgeKinds: ReadonlyMap<string, AnyEdgeType>, closures: RegistryClosures, identity?: GraphIdentityConfig, composition?: CompositionRelation, edgeFacts?: ReadonlyMap<string, EdgeKindFacts>);
+    constructor(nodeKinds: ReadonlyMap<string, AnyNodeType>, edgeKinds: ReadonlyMap<string, AnyEdgeType>, closures: RegistryClosures, identity?: GraphIdentityConfig, composition?: CompositionRelation, edgeFacts?: ReadonlyMap<string, EdgeKindFacts>);
     areDisjoint(a: string, b: string): boolean;
     areEquivalent(a: string, b: string): boolean;
     // (undocumented)
@@ -831,7 +834,7 @@ export class KindRegistry {
     getImpliedEdges(edgeKind: string): readonly string[];
     getImplyingEdges(edgeKind: string): readonly string[];
     getInverseEdge(edgeKind: string): string | undefined;
-    getNodeType(name: string): NodeType | undefined;
+    getNodeType(name: string): AnyNodeType | undefined;
     getParts(whole: string): readonly string[];
     getRelatedKinds(kind: string): readonly string[];
     getSubClassComponent(kind: string): readonly string[];
@@ -855,7 +858,7 @@ export class KindRegistry {
     // (undocumented)
     readonly narrowerClosure: ReadonlyMap<string, ReadonlySet<string>>;
     // (undocumented)
-    readonly nodeKinds: ReadonlyMap<string, NodeType>;
+    readonly nodeKinds: ReadonlyMap<string, AnyNodeType>;
     // (undocumented)
     readonly partOfClosure: ReadonlyMap<string, ReadonlySet<string>>;
     // (undocumented)
@@ -924,13 +927,13 @@ export type MetaEdgeProperties = Readonly<{
 }>;
 
 // @public
-function narrower<B extends NodeType, N extends NodeType>(broaderConcept: B, narrowerConcept: N): TypedOntologyRelation<typeof META_EDGE_NARROWER, B, N>;
+function narrower<B extends AnyNodeType, N extends AnyNodeType>(broaderConcept: B, narrowerConcept: N): TypedOntologyRelation<typeof META_EDGE_NARROWER, B, N>;
 
 // @public
 const NODE_TYPE_BRAND: "__nodeType";
 
 // @public
-export type NodeId<N extends NodeType> = string & Readonly<{
+export type NodeId<N extends AnyNodeType = AnyNodeType> = string & Readonly<{
     [__nodeId]: N;
 }>;
 
@@ -955,17 +958,17 @@ type NodeIndexDeclaration = IndexDeclarationBase & Readonly<{
 export type NodeKinds<G extends GraphDef> = keyof G["nodes"] & string;
 
 // @public
-export type NodeProps<N extends NodeType> = z.infer<N["schema"]>;
+export type NodeProps<N extends AnyNodeType> = z.infer<N["schema"]>;
 
 // @public
-export type NodeRegistration<N extends NodeType = NodeType> = Readonly<{
+export type NodeRegistration<N extends AnyNodeType = AnyNodeType> = Readonly<{
     type: N;
     unique?: readonly UniqueConstraint<N["schema"]>[];
     onDelete?: DeleteBehavior;
 }>;
 
 // @public
-export type NodeType<K extends string = string, S extends KindSchema = KindSchema> = Readonly<{
+export type NodeType<K extends string = string, S extends KindSchema = z.ZodObject<z.ZodRawShape>> = Readonly<{
     [NODE_TYPE_BRAND]: true;
     __nodeKind?: K;
     kind: K;
@@ -976,7 +979,7 @@ export type NodeType<K extends string = string, S extends KindSchema = KindSchem
 
 // @public
 export type NormalizedEdges<TNodes extends Record<string, NodeRegistration>, TEdges extends Record<string, EdgeEntry>> = {
-    [K in keyof TEdges]: TEdges[K] extends EdgeRegistration ? TEdges[K] : TEdges[K] extends AnyEdgeType ? EdgeRegistration<TEdges[K], TEdges[K]["from"] extends readonly (infer N extends NodeType)[] ? N : TNodes[keyof TNodes]["type"], TEdges[K]["to"] extends readonly (infer N extends NodeType)[] ? N : TEdges[K]["to"] extends (Record<string, readonly (infer N extends NodeType)[]>) ? N : TNodes[keyof TNodes]["type"], TEdges[K]["to"] extends EdgeTargets ? TEdges[K]["to"] : readonly TNodes[keyof TNodes]["type"][]> : never;
+    [K in keyof TEdges]: TEdges[K] extends EdgeRegistration ? TEdges[K] : TEdges[K] extends AnyEdgeType ? EdgeRegistration<TEdges[K], TEdges[K]["from"] extends readonly (infer N extends AnyNodeType)[] ? N : TNodes[keyof TNodes]["type"], TEdges[K]["to"] extends readonly (infer N extends AnyNodeType)[] ? N : TEdges[K]["to"] extends (Record<string, readonly (infer N extends AnyNodeType)[]>) ? N : TNodes[keyof TNodes]["type"], TEdges[K]["to"] extends EdgeTargets ? TEdges[K]["to"] : readonly TNodes[keyof TNodes]["type"][]> : never;
 };
 
 // @public
@@ -988,18 +991,18 @@ export type NullCheckOp = "isNull" | "isNotNull";
 // @public
 export type OntologyRelation = Readonly<{
     metaEdge: MetaEdge;
-    from: NodeType | AnyEdgeType | string;
-    to: NodeType | AnyEdgeType | string;
+    from: AnyNodeType | AnyEdgeType | string;
+    to: AnyNodeType | AnyEdgeType | string;
 }> & CompositionRealization;
 
 // @public
 export type OpaqueTypeLevelValue = string | number | bigint | boolean | symbol | Date | RegExp | Error | Promise<unknown> | ReadonlyMap<unknown, unknown> | ReadonlySet<unknown> | ((...args: never[]) => unknown);
 
 // @public
-function partOf<Part extends NodeType, Whole extends NodeType>(part: Part, whole: Whole, options: CompositionOptions): TypedOntologyRelation<typeof META_EDGE_PART_OF, Part, Whole>;
+function partOf<Part extends AnyNodeType, Whole extends AnyNodeType>(part: Part, whole: Whole, options: CompositionOptions): TypedOntologyRelation<typeof META_EDGE_PART_OF, Part, Whole>;
 
 // @public
-export type PolymorphicNodeType<N extends NodeType> = Omit<N, "kind" | "__nodeKind"> & Readonly<{
+export type PolymorphicNodeType<N extends AnyNodeType> = Omit<N, "kind" | "__nodeKind"> & Readonly<{
     kind: string;
     __nodeKind?: N["kind"];
 }>;
@@ -1008,7 +1011,7 @@ export type PolymorphicNodeType<N extends NodeType> = Omit<N, "kind" | "__nodeKi
 export function projectTargetKinds(to: EdgeTargets): readonly string[];
 
 // @public
-export function projectTargetNodes(to: EdgeTargets): readonly NodeType[];
+export function projectTargetNodes(to: EdgeTargets): readonly AnyNodeType[];
 
 // @public
 export type ReadCoordinate = Readonly<{
@@ -1066,7 +1069,7 @@ export type RegistryClosures = Readonly<{
 }>;
 
 // @public
-function relatedTo<A extends NodeType, B extends NodeType>(conceptA: A, conceptB: B): TypedOntologyRelation<typeof META_EDGE_RELATED_TO, A, B>;
+function relatedTo<A extends AnyNodeType, B extends AnyNodeType>(conceptA: A, conceptB: B): TypedOntologyRelation<typeof META_EDGE_RELATED_TO, A, B>;
 
 // @public
 type RelationalIndexDeclaration = NodeIndexDeclaration | EdgeIndexDeclaration;
@@ -1135,10 +1138,10 @@ export type StructuralSubtypeMismatchWording = Readonly<{
 }>;
 
 // @public
-function subClassOf<C extends NodeType, P extends NodeType>(child: C, parent: P & SubClassOfCheck<C, P>): TypedOntologyRelation<typeof META_EDGE_SUB_CLASS_OF, C, P>;
+function subClassOf<C extends AnyNodeType, P extends AnyNodeType>(child: C, parent: P & SubClassOfCheck<C, P>): TypedOntologyRelation<typeof META_EDGE_SUB_CLASS_OF, C, P>;
 
 // @public
-export type SubClassOfCheck<C extends NodeType, P extends NodeType> = [
+export type SubClassOfCheck<C extends AnyNodeType, P extends AnyNodeType> = [
 IncompatibleKeys<NodeProps<C>, NodeProps<P>>
 ] extends [never] ? unknown : StructuralSubtypeMismatch<"subClassOf", C["kind"], P["kind"], IncompatibleKeys<NodeProps<C>, NodeProps<P>>>;
 
@@ -1152,7 +1155,7 @@ export type TargetCardinality = Exclude<Cardinality, "unique">;
 export type TemporalMode = "current" | "asOf" | "includeEnded" | "includeTombstones";
 
 // @public
-export type TypedOntologyRelation<M extends string, From extends NodeType | AnyEdgeType | string, To extends NodeType | AnyEdgeType | string> = Readonly<{
+export type TypedOntologyRelation<M extends string, From extends AnyNodeType | AnyEdgeType | string, To extends AnyNodeType | AnyEdgeType | string> = Readonly<{
     metaEdge: MetaEdge<M>;
     from: From;
     to: To;
@@ -1215,7 +1218,7 @@ export type UniquePredicate = Readonly<{
 }>;
 
 // @public
-export function validateTargetMapEntries(name: string, from: readonly NodeType[] | undefined, to: unknown): asserts to is EdgeTargetMap;
+export function validateTargetMapEntries(name: string, from: readonly AnyNodeType[] | undefined, to: unknown): asserts to is EdgeTargetMap;
 
 // @public
 type ValueType = "string" | "number" | "boolean" | "date" | "array" | "object" | "embedding" | "unknown";

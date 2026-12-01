@@ -17,12 +17,15 @@
  *    props object through `.optional()`, `.nullable()`, `.default()`,
  *    `.prefault()`, `.catch()`, `.readonly()` and `.nonoptional()` wrappers,
  *    the shape of a nested `z.object()`, or the element of a `z.array()`,
- *    with no `.overwrite()` check on the schema under those wrappers (one
- *    rewrites its value on every parse, so it would rewrite the revived,
- *    untouched value). An `.overwrite()` on a wrapper is not consulted: the
- *    revived value is parsed through it, so a rewriting one changes an
- *    untouched date on every update. That re-parse of values the caller did
- *    not touch is the deferred update-validation design, not this one;
+ *    with no `.overwrite()` check on the schema under those wrappers, and no
+ *    `.overwrite()` check on any wrapper around an object or array container
+ *    (such as a `.readonly().overwrite(...)` kind schema — one rewrites its
+ *    value on every parse, so it would rewrite the revived, untouched value).
+ *    An `.overwrite()` on a wrapper directly around a leaf `z.date()` is not
+ *    consulted: the revived value is parsed through it, so a rewriting one
+ *    changes an untouched date on every update. That re-parse of values the
+ *    caller did not touch is the deferred update-validation design, not this
+ *    one;
  *  - the stored value is portable timestamp text ({@link isPortableTimestamp}):
  *    exactly the text the store writes for a `Date` it accepts (canonical UTC
  *    ISO in the years 0001 to 9999), so the revived `Date` serializes back to
@@ -60,6 +63,7 @@ import { type z } from "zod";
 import { objectSchemaShape } from "../core/kind-schema";
 import {
   hasOverwriteCheck,
+  hasOverwriteCheckInWrapperChain,
   unwrapTransparentWrappers,
 } from "../core/schema-wrappers";
 import { isPortableTimestamp } from "../utils/date";
@@ -107,6 +111,11 @@ export function reviveStoredDates(schema: z.ZodType, value: unknown): unknown {
         new Date(value)
       : value;
   }
+  // An `.overwrite()` attached to a wrapper around a container (such as a
+  // `.readonly().overwrite(...)` kind schema or stacked `.readonly()` chain)
+  // runs over every re-parse of the container just like `z.object(...).overwrite(...)`,
+  // so check every wrapper layer before descending into the container.
+  if (hasOverwriteCheckInWrapperChain(schema)) return value;
   const shape = objectSchemaShape(unwrapped);
   if (shape !== undefined) {
     return isPlainObject(value) ? reviveObject(shape, value) : value;

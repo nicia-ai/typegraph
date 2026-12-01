@@ -10,6 +10,9 @@ import { z } from 'zod';
 const ALL_META_EDGE_NAMES: readonly ["subClassOf", "broader", "narrower", "relatedTo", "equivalentTo", "sameAs", "differentFrom", "disjointWith", "partOf", "hasPart", "inverseOf", "implies"];
 
 // @public
+type AnyNodeType = NodeType<string, KindSchema>;
+
+// @public
 type Cardinality = "many" | "one" | "unique" | "oneActive";
 
 // @public
@@ -35,13 +38,13 @@ export function defineGraphExtension<const T extends GraphExtension>(input: T): 
 const EDGE_TYPE_BRAND: "__edgeType";
 
 // @public
-type EdgeTargetMap = Readonly<Record<string, readonly NodeType[]>>;
+type EdgeTargetMap = Readonly<Record<string, readonly AnyNodeType[]>>;
 
 // @public
-type EdgeTargets = readonly NodeType[] | EdgeTargetMap;
+type EdgeTargets = readonly AnyNodeType[] | EdgeTargetMap;
 
 // @public
-type EdgeType<K extends string = string, S extends KindSchema = KindSchema, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
+type EdgeType<K extends string = string, S extends KindSchema = z.ZodObject<z.ZodRawShape>, From extends readonly AnyNodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
     [EDGE_TYPE_BRAND]: true;
     kind: K;
     schema: S;
@@ -467,7 +470,7 @@ type MetaEdgeName = (typeof ALL_META_EDGE_NAMES)[number];
 const NODE_TYPE_BRAND: "__nodeType";
 
 // @public
-type NodeType<K extends string = string, S extends KindSchema = KindSchema> = Readonly<{
+type NodeType<K extends string = string, S extends KindSchema = z.ZodObject<z.ZodRawShape>> = Readonly<{
     [NODE_TYPE_BRAND]: true;
     __nodeKind?: K;
     kind: K;
@@ -510,7 +513,7 @@ export type RuntimeEdgeKind<K extends string = string, S extends KindSchema = Ki
 }>;
 
 // @public
-export type RuntimeEdgeTypeFor<T extends RuntimeEdgeKind> = T extends RuntimeEdgeKind<infer K, infer S> ? EdgeType<K, S, readonly NodeType[] | undefined, readonly NodeType[] | undefined> : never;
+export type RuntimeEdgeTypeFor<T extends RuntimeEdgeKind> = T extends RuntimeEdgeKind<infer K, infer S> ? EdgeType<K, S, readonly AnyNodeType[] | undefined, readonly AnyNodeType[] | undefined> : never;
 
 // @public
 export class RuntimeKindTokenError extends TypeGraphError {

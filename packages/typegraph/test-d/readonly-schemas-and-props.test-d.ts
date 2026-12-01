@@ -7,7 +7,9 @@ import { expectError, expectType } from "tsd";
 import { z } from "zod";
 
 import {
+  type EdgeType,
   type EmbeddingValue,
+  type NodeType,
   type Store,
   defineEdge,
   defineGraph,
@@ -15,7 +17,11 @@ import {
   embedding,
   subClassOf,
 } from "..";
-import { type UniqueConstraint } from "../dist/core";
+import {
+  type AnyNodeType,
+  type KindSchema,
+  type UniqueConstraint,
+} from "../dist/core";
 import { type DeepReadonlyInput } from "../dist/store-entry";
 
 // ============================================================
@@ -87,6 +93,21 @@ const RichNode = defineNode("RichNode", {
     note: z.string().optional(),
     nullableTags: z.array(z.string()).nullable(),
   }),
+});
+
+const ErrorShapedNode = defineNode("ErrorShapedNode", {
+  schema: z.object({
+    name: z.string(),
+    message: z.string(),
+    labels: z.array(z.string()),
+    details: z.object({ codes: z.array(z.number()) }),
+  }),
+});
+
+const plainEdge = defineEdge("plainEdge", {
+  schema: z.object({ weight: z.number() }),
+  from: [RichNode],
+  to: [RichNode],
 });
 
 const readonlyEdge = defineEdge("readonlyEdge", {
@@ -168,8 +189,10 @@ const graph = defineGraph({
         },
       ],
     },
+    ErrorShapedNode: { type: ErrorShapedNode },
   },
   edges: {
+    plainEdge,
     readonlyEdge: {
       type: readonlyEdge,
       from: [ReadonlyChild, RichNode],
@@ -429,3 +452,133 @@ expectError(
     name: undefined,
   }),
 );
+
+// ============================================================
+// Part C: Schema getter compatibility & generic NodeType/EdgeType consumers
+// ============================================================
+
+// Known plain z.object() kinds keep direct `.shape` access on Store getters
+const richNodeSchema = store.getNodePropsSchemaOrThrow("RichNode");
+expectType<(typeof RichNode)["schema"]>(richNodeSchema);
+void richNodeSchema.shape.name;
+void store.getNodePropsSchema("RichNode")?.shape.name;
+
+const plainEdgeSchema = store.getEdgePropsSchemaOrThrow("plainEdge");
+expectType<(typeof plainEdge)["schema"]>(plainEdgeSchema);
+void plainEdgeSchema.shape.weight;
+void store.getEdgePropsSchema("plainEdge")?.shape.weight;
+
+// Known .readonly() kinds preserve their ZodReadonly type
+const readonlyNodeSchema = store.getNodePropsSchemaOrThrow("ReadonlyBase");
+expectType<(typeof ReadonlyBase)["schema"]>(readonlyNodeSchema);
+void readonlyNodeSchema.unwrap().shape.name;
+expectError(readonlyNodeSchema.shape);
+
+const readonlyEdgeSchema = store.getEdgePropsSchemaOrThrow("readonlyEdge");
+expectType<(typeof readonlyEdge)["schema"]>(readonlyEdgeSchema);
+void readonlyEdgeSchema.unwrap().shape.role;
+expectError(readonlyEdgeSchema.shape);
+
+// Dynamic string lookups return KindSchema and narrow cleanly via instanceof
+declare const dynamicKind: string;
+const dynamicNodeSchema = store.getNodePropsSchemaOrThrow(dynamicKind);
+expectType<KindSchema>(dynamicNodeSchema);
+expectError(dynamicNodeSchema.shape);
+const narrowedNodeObject =
+  dynamicNodeSchema instanceof z.ZodReadonly ?
+    dynamicNodeSchema.unwrap()
+  : dynamicNodeSchema;
+void narrowedNodeObject.shape;
+
+const maybeDynamicNodeSchema = store.getNodePropsSchema(dynamicKind);
+expectType<KindSchema | undefined>(maybeDynamicNodeSchema);
+
+const dynamicEdgeSchema = store.getEdgePropsSchemaOrThrow(dynamicKind);
+expectType<KindSchema>(dynamicEdgeSchema);
+expectError(dynamicEdgeSchema.shape);
+
+// Generic unparameterized NodeType and EdgeType consumers preserve `.shape`
+function readNodeShape(node: NodeType): z.ZodRawShape {
+  return node.schema.shape;
+}
+function readGenericNodeShape<N extends NodeType>(
+  node: N,
+): N["schema"]["shape"] {
+  return node.schema.shape;
+}
+function readEdgeShape(edge: EdgeType): z.ZodRawShape {
+  return edge.schema.shape;
+}
+function readGenericEdgeShape<E extends EdgeType>(
+  edge: E,
+): E["schema"]["shape"] {
+  return edge.schema.shape;
+}
+void readNodeShape(RichNode);
+void readGenericNodeShape(RichNode).name;
+expectError(readNodeShape(ReadonlyBase));
+expectError(readGenericNodeShape(ReadonlyBase));
+const unconstrainedPlainEdge = defineEdge("unconstrainedPlainEdge", {
+  schema: z.object({ weight: z.number() }),
+});
+const unconstrainedReadonlyEdge = defineEdge("unconstrainedReadonlyEdge", {
+  schema: z.object({ weight: z.number() }).readonly(),
+});
+void readEdgeShape(unconstrainedPlainEdge);
+void readGenericEdgeShape(unconstrainedPlainEdge).weight;
+expectError(readEdgeShape(unconstrainedReadonlyEdge));
+expectError(readGenericEdgeShape(unconstrainedReadonlyEdge));
+
+// AnyNodeType accepts both plain and .readonly() node definitions
+const heterogeneousNodes: readonly AnyNodeType[] = [RichNode, ReadonlyBase];
+void heterogeneousNodes;
+
+// ============================================================
+// Part D: Ordinary objects with `name` + `message` still convert to readonly
+// ============================================================
+
+declare const readonlyCodes: readonly number[];
+declare const errorShapedId: Awaited<
+  ReturnType<typeof store.nodes.ErrorShapedNode.create>
+>["id"];
+
+const readonlyErrorShapedProps: Readonly<{
+  name: string;
+  message: string;
+  labels: readonly string[];
+  details: Readonly<{ codes: readonly number[] }>;
+}> = {
+  name: "ValidationIssue",
+  message: "Something failed",
+  labels: readonlyTags,
+  details: { codes: readonlyCodes },
+};
+
+void store.nodes.ErrorShapedNode.create(readonlyErrorShapedProps);
+void store.nodes.ErrorShapedNode.update(errorShapedId, {
+  labels: readonlyTags,
+  details: { codes: readonlyCodes },
+});
+void store.nodes.ErrorShapedNode.upsertById("err-1", readonlyErrorShapedProps);
+void store.nodes.ErrorShapedNode.bulkCreate([
+  { props: readonlyErrorShapedProps },
+]);
+void store.nodes.ErrorShapedNode.updateWhere({
+  patch: { labels: readonlyTags },
+  all: true,
+});
+void store.nodes.ErrorShapedNode.compareAndSet(errorShapedId, {
+  expected: { name: "ValidationIssue" },
+  patch: { labels: readonlyTags },
+});
+
+declare const checkErrorShaped: DeepReadonlyInput<{
+  name: string;
+  message: string;
+  labels: string[];
+}>;
+expectType<{
+  readonly name: string;
+  readonly message: string;
+  readonly labels: readonly string[];
+}>(checkErrorShaped);

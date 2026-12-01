@@ -125,10 +125,10 @@ import {
 } from "../core/temporal";
 import type {
   AnyEdgeType,
+  AnyNodeType,
   EdgeId,
   KindEntity,
   NodeId,
-  NodeType,
 } from "../core/types";
 import {
   ConfigurationError,
@@ -914,6 +914,64 @@ export interface RequiredEdgeCollectionLookup<G extends GraphDef = GraphDef> {
   (kind: string): DynamicEdgeCollection;
 }
 
+/**
+ * Lookup for a node kind's Zod property schema.
+ *
+ * Known compile-time node kinds preserve their exact declared schema type
+ * (for example `z.ZodObject<...>` with direct `.shape` access, or
+ * `z.ZodReadonly<...>`). Dynamic `string` lookups widen to {@link KindSchema}
+ * (`z.ZodObject | z.ZodReadonly<z.ZodObject>`); narrow with
+ * `schema instanceof z.ZodReadonly ? schema.unwrap() : schema` before
+ * reading `.shape`.
+ */
+export interface NodePropsSchemaLookup<G extends GraphDef = GraphDef> {
+  <K extends NodeKinds<G>>(
+    kind: K,
+  ): G["nodes"][K]["type"]["schema"] | undefined;
+  (kind: string): KindSchema | undefined;
+}
+
+/**
+ * Required lookup for a node kind's Zod property schema.
+ *
+ * Known compile-time node kinds preserve their exact declared schema type.
+ * Dynamic `string` lookups return {@link KindSchema}; narrow with
+ * `schema instanceof z.ZodReadonly ? schema.unwrap() : schema` before
+ * reading `.shape`.
+ */
+export interface RequiredNodePropsSchemaLookup<G extends GraphDef = GraphDef> {
+  <K extends NodeKinds<G>>(kind: K): G["nodes"][K]["type"]["schema"];
+  (kind: string): KindSchema;
+}
+
+/**
+ * Lookup for an edge kind's Zod property schema.
+ *
+ * Known compile-time edge kinds preserve their exact declared schema type.
+ * Dynamic `string` lookups return {@link KindSchema}; narrow with
+ * `schema instanceof z.ZodReadonly ? schema.unwrap() : schema` before
+ * reading `.shape`.
+ */
+export interface EdgePropsSchemaLookup<G extends GraphDef = GraphDef> {
+  <K extends EdgeKinds<G>>(
+    kind: K,
+  ): G["edges"][K]["type"]["schema"] | undefined;
+  (kind: string): KindSchema | undefined;
+}
+
+/**
+ * Required lookup for an edge kind's Zod property schema.
+ *
+ * Known compile-time edge kinds preserve their exact declared schema type.
+ * Dynamic `string` lookups return {@link KindSchema}; narrow with
+ * `schema instanceof z.ZodReadonly ? schema.unwrap() : schema` before
+ * reading `.shape`.
+ */
+export interface RequiredEdgePropsSchemaLookup<G extends GraphDef = GraphDef> {
+  <K extends EdgeKinds<G>>(kind: K): G["edges"][K]["type"]["schema"];
+  (kind: string): KindSchema;
+}
+
 export type CheckedReadScopeBoundary<G extends GraphDef> = Readonly<{
   query?: () => InitialQueryBuilder<G, "open">;
 }>;
@@ -952,10 +1010,10 @@ export type StoreCore<G extends GraphDef> = Readonly<{
   getNodeByRef: NodeReferenceLookup<G>;
   getEdgeCollection: EdgeCollectionLookup<G>;
   getEdgeCollectionOrThrow: RequiredEdgeCollectionLookup<G>;
-  getNodePropsSchema: (kind: string) => KindSchema | undefined;
-  getNodePropsSchemaOrThrow: (kind: string) => KindSchema;
-  getEdgePropsSchema: (kind: string) => KindSchema | undefined;
-  getEdgePropsSchemaOrThrow: (kind: string) => KindSchema;
+  getNodePropsSchema: NodePropsSchemaLookup<G>;
+  getNodePropsSchemaOrThrow: RequiredNodePropsSchemaLookup<G>;
+  getEdgePropsSchema: EdgePropsSchemaLookup<G>;
+  getEdgePropsSchemaOrThrow: RequiredEdgePropsSchemaLookup<G>;
   introspect: () => SchemaIntrospection;
   /** Describe the schema and current population with bounded aggregate statements. */
   describe: () => Promise<StoreDescription>;
@@ -2941,7 +2999,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * surfaces the same underlying Zod issues that `ValidationError`
    * wraps (operation-level checks like uniqueness and endpoints stay
    * in `collection.create`).
+   *
+   * Known compile-time kinds preserve their declared schema type; dynamic
+   * `string` lookups return `KindSchema`, which may be a `z.ZodReadonly`
+   * wrapper — narrow with `schema instanceof z.ZodReadonly ? schema.unwrap() : schema`
+   * before accessing `.shape`.
    */
+  getNodePropsSchema<K extends NodeKinds<G>>(
+    kind: K,
+  ): G["nodes"][K]["type"]["schema"] | undefined;
+  getNodePropsSchema(kind: string): KindSchema | undefined;
   getNodePropsSchema(kind: string): KindSchema | undefined {
     if (!Object.hasOwn(this.#graph.nodes, kind)) return undefined;
     return requireDefined(this.#graph.nodes[kind]).type.schema;
@@ -2950,7 +3017,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   /**
    * Returns the Zod props schema for the given node kind. Throws
    * `KindNotFoundError` when the kind is not registered.
+   *
+   * Known compile-time kinds preserve their declared schema type; dynamic
+   * `string` lookups return `KindSchema` — narrow with
+   * `schema instanceof z.ZodReadonly ? schema.unwrap() : schema` before
+   * accessing `.shape`.
    */
+  getNodePropsSchemaOrThrow<K extends NodeKinds<G>>(
+    kind: K,
+  ): G["nodes"][K]["type"]["schema"];
+  getNodePropsSchemaOrThrow(kind: string): KindSchema;
   getNodePropsSchemaOrThrow(kind: string): KindSchema {
     const schema = this.getNodePropsSchema(kind);
     if (schema === undefined) {
@@ -2964,7 +3040,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   /**
    * Returns the Zod props schema for the given edge kind, or `undefined`
    * if the kind is not registered. Symmetric with `getNodePropsSchema`.
+   *
+   * Known compile-time kinds preserve their declared schema type; dynamic
+   * `string` lookups return `KindSchema` — narrow with
+   * `schema instanceof z.ZodReadonly ? schema.unwrap() : schema` before
+   * accessing `.shape`.
    */
+  getEdgePropsSchema<K extends EdgeKinds<G>>(
+    kind: K,
+  ): G["edges"][K]["type"]["schema"] | undefined;
+  getEdgePropsSchema(kind: string): KindSchema | undefined;
   getEdgePropsSchema(kind: string): KindSchema | undefined {
     if (!Object.hasOwn(this.#graph.edges, kind)) return undefined;
     return requireDefined(this.#graph.edges[kind]).type.schema;
@@ -2973,7 +3058,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   /**
    * Returns the Zod props schema for the given edge kind. Throws
    * `KindNotFoundError` when the kind is not registered.
+   *
+   * Known compile-time kinds preserve their declared schema type; dynamic
+   * `string` lookups return `KindSchema` — narrow with
+   * `schema instanceof z.ZodReadonly ? schema.unwrap() : schema` before
+   * accessing `.shape`.
    */
+  getEdgePropsSchemaOrThrow<K extends EdgeKinds<G>>(
+    kind: K,
+  ): G["edges"][K]["type"]["schema"];
+  getEdgePropsSchemaOrThrow(kind: string): KindSchema;
   getEdgePropsSchemaOrThrow(kind: string): KindSchema {
     const schema = this.getEdgePropsSchema(kind);
     if (schema === undefined) {
@@ -3367,7 +3461,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    *
    * @internal
    */
-  async recordedNodeGetById<N extends NodeType>(
+  async recordedNodeGetById<N extends AnyNodeType>(
     kind: string,
     id: NodeId<N>,
     coordinate: ReadCoordinate,
@@ -3381,7 +3475,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    *
    * @internal
    */
-  async recordedNodeGetByIds<N extends NodeType>(
+  async recordedNodeGetByIds<N extends AnyNodeType>(
     kind: string,
     ids: readonly NodeId<N>[],
     coordinate: ReadCoordinate,
@@ -3390,7 +3484,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   }
 
   /** @internal Bounded recorded-time node enumeration for RecordedStoreView. */
-  async recordedNodeScan<N extends NodeType>(
+  async recordedNodeScan<N extends AnyNodeType>(
     kind: string,
     coordinate: ReadCoordinate,
     options?: RecordedScanOptions,
@@ -5983,7 +6077,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             if (coordinate?.recorded !== undefined) {
               const nodes = await this.recordedNodeGetByIds(
                 kind,
-                ids.map((id) => id as NodeId<NodeType>),
+                ids.map((id) => id as NodeId<AnyNodeType>),
                 coordinate,
               );
               for (const [index, node] of nodes.entries()) {

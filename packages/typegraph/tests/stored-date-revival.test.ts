@@ -111,6 +111,39 @@ describe("reviveStoredDates", () => {
     expect(reviveStoredDateProps(schema, stored)).toBe(stored);
   });
 
+  it("revives nothing under a .readonly().overwrite(...) object or stacked wrapper chain", () => {
+    const readonlyOverwrite = z
+      .object({ label: z.string(), at: z.date() })
+      .readonly()
+      .overwrite((value) => ({
+        ...value,
+        at: new Date(value.at.getTime() + 1),
+      }));
+    const stackedReadonlyOverwrite = readonlyOverwrite.readonly();
+    const nestedReadonlyOverwrite = z.object({
+      nested: z
+        .object({ at: z.date() })
+        .readonly()
+        .overwrite((value) => ({ at: new Date(value.at.getTime() + 1) })),
+      dates: z
+        .array(z.date())
+        .readonly()
+        .overwrite((values) =>
+          values.map((date) => new Date(date.getTime() + 1)),
+        ),
+    });
+
+    const stored = { label: "a", at: TEXT };
+    expect(reviveStoredDateProps(readonlyOverwrite, stored)).toBe(stored);
+    expect(reviveStoredDateProps(stackedReadonlyOverwrite, stored)).toBe(
+      stored,
+    );
+    const nestedStored = { nested: { at: TEXT }, dates: [TEXT] };
+    expect(reviveStoredDateProps(nestedReadonlyOverwrite, nestedStored)).toBe(
+      nestedStored,
+    );
+  });
+
   it("revives through a refined object schema", () => {
     const schema = z
       .object({ from: z.date(), to: z.date() })

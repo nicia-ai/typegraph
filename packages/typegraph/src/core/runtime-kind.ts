@@ -1,6 +1,11 @@
 import { RuntimeKindTokenError } from "../errors";
 import { type KindSchema } from "./kind-schema";
-import { type EdgeType, type KindEntity, type NodeType } from "./types";
+import {
+  type AnyNodeType,
+  type EdgeType,
+  type KindEntity,
+  type NodeType,
+} from "./types";
 
 declare const RUNTIME_KIND_TOKEN_BRAND: unique symbol;
 
@@ -41,8 +46,8 @@ export type RuntimeEdgeTypeFor<T extends RuntimeEdgeKind> =
     EdgeType<
       K,
       S,
-      readonly NodeType[] | undefined,
-      readonly NodeType[] | undefined
+      readonly AnyNodeType[] | undefined,
+      readonly AnyNodeType[] | undefined
     >
   : never;
 

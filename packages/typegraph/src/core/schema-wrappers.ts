@@ -33,6 +33,25 @@ export function hasOverwriteCheck(schema: z.ZodType): boolean {
 }
 
 /**
+ * Whether `schema` or any transparent wrapper around it carries an
+ * `.overwrite()` check.
+ */
+export function hasOverwriteCheckInWrapperChain(schema: z.ZodType): boolean {
+  let current: z.ZodType = schema;
+  const seen = new Set<z.ZodType>();
+  while (!seen.has(current)) {
+    seen.add(current);
+    if (hasOverwriteCheck(current)) return true;
+    const inner: z.ZodType | undefined = (current.def as WrapperDef).innerType;
+    if (!TRANSPARENT_WRAPPER_TYPES.has(current.type) || inner === undefined) {
+      break;
+    }
+    current = inner;
+  }
+  return false;
+}
+
+/**
  * `schema` with every transparent wrapper (`.optional()`, `.nullable()`,
  * `.default()`, `.prefault()`, `.catch()`, `.readonly()`, `.nonoptional()`)
  * peeled off.

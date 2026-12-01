@@ -105,10 +105,10 @@ import { type GraphDef } from "../../core/define-graph";
 import { assertJsonValue } from "../../core/json-value";
 import { type KindSchema, objectSchemaShape } from "../../core/kind-schema";
 import {
+  type AnyNodeType,
   type JsonScalar,
   type JsonValue,
   type KindEntity,
-  type NodeType,
   type UniqueConstraint,
 } from "../../core/types";
 import {
@@ -515,7 +515,7 @@ export type NodeOperationContext<G extends GraphDef> = Readonly<{
 type NodeCreatePrepared = Readonly<{
   kind: string;
   id: string;
-  nodeKind: NodeType;
+  nodeKind: AnyNodeType;
   validatedProps: Record<string, unknown>;
   uniqueConstraints: readonly UniqueConstraint[];
   claimPlan: NodeCreateClaimPlan;
@@ -1522,7 +1522,7 @@ export type NodeCreateDraft = Readonly<{
   kind: string;
   id: string;
   idProvided: boolean;
-  nodeKind: NodeType;
+  nodeKind: AnyNodeType;
   uniqueConstraints: readonly UniqueConstraint[];
   validatedProps: Record<string, unknown>;
   validFrom: string | null | undefined;
@@ -8397,7 +8397,7 @@ export async function executeNodeFindByConstraint<G extends GraphDef>(
  * Shared by both bulk find and bulk getOrCreate.
  */
 function validateAndComputeKeys(
-  nodeKind: NodeType,
+  nodeKind: AnyNodeType,
   kind: string,
   constraint: UniqueConstraint,
   items: readonly Readonly<{ props: Record<string, unknown> }>[],

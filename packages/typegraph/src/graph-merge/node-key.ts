@@ -21,13 +21,13 @@
  * WHICH nodes share an identity, never the ordering among genuinely distinct ids.
  */
 
-import type { NodeId, NodeType } from "./typegraph-internal";
+import type { AnyNodeType, NodeId } from "./typegraph-internal";
 
 /** The `(kind, id)` separator: a NUL byte (0x00), absent from schema kind names. */
 const SEPARATOR = String.fromCharCode(0);
 
 /** A node id in its untyped (`NodeType`-default) branded form. */
-type AnyNodeId = NodeId<NodeType>;
+type AnyNodeId = NodeId<AnyNodeType>;
 
 /**
  * A composite `(kind, id)` node-identity key. Branded so it cannot be confused with

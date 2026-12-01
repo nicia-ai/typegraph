@@ -502,4 +502,74 @@ describe("readonly arrays and deeply-readonly objects in write-input props", () 
       ),
     ).rejects.toThrow(ValidationError);
   });
+
+  it("refuses label-only updates instead of shifting a stored date under .readonly().overwrite(...)", async () => {
+    const DAY_MS = 86_400_000;
+    const JAN_1 = new Date("2025-01-01T00:00:00.000Z");
+    const JAN_2 = new Date("2025-01-02T00:00:00.000Z");
+
+    const shiftDate = <T extends Readonly<{ label: string; at: Date }>>(
+      value: T,
+    ): T => ({
+      ...value,
+      at: new Date(value.at.getTime() + DAY_MS),
+    });
+
+    const EventNode = defineNode("EventNode", {
+      schema: z
+        .object({ label: z.string(), at: z.date() })
+        .readonly()
+        .overwrite((value) => shiftDate(value)),
+    });
+
+    const eventLink = defineEdge("eventLink", {
+      schema: z
+        .object({ label: z.string(), at: z.date() })
+        .readonly()
+        .overwrite((value) => shiftDate(value)),
+      from: [EventNode],
+      to: [EventNode],
+    });
+
+    const overwriteGraph = defineGraph({
+      id: "readonly_overwrite_date_guard",
+      nodes: { EventNode: { type: EventNode } },
+      edges: { eventLink },
+    });
+
+    const overwriteBackend = createTestBackend();
+    const overwriteStore = createStore(overwriteGraph, overwriteBackend);
+
+    const created = await overwriteStore.nodes.EventNode.create({
+      label: "initial",
+      at: JAN_1,
+    });
+    expect(String(created.at)).toBe(JAN_2.toISOString());
+
+    await expect(
+      overwriteStore.nodes.EventNode.update(created.id, { label: "renamed" }),
+    ).rejects.toThrow(ValidationError);
+
+    const afterFailedUpdate = await overwriteStore.nodes.EventNode.getById(
+      created.id,
+    );
+    expect(afterFailedUpdate?.label).toBe("initial");
+    expect(String(afterFailedUpdate?.at)).toBe(JAN_2.toISOString());
+
+    const edge = await overwriteStore.edges.eventLink.create(created, created, {
+      label: "initial-edge",
+      at: JAN_1,
+    });
+    expect(String(edge.at)).toBe(JAN_2.toISOString());
+
+    await expect(
+      overwriteStore.edges.eventLink.update(edge.id, { label: "renamed-edge" }),
+    ).rejects.toThrow(ValidationError);
+
+    const afterFailedEdgeUpdate = await overwriteStore.edges.eventLink.getById(
+      edge.id,
+    );
+    expect(afterFailedEdgeUpdate?.label).toBe("initial-edge");
+    expect(String(afterFailedEdgeUpdate?.at)).toBe(JAN_2.toISOString());
+  });
 });

@@ -20,7 +20,7 @@ import {
 } from "../backend/types";
 import { type GraphDef } from "../core/define-graph";
 import { resolveDeclaredFulltextLanguage } from "../core/searchable";
-import { type NodeType } from "../core/types";
+import { type AnyNodeType } from "../core/types";
 import {
   ConfigurationError,
   UnsupportedBackendCapabilityError,
@@ -99,7 +99,7 @@ export type HybridSearchHit<N = Node> = Readonly<{
  * ranked list. `offset` is rank-relative pagination: the engine fetches
  * `limit + offset` ranked candidates and discards the leading page.
  */
-export type SearchScopeOptions<N extends NodeType = NodeType> = Readonly<{
+export type SearchScopeOptions<N extends AnyNodeType = AnyNodeType> = Readonly<{
   /**
    * Predicate over the node's properties, compiled by the shared query
    * compiler into the candidate subquery. Requires a query-capable store.
@@ -130,7 +130,7 @@ export type SearchScopeOptions<N extends NodeType = NodeType> = Readonly<{
   expansion?: DefaultAliasExpansionAxis | undefined;
 }>;
 
-export type FulltextSearchOptions<N extends NodeType = NodeType> =
+export type FulltextSearchOptions<N extends AnyNodeType = AnyNodeType> =
   SearchScopeOptions<N> &
     Readonly<{
       /** The user-supplied query string. */
@@ -181,7 +181,7 @@ export type HybridVectorOptions = Readonly<{
  * vector half of `HybridSearchOptions` but flattens it because the
  * standalone path doesn't fuse against fulltext.
  */
-export type VectorSearchOptions<N extends NodeType = NodeType> =
+export type VectorSearchOptions<N extends AnyNodeType = AnyNodeType> =
   SearchScopeOptions<N> &
     Readonly<{
       /** Field path of the embedding column on the node kind. */
@@ -225,7 +225,7 @@ export type HybridFulltextOptions = Readonly<{
   includeSnippets?: boolean;
 }>;
 
-export type HybridSearchOptions<N extends NodeType = NodeType> =
+export type HybridSearchOptions<N extends AnyNodeType = AnyNodeType> =
   SearchScopeOptions<N> &
     Readonly<{
       vector: HybridVectorOptions;
@@ -281,7 +281,7 @@ const SEARCH_CANDIDATE_ALIAS = "_sc";
 function buildKindCandidates(
   ctx: StoreSearchContext,
   nodeKind: string,
-  where: ((accessor: NodeAccessor<NodeType>) => Predicate) | undefined,
+  where: ((accessor: NodeAccessor<AnyNodeType>) => Predicate) | undefined,
 ): SqlFragment | undefined {
   if (where === undefined) return undefined;
   if (ctx.createQuery === undefined) {

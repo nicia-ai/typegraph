@@ -13,9 +13,9 @@ import {
 } from "../core/temporal";
 import {
   type AnyEdgeType,
+  type AnyNodeType,
   type EdgeId,
   type NodeId,
-  type NodeType,
 } from "../core/types";
 import { ConfigurationError, ValidationError } from "../errors";
 import { sqlValueList } from "../query/compiler/predicate-utils";
@@ -110,17 +110,17 @@ export type RecordedReadService = Readonly<{
     coordinate: ReadCoordinate,
     surface: string,
   ) => GraphBackend;
-  nodeGetById: <N extends NodeType>(
+  nodeGetById: <N extends AnyNodeType>(
     kind: string,
     id: NodeId<N>,
     coordinate: ReadCoordinate,
   ) => Promise<Node<N> | undefined>;
-  nodeGetByIds: <N extends NodeType>(
+  nodeGetByIds: <N extends AnyNodeType>(
     kind: string,
     ids: readonly NodeId<N>[],
     coordinate: ReadCoordinate,
   ) => Promise<readonly (Node<N> | undefined)[]>;
-  nodeScan: <N extends NodeType>(
+  nodeScan: <N extends AnyNodeType>(
     kind: string,
     coordinate: ReadCoordinate,
     options?: RecordedScanOptions,
@@ -582,7 +582,7 @@ export function createRecordedReadService(
     };
   }
 
-  function nodeGetByIds<N extends NodeType>(
+  function nodeGetByIds<N extends AnyNodeType>(
     kind: string,
     ids: readonly NodeId<N>[],
     coordinate: ReadCoordinate,
@@ -622,7 +622,7 @@ export function createRecordedReadService(
     });
   }
 
-  function nodeScan<N extends NodeType>(
+  function nodeScan<N extends AnyNodeType>(
     kind: string,
     coordinate: ReadCoordinate,
     options?: RecordedScanOptions,
@@ -701,7 +701,7 @@ export function createRecordedReadService(
       );
     },
 
-    async nodeGetById<N extends NodeType>(
+    async nodeGetById<N extends AnyNodeType>(
       kind: string,
       id: NodeId<N>,
       coordinate: ReadCoordinate,

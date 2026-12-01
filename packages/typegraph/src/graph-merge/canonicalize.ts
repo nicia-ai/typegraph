@@ -28,10 +28,10 @@ import {
 } from "./conflict-policy";
 import { compareMergeKeys, compareStrings, idOf, mergeKeyOf } from "./node-key";
 import type {
+  AnyNodeType,
   GraphDef,
   JsonValue,
   NodeId,
-  NodeType,
 } from "./typegraph-internal";
 import type {
   BranchId,
@@ -66,7 +66,7 @@ export const COMMITTED_TARGET_BRANCH: BranchId = asBranchId(
 );
 
 /** A node id in its untyped (`NodeType`-default) branded form. */
-type AnyNodeId = NodeId<NodeType>;
+type AnyNodeId = NodeId<AnyNodeType>;
 
 /**
  * Where a {@link ClusterMember}'s contribution originated: a branch's STAGED diff,

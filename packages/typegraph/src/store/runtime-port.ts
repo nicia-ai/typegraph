@@ -21,9 +21,9 @@ import {
 import { type ReadCoordinate } from "../core/temporal";
 import {
   type AnyEdgeType,
+  type AnyNodeType,
   type EdgeId,
   type NodeId,
-  type NodeType,
 } from "../core/types";
 import { ConfigurationError } from "../errors";
 import { type IdentityServiceContext } from "../identity/service-types";
@@ -162,17 +162,17 @@ export type StoreRuntime<G extends GraphDef> = Readonly<{
    */
   queryBackend: (target?: OperationEntry) => GraphBackend;
   sealedQuery: (coordinate: ReadCoordinate) => InitialQueryBuilder<G, "sealed">;
-  recordedNodeGetById: <N extends NodeType>(
+  recordedNodeGetById: <N extends AnyNodeType>(
     kind: string,
     id: NodeId<N>,
     coordinate: ReadCoordinate,
   ) => Promise<Node<N> | undefined>;
-  recordedNodeGetByIds: <N extends NodeType>(
+  recordedNodeGetByIds: <N extends AnyNodeType>(
     kind: string,
     ids: readonly NodeId<N>[],
     coordinate: ReadCoordinate,
   ) => Promise<readonly (Node<N> | undefined)[]>;
-  recordedNodeScan: <N extends NodeType>(
+  recordedNodeScan: <N extends AnyNodeType>(
     kind: string,
     coordinate: ReadCoordinate,
     options?: RecordedScanOptions,

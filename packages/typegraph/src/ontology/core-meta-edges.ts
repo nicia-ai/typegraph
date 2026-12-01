@@ -1,4 +1,4 @@
-import { type AnyEdgeType, isEdgeType, type NodeType } from "../core/types";
+import { type AnyEdgeType, type AnyNodeType, isEdgeType } from "../core/types";
 import { ConfigurationError } from "../errors";
 import {
   COMPOSITION_EXISTENCE_VALUES,
@@ -80,7 +80,7 @@ const subClassOfMetaEdge = createMetaEdge(
  * child does not extend the parent's schema — should use `broader(child,
  * parent)` instead; see `expansion: "narrower"` for kind-level taxonomy queries.
  */
-export function subClassOf<C extends NodeType, P extends NodeType>(
+export function subClassOf<C extends AnyNodeType, P extends AnyNodeType>(
   child: C,
   parent: P & SubClassOfCheck<C, P>,
 ): TypedOntologyRelation<typeof META_EDGE_SUB_CLASS_OF, C, P> {
@@ -107,7 +107,7 @@ const broaderMetaEdge = createMetaEdge(
 /**
  * Creates a broader ontology relation.
  */
-export function broader<N extends NodeType, B extends NodeType>(
+export function broader<N extends AnyNodeType, B extends AnyNodeType>(
   narrowerConcept: N,
   broaderConcept: B,
 ): TypedOntologyRelation<typeof META_EDGE_BROADER, N, B> {
@@ -130,7 +130,7 @@ const narrowerMetaEdge = createMetaEdge(
 /**
  * Creates a narrower ontology relation.
  */
-export function narrower<B extends NodeType, N extends NodeType>(
+export function narrower<B extends AnyNodeType, N extends AnyNodeType>(
   broaderConcept: B,
   narrowerConcept: N,
 ): TypedOntologyRelation<typeof META_EDGE_NARROWER, B, N> {
@@ -153,7 +153,7 @@ const relatedToMetaEdge = createMetaEdge(
 /**
  * Creates a relatedTo ontology relation.
  */
-export function relatedTo<A extends NodeType, B extends NodeType>(
+export function relatedTo<A extends AnyNodeType, B extends AnyNodeType>(
   conceptA: A,
   conceptB: B,
 ): TypedOntologyRelation<typeof META_EDGE_RELATED_TO, A, B> {
@@ -204,26 +204,26 @@ const equivalentToMetaEdge = createMetaEdge(
  * (`src/registry/kind-registry.ts`) switches on the meta-edge name, not on
  * whether the deleted factory produced it.
  */
-export function equivalentTo<A extends NodeType, B extends NodeType>(
+export function equivalentTo<A extends AnyNodeType, B extends AnyNodeType>(
   kindA: A,
   kindB: B & EquivalentToCheck<A, B>,
 ): TypedOntologyRelation<typeof META_EDGE_EQUIVALENT_TO, A, B>;
-export function equivalentTo<A extends NodeType | AnyEdgeType>(
+export function equivalentTo<A extends AnyNodeType | AnyEdgeType>(
   kindA: A,
   kindBOrIri: string,
 ): TypedOntologyRelation<typeof META_EDGE_EQUIVALENT_TO, A, string>;
 // Kept apart from the node-to-node overload above, which constrains `A` to
-// NodeType and applies EquivalentToCheck to its partner: this edge-to-node
+// AnyNodeType and applies EquivalentToCheck to its partner: this edge-to-node
 // form constrains `A` to AnyEdgeType and carries no structural check. Merging
 // the two would also admit `equivalentTo(nodeKind, edgeKind)`, which this
 // overload set refuses on purpose (see the docblock above).
-export function equivalentTo<A extends AnyEdgeType, B extends NodeType>(
+export function equivalentTo<A extends AnyEdgeType, B extends AnyNodeType>(
   kindA: A,
   kindB: B,
 ): TypedOntologyRelation<typeof META_EDGE_EQUIVALENT_TO, A, B>;
 export function equivalentTo(
-  kindA: NodeType | AnyEdgeType,
-  kindBOrIri: NodeType | string,
+  kindA: AnyNodeType | AnyEdgeType,
+  kindBOrIri: AnyNodeType | string,
 ): OntologyRelation {
   return {
     metaEdge: equivalentToMetaEdge,
@@ -272,7 +272,7 @@ const disjointWithMetaEdge = createMetaEdge(
 /**
  * Creates a disjointWith ontology relation.
  */
-export function disjointWith<A extends NodeType, B extends NodeType>(
+export function disjointWith<A extends AnyNodeType, B extends AnyNodeType>(
   kindA: A,
   kindB: B,
 ): TypedOntologyRelation<typeof META_EDGE_DISJOINT_WITH, A, B> {
@@ -417,7 +417,7 @@ function compositionRelationOptions(
  * `via` names the edge kind whose live rows realize this composition; a
  * typo is a compile error because it is the edge's TYPE, not its name.
  */
-export function partOf<Part extends NodeType, Whole extends NodeType>(
+export function partOf<Part extends AnyNodeType, Whole extends AnyNodeType>(
   part: Part,
   whole: Whole,
   options: CompositionOptions,
@@ -442,7 +442,7 @@ const hasPartMetaEdge = createMetaEdge(META_EDGE_HAS_PART, "Y has part X");
  * `via` names the edge kind whose live rows realize this composition; a
  * typo is a compile error because it is the edge's TYPE, not its name.
  */
-export function hasPart<Whole extends NodeType, Part extends NodeType>(
+export function hasPart<Whole extends AnyNodeType, Part extends AnyNodeType>(
   whole: Whole,
   part: Part,
   options: CompositionOptions,

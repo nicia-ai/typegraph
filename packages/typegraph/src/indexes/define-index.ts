@@ -8,8 +8,8 @@ import {
 import { objectSchemaShape } from "../core/kind-schema";
 import {
   type AnyEdgeType,
+  type AnyNodeType,
   type KindEntity,
-  type NodeType,
 } from "../core/types";
 import { type ValueType } from "../query/ast";
 import { resolveFieldTypeInfoAtJsonPointer } from "../query/field-type-info";
@@ -71,7 +71,7 @@ const NODE_KEY_SYSTEM_COLUMNS: ReadonlySet<SystemColumnName> = new Set(
 // Public API
 // ============================================================
 
-export function defineNodeIndex<N extends NodeType>(
+export function defineNodeIndex<N extends AnyNodeType>(
   node: N,
   config: NodeIndexConfig<N>,
 ): NodeIndexDeclaration {
@@ -182,7 +182,7 @@ export function defineNodeIndex<N extends NodeType>(
   };
 }
 
-function normalizeNodeIndexKeysOrThrow<N extends NodeType>(
+function normalizeNodeIndexKeysOrThrow<N extends AnyNodeType>(
   node: N,
   config: NodeIndexConfig<N>,
 ): readonly NodeIndexKey[] {
@@ -465,7 +465,7 @@ function normalizeWhereInput<Builder>(
 type NodeShape = Readonly<Record<string, z.ZodType>>;
 type EdgeShape = Readonly<Record<string, z.ZodType>>;
 
-function createNodeWhereBuilder<N extends NodeType>(
+function createNodeWhereBuilder<N extends AnyNodeType>(
   node: N,
   schemaIntrospector: ReturnType<typeof createSchemaIntrospector>,
 ): NodeIndexWhereBuilder<N> {
@@ -799,7 +799,7 @@ type NormalizedIndexFields = Readonly<{
   valueTypes: readonly (ValueType | undefined)[];
 }>;
 
-function normalizeNodeIndexFieldsOrThrow<N extends NodeType>(
+function normalizeNodeIndexFieldsOrThrow<N extends AnyNodeType>(
   node: N,
   inputs: readonly IndexFieldInput<z.infer<N["schema"]>>[],
   schemaIntrospector: ReturnType<typeof createSchemaIntrospector>,
