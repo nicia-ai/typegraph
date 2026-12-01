@@ -8,7 +8,11 @@ import { createPostgresBackend } from "../../src/backend/postgres";
 import { createLocalPgliteBackend } from "../../src/backend/postgres/pglite";
 import { createLocalSqliteBackend } from "../../src/backend/sqlite/local";
 import type { GraphBackend } from "../../src/backend/types";
-import { ConfigurationError, SchemaFenceTimeoutError } from "../../src/errors";
+import {
+  ConfigurationError,
+  SchemaFenceTimeoutError,
+  TransactionClosedError,
+} from "../../src/errors";
 import { requireDefined } from "../../src/utils/presence";
 
 type StatementRunner = (
@@ -130,7 +134,7 @@ describe("schema-write transaction adoption", () => {
     );
     await expect(
       adopt(endedTransaction, "adoption_test", { waitBudgetMs: 1000 }),
-    ).rejects.toBeInstanceOf(ConfigurationError);
+    ).rejects.toBeInstanceOf(TransactionClosedError);
   });
 
   it("hands a PostgreSQL caller its own lock_timeout back after a wait-budget refusal", async () => {

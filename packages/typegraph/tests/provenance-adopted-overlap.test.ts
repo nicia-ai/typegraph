@@ -122,19 +122,26 @@ it.each(["same", "separate"] as const)(
         provenance.retract({ kind: "Source", id: "a" }, tx),
     );
     try {
-      await Promise.race([parked.reached, first]);
-      await store.withRecordedTransaction(
-        other as never,
-        async (tx: AdoptedTransaction) => {
-          const calls = recorded.calls.length;
-          await expect(
-            provenance.retract({ kind: "Source", id: "b" }, tx),
-          ).rejects.toMatchObject({
-            details: { code: "PROVENANCE_TRANSITION_OVERLAPPING" },
-          });
-          expect(recorded.calls).toHaveLength(calls);
-        },
-      );
+      await Promise.race([
+        parked.reached,
+        first.then(() => {
+          throw new Error("The first retraction settled before it parked");
+        }),
+      ]);
+      const issuedBefore = recorded.calls.length;
+      let entered = false;
+      await expect(
+        store.withRecordedTransaction(other as never, (tx) => {
+          entered = true;
+          return provenance.retract({ kind: "Source", id: "b" }, tx);
+        }),
+      ).rejects.toMatchObject({
+        name: "TransactionCallRefusedError",
+        code: "TRANSACTION_CALL_REFUSED",
+        details: { reason: "recorded-capture-active" },
+      });
+      expect(entered).toBe(false);
+      expect(recorded.calls.slice(issuedBefore)).toEqual([]);
     } finally {
       parked.release();
       await first;

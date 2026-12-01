@@ -106,6 +106,7 @@ import {
   type GraphReadBackend,
   type InsertEdgeParams,
   type NodeRow,
+  readOptionsForTransactionOpen,
   rowPropsToObject,
 } from "../../backend/types";
 import { validateEdgeEndpoints } from "../../constraints";
@@ -4885,7 +4886,7 @@ export async function executeEdgeGetOrCreateByEndpoints<G extends GraphDef>(
     return runInWriteEntryTransaction(
       entry,
       (frame) => findCandidates(operationEntryBackend(frame)),
-      { transaction: { accessMode: "read_only" } },
+      readOptionsForTransactionOpen(backend, { accessMode: "read_only" }),
     );
   }
 

@@ -21,6 +21,7 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
+  createStore,
   createStoreWithSchema,
   defineEdge,
   defineGraph,
@@ -36,8 +37,12 @@ import {
 import type {
   GraphBackend,
   TransactionBackend,
+  TransactionOptions,
 } from "../../../src/backend/types";
-import { GraphAlgorithmConvergenceError } from "../../../src/errors-entry";
+import {
+  ConfigurationError,
+  GraphAlgorithmConvergenceError,
+} from "../../../src/errors-entry";
 import { computeBaseVersion } from "../../../src/graph-merge/base-version";
 import type { DurableBranchOrigin } from "../../../src/graph-merge/durable-branch";
 import { BranchError } from "../../../src/graph-merge/errors";
@@ -342,13 +347,20 @@ export function registerTransactionLocalSettingIntegrationTests(
 ): void {
   describe("Transaction-local settings on a caller's transaction", () => {
     describe("an iterative algorithm's workingMemory", () => {
+      const workingTableCallerOptions = {
+        isolationLevel: "repeatable_read",
+        accessMode: "read_write",
+      } as const satisfies TransactionOptions;
+
       it("restores the caller's work_mem after the call, reading it in the statement that sets it", async (ctx) => {
         const root = requirePostgres(context, ctx);
+        const graph = buildGraph();
+        await seededStore(root, graph);
         const observed = await inCallerTransaction(
           root,
           async (caller, overCaller) => {
             const { backend, statements } = capturing(overCaller());
-            const store = await seededStore(backend, buildGraph());
+            const store = createStore(graph, backend);
             const before = await readSettings(caller);
             statements.length = 0;
             const ranks = await store.algorithms.pageRank({
@@ -367,6 +379,7 @@ export function registerTransactionLocalSettingIntegrationTests(
               ),
             };
           },
+          workingTableCallerOptions,
         );
 
         expect(observed.before.work_mem).toBe(CALLER_WORK_MEM);
@@ -389,10 +402,12 @@ export function registerTransactionLocalSettingIntegrationTests(
       // that succeeded.
       it("control: leaves the caller's work_mem after a caught failure, on a usable transaction", async (ctx) => {
         const root = requirePostgres(context, ctx);
+        const graph = buildGraph();
+        await seededStore(root, graph);
         const observed = await inCallerTransaction(
           root,
           async (caller, overCaller) => {
-            const store = await seededStore(overCaller(), buildGraph());
+            const store = createStore(graph, overCaller());
             const before = await readSettings(caller);
             const failure = await failureOf(
               store.algorithms.weaklyConnectedComponents({
@@ -403,6 +418,7 @@ export function registerTransactionLocalSettingIntegrationTests(
             );
             return { before, after: await readSettings(caller), failure };
           },
+          workingTableCallerOptions,
         );
 
         expect(observed.failure).toBeInstanceOf(GraphAlgorithmConvergenceError);
@@ -411,10 +427,12 @@ export function registerTransactionLocalSettingIntegrationTests(
 
       it("refuses an overlapping algorithm and restores the caller's work_mem", async (ctx) => {
         const root = requirePostgres(context, ctx);
+        const graph = buildGraph();
+        await seededStore(root, graph);
         const observed = await inCallerTransaction(
           root,
           async (caller, overCaller) => {
-            const store = await seededStore(overCaller(), buildGraph());
+            const store = createStore(graph, overCaller());
             const before = await readSettings(caller);
             // These are ordinary sibling reads and open no savepoint unit.
             const siblingReads = await Promise.all([
@@ -446,6 +464,7 @@ export function registerTransactionLocalSettingIntegrationTests(
               ),
             };
           },
+          workingTableCallerOptions,
         );
 
         expect(observed.successes).toBe(1);
@@ -456,6 +475,44 @@ export function registerTransactionLocalSettingIntegrationTests(
         expect(observed.before).toBe(CALLER_WORK_MEM);
         expect(observed.after).toBe(observed.before);
       });
+
+      for (const outerOptions of [
+        { isolationLevel: "read_committed", accessMode: "read_write" },
+        { isolationLevel: "repeatable_read", accessMode: "read_only" },
+      ] as const satisfies readonly TransactionOptions[]) {
+        it(`refuses a ${outerOptions.isolationLevel}/${outerOptions.accessMode} caller before applying work_mem or running the algorithm`, async (ctx) => {
+          const root = requirePostgres(context, ctx);
+          const graph = buildGraph();
+          await seededStore(root, graph);
+
+          await inCallerTransaction(
+            root,
+            async (caller, overCaller) => {
+              const { backend, statements } = capturing(overCaller());
+              const store = createStore(graph, backend);
+              const before = await readSettings(caller);
+              const failure = await failureOf(
+                store.algorithms.pageRank({
+                  edges: ["settingKnows"],
+                  workingMemory: "48MB",
+                }),
+              );
+
+              expect(failure).toBeInstanceOf(ConfigurationError);
+              expect(failure).toMatchObject({
+                details: {
+                  code: "NESTED_TRANSACTION_OPTIONS_MISMATCH",
+                  requested: workingTableCallerOptions,
+                  effective: outerOptions,
+                },
+              });
+              expect(statements).toEqual([]);
+              expect(await readSettings(caller)).toEqual(before);
+            },
+            outerOptions,
+          );
+        });
+      }
 
       it("adds no statement on a transaction TypeGraph opens", async (ctx) => {
         const root = requirePostgres(context, ctx);

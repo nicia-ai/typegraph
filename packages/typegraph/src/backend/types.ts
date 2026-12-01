@@ -4828,6 +4828,20 @@ export type RunOptionallyInTransactionOptions = Readonly<{
   transaction?: TransactionOptions;
 }>;
 
+/**
+ * Settings chosen by an internal read when it opens its own transaction.
+ * A savepoint inherits the caller's settings and still runs through the
+ * backend's normal admission path.
+ */
+export function readOptionsForTransactionOpen(
+  backend: Pick<GraphBackend, "commands">,
+  transaction: TransactionOptions,
+): Pick<RunOptionallyInTransactionOptions, "transaction"> | undefined {
+  return backend.commands.session === "transaction" ?
+      undefined
+    : { transaction };
+}
+
 /** What {@link runOptionallyInTransaction} actually did for this invocation. */
 export type OptionalTransactionExecution =
   | Readonly<{

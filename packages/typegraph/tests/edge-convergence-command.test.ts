@@ -98,6 +98,60 @@ const SNAPSHOT_ISOLATION_LEVELS = [
 ] as const;
 
 describe("PostgreSQL edge convergence command", () => {
+  it("confirms an existing unconstrained edge inside a caller's read-write transaction", async () => {
+    const client = await PGlite.create();
+    try {
+      await client.exec(generatePostgresDDL().join("\n"));
+      const root = createPostgresBackend(drizzlePglite(client), {
+        vector: false,
+      });
+      const setup = createStore(graph, root);
+      const alice = await setup.nodes.Person.create({ name: "Alice" });
+      const bob = await setup.nodes.Person.create({ name: "Bob" });
+      const seeded = await setup.edges.knows.create(alice, bob, {
+        label: "unchanged",
+      });
+      const reads: string[] = [];
+
+      await root.transactionWithNative(
+        async (_caller, native) => {
+          const overCaller = createPostgresBackend(native, { vector: false });
+          const observed = deriveBackend(overCaller, {
+            findEdgesByKind: (params) => {
+              reads.push("dispatcher");
+              return overCaller.findEdgesByKind(params);
+            },
+            transaction: (fn, options) =>
+              overCaller.transaction(
+                (target) =>
+                  fn(
+                    deriveBackend(target, {
+                      findEdgesByKind: (params) => {
+                        reads.push("confirmation");
+                        return target.findEdgesByKind(params);
+                      },
+                    }),
+                  ),
+                options,
+              ),
+          });
+          const store = createStore(graph, observed);
+          const result = await store.edges.knows.getOrCreateByEndpoints(
+            alice,
+            bob,
+            { label: "ignored for an existing edge" },
+          );
+
+          expect(result).toMatchObject({ action: "found", edge: seeded });
+          expect(reads).toEqual(["dispatcher", "confirmation"]);
+        },
+        { isolationLevel: "read_committed", accessMode: "read_write" },
+      );
+    } finally {
+      await client.close();
+    }
+  });
+
   // MUTATION CHECK: answering `true` for a snapshot isolation whose
   // acquisition advanced no fence row (`observesPostFenceCommits`) lets both
   // refusals below resolve — verified and reverted.

@@ -1276,9 +1276,10 @@ export function registerTransactionRootAdmissionTests(
         },
       );
 
-      // Ported from the read-only-transaction work (a): a read-write
-      // `store.transaction` opened beside a read-only one, in either order,
-      // on a Store over a caller's transaction.
+      // SQLite can exercise opposite Store modes in one caller transaction.
+      // PostgreSQL savepoints share one engine access mode, so exercise the
+      // overlap with each valid mode. The isolated mismatch tests below cover
+      // explicitly requesting the opposite PostgreSQL mode.
       for (const order of ["read-only first", "read-write first"] as const) {
         it(`refuses a store.transaction that opens beside another one on the caller's transaction (${order})`, async () => {
           const lane = await openLane();
@@ -1286,41 +1287,50 @@ export function registerTransactionRootAdmissionTests(
             let earlier: Refusal = "never called";
             let later: Refusal = "never called";
             let laterStatements = -1;
-            const [earlierMode, laterMode] =
-              order === "read-only first" ?
-                (["read_only", "read_write"] as const)
-              : (["read_write", "read_only"] as const);
-            await lane.root.transactionWithNative(async (_target, native) => {
-              const store = createAdapterStore(
-                lane.graph,
-                overCallerTransaction(native),
-              );
-              earlier = await refusalOf(
-                store.transaction(
-                  async (tx) => {
-                    await tx.nodes.RaTeam.find();
+            const earlierMode =
+              order === "read-only first" ? "read_only" : "read_write";
+            const postgres = POSTGRES_DRIVERS.has(context.driver);
+            const laterMode =
+              postgres ? earlierMode
+              : earlierMode === "read_only" ? "read_write"
+              : "read_only";
+            const earlierOptions = { accessMode: earlierMode } as const;
+            const laterOptions = { accessMode: laterMode } as const;
+            await lane.root.transactionWithNative(
+              async (_target, native) => {
+                const store = createAdapterStore(
+                  lane.graph,
+                  overCallerTransaction(native),
+                );
+                earlier = await refusalOf(
+                  store.transaction(async (tx) => {
+                    const before = await tx.nodes.RaTeam.find();
                     const mark = lane.connection.statements().length;
                     later = await refusalOf(
-                      store.transaction(
-                        async (inner) => {
-                          await inner.nodes.RaTeam.find();
-                          if (laterMode === "read_write") {
-                            await inner.nodes.RaTeam.create(
-                              { name: "late" },
-                              { id: "late" },
-                            );
-                          }
-                        },
-                        { accessMode: laterMode },
-                      ),
+                      store.transaction(async (inner) => {
+                        await inner.nodes.RaTeam.find();
+                        if (laterMode === "read_write") {
+                          await inner.nodes.RaTeam.create(
+                            { name: "late" },
+                            { id: "late" },
+                          );
+                        }
+                      }, laterOptions),
                     );
                     laterStatements =
                       lane.connection.statements().length - mark;
-                  },
-                  { accessMode: earlierMode },
-                ),
-              );
-            });
+                    expect(await tx.nodes.RaTeam.find()).toEqual(before);
+                  }, earlierOptions),
+                );
+                await expect(
+                  store.transaction(
+                    (tx) => tx.nodes.RaTeam.count(),
+                    laterOptions,
+                  ),
+                ).resolves.toBe(2);
+              },
+              postgres ? earlierOptions : undefined,
+            );
             const teams = await createAdapterStore(
               lane.graph,
               lane.root,
@@ -1867,6 +1877,7 @@ export function registerTransactionRootAdmissionTests(
                   return requireDefined(rows[0]).work_mem;
                 };
                 const before = await readWorkMemory();
+                lane.connection.reset();
                 const outcomes = await Promise.all([
                   refusalOf(
                     store.algorithms.pageRank({
@@ -1881,22 +1892,39 @@ export function registerTransactionRootAdmissionTests(
                     }),
                   ),
                 ]);
+                const overlapped = lane.connection.statements();
+                const after = await readWorkMemory();
+                const late = await refusalOf(
+                  store.algorithms.pageRank({
+                    edges: ["raKnows"],
+                    workingMemory: "64MB",
+                  }),
+                );
                 return {
                   before,
-                  outcomes: outcomes.map((outcome) =>
-                    typeof outcome === "object" && "code" in outcome ?
-                      outcome.code
-                    : outcome,
+                  outcomes,
+                  savepoints: overlapped.filter((statement) =>
+                    /^savepoint\s/iu.test(statement.text.trim()),
+                  ).length,
+                  losingSetting: overlapped.some((statement) =>
+                    statement.params.includes("64MB"),
                   ),
-                  after: await readWorkMemory(),
+                  after,
+                  late,
+                  afterLate: await readWorkMemory(),
                 };
               },
+              { isolationLevel: "repeatable_read", accessMode: "read_write" },
             );
             expect(observed.outcomes).toEqual([
               { fulfilled: true },
-              "TRANSACTION_CALL_REFUSED",
+              SAVEPOINT_OPEN_REFUSAL,
             ]);
+            expect(observed.savepoints).toBe(1);
+            expect(observed.losingSetting).toBe(false);
             expect(observed.after).toBe(observed.before);
+            expect(observed.late).toEqual({ fulfilled: true });
+            expect(observed.afterLate).toBe(observed.before);
           } finally {
             await lane.connection.close();
           }

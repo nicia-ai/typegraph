@@ -34,6 +34,7 @@ import {
 import { deriveBackend } from "../src/backend/derive-backend";
 import { generateSqliteDDL } from "../src/backend/drizzle/ddl";
 import { createSqliteBackend } from "../src/backend/drizzle/sqlite";
+import { resolveNativeTransactionHandle } from "../src/backend/native-transaction-handle";
 import { tables } from "../src/backend/sqlite";
 import type { GraphBackend, TransactionBackend } from "../src/backend/types";
 import {
@@ -61,14 +62,12 @@ afterEach(() => {
 
 /**
  * A hand-written backend over one better-sqlite3 connection whose every
- * transaction is a caller `BEGIN` handed the same transaction object.
+ * transaction hands its caller the same custom object over a live backing target.
  */
-async function reusingBackend(): Promise<
-  Readonly<{
-    backend: GraphBackend;
-    reused: TransactionBackend;
-  }>
-> {
+function reusingBackend(): Readonly<{
+  backend: GraphBackend;
+  reused: TransactionBackend;
+}> {
   const connection = new Database(":memory:");
   closers.push(() => {
     connection.close();
@@ -78,25 +77,31 @@ async function reusingBackend(): Promise<
     executionProfile: { isSync: true },
     tables,
   });
-  // A transaction backend the engine bound once, kept past its transaction:
-  // its token has ended, so it proves no native transaction, and every later
-  // transaction runs its statements on whatever the connection has open.
-  const reused = await base.transaction((transaction) =>
-    Promise.resolve(transaction),
-  );
-  const run = async <T>(
+  // The custom port publishes one stable object, with no engine binding
+  // of its own. Its statement members come only from the currently open
+  // transaction, so it can never execute through a previous callback view.
+  let liveTarget: TransactionBackend | undefined;
+  const reused: TransactionBackend = new Proxy(base, {
+    get: (_target, key) =>
+      Reflect.get(requireDefined(liveTarget), key) as unknown,
+    has: (_target, key) => Reflect.has(requireDefined(liveTarget), key),
+    ownKeys: () => Reflect.ownKeys(requireDefined(liveTarget)),
+    getOwnPropertyDescriptor: (_target, key) =>
+      Reflect.getOwnPropertyDescriptor(requireDefined(liveTarget), key),
+  });
+  const run = <T>(
     fn: (transaction: TransactionBackend) => Promise<T>,
-  ): Promise<T> => {
-    connection.exec("BEGIN");
-    try {
-      const result = await fn(reused);
-      connection.exec("COMMIT");
-      return result;
-    } catch (error) {
-      connection.exec("ROLLBACK");
-      throw error;
-    }
-  };
+  ): Promise<T> =>
+    base.transaction(async (target) => {
+      liveTarget = target;
+      try {
+        expect(resolveNativeTransactionHandle(target)).toBeDefined();
+        expect(resolveNativeTransactionHandle(reused)).toBeUndefined();
+        return await fn(reused);
+      } finally {
+        liveTarget = undefined;
+      }
+    });
   const backend = deriveBackend(base, {
     transaction: (fn: (transaction: TransactionBackend) => Promise<unknown>) =>
       run(fn),
@@ -134,7 +139,7 @@ const BALANCED = {
 
 for (const history of [false, true]) {
   it(`balances a reused unproven transaction object's state to zero when each of its transactions ends, so a later one's units still open${history ? " (history Store)" : ""}`, async () => {
-    const { backend, reused } = await reusingBackend();
+    const { backend, reused } = reusingBackend();
     const [store] = await createStoreWithSchema(graph, backend, { history });
     const state = resolveNativeTransactionState(reused);
 
@@ -177,7 +182,7 @@ for (const history of [false, true]) {
 }
 
 it("balances a reused unproven transaction object's state when a history write outside a transaction fails inside its captured autocommit", async () => {
-  const { backend, reused } = await reusingBackend();
+  const { backend, reused } = reusingBackend();
   const [store] = await createStoreWithSchema(graph, backend, {
     history: true,
   });

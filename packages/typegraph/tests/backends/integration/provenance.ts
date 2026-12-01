@@ -2320,7 +2320,7 @@ export function registerProvenanceIntegrationTests(
       expect(await provenance.holding()).toEqual([]);
     });
 
-    it("refuses a verb on a second adoption of one native transaction before the verb writes", async () => {
+    it("refuses a second same-graph recording before its provenance verb starts", async () => {
       const backend = context.getBackend();
       const recorded = recordTransactionCalls(backend);
       const [store] = await createAdapterStoreWithSchema(
@@ -2343,50 +2343,41 @@ export function registerProvenanceIntegrationTests(
       }
       await store.edges.derives.create(justification, fact, {});
       const provenance = createRetractionCapability(store, config);
-      const outcomeOf = (work: Promise<unknown>): Promise<string> =>
-        work.then(
-          () => "fulfilled",
-          (error: unknown) =>
-            error instanceof ConfigurationError ?
-              String(error.details["code"])
-            : String(error),
+      await inCallerTransaction(context, backend, async (native) => {
+        const parked = recorded.park("updateNode");
+        const first = store.withRecordedTransaction(native, (tx) =>
+          provenance.retract(ref("Source", "a"), tx),
         );
-
-      const outcomes = await inCallerTransaction(
-        context,
-        backend,
-        async (native) => {
-          const parked = recorded.park("updateNode");
-          const first = outcomeOf(
-            store.withRecordedTransaction(native, (tx) =>
-              provenance.retract(ref("Source", "a"), tx),
-            ),
-          );
-          await parked.reached;
-          // The statements of the verb itself, not of the adoption around it.
-          let secondIssued = 0;
-          const second = await store.withRecordedTransaction(
-            native,
-            async (tx) => {
-              const issuedBefore = recorded.calls.length;
-              try {
-                return await outcomeOf(
-                  provenance.unRetract(ref("Source", "b"), tx),
-                );
-              } finally {
-                secondIssued = recorded.calls.length - issuedBefore;
-              }
-            },
-          );
+        try {
+          await Promise.race([
+            parked.reached,
+            first.then(() => {
+              throw new Error("The first retraction settled before it parked");
+            }),
+          ]);
+          const issuedBefore = recorded.calls.length;
+          let entered = false;
+          await expect(
+            store.withRecordedTransaction(native, (tx) => {
+              entered = true;
+              return provenance.unRetract(ref("Source", "b"), tx);
+            }),
+          ).rejects.toMatchObject({
+            name: "TransactionCallRefusedError",
+            code: "TRANSACTION_CALL_REFUSED",
+            details: { reason: "recorded-capture-active" },
+          });
+          expect(entered).toBe(false);
+          expect(recorded.calls.slice(issuedBefore)).toEqual([]);
+        } finally {
+          // The native owner drains the first capture before it can settle.
           parked.release();
-          return { first: await first, second: second.result, secondIssued };
-        },
-      );
+          await first;
+        }
+      });
 
       const flags = await store.nodes.Source.find();
       expect({
-        ...outcomes,
-        secondIssued: outcomes.secondIssued > 0 ? "some" : "none",
         flags: flags
           .map((source): readonly [string, boolean] => [
             source.id,
@@ -2396,9 +2387,6 @@ export function registerProvenanceIntegrationTests(
         live: sortedIds(await store.nodes.Fact.find()),
         believed: sortedIds(await provenance.holding()),
       }).toEqual({
-        first: "fulfilled",
-        second: "PROVENANCE_TRANSITION_OVERLAPPING",
-        secondIssued: "none",
         flags: [
           ["a", true],
           ["b", false],
