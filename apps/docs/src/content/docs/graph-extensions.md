@@ -689,7 +689,7 @@ that validate inputs before forwarding to `collection.create`, or
 agent prompts that want richer JSON Schema than `introspect()`
 exposes — `store.getNodePropsSchema(kind)` /
 `getNodePropsSchemaOrThrow(kind)` (and the edge counterparts) return
-the exact `z.ZodObject` the store uses internally. Identity holds:
+the exact Zod schema (`KindSchema`) the store uses internally. Identity holds:
 `evolved.getNodePropsSchema("Paper")` is the same instance the store
 parses against on `papers.create(...)`.
 
