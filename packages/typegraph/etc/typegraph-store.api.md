@@ -4804,6 +4804,7 @@ interface NativeTransactionCalls {
     readOnlyScopes?: {
         graphId: string;
     }[];
+    recordedGraphCaptures?: Set<string>;
     unitDepth: number;
     unitRoot: object | undefined;
 }
