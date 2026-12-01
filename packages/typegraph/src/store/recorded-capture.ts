@@ -18,6 +18,7 @@ import {
   projectGraphBackend,
 } from "../backend/derive-backend";
 import {
+  executeOwnedSavepointCleanup,
   resolveDriverSavepointScope,
   resolveSavepointGuard,
   runSessionSavepoint,
@@ -67,6 +68,7 @@ import {
   type NativeTransactionState,
 } from "./native-transaction-state";
 import {
+  assertTransactionSessionOpen,
   closeOperationUnit,
   enterOperation,
   openBoundTransactionSession,
@@ -867,7 +869,9 @@ export async function runRecordedTransactionSavepoint<T>(
   savepoint: string,
   fn: () => Promise<SavepointDecision<T>>,
 ): Promise<T> {
-  const native = operationEntrySession(entry)?.native;
+  const session = operationEntrySession(entry);
+  const native = session?.native;
+  if (session !== undefined) assertTransactionSessionOpen(session);
   // The unit's admission (`openOperationUnit`) refuses a doomed transaction
   // too; checked here first so a doom outranks the recorded binding's own
   // refusal of a sealed capture session, which the doom may have caused.
@@ -892,6 +896,17 @@ export async function runRecordedTransactionSavepoint<T>(
               executeStatement(
                 asCompiledStatementSql(portableSql.raw(statement)),
               ),
+            ...(native === undefined ?
+              {}
+            : {
+                executeCleanup: (statement) =>
+                  executeOwnedSavepointCleanup(
+                    asCompiledStatementSql(portableSql.raw(statement)),
+                    control,
+                    native,
+                    executeStatement,
+                  ),
+              }),
             enterDriverScope: resolveDriverSavepointScope(control),
             guardSavepoint: resolveSavepointGuard(control),
           },

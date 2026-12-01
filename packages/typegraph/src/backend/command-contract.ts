@@ -272,6 +272,15 @@ export function assertFencedSnapshotIsFresh(
     coordination,
     graphId,
   );
+  assertFenceAcquisitionIsFresh(graphId, acquisition, refusal);
+}
+
+/** Checks the isolation and fence row in one already-verified acquisition. */
+export function assertFenceAcquisitionIsFresh(
+  graphId: string,
+  acquisition: GraphWriteFenceAcquisition,
+  refusal: Readonly<{ code: string; subject: string }>,
+): void {
   if (observesPostFenceCommits(acquisition)) return;
   throw new ConfigurationError(
     `${refusal.subject} requires a transaction isolation that observes ` +

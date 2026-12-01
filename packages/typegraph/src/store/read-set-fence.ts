@@ -9,6 +9,8 @@
  * decision is made from a read taken before the lock, and the fence writes
  * nothing.
  */
+import { resolveWriteFencePlan } from "../backend/capabilities/write-fence";
+import { hasOwnedSqliteWriterSlot } from "../backend/sqlite-writer-slot";
 import {
   type EngineRevision,
   type GraphCommandIsolation,
@@ -142,6 +144,22 @@ export async function assertReadSetUnchangedSince<G extends GraphDef>(
   const operation = enterCall(enterOperation(session));
   let delta: Awaited<ReturnType<typeof changesInReadSet>>;
   try {
+    const txBackend = operation.backend;
+    // The open engine callback must have reserved the writer slot. A plan or
+    // a Store callback entered on an external savepoint does not prove it.
+    if (
+      resolveWriteFencePlan(txBackend).kind === "engine-serialized" &&
+      !hasOwnedSqliteWriterSlot(txBackend)
+    ) {
+      throw new ConfigurationError(
+        "tx.assertUnchangedSince() cannot prove freshness on this engine-serialized transaction.",
+        { code: "READ_SET_SNAPSHOT_NOT_WRITE_FENCED", graphId },
+        {
+          suggestion:
+            "Run tx.assertUnchangedSince() inside a write transaction opened by store.transaction(). Re-read under a fresh anchor before retrying your write.",
+        },
+      );
+    }
     await lockStoreWriteFence(operation, {
       graphId,
       schemaVersion: ctx.schemaVersion,

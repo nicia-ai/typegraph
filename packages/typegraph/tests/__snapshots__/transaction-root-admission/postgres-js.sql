@@ -19,11 +19,11 @@ SELECT c.relname AS table_name FROM pg_catalog.pg_class AS c WHERE c.relname = $
 SELECT c.relname AS table_name FROM pg_catalog.pg_class AS c WHERE c.relname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND pg_catalog.pg_table_is_visible(c.oid) LIMIT 1
 select "version" from "tra_base_schema_versions" where "tra_base_schema_versions"."installation" = $1
 SELECT current_setting('lock_timeout') AS value, current_setting('transaction_isolation') AS transaction_isolation
-SELECT set_config('lock_timeout', $1, true)
+SELECT set_config($1, $2, true)
 SELECT pg_advisory_xact_lock(hashtext($1))
-SELECT set_config('lock_timeout', $1, true)
+SELECT set_config($1, $2, true)
 SELECT "tra_schema_versions"."version" FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = $1 AND "tra_schema_versions"."is_active" = TRUE FOR UPDATE
-SELECT set_config('lock_timeout', $1, true)
+SELECT set_config($1, $2, true)
 SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = $1 AND "tra_schema_versions"."is_active" = TRUE
 ### getNode: fulfilled
 SET LOCAL typegraph.transaction_marker = '<hex>'

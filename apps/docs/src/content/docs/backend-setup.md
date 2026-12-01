@@ -17,18 +17,35 @@ SQLite is ideal for development, testing, single-server deployments, and embedde
 
 ### Quick Setup
 
-For development and testing, use the convenience function that owns the
-connection and provisions TypeGraph's base tables:
+For local Node.js applications that do not need the underlying connection, use
+the managed SQLite Store. Install both of its runtime peers in your application:
+
+```bash
+npm install @nicia-ai/typegraph zod drizzle-orm better-sqlite3
+```
+
+```typescript
+import { createLocalSqliteStore } from "@nicia-ai/typegraph/sqlite/local";
+
+// Omit path for an in-memory database.
+const store = await createLocalSqliteStore(graph, { path: "./app.db" });
+// Call await store.close() during shutdown.
+```
+
+The managed entrypoint provisions the schema and returns a Store without
+exposing Drizzle types. It still uses Drizzle and the native `better-sqlite3`
+addon at runtime. If your package manager blocks dependency build scripts,
+allow the build for `better-sqlite3` so the addon can load.
+
+### Local SQLite with a Drizzle handle
+
+When you need the underlying Drizzle connection, use the explicit adapter.
+It requires the same install command as the managed Store.
 
 ```typescript
 import { createLocalSqliteBackend } from "@nicia-ai/typegraph/adapters/drizzle/sqlite/local";
 import { createStore } from "@nicia-ai/typegraph";
 
-// In-memory database (resets on restart)
-const { backend } = createLocalSqliteBackend();
-const store = createStore(graph, backend);
-
-// File-based database (persisted)
 const { backend, db } = createLocalSqliteBackend({ path: "./app.db" });
 const store = createStore(graph, backend);
 ```
@@ -475,11 +492,11 @@ addon. It's ideal for local development, embedded apps, and running the real
 Postgres dialect (including pgvector) in tests without Docker.
 
 `@electric-sql/pglite` is an optional peer dependency. Vector support additionally
-needs `@electric-sql/pglite-pgvector` (PGlite ≥ 0.5 ships pgvector as a separate
-package):
+uses a separate `@electric-sql/pglite-pgvector` package. Install the extension
+version whose peer matches your PGlite version. For PGlite 0.6.0:
 
 ```bash
-npm install @electric-sql/pglite @electric-sql/pglite-pgvector
+npm install @electric-sql/pglite@0.6.0 @electric-sql/pglite-pgvector@0.1.0
 ```
 
 The batteries-included helper constructs the engine, loads pgvector, runs the
@@ -1604,7 +1621,7 @@ TypeGraph exposes Drizzle adapters through public entrypoints:
 
 - `@nicia-ai/typegraph/adapters/drizzle/indexes` — Drizzle schema-builder helpers for TypeGraph index declarations
 - `@nicia-ai/typegraph/adapters/drizzle/sqlite` — Generic SQLite adapter (any Drizzle SQLite driver)
-- `@nicia-ai/typegraph/adapters/drizzle/sqlite/local` — Batteries-included better-sqlite3 wrapper (Node.js only)
+- `@nicia-ai/typegraph/adapters/drizzle/sqlite/local` — Local Node.js SQLite backend (requires `drizzle-orm` and `better-sqlite3`)
 - `@nicia-ai/typegraph/adapters/drizzle/sqlite/libsql` — Batteries-included libsql wrapper (Node.js, Workers, browser)
 - `@nicia-ai/typegraph/adapters/drizzle/postgres` — PostgreSQL adapter (any Drizzle Postgres driver)
 - `@nicia-ai/typegraph/adapters/drizzle/postgres/working-copy` — PostgreSQL table-backed working-copy manager
@@ -3007,6 +3024,7 @@ TypeGraph choosing separate query semantics per backend:
 | Vector index type `ivfflat`                            | ✗                                                 | ✓                                          | Index declaration is **skipped** on SQLite (`indexTypes`: `hnsw`/`none` vs `hnsw`/`ivfflat`/`none`)                       |
 | Declared index over a date property (`capabilities.dateIndexExpressions`) | ✓                                    | ✗ every driver                             | Refused, never attempted: `store.materializeIndexes()` (and eager `store.evolve()`, before its schema commit), `prepareNamespaceForkTarget()` against its target, `createPostgresTables({ indexes })`, `generateIndexDDL(index, "postgres")` and the PostgreSQL Drizzle index builders throw `UnsupportedBackendCapabilityError` (`details.capability` `dateIndexExpressions`, with `kind`, `indexName`, `field` and `position`) before any DDL when a node or edge index reads a `z.date()` property in a key, covering column or partial-index `where`. The index expression casts the stored text to `timestamptz`, which PostgreSQL does not allow in an index because the cast depends on the session time zone. An array of dates under `method: "gin"` is unaffected (it indexes the JSON value). Declaring the index in `defineGraph` and opening the store still succeed, since neither knows or touches the engine's index DDL |
 | Filtered approximate search **guarantees** a full page | ✓ `sqlite-vec` / ✗ `libsql-native`                | ✗ (`pgvector` recovers, but is bounded)    | Only `sqlite-vec` guarantees it; the others can return **fewer than `limit`** rows under heavy filtering — see below      |
+| Repeatable approximate search (`vector.repeatableApproximateSearch`) | ✓ `sqlite-vec` (`holds: "always"`) / ✗ `libsql-native` | ✓ (`pgvector`, `holds: "for-unchanged-plan"`: hold the vector indexes, planner statistics and planner and index search settings constant between pages) | libSQL's DiskANN starts each search from a random node, so an approximate `execute()` can return different neighbors on an unchanged database. `paginate()`, `page()` and `stream()` refuse an approximate search there, including one inside a subquery of the paged query, with `UnsupportedBackendCapabilityError` (`details.capability` `vector.repeatableApproximateSearch`); exact search pages on every backend |
 | Per-query fulltext `language` override                 | ✗                                                 | ✓                                          | Throws on SQLite — FTS5's tokenizer is fixed at table-create time; `tsvector` accepts a regconfig per query               |
 | HNSW `efSearch` query tuning                           | ✗                                                 | ✓ transactional HNSW drivers               | Refused, never ignored: `UnsupportedBackendCapabilityError` with `details.capability` `vector.searchFrontierTuning` on **any** SQLite backend (vector and hybrid alike — neither `sqlite-vec`'s `vec0` KNN nor `libsql-native`'s DiskANN has a per-search frontier), and on transaction-less Postgres or a non-HNSW slot |
 | Bounded planner-statistics sampling                    | ✓ standard connections / ✗ D1 and Durable Objects | Native `ANALYZE` sampling                  | Restricted SQLite skips `analysis_limit` but still attempts scoped `ANALYZE`. Performance only — same results             |
@@ -3072,6 +3090,31 @@ Vector and fulltext capabilities are populated from the configured strategy, so 
 bundled strategies (`sqlite-vec`/`libsql-native`/`pgvector`, `fts5`/`tsvector`). A custom strategy advertising
 different `metrics`/`indexTypes`/`filteredApproximateSearch`/`searchFrontierTuning` shifts these rows accordingly —
 always check `backend.capabilities` at runtime rather than hard-coding the dialect.
+
+A search cursor identifies a strategy by its `name`, so a strategy whose ranking changes should change its `name`,
+or cursors issued under the old ranking are accepted.
+A strategy should also declare `repeatableApproximateSearch`, which cursor pagination of an approximate search needs.
+`{ repeatable: true, holds: "always" }` promises that it returns the same rows on every execution over an unchanged
+database; `{ repeatable: true, holds: "for-unchanged-plan", holdConstant }` promises that only while the plan and
+the settings that tune it stay as they were, and names in `holdConstant` what a caller must hold constant between
+pages (pgvector declares this one: the planner can take an exact scan instead of the index, and the index search
+settings change which candidates it reads); `{ repeatable: false, reason }` makes paging an approximate search a
+typed refusal naming the reason. A strategy that
+declares nothing resolves to `repeatable: false` (`resolveRepeatableApproximateSearch`), so it is refused rather than
+assumed repeatable. Paging reads the declaration the backend advertises in `capabilities.vector`, which a backend
+derives from its strategy unless a `capabilities.vector` override sets its own, so an override that declares
+`repeatable: false` refuses paging an approximate search even over a strategy that declares it repeatable. A
+strategy whose `buildSearch` is exact (`searchIsExact: true`) serves the exact and the
+approximate search through it and never retrieves approximately, so paging its searches is not refused whatever it
+declares. A strategy's `buildSearch` must also break distance ties by node id, in byte order, wherever its engine
+takes an order (`compileRelevanceCandidateOrder(distance, "asc", { nodeKind: undefined, nodeId }, dialect)`, which
+compares the id through `dialect.binaryText`: it scans one kind's table, so the kind the query compiler's own cuts
+also order by is constant there) and keep zero-norm embeddings out of a cosine search
+(`vectorDefinedDistanceConditions`), as the bundled strategies do. A read an ANN index serves should order by the
+distance alone and keep every row tied with the last one it needs, breaking the tie in a sort over those candidates:
+a second key on the index scan's own ORDER BY, or a range condition on the distance, can cost the planner off the
+index. pgvector's bundled strategy reads `ORDER BY distance FETCH FIRST n ROWS WITH TIES` and applies the tiebreak
+and the defined-distance condition in a materialized wrapper.
 
 `searchFrontierTuning` is **required** on a vector strategy's capabilities, so a strategy must state whether it has a
 per-search ANN frontier knob rather than inheriting silence. It is a discriminated union: `{ tunable: true, parameter,

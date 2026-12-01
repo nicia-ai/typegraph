@@ -6,10 +6,7 @@
  * deadlock against an ordinary store write or against each other.
  */
 import { resolveWriteFencePlan } from "../../backend/capabilities/write-fence";
-import {
-  graphCommandCoordinationAcquisition,
-  observesEveryEarlierFenceHolder,
-} from "../../backend/command-contract";
+import { observesEveryEarlierFenceHolder } from "../../backend/command-contract";
 import { type GraphCommandIsolation } from "../../backend/types";
 import { TypeGraphError } from "../../errors";
 import type { Operation } from "../operation-scope";
@@ -17,6 +14,7 @@ import {
   lockRecordedGraphWrite,
   recordedGraphLockMemoOf,
 } from "../recorded-capture";
+import { graphWriteLockAcquisitionFor } from "../recorded-capture/clock";
 import { lockSchemaVersionForStoreWrite } from "./write-transaction";
 
 const STALE_SCHEMA_VERSION_CODE = "STALE_SCHEMA_VERSION";
@@ -94,14 +92,11 @@ export async function lockStoreWriteFence(
   // token carries what the fence statement observed on this session; a plan
   // that yields no token has no evidence to offer.
   if (resolveWriteFencePlan(txBackend).kind === "engine-serialized") return;
-  const acquisition =
-    lock.coordination === undefined ?
-      undefined
-    : graphCommandCoordinationAcquisition(
-        txBackend.commands,
-        lock.coordination,
-        input.graphId,
-      );
+  const acquisition = graphWriteLockAcquisitionFor(
+    txBackend,
+    input.graphId,
+    lock,
+  );
   if (
     acquisition === undefined ||
     !observesEveryEarlierFenceHolder(acquisition)

@@ -74,6 +74,7 @@
  * `postgresNativeHandle`), with the one transaction-object classifier its
  * adoption boundaries use.
  */
+import { ConfigurationError } from "../errors";
 import { backendDerivationChain } from "./derive-backend";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
 
@@ -125,6 +126,17 @@ export type NativeHandle =
       isTransactionOpen?: () => boolean;
     }>;
 
+/** An unavailable reading does not establish either active or idle. */
+function observeConnectionTransaction(
+  isTransactionOpen: () => boolean,
+): boolean | undefined {
+  try {
+    return isTransactionOpen();
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Whether `token` still identifies the transaction open on its connection:
  * not ended, and, where the driver can be asked, still the connection's
@@ -135,10 +147,16 @@ function isTokenLive(token: object): boolean {
   const probe = nativeTransactionRegistry.tokenProbes.get(token);
   if (probe === undefined) return true;
   if (
-    nativeTransactionRegistry.publishedTokens.get(probe.connection) === token &&
-    probe.isTransactionOpen()
+    nativeTransactionRegistry.publishedTokens.get(probe.connection) === token
   ) {
-    return true;
+    const open = observeConnectionTransaction(probe.isTransactionOpen);
+    if (open === undefined) {
+      throw new ConfigurationError(
+        "The driver could not report the state of the current transaction.",
+        { capability: "transactionState" },
+      );
+    }
+    if (open) return true;
   }
   nativeTransactionRegistry.endedIdentities.add(token);
   if (
@@ -214,6 +232,55 @@ export function resolveNativeTransactionOfHandle(
   );
 }
 
+/** Registers the adapter's statement-free classifier on its root. */
+export function registerNativeAdoptionClassifier<T extends object>(
+  backend: T,
+  classify: (handle: object) => NativeHandle,
+): T {
+  nativeTransactionRegistry.adoptionClassifiers.set(backend, classify);
+  return backend;
+}
+
+/**
+ * Resolves the adoption guard's key before any bind or SQL. Without a
+ * dialect proof, preserve exclusion on the literal handle only.
+ */
+export function nativeAdoptionKey(backend: object, handle: object): object {
+  const native = classifyNativeAdoption(backend, handle);
+  return native === undefined ? handle : (
+      (resolveNativeTransactionOfHandle(native) ?? handle)
+    );
+}
+
+function classifyNativeAdoption(
+  backend: object,
+  handle: object,
+): NativeHandle | undefined {
+  for (const source of backendDerivationChain(backend)) {
+    const classify = nativeTransactionRegistry.adoptionClassifiers.get(source);
+    if (classify !== undefined) return classify(handle);
+  }
+  return undefined;
+}
+
+/** Whether the binding uses the detected raw connection interval. */
+export function usesObservedAdoptionInterval(
+  backend: object,
+  transaction: object,
+  handle: unknown,
+): boolean {
+  if (typeof handle !== "object" || handle === null) return false;
+  const native = classifyNativeAdoption(backend, handle);
+  if (native?.kind !== "connection" || !native.detected) return false;
+  const interval = nativeTransactionRegistry.observedConnectionIntervals.get(
+    native.connection,
+  );
+  return (
+    interval !== undefined &&
+    resolveNativeTransactionHandle(transaction) === interval
+  );
+}
+
 /**
  * Records, once per bind, the native transaction `backend` runs on (see
  * {@link identifyNativeTransaction}). A connection-level handle without a
@@ -252,12 +319,13 @@ function identifyUnprovenConnectionHandle(
     return undefined;
   }
   const intervals = nativeTransactionRegistry.observedConnectionIntervals;
-  if (!handle.isTransactionOpen()) {
+  const open = observeConnectionTransaction(handle.isTransactionOpen);
+  if (open === false) {
     intervals.delete(handle.connection);
     return undefined;
   }
   const existing = intervals.get(handle.connection);
-  if (existing !== undefined) return existing;
+  if (existing !== undefined || open !== true) return existing;
   const identity = Object.freeze({});
   intervals.set(handle.connection, identity);
   return identity;

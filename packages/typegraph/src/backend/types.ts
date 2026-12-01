@@ -150,6 +150,62 @@ export type VectorSearchFrontierTuning =
     }>;
 
 /**
+ * Whether an approximate vector search served by the engine's ANN form
+ * returns the same rows on every execution over an unchanged database.
+ *
+ * Cursor pagination needs it: every page of a search re-runs the search and
+ * positions itself among the candidates that run returns, so a search whose
+ * candidates change between runs skips and repeats rows. An approximate
+ * search on an engine that declares `repeatable: false`, or declares
+ * nothing, is refused by
+ * `paginate()`, `page()` and `stream()` with an
+ * `UnsupportedBackendCapabilityError` on
+ * `vector.repeatableApproximateSearch`; its `execute()` still runs, and two
+ * executions may return different neighbors.
+ *
+ * A repeatable declaration states the condition it holds under (`holds`):
+ *
+ * - `"always"`: the engine form has one retrieval path, so every execution
+ *   over an unchanged database returns the same rows.
+ * - `"for-unchanged-plan"`: the rows depend on the plan the database picks
+ *   and the settings that tune it, so executions return the same rows only
+ *   while what `holdConstant` names stays as it was. A page walk that
+ *   changes one of them between pages can page a different candidate set
+ *   than its first page (and `execute()`) ranked, skipping and repeating
+ *   rows; nothing detects that.
+ *
+ * - **pgvector**: `repeatable: true`, `holds: "for-unchanged-plan"`. An HNSW
+ *   or IVFFlat index scan is a deterministic walk of the index, and the cut
+ *   breaks distance ties by node id over the rows it returns, but the
+ *   planner may instead take an exact scan, and the index's search settings
+ *   change which candidates the walk reaches.
+ * - **sqlite-vec**: `repeatable: true`, `holds: "always"`. vec0's KNN is a
+ *   deterministic brute-force scan; tied neighbors at the `k` cut follow its
+ *   storage order.
+ * - **libSQL DiskANN**: `repeatable: false`. `vector_top_k` starts its graph
+ *   search from a randomly chosen node.
+ *
+ * A slot declared `indexType: "none"` is always served by an exact scan and
+ * is never refused.
+ */
+export type RepeatableApproximateSearch =
+  | Readonly<{ repeatable: true; holds: "always" }>
+  | Readonly<{
+      repeatable: true;
+      holds: "for-unchanged-plan";
+      /**
+       * What a caller paging an approximate search must hold constant
+       * between its pages for the walk to read one candidate set.
+       */
+      holdConstant: string;
+    }>
+  | Readonly<{
+      repeatable: false;
+      /** Why the engine's approximate search is not repeatable. */
+      reason: string;
+    }>;
+
+/**
  * Vector search capabilities.
  */
 export type VectorCapabilities = Readonly<{
@@ -177,6 +233,17 @@ export type VectorCapabilities = Readonly<{
    * option instead of inheriting silence — the exact defect this closes.
    */
   searchFrontierTuning: VectorSearchFrontierTuning;
+  /**
+   * Whether an approximate search returns the same rows on every execution
+   * over an unchanged database, and under what condition, which cursor
+   * pagination of one requires. See {@link RepeatableApproximateSearch}.
+   *
+   * Optional so an existing strategy keeps compiling, but never assumed: a
+   * strategy that does not state it resolves to `repeatable: false`
+   * (`resolveRepeatableApproximateSearch`), so it does not inherit a promise
+   * its engine may not keep.
+   */
+  repeatableApproximateSearch?: RepeatableApproximateSearch;
 }>;
 
 // ============================================================

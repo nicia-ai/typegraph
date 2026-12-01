@@ -1720,6 +1720,13 @@ export function registerTransactionRootAdmissionTests(
               lane,
               async (overCaller) => {
                 const store = createAdapterStore(lane.graph, overCaller);
+                const readWorkMemory = async (): Promise<string> => {
+                  const rows = await overCaller.execute<{ work_mem: string }>(
+                    rowsOf("SELECT current_setting('work_mem') AS work_mem"),
+                  );
+                  return requireDefined(rows[0]).work_mem;
+                };
+                const before = await readWorkMemory();
                 const outcomes = await Promise.all([
                   refusalOf(
                     store.algorithms.pageRank({
@@ -1734,26 +1741,22 @@ export function registerTransactionRootAdmissionTests(
                     }),
                   ),
                 ]);
-                const rows = await overCaller.execute<{ work_mem: string }>(
-                  rowsOf("SELECT current_setting('work_mem') AS work_mem"),
-                );
                 return {
+                  before,
                   outcomes: outcomes.map((outcome) =>
                     typeof outcome === "object" && "code" in outcome ?
                       outcome.code
                     : outcome,
                   ),
-                  workMem: requireDefined(rows[0]).work_mem,
+                  after: await readWorkMemory(),
                 };
               },
             );
-            expect(observed).toEqual({
-              outcomes: [{ fulfilled: true }, "TRANSACTION_CALL_REFUSED"],
-              // The fulfilled call's own `work_mem` outlives its savepoint
-              // (`RELEASE SAVEPOINT` keeps it); restoring it is not this
-              // case's subject.
-              workMem: "48MB",
-            });
+            expect(observed.outcomes).toEqual([
+              { fulfilled: true },
+              "TRANSACTION_CALL_REFUSED",
+            ]);
+            expect(observed.after).toBe(observed.before);
           } finally {
             await lane.connection.close();
           }

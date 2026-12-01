@@ -41,6 +41,7 @@ import { isSqlFragment } from "../../../src/query/sql-fragment";
 import { openTransactionSession } from "../../../src/store/operation-scope";
 import {
   createRecordedGraphLockMemo,
+  fenceLockOnlyDecision,
   type GraphWriteLock,
   lockRecordedGraphDecision,
   type RecordedGraphLockMemo,
@@ -75,6 +76,7 @@ type PortReads = "fresh" | "stable";
 interface CallCounts {
   statements: number;
   commands: number;
+  commandReads: number;
   /**
    * Acquisitions of the recorded per-graph write fence: a call of the fused
    * schema-and-graph fence member, or a statement that takes the graph write
@@ -204,6 +206,7 @@ function withCommandPorts<T extends object>(
     commands: {
       enumerable: true,
       get(): unknown {
+        if (counting !== undefined) counting.commandReads += 1;
         if (reads === "fresh") return wrapPort();
         stablePort ??= wrapPort();
         return stablePort;
@@ -234,7 +237,12 @@ async function transactionCalls(
   reads: PortReads,
   graphId: string,
 ): Promise<CallCounts> {
-  const counts: CallCounts = { statements: 0, commands: 0, graphFences: 0 };
+  const counts: CallCounts = {
+    statements: 0,
+    commands: 0,
+    commandReads: 0,
+    graphFences: 0,
+  };
   const wrapped = withCommandPorts(
     backend as ReturnType<IntegrationTestContext["getStore"]>["backend"],
     reads,
@@ -248,6 +256,7 @@ async function transactionCalls(
   await store.nodes.FreshPortItem.create({ label: "warm" });
   counts.statements = 0;
   counts.commands = 0;
+  counts.commandReads = 0;
   counts.graphFences = 0;
   await store.transaction(async (tx) => {
     const created = await tx.nodes.FreshPortItem.create({ label: "second" });
@@ -341,7 +350,12 @@ export function registerFreshCommandPortIntegrationTests(
 
     it("a lock-only decision on a fresh port read takes its own session's memo and refuses another transaction's memo and lock", async () => {
       const backend = context.getStore().backend;
-      const counts: CallCounts = { statements: 0, commands: 0, graphFences: 0 };
+      const counts: CallCounts = {
+        statements: 0,
+        commands: 0,
+        commandReads: 0,
+        graphFences: 0,
+      };
       const wrapped = withCommandPorts(backend, "fresh", counts);
       const graphId = "fresh_command_port_decision";
       // A memo and a lock another transaction filled, by a decision of its own.
@@ -357,12 +371,25 @@ export function registerFreshCommandPortIntegrationTests(
       });
       const observed = await wrapped.transaction(async (transaction) => {
         const memo = sessionMemo(transaction);
+        counts.graphFences = 0;
+        counts.commandReads = 0;
         const own = await decisionOutcome(
           lockRecordedGraphDecision(transaction, graphId, undefined, memo),
         );
-        const ownAgain = await decisionOutcome(
-          lockRecordedGraphDecision(transaction, graphId, undefined, memo),
+        const initialReads = counts.commandReads;
+        const held = await lockRecordedGraphDecision(
+          transaction,
+          graphId,
+          undefined,
+          memo,
         );
+        const memoReads = counts.commandReads - initialReads;
+        await fenceLockOnlyDecision(transaction, graphId, held, {
+          code: "SESSION_FENCE_UNAVAILABLE",
+          subject: "fresh command port",
+        });
+        const freshnessReads = counts.commandReads - initialReads - memoReads;
+        const ownFences = counts.graphFences;
         counts.statements = 0;
         counts.graphFences = 0;
         const otherMemo = await decisionOutcome(
@@ -378,7 +405,8 @@ export function registerFreshCommandPortIntegrationTests(
         );
         return {
           own,
-          ownAgain,
+          ownFences,
+          ownPortReads: [initialReads, memoReads, freshnessReads],
           otherMemo,
           otherLock,
           otherStatements: counts.statements,
@@ -391,7 +419,8 @@ export function registerFreshCommandPortIntegrationTests(
       expect({ plan: plan.kind, ...observed }).toEqual({
         plan: plan.kind,
         own: "decided",
-        ownAgain: "decided",
+        ownFences: keyed ? 1 : 0,
+        ownPortReads: keyed ? [1, 1, 0] : [0, 0, 0],
         otherMemo: keyed ? "refused" : "decided",
         otherLock: keyed ? "refused" : "decided",
         otherStatements: 0,

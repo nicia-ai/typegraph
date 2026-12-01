@@ -59,30 +59,31 @@ The root package and other portable entrypoints do not require Drizzle. Explicit
 so a missing peer there appears as the runtime's raw module-resolution error instead of
 `MISSING_PEER_DEPENDENCY`. See [Managed Store Entrypoints](/backend-setup#managed-store-entrypoints).
 
-### "Module not found: drizzle-orm/better-sqlite3"
+### Missing `drizzle-orm/better-sqlite3` or `better-sqlite3`
 
-**Cause:** An explicit Drizzle adapter import is missing `drizzle-orm`, or the application imported
-the wrong Drizzle subpath.
-
-**Solution:** First install `drizzle-orm`, then ensure the import matches the driver:
+Both `@nicia-ai/typegraph/sqlite/local` and
+`@nicia-ai/typegraph/adapters/drizzle/sqlite/local` need the Drizzle package
+and the native SQLite addon at runtime. Install both in the application:
 
 ```bash
-npm install drizzle-orm
+npm install drizzle-orm better-sqlite3
 ```
 
-```typescript
-// Correct
-import { drizzle } from "drizzle-orm/better-sqlite3";
-
-// Incorrect
-import { drizzle } from "drizzle-orm";
-```
+`drizzle-orm/better-sqlite3` is an import path within `drizzle-orm`. The
+managed Store loads these packages when you call `createLocalSqliteStore()`.
+The explicit adapter loads them when you import it. If the packages resolve
+but the native binding does not load, check whether your package manager
+blocked the `better-sqlite3` dependency build.
 
 ## Schema Definition Errors
 
 ### "Node schema contains reserved property names"
 
-**Cause:** Using reserved keys (`id`, `kind`, `meta`) in your Zod schema.
+**Cause:** TypeGraph flattens each schema's properties onto the returned
+node or edge. Top-level `id`, `kind`, and `meta` belong to TypeGraph.
+Edges also reserve `fromKind`, `fromId`, `toKind`, and `toId`. An
+incompatible `kind` literal can cause TypeScript to infer the returned
+node as `never` if the schema collision goes unchecked.
 
 **Solution:** Rename your properties:
 
@@ -104,7 +105,10 @@ const User = defineNode("User", {
 });
 ```
 
-TypeGraph automatically provides `id`, `kind`, and `meta` on all nodes.
+Use the reserved names inside a nested object if they describe your own data.
+`defineNode()` and `defineEdge()` throw a `ConfigurationError` at declaration
+time, even when TypeScript accepts the schema. To set TypeGraph's structural
+`id`, pass it in the create options.
 
 ### `ConfigurationError`: edge registration outside the edge type's endpoints
 

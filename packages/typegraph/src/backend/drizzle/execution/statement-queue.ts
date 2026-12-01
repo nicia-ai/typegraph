@@ -104,7 +104,7 @@ function queueForTransaction(owner: object): StatementQueue {
  * Admits one statement `submit` would queue: rejects without calling it, or
  * calls it and settles as it does.
  */
-export type StatementAdmission = <T>(submit: () => Promise<T>) => Promise<T>;
+export type StatementAdmission = <T>(submit: () => Promise<T>, query?: ExecutableSql) => Promise<T>;
 
 /**
  * Wraps `adapter` so at most one statement is in flight on its connection.
@@ -132,11 +132,11 @@ export function createSerialExecutionAdapter(
   let closed = false;
   const { executeCompiled, prepare } = adapter;
 
-  function enqueue<T>(task: () => Promise<T>): Promise<T> {
+  function enqueue<T>(task: () => Promise<T>, query?: ExecutableSql): Promise<T> {
     if (closed) return Promise.reject(new TransactionClosedError());
     return admit === undefined ?
         queue.enqueue(task)
-      : admit(() => queue.enqueue(task));
+      : admit(() => queue.enqueue(task), query);
   }
 
   return {
@@ -152,7 +152,7 @@ export function createSerialExecutionAdapter(
     },
 
     execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
-      return enqueue(() => adapter.execute<TRow>(query));
+      return enqueue(() => adapter.execute<TRow>(query), query);
     },
 
     runExclusive<T>(

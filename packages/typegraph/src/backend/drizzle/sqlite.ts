@@ -119,6 +119,7 @@ import {
   recordEngineSavepoint,
   recordNativeTransactionHandle,
   recordOpenedNativeTransaction,
+  registerNativeAdoptionClassifier,
 } from "../native-transaction-handle";
 import {
   REVISION_JOURNAL_ENTITY,
@@ -130,7 +131,10 @@ import {
   runWithSerializedQueue,
   type SerializedExecutionQueue,
 } from "../serialized-execution-queue";
-import { engineSerializedWriterSlotStatement } from "../sqlite-writer-slot";
+import {
+  engineSerializedWriterSlotStatement,
+  withOwnedSqliteWriterSlot,
+} from "../sqlite-writer-slot";
 import {
   type AdapterBackend,
   type AdoptedSchemaWriteTransaction,
@@ -916,7 +920,7 @@ function createSqliteOperationBackend(
         return;
       }
       await compiledRun(executionAdapter.compile(query));
-    });
+    }, query);
   }
 
   const batchConfig = computeSqliteBatchChunkSizes(
@@ -1334,7 +1338,10 @@ export function createSqliteBackend(
   db: AnySqliteDatabase,
   options: SqliteBackendOptions = {},
 ): AdapterBackend<AnySqliteDatabase> {
-  return createSqlBackend(buildSqliteEngineProfile(db, options));
+  return registerNativeAdoptionClassifier(
+    createSqlBackend(buildSqliteEngineProfile(db, options)),
+    (native) => sqliteNativeHandle(native as AnySqliteDatabase, undefined),
+  );
 }
 
 /**
@@ -2285,6 +2292,8 @@ export function buildSqliteEngineProfile(
         ): Promise<T> {
           const temporaryWrites =
             options?.temporaryWrites === INTERNAL_TEMPORARY_WRITES;
+          const writeTransaction =
+            options?.accessMode !== "read_only" && !temporaryWrites;
           if (temporaryWrites && options.accessMode !== "read_only") {
             throw new ConfigurationError(
               "Temporary-write transactions must be semantically read-only.",
@@ -2340,9 +2349,7 @@ export function buildSqliteEngineProfile(
               // reserve SQLite's single writer slot. Business transactions retain
               // BEGIN IMMEDIATE so read-then-write cannot lose a lock-upgrade race.
               await runFrameStatement(
-                options?.accessMode === "read_only" || temporaryWrites ?
-                  sql`BEGIN`
-                : sql`BEGIN IMMEDIATE`,
+                writeTransaction ? sql`BEGIN IMMEDIATE` : sql`BEGIN`,
               );
 
               // Published from BEGIN succeeding to COMMIT or ROLLBACK
@@ -2355,19 +2362,18 @@ export function buildSqliteEngineProfile(
                     // A transaction this backend opened is TypeGraph's to
                     // commit: doomed by any session or adoption of it, it
                     // rolls back even when the callback caught the failure.
-                    const result = await refuseDoomedCommit(txBackend, () =>
-                      fn(
-                        markSchemaFencedInsertEligibleUnderFence(
-                          gateFulltext(
-                            txBackend,
-                            ctx.contributionMaterializer.assertInitialized,
-                            ctx.contributionMaterializer
-                              .refuseUnavailableFulltext,
-                          ),
-                          fencePlan,
-                        ),
-                        db,
+                    const target = markSchemaFencedInsertEligibleUnderFence(
+                      gateFulltext(
+                        txBackend,
+                        ctx.contributionMaterializer.assertInitialized,
+                        ctx.contributionMaterializer.refuseUnavailableFulltext,
                       ),
+                      fencePlan,
+                    );
+                    const result = await refuseDoomedCommit(txBackend, () =>
+                      writeTransaction ?
+                        withOwnedSqliteWriterSlot(target, () => fn(target, db))
+                      : fn(target, db),
                     );
                     await runFrameStatement(sql`COMMIT`);
                     return result;
@@ -2389,14 +2395,14 @@ export function buildSqliteEngineProfile(
               );
               // Doomed by any session of it, the storage transaction rolls
               // back: the rejection reaches its runner.
+              const target = markSchemaFencedInsertEligibleUnderFence(
+                txBackend,
+                fencePlan,
+              );
               return refuseDoomedCommit(txBackend, () =>
-                fn(
-                  markSchemaFencedInsertEligibleUnderFence(
-                    txBackend,
-                    fencePlan,
-                  ),
-                  db,
-                ),
+                writeTransaction ?
+                    withOwnedSqliteWriterSlot(target, () => fn(target, db))
+                  : fn(target, db),
               );
             });
           }
@@ -2411,22 +2417,25 @@ export function buildSqliteEngineProfile(
                   async (tx) => {
                     recordSqliteEngineSavepoint(db, tx, serializedResource);
                     const txBackend = bindTransactionBackend(tx, isFirstParty);
+                    const target = markSchemaFencedInsertEligibleUnderFence(
+                      txBackend,
+                      fencePlan,
+                    );
+                    // A nested opener creates a savepoint. Only the top-level
+                    // libSQL default write opener pins a new writer here.
+                    const reservedWriter =
+                      writeTransaction &&
+                      !isSqliteTransactionHandle(db) &&
+                      pinnedLibsqlTransaction(tx) !== undefined;
                     // Doomed by any session of it, Drizzle rolls it back.
                     return refuseDoomedCommit(txBackend, () =>
-                      fn(
-                        markSchemaFencedInsertEligibleUnderFence(
-                          txBackend,
-                          fencePlan,
-                        ),
-                        tx,
-                      ),
+                      reservedWriter ?
+                          withOwnedSqliteWriterSlot(target, () => fn(target, tx))
+                        : fn(target, tx),
                     );
                   },
                   {
-                    behavior:
-                      options?.accessMode === "read_only" || temporaryWrites ?
-                        "deferred"
-                      : "immediate",
+                    behavior: writeTransaction ? "immediate" : "deferred",
                   },
                 ) as Promise<T>,
             ),
@@ -2812,7 +2821,7 @@ function createTransactionBackend(
     dispose: () => {
       // Owns no queue.
     },
-    runExclusive: (task) => admitBindingStatement(txBackend, task),
+    runExclusive: (task, query) => admitBindingStatement(txBackend, task, query),
   };
   const txBackend: InternalOperationBackend = createSqliteOperationBackend({
     capabilities: downgradeAtomicBatch(options.capabilities),
@@ -2938,18 +2947,13 @@ function sqliteNativeHandle(
   };
 }
 
-/**
- * Whether the driver reports a transaction open on `client` right now. A
- * read that throws (a closed database) is not a confirmation.
- */
+/** Reads the native flag. An unavailable flag cannot confirm an idle connection. */
 function readSqliteInTransaction(client: object): boolean {
-  try {
-    return (
-      (client as Readonly<{ inTransaction?: unknown }>).inTransaction === true
-    );
-  } catch {
-    return false;
+  const open: unknown = Reflect.get(client, "inTransaction");
+  if (typeof open !== "boolean") {
+    throw new TypeError("SQLite did not report a transaction state.");
   }
+  return open;
 }
 
 /**
@@ -2967,19 +2971,19 @@ function sqliteConnectionProbe(
   const client = sqliteHandleClient(db);
   if (
     (!isBetterSqlite3Client(client) && !isBunSqliteClient(client)) ||
-    typeof (client as Readonly<{ inTransaction?: unknown }>).inTransaction !==
-      "boolean"
+    typeof client !== "object" ||
+    client === null ||
+    !("inTransaction" in client)
   ) {
     return undefined;
   }
-  const driverClient = client as object;
   // The connection the record publishes the token on: the one the audit
   // names, detected on this very client.
   const identity = sqliteConnectionIdentity(db, serializedResource);
   if (identity?.source !== "detected") return undefined;
   return {
     connection: identity.connection,
-    isTransactionOpen: () => readSqliteInTransaction(driverClient),
+    isTransactionOpen: () => readSqliteInTransaction(client),
   };
 }
 

@@ -19,7 +19,45 @@
  * scopes would otherwise nest every recovered savepoint one level deeper for
  * the rest of the transaction.
  */
-import { backendDerivationChain } from "./derive-backend";
+import type { CompiledStatementSql } from "../query/sql-intent";
+import {
+  backendDerivationChain,
+  backendDerivationRoot,
+} from "./derive-backend";
+import { nativeTransactionRegistry } from "./native-transaction-registry";
+
+/** Submit exactly one cleanup statement on the binding that opened the unit. */
+export async function executeOwnedSavepointCleanup(
+  query: CompiledStatementSql,
+  target: object,
+  generation: object,
+  submit: (query: CompiledStatementSql) => Promise<unknown>,
+): Promise<void> {
+  const evidence = nativeTransactionRegistry.savepointCleanup;
+  evidence.set(query, { binding: backendDerivationRoot(target), generation });
+  try {
+    await submit(query);
+  } finally {
+    evidence.delete(query);
+  }
+}
+
+/** Consume the grant only at the same bound driver and native generation. */
+export function takeOwnedSavepointCleanup(
+  query: object | undefined,
+  target: object,
+  generation: object,
+): boolean {
+  if (query === undefined) return false;
+  const evidence = nativeTransactionRegistry.savepointCleanup;
+  const grant = evidence.get(query);
+  if (
+    grant?.generation !== generation ||
+    grant.binding !== backendDerivationRoot(target)
+  )
+    return false;
+  return evidence.delete(query);
+}
 
 /** What a savepoint scope decided once its work ran without throwing. */
 export type SavepointDecision<T> =
@@ -47,6 +85,7 @@ export type SavepointGuard = (
 type SessionSavepointPort = Readonly<{
   /** Issues one savepoint control statement on the enclosing session handle. */
   executeControl: (statement: string) => Promise<unknown>;
+  executeCleanup?: (statement: string) => Promise<unknown>;
   enterDriverScope?: DriverSavepointScope | undefined;
   guardSavepoint?: SavepointGuard | undefined;
 }>;
@@ -108,16 +147,21 @@ export async function runSessionSavepoint<T>(
   scope: () => Promise<SavepointDecision<T>>,
   onRolledBack?: (cause: unknown) => void,
 ): Promise<T> {
-  const { executeControl, enterDriverScope, guardSavepoint } = port;
+  const {
+    executeControl,
+    executeCleanup = executeControl,
+    enterDriverScope,
+    guardSavepoint,
+  } = port;
   const openStatement = `SAVEPOINT ${savepoint}`;
   const afterRollback = guardSavepoint?.(openStatement);
 
   async function rollBack(cause: unknown): Promise<void> {
     try {
-      await executeControl(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+      await executeCleanup(`ROLLBACK TO SAVEPOINT ${savepoint}`);
       afterRollback?.();
       onRolledBack?.(cause);
-      await executeControl(`RELEASE SAVEPOINT ${savepoint}`);
+      await executeCleanup(`RELEASE SAVEPOINT ${savepoint}`);
     } catch (recoveryError) {
       throw new SavepointRecoveryFailure(cause, recoveryError);
     }
@@ -128,7 +172,7 @@ export async function runSessionSavepoint<T>(
   try {
     decision = await decideInsideDriverScope(enterDriverScope, scope);
     if (decision.action === "release") {
-      await executeControl(`RELEASE SAVEPOINT ${savepoint}`);
+      await executeCleanup(`RELEASE SAVEPOINT ${savepoint}`);
       return decision.value;
     }
   } catch (error) {

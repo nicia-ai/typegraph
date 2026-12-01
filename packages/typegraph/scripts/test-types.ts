@@ -371,7 +371,7 @@ async function runConsumerTypeSmokeTest(
   const drizzleVersion =
     packageJson.devDependencies?.["drizzle-orm"] ?? ">=0.35.0";
   const pgliteVersion =
-    packageJson.devDependencies?.["@electric-sql/pglite"] ?? "^0.5.8";
+    packageJson.devDependencies?.["@electric-sql/pglite"] ?? "0.6.0";
   const tsupVersion = packageJson.devDependencies?.["tsup"] ?? "^8.5.1";
   const libsqlVersion =
     packageJson.devDependencies?.["@libsql/client"] ?? "^0.18.0";

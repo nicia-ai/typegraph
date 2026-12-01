@@ -98,6 +98,13 @@ The capability refusals, all raised with `operation: "tx.assertUnchangedSince()"
   observes every earlier holder of the fence. `details.isolation` carries what
   the session reported.
 
+On an adopted SQLite transaction, the adapter's engine-serialized profile
+does not establish that this particular transaction holds the writer slot.
+When the Store cannot prove it does, the assertion throws
+`ConfigurationError` (`details.code: "READ_SET_SNAPSHOT_NOT_WRITE_FENCED"`)
+before submitting any assertion statement. Begin the write through
+`store.transaction()` and re-read under a fresh anchor before retrying.
+
 A read-only transaction is refused as any other write is, because the assertion
 takes the graph write lock. A kind named in a scope that the graph does not
 declare raises `KindNotFoundError`. A malformed scope — one that is not an

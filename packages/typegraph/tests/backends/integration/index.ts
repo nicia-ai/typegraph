@@ -37,6 +37,7 @@ export { registerConstraintFenceVerificationIntegrationTests } from "./constrain
 export { registerContributionDiagnosticIntegrationTests } from "./contribution-diagnostics";
 export { registerCrossBackendConsistencyTests } from "./cross-backend";
 export { registerCrossCopyInterchangeIntegrationTests } from "./cross-copy-interchange";
+export { registerCursorSortPositionIntegrationTests } from "./cursor-sort-positions";
 export { registerDatabaseExpressionQueryIntegrationTests } from "./database-expression-queries";
 export { registerDateClaimKeyUpgradeIntegrationTests } from "./date-claim-key-upgrade";
 export { registerDateIndexExpressionIntegrationTests } from "./date-index-expressions";
@@ -108,11 +109,16 @@ export { registerNodeHardDeleteClaimReleaseIntegrationTests } from "./node-hard-
 export { registerOntologyEquivalenceIntegrationTests } from "./ontology-equivalence";
 export { registerOntologyTighteningIntegrationTests } from "./ontology-tightening";
 export { registerOntologyTypedSubsumptionIntegrationTests } from "./ontology-typed-subsumption";
+export { registerOptionalTraversalRelevanceIntegrationTests } from "./optional-traversal-relevance";
 export { registerOrderingIntegrationTests } from "./ordering";
 export { registerOwnerClaimReleaseIntegrationTests } from "./owner-claim-release";
 export { registerPaginationIntegrationTests } from "./pagination";
 export { registerKeysetPaginationPropertyTests } from "./pagination-keyset-property";
 export { registerPaginationSystemColumnIntegrationTests } from "./pagination-system-columns";
+export {
+  registerCursorFieldContractIntegrationTests,
+  registerPlainCursorCompatibilityIntegrationTests,
+} from "./plain-cursor-compatibility";
 export { registerPredicateIntegrationTests } from "./predicates";
 export { registerProvenanceIntegrationTests } from "./provenance";
 export { registerProvenanceInterchangeOperationRoutingIntegrationTests } from "./provenance-interchange-operation-routing";
@@ -144,6 +150,7 @@ export { registerReservedAliasPrefixIntegrationTests } from "./reserved-alias-pr
 export { registerSavepointRecoveryIntegrationTests } from "./savepoint-recovery";
 export { registerSchemaCheckedReadIntegrationTests } from "./schema-checked-read";
 export { registerSchemaOperationRoutingIntegrationTests } from "./schema-operation-routing";
+export { registerSearchPaginationIntegrationTests } from "./search-pagination";
 export { registerSelectiveRetryIntegrationTests } from "./selective-retry";
 export { registerSetNodeMutationIntegrationTests } from "./set-node-mutation";
 export { registerSetOperationIntegrationTests } from "./set-operations";

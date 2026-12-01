@@ -127,6 +127,7 @@ function makePipelineContext(
   dialect: DialectAdapter = getDialect("sqlite"),
 ): PredicateCompilerContext {
   return {
+    paging: { kind: "unpaged" },
     dialect,
     schema: DEFAULT_SQL_SCHEMA,
     compileQuery: () => sql`SELECT 1`,
@@ -305,7 +306,10 @@ describe("column pruning pass", () => {
     const ast = makeMinimalAst({
       selectiveFields: [makeSelectiveField("p", "age", false, "number")],
       orderBy: [
-        { field: makeFieldRef("p", ["props", "age"]), direction: "asc" },
+        {
+          field: makeFieldRef("p", ["props", "age"], "number"),
+          direction: "asc",
+        },
       ],
     });
     const ctx = makePipelineContext();

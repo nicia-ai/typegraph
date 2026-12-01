@@ -34,6 +34,7 @@ import { compareCodePoints } from "../../utils/compare";
 import { requireDefined } from "../../utils/presence";
 import { settleAll } from "../../utils/settle-all";
 import {
+  classifyDuplicatePrimaryKeyError,
   isDuplicatePrimaryKeyError,
   isDuplicateUniqueIndexError,
   isEdgeMatchIdentityStorageUnavailableError,
@@ -871,6 +872,7 @@ export type OperationBackendRowMappers = Readonly<{
 
 type CreateCommonOperationBackendOptions = Readonly<{
   atomicSqlProgramExecutor?: AtomicSqlProgramExecutor;
+  observeEdgeInsertAbort?: ((error: unknown) => void) | undefined;
   batchConfig: OperationBackendBatchConfig;
   commandSession: GraphCommandSession;
   execution: OperationBackendExecution;
@@ -1013,13 +1015,16 @@ async function withDuplicateKeyClassification<T>(
     entity: "node" | "edge";
     relation: PrimaryKeyRelation;
     attempted: readonly AttemptedInsert[];
+    observeAbort?: ((error: unknown) => void) | undefined;
     matchIdentities?: readonly AttemptedEdgeMatchIdentity[] | undefined;
   }>,
 ): Promise<T> {
   try {
     return await run();
   } catch (error) {
-    if (isDuplicatePrimaryKeyError(error, context.relation)) {
+    const duplicate = classifyDuplicatePrimaryKeyError(error, context.relation);
+    if (duplicate !== undefined) {
+      if (duplicate.abortsTransaction) context.observeAbort?.(error);
       throw duplicateKeyOperationError(
         context.entity,
         context.attempted,
@@ -4501,6 +4506,21 @@ export function createCommonOperationBackend(
         },
       };
 
+  // Only direct single-edge statements use this observer. Root execution
+  // has no observer; atomic programs report recovery through their own scope.
+  function classifyDirectEdgeInsert<T>(
+    params: InsertEdgeParams,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    return withDuplicateKeyClassification(run, {
+      entity: "edge",
+      relation: operationStrategy.primaryKeyConstraints.edges,
+      attempted: attemptedInserts([params]),
+      matchIdentities: attemptedEdgeMatchIdentities([params]),
+      observeAbort: options.observeEdgeInsertAbort,
+    });
+  }
+
   const buildEdgeCardinalityInsert =
     operationStrategy.buildInsertEdgeIfEndpointsLiveWithCardinalityClaim;
   const executeEdgeCardinalityInsert =
@@ -4521,14 +4541,8 @@ export function createCommonOperationBackend(
         );
         const row = await withEdgeInsertClassification(
           () =>
-            withDuplicateKeyClassification(
-              () => execEndpointGuardedGet(params, query),
-              {
-                entity: "edge",
-                relation: operationStrategy.primaryKeyConstraints.edges,
-                attempted: attemptedInserts([params]),
-                matchIdentities: attemptedEdgeMatchIdentities([params]),
-              },
+            classifyDirectEdgeInsert(params, () =>
+              execEndpointGuardedGet(params, query),
             ),
           [params],
         );
@@ -4732,14 +4746,8 @@ export function createCommonOperationBackend(
     );
     const row = await withEdgeInsertClassification(
       () =>
-        withDuplicateKeyClassification(
-          () => execEndpointGuardedGet(params, query),
-          {
-            entity: "edge",
-            relation: operationStrategy.primaryKeyConstraints.edges,
-            attempted: attemptedInserts([params]),
-            matchIdentities: attemptedEdgeMatchIdentities([params]),
-          },
+        classifyDirectEdgeInsert(params, () =>
+          execEndpointGuardedGet(params, query),
         ),
       [params],
     );
@@ -4771,14 +4779,8 @@ export function createCommonOperationBackend(
       );
     const row = await withEdgeInsertClassification(
       () =>
-        withDuplicateKeyClassification(
-          () => execEndpointGuardedGet(params, query),
-          {
-            entity: "edge",
-            relation: operationStrategy.primaryKeyConstraints.edges,
-            attempted: attemptedInserts([params]),
-            matchIdentities: attemptedEdgeMatchIdentities([params]),
-          },
+        classifyDirectEdgeInsert(params, () =>
+          execEndpointGuardedGet(params, query),
         ),
       [params],
     );
@@ -4930,14 +4932,8 @@ export function createCommonOperationBackend(
     );
     const row = await withEdgeInsertClassification(
       () =>
-        withDuplicateKeyClassification(
-          () => execEndpointGuardedGet(params, query),
-          {
-            entity: "edge",
-            relation: operationStrategy.primaryKeyConstraints.edges,
-            attempted: attemptedInserts([params]),
-            matchIdentities: attemptedEdgeMatchIdentities([params]),
-          },
+        classifyDirectEdgeInsert(params, () =>
+          execEndpointGuardedGet(params, query),
         ),
       [params],
       command.match.kind === "durable" ?
@@ -5533,14 +5529,8 @@ export function createCommonOperationBackend(
       const query = operationStrategy.buildInsertEdge(params, timestamp);
       const row = await withEdgeInsertClassification(
         () =>
-          withDuplicateKeyClassification(
-            () => execution.execGet<Record<string, unknown>>(query),
-            {
-              entity: "edge",
-              relation: operationStrategy.primaryKeyConstraints.edges,
-              attempted: attemptedInserts([params]),
-              matchIdentities: attemptedEdgeMatchIdentities([params]),
-            },
+          classifyDirectEdgeInsert(params, () =>
+            execution.execGet<Record<string, unknown>>(query),
           ),
         [params],
       );
@@ -5563,13 +5553,7 @@ export function createCommonOperationBackend(
         timestamp,
       );
       await withEdgeInsertClassification(
-        () =>
-          withDuplicateKeyClassification(() => execution.execRun(query), {
-            entity: "edge",
-            relation: operationStrategy.primaryKeyConstraints.edges,
-            attempted: attemptedInserts([params]),
-            matchIdentities: attemptedEdgeMatchIdentities([params]),
-          }),
+        () => classifyDirectEdgeInsert(params, () => execution.execRun(query)),
         [params],
       );
     },

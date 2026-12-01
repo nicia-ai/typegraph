@@ -72,7 +72,10 @@ import {
 } from "../../../src/graph-merge/merge";
 import { asBranchId } from "../../../src/graph-merge/types";
 import { sql } from "../../../src/query/sql-fragment";
-import { asCompiledRowsSql } from "../../../src/query/sql-intent";
+import {
+  asCompiledRowsSql,
+  asCompiledStatementSql,
+} from "../../../src/query/sql-intent";
 import type { NativeTransactionState } from "../../../src/store/native-transaction-state";
 import * as operationScope from "../../../src/store/operation-scope";
 import {
@@ -469,8 +472,7 @@ async function activeSchemaVersion(
 }
 
 /**
- * Runs after a transaction-scoped backend member resolves, before its caller
- * resumes, with the member's arguments and the call's position in `trace`.
+ * Observes a transaction-scoped backend call with its arguments and position in the trace.
  */
 type AfterMember = (
   args: readonly unknown[],
@@ -487,6 +489,7 @@ type GatedBackendOptions = Readonly<{
    * and `withRecordedTransaction` too.
    */
   adoptions?: boolean;
+  before?: Readonly<Partial<Record<string, AfterMember>>>;
   after?: Readonly<Partial<Record<string, AfterMember>>>;
 }>;
 
@@ -496,8 +499,7 @@ export type TracedCall = Readonly<{ member: string; rendered: string }>;
 /**
  * `backend`, whose transactions hand out a decorated transaction backend:
  * every member call is appended to `calls`, and to `trace` with its
- * arguments rendered, and `after[member]` runs once that member resolves —
- * before the TypeGraph code that called it resumes.
+ * arguments rendered. Optional hooks run before and after forwarding the call.
  */
 export function gatedBackend(
   backend: GraphBackend,
@@ -528,6 +530,8 @@ export function gatedBackend(
           member: key,
           rendered: inspect(args, { depth: 8, maxStringLength: Infinity }),
         });
+        const before = options.before?.[key];
+        if (before !== undefined) await before(args, index);
         const result: unknown = await (
           member as (...memberArguments: unknown[]) => Promise<unknown>
         ).apply(target, args);
@@ -2905,21 +2909,64 @@ export function registerTransactionSessionHazardTests(
       // even when its callback catches the refusal and returns; a
       // caller-owned one refuses every later TypeGraph call, and its owner
       // must roll it back.
-      for (const owner of ["store.transaction()", "a caller"] as const) {
-        it(`dooms the transaction when a history adoption's flush is refused over a captured write, and ${owner} that catches the refusal keeps no live row without history`, async () => {
+      for (const [owner, cleanup] of [
+        ["store.transaction()", "release"],
+        ["store.transaction()", "rollback"],
+        ["a caller", "release"],
+        ["a caller", "rollback"],
+      ] as const) {
+        it(`dooms the transaction when a history adoption's flush is refused over a captured write, and ${owner} that catches the refusal keeps no live row without history after ${cleanup}`, async () => {
           const graph = buildGraph();
           const backend = context.getBackend();
-          const [plain] = await createAdapterStoreWithSchema(graph, backend);
+          const adoptionSettled = createGate();
+          let flushError: unknown;
+          let siblingDuringCleanup: unknown;
+          let copiedCleanup: unknown;
+          let siblingRead: (() => Promise<number>) | undefined;
+          let issueCopiedCleanup: (() => Promise<void>) | undefined;
+          const cleanupStatement =
+            cleanup === "release" ?
+              "RELEASE SAVEPOINT hazard_flush_doom"
+            : "ROLLBACK TO SAVEPOINT hazard_flush_doom";
+          const gated = gatedBackend(backend, {
+            adoptions: true,
+            before: {
+              async executeStatement(_args, index) {
+                if (
+                  !requireDefined(gated.trace[index]).rendered.includes(
+                    cleanupStatement,
+                  )
+                )
+                  return;
+                siblingDuringCleanup = await requireDefined(
+                  siblingRead,
+                )().catch((error: unknown) => error);
+                copiedCleanup = await requireDefined(
+                  issueCopiedCleanup,
+                )().catch((error: unknown) => error);
+              },
+            },
+          });
+          const [plain] = await createAdapterStoreWithSchema(
+            graph,
+            gated.backend as AdapterBackend<unknown>,
+          );
           const [history] = await createAdapterStoreWithSchema(graph, backend, {
             history: true,
           });
           const statements = savepointStatements(backend);
-          const adoptionSettled = createGate();
-          let unit: Promise<Status> = Promise.resolve("rejected");
+          const originalFailure = new Error("the admitted unit failed");
+          let unit: Promise<unknown> = Promise.resolve("never started");
           let adopted: unknown = "never settled";
           let laterCall: unknown = "never started";
           const run = async (native: unknown): Promise<void> => {
             const plainTx = plain.withTransaction(native);
+            siblingRead = () => plainTx.nodes.HzItem.count();
+            const siblingBinding = backend.adoptTransaction(native);
+            issueCopiedCleanup = () =>
+              requireDefined(siblingBinding.executeStatement)(
+                asCompiledStatementSql(sql.raw(cleanupStatement)),
+              );
             adopted = await history
               .withRecordedTransaction(native, async (tx) => {
                 await tx.nodes.HzItem.create(
@@ -2928,21 +2975,26 @@ export function registerTransactionSessionHazardTests(
                 );
                 // A sibling unit opens beside nothing running and closes,
                 // releasing its savepoint, once the adoption has settled.
-                unit = statusOf(
-                  runRecordedTransactionSavepoint(
-                    ...savepointUnitEntry(plainTx),
-                    statements,
-                    "hazard_flush_doom",
-                    async () => {
-                      await adoptionSettled.opened;
-                      return { action: "release", value: 0 };
-                    },
-                  ),
+                unit = runRecordedTransactionSavepoint(
+                  ...savepointUnitEntry(plainTx),
+                  statements,
+                  "hazard_flush_doom",
+                  async () => {
+                    await adoptionSettled.opened;
+                    if (cleanup === "rollback") throw originalFailure;
+                    return { action: "release", value: 0 };
+                  },
+                ).then(
+                  () => "fulfilled",
+                  (error: unknown) => error,
                 );
               })
               .then(
                 () => "fulfilled",
-                (error: unknown) => typedErrorOf(error),
+                (error: unknown) => {
+                  flushError = error;
+                  return typedErrorOf(error);
+                },
               )
               .finally(() => {
                 adoptionSettled.open();
@@ -2984,16 +3036,35 @@ export function registerTransactionSessionHazardTests(
                   () => "committed",
                   () => "rolled back by the caller",
                 );
+          const unitOutcome = await unit;
           expect({
             adopted,
-            unit: await unit,
+            unit:
+              unitOutcome === originalFailure ? "original failure" : (
+                unitOutcome
+              ),
+            copiedCleanupRefused:
+              copiedCleanup instanceof TransactionDoomedError &&
+              copiedCleanup.cause === flushError,
+            siblingRefused:
+              siblingDuringCleanup instanceof TransactionDoomedError &&
+              siblingDuringCleanup.cause === flushError,
+            siblingGotRawRecoveryHint:
+              siblingDuringCleanup instanceof TransactionDoomedError &&
+              (siblingDuringCleanup.suggestion?.includes(
+                "same physical connection",
+              ) ??
+                false),
             laterCall: (laterCall as Readonly<{ error?: string }>).error,
             outcome,
             live: await countRows(backend, "nodes", graph.id),
             recorded: await countRows(backend, "recordedNodes", graph.id),
           }).toEqual({
             adopted: SAVEPOINT_OPEN_REFUSAL,
-            unit: "fulfilled",
+            unit: cleanup === "release" ? "fulfilled" : "original failure",
+            copiedCleanupRefused: true,
+            siblingRefused: true,
+            siblingGotRawRecoveryHint: false,
             laterCall: "TransactionDoomedError",
             outcome:
               owner === "store.transaction()" ?
@@ -3002,6 +3073,11 @@ export function registerTransactionSessionHazardTests(
             live: 0,
             recorded: 0,
           });
+          await history.transaction((tx) =>
+            tx.nodes.HzItem.create({ label: "next" }, { id: "next" }),
+          );
+          expect(await ids(() => plain.nodes.HzItem.find())).toEqual(["next"]);
+          expect(await countRows(backend, "recordedNodes", graph.id)).toBe(1);
         });
       }
 
@@ -3761,10 +3837,11 @@ export function registerTransactionSessionHazardTests(
                 live: await ids(() => store.nodes.HzItem.find()),
               };
 
-              // A later caller transaction on the connection, adopted
-              // through the second wrapper: its unit opens and commits.
+              // A managed BEGIN witnesses the boundary before a later caller
+              // transaction uses the second wrapper on the same connection.
               let later: NativeTransactionState | undefined;
               let laterAtStart: NativeStateBalance | undefined;
+              await root.transaction(() => Promise.resolve());
               await runCallerStatement(connectionDb, "BEGIN");
               const laterOutcome = await store
                 .withRecordedTransaction(secondDb, async (tx) => {
@@ -3809,7 +3886,7 @@ export function registerTransactionSessionHazardTests(
                 // the later adoption's own (its receipt's and its capture's).
                 laterAtStart: { ...BALANCED_NATIVE_STATE, checkpoints: 2 },
                 laterOutcome: { receiptTotal: 2 },
-                laterSharesState: true,
+                laterSharesState: false,
                 laterAfter: BALANCED_NATIVE_STATE,
                 liveAfterLater: ["later"],
               });
@@ -3953,8 +4030,9 @@ export function registerTransactionSessionHazardTests(
               () => "fulfilled",
               (error: unknown) => doomOf(error),
             );
-          // The owner rolls the doomed transaction back.
+          // Observe the boundary before the next raw BEGIN.
           await runCallerStatement(connectionDb, "ROLLBACK");
+          await root.transaction(() => Promise.resolve());
 
           await runCallerStatement(connectionDb, "BEGIN");
           const laterOutcome = await store

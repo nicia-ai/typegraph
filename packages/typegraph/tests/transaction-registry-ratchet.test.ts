@@ -97,12 +97,6 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "root-backend",
     reason: "Records that a root backend's DDL was ensured; process lifetime.",
   },
-  // --- keyed by a native handle -----------------------------------------
-  "store/evolution.ts#ACTIVE_ADOPTED_TRANSACTIONS": {
-    keyedBy: "native-handle",
-    reason:
-      "Detects nested adopted scopes on the caller's handle before any adoption exists; on better-sqlite3 the handle is the long-lived database, not a per-BEGIN object.",
-  },
   // --- keyed by a transaction callback's runtime ------------------------
   "store/runtime-port.ts#transactionStoreOwners": {
     keyedBy: "callback-context",
@@ -193,9 +187,10 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "other",
     reason: "Ingestion handles.",
   },
-  "interchange/stream-source.ts#EXPORT_STREAM_BACKENDS": {
+  "interchange/stream-source.ts#sources": {
     keyedBy: "other",
-    reason: "Keyed by an export stream; the root backend is its value.",
+    reason:
+      "Process-wide. Both module formats must identify the source backend before a direct export opens its snapshot.",
   },
   "provenance/scope.ts#evolvedScopes": {
     keyedBy: "other",

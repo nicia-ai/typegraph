@@ -1,9 +1,18 @@
+import { resolveBackendFulltext } from "../../backend/capabilities/fulltext";
 import { backendDerivationRoot } from "../../backend/derive-backend";
-import { ConfigurationError } from "../../errors";
+import { CompilerInvariantError, ConfigurationError } from "../../errors";
 import type { StatementBackend } from "../../store/operation-scope";
-import type { QueryAst } from "../ast";
+import { typeGraphGlobalSymbol } from "../../utils/global-symbol";
+import type { OrderSpec, QueryAst } from "../ast";
 import { selectionOrderColumn } from "../compiler";
+import {
+  assertFulltextSearchAvailable,
+  assertRepeatableApproximateSearch,
+  type PagedSearchRequirement,
+  pagedStatement,
+} from "../compiler/search-paging";
 import { getDialect } from "../dialect";
+import { parseExactDoubleText } from "../dialect/exact-double-text";
 import { compileOrderTerm } from "../order";
 import {
   PORTABLE_COMPOUND_SELECT_TERMS_LIMIT,
@@ -28,6 +37,11 @@ export type BatchOnceOptions = Readonly<{
   shareSubgraphs?: boolean;
 }>;
 
+// Internal evidence records the search permissions the page actually used.
+export const BATCH_PAGED_SEARCH: unique symbol = typeGraphGlobalSymbol(
+  "batch-paged-search-v1",
+);
+
 const ORDER_COLUMN = "typegraphbatchordinal";
 const ORDER_KEY_PREFIX = "typegraphbatchorder";
 
@@ -35,6 +49,57 @@ const MAX_ONE_STATEMENT_BATCH_READS = PORTABLE_COMPOUND_SELECT_TERMS_LIMIT;
 
 export function oneStatementBatchOrderColumn(index: number): string {
   return `${ORDER_KEY_PREFIX}${index}`;
+}
+
+/**
+ * The hidden column a page's `index`-th keyset key is carried beside
+ * {@link oneStatementBatchOrderColumn} in, as `DialectAdapter.batchExactDouble`
+ * renders it: the exact binary text of the value where the engine returns a
+ * REAL, NULL otherwise. Its name is under the reserved order-key prefix.
+ */
+export function oneStatementBatchExactDoubleColumn(index: number): string {
+  return `${ORDER_KEY_PREFIX}exact${index}`;
+}
+
+/**
+ * Whether a page's keyset key `spec` carries an exact-double companion
+ * ({@link oneStatementBatchExactDoubleColumn}): every key whose value the
+ * engine can return as a REAL, which is any property value, whatever type
+ * the schema declares for it (a union, an unknown type, or a type a row
+ * written under an earlier schema no longer matches), and any computed
+ * expression. A system column (id, kind, timestamps, version) is stored as
+ * text or an integer and never holds one. The one decision the projection
+ * and the hidden column list both make; the reader needs none, since an
+ * absent companion reads as the hidden order column's value.
+ */
+export function batchKeyCarriesExactDouble(spec: OrderSpec): boolean {
+  return spec.field.__type !== "field_ref" || spec.field.path[0] === "props";
+}
+
+/**
+ * A page's `index`-th keyset key as a `store.batchOnce()` row carries it:
+ * the double the companion column's exact binary text denotes
+ * (`oneStatementBatchExactDoubleColumn`, rendered by
+ * `DialectAdapter.batchExactDouble`) where the engine returned a REAL, and
+ * the hidden order column's value otherwise. The companion follows the
+ * value, not the key's declared type, so a double held by a property typed
+ * as a union reads back exactly as one held by a number property.
+ */
+export function readOneStatementBatchKey(
+  row: Readonly<Record<string, unknown>>,
+  index: number,
+): unknown {
+  const exact = row[oneStatementBatchExactDoubleColumn(index)];
+  if (exact === null || exact === undefined)
+    return row[oneStatementBatchOrderColumn(index)];
+  const parsed =
+    typeof exact === "string" ? parseExactDoubleText(exact) : undefined;
+  if (parsed === undefined)
+    throw new CompilerInvariantError(
+      `A batched page's keyset key came back with an exact-double companion that is not a double's exact binary text: ${JSON.stringify(exact)}`,
+      { phase: "relevance-cursor-key" },
+    );
+  return parsed;
 }
 
 /** One term of the order `batchOnce()` numbers an item's rows in. */
@@ -157,6 +222,26 @@ export async function executeOneStatementBatch<
             "Build fluent queries from the same Store or transaction context whose batchOnce() method executes them.",
         },
       );
+    }
+    const { [BATCH_PAGED_SEARCH]: requirements } = item as typeof item &
+      Readonly<{ [BATCH_PAGED_SEARCH]?: readonly PagedSearchRequirement[] }>;
+    for (const requirement of requirements ?? []) {
+      switch (requirement.kind) {
+        case "approximate-vector": {
+          assertRepeatableApproximateSearch(
+            pagedStatement(backend.capabilities.vector),
+            requirement.site,
+          );
+          break;
+        }
+        case "fulltext": {
+          assertFulltextSearchAvailable(
+            resolveBackendFulltext(backend) !== false,
+            backend.dialect,
+          );
+          break;
+        }
+      }
     }
     return item;
   });

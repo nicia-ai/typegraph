@@ -19,7 +19,7 @@ import {
 
 export type SerializedExecutionQueue = Readonly<{
   dispose: () => void;
-  runExclusive: <T>(task: () => Promise<T>) => Promise<T>;
+  runExclusive: <T>(task: () => Promise<T>, query?: object) => Promise<T>;
 }>;
 
 /**
@@ -247,9 +247,10 @@ export function createSerializedExecutionQueue(
 export function runWithSerializedQueue<T>(
   queue: SerializedExecutionQueue | undefined,
   task: () => Promise<T>,
+  query?: object,
 ): Promise<T> {
   if (queue === undefined) return task();
-  return queue.runExclusive(task);
+  return queue.runExclusive(task, query);
 }
 
 /**
@@ -265,10 +266,10 @@ export function refusingSerializedExecutionQueue(
     dispose: () => {
       queue.dispose();
     },
-    runExclusive<T>(task: () => Promise<T>): Promise<T> {
+    runExclusive<T>(task: () => Promise<T>, query?: object): Promise<T> {
       const refused = refusal();
       if (refused !== undefined) return Promise.reject(refused);
-      return queue.runExclusive(task);
+      return queue.runExclusive(task, query);
     },
   };
 }

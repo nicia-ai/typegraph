@@ -1,7 +1,9 @@
 type TypeGraphGlobalSymbolName =
+  | "sqlite-owned-writer-slot-v1"
   | "sql-fragment"
   | "sql-placeholder"
   | "sql-intent-registry"
+  | "batch-paged-search-v1"
   | "internal-temporary-writes-v1"
   | "internal-deferred-native-handle-v1"
   | "native-transaction-registry"
@@ -14,9 +16,11 @@ type TypeGraphGlobalSymbolName =
   | "compare-and-set-absent-v1"
   | "store-runtime-v2"
   | "store-copy-interchange-v1"
+  | "export-stream-source-v1"
   | "typegraph-recorded-read-source-v1"
   | "engine-recorded-read-source-v1"
-  | "transaction-runtime-v1";
+  | "transaction-runtime-v1"
+  | "transaction-view-lifetime-v1";
 
 /** Returns a process-wide symbol shared across ESM/CJS package instances. */
 export function typeGraphGlobalSymbol<TSymbol extends symbol>(

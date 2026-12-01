@@ -431,9 +431,10 @@ export function registerTransactionLocalSettingIntegrationTests(
                 workingMemory: "64MB",
               }),
             ]);
+            const after = await readSettings(caller);
             return {
               before: before.work_mem,
-              after: (await readSettings(caller)).work_mem,
+              after: after.work_mem,
               siblingReads,
               successes: outcomes.filter(
                 (outcome) => outcome.status === "fulfilled",

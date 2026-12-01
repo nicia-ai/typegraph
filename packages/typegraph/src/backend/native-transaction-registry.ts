@@ -7,13 +7,21 @@
  */
 import { ConfigurationError } from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
-import type { ConnectionTransactionProbe } from "./native-transaction-handle";
+import type {
+  ConnectionTransactionProbe,
+  NativeHandle,
+} from "./native-transaction-handle";
 
 const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
 // Bump when the shared record or any of its payloads changes incompatibly.
 // That includes NativeTransactionState as later slices add or reinterpret
 // fields, as well as the kind and meaning of the identity evidence in each map.
-const REGISTRY_LAYOUT = 2;
+const REGISTRY_LAYOUT = 4;
+
+export type SavepointCleanupEvidence = Readonly<{
+  binding: object;
+  generation: object;
+}>;
 
 /**
  * What one bind records: the native transaction (or token) it runs on, and
@@ -24,11 +32,17 @@ export type BoundNativeTransaction = Readonly<{
   handle: object | undefined;
 }>;
 
+interface ActiveAdoption {
+  depth: number;
+  exclusive: boolean;
+}
+
 type NativeTransactionRegistry = Readonly<{
   layout: typeof REGISTRY_LAYOUT;
   derivationSources: WeakMap<object, object>;
   boundTransactions: WeakMap<object, BoundNativeTransaction>;
   engineSavepoints: WeakMap<object, object>;
+  savepointCleanup: WeakMap<object, SavepointCleanupEvidence>;
   tokenProbes: WeakMap<object, ConnectionTransactionProbe | undefined>;
   pinnedProbes: WeakMap<object, () => boolean>;
   /** Driver-client observation wrappers must preserve native identity. */
@@ -38,6 +52,8 @@ type NativeTransactionRegistry = Readonly<{
   observedConnectionIntervals: WeakMap<object, object>;
   /** The Store owns the payload for its session and savepoint state. */
   transactionStates: WeakMap<object, object>;
+  adoptionClassifiers: WeakMap<object, (handle: object) => NativeHandle>;
+  activeAdoptions: WeakMap<object, ActiveAdoption>;
 }>;
 
 function createNativeTransactionRegistry(): NativeTransactionRegistry {
@@ -46,6 +62,7 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     derivationSources: new WeakMap<object, object>(),
     boundTransactions: new WeakMap<object, BoundNativeTransaction>(),
     engineSavepoints: new WeakMap<object, object>(),
+    savepointCleanup: new WeakMap<object, SavepointCleanupEvidence>(),
     tokenProbes: new WeakMap<object, ConnectionTransactionProbe | undefined>(),
     pinnedProbes: new WeakMap<object, () => boolean>(),
     observedClientTargets: new WeakMap<object, object>(),
@@ -53,6 +70,8 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     publishedTokens: new WeakMap<object, object>(),
     observedConnectionIntervals: new WeakMap<object, object>(),
     transactionStates: new WeakMap<object, object>(),
+    adoptionClassifiers: new WeakMap<object, (handle: object) => NativeHandle>(),
+    activeAdoptions: new WeakMap<object, ActiveAdoption>(),
   });
 }
 
@@ -70,6 +89,8 @@ function isCompatibleRegistry(
     value.boundTransactions instanceof WeakMap &&
     "engineSavepoints" in value &&
     value.engineSavepoints instanceof WeakMap &&
+    "savepointCleanup" in value &&
+    value.savepointCleanup instanceof WeakMap &&
     "tokenProbes" in value &&
     value.tokenProbes instanceof WeakMap &&
     "pinnedProbes" in value &&
@@ -83,7 +104,11 @@ function isCompatibleRegistry(
     "observedConnectionIntervals" in value &&
     value.observedConnectionIntervals instanceof WeakMap &&
     "transactionStates" in value &&
-    value.transactionStates instanceof WeakMap
+    value.transactionStates instanceof WeakMap &&
+    "adoptionClassifiers" in value &&
+    value.adoptionClassifiers instanceof WeakMap &&
+    "activeAdoptions" in value &&
+    value.activeAdoptions instanceof WeakMap
   );
 }
 

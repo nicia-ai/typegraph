@@ -69,7 +69,10 @@ import {
   backendDerivationChain,
   isBackendDerivedFrom,
 } from "../backend/derive-backend";
-import { resolveBoundTransactionHandle } from "../backend/native-transaction-handle";
+import {
+  resolveBoundTransactionHandle,
+  usesObservedAdoptionInterval,
+} from "../backend/native-transaction-handle";
 import type {
   AdapterBackend,
   AdoptedSchemaWriteTransaction,
@@ -80,6 +83,8 @@ import type {
   SqlCompilationBackend,
   TransactionBackend,
 } from "../backend/types";
+import { TransactionDoomedError } from "../errors";
+import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
   assertNativeTransactionLive,
   type NativeTransactionState,
@@ -201,6 +206,9 @@ type EngineEvidence<Engine extends TransactionBackend> =
 // Module-private runtime keys: no other module can read a session's
 // transaction, build a session or an operation from a literal, or tell an
 // operation from a root backend except through the functions below.
+const SESSION_LIFETIME: unique symbol = typeGraphGlobalSymbol(
+  "transaction-view-lifetime-v1",
+);
 const SESSION_TRANSACTION: unique symbol = Symbol("typegraph.session");
 const OPERATION_SESSION: unique symbol = Symbol("typegraph.operation");
 const SESSION_CONTROL: unique symbol = Symbol("typegraph.sessionControl");
@@ -578,6 +586,16 @@ export function enterOperation(
   return operation;
 }
 
+/**
+ * The adoption's own call resumes for its flush after it has sealed the
+ * callback view. It still has to earn admission on the native transaction.
+ */
+export function resumeAdoptionForFlush(operation: Operation): Operation {
+  const refusal = callRefusal(operation[OPERATION_SESSION], undefined);
+  if (refusal !== undefined) throw refusal;
+  return enterCall(operation);
+}
+
 /** An operation as its mint builds it, before its root is set. */
 type MintedOperation = { -readonly [Key in keyof Operation]: Operation[Key] };
 
@@ -714,6 +732,7 @@ export function admitCall(
       "A child operation must be entered on its parent's session.",
     );
   }
+  assertTransactionSessionOpen(scope);
   const refusal = callRefusal(scope, parent?.[OPERATION_ROOT], kind);
   if (refusal !== undefined) throw refusal;
   return { session: scope };
@@ -742,6 +761,26 @@ export function countReadCall(entry: OperationEntry): void {
 export function exitReadCall(scope: EntryScope, parent?: Operation): void {
   if (!(SESSION_TRANSACTION in scope) || parent !== undefined) return;
   releaseRootCall(scope);
+}
+
+// Only the lifetime helpers see this view of the session. The key still
+// lives on the runtime object so another module format reads the same guard.
+type SessionLifetimeView = TransactionSession & {
+  [SESSION_LIFETIME]?: () => void;
+};
+
+/** Binds one callback view's lifetime before handing it to the caller. */
+export function guardTransactionSessionLifetime(
+  session: SessionLifetimeView,
+  assertOpen: () => void,
+): void {
+  session[SESSION_LIFETIME] = assertOpen;
+}
+
+export function assertTransactionSessionOpen(
+  session: SessionLifetimeView,
+): void {
+  session[SESSION_LIFETIME]?.();
 }
 
 /**
@@ -808,6 +847,8 @@ function releaseRootCall(session: TransactionSession): void {
  */
 export function admitAdoptedSession<Engine extends TransactionBackend>(
   session: TransactionSession<Engine>,
+  backend?: object,
+  handle?: unknown,
 ): TransactionSession<Engine> {
   const refusal = nativeTransactionStartRefusal(session.native, {
     layer: "store",
@@ -816,7 +857,19 @@ export function admitAdoptedSession<Engine extends TransactionBackend>(
     root: undefined,
     rootInFlight: false,
   });
-  if (refusal !== undefined) throw refusal;
+  if (refusal !== undefined) {
+    if (
+      refusal instanceof TransactionDoomedError &&
+      backend !== undefined &&
+      usesObservedAdoptionInterval(backend, session[SESSION_CONTROL], handle)
+    ) {
+      Object.defineProperty(refusal, "suggestion", {
+        value:
+          'Roll back the active raw transaction. While the same physical connection is idle, run await store.transaction(async () => {}, { accessMode: "read_only" }) using its ordinary Store. Then begin the next raw transaction and adopt it.',
+      });
+    }
+    throw refusal;
+  }
   return session;
 }
 
@@ -840,6 +893,7 @@ export function openOperationUnit(entry: OperationEntry): void {
   const root = entry[OPERATION_ROOT];
   // An operation admitted before its transaction was doomed opens no unit on
   // it after: refused before the unit's savepoint statement.
+  assertTransactionSessionOpen(session);
   const refusal = callRefusal(session, root, "unit");
   if (refusal !== undefined) throw refusal;
   calls.unitDepth += 1;
@@ -1089,6 +1143,7 @@ export function portOperationEntry(entry: OperationEntry): OperationEntry {
   // doomed native transaction admits it no more than a call this copy
   // entered (`enterOperation`), refused before the member issues any
   // statement.
+  assertTransactionSessionOpen(session);
   assertNativeTransactionLive(session.native);
   // This module is the mint: an operation of a session is built here and
   // nowhere else. A foreign operation is a root call of its own.

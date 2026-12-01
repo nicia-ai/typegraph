@@ -249,7 +249,6 @@ it("balances successive history adoptions and retires a doomed SQLite generation
   expect(states[0]).toBe(states[1]);
   expect(states[1]).not.toBe(states[2]);
   expect(balances).toEqual([BALANCED, BALANCED, BALANCED]);
-  expect((await store.nodes.Note.find()).map((node) => node.id)).toEqual([
-    "second",
-  ]);
+  const notes = await store.nodes.Note.find();
+  expect(notes.map((node) => node.id)).toEqual(["second"]);
 });

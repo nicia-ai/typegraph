@@ -72,6 +72,7 @@ import {
   type WriteFenceDeclaration,
   type WriteFenceTarget,
 } from "../src/backend/capabilities/write-fence";
+import { deriveBackend } from "../src/backend/derive-backend";
 import {
   type ContributionMaterializerDeps,
   createContributionMaterializer,
@@ -111,7 +112,6 @@ import {
   lockRecordedGraphWrite,
 } from "../src/store/recorded-capture/clock";
 import { STORE_RUNTIME } from "../src/store/runtime-port";
-import { expectObservation } from "./helpers/known-defect";
 import {
   ADVISORY_ONLY_CAPABILITIES,
   createLoggedPostgresBackend,
@@ -571,7 +571,7 @@ describe("T15 — J1 a lock-only decision under another transaction's advanced f
 });
 
 describe("T15 — J1 a lock-only decision under another transaction's advanced fence taken with no memo, through a shared command port", () => {
-  it("hands that held lock back today, at no statement (lock-only-decision-memo-less-shared-port-shortcut)", async () => {
+  it("refuses the foreign lock before a decision statement", async () => {
     const first = await createLoggedPostgresBackend();
     const second = await createLoggedPostgresBackend();
     try {
@@ -581,6 +581,15 @@ describe("T15 — J1 a lock-only decision under another transaction's advanced f
           firstTarget,
           "graph-a",
         );
+        first.reset();
+        await expect(
+          lockRecordedGraphDecision(firstTarget, "graph-b", firstLock),
+        ).rejects.toBeInstanceOf(CompilerInvariantError);
+        await expect(
+          lockRecordedGraphDecision(firstTarget, "graph-a", firstLock),
+        ).resolves.toBe(firstLock);
+        expect(first.statements).toHaveLength(0);
+
         await second.backend.transaction(async (secondTarget) => {
           // As in the case above, a distinct handle exposing the first
           // transaction's command-port object.
@@ -602,21 +611,52 @@ describe("T15 — J1 a lock-only decision under another transaction's advanced f
             (error: unknown) =>
               error instanceof CompilerInvariantError ? "refused" : "other",
           );
-          expectObservation({
-            lane: { dialect: sharedPortTarget.dialect },
-            observed: {
-              outcome,
-              statements: first.statements.length + second.statements.length,
-            },
-            correct: { outcome: "refused", statements: 0 },
-            defects: [
-              {
-                label: "lock-only-decision-memo-less-shared-port-shortcut",
-                on: {},
-                today: { outcome: "held lock handed back", statements: 0 },
-              },
-            ],
+          expect({
+            outcome,
+            statements: first.statements.length + second.statements.length,
+          }).toEqual({ outcome: "refused", statements: 0 });
+        });
+      });
+    } finally {
+      await first.close();
+      await second.close();
+    }
+  });
+});
+
+describe("T15 — J1 a shared root alone owns no keyed lock", () => {
+  it("refuses a foreign lock before a decision on a sibling derived backend", async () => {
+    const first = await createLoggedPostgresBackend();
+    const second = await createLoggedPostgresBackend();
+    try {
+      await first.backend.transaction(async (firstTarget) => {
+        const commands = firstTarget.commands;
+        // Both custom backend surfaces descend from the same root. Their
+        // statement functions are bound to two distinct transactions.
+        const issuing = deriveBackend(first.backend, {
+          commands,
+          execute: firstTarget.execute,
+        });
+        const held = await lockRecordedGraphDecision(issuing, "graph-a");
+        await second.backend.transaction(async (secondTarget) => {
+          const sibling = deriveBackend(first.backend, {
+            commands,
+            execute: secondTarget.execute,
           });
+          first.reset();
+          second.reset();
+          await expect(
+            lockRecordedGraphDecision(sibling, "graph-a", held),
+          ).rejects.toBeInstanceOf(CompilerInvariantError);
+          await expect(
+            lockRecordedGraphDecision(
+              deriveBackend(issuing, {}),
+              "graph-a",
+              held,
+            ),
+          ).resolves.toBe(held);
+          expect(first.statements).toHaveLength(0);
+          expect(second.statements).toHaveLength(0);
         });
       });
     } finally {

@@ -170,6 +170,7 @@ import {
   type NativeHandle,
   recordEngineSavepoint,
   recordNativeTransactionHandle,
+  registerNativeAdoptionClassifier,
 } from "../native-transaction-handle";
 import {
   deferNativeHandle,
@@ -1249,7 +1250,10 @@ export function createPostgresBackend(
     return createPostgresTransactionBackend(db, options);
   }
   return markAllocationBound(
-    createSqlBackend(buildPostgresEngineProfile(db, options)),
+    registerNativeAdoptionClassifier(
+      createSqlBackend(buildPostgresEngineProfile(db, options)),
+      (native) => postgresNativeHandle(native, undefined),
+    ),
     options,
   );
 }
@@ -1269,7 +1273,10 @@ export function createPostgresTransactionBackend(
 ): AdapterBackend<AnyPgTransaction> {
   assertAdoptedDialect(tx, isPostgresTransactionHandle, "postgres");
   return markAllocationBound(
-    createSqlBackend(buildPostgresEngineProfileInternal(tx, options, true)),
+    registerNativeAdoptionClassifier(
+      createSqlBackend(buildPostgresEngineProfileInternal(tx, options, true)),
+      (native) => postgresNativeHandle(native, undefined),
+    ),
     options,
   );
 }
@@ -3696,6 +3703,7 @@ export function createIterativeScanProbe(): IterativeScanProbe {
 }
 
 type CreatePostgresOperationBackendOptions = Readonly<{
+  observeEdgeInsertAbort?: ((error: unknown) => void) | undefined;
   db: AnyPgDatabase;
   executionAdapter: PostgresExecutionAdapter;
   atomicSqlProgramExecutor?: AtomicSqlProgramExecutor;
@@ -4108,6 +4116,7 @@ function createPostgresOperationBackend(
     buildCommonOperationOptions({
       batchConfig,
       commandSession: transactionScoped ? "transaction" : "root",
+      observeEdgeInsertAbort: options.observeEdgeInsertAbort,
       execution: {
         compile: executionAdapter.compile,
         execAll,
@@ -4684,7 +4693,7 @@ function createTransactionBackend(
     options.connection ??
       getPinnedPostgresTransactionConnection(options.db) ??
       options.db,
-    (submit) => admitBindingStatement(backend, submit),
+    (submit, query) => admitBindingStatement(backend, submit, query),
   );
   const runExclusive = txExecutionAdapter.runExclusive;
   const sessionAtomicBatchAdapter =
@@ -4745,6 +4754,18 @@ function createTransactionBackend(
       );
     });
   const txOperationBackend = createPostgresOperationBackend({
+    observeEdgeInsertAbort(error) {
+      const native = resolveNativeTransactionState(backend);
+      // These owners still have the authority to restore this statement's
+      // failure. Their existing cleanup dooms the generation if recovery fails.
+      if (
+        native.calls.unitDepth > 0 ||
+        native.engineSavepointLevels.length > 0
+      ) {
+        return;
+      }
+      doomNativeTransaction(native, error);
+    },
     db: options.db,
     executionAdapter: txExecutionAdapter,
     ...(sessionAtomicSqlProgramExecutor === undefined ?

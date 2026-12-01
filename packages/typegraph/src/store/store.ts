@@ -377,6 +377,7 @@ import {
 import { readNodeByReference } from "./node-reference-read";
 import {
   admitAdoptedSession,
+  assertTransactionSessionOpen,
   countReadCall,
   decorateOperation,
   enterCall,
@@ -394,6 +395,7 @@ import {
   type OperationEntry,
   operationEntryBackend,
   portOperationEntry,
+  resumeAdoptionForFlush,
   type StatementBackend,
   storeAdoptSchemaWriteTransaction,
   type StoreTransactionBackend,
@@ -5179,7 +5181,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // The Store joins the caller's transaction here: its session opens here,
     // refused while another call holds a savepoint unit open on it.
     return this.#buildTransactionContext(
-      admitAdoptedSession(openTransactionSession(adopt(externalTx))),
+      admitAdoptedSession(
+        openTransactionSession(adopt(externalTx)),
+        this.#baseBackend,
+        externalTx,
+      ),
       externalTx,
     );
   }
@@ -5277,7 +5283,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         },
       );
     }
-    return withAdoptedTransactionScope(externalTx, () =>
+    return withAdoptedTransactionScope(this.#baseBackend, externalTx, () =>
       this.#runAdoptedRecordedTransaction(adopt(externalTx), externalTx, fn),
     );
   }
@@ -5331,7 +5337,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // is open when the context's admission reads the transaction.
       const txOperation = enterCall(
         enterOperation(
-          admission === undefined ? admitAdoptedSession(opened) : opened,
+          admission === undefined ?
+            admitAdoptedSession(opened, this.#baseBackend, externalTx)
+          : opened,
         ),
       );
       if (admission !== undefined) exitCall(admission);
@@ -5490,7 +5498,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // (`abandon`), as it does when the flush itself fails.
         let flushCall: Operation;
         try {
-          flushCall = enterCall(enterOperation(session));
+          flushCall = resumeAdoptionForFlush(txOperation);
         } catch (error) {
           scope.abandon(error);
           throw error;
@@ -6180,6 +6188,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         anchor: EngineRevision,
         scopes: readonly ReadSetScope<G>[],
       ) => {
+        assertTransactionSessionOpen(session);
         assertNativeTransactionLive(session.native);
         return assertReadSetUnchangedSince(
           this.#readSetFenceContext(readOnly),
@@ -6207,6 +6216,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ...(this.#captureEnabled || this.#engineNativeHistory ?
         {
           requestRecordedRevision: (): void => {
+            assertTransactionSessionOpen(session);
             assertNativeTransactionLive(session.native);
             if (readOnly) {
               refuseReadOnlyTransactionWrite(
@@ -6646,6 +6656,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       "withEvolvedTransaction",
     );
     return withAdoptedTransactionScope(
+      this.#baseBackend,
       externalTx,
       () => this.#applyEvolvedTransaction(externalTx, plan, fn, options),
       true,
@@ -6698,7 +6709,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // transaction, running until they settle, so no unit opens beside them.
       const baselineOperation = enterCall(
         enterOperation(
-          admitAdoptedSession(openTransactionSession(adopt(externalTx))),
+          admitAdoptedSession(
+            openTransactionSession(adopt(externalTx)),
+            this.#baseBackend,
+            externalTx,
+          ),
         ),
       );
       const target = baselineOperation.backend;
@@ -6795,7 +6810,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // open when the recorded transaction takes this admission over.
     const preflight = enterCall(
       enterOperation(
-        admitAdoptedSession(openTransactionSession(ordinaryAdopt(externalTx))),
+        admitAdoptedSession(
+          openTransactionSession(ordinaryAdopt(externalTx)),
+          this.#baseBackend,
+          externalTx,
+        ),
       ),
     );
     const { adoptedBackend, committed } = await (async () => {

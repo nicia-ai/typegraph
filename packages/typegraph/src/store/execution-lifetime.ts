@@ -5,9 +5,10 @@ import { GRAPH_BACKEND_PROJECTION_KEYS } from "../backend/graph-backend-keys";
 import type { GraphBackend } from "../backend/types";
 import { TransactionClosedError } from "../errors";
 import { createDataKeyedBag } from "../utils/object";
-import type {
-  StoreTransactionBackend,
-  TransactionSession,
+import {
+  guardTransactionSessionLifetime,
+  type StoreTransactionBackend,
+  type TransactionSession,
 } from "./operation-scope";
 import { guardRecordedSessionLifetime } from "./recorded-capture";
 
@@ -88,6 +89,7 @@ export function scopeBackendExecution<
   }
 
   const backend = deriveBackend(sourceBackend, guardedMembers as T);
+  guardTransactionSessionLifetime(session, assertActive);
   guardRecordedSessionLifetime(session, assertActive);
   return {
     backend,

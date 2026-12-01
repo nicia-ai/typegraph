@@ -24,6 +24,7 @@ import { z } from "zod";
 
 import type * as RootModule from "../../../src";
 import {
+  asNodeId,
   createStoreWithSchema,
   defineEdge,
   defineGraph,
@@ -513,6 +514,63 @@ export function registerCrossCopyInterchangeIntegrationTests(
         },
         crossCopy: own,
       });
+    });
+
+    it("refuses a direct export to another copy before opening the source snapshot", async () => {
+      const serialized = await context.createSerializedBackend();
+      try {
+        let snapshotOpens = 0;
+        const sourceBackend = deriveBackend(serialized.backend, {
+          transaction: (fn, options) => {
+            snapshotOpens += 1;
+            return serialized.backend.transaction(fn, options);
+          },
+        });
+        const [source] = await createStoreWithSchema(
+          streamSourceGraph,
+          sourceBackend,
+        );
+        const copy = await loadOtherCopy();
+        const [target] = await copy.root.createStoreWithSchema(
+          streamTargetGraph,
+          serialized.backend,
+        );
+        snapshotOpens = 0;
+        await expect(
+          copy.interchange.importGraphStream(
+            target,
+            exportGraphStream(source),
+            OPTIONS,
+          ),
+        ).rejects.toMatchObject({
+          details: { code: "INTERCHANGE_SHARED_SERIALIZED_BACKEND_SNAPSHOT" },
+        });
+        await expect(
+          copy.interchange.trustedImportGraphStream(
+            target,
+            exportGraphStream(source),
+          ),
+        ).rejects.toMatchObject({
+          details: { code: "INTERCHANGE_SHARED_SERIALIZED_BACKEND_SNAPSHOT" },
+        });
+        expect(snapshotOpens).toBe(0);
+      } finally {
+        await serialized.close();
+      }
+    });
+
+    it("commits another copy's trusted import into a plain Store", async () => {
+      const store = await context.createStore(streamTargetGraph);
+      const copy = await loadOtherCopy();
+      const result = await copy.interchange.trustedImportGraph(store, {
+        ...ENVELOPE,
+        nodes: NODES,
+        edges: [],
+      });
+      expect(result).toEqual({ nodes: 2, edges: 0 });
+      const first = await store.nodes.CcTask.getById(asNodeId("cc-a"));
+      const second = await store.nodes.CcTask.getById(asNodeId("cc-b"));
+      expect([first?.title, second?.title]).toEqual(["a", "b"]);
     });
 
     it("a wrapped snapshot export streamed into another copy's own Store on one serialized connection is refused for the held connection before its first chunk transaction", async () => {

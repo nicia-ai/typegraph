@@ -215,7 +215,10 @@ import {
   type OperationScoped,
   type StatementBackend,
 } from "../operation-scope";
-import { type GraphWriteLock } from "../recorded-capture/clock";
+import {
+  type GraphWriteLock,
+  graphWriteLockCoordinationFor,
+} from "../recorded-capture/clock";
 import {
   appliedResolvedMutationSet,
   type ResolvedMutationSetAttempt,
@@ -1359,13 +1362,20 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
               entity: "edge" as const,
               dimensions: ["convergence"] as const,
             }
-          : await withAlreadyExistsTranslation("edge", () =>
-              executeAuthoritativeGraphCommand(
-                target.commands,
+          : await withAlreadyExistsTranslation("edge", () => {
+              const commands = target.commands;
+              const coordination = graphWriteLockCoordinationFor(
+                target,
+                ctx.graphId,
+                lock,
+                commands,
+              );
+              return executeAuthoritativeGraphCommand(
+                commands,
                 command,
-                lock.coordination ?? "none",
-              ),
-            );
+                coordination ?? "none",
+              );
+            });
         if (result.outcome === "created") {
           // Durable identity and cardinality are separate authorities. The
           // converge command owns the former; retain the latter's claim row
@@ -5765,10 +5775,18 @@ export async function executeEdgeBulkGetOrCreateByEndpoints<G extends GraphDef>(
           // the same freshness contract as the single-item command before the
           // first create. Existing-only batches never reach this gate.
           if (lock.coordination !== undefined) {
+            const commands = target.commands;
             assertGraphCommandConvergenceIsolation(
-              target.commands,
+              commands,
               ctx.graphId,
-              lock.coordination,
+              requireDefined(
+                graphWriteLockCoordinationFor(
+                  target,
+                  ctx.graphId,
+                  lock,
+                  commands,
+                ),
+              ),
             );
           }
           const createInputs = toCreate.map((entry) => entry.input);

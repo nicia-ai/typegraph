@@ -49,6 +49,7 @@ import {
   type NativeHandle,
   resolveBoundTransactionHandle,
 } from "../backend/native-transaction-handle";
+import { takeOwnedSavepointCleanup } from "../backend/session-savepoint";
 import { TransactionCallRefusedError } from "../errors";
 import {
   settleAll,
@@ -88,7 +89,7 @@ type RootStart =
  */
 export type NativeTransactionStart =
   | Readonly<{ layer: "engine"; kind: RootStart; at: object }>
-  | Readonly<{ layer: "binding"; at: object }>
+  | Readonly<{ layer: "binding"; at: object; cleanup: boolean }>
   | Readonly<{
       layer: "store";
       kind: "call" | "read" | "unit" | "adoption";
@@ -105,9 +106,8 @@ export type NativeTransactionStart =
  * refuse it with, before it issues any statement:
  *
  * 1. {@link TransactionDoomedError}, once the transaction is doomed, for
- *    every start but an engine's statement inside an admitted member and a
- *    transaction backend's statement (a Store call through it is refused at
- *    its own entry; one issued directly is its owner's to roll back).
+ *    every start but an engine's statement inside an admitted member or a
+ *    bound driver's cleanup of a savepoint its Store unit already opened.
  * 2. A Store unit of another root call is open on the transaction: every
  *    engine start and every Store start of another root call is refused
  *    (`"savepoint-open"`; an adoption `"adopted-under-savepoint"`). A
@@ -143,7 +143,11 @@ export function nativeTransactionStartRefusal(
   start: NativeTransactionStart,
 ): Error | undefined {
   const engineKind = start.layer === "engine" ? start.kind : undefined;
-  if (start.layer !== "engine" || start.kind !== "statement") {
+  const admittedCleanup = start.layer === "binding" && start.cleanup;
+  if (
+    !admittedCleanup &&
+    (start.layer !== "engine" || start.kind !== "statement")
+  ) {
     const doomed = nativeTransactionDoomRefusal(state);
     if (doomed !== undefined) return doomed;
   }
@@ -423,6 +427,7 @@ export function admitRootAdoption(handle: NativeHandle): void {
 export function admitBindingStatement<T>(
   backend: object,
   statement: () => Promise<T>,
+  query?: object,
 ): Promise<T> {
   const at = resolveBoundTransactionHandle(backend);
   if (at === undefined) return statement();
@@ -430,6 +435,7 @@ export function admitBindingStatement<T>(
   const refusal = nativeTransactionStartRefusal(state, {
     layer: "binding",
     at,
+    cleanup: takeOwnedSavepointCleanup(query, backend, state),
   });
   if (refusal !== undefined) return Promise.reject(refusal);
   return inFlightAt(state.bindingStatementsInFlight, at, statement);

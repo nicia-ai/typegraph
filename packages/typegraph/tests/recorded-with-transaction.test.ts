@@ -288,6 +288,9 @@ describe("withRecordedTransaction (adopted-tx recorded capture)", () => {
             expect.objectContaining({
               code: "TRANSACTION_DOOMED",
               cause: failure,
+              suggestion: expect.stringContaining(
+                'accessMode: "read_only"',
+              ) as unknown,
             }),
           );
           await expect(
@@ -295,6 +298,9 @@ describe("withRecordedTransaction (adopted-tx recorded capture)", () => {
           ).rejects.toMatchObject({
             code: "TRANSACTION_DOOMED",
             cause: failure,
+            suggestion: expect.stringContaining(
+              'accessMode: "read_only"',
+            ) as unknown,
           });
         }
       };
@@ -364,12 +370,72 @@ describe("withRecordedTransaction (adopted-tx recorded capture)", () => {
         await expect(previous.nodes.Person.count()).rejects.toMatchObject({
           code: "TRANSACTION_DOOMED",
           cause: failure,
+          suggestion: expect.not.stringContaining(
+            'accessMode: "read_only"',
+          ) as unknown,
         });
       } finally {
         if (sqlite.inTransaction) sqlite.exec("ROLLBACK");
       }
     },
   );
+
+  it("keeps the poisoned raw SQLite generation when its idle probe fails", async () => {
+    const probeFailure = new Error("inTransaction is temporarily unavailable");
+    const originalCause = new Error("the raw adoption failed");
+    let probeReadsBeforeFailure: number | undefined;
+    let failedReads = 0;
+    const client = new Proxy(sqlite, {
+      get(target, key) {
+        if (key === "inTransaction" && probeReadsBeforeFailure !== undefined) {
+          if (probeReadsBeforeFailure === 0) {
+            failedReads += 1;
+            throw probeFailure;
+          }
+          probeReadsBeforeFailure -= 1;
+        }
+        const member: unknown = Reflect.get(target, key, target);
+        return typeof member === "function" ?
+            (...args: readonly unknown[]) =>
+              Reflect.apply(member, target, args) as unknown
+          : member;
+      },
+    });
+    const first = drizzle(client);
+    const second = drizzle(client);
+    const backend = createSqliteBackend(first);
+    const recorded = createAdapterStore(graph, backend, { history: true });
+    const plain = createAdapterStore(graph, backend);
+    const expectedDoom = { code: "TRANSACTION_DOOMED", cause: originalCause };
+
+    sqlite.exec("BEGIN IMMEDIATE");
+    try {
+      await expect(
+        recorded.withRecordedTransaction(first, () =>
+          Promise.reject(originalCause),
+        ),
+      ).rejects.toBe(originalCause);
+      probeReadsBeforeFailure = 1;
+      const refusedWhileUnknown = await recorded
+        .withRecordedTransaction(second, () => Promise.resolve("callback ran"))
+        .catch((error: unknown) => error);
+      expect(failedReads).toBeGreaterThan(0);
+      probeReadsBeforeFailure = undefined;
+
+      // A failed probe supplied no evidence that this active transaction ended.
+      expect(() => plain.withTransaction(second)).toThrow(
+        expect.objectContaining(expectedDoom),
+      );
+      expect(refusedWhileUnknown).toMatchObject({
+        ...expectedDoom,
+        suggestion: expect.stringContaining(
+          'accessMode: "read_only"',
+        ) as unknown,
+      });
+    } finally {
+      sqlite.exec("ROLLBACK");
+    }
+  });
 
   it("returns a receipt with the recorded anchor on the history adopted path (#255)", async () => {
     const store = createHistoryStore(db);
