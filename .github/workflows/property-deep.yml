@@ -26,7 +26,7 @@ env:
 jobs:
   property-deep:
     name: Property tests (deep, SQLite and PGlite, Node 24)
-    runs-on: latchkey-large
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       TYPEGRAPH_PROPERTY_RUNS_SCALE: ${{ inputs.runs_scale || '10' }}
