@@ -186,6 +186,17 @@ export type BackendCatalogProbes = Readonly<{
 }>;
 
 /**
+ * Reads the backend's optional catalog probes through the capability owner so
+ * store paths that gracefully degrade or branch on catalog availability do not
+ * scatter direct `.catalog` reads across `src/`.
+ */
+export function resolveCatalog(
+  backend: Pick<GraphBackend, "catalog">,
+): BackendCatalogProbes | undefined {
+  return backend.catalog;
+}
+
+/**
  * THE refusal for a store path that needs the backend's catalog probes and
  * finds them absent, naming the missing port so a caller can add it — or
  * switch to a bundled backend — instead of chasing a `TypeError` two calls
@@ -195,7 +206,7 @@ export function requireCatalog(
   backend: Pick<GraphBackend, "catalog">,
   operation: string,
 ): BackendCatalogProbes {
-  const catalog = backend.catalog;
+  const catalog = resolveCatalog(backend);
   if (catalog === undefined) {
     throw new ConfigurationError(
       `${operation} requires the backend's catalog probes, but this backend declares no \`catalog\`.`,

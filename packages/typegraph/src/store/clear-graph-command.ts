@@ -21,6 +21,7 @@ const PRESERVING_CLEAR_MEMBER =
 export function resolveClearGraphCommand(
   target: StatementBackend,
   preserve: boolean | undefined,
+  operation = CLEAR_OPERATION,
 ): ClearGraphCommand {
   if (preserve === false) return target.clearGraph;
   const preservingClear =
@@ -28,7 +29,7 @@ export function resolveClearGraphCommand(
   if (preservingClear !== undefined) return preservingClear;
   if (preserve === undefined) return target.clearGraph;
   throw new UnsupportedBackendCapabilityError(
-    CLEAR_OPERATION,
+    operation,
     PRESERVING_CLEAR_MEMBER,
     {},
     `Use a backend that implements ${PRESERVING_CLEAR_MEMBER}, or omit the option to clear through the backend's own clearGraph.`,

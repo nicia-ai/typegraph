@@ -331,6 +331,37 @@ export function forceWriteTransactionRevision(
   return true;
 }
 
+/**
+ * Reconciles a transaction session's managed write state after `tx.clear()`
+ * wiped the graph inside the still-open transaction:
+ *
+ * - Drops any leased schema fences, because `clearGraph` deleted the graph's
+ *   `schema_versions` rows.
+ * - Clears `writeSession.wrote`, because `tx.clear()` already reseeded the live
+ *   revision clock when revision tracking is enabled; any write after
+ *   `tx.clear()` will flip `wrote` back to `true` and advance once at commit.
+ * - Records `lock` on a reusable write session if it had not yet taken one, so
+ *   subsequent writes in the same transaction reuse the acquired graph lock.
+ */
+export function resetWriteTransactionAfterClear(
+  operation: OperationEntry,
+  lock?: GraphWriteLock,
+): void {
+  const state = managedWriteState(operation);
+  if (state === undefined) return;
+  state.schemaFenceLeases?.clear();
+  const session = state.writeSession;
+  if (session === undefined) return;
+  session.wrote = false;
+  if (
+    lock !== undefined &&
+    session.fenceEvidence === "reusable" &&
+    session.lock === undefined
+  ) {
+    session.lock = lock;
+  }
+}
+
 /*
  * Graphs whose per-graph write lock a still-running {@link runInWriteTransaction}
  * frame already holds — or is still acquiring — on a transaction session

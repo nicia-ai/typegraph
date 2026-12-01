@@ -1,6 +1,8 @@
 /**
  * Tests for store.clear() API.
  */
+import Database from "better-sqlite3";
+import { drizzle } from "drizzle-orm/better-sqlite3";
 import { beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
@@ -10,17 +12,24 @@ import {
   defineEdge,
   defineGraph,
   defineNode,
+  embedding,
   MigrationError,
 } from "../src";
 import {
   deriveBackend,
   projectBackendWithout,
 } from "../src/backend/derive-backend";
+import { createSqliteBackend, generateSqliteDDL } from "../src/backend/sqlite";
 import type {
   EngineRevision,
   GraphBackend,
   LineageMembers,
 } from "../src/backend/types";
+import type { RecordedInstant } from "../src/core/temporal";
+import {
+  ConfigurationError,
+  UnsupportedBackendCapabilityError,
+} from "../src/errors-entry";
 import {
   computeBaseVersion,
   contentOriginOf,
@@ -30,6 +39,7 @@ import { createSqlSchema } from "../src/query/compiler/schema";
 import { type CompiledRowsSql } from "../src/query/sql-intent";
 import { createStore, createStoreWithSchema } from "../src/store";
 import { mintsOriginNamespacedAnchor } from "../src/store/recorded-capture/lineage";
+import { requireDefined } from "../src/utils/presence";
 import { createTestBackend } from "./test-utils";
 
 function dropTableSql(tableName: string): string {
@@ -412,5 +422,257 @@ describe("store.clear() and the anchor-origin predicate", () => {
     await expect(store.clear()).resolves.toBeUndefined();
     const remaining = await store.nodes.Person.find();
     expect(remaining).toHaveLength(0);
+  });
+});
+
+describe("tx.clear() edge cases", () => {
+  it("refuses without DDL or partial deletion when revision_origins is missing on a lazy custom backend", async () => {
+    const baseBackend = createTestBackend();
+    const tableNames = requireDefined(baseBackend.tableNames);
+    const executeDdl = requireDefined(baseBackend.executeDdl);
+    const schema = createSqlSchema(tableNames);
+
+    // Seed a node first before simulating a lazy backend whose origins table
+    // has not been provisioned yet.
+    const seedStore = createStore(graph, baseBackend);
+    const seeded = await seedStore.nodes.Person.create({
+      email: "alice@example.com",
+      name: "Alice",
+    });
+
+    await executeDdl(dropTableSql(schema.tables.revisionOrigins));
+
+    let ddlCalls = 0;
+    const lazyBackend = deriveBackend(baseBackend, {
+      async ensureRevisionOriginsTable(): Promise<void> {
+        ddlCalls += 1;
+        await requireDefined(baseBackend.ensureRevisionOriginsTable)();
+      },
+    });
+
+    const historyStore = createStore(graph, lazyBackend, { history: true });
+    const historyError = await historyStore
+      .transaction(async (tx) => {
+        await tx.clear();
+      })
+      .catch((error: unknown) => error);
+
+    expect(historyError).toBeInstanceOf(ConfigurationError);
+    expect((historyError as ConfigurationError).details).toMatchObject({
+      code: "RECORDED_RELATIONS_MISSING",
+      surface: "tx.clear",
+    });
+    // Zero DDL emitted on the open transaction, and zero rows deleted.
+    expect(ddlCalls).toBe(0);
+    await expect(
+      seedStore.nodes.Person.getById(seeded.id),
+    ).resolves.toMatchObject({ id: seeded.id });
+
+    // Same contract for live revisionTracking (without history).
+    const trackedStore = createStore(graph, lazyBackend, {
+      revisionTracking: true,
+    });
+    const trackedError = await trackedStore
+      .transaction(async (tx) => {
+        await tx.clear();
+      })
+      .catch((error: unknown) => error);
+    expect(trackedError).toBeInstanceOf(ConfigurationError);
+    expect((trackedError as ConfigurationError).details).toMatchObject({
+      code: "RECORDED_RELATIONS_MISSING",
+      surface: "tx.clear",
+    });
+    expect(ddlCalls).toBe(0);
+    await expect(
+      seedStore.nodes.Person.getById(seeded.id),
+    ).resolves.toMatchObject({ id: seeded.id });
+  });
+
+  it("supports repeated tx.clear() calls inside a single schema-managed transaction", async () => {
+    const backend = createTestBackend();
+    const [store] = await createStoreWithSchema(graph, backend);
+    await store.nodes.Person.create({
+      email: "first@example.com",
+      name: "First",
+    });
+
+    await store.transaction(async (tx) => {
+      await tx.clear();
+      await tx.nodes.Person.create({
+        email: "middle@example.com",
+        name: "Middle",
+      });
+      await tx.clear();
+      await tx.nodes.Person.create({
+        email: "final@example.com",
+        name: "Final",
+      });
+    });
+
+    const remaining = await store.nodes.Person.find();
+    expect(remaining.map((person) => person.email)).toEqual([
+      "final@example.com",
+    ]);
+    expect(store.introspect().schemaVersion).toBeUndefined();
+  });
+
+  it("supports tx.clear() inside adopted withTransaction and withRecordedTransaction boundaries", async () => {
+    const sqlite = new Database(":memory:");
+    for (const statement of generateSqliteDDL()) sqlite.exec(statement);
+    const db = drizzle(sqlite);
+    const backend = createSqliteBackend(db);
+    try {
+      const [liveStore] = await createAdapterStoreWithSchema(graph, backend);
+      await liveStore.nodes.Person.create({
+        email: "old@example.com",
+        name: "Old",
+      });
+
+      // Adopted live transaction: rollback preserves original row.
+      sqlite.exec("BEGIN IMMEDIATE");
+      try {
+        const adopted = liveStore.withTransaction(db);
+        await adopted.clear();
+        await adopted.nodes.Person.create({
+          email: "transient@example.com",
+          name: "Transient",
+        });
+        sqlite.exec("ROLLBACK");
+      } catch (error) {
+        sqlite.exec("ROLLBACK");
+        throw error;
+      }
+      const afterRollback = await liveStore.nodes.Person.find();
+      expect(afterRollback.map((person) => person.email)).toEqual([
+        "old@example.com",
+      ]);
+
+      // Adopted live transaction: commit applies clear + repopulate atomically.
+      sqlite.exec("BEGIN IMMEDIATE");
+      try {
+        const adopted = liveStore.withTransaction(db);
+        await adopted.clear();
+        await adopted.nodes.Person.create({
+          email: "fresh@example.com",
+          name: "Fresh",
+        });
+        sqlite.exec("COMMIT");
+      } catch (error) {
+        sqlite.exec("ROLLBACK");
+        throw error;
+      }
+      const afterCommit = await liveStore.nodes.Person.find();
+      expect(afterCommit.map((person) => person.email)).toEqual([
+        "fresh@example.com",
+      ]);
+
+      // Adopted recorded transaction with history: true.
+      const historyGraph = defineGraph({
+        id: "store_clear_adopted_history",
+        nodes: graph.nodes,
+        edges: graph.edges,
+        ontology: [],
+      });
+      const [historyStore] = await createAdapterStoreWithSchema(
+        historyGraph,
+        backend,
+        { history: true },
+      );
+      await historyStore.nodes.Person.create({
+        email: "hist-old@example.com",
+        name: "Hist Old",
+      });
+      const ownerBefore = await historyStore.allocationOwner();
+      const originBefore = ownerBefore.origin;
+
+      sqlite.exec("BEGIN IMMEDIATE");
+      let adoptedRecorded: RecordedInstant | undefined;
+      try {
+        const { receipt } = await historyStore.withRecordedTransaction(
+          db,
+          async (tx) => {
+            await tx.nodes.Person.create({
+              email: "hist-wiped@example.com",
+              name: "Hist Wiped",
+            });
+            await tx.clear();
+            await tx.nodes.Person.create({
+              email: "hist-new@example.com",
+              name: "Hist New",
+            });
+          },
+        );
+        adoptedRecorded = receipt.recorded;
+        sqlite.exec("COMMIT");
+      } catch (error) {
+        sqlite.exec("ROLLBACK");
+        throw error;
+      }
+
+      expect(adoptedRecorded).toBeDefined();
+      const ownerAfter = await historyStore.allocationOwner();
+      expect(ownerAfter.origin).not.toBe(originBefore);
+      const atInstant = historyStore.asOfRecorded(
+        requireDefined(adoptedRecorded),
+      );
+      const recordedPeople = await atInstant
+        .query()
+        .from("Person", "p")
+        .select((ctx) => ctx.p)
+        .execute();
+      expect(recordedPeople.map((person) => person.email)).toEqual([
+        "hist-new@example.com",
+      ]);
+    } finally {
+      await backend.close();
+      sqlite.close();
+    }
+  });
+
+  it("refuses tx.clear() on a vector graph when the transaction backend lacks catalog probes, without deleting rows", async () => {
+    const vectorDocument = defineNode("VectorDoc", {
+      schema: z.object({
+        title: z.string(),
+        embedding: embedding(3),
+      }),
+    });
+    const vectorGraph = defineGraph({
+      id: "tx_clear_vector_capability_refusal",
+      nodes: { VectorDoc: { type: vectorDocument } },
+      edges: {},
+    });
+
+    const baseBackend = createTestBackend();
+    const [seedStore] = await createStoreWithSchema(vectorGraph, baseBackend);
+    const seeded = await seedStore.nodes.VectorDoc.create({
+      title: "Keep Me",
+      embedding: [1, 0, 0],
+    });
+
+    const noCatalogBackend = deriveBackend(
+      projectBackendWithout(baseBackend, ["catalog"]),
+      {
+        transaction: (fn, options) =>
+          baseBackend.transaction(
+            (tx) => fn(projectBackendWithout(tx, ["catalog"])),
+            options,
+          ),
+      },
+    );
+    const limitedStore = createStore(vectorGraph, noCatalogBackend);
+
+    const refusal = await limitedStore
+      .transaction(async (tx) => {
+        await tx.clear();
+      })
+      .catch((error: unknown) => error);
+
+    expect(refusal).toBeInstanceOf(UnsupportedBackendCapabilityError);
+    expect(
+      (refusal as UnsupportedBackendCapabilityError).details,
+    ).toMatchObject({ capability: "catalog" });
+    await expect(
+      seedStore.nodes.VectorDoc.getById(seeded.id),
+    ).resolves.toMatchObject({ id: seeded.id, title: "Keep Me" });
   });
 });

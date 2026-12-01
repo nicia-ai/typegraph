@@ -197,6 +197,8 @@ type RecordedCaptureSession = Readonly<{
     fn: () => Promise<T>,
   ) => Promise<T>;
   forceGraphRevision: (graphId: string) => void;
+  /** Discards buffered touches, forced revisions, and transition notes for `graphId`. */
+  clearGraph: (graphId: string) => void;
   /** Whether identity transition notes for `graphId` are buffered for the flush. */
   hasIdentityTransitionNotes: (graphId: string) => boolean;
   checkpoint: () => RecordedCaptureCheckpoint;
@@ -512,6 +514,23 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
       forcedGraphRevisions.add(graphId);
     },
 
+    clearGraph(graphId: string): void {
+      if (sealed) throw recordedCaptureSealedError({ graphId });
+      for (const [key, entity] of touched) {
+        if (entity.graphId === graphId) touched.delete(key);
+      }
+      forcedGraphRevisions.delete(graphId);
+      for (
+        let index = identityTransitionNotes.length - 1;
+        index >= 0;
+        index--
+      ) {
+        if (identityTransitionNotes[index]?.graphId === graphId) {
+          identityTransitionNotes.splice(index, 1);
+        }
+      }
+    },
+
     hasIdentityTransitionNotes(graphId: string): boolean {
       if (sealed) throw recordedCaptureSealedError({});
       return identityTransitionNotes.some((note) => note.graphId === graphId);
@@ -817,6 +836,25 @@ export function forceRecordedGraphRevision(
   if (session === undefined) return false;
   session.forceGraphRevision(graphId);
   return true;
+}
+
+/**
+ * Discards pending recorded-capture state for `graphId` after a transactional
+ * `tx.clear()` has wiped the graph's live and recorded rows. Otherwise entities
+ * touched before `tx.clear()` in the same transaction would still carry their
+ * buffered after-images into `scope.flush()` and re-create stale history rows.
+ * Mutates the same session collections `checkpoint()`/`restore()` cover, so a
+ * savepoint rollback across `tx.clear()` restores them automatically.
+ */
+export function clearPendingRecordedGraphWrites(
+  backend: OperationBackend,
+  graphId: string,
+): void {
+  const binding = recordedTransactionBindings.get(backend);
+  binding?.assertOpen();
+  const session =
+    recordedRevisionBindings.get(backend) ?? binding?.capture?.session;
+  session?.clearGraph(graphId);
 }
 
 function ignoreIdentityTouch(): void {
