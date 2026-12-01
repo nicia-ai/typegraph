@@ -93,6 +93,7 @@ import {
 } from "../../utils/sql-errors";
 import { CONSTRAINT_FENCE_DECIDES_UNDER_LOCK_ONLY } from "../claims/backing";
 import { type ConstraintFenceReason } from "../constraints";
+import { markNativeTransactionLowerOrderLock } from "../native-transaction-state";
 import {
   enterOperation,
   openTransactionSession,
@@ -570,6 +571,10 @@ export async function lockSchemaVersionForStoreWrite(
   const expectedVersion = ctx.schemaVersion;
   if (expectedVersion === undefined) return;
 
+  markNativeTransactionLowerOrderLock(
+    operationEntrySession(entry)?.native,
+    ctx.graphId,
+  );
   const backend = operationEntryBackend(entry);
   const leases = schemaFenceLeases(entry);
   const leaseKey = schemaFenceLeaseKey(ctx.graphId, expectedVersion);
@@ -1247,6 +1252,12 @@ function runInWriteTransactionAttempt<T>(
       if (acquisition !== undefined)
         held?.set(ctx.graphId, acquisition.promise);
       const expectedSchemaVersion = ctx.schemaVersion;
+      if (expectedSchemaVersion !== undefined || needsGraphWriteLock) {
+        markNativeTransactionLowerOrderLock(
+          operationEntrySession(frame)?.native,
+          ctx.graphId,
+        );
+      }
       const combinedSchemaGraphFence =
         (
           !options?.schemaFenceInFirstWrite &&

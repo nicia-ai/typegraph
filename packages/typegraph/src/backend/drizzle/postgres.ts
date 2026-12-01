@@ -65,6 +65,7 @@ import {
   ConfigurationError,
   SchemaFenceTimeoutError,
   StaleVersionError,
+  TransactionConflictError,
 } from "../../errors";
 import {
   adjacencyIndexAdoptionDdl,
@@ -183,8 +184,14 @@ import {
   POSTGRES_ROW_MAPPER_CONFIG,
 } from "../row-mappers";
 import {
+  registerSchemaClearFence,
+  type SchemaClearFenceParams,
+} from "../schema-clear-fence";
+import {
   registerDriverSavepointScope,
   registerSavepointGuard,
+  resolveDriverSavepointScope,
+  resolveSavepointGuard,
   runSessionSavepoint,
   type SavepointGuard,
 } from "../session-savepoint";
@@ -337,6 +344,7 @@ import {
   advisoryLockSingleExpression,
   postgresDdlLockStatement,
   postgresFenceSql,
+  tryAdvisoryLockSingleExpression,
 } from "./postgres-fence-sql";
 import {
   createPostgresTables as buildPostgresTables,
@@ -4357,6 +4365,184 @@ function createPostgresOperationBackend(
     });
   }
 
+  /**
+   * The exclusive schema fence for clearing a graph on PostgreSQL.
+   *
+   * Clearing deletes rows from `schema_versions`, which requires an exclusive
+   * row lock (`FOR UPDATE`) rather than the `FOR SHARE` ordinary managed
+   * writes take. Taking the schema-commit advisory lock (`hashtext(graphId)`)
+   * followed by `FOR UPDATE` on the graph's `schema_versions` rows in
+   * deterministic `version` order — BEFORE the graph-write and identity locks
+   * — preserves the global lock order shared with `acquireSchemaWriteFence`,
+   * so concurrent clears, schema commits, and managed writes serialize without
+   * deadlocking.
+   *
+   * When an earlier write in the SAME transaction may already hold a shared
+   * schema fence (`FOR SHARE`) or lower-order lock (`mode: "upgrade"`),
+   * blocking to acquire the advisory lock or `FOR UPDATE` could form a
+   * deadlock cycle with a concurrent clear, schema commit, or writer. The
+   * upgrade path therefore uses `pg_try_advisory_xact_lock` and
+   * `FOR UPDATE NOWAIT` (inside a savepoint so `55P03` leaves the enclosing
+   * transaction usable if caught) and reports contention immediately as
+   * {@link TransactionConflictError}.
+   */
+  async function lockSchemaVersionForClear(
+    params: SchemaClearFenceParams,
+    target: object,
+  ): Promise<void> {
+    if (!transactionScoped) {
+      throw new ConfigurationError(
+        "The schema clear fence requires an explicit PostgreSQL transaction.",
+        {
+          code: "SCHEMA_WRITE_FENCE_TRANSACTION_REQUIRED",
+          graphId: params.graphId,
+        },
+      );
+    }
+    const resolvedPlan = resolveWriteFencePlan(fenceTarget);
+    if (
+      resolvedPlan.kind === "unfenced" &&
+      params.expectedVersion === undefined
+    ) {
+      return;
+    }
+    const plan = requireWriteFence(
+      resolvedPlan,
+      "The PostgreSQL schema clear fence",
+      "keyed",
+    );
+    switch (plan.kind) {
+      case "lock": {
+        if (params.mode === "upgrade") {
+          const lockResult = await execGet<{ acquired: boolean }>(
+            toDrizzleSql(
+              portableSql`SELECT ${tryAdvisoryLockSingleExpression(params.graphId)} AS acquired`,
+              "postgres",
+            ),
+          );
+          if (lockResult?.acquired !== true) {
+            throw new TransactionConflictError({
+              operation: "tx.clear()",
+              attempts: 1,
+            });
+          }
+        } else {
+          await execRun(
+            toDrizzleSql(
+              portableSql`SELECT ${advisoryLockSingleExpression(params.graphId)}`,
+              "postgres",
+            ),
+          );
+        }
+
+        const lockRowsQuery =
+          params.mode === "upgrade" ?
+            sql`
+              SELECT ${schemaVersionsTable.version} AS version,
+                ${schemaVersionsTable.isActive} AS is_active
+              FROM ${schemaVersionsTable}
+              WHERE ${schemaVersionsTable.graphId} = ${params.graphId}
+              ORDER BY ${schemaVersionsTable.version}
+              FOR UPDATE NOWAIT
+            `
+          : sql`
+            SELECT ${schemaVersionsTable.version} AS version,
+              ${schemaVersionsTable.isActive} AS is_active
+            FROM ${schemaVersionsTable}
+            WHERE ${schemaVersionsTable.graphId} = ${params.graphId}
+            ORDER BY ${schemaVersionsTable.version}
+            FOR UPDATE
+          `;
+
+        type LockedSchemaRow = Readonly<{
+          version: number;
+          is_active: boolean;
+        }>;
+        let lockedRows: readonly LockedSchemaRow[];
+        if (params.mode === "upgrade") {
+          try {
+            lockedRows = await runSessionSavepoint(
+              {
+                executeControl: (statement) => execRun(sql.raw(statement)),
+                enterDriverScope: resolveDriverSavepointScope(target),
+                guardSavepoint: resolveSavepointGuard(target),
+              },
+              "typegraph_clear_schema_fence",
+              async () => ({
+                action: "release",
+                value: await execAll<LockedSchemaRow>(lockRowsQuery),
+              }),
+            );
+          } catch (error) {
+            if (!isPostgresLockTimeout(error)) throw error;
+            throw new TransactionConflictError(
+              { operation: "tx.clear()", attempts: 1 },
+              { cause: error },
+            );
+          }
+        } else {
+          lockedRows = await execAll<LockedSchemaRow>(lockRowsQuery);
+        }
+
+        if (params.expectedVersion === undefined) return;
+        const activeRow = lockedRows.find((row) => row.is_active);
+        if (activeRow !== undefined) {
+          assertActiveSchemaVersion(
+            params.graphId,
+            params.expectedVersion,
+            activeRow.version,
+          );
+          return;
+        }
+        const settled = await commonOperationMembers.getActiveSchema(
+          params.graphId,
+        );
+        throw new StaleVersionError({
+          graphId: params.graphId,
+          expected: params.expectedVersion,
+          actual: settled?.version ?? 0,
+        });
+      }
+      case "row": {
+        await execRun(
+          toDrizzleSql(
+            plan.sql.acquireKeyed(
+              SCHEMA_COMMIT_FENCE_NAMESPACE,
+              params.graphId,
+            ),
+            "postgres",
+          ),
+        );
+        if (params.expectedVersion === undefined) return;
+        const active = await commonOperationMembers.getActiveSchema(
+          params.graphId,
+        );
+        assertActiveSchemaVersion(
+          params.graphId,
+          params.expectedVersion,
+          active?.version ?? 0,
+        );
+        return;
+      }
+      case "engine-serialized":
+      case "caller-serialized": {
+        if (params.expectedVersion === undefined) return;
+        const active = await commonOperationMembers.getActiveSchema(
+          params.graphId,
+        );
+        assertActiveSchemaVersion(
+          params.graphId,
+          params.expectedVersion,
+          active?.version ?? 0,
+        );
+        return;
+      }
+      default: {
+        plan satisfies never;
+      }
+    }
+  }
+
   const operations = createEngineOperationBackend({
     commonOperationMembers,
     contributionOperationMembers,
@@ -4411,7 +4597,7 @@ function createPostgresOperationBackend(
   // objects exposed as `backend.lineage`/`backend.recordedTime`) so a
   // profile-supplied capability reaches a `transaction()` handle exactly as
   // `catalog` does, and stays absent when the profile declares none.
-  return {
+  const result: InternalOperationBackend = {
     ...operations,
     ...(transactionScoped ?
       {
@@ -4487,6 +4673,10 @@ function createPostgresOperationBackend(
     ...(lineage === undefined ? {} : { lineage }),
     ...(recordedTime === undefined ? {} : { recordedTime }),
   };
+  if (transactionScoped) {
+    registerSchemaClearFence(result, lockSchemaVersionForClear);
+  }
+  return result;
 }
 
 /**

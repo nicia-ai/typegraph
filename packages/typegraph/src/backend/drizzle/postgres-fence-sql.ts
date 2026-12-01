@@ -103,6 +103,17 @@ export function advisoryLockSingleExpression(key: string): SqlFragment {
   return sql`pg_advisory_xact_lock(hashtext(${key}))`;
 }
 
+/**
+ * Non-blocking twin of {@link advisoryLockSingleExpression} for lock-upgrade
+ * paths that already hold a lower-order lock (such as `tx.clear()` after an
+ * earlier write took `FOR SHARE` on `schema_versions`). Returns `true` when
+ * the lock was acquired immediately (or already held by this transaction) and
+ * `false` when another transaction holds it, avoiding a deadlock cycle.
+ */
+export function tryAdvisoryLockSingleExpression(key: string): SqlFragment {
+  return sql`pg_try_advisory_xact_lock(hashtext(${key}))`;
+}
+
 /** A lock statement embedded in a PostgreSQL `DO` block during owner-only DDL. */
 export function postgresDdlLockStatement(key: string): string {
   return `PERFORM pg_advisory_xact_lock(hashtext('${key.replaceAll("'", "''")}'));`;

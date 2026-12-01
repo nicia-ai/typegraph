@@ -2,6 +2,7 @@
  * Tests for store.clear() API.
  */
 import Database from "better-sqlite3";
+import { sql as drizzleSql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import { beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -14,6 +15,7 @@ import {
   defineNode,
   embedding,
   MigrationError,
+  StaleVersionError,
 } from "../src";
 import {
   deriveBackend,
@@ -30,13 +32,18 @@ import {
   ConfigurationError,
   UnsupportedBackendCapabilityError,
 } from "../src/errors-entry";
+import { defineGraphExtension } from "../src/graph-extension";
 import {
   computeBaseVersion,
   contentOriginOf,
   hasRevisionAnchor,
 } from "../src/graph-merge/base-version";
 import { createSqlSchema } from "../src/query/compiler/schema";
-import { type CompiledRowsSql } from "../src/query/sql-intent";
+import { renderSql } from "../src/query/sql-fragment";
+import {
+  type CompiledRowsSql,
+  type CompiledStatementSql,
+} from "../src/query/sql-intent";
 import { createStore, createStoreWithSchema } from "../src/store";
 import { mintsOriginNamespacedAnchor } from "../src/store/recorded-capture/lineage";
 import { requireDefined } from "../src/utils/presence";
@@ -674,5 +681,405 @@ describe("tx.clear() edge cases", () => {
     await expect(
       seedStore.nodes.VectorDoc.getById(seeded.id),
     ).resolves.toMatchObject({ id: seeded.id, title: "Keep Me" });
+  });
+
+  it("reconciles clear state after a tx.sql native savepoint rollback so schema fencing and metadata stay active", async () => {
+    const sqlite = new Database(":memory:");
+    for (const statement of generateSqliteDDL()) sqlite.exec(statement);
+    const db = drizzle(sqlite);
+    const backend = createSqliteBackend(db);
+    try {
+      const [store] = await createAdapterStoreWithSchema(graph, backend);
+      const schemaVersionBefore = requireDefined(
+        store.introspect().schemaVersion,
+      );
+      const alice = await store.nodes.Person.create({
+        email: "alice@example.com",
+        name: "Alice",
+      });
+
+      // Case 1: Roll back a native savepoint containing tx.clear(), then write
+      // and commit. Original rows, schema row, schema fence, and Store metadata
+      // must all survive intact.
+      const bob = await store.transaction(async (tx) => {
+        if (tx.sqlAvailability !== "available") {
+          throw new Error("expected SQLite adapter transaction to expose sql");
+        }
+        tx.sql.run(drizzleSql.raw("SAVEPOINT before_clear"));
+        await tx.clear();
+        tx.sql.run(drizzleSql.raw("ROLLBACK TO SAVEPOINT before_clear"));
+        tx.sql.run(drizzleSql.raw("RELEASE SAVEPOINT before_clear"));
+        return tx.nodes.Person.create({
+          email: "bob@example.com",
+          name: "Bob",
+        });
+      });
+
+      expect(store.introspect().schemaVersion).toBe(schemaVersionBefore);
+      expect(await backend.getActiveSchema(graph.id)).toMatchObject({
+        version: schemaVersionBefore,
+      });
+      await expect(store.nodes.Person.getById(alice.id)).resolves.toMatchObject(
+        { id: alice.id, name: "Alice" },
+      );
+      await expect(store.nodes.Person.getById(bob.id)).resolves.toMatchObject({
+        id: bob.id,
+        name: "Bob",
+      });
+
+      // Case 2: Roll back a native savepoint containing tx.clear() with NO
+      // subsequent write before commit — Store metadata must still NOT reset.
+      await store.transaction(async (tx) => {
+        if (tx.sqlAvailability !== "available") {
+          throw new Error("expected SQLite adapter transaction to expose sql");
+        }
+        tx.sql.run(drizzleSql.raw("SAVEPOINT before_noop_clear"));
+        await tx.clear();
+        tx.sql.run(drizzleSql.raw("ROLLBACK TO SAVEPOINT before_noop_clear"));
+        tx.sql.run(drizzleSql.raw("RELEASE SAVEPOINT before_noop_clear"));
+      });
+      expect(store.introspect().schemaVersion).toBe(schemaVersionBefore);
+      expect(await backend.getActiveSchema(graph.id)).toMatchObject({
+        version: schemaVersionBefore,
+      });
+
+      // Case 3: Prove the schema fence ACTUALLY runs on subsequent writes after
+      // a native savepoint rollback — if activeClearState.cleared stayed true,
+      // the write would bypass the fence and succeed against a bumped version.
+      const schema = createSqlSchema(requireDefined(backend.tableNames));
+      const staleWriteError = await store
+        .transaction(async (tx) => {
+          if (tx.sqlAvailability !== "available") {
+            throw new Error(
+              "expected SQLite adapter transaction to expose sql",
+            );
+          }
+          tx.sql.run(drizzleSql.raw("SAVEPOINT before_stale_clear"));
+          await tx.clear();
+          tx.sql.run(
+            drizzleSql.raw("ROLLBACK TO SAVEPOINT before_stale_clear"),
+          );
+          tx.sql.run(drizzleSql.raw("RELEASE SAVEPOINT before_stale_clear"));
+          // Simulate a higher active schema version now visible on the session.
+          tx.sql.run(
+            drizzleSql.raw(
+              `UPDATE "${schema.tables.schemaVersions}" SET version = ${schemaVersionBefore + 1} WHERE graph_id = '${graph.id}' AND is_active = 1`,
+            ),
+          );
+          await tx.nodes.Person.create({
+            email: "stale@example.com",
+            name: "Stale",
+          });
+        })
+        .catch((error: unknown) => error);
+
+      expect(staleWriteError).toBeInstanceOf(StaleVersionError);
+      expect(store.introspect().schemaVersion).toBe(schemaVersionBefore);
+      expect(await store.nodes.Person.count()).toBe(2);
+    } finally {
+      await backend.close();
+      sqlite.close();
+    }
+  });
+
+  it("refuses caught tx.clear() without deleting rows when revision_origins is missing on a catalog-less custom SQLite history backend", async () => {
+    const baseBackend = createTestBackend();
+    const tableNames = requireDefined(baseBackend.tableNames);
+    const executeDdl = requireDefined(baseBackend.executeDdl);
+    const schema = createSqlSchema(tableNames);
+
+    const seedStore = createStore(graph, baseBackend);
+    const alice = await seedStore.nodes.Person.create({
+      email: "alice@example.com",
+      name: "Alice",
+    });
+    const bob = await seedStore.nodes.Person.create({
+      email: "bob@example.com",
+      name: "Bob",
+    });
+    const edge = await seedStore.edges.knows.create(alice, bob, {
+      since: "2024",
+    });
+
+    await executeDdl(dropTableSql(schema.tables.revisionOrigins));
+
+    const cataloglessBackend = deriveBackend(
+      projectBackendWithout(baseBackend, ["catalog"]),
+      {
+        transaction: (fn, options) =>
+          baseBackend.transaction(
+            (tx) => fn(projectBackendWithout(tx, ["catalog"])),
+            options,
+          ),
+      },
+    );
+
+    const historyStore = createStore(graph, cataloglessBackend, {
+      history: true,
+    });
+    let caught: unknown;
+    // Deliberately catch tx.clear() so the outer SQLite transaction commits.
+    await historyStore.transaction(async (tx) => {
+      try {
+        await tx.clear();
+      } catch (error) {
+        caught = error;
+      }
+    });
+
+    expect(caught).toBeInstanceOf(ConfigurationError);
+    expect((caught as ConfigurationError).details).toMatchObject({
+      code: "RECORDED_RELATIONS_MISSING",
+      surface: "tx.clear",
+    });
+    await expect(
+      seedStore.nodes.Person.getById(alice.id),
+    ).resolves.toMatchObject({ id: alice.id, name: "Alice" });
+    await expect(seedStore.nodes.Person.getById(bob.id)).resolves.toMatchObject(
+      { id: bob.id, name: "Bob" },
+    );
+    await expect(seedStore.edges.knows.getById(edge.id)).resolves.toMatchObject(
+      { id: edge.id, since: "2024" },
+    );
+  });
+
+  it("refuses caught tx.clear() on a vector graph without deleting rows when the transaction handle lacks executeStatement", async () => {
+    const vectorDocument = defineNode("VectorDoc", {
+      schema: z.object({
+        title: z.string(),
+        embedding: embedding(3),
+      }),
+    });
+    const vectorGraph = defineGraph({
+      id: "tx_clear_vector_tx_missing_exec_stmt",
+      nodes: { VectorDoc: { type: vectorDocument } },
+      edges: {},
+    });
+
+    const baseBackend = createTestBackend();
+    const [seedStore] = await createStoreWithSchema(vectorGraph, baseBackend);
+    const seeded = await seedStore.nodes.VectorDoc.create({
+      title: "Keep Vector",
+      embedding: [1, 0, 0],
+    });
+
+    // Root backend retains executeStatement + catalog, while the transaction
+    // handle omits executeStatement.
+    const txWithoutExecuteStatement = deriveBackend(baseBackend, {
+      transaction: (fn, options) =>
+        baseBackend.transaction(
+          (tx) => fn(projectBackendWithout(tx, ["executeStatement"])),
+          options,
+        ),
+    });
+    const limitedStore = createStore(vectorGraph, txWithoutExecuteStatement);
+
+    let caught: unknown;
+    await limitedStore.transaction(async (tx) => {
+      try {
+        await tx.clear();
+      } catch (error) {
+        caught = error;
+      }
+    });
+
+    expect(caught).toBeInstanceOf(UnsupportedBackendCapabilityError);
+    expect((caught as UnsupportedBackendCapabilityError).details).toMatchObject(
+      { capability: "executeStatement" },
+    );
+    await expect(
+      seedStore.nodes.VectorDoc.getById(seeded.id),
+    ).resolves.toMatchObject({ id: seeded.id, title: "Keep Vector" });
+  });
+
+  it("rolls back clearGraph via savepoint when a later step in tx.clear() fails and the callback catches it", async () => {
+    const baseBackend = createTestBackend();
+    const [seedStore] = await createStoreWithSchema(graph, baseBackend);
+    const alice = await seedStore.nodes.Person.create({
+      email: "alice@example.com",
+      name: "Alice",
+    });
+    const bob = await seedStore.nodes.Person.create({
+      email: "bob@example.com",
+      name: "Bob",
+    });
+    const edge = await seedStore.edges.knows.create(alice, bob, {
+      since: "2024",
+    });
+    const schema = createSqlSchema(requireDefined(baseBackend.tableNames));
+
+    const failingAfterClearBackend = deriveBackend(baseBackend, {
+      transaction: (fn, options) =>
+        baseBackend.transaction((tx) => {
+          const baseExecuteStatement = requireDefined(tx.executeStatement);
+          return fn(
+            deriveBackend(tx, {
+              executeStatement(query: CompiledStatementSql): Promise<void> {
+                const sqlText = renderSql(query, "sqlite").sql;
+                if (sqlText.includes(schema.tables.revisionOrigins)) {
+                  return Promise.reject(
+                    new Error("injected failure after clearGraphData"),
+                  );
+                }
+                return baseExecuteStatement(query);
+              },
+            }),
+          );
+        }, options),
+    });
+
+    const [historyStore] = await createStoreWithSchema(
+      graph,
+      failingAfterClearBackend,
+      { history: true },
+    );
+    const versionBefore = requireDefined(
+      historyStore.introspect().schemaVersion,
+    );
+
+    let caught: unknown;
+    // Catch the failure inside the transaction and allow the outer tx to commit.
+    await historyStore.transaction(async (tx) => {
+      try {
+        await tx.clear();
+      } catch (error) {
+        caught = error;
+      }
+    });
+
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toBe(
+      "injected failure after clearGraphData",
+    );
+    // Savepoint rolled back clearGraphData cleanly: rows and schema survive.
+    expect(historyStore.introspect().schemaVersion).toBe(versionBefore);
+    expect(await baseBackend.getActiveSchema(graph.id)).toMatchObject({
+      version: versionBefore,
+    });
+    await expect(
+      seedStore.nodes.Person.getById(alice.id),
+    ).resolves.toMatchObject({ id: alice.id, name: "Alice" });
+    await expect(seedStore.nodes.Person.getById(bob.id)).resolves.toMatchObject(
+      { id: bob.id, name: "Bob" },
+    );
+    await expect(seedStore.edges.knows.getById(edge.id)).resolves.toMatchObject(
+      { id: edge.id, since: "2024" },
+    );
+  });
+
+  it("refuses tx.clear() inside withEvolvedTransaction() on both migrating and no-op evolution paths", async () => {
+    const sqlite = new Database(":memory:");
+    for (const statement of generateSqliteDDL()) sqlite.exec(statement);
+    const db = drizzle(sqlite);
+    const backend = createSqliteBackend(db);
+    try {
+      const [store] = await createAdapterStoreWithSchema(graph, backend);
+      const alice = await store.nodes.Person.create({
+        email: "alice@example.com",
+        name: "Alice",
+      });
+
+      // Migrating evolution path (v1 -> v2).
+      const petExtension = defineGraphExtension({
+        nodes: { Pet: { properties: { name: { type: "string" } } } },
+      });
+      const migratingPlan = await store.planEvolution(petExtension);
+      expect(migratingPlan.status).toBe("change");
+
+      let caughtMigratingDirect: unknown;
+      let caughtMigratingScoped: unknown;
+      sqlite.exec("BEGIN IMMEDIATE");
+      let migratingOutcome;
+      try {
+        migratingOutcome = await store.withEvolvedTransaction(
+          db,
+          migratingPlan,
+          async (tx) => {
+            try {
+              await tx.clear();
+            } catch (error) {
+              caughtMigratingDirect = error;
+            }
+            await tx.measure(async (scoped) => {
+              try {
+                await scoped.clear();
+              } catch (error) {
+                caughtMigratingScoped = error;
+              }
+            });
+          },
+        );
+        sqlite.exec("COMMIT");
+      } catch (error) {
+        sqlite.exec("ROLLBACK");
+        throw error;
+      }
+
+      expect(caughtMigratingDirect).toBeInstanceOf(ConfigurationError);
+      expect(
+        (caughtMigratingDirect as ConfigurationError).details,
+      ).toMatchObject({
+        code: "EVOLVED_TRANSACTION_CLEAR_UNSUPPORTED",
+        graphId: graph.id,
+      });
+      expect(caughtMigratingScoped).toBeInstanceOf(ConfigurationError);
+      expect(
+        (caughtMigratingScoped as ConfigurationError).details,
+      ).toMatchObject({
+        code: "EVOLVED_TRANSACTION_CLEAR_UNSUPPORTED",
+        graphId: graph.id,
+      });
+      // Evolved schema version and pre-existing rows both survive and agree
+      // with the receipt.
+      expect(await backend.getActiveSchema(graph.id)).toMatchObject({
+        version: migratingOutcome.receipt.schema.version,
+      });
+      await expect(store.nodes.Person.getById(alice.id)).resolves.toMatchObject(
+        { id: alice.id, name: "Alice" },
+      );
+
+      // No-op evolution path (v2 -> v2).
+      const evolvedStore = await store.refreshSchema({
+        minVersion: migratingOutcome.receipt.schema.version,
+      });
+      const noopPlan = await evolvedStore.planEvolution(petExtension);
+      expect(noopPlan.status).toBe("noop");
+
+      let caughtNoop: unknown;
+      sqlite.exec("BEGIN IMMEDIATE");
+      let noopOutcome;
+      try {
+        noopOutcome = await evolvedStore.withEvolvedTransaction(
+          db,
+          noopPlan,
+          async (tx) => {
+            try {
+              await tx.clear();
+            } catch (error) {
+              caughtNoop = error;
+            }
+          },
+        );
+        sqlite.exec("COMMIT");
+      } catch (error) {
+        sqlite.exec("ROLLBACK");
+        throw error;
+      }
+
+      expect(caughtNoop).toBeInstanceOf(ConfigurationError);
+      expect((caughtNoop as ConfigurationError).details).toMatchObject({
+        code: "EVOLVED_TRANSACTION_CLEAR_UNSUPPORTED",
+        graphId: graph.id,
+      });
+      expect(await backend.getActiveSchema(graph.id)).toMatchObject({
+        version: noopOutcome.receipt.schema.version,
+      });
+      await expect(
+        evolvedStore.nodes.Person.getById(alice.id),
+      ).resolves.toMatchObject({ id: alice.id, name: "Alice" });
+    } finally {
+      await backend.close();
+      sqlite.close();
+    }
   });
 });

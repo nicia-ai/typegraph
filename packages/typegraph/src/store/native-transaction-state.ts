@@ -35,7 +35,7 @@ const NATIVE_TRANSACTION_STATE: unique symbol = Symbol(
   "typegraph.nativeTransactionState",
 );
 
-/** State every session of one native transaction shares. Empty so far. */
+/** State every session of one native transaction shares. */
 export type NativeTransactionState = Readonly<{
   [NATIVE_TRANSACTION_STATE]: true;
 }>;
@@ -46,6 +46,42 @@ function createNativeTransactionState(): NativeTransactionState {
 
 /** The engine's identity of a native transaction → its sessions' state. */
 const nativeTransactionStates = new WeakMap<object, NativeTransactionState>();
+
+/**
+ * Graphs for which one native transaction has already acquired a shared schema
+ * fence (`FOR SHARE`), fused schema-fenced write, graph-write lock, or
+ * identity lock. Stored in a module-private WeakMap so `NativeTransactionState`
+ * remains opaque in generated declaration files.
+ */
+const lowerOrderLockGraphsByState = new WeakMap<
+  NativeTransactionState,
+  Set<string>
+>();
+
+/** Records that this native transaction may hold a shared or lower-order lock for `graphId`. */
+export function markNativeTransactionLowerOrderLock(
+  state: NativeTransactionState | undefined,
+  graphId: string,
+): void {
+  if (state === undefined) return;
+  let graphs = lowerOrderLockGraphsByState.get(state);
+  if (graphs === undefined) {
+    graphs = new Set();
+    lowerOrderLockGraphsByState.set(state, graphs);
+  }
+  graphs.add(graphId);
+}
+
+/** Whether this native transaction has already taken a shared or lower-order lock for `graphId`. */
+export function hasNativeTransactionLowerOrderLock(
+  state: NativeTransactionState | undefined,
+  graphId: string,
+): boolean {
+  return (
+    state !== undefined &&
+    lowerOrderLockGraphsByState.get(state)?.has(graphId) === true
+  );
+}
 
 /**
  * The state of the native transaction `transaction` runs on, created by the

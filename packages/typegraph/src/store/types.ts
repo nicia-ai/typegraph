@@ -3374,8 +3374,13 @@ export type TransactionContext<G extends GraphDef> = TransactionCollections<G> &
      *   transactional vector row cleanup requires capabilities the backend
      *   does not expose.
      * @throws ConfigurationError when the transaction context has already been
-     *   sealed, or when revision-origin rotation is required and the
-     *   revision-origins relation is missing.
+     *   sealed, when called inside `withEvolvedTransaction()`
+     *   (`EVOLVED_TRANSACTION_CLEAR_UNSUPPORTED`), or when revision-origin
+     *   rotation is required and the revision-origins relation is missing.
+     * @throws TransactionConflictError when called on PostgreSQL after an
+     *   earlier write in the same transaction already took a shared schema
+     *   fence or lower-order lock and a concurrent clear, schema commit, or
+     *   writer contends for the exclusive schema-deletion lock.
      */
     clear: (
       options?: Readonly<{ preserveContributionMaterializations?: boolean }>,

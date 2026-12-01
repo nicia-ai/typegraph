@@ -809,6 +809,12 @@ export type IdentityFacadeSource<G extends GraphDef> = Readonly<{
   scope: EntryScope;
   /** The context of one call whose statements go through `backend`. */
   callContext: (backend: StatementBackend) => IdentityCallContext<G>;
+  /**
+   * Optional pre-mutation hook run on the entered operation's backend before
+   * reading schema fence metadata or acquiring locks (used by transaction
+   * contexts to reconcile clear state after native savepoint rollbacks).
+   */
+  beforeMutation?: (target: StatementBackend) => Promise<void>;
 }>;
 
 /** One facade call, entered: where it enters, and the context it runs under. */
@@ -1377,8 +1383,9 @@ export function createIdentityFacade<G extends GraphDef>(
 ): IdentityFacade<G> {
   const ctx = source.context;
   /** One mutation call: its operation, entered, runs `fn` in the write executor. */
-  function mutate<T>(fn: IdentityMutationBody<T>): Promise<T> {
+  async function mutate<T>(fn: IdentityMutationBody<T>): Promise<T> {
     const call = enterIdentityCall(source);
+    await source.beforeMutation?.(operationEntryBackend(call.entry));
     return runIdentityMutation(call.ctx, fn, call.entry);
   }
   return {

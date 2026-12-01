@@ -80,6 +80,7 @@ import {
   POSTGRES_ROW_MAPPER_CONFIG,
   SQLITE_ROW_MAPPER_CONFIG,
 } from "../backend/row-mappers";
+import { resolveSchemaClearFence } from "../backend/schema-clear-fence";
 import { schemaKindHasRows } from "../backend/schema-kind-emptiness";
 import {
   type AdapterBackend,
@@ -263,6 +264,7 @@ import type { SqlDialect } from "../query/dialect/types";
 import { type VectorSlot } from "../query/dialect/vector-strategy";
 import { renderSql, sql } from "../query/sql-fragment";
 import {
+  asCompiledRowsSql,
   asCompiledStatementSql,
   type CompiledRowsSql,
 } from "../query/sql-intent";
@@ -368,6 +370,10 @@ import {
 } from "./materialize-removals";
 import { ensureFocusedStatusTable } from "./materialize-shared";
 import {
+  hasNativeTransactionLowerOrderLock,
+  markNativeTransactionLowerOrderLock,
+} from "./native-transaction-state";
+import {
   countNeighbors as countNeighborsImpl,
   createNeighborCountRead,
   createNeighborRead,
@@ -387,6 +393,7 @@ import {
   type OperationBackend,
   type OperationEntry,
   operationEntryBackend,
+  operationEntrySession,
   type OperationScoped,
   portOperationEntry,
   type StatementBackend,
@@ -491,6 +498,7 @@ import {
   registerRecordedIdentityMutationWitness,
   resetRevisionOrigin,
   resolveLineage,
+  runRecordedTransactionSavepoint,
   settleTransactionPreCommitHook,
   throwHistoryUnsafeSqlAccess,
   throwRevisionTrackingUnsafeSqlAccess,
@@ -500,6 +508,7 @@ import {
   withRecordedRelationsPrecondition,
 } from "./recorded-capture";
 import { type GraphWriteLock } from "./recorded-capture/clock";
+import { requireCaptureStatements } from "./recorded-capture/guards";
 import { assertNoRecordedCoordinate } from "./recorded-coordinate-guard";
 import {
   createRecordedReadService,
@@ -1466,6 +1475,57 @@ async function assertEvolvedSchemaRequiredKindsEmpty(
 }
 
 const IDENTITY_FACADES = new WeakMap<object, unknown>();
+
+const CLEAR_GRAPH_SAVEPOINT = "typegraph_clear_graph";
+const CLEAR_PREFLIGHT_SAVEPOINT = "typegraph_clear_preflight";
+
+interface TransactionClearState {
+  cleared: boolean;
+  /**
+   * True once raw SQL outside TypeGraph's savepoint tracker may run on this
+   * transaction (either because `tx.sql` was read or because the caller owns
+   * the adopted transaction). While false, only TypeGraph-owned savepoints can
+   * roll back `tx.clear()`, and `registerSavepointState` already restores
+   * `cleared` for those.
+   */
+  externalSqlExposed: boolean;
+}
+
+/**
+ * Reconciles `clearState.cleared` against the pinned transaction session when
+ * raw SQL outside TypeGraph could have rolled back a native savepoint
+ * containing `tx.clear()`.
+ *
+ * Single owner shared by pre-write schema-fence resolution and pre-commit
+ * Store metadata reset so neither path can bypass fencing or reset schema
+ * metadata after an undone clear.
+ */
+async function reconcileTransactionClearState(
+  clearState: TransactionClearState,
+  target: Pick<StatementBackend, "getActiveSchema">,
+  graphId: string,
+  schemaVersion: number | undefined,
+): Promise<boolean> {
+  if (!clearState.cleared) return false;
+  if (!clearState.externalSqlExposed || schemaVersion === undefined) {
+    return true;
+  }
+  const active = await target.getActiveSchema(graphId);
+  if (active !== undefined) {
+    clearState.cleared = false;
+    return false;
+  }
+  return true;
+}
+
+function runBeforeWrite<T>(
+  beforeWrite: ((entry: OperationEntry) => Promise<void>) | undefined,
+  entry: OperationEntry,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (beforeWrite === undefined) return run();
+  return beforeWrite(entry).then(() => run());
+}
 
 /**
  * Keeps a live upsert patch to exactly the keys the caller supplied, while
@@ -3121,19 +3181,31 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     }
   }
 
-  #buildNodeOperations(ctx: NodeOperationContext<G>): NodeOperations {
+  #buildNodeOperations(
+    ctx: NodeOperationContext<G>,
+    beforeWrite?: (entry: OperationEntry) => Promise<void>,
+  ): NodeOperations {
     return {
       defaultTemporalMode: this.#graph.defaults.temporalMode,
       rowToNode: (row) => rowToNode(row),
       maybeRefreshStatisticsAfterBulk: (rowCount) =>
         this.#maybeRefreshStatisticsAfterBulk(rowCount),
-      executeCreate: (input, entry) => executeNodeCreate(ctx, input, entry),
+      executeCreate: (input, entry) =>
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeNodeCreate(ctx, input, entry),
+        ),
       executeCreateBatch: (inputs, entry, options) =>
-        executeNodeCreateBatch(ctx, inputs, entry, options),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeNodeCreateBatch(ctx, inputs, entry, options),
+        ),
       executeCreateNoReturnBatch: (inputs, entry) =>
-        executeNodeCreateNoReturnBatch(ctx, inputs, entry),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeNodeCreateNoReturnBatch(ctx, inputs, entry),
+        ),
       executeUpdate: (input, entry, options) =>
-        executeNodeUpdate(ctx, { ...input, id: input.id }, entry, options),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeNodeUpdate(ctx, { ...input, id: input.id }, entry, options),
+        ),
       executeNodeSetUpdate: (
         kind,
         patch,
@@ -3142,23 +3214,31 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         entry,
         options,
       ) =>
-        executeNodeSetUpdate(
-          ctx,
-          kind,
-          patch,
-          candidateIds,
-          candidateIdColumn,
-          entry,
-          options,
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeNodeSetUpdate(
+            ctx,
+            kind,
+            patch,
+            candidateIds,
+            candidateIdColumn,
+            entry,
+            options,
+          ),
         ),
       executeUpsertUpdateBatch: (entries, entry) =>
-        executeNodeUpsertUpdateBatch(ctx, entries, entry),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeNodeUpsertUpdateBatch(ctx, entries, entry),
+        ),
       executeResolvedMutationSet: (creates, updates, entry) =>
-        executeNodeResolvedMutationSet(ctx, creates, updates, entry),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeNodeResolvedMutationSet(ctx, creates, updates, entry),
+        ),
       prepareReplacement: (kind, props) =>
         prepareNodeReplacement(ctx, kind, props),
       executeReplacementBatch: (kind, items, entry) =>
-        executeNodeReplacementBatch(ctx, kind, items, entry),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeNodeReplacementBatch(ctx, kind, items, entry),
+        ),
       // Present only when opted in; its absence is the coalesce off switch.
       ...(ctx.coalesceUnchangedUpsertsEnabled && {
         upsertDirtyCheck: (kind, id, existingProps, inputProps) =>
@@ -3168,21 +3248,33 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // is the one that states `onIncumbent: "replace"`; every get-or-create
       // path reaches the same write plan with `"refuse"`.
       executeReparent: (kind, id, options, entry) =>
-        executeNodeReparent(ctx, kind, id, options, entry, {
-          onIncumbent: "replace",
-        }),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeNodeReparent(ctx, kind, id, options, entry, {
+            onIncumbent: "replace",
+          }),
+        ),
       executeReparentBatch: (kind, items, entry) =>
-        executeNodeReparentBatch(ctx, kind, items, entry, {
-          onIncumbent: "replace",
-        }),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeNodeReparentBatch(ctx, kind, items, entry, {
+            onIncumbent: "replace",
+          }),
+        ),
       executeDelete: (kind, id, entry, expect) =>
-        executeNodeDelete(ctx, kind, id, entry, { expect }),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeNodeDelete(ctx, kind, id, entry, { expect }),
+        ),
       executeDeleteBatch: (kind, ids, entry) =>
-        executeNodeDeleteBatch(ctx, kind, ids, entry),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeNodeDeleteBatch(ctx, kind, ids, entry),
+        ),
       executeHardDelete: (kind, id, entry) =>
-        executeNodeHardDelete(ctx, kind, id, entry),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeNodeHardDelete(ctx, kind, id, entry),
+        ),
       executeHardDeleteBatch: (kind, ids, entry) =>
-        executeNodeHardDeleteBatch(ctx, kind, ids, entry),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeNodeHardDeleteBatch(ctx, kind, ids, entry),
+        ),
       executeDeletePlan: (kind, id, entry) =>
         executeNodeDeletePlan(ctx, kind, id, entry),
       temporalRowMatcher: (options) => this.#temporalRowMatcher(options),
@@ -3194,13 +3286,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         entry,
         options,
       ) =>
-        executeNodeGetOrCreateByConstraint(
-          ctx,
-          kind,
-          constraintName,
-          props,
-          entry,
-          options,
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeNodeGetOrCreateByConstraint(
+            ctx,
+            kind,
+            constraintName,
+            props,
+            entry,
+            options,
+          ),
         ),
       executeBulkGetOrCreateByConstraint: (
         kind,
@@ -3209,13 +3303,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         entry,
         options,
       ) =>
-        executeNodeBulkGetOrCreateByConstraint(
-          ctx,
-          kind,
-          constraintName,
-          items,
-          entry,
-          options,
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeNodeBulkGetOrCreateByConstraint(
+            ctx,
+            kind,
+            constraintName,
+            items,
+            entry,
+            options,
+          ),
         ),
       executeFindByConstraint: (kind, constraintName, props, backend) =>
         executeNodeFindByConstraint(ctx, kind, constraintName, props, backend),
@@ -3246,35 +3342,60 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return this.#buildEdgeOperations(this.#createEdgeOperationContext());
   }
 
-  #buildEdgeOperations(ctx: EdgeOperationContext<G>): EdgeOperations {
+  #buildEdgeOperations(
+    ctx: EdgeOperationContext<G>,
+    beforeWrite?: (entry: OperationEntry) => Promise<void>,
+  ): EdgeOperations {
     return {
       defaultTemporalMode: this.#graph.defaults.temporalMode,
       rowToEdge: (row) => rowToEdge(row),
       maybeRefreshStatisticsAfterBulk: (rowCount) =>
         this.#maybeRefreshStatisticsAfterBulk(rowCount),
-      executeCreate: (input, entry) => executeEdgeCreate(ctx, input, entry),
+      executeCreate: (input, entry) =>
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeEdgeCreate(ctx, input, entry),
+        ),
       executeCreateBatch: (inputs, entry, options) =>
-        executeEdgeCreateBatch(ctx, inputs, entry, options),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeEdgeCreateBatch(ctx, inputs, entry, options),
+        ),
       executeCreateNoReturnBatch: (inputs, entry) =>
-        executeEdgeCreateNoReturnBatch(ctx, inputs, entry),
-      executeUpdate: (input, entry) => executeEdgeUpdate(ctx, input, entry),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeEdgeCreateNoReturnBatch(ctx, inputs, entry),
+        ),
+      executeUpdate: (input, entry) =>
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeEdgeUpdate(ctx, input, entry),
+        ),
       executeUpsertUpdateBatch: (entries, entry) =>
-        executeEdgeUpsertUpdateBatch(ctx, entries, entry),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeEdgeUpsertUpdateBatch(ctx, entries, entry),
+        ),
       executeResolvedMutationSet: (creates, updates, entry) =>
-        executeEdgeResolvedMutationSet(ctx, creates, updates, entry),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeEdgeResolvedMutationSet(ctx, creates, updates, entry),
+        ),
       // Present only when opted in; its absence is the coalesce off switch.
       ...(ctx.coalesceUnchangedUpsertsEnabled && {
         upsertDirtyCheck: (kind, id, existingProps, inputProps) =>
           edgeUpsertDirtyCheck(ctx, kind, id, existingProps, inputProps),
       }),
       executeDelete: (kind, id, entry) =>
-        executeEdgeDelete(ctx, kind, id, entry),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeEdgeDelete(ctx, kind, id, entry),
+        ),
       executeDeleteBatch: (kind, ids, entry) =>
-        executeEdgeDeleteBatch(ctx, kind, ids, entry),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeEdgeDeleteBatch(ctx, kind, ids, entry),
+        ),
       executeHardDelete: (kind, id, entry) =>
-        executeEdgeHardDelete(ctx, kind, id, entry),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeEdgeHardDelete(ctx, kind, id, entry),
+        ),
       executeHardDeleteBatch: (kind, ids, entry) =>
-        executeEdgeHardDeleteBatch(ctx, kind, ids, entry),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeEdgeHardDeleteBatch(ctx, kind, ids, entry),
+        ),
       temporalRowMatcher: (options) => this.#temporalRowMatcher(options),
       createQuery: () => this.query(),
       executeGetOrCreateByEndpoints: (
@@ -3287,19 +3408,29 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         entry,
         options,
       ) =>
-        executeEdgeGetOrCreateByEndpoints(
-          ctx,
-          kind,
-          fromKind,
-          fromId,
-          toKind,
-          toId,
-          props,
-          entry,
-          options,
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeEdgeGetOrCreateByEndpoints(
+            ctx,
+            kind,
+            fromKind,
+            fromId,
+            toKind,
+            toId,
+            props,
+            entry,
+            options,
+          ),
         ),
       executeBulkGetOrCreateByEndpoints: (kind, items, entry, options) =>
-        executeEdgeBulkGetOrCreateByEndpoints(ctx, kind, items, entry, options),
+        runBeforeWrite(beforeWrite, entry, () =>
+          executeEdgeBulkGetOrCreateByEndpoints(
+            ctx,
+            kind,
+            items,
+            entry,
+            options,
+          ),
+        ),
       executeFindByEndpoints: (
         kind,
         fromKind,
@@ -4740,7 +4871,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       frame,
     ) => {
       const pending: PendingOperationOutcome[] = [];
-      const clearState = { cleared: false };
+      const clearState: TransactionClearState = {
+        cleared: false,
+        externalSqlExposed: false,
+      };
       // Every attempt owns a recorder so the handle's write lifetime ends
       // when the callback settles, receipt requested or not; only a requested
       // receipt is reported, counted by the mutation witness, and measurable.
@@ -4875,6 +5009,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               txOperation.backend,
             );
           }
+          // Reconcile on the pinned session before COMMIT: if a native
+          // savepoint on `tx.sql` rolled back `tx.clear()`, the committed
+          // schema row survived and Store schema metadata must not be reset.
+          await reconcileTransactionClearState(
+            clearState,
+            txOperation.backend,
+            this.graphId,
+            this.#schemaMetadata.schemaVersion,
+          );
           return output;
         };
         const result =
@@ -5044,6 +5187,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return this.#buildTransactionContext(
       openTransactionSession(adopt(externalTx)),
       externalTx,
+      undefined,
+      undefined,
+      undefined,
+      1,
+      false,
+      false,
+      { cleared: false, externalSqlExposed: true },
+      false,
+      false,
     );
   }
 
@@ -5203,6 +5355,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       if (this.#captureEnabled) {
         // Through this operation, into the capture surface's own lock memo,
         // so the surface's writes find the graph lock already held.
+        markNativeTransactionLowerOrderLock(opened.native, this.graphId);
         await lockRecordedGraphWrite(
           txBackend,
           this.graphId,
@@ -5249,6 +5402,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       externalTx,
       undefined,
       receiptRecorder,
+      undefined,
+      1,
+      false,
+      true,
+      { cleared: false, externalSqlExposed: true },
+      false,
+      originalStore !== undefined,
     );
     if (originalStore !== undefined) {
       bindEvolvedTransactionStore(context, originalStore, this);
@@ -5685,10 +5845,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // The transaction was opened with `accessMode: "read_only"`.
     readOnly = false,
     measurable = receiptRecorder !== undefined,
-    clearState?: { cleared: boolean },
+    clearState?: TransactionClearState,
     ownsWriteLock = false,
+    evolvedTransaction = false,
   ): AdapterTransactionContext<G, TNativeTransaction> {
-    const activeClearState = clearState ?? { cleared: false };
+    const activeClearState: TransactionClearState = clearState ?? {
+      cleared: false,
+      externalSqlExposed: false,
+    };
     // The context's own operation of the session: what the parts of this
     // context that do not yet enter an operation per call (the transaction
     // runtime port, the identity facade's context, the read-set fence, the
@@ -5714,6 +5878,26 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // while a rollback leaves `this.#schemaMetadata` untouched.
     const currentSchemaVersion = (): number | undefined =>
       activeClearState.cleared ? undefined : this.#schemaMetadata.schemaVersion;
+    const reconcileSchemaVersion = async (
+      target: Pick<StatementBackend, "getActiveSchema">,
+    ): Promise<number | undefined> => {
+      const cleared = await reconcileTransactionClearState(
+        activeClearState,
+        target,
+        this.graphId,
+        this.#schemaMetadata.schemaVersion,
+      );
+      return cleared ? undefined : this.#schemaMetadata.schemaVersion;
+    };
+    const beforeTransactionWrite = async (
+      entry: OperationEntry,
+    ): Promise<void> => {
+      await reconcileSchemaVersion(operationEntryBackend(entry));
+      markNativeTransactionLowerOrderLock(
+        operationEntrySession(entry)?.native,
+        this.graphId,
+      );
+    };
     // No statistics auto-refresh inside a caller-provided transaction:
     // ANALYZE from another connection cannot see the uncommitted rows,
     // so it would only reset the counter without fixing the estimates.
@@ -5736,7 +5920,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         currentSchemaVersion,
       );
       const nodeOperations: NodeOperations = {
-        ...this.#buildNodeOperations(nodeOperationContext),
+        ...this.#buildNodeOperations(
+          nodeOperationContext,
+          beforeTransactionWrite,
+        ),
         createQuery: () =>
           this.#createQueryForBackend(
             txBackend,
@@ -5754,6 +5941,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             attempt,
             currentSchemaVersion,
           ),
+          beforeTransactionWrite,
         ),
         createQuery: () =>
           this.#createQueryForBackend(
@@ -5772,21 +5960,27 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         runtime: {
           ...transactionRuntimeSession(session),
           backend: txBackend,
-          deleteNodeWithPolicy: (work, policy) =>
-            executeNodeDelete(
+          deleteNodeWithPolicy: async (work, policy) => {
+            const operation = enterOperation(session);
+            await beforeTransactionWrite(operation);
+            return executeNodeDelete(
               nodeOperationContext,
               work.kind,
               work.id,
-              enterOperation(session),
+              operation,
               { policy },
-            ),
-          reviveNode: (work) =>
-            executeNodeRevive(
+            );
+          },
+          reviveNode: async (work) => {
+            const operation = enterOperation(session);
+            await beforeTransactionWrite(operation);
+            return executeNodeRevive(
               nodeOperationContext,
               work.kind,
               work.id,
-              enterOperation(session),
-            ),
+              operation,
+            );
+          },
           acquireWriteFences: async (refusal) => {
             if (readOnly) {
               refuseReadOnlyTransactionWrite(
@@ -5795,20 +5989,19 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 refusal.suggestion,
               );
             }
-            await acquireManagedWriteFences(
-              nodeOperationContext,
-              enterOperation(session),
-            );
+            const operation = enterOperation(session);
+            await beforeTransactionWrite(operation);
+            await acquireManagedWriteFences(nodeOperationContext, operation);
           },
           acquireReadFences: async () => {
             if (readOnly) {
+              markNativeTransactionLowerOrderLock(session.native, this.graphId);
               await lockRecordedGraphWrite(txBackend, this.graphId);
               return;
             }
-            await acquireManagedWriteFences(
-              nodeOperationContext,
-              enterOperation(session),
-            );
+            const operation = enterOperation(session);
+            await beforeTransactionWrite(operation);
+            await acquireManagedWriteFences(nodeOperationContext, operation);
           },
           assertWritable: (operation) => {
             for (const recorder of receiptRecorders) {
@@ -5844,6 +6037,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 txBackend,
                 undefined,
                 currentSchemaVersion,
+                async (target) => {
+                  await reconcileSchemaVersion(target);
+                  markNativeTransactionLowerOrderLock(
+                    session.native,
+                    this.graphId,
+                  );
+                },
               ),
             ),
           }),
@@ -5867,42 +6067,65 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const base = {
       nodes,
       edges,
-      writeNodeUpsertBatch: <
+      writeNodeUpsertBatch: async <
         const Entries extends readonly HeterogeneousNodeUpsertInput<G>[],
       >(
         entries: Entries,
-      ) =>
-        this.#writeNodeUpsertBatch(
-          enterOperation(session),
+      ) => {
+        const operation = enterOperation(session);
+        const schemaVersion = await reconcileSchemaVersion(operation.backend);
+        markNativeTransactionLowerOrderLock(session.native, this.graphId);
+        return this.#writeNodeUpsertBatch(
+          operation,
           entries,
           receiptRecorder,
-          currentSchemaVersion(),
-        ),
+          schemaVersion,
+        );
+      },
       ...this.#createTransactionReadSurface(txBackend, session, attempt),
-      assertUnchangedSince: (
+      assertUnchangedSince: async (
         anchor: EngineRevision,
         scopes: readonly ReadSetScope<G>[],
-      ) =>
-        assertReadSetUnchangedSince(
-          this.#readSetFenceContext(readOnly, currentSchemaVersion()),
+      ) => {
+        const schemaVersion = await reconcileSchemaVersion(
+          contextOperation.backend,
+        );
+        markNativeTransactionLowerOrderLock(session.native, this.graphId);
+        return assertReadSetUnchangedSince(
+          this.#readSetFenceContext(readOnly, schemaVersion),
           contextOperation,
           anchor,
           scopes,
-        ),
+        );
+      },
       clear: async (
         options: Readonly<{
           preserveContributionMaterializations?: boolean;
         }> = {},
       ): Promise<void> => {
         receiptRecorder?.assertWritable("tx.clear()");
+        if (evolvedTransaction) {
+          throw new ConfigurationError(
+            "tx.clear() is not allowed inside withEvolvedTransaction() because clearing deletes the schema version that the evolved transaction receipt reports.",
+            {
+              code: "EVOLVED_TRANSACTION_CLEAR_UNSUPPORTED",
+              graphId: this.graphId,
+            },
+            {
+              suggestion:
+                "Run store.clear() or tx.clear() outside withEvolvedTransaction(), then initialize or evolve the schema as needed.",
+            },
+          );
+        }
         const operation = enterOperation(session);
+        const schemaVersion = await reconcileSchemaVersion(operation.backend);
         const { graphLock } = await this.#executeClearGraph(
           operation,
           options,
           {
             mode: "existing",
             ownsWriteLock,
-            schemaVersion: currentSchemaVersion(),
+            schemaVersion,
           },
         );
         clearPendingRecordedGraphWrites(operation.backend, this.graphId);
@@ -5974,6 +6197,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             // opened the transaction is told so before the caller can send
             // anything through it.
             get sql(): TNativeTransaction {
+              activeClearState.externalSqlExposed = true;
               return releaseNativeTransaction(exposedSql);
             },
             sqlAvailability: "available",
@@ -6008,12 +6232,18 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     backend: StatementBackend,
     view?: Readonly<{ schema: SqlSchema; coordinate: ReadCoordinate }>,
     getSchemaVersion?: () => number | undefined,
+    beforeMutation?: (target: StatementBackend) => Promise<void>,
   ): IdentityFacadeSource<G> {
     const contextAt = (target: StatementBackend): IdentityCallContext<G> =>
       view === undefined ?
         this.#identityContext(target, getSchemaVersion)
       : { ...this.#identityContext(target, getSchemaVersion), ...view };
-    return { context: contextAt(backend), scope, callContext: contextAt };
+    return {
+      context: contextAt(backend),
+      scope,
+      callContext: contextAt,
+      ...(beforeMutation === undefined ? {} : { beforeMutation }),
+    };
   }
 
   #identityContext(
@@ -6225,14 +6455,24 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       operationLabel,
     );
 
+    // Resolve statement execution on the ACTUAL transaction target, not only
+    // the root backend: a custom backend may expose executeStatement on the
+    // root while omitting it on its transaction handle.
+    const targetStatementExecution =
+      (
+        this.#statementExecution.supported &&
+        controlTarget.executeStatement !== undefined
+      ) ?
+        this.#statementExecution
+      : undefined;
     const catalog = resolveCatalog(controlTarget);
     const vectorTables = this.#vectorStorageTableNames();
     const canClearVectorsInTransaction =
       vectorTables.length === 0 ||
-      (this.#statementExecution.supported && catalog !== undefined);
+      (targetStatementExecution !== undefined && catalog !== undefined);
     if (execution.mode === "existing" && !canClearVectorsInTransaction) {
       const missingCapability =
-        this.#statementExecution.supported ? "catalog" : "executeStatement";
+        targetStatementExecution === undefined ? "executeStatement" : "catalog";
       throw new UnsupportedBackendCapabilityError(
         "tx.clear()",
         missingCapability,
@@ -6245,41 +6485,100 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       this,
       this.#recordedRevisionOrigins.supported,
     );
-    const schema = this.#sqlSchema();
+    const advancesLiveRevisionClock =
+      this.#revisionTrackingEnabled && !this.#captureEnabled;
     if (
-      mintsAnchorOrigin &&
-      execution.mode === "existing" &&
-      catalog !== undefined
+      (mintsAnchorOrigin || advancesLiveRevisionClock) &&
+      targetStatementExecution === undefined
     ) {
+      requireCaptureStatements(controlTarget);
+    }
+
+    const schema = this.#sqlSchema();
+    if (mintsAnchorOrigin && execution.mode === "existing") {
       // Inside an already-open transaction we cannot emit DDL to lazily
-      // provision `revision_origins`. Verify presence with a read-only
-      // catalog probe before acquiring locks or deleting any rows so a
-      // missing relation refuses cleanly without aborting a PostgreSQL
-      // transaction or leaving a partial clear.
-      const [originTableState] = await catalog.tablesExist([
-        schema.tables.revisionOrigins,
-      ]);
-      if (originTableState?.exists !== true) {
-        throw new ConfigurationError(
-          `tx.clear() requires the revision-origins relation (${schema.tables.revisionOrigins}) to rotate the graph's revision origin, but it does not exist.`,
+      // provision `revision_origins`. Verify presence before acquiring locks
+      // or deleting any rows so a missing relation refuses cleanly without
+      // aborting a PostgreSQL transaction or leaving a partial clear.
+      if (catalog === undefined) {
+        // Custom backends may support revision origins while omitting the
+        // optional catalog. Probe the relation directly on the actual
+        // transaction handle behind a savepoint before deleting anything so a
+        // missing table refuses cleanly and keeps PostgreSQL sessions usable.
+        const probeOriginRelation = async (): Promise<void> => {
+          await controlTarget.execute(
+            asCompiledRowsSql(
+              sql`SELECT 1 FROM ${schema.revisionOriginsTable} WHERE graph_id = ${this.graphId} LIMIT 0`,
+            ),
+          );
+        };
+        await withRecordedRelationsPrecondition(
+          targetStatementExecution === undefined ?
+            probeOriginRelation()
+          : runRecordedTransactionSavepoint(
+              rawTarget,
+              targetStatementExecution,
+              CLEAR_PREFLIGHT_SAVEPOINT,
+              async () => {
+                await probeOriginRelation();
+                return { action: "release", value: undefined };
+              },
+            ),
           {
-            code: "RECORDED_RELATIONS_MISSING",
+            dialect: controlTarget.dialect,
             surface,
             graphId: this.graphId,
-            dialect: controlTarget.dialect,
-            relation: schema.tables.revisionOrigins,
-          },
-          {
-            suggestion:
-              "Bootstrap the revision-origins table on the root backend (for example via backend.ensureRevisionOriginsTable() or store.clear()) before clearing inside an open transaction.",
           },
         );
+      } else {
+        const [originTableState] = await catalog.tablesExist([
+          schema.tables.revisionOrigins,
+        ]);
+        if (originTableState?.exists !== true) {
+          throw new ConfigurationError(
+            `tx.clear() requires the revision-origins relation (${schema.tables.revisionOrigins}) to rotate the graph's revision origin, but it does not exist.`,
+            {
+              code: "RECORDED_RELATIONS_MISSING",
+              surface,
+              graphId: this.graphId,
+              dialect: controlTarget.dialect,
+              relation: schema.tables.revisionOrigins,
+            },
+            {
+              suggestion:
+                "Bootstrap the revision-origins table on the root backend (for example via backend.ensureRevisionOriginsTable() or store.clear()) before clearing inside an open transaction.",
+            },
+          );
+        }
       }
     }
 
-    // Canonical lock order: schema-version fence -> per-graph write lock ->
-    // per-graph identity lock -> row work.
+    // Canonical lock order: exclusive schema-clear fence -> per-graph write
+    // lock -> per-graph identity lock -> row work.
+    const schemaClearFence = resolveSchemaClearFence(controlTarget);
     if (
+      schemaClearFence !== undefined &&
+      (execution.mode === "existing" || execution.ownsWriteLock)
+    ) {
+      const fenceMode =
+        (
+          execution.mode === "existing" &&
+          hasNativeTransactionLowerOrderLock(
+            operationEntrySession(entry)?.native,
+            this.graphId,
+          )
+        ) ?
+          "upgrade"
+        : "acquire";
+      await schemaClearFence(
+        {
+          graphId: this.graphId,
+          expectedVersion: execution.schemaVersion,
+          mode: fenceMode,
+        },
+        controlTarget,
+      );
+    } else if (
       execution.mode === "existing" &&
       execution.schemaVersion !== undefined
     ) {
@@ -6288,6 +6587,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         entry,
       );
     }
+
     let graphLock: GraphWriteLock | undefined;
     if (this.#revisionTrackingEnabled) {
       graphLock = await lockRecordedGraphWrite(
@@ -6301,74 +6601,93 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     }
 
     const previousRevision =
-      this.#revisionTrackingEnabled && !this.#captureEnabled ?
+      advancesLiveRevisionClock ?
         await readRecordedClock(controlTarget, schema, this.graphId)
       : undefined;
 
-    await clearGraphData(this.graphId);
+    const executeMutations = async (): Promise<boolean> => {
+      await clearGraphData(this.graphId);
 
-    // `clearGraph` is graph-agnostic and can't reach the strategy-owned
-    // per-`(kind, field)` vector tables, so delete this graph's rows from
-    // each existing vector table inside the same transaction.
-    let clearedVectorsInTransaction = vectorTables.length === 0;
-    if (
-      vectorTables.length > 0 &&
-      this.#statementExecution.supported &&
-      catalog !== undefined
-    ) {
-      const { executeStatement } = statementExecutionMembers(
-        controlTarget,
-        this.#statementExecution,
-      );
-      const states = await catalog.tablesExist(vectorTables);
-      for (const state of states) {
-        if (!state.exists) continue;
-        await executeStatement(
-          asCompiledStatementSql(
-            sql`DELETE FROM ${sql.identifier(state.name)} WHERE ${sql.identifier(GRAPH_ID_COLUMN)} = ${this.graphId}`,
-          ),
+      // `clearGraph` is graph-agnostic and can't reach the strategy-owned
+      // per-`(kind, field)` vector tables, so delete this graph's rows from
+      // each existing vector table inside the same transaction.
+      let clearedVectorsInTransaction = vectorTables.length === 0;
+      if (
+        vectorTables.length > 0 &&
+        targetStatementExecution !== undefined &&
+        catalog !== undefined
+      ) {
+        const { executeStatement } = statementExecutionMembers(
+          controlTarget,
+          targetStatementExecution,
+        );
+        const states = await catalog.tablesExist(vectorTables);
+        for (const state of states) {
+          if (!state.exists) continue;
+          await executeStatement(
+            asCompiledStatementSql(
+              sql`DELETE FROM ${sql.identifier(state.name)} WHERE ${sql.identifier(GRAPH_ID_COLUMN)} = ${this.graphId}`,
+            ),
+          );
+        }
+        clearedVectorsInTransaction = true;
+      }
+
+      if (mintsAnchorOrigin) {
+        // Rotate the durable per-graph revision-origin nonce in the SAME
+        // transaction as `clearGraph` for revision-tracked tokens and
+        // origin-namespaced content fingerprints. The bundled `clearGraph`
+        // already deletes the origin row with the rest of the graph's
+        // relations; this delete owns the guarantee for a backend whose own
+        // `clearGraph` does not, since without it a graph repopulated after
+        // clear() could restore the old token and pass the base-version
+        // precondition again. See `resetRevisionOrigin`'s own doc for why
+        // this must be the origin row, not the revision, that fences the
+        // epoch.
+        await withRecordedRelationsPrecondition(
+          resetRevisionOrigin(controlTarget, schema, this.graphId),
+          {
+            dialect: controlTarget.dialect,
+            surface,
+            graphId: this.graphId,
+          },
         );
       }
-      clearedVectorsInTransaction = true;
-    }
+      // Live (non-capturing) revision tracking immediately reseeds the
+      // clock so a pre-clear branch cannot match a now-empty graph purely
+      // by revision number, ahead of the origin rotation above ever being
+      // exercised for a token minted from this exact clock value. History
+      // capture intentionally preserves its long-standing
+      // `recordedNow() === undefined` clear contract and leaves the clock
+      // unseeded; the rotated origin above is what fences a pre-clear
+      // history branch once the graph is repopulated, not the clock value.
+      if (advancesLiveRevisionClock) {
+        await advanceRevisionClock(
+          controlTarget,
+          schema,
+          this.graphId,
+          execution.ownsWriteLock,
+          previousRevision,
+        );
+      }
+      return clearedVectorsInTransaction;
+    };
 
-    if (mintsAnchorOrigin) {
-      // Rotate the durable per-graph revision-origin nonce in the SAME
-      // transaction as `clearGraph` for revision-tracked tokens and
-      // origin-namespaced content fingerprints. The bundled `clearGraph`
-      // already deletes the origin row with the rest of the graph's
-      // relations; this delete owns the guarantee for a backend whose own
-      // `clearGraph` does not, since without it a graph repopulated after
-      // clear() could restore the old token and pass the base-version
-      // precondition again. See `resetRevisionOrigin`'s own doc for why
-      // this must be the origin row, not the revision, that fences the
-      // epoch.
-      await withRecordedRelationsPrecondition(
-        resetRevisionOrigin(controlTarget, schema, this.graphId),
-        {
-          dialect: controlTarget.dialect,
-          surface,
-          graphId: this.graphId,
-        },
-      );
-    }
-    // Live (non-capturing) revision tracking immediately reseeds the
-    // clock so a pre-clear branch cannot match a now-empty graph purely
-    // by revision number, ahead of the origin rotation above ever being
-    // exercised for a token minted from this exact clock value. History
-    // capture intentionally preserves its long-standing
-    // `recordedNow() === undefined` clear contract and leaves the clock
-    // unseeded; the rotated origin above is what fences a pre-clear
-    // history branch once the graph is repopulated, not the clock value.
-    if (this.#revisionTrackingEnabled && !this.#captureEnabled) {
-      await advanceRevisionClock(
-        controlTarget,
-        schema,
-        this.graphId,
-        execution.ownsWriteLock,
-        previousRevision,
-      );
-    }
+    // Inside an open multi-operation transaction (`mode: "existing"`), isolate
+    // the multi-step deletion body behind a savepoint so a failure in a later
+    // step rolls back the entire clear even if the callback catches the error.
+    const clearedVectorsInTransaction =
+      execution.mode === "existing" && targetStatementExecution !== undefined ?
+        await runRecordedTransactionSavepoint(
+          rawTarget,
+          targetStatementExecution,
+          CLEAR_GRAPH_SAVEPOINT,
+          async () => ({
+            action: "release",
+            value: await executeMutations(),
+          }),
+        )
+      : await executeMutations();
 
     return { graphLock, clearedVectorsInTransaction };
   }
