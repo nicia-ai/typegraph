@@ -4425,6 +4425,8 @@ async function resolvedMergeArtifact<G extends GraphDef>(
     validityEnds: plan.validityEnds,
     conflicts: plan.propertyConflicts,
     deleteModifyConflicts: plan.deleteModifyConflicts,
+    edgeKinds: new Set(Object.keys(target.graph.edges)),
+    nodeKinds: new Set(Object.keys(target.graph.nodes)),
   });
   if (emptyEdgeIdError !== undefined) {
     throw emptyEdgeIdError;

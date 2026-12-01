@@ -38,6 +38,7 @@ import {
   planMerge,
   planMergeIncremental,
 } from "../../src/graph-merge/merge";
+import { emptyEdgeIdArtifactConflict } from "../../src/graph-merge/plan-structure";
 import { isErr, unwrap } from "../../src/graph-merge/result";
 import { asBranchId, type GraphBranch } from "../../src/graph-merge/types";
 import { storeBackend } from "../../src/store/runtime-port";
@@ -450,9 +451,20 @@ describe("legacy empty-ID edges in graph-merge", () => {
     if (isErr(initialPlan)) {
       expect(initialPlan.error).toBeInstanceOf(InvalidMergePlanError);
       expect(initialPlan.error.suggestion).toMatch(/For unconstrained edges/);
-      expect(initialPlan.error.suggestion).toMatch(/For constrained edges/);
+      expect(initialPlan.error.suggestion).toMatch(
+        /For constrained non-composition edges/,
+      );
+      expect(initialPlan.error.suggestion).toMatch(
+        /excluding required composition edges/,
+      );
+      expect(initialPlan.error.suggestion).toMatch(
+        /For required composition edges/,
+      );
+      expect(initialPlan.error.suggestion).toMatch(/CompositionExistenceError/);
       expect(initialPlan.error.suggestion).toMatch(/store\.transaction\(\)/);
-      expect(initialPlan.error.suggestion).toMatch(/validFrom/);
+      expect(initialPlan.error.suggestion).toMatch(
+        /validFrom: edge\.meta\.validFrom \?\? null/,
+      );
       expect(initialPlan.error.suggestion).toMatch(/validTo/);
     }
 
@@ -500,5 +512,124 @@ describe("legacy empty-ID edges in graph-merge", () => {
     expect(landed?.topic).toBe("graphs");
     expect(landed?.meta.validFrom).toBe(validFrom);
     expect(landed?.meta.validTo).toBeUndefined();
+  });
+
+  it("preserves an unbounded validity start when re-keying with validFrom: edge.meta.validFrom ?? null", async () => {
+    const [target] = await createStoreWithSchema(graph, openBackend(), {
+      history: true,
+    });
+    const alice = await target.nodes.Person.create(
+      { name: "Alice" },
+      { id: "alice", validFrom: null },
+    );
+    const bob = await target.nodes.Person.create(
+      { name: "Bob" },
+      { id: "bob", validFrom: null },
+    );
+
+    const forked = unwrap(
+      await branch(target, () => Promise.resolve(openBackend()), {
+        id: asBranchId("branch-unbounded"),
+      }),
+    );
+    const source: GraphBranch<typeof graph> = {
+      id: forked.id,
+      base: forked.base,
+      store: forked.store,
+      close: () => forked.close(),
+    };
+    const branchBackend = storeBackend(source.store);
+    await branchBackend.insertEdge({
+      graphId: source.store.graphId,
+      id: "",
+      kind: "knows",
+      fromKind: "Person",
+      fromId: alice.id,
+      toKind: "Person",
+      toId: bob.id,
+      props: { since: "2020" },
+      validFrom: null,
+    });
+
+    const branchEdges = await source.store.edges.knows.find({
+      from: alice,
+      to: bob,
+    });
+    const legacy = requireDefined(branchEdges.find((edge) => edge.id === ""));
+    expect(legacy.meta.validFrom).toBeUndefined();
+
+    const recreated = await source.store.edges.knows.create(
+      alice,
+      bob,
+      { since: legacy.since },
+      {
+        id: "edge:rekeyed-unbounded",
+        validFrom: legacy.meta.validFrom ?? null,
+        ...(legacy.meta.validTo === undefined ?
+          {}
+        : { validTo: legacy.meta.validTo }),
+      },
+    );
+    await source.store.edges.knows.hardDelete(legacy.id);
+
+    const plan = unwrap(await planMerge(target, [source]));
+    unwrap(await applyMergePlan(target, plan));
+
+    const landed = await target.edges.knows.getById(recreated.id);
+    expect(landed?.meta.validFrom).toBeUndefined();
+
+    // Still visible in historical reads prior to the re-key timestamp.
+    const historical = await target
+      .asOf("2000-01-01T00:00:00.000Z")
+      .edges.knows.getById(recreated.id);
+    expect(historical?.since).toBe("2020");
+  });
+
+  it("keeps node conflicts in review.conflicts out of edge recovery guidance and falls back to entity-neutral wording when category is unavailable", () => {
+    const emptyWrites = {
+      nodeUpserts: [],
+      nodeDeletes: [],
+      edgeUpserts: [],
+      edgeDeletes: [],
+      identityAssertions: [],
+      identityRetractions: [],
+    };
+
+    const nodeConflictError = emptyEdgeIdArtifactConflict(emptyWrites, {
+      dropped: [],
+      validityEnds: [],
+      conflicts: [{ entityId: "", kind: "Person" }],
+      deleteModifyConflicts: [],
+      edgeKinds: new Set(["knows"]),
+      nodeKinds: new Set(["Person"]),
+    });
+    expect(nodeConflictError).toBeInstanceOf(InvalidMergePlanError);
+    expect(nodeConflictError?.message).toMatch(/node with an empty ID/);
+    expect(nodeConflictError?.details).toMatchObject({
+      reason: "emptyNodeId",
+      section: "review.conflicts",
+      node: { nodeId: "", nodeKind: "Person" },
+    });
+    expect(nodeConflictError?.details).not.toHaveProperty("edge");
+    expect(nodeConflictError?.suggestion).toMatch(/nodes\.Person/);
+    expect(nodeConflictError?.suggestion).not.toMatch(/edges\.Person/);
+
+    const neutralDeleteModifyError = emptyEdgeIdArtifactConflict(emptyWrites, {
+      dropped: [],
+      validityEnds: [],
+      conflicts: [],
+      deleteModifyConflicts: [{ entityId: "", kind: "CustomKind" }],
+    });
+    expect(neutralDeleteModifyError).toBeInstanceOf(InvalidMergePlanError);
+    expect(neutralDeleteModifyError?.message).toMatch(
+      /record with an empty ID/,
+    );
+    expect(neutralDeleteModifyError?.details).toMatchObject({
+      reason: "emptyEntityId",
+      section: "review.deleteModifyConflicts",
+      entity: { id: "", kind: "CustomKind" },
+    });
+    expect(neutralDeleteModifyError?.details).not.toHaveProperty("edge");
+    expect(neutralDeleteModifyError?.suggestion).not.toMatch(/edges\./);
   });
 });
