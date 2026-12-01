@@ -572,4 +572,62 @@ describe("readonly arrays and deeply-readonly objects in write-input props", () 
     expect(afterFailedEdgeUpdate?.label).toBe("initial-edge");
     expect(String(afterFailedEdgeUpdate?.at)).toBe(JAN_2.toISOString());
   });
+
+  it("revives nested z.array(z.date()).readonly().overwrite(...) on label-only updates", async () => {
+    const EARLY = new Date("2025-01-01T00:00:00.000Z");
+    const LATE = new Date("2025-06-15T12:00:00.000Z");
+
+    const TimelineNode = defineNode("TimelineNode", {
+      schema: z.object({
+        label: z.string(),
+        dates: z
+          .array(z.date())
+          .readonly()
+          .overwrite((dates) =>
+            [...dates].toSorted(
+              (left, right) => left.getTime() - right.getTime(),
+            ),
+          ),
+      }),
+    });
+
+    const timelineGraph = defineGraph({
+      id: "nested_readonly_overwrite_dates",
+      nodes: { TimelineNode: { type: TimelineNode } },
+      edges: {},
+    });
+
+    const timelineBackend = createTestBackend();
+    const timelineStore = createStore(timelineGraph, timelineBackend);
+
+    const toIsoStrings = (values: readonly unknown[]): readonly string[] =>
+      values.map((value) =>
+        value instanceof Date ? value.toISOString() : String(value),
+      );
+
+    const created = await timelineStore.nodes.TimelineNode.create({
+      label: "initial",
+      dates: [LATE, EARLY],
+    });
+    expect(toIsoStrings(created.dates)).toEqual([
+      EARLY.toISOString(),
+      LATE.toISOString(),
+    ]);
+
+    const updated = await timelineStore.nodes.TimelineNode.update(created.id, {
+      label: "renamed",
+    });
+    expect(updated.label).toBe("renamed");
+    expect(toIsoStrings(updated.dates)).toEqual([
+      EARLY.toISOString(),
+      LATE.toISOString(),
+    ]);
+
+    const reloaded = await timelineStore.nodes.TimelineNode.getById(created.id);
+    expect(reloaded?.label).toBe("renamed");
+    expect(toIsoStrings(reloaded?.dates ?? [])).toEqual([
+      EARLY.toISOString(),
+      LATE.toISOString(),
+    ]);
+  });
 });

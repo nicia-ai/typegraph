@@ -6534,10 +6534,10 @@ export type ResolvedStoreCore<G extends GraphDef> = StoreCore<G> & AddedStoreRea
 }>;
 
 // @public
-export type ResolveNode<G extends GraphDef, K extends string, E extends DefaultAliasExpansionAxis> = K extends NodeKinds<G> ? G["nodes"][K] extends NodeRegistration<infer N extends NodeType> ? Node<SearchNodeType<N, E>> : Node : Node;
+export type ResolveNode<G extends GraphDef, K extends string, E extends DefaultAliasExpansionAxis> = K extends NodeKinds<G> ? G["nodes"][K] extends NodeRegistration<infer N extends AnyNodeType> ? Node<SearchNodeType<N, E>> : Node : Node;
 
 // @public
-export type ResolveNodeType<G extends GraphDef, K extends string> = K extends NodeKinds<G> ? G["nodes"][K] extends NodeRegistration<infer N extends NodeType> ? N : NodeType : NodeType;
+export type ResolveNodeType<G extends GraphDef, K extends string> = K extends NodeKinds<G> ? G["nodes"][K] extends NodeRegistration<infer N extends AnyNodeType> ? N : NodeType : NodeType;
 
 // @public
 type ResolvePathAlias<PC, A extends string> = PC extends string ? PC : PC extends true ? `${A}_path` : PC extends QualifiedRecursivePathOption ? PC["alias"] extends string ? PC["alias"] : `${A}_path` : never;
@@ -6725,7 +6725,7 @@ type SearchableMetadata = Readonly<{
 }>;
 
 // @public
-export type SearchNodeType<N extends NodeType, E extends DefaultAliasExpansionAxis> = [E] extends ["exact"] ? N : PolymorphicNodeType<N>;
+export type SearchNodeType<N extends AnyNodeType, E extends DefaultAliasExpansionAxis> = [E] extends ["exact"] ? N : PolymorphicNodeType<N>;
 
 // @public
 export type SearchScopeOptions<N extends AnyNodeType = AnyNodeType> = Readonly<{

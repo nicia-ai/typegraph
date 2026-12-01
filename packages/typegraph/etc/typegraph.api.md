@@ -288,7 +288,7 @@ type ArrayPredicate = Readonly<{
 export function asEdgeId<E extends AnyEdgeType = AnyEdgeType>(value: string): EdgeId<E>;
 
 // @public
-export function asNodeId<N extends AnyNodeType = AnyNodeType>(value: string): NodeId<N>;
+export function asNodeId<N extends AnyNodeType = NodeType>(value: string): NodeId<N>;
 
 // @public (undocumented)
 type AssignableKeyClosure<Relation, Reached> = [
@@ -7503,10 +7503,10 @@ type ResolvedStoreCore<G extends GraphDef> = StoreCore<G> & AddedStoreReads<G> &
 }>;
 
 // @public
-type ResolveNode<G extends GraphDef, K extends string, E extends DefaultAliasExpansionAxis> = K extends NodeKinds<G> ? G["nodes"][K] extends NodeRegistration<infer N extends NodeType> ? Node<SearchNodeType<N, E>> : Node : Node;
+type ResolveNode<G extends GraphDef, K extends string, E extends DefaultAliasExpansionAxis> = K extends NodeKinds<G> ? G["nodes"][K] extends NodeRegistration<infer N extends AnyNodeType> ? Node<SearchNodeType<N, E>> : Node : Node;
 
 // @public
-type ResolveNodeType<G extends GraphDef, K extends string> = K extends NodeKinds<G> ? G["nodes"][K] extends NodeRegistration<infer N extends NodeType> ? N : NodeType : NodeType;
+type ResolveNodeType<G extends GraphDef, K extends string> = K extends NodeKinds<G> ? G["nodes"][K] extends NodeRegistration<infer N extends AnyNodeType> ? N : NodeType : NodeType;
 
 // @public
 type ResolvePathAlias<PC, A extends string> = PC extends string ? PC : PC extends true ? `${A}_path` : PC extends QualifiedRecursivePathOption ? PC["alias"] extends string ? PC["alias"] : `${A}_path` : never;
@@ -7788,7 +7788,7 @@ export type SearchableSchema = z.ZodString & Readonly<{
 }>;
 
 // @public
-type SearchNodeType<N extends NodeType, E extends DefaultAliasExpansionAxis> = [E] extends ["exact"] ? N : PolymorphicNodeType<N>;
+type SearchNodeType<N extends AnyNodeType, E extends DefaultAliasExpansionAxis> = [E] extends ["exact"] ? N : PolymorphicNodeType<N>;
 
 // @public
 type SearchScopeOptions<N extends AnyNodeType = AnyNodeType> = Readonly<{

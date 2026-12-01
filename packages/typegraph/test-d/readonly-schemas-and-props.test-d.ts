@@ -3,18 +3,22 @@
  * `defineEdge`, and deeply-readonly write-input `props` (`DeepReadonlyInput`,
  * `PropsInput`, `PartialPropsInput`) across Store and Transaction CRUD methods.
  */
-import { expectError, expectType } from "tsd";
+import { expectAssignable, expectError, expectType } from "tsd";
 import { z } from "zod";
 
 import {
   type EdgeType,
   type EmbeddingValue,
+  type Node,
+  type NodeId,
   type NodeType,
   type Store,
+  asNodeId,
   defineEdge,
   defineGraph,
   defineNode,
   embedding,
+  searchable,
   subClassOf,
 } from "..";
 import {
@@ -62,6 +66,22 @@ const RefinedReadonly = defineNode("RefinedReadonly", {
     .object({ code: z.string() })
     .readonly()
     .refine((value) => value.code.length > 0),
+});
+
+const ReadonlyTask = defineNode("ReadonlyTask", {
+  schema: z
+    .object({
+      title: searchable(),
+      vec: embedding(3),
+      tags: z.array(z.string()).readonly(),
+    })
+    .readonly(),
+});
+
+const taskLink = defineEdge("taskLink", {
+  schema: z.object({ relation: z.string() }).readonly(),
+  from: [ReadonlyTask],
+  to: [ReadonlyTask],
 });
 
 const EmailSchema = z.string().brand<"Email">();
@@ -178,6 +198,7 @@ const graph = defineGraph({
     ReadonlyLoose: { type: ReadonlyLoose },
     ReadonlyRefined: { type: ReadonlyRefined },
     RefinedReadonly: { type: RefinedReadonly },
+    ReadonlyTask: { type: ReadonlyTask },
     RichNode: {
       type: RichNode,
       unique: [
@@ -200,6 +221,7 @@ const graph = defineGraph({
       matchIdentity: { name: "role_id", fields: ["role"] },
     },
     emptyReadonlyEdge,
+    taskLink,
   },
   ontology: [subClassOf(ReadonlyChild, ReadonlyBase)],
 });
@@ -582,3 +604,98 @@ expectType<{
   readonly message: string;
   readonly labels: readonly string[];
 }>(checkErrorShaped);
+
+// ============================================================
+// Part E: Search, query, collection, subgraph, and neighbors preserve
+// declared readonly kind types (not degraded to generic Node)
+// ============================================================
+
+declare const readonlyTask: Node<typeof ReadonlyTask>;
+
+const fulltextTaskHits = store.search.fulltext("ReadonlyTask", {
+  query: "launch",
+  limit: 10,
+  where: (node) => node.title.eq("launch"),
+});
+type FulltextTaskNode = Awaited<typeof fulltextTaskHits>[number]["node"];
+declare const fulltextTaskNode: FulltextTaskNode;
+expectType<Node<typeof ReadonlyTask>>(fulltextTaskNode);
+expectAssignable<Node>(fulltextTaskNode);
+
+const vectorTaskHits = store.search.vector("ReadonlyTask", {
+  fieldPath: "vec",
+  queryEmbedding: [0.1, 0.2, 0.3],
+  limit: 10,
+  where: (node) => node.title.eq("launch"),
+});
+type VectorTaskNode = Awaited<typeof vectorTaskHits>[number]["node"];
+declare const vectorTaskNode: VectorTaskNode;
+expectType<Node<typeof ReadonlyTask>>(vectorTaskNode);
+
+const hybridTaskHits = store.search.hybrid("ReadonlyTask", {
+  limit: 10,
+  fulltext: { query: "launch" },
+  vector: { fieldPath: "vec", queryEmbedding: [0.1, 0.2, 0.3] },
+  where: (node) => node.title.eq("launch"),
+});
+type HybridTaskNode = Awaited<typeof hybridTaskHits>[number]["node"];
+declare const hybridTaskNode: HybridTaskNode;
+expectType<Node<typeof ReadonlyTask>>(hybridTaskNode);
+
+const foundTasks = store.nodes.ReadonlyTask.find();
+type FoundTaskNode = Awaited<typeof foundTasks>[number];
+declare const foundTaskNode: FoundTaskNode;
+expectType<Node<typeof ReadonlyTask>>(foundTaskNode);
+
+const queriedTasks = store
+  .query()
+  .from("ReadonlyTask", "t")
+  .whereNode("t", (node) => node.title.eq("launch"))
+  .select((ctx) => ctx.t)
+  .execute();
+type QueriedTaskNode = Awaited<typeof queriedTasks>[number];
+declare const queriedTaskNode: QueriedTaskNode;
+expectAssignable<Node<typeof ReadonlyTask>>(queriedTaskNode);
+expectType<"ReadonlyTask">(queriedTaskNode.kind);
+expectType<NodeId<typeof ReadonlyTask>>(queriedTaskNode.id);
+expectType<string>(queriedTaskNode.title);
+
+const taskSubgraph = store.subgraph(readonlyTask, {
+  edges: ["taskLink"],
+  includeKinds: ["ReadonlyTask"],
+});
+type SubgraphTaskNode = Awaited<typeof taskSubgraph>["nodes"][number];
+declare const subgraphTaskNode: SubgraphTaskNode;
+expectType<Node<typeof ReadonlyTask>>(subgraphTaskNode);
+
+const taskOnlyGraph = defineGraph({
+  id: "readonly_task_neighbors_test",
+  nodes: { ReadonlyTask: { type: ReadonlyTask } },
+  edges: { taskLink },
+});
+declare const taskOnlyStore: Store<typeof taskOnlyGraph>;
+const taskNeighbors = taskOnlyStore.neighbors(readonlyTask, {
+  edges: ["taskLink"],
+});
+type TaskNeighborNode = Awaited<typeof taskNeighbors>[number]["node"];
+declare const taskNeighborNode: TaskNeighborNode;
+expectType<Node<typeof ReadonlyTask>>(taskNeighborNode);
+
+// ============================================================
+// Part F: asNodeId() default brand preserves NodeId<NodeType> compatibility
+// while accepting readonly kind type arguments
+// ============================================================
+
+const rawId = asNodeId("abc");
+expectType<NodeId<NodeType>>(rawId);
+const nodeId: NodeId<NodeType> = rawId;
+const anyNodeId: NodeId<AnyNodeType> = rawId;
+void nodeId;
+void anyNodeId;
+
+const roId = asNodeId<typeof ReadonlyTask>("abc");
+expectType<NodeId<typeof ReadonlyTask>>(roId);
+const typedRoId: NodeId<typeof ReadonlyTask> = roId;
+const anyNodeIdFromRo: NodeId = roId;
+void typedRoId;
+void anyNodeIdFromRo;

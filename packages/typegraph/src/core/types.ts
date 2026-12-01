@@ -180,7 +180,7 @@ export type NodeId<N extends AnyNodeType = AnyNodeType> = string &
  *
  * @throws {ValidationError} when `value` is empty.
  */
-export function asNodeId<N extends AnyNodeType = AnyNodeType>(
+export function asNodeId<N extends AnyNodeType = NodeType>(
   value: string,
 ): NodeId<N> {
   assertNonEmptyId(value, "asNodeId");

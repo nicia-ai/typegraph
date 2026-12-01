@@ -38,7 +38,7 @@ export type AnyNodeType = NodeType<string, KindSchema>;
 export function asEdgeId<E extends AnyEdgeType = AnyEdgeType>(value: string): EdgeId<E>;
 
 // @public
-export function asNodeId<N extends AnyNodeType = AnyNodeType>(value: string): NodeId<N>;
+export function asNodeId<N extends AnyNodeType = NodeType>(value: string): NodeId<N>;
 
 // @public
 export function asRecordedInstant(value: string): RecordedInstant;
