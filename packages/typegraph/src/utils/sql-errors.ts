@@ -20,6 +20,7 @@
  */
 
 import { ConfigurationError } from "../errors";
+import { typeGraphGlobalSymbol } from "./global-symbol";
 
 const SQLITE_MISSING_TABLE_PATTERN = "no such table";
 const SQLITE_GENERIC_ERROR_CODE = "SQLITE_ERROR";
@@ -948,6 +949,45 @@ const TRANSACTION_ROLLED_BACK_CODE = "TRANSACTION_ROLLED_BACK";
 const TRANSACTION_OUTCOME_UNKNOWN_CODE = "TRANSACTION_OUTCOME_UNKNOWN";
 
 /**
+ * Cross-copy symbol marking a TypeGraph-minted conflict error (such as
+ * PostgreSQL's nonblocking clear-fence `pg_try_advisory_xact_lock` or
+ * `FOR UPDATE NOWAIT` contention) as retryable by the transaction retry
+ * classifier without widening retry classification to arbitrary `55P03`
+ * lock timeouts or unrelated `TransactionConflictError` instances.
+ */
+const RETRYABLE_CONFLICT_MARKER: unique symbol = typeGraphGlobalSymbol(
+  "retryable-transaction-conflict-v1",
+);
+
+/**
+ * Marks a conflict error minted by a nonblocking lock-upgrade fence as
+ * retryable through {@link isSerializationFailure}.
+ *
+ * @internal
+ */
+export function markRetryableConflictError<E extends object>(error: E): E {
+  Object.defineProperty(error, RETRYABLE_CONFLICT_MARKER, {
+    value: true,
+    enumerable: false,
+    configurable: false,
+  });
+  return error;
+}
+
+/**
+ * Whether `error` itself carries the nonblocking lock-upgrade retryable
+ * conflict mark from {@link markRetryableConflictError}.
+ *
+ * @internal
+ */
+export function isRetryableConflictError(error: unknown): boolean {
+  return (
+    canReadProperty(error) &&
+    Reflect.get(error, RETRYABLE_CONFLICT_MARKER) === true
+  );
+}
+
+/**
  * The TypeGraph error code of `link`, read structurally rather than by
  * `instanceof`: a Store loaded from one copy of this package classifies the
  * errors an adapter loaded from another copy raised.
@@ -1017,6 +1057,9 @@ export function isSerializationFailure(
 ): boolean {
   const decided = decidedTransactionConflict(error);
   if (decided !== undefined) return decided;
+  for (const link of errorChain(error)) {
+    if (isRetryableConflictError(link)) return true;
+  }
   if (target !== undefined) {
     const classifier = SERIALIZATION_FAILURE_CLASSIFIERS.get(target);
     if (classifier?.(error)) return true;

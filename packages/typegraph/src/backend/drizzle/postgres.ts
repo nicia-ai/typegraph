@@ -105,6 +105,7 @@ import {
   isPostgresConcurrentDdlRaceError,
   isPostgresLockTimeout,
   isSerializationFailure,
+  markRetryableConflictError,
 } from "../../utils/sql-errors";
 import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../advisory-lock-namespaces";
 import {
@@ -4413,6 +4414,20 @@ function createPostgresOperationBackend(
     );
     switch (plan.kind) {
       case "lock": {
+        // Observe effective transaction isolation on the pinned session BEFORE
+        // acquiring any lock or deleting rows. Managed writers hold
+        // `schema_versions` `FOR SHARE` without modifying it, so a snapshot
+        // isolation (`repeatable read` or `serializable`) whose snapshot
+        // predates another writer's commit can still lock that row `FOR UPDATE`
+        // and then miss the writer's newly committed rows during deletion.
+        const isolationRow = await execGet<Record<string, unknown>>(
+          toDrizzleSql(plan.sql.isolationFact(), "postgres"),
+        );
+        assertSchemaWriteObservesEarlierWriters(
+          params.graphId,
+          readGraphWriteFenceAcquisition(isolationRow),
+        );
+
         if (params.mode === "upgrade") {
           const lockResult = await execGet<{ acquired: boolean }>(
             toDrizzleSql(
@@ -4421,10 +4436,12 @@ function createPostgresOperationBackend(
             ),
           );
           if (lockResult?.acquired !== true) {
-            throw new TransactionConflictError({
-              operation: "tx.clear()",
-              attempts: 1,
-            });
+            throw markRetryableConflictError(
+              new TransactionConflictError({
+                operation: "tx.clear()",
+                attempts: 1,
+              }),
+            );
           }
         } else {
           await execRun(
@@ -4475,9 +4492,11 @@ function createPostgresOperationBackend(
             );
           } catch (error) {
             if (!isPostgresLockTimeout(error)) throw error;
-            throw new TransactionConflictError(
-              { operation: "tx.clear()", attempts: 1 },
-              { cause: error },
+            throw markRetryableConflictError(
+              new TransactionConflictError(
+                { operation: "tx.clear()", attempts: 1 },
+                { cause: error },
+              ),
             );
           }
         } else {

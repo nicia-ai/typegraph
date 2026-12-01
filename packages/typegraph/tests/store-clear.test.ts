@@ -892,6 +892,90 @@ describe("tx.clear() edge cases", () => {
     ).resolves.toMatchObject({ id: seeded.id, title: "Keep Vector" });
   });
 
+  it("refuses caught tx.clear() on a plain graph before calling clearGraph when the transaction handle lacks executeStatement", async () => {
+    const sqlite = new Database(":memory:");
+    for (const statement of generateSqliteDDL()) sqlite.exec(statement);
+    const db = drizzle(sqlite);
+    const baseBackend = createSqliteBackend(db);
+    try {
+      const [seedStore] = await createStoreWithSchema(graph, baseBackend);
+      const versionBefore = requireDefined(
+        seedStore.introspect().schemaVersion,
+      );
+      const alice = await seedStore.nodes.Person.create({
+        email: "alice@example.com",
+        name: "Alice",
+      });
+      const bob = await seedStore.nodes.Person.create({
+        email: "bob@example.com",
+        name: "Bob",
+      });
+      const edge = await seedStore.edges.knows.create(alice, bob, {
+        since: "2024",
+      });
+      const schema = createSqlSchema(requireDefined(baseBackend.tableNames));
+
+      let clearCalls = 0;
+      const failHalfwayClear = (graphId: string): Promise<void> => {
+        clearCalls += 1;
+        // Simulate a multi-step custom clear that deletes nodes then fails
+        // before deleting edges or schema versions.
+        sqlite
+          .prepare(`DELETE FROM "${schema.tables.nodes}" WHERE graph_id = ?`)
+          .run(graphId);
+        return Promise.reject(
+          new Error("injected mid-clear failure after deleting nodes"),
+        );
+      };
+
+      const customBackend = deriveBackend(baseBackend, {
+        transaction: (fn, options) =>
+          baseBackend.transaction(
+            (tx) =>
+              fn(
+                deriveBackend(projectBackendWithout(tx, ["executeStatement"]), {
+                  clearGraph: failHalfwayClear,
+                  clearGraphPreservingContributionMaterializations:
+                    failHalfwayClear,
+                }),
+              ),
+            options,
+          ),
+      });
+
+      const [customStore] = await createStoreWithSchema(graph, customBackend);
+      let caught: unknown;
+      await customStore.transaction(async (tx) => {
+        try {
+          await tx.clear();
+        } catch (error) {
+          caught = error;
+        }
+      });
+
+      expect(caught).toBeInstanceOf(UnsupportedBackendCapabilityError);
+      expect(
+        (caught as UnsupportedBackendCapabilityError).details,
+      ).toMatchObject({ capability: "executeStatement" });
+      expect(clearCalls).toBe(0);
+      expect(await baseBackend.getActiveSchema(graph.id)).toMatchObject({
+        version: versionBefore,
+      });
+      await expect(
+        seedStore.nodes.Person.getById(alice.id),
+      ).resolves.toMatchObject({ id: alice.id, name: "Alice" });
+      await expect(
+        seedStore.nodes.Person.getById(bob.id),
+      ).resolves.toMatchObject({ id: bob.id, name: "Bob" });
+      await expect(
+        seedStore.edges.knows.getById(edge.id),
+      ).resolves.toMatchObject({ id: edge.id, since: "2024" });
+    } finally {
+      await baseBackend.close();
+      sqlite.close();
+    }
+  });
+
   it("rolls back clearGraph via savepoint when a later step in tx.clear() fails and the callback catches it", async () => {
     const baseBackend = createTestBackend();
     const [seedStore] = await createStoreWithSchema(graph, baseBackend);

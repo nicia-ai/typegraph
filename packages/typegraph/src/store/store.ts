@@ -82,6 +82,7 @@ import {
 } from "../backend/row-mappers";
 import { resolveSchemaClearFence } from "../backend/schema-clear-fence";
 import { schemaKindHasRows } from "../backend/schema-kind-emptiness";
+import { settingScopeOfTransaction } from "../backend/transaction-local-settings";
 import {
   type AdapterBackend,
   type BackendCapabilities,
@@ -6126,6 +6127,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             mode: "existing",
             ownsWriteLock,
             schemaVersion,
+            externalSqlExposed: activeClearState.externalSqlExposed,
           },
         );
         clearPendingRecordedGraphWrites(operation.backend, this.graphId);
@@ -6388,18 +6390,29 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       this.#baseBackend.capabilities.execution.interactiveTransactions;
     const { clearedVectorsInTransaction } = await (ownsWriteLock ?
       // `clear` opened this transaction: its session opens here, and the
-      // clear runs as one operation of it.
-      this.#baseBackend.transaction(async (tx: StoreTransactionBackend) =>
-        this.#executeClearGraph(
-          enterOperation(openTransactionSession(tx)),
-          options,
-          { mode: "root", ownsWriteLock: true, schemaVersion: undefined },
-        ),
+      // clear runs as one operation of it. Requesting `read_committed`
+      // mirrors `runSchemaWriteTransaction` so deployments whose default
+      // isolation is `repeatable read` or `serializable` still observe every
+      // earlier writer once the clear fence is held.
+      this.#baseBackend.transaction(
+        async (tx: StoreTransactionBackend) =>
+          this.#executeClearGraph(
+            enterOperation(openTransactionSession(tx)),
+            options,
+            {
+              mode: "root",
+              ownsWriteLock: true,
+              schemaVersion: undefined,
+              externalSqlExposed: false,
+            },
+          ),
+        { isolationLevel: "read_committed" },
       )
     : this.#executeClearGraph(this.#baseBackend, options, {
         mode: "root",
         ownsWriteLock: false,
         schemaVersion: undefined,
+        externalSqlExposed: false,
       }));
 
     // `allocationOwner()` and `computeBaseVersion` both read the origin
@@ -6433,6 +6446,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       mode: "root" | "existing";
       ownsWriteLock: boolean;
       schemaVersion: number | undefined;
+      externalSqlExposed: boolean;
     }>,
   ): Promise<
     Readonly<{
@@ -6465,19 +6479,33 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ) ?
         this.#statementExecution
       : undefined;
+    if (
+      execution.mode === "existing" &&
+      targetStatementExecution === undefined
+    ) {
+      // Inside an already-open transaction, clearing runs multi-step deletions
+      // whose earlier deletes would commit if the callback caught a later
+      // failure. Require transaction-scoped statement execution up front so
+      // the clear body is always isolated behind a savepoint before any row is
+      // deleted.
+      throw new UnsupportedBackendCapabilityError(
+        "tx.clear()",
+        "executeStatement",
+        { graphId: this.graphId, dialect: controlTarget.dialect },
+        "Use a backend whose transaction handle supports executeStatement so tx.clear() can isolate its deletions behind a savepoint.",
+      );
+    }
     const catalog = resolveCatalog(controlTarget);
     const vectorTables = this.#vectorStorageTableNames();
     const canClearVectorsInTransaction =
       vectorTables.length === 0 ||
       (targetStatementExecution !== undefined && catalog !== undefined);
     if (execution.mode === "existing" && !canClearVectorsInTransaction) {
-      const missingCapability =
-        targetStatementExecution === undefined ? "executeStatement" : "catalog";
       throw new UnsupportedBackendCapabilityError(
         "tx.clear()",
-        missingCapability,
+        "catalog",
         { graphId: this.graphId, dialect: controlTarget.dialect },
-        "Use a backend that supports transaction-scoped statement execution and catalog probes to clear vector storage inside a transaction.",
+        "Use a backend that supports catalog probes to clear vector storage inside a transaction.",
       );
     }
 
@@ -6513,17 +6541,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           );
         };
         await withRecordedRelationsPrecondition(
-          targetStatementExecution === undefined ?
-            probeOriginRelation()
-          : runRecordedTransactionSavepoint(
-              rawTarget,
-              targetStatementExecution,
-              CLEAR_PREFLIGHT_SAVEPOINT,
-              async () => {
-                await probeOriginRelation();
-                return { action: "release", value: undefined };
-              },
-            ),
+          runRecordedTransactionSavepoint(
+            rawTarget,
+            requireDefined(targetStatementExecution),
+            CLEAR_PREFLIGHT_SAVEPOINT,
+            async () => {
+              await probeOriginRelation();
+              return { action: "release", value: undefined };
+            },
+          ),
           {
             dialect: controlTarget.dialect,
             surface,
@@ -6560,16 +6586,20 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       schemaClearFence !== undefined &&
       (execution.mode === "existing" || execution.ownsWriteLock)
     ) {
-      const fenceMode =
-        (
-          execution.mode === "existing" &&
-          hasNativeTransactionLowerOrderLock(
-            operationEntrySession(entry)?.native,
-            this.graphId,
-          )
-        ) ?
-          "upgrade"
-        : "acquire";
+      // Blocking acquisition (`"acquire"`) is only deadlock-free when this
+      // transaction is known to hold no lower-order lock (such as `FOR SHARE`
+      // on `schema_versions`). Whenever an earlier TypeGraph write ran, raw
+      // SQL was exposed (`tx.sql` or transaction adoption), or TypeGraph did
+      // not open this transaction itself (e.g. a transaction-scoped backend),
+      // prior lock ownership is unknown — use nonblocking `"upgrade"` instead.
+      const priorLockOwnershipUnknown =
+        execution.externalSqlExposed ||
+        settingScopeOfTransaction(controlTarget) !== "transaction" ||
+        hasNativeTransactionLowerOrderLock(
+          operationEntrySession(entry)?.native,
+          this.graphId,
+        );
+      const fenceMode = priorLockOwnershipUnknown ? "upgrade" : "acquire";
       await schemaClearFence(
         {
           graphId: this.graphId,
@@ -6676,11 +6706,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // Inside an open multi-operation transaction (`mode: "existing"`), isolate
     // the multi-step deletion body behind a savepoint so a failure in a later
     // step rolls back the entire clear even if the callback catches the error.
+    // `targetStatementExecution` was already verified present above for
+    // `mode: "existing"`.
     const clearedVectorsInTransaction =
-      execution.mode === "existing" && targetStatementExecution !== undefined ?
+      execution.mode === "existing" ?
         await runRecordedTransactionSavepoint(
           rawTarget,
-          targetStatementExecution,
+          requireDefined(targetStatementExecution),
           CLEAR_GRAPH_SAVEPOINT,
           async () => ({
             action: "release",

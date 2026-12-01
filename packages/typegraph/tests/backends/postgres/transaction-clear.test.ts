@@ -494,5 +494,387 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
         evolvedStore.nodes.Person.getById(alice.id),
       ).resolves.toMatchObject({ id: alice.id, name: "Alice" });
     });
+
+    it("refuses tx.clear() under REPEATABLE READ and SERIALIZABLE so concurrent writers cannot survive a clear", async () => {
+      const { poolA: firstPool, poolB: secondPool } = requirePools();
+      const backendA = createPostgresBackend(drizzle(firstPool));
+      const backendB = createPostgresBackend(drizzle(secondPool));
+      const graph = graphNamed("pg_tx_clear_repeatable_read_race");
+      const [storeA] = await createAdapterStoreWithSchema(graph, backendA);
+      const [storeB] = await createAdapterStoreWithSchema(graph, backendB);
+      const versionBefore = requireDefined(storeA.introspect().schemaVersion);
+      const initial = await storeA.nodes.Person.create({ name: "Initial" });
+
+      const snapshotTaken = createGate();
+      const writerCommitted = createGate();
+
+      let caughtRepeatableRead: unknown;
+      const clearTx = storeA.transaction(
+        async (tx) => {
+          // Establish the REPEATABLE READ snapshot before connection B commits.
+          const seen = await tx.nodes.Person.find();
+          expect(seen.map((person) => person.name)).toEqual(["Initial"]);
+          snapshotTaken.release();
+          await writerCommitted.promise;
+          try {
+            await tx.clear();
+          } catch (error) {
+            caughtRepeatableRead = error;
+            throw error;
+          }
+        },
+        { isolationLevel: "repeatable_read" },
+      );
+
+      await snapshotTaken.promise;
+      const concurrentNode = await storeB.nodes.Person.create({
+        name: "Concurrent Writer",
+      });
+      writerCommitted.release();
+
+      const txError = await clearTx.catch((error: unknown) => error);
+      expect(caughtRepeatableRead).toBeInstanceOf(ConfigurationError);
+      expect(txError).toBe(caughtRepeatableRead);
+      expect(
+        (caughtRepeatableRead as ConfigurationError).details,
+      ).toMatchObject({
+        code: "SCHEMA_WRITE_REQUIRES_READ_COMMITTED",
+        graphId: graph.id,
+        isolation: "repeatable_read",
+      });
+
+      // Neither the concurrently inserted node nor the schema metadata was lost.
+      expect(await backendA.getActiveSchema(graph.id)).toMatchObject({
+        version: versionBefore,
+      });
+      const remaining = await storeB.nodes.Person.find();
+      expect(remaining.map((person) => person.id).toSorted()).toEqual(
+        [initial.id, concurrentNode.id].toSorted(),
+      );
+
+      // SERIALIZABLE is refused with the same effective-isolation check.
+      const serializableError = await storeA
+        .transaction(
+          async (tx) => {
+            await tx.clear();
+          },
+          { isolationLevel: "serializable" },
+        )
+        .catch((error: unknown) => error);
+      expect(serializableError).toBeInstanceOf(ConfigurationError);
+      expect((serializableError as ConfigurationError).details).toMatchObject({
+        code: "SCHEMA_WRITE_REQUIRES_READ_COMMITTED",
+        graphId: graph.id,
+        isolation: "serializable",
+      });
+
+      // Adopted REPEATABLE READ transaction that catches the refusal holds no
+      // leftover advisory locks afterwards.
+      const dbA = drizzle(firstPool);
+      const adoptedOutcome = await dbA.transaction(
+        async (nativeTx) => {
+          let caught: unknown;
+          const adopted = storeA.withTransaction(nativeTx);
+          try {
+            await adopted.clear();
+          } catch (error) {
+            caught = error;
+          }
+          const { rows } = await nativeTx.execute(drizzleSql`
+            SELECT count(*) AS advisory_locks
+            FROM pg_locks
+            WHERE locktype = 'advisory' AND pid = pg_backend_pid()
+          `);
+          return {
+            caught,
+            advisoryLocks: Number(rows[0]?.["advisory_locks"]),
+          };
+        },
+        { isolationLevel: "repeatable read" },
+      );
+      expect(adoptedOutcome.caught).toBeInstanceOf(ConfigurationError);
+      expect(
+        (adoptedOutcome.caught as ConfigurationError).details,
+      ).toMatchObject({
+        code: "SCHEMA_WRITE_REQUIRES_READ_COMMITTED",
+        graphId: graph.id,
+        isolation: "repeatable_read",
+      });
+      expect(adoptedOutcome.advisoryLocks).toBe(0);
+
+      // store.clear() explicitly opens a read_committed transaction so it
+      // succeeds even on a server/pool whose default isolation is repeatable read.
+      const repeatableReadDefaultPool = new Pool({
+        connectionString: DATABASE_URL,
+        max: 2,
+        options: String.raw`-c default_transaction_isolation=repeatable\ read`,
+      });
+      try {
+        const defaultRrBackend = createPostgresBackend(
+          drizzle(repeatableReadDefaultPool),
+        );
+        const [defaultRrStore] = await createAdapterStoreWithSchema(
+          graph,
+          defaultRrBackend,
+        );
+        await expect(defaultRrStore.clear()).resolves.toBeUndefined();
+        expect(await backendA.getActiveSchema(graph.id)).toBeUndefined();
+        expect(await storeB.nodes.Person.count()).toBe(0);
+      } finally {
+        await repeatableReadDefaultPool.end();
+      }
+    });
+
+    it("uses nonblocking clear-fence acquisition after raw SQL or transaction adoption to avoid deadlocks", async () => {
+      const { poolA: firstPool, poolB: secondPool } = requirePools();
+      const dbA = drizzle(firstPool);
+      const backendA = createPostgresBackend(dbA);
+      const backendB = createPostgresBackend(drizzle(secondPool));
+
+      // Subcase 1: Adopted transaction holding a schema FOR SHARE lock through
+      // native SQL before tx.clear(), racing against a competing fresh clear.
+      const graph1 = graphNamed("pg_tx_clear_adopted_raw_share_lock");
+      const [storeA1] = await createAdapterStoreWithSchema(graph1, backendA);
+      const [storeB1] = await createAdapterStoreWithSchema(graph1, backendB);
+      await storeA1.nodes.Person.create({ name: "Initial Adopted" });
+
+      const adoptedLockedShare = createGate();
+      const releaseAdopted = createGate();
+
+      const adoptedErrorPromise = dbA
+        .transaction(async (nativeTx) => {
+          await nativeTx.execute(drizzleSql`
+            SELECT version
+            FROM "typegraph_schema_versions"
+            WHERE graph_id = ${graph1.id} AND is_active = TRUE
+            FOR SHARE
+          `);
+          adoptedLockedShare.release();
+          await releaseAdopted.promise;
+          const adopted = storeA1.withTransaction(nativeTx);
+          await adopted.clear();
+        })
+        .catch((error: unknown) => error);
+
+      await adoptedLockedShare.promise;
+
+      const freshClear1 = storeB1.transaction(async (tx) => {
+        await tx.clear();
+        await tx.nodes.Person.create({ name: "Fresh Winner 1" });
+      });
+
+      // Let connection B acquire Position 0 advisory lock and park on FOR UPDATE
+      // behind connection A's native FOR SHARE lock.
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      releaseAdopted.release();
+
+      const adoptedError = await adoptedErrorPromise;
+      expect(hasPostgresDeadlockCode(adoptedError)).toBe(false);
+      expect(adoptedError).toBeInstanceOf(TransactionConflictError);
+
+      await expect(freshClear1).resolves.toBeUndefined();
+      const peopleAfterAdopted = await storeB1.nodes.Person.find();
+      expect(peopleAfterAdopted.map((person) => person.name)).toEqual([
+        "Fresh Winner 1",
+      ]);
+
+      // Subcase 2: store.transaction() holding a schema FOR SHARE lock through
+      // tx.sql before tx.clear(), racing against a competing fresh clear.
+      const graph2 = graphNamed("pg_tx_clear_tx_sql_raw_share_lock");
+      const [storeA2] = await createAdapterStoreWithSchema(graph2, backendA);
+      const [storeB2] = await createAdapterStoreWithSchema(graph2, backendB);
+      await storeA2.nodes.Person.create({ name: "Initial Raw SQL" });
+
+      const rawSqlLockedShare = createGate();
+      const releaseRawSql = createGate();
+      let caughtClearInTxSql: unknown;
+
+      const rawSqlTxPromise = storeA2
+        .transaction(async (tx) => {
+          if (tx.sqlAvailability !== "available") {
+            throw new Error("expected PostgreSQL adapter tx.sql");
+          }
+          await tx.sql.execute(drizzleSql`
+            SELECT version
+            FROM "typegraph_schema_versions"
+            WHERE graph_id = ${graph2.id} AND is_active = TRUE
+            FOR SHARE
+          `);
+          rawSqlLockedShare.release();
+          await releaseRawSql.promise;
+          try {
+            await tx.clear();
+          } catch (error) {
+            caughtClearInTxSql = error;
+            throw error;
+          }
+        })
+        .catch((error: unknown) => error);
+
+      await rawSqlLockedShare.promise;
+
+      const freshClear2 = storeB2.transaction(async (tx) => {
+        await tx.clear();
+        await tx.nodes.Person.create({ name: "Fresh Winner 2" });
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      releaseRawSql.release();
+
+      const rawSqlError = await rawSqlTxPromise;
+      expect(hasPostgresDeadlockCode(rawSqlError)).toBe(false);
+      expect(hasPostgresDeadlockCode(caughtClearInTxSql)).toBe(false);
+      expect(caughtClearInTxSql).toBeInstanceOf(TransactionConflictError);
+
+      await expect(freshClear2).resolves.toBeUndefined();
+      const peopleAfterRawSql = await storeB2.nodes.Person.find();
+      expect(peopleAfterRawSql.map((person) => person.name)).toEqual([
+        "Fresh Winner 2",
+      ]);
+    });
+
+    it("retries tx.clear() contention through the transaction retry budget for NOWAIT and advisory-lock conflicts", async () => {
+      const { poolA: firstPool, poolB: secondPool } = requirePools();
+      const backendA = createPostgresBackend(drizzle(firstPool));
+      const backendB = createPostgresBackend(drizzle(secondPool));
+
+      // Subcase 1: FOR UPDATE NOWAIT (55P03) contention retries and succeeds
+      // once the competing FOR SHARE holder commits.
+      const graph1 = graphNamed("pg_tx_clear_retry_nowait");
+      const [storeA1] = await createAdapterStoreWithSchema(graph1, backendA);
+      const [storeB1] = await createAdapterStoreWithSchema(graph1, backendB);
+      await storeA1.nodes.Person.create({ name: "Seed 1" });
+
+      const holderLocked = createGate();
+      const releaseHolder = createGate();
+      const holderPromise = storeB1.transaction(async (tx) => {
+        await tx.nodes.Person.create({ name: "Holder B" });
+        holderLocked.release();
+        await releaseHolder.promise;
+      });
+      await holderLocked.promise;
+
+      const nowaitAttempts: number[] = [];
+      try {
+        await storeA1.transaction(
+          async (tx) => {
+            const attempt = nowaitAttempts.length + 1;
+            nowaitAttempts.push(attempt);
+            await tx.nodes.Person.create({ name: `A pre-clear ${attempt}` });
+            try {
+              await tx.clear();
+            } catch (error) {
+              if (attempt === 1) {
+                releaseHolder.release();
+                await holderPromise;
+              }
+              throw error;
+            }
+            await tx.nodes.Person.create({ name: "A NOWAIT Retried Winner" });
+          },
+          { retry: { attempts: 3 } },
+        );
+      } finally {
+        releaseHolder.release();
+        await holderPromise;
+      }
+
+      expect(nowaitAttempts).toEqual([1, 2]);
+      const peopleAfterNowaitRetry = await storeA1.nodes.Person.find();
+      expect(peopleAfterNowaitRetry.map((person) => person.name)).toEqual([
+        "A NOWAIT Retried Winner",
+      ]);
+
+      // Subcase 2: Advisory-lock (pg_try_advisory_xact_lock) contention retries
+      // and succeeds once the competing clear aborts and releases Position 0.
+      const graph2 = graphNamed("pg_tx_clear_retry_advisory");
+      const [storeA2] = await createAdapterStoreWithSchema(graph2, backendA);
+      const [storeB2] = await createAdapterStoreWithSchema(graph2, backendB);
+      await storeA2.nodes.Person.create({ name: "Seed 2" });
+
+      const contenderWroteFirst = createGate();
+      const holderParked = createGate();
+      const advisoryAttempts: number[] = [];
+
+      const contenderPromise = storeA2.transaction(
+        async (tx) => {
+          const attempt = advisoryAttempts.length + 1;
+          advisoryAttempts.push(attempt);
+          await tx.nodes.Person.create({ name: `A adv ${attempt}` });
+          if (attempt === 1) {
+            contenderWroteFirst.release();
+            await holderParked.promise;
+          }
+          await tx.clear();
+          await tx.nodes.Person.create({ name: "A Advisory Retried Winner" });
+        },
+        { retry: { attempts: 4 } },
+      );
+
+      await contenderWroteFirst.promise;
+      const competingHolder = storeB2
+        .transaction(async (tx) => {
+          await tx.clear();
+          throw new Error("abort competing clear after releasing contender");
+        })
+        .catch(() => {
+          // Expected abort so schema v1 stays intact for the retrying contender.
+        });
+
+      // Give Holder B time to take Position 0 advisory lock and park on FOR
+      // UPDATE behind Contender A's FOR SHARE lock.
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      holderParked.release();
+
+      await expect(contenderPromise).resolves.toBeUndefined();
+      await competingHolder;
+      expect(advisoryAttempts.length).toBeGreaterThanOrEqual(2);
+      const peopleAfterAdvisoryRetry = await storeA2.nodes.Person.find();
+      expect(peopleAfterAdvisoryRetry.map((person) => person.name)).toEqual([
+        "A Advisory Retried Winner",
+      ]);
+
+      // Subcase 3: Exhausting the retry budget runs every configured attempt
+      // and surfaces TransactionConflictError with the configured attempt count.
+      const graph3 = graphNamed("pg_tx_clear_retry_exhaustion");
+      const [storeA3] = await createAdapterStoreWithSchema(graph3, backendA);
+      const [storeB3] = await createAdapterStoreWithSchema(graph3, backendB);
+      await storeA3.nodes.Person.create({ name: "Seed 3" });
+
+      const persistentHolderLocked = createGate();
+      const releasePersistentHolder = createGate();
+      const persistentHolder = storeB3.transaction(async (tx) => {
+        await tx.nodes.Person.create({ name: "Persistent Holder" });
+        persistentHolderLocked.release();
+        await releasePersistentHolder.promise;
+      });
+      await persistentHolderLocked.promise;
+
+      const exhaustedAttempts: number[] = [];
+      let exhaustionError: unknown;
+      try {
+        exhaustionError = await storeA3
+          .transaction(
+            async (tx) => {
+              const attempt = exhaustedAttempts.length + 1;
+              exhaustedAttempts.push(attempt);
+              await tx.nodes.Person.create({ name: `A ex ${attempt}` });
+              await tx.clear();
+            },
+            { retry: { attempts: 2 } },
+          )
+          .catch((error: unknown) => error);
+      } finally {
+        releasePersistentHolder.release();
+        await persistentHolder;
+      }
+
+      expect(exhaustedAttempts).toEqual([1, 2]);
+      expect(exhaustionError).toBeInstanceOf(TransactionConflictError);
+      expect((exhaustionError as TransactionConflictError).details).toEqual({
+        operation: "store.transaction()",
+        attempts: 2,
+      });
+    });
   },
 );
