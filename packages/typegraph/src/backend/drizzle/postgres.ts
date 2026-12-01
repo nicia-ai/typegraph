@@ -169,11 +169,12 @@ import { deriveBackend } from "../derive-backend";
 import { FIND_EDGES_ENDPOINT_FIXED_PARAM_COUNT } from "../edge-endpoint-sets";
 import { buildLiveNodeCandidates } from "../live-node-candidates";
 import {
+  assertNativeAdoptionLive,
   type NativeHandle,
   recordEngineSavepoint,
   recordNativeTransactionHandle,
-  refuseEndedNativeAdoption,
   registerNativeAdoptionClassifier,
+  withWitnessedTransaction,
 } from "../native-transaction-handle";
 import {
   deferNativeHandle,
@@ -1170,10 +1171,9 @@ function isPostgresTransactionHandle(
  *
  * - a PGlite transaction object, or a savepoint of one: proof 2, the PGlite
  *   transaction client its session pins;
- * - any other transaction object: proof 3, itself — node-postgres and
- *   postgres-js give each BEGIN and each savepoint a new object that runs only
- *   inside it, and keep no link from a caller's savepoint to its enclosing
- *   transaction;
+ * - other transaction objects need proof 3: the engine must witness the
+ *   callback for the exact handle. A server driver can retain the physical
+ *   connection on the object after its original transaction has ended;
  * - anything else is a connection or pool, on which the engine publishes no
  *   transaction: no proof. It names the connection `resolveConnectionIdentity`
  *   names for the serialized-resource audit (the detected client, else the
@@ -1270,7 +1270,11 @@ function openPostgresEngineTransaction<T>(
   body: (tx: AnyPgTransaction) => Promise<T>,
   config?: PgTransactionConfig,
 ): Promise<T> {
-  if (!isPostgresTransactionHandle(db)) return db.transaction(body, config);
+  const run = (tx: AnyPgTransaction) =>
+    getPinnedPgliteTransaction(tx) === undefined ?
+      withWitnessedTransaction(tx, () => body(tx))
+    : body(tx);
+  if (!isPostgresTransactionHandle(db)) return db.transaction(run, config);
   // A savepoint takes no transaction config: Drizzle's nested transaction
   // has none to apply. A transaction handle is classified by itself; only a
   // connection's classification reads a serialized-resource declaration.
@@ -1287,7 +1291,7 @@ function openPostgresEngineTransaction<T>(
         recordEngineSavepoint(tx, handle);
         state.engineSavepointRecoveries.push(recovery);
         try {
-          const result = await body(tx);
+          const result = await run(tx);
           if (recovery.failure !== undefined) {
             throw new TransactionDoomedError({ cause: recovery.failure.cause });
           }
@@ -1338,7 +1342,9 @@ export function createPostgresBackend(
 }
 
 /**
- * Creates a full PostgreSQL backend on a transaction owned by the caller.
+ * Creates a full PostgreSQL backend on a live transaction. Server drivers
+ * require a handle from a TypeGraph transactionWithNative callback or tx.sql.
+ * PGlite can also attest a live external transaction through its pinned client.
  * Every TypeGraph statement is queued on the transaction's pinned connection,
  * including statements started concurrently by one Store operation. The caller
  * must await its work before the transaction callback returns.
@@ -1351,6 +1357,7 @@ export function createPostgresTransactionBackend(
   options: PostgresBackendOptions = {},
 ): AdapterBackend<AnyPgTransaction> {
   assertAdoptedDialect(tx, isPostgresTransactionHandle, "postgres");
+  assertNativeAdoptionLive(postgresNativeHandle(tx, undefined));
   return markAllocationBound(
     registerNativeAdoptionClassifier(
       createSqlBackend(buildPostgresEngineProfileInternal(tx, options, true)),
@@ -2979,7 +2986,7 @@ function buildPostgresEngineProfileInternal(
             isPostgresTransactionHandle,
             "postgres",
           );
-          refuseEndedNativeAdoption(
+          assertNativeAdoptionLive(
             postgresNativeHandle(externalTx, serializedResource),
           );
           // The caller owns BEGIN/COMMIT/ROLLBACK via its own
@@ -3026,7 +3033,7 @@ function buildPostgresEngineProfileInternal(
                   externalTx,
                   serializedResource,
                 );
-                refuseEndedNativeAdoption(adoptedHandle);
+                assertNativeAdoptionLive(adoptedHandle);
                 if (
                   !Number.isSafeInteger(options.waitBudgetMs) ||
                   options.waitBudgetMs <= 0

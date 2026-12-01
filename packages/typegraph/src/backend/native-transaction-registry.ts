@@ -16,7 +16,7 @@ const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
 // Bump when the shared record or any of its payloads changes incompatibly.
 // That includes NativeTransactionState as later slices add or reinterpret
 // fields, as well as the kind and meaning of the identity evidence in each map.
-const REGISTRY_LAYOUT = 8;
+const REGISTRY_LAYOUT = 9;
 
 type SavepointCleanupEvidence = Readonly<{
   binding: object;
@@ -42,6 +42,7 @@ type NativeTransactionRegistry = Readonly<{
   derivationSources: WeakMap<object, object>;
   boundTransactions: WeakMap<object, BoundNativeTransaction>;
   engineSavepoints: WeakMap<object, object>;
+  witnessedTransactions: WeakSet<object>;
   savepointCleanup: WeakMap<object, SavepointCleanupEvidence>;
   tokenProbes: WeakMap<object, ConnectionTransactionProbe | undefined>;
   pinnedProbes: WeakMap<object, () => boolean>;
@@ -64,6 +65,7 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     derivationSources: new WeakMap<object, object>(),
     boundTransactions: new WeakMap<object, BoundNativeTransaction>(),
     engineSavepoints: new WeakMap<object, object>(),
+    witnessedTransactions: new WeakSet<object>(),
     savepointCleanup: new WeakMap<object, SavepointCleanupEvidence>(),
     tokenProbes: new WeakMap<object, ConnectionTransactionProbe | undefined>(),
     pinnedProbes: new WeakMap<object, () => boolean>(),
@@ -101,6 +103,8 @@ function isCompatibleRegistry(
     value.derivationSources instanceof WeakMap &&
     "boundTransactions" in value &&
     value.boundTransactions instanceof WeakMap &&
+    "witnessedTransactions" in value &&
+    value.witnessedTransactions instanceof WeakSet &&
     "engineSavepoints" in value &&
     value.engineSavepoints instanceof WeakMap &&
     "savepointCleanup" in value &&

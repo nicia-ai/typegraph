@@ -2303,8 +2303,8 @@ try {
 ```
 
 The `details.reason` value `"unique-constraint-requires-empty-kind"` means the
-commit would leave a uniqueness constraint unenforced over rows that already
-exist: it adds or reshapes a unique constraint on a kind that holds rows
+schema change could strand a uniqueness reservation or leave existing rows
+unenforced. It adds, removes or reshapes a unique constraint on a kind that holds rows
 (including a kind the commit re-adds over rows a discarded drop left behind),
 or drops a member that sorts before the kind from the subclass component of a
 populated kind's `kindWithSubClasses` constraint (a removed `subClassOf` /
@@ -2312,8 +2312,8 @@ populated kind's `kindWithSubClasses` constraint (a removed `subClassOf` /
 commit neither validates existing rows against a unique constraint nor
 rebuilds its claims, so the kind must be empty. `details.constraints` names
 each blocked constraint — `kind`, `constraintName`, `cause`
-(`"constraint-added"`, `"constraint-reshaped"` or `"claim-axis-moved"`) and
-the claim `axis`, plus `lostKinds` for a component that dropped members. Declare the
+(`"constraint-added"`, `"constraint-reshaped"`, `"constraint-removed"` or `"claim-axis-moved"`) and
+the claim `axis` (the previous axis for a removal), plus `lostKinds` for a component that dropped members. Declare the
 constraint before the kind is populated, or empty the kind, commit, and write
 the rows back. See
 [Unique constraints need an empty kind](/schema-evolution#unique-constraints-need-an-empty-kind).
@@ -2380,6 +2380,7 @@ data check atomically:
 | `UNIQUE_CONSTRAINT_CHANGE_REQUIRES_ATOMIC_BACKEND` | The backend cannot verify that a kind is empty atomically with the schema-version compare-and-swap. A commit that adds or reshapes a unique constraint on a kind — a kind the commit adds included, since it may own rows a previous removal left behind — or moves a `kindWithSubClasses` claim, owes that check even when the kind is empty. Run the migration through a backend built by `createSqliteBackend` or `createPostgresBackend`, or implement `commitSchemaVersionWithPreflight`. |
 | `CONSTRAINT_FENCE_AUDIT_UNSUPPORTED` | The backend does not implement `readConstraintFenceViolations` at all, so neither `store.verifyConstraintFences()` nor a schema-tightening preflight can run. |
 | `CONSTRAINT_FENCE_AUDIT_FAMILY_UNSUPPORTED` | The backend ran the audit but did not answer the `edgeEndpointAssignability` family it was asked for (`misassignedEdgeEndpointRows` was left `undefined`). An empty report there would be indistinguishable from a clean database, so the audit refuses rather than reporting one. |
+| `UNWITNESSED_POSTGRES_TRANSACTION` | TypeGraph cannot establish the lifetime of the supplied node-postgres or postgres-js transaction handle. For graph and application writes use an adapter Store’s `transaction` callback and its `tx.sql`. For recorded or evolved adoption, pass the native handle from `backend.transactionWithNative`. |
 | `SCHEMA_WRITE_REQUIRES_READ_COMMITTED` | A PostgreSQL schema write took the advisory schema fence on a session that reports an isolation other than `read_committed` (`details.isolation`). Managed writers hold the schema row `FOR SHARE` without changing it, so only a fresh snapshot per statement lets the data check see what they committed while the schema write waited. TypeGraph opens its own schema-write transactions at `read_committed`, so this is raised for a caller-owned `REPEATABLE READ` or `SERIALIZABLE` transaction it cannot move: one handed to `adoptSchemaWriteTransaction`, or one under a transaction-scoped backend (`createPostgresTransactionBackend(tx)`), where every schema write — a commit, an activation, an identity schema transition, the provenance sidecar claim, removal materialization, a contribution rebuild — runs in a savepoint of the caller's transaction. Run the schema write in a `READ COMMITTED` transaction. The caller's transaction is left as it was: no lock held, no setting changed. |
 
 ### `BaseSchemaAdoptionTimeoutError`
@@ -2477,7 +2478,7 @@ native transaction, through the same transaction context or another one. Node an
 and `applyMergePlanInTransaction` hold such a unit;
 its rollback undoes every statement issued on the transaction since it opened, so an overlapping call
 could otherwise report success for a write that was then removed. On a Store whose backend is built over
-the application's own transaction (`createPostgresTransactionBackend(tx)`), every write and every
+a live adapter transaction (`createPostgresTransactionBackend(tx)`), every write and every
 `store.transaction()` holds such a unit: a call on that transaction handle started while one is open is
 refused with `"savepoint-open"`, a read included, and so is any member of a backend built over the handle
 (DDL, `ensureExtension`, statistics, a catalog probe). A read there is a call until it settles: any call

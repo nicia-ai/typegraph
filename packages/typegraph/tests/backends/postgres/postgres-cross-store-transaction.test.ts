@@ -1,12 +1,6 @@
 /**
- * #134: cross-store atomicity on PostgreSQL — a TypeGraph store and a
- * caller-owned node-postgres Drizzle connection sharing ONE Postgres
- * transaction via `store.withTransaction(externalTx)`.
- *
- * This is the canonical Direction-A shape from the issue: the caller
- * owns `db.transaction(async (sqlTx) => …)`, writes a relational row,
- * then enlists a TypeGraph node on the *same* connection. SQLite mirror
- * at `tests/cross-store-transaction.test.ts`.
+ * Cross-store atomicity on PostgreSQL. Application SQL and graph writes
+ * share a witnessed native transaction; a failure rolls back both layers.
  *
  * Skipped unless `POSTGRES_URL` is set (or `scripts/test-postgres.sh`).
  */
@@ -123,19 +117,21 @@ describe.runIf(process.env["POSTGRES_URL"])(
       const backend = createPostgresBackend(requireDefined(db));
       const store = createAdapterStore(PlainGraph, backend);
 
-      const sourceId = await requireDefined(db).transaction(async (sqlTx) => {
-        const insertedConnectors = await sqlTx
-          .insert(connectors)
-          .values({ name: "github" })
-          .returning({ id: connectors.id });
-        const connectorId = requireDefined(insertedConnectors[0]).id;
-        const txStore = store.withTransaction(sqlTx);
-        const source = await txStore.nodes.ArtifactSource.create({
-          connectorId,
-          label: "primary",
-        });
-        return source.id;
-      });
+      const sourceId = await backend.transactionWithNative(
+        async (_target, sqlTx) => {
+          const insertedConnectors = await sqlTx
+            .insert(connectors)
+            .values({ name: "github" })
+            .returning({ id: connectors.id });
+          const connectorId = requireDefined(insertedConnectors[0]).id;
+          const txStore = store.withTransaction(sqlTx);
+          const source = await txStore.nodes.ArtifactSource.create({
+            connectorId,
+            label: "primary",
+          });
+          return source.id;
+        },
+      );
 
       const rows = await requireDefined(db).select().from(connectors);
       expect(rows).toEqual([{ id: 1, name: "github" }]);
@@ -148,7 +144,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
       const store = createAdapterStore(PlainGraph, backend);
 
       await expect(
-        requireDefined(db).transaction(async (sqlTx) => {
+        backend.transactionWithNative(async (_target, sqlTx) => {
           await sqlTx.insert(connectors).values({ name: "orphan" });
           const txStore = store.withTransaction(sqlTx);
           await txStore.nodes.ArtifactSource.create({
@@ -164,24 +160,24 @@ describe.runIf(process.env["POSTGRES_URL"])(
     });
 
     it("commits a fulltext write with a relational row when the store is booted", async () => {
-      const [store] = await createAdapterStoreWithSchema(
-        FtGraph,
-        createPostgresBackend(requireDefined(db)),
-      );
+      const backend = createPostgresBackend(requireDefined(db));
+      const [store] = await createAdapterStoreWithSchema(FtGraph, backend);
 
-      const documentId = await requireDefined(db).transaction(async (sqlTx) => {
-        const insertedConnectors = await sqlTx
-          .insert(connectors)
-          .values({ name: "drive" })
-          .returning({ id: connectors.id });
-        const connectorId = requireDefined(insertedConnectors[0]).id;
-        const txStore = store.withTransaction(sqlTx);
-        const document = await txStore.nodes.Doc.create({
-          connectorId,
-          title: "quarterly revenue report",
-        });
-        return document.id;
-      });
+      const documentId = await backend.transactionWithNative(
+        async (_target, sqlTx) => {
+          const insertedConnectors = await sqlTx
+            .insert(connectors)
+            .values({ name: "drive" })
+            .returning({ id: connectors.id });
+          const connectorId = requireDefined(insertedConnectors[0]).id;
+          const txStore = store.withTransaction(sqlTx);
+          const document = await txStore.nodes.Doc.create({
+            connectorId,
+            title: "quarterly revenue report",
+          });
+          return document.id;
+        },
+      );
 
       expect(await requireDefined(db).select().from(connectors)).toHaveLength(
         1,
@@ -203,7 +199,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
       const store = createAdapterStore(FtGraph, backend);
 
       await expect(
-        requireDefined(db).transaction(async (sqlTx) => {
+        backend.transactionWithNative(async (_target, sqlTx) => {
           await sqlTx.insert(connectors).values({ name: "premature" });
           const txStore = store.withTransaction(sqlTx);
           await txStore.nodes.Doc.create({

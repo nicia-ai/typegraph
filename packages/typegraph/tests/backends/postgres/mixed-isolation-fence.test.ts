@@ -34,6 +34,7 @@ import {
   partOf,
   type Store,
   TransactionConflictError,
+  TransactionOutcomeUnknownError,
 } from "../../../src";
 import { deriveBackend } from "../../../src/backend/derive-backend";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
@@ -474,12 +475,10 @@ describe.runIf(process.env["POSTGRES_URL"])(
           expect(await writerStore.verifyConstraintFences()).toEqual([]);
         });
 
-        it("is told so with a typed conflict when the caller adopted its own transaction", async () => {
+        it("is told so with a typed conflict when adopting a witnessed transaction", async () => {
           const live = requirePostgres();
-          const staleStore = createAdapterStore(
-            acyclicGraph,
-            createPostgresBackend(live.stale),
-          );
+          const backend = createPostgresBackend(live.stale);
+          const staleStore = createAdapterStore(acyclicGraph, backend);
           const writerStore = createStore(
             acyclicGraph,
             createPostgresBackend(live.writer),
@@ -493,26 +492,32 @@ describe.runIf(process.env["POSTGRES_URL"])(
             { id: "b" },
           );
 
-          // The driver's own transaction, adopted: nothing between the fence
-          // and the caller translates the failure, so the fence itself must.
-          const error = await rejection(
-            live.stale.transaction(
-              async (externalTransaction) => {
+          // The adopted write must translate the fence failure on the pinned session.
+          const outcome = await rejection(
+            backend.transactionWithNative(
+              async (_target, externalTransaction) => {
                 const tx = staleStore.withTransaction(externalTransaction);
                 await tx.nodes.Task.getById(a.id);
                 await writerStore.edges.dependsOn.create(a, b);
-                await tx.edges.dependsOn.create(b, a);
+                const conflict = await rejection(
+                  tx.edges.dependsOn.create(b, a),
+                );
+                expectStaleSnapshotConflict(conflict);
+                throw conflict;
               },
               {
-                isolationLevel:
-                  isolationLevel === "serializable" ? "serializable" : (
-                    "repeatable read"
-                  ),
+                isolationLevel,
               },
             ),
           );
 
-          expectStaleSnapshotConflict(error);
+          // Releasing the native handle withholds automatic retry at the
+          // outer boundary; the underlying fence still reports its conflict.
+          expect(outcome).toBeInstanceOf(TransactionOutcomeUnknownError);
+          if (!(outcome instanceof TransactionOutcomeUnknownError))
+            throw outcome;
+          expect(outcome.details.reason).toBe("native-handle-released");
+          expectStaleSnapshotConflict(outcome.cause);
           expect(await writerStore.edges.dependsOn.find({})).toHaveLength(1);
           expect(await cycleViolations(writerStore)).toEqual([]);
         });

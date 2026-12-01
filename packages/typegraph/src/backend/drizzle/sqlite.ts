@@ -120,6 +120,7 @@ import {
 import { FIND_EDGES_ENDPOINT_FIXED_PARAM_COUNT } from "../edge-endpoint-sets";
 import { buildLiveNodeCandidates } from "../live-node-candidates";
 import {
+  assertNativeAdoptionLive,
   type ConnectionTransactionProbe,
   createNativeTransactionToken,
   type NativeHandle,
@@ -127,7 +128,6 @@ import {
   recordEngineSavepoint,
   recordNativeTransactionHandle,
   recordOpenedNativeTransaction,
-  refuseEndedNativeAdoption,
   registerNativeAdoptionClassifier,
   resolveNativeTransactionOfHandle,
 } from "../native-transaction-handle";
@@ -2518,7 +2518,7 @@ export function buildSqliteEngineProfile(
             );
           }
           assertAdoptedDialect(externalTx, isSqliteDrizzleHandle, "sqlite");
-          refuseEndedNativeAdoption(
+          assertNativeAdoptionLive(
             sqliteNativeHandle(externalTx, serializedResource),
           );
           // serializedQueue is deliberately NOT applied to an adopted tx: a
@@ -2563,7 +2563,7 @@ export function buildSqliteEngineProfile(
                   externalTx,
                   serializedResource,
                 );
-                refuseEndedNativeAdoption(adoptedHandle);
+                assertNativeAdoptionLive(adoptedHandle);
                 // SQLite has no SQL transaction-state query. The official sync
                 // client's inTransaction fact belongs to the exact connection this
                 // Drizzle transaction/session will execute on. A transaction-shaped

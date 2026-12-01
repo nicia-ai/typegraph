@@ -240,19 +240,19 @@ describe.runIf(process.env["POSTGRES_URL"])(
         metric: "cosine",
         indexType: "none",
       } as const;
-      const failure = await db
-        .transaction(async (nativeTx) => {
+      const failure = await backend
+        .transactionWithNative(async (_target, nativeTx) => {
           const adopted = await adopt(nativeTx, VecGraph.id, {
             waitBudgetMs: 2000,
           });
           const heldLocks = await nativeTx.execute<{
-            advisory_count: number;
+            holds_lock: boolean;
           }>(sql`
-            SELECT count(*)::integer AS advisory_count FROM pg_locks
+            SELECT count(*) > 0 AS holds_lock FROM pg_locks
             WHERE pid = pg_backend_pid() AND locktype = 'advisory'
               AND granted AND mode = 'ExclusiveLock'
           `);
-          expect(heldLocks.rows[0]?.advisory_count).toBeGreaterThan(0);
+          expect(heldLocks).toMatchObject({ rows: [{ holds_lock: true }] });
           await requireDefined(adopted.backend.ensureVectorSlotContributions)(
             [slot],
             {

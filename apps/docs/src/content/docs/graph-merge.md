@@ -189,14 +189,15 @@ diagnostics, warnings, and other report material known before apply.
 ### Apply a plan with application writes
 
 Use `applyMergePlanInTransaction(target, tx, artifact)` when the merge, a graph
-receipt or anchor, and application SQL must share one caller-owned commit. Build
+receipt or anchor, and application SQL must share one caller-owned commit. Here `backend` is the
+adapter backend used to create the target Store. Build
 `tx` by passing the native transaction to the **same target Store's**
 `withRecordedTransaction()` callback. Apply the plan before any other write to
 the target graph in that transaction; after it returns, the callback may make
 more graph writes and the caller may run more SQL on the native handle.
 
 ```typescript
-await db.transaction(async (nativeTx) => {
+await backend.transactionWithNative(async (_target, nativeTx) => {
   const { result: report, receipt } = await target.withRecordedTransaction(
     nativeTx,
     async (tx) => {
@@ -303,7 +304,7 @@ try {
     await planMergeForEvolution(target, evolutionPlan, [futureBranch]),
   );
 
-  await db.transaction(async (nativeTx) => {
+  await backend.transactionWithNative(async (_target, nativeTx) => {
     const { result: report, receipt } = await target.withEvolvedTransaction(
       nativeTx,
       evolutionPlan,
@@ -373,7 +374,7 @@ const { plan: mergePlan } = unwrap(await planCandidateWriteSetForEvolution({
   writeSet,
 }));
 
-await db.transaction(async (nativeTx) =>
+await backend.transactionWithNative(async (_target, nativeTx) =>
   target.withEvolvedTransaction(nativeTx, evolutionPlan, (tx) =>
     applyMergePlanInTransaction(target, tx, mergePlan),
   ),

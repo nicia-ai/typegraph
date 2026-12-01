@@ -752,7 +752,8 @@ statement memory. For a high-cardinality stream of SQL text, use
 ### Adopted schema transactions
 
 `store.withEvolvedTransaction(nativeTx, plan, callback, { waitBudgetMs })`
-requires an initialized adapter Store and a live caller-owned transaction.
+requires an initialized adapter Store and a live native transaction. On
+node-postgres and postgres-js, obtain it from `backend.transactionWithNative`.
 Plan the extension outside that transaction with `store.planEvolution()`.
 For change plans, the default exclusive schema-fence wait budget is 5,000 ms; a `SchemaFenceTimeoutError`
 requires rollback and retry of the complete application transaction. Omit
@@ -1013,20 +1014,25 @@ const backend = createPostgresBackend(db, { fulltext: false });
 
 #### `createPostgresTransactionBackend(tx, options?)`
 
-Creates a full backend on a Drizzle PostgreSQL transaction opened by the
-application. Use it when TypeGraph's tables share a transaction with other
+Creates a full backend on a live Drizzle PostgreSQL transaction. For server
+PostgreSQL drivers, including node-postgres, postgres-js and the Neon WebSocket
+Pool, supply the native handle from a TypeGraph transaction callback. PGlite
+also accepts a live external handle because its driver reports when it closes. Use it when
+TypeGraph's tables share a transaction with other
 application tables, especially when TypeGraph uses prefixed table names. Pass
 the same `PostgresBackendOptions` as `createPostgresBackend`:
 
 ```typescript
 import {
+  createPostgresBackend,
   createPostgresTransactionBackend,
   createPostgresTables,
 } from "@nicia-ai/typegraph/adapters/drizzle/postgres";
 
 const graphTables = createPostgresTables({ nodes: "app_graph_nodes" });
+const root = createPostgresBackend(db, { tables: graphTables });
 
-await db.transaction(async (tx) => {
+await root.transactionWithNative(async (_target, tx) => {
   const backend = createPostgresTransactionBackend(tx, {
     tables: graphTables,
   });
@@ -1037,8 +1043,8 @@ await db.transaction(async (tx) => {
 The factory requires a transaction handle and serializes TypeGraph statements
 on its single pinned connection, including concurrent reads started by the
 same Store operation. Backends created for the same transaction handle share
-one queue. The application owns commit and rollback and must await all work
-using these backends before its transaction callback returns.
+one queue. Await all work before returning from the callback. The outer
+transaction opener owns commit and rollback.
 Every transaction this backend opens for a Store call (each write, and each
 `store.transaction()`) is a savepoint on the application's transaction, and a
 savepoint's rollback undoes everything issued on that transaction since it was
@@ -1063,10 +1069,8 @@ working-copy manager's `lock_timeout` and allocation `search_path`, a vector
 search's index parameters) reads the caller's value in the statement that sets
 it and restores it before returning. A unit that fails rolls back to its
 savepoint, or leaves the transaction aborted for the application to roll back,
-and either rollback discards the setting. The queue orders statements, not
-units, so await each such call before starting other work on the same
-transaction: two overlapping calls can interleave their set and restore
-statements, and the transaction can then keep one call's value.
+and either rollback discards the setting. Await each call before starting another
+that needs a savepoint on the same transaction.
 
 `createPostgresBackend(tx)` also routes a PostgreSQL transaction handle to the
 transaction-scoped backend automatically. Use `createPostgresTransactionBackend`

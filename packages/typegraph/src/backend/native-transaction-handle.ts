@@ -16,11 +16,9 @@
  *    handle, never by the client it was opened from, and only while the
  *    handle reports its transaction open (a trigger's `RAISE(ROLLBACK)` ends
  *    a libSQL transaction mid-callback; both report a finished one closed).
- * 3. **Transaction object** — a Drizzle transaction object that is one per
- *    BEGIN or savepoint and executes only inside it (PostgreSQL's
- *    node-postgres and postgres-js) is identified by itself. Neither driver
- *    reports the transaction's end on the object, so a handle retained after
- *    its transaction resolves that ended transaction, never another.
+ * 3. **Witnessed transaction object** — for drivers without liveness
+ *    evidence on the handle, the adapter observes the actual transaction or
+ *    savepoint callback. Its object can be adopted only during that scope.
  * 4. **Verified connection token** — a handle that is only a connection
  *    (better-sqlite3's database, or a Drizzle transaction object over it,
  *    which runs on whatever transaction the connection has; Durable Object
@@ -54,9 +52,8 @@
  * A savepoint a caller opens resolves the enclosing transaction only where
  * proof 2 or 4 covers it (libSQL and PGlite keep the pinned handle;
  * better-sqlite3 inside an engine-opened transaction keeps the connection).
- * node-postgres and postgres-js hand a caller savepoint a new transaction
- * object with no link to the enclosing one, so its sessions share a state of
- * their own.
+ * node-postgres and postgres-js give raw caller savepoints a new object
+ * with no opener evidence, so adoption refuses them.
  *
  * Residuals, where the driver exposes no signal that would close them:
  *
@@ -64,12 +61,6 @@
  *   engine's transaction ends implicitly (a trigger's `RAISE(ROLLBACK)`) and
  *   the caller opens another before any lookup or engine publish observes the
  *   end, a lookup inside that one still honours the ended token.
- * - node-postgres keeps the pooled client on a Drizzle transaction object
- *   after its transaction ends and the client returns to the pool. A caller
- *   who keeps using that object past its callback runs statements on
- *   whatever the client does next, a later transaction included, while the
- *   object still resolves the transaction it was opened for.
- *
  * The dialect decides which proof a handle offers (`sqliteNativeHandle`,
  * `postgresNativeHandle`), with the one transaction-object classifier its
  * adoption boundaries use.
@@ -186,6 +177,14 @@ function liveIdentity(identity: object): object | undefined {
 
 /** The native transaction `handle` runs in, by the proof its kind offers. */
 function identifyNativeTransaction(handle: NativeHandle): object | undefined {
+  // A server driver wrapper has no evidence of its own. Its mapping to an
+  // enclosing transaction is useful only during this exact callback.
+  if (
+    handle.kind === "transaction" &&
+    (!nativeTransactionRegistry.witnessedTransactions.has(handle.handle) ||
+      nativeTransactionRegistry.endedIdentities.has(handle.handle))
+  )
+    return undefined;
   // Proof 1: a savepoint the engine opened.
   const enclosing = nativeTransactionRegistry.engineSavepoints.get(
     handle.handle,
@@ -199,7 +198,7 @@ function identifyNativeTransaction(handle: NativeHandle): object | undefined {
       return liveIdentity(handle.pinned);
     }
     case "transaction": {
-      // Proof 3: the per-BEGIN transaction object itself.
+      // Proof 3: this exact driver object is inside its witnessed callback.
       return handle.handle;
     }
     case "connection": {
@@ -232,17 +231,55 @@ export function resolveNativeTransactionOfHandle(
   );
 }
 
+/** The adapter observes both ends of this exact driver callback. */
+export async function withWitnessedTransaction<T>(
+  handle: object,
+  run: () => Promise<T>,
+): Promise<T> {
+  const witnessed = nativeTransactionRegistry.witnessedTransactions;
+  // A reused driver wrapper could let a retained reference address its next
+  // transaction. A wrapper can therefore earn this proof only once.
+  if (witnessed.has(handle)) throw new TransactionClosedError();
+  witnessed.add(handle);
+  try {
+    return await run();
+  } finally {
+    nativeTransactionRegistry.endedIdentities.add(handle);
+  }
+}
+
+/** A released savepoint handle closes even while its enclosing transaction lives. */
+export function hasWitnessedTransactionEnded(handle: object): boolean {
+  return (
+    nativeTransactionRegistry.endedIdentities.has(handle) &&
+    nativeTransactionRegistry.witnessedTransactions.has(handle)
+  );
+}
+
 /**
  * Refuse a pinned native handle whose own driver says the transaction ended.
  * A connection-level flag alone cannot identify which transaction ended.
  */
-export function refuseEndedNativeAdoption(handle: NativeHandle): void {
+export function assertNativeAdoptionLive(handle: NativeHandle): void {
   if (
-    handle.kind === "pinned" &&
-    identifyNativeTransaction(handle) === undefined
+    handle.kind === "connection" ||
+    identifyNativeTransaction(handle) !== undefined
+  )
+    return;
+  if (
+    handle.kind === "transaction" &&
+    !nativeTransactionRegistry.witnessedTransactions.has(handle.handle)
   ) {
-    throw new TransactionClosedError();
+    throw new ConfigurationError(
+      "TypeGraph cannot verify the lifetime of this PostgreSQL transaction handle.",
+      { code: "UNWITNESSED_POSTGRES_TRANSACTION" },
+      {
+        suggestion:
+          "Open the transaction with store.transaction and use tx.sql for application SQL, or use the bundled backend’s transactionWithNative callback.",
+      },
+    );
   }
+  throw new TransactionClosedError();
 }
 
 /** Registers the adapter's statement-free classifier on its root. */
@@ -434,7 +471,14 @@ export function resolveNativeTransactionHandle(
 ): object | undefined {
   for (const link of backendDerivationChain(backend)) {
     const bound = nativeTransactionRegistry.boundTransactions.get(link);
-    if (bound !== undefined) return liveIdentity(bound.nativeTransaction);
+    if (bound !== undefined) {
+      if (
+        bound.handle !== undefined &&
+        hasWitnessedTransactionEnded(bound.handle)
+      )
+        return undefined;
+      return liveIdentity(bound.nativeTransaction);
+    }
   }
   return undefined;
 }
@@ -453,7 +497,9 @@ export function isEngineSavepointBinding(backend: object): boolean {
  * object, or a savepoint handle of it), read from the same record as
  * {@link resolveNativeTransactionHandle}, and only while that record's native
  * transaction is live: what an engine built over a handle keys its savepoint
- * units by (`root-savepoint-units.ts`). `undefined` without a live record,
+ * units by (`root-savepoint-units.ts`). A closed witnessed handle is returned
+ * as the refusal address even after its live native identity has retired.
+ * Otherwise returns `undefined` without a live record,
  * or for an opener's own bind, which runs on no caller's handle.
  */
 export function resolveBoundTransactionHandle(
@@ -462,6 +508,11 @@ export function resolveBoundTransactionHandle(
   for (const link of backendDerivationChain(backend)) {
     const bound = nativeTransactionRegistry.boundTransactions.get(link);
     if (bound !== undefined) {
+      if (
+        bound.handle !== undefined &&
+        hasWitnessedTransactionEnded(bound.handle)
+      )
+        return bound.handle;
       return liveIdentity(bound.nativeTransaction) === undefined ? undefined : (
           bound.handle
         );

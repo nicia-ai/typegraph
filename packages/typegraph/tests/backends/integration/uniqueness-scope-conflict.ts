@@ -319,14 +319,25 @@ export function registerUniquenessScopeConflictIntegrationTests(
       const id = "unique_scope_conflict_fix";
       const seeded = await seedJoinedDatabase(context, id);
 
-      // Dropping the declaration from one kind is never gated, so it commits
-      // on a populated kind.
+      const legacy = await context.createStore(separatedGraph(id));
+      await legacy.nodes.MixedBase.update(seeded.baseId, {
+        exempt: "released",
+      });
+      // A live row outside the conditional constraint still counts toward occupancy.
+      await expect(
+        context.createStore(separatedGraph(id, false)),
+      ).rejects.toMatchObject({
+        details: {
+          reason: "unique-constraint-requires-empty-kind",
+          constraints: [{ kind: "MixedBase", cause: "constraint-removed" }],
+        },
+      });
+      expect(await activeVersion(context, id)).toBe(2);
+      await legacy.nodes.MixedBase.delete(seeded.baseId);
       const fixed = await context.createStore(separatedGraph(id, false));
       expect(await activeVersion(context, id)).toBe(3);
       await fixed.nodes.MixedSub.create({ x: "fresh" });
-      expect(await xOf(fixed.nodes.MixedBase.getById(seeded.baseId))).toBe(
-        HELD,
-      );
+      expect(await fixed.nodes.MixedBase.count()).toBe(0);
 
       expectScopeConflict(
         await rollbackSchema(context.getBackend(), id, 2).catch(

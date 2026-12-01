@@ -72,7 +72,7 @@ function stubTransactionalDatabase(): Readonly<{
   const db = {
     $client: { query: () => Promise.resolve({ rows: [] }) },
     transaction<T>(fn: (tx: typeof transaction) => Promise<T>): Promise<T> {
-      return fn(transaction);
+      return fn({ ...transaction });
     },
   } as unknown as AnyPgDatabase;
   return { db, statements };
@@ -215,7 +215,7 @@ describe("Postgres pg_trgm extension prerequisite", () => {
     const db = {
       $client: { query: () => Promise.resolve({ rows: [] }) },
       transaction<T>(fn: (tx: typeof transaction) => Promise<T>): Promise<T> {
-        return fn(transaction);
+        return fn({ ...transaction });
       },
     } as unknown as AnyPgDatabase;
     const backend = createPostgresBackend(db, { vector: false });

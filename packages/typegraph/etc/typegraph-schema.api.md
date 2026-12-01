@@ -8673,7 +8673,7 @@ type UniqueIntrospection = Readonly<{
 
 // @public
 export type UniquenessClaimGate = Readonly<{
-    cause: "constraint-added" | "constraint-reshaped";
+    cause: "constraint-added" | "constraint-reshaped" | "constraint-removed";
     kind: string;
     constraintName: string;
     axis: string;

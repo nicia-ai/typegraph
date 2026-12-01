@@ -2577,7 +2577,7 @@ await store.transaction(async (tx) => {
 });
 ```
 
-A Store whose backend is built over the application's own transaction (`createPostgresTransactionBackend(tx)`,
+A Store whose backend is built over a live adapter transaction (`createPostgresTransactionBackend(tx)`,
 or `createSqliteBackend(tx, { executionProfile: { transactionMode: "drizzle" } })` over a Drizzle SQLite
 transaction such as libSQL's; without that profile a libSQL transaction handle is framed with `BEGIN`, which
 fails inside the application's transaction) takes a savepoint on that transaction for every write and every
@@ -2624,6 +2624,10 @@ When the driver reports that a retained native transaction handle has ended, the
 adoption with `TransactionClosedError` before it sends SQL. This applies to the per-transaction
 libSQL and PGlite handles whether TypeGraph or the application opened the transaction. The libSQL
 adapter has no schema-write adoption entry point.
+
+On node-postgres and postgres-js, pass a handle supplied by a TypeGraph transaction
+callback. A handle from an application-opened Drizzle transaction or savepoint raises
+`ConfigurationError` with `details.code === "UNWITNESSED_POSTGRES_TRANSACTION"`.
 
 The rule holds across transaction contexts. The running calls and the open unit belong to the native
 transaction, not to a context, so two contexts over one native transaction (a history Store's

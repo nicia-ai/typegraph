@@ -9695,7 +9695,7 @@ type UniqueIntrospection = Readonly<{
 
 // @public
 type UniquenessClaimGate = Readonly<{
-    cause: "constraint-added" | "constraint-reshaped";
+    cause: "constraint-added" | "constraint-reshaped" | "constraint-removed";
     kind: string;
     constraintName: string;
     axis: string;

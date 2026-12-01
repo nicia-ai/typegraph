@@ -818,24 +818,21 @@ handle of it) is identified by its connection: adoptions are checked as one tran
 handed the same Drizzle object or two Drizzle wrappers of that connection. Two connections to one
 database file run two transactions and are not joined.
 
-Where it cannot prove that, the contexts are not checked against each other: contexts adopted inside a
-savepoint you open yourself on node-postgres or postgres.js, whose savepoint object is not linked to the
-enclosing transaction, are treated as two transactions, so a call on one that overlaps a unit on the
-other runs, and the unit's rollback can undo its completed, successfully reported writes. Await every
-call on one context before starting a call on another there.
+On node-postgres and postgres-js, adoption requires a native handle from a TypeGraph transaction
+callback. A new Drizzle wrapper for an application-opened transaction or savepoint does not identify
+its lifetime. Adoption raises `ConfigurationError` with `details.code === "UNWITNESSED_POSTGRES_TRANSACTION"`.
+Use `store.transaction` for graph and application writes, or `backend.transactionWithNative`
+when a recorded or evolved Store needs a native handle.
 
-Nor does it reach statements TypeGraph does not send. `tx.sql` hands out the native transaction handle, so
-a statement an application issues through it is never refused and never counted as running: issued while
-a `bulkHardDelete` or adopted merge apply on the same context holds its savepoint, it runs inside that
-savepoint and is rolled back with the unit although it reported success. Await every call that takes a
-unit before issuing statements through `tx.sql`.
+Sequence application SQL on `tx.sql` with graph operations. A raw statement issued while a graph call
+holds a savepoint runs inside that savepoint and rolls back if the graph call rolls back.
 
 A Store-owned transaction waits for admitted reads and writes to finish after its callback settles.
 The callback view refuses fresh calls with `TransactionClosedError`. Keep awaiting every call the
 callback starts, including after a sibling rejects, to observe each result. `Promise.allSettled`
 waits for all of them.
 
-A Store over a backend built on the application's own transaction (`createPostgresTransactionBackend(tx)`)
+A Store over a backend built on a live adapter transaction (`createPostgresTransactionBackend(tx)`)
 takes a savepoint on that transaction for each write, and refuses a TypeGraph call that would overlap one,
 any member of the backend included
 (see [Overlapping calls in one transaction](/schemas-stores#overlapping-calls-in-one-transaction)). The
@@ -844,8 +841,8 @@ TypeGraph call's savepoint is open runs inside it: if that call fails, its savep
 the application's statement with it, although the statement itself succeeded. Run application statements
 between TypeGraph calls, not beside them. A backend built over a TypeGraph savepoint's own handle (code
 running inside the call that opened it) is the call's own work and is not refused. The refusal relies on
-the driver proving which native transaction the handle runs in: PostgreSQL transaction objects and libSQL
-transaction handles do. On a Drizzle-framed SQLite transaction handle whose driver offers no such proof
+the driver proving which native transaction the handle runs in: TypeGraph-witnessed PostgreSQL transactions and live libSQL
+transaction handles supply that evidence. On a Drizzle-framed SQLite transaction handle whose driver offers no such proof
 (`sqlite-proxy`, for example), backends built over the same handle object are checked against each
 other, but a backend over a different handle object of the same transaction, and a Store context adopted on
 the handle, are not; await each call on a Store built over one. A transaction TypeGraph opens on such a

@@ -17,7 +17,10 @@ import {
   recordEngineSavepoint,
   recordNativeTransactionHandle,
   recordOpenedNativeTransaction,
+  resolveBoundTransactionHandle,
   resolveNativeTransactionHandle,
+  resolveNativeTransactionOfHandle,
+  withWitnessedTransaction,
 } from "../src/backend/native-transaction-handle";
 import { resolveNativeTransactionState } from "../src/store/native-transaction-state";
 import {
@@ -75,14 +78,27 @@ function bindOnConnection(connection: object): object {
 }
 
 describe("native transaction record", () => {
-  it("records a per-BEGIN transaction object as itself (proof 3), and every bind on it resolves it", () => {
+  it("proves a server handle only for its witnessed callback, across bindings and derivations", async () => {
     const handle = { begin: 1 };
+    const descriptor = { kind: "transaction", handle } as const;
     const first = boundBackend();
     const second = boundBackend();
-    recordNativeTransactionHandle(first, { kind: "transaction", handle });
-    recordNativeTransactionHandle(second, { kind: "transaction", handle });
-    expect(resolveNativeTransactionHandle(first)).toBe(handle);
-    expect(resolveNativeTransactionHandle(second)).toBe(handle);
+    const derived = deriveBackend(deriveBackend(first, {}), {});
+    expect(resolveNativeTransactionOfHandle(descriptor)).toBeUndefined();
+    await withWitnessedTransaction(handle, () => {
+      recordNativeTransactionHandle(first, descriptor);
+      recordNativeTransactionHandle(second, descriptor);
+      expect(resolveNativeTransactionHandle(first)).toBe(handle);
+      expect(resolveNativeTransactionHandle(second)).toBe(handle);
+      expect(resolveNativeTransactionHandle(derived)).toBe(handle);
+      const state = resolveNativeTransactionState(first);
+      expect(resolveNativeTransactionState(second)).toBe(state);
+      expect(resolveNativeTransactionState(derived)).toBe(state);
+      return Promise.resolve();
+    });
+    expect(resolveNativeTransactionOfHandle(descriptor)).toBeUndefined();
+    expect(resolveNativeTransactionHandle(derived)).toBeUndefined();
+    expect(resolveBoundTransactionHandle(derived)).toBe(handle);
   });
 
   it("records two transaction objects that pin one driver transaction handle as that handle (proof 2)", () => {
@@ -127,14 +143,6 @@ describe("native transaction record", () => {
     expect(resolveNativeTransactionHandle(bind())).toBeUndefined();
     state.open = true;
     expect(resolveNativeTransactionHandle(bind())).toBeUndefined();
-  });
-
-  it("resolves the record along the derivation chain", () => {
-    const handle = { begin: 1 };
-    const bound = boundBackend();
-    recordNativeTransactionHandle(bound, { kind: "transaction", handle });
-    const derived = deriveBackend(deriveBackend(bound, {}), {});
-    expect(resolveNativeTransactionHandle(derived)).toBe(handle);
   });
 
   it("records nothing for a backend no engine bound", () => {
@@ -238,33 +246,36 @@ describe("native transaction record of a connection token (proof 4)", () => {
 });
 
 describe("native transaction record of a nested handle", () => {
-  it("records a savepoint the engine opened, at any depth, as the transaction it is in (proof 1)", () => {
-    const transaction = { begin: 1 };
-    const savepoint = { savepoint: 1 };
-    const nestedSavepoint = { savepoint: 2 };
-    recordEngineSavepoint(savepoint, {
-      kind: "transaction",
-      handle: transaction,
+  it("binds nested witnessed savepoints to their enclosing transaction only while each is open", async () => {
+    const outer = { kind: "transaction", handle: { begin: 1 } } as const;
+    const middle = { kind: "transaction", handle: { savepoint: 1 } } as const;
+    const inner = { kind: "transaction", handle: { savepoint: 2 } } as const;
+    const bound = boundBackend();
+    await withWitnessedTransaction(outer.handle, async () => {
+      recordEngineSavepoint(middle.handle, outer);
+      expect(resolveNativeTransactionOfHandle(middle)).toBeUndefined();
+      await withWitnessedTransaction(middle.handle, async () => {
+        expect(resolveNativeTransactionOfHandle(middle)).toBe(outer.handle);
+        recordEngineSavepoint(inner.handle, middle);
+        await withWitnessedTransaction(inner.handle, () => {
+          recordNativeTransactionHandle(bound, inner);
+          expect(resolveNativeTransactionHandle(bound)).toBe(outer.handle);
+          return Promise.resolve();
+        });
+        expect(resolveNativeTransactionOfHandle(inner)).toBeUndefined();
+        expect(resolveNativeTransactionHandle(bound)).toBeUndefined();
+        expect(resolveBoundTransactionHandle(bound)).toBe(inner.handle);
+        expect(resolveNativeTransactionOfHandle(middle)).toBe(outer.handle);
+      });
+      expect(resolveNativeTransactionOfHandle(middle)).toBeUndefined();
+      expect(resolveNativeTransactionOfHandle(outer)).toBe(outer.handle);
     });
-    recordEngineSavepoint(nestedSavepoint, {
-      kind: "transaction",
-      handle: savepoint,
-    });
-    for (const handle of [savepoint, nestedSavepoint]) {
-      const bound = boundBackend();
-      recordNativeTransactionHandle(bound, { kind: "transaction", handle });
-      expect(resolveNativeTransactionHandle(bound)).toBe(transaction);
-    }
   });
 
-  it("records a savepoint the engine never saw opened as itself", () => {
-    const savepoint = { savepoint: 1 };
+  it("cannot bind a server savepoint the engine never witnessed", () => {
     const bound = boundBackend();
-    recordNativeTransactionHandle(bound, {
-      kind: "transaction",
-      handle: savepoint,
-    });
-    expect(resolveNativeTransactionHandle(bound)).toBe(savepoint);
+    recordNativeTransactionHandle(bound, { kind: "transaction", handle: {} });
+    expect(resolveNativeTransactionHandle(bound)).toBeUndefined();
   });
 
   it("records a transaction object on a connection the engine has published a live transaction on as that transaction, and nothing outside the span", async () => {
@@ -290,25 +301,6 @@ describe("native transaction record of a nested handle", () => {
 });
 
 describe("native transaction state", () => {
-  it("is one object for every binding recorded on one native transaction", () => {
-    const handle = { begin: 1 };
-    const first = boundBackend();
-    const second = boundBackend();
-    recordNativeTransactionHandle(first, {
-      kind: "transaction",
-      handle,
-    });
-    recordNativeTransactionHandle(second, {
-      kind: "transaction",
-      handle,
-    });
-    const state = resolveNativeTransactionState(first);
-    expect(resolveNativeTransactionState(second)).toBe(state);
-    expect(resolveNativeTransactionState(deriveBackend(second, {}))).toBe(
-      state,
-    );
-  });
-
   // The scope savepoint-local state had when it was keyed by the binding's
   // derivation root: one binding's sessions share it, no two bindings do.
   it("is the binding's state when the engine recorded nothing: shared by its sessions and derivations, by no other binding", () => {

@@ -5136,9 +5136,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * stores use {@link withRecordedTransaction}, which adopts the same handle
    * and flushes capture before the caller commits.
    *
-   * `withTransaction` is driver-agnostic; how the caller opens the
-   * transaction is not. **Async drivers** (node-postgres,
-   * `neon-serverless` Pool, libsql) use `db.transaction(async …)`.
+   * On node-postgres and postgres-js the adapter must witness the outer
+   * transaction. Use `backend.transactionWithNative`, or open a plain
+   * Store transaction and use its `tx.sql` for application rows.
+   * A live libSQL handle may come from `db.transaction(async …)`.
    * **Synchronous `better-sqlite3`** cannot — its driver rejects an
    * `async` transaction callback (`Transaction function cannot return a
    * promise`) and the async continuation would run outside the
@@ -5157,8 +5158,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    *
    * @example
    * ```typescript
-   * // Async driver (Postgres / libsql):
-   * await db.transaction(async (sqlTx) => {
+   * // Use the adapter backend that opened the transaction.
+   * await backend.transactionWithNative(async (_target, sqlTx) => {
    *   const connector = await createConnectorRow(sqlTx, input); // Drizzle
    *   const txStore = store.withTransaction(sqlTx);
    *   await txStore.nodes.ArtifactSource.create({              // TypeGraph
@@ -5289,8 +5290,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * cross-store atomicity on a history-enabled store:
    *
    * ```typescript
-   * // Async driver (Postgres / libsql):
-   * await db.transaction(async (pgTx) => {
+   * // Use the adapter backend that opened the transaction.
+   * await backend.transactionWithNative(async (_target, pgTx) => {
    *   const { receipt } = await store.withRecordedTransaction(pgTx, async (tx) => {
    *     await tx.nodes.Document.update(documentId, props); // graph write
    *   });

@@ -4187,7 +4187,7 @@ export type AdapterBackend<TNativeTransaction> = GraphBackend &
       ) => Promise<T>,
       options?: TransactionOptions,
     ) => Promise<T>;
-    /** Adopts a caller-owned, already-open adapter transaction. */
+    /** Adopts a live adapter transaction. Server PostgreSQL drivers require a TypeGraph-witnessed handle. */
     adoptTransaction: (
       this: void,
       externalTransaction: TNativeTransaction,

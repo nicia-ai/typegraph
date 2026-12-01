@@ -16,14 +16,8 @@
  * A savepoint is not a transaction of its own: one the engine opens resolves
  * the enclosing transaction's state on every driver that has one. A caller's
  * own savepoint resolves it only where the driver proves the enclosing
- * transaction (`CALLER_SAVEPOINT_PROOF_DRIVERS`); elsewhere Drizzle's
- * savepoint object has no link to the enclosing one, and its sessions share
- * a state of their own (`src/backend/native-transaction-handle.ts`).
- *
- * Two transactions open at once on one pool never share a state, and two
- * wrappers the serialized-resource audit identifies as one connection share
- * a state only inside one transaction: naming the connection is not proof of
- * the transaction (`resolveConnectionIdentity`).
+ * transaction (`CALLER_SAVEPOINT_PROOF_DRIVERS`). The two server PostgreSQL
+ * drivers cannot attest that scope, so adoption refuses before use.
  */
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -37,7 +31,10 @@ import { backendDerivationRoot } from "../../../src/backend/derive-backend";
 import { createPostgresBackend } from "../../../src/backend/drizzle/postgres";
 import { sharesSerializedTransactionResource } from "../../../src/backend/transaction-resource";
 import type { AdapterBackend } from "../../../src/backend/types";
-import { TransactionClosedError } from "../../../src/errors";
+import {
+  ConfigurationError,
+  TransactionClosedError,
+} from "../../../src/errors";
 import type { NativeTransactionState } from "../../../src/store/native-transaction-state";
 import {
   enterTransactionOperation,
@@ -358,32 +355,33 @@ export function registerNativeTransactionHandleProbeTests(
   });
 
   describe("native transaction state of a savepoint", () => {
-    it("resolves a caller's own savepoint in a TypeGraph-owned transaction to the enclosing state exactly where the driver proves the enclosing transaction", async () => {
+    it("accepts a caller's own savepoint only when the handle proves its enclosing transaction", async () => {
       const backend = context.getBackend();
       const [plain] = await createAdapterStoreWithSchema(probeGraph, backend);
-      const observed = await backend.transactionWithNative(
-        async (target, native) => {
-          const opener = openTransactionSession(target).native;
-          // Returns synchronously: better-sqlite3 runs the savepoint's
-          // callback synchronously and refuses a promise.
-          const inSavepoint = await (
-            native as CallerTransactionHandle
-          ).transaction((savepoint) => [
-            stateOf(plain.withTransaction(savepoint)),
-            stateOf(plain.withTransaction(savepoint)),
-          ]);
-          return { opener, inSavepoint };
-        },
-      );
-      const [first, second] = observed.inSavepoint;
-      expect({
-        driver: context.driver,
-        joinsEnclosing: first === observed.opener,
-        sharedWithinSavepoint: first === second,
-      }).toEqual({
-        driver: context.driver,
-        joinsEnclosing: CALLER_SAVEPOINT_PROOF_DRIVERS.has(context.driver),
-        sharedWithinSavepoint: true,
+      await backend.transactionWithNative(async (target, native) => {
+        const opener = openTransactionSession(target).native;
+        // better-sqlite3 requires a synchronous savepoint callback.
+        const result = await (native as CallerTransactionHandle).transaction(
+          (savepoint) => {
+            try {
+              const first = stateOf(plain.withTransaction(savepoint));
+              return {
+                joinsEnclosing: first === opener,
+                sharesState:
+                  stateOf(plain.withTransaction(savepoint)) === first,
+              };
+            } catch (error) {
+              if (!(error instanceof ConfigurationError)) throw error;
+              return { refused: error.details["code"] };
+            }
+          },
+        );
+        expect(result).toEqual(
+          CALLER_SAVEPOINT_PROOF_DRIVERS.has(context.driver) ?
+            { joinsEnclosing: true, sharesState: true }
+          : { refused: "UNWITNESSED_POSTGRES_TRANSACTION" },
+        );
+        expect(stateOf(plain.withTransaction(native))).toBe(opener);
       });
     });
 
