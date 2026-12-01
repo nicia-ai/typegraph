@@ -23,13 +23,16 @@ import {
 import { activeOnlyAxisReferences } from "../store/claims/edge-claims";
 import {
   enterOperation,
-  openTransactionSession,
+  openRootTransaction,
   type OperationEntry,
   operationEntryBackend,
   type StatementBackend,
-  type StoreTransactionBackend,
 } from "../store/operation-scope";
-import { storeBackend, storeRuntime } from "../store/runtime-port";
+import {
+  anotherCopyInterchange,
+  storeBackend,
+  storeRuntime,
+} from "../store/runtime-port";
 import { type Store } from "../store/store";
 import { compareStrings } from "../utils/compare";
 import { nowIso } from "../utils/date";
@@ -199,6 +202,11 @@ export function exportGraphStream<G extends GraphDef>(
   store: Store<G>,
   options?: ExportStreamOptionsInput,
 ): AsyncIterable<GraphInterchangeChunk> {
+  // A Store another copy of TypeGraph built is exported by that copy: the
+  // snapshot, and the connection lease that comes with it, are its own.
+  // `exportGraph` buffers this stream, so it is covered by the same handover.
+  const owningCopy = anotherCopyInterchange(store);
+  if (owningCopy !== undefined) return owningCopy.exportGraphStream(options);
   const backend = storeBackend(store);
   return markExportStreamBackend(
     exportGraphStreamFromBackend(store, backend, options),
@@ -408,13 +416,13 @@ async function* exportGraphStreamFromBackend<G extends GraphDef>(
       try {
         const started =
           backend.capabilities.execution.interactiveTransactions ?
-            backend.transaction(
-              // The export opened this snapshot transaction: its session opens
-              // here, and the whole stream is its one operation. Nothing else
-              // holds the transaction, so no other call interleaves with the
-              // pages it produces.
-              (target: StoreTransactionBackend) =>
-                produce(enterOperation(openTransactionSession(target))),
+            openRootTransaction(
+              backend,
+              // The export opened this snapshot transaction, with its one
+              // session, and the whole stream is its one operation. Nothing
+              // else holds the transaction, so no other call interleaves with
+              // the pages it produces.
+              (session) => produce(enterOperation(session)),
               {
                 isolationLevel: "repeatable_read",
                 accessMode: "read_only",

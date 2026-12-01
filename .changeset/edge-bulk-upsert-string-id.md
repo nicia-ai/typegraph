@@ -1,0 +1,5 @@
+---
+"@nicia-ai/typegraph": patch
+---
+
+`edges.*.bulkUpsertById()` now accepts plain `string` IDs in addition to branded `EdgeId<E>` values on both `Store` and `TransactionContext`, matching `nodes.*.bulkUpsertById()`, `nodes.*.upsertById()`, `nodes.*.bulkReplaceById()`, and `edges.*.bulkInsert()` while preserving the four-parameter `EdgeBulkUpsertItem` type alias signature. Callers upserting edges with deterministic external string IDs no longer need to wrap them with `asEdgeId()`, while creating new edges with empty string IDs (`""`) is rejected atomically with `ValidationError` across `edges.*.bulkUpsertById()` and edge creation methods with consistent upfront validation across native and portable batch paths (updates and resurrections of pre-existing legacy empty-ID edge rows remain preserved). In `graph-merge`, branch-only legacy empty-ID edges are surfaced during planning as `InvalidMergePlanError` with recovery instructions to re-key the edge on its source branch. Returned edges retain their branded `EdgeId<E>`, and ID-referencing operations (`getById`, `getByIds`, `update`, `delete`, `hardDelete`, `bulkDelete`, `bulkHardDelete`) remain branded.

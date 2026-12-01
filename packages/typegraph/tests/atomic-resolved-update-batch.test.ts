@@ -25,7 +25,7 @@ import { tables as sqliteTables } from "../src/backend/drizzle/schema/sqlite";
 import { createSqliteBackend } from "../src/backend/drizzle/sqlite";
 import { createLibsqlBackend } from "../src/backend/sqlite/libsql";
 import type { GraphBackend } from "../src/backend/types";
-import { rowPropsToObject } from "../src/backend/types";
+import { rowPropsToJsonText, rowPropsToObject } from "../src/backend/types";
 import { defineEdge, defineGraph, defineNode } from "../src/core";
 import { CompilerInvariantError, DatabaseOperationError } from "../src/errors";
 import { disjointWith, partOf } from "../src/ontology";
@@ -125,6 +125,7 @@ describe("atomic resolved update batches", () => {
         id: row.id,
         props: { ...rowPropsToObject(row.props), score: 10 },
         expectedVersion: row.version,
+        expectedProps: rowPropsToJsonText(row.props),
       })),
       schemaFence: { graphId: graph.id, expectedVersion: 1 },
     });
@@ -214,6 +215,7 @@ describe("atomic resolved update batches", () => {
           id: row.id,
           props: { ...rowPropsToObject(row.props), score: 100 },
           expectedVersion: row.version,
+          expectedProps: rowPropsToJsonText(row.props),
         })),
         schemaFence: { graphId: graph.id, expectedVersion: 1 },
       }),
@@ -332,11 +334,54 @@ describe("atomic resolved update batches", () => {
         id: row.id,
         props: { ...rowPropsToObject(row.props), score: 10 },
         expectedVersion: row.version,
+        expectedProps: rowPropsToJsonText(row.props),
       })),
       schemaFence: { graphId: graph.id, expectedVersion: 1 },
     });
 
     expect(rows).toEqual([]);
+    expect(await store.nodes.Person.getById("a" as never)).toMatchObject({
+      score: 3,
+    });
+    expect(await store.nodes.Person.getById("b" as never)).toMatchObject({
+      score: 2,
+    });
+  });
+
+  // What a hard delete and same-millisecond recreate leaves: the version the
+  // set read, every timestamp, and other props. The guard compares both.
+  it("updates no node when one preimage holds other props at the same version", async () => {
+    const { backend, db, profile, store } = await fixture();
+    await store.nodes.Person.bulkCreate([
+      { id: "a", props: { name: "A", score: 1 } },
+      { id: "b", props: { name: "B", score: 2 } },
+    ]);
+    const before = await requireDefined(backend.getNodes)(
+      graph.id,
+      Person.kind,
+      ["a", "b"],
+    );
+    await db
+      .update(sqliteTables.nodes)
+      .set({ props: JSON.stringify({ name: "A", score: 3 }) })
+      .where(eq(sqliteTables.nodes.id, "a"));
+
+    const rows = await requireDefined(profile.updateNodes)({
+      entries: before.map((row) => ({
+        graphId: graph.id,
+        kind: row.kind,
+        id: row.id,
+        props: { ...rowPropsToObject(row.props), score: 10 },
+        expectedVersion: row.version,
+        expectedProps: rowPropsToJsonText(row.props),
+      })),
+      schemaFence: { graphId: graph.id, expectedVersion: 1 },
+    });
+
+    expect(rows).toEqual([]);
+    expect(await backend.getNode(graph.id, Person.kind, "a")).toMatchObject({
+      version: 1,
+    });
     expect(await store.nodes.Person.getById("a" as never)).toMatchObject({
       score: 3,
     });
@@ -363,6 +408,7 @@ describe("atomic resolved update batches", () => {
             id: row.id,
             props: rowPropsToObject(row.props),
             expectedVersion: row.version,
+            expectedProps: rowPropsToJsonText(row.props),
           },
         ],
         schemaFence: { graphId: graph.id, expectedVersion: 1 },
@@ -517,9 +563,11 @@ describe("atomic resolved update batches", () => {
     const profile = requireDefined(
       resolveBundledRootAtomicMutationPrograms(budgetedBackend),
     );
-    expect(requireDefined(profile.updateNodes).maxEntries).toBe(512);
+    // A member binds its id three times, its new props and its preimage's
+    // version and stored props: 14 per statement under 100 binds, 31 × 14 + 1.
+    expect(requireDefined(profile.updateNodes).maxEntries).toBe(435);
     expect(requireDefined(profile.updateEdges).maxEntries).toBe(187);
-    expect(requireDefined(profile.mutateNodes).maxEntries).toBe(512);
+    expect(requireDefined(profile.mutateNodes).maxEntries).toBe(435);
     expect(requireDefined(profile.mutateEdges).maxEntries).toEqual({
       durableConvergence: 7,
       resolvedSet: 187,
@@ -688,12 +736,13 @@ describe("atomic resolved update batches", () => {
         },
       },
     ];
-    const nodeUpdates = Array.from({ length: 16 }, (_, index) => ({
+    const nodeUpdates = Array.from({ length: 13 }, (_, index) => ({
       graphId: graph.id,
       kind: Person.kind,
       id: `node-${index}`,
       props: { name: `Node ${index}`, score: index },
       expectedVersion: 1,
+      expectedProps: JSON.stringify({ name: `Node ${index}`, score: 0 }),
     }));
     const edgeCreates = [
       {
@@ -730,9 +779,10 @@ describe("atomic resolved update batches", () => {
       {
         graphId: graph.id,
         kind: Person.kind,
-        id: "node-16",
-        props: { name: "Node 16", score: 16 },
+        id: "node-13",
+        props: { name: "Node 13", score: 13 },
         expectedVersion: 1,
+        expectedProps: JSON.stringify({ name: "Node 13", score: 0 }),
       },
     ];
     const edgeUpdateOnlyChunk = Array.from({ length: 6 }, (_, index) => ({
@@ -854,11 +904,11 @@ describe("atomic resolved update batches", () => {
     );
 
     // Every statement is independently chunked. These exact counts pin each
-    // widest D1-sized slot (17 nodes or 6 edges), so the shared chunk formula
+    // widest D1-sized slot (14 nodes or 6 edges), so the shared chunk formula
     // cannot silently become too wide.
-    expect(parameterCounts.slice(1, 4)).toEqual([88, 78, 21]);
+    expect(parameterCounts.slice(1, 4)).toEqual([86, 66, 18]);
     expect(parameterCounts.slice(5, 8)).toEqual([62, 62, 9]);
-    expect(parameterCounts.slice(8)).toEqual([93, 79, 85, 65]);
+    expect(parameterCounts.slice(8)).toEqual([92, 67, 85, 65]);
     for (const parameterCount of parameterCounts) {
       expect(parameterCount).toBeLessThanOrEqual(100);
     }

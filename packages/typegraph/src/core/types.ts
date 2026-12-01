@@ -1,6 +1,7 @@
 import { type z } from "zod";
 
 import { ValidationError } from "../errors";
+import { type KindSchema } from "./kind-schema";
 
 // ============================================================
 // Cross-cutting Discriminators
@@ -50,14 +51,26 @@ declare const __nodeId: unique symbol;
 /** Brand symbol for EdgeId */
 declare const __edgeId: unique symbol;
 
-function assertNonEmptyId(value: string, path: string): void {
-  if (value.length > 0) {
+export function isNonEmptyId(value: string): boolean {
+  return value.length > 0;
+}
+
+export function assertNonEmptyId(
+  value: string,
+  path: string,
+  context?: Readonly<{
+    entityType?: KindEntity;
+    kind?: string;
+  }>,
+): void {
+  if (isNonEmptyId(value)) {
     return;
   }
 
   throw new ValidationError(
     `${path} must be a non-empty string.`,
     {
+      ...context,
       issues: [
         {
           path,
@@ -128,10 +141,15 @@ export type GraphAnnotations = Readonly<Record<string, JsonValue>>;
  *
  * Created via `defineNode()`. Represents a type of node in the graph
  * with an associated Zod schema for properties.
+ *
+ * The default schema type stays `z.ZodObject<z.ZodRawShape>` so existing
+ * consumers referencing unparameterized `NodeType` keep direct `.shape`
+ * access. Use {@link AnyNodeType} when accepting both plain `z.object(...)`
+ * and `.readonly()` node schemas.
  */
 export type NodeType<
   K extends string = string,
-  S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>,
+  S extends KindSchema = z.ZodObject<z.ZodRawShape>,
 > = Readonly<{
   [NODE_TYPE_BRAND]: true;
   /**
@@ -148,11 +166,17 @@ export type NodeType<
 }>;
 
 /**
+ * Base node type for use in constraints - accepts any kind schema
+ * (plain `z.object(...)` or `.readonly()`).
+ */
+export type AnyNodeType = NodeType<string, KindSchema>;
+
+/**
  * Branded node ID type.
  *
  * Prevents mixing IDs from different node types at compile time.
  */
-export type NodeId<N extends NodeType> = string &
+export type NodeId<N extends AnyNodeType = AnyNodeType> = string &
   Readonly<{
     [__nodeId]: N;
   }>;
@@ -168,7 +192,7 @@ export type NodeId<N extends NodeType> = string &
  *
  * @throws {ValidationError} when `value` is empty.
  */
-export function asNodeId<N extends NodeType = NodeType>(
+export function asNodeId<N extends AnyNodeType = NodeType>(
   value: string,
 ): NodeId<N> {
   assertNonEmptyId(value, "asNodeId");
@@ -178,7 +202,7 @@ export function asNodeId<N extends NodeType = NodeType>(
 /**
  * Infer the props type from a NodeType.
  */
-export type NodeProps<N extends NodeType> = z.infer<N["schema"]>;
+export type NodeProps<N extends AnyNodeType> = z.infer<N["schema"]>;
 
 // ============================================================
 // Edge Type
@@ -187,13 +211,13 @@ export type NodeProps<N extends NodeType> = z.infer<N["schema"]>;
 /**
  * Target mapping from source kind name to allowed target node types.
  */
-export type EdgeTargetMap = Readonly<Record<string, readonly NodeType[]>>;
+export type EdgeTargetMap = Readonly<Record<string, readonly AnyNodeType[]>>;
 
 /**
  * Valid edge target definitions: either a Cartesian array of target nodes,
  * or a source-to-target map for source-dependent endpoints.
  */
-export type EdgeTargets = readonly NodeType[] | EdgeTargetMap;
+export type EdgeTargets = readonly AnyNodeType[] | EdgeTargetMap;
 
 /**
  * An edge type definition.
@@ -203,11 +227,16 @@ export type EdgeTargets = readonly NodeType[] | EdgeTargetMap;
  *
  * Optionally includes `from` and `to` arrays or mappings that define the allowed
  * source and target node types (domain and range constraints).
+ *
+ * The default schema type stays `z.ZodObject<z.ZodRawShape>` so existing
+ * consumers referencing unparameterized `EdgeType` keep direct `.shape`
+ * access. Use {@link AnyEdgeType} when accepting any edge configuration or
+ * `.readonly()` edge schema.
  */
 export type EdgeType<
   K extends string = string,
-  S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>,
-  From extends readonly NodeType[] | undefined = undefined,
+  S extends KindSchema = z.ZodObject<z.ZodRawShape>,
+  From extends readonly AnyNodeType[] | undefined = undefined,
   To extends EdgeTargets | undefined = undefined,
 > = Readonly<{
   [EDGE_TYPE_BRAND]: true;
@@ -220,12 +249,13 @@ export type EdgeType<
 }>;
 
 /**
- * Base edge type for use in constraints - accepts any from/to configuration.
+ * Base edge type for use in constraints - accepts any from/to configuration
+ * and any kind schema (plain `z.object(...)` or `.readonly()`).
  */
 export type AnyEdgeType = EdgeType<
   string,
-  z.ZodObject<z.ZodRawShape>,
-  readonly NodeType[] | undefined,
+  KindSchema,
+  readonly AnyNodeType[] | undefined,
   EdgeTargets | undefined
 >;
 
@@ -235,8 +265,8 @@ export type AnyEdgeType = EdgeType<
  */
 export type EdgeTypeWithEndpoints = EdgeType<
   string,
-  z.ZodObject<z.ZodRawShape>,
-  readonly NodeType[],
+  KindSchema,
+  readonly AnyNodeType[],
   EdgeTargets
 >;
 
@@ -256,7 +286,9 @@ export type EdgeId<E extends AnyEdgeType = AnyEdgeType> = string &
  * Use this when a persisted edge id has round-tripped through untyped storage
  * or an external boundary and must be passed back to read/update/delete
  * surfaces such as `getById`, `getByIds`, `update`, or `delete`.
- * Write surfaces that mint ids intentionally accept plain strings.
+ * Write surfaces that mint or claim ids, such as `create(..., { id })`,
+ * `bulkCreate`, `bulkInsert`, and `bulkUpsertById`, intentionally accept
+ * plain strings.
  *
  * @throws {ValidationError} when `value` is empty.
  */
@@ -334,9 +366,7 @@ export type Collation = "binary" | "caseInsensitive";
 /**
  * Uniqueness constraint definition.
  */
-export type UniqueConstraint<
-  S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>,
-> = Readonly<{
+export type UniqueConstraint<S extends KindSchema = KindSchema> = Readonly<{
   name: string;
   fields: readonly (keyof z.infer<S> & string)[];
   where?: (
@@ -350,9 +380,7 @@ export type UniqueConstraint<
  * Predicate builder for uniqueness constraint where clause.
  * Uses -? to make all fields required in the builder, even if optional in the schema.
  */
-export type UniqueConstraintPredicateBuilder<
-  S extends z.ZodObject<z.ZodRawShape>,
-> = Readonly<{
+export type UniqueConstraintPredicateBuilder<S extends KindSchema> = Readonly<{
   [K in keyof z.infer<S>]-?: UniqueConstraintField;
 }>;
 
@@ -380,7 +408,7 @@ export type UniqueConstraintPredicate = Readonly<{
 /**
  * Node registration in a graph definition.
  */
-export type NodeRegistration<N extends NodeType = NodeType> = Readonly<{
+export type NodeRegistration<N extends AnyNodeType = AnyNodeType> = Readonly<{
   type: N;
   unique?: readonly UniqueConstraint<N["schema"]>[];
   onDelete?: DeleteBehavior;
@@ -395,9 +423,9 @@ export type NodeRegistration<N extends NodeType = NodeType> = Readonly<{
  */
 export type EdgeRegistration<
   E extends AnyEdgeType = AnyEdgeType,
-  FromTypes extends NodeType = NodeType,
-  ToTypes extends NodeType = NodeType,
-  ToDef extends EdgeTargets = [NodeType] extends [ToTypes] ? EdgeTargets
+  FromTypes extends AnyNodeType = AnyNodeType,
+  ToTypes extends AnyNodeType = AnyNodeType,
+  ToDef extends EdgeTargets = [AnyNodeType] extends [ToTypes] ? EdgeTargets
   : readonly ToTypes[],
 > = Readonly<{
   type: E;
@@ -441,8 +469,8 @@ export type EdgeRegistration<
  */
 export type AnyEdgeRegistration = EdgeRegistration<
   AnyEdgeType,
-  NodeType,
-  NodeType,
+  AnyNodeType,
+  AnyNodeType,
   EdgeTargets
 >;
 
@@ -465,7 +493,7 @@ export type GraphDefaults = Readonly<{
 /**
  * Checks if a value is a NodeType.
  */
-export function isNodeType(value: unknown): value is NodeType {
+export function isNodeType(value: unknown): value is AnyNodeType {
   return (
     typeof value === "object" &&
     value !== null &&

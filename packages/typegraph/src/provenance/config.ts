@@ -1,5 +1,6 @@
 import type { GraphDef } from "../core/define-graph";
 import { projectTargetKinds } from "../core/edge-endpoints";
+import { objectSchemaShape } from "../core/kind-schema";
 import { ConfigurationError } from "../errors";
 import type { KindRegistry } from "../registry";
 import { requiredCompositionPairs } from "../store/operations/composition-create";
@@ -146,7 +147,8 @@ function assertSourceField<G extends GraphDef>(
 ): void {
   const registration = graph.nodes[sourceKind];
   if (registration === undefined) return;
-  if (Object.hasOwn(registration.type.schema.shape, retractedField)) return;
+  const shape = objectSchemaShape(registration.type.schema);
+  if (shape !== undefined && Object.hasOwn(shape, retractedField)) return;
   throw new ConfigurationError(
     `Provenance source kind "${sourceKind}" must include field "${retractedField}".`,
     { sourceKind, retractedField },

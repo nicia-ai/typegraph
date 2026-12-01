@@ -69,6 +69,7 @@ const registry = buildKindRegistry(graph);
 
 function writeContext(backend: GraphBackend): WritePlanContext {
   return {
+    graph,
     graphId: GRAPH_ID,
     registry,
     schemaVersion: undefined,

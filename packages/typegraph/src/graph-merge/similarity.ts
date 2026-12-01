@@ -44,10 +44,10 @@ import type { MergeKey } from "./node-key";
 import type { Result } from "./result";
 import { err, ok } from "./result";
 import type {
+  AnyNodeType,
   GraphBackend,
   JsonValue,
   Node,
-  NodeType,
 } from "./typegraph-internal";
 import type { SimilarityStrategy } from "./types";
 
@@ -126,7 +126,7 @@ function clampScore(value: number): number {
  * cluster at similarity 1.0. Absent must read absent, exactly as
  * `constraintSignature` in `blocking.ts` reads it.
  */
-function readField(node: Node<NodeType>, field: string): unknown {
+function readField(node: Node<AnyNodeType>, field: string): unknown {
   return readOwnProperty(node, field);
 }
 
@@ -142,7 +142,7 @@ function readField(node: Node<NodeType>, field: string): unknown {
  * never disagree on what to embed.
  */
 export function fieldText(
-  node: Node<NodeType>,
+  node: Node<AnyNodeType>,
   fields: readonly string[],
 ): string {
   const parts: string[] = [];
@@ -415,7 +415,7 @@ function scoringFields(strategy: SimilarityStrategy): readonly string[] {
  * The original `node` is retained for the `custom` strategy, which scores nodes
  * directly. {@link createPairScorer} memoizes one of these per node.
  */
-type PreparedNode<K extends NodeType = NodeType> = Readonly<{
+type PreparedNode<K extends AnyNodeType = AnyNodeType> = Readonly<{
   node: Node<K>;
   text: string;
   grams: Map<string, number>;
@@ -425,7 +425,7 @@ type PreparedNode<K extends NodeType = NodeType> = Readonly<{
 const NO_GRAMS: Map<string, number> = new Map<string, number>();
 
 /** Computes a node's {@link PreparedNode} for a strategy (trigrams only when used). */
-function prepareNode<K extends NodeType>(
+function prepareNode<K extends AnyNodeType>(
   node: Node<K>,
   strategy: SimilarityStrategy,
 ): PreparedNode<K> {
@@ -446,7 +446,7 @@ function prepareNode<K extends NodeType>(
  * @returns `ok(score)` on success, or `err(SimilarityUnavailableError)` when a
  *   `vector`/`hybrid` strategy is requested with no configured embedder.
  */
-function scorePrepared<K extends NodeType>(
+function scorePrepared<K extends AnyNodeType>(
   left: PreparedNode<K>,
   right: PreparedNode<K>,
   strategy: SimilarityStrategy,
@@ -561,7 +561,7 @@ function scorePrepared<K extends NodeType>(
  * @returns `ok(score)` on success, or `err(SimilarityUnavailableError)` when a
  *   `vector`/`hybrid` strategy is requested with no configured embedder.
  */
-export function scorePair<K extends NodeType>(
+export function scorePair<K extends AnyNodeType>(
   a: Node<K>,
   b: Node<K>,
   strategy: SimilarityStrategy,
@@ -589,7 +589,7 @@ export function scorePair<K extends NodeType>(
  * per-bucket cost drops from O(pairs · text) trigram builds to O(nodes · text).
  * Pair-for-pair equivalent to {@link scorePair}.
  */
-export function createPairScorer<K extends NodeType>(
+export function createPairScorer<K extends AnyNodeType>(
   strategy: SimilarityStrategy,
   ctx: SimilarityContext,
 ): (

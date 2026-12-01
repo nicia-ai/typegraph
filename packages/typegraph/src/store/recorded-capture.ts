@@ -18,10 +18,12 @@ import {
   projectGraphBackend,
 } from "../backend/derive-backend";
 import {
+  executeOwnedSavepointCleanup,
   resolveDriverSavepointScope,
   resolveSavepointGuard,
   runSessionSavepoint,
   type SavepointDecision,
+  SavepointRecoveryFailure,
 } from "../backend/session-savepoint";
 import {
   type DeleteEdgesBatchParams,
@@ -37,7 +39,9 @@ import {
   type InternalTransactionOptions,
   type NodeRow,
   type SchemaWriteFenceParams,
+  type TransactionBackend,
 } from "../backend/types";
+import { type GraphDef } from "../core/define-graph";
 import { CompilerInvariantError, ConfigurationError } from "../errors";
 import { type IdentityTarget } from "../identity/sql-target";
 import { type IdentityAssertionStorageRow } from "../identity/storage-types";
@@ -59,18 +63,37 @@ import {
   runInsertNoReturn,
 } from "./insert-dispatch";
 import {
+  assertNativeTransactionLive,
+  doomNativeTransaction,
+  holdRecordedGraphCapture,
+  type NativeTransactionState,
+} from "./native-transaction-state";
+import {
+  assertTransactionSessionOpen,
+  closeOperationUnit,
   enterOperation,
+  openBoundTransactionSession,
+  openOperationUnit,
   openTransactionSession,
   type Operation,
   type OperationBackend,
+  type OperationEntry,
+  operationEntryBackend,
+  operationEntryControl,
+  operationEntrySession,
+  operationSession,
+  sessionSurfaceMembers,
   type StatementBackend,
   type StoreTransactionBackend,
+  type TransactionSession,
+  withOperationRollbackRecovery,
+  withSessionOpener,
 } from "./operation-scope";
 import {
   allocateRecordedCommit,
   createRecordedGraphLockMemo,
   lockRecordedGraphWrite,
-  registerRecordedGraphLockMemo,
+  type RecordedGraphLockMemo,
 } from "./recorded-capture/clock";
 import {
   entityKey,
@@ -99,7 +122,9 @@ import {
   type WriteMemberHooks,
   type WriteTouchSink,
 } from "./recorded-capture/write-touch";
-import { withSavepointState } from "./savepoint-state";
+import { isOwnStore } from "./runtime-port";
+import { registerSavepointState, withSavepointState } from "./savepoint-state";
+import type { Store } from "./store";
 
 export {
   advanceRevisionClock,
@@ -113,7 +138,7 @@ export {
   readRevisionOrigin,
   recordedClockAdvisoryLockSql,
   recordedGraphWriteAdvisoryLockSql,
-  registeredRecordedGraphLockMemo,
+  recordedGraphWriteLockWrites,
   resetRevisionOrigin,
 } from "./recorded-capture/clock";
 export { closeRecordedHardDeletedKind } from "./recorded-capture/flush";
@@ -216,6 +241,17 @@ type RecordedCaptureCheckpoint = Readonly<{
   forcedGraphRevisions: ReadonlySet<string>;
   identityTransitionNotes: readonly IdentityTransitionNote[];
 }>;
+
+/** Whether a capture checkpoint holds nothing a flush would write. */
+function isEmptyCaptureCheckpoint(
+  checkpoint: RecordedCaptureCheckpoint,
+): boolean {
+  return (
+    checkpoint.touched.size === 0 &&
+    checkpoint.forcedGraphRevisions.size === 0 &&
+    checkpoint.identityTransitionNotes.length === 0
+  );
+}
 
 /**
  * One graph's outcome from a recorded-capture flush: the allocated recorded
@@ -371,16 +407,32 @@ export function withRecordedFlushObserver(
 }
 
 /**
- * @internal Attaches a {@link TransactionPreCommitHook} to transaction options.
- * It runs once per transaction attempt, after the capture flush for a
- * recorded-capture Store and after the write-transaction session otherwise (see
- * {@link claimTransactionPreCommitHook} and
+ * @internal Attaches a {@link TransactionPreCommitHook} to the options of a
+ * transaction `store` opens. It runs once per transaction attempt, after the
+ * capture flush for a recorded-capture Store and after the write-transaction
+ * session otherwise (see {@link claimTransactionPreCommitHook} and
  * {@link settleTransactionPreCommitHook}).
+ *
+ * The hook travels under this module's private key, which only a Store this
+ * copy of TypeGraph built reads. A Store another copy built would run the
+ * transaction without it and commit without the hook's writes, so it is
+ * refused here ({@link isOwnStore}) before the transaction opens.
  */
-export function withTransactionPreCommitHook(
+export function withTransactionPreCommitHook<G extends GraphDef>(
+  store: Store<G>,
   options: InternalTransactionOptions | undefined,
   hook: TransactionPreCommitHook,
 ): InternalTransactionOptions {
+  if (!isOwnStore(store)) {
+    throw new ConfigurationError(
+      "A transaction pre-commit hook cannot be attached to a Store another copy of TypeGraph built: that Store would commit without running it.",
+      { code: "STORE_FROM_ANOTHER_COPY" },
+      {
+        suggestion:
+          "Call this function from the copy of TypeGraph that built the Store.",
+      },
+    );
+  }
   return {
     ...options,
     [TRANSACTION_PRE_COMMIT_HOOK]: { hook, state: "pending" },
@@ -394,13 +446,29 @@ export type RecordedTransactionScope = Readonly<{
    * created (see {@link createRecordedTransactionScope}).
    */
   flush: () => Promise<RecordedFlushInstants>;
+  /**
+   * Withdraws the scope's savepoint checkpoint from its native transaction's
+   * state, as `flush` does, for a scope whose transaction context ended
+   * without flushing (a callback or lock that failed, a refused flush): that
+   * state can outlive the context (`native-transaction-state.ts`).
+   * Idempotent.
+   */
+  release: () => void;
+  /**
+   * For a scope whose flush was refused before it began (its call's
+   * admission): releases it, and dooms its native transaction with `cause`
+   * when the scope holds captured writes the flush would have recorded
+   * ({@link doomUnflushedCapture}). `flush` does the same itself when the
+   * flush fails.
+   */
+  abandon: (cause: unknown) => void;
 }>;
 
-function recordedCaptureSealedError(
+export function recordedCaptureSealedError(
   details: Record<string, unknown>,
 ): ConfigurationError {
   return new ConfigurationError(
-    "Recorded-time capture session is sealed: a graph write happened after the transaction's capture was flushed.",
+    "Recorded-time capture session is sealed: it cannot admit more graph work.",
     details,
     {
       suggestion:
@@ -546,7 +614,13 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
     },
 
     restore(checkpoint: RecordedCaptureCheckpoint): void {
-      if (sealed) throw recordedCaptureSealedError({});
+      if (sealed) {
+        // Nothing was pending when the checkpoint was taken, so everything
+        // the flush wrote history for lies inside the rolled-back savepoint
+        // and the engine discarded it with the live writes: no state is lost.
+        if (isEmptyCaptureCheckpoint(checkpoint)) return;
+        throw recordedCaptureSealedError({});
+      }
       touched.clear();
       for (const [key, entity] of checkpoint.touched) touched.set(key, entity);
       forcedGraphRevisions.clear();
@@ -660,75 +734,155 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
   };
 }
 
-/**
- * What `recordedTransactionBindings` maps a transaction object to. Every
- * binding can answer `withRecordedIdentityMutationTarget`'s question ("is
- * this identity write touched, and what is the underlying raw target?");
- * `capture` carries the additional session state only a TypeGraph-owned
- * transaction has — the engine-native mutation witness registers a binding
- * with `capture` absent, since its mutation flag is checkpointed separately
- * through the shared savepoint-state registry and it takes no advisory lock.
- */
-type RecordedTransactionBinding = Readonly<{
-  target: OperationBackend;
-  assertOpen: () => void;
-  sink: WriteTouchSink;
-  capture?: Readonly<{
-    session: RecordedCaptureSession;
-    graphLocks: ReturnType<typeof createRecordedGraphLockMemo>;
-  }>;
-}>;
-
 type TransactionControlTarget = Readonly<
   Pick<OperationBackend, "executeStatement">
 >;
 
-const recordedTransactionBindings = new WeakMap<
-  object,
-  RecordedTransactionBinding
->();
+// Module-private: only this module builds a recorded binding, so no other
+// value a session's opaque slot could hold reads back as one.
+const RECORDED_SESSION_BINDING: unique symbol = Symbol(
+  "typegraph.recordedSessionBinding",
+);
 
-const recordedRevisionBindings = new WeakMap<object, RecordedCaptureSession>();
+/**
+ * What binds a session's writes to recorded capture
+ * (`TransactionSession.recorded`). Every binding can answer "is this
+ * identity write touched"; `capture` carries the state only a TypeGraph-owned
+ * capture scope has. The engine-native mutation witness binds with `capture`
+ * absent: its mutation flag is checkpointed through the savepoint-state
+ * registry and it takes no advisory lock.
+ */
+type RecordedSessionBinding = Readonly<{
+  [RECORDED_SESSION_BINDING]: true;
+  assertOpen: () => void;
+  sink: WriteTouchSink;
+  capture?: Readonly<{
+    session: RecordedCaptureSession;
+    graphLocks: RecordedGraphLockMemo;
+  }>;
+}>;
 
-/** Carries capture/control state through a lifetime-guarded backend decoration. */
-export function inheritRecordedTransactionBindings(
-  source: StoreTransactionBackend,
-  derived: StoreTransactionBackend,
+/** Whether `value`, a session's recorded slot, holds a binding of this module. */
+function isRecordedSessionBinding(
+  value: unknown,
+): value is RecordedSessionBinding {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    RECORDED_SESSION_BINDING in value
+  );
+}
+
+/**
+ * The recorded-capture binding of the session `entry` belongs to: the capture
+ * scope or engine-native mutation witness bound to it, or `undefined` for the
+ * root backend and for a session nothing bound.
+ *
+ * Only {@link bindRecordedSession} writes the slot, so it holds a binding of
+ * this module or nothing. Anything else in it is refused rather than read as
+ * "not bound", which would silently skip capture for every write of the
+ * session.
+ */
+function recordedSessionBinding(
+  entry: OperationEntry,
+): RecordedSessionBinding | undefined {
+  const session = operationEntrySession(entry);
+  return session === undefined ? undefined : boundRecordedSession(session);
+}
+
+/** {@link recordedSessionBinding}, for a session the caller holds. */
+function boundRecordedSession(
+  session: TransactionSession,
+): RecordedSessionBinding | undefined {
+  const binding = session.recorded.binding;
+  if (binding === undefined || isRecordedSessionBinding(binding))
+    return binding;
+  throw new CompilerInvariantError(
+    "A transaction session's recorded-capture slot holds a value recorded capture did not bind.",
+  );
+}
+
+/**
+ * THE statement target of a recorded control statement — a savepoint, a fence
+ * that must bypass row capture, a recorded identity write — run by the call
+ * that entered `entry` while holding `held`: beneath a recorded binding, the
+ * operation's undecorated holding ({@link Operation.control}), whose
+ * statements the capture surface neither refuses nor records; otherwise
+ * `held` itself.
+ */
+function recordedControlStatementTarget<T extends object>(
+  entry: OperationEntry,
+  binding: RecordedSessionBinding | undefined,
+  held: T,
+): T | StatementBackend {
+  return binding === undefined ? held : operationEntryControl(entry);
+}
+
+/**
+ * Binds `session` to a capture scope or an engine-native mutation witness:
+ * the one write of a session's recorded slot (`TransactionSession.recorded`).
+ * A later binding replaces an earlier one, as a schema commit's preflight
+ * steps each bind their own scope in turn, and as an evolved callback's
+ * lifetime extends the binding it found.
+ */
+function bindRecordedSession(
+  session: TransactionSession,
+  binding: RecordedSessionBinding,
+): void {
+  session.recorded.binding = binding;
+}
+
+/**
+ * Extends the recorded binding of `session` with the lifetime of the
+ * callback-owned surface the session hands out (`execution-lifetime.ts`): once
+ * `assertScopeOpen` throws, so does every recorded control statement and
+ * identity write the session's operations issue.
+ */
+export function guardRecordedSessionLifetime(
+  session: TransactionSession,
   assertScopeOpen: () => void,
 ): void {
-  if (!isBackendDerivedFrom(derived, source)) {
-    throw new TypeError("Capture bindings require a derived backend.");
-  }
-  const binding = recordedTransactionBindings.get(source);
-  if (binding !== undefined) {
-    recordedTransactionBindings.set(derived, {
-      ...binding,
-      assertOpen: () => {
-        assertScopeOpen();
-        binding.assertOpen();
-      },
-    });
-    if (binding.capture !== undefined) {
-      registerRecordedGraphLockMemo(derived, binding.capture.graphLocks);
-    }
-  }
-  const session = recordedRevisionBindings.get(source);
-  if (session !== undefined) recordedRevisionBindings.set(derived, session);
+  const binding = boundRecordedSession(session);
+  if (binding === undefined) return;
+  bindRecordedSession(session, {
+    ...binding,
+    assertOpen: () => {
+      assertScopeOpen();
+      binding.assertOpen();
+    },
+  });
 }
 
 /**
  * Runs one TypeGraph-owned savepoint without letting recorded state drift from
- * live state. A rollback restores pending capture, graph-lock memos and all
- * registered transaction state, and reports savepoint-local successes through
- * their error hooks with the rollback cause.
+ * live state. A rollback restores every piece of transaction state registered
+ * with `savepoint-state.ts` (a capture scope registers its pending capture and
+ * graph-lock memo there), and reports savepoint-local successes through their
+ * error hooks with the rollback cause.
  * Callers never receive the raw transaction target, so they cannot roll back
  * SQL while forgetting the TypeGraph sidecars that mirror it.
+ *
+ * `entry` is the operation the call entered, and `target` what it holds: the
+ * savepoint statements go through the operation's undecorated holding beneath
+ * a recorded binding ({@link Operation.control}), and through `target`
+ * otherwise.
  *
  * This is deliberately the only supported savepoint seam for recorded writes.
  * Savepoints issued directly through an adopted backend remain outside the
  * capture contract because TypeGraph cannot observe their rollback boundary.
+ *
+ * A unit whose rollback fails raises `SavepointRecoveryFailure` and dooms its
+ * native transaction (`doomNativeTransaction`), whichever part failed: the
+ * SQL rollback or release (an adapter that rejects the statement leaves the
+ * unit's writes applied), or the restore of a capture scope (a scope that
+ * flushed inside the unit over writes it captured before the unit opened
+ * leaves live writes without their history). No later call may then run on
+ * the transaction and no commit TypeGraph owns may commit it. The doom is set
+ * before the unit's discarded operations are reported to their error hooks.
+ * A unit on a doomed transaction is refused before its savepoint statement.
  */
 export async function runRecordedTransactionSavepoint<T>(
+  entry: OperationEntry,
   target: TransactionControlTarget,
   statementExecution: Extract<
     BundleVerdictOf<typeof STATEMENT_EXECUTION>,
@@ -737,69 +891,99 @@ export async function runRecordedTransactionSavepoint<T>(
   savepoint: string,
   fn: () => Promise<SavepointDecision<T>>,
 ): Promise<T> {
-  const binding = recordedTransactionBindings.get(target);
+  const session = operationEntrySession(entry);
+  const native = session?.native;
+  if (session !== undefined) assertTransactionSessionOpen(session);
+  // The unit's admission (`openOperationUnit`) refuses a doomed transaction
+  // too; checked here first so a doom outranks the recorded binding's own
+  // refusal of a sealed capture session, which the doom may have caused.
+  if (native !== undefined) assertNativeTransactionLive(native);
+  const binding = recordedSessionBinding(entry);
   binding?.assertOpen();
-  const rawTarget = binding?.target ?? target;
+  const control = recordedControlStatementTarget(entry, binding, target);
   const { executeStatement } = statementExecutionMembers(
-    rawTarget,
+    control,
     statementExecution,
   );
-  // Capture owns its touched entities and graph-lock memo. Other transaction
-  // state (revision flags, mutation witnesses, hooks) participates
-  // through withSavepointState below, including targets without capture.
-  const captureCheckpoint = binding?.capture?.session.checkpoint();
-  const graphLockCheckpoint =
-    binding?.capture === undefined ?
-      undefined
-    : new Map(binding.capture.graphLocks);
-  const restoreCapture = (): void => {
-    if (
-      binding?.capture === undefined ||
-      captureCheckpoint === undefined ||
-      graphLockCheckpoint === undefined
-    )
-      return;
-    binding.capture.session.restore(captureCheckpoint);
-    binding.capture.graphLocks.clear();
-    for (const [graphId, lock] of graphLockCheckpoint) {
-      binding.capture.graphLocks.set(graphId, lock);
-    }
-  };
-
-  return withSavepointState(target, (restoreState) =>
-    runSessionSavepoint(
-      {
-        executeControl: (statement) =>
-          executeStatement(asCompiledStatementSql(portableSql.raw(statement))),
-        enterDriverScope: resolveDriverSavepointScope(rawTarget),
-        guardSavepoint: resolveSavepointGuard(rawTarget),
-      },
-      savepoint,
-      fn,
-      (cause) => {
-        restoreCapture();
-        restoreState(cause);
-      },
-    ),
-  );
+  // Refused before the savepoint statement: on a doomed native transaction,
+  // beside another root call still running on the session, or inside another
+  // root call's unit.
+  openOperationUnit(entry);
+  try {
+    return await withSavepointState(native, async (restoreState) => {
+      try {
+        return await runSessionSavepoint(
+          {
+            executeControl: (statement) =>
+              executeStatement(
+                asCompiledStatementSql(portableSql.raw(statement)),
+              ),
+            ...(native === undefined ?
+              {}
+            : {
+                executeCleanup: (statement) =>
+                  executeOwnedSavepointCleanup(
+                    asCompiledStatementSql(portableSql.raw(statement)),
+                    control,
+                    native,
+                    executeStatement,
+                  ),
+              }),
+            enterDriverScope: resolveDriverSavepointScope(control),
+            guardSavepoint: resolveSavepointGuard(control),
+          },
+          savepoint,
+          () => withOperationRollbackRecovery(entry, fn),
+          restoreState,
+        );
+      } catch (error) {
+        // The unit's rollback failed: its SQL rollback (or the release after
+        // it) did not complete, or a capture scope could not be restored over
+        // it. Either way the transaction may hold writes of a unit reported as
+        // failed, so nothing TypeGraph wrote on it may commit and no later call
+        // may run on it. Doomed here, inside the savepoint state, so the
+        // discarded operations' error hooks `withSavepointState` notifies next
+        // already see a doomed transaction.
+        if (native !== undefined && error instanceof SavepointRecoveryFailure) {
+          doomNativeTransaction(native, error);
+        }
+        throw error;
+      }
+    });
+  } finally {
+    closeOperationUnit(entry);
+  }
 }
 
-/** Internal fence/control statements bypass row capture but retain its lifetime guard. */
-export function recordedTransactionControlTarget<T extends StatementBackend>(
-  backend: T,
-): T | OperationBackend {
-  const binding = recordedTransactionBindings.get(backend);
+/**
+ * Internal fence/control statements bypass row capture but retain its
+ * lifetime guard: the operation's undecorated holding beneath a recorded
+ * binding, and its handle otherwise.
+ */
+export function recordedTransactionControlTarget(
+  entry: OperationEntry,
+): StatementBackend {
+  const binding = recordedSessionBinding(entry);
   binding?.assertOpen();
-  return binding?.target ?? backend;
+  const held = operationEntryBackend(entry);
+  return recordedControlStatementTarget(entry, binding, held);
+}
+
+/** The capture session of `entry`'s session, after its liveness check. */
+function liveCaptureSession(
+  entry: OperationEntry,
+): RecordedCaptureSession | undefined {
+  const binding = recordedSessionBinding(entry);
+  binding?.assertOpen();
+  return binding?.capture?.session;
 }
 
 /** Pending capture is not yet visible in the durable revision clock. */
 export function hasPendingRecordedGraphWrites(
-  backend: OperationBackend,
+  entry: OperationEntry,
   graphId: string,
 ): boolean {
-  recordedTransactionBindings.get(backend)?.assertOpen();
-  const session = recordedRevisionBindings.get(backend);
+  const session = liveCaptureSession(entry);
   if (session === undefined) return false;
   const checkpoint = session.checkpoint();
   return (
@@ -811,28 +995,25 @@ export function hasPendingRecordedGraphWrites(
 }
 
 /**
- * Whether the capture session bound to `target` holds identity transition
- * notes for `graphId` that its flush has yet to write to the transition log.
- * Resolved through the same binding `withRecordedIdentityMutationTarget`
- * buffers those notes through, so it answers for exactly the session a
- * transaction's identity writes noted into.
+ * Whether the capture session of `entry`'s session holds identity transition
+ * notes for `graphId` that its flush has yet to write to the transition log:
+ * exactly the session a transaction's identity writes noted into.
  */
 export function hasPendingIdentityTransitionNotes(
-  target: IdentityTarget,
+  entry: OperationEntry,
   graphId: string,
 ): boolean {
-  const session = recordedTransactionBindings.get(target)?.capture?.session;
+  const session = recordedSessionBinding(entry)?.capture?.session;
   if (session === undefined) return false;
   return session.hasIdentityTransitionNotes(graphId);
 }
 
 /** Forces one revision allocation when this capture transaction flushes. */
 export function forceRecordedGraphRevision(
-  backend: OperationBackend,
+  entry: OperationEntry,
   graphId: string,
 ): boolean {
-  recordedTransactionBindings.get(backend)?.assertOpen();
-  const session = recordedRevisionBindings.get(backend);
+  const session = liveCaptureSession(entry);
   if (session === undefined) return false;
   session.forceGraphRevision(graphId);
   return true;
@@ -847,14 +1028,20 @@ export function forceRecordedGraphRevision(
  * savepoint rollback across `tx.clear()` restores them automatically.
  */
 export function clearPendingRecordedGraphWrites(
-  backend: OperationBackend,
+  entry: OperationEntry,
   graphId: string,
 ): void {
-  const binding = recordedTransactionBindings.get(backend);
-  binding?.assertOpen();
-  const session =
-    recordedRevisionBindings.get(backend) ?? binding?.capture?.session;
-  session?.clearGraph(graphId);
+  liveCaptureSession(entry)?.clearGraph(graphId);
+}
+
+/**
+ * The single-flight graph-lock memo of the capture scope bound to `entry`'s
+ * session, so a lock taken through any operation of the session shares it.
+ */
+export function recordedGraphLockMemoOf(
+  entry: OperationEntry,
+): RecordedGraphLockMemo | undefined {
+  return recordedSessionBinding(entry)?.capture?.graphLocks;
 }
 
 function ignoreIdentityTouch(): void {
@@ -879,13 +1066,19 @@ export type IdentityTransitionNoteFunction = (
 ) => void;
 
 /**
+ * Runs one identity write of the call that entered `entry`, holding `target`.
+ * Beneath a recorded binding, `fn` receives the operation's undecorated
+ * holding ({@link Operation.control}) as the handle its identity STATEMENTS
+ * run against, and the binding's touch and note callbacks; otherwise `target`
+ * itself and callbacks that record nothing.
+ *
  * Both sides are {@link IdentityTarget}, not the backend union: what this hands
- * `fn` is the handle identity STATEMENTS run against, and the recorded binding
- * it may swap in is a `TransactionBackend`, which satisfies that projection.
- * Typing it this way is what lets a write frame's row work — whose handle is
- * the read-only `WriteTarget` — reach the identity fold at all.
+ * `fn` is the handle identity statements run against, which satisfies that
+ * projection. Typing it this way is what lets a write frame's row work — whose
+ * handle is the read-only `WriteTarget` — reach the identity fold at all.
  */
 export async function withRecordedIdentityMutationTarget<T>(
+  entry: OperationEntry,
   target: IdentityTarget,
   fn: (
     rawTarget: IdentityTarget,
@@ -897,13 +1090,13 @@ export async function withRecordedIdentityMutationTarget<T>(
     noteTransition: IdentityTransitionNoteFunction,
   ) => Promise<T>,
 ): Promise<T> {
-  const binding = recordedTransactionBindings.get(target);
+  const binding = recordedSessionBinding(entry);
   if (binding === undefined) {
     return fn(target, ignoreIdentityTouch, ignoreIdentityTransitionNote);
   }
   binding.assertOpen();
   return fn(
-    binding.target,
+    recordedControlStatementTarget(entry, binding, target),
     (graphId, id, afterImage) => {
       binding.sink.touchIdentity(graphId, id, afterImage);
     },
@@ -929,14 +1122,15 @@ function nothingToWithdraw(): void {
  * never happened.
  *
  * The collection spans `fn` alone, which issues only the identity half's own
- * reads. A target with no capture session buffers nothing and withdraws
+ * reads. A session with no capture scope buffers nothing and withdraws
  * nothing.
  */
 export async function collectRecordedIdentityTransitionNotes(
+  entry: OperationEntry,
   target: IdentityTarget,
   fn: () => Promise<void>,
 ): Promise<IdentityTransitionNoteWithdrawal> {
-  const session = recordedTransactionBindings.get(target)?.capture?.session;
+  const session = recordedSessionBinding(entry)?.capture?.session;
   if (session === undefined) {
     await fn();
     return nothingToWithdraw;
@@ -948,47 +1142,42 @@ export async function collectRecordedIdentityTransitionNotes(
  * Runs `fn` with every `noteIdentityTransition` call inside it stamped with
  * `decision` — the seam `applyIdentityChangesForContext` (reconcile) uses so a
  * governed merge apply's transitions carry the plan/review digests and branch
- * ancestry that produced them. A target with no capture session (no history)
+ * ancestry that produced them. A session with no capture scope (no history)
  * simply runs `fn` — there is no ambient decision to attach to a note that
  * will never be written.
  */
 export async function withRecordedIdentityDecision<T>(
+  entry: OperationEntry,
   target: IdentityTarget,
   decision: IdentityDecisionProvenance,
   fn: () => Promise<T>,
 ): Promise<T> {
-  const binding = recordedTransactionBindings.get(target);
-  if (binding === undefined) return fn();
-  const session = binding.capture?.session;
+  const session = recordedSessionBinding(entry)?.capture?.session;
   if (session === undefined) return fn();
   return session.withIdentityDecision(decision, fn);
 }
 
 /**
- * Registers an engine-native mutation witness's sink against `overlay` (the
- * wrapped committing transaction {@link createMutationWitness}'s `wrap`
- * returned) and `target` (the raw session it wrapped) through the same
- * binding seam {@link createRecordedTransactionBackend} registers a
- * TypeGraph-owned capture session's sink through — so an identity assertion
- * issued via either object flips the witness's `mutated` flag the same way a
+ * Binds an engine-native mutation witness's sink to `session` (the session
+ * whose surface the witness's `wrap` overlays) through the same binding seam
+ * {@link createRecordedTransactionScope} binds a TypeGraph-owned capture
+ * session's sink through — so an identity assertion issued through any
+ * operation of the session flips the witness's `mutated` flag the same way a
  * real node or edge write does. There is no session to assert open (the
  * witness never seals) and no capture-only session/lock state to carry, so
  * this binding's `capture` stays absent.
  */
 export function registerRecordedIdentityMutationWitness(
-  overlay: OperationBackend,
-  target: OperationBackend,
+  session: TransactionSession,
   sink: WriteTouchSink,
 ): void {
-  const binding: RecordedTransactionBinding = {
-    target,
+  bindRecordedSession(session, {
+    [RECORDED_SESSION_BINDING]: true,
     assertOpen: () => {
       /* An engine-native mutation witness never seals. */
     },
     sink,
-  };
-  recordedTransactionBindings.set(overlay, binding);
-  recordedTransactionBindings.set(target, binding);
+  });
 }
 
 /**
@@ -997,21 +1186,21 @@ export function registerRecordedIdentityMutationWitness(
  * heterogeneous CTE cannot pass through per-method write overlays.
  */
 export async function withRecordedNodeMutationTarget(
-  target: OperationBackend,
+  entry: Operation,
   graphId: string,
   run: (target: OperationBackend) => Promise<readonly NodeRow[]>,
 ): Promise<readonly NodeRow[]> {
-  const binding = recordedTransactionBindings.get(target);
-  if (binding === undefined) return run(target);
+  const binding = recordedSessionBinding(entry);
+  if (binding === undefined) return run(entry.backend);
   binding.assertOpen();
   if (binding.capture !== undefined) {
     await lockRecordedGraphWrite(
-      binding.target,
+      entry.control,
       graphId,
       binding.capture.graphLocks,
     );
   }
-  const rows = await run(binding.target);
+  const rows = await run(entry.control);
   for (const row of rows) {
     binding.sink.touchNode(row.graph_id, row.kind, row.id, row);
   }
@@ -1022,12 +1211,13 @@ function createRecordedTransactionBackend(
   target: OperationBackend,
   session: RecordedCaptureSession,
   schema: SqlSchema,
-): OperationBackend {
+  owner: TransactionSession,
+): Readonly<{ overlay: OperationBackend; binding: RecordedSessionBinding }> {
   // One advisory-lock round trip per graph per transaction: the memo is
-  // shared with the returned overlay (see registerRecordedGraphLockMemo),
-  // so external lock paths handed this backend dedupe against the same
-  // single-flight promises — including concurrent same-transaction writers.
-  const graphLocks = createRecordedGraphLockMemo();
+  // the binding's, so a lock path taken through any operation of the bound
+  // session dedupes against the same single-flight promises — including
+  // concurrent same-transaction writers.
+  const graphLocks = createRecordedGraphLockMemo(owner);
 
   async function lockGraph(graphId: string): Promise<void> {
     await lockRecordedGraphWrite(target, graphId, graphLocks);
@@ -1073,27 +1263,27 @@ function createRecordedTransactionBackend(
       queryConnectedEdgeIds(target, schema, params),
   };
 
-  const overlay = deriveBackend(target, {
-    ...rawWriteGuards(target, "tx.backend"),
-    ...buildRecordedWriteMembers(target, sink, hooks),
-    commands: buildRecordedCommandsPort(target, sink, hooks),
-  });
-  registerRecordedGraphLockMemo(overlay, graphLocks);
-  // Bind BOTH the overlay and the raw target to this capture session. Identity
-  // mutations first resolve the overlay to its raw target (runIdentityMutation),
-  // then a nested coordinator (importIdentityAssertionsIntoTarget) re-wraps that
-  // RAW target — without a raw-target binding the second lookup would miss and
-  // silently drop every touch, losing the merge-created assertions from history.
-  const binding: RecordedTransactionBinding = {
+  // The surface is `owner`'s alone: an operation another copy of TypeGraph
+  // opens over it re-enters `owner` at the runtime port
+  // (`portOperationEntry`), so its recorded writes reach this binding.
+  const overlay = deriveBackend(
     target,
-    assertOpen: session.assertOpen,
-    sink,
-    capture: { session, graphLocks },
+    sessionSurfaceMembers(owner, {
+      capabilities: target.capabilities,
+      ...rawWriteGuards(target, "tx.backend"),
+      ...buildRecordedWriteMembers(target, sink, hooks),
+      commands: buildRecordedCommandsPort(target, sink, hooks),
+    }),
+  );
+  return {
+    overlay,
+    binding: {
+      [RECORDED_SESSION_BINDING]: true,
+      assertOpen: session.assertOpen,
+      sink,
+      capture: { session, graphLocks },
+    },
   };
-  recordedTransactionBindings.set(overlay, binding);
-  recordedTransactionBindings.set(target, binding);
-  recordedRevisionBindings.set(overlay, session);
-  return overlay;
 }
 
 /**
@@ -1112,7 +1302,24 @@ export function transactionOwnsSqliteWriteLock(
   return target.dialect === "sqlite";
 }
 
-export function createRecordedTransactionScope(
+/**
+ * Binds a recorded-time capture scope to the session `operation` belongs to:
+ * a capture session, and the capture surface over `target` whose writes
+ * touch it. From then on every operation of that session finds the scope's
+ * binding (its touch sink, its pending capture, its graph-lock memo), and the
+ * scope's pending capture and graph-lock memo roll back with every savepoint
+ * unit on `target`'s transaction until the scope flushes.
+ *
+ * `target` is what the surface decorates: the session's own holding, or
+ * `operation`'s handle. The flush's statements go through `operation`'s
+ * handle, which must be `target` or derived from it; anything else is refused
+ * here, before any statement, so a scope can never write history into a
+ * transaction other than the one whose writes it captured.
+ */
+export function createRecordedTransactionScope<
+  Engine extends TransactionBackend,
+>(
+  operation: Operation<Engine>,
   target: OperationBackend,
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
   schema?: SqlSchema,
@@ -1121,13 +1328,8 @@ export function createRecordedTransactionScope(
   // redundant seed-UPSERT. Defaults to false so an adopted (possibly deferred)
   // external transaction still seeds the lock — the safe choice.
   ownsWriteLock = false,
-  // What the flush's statements go through: `target` itself, or an operation
-  // handle of the transaction `target` is (the caller built the surface over
-  // its session's holding but flushes as its own operation). Anything else is
-  // refused here, before any statement, so a scope can never write history
-  // into a transaction other than the one whose writes it captured.
-  flushTarget: OperationBackend = target,
 ): RecordedTransactionScope {
+  const flushTarget: OperationBackend = operation.backend;
   if (flushTarget !== target && !isBackendDerivedFrom(flushTarget, target)) {
     throw new ConfigurationError(
       "A recorded-time capture scope's flush target is not of the transaction whose writes it captures.",
@@ -1144,28 +1346,121 @@ export function createRecordedTransactionScope(
   // store passes its resolved schema so capture targets the same recorded
   // relations recorded reads do; the fallback covers standalone capture.
   const resolvedSchema = schema ?? requireRecordedSchema(target);
+  const owner = operationSession(operation);
+  const { overlay, binding } = createRecordedTransactionBackend(
+    target,
+    session,
+    resolvedSchema,
+    owner,
+  );
+  bindRecordedSession(owner, binding);
+  const graphLocks = requireDefined(binding.capture).graphLocks;
+  // The scope's pending capture and graph-lock memo mirror the writes and
+  // locks on this transaction, so a savepoint unit that rolls back restores
+  // them. The flush stops every savepoint opened later from checkpointing the
+  // scope (`unregisterCheckpoint`). A savepoint open before the flush can
+  // still roll back over it, and what that leaves depends on when the
+  // savepoint first saw the scope:
+  //
+  // - The savepoint was already open when the scope was created, and the
+  //   scope joined it here (`joining`). Everything the scope captured and
+  //   flushed is inside the savepoint, so the engine discards all of it. The
+  //   sealed session has nothing pending to restore and stays sealed. The
+  //   memo is still restored, because the rollback released every graph lock
+  //   taken after the savepoint opened.
+  // - The savepoint opened after the scope and checkpointed it then. Writes
+  //   the scope captured before the savepoint survive the rollback, but the
+  //   history rows the flush wrote for them do not. `restore` refuses the
+  //   sealed session, so the unit fails with `SavepointRecoveryFailure`
+  //   rather than leaving a transaction that commits live writes without
+  //   their history. A scope that had captured nothing when the savepoint
+  //   opened has nothing outside it to lose, so its sealed session restores
+  //   to that empty checkpoint and the unit recovers.
+  let flushed = false;
+  let joining = true;
+  const captureCheckpoint = (): (() => void) => {
+    const joinedOpenSavepoint = joining;
+    const captured = session.checkpoint();
+    const locks = new Map(graphLocks);
+    return () => {
+      if (!(flushed && joinedOpenSavepoint)) {
+        session.restore(captured);
+      }
+      graphLocks.clear();
+      for (const [graphId, lock] of locks) graphLocks.set(graphId, lock);
+    };
+  };
+  // `registerSavepointState` checkpoints the scope into every savepoint that
+  // is already open synchronously, before it returns.
+  const unregisterCheckpoint = registerSavepointState(
+    owner.native,
+    captureCheckpoint,
+  );
+  joining = false;
+  // Whether the scope holds captured writes a flush has not recorded yet: a
+  // touched row or an identity transition. A revision request alone wrote
+  // nothing, so a flush that never records it leaves no live row unrecorded.
+  const holdsUnflushedCapture = (): boolean => {
+    if (flushed) return false;
+    const pending = session.checkpoint();
+    return (
+      pending.touched.size > 0 || pending.identityTransitionNotes.length > 0
+    );
+  };
   return {
-    backend: createRecordedTransactionBackend(target, session, resolvedSchema),
+    backend: overlay,
     async flush(): Promise<RecordedFlushInstants> {
+      const unflushed = holdsUnflushedCapture();
+      flushed = true;
+      unregisterCheckpoint();
       // By flush time the live write has committed within this transaction, so a
       // missing-table error can only be a recorded relation — surface it as the
       // typed precondition the constructor gate could not check.
-      return withRecordedRelationsPrecondition(
-        session.flush(
-          flushTarget,
-          batchPointRead,
-          resolvedSchema,
-          ownsWriteLock,
-        ),
-        { dialect: flushTarget.dialect, surface: "capture-flush" },
-      );
+      try {
+        return await withRecordedRelationsPrecondition(
+          session.flush(
+            flushTarget,
+            batchPointRead,
+            resolvedSchema,
+            ownsWriteLock,
+          ),
+          { dialect: flushTarget.dialect, surface: "capture-flush" },
+        );
+      } catch (error) {
+        doomUnflushedCapture(owner.native, unflushed, error);
+        throw error;
+      }
+    },
+    release: unregisterCheckpoint,
+    abandon: (cause) => {
+      const unflushed = holdsUnflushedCapture();
+      unregisterCheckpoint();
+      doomUnflushedCapture(owner.native, unflushed, cause);
     },
   };
+}
+
+/**
+ * THE decision of a capture flush that did not complete: refused before it
+ * began, or failed partway. When the scope held captured writes, their live
+ * rows are written and nothing records them, so the native transaction is
+ * doomed with `cause` (`doomNativeTransaction`), as a failed savepoint
+ * recovery dooms it: a transaction TypeGraph owns rolls back, and every later
+ * call on a caller-owned one is refused until its owner rolls it back. A scope
+ * that captured nothing leaves nothing unrecorded and dooms nothing.
+ */
+function doomUnflushedCapture(
+  native: NativeTransactionState,
+  unflushed: boolean,
+  cause: unknown,
+): void {
+  if (unflushed) doomNativeTransaction(native, cause);
 }
 
 async function runCapturedAutocommit<T>(
   backend: GraphBackend,
   schema: SqlSchema | undefined,
+  graphId: string | undefined,
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
   fn: (target: OperationBackend) => Promise<T>,
   options?: InternalTransactionOptions,
@@ -1174,24 +1469,40 @@ async function runCapturedAutocommit<T>(
   return backend.transaction(async (transaction: StoreTransactionBackend) => {
     // The capture unit opened this transaction: its session opens here, and
     // the write and the flush run as one operation of it.
-    const target = enterOperation(openTransactionSession(transaction)).backend;
-    await assertRecordedCaptureTransactionIsolation(target);
-    // The bundled transaction opened BEGIN IMMEDIATE, so the write lock is held.
-    const scope = createRecordedTransactionScope(
-      target,
-      batchPointRead,
-      schema,
-      true,
-    );
-    const result = await fn(scope.backend);
-    await scope.flush();
-    return result;
+    const operation = enterOperation(openTransactionSession(transaction));
+    const target = operation.backend;
+    const releaseGraphCapture =
+      graphId === undefined ? undefined : (
+        holdRecordedGraphCapture(operationSession(operation).native, graphId)
+      );
+    try {
+      await assertRecordedCaptureTransactionIsolation(target);
+      // The bundled transaction opened BEGIN IMMEDIATE, so it owns the writer slot.
+      const scope = createRecordedTransactionScope(
+        operation,
+        target,
+        batchPointRead,
+        schema,
+        true,
+      );
+      try {
+        const result = await fn(scope.backend);
+        await scope.flush();
+        return result;
+      } finally {
+        // Failing writes must withdraw the capture's savepoint checkpoint.
+        scope.release();
+      }
+    } finally {
+      releaseGraphCapture?.();
+    }
   }, options);
 }
 
 export function createRecordedBackend(
   backend: GraphBackend,
   schema?: SqlSchema,
+  graphId?: string,
 ): GraphBackend {
   assertCapturableBackend(backend);
   // Resolved ONCE, here, into a closure local threaded to every capture path
@@ -1200,10 +1511,84 @@ export function createRecordedBackend(
   const batchPointRead = batchPointReadVerdict(backend);
   const capture = <T>(
     fn: (target: OperationBackend) => Promise<T>,
-  ): Promise<T> => runCapturedAutocommit(backend, schema, batchPointRead, fn);
+  ): Promise<T> =>
+    runCapturedAutocommit(backend, schema, graphId, batchPointRead, fn);
+
+  /**
+   * The capture overlay's transaction: it opens the transaction and its one
+   * session, binds the session over the capture surface, and hands `fn` that
+   * session and surface. The isolation check, the capture flush and the
+   * pre-commit hook run as one operation of the session, entered before it
+   * was bound, so they go through the transaction itself; every later
+   * operation of it hands out the capture surface. The Store the callback
+   * belongs to receives the session itself through `openRootTransaction`, and
+   * opens no second one over the surface.
+   */
+  async function runRecordedTransaction<T>(
+    fn: (session: TransactionSession, surface: OperationBackend) => Promise<T>,
+    options: InternalTransactionOptions | undefined,
+  ): Promise<T> {
+    const observer = readRecordedFlushObserver(options);
+    const firePreCommitHook = claimTransactionPreCommitHook(options);
+    const backendOptions = stripRecordedFlushOptions(options);
+    assertRequestedRecordedIsolation(backend, backendOptions);
+    return backend.transaction(async (transaction: StoreTransactionBackend) => {
+      let releaseGraphCapture: (() => void) | undefined;
+      try {
+        const {
+          session,
+          binding: { operation, scope },
+        } = await openBoundTransactionSession(
+          transaction,
+          async (opened, held) => {
+            const operation = enterOperation(opened);
+            const readOnly = backendOptions?.accessMode === "read_only";
+            if (!readOnly && graphId !== undefined) {
+              releaseGraphCapture = holdRecordedGraphCapture(
+                opened.native,
+                graphId,
+              );
+            }
+            await assertRecordedCaptureTransactionIsolation(
+              operation.backend,
+              backendOptions,
+            );
+            const scope = createRecordedTransactionScope(
+              operation,
+              held,
+              batchPointRead,
+              schema,
+              !readOnly,
+            );
+            return { statements: scope.backend, binding: { operation, scope } };
+          },
+        );
+        // A callback or flush that fails leaves the scope unflushed. Its
+        // native savepoint checkpoint is withdrawn whichever way it settles.
+        try {
+          const result = await fn(session, scope.backend);
+          // The owned transaction rolls back when a savepoint failure doomed
+          // it, even if the callback caught the original error.
+          assertNativeTransactionLive(session.native);
+          const instants = await scope.flush();
+          observer?.(instants);
+          await firePreCommitHook?.(operation);
+          return result;
+        } finally {
+          scope.release();
+        }
+      } finally {
+        releaseGraphCapture?.();
+      }
+    }, backendOptions);
+  }
 
   const projectedBackend = projectGraphBackend(backend);
   return deriveBackend(projectedBackend, {
+    // Restated: the `updateNode` and `updateResolvedNodesBatch` below hand
+    // their params unchanged to the captured target, so the read-row predicate
+    // the source declares it applies (`nodeUpdatePrecondition`) still is.
+    capabilities: projectedBackend.capabilities,
     ...rawWriteGuards(backend, "backend"),
 
     async insertNode(params) {
@@ -1486,38 +1871,11 @@ export function createRecordedBackend(
         },
       }),
 
-    async transaction(fn, options) {
-      const observer = readRecordedFlushObserver(options);
-      const firePreCommitHook = claimTransactionPreCommitHook(options);
-      const backendOptions = stripRecordedFlushOptions(options);
-      assertRequestedRecordedIsolation(backend, backendOptions);
-      return backend.transaction(
-        async (transaction: StoreTransactionBackend) => {
-          // This overlay opened the transaction: its session opens here, and
-          // the isolation check, the capture flush and the pre-commit hook
-          // run as one operation of it. The Store the callback belongs to
-          // joins the transaction it is handed as a binding of its own.
-          const operation = enterOperation(openTransactionSession(transaction));
-          const target = operation.backend;
-          await assertRecordedCaptureTransactionIsolation(
-            target,
-            backendOptions,
-          );
-          const readOnly = backendOptions?.accessMode === "read_only";
-          const scope = createRecordedTransactionScope(
-            target,
-            batchPointRead,
-            schema,
-            !readOnly,
-          );
-          const result = await fn(scope.backend);
-          const instants = await scope.flush();
-          observer?.(instants);
-          await firePreCommitHook?.(operation);
-          return result;
-        },
-        backendOptions,
-      );
-    },
+    transaction: withSessionOpener(
+      (fn, options) =>
+        runRecordedTransaction((_session, surface) => fn(surface), options),
+      (fn, options) =>
+        runRecordedTransaction((session) => fn(session), options),
+    ),
   });
 }

@@ -70,6 +70,16 @@ export type SharedPgliteEngine = Readonly<{
     schemaProvisioning?: "dml-only" | "transactional",
     tables?: PostgresTables,
   ) => AdapterBackend<AnyPgTransaction>;
+  /**
+   * The same backend as {@link makeBackend}, through the PostgreSQL factory
+   * module as the module registry resolves it at the call: after
+   * `vi.resetModules()`, the factory of a second copy of TypeGraph.
+   */
+  makeBackendOfLoadedCopy: (
+    capabilities?: BundledBackendCapabilityOverrides,
+    schemaProvisioning?: "dml-only" | "transactional",
+    tables?: PostgresTables,
+  ) => Promise<AdapterBackend<AnyPgTransaction>>;
   /** TRUNCATE all managed metadata/data tables — default per-test isolation. */
   resetData: () => Promise<void>;
   /**
@@ -104,6 +114,18 @@ export async function setupSharedPgliteEngine(): Promise<SharedPgliteEngine> {
         schemaProvisioning: schemaProvisioning ?? "dml-only",
         ...(tables === undefined ? {} : { tables }),
       }),
+    makeBackendOfLoadedCopy: async (
+      capabilities,
+      schemaProvisioning,
+      tables,
+    ) => {
+      const loaded = await import("../../../src/backend/postgres");
+      return loaded.createPostgresBackend(db, {
+        ...(capabilities === undefined ? {} : { capabilities }),
+        schemaProvisioning: schemaProvisioning ?? "dml-only",
+        ...(tables === undefined ? {} : { tables }),
+      });
+    },
     resetData: async () => {
       await client.exec(TRUNCATE_MANAGED_SQL);
     },

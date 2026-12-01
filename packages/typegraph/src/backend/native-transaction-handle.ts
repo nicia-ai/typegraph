@@ -16,11 +16,9 @@
  *    handle, never by the client it was opened from, and only while the
  *    handle reports its transaction open (a trigger's `RAISE(ROLLBACK)` ends
  *    a libSQL transaction mid-callback; both report a finished one closed).
- * 3. **Transaction object** — a Drizzle transaction object that is one per
- *    BEGIN or savepoint and executes only inside it (PostgreSQL's
- *    node-postgres and postgres-js) is identified by itself. Neither driver
- *    reports the transaction's end on the object, so a handle retained after
- *    its transaction resolves that ended transaction, never another.
+ * 3. **Witnessed transaction object** — for drivers without liveness
+ *    evidence on the handle, the adapter observes the actual transaction or
+ *    savepoint callback. Its object can be adopted only during that scope.
  * 4. **Verified connection token** — a handle that is only a connection
  *    (better-sqlite3's database, or a Drizzle transaction object over it,
  *    which runs on whatever transaction the connection has; Durable Object
@@ -39,16 +37,23 @@
  *    serialized-resource audit; naming the same connection is never itself
  *    proof of the same transaction, only the live token on it is.
  *
- * Without proof a binding records nothing and the Store gives each of its
- * sessions a state of its own: wrongly sharing is the worse error, wrongly
- * splitting is what every binding had before this record existed.
+ * 5. **Open detected connection** — a connection-level handle with no live
+ *    token, bound while the driver reports a transaction open on the
+ *    connection detected on its own client (a transaction the caller began
+ *    itself on better-sqlite3), shares an identity across all binds in the
+ *    observed open interval. Only an idle observation or an owned BEGIN
+ *    retires that interval ({@link identifyUnprovenConnectionHandle}).
+ *
+ * Without proof a binding records nothing and the Store gives its sessions the
+ * state of that binding alone: wrongly sharing across bindings is the worse
+ * error, and splitting them is what every binding had before this record
+ * existed.
  *
  * A savepoint a caller opens resolves the enclosing transaction only where
  * proof 2 or 4 covers it (libSQL and PGlite keep the pinned handle;
  * better-sqlite3 inside an engine-opened transaction keeps the connection).
- * node-postgres and postgres-js hand a caller savepoint a new transaction
- * object with no link to the enclosing one, so its sessions share a state of
- * their own.
+ * node-postgres and postgres-js give raw caller savepoints a new object
+ * with no opener evidence, so adoption refuses them.
  *
  * Residuals, where the driver exposes no signal that would close them:
  *
@@ -56,17 +61,13 @@
  *   engine's transaction ends implicitly (a trigger's `RAISE(ROLLBACK)`) and
  *   the caller opens another before any lookup or engine publish observes the
  *   end, a lookup inside that one still honours the ended token.
- * - node-postgres keeps the pooled client on a Drizzle transaction object
- *   after its transaction ends and the client returns to the pool. A caller
- *   who keeps using that object past its callback runs statements on
- *   whatever the client does next, a later transaction included, while the
- *   object still resolves the transaction it was opened for.
- *
  * The dialect decides which proof a handle offers (`sqliteNativeHandle`,
  * `postgresNativeHandle`), with the one transaction-object classifier its
  * adoption boundaries use.
  */
+import { ConfigurationError, TransactionClosedError } from "../errors";
 import { backendDerivationChain } from "./derive-backend";
+import { nativeTransactionRegistry } from "./native-transaction-registry";
 
 /**
  * How the driver confirms, at a lookup, that the connection an engine
@@ -95,7 +96,10 @@ export type NativeHandle =
       isOpen: () => boolean;
     }>
   | Readonly<{
-      /** Proof 4 or none: `handle` runs on whatever `connection` has open. */
+      /**
+       * Proof 4, or 5 without a live token: `handle` runs on whatever
+       * `connection` has open.
+       */
       kind: "connection";
       handle: object;
       connection: object;
@@ -105,31 +109,24 @@ export type NativeHandle =
        * backend declared is a claim, not a fact read off this session.
        */
       detected: boolean;
+      /**
+       * Whether the driver reports a transaction open on `connection` now;
+       * absent when it reports none. Proof 5 holds only on a bind that finds
+       * one open on a detected connection.
+       */
+      isTransactionOpen?: () => boolean;
     }>;
 
-/** Bound transaction backend → the native transaction (or token) it runs on. */
-const BOUND_NATIVE_TRANSACTIONS = new WeakMap<object, object>();
-
-/** Savepoint handle the engine opened → the native transaction it is in. */
-const ENGINE_SAVEPOINTS = new WeakMap<object, object>();
-
-/**
- * Every engine token → the probe that verifies it, or `undefined` when the
- * driver has none. Membership is what makes an identity a token.
- */
-const TOKEN_PROBES = new WeakMap<
-  object,
-  ConnectionTransactionProbe | undefined
->();
-
-/** Pinned driver handle → whether its transaction is still open. */
-const PINNED_PROBES = new WeakMap<object, () => boolean>();
-
-/** Identities (tokens, pinned handles) whose transaction is known to have ended. */
-const ENDED_TOKENS = new WeakSet<object>();
-
-/** Connection → the token of the engine transaction last published on it. */
-const PUBLISHED_TOKENS = new WeakMap<object, object>();
+/** An unavailable reading does not establish either active or idle. */
+function observeConnectionTransaction(
+  isTransactionOpen: () => boolean,
+): boolean | undefined {
+  try {
+    return isTransactionOpen();
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Whether `token` still identifies the transaction open on its connection:
@@ -137,18 +134,26 @@ const PUBLISHED_TOKENS = new WeakMap<object, object>();
  * published transaction with a transaction open. Marks it ended otherwise.
  */
 function isTokenLive(token: object): boolean {
-  if (ENDED_TOKENS.has(token)) return false;
-  const probe = TOKEN_PROBES.get(token);
+  if (nativeTransactionRegistry.endedIdentities.has(token)) return false;
+  const probe = nativeTransactionRegistry.tokenProbes.get(token);
   if (probe === undefined) return true;
   if (
-    PUBLISHED_TOKENS.get(probe.connection) === token &&
-    probe.isTransactionOpen()
+    nativeTransactionRegistry.publishedTokens.get(probe.connection) === token
   ) {
-    return true;
+    const open = observeConnectionTransaction(probe.isTransactionOpen);
+    if (open === undefined) {
+      throw new ConfigurationError(
+        "The driver could not report the state of the current transaction.",
+        { capability: "transactionState" },
+      );
+    }
+    if (open) return true;
   }
-  ENDED_TOKENS.add(token);
-  if (PUBLISHED_TOKENS.get(probe.connection) === token) {
-    PUBLISHED_TOKENS.delete(probe.connection);
+  nativeTransactionRegistry.endedIdentities.add(token);
+  if (
+    nativeTransactionRegistry.publishedTokens.get(probe.connection) === token
+  ) {
+    nativeTransactionRegistry.publishedTokens.delete(probe.connection);
   }
   return false;
 }
@@ -158,13 +163,13 @@ function isTokenLive(token: object): boolean {
  * while its transaction is open, and never again once it was seen ended.
  */
 function liveIdentity(identity: object): object | undefined {
-  if (TOKEN_PROBES.has(identity)) {
+  if (nativeTransactionRegistry.tokenProbes.has(identity)) {
     return isTokenLive(identity) ? identity : undefined;
   }
-  if (ENDED_TOKENS.has(identity)) return undefined;
-  const isOpen = PINNED_PROBES.get(identity);
+  if (nativeTransactionRegistry.endedIdentities.has(identity)) return undefined;
+  const isOpen = nativeTransactionRegistry.pinnedProbes.get(identity);
   if (isOpen !== undefined && !isOpen()) {
-    ENDED_TOKENS.add(identity);
+    nativeTransactionRegistry.endedIdentities.add(identity);
     return undefined;
   }
   return identity;
@@ -172,18 +177,28 @@ function liveIdentity(identity: object): object | undefined {
 
 /** The native transaction `handle` runs in, by the proof its kind offers. */
 function identifyNativeTransaction(handle: NativeHandle): object | undefined {
+  // A server driver wrapper has no evidence of its own. Its mapping to an
+  // enclosing transaction is useful only during this exact callback.
+  if (
+    handle.kind === "transaction" &&
+    (!nativeTransactionRegistry.witnessedTransactions.has(handle.handle) ||
+      nativeTransactionRegistry.endedIdentities.has(handle.handle))
+  )
+    return undefined;
   // Proof 1: a savepoint the engine opened.
-  const enclosing = ENGINE_SAVEPOINTS.get(handle.handle);
+  const enclosing = nativeTransactionRegistry.engineSavepoints.get(
+    handle.handle,
+  );
   if (enclosing !== undefined) return liveIdentity(enclosing);
   switch (handle.kind) {
     case "pinned": {
       // Proof 2: the driver's per-transaction handle, whatever connection
       // or client the transaction object also names, while it is open.
-      PINNED_PROBES.set(handle.pinned, handle.isOpen);
+      nativeTransactionRegistry.pinnedProbes.set(handle.pinned, handle.isOpen);
       return liveIdentity(handle.pinned);
     }
     case "transaction": {
-      // Proof 3: the per-BEGIN transaction object itself.
+      // Proof 3: this exact driver object is inside its witnessed callback.
       return handle.handle;
     }
     case "connection": {
@@ -191,7 +206,9 @@ function identifyNativeTransaction(handle: NativeHandle): object | undefined {
       // while the driver confirms it is still the open transaction, and
       // only through a connection detected on this handle's own client.
       if (!handle.detected) return undefined;
-      const published = PUBLISHED_TOKENS.get(handle.connection);
+      const published = nativeTransactionRegistry.publishedTokens.get(
+        handle.connection,
+      );
       return published !== undefined && isTokenLive(published) ?
           published
         : undefined;
@@ -200,17 +217,168 @@ function identifyNativeTransaction(handle: NativeHandle): object | undefined {
 }
 
 /**
+ * The native transaction `handle` runs in, by the proof its kind offers (see
+ * {@link identifyNativeTransaction}); `undefined` without proof. For an
+ * engine built over a caller's transaction handle, which binds no transaction
+ * backend of its own whose record could be resolved.
+ */
+export function resolveNativeTransactionOfHandle(
+  handle: NativeHandle,
+): object | undefined {
+  return (
+    identifyNativeTransaction(handle) ??
+    identifyUnprovenConnectionHandle(handle)
+  );
+}
+
+/** The adapter observes both ends of this exact driver callback. */
+export async function withWitnessedTransaction<T>(
+  handle: object,
+  run: () => Promise<T>,
+): Promise<T> {
+  const witnessed = nativeTransactionRegistry.witnessedTransactions;
+  // A reused driver wrapper could let a retained reference address its next
+  // transaction. A wrapper can therefore earn this proof only once.
+  if (witnessed.has(handle)) throw new TransactionClosedError();
+  witnessed.add(handle);
+  try {
+    return await run();
+  } finally {
+    nativeTransactionRegistry.endedIdentities.add(handle);
+  }
+}
+
+/** A released savepoint handle closes even while its enclosing transaction lives. */
+export function hasWitnessedTransactionEnded(handle: object): boolean {
+  return (
+    nativeTransactionRegistry.endedIdentities.has(handle) &&
+    nativeTransactionRegistry.witnessedTransactions.has(handle)
+  );
+}
+
+/**
+ * Refuse a pinned native handle whose own driver says the transaction ended.
+ * A connection-level flag alone cannot identify which transaction ended.
+ */
+export function assertNativeAdoptionLive(handle: NativeHandle): void {
+  if (
+    handle.kind === "connection" ||
+    identifyNativeTransaction(handle) !== undefined
+  )
+    return;
+  if (
+    handle.kind === "transaction" &&
+    !nativeTransactionRegistry.witnessedTransactions.has(handle.handle)
+  ) {
+    throw new ConfigurationError(
+      "TypeGraph cannot verify the lifetime of this PostgreSQL transaction handle.",
+      { code: "UNWITNESSED_POSTGRES_TRANSACTION" },
+      {
+        suggestion:
+          "Open the transaction with store.transaction and use tx.sql for application SQL, or use the bundled backend’s transactionWithNative callback.",
+      },
+    );
+  }
+  throw new TransactionClosedError();
+}
+
+/** Registers the adapter's statement-free classifier on its root. */
+export function registerNativeAdoptionClassifier<T extends object>(
+  backend: T,
+  classify: (handle: object) => NativeHandle,
+): T {
+  nativeTransactionRegistry.adoptionClassifiers.set(backend, classify);
+  return backend;
+}
+
+/**
+ * Resolves the adoption guard's key before any bind or SQL. Without a
+ * dialect proof, preserve exclusion on the literal handle only.
+ */
+export function nativeAdoptionKey(backend: object, handle: object): object {
+  const native = classifyNativeAdoption(backend, handle);
+  return native === undefined ? handle : (
+      (resolveNativeTransactionOfHandle(native) ?? handle)
+    );
+}
+
+function classifyNativeAdoption(
+  backend: object,
+  handle: object,
+): NativeHandle | undefined {
+  for (const source of backendDerivationChain(backend)) {
+    const classify = nativeTransactionRegistry.adoptionClassifiers.get(source);
+    if (classify !== undefined) return classify(handle);
+  }
+  return undefined;
+}
+
+/** Whether the binding uses the detected raw connection interval. */
+export function usesObservedAdoptionInterval(
+  backend: object,
+  transaction: object,
+  handle: unknown,
+): boolean {
+  if (typeof handle !== "object" || handle === null) return false;
+  const native = classifyNativeAdoption(backend, handle);
+  if (native?.kind !== "connection" || !native.detected) return false;
+  const interval = nativeTransactionRegistry.observedConnectionIntervals.get(
+    native.connection,
+  );
+  return (
+    interval !== undefined &&
+    resolveNativeTransactionHandle(transaction) === interval
+  );
+}
+
+/**
  * Records, once per bind, the native transaction `backend` runs on (see
- * {@link identifyNativeTransaction}). Records nothing without proof.
+ * {@link identifyNativeTransaction}). A connection-level handle without a
+ * live engine token joins the detected connection’s observed open interval
+ * while the driver reports a transaction open on it (see
+ * {@link identifyUnprovenConnectionHandle}). Records nothing otherwise
+ * without proof.
  */
 export function recordNativeTransactionHandle(
   backend: object,
   handle: NativeHandle,
 ): void {
-  const nativeTransaction = identifyNativeTransaction(handle);
+  const nativeTransaction = resolveNativeTransactionOfHandle(handle);
   if (nativeTransaction !== undefined) {
-    BOUND_NATIVE_TRANSACTIONS.set(backend, nativeTransaction);
+    nativeTransactionRegistry.boundTransactions.set(backend, {
+      nativeTransaction,
+      handle: handle.handle,
+    });
   }
+}
+
+/**
+ * Proof 5 is the observed open interval on a detected SQLite connection.
+ * A new wrapper or active flag alone cannot rule out a missed boundary, so
+ * the interval (and any doom) survives until an idle observation or an
+ * owned BEGIN proves the prior interval ended.
+ */
+function identifyUnprovenConnectionHandle(
+  handle: NativeHandle,
+): object | undefined {
+  if (
+    handle.kind !== "connection" ||
+    !handle.detected ||
+    handle.isTransactionOpen === undefined
+  ) {
+    return undefined;
+  }
+  const intervals = nativeTransactionRegistry.observedConnectionIntervals;
+  const open = observeConnectionTransaction(handle.isTransactionOpen);
+  if (open === false) {
+    intervals.delete(handle.connection);
+    return undefined;
+  }
+  const existing = intervals.get(handle.connection);
+  if (existing !== undefined || open !== true) return existing;
+  const identity = Object.freeze({});
+  intervals.set(handle.connection, identity);
+  return identity;
 }
 
 /**
@@ -221,7 +389,10 @@ export function recordOpenedNativeTransaction(
   backend: object,
   token: object,
 ): void {
-  BOUND_NATIVE_TRANSACTIONS.set(backend, token);
+  nativeTransactionRegistry.boundTransactions.set(backend, {
+    nativeTransaction: token,
+    handle: undefined,
+  });
 }
 
 /**
@@ -236,7 +407,10 @@ export function recordEngineSavepoint(
 ): void {
   const nativeTransaction = identifyNativeTransaction(enclosing);
   if (nativeTransaction !== undefined) {
-    ENGINE_SAVEPOINTS.set(savepoint, nativeTransaction);
+    nativeTransactionRegistry.engineSavepoints.set(
+      savepoint,
+      nativeTransaction,
+    );
   }
 }
 
@@ -250,7 +424,7 @@ export function createNativeTransactionToken(
   probe: ConnectionTransactionProbe | undefined,
 ): object {
   const token = Object.freeze({});
-  TOKEN_PROBES.set(token, probe);
+  nativeTransactionRegistry.tokenProbes.set(token, probe);
   return token;
 }
 
@@ -267,19 +441,22 @@ export async function publishConnectionNativeTransaction<T>(
   token: object,
   run: () => Promise<T>,
 ): Promise<T> {
-  const probe = TOKEN_PROBES.get(token);
+  const probe = nativeTransactionRegistry.tokenProbes.get(token);
   if (probe !== undefined) {
-    PUBLISHED_TOKENS.set(probe.connection, token);
+    nativeTransactionRegistry.observedConnectionIntervals.delete(
+      probe.connection,
+    );
+    nativeTransactionRegistry.publishedTokens.set(probe.connection, token);
   }
   try {
     return await run();
   } finally {
-    ENDED_TOKENS.add(token);
+    nativeTransactionRegistry.endedIdentities.add(token);
     if (
       probe !== undefined &&
-      PUBLISHED_TOKENS.get(probe.connection) === token
+      nativeTransactionRegistry.publishedTokens.get(probe.connection) === token
     ) {
-      PUBLISHED_TOKENS.delete(probe.connection);
+      nativeTransactionRegistry.publishedTokens.delete(probe.connection);
     }
   }
 }
@@ -293,8 +470,53 @@ export function resolveNativeTransactionHandle(
   backend: object,
 ): object | undefined {
   for (const link of backendDerivationChain(backend)) {
-    const nativeTransaction = BOUND_NATIVE_TRANSACTIONS.get(link);
-    if (nativeTransaction !== undefined) return liveIdentity(nativeTransaction);
+    const bound = nativeTransactionRegistry.boundTransactions.get(link);
+    if (bound !== undefined) {
+      if (
+        bound.handle !== undefined &&
+        hasWitnessedTransactionEnded(bound.handle)
+      )
+        return undefined;
+      return liveIdentity(bound.nativeTransaction);
+    }
+  }
+  return undefined;
+}
+
+/** Whether the backend is bound over a driver's savepoint, rather than its transaction. */
+export function isEngineSavepointBinding(backend: object): boolean {
+  const handle = resolveBoundTransactionHandle(backend);
+  return (
+    handle !== undefined &&
+    nativeTransactionRegistry.engineSavepoints.has(handle)
+  );
+}
+
+/**
+ * The exact driver handle `backend`'s bind ran over (a caller's transaction
+ * object, or a savepoint handle of it), read from the same record as
+ * {@link resolveNativeTransactionHandle}, and only while that record's native
+ * transaction is live: what an engine built over a handle keys its savepoint
+ * units by (`root-savepoint-units.ts`). A closed witnessed handle is returned
+ * as the refusal address even after its live native identity has retired.
+ * Otherwise returns `undefined` without a live record,
+ * or for an opener's own bind, which runs on no caller's handle.
+ */
+export function resolveBoundTransactionHandle(
+  backend: object,
+): object | undefined {
+  for (const link of backendDerivationChain(backend)) {
+    const bound = nativeTransactionRegistry.boundTransactions.get(link);
+    if (bound !== undefined) {
+      if (
+        bound.handle !== undefined &&
+        hasWitnessedTransactionEnded(bound.handle)
+      )
+        return bound.handle;
+      return liveIdentity(bound.nativeTransaction) === undefined ? undefined : (
+          bound.handle
+        );
+    }
   }
   return undefined;
 }

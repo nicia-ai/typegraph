@@ -1,3 +1,5 @@
+import { nativeAdoptionKey } from "../backend/native-transaction-handle";
+import { nativeTransactionRegistry } from "../backend/native-transaction-registry";
 import type { SchemaVersionRow } from "../backend/types";
 import {
   ConfigurationError,
@@ -35,15 +37,9 @@ export type EvolvedTransactionOutcome<T> = Readonly<{
     Readonly<{ schema: SchemaIdentity }>;
 }>;
 
-interface AdoptedScopeState {
-  depth: number;
-  exclusive: boolean;
-}
-
-const ACTIVE_ADOPTED_TRANSACTIONS = new WeakMap<object, AdoptedScopeState>();
-
 /** Prevent schema-lock upgrades through a nested adopted callback. */
 export async function withAdoptedTransactionScope<T>(
+  backend: object,
   nativeTransaction: unknown,
   callback: () => Promise<T>,
   exclusive = false,
@@ -51,7 +47,9 @@ export async function withAdoptedTransactionScope<T>(
   if (typeof nativeTransaction !== "object" || nativeTransaction === null) {
     return callback();
   }
-  const activeScope = ACTIVE_ADOPTED_TRANSACTIONS.get(nativeTransaction);
+  const key = nativeAdoptionKey(backend, nativeTransaction);
+  const scopes = nativeTransactionRegistry.activeAdoptions;
+  const activeScope = scopes.get(key);
   if (
     activeScope?.exclusive === true ||
     (exclusive && activeScope !== undefined)
@@ -64,18 +62,17 @@ export async function withAdoptedTransactionScope<T>(
     );
   }
   if (activeScope === undefined) {
-    ACTIVE_ADOPTED_TRANSACTIONS.set(nativeTransaction, { depth: 1, exclusive });
+    scopes.set(key, { depth: 1, exclusive });
   } else {
     activeScope.depth += 1;
   }
   try {
     return await callback();
   } finally {
-    const scope = ACTIVE_ADOPTED_TRANSACTIONS.get(nativeTransaction);
+    const scope = scopes.get(key);
     if (scope !== undefined) {
       scope.depth -= 1;
-      if (scope.depth === 0)
-        ACTIVE_ADOPTED_TRANSACTIONS.delete(nativeTransaction);
+      if (scope.depth === 0) scopes.delete(key);
     }
   }
 }

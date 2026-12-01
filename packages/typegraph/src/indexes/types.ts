@@ -2,7 +2,7 @@ import { type z } from "zod";
 
 import {
   type AnyEdgeType,
-  type NodeType,
+  type AnyNodeType,
   type NullCheckOp,
 } from "../core/types";
 import { type ValueType } from "../query/ast";
@@ -131,7 +131,7 @@ export type IndexWhereFieldBuilder<T> = Readonly<{
   isNotNull: () => IndexWhereExpression;
 }>;
 
-export type NodeIndexWhereBuilder<N extends NodeType> = Readonly<
+export type NodeIndexWhereBuilder<N extends AnyNodeType> = Readonly<
   {
     graphId: IndexWhereFieldBuilder<string>;
     kind: IndexWhereFieldBuilder<string>;
@@ -219,7 +219,7 @@ export type NodeIndexKeyInput<T> =
       direction: "asc" | "desc";
     }>;
 
-export type NodeIndexConfig<N extends NodeType> = Readonly<{
+export type NodeIndexConfig<N extends AnyNodeType> = Readonly<{
   coveringFields?: readonly IndexFieldInput<z.infer<N["schema"]>>[] | undefined;
   name?: string | undefined;
   scope?: IndexScope | undefined;

@@ -8,6 +8,10 @@
  * prevents each new operation from inventing another provenance WeakMap.
  */
 import { ConfigurationError } from "../../errors";
+import {
+  nativeBackendReadOnlyGraph,
+  transactionWriteAccessRefusal,
+} from "../../store/native-transaction-state";
 import type {
   ClaimEdgeCardinalityParams,
   EdgeConvergenceMatch,
@@ -417,6 +421,8 @@ export type AtomicNodeResolvedUpdateEntry = Readonly<{
   id: string;
   props: Readonly<Record<string, unknown>>;
   expectedVersion: number;
+  /** The preimage's stored props, as JSON text; see `UpdateNodeParams.expectedProps`. */
+  expectedProps: string;
   /** Complete derived-storage transitions owed by the written postimage. */
   projections?: readonly AtomicNodeProjection[];
 }>;
@@ -728,10 +734,18 @@ function instrumentAtomicMutationProgramExecutors(
     ) => unknown;
     const instrumented = new Proxy(callable, {
       apply(sourceExecutor, thisArgument, argumentsList) {
-        reportAtomicMutationProgramDispatch(
-          target,
-          descriptor.variant(argumentsList[0]),
-        );
+        const variant = descriptor.variant(argumentsList[0]);
+        const readOnlyGraph = nativeBackendReadOnlyGraph(target);
+        if (readOnlyGraph !== undefined) {
+          return Promise.reject(
+            transactionWriteAccessRefusal(
+              `atomic ${variant} program`,
+              readOnlyGraph,
+              'Open the transaction without accessMode: "read_only" when it must write.',
+            ),
+          );
+        }
+        reportAtomicMutationProgramDispatch(target, variant);
         return Reflect.apply(sourceExecutor, thisArgument, argumentsList);
       },
     });

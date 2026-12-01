@@ -8,6 +8,7 @@ import type {
 } from "../backend/types";
 import type { GraphDef } from "../core/define-graph";
 import { resolveGraphVectorSlots } from "../core/embedding";
+import { objectSchemaShape } from "../core/kind-schema";
 import { getSearchableFields } from "../core/searchable";
 import type { EdgeRegistration } from "../core/types";
 import { TrustedImportError } from "../errors";
@@ -22,7 +23,11 @@ import {
 import { acyclicEdgeKinds } from "../store/acyclicity";
 import { edgeCardinalityAxisReferences } from "../store/claims/edge-claims";
 import { resolveEdgeMatchIdentityStorage } from "../store/edge-match-key";
-import { storeBackend, storeCaptureEnabled } from "../store/runtime-port";
+import {
+  anotherCopyInterchange,
+  storeBackend,
+  storeCaptureEnabled,
+} from "../store/runtime-port";
 import type { Store } from "../store/store";
 import {
   CANONICAL_DATE_OPERAND_EXPECTATION,
@@ -305,10 +310,11 @@ function datedFieldResolver<G extends GraphDef>(
     if (cached !== undefined) return cached;
     const registration =
       entity === "node" ? store.graph.nodes[kind] : store.graph.edges[kind];
-    const fieldNames =
-      registration === undefined ?
-        []
-      : Object.keys(registration.type.schema.shape);
+    const shape =
+      registration === undefined ? undefined : (
+        objectSchemaShape(registration.type.schema)
+      );
+    const fieldNames = shape === undefined ? [] : Object.keys(shape);
     const dated = fieldNames.flatMap((fieldName) => {
       const info =
         entity === "node" ?
@@ -666,6 +672,12 @@ export async function trustedImportGraphStream<G extends GraphDef>(
   chunks:
     AsyncIterable<GraphInterchangeChunk> | Iterable<GraphInterchangeChunk>,
 ): Promise<TrustedImportResult> {
+  // A Store another copy of TypeGraph built is imported into by that copy:
+  // the write session and the connection lease are its own.
+  const owningCopy = anotherCopyInterchange(store);
+  if (owningCopy !== undefined) {
+    return owningCopy.trustedImportGraphStream(chunks);
+  }
   rejectUnsupportedStoreFeatures(store);
   const backend = storeBackend(store);
   const trustedImport = backend.trustedImport;
@@ -732,7 +744,7 @@ function* graphDataChunks(data: GraphData): Iterable<GraphInterchangeChunk> {
 }
 
 /** In-memory convenience wrapper around {@link trustedImportGraphStream}. */
-export function trustedImportGraph<G extends GraphDef>(
+export async function trustedImportGraph<G extends GraphDef>(
   store: Store<G>,
   data: GraphData,
 ): Promise<TrustedImportResult> {

@@ -11,7 +11,7 @@
  */
 import type { KindEntity } from "../core/types";
 import { EXTENSION_UNIQUE_CONSTRAINT_DEFAULTS } from "../core/unique-constraint-options";
-import { uniqueConstraintEnforcementChange } from "../schema/unique-constraint-change";
+import { uniqueConstraintTransitions } from "../schema/unique-constraint-change";
 import { hasOwnKey } from "../utils/object";
 import { requireDefined } from "../utils/presence";
 import { type IncompatibleChange, IncompatibleChangeError } from "./errors";
@@ -599,24 +599,22 @@ function classifyUnique(
   next: readonly ExtensionUniqueConstraint[],
   recorders: Recorders,
 ): void {
-  // A dropped constraint is allowed. An added or reshaped one is
-  // allowed-on-empty: no existing row holds a claim for it. The decision is
-  // `uniqueConstraintEnforcementChange`'s, shared with the schema-commit
-  // preflight that gates the same change on compile-time kinds.
-  for (const constraint of next) {
-    const change = uniqueConstraintEnforcementChange(
-      existing,
-      constraint,
-      EXTENSION_UNIQUE_CONSTRAINT_DEFAULTS,
-    );
+  for (const { constraint, change } of uniqueConstraintTransitions(
+    existing,
+    next,
+    EXTENSION_UNIQUE_CONSTRAINT_DEFAULTS,
+  )) {
     if (change === undefined) continue;
     recorders.recordRequireEmpty({
       kind,
-      type: "ADD_UNIQUE_ON_POPULATED",
+      type:
+        change === "removed" ?
+          "REMOVE_UNIQUE_ON_POPULATED"
+        : "ADD_UNIQUE_ON_POPULATED",
       detail:
         change === "added" ?
           `unique constraint "${constraint.name}" on [${constraint.fields.join(", ")}]`
-        : `unique constraint "${constraint.name}" reshaped`,
+        : `unique constraint "${constraint.name}" ${change}`,
     });
   }
 }

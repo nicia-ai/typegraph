@@ -166,3 +166,70 @@ export function assertUniqueConstraintOptions(
     COLLATION_VALUES,
   );
 }
+
+/**
+ * One node kind's declaration of a unique constraint, reduced to what decides
+ * where its claims sit: the kind, the constraint name and the scope, with an
+ * omitted scope read as {@link NODE_UNIQUE_CONSTRAINT_DEFAULTS} says. Whether
+ * two same-named declarations can share a graph is decided over these
+ * (`src/store/claims/uniqueness-scope-conflict.ts`).
+ */
+export type UniquenessScopeDeclaration = Readonly<{
+  kind: string;
+  constraintName: string;
+  scope: UniquenessScope;
+}>;
+
+type ScopedConstraint = Readonly<{
+  name: string;
+  scope?: UniquenessScope | undefined;
+}>;
+
+function scopeDeclaration(
+  kind: string,
+  constraint: ScopedConstraint,
+): UniquenessScopeDeclaration {
+  return {
+    kind,
+    constraintName: constraint.name,
+    scope: constraint.scope ?? NODE_UNIQUE_CONSTRAINT_DEFAULTS.scope,
+  };
+}
+
+/** Every unique constraint declaration of a graph's node registrations. */
+export function registeredUniquenessScopeDeclarations(
+  nodes: Readonly<
+    Record<
+      string,
+      Readonly<{
+        type: Readonly<{ kind: string }>;
+        unique?: readonly ScopedConstraint[] | undefined;
+      }>
+    >
+  >,
+): readonly UniquenessScopeDeclaration[] {
+  return Object.values(nodes).flatMap((registration) =>
+    (registration.unique ?? []).map((constraint) =>
+      scopeDeclaration(registration.type.kind, constraint),
+    ),
+  );
+}
+
+/** Every unique constraint declaration of a serialized schema's node kinds. */
+export function serializedUniquenessScopeDeclarations(
+  nodes: Readonly<
+    Record<
+      string,
+      Readonly<{
+        kind: string;
+        uniqueConstraints: readonly ScopedConstraint[];
+      }>
+    >
+  >,
+): readonly UniquenessScopeDeclaration[] {
+  return Object.values(nodes).flatMap((node) =>
+    node.uniqueConstraints.map((constraint) =>
+      scopeDeclaration(node.kind, constraint),
+    ),
+  );
+}

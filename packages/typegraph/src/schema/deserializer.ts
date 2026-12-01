@@ -5,7 +5,7 @@
  * Note: Zod schemas cannot be fully reconstructed from JSON Schema,
  * so this provides access to the serialized data for introspection.
  */
-import { type AnyEdgeType, type NodeType } from "../core/types";
+import { type AnyEdgeType, type AnyNodeType } from "../core/types";
 import { type NamedOntologyRelation } from "../ontology/validation";
 import {
   buildValidatedKindRegistry,
@@ -153,7 +153,7 @@ export function buildRegistryFromSerializedSchema(
   structuralSubsumption: StructuralSubsumptionMode = "enforce",
 ): KindRegistry {
   // Build empty node/edge kind maps (we don't have the actual Zod schemas)
-  const nodeKinds = new Map<string, NodeType>();
+  const nodeKinds = new Map<string, AnyNodeType>();
   const edgeKinds = new Map<string, AnyEdgeType>();
   return buildValidatedKindRegistry({
     nodeKinds,

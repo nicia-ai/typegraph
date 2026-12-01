@@ -36,6 +36,8 @@ export { registerConstraintFenceTransactionHealthTests } from "./constraint-fenc
 export { registerConstraintFenceVerificationIntegrationTests } from "./constraint-fence-verification";
 export { registerContributionDiagnosticIntegrationTests } from "./contribution-diagnostics";
 export { registerCrossBackendConsistencyTests } from "./cross-backend";
+export { registerCrossCopyInterchangeIntegrationTests } from "./cross-copy-interchange";
+export { registerCursorSortPositionIntegrationTests } from "./cursor-sort-positions";
 export { registerDatabaseExpressionQueryIntegrationTests } from "./database-expression-queries";
 export { registerDateClaimKeyUpgradeIntegrationTests } from "./date-claim-key-upgrade";
 export { registerDateIndexExpressionIntegrationTests } from "./date-index-expressions";
@@ -43,6 +45,7 @@ export { registerDatePredicateIntegrationTests } from "./date-predicates";
 export { registerDatePropertyMergeIntegrationTests } from "./date-property-merges";
 export { registerDatePropertyWriteIntegrationTests } from "./date-property-writes";
 export { registerDateSerializerIntegrationTests } from "./date-serializers-never-run";
+export { registerDoomedTransactionIntegrationTests } from "./doomed-transaction";
 export { registerDurableEdgeMatchIdentityIntegrationTests } from "./durable-edge-match-identity";
 export { registerDurableLedgerSchemaIntegrationTests } from "./durable-ledger-schema";
 export { registerEdgeAcyclicityIntegrationTests } from "./edge-acyclicity";
@@ -60,8 +63,10 @@ export { registerEdgeTargetCardinalityIntegrationTests } from "./edge-target-car
 export { registerEdgeTargetCardinalityTemporalIntegrationTests } from "./edge-target-cardinality-temporal";
 export { registerErasureAuditIntegrationTests } from "./erasure-audit";
 export { registerExpressionSubqueryQueryIntegrationTests } from "./expression-subquery-queries";
+export { registerFirstSchemaInstallIntegrationTests } from "./first-schema-install";
 export type { IntegrationStore } from "./fixtures";
 export { integrationTestGraph } from "./fixtures";
+export { registerFreshCommandPortIntegrationTests } from "./fresh-command-port";
 export { registerFulltextIntegrationTests } from "./fulltext";
 export { registerGraphAnnotationsIntegrationTests } from "./graph-annotations";
 export { registerGraphMergeCallbackIntegrationTests } from "./graph-merge-callbacks";
@@ -72,6 +77,7 @@ export { registerGraphMergeReviewV2IntegrationTests } from "./graph-merge-review
 export { registerGraphMergeTargetCardinalityIntegrationTests } from "./graph-merge-target-cardinality";
 export { registerGraphStorageIntegrationTests } from "./graph-storage";
 export { registerGroupedSearchIntegrationTests } from "./grouped-search";
+export { registerHeldReadConsequencesIntegrationTests } from "./held-read-consequences";
 export { registerIdentityIntegrationTests } from "./identity";
 export { registerCurrentIdentityTraversalTests } from "./identity-current-traversal";
 export { registerHistoricalIdentityTraversalTests } from "./identity-historical-traversal";
@@ -101,15 +107,21 @@ export { registerMultiRootSubgraphBatchIntegrationTests } from "./multi-root-sub
 export { registerMutationPlanningIntegrationTests } from "./mutation-planning";
 export { registerNativeTransactionHandleProbeTests } from "./native-transaction-handle-probes";
 export { registerNodeBulkHardDeleteIntegrationTests } from "./node-bulk-hard-delete";
+export { registerPortableNodeCreateIntegrityTests } from "./node-create-portable-integrity";
 export { registerNodeHardDeleteClaimReleaseIntegrationTests } from "./node-hard-delete-claim-release";
 export { registerOntologyEquivalenceIntegrationTests } from "./ontology-equivalence";
 export { registerOntologyTighteningIntegrationTests } from "./ontology-tightening";
 export { registerOntologyTypedSubsumptionIntegrationTests } from "./ontology-typed-subsumption";
+export { registerOptionalTraversalRelevanceIntegrationTests } from "./optional-traversal-relevance";
 export { registerOrderingIntegrationTests } from "./ordering";
 export { registerOwnerClaimReleaseIntegrationTests } from "./owner-claim-release";
 export { registerPaginationIntegrationTests } from "./pagination";
 export { registerKeysetPaginationPropertyTests } from "./pagination-keyset-property";
 export { registerPaginationSystemColumnIntegrationTests } from "./pagination-system-columns";
+export {
+  registerCursorFieldContractIntegrationTests,
+  registerPlainCursorCompatibilityIntegrationTests,
+} from "./plain-cursor-compatibility";
 export { registerPredicateIntegrationTests } from "./predicates";
 export { registerProvenanceIntegrationTests } from "./provenance";
 export { registerProvenanceInterchangeOperationRoutingIntegrationTests } from "./provenance-interchange-operation-routing";
@@ -141,6 +153,7 @@ export { registerReservedAliasPrefixIntegrationTests } from "./reserved-alias-pr
 export { registerSavepointRecoveryIntegrationTests } from "./savepoint-recovery";
 export { registerSchemaCheckedReadIntegrationTests } from "./schema-checked-read";
 export { registerSchemaOperationRoutingIntegrationTests } from "./schema-operation-routing";
+export { registerSearchPaginationIntegrationTests } from "./search-pagination";
 export { registerSelectiveRetryIntegrationTests } from "./selective-retry";
 export { registerSetNodeMutationIntegrationTests } from "./set-node-mutation";
 export { registerSetOperationIntegrationTests } from "./set-operations";
@@ -160,15 +173,19 @@ export { registerTemporalIntegrationTests } from "./temporal";
 export { registerTemporalOracleIntegrationTests } from "./temporal-oracle";
 export type { IntegrationTestContext } from "./test-context";
 export { registerTransactionBoundaryIntegrationTests } from "./transaction-boundaries";
+export { registerTransactionCallAdmissionTests } from "./transaction-call-admission";
 export { registerTransactionCommitOutcomeIntegrationTests } from "./transaction-commit-outcome";
 export { registerTransactionLocalSettingIntegrationTests } from "./transaction-local-settings";
 export { registerTransactionReceiptIntegrationTests } from "./transaction-receipt";
+export { registerTransactionRootAdmissionTests } from "./transaction-root-admission";
 export { registerTransactionSessionHazardTests } from "./transaction-session-hazards";
 export { registerTransactionPortCallBudgetTests } from "./transaction-statement-budget";
 export { registerTraversalLimitPushdownIntegrationTests } from "./traversal-limit-pushdown";
 export { registerTraversalIntegrationTests } from "./traversals";
 export { registerTrustedImportIntegrationTests } from "./trusted-import";
 export { registerUniquenessClaimGateIntegrationTests } from "./uniqueness-claim-gate";
+export { registerUniquenessScopeConflictIntegrationTests } from "./uniqueness-scope-conflict";
+export { registerUpdateRowVersionIntegrationTests } from "./update-row-version";
 export { registerValidityEndClearingIntegrationTests } from "./validity-end-clearing";
 export { registerValidityLowerBoundIntegrationTests } from "./validity-lower-bound";
 export { registerVectorSearchFreshSessionIntegrationTests } from "./vector-search-fresh-session";

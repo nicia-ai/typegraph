@@ -64,7 +64,10 @@ import {
   batchRefusalSuffix,
   resolveBatchWriteVerdict,
 } from "../../backend/capabilities/batch-write-verdict";
-import { statementExecutionMembers } from "../../backend/capabilities/bind";
+import {
+  statementExecutionMembers,
+  statementExecutionMembersReachable,
+} from "../../backend/capabilities/bind";
 import { type STATEMENT_EXECUTION } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
 import {
@@ -77,6 +80,7 @@ import {
   resolveWriteFencePlan,
 } from "../../backend/capabilities/write-fence";
 import { resolveUnversionedWriteFence } from "../../backend/schema-clear-fence";
+import { isSavepointlessSession } from "../../backend/session-savepoint";
 import { engineSerializedWriterSlotStatement } from "../../backend/sqlite-writer-slot";
 import { type GraphBackend } from "../../backend/types";
 import {
@@ -95,25 +99,29 @@ import {
 import { CONSTRAINT_FENCE_DECIDES_UNDER_LOCK_ONLY } from "../claims/backing";
 import { type ConstraintFenceReason } from "../constraints";
 import {
+  assertNativeTransactionLive,
+  doomNativeTransaction,
   markNativeTransactionLowerOrderLock,
-  markNativeTransactionUnversionedWriteFenceHeld,
   resolveTransactionClearFenceMode,
+  transactionWriteAccessRefusal,
 } from "../native-transaction-state";
 import {
   enterOperation,
-  openTransactionSession,
+  openRootTransaction,
   type OperationBackend,
   type OperationEntry,
   operationEntryBackend,
   operationEntrySession,
+  runOperationUnit,
   type StatementBackend,
-  type StoreTransactionBackend,
   type TransactionSession,
+  withOperationEffectBoundary,
 } from "../operation-scope";
 import {
   advanceRevisionClock,
   lockRecordedGraphDecision,
   lockRecordedGraphWrite,
+  recordedGraphLockMemoOf,
   recordedTransactionControlTarget,
   runRecordedTransactionSavepoint,
 } from "../recorded-capture";
@@ -130,7 +138,6 @@ import {
   type OperationOutcomeFacts,
 } from "../types";
 import {
-  type ManagedWriteState,
   managedWriteState,
   type WriteTransactionFenceEvidence,
   type WriteTransactionSession,
@@ -162,6 +169,32 @@ export function markWriteTransactionAborted(
   const session = managedWriteState(operation)?.writeSession;
   if (session !== undefined && session.aborted === undefined)
     session.aborted = { error };
+}
+
+/** A failed operation with possibly applied effects cannot commit. */
+export function refuseWriteTransactionCommit(
+  operation: OperationEntry,
+  error: unknown,
+): void {
+  const native = operationEntrySession(operation)?.native;
+  if (native !== undefined) doomNativeTransaction(native, error);
+}
+
+/**
+ * Runs `write`, the part of a store call that follows writes the call has
+ * already made, and refuses the session's commit if it fails
+ * ({@link refuseWriteTransactionCommit}).
+ */
+export async function runRefusingCommitOnFailure<T>(
+  operation: OperationEntry,
+  write: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await write();
+  } catch (error) {
+    refuseWriteTransactionCommit(operation, error);
+    throw error;
+  }
 }
 
 /*
@@ -237,16 +270,17 @@ export function memoizeLeasedSchemaFence(
  */
 async function withTransactionSchemaFenceLease<T>(
   target: OperationBackend,
-  state: ManagedWriteState,
+  transactionSession: TransactionSession,
   fn: () => Promise<T>,
 ): Promise<T> {
   if (!isFirstPartyFactory(target)) {
     return fn();
   }
 
+  const state = transactionSession.managedWrite;
   const leases = new Map<string, Promise<void>>();
   state.schemaFenceLeases = leases;
-  const unregister = registerSavepointState(target, () => {
+  const unregister = registerSavepointState(transactionSession.native, () => {
     const before = new Map(leases);
     return () => {
       leases.clear();
@@ -314,7 +348,7 @@ export function hasPendingWriteTransactionRevision(
 
 /** Takes the engine writer slot without changing graph data. */
 export async function ensureEngineSerializedWriterSlot(
-  target: StatementBackend,
+  entry: OperationEntry,
   schema: SqlSchema,
   statementExecution: Extract<
     BundleVerdictOf<typeof STATEMENT_EXECUTION>,
@@ -322,7 +356,7 @@ export async function ensureEngineSerializedWriterSlot(
   >,
 ): Promise<void> {
   const { executeStatement } = statementExecutionMembers(
-    recordedTransactionControlTarget(target),
+    recordedTransactionControlTarget(entry),
     statementExecution,
   );
   await executeStatement(
@@ -433,6 +467,24 @@ function pendingGraphWriteLockAcquisition(): GraphWriteLockAcquisition {
   return { promise, ...settle };
 }
 
+/**
+ * What a write frame on an ADOPTED `engine-serialized` session raises when
+ * it cannot take the writer slot before its first statement. The frame's
+ * caller names both refusals; {@link ensureAdoptedWriterSlot} owns when the
+ * slot is taken and how.
+ *
+ * - `unsupported` — the session exposes no transaction-scoped statement
+ *   execution, so the slot cannot be taken at all.
+ * - `stale` — SQLite refused the slot (`SQLITE_BUSY_SNAPSHOT`): the adopted
+ *   transaction was begun DEFERRED, already read, and another connection
+ *   committed after that read fixed its snapshot. `cause` is the driver
+ *   error.
+ */
+export type AdoptedWriterSlotRefusals = Readonly<{
+  unsupported: () => Error;
+  stale: (cause: unknown) => Error;
+}>;
+
 function adoptedConstraintWriterSlotError(
   ctx: Pick<WriteTransactionContext, "graphId">,
   cause: unknown,
@@ -451,23 +503,65 @@ function adoptedConstraintWriterSlotError(
   );
 }
 
+/** The refusals a constrained write raises for its adopted writer slot. */
+function constraintWriterSlotRefusals(
+  ctx: WriteTransactionContext,
+  fenceReason: ConstraintFenceReason,
+): AdoptedWriterSlotRefusals {
+  return {
+    unsupported: () =>
+      new ConfigurationError(
+        "This engine-serialized transaction cannot prove that it holds its writer slot before a constrained write.",
+        {
+          code: "CONSTRAINT_WRITE_FENCE_UNSUPPORTED",
+          graphId: ctx.graphId,
+          constraint: fenceReason,
+        },
+        {
+          suggestion:
+            "Expose transaction-scoped statement execution, or run the constrained write through a backend transaction TypeGraph opens.",
+        },
+      ),
+    stale: (cause) => adoptedConstraintWriterSlotError(ctx, cause),
+  };
+}
+
 /**
- * Makes SQLite's engine-serialized fence true for a transaction TypeGraph did
- * not open. A zero-row write takes the writer slot without changing data; it
- * must run before the schema fence, graph lock, or any constraint probe fixes
- * a read snapshot. Caller-adopted backends do not expose transaction-lifetime
- * identity, so this proof deliberately runs at every constrained write rather
- * than caching connection-scoped evidence across unrelated transactions.
+ * THE one owner of taking SQLite's writer slot on a transaction TypeGraph did
+ * not open, for every write frame whose decision must not be made from a
+ * snapshot another connection can overtake: a constrained write's probe and
+ * provenance's support reads.
+ *
+ * SQLite's `engine-serialized` fence is true by construction for a
+ * transaction TypeGraph opens — `BEGIN IMMEDIATE` holds the slot before its
+ * first statement. A frame whose own entry opened the transaction is skipped
+ * by its mode, and a frame on a session `store.transaction()` opened by the
+ * write session that attempt installs on that session (`writeSessionOf`,
+ * read through the frame's operation, never a lookup keyed by the handle,
+ * which a derivation of the transaction would miss): it issues exactly the
+ * statements it always has. An adopted
+ * transaction may have been begun DEFERRED: a reader until its first write,
+ * whose snapshot another connection can overtake. A zero-row write takes the
+ * slot without changing data; it must run before the schema fence, graph
+ * lock, or any decision-driving read. Taking it either succeeds — no other
+ * connection can commit from here on, and SQLite grants the slot only to a
+ * snapshot no commit has overtaken, so every later read is current — or SQLite
+ * refuses the upgrade of an overtaken snapshot, raised as `refusals.stale`.
+ * Caller-adopted backends do not expose transaction-lifetime identity, so this
+ * proof deliberately runs at every such frame rather than caching
+ * connection-scoped evidence across unrelated transactions.
+ *
+ * `refusals` is `undefined` for a frame that decides nothing from its reads.
  */
-async function ensureAdoptedConstraintWriterSlot(
+async function ensureAdoptedWriterSlot(
   ctx: WriteTransactionContext,
   frame: OperationEntry,
   transactionMode: WriteTransactionMode,
-  fenceReason: ConstraintFenceReason | undefined,
+  refusals: AdoptedWriterSlotRefusals | undefined,
 ): Promise<void> {
   const target = operationEntryBackend(frame);
   if (
-    fenceReason === undefined ||
+    refusals === undefined ||
     transactionMode !== "existing" ||
     writeSessionOf(frame) !== undefined ||
     resolveWriteFencePlan(target).kind !== "engine-serialized"
@@ -475,29 +569,16 @@ async function ensureAdoptedConstraintWriterSlot(
     return;
   }
   const statementExecution = ctx.statementExecution;
-  if (statementExecution?.supported !== true) {
-    throw new ConfigurationError(
-      "This engine-serialized transaction cannot prove that it holds its writer slot before a constrained write.",
-      {
-        code: "CONSTRAINT_WRITE_FENCE_UNSUPPORTED",
-        graphId: ctx.graphId,
-        constraint: fenceReason,
-      },
-      {
-        suggestion:
-          "Expose transaction-scoped statement execution, or run the constrained write through a backend transaction TypeGraph opens.",
-      },
-    );
-  }
+  if (statementExecution?.supported !== true) throw refusals.unsupported();
   try {
     await ensureEngineSerializedWriterSlot(
-      target,
+      frame,
       ctx.revisionSchema,
       statementExecution,
     );
   } catch (error) {
     if (!isSqliteStaleSnapshotError(error)) throw error;
-    throw adoptedConstraintWriterSlotError(ctx, error);
+    throw refusals.stale(error);
   }
 }
 
@@ -511,8 +592,9 @@ async function ensureAdoptedConstraintWriterSlot(
  * `session` is the transaction session the attempt opened: the write session
  * and the schema-fence leases are its own (`ManagedWriteState`), so every
  * operation entered from it reads them. `target` is what its operations hand
- * the mutations, which the savepoint checkpoint is registered on and whose
- * provenance decides whether the schema fence may be leased. `opener` is the
+ * the mutations, whose provenance decides whether the schema fence may be
+ * leased; the savepoint checkpoints are registered on the session's native
+ * transaction, which every unit on that transaction restores. `opener` is the
  * operation of the transaction's opener that this function's own statements
  * (the recovery probe, the revision advance) go through.
  */
@@ -529,21 +611,33 @@ export async function withWriteTransactionSession<T>(
     fenceEvidence,
     lock: undefined,
     wrote: false,
+    heldUnversionedWriteFences: new Set(),
   };
   state.writeSession = session;
-  const unregister = registerSavepointState(target, () => {
+  const unregister = registerSavepointState(transactionSession.native, () => {
     const { wrote, lock, aborted } = session;
+    const heldUnversionedWriteFences = new Set(
+      session.heldUnversionedWriteFences,
+    );
     return () => {
       session.wrote = wrote;
       session.lock = lock;
+      session.heldUnversionedWriteFences.clear();
+      for (const graphId of heldUnversionedWriteFences) {
+        session.heldUnversionedWriteFences.add(graphId);
+      }
       if (aborted === undefined) delete session.aborted;
       else session.aborted = aborted;
     };
   });
   try {
     const result = await (fenceEvidence === "reusable" ?
-      withTransactionSchemaFenceLease(target, state, fn)
+      withTransactionSchemaFenceLease(target, transactionSession, fn)
     : fn());
+    // A unit whose savepoint could not be rolled back doomed the transaction:
+    // the callback may have caught that failure, but the transaction must not
+    // commit what the unit left applied.
+    assertNativeTransactionLive(transactionSession.native);
     if (session.aborted !== undefined) {
       // A caller with tx.sql may have rolled back a native savepoint after
       // catching the error. Check the pinned session itself: 25P02 means the
@@ -588,11 +682,16 @@ export async function lockSchemaVersionForStoreWrite(
     if (existingLease !== undefined) return existingLease;
 
     const nativeState = operationEntrySession(entry)?.native;
+    const heldUnversionedWriteFences =
+      writeSessionOf(entry)?.heldUnversionedWriteFences;
     const fenceMode = resolveTransactionClearFenceMode(
       backend,
       nativeState,
       ctx.graphId,
-      { forUnversionedWrite: true },
+      {
+        unversionedWriteFenceHeld:
+          heldUnversionedWriteFences?.has(ctx.graphId) === true,
+      },
     );
     markNativeTransactionLowerOrderLock(nativeState, ctx.graphId);
 
@@ -610,11 +709,7 @@ export async function lockSchemaVersionForStoreWrite(
       if (leases?.get(leaseKey) === acquisition) leases.delete(leaseKey);
       throw error;
     }
-    markNativeTransactionUnversionedWriteFenceHeld(
-      backend,
-      nativeState,
-      ctx.graphId,
-    );
+    heldUnversionedWriteFences?.add(ctx.graphId);
     return;
   }
 
@@ -727,6 +822,7 @@ export async function diagnoseFusedSchemaFenceNoRow(
  */
 export type WriteTransactionOptions<T> = Readonly<{
   didWrite?: (result: T) => boolean;
+  trackEffectDispatch?: true;
   fencesConstraintProbe?: ConstraintFenceReason | undefined;
   /**
    * The row-work callback's first statement carries the schema fence itself.
@@ -735,6 +831,18 @@ export type WriteTransactionOptions<T> = Readonly<{
    * ordinary fence diagnostic before handling a zero-row result.
    */
   schemaFenceInFirstWrite?: boolean | undefined;
+  /** Checks the executing target before any frame statement. */
+  preflight?: (target: StatementBackend, mode: WriteTransactionMode) => void;
+  /** This frame advances its own clock inside its rollback unit. */
+  advanceRevisionInsideUnit?: true;
+  /**
+   * The frame decides from reads it makes after its fences, so on an adopted
+   * `engine-serialized` session it takes the writer slot first
+   * ({@link ensureAdoptedWriterSlot}), refusing with these errors when it
+   * cannot. A constrained write (`fencesConstraintProbe`) needs no entry
+   * here: it takes the slot with the constraint refusals.
+   */
+  adoptedWriterSlot?: AdoptedWriterSlotRefusals | undefined;
 }>;
 
 /**
@@ -749,44 +857,126 @@ export type WriteTransactionMode = "opened" | "existing" | "none";
 
 const FRAME_WRITES_SAVEPOINT = "typegraph_frame_writes";
 
-/**
- * Runs the writes of one managed write frame so that a failure among them
- * leaves the transaction they land in exactly as the frame found it.
- *
- * A frame the store opened (`"opened"`) rolls its own transaction back on a
- * throw, so its writes are a unit already. A frame inside the caller's
- * transaction (`"existing"`) is not: a caller that catches the failure and
- * commits would otherwise keep the statements that ran before it, while the
- * session's revision flag — set only when a frame completes — reports that
- * nothing was written. Such a frame's writes therefore run behind a
- * TypeGraph-owned savepoint ({@link runRecordedTransactionSavepoint}), whose
- * rollback also restores every piece of transaction state registered with
- * `savepoint-state.ts`: capture, receipts, and this module's session.
- *
- * A target with no statement execution has no savepoint to take, and its
- * writes run unguarded: a caught failure keeps what landed before it, as every
- * other write on such a target does. No revision clock can disagree with
- * them there — history and revision tracking both refuse a backend without
- * statement execution at construction. A frame with no transaction
- * (`"none"`) applies statement by statement.
- *
- * Call it AFTER every refusal the frame can reach: reads and judgments belong
- * before it, so a refusal costs no savepoint, and the locks the frame took
- * predate the savepoint and survive its rollback.
- */
-export async function runFrameWritesAsUnit<T>(
+/** Reserves the operation before reads on sessions with statement execution. */
+export async function runFrameWriteCall<T>(
   ctx: Pick<WriteTransactionContext, "statementExecution">,
-  target: Readonly<Pick<OperationBackend, "executeStatement">>,
-  transactionMode: WriteTransactionMode,
+  entry: OperationEntry,
+  run: () => Promise<T>,
+): Promise<T> {
+  return ctx.statementExecution?.supported === true ?
+      runOperationUnit(entry, run)
+    : run();
+}
+
+export type WriteUnitRefusalState =
+  | "no-transaction"
+  | "transaction-without-statement-execution"
+  | "transaction-without-savepoints";
+
+/**
+ * THE decision of whether a write entered on `backend` can run as one
+ * rollback unit ({@link runWritesAsRollbackUnit}): `undefined` when it can,
+ * otherwise the state that prevents it. A write that opens its own
+ * transaction needs no savepoint — that transaction is its unit — so only a
+ * write joining an existing transaction depends on the transaction port.
+ *
+ * Decided from what the call was handed, before it issues a statement, so a
+ * write the unit cannot protect is refused with nothing sent.
+ */
+export function resolveWriteUnitRefusal(
+  ctx: Pick<WriteTransactionContext, "statementExecution">,
+  backend: StatementBackend,
+): WriteUnitRefusalState | undefined {
+  const boundary = resolveWriteTransactionBoundary(backend);
+  if (boundary.mode === "opened") return undefined;
+  if (boundary.mode === "none") return "no-transaction";
+  if (
+    ctx.statementExecution?.supported !== true ||
+    !statementExecutionMembersReachable(backend, ctx.statementExecution)
+  ) {
+    return "transaction-without-statement-execution";
+  }
+  if (isSavepointlessSession(backend)) return "transaction-without-savepoints";
+  return undefined;
+}
+
+/** Runs a bulk hard delete with rollback control or refuses before its writes. */
+export function runBulkHardDeleteWrites<T>(
+  ctx: Pick<WriteTransactionContext, "graphId" | "statementExecution">,
+  frame: OperationEntry,
+  mode: WriteTransactionMode,
+  operation: "node.bulkHardDelete" | "edge.bulkHardDelete",
+  kind: string,
   writes: () => Promise<T>,
 ): Promise<T> {
-  if (transactionMode !== "existing") return writes();
+  const target = operationEntryBackend(frame);
+  return runWritesAsRollbackUnit(
+    ctx,
+    frame,
+    target,
+    mode,
+    FRAME_WRITES_SAVEPOINT,
+    writes,
+    (state) => {
+      if (
+        state === "transaction-without-statement-execution" &&
+        ctx.statementExecution?.supported === true
+      ) {
+        // Keep the binding diagnostic when only the target declined.
+        statementExecutionMembers(target, ctx.statementExecution);
+      }
+      throw new UnsupportedBackendCapabilityError(
+        operation,
+        "transaction rollback control",
+        { graphId: ctx.graphId, kind, state },
+      );
+    },
+  );
+}
+
+/**
+ * Runs `writes` — every statement of a write from its first row write to its
+ * last sidecar write, validation included — as one rollback unit, so a
+ * failure or refusal anywhere inside it leaves the transaction exactly as the
+ * call found it: rows, claims, sidecars, recorded history, the receipt and
+ * the revision clock alike. The error is rethrown; nothing is compensated
+ * step by step.
+ *
+ * - A frame that opened its own transaction (`"opened"`) runs `writes`
+ *   directly: a throw rolls that transaction back, and no other call shares
+ *   its session.
+ * - A frame inside an existing transaction (`"existing"`) — a
+ *   `store.transaction()` callback or a caller's own — runs `writes` behind a
+ *   TypeGraph-owned savepoint ({@link runRecordedTransactionSavepoint}). The
+ *   savepoint is a unit of the frame's root call, exclusively owned: a unit
+ *   opened beside a sibling call still running on the session, and a call
+ *   started on the session while it is open, are refused before any statement.
+ * - Anything else cannot be protected and is refused through `refuse` with
+ *   the {@link WriteUnitRefusalState} that prevents it; it is never run
+ *   unprotected.
+ */
+export async function runWritesAsRollbackUnit<T>(
+  ctx: Pick<WriteTransactionContext, "statementExecution">,
+  frame: OperationEntry,
+  target: StatementBackend,
+  transactionMode: WriteTransactionMode,
+  savepoint: string,
+  writes: () => Promise<T>,
+  refuse: (state: WriteUnitRefusalState) => never,
+): Promise<T> {
+  if (transactionMode === "opened") return writes();
+  if (transactionMode === "none") refuse("no-transaction");
+  const refusal = resolveWriteUnitRefusal(ctx, target);
+  if (refusal !== undefined) refuse(refusal);
   const statementExecution = ctx.statementExecution;
-  if (statementExecution?.supported !== true) return writes();
+  if (statementExecution?.supported !== true) {
+    refuse("transaction-without-statement-execution");
+  }
   return runRecordedTransactionSavepoint(
+    frame,
     target,
     statementExecution,
-    FRAME_WRITES_SAVEPOINT,
+    savepoint,
     async () => ({ action: "release", value: await writes() }),
   );
 }
@@ -858,9 +1048,9 @@ export async function runInWriteEntryTransaction<T>(
     options?.boundary ??
     resolveWriteTransactionBoundary(operationEntryBackend(entry));
   if (boundary.mode !== "opened") return fn(entry);
-  return boundary.root.transaction(
-    (transaction: StoreTransactionBackend) =>
-      fn(enterOperation(openTransactionSession(transaction))),
+  return openRootTransaction(
+    boundary.root,
+    (session) => fn(enterOperation(session)),
     options?.transaction,
   );
 }
@@ -876,12 +1066,7 @@ export function refuseReadOnlyTransactionWrite(
   graphId: string,
   suggestion: string,
 ): never {
-  throw new UnsupportedBackendCapabilityError(
-    operation,
-    "write transaction access",
-    { graphId, accessMode: "read_only" },
-    suggestion,
-  );
+  throw transactionWriteAccessRefusal(operation, graphId, suggestion);
 }
 
 /**
@@ -1090,7 +1275,11 @@ export type WriteFrame<T> = (
   lock: GraphWriteLock,
   transactionMode: WriteTransactionMode,
   frame: OperationEntry,
+  revisionAdvance: FrameRevisionAdvance | undefined,
 ) => Promise<T>;
+
+/** The frame-owned clock increment available to a rollback unit. */
+export type FrameRevisionAdvance = () => Promise<void>;
 
 /**
  * Whether every ordinary write of this store takes the per-graph write fence:
@@ -1262,11 +1451,15 @@ function runInWriteTransactionAttempt<T>(
     entry,
     async (frame: OperationEntry): Promise<T> => {
       const target = operationEntryBackend(frame);
-      await ensureAdoptedConstraintWriterSlot(
+      options?.preflight?.(target, transactionMode);
+      await ensureAdoptedWriterSlot(
         ctx,
         frame,
         transactionMode,
-        fenceReason,
+        options?.adoptedWriterSlot ??
+          (fenceReason === undefined ? undefined : (
+            constraintWriterSlotRefusals(ctx, fenceReason)
+          )),
       );
       // The write session of this frame's own transaction session: the
       // `store.transaction` attempt's, when the frame runs in one.
@@ -1345,12 +1538,22 @@ function runInWriteTransactionAttempt<T>(
                   target,
                   ctx.graphId,
                   heldEvidence,
+                  recordedGraphLockMemoOf(frame),
                 )
               : heldEvidence;
           } else if (decidesUnderLockOnly) {
-            lock = await lockRecordedGraphDecision(target, ctx.graphId);
+            lock = await lockRecordedGraphDecision(
+              target,
+              ctx.graphId,
+              undefined,
+              recordedGraphLockMemoOf(frame),
+            );
           } else {
-            lock = await lockRecordedGraphWrite(target, ctx.graphId);
+            lock = await lockRecordedGraphWrite(
+              target,
+              ctx.graphId,
+              recordedGraphLockMemoOf(frame),
+            );
           }
         } else {
           // The optional strong member owns the same canonical order as the two
@@ -1364,6 +1567,7 @@ function runInWriteTransactionAttempt<T>(
           );
           memoizeAcquiredRecordedGraphWriteLock(
             target,
+            recordedGraphLockMemoOf(frame),
             ctx.graphId,
             fenceAcquisition,
           );
@@ -1373,6 +1577,7 @@ function runInWriteTransactionAttempt<T>(
             target,
             ctx.graphId,
             fenceAcquisition,
+            recordedGraphLockMemoOf(frame),
           );
         }
       } catch (error) {
@@ -1384,31 +1589,45 @@ function runInWriteTransactionAttempt<T>(
       }
       acquisition?.resolve(lock);
       if (session?.fenceEvidence === "reusable") session.lock = lock;
-      const result = await (acquiresLock ?
-        fn(target, lock, transactionMode, frame).finally(() =>
-          held?.delete(ctx.graphId),
-        )
-      : fn(target, lock, transactionMode, frame));
-      if (session !== undefined) {
-        session.wrote ||= options?.didWrite?.(result) ?? true;
+      const revisionAdvance =
+        (
+          session === undefined &&
+          ctx.revisionTrackingEnabled &&
+          !ctx.historyEnabled
+        ) ?
+          async () => {
+            await advanceRevisionClock(
+              target,
+              ctx.revisionSchema,
+              ctx.graphId,
+              ownsWriteLock,
+            );
+          }
+        : undefined;
+      const insideUnit =
+        options?.advanceRevisionInsideUnit ? revisionAdvance : undefined;
+      async function apply(): Promise<T> {
+        const result = await (acquiresLock ?
+          fn(target, lock, transactionMode, frame, insideUnit).finally(() =>
+            held?.delete(ctx.graphId),
+          )
+        : fn(target, lock, transactionMode, frame, insideUnit));
+        if (session !== undefined) {
+          session.wrote ||= options?.didWrite?.(result) ?? true;
+          return result;
+        }
+        if (
+          revisionAdvance !== undefined &&
+          insideUnit === undefined &&
+          (options?.didWrite?.(result) ?? true)
+        ) {
+          await revisionAdvance();
+        }
         return result;
       }
-      // History capture advances the same clock when it flushes its recorded
-      // after-images. Live stores opt into revisions independently, so advance
-      // only there and only after every row/sidecar write succeeded.
-      if (
-        ctx.revisionTrackingEnabled &&
-        !ctx.historyEnabled &&
-        (options?.didWrite?.(result) ?? true)
-      ) {
-        await advanceRevisionClock(
-          target,
-          ctx.revisionSchema,
-          ctx.graphId,
-          ownsWriteLock,
-        );
-      }
-      return result;
+      return options?.trackEffectDispatch === true ?
+          withOperationEffectBoundary(frame, apply)
+        : apply();
     },
     { boundary },
   );
@@ -1430,19 +1649,35 @@ function runInWriteTransactionAttempt<T>(
  * owns. The caller's reads need the exclusion either way, so in that case the
  * lock is taken here, behind the schema fence the frame has just taken; on a
  * serialized engine that is no statement.
+ *
+ * Resolves to the graph lock's evidence — the frame's own when it carries a
+ * keyed acquisition, the one taken here otherwise — so a caller that must
+ * prove what its reads observe judges the acquisition that excluded the
+ * writers, not a second one.
+ *
+ * The caller decides from those reads, so on a transaction TypeGraph did not
+ * open on an `engine-serialized` engine the frame first takes the writer slot
+ * ({@link ensureAdoptedWriterSlot}), refusing with `writerSlotRefusals` when
+ * it cannot. A transaction TypeGraph opened already holds it and issues no
+ * statement for it.
  */
 export function acquireManagedWriteFences(
   ctx: WriteTransactionContext,
   entry: OperationEntry,
-): Promise<void> {
+  writerSlotRefusals: AdoptedWriterSlotRefusals,
+): Promise<GraphWriteLock> {
   return runInWriteTransaction(
     ctx,
     entry,
-    async (target, lock) => {
-      if (lock.coordination !== undefined) return;
-      await lockRecordedGraphWrite(target, ctx.graphId);
+    async (target, lock, _transactionMode, frame) => {
+      if (lock.coordination !== undefined) return lock;
+      return lockRecordedGraphWrite(
+        target,
+        ctx.graphId,
+        recordedGraphLockMemoOf(frame),
+      );
     },
-    { didWrite: () => false },
+    { didWrite: () => false, adoptedWriterSlot: writerSlotRefusals },
   );
 }
 

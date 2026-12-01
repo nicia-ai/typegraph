@@ -2,6 +2,8 @@ import type { GraphBackend, SchemaVersionRow } from "../backend/types";
 import { type GraphDef } from "../core/define-graph";
 import { resolveGraphVectorSlots } from "../core/embedding";
 import { ConfigurationError } from "../errors";
+import { buildKindRegistry } from "../registry";
+import { assertGraphUniquenessScopesCompatible } from "../store/claims/uniqueness-scope-conflict";
 import { type ReconciledSchema } from "../store/store";
 import { storedSchemaHashMatches } from "./manager";
 import { computeSchemaHash, serializeSchema } from "./serializer";
@@ -124,6 +126,13 @@ export async function instantiateGraphTemplate<G extends GraphDef>(
     ...params.template.reconciled.graph,
     id: params.graphId,
   });
+  // A registered template can outlive the activation rules it was created
+  // under. Source graphs using legacy scopes stay readable, but a template
+  // must meet the same scope rule as a fresh installation.
+  assertGraphUniquenessScopesCompatible(
+    targetGraph,
+    buildKindRegistry(targetGraph),
+  );
   const targetHash = await computeSchemaHash(serializeSchema(targetGraph, 1));
   const instantiateUnder = (schemaHash: string) =>
     instantiate({

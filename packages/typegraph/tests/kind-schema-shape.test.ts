@@ -39,9 +39,20 @@ const NOT_OBJECT_SCHEMAS = [
   ["transform", "pipe", z.object(base).transform((value) => value)],
   ["pipe", "pipe", z.object(base).pipe(z.object(base))],
   ["optional object", "optional", z.object(base).optional()],
-  ["readonly object", "readonly", z.object(base).readonly()],
+  ["nullable object", "nullable", z.object(base).nullable()],
   ["lazy object", "lazy", z.lazy(() => z.object(base))],
   ["string", "string", z.string()],
+  ["readonly string", "string", z.string().readonly()],
+  [
+    "readonly union",
+    "union",
+    z.union([z.object(base), z.object({ title: z.string() })]).readonly(),
+  ],
+  [
+    "readonly optional object",
+    "optional",
+    z.object(base).optional().readonly(),
+  ],
 ] as const;
 
 /** Object schemas wrapped or built in ways that stay objects, and work. */
@@ -49,7 +60,24 @@ const OBJECT_SCHEMAS = [
   ["object", z.object(base)],
   ["strictObject", z.strictObject(base)],
   ["looseObject", z.looseObject(base)],
+  ["readonly object", z.object(base).readonly()],
+  ["readonly strictObject", z.strictObject(base).readonly()],
+  ["readonly looseObject", z.looseObject(base).readonly()],
   ["refine", z.object(base).refine((value) => value.name.length > 0)],
+  [
+    "readonly refine",
+    z
+      .object(base)
+      .refine((value) => value.name.length > 0)
+      .readonly(),
+  ],
+  [
+    "refine on readonly",
+    z
+      .object(base)
+      .readonly()
+      .refine((value) => value.name.length > 0),
+  ],
   [
     "superRefine",
     z.object(base).superRefine((value, refinement) => {
@@ -135,5 +163,46 @@ describe("kind schemas must be Zod objects", () => {
 
   it("still defaults an edge without a schema to an empty object", () => {
     expect(() => defineEdge("bare")).not.toThrow();
+  });
+
+  it("unwraps nested .readonly() chains at runtime and still enforces reserved keys", async () => {
+    const doubleReadonly = z
+      .object(base)
+      .readonly()
+      .readonly() as unknown as z.ZodReadonly<z.ZodObject<typeof base>>;
+    const Item = defineNode("Item", { schema: doubleReadonly });
+    const link = defineEdge("link", { schema: doubleReadonly });
+    const store = await createLocalSqliteStore(
+      defineGraph({
+        id: "kind_schema_double_readonly",
+        nodes: { Item: { type: Item } },
+        edges: { link: { type: link, from: [Item], to: [Item] } },
+      }),
+    );
+    try {
+      const first = await store.nodes.Item.create({ name: "a" });
+      const second = await store.nodes.Item.create({ name: "b" });
+      await store.edges.link.create(first, second, { name: "edge" });
+      expect(await store.nodes.Item.find()).toHaveLength(2);
+      expect(await store.edges.link.find()).toHaveLength(1);
+    } finally {
+      await store.close();
+    }
+
+    expect(() =>
+      defineNode("Reserved", {
+        schema: z.object({ id: z.string() }).readonly(),
+      }),
+    ).toThrow(ConfigurationError);
+    expect(() =>
+      defineNode("Prefixed", {
+        schema: z.object({ $fulltext: z.string() }).readonly(),
+      }),
+    ).toThrow(ConfigurationError);
+    expect(() =>
+      defineNode("Proto", {
+        schema: z.object({ ["__proto__"]: z.string() }).readonly(),
+      }),
+    ).toThrow(ConfigurationError);
   });
 });

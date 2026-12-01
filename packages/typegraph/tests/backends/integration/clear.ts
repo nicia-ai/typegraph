@@ -36,8 +36,8 @@ import type {
 } from "../../../src/backend/types";
 import { resolveGraphVectorSlots } from "../../../src/core";
 import {
-  ConfigurationError,
   ReadSetUnverifiableError,
+  TransactionClosedError,
   UnsupportedBackendCapabilityError,
 } from "../../../src/errors-entry";
 import { inspectGraphStorage } from "../../../src/maintenance";
@@ -728,7 +728,7 @@ export function registerClearIntegrationTests(
       const sealedError = await requireDefined(retainedTx)
         .clear()
         .catch((error: unknown) => error);
-      expect(sealedError).toBeInstanceOf(ConfigurationError);
+      expect(sealedError).toBeInstanceOf(TransactionClosedError);
       await expect(store.nodes.Person.getById(alice.id)).resolves.toMatchObject(
         { id: alice.id },
       );

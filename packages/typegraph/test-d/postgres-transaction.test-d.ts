@@ -22,12 +22,13 @@ const graph = defineGraph({
 });
 
 const db = drizzle.mock();
-const store = createAdapterStore(graph, createPostgresBackend(db));
+const backend = createPostgresBackend(db);
+const store = createAdapterStore(graph, backend);
 
 expectType<AdapterStore<typeof graph, AnyPgTransaction>>(store);
 expectError(store.withTransaction(db));
 
-void db.transaction(async (transaction) => {
+void backend.transactionWithNative(async (_target, transaction) => {
   expectType<AdapterTransactionContext<typeof graph, AnyPgTransaction>>(
     store.withTransaction(transaction),
   );

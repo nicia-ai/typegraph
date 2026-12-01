@@ -1,7 +1,11 @@
 import { type z } from "zod";
 
 import { type EmbeddingBrand } from "../core/embedding";
-import { type AnyEdgeType, type NodeProps, type NodeType } from "../core/types";
+import {
+  type AnyEdgeType,
+  type AnyNodeType,
+  type NodeProps,
+} from "../core/types";
 import { type CompositionRealization } from "../registry/composition-relation";
 
 // ============================================================
@@ -65,8 +69,8 @@ export type MetaEdge<K extends string = string> = Readonly<{
  */
 export type OntologyRelation = Readonly<{
   metaEdge: MetaEdge;
-  from: NodeType | AnyEdgeType | string; // string for external IRIs
-  to: NodeType | AnyEdgeType | string;
+  from: AnyNodeType | AnyEdgeType | string; // string for external IRIs
+  to: AnyNodeType | AnyEdgeType | string;
 }> &
   CompositionRealization;
 
@@ -90,7 +94,7 @@ export function isMetaEdge(value: unknown): value is MetaEdge {
  * Gets the type name from a NodeType, EdgeType, or IRI string.
  */
 export function getTypeName(
-  typeOrIri: NodeType | AnyEdgeType | string,
+  typeOrIri: AnyNodeType | AnyEdgeType | string,
 ): string {
   if (typeof typeOrIri === "string") {
     return typeOrIri;
@@ -123,8 +127,8 @@ export function getTypeName(
  */
 export type TypedOntologyRelation<
   M extends string,
-  From extends NodeType | AnyEdgeType | string,
-  To extends NodeType | AnyEdgeType | string,
+  From extends AnyNodeType | AnyEdgeType | string,
+  To extends AnyNodeType | AnyEdgeType | string,
 > = Readonly<{
   metaEdge: MetaEdge<M>;
   from: From;
@@ -322,7 +326,7 @@ export type StructuralSubtypeMismatch<
  * whether the check resolves — `SubClassOfCheck` only has to be
  * SATISFIABLE, never has to participate in inferring anything.
  */
-export type SubClassOfCheck<C extends NodeType, P extends NodeType> =
+export type SubClassOfCheck<C extends AnyNodeType, P extends AnyNodeType> =
   [IncompatibleKeys<NodeProps<C>, NodeProps<P>>] extends [never] ? unknown
   : StructuralSubtypeMismatch<
       "subClassOf",
@@ -339,7 +343,7 @@ export type SubClassOfCheck<C extends NodeType, P extends NodeType> =
  * incompatible fields. Consumed the same way, as an intersection member on
  * the second parameter.
  */
-export type EquivalentToCheck<A extends NodeType, B extends NodeType> =
+export type EquivalentToCheck<A extends AnyNodeType, B extends AnyNodeType> =
   [IncompatibleKeys<NodeProps<A>, NodeProps<B>>] extends [never] ?
     [IncompatibleKeys<NodeProps<B>, NodeProps<A>>] extends [never] ?
       unknown
@@ -379,7 +383,7 @@ export type EquivalentToCheck<A extends NodeType, B extends NodeType> =
  * widened brand stays nominal: an exact `NodeId` of `N` is assignable to it,
  * and the id of another kind with the same properties is not.
  */
-export type PolymorphicNodeType<N extends NodeType> = Omit<
+export type PolymorphicNodeType<N extends AnyNodeType> = Omit<
   N,
   "kind" | "__nodeKind"
 > &

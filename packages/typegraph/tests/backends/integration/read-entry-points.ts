@@ -15,7 +15,7 @@
  * another database adopted by this backend, returns that database's rows.
  * The refusals that remain are the ones every terminal shares:
  * `tx.batchOnce()` embeds a read only in the context it was built in, and a
- * transaction that has ended behaves as its driver makes it behave.
+ * bundled transaction backend refuses execution after its callback ends.
  */
 import { beforeEach, describe, expect, it } from "vitest";
 
@@ -233,27 +233,6 @@ async function observeEnded(
   }
 }
 
-/**
- * What a select does on a transaction that has ended, per driver: the
- * shared expectation of every terminal in that cell.
- */
-function endedTransactionOutcome(context: IntegrationTestContext): string {
-  switch (context.driver) {
-    // The handle reads through the connection it was opened on.
-    case "better-sqlite3": {
-      return "ok";
-    }
-    case "libsql": {
-      return "refuses: Error, cause LibsqlError: TRANSACTION_CLOSED: The transaction is closed";
-    }
-    case "pglite":
-    case "node-postgres":
-    case "postgres-js": {
-      return "refuses: TransactionClosedError";
-    }
-  }
-}
-
 export function registerReadEntryPointIntegrationTests(
   context: IntegrationTestContext,
 ): void {
@@ -395,9 +374,41 @@ export function registerReadEntryPointIntegrationTests(
             results["this database"],
           );
         expected[name]["executeOn(engine transaction, after its callback)"] =
-          endedTransactionOutcome(context);
+          "refuses: TransactionClosedError";
       }
       expect(observed).toEqual(expected);
+    });
+
+    it("retained bundled callback backends cannot write in a later generation", async () => {
+      const store = context.getStore();
+      const backend = context.getBackend();
+      const node = await store.nodes.Person.create({ name: "Retain me" });
+      const write = {
+        graphId: integrationTestGraph.id,
+        kind: "Person",
+        id: node.id,
+      };
+      const ended = await retainedHandle<TransactionBackend>((keep) =>
+        backend.transaction((transaction) => {
+          keep(transaction);
+          return Promise.resolve();
+        }),
+      );
+      const staleDelete = ended.deleteNode;
+      await expect(staleDelete(write)).rejects.toMatchObject({
+        name: "TransactionClosedError",
+      });
+      await backend.transaction(async (transaction) => {
+        await expect(staleDelete(write)).rejects.toMatchObject({
+          name: "TransactionClosedError",
+        });
+        expect(
+          await transaction.getNode(write.graphId, write.kind, write.id),
+        ).toMatchObject({ id: node.id });
+      });
+      expect(
+        await backend.getNode(write.graphId, write.kind, write.id),
+      ).toMatchObject({ id: node.id });
     });
 
     it("a read built inside store.transaction() has the select's outcome in it and after it ends", async () => {
@@ -474,7 +485,7 @@ export function registerReadEntryPointIntegrationTests(
           result,
         );
         expectedCells["execute, after it ends"] =
-          endedTransactionOutcome(context);
+          "refuses: TransactionClosedError";
         cells["executeOn(root), after it ends"] = await observe(
           () => read.executeOn(backend),
           result,
@@ -493,7 +504,7 @@ export function registerReadEntryPointIntegrationTests(
         requireDefined(observed[name])["execute, after it ends"] =
           await observeEnded(run, rootResults.get(name));
         requireDefined(expected[name])["execute, after it ends"] =
-          endedTransactionOutcome(context);
+          "refuses: TransactionClosedError";
       }
       expect(observed).toEqual(expected);
     });

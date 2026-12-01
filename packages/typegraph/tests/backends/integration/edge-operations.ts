@@ -181,7 +181,7 @@ export function registerEdgeOperationIntegrationTests(
       await expectEdgeIdentityMismatch(
         store.edges.worksAt.bulkUpsertById([
           {
-            id: edge.id as never,
+            id: edge.id,
             from: alice,
             to: bob as never,
             props: { role: "Engineer" },
@@ -308,13 +308,13 @@ export function registerEdgeOperationIntegrationTests(
       await expect(
         store.edges.knows.bulkUpsertById([
           {
-            id: "endpoint-new" as never,
+            id: "endpoint-new",
             from,
             to: originalTo,
             props: { since: "2020" },
           },
           {
-            id: "endpoint-new" as never,
+            id: "endpoint-new",
             from,
             to: differentTo,
             props: { since: "2021" },
@@ -978,6 +978,313 @@ export function registerEdgeOperationIntegrationTests(
         requireDefined(aliceEdge).id,
       );
       expect(storedAliceEdge?.role).toBe("Engineer");
+    });
+
+    it("rejects empty IDs in edges.*.bulkUpsertById atomically on store and transaction", async () => {
+      const store = context.getStore();
+      const alice = await store.nodes.Person.create({ name: "Alice" });
+      const acme = await store.nodes.Company.create({ name: "Acme Corp" });
+      const beta = await store.nodes.Company.create({ name: "Beta Inc" });
+
+      const existing = await store.edges.worksAt.create(
+        alice,
+        acme,
+        { role: "Engineer" },
+        { id: "edge:existing-empty-id-guard" },
+      );
+
+      async function expectEmptyIdError(
+        operation: Promise<unknown>,
+      ): Promise<void> {
+        const caught: unknown = await operation.then(
+          () => {
+            throw new Error("Expected empty edge id ValidationError");
+          },
+          (error: unknown) => error,
+        );
+        expect(caught).toBeInstanceOf(ValidationError);
+        const validationError = caught as ValidationError;
+        expect(validationError.message).toBe("id must be a non-empty string.");
+        expect(validationError.details.entityType).toBe("edge");
+        expect(validationError.details.kind).toBe("worksAt");
+        expect(validationError.details.issues).toEqual([
+          { path: "id", message: "Expected a non-empty string." },
+        ]);
+      }
+
+      // Standalone empty-ID create
+      await expectEmptyIdError(
+        store.edges.worksAt.bulkUpsertById([
+          {
+            id: "",
+            from: alice,
+            to: beta,
+            props: { role: "Advisor" },
+          },
+        ]),
+      );
+
+      // Mixed batch (existing update + new valid create + empty ID) refuses atomically
+      await expectEmptyIdError(
+        store.edges.worksAt.bulkUpsertById([
+          {
+            id: existing.id,
+            from: alice,
+            to: acme,
+            props: { role: "Updated Should Rollback" },
+          },
+          {
+            id: "edge:new-sibling-empty-id-guard",
+            from: alice,
+            to: beta,
+            props: { role: "Created Should Not Persist" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: beta,
+            props: { role: "Invalid" },
+          },
+        ]),
+      );
+
+      // Same atomic refusal inside a transaction
+      await expectEmptyIdError(
+        store.transaction(async (tx) =>
+          tx.edges.worksAt.bulkUpsertById([
+            {
+              id: existing.id,
+              from: alice,
+              to: acme,
+              props: { role: "Tx Updated Should Rollback" },
+            },
+            {
+              id: "",
+              from: alice,
+              to: beta,
+              props: { role: "Tx Invalid" },
+            },
+          ]),
+        ),
+      );
+
+      const edges = await store.edges.worksAt.findFrom(alice);
+      expect(edges).toHaveLength(1);
+      expect(requireDefined(edges[0]).id).toBe(existing.id);
+      expect(requireDefined(edges[0]).role).toBe("Engineer");
+    });
+
+    it("preserves bulkUpsertById updates and resurrections for pre-existing legacy empty-ID edges", async () => {
+      const store = context.getStore();
+      const alice = await store.nodes.Person.create({ name: "Alice" });
+      const acme = await store.nodes.Company.create({ name: "Acme Corp" });
+      const beta = await store.nodes.Company.create({ name: "Beta Inc" });
+
+      // Seed a legacy empty-ID edge directly via the backend to simulate a
+      // pre-existing upgraded database.
+      await store.backend.insertEdge({
+        graphId: store.graphId,
+        id: "",
+        kind: "worksAt",
+        fromKind: "Person",
+        fromId: alice.id,
+        toKind: "Company",
+        toId: acme.id,
+        props: { role: "Legacy Engineer" },
+      });
+
+      // Standalone update
+      const [updated] = await store.edges.worksAt.bulkUpsertById([
+        {
+          id: "",
+          from: alice,
+          to: acme,
+          props: { role: "Staff Engineer" },
+        },
+      ]);
+      expect(requireDefined(updated).id).toBe("");
+      expect(requireDefined(updated).role).toBe("Staff Engineer");
+
+      // Mixed batch (existing legacy empty-ID update + new valid create)
+      const mixed = await store.edges.worksAt.bulkUpsertById([
+        {
+          id: "",
+          from: alice,
+          to: acme,
+          props: { role: "Principal Engineer" },
+        },
+        {
+          id: "edge:legacy-empty-id-mixed-sibling",
+          from: alice,
+          to: beta,
+          props: { role: "Advisor" },
+        },
+      ]);
+      expect(mixed).toHaveLength(2);
+      expect(requireDefined(mixed[0]).id).toBe("");
+      expect(requireDefined(mixed[0]).role).toBe("Principal Engineer");
+      expect(requireDefined(mixed[1]).id).toBe(
+        "edge:legacy-empty-id-mixed-sibling",
+      );
+      expect(requireDefined(mixed[1]).role).toBe("Advisor");
+
+      // Update inside a transaction
+      const [txUpdated] = await store.transaction(async (tx) =>
+        tx.edges.worksAt.bulkUpsertById([
+          {
+            id: "",
+            from: alice,
+            to: acme,
+            props: { role: "Tx Principal" },
+          },
+        ]),
+      );
+      expect(requireDefined(txUpdated).id).toBe("");
+      expect(requireDefined(txUpdated).role).toBe("Tx Principal");
+
+      // Resurrect soft-deleted legacy empty-ID edge (portable update path)
+      await store.backend.deleteEdge({
+        graphId: store.graphId,
+        id: "",
+        kind: "worksAt",
+      });
+      const [resurrected] = await store.edges.worksAt.bulkUpsertById([
+        {
+          id: "",
+          from: alice,
+          to: acme,
+          props: { role: "Resurrected Engineer" },
+        },
+      ]);
+      expect(requireDefined(resurrected).id).toBe("");
+      expect(requireDefined(resurrected).role).toBe("Resurrected Engineer");
+      const resurrectedRow = await store.backend.getEdge(store.graphId, "");
+      expect(resurrectedRow?.deleted_at).toBeUndefined();
+
+      // After hard-deleting the legacy row, creating a missing empty-ID edge
+      // still rejects atomically with ValidationError and writes nothing.
+      await store.backend.hardDeleteEdge({
+        graphId: store.graphId,
+        id: "",
+        kind: "worksAt",
+      });
+      const caught: unknown = await store.edges.worksAt
+        .bulkUpsertById([
+          {
+            id: "edge:should-not-create-after-legacy-hard-delete",
+            from: alice,
+            to: beta,
+            props: { role: "Should Not Persist" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: acme,
+            props: { role: "Should Reject" },
+          },
+        ])
+        .then(
+          () => {
+            throw new Error("Expected empty edge id ValidationError");
+          },
+          (error: unknown) => error,
+        );
+      expect(caught).toBeInstanceOf(ValidationError);
+      const validationError = caught as ValidationError;
+      expect(validationError.message).toBe("id must be a non-empty string.");
+      expect(validationError.details.entityType).toBe("edge");
+      expect(validationError.details.kind).toBe("worksAt");
+      expect(validationError.details.issues).toEqual([
+        { path: "id", message: "Expected a non-empty string." },
+      ]);
+
+      expect(await store.backend.getEdge(store.graphId, "")).toBeUndefined();
+      expect(
+        await store.backend.getEdge(
+          store.graphId,
+          "edge:should-not-create-after-legacy-hard-delete",
+        ),
+      ).toBeUndefined();
+    });
+
+    it("reports empty-ID ValidationError before missing-endpoint errors across bulkCreate, bulkInsert, and bulkUpsertById", async () => {
+      const store = context.getStore();
+      const alice = await store.nodes.Person.create({ name: "Alice" });
+      const acme = await store.nodes.Company.create({ name: "Acme Corp" });
+      const missingPerson = {
+        kind: "Person" as const,
+        id: "person:missing-endpoint" as typeof alice.id,
+      };
+
+      async function expectEmptyIdError(
+        operation: Promise<unknown>,
+      ): Promise<void> {
+        const caught: unknown = await operation.then(
+          () => {
+            throw new Error("Expected empty edge id ValidationError");
+          },
+          (error: unknown) => error,
+        );
+        expect(caught).toBeInstanceOf(ValidationError);
+        const validationError = caught as ValidationError;
+        expect(validationError.message).toBe("id must be a non-empty string.");
+        expect(validationError.details.entityType).toBe("edge");
+        expect(validationError.details.kind).toBe("worksAt");
+        expect(validationError.details.issues).toEqual([
+          { path: "id", message: "Expected a non-empty string." },
+        ]);
+      }
+
+      await expectEmptyIdError(
+        store.edges.worksAt.bulkCreate([
+          {
+            from: missingPerson,
+            to: acme,
+            props: { role: "Missing Endpoint" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: acme,
+            props: { role: "Empty Id" },
+          },
+        ]),
+      );
+
+      await expectEmptyIdError(
+        store.edges.worksAt.bulkInsert([
+          {
+            from: missingPerson,
+            to: acme,
+            props: { role: "Missing Endpoint" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: acme,
+            props: { role: "Empty Id" },
+          },
+        ]),
+      );
+
+      await expectEmptyIdError(
+        store.edges.worksAt.bulkUpsertById([
+          {
+            id: "edge:missing-endpoint-precedence",
+            from: missingPerson,
+            to: acme,
+            props: { role: "Missing Endpoint" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: acme,
+            props: { role: "Empty Id" },
+          },
+        ]),
+      );
+
+      expect(await store.edges.worksAt.count()).toBe(0);
     });
   });
 

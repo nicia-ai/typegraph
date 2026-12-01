@@ -333,45 +333,79 @@ describe("node claim write fusion", () => {
 
     plans.splice(0);
     fixture.reset();
-    await store.nodes.DoubleUnique.create({
-      email: "nontransactional-double",
-      handle: "nontransactional-double",
+    await expect(
+      store.nodes.DoubleUnique.create({
+        email: "nontransactional-double",
+        handle: "nontransactional-double",
+      }),
+    ).rejects.toMatchObject({
+      code: "UNSUPPORTED_BACKEND_CAPABILITY",
+      details: { capability: "interactive transactions" },
     });
-    // Multiple claims keep the complete write on the compensating portable
-    // path; no root managed plan may observe or retain a partial claim set.
     expect(plans).toHaveLength(0);
+    expect(
+      fixture.statements.some(
+        (statement) => hasNodeInsert(statement) || hasUniqueClaim(statement),
+      ),
+    ).toBe(false);
   });
 
-  it("releases an earlier claim when a later non-transactional claim conflicts", async () => {
+  it("refuses a declined singleton claim plan before writing without a transaction", async () => {
     const fixture = await createRecordedPostgresStore(graph);
-    const store = createStore(graph, disableTransactions(fixture.backend));
-
-    await store.nodes.DoubleUnique.create({
-      email: "holder@example.com",
-      handle: "occupied-handle",
+    const nonTransactional = disableTransactions(fixture.backend);
+    const plans: GraphCommand[] = [];
+    const declining = deriveBackend(nonTransactional, {
+      commands: {
+        session: "root",
+        execute(plan) {
+          plans.push(plan);
+          return Promise.resolve({
+            outcome: "unsupported" as const,
+            entity: "node" as const,
+            dimensions: ["claims"] as const,
+          });
+        },
+      },
     });
-    await expect(
-      store.nodes.DoubleUnique.create({
-        email: "must-be-released@example.com",
-        handle: "occupied-handle",
-      }),
-    ).rejects.toBeInstanceOf(UniquenessError);
+    const store = createStore(graph, declining);
 
+    fixture.reset();
     await expect(
-      store.nodes.DoubleUnique.create({
-        email: "must-be-released@example.com",
-        handle: "available-handle",
-      }),
-    ).resolves.toMatchObject({
-      email: "must-be-released@example.com",
-      handle: "available-handle",
+      store.nodes.UniqueNode.create({ email: "declined-singleton-claim" }),
+    ).rejects.toMatchObject({
+      code: "UNSUPPORTED_BACKEND_CAPABILITY",
+      details: { capability: "interactive transactions" },
     });
+    expect(plans).toHaveLength(1);
+    expect(
+      fixture.statements.some(
+        (statement) => hasNodeInsert(statement) || hasUniqueClaim(statement),
+      ),
+    ).toBe(false);
+    await expect(
+      fixture.store.nodes.UniqueNode.create({
+        email: "declined-singleton-claim",
+      }),
+    ).resolves.toMatchObject({ email: "declined-singleton-claim" });
   });
 
-  it("falls back when the root backend cannot lower claim SQL", async () => {
-    const backend = disableTransactions(createTestBackend());
+  it("uses the portable claim fallback only when its writes have a transaction", async () => {
+    const backend = createTestBackend();
     const store = createStore(graph, backend);
+    const withoutTransactions = createStore(
+      graph,
+      disableTransactions(backend),
+    );
 
+    await expect(
+      withoutTransactions.nodes.UniqueNode.create({
+        email: "unsupported-sqlite-claim",
+      }),
+    ).rejects.toMatchObject({
+      code: "UNSUPPORTED_BACKEND_CAPABILITY",
+      details: { capability: "interactive transactions" },
+    });
+    expect(await store.nodes.UniqueNode.find()).toEqual([]);
     await store.nodes.UniqueNode.create({ email: "unsupported-sqlite-claim" });
     await expect(
       store.nodes.UniqueNode.create({ email: "unsupported-sqlite-claim" }),

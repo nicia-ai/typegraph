@@ -40,6 +40,7 @@ export interface WriteTransactionSession {
   fenceEvidence: WriteTransactionFenceEvidence;
   lock: GraphWriteLock | undefined;
   wrote: boolean;
+  heldUnversionedWriteFences: Set<string>;
   aborted?: Readonly<{ error: unknown }>;
 }
 

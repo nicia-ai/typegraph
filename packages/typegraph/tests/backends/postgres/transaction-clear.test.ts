@@ -656,9 +656,8 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
 
       // Adopted REPEATABLE READ transaction that catches the refusal holds no
       // leftover advisory locks afterwards.
-      const dbA = drizzle(firstPool);
-      const adoptedOutcome = await dbA.transaction(
-        async (nativeTx) => {
+      const adoptedOutcome = await backendA.transactionWithNative(
+        async (_txBackend, nativeTx) => {
           let caught: unknown;
           const adopted = storeA.withTransaction(nativeTx);
           try {
@@ -666,17 +665,19 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
           } catch (error) {
             caught = error;
           }
-          const { rows } = await nativeTx.execute(drizzleSql`
+          const lockResult = (await nativeTx.execute(drizzleSql`
             SELECT count(*) AS advisory_locks
             FROM pg_locks
             WHERE locktype = 'advisory' AND pid = pg_backend_pid()
-          `);
+          `)) as Readonly<{
+            rows: readonly Readonly<{ advisory_locks?: string | number }>[];
+          }>;
           return {
             caught,
-            advisoryLocks: Number(rows[0]?.["advisory_locks"]),
+            advisoryLocks: Number(lockResult.rows[0]?.advisory_locks),
           };
         },
-        { isolationLevel: "repeatable read" },
+        { isolationLevel: "repeatable_read" },
       );
       expect(adoptedOutcome.caught).toBeInstanceOf(ConfigurationError);
       expect(
@@ -726,9 +727,10 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
 
       const adoptedLockedShare = createGate();
       const releaseAdopted = createGate();
+      let caughtAdoptedClear: unknown;
 
-      const adoptedErrorPromise = dbA
-        .transaction(async (nativeTx) => {
+      const adoptedErrorPromise = backendA
+        .transactionWithNative(async (_txBackend, nativeTx) => {
           await nativeTx.execute(drizzleSql`
             SELECT version
             FROM "typegraph_schema_versions"
@@ -738,7 +740,12 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
           adoptedLockedShare.release();
           await releaseAdopted.promise;
           const adopted = storeA1.withTransaction(nativeTx);
-          await adopted.clear();
+          try {
+            await adopted.clear();
+          } catch (error) {
+            caughtAdoptedClear = error;
+            throw error;
+          }
         })
         .catch((error: unknown) => error);
 
@@ -756,7 +763,8 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
 
       const adoptedError = await adoptedErrorPromise;
       expect(hasPostgresDeadlockCode(adoptedError)).toBe(false);
-      expect(adoptedError).toBeInstanceOf(TransactionConflictError);
+      expect(hasPostgresDeadlockCode(caughtAdoptedClear)).toBe(false);
+      expect(caughtAdoptedClear).toBeInstanceOf(TransactionConflictError);
 
       await expect(freshClear1).resolves.toBeUndefined();
       const peopleAfterAdopted = await storeB1.nodes.Person.find();
@@ -1220,9 +1228,10 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
         const graphFenceKey = `${RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE}:${graph2.id}`;
         const graphFenceHeld = createGate();
         const releaseGraphHolder = createGate();
+        let caughtRowUpgradeClear: unknown;
 
-        const holderOutcome = dbA
-          .transaction(async (nativeTx) => {
+        const holderOutcome = rowBackendA
+          .transactionWithNative(async (_txBackend, nativeTx) => {
             await nativeTx.execute(drizzleSql`
               INSERT INTO "typegraph_fences" (key, generation)
               VALUES (${graphFenceKey}, 1)
@@ -1231,7 +1240,12 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
             graphFenceHeld.release();
             await releaseGraphHolder.promise;
             const adopted = storeA2.withTransaction(nativeTx);
-            await adopted.clear();
+            try {
+              await adopted.clear();
+            } catch (error) {
+              caughtRowUpgradeClear = error;
+              throw error;
+            }
           })
           .catch((error: unknown) => error);
 
@@ -1249,7 +1263,8 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
 
         const upgradeError = await holderOutcome;
         expect(hasPostgresDeadlockCode(upgradeError)).toBe(false);
-        expect(upgradeError).toBeInstanceOf(TransactionConflictError);
+        expect(hasPostgresDeadlockCode(caughtRowUpgradeClear)).toBe(false);
+        expect(caughtRowUpgradeClear).toBeInstanceOf(TransactionConflictError);
 
         await expect(freshClearPromise).resolves.toBeUndefined();
         const remaining = await storeB2.nodes.Person.find();
@@ -1343,9 +1358,10 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
 
         const nodeLocked = createGate();
         const releaseAdoptedWrite = createGate();
+        let caughtAdoptedRowWrite: unknown;
 
-        const adoptedOutcome = dbA
-          .transaction(async (nativeTx) => {
+        const adoptedOutcome = rowBackendA
+          .transactionWithNative(async (_txBackend, nativeTx) => {
             await nativeTx.execute(drizzleSql`
               SELECT id
               FROM "typegraph_nodes"
@@ -1355,9 +1371,14 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
             nodeLocked.release();
             await releaseAdoptedWrite.promise;
             const adopted = storeA4.withTransaction(nativeTx);
-            await adopted.nodes.Person.create({
-              name: "Adopted Row Write Contender",
-            });
+            try {
+              await adopted.nodes.Person.create({
+                name: "Adopted Row Write Contender",
+              });
+            } catch (error) {
+              caughtAdoptedRowWrite = error;
+              throw error;
+            }
           })
           .catch((error: unknown) => error);
 
@@ -1378,7 +1399,8 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
 
         const adoptedError = await adoptedOutcome;
         expect(hasPostgresDeadlockCode(adoptedError)).toBe(false);
-        expect(adoptedError).toBeInstanceOf(TransactionConflictError);
+        expect(hasPostgresDeadlockCode(caughtAdoptedRowWrite)).toBe(false);
+        expect(caughtAdoptedRowWrite).toBeInstanceOf(TransactionConflictError);
 
         await expect(clearPromise).resolves.toBeUndefined();
         const afterClear = await storeB4.nodes.Person.find();
@@ -1466,17 +1488,23 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
 
         const managedWrote = createGate();
         const releaseUnversionedWrite = createGate();
+        let caughtMixedWrite: unknown;
 
-        const mixedTxErrorPromise = dbA
-          .transaction(async (nativeTx) => {
+        const mixedTxErrorPromise = backendA
+          .transactionWithNative(async (_txBackend, nativeTx) => {
             const managedTx = managedStoreA.withTransaction(nativeTx);
             await managedTx.nodes.Person.create({ name: "Managed First" });
             managedWrote.release();
             await releaseUnversionedWrite.promise;
             const unversionedTx = unversionedStoreA.withTransaction(nativeTx);
-            await unversionedTx.nodes.Person.create({
-              name: "Unversioned Second",
-            });
+            try {
+              await unversionedTx.nodes.Person.create({
+                name: "Unversioned Second",
+              });
+            } catch (error) {
+              caughtMixedWrite = error;
+              throw error;
+            }
           })
           .catch((error: unknown) => error);
 
@@ -1497,7 +1525,8 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
 
         const mixedError = await mixedTxErrorPromise;
         expect(hasPostgresDeadlockCode(mixedError)).toBe(false);
-        expect(mixedError).toBeInstanceOf(TransactionConflictError);
+        expect(hasPostgresDeadlockCode(caughtMixedWrite)).toBe(false);
+        expect(caughtMixedWrite).toBeInstanceOf(TransactionConflictError);
 
         await expect(clearPromise).resolves.toBeUndefined();
         const remaining = await managedStoreB.nodes.Person.find();

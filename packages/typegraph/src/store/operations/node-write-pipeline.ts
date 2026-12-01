@@ -17,14 +17,11 @@
  */
 import { type z } from "zod";
 
-import { bindExtraIfReachable } from "../../backend/capabilities/bind";
-import { UNIQUE_SIDECAR_BATCH } from "../../backend/capabilities/bundle-registry";
 import { resolveBackendFulltext } from "../../backend/capabilities/fulltext";
 import {
-  type BundleVerdictOf,
-  type ClaimsVerdictThunk,
-  missingRequiredExtras,
-} from "../../backend/capabilities/resolve";
+  isBundledNodeSetUpdateMember,
+  nodeSetUpdateBindParameterCount,
+} from "../../backend/node-set-update-bindings";
 import {
   type EdgeRow,
   type LiveNodeRow,
@@ -47,16 +44,17 @@ import {
 } from "../../errors";
 import { validateStoredNodeProps } from "../../errors/validation";
 import type { CompiledSelectSql } from "../../query/sql-intent";
-import { type KindRegistry } from "../../registry/kind-registry";
 import { canonicalEqual } from "../../schema/canonical";
 import { assertsStoredLowerBound } from "../../utils/date";
 import { claimSupport } from "../claims/backing";
 import { purgeEdgeClaims } from "../claims/edge-claims";
 import {
   alreadyAppliedRowWrite,
+  type ClaimsTheRowHolds,
   createUniquenessContext,
   hardDeleteClaimsByNodeIds,
   type NodeClaimContext,
+  nodeClaimEntries,
   type NodeClaimTransition,
   planNodeClaimTransition,
   releaseNodeClaims,
@@ -65,6 +63,7 @@ import {
   withNodeCreateClaimsBatch,
 } from "../claims/node-claims";
 import {
+  requireBatchProbe,
   resolvedNodeUniqueSidecarBatchIsReachable,
   validateResolvedNodeClaims,
 } from "../claims/resolved-node-claims";
@@ -83,11 +82,22 @@ import {
   syncFulltext,
   syncFulltextBatchForKind,
 } from "../fulltext-sync";
-import type { OperationEntry, StatementBackend } from "../operation-scope";
+import {
+  observeOperationEffectDispatch,
+  type OperationEntry,
+  operationEntryBackend,
+  type StatementBackend,
+} from "../operation-scope";
 import { type GraphWriteLock } from "../recorded-capture/clock";
 import { reviveStoredDateProps } from "../stored-date-revival";
 import { type NodeDeletePlan } from "../types";
 import { hardDeleteEdgeRows, softDeleteEdgeRows } from "./edge-write-pipeline";
+import {
+  assertRowVersionHonored,
+  nodeRowPrecondition,
+  nodeUpdateClaimReads,
+} from "./node-row-precondition";
+import { type WriteUnitRefusalState } from "./write-transaction";
 
 type Backend = StatementBackend;
 
@@ -107,14 +117,18 @@ export type NodeWriteContext = NodeClaimContext;
 
 /** Builds a {@link NodeWriteContext} — the one constructor every call site shares. */
 export function createNodeWriteContext(
-  graphId: string,
-  registry: KindRegistry,
+  {
+    graph,
+    graphId,
+    registry,
+    claimsVerdict,
+    uniqueSidecarBatch,
+  }: Omit<NodeWriteContext, "operation" | "lock">,
   lock: GraphWriteLock,
-  claimsVerdict: ClaimsVerdictThunk,
-  uniqueSidecarBatch: BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH>,
   operation: OperationEntry,
 ): NodeWriteContext {
   return {
+    graph,
     graphId,
     registry,
     lock,
@@ -236,12 +250,7 @@ export function nodeDeleteRequiresPortablePath(
 }
 
 function uniquenessContext(ctx: NodeWriteContext, backend: Backend) {
-  return createUniquenessContext(
-    ctx.graphId,
-    ctx.registry,
-    backend,
-    ctx.uniqueSidecarBatch,
-  );
+  return createUniquenessContext(ctx, backend);
 }
 
 /**
@@ -300,6 +309,7 @@ async function enforceNodeDeleteBehavior(
 ): Promise<void> {
   const verdict = await judgeNodeDeleteBehavior(ctx, args, backend, policy);
   if (verdict.removedEdgeIds.length === 0) return;
+  observeOperationEffectDispatch(ctx.operation);
   await deleteEdgesById(ctx, backend, args.mode, verdict.removedEdgeIds);
 }
 
@@ -651,6 +661,38 @@ function parseRowProps(row: NodeRow): Record<string, unknown> {
 }
 
 /**
+ * The claims the node's row holds once its row-bound write missed, read
+ * from the frame's own transaction target rather than the handle the write
+ * ran through: the batched import leg writes through a validation overlay
+ * whose rows were read before the peer that moved this one committed. Keyed by
+ * the one key owner over the kind's whole claim list, so the compensation in
+ * `withNodeClaimTransition` keeps a claim the peer's committed row holds.
+ */
+function claimsTheRowHolds(
+  ctx: NodeWriteContext,
+  kind: string,
+  id: string,
+  uniqueConstraints: readonly UniqueConstraint[],
+): ClaimsTheRowHolds {
+  return async () => {
+    const current = await operationEntryBackend(ctx.operation).getNode(
+      ctx.graphId,
+      kind,
+      id,
+    );
+    if (current === undefined || current.deleted_at !== undefined) return [];
+    return nodeClaimEntries(
+      ctx.registry,
+      kind,
+      id,
+      parseRowProps(current),
+      uniqueConstraints,
+      "resurrect",
+    );
+  };
+}
+
+/**
  * The row a node update targets. A plain update runs live-row side effects
  * (uniqueness diff, embedding/fulltext sync), so it must be handed a
  * {@link LiveNodeRow}; only an explicit `clearDeleted: true` resurrecting
@@ -746,6 +788,19 @@ export async function applyNodeUpdate(
   backend: Backend,
 ): Promise<NodeRow> {
   const { kind, id } = args.existing;
+  // What the write states of the row the plan below is read off; refused here,
+  // before the plan's probes, on a backend that cannot apply it, or that
+  // cannot hold the read a claim-dependent update is decided from.
+  const precondition = nodeRowPrecondition(
+    backend,
+    args.existing,
+    nodeUpdateClaimReads(
+      ctx.graphId,
+      ctx.registry,
+      kind,
+      args.uniqueConstraints,
+    ),
+  );
 
   // Read-only phase: decide the sidecar changes, refuse a conflict, write
   // nothing.
@@ -790,14 +845,21 @@ export async function applyNodeUpdate(
     kind,
     id,
     plan,
-    () =>
-      backend.updateNode({
+    () => {
+      // A rejected reply can follow an applied UPDATE. Record the dispatch
+      // after claim checks and immediately before the row member runs.
+      observeOperationEffectDispatch(ctx.operation);
+      return backend.updateNode({
         ...updateParams,
+        ...precondition,
         ...(args.clearValidTo === true ? { clearValidTo: true as const }
         : args.validTo === undefined ? {}
         : { validTo: args.validTo }),
-      }),
+      });
+    },
+    claimsTheRowHolds(ctx, kind, id, args.uniqueConstraints),
   );
+  assertRowVersionHonored(ctx.operation, args.existing, row);
 
   const syncContext = nodeSyncContext(ctx, kind, id, backend);
   await syncEmbeddings(syncContext, args.schema, args.validatedProps);
@@ -870,12 +932,7 @@ export async function applyResolvedNodeUpdateBatch(
   });
   if (args.uniqueConstraints.length > 0) {
     await validateResolvedNodeClaims(
-      createUniquenessContext(
-        ctx.graphId,
-        ctx.registry,
-        backend,
-        ctx.uniqueSidecarBatch,
-      ),
+      createUniquenessContext(ctx, backend),
       items,
       [],
     );
@@ -917,6 +974,7 @@ export async function applyNodeSoftDelete(
     backend,
     policy,
   );
+  observeOperationEffectDispatch(ctx.operation);
   await backend.deleteNode({
     graphId: ctx.graphId,
     kind,
@@ -967,6 +1025,7 @@ export async function applyNodeHardDelete(
     backend,
     policy,
   );
+  observeOperationEffectDispatch(ctx.operation);
   await backend.hardDeleteNode({
     graphId: ctx.graphId,
     kind: args.kind,
@@ -980,9 +1039,10 @@ export async function applyNodeHardDelete(
 }
 
 /**
- * Reopens a soft-deleted node with its stored props (no merge; the row is
- * written back as stored): re-checks and re-takes its claims (the delete
- * released them), clears the tombstone, then re-syncs embeddings and fulltext.
+ * Reopens a soft-deleted node with its stored props and validity window (no
+ * merge, no re-validation): re-checks and re-inserts uniqueness entries (the
+ * delete removed them), clears the tombstone, then re-syncs embeddings and
+ * fulltext.
  * Used by provenance to reinstate a fact whose currency is restored. Returns
  * the reopened row.
  *
@@ -1002,6 +1062,16 @@ export async function applyNodeResurrect(
   backend: Backend,
 ): Promise<NodeRow> {
   const { kind, id } = args.existing;
+  const precondition = nodeRowPrecondition(
+    backend,
+    args.existing,
+    nodeUpdateClaimReads(
+      ctx.graphId,
+      ctx.registry,
+      kind,
+      args.uniqueConstraints,
+    ),
+  );
   const props = parseRowProps(args.existing);
   // One unit, exactly as `applyNodeUpdate`, and for the same reason: the
   // resurrecting UPDATE carries `deleted_at IS NOT NULL`, so a peer that revived
@@ -1021,16 +1091,32 @@ export async function applyNodeResurrect(
     kind,
     id,
     plan,
-    () =>
-      backend.updateNode({
+    () => {
+      observeOperationEffectDispatch(ctx.operation);
+      return backend.updateNode({
         graphId: ctx.graphId,
         kind,
         id,
         props,
+        ...precondition,
         incrementVersion: true,
         clearDeleted: true,
-      }),
+        // A currency reopen restores the row as it was, window included: the
+        // backend's resurrection leg rewrites `valid_from` and `valid_to`
+        // from what it is given, so the stored bounds are given back (`null`
+        // spells "no lower bound"). Left to its defaults it would stamp the
+        // reopen instant and drop the upper bound, making a fact whose window
+        // has ended or not begun current again.
+        // eslint-disable-next-line unicorn/no-null -- `validFrom: null` means "store NULL"; omitting the key means "stamp the reopen instant". See UpdateNodeParams.validFrom.
+        validFrom: args.existing.valid_from ?? null,
+        ...(args.existing.valid_to === undefined ?
+          {}
+        : { validTo: args.existing.valid_to }),
+      });
+    },
+    claimsTheRowHolds(ctx, kind, id, args.uniqueConstraints),
   );
+  assertRowVersionHonored(ctx.operation, args.existing, row);
   const syncContext = nodeSyncContext(ctx, kind, id, backend);
   await syncEmbeddings(syncContext, args.schema, props);
   await syncFulltext(syncContext, args.schema, props);
@@ -1068,83 +1154,58 @@ export type NodeSetUpdateWork = NodeSetUpdateCommonWork &
 /** What a set update reports: how many live rows it rewrote. */
 export type NodeSetUpdateResult = Readonly<{ affectedCount: number }>;
 
+/** The savepoint a set update runs behind inside an existing transaction. */
+export const NODE_SET_UPDATE_SAVEPOINT = "typegraph_set_update";
+
 /**
- * Applies a set-based node update: one UPDATE over every candidate row, then a
- * full rebuild of the sidecars those after-images oblige.
- *
- * ## Why the capability refusals are HERE and not at the entry point
- *
- * The caller probes the backend it was handed before opening the transaction;
- * these four probe the transaction target, which is a different object — a
- * backend may hand out a transaction handle that implements less than the
- * top-level one. They keep the entry point's error codes, so a caller that
- * refuses before the transaction and one that refuses inside it report the
- * same class.
- *
- * ## Why the order is row -> probe -> drop -> re-claim
- *
- * Unlike every other node write, the uniqueness claim happens AFTER the row
- * write: the statement rewrites whole rows without reading their before-images,
- * so the keys to release are not knowable until the after-images come back.
- * The cross-kind re-check below is what makes that safe — it re-probes every
- * changed key across the constraint's scope and refuses the whole transaction
- * before a single entry is dropped. The per-graph write fence (which a
- * shared-scope constraint forces this write to take) is what keeps a concurrent
- * claim from landing between the probe and the reinsert.
+ * The rollback unit a set update's statements run in: a function that runs
+ * `writes` so that a throw anywhere inside them leaves the transaction as the
+ * call found it, then rethrows. The write session supplies it from the
+ * boundary the executor opened the frame at
+ * (`write-transaction.ts`'s `runWritesAsRollbackUnit`), and ends the unit
+ * with the frame's revision-clock advance when `writes` rewrote a row.
  */
-export async function applyNodeSetUpdate(
-  ctx: NodeWriteContext,
-  args: NodeSetUpdateWork,
+export type NodeSetUpdateRollbackUnit = (
+  writes: () => Promise<NodeSetUpdateResult>,
+) => Promise<NodeSetUpdateResult>;
+
+/**
+ * THE refusal of a set update that cannot run as one rollback unit where it
+ * was called ({@link WriteUnitRefusalState}): raised at the entry point,
+ * before any statement, and by the unit itself for a frame whose target lost
+ * what the entry backend had. Never an unprotected write instead.
+ */
+export function refuseNodeSetUpdateUnit(
+  kind: string,
+  state: WriteUnitRefusalState,
+): never {
+  throw new ConfigurationError(
+    "A set update must run as one rollback unit, which this transaction cannot provide",
+    { code: "SET_UPDATE_UNIT_UNAVAILABLE", kind, state },
+    {
+      suggestion:
+        state === "transaction-without-savepoints" ?
+          "Run updateWhere() / compareAndSet() outside store.transaction() on this backend: a call that opens its own transaction needs no savepoint."
+        : "Run the set update in a transaction whose port exposes statement execution, or outside the transaction so the store opens its own.",
+    },
+  );
+}
+
+/**
+ * What {@link refuseNodeSetUpdateTarget} decides with: the graph and the
+ * uniqueness verdict the probe, the purge and the re-claim bind off.
+ */
+export type NodeSetUpdateTargetContext = Pick<
+  NodeWriteContext,
+  "graph" | "graphId" | "registry" | "uniqueSidecarBatch"
+>;
+
+/** Checks the fulltext and vector members that set updates require. */
+export function assertNodeSetUpdateSidecars(
+  kind: string,
+  schema: z.ZodType,
   backend: Backend,
-): Promise<NodeSetUpdateResult> {
-  const { kind, schema, uniqueConstraints } = args;
-  const commonParams = {
-    graphId: ctx.graphId,
-    kind,
-    patch: args.patch,
-    unsetProperties: args.unsetProperties,
-    candidateIds: args.candidateIds,
-    candidateIdColumn: args.candidateIdColumn,
-  } as const;
-  let executeNodeSetUpdate: () => Promise<UpdateNodeSetResult>;
-  if (args.operation === "compareAndSet") {
-    const compareAndSetNode = backend.compareAndSetNode;
-    if (compareAndSetNode === undefined) {
-      throw new ConfigurationError(
-        "The transaction backend does not support node compare-and-set",
-        { code: "COMPARE_AND_SET_UNSUPPORTED", kind },
-      );
-    }
-    executeNodeSetUpdate = () =>
-      compareAndSetNode({
-        ...commonParams,
-        operation: "compareAndSet",
-        expected: args.expected,
-      });
-  } else {
-    const updateNodeSet = backend.updateNodeSet;
-    if (updateNodeSet === undefined) {
-      throw new ConfigurationError(
-        "The transaction backend does not support set-based node updates",
-        { code: "SET_UPDATE_UNSUPPORTED", kind },
-      );
-    }
-    executeNodeSetUpdate = () =>
-      updateNodeSet({ ...commonParams, operation: "updateWhere" });
-  }
-  if (
-    uniqueConstraints.length > 0 &&
-    missingRequiredExtras(
-      UNIQUE_SIDECAR_BATCH,
-      ctx.uniqueSidecarBatch,
-      "set-based node update",
-    ).length > 0
-  ) {
-    throw new ConfigurationError(
-      "The transaction backend lacks batched uniqueness operations",
-      { code: "SET_UPDATE_UNIQUENESS_UNSUPPORTED", kind },
-    );
-  }
+): void {
   if (getSearchableFields(schema).length > 0) {
     // A fulltext-off backend (`resolveBackendFulltext` returns `false`) gets
     // the same typed capability refusal every other fulltext entry point
@@ -1183,10 +1244,250 @@ export async function applyNodeSetUpdate(
       { code: "SET_UPDATE_VECTOR_UNSUPPORTED", kind },
     );
   }
-  const result = await executeNodeSetUpdate();
-  if (result.affectedCount === 0) return { affectedCount: 0 };
+}
 
-  const sidecarItems = result.rows.map((row) => {
+/**
+ * THE refusals of a set update that the target it will run on decides: a
+ * member the statement, the claims or the sidecars need that the target
+ * lacks, and a statement that cannot fit the target's bound-parameter budget.
+ * Each refuses with a typed error and issues no statement. Returns the
+ * statement call bound off the target's set-update member, so the member is
+ * read once, here.
+ *
+ * ## Why these refusals are decided on the frame's target
+ *
+ * The caller probes the backend it was handed before opening the transaction;
+ * these probe the transaction target, which is a different object — a
+ * backend may hand out a transaction handle that implements less than the
+ * top-level one, or advertise a smaller budget. They keep the entry point's
+ * error codes, so a caller that refuses before the transaction and one that
+ * refuses inside it report the same class. The write frame runs this before
+ * its first fence (`preflight`, `write-transaction.ts`), so a refused update
+ * has sent nothing. The same bound statement reaches the session.
+ *
+ * ## The bound-parameter budget
+ *
+ * The count is that of the statement TypeGraph builds for this request on the
+ * target's dialect (`nodeSetUpdateBindParameterCount`): the candidate query's
+ * parameters, the patch's, the expectations' (a `null` or absent expectation
+ * binds none on SQLite), and the statement's own. It is held to the budget the
+ * target advertises (`capabilities.maxBindParameters`), the port the
+ * statement executes on, on a bundled backend's target only: a custom port
+ * that implements the set-update members itself compiles a statement of its
+ * own, which this count does not describe, so it is not held to it; an engine
+ * refusal of that statement fails inside the unit and is rolled back whole.
+ *
+ * On a call made on the store, the frame's target exists only once the
+ * transaction is open, so these run right after its `BEGIN` (which on SQLite
+ * takes the writer lock) and before the frame's first fence; inside a
+ * transaction, before any statement of the call.
+ */
+export function refuseNodeSetUpdateTarget(
+  ctx: NodeSetUpdateTargetContext,
+  args: NodeSetUpdateWork,
+  backend: Backend,
+): () => Promise<UpdateNodeSetResult> {
+  const { kind, schema, uniqueConstraints } = args;
+  const commonParams = {
+    graphId: ctx.graphId,
+    kind,
+    patch: args.patch,
+    unsetProperties: args.unsetProperties,
+    candidateIds: args.candidateIds,
+    candidateIdColumn: args.candidateIdColumn,
+  } as const;
+  let executeStatement: () => Promise<UpdateNodeSetResult>;
+  let bundledMember: object;
+  if (args.operation === "compareAndSet") {
+    const compareAndSetNode = backend.compareAndSetNode;
+    if (compareAndSetNode === undefined) {
+      throw new ConfigurationError(
+        "The transaction backend does not support node compare-and-set",
+        { code: "COMPARE_AND_SET_UNSUPPORTED", kind },
+      );
+    }
+    bundledMember = compareAndSetNode;
+    executeStatement = () =>
+      compareAndSetNode({
+        ...commonParams,
+        operation: "compareAndSet",
+        expected: args.expected,
+      });
+  } else {
+    const updateNodeSet = backend.updateNodeSet;
+    if (updateNodeSet === undefined) {
+      throw new ConfigurationError(
+        "The transaction backend does not support set-based node updates",
+        { code: "SET_UPDATE_UNSUPPORTED", kind },
+      );
+    }
+    bundledMember = updateNodeSet;
+    executeStatement = () =>
+      updateNodeSet({ ...commonParams, operation: "updateWhere" });
+  }
+  // The probe, the purge and the re-claim each bind their member off this
+  // same target and verdict, so checking all three here leaves none of them
+  // to be found missing after the row write. In particular the re-claim's
+  // shared seam (`issueClaimsBatched`) would otherwise degrade silently to
+  // per-row inserts when the port lacks `insertUniqueBatch` — right for a
+  // plain create, not for this refuse operation.
+  if (uniqueConstraints.length > 0) {
+    const uniqueness = createUniquenessContext(ctx, backend);
+    // The probe keeps its own pinned refusal code; it is bound first.
+    requireBatchProbe(uniqueness);
+    if (!resolvedNodeUniqueSidecarBatchIsReachable(uniqueness)) {
+      throw new ConfigurationError(
+        "The transaction backend lacks batched uniqueness operations",
+        { code: "SET_UPDATE_UNIQUENESS_UNSUPPORTED", kind },
+      );
+    }
+  }
+  assertNodeSetUpdateSidecars(kind, schema, backend);
+  const bindBudget = backend.capabilities.maxBindParameters;
+  // The count describes TypeGraph's own statement, so it is held only on a
+  // target a bundled adapter bound, an adopted caller transaction included; a
+  // custom port compiles a statement of its own.
+  if (
+    bindBudget === undefined ||
+    !isBundledNodeSetUpdateMember(bundledMember)
+  ) {
+    return executeStatement;
+  }
+  const bindCount = nodeSetUpdateBindParameterCount(backend.dialect, {
+    candidateIds: args.candidateIds,
+    patch: args.patch,
+    unsetProperties: args.unsetProperties,
+    ...(args.operation === "compareAndSet" ? { expected: args.expected } : {}),
+  });
+  if (bindCount <= bindBudget) return executeStatement;
+  throw new ConfigurationError(
+    `${args.operation}() cannot fit its statement in the backend's bound-parameter budget`,
+    { code: "SET_UPDATE_BIND_BUDGET_EXCEEDED", kind, bindCount, bindBudget },
+    {
+      suggestion:
+        "Reduce the number of predicates in the selection or the properties in the patch, or split the update into several calls.",
+    },
+  );
+}
+
+/**
+ * Applies a set-based node update: one UPDATE over every candidate row, then
+ * validation of the rows it returned and a full rebuild of the sidecars those
+ * rows oblige — all inside one rollback unit. The target's refusals
+ * ({@link refuseNodeSetUpdateTarget}) all come first, before the unit opens.
+ *
+ * ## Why the whole write is one unit, and validation follows the write
+ *
+ * The statement rewrites whole rows without reading their before-images, so
+ * the rows it wrote are known only once it returns them. What the Store
+ * validates is exactly those rows — the schema, the uniqueness keys the key
+ * owner derives from their stored props, the sidecar inputs — not a preview:
+ * a concurrent writer the statement wrote over, or a PostgreSQL BEFORE UPDATE
+ * trigger, is judged by the row the statement returned. A SQLite trigger that
+ * rewrites the row after RETURNING took its values is not seen (pinned in
+ * `set-update-unit.ts`). A refusal or failure after the
+ * statement (that validation, the resolved-set uniqueness verdict, a key
+ * another writer takes between the claim purge and the rebuild, a sidecar
+ * write) throws out of {@link NodeSetUpdateRollbackUnit}, which rolls back
+ * the row, the claims, the sidecars, recorded history, the receipt and the
+ * revision clock together. Nothing is compensated step by step.
+ *
+ * ## Why the claim order is row -> probe -> drop -> re-claim
+ *
+ * Unlike every other node write, the uniqueness claim happens AFTER the row
+ * write, for the reason above. The cross-kind re-check below re-probes every
+ * changed key across the constraint's scope before a single entry is
+ * dropped. The per-graph write fence (which a shared-scope constraint forces
+ * this write to take) keeps a concurrent claim from landing between the
+ * probe and the reinsert; for a kind-scoped constraint, a claim that lands
+ * there anyway makes the re-claim refuse, and the unit takes the whole update
+ * back.
+ *
+ * ## What bounds the result
+ *
+ * The statement's after-images are mapped row by row into arrays; nothing
+ * spreads them into a call's arguments or joins them into one string, so the
+ * only bound on the set size is memory. Every follow-up statement (the probe,
+ * the purge, the re-claim, the sidecar batches) chunks its rows by the
+ * backend's own batch budget.
+ */
+export async function applyNodeSetUpdate(
+  ctx: NodeWriteContext,
+  args: NodeSetUpdateWork,
+  backend: Backend,
+  executeNodeSetUpdate: () => Promise<UpdateNodeSetResult>,
+  rollbackUnit: NodeSetUpdateRollbackUnit,
+): Promise<NodeSetUpdateResult> {
+  const { kind, schema, uniqueConstraints } = args;
+
+  // Every refusal that depends only on the request and the target is behind
+  // us. From the statement on, everything is one unit.
+  return rollbackUnit(async () => {
+    const result = await executeNodeSetUpdate();
+    if (result.affectedCount === 0) return { affectedCount: 0 };
+    const sidecarItems = validateReturnedSetRows(
+      kind,
+      schema,
+      uniqueConstraints,
+      result.rows,
+    );
+    const claimItems = sidecarItems.map((item) => ({
+      kind: item.kind,
+      id: item.id,
+      props: item.props,
+      constraints: item.uniqueConstraints,
+    }));
+    if (uniqueConstraints.length > 0) {
+      // The RESOLVED-SET verdict, not a row-at-a-time one: the statement
+      // rewrote every candidate at once, so a swap or a handoff of one key
+      // between two rows it touched is legal in the final state and refused
+      // by every intermediate one. One owner of that verdict, shared with the
+      // graph merge.
+      await validateResolvedNodeClaims(
+        createUniquenessContext(ctx, backend),
+        claimItems,
+        [],
+      );
+      await hardDeleteClaimsByNodeIds(
+        uniquenessContext(ctx, backend),
+        kind,
+        sidecarItems.map((item) => item.id),
+      );
+    }
+    // The same claim seam every create-shaped writer uses, with an
+    // ALREADY-APPLIED row write as its gate: the rows landed above and their
+    // old claims were dropped, so what is left is a re-claim and there is no
+    // row write left for a claim to precede. A key another writer took
+    // between the drop and this re-claim refuses here, and the unit takes the
+    // rows back with it. What covers this site on a backend that cannot fence
+    // is stated per kind shape: a kind whose scope spans siblings declares
+    // `fencesConstraintProbe` at the entry point and is refused before this
+    // body runs; a kind-scoped one relies on that refusal and the unit.
+    await withNodeCreateClaimsBatch(
+      ctx,
+      claimItems,
+      backend,
+      alreadyAppliedRowWrite,
+    );
+    await applyNodeInsertSyncFansBatch(ctx, sidecarItems, backend);
+    return { affectedCount: result.affectedCount };
+  });
+}
+
+/**
+ * Validates the rows a set update's statement returned, exactly as they were
+ * stored: each must parse under the kind's schema, and parse to itself — a
+ * row the schema would normalize (a default it lacks, a coerced value) is
+ * refused, since the Store would otherwise claim and index values the row
+ * does not hold. Returns the sidecar inputs, built from those same rows.
+ */
+function validateReturnedSetRows(
+  kind: string,
+  schema: z.ZodType<Record<string, unknown>>,
+  uniqueConstraints: readonly UniqueConstraint[],
+  rows: UpdateNodeSetResult["rows"],
+): readonly NodeInsertSyncItem[] {
+  return rows.map((row) => {
     const props = rowPropsToObject(row.props);
     const validatedProps = validateStoredNodeProps(
       schema,
@@ -1222,69 +1523,4 @@ export async function applyNodeSetUpdate(
       uniqueConstraints,
     };
   });
-
-  const claimItems = sidecarItems.map((item) => ({
-    kind: item.kind,
-    id: item.id,
-    props: item.props,
-    constraints: item.uniqueConstraints,
-  }));
-  if (uniqueConstraints.length > 0) {
-    // The re-claim below (`withNodeCreateClaimsBatch`) reaches `insertUniqueBatch`
-    // only through the shared, fallback-dispositioned `issueClaimsBatched`
-    // (`../claims/node-claims.ts`), which silently degrades to per-row inserts
-    // when the PORT lacks the member — the right answer for a plain create,
-    // but not for this REFUSE operation. Re-checking the port here, before the
-    // destructive hard-delete below, closes that gap: the later call binds off
-    // the same `backend`/verdict pair checked here, so its internal fallback
-    // branch can never fire for this call.
-    if (
-      bindExtraIfReachable(
-        backend,
-        ctx.uniqueSidecarBatch.extras.insertUniqueBatch,
-        UNIQUE_SIDECAR_BATCH.id,
-      ) === undefined
-    ) {
-      throw new ConfigurationError(
-        "The transaction backend lacks batched uniqueness operations",
-        { code: "SET_UPDATE_UNIQUENESS_UNSUPPORTED", kind },
-      );
-    }
-    // The RESOLVED-SET verdict, not a row-at-a-time one: the statement rewrote
-    // every candidate at once, so a swap or a handoff of one key between two
-    // rows it touched is legal in the final state and refused by every
-    // intermediate one. One owner of that verdict, shared with the graph merge.
-    await validateResolvedNodeClaims(
-      createUniquenessContext(
-        ctx.graphId,
-        ctx.registry,
-        backend,
-        ctx.uniqueSidecarBatch,
-      ),
-      claimItems,
-      [],
-    );
-    await hardDeleteClaimsByNodeIds(
-      uniquenessContext(ctx, backend),
-      kind,
-      result.rows.map((row) => row.id),
-    );
-  }
-  // The same claim seam every create-shaped writer uses, with an ALREADY-APPLIED
-  // row write as its gate: the rows landed above and the old claims were
-  // hard-deleted, so what is left is a re-claim and there is no row write left
-  // for a claim to precede. Inverting it would mean reserving keys the update has
-  // not written. What covers this site on a backend that cannot fence is stated
-  // per kind shape: a kind whose scope spans siblings declares
-  // `fencesConstraintProbe` at the entry point and is refused before this body
-  // runs; a kind-scoped one is not refused, before or after — its
-  // delete-then-rebuild window is unchanged in shape and extent here.
-  await withNodeCreateClaimsBatch(
-    ctx,
-    claimItems,
-    backend,
-    alreadyAppliedRowWrite,
-  );
-  await applyNodeInsertSyncFansBatch(ctx, sidecarItems, backend);
-  return { affectedCount: result.affectedCount };
 }

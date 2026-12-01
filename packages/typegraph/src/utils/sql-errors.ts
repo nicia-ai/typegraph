@@ -498,16 +498,27 @@ function isSqlitePrimaryKeyViolation(
  * duplicate can only be that relation's. Applying it to a multi-relation
  * statement would attribute the wrong table's collision.
  */
+export function classifyDuplicatePrimaryKeyError(
+  error: unknown,
+  relation: PrimaryKeyRelation,
+): Readonly<{ abortsTransaction: boolean }> | undefined {
+  for (const link of errorChain(error)) {
+    if (!canReadProperty(link)) continue;
+    if (isPostgresPrimaryKeyViolation(link, relation)) {
+      return { abortsTransaction: true };
+    }
+    if (isSqlitePrimaryKeyViolation(link, relation)) {
+      return { abortsTransaction: false };
+    }
+  }
+  return undefined;
+}
+
 export function isDuplicatePrimaryKeyError(
   error: unknown,
   relation: PrimaryKeyRelation,
 ): boolean {
-  for (const link of errorChain(error)) {
-    if (!canReadProperty(link)) continue;
-    if (isPostgresPrimaryKeyViolation(link, relation)) return true;
-    if (isSqlitePrimaryKeyViolation(link, relation)) return true;
-  }
-  return false;
+  return classifyDuplicatePrimaryKeyError(error, relation) !== undefined;
 }
 
 /**

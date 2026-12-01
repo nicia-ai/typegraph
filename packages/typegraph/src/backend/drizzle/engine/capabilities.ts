@@ -133,8 +133,10 @@ export function finalizeEngineCapabilities(
         deps.writeFenceConflict !== "commit-time"),
     execution: {
       ...declaredExecutionWithoutCommitOutcome,
-      ...(declaredCommitOutcome === undefined ||
-      !declared.execution.interactiveTransactions ?
+      ...((
+        declaredCommitOutcome === undefined ||
+        !declared.execution.interactiveTransactions
+      ) ?
         {}
       : { commitOutcome: declaredCommitOutcome }),
       atomicBatch,
@@ -172,6 +174,17 @@ export function finalizeEngineCapabilities(
         fulltext:
           declaredFulltext ?? buildFulltextCapabilities(deps.fulltextStrategy),
       }),
+    // A fact of the shared operation core, not of the profile: its
+    // `buildUpdateNode` and both resolved batch statements carry the read
+    // row's version and stored props (`nodePreimageComparisons`,
+    // `operations/nodes.ts`), and its `lockNodes` takes the `"update"` lock
+    // its write-fence plan implies (`resolveNodeRowLockPlan`). No profile field
+    // can replace either, so a declaration cannot loosen it. What it cannot
+    // supply without a transaction is a read held to the write.
+    nodeUpdatePrecondition:
+      declared.execution.interactiveTransactions ?
+        "held-read"
+      : "version-and-props",
     contributions: {
       supported: true,
       probe: true,

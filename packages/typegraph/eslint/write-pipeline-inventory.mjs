@@ -77,8 +77,7 @@ export const WRITE_PIPELINE_MESSAGE =
   "belong in a step or sidecar module, which the session composes.";
 
 /**
- * Four selectors, because the repo writes an optional backend member call in
- * four ways and a syntactic rule must cover all four.
+ * Match the ways Store code invokes or captures a backend write member.
  *
  * Capability PROBES (`x.member === undefined`) are deliberately out of scope:
  * asking whether a backend has a member is not writing through it, and the
@@ -86,8 +85,8 @@ export const WRITE_PIPELINE_MESSAGE =
  * ACCESS instead of member CALLS would flag every probe in the tree.
  *
  * Known-uncovered spellings, recorded so the next reader does not mistake this
- * for closure over the language: destructuring (`const { insertNode } =
- * target`), passing `target.insertNode` as a callback to anything other than
+ * for closure over the language: destructuring an arbitrary expression,
+ * passing `target.insertNode` as a callback to anything other than
  * `requireDefined`, and computed access (`target["insertNode"](…)`). An AST
  * scan of `src/**` found zero occurrences of all three; only a type-aware rule
  * would close them, and its cost (a rule package plus type information on the
@@ -110,6 +109,11 @@ export function writePipelineMemberRestrictions(memberNames) {
           // 2. hoist to local: const updateNodeSet = target.updateNodeSet;
           //    (forced by TypeScript's narrowing of optional members)
           selector: `VariableDeclarator > MemberExpression.init[property.name=/^(${memberPattern})$/]`,
+          message: WRITE_PIPELINE_MESSAGE,
+        },
+        {
+          // Hoist named members from a receiver, including aliased bindings.
+          selector: `VariableDeclarator[init.type="Identifier"] > ObjectPattern.id > Property[key.name=/^(${memberPattern})$/]`,
           message: WRITE_PIPELINE_MESSAGE,
         },
         {

@@ -16,14 +16,8 @@
  * A savepoint is not a transaction of its own: one the engine opens resolves
  * the enclosing transaction's state on every driver that has one. A caller's
  * own savepoint resolves it only where the driver proves the enclosing
- * transaction (`CALLER_SAVEPOINT_PROOF_DRIVERS`); elsewhere Drizzle's
- * savepoint object has no link to the enclosing one, and its sessions share
- * a state of their own (`src/backend/native-transaction-handle.ts`).
- *
- * Two transactions open at once on one pool never share a state, and two
- * wrappers the serialized-resource audit identifies as one connection share
- * a state only inside one transaction: naming the connection is not proof of
- * the transaction (`resolveConnectionIdentity`).
+ * transaction (`CALLER_SAVEPOINT_PROOF_DRIVERS`). The two server PostgreSQL
+ * drivers cannot attest that scope, so adoption refuses before use.
  */
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -37,6 +31,10 @@ import { backendDerivationRoot } from "../../../src/backend/derive-backend";
 import { createPostgresBackend } from "../../../src/backend/drizzle/postgres";
 import { sharesSerializedTransactionResource } from "../../../src/backend/transaction-resource";
 import type { AdapterBackend } from "../../../src/backend/types";
+import {
+  ConfigurationError,
+  TransactionClosedError,
+} from "../../../src/errors";
 import type { NativeTransactionState } from "../../../src/store/native-transaction-state";
 import {
   enterTransactionOperation,
@@ -68,17 +66,6 @@ const POSTGRES_DRIVERS: ReadonlySet<IntegrationLaneDriver> = new Set([
  */
 const CALLER_SAVEPOINT_PROOF_DRIVERS: ReadonlySet<IntegrationLaneDriver> =
   new Set(["better-sqlite3", "libsql", "pglite"]);
-
-/**
- * Drivers whose per-transaction handle reports its transaction closed once it
- * has ended (libSQL's transaction handle, PGlite's transaction client), so a
- * handle retained past its transaction resolves no state at all.
- * node-postgres and postgres-js report nothing on the Drizzle transaction
- * object, which keeps resolving the transaction it was opened for.
- */
-const ENDED_HANDLE_SIGNAL_DRIVERS: ReadonlySet<IntegrationLaneDriver> = new Set(
-  ["libsql", "pglite"],
-);
 
 /** A native transaction handle's own Drizzle `transaction()`. */
 type CallerTransactionHandle = Readonly<{
@@ -256,47 +243,54 @@ export function registerNativeTransactionHandleProbeTests(
           state: stateOf(plain.withTransaction(native)),
         }),
       );
+      const observeRetained = () => {
+        try {
+          return stateOf(plain.withTransaction(first.native));
+        } catch (error) {
+          if (error instanceof TransactionClosedError) return "closed";
+          throw error;
+        }
+      };
       const second = await backend.transactionWithNative((_target, native) =>
         Promise.resolve({
           current: stateOf(plain.withTransaction(native)),
-          retained: stateOf(plain.withTransaction(first.native)),
+          retained: observeRetained(),
         }),
       );
-      const afterwards = [
-        stateOf(plain.withTransaction(first.native)),
-        stateOf(plain.withTransaction(first.native)),
-      ];
+      const afterwards = [observeRetained(), observeRetained()];
       const perBegin = PER_BEGIN_NATIVE_DRIVERS.has(context.driver);
-      // A handle that reports its transaction ended resolves no state once it
-      // has; a per-BEGIN object that reports nothing still names the
-      // transaction it was opened for, never another.
-      const namesEnded =
-        perBegin && !ENDED_HANDLE_SIGNAL_DRIVERS.has(context.driver);
+      // With TypeGraph as owner, native callback settlement also proves the
+      // end on server PostgreSQL. The SQLite connection itself is reusable.
+      const refusesEnded = perBegin;
       expect(second.current).not.toBe(first.state);
       // On better-sqlite3 the retained handle is the database, which inside
       // the next transaction is that transaction's handle.
       expect({
         driver: context.driver,
+        refusedEnded: second.retained === "closed",
         retainedIsFirst: second.retained === first.state,
         retainedIsCurrent: second.retained === second.current,
       }).toEqual({
         driver: context.driver,
-        retainedIsFirst: namesEnded,
+        refusedEnded: refusesEnded,
+        retainedIsFirst: false,
         retainedIsCurrent: !perBegin,
       });
       // After both ended: the database object, outside any transaction the
-      // engine opened, identifies none, and neither does a handle that
-      // reported its end: each binding gets a state of its own.
+      // engine opened, identifies none. Pinned drivers still refuse the
+      // ended native generation before creating a binding.
       expect({
         driver: context.driver,
         firstTransaction: afterwards.map((state) => state === first.state),
         secondTransaction: afterwards.map((state) => state === second.current),
-        shared: afterwards[0] === afterwards[1],
+        refusedEnded: afterwards.map((state) => state === "closed"),
+        shared: afterwards[0] !== "closed" && afterwards[0] === afterwards[1],
       }).toEqual({
         driver: context.driver,
-        firstTransaction: [namesEnded, namesEnded],
+        firstTransaction: [false, false],
         secondTransaction: [false, false],
-        shared: namesEnded,
+        refusedEnded: [refusesEnded, refusesEnded],
+        shared: false,
       });
     });
   });
@@ -361,32 +355,33 @@ export function registerNativeTransactionHandleProbeTests(
   });
 
   describe("native transaction state of a savepoint", () => {
-    it("resolves a caller's own savepoint in a TypeGraph-owned transaction to the enclosing state exactly where the driver proves the enclosing transaction", async () => {
+    it("accepts a caller's own savepoint only when the handle proves its enclosing transaction", async () => {
       const backend = context.getBackend();
       const [plain] = await createAdapterStoreWithSchema(probeGraph, backend);
-      const observed = await backend.transactionWithNative(
-        async (target, native) => {
-          const opener = openTransactionSession(target).native;
-          // Returns synchronously: better-sqlite3 runs the savepoint's
-          // callback synchronously and refuses a promise.
-          const inSavepoint = await (
-            native as CallerTransactionHandle
-          ).transaction((savepoint) => [
-            stateOf(plain.withTransaction(savepoint)),
-            stateOf(plain.withTransaction(savepoint)),
-          ]);
-          return { opener, inSavepoint };
-        },
-      );
-      const [first, second] = observed.inSavepoint;
-      expect({
-        driver: context.driver,
-        joinsEnclosing: first === observed.opener,
-        sharedWithinSavepoint: first === second,
-      }).toEqual({
-        driver: context.driver,
-        joinsEnclosing: CALLER_SAVEPOINT_PROOF_DRIVERS.has(context.driver),
-        sharedWithinSavepoint: true,
+      await backend.transactionWithNative(async (target, native) => {
+        const opener = openTransactionSession(target).native;
+        // better-sqlite3 requires a synchronous savepoint callback.
+        const result = await (native as CallerTransactionHandle).transaction(
+          (savepoint) => {
+            try {
+              const first = stateOf(plain.withTransaction(savepoint));
+              return {
+                joinsEnclosing: first === opener,
+                sharesState:
+                  stateOf(plain.withTransaction(savepoint)) === first,
+              };
+            } catch (error) {
+              if (!(error instanceof ConfigurationError)) throw error;
+              return { refused: error.details["code"] };
+            }
+          },
+        );
+        expect(result).toEqual(
+          CALLER_SAVEPOINT_PROOF_DRIVERS.has(context.driver) ?
+            { joinsEnclosing: true, sharesState: true }
+          : { refused: "UNWITNESSED_POSTGRES_TRANSACTION" },
+        );
+        expect(stateOf(plain.withTransaction(native))).toBe(opener);
       });
     });
 

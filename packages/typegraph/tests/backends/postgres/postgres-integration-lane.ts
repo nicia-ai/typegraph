@@ -100,6 +100,15 @@ export function registerPostgresIntegrationLane(
                       serializedOptions,
                     ),
                   ),
+                // The same, through the factory module the registry resolves
+                // now.
+                createWrapperOfLoadedCopy: async () => {
+                  const loaded = await import("../../../src/backend/postgres");
+                  return loaded.createPostgresBackend(
+                    drizzle(serializedPool),
+                    serializedOptions,
+                  );
+                },
                 close: () => serializedPool.end(),
               });
             },

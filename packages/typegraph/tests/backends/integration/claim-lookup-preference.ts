@@ -230,11 +230,11 @@ async function seedInertAxisOverLegacyTombstone(
 }
 
 /**
- * A hierarchy whose three kinds share one constraint name but not one scope:
- * `GhostAxis` and `GhostCat` span the hierarchy (axis `GhostAxis`, the
- * code-point minimum), while `GhostZebra` keeps its key to its own kind. A
- * lookup through `GhostAxis` therefore reads all three rows: the hierarchy
- * axis, `GhostCat`'s legacy row, and `GhostZebra`'s own-kind row.
+ * A hierarchy whose three kinds share one constraint spanning the hierarchy
+ * (axis `GhostAxis`, the code-point minimum). `GhostCat` and `GhostZebra` hold
+ * rows at their own kinds, the legacy position a claim written before the
+ * axis existed keeps, so a lookup through `GhostAxis` reads three rows: the
+ * hierarchy axis, `GhostCat`'s legacy row, and `GhostZebra`'s legacy row.
  */
 const GHOST_KEY_CONSTRAINT = "ghost_key";
 
@@ -268,7 +268,10 @@ const ghostGraph = defineGraph({
       type: GhostCat,
       unique: [ghostKeyUnique("kindWithSubClasses")],
     },
-    GhostZebra: { type: GhostZebra, unique: [ghostKeyUnique("kind")] },
+    GhostZebra: {
+      type: GhostZebra,
+      unique: [ghostKeyUnique("kindWithSubClasses")],
+    },
   },
   edges: {},
   ontology: [
@@ -294,11 +297,8 @@ async function seedGhostOverTombstone(
   store: InspectableStore<typeof ghostGraph>,
   value: string,
 ): Promise<string> {
-  const tombstone = await store.nodes.GhostZebra.create(
-    { key: value },
-    { id: `${value}-zebra` },
-  );
-  await store.nodes.GhostZebra.delete(tombstone.id);
+  const tombstone = await seedLegacyHolder(store, "GhostZebra", value);
+  await store.nodes.GhostZebra.delete(tombstone.id as never);
   await store.backend.insertUnique({
     graphId: ghostGraph.id,
     nodeKind: "GhostAxis",
@@ -318,24 +318,37 @@ async function seedLegacyHolderBehindGhost(
   store: InspectableStore<typeof ghostGraph>,
   value: string,
 ): Promise<string> {
+  const holder = await seedLegacyHolder(store, "GhostCat", value);
+  return holder.id;
+}
+
+/**
+ * A live row of `kind` whose claim sits at its own kind rather than at the
+ * hierarchy axis — where a claim written before the axis existed stays.
+ */
+async function seedLegacyHolder(
+  store: InspectableStore<typeof ghostGraph>,
+  kind: "GhostCat" | "GhostZebra",
+  value: string,
+): Promise<Readonly<{ id: string }>> {
   const backend = store.backend;
   const key = computeUniqueKey({ key: value }, ["key"], "binary");
-  const holderId = `${value}-cat`;
+  const holderId = `${value}-${kind === "GhostCat" ? "cat" : "zebra"}`;
   await backend.insertNode({
     graphId: ghostGraph.id,
-    kind: "GhostCat",
+    kind,
     id: holderId,
     props: { key: value },
   });
   await backend.insertUnique({
     graphId: ghostGraph.id,
-    nodeKind: "GhostCat",
+    nodeKind: kind,
     constraintName: GHOST_KEY_CONSTRAINT,
     key,
     nodeId: holderId,
-    concreteKind: "GhostCat",
+    concreteKind: kind,
   });
-  return holderId;
+  return { id: holderId };
 }
 
 async function ghostGetOrCreate(

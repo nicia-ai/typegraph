@@ -19,9 +19,10 @@
  *     the node-row lock omissions under a writer-serializing plan (J24
  *     SQLite's closed node-delete program, J25 hard delete's lock read, J26
  *     import's skipped-node endpoint read, J27 a composition cascade's
- *     member locks), and the PostgreSQL exclusive schema-clear fence (J28) —
- *     enumerated in both directions, keyed on `(file, trimmed line)` so line
- *     drift cannot rot the pin.
+ *     member locks, J28 a node update's planning read), J29 SQLite adopted
+ *     read-set writer-slot witness, and the PostgreSQL exclusive schema-clear
+ *     / unversioned-write fence (J30) — enumerated in both directions, keyed
+ *     on `(file, trimmed line)` so line drift cannot rot the pin.
  *
  *     J18 is not one of J1-J8: those eight sites are the ones that used to
  *     spell `dialect === "postgres"` inline before this ratchet, while
@@ -255,10 +256,10 @@ const CALL_SITES: readonly InventoryEntry[] = [
   },
   {
     file: "store/operations/write-fence-prelude.ts",
-    line: 'if (resolveWriteFencePlan(txBackend).kind === "engine-serialized") return;',
+    line: "const plan = resolveWriteFencePlan(txBackend);",
     site: "J21",
     reason:
-      "The store write-fence prelude (composed merge application, durable store operations, the read-set fence) requires observed read-committed isolation unless the resolved plan proves engine serialization; missing coordination evidence is refused.",
+      "The store write-fence prelude's one freshness decision (composed merge application, durable store operations, the read-set fence, and provenance's support reads) admits a plan that serializes writers per its caller's rule (engine-serialized always; caller-serialized for provenance only) and otherwise requires observed read-committed isolation; missing coordination evidence is refused.",
   },
   {
     file: "backend/drizzle/sqlite.ts",
@@ -289,9 +290,23 @@ const CALL_SITES: readonly InventoryEntry[] = [
       "A composition cascade reads its members' liveness through each member's delete lock, before it reads the members' connected edges, only where writers contend, the same rule as J25's hard delete; a writer-serializing plan has no concurrent write to wait for and reads the members unlocked.",
   },
   {
+    file: "store/operations/node-row-locks.ts",
+    line: "return resolveNodeRowLockPlan(resolveWriteFencePlan(target));",
+    site: "J28",
+    reason:
+      "A node update's planning read takes the update lock, held to the update's write, only where writers contend, the same rule as J25 and J27; under a writer-serializing plan the write transaction already holds the writer slot when the read runs, so the read stays the plain getNode / getNodes read. The same plan distinguishes physical row-lock retries from keyed fences which already own missing names.",
+  },
+  {
+    file: "store/read-set-fence.ts",
+    line: 'resolveWriteFencePlan(txBackend).kind === "engine-serialized" &&',
+    site: "J29",
+    reason:
+      "A SQLite read-set check inside an adopted transaction needs a writer-slot witness from the same native generation before it reads.",
+  },
+  {
     file: "backend/drizzle/postgres.ts",
     line: "const resolvedPlan = resolveWriteFencePlan(fenceTarget);",
-    site: "J28",
+    site: "J30",
     reason:
       "resolveClearFencePlan resolves the shared PostgreSQL clear/unversioned-write fence plan (exclusive clear fence with read_committed check, advisory lock / FOR UPDATE or nonblocking upgrade, portable fence row, and the shared unversioned write fence).",
   },
@@ -456,13 +471,13 @@ function scanSourceTree<T>(
   );
 }
 
-describe("T17 — resolveWriteFencePlan has exactly 26 call sites", () => {
+describe("T17 — resolveWriteFencePlan has exactly 28 call sites", () => {
   const found = scanSourceTree(scanForResolveCalls);
   const diff = diffAgainstInventory(found, CALL_SITES);
 
-  it("has exactly the 26 declared call sites, both directions", () => {
-    expect(found).toHaveLength(26);
-    expect(CALL_SITES).toHaveLength(26);
+  it("has exactly the 28 declared call sites, both directions", () => {
+    expect(found).toHaveLength(28);
+    expect(CALL_SITES).toHaveLength(28);
     const undeclaredReport = diff.undeclared.map(
       (site) => `${site.file}:${String(site.lineNumber)}  ${site.line}`,
     );

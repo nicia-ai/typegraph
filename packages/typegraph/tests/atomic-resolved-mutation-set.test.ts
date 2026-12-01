@@ -10,7 +10,7 @@ import {
 } from "../src/backend/capabilities/atomic-mutation-program";
 import { createSqliteBackend } from "../src/backend/drizzle/sqlite";
 import { createLibsqlBackend } from "../src/backend/sqlite/libsql";
-import { rowPropsToObject } from "../src/backend/types";
+import { rowPropsToJsonText, rowPropsToObject } from "../src/backend/types";
 import { defineEdge, defineGraph, defineNode } from "../src/core";
 import { CompilerInvariantError, DatabaseOperationError } from "../src/errors";
 import { createStoreWithSchema, createVerifiedStore } from "../src/store";
@@ -77,7 +77,7 @@ describe("atomic resolved mutation sets", () => {
         props: { label: "Updated" },
       },
       {
-        id: "new-edge" as never,
+        id: "new-edge",
         from: requireDefined(from),
         to: requireDefined(to),
         props: { label: "New" },
@@ -132,7 +132,7 @@ describe("atomic resolved mutation sets", () => {
         props: { label: `${edge.label} updated` },
       })),
       {
-        id: "edge-new" as never,
+        id: "edge-new",
         from: requireDefined(from),
         to: requireDefined(to),
         props: { label: "Edge New" },
@@ -181,6 +181,7 @@ describe("atomic resolved mutation sets", () => {
           id: before.id,
           props: { ...rowPropsToObject(before.props), score: 4 },
           expectedVersion: before.version,
+          expectedProps: rowPropsToJsonText(before.props),
         },
       ],
       schemaFence: { graphId: graph.id, expectedVersion: 1 },
@@ -228,6 +229,7 @@ describe("atomic resolved mutation sets", () => {
             id: before.id,
             props: { ...rowPropsToObject(before.props), score: 4 },
             expectedVersion: before.version,
+            expectedProps: rowPropsToJsonText(before.props),
           },
         ],
         schemaFence: { graphId: graph.id, expectedVersion: 1 },
@@ -271,6 +273,7 @@ describe("atomic resolved mutation sets", () => {
             id: node.id,
             props: { ...rowPropsToObject(node.props), score: 4 },
             expectedVersion: node.version,
+            expectedProps: rowPropsToJsonText(node.props),
           },
         ],
         schemaFence: { graphId: graph.id, expectedVersion: 1 },
@@ -364,6 +367,7 @@ describe("atomic resolved mutation sets", () => {
             id: before.id,
             props: { ...rowPropsToObject(before.props), score: 3 },
             expectedVersion: before.version,
+            expectedProps: rowPropsToJsonText(before.props),
           },
         ],
         schemaFence: { graphId: graph.id, expectedVersion: 99 },
@@ -456,13 +460,13 @@ describe("atomic resolved mutation sets", () => {
 
     const rows = await root.edges.relates.bulkUpsertById([
       {
-        id: "existing" as never,
+        id: "existing",
         from: requireDefined(from),
         to: requireDefined(to),
         props: { label: "Updated" },
       },
       {
-        id: "new" as never,
+        id: "new",
         from: requireDefined(from),
         to: requireDefined(to),
         props: { label: "New" },

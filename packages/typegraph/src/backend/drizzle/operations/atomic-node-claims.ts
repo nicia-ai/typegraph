@@ -5,10 +5,12 @@ import {
   type ClaimOwnerColumnNames,
   claimOwnerMatchesSql,
 } from "../../../store/claims/axis";
+import { compareCodePoints } from "../../../utils/compare";
 import type {
   AtomicNodeBatchEntry,
   AtomicNodePostimageEntry,
 } from "../../capabilities/atomic-mutation-program";
+import type { NodeRowLockTarget } from "../../capabilities/node-row-lock-plan";
 import type {
   InsertNodeParams,
   NodeInsertClaim,
@@ -41,8 +43,30 @@ export type AtomicNodeClaimOwnerRow = Readonly<{
   concrete_kind: string;
 }>;
 
+/**
+ * `owners` deduplicated and grouped by kind, kinds and ids each in code-point
+ * order: the order every node-row lock takes its rows in.
+ */
+export function atomicNodeOwnerRowLockGroups(
+  owners: readonly NodeRowLockTarget[],
+): readonly Readonly<{ kind: string; ids: readonly string[] }>[] {
+  const idsByKind = new Map<string, Set<string>>();
+  for (const owner of owners) {
+    const ids = idsByKind.get(owner.kind) ?? new Set<string>();
+    ids.add(owner.id);
+    idsByKind.set(owner.kind, ids);
+  }
+  return [...idsByKind]
+    .toSorted(([left], [right]) => compareCodePoints(left, right))
+    .map(([kind, ids]) => ({
+      kind,
+      ids: [...ids].toSorted((left, right) => compareCodePoints(left, right)),
+    }));
+}
+
 const CLAIM_INPUT_ALIAS = "atomic_node_claim_input";
 const SCHEMA_FENCE_ALIAS = "atomic_node_claim_schema_fence";
+const LOCKED_OWNER_ROWS_ALIAS = "atomic_node_claim_locked_owner_rows";
 
 const CLAIM_INPUT_COLUMNS = [
   "graph_id",
@@ -295,6 +319,15 @@ function claimOwnerMatches(tables: Tables, dialect: SqlDialect): SQL {
  * claim. A foreign live owner is deliberately left untouched, exactly as the
  * ordinary uniqueness upsert does; the caller compares the returned owner pair
  * with the proposal and translates the refusal.
+ *
+ * `ownerRowLocks`, when stated, are `SELECT`s locking node rows
+ * (`buildLockNodeIds`, one per kind, in kind order), run after the schema
+ * fence and before this statement inserts or updates any claim row. Stated on
+ * an atomic create's FIRST claim statement where the engine takes row locks,
+ * for every caller-supplied id, so the create takes an existing row (a
+ * tombstone its node statement would resurrect) before its claims: the order
+ * a resurrecting update takes them in, whose planning read holds the row and
+ * which then claims. An id with no row locks nothing and costs one index probe.
  */
 export function buildAtomicNodeClaimUpsertWithSchemaFence(
   tables: Tables,
@@ -302,6 +335,7 @@ export function buildAtomicNodeClaimUpsertWithSchemaFence(
   entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
+  ownerRowLocks: readonly SQL[] = [],
 ): SQL {
   assertClaimEntries(entries, schemaFence);
   const { uniques } = tables;
@@ -318,9 +352,30 @@ export function buildAtomicNodeClaimUpsertWithSchemaFence(
   const inputColumn = (name: string): SQL =>
     sql`${input}.${quotedColumn({ name })}`;
 
+  const ownerRowCtes = ownerRowLocks.map((lock, index) => ({
+    alias: sql.identifier(`${LOCKED_OWNER_ROWS_ALIAS}_${index}`),
+    lock,
+  }));
+  // Uncorrelated, row-independent conditions: the planner evaluates them once,
+  // as one-time filters in order, before the input scan produces (and so
+  // claims) any row — the schema fence first, then each kind's node rows, the
+  // one lock order every write takes. Counting consumes each CTE whole, so
+  // every row it names is locked.
+  const holdsOwnerRows =
+    ownerRowCtes.length === 0 ?
+      sql`TRUE`
+    : sql`EXISTS (SELECT 1 FROM ${sql.identifier(SCHEMA_FENCE_ALIAS)})${sql.join(
+        ownerRowCtes.map(
+          ({ alias }) => sql` AND (SELECT COUNT(*) FROM ${alias}) >= 0`,
+        ),
+      )}`;
+  const ownerRowCteList = sql.join(
+    ownerRowCtes.map(({ alias, lock }) => sql`, ${alias} AS (${lock})`),
+  );
+
   return sql`
     WITH
-      ${schemaFenceCte(tables, schemaFence, schemaLockClause)},
+      ${schemaFenceCte(tables, schemaFence, schemaLockClause)}${ownerRowCteList},
       ${claimInputCte(tables, entries, CLAIM_INPUT_ALIAS)}
     INSERT INTO ${uniques} (${columns})
     SELECT
@@ -333,7 +388,7 @@ export function buildAtomicNodeClaimUpsertWithSchemaFence(
       NULL
     FROM ${input}
     CROSS JOIN ${sql.identifier(SCHEMA_FENCE_ALIAS)}
-    WHERE TRUE
+    WHERE ${holdsOwnerRows}
     ON CONFLICT (${conflictColumns})
     DO UPDATE SET
       ${quotedColumn(uniques.nodeId)} = CASE
@@ -505,13 +560,25 @@ export function buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
   `;
 }
 
+const KEPT_CLAIM_ALIAS = "atomic_node_kept_claim";
+
 /**
- * Soft-releases every live claim owned by a blind-replacement member.
+ * Soft-releases every live claim owned by a blind-replacement member, except
+ * the claims `kept` names.
  *
  * Replacement has no preimage by contract, so it cannot diff old and new
- * claim keys. Releasing by exact owner before acquiring the postimage claims
- * makes omission and key changes complete without an extra read. The later
- * claim gate and terminal postimage assertion keep this cleanup in the same
+ * claim keys; releasing by exact owner makes omission and key changes complete
+ * without an extra read. The submission releases twice. Before its claims it
+ * keeps nothing, which frees a key one member gives up for another member of
+ * the same submission to take. After its row statements it keeps the claims
+ * it took, and that pass is what makes the release complete under PostgreSQL
+ * READ COMMITTED, where a statement reads from the snapshot it started with:
+ * the first pass can wait on a claim row a concurrent update of the same node
+ * is releasing, and when that update commits it rechecks only the rows it was
+ * already waiting on, so the claim the update took in their place was never in
+ * its snapshot. The row statement waits on that update's row lock, so the
+ * second pass starts from a snapshot that sees everything it committed. The
+ * claim gate and the terminal postimage assertion keep both passes in the same
  * all-or-nothing submission as the row replacement.
  */
 export function buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
@@ -521,22 +588,64 @@ export function buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
     kind: string;
     ids: readonly string[];
     timestamp: string;
+    kept: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[];
+    /**
+     * A `SELECT` locking the owners' node rows (`buildLockNodeIds`), run
+     * before this release touches any claim row. Stated on the replacement's
+     * FIRST statement where the engine takes row locks, so the replacement
+     * takes each node row before its claims, the order every other writer of
+     * the row takes them in (a node update's planning read, a delete's lock).
+     */
+    ownerRowLock?: SQL;
   }>,
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
 ): SQL {
   const { uniques } = tables;
+  const kept = sql.identifier(KEPT_CLAIM_ALIAS);
+  const keptColumn = (name: string): SQL =>
+    sql`${kept}.${quotedColumn({ name })}`;
+  const keptCte =
+    input.kept.length === 0 ?
+      sql.empty()
+    : sql`, ${claimInputCte(tables, input.kept, KEPT_CLAIM_ALIAS)}`;
+  const keepsClaim =
+    input.kept.length === 0 ?
+      sql.empty()
+    : sql`
+      AND NOT EXISTS (
+        SELECT 1 FROM ${kept}
+        WHERE ${keptColumn("node_id")} = ${uniques.nodeId}
+          AND ${keptColumn("axis")} = ${uniques.nodeKind}
+          AND ${keptColumn("constraint_name")} = ${uniques.constraintName}
+          AND ${keptColumn("key")} = ${uniques.key}
+      )
+    `;
+  const ownerRows = sql.identifier(LOCKED_OWNER_ROWS_ALIAS);
+  const ownerRowsCte =
+    input.ownerRowLock === undefined ?
+      sql.empty()
+    : sql`, ${ownerRows} AS (${input.ownerRowLock})`;
+  // An uncorrelated, row-independent condition: the planner evaluates it once,
+  // as a one-time filter, before the scan returns (and so locks) any claim
+  // row, and counting consumes the whole CTE, so every owner row is locked.
+  const holdsOwnerRows =
+    input.ownerRowLock === undefined ?
+      sql.empty()
+    : sql`
+      AND (SELECT COUNT(*) FROM ${ownerRows}) >= 0
+    `;
   return sql`
-    WITH ${schemaFenceCte(tables, schemaFence, schemaLockClause)}
+    WITH ${schemaFenceCte(tables, schemaFence, schemaLockClause)}${ownerRowsCte}${keptCte}
     UPDATE ${uniques}
     SET ${quotedColumn(uniques.deletedAt)} = ${input.timestamp}
-    WHERE EXISTS (SELECT 1 FROM ${sql.identifier(SCHEMA_FENCE_ALIAS)})
+    WHERE EXISTS (SELECT 1 FROM ${sql.identifier(SCHEMA_FENCE_ALIAS)})${holdsOwnerRows}
       AND ${uniques.graphId} = ${input.graphId}
       AND ${uniques.concreteKind} = ${input.kind}
       AND ${uniques.deletedAt} IS NULL
       AND ${uniques.nodeId} IN (${sql.join(
         input.ids.map((id) => sql`${id}`),
         sql`, `,
-      )})
+      )})${keepsClaim}
   `;
 }

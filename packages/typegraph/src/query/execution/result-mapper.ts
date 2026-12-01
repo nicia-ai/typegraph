@@ -7,7 +7,7 @@ import {
   normalizeRequiredRowTimestamp,
   normalizeRowTimestamp,
 } from "../../backend/row-mappers";
-import { type NodeType } from "../../core/types";
+import { type AnyNodeType } from "../../core/types";
 import { ConfigurationError } from "../../errors";
 import { normalizePath } from "../../utils";
 import { createDataKeyedBag } from "../../utils/object";
@@ -230,7 +230,7 @@ function propsExcludingReserved(
 export function buildSelectableNode(
   row: Record<string, unknown>,
   alias: string,
-): SelectableNode<NodeType> {
+): SelectableNode<AnyNodeType> {
   const id = row[`${alias}_id`] as string;
   const kind = row[`${alias}_kind`] as string;
   const propsRaw: unknown = row[`${alias}_props`];
@@ -277,7 +277,7 @@ export function buildSelectableNode(
     ...propsExcludingReserved(rawProps, RESERVED_NODE_KEYS),
   };
 
-  return result as SelectableNode<NodeType>;
+  return result as SelectableNode<AnyNodeType>;
 }
 
 /**
@@ -287,7 +287,7 @@ export function buildSelectableNode(
 function buildSelectableNodeOrUndefined(
   row: Record<string, unknown>,
   alias: string,
-): SelectableNode<NodeType> | undefined {
+): SelectableNode<AnyNodeType> | undefined {
   const id = row[`${alias}_id`] as string | null | undefined;
   if (id === null || id === undefined) {
     return undefined;
@@ -384,7 +384,7 @@ export function buildSelectContext<
   // itself safe — a computed key is a `CreateDataProperty` — but the traversal
   // assignments below are not, so the whole bag is built the one right way.)
   const context = createDataKeyedBag<
-    | SelectableNode<NodeType>
+    | SelectableNode<AnyNodeType>
     | SelectableEdge
     | number
     | readonly string[]

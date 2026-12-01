@@ -25,6 +25,7 @@ import {
 } from "../../registry/composition-relation";
 import { type KindRegistry } from "../../registry/kind-registry";
 import { compareStringTuples } from "../../utils/compare";
+import { settleAll } from "../../utils/settle-all";
 import { nodeRefKey } from "../../utils/tuple-key";
 import { membershipCountsRow } from "../claims/edge-claims";
 import {
@@ -277,13 +278,14 @@ async function readWholeSideEdges(
   }
 
   const edgeKindSet = new Set(edgeKinds);
-  const rowsPerNode = await Promise.all(
-    frontier.map((node) =>
-      backend.findEdgesConnectedTo({
-        graphId: ctx.graphId,
-        nodeKind: node.kind,
-        nodeId: node.id,
-      }),
+  const rowsPerNode = await settleAll(
+    frontier.map(
+      (node) => () =>
+        backend.findEdgesConnectedTo({
+          graphId: ctx.graphId,
+          nodeKind: node.kind,
+          nodeId: node.id,
+        }),
     ),
   );
   const seenIds = new Set<string>();
@@ -339,25 +341,27 @@ export async function readCompositionEdgesAtRole(
     kind: node.kind,
     id: node.id,
   }));
-  const [fromSideRows, toSideRows] = await Promise.all([
-    fromSideEdgeKinds.length === 0 ?
-      Promise.resolve<readonly EdgeRow[]>([])
-    : setRead({
-        graphId: ctx.graphId,
-        side: "from",
-        endpoints: endpointReferences,
-        edgeKinds: fromSideEdgeKinds,
-        excludeDeleted: true,
-      }),
-    toSideEdgeKinds.length === 0 ?
-      Promise.resolve<readonly EdgeRow[]>([])
-    : setRead({
-        graphId: ctx.graphId,
-        side: "to",
-        endpoints: endpointReferences,
-        edgeKinds: toSideEdgeKinds,
-        excludeDeleted: true,
-      }),
+  const [fromSideRows, toSideRows] = await settleAll([
+    () =>
+      fromSideEdgeKinds.length === 0 ?
+        Promise.resolve<readonly EdgeRow[]>([])
+      : setRead({
+          graphId: ctx.graphId,
+          side: "from",
+          endpoints: endpointReferences,
+          edgeKinds: fromSideEdgeKinds,
+          excludeDeleted: true,
+        }),
+    () =>
+      toSideEdgeKinds.length === 0 ?
+        Promise.resolve<readonly EdgeRow[]>([])
+      : setRead({
+          graphId: ctx.graphId,
+          side: "to",
+          endpoints: endpointReferences,
+          edgeKinds: toSideEdgeKinds,
+          excludeDeleted: true,
+        }),
   ]);
   return [...fromSideRows, ...toSideRows];
 }
@@ -393,9 +397,9 @@ export function readCascadeMemberRows(
   backend: GraphReadBackend,
 ): CascadeMemberRowReader {
   return (members) =>
-    Promise.all(
-      members.map((member) =>
-        backend.getNode(ctx.graphId, member.kind, member.id),
+    settleAll(
+      members.map(
+        (member) => () => backend.getNode(ctx.graphId, member.kind, member.id),
       ),
     );
 }
@@ -457,10 +461,16 @@ async function liveDiscoveredMembers(
  * Rounds arrive deepest-LAST (breadth-first discovery) and are reversed here;
  * each round is sorted on the way out, so the sort is ascending in the
  * FINAL order rather than in discovery order.
+ *
+ * Exported for the other writer that must respect composition when it closes
+ * a set of nodes one at a time: the provenance transition, which groups the
+ * facts it closes by composition depth (`compositionDepthRounds`,
+ * `src/provenance/support.ts`) and closes them in this order — and reopens
+ * them in its exact reverse, every whole before its parts.
  */
-function cascadeDeletionOrder(
-  discoveryRounds: readonly (readonly DiscoveredCascadeMember[])[],
-): readonly DiscoveredCascadeMember[] {
+export function cascadeDeletionOrder<
+  Member extends Readonly<{ kind: string; id: string }>,
+>(discoveryRounds: readonly (readonly Member[])[]): readonly Member[] {
   return discoveryRounds
     .toReversed()
     .flatMap((round) =>

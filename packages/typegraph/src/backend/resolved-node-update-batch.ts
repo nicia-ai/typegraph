@@ -4,8 +4,11 @@
  */
 const RESOLVED_NODE_UPDATE_BATCH_FIXED_BIND_COUNT = 6;
 
-/** Each entry contributes one relational id/props/version row. */
-const RESOLVED_NODE_UPDATE_BATCH_ENTRY_BIND_COUNT = 3;
+/**
+ * Each entry contributes one relational row: id, new props, and the expected
+ * version and stored props of the row it was read from.
+ */
+const RESOLVED_NODE_UPDATE_BATCH_ENTRY_BIND_COUNT = 4;
 
 /**
  * The one owner of whether the portable resolved-update statement fits the

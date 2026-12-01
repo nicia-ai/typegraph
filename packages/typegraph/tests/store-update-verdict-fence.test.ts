@@ -686,6 +686,8 @@ describe("store update verdict fence", () => {
     // The peer: an UPDATE that matches nothing, exactly as the tombstone
     // predicate answers once someone else has revived the row.
     const losingBackend: GraphBackend = deriveBackend(backend, {
+      // Restated: a miss is how a backend honoring the precondition answers.
+      capabilities: backend.capabilities,
       updateNode: () => {
         throw new DatabaseOperationError(
           "Update node failed: no row returned",
@@ -701,11 +703,14 @@ describe("store update verdict fence", () => {
     await expect(
       applyNodeResurrect(
         createNodeWriteContext(
-          graph.id,
-          buildKindRegistry(graph),
+          {
+            graph,
+            graphId: graph.id,
+            registry: buildKindRegistry(graph),
+            claimsVerdict: createClaimsVerdictThunk(backend),
+            uniqueSidecarBatch: uniqueSidecarBatchVerdict(backend),
+          },
           {} as never,
-          createClaimsVerdictThunk(backend),
-          uniqueSidecarBatchVerdict(backend),
           backend,
         ),
         {

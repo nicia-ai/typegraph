@@ -453,20 +453,18 @@ field that says whether they did:
 | `"snapshot"` | Every count came from one snapshot: `relations` and `totalRows` describe a state the graph was in. |
 | `"per-statement"` | Each relation was counted independently. A write between two counts can leave the result describing a state that never existed together, for example rows in `nodes` beside an empty `schemaVersions`. |
 
-The read asks for a read-only `repeatable read` transaction, but it does not trust the request: a
-transaction wrapper can drop the isolation option, and a role or database can default the level.
-The effective level is read on the counting session itself, inside the first count statement, so
-the answer costs no extra round trip. What that gives on each backend:
+When the inspection opens a transaction, it requests read-only `repeatable read`.
+On a backend bound to a caller's transaction, it uses that transaction's settings.
+The inspection reads the effective PostgreSQL isolation level inside its first
+count statement, so determining consistency costs no extra round trip.
 
 - **SQLite (better-sqlite3, libSQL, and other drivers with interactive transactions):**
   always `"snapshot"`. A SQLite transaction reads one snapshot whatever level was requested.
 - **PostgreSQL (`pg`, `postgres-js`, PGlite):** `"snapshot"` when the session was observed at
   `repeatable read` or `serializable`, which is what the request produces. `"per-statement"` when
-  it ran at `read committed`, which happens when a wrapper around `backend.transaction` does not
-  forward its options and the role or database defaults to `read committed`; the same wrapper
-  under a `repeatable read` default still reports `"snapshot"`, because the level is observed, not
-  requested. A backend that declares no session isolation read cannot be observed and reports
-  `"per-statement"`.
+  it runs inside a caller's `read committed` transaction or when a backend wrapper omits the
+  requested options and the session defaults to `read committed`. A backend that provides no
+  session isolation evidence reports `"per-statement"`.
 - **Backends without interactive transactions (Cloudflare D1, `neon-http`):** `"per-statement"`,
   because there is no transaction to share a snapshot. The exception is a graph with at most one
   provisioned relation, which is one statement and so trivially consistent.

@@ -27,14 +27,20 @@ import {
   AcyclicityMergeConflictError,
   CardinalityMergeConflictError,
   CompositionWindowMergeConflictError,
+  InvalidMergePlanError,
   type MergeConflictEdge,
   MergeError,
   RestrictedDeleteMergeConflictError,
 } from "./errors";
 import { type MergeKey, mergeKey } from "./node-key";
-import type { MergePlanEdgeUpsert, MergePlanWrites } from "./plan-schema";
+import type {
+  MergePlanEdgeUpsert,
+  MergePlanEntityRef,
+  MergePlanWrites,
+} from "./plan-schema";
 import {
   acyclicEdgeRelations,
+  assertNonEmptyId,
   batchPointReadVerdict,
   type ClaimEdgeCardinalityParams,
   claimRefusalFor,
@@ -55,6 +61,7 @@ import {
   type GraphBackend,
   type GraphDef,
   type InsertEdgeParams,
+  isNonEmptyId,
   judgeNodeDeleteBehavior,
   type NodeDeletePolicy,
   type ProposedEdgeAcyclicityViolation,
@@ -315,6 +322,301 @@ function conflictEdge(row: ProposedRelationEdge): MergeConflictEdge {
     toKind: row.toKind,
     toId: row.toId,
   };
+}
+
+function emptyEntityIdCause(
+  entityType: "node" | "edge" | undefined,
+  kind?: string,
+): unknown {
+  try {
+    assertNonEmptyId("", "id", {
+      ...(entityType === undefined ? {} : { entityType }),
+      ...(kind === undefined ? {} : { kind }),
+    });
+  } catch (error) {
+    return error;
+  }
+  return undefined;
+}
+
+function emptyEdgeIdCause(edgeKind?: string): unknown {
+  return emptyEntityIdCause("edge", edgeKind);
+}
+
+function emptyEdgeIdSuggestion(kind: string): string {
+  return (
+    `Re-key the legacy empty-ID "${kind}" edge on its source branch before merging: ` +
+    `read it via edges.${kind}.find() (capturing endpoints, props, and validity bounds; pass validFrom: edge.meta.validFrom ?? null so an unbounded lower bound stays unbounded instead of stamping now, and carry validTo when set). ` +
+    `For unconstrained edges, create the replacement with a non-empty ID via edges.${kind}.create() carrying validFrom: edge.meta.validFrom ?? null and validTo, ` +
+    `then remove the legacy row via edges.${kind}.delete(edge.id) or hardDelete(edge.id). ` +
+    `For constrained non-composition edges (such as oneActive/unique cardinality or matchIdentity, excluding required composition edges), run inside store.transaction(): ` +
+    `remove the legacy row first (delete(edge.id) for oneActive, or hardDelete(edge.id) when unique/one/matchIdentity slots include soft-deleted rows) ` +
+    `and then recreate it via edges.${kind}.create() with the captured props, validFrom: edge.meta.validFrom ?? null, and validTo. ` +
+    `For required composition edges (where deleting the attachment directly throws CompositionExistenceError), either ` +
+    `export the branch with exportGraph(branch.store, { includeTemporal: true }), replace the empty edge ID, import into a fresh store with importGraph(), and merge with the original branch base; ` +
+    `or inside store.transaction() hardDelete the attached part node and recreate it via nodes.<Part>.create() with its original id, props, validity bounds, and partOf: { whole, via, props, validFrom: edge.meta.validFrom ?? null, validTo: edge.meta.validTo } (reattaching any other edges on that part). ` +
+    `Then plan or run the merge again.`
+  );
+}
+
+function edgeUpsertToConflictEdge(
+  upsert: MergePlanEdgeUpsert,
+): MergeConflictEdge {
+  return {
+    edgeId: upsert.id,
+    edgeKind: upsert.kind,
+    fromKind: upsert.from.kind,
+    fromId: upsert.from.id,
+    toKind: upsert.to.kind,
+    toId: upsert.to.id,
+  };
+}
+
+/**
+ * Whether the plan would create a new edge with an empty ID (`""`) on a target
+ * that does not already hold one. Legacy databases created before non-empty
+ * edge IDs were enforced may carry a branch-only `""` edge; updating a
+ * pre-existing target `""` edge in place stays allowed on direct merges,
+ * whereas creating a new `""` edge on the target is refused by
+ * {@link assertNonEmptyId} at apply time (and cannot be serialized into a wire
+ * merge plan artifact).
+ *
+ * Surfacing the refusal during planning — before any write transaction opens
+ * and before artifact serialization — gives callers a typed
+ * {@link InvalidMergePlanError} naming the offending edge and the concrete
+ * recovery steps on the source branch.
+ */
+export async function emptyEdgeIdConflict<G extends GraphDef>(
+  structure: PlanStructure<G>,
+): Promise<MergeError | undefined> {
+  const emptyIdUpserts = structure.writes.edgeUpserts.filter(
+    (upsert) => !isNonEmptyId(upsert.id),
+  );
+  if (emptyIdUpserts.length === 0) return undefined;
+
+  const { target } = structure;
+  const stored = await storeBackend(target).getEdge(target.graphId, "");
+  if (stored !== undefined) return undefined;
+
+  const [first] = emptyIdUpserts;
+  if (first === undefined) return undefined;
+  const edges = emptyIdUpserts.map((upsert) =>
+    edgeUpsertToConflictEdge(upsert),
+  );
+  return new InvalidMergePlanError(
+    `The merge plan would create a new "${first.kind}" edge (${first.from.kind}:${first.from.id} -> ${first.to.kind}:${first.to.id}) with an empty ID (""), which the target store refuses.`,
+    {
+      cause: emptyEdgeIdCause(first.kind),
+      details: {
+        reason: "emptyEdgeId",
+        edge: edges[0],
+        edges,
+      },
+      suggestion: emptyEdgeIdSuggestion(first.kind),
+    },
+  );
+}
+
+type ArtifactReviewEmptyIdFields = Readonly<{
+  dropped: readonly Readonly<{
+    kind: "node" | "edge" | "identity";
+    id: string;
+    reason: string;
+  }>[];
+  validityEnds: readonly Readonly<{
+    entity: "node" | "edge";
+    kind: string;
+    id: string;
+  }>[];
+  conflicts: readonly Readonly<{
+    entityId: string;
+    kind: string;
+  }>[];
+  deleteModifyConflicts: readonly Readonly<{
+    entityId: string;
+    kind: string;
+  }>[];
+  edgeKinds?: ReadonlySet<string>;
+  nodeKinds?: ReadonlySet<string>;
+}>;
+
+function emptyReviewEntityConflictError(
+  section: "review.conflicts" | "review.deleteModifyConflicts",
+  label: "property conflict" | "delete/modify conflict",
+  entry: Readonly<{ entityId: string; kind: string }>,
+  review: ArtifactReviewEmptyIdFields,
+): InvalidMergePlanError {
+  const isKnownEdge =
+    review.edgeKinds?.has(entry.kind) === true &&
+    review.nodeKinds?.has(entry.kind) !== true;
+  const isKnownNode =
+    review.nodeKinds?.has(entry.kind) === true &&
+    review.edgeKinds?.has(entry.kind) !== true;
+
+  if (isKnownEdge) {
+    return new InvalidMergePlanError(
+      `The merge plan artifact cannot serialize a ${label} for legacy "${entry.kind}" edge with an empty ID ("") in ${section}.`,
+      {
+        cause: emptyEdgeIdCause(entry.kind),
+        details: {
+          reason: "emptyEdgeId",
+          section,
+          edge: { edgeId: entry.entityId, edgeKind: entry.kind },
+        },
+        suggestion:
+          `${emptyEdgeIdSuggestion(entry.kind)} ` +
+          "Or apply via direct merge() if the empty-ID edge already exists on the target.",
+      },
+    );
+  }
+  if (isKnownNode) {
+    return new InvalidMergePlanError(
+      `The merge plan artifact cannot serialize a ${label} for legacy "${entry.kind}" node with an empty ID ("") in ${section}.`,
+      {
+        cause: emptyEntityIdCause("node", entry.kind),
+        details: {
+          reason: "emptyNodeId",
+          section,
+          node: { nodeId: entry.entityId, nodeKind: entry.kind },
+        },
+        suggestion:
+          `Remove or re-key the legacy empty-ID "${entry.kind}" node on its source branch via nodes.${entry.kind} before planning a serialized merge artifact, ` +
+          "or apply via direct merge().",
+      },
+    );
+  }
+  return new InvalidMergePlanError(
+    `The merge plan artifact cannot serialize a ${label} for legacy "${entry.kind}" record with an empty ID ("") in ${section}.`,
+    {
+      cause: emptyEntityIdCause(undefined, entry.kind),
+      details: {
+        reason: "emptyEntityId",
+        section,
+        entity: { id: entry.entityId, kind: entry.kind },
+      },
+      suggestion:
+        `Remove or re-key the legacy empty-ID "${entry.kind}" record on its source branch before planning a serialized merge artifact, ` +
+        "or apply via direct merge().",
+    },
+  );
+}
+
+/**
+ * Checks whether a resolved write set or review section carries any legacy
+ * empty-ID edge entry that cannot be serialized into the merge plan wire
+ * format (`nonEmptyStringSchema`). Used at artifact construction time so even
+ * an inherited or dropped legacy `""` edge surfaces a typed
+ * {@link InvalidMergePlanError} with recovery guidance rather than a raw
+ * schema-validation error wrapped in a generic {@link MergeError}.
+ */
+export function emptyEdgeIdArtifactConflict(
+  writes: MergePlanWrites,
+  review?: ArtifactReviewEmptyIdFields,
+): InvalidMergePlanError | undefined {
+  const emptyUpsert = writes.edgeUpserts.find(
+    (upsert) => !isNonEmptyId(upsert.id),
+  );
+  if (emptyUpsert !== undefined) {
+    const edges = writes.edgeUpserts
+      .filter((upsert) => !isNonEmptyId(upsert.id))
+      .map((upsert) => edgeUpsertToConflictEdge(upsert));
+    return new InvalidMergePlanError(
+      `The merge plan artifact cannot serialize legacy "${emptyUpsert.kind}" edge (${emptyUpsert.from.kind}:${emptyUpsert.from.id} -> ${emptyUpsert.to.kind}:${emptyUpsert.to.id}) with an empty ID ("").`,
+      {
+        cause: emptyEdgeIdCause(emptyUpsert.kind),
+        details: {
+          reason: "emptyEdgeId",
+          edge: edges[0],
+          edges,
+        },
+        suggestion:
+          `${emptyEdgeIdSuggestion(emptyUpsert.kind)} ` +
+          "If the empty-ID edge already exists on the target and must be updated in place without re-keying, apply via direct merge() instead of a serialized plan artifact.",
+      },
+    );
+  }
+  const emptyDelete: MergePlanEntityRef | undefined = writes.edgeDeletes.find(
+    (deletion) => !isNonEmptyId(deletion.id),
+  );
+  if (emptyDelete !== undefined) {
+    return new InvalidMergePlanError(
+      `The merge plan artifact cannot serialize deletion of legacy "${emptyDelete.kind}" edge with an empty ID ("").`,
+      {
+        cause: emptyEdgeIdCause(emptyDelete.kind),
+        details: {
+          reason: "emptyEdgeId",
+          edge: { edgeId: emptyDelete.id, edgeKind: emptyDelete.kind },
+        },
+        suggestion: `Remove the legacy empty-ID "${emptyDelete.kind}" edge directly on the target (or apply via direct merge()) before planning a serialized merge artifact.`,
+      },
+    );
+  }
+  if (review !== undefined) {
+    const emptyDropped = review.dropped.find(
+      (entry) => entry.kind === "edge" && !isNonEmptyId(entry.id),
+    );
+    if (emptyDropped !== undefined) {
+      return new InvalidMergePlanError(
+        `The merge plan artifact cannot serialize a dropped legacy edge with an empty ID ("") in review.dropped (${emptyDropped.reason}).`,
+        {
+          cause: emptyEdgeIdCause(),
+          details: {
+            reason: "emptyEdgeId",
+            section: "review.dropped",
+            edge: { edgeId: emptyDropped.id },
+            dropReason: emptyDropped.reason,
+          },
+          suggestion:
+            "Remove or re-key the legacy empty-ID edge on its source branch before planning a serialized merge artifact, or apply via direct merge().",
+        },
+      );
+    }
+    const emptyValidityEnd = review.validityEnds.find(
+      (entry) => entry.entity === "edge" && !isNonEmptyId(entry.id),
+    );
+    if (emptyValidityEnd !== undefined) {
+      return new InvalidMergePlanError(
+        `The merge plan artifact cannot serialize a validity-end entry for legacy "${emptyValidityEnd.kind}" edge with an empty ID ("") in review.validityEnds.`,
+        {
+          cause: emptyEdgeIdCause(emptyValidityEnd.kind),
+          details: {
+            reason: "emptyEdgeId",
+            section: "review.validityEnds",
+            edge: {
+              edgeId: emptyValidityEnd.id,
+              edgeKind: emptyValidityEnd.kind,
+            },
+          },
+          suggestion:
+            `${emptyEdgeIdSuggestion(emptyValidityEnd.kind)} ` +
+            "Or apply via direct merge() if the empty-ID edge already exists on the target.",
+        },
+      );
+    }
+    const emptyConflict = review.conflicts.find(
+      (entry) => !isNonEmptyId(entry.entityId),
+    );
+    if (emptyConflict !== undefined) {
+      return emptyReviewEntityConflictError(
+        "review.conflicts",
+        "property conflict",
+        emptyConflict,
+        review,
+      );
+    }
+    const emptyDeleteModify = review.deleteModifyConflicts.find(
+      (entry) => !isNonEmptyId(entry.entityId),
+    );
+    if (emptyDeleteModify !== undefined) {
+      return emptyReviewEntityConflictError(
+        "review.deleteModifyConflicts",
+        "delete/modify conflict",
+        emptyDeleteModify,
+        review,
+      );
+    }
+  }
+  return undefined;
 }
 
 /**

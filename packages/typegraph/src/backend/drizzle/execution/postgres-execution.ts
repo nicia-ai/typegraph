@@ -9,6 +9,7 @@ import { type ExtractTablesWithRelations } from "drizzle-orm/relations";
 import { ConfigurationError } from "../../../errors";
 import { isSqlFragment } from "../../../query/sql-fragment";
 import { shouldForceCustomPlan } from "../../../query/sql-intent";
+import { nativeTransactionRegistry } from "../../native-transaction-registry";
 import { getOrCreateLru } from "./lru";
 import {
   type CompiledSqlQuery,
@@ -232,13 +233,6 @@ export function getPinnedPostgresTransactionClient(
 }
 
 /**
- * The driver client behind each observing wrapper
- * {@link replacePinnedPostgresTransactionClient} installed, so connection
- * identity never depends on whether a transaction is being observed.
- */
-const OBSERVED_CLIENT_TARGETS = new WeakMap<object, object>();
-
-/**
  * The connection this Drizzle transaction is pinned to: the driver client
  * itself, never a wrapper installed around it. Use this, not
  * {@link getPinnedPostgresTransactionClient}, wherever the client serves as
@@ -249,7 +243,7 @@ export function getPinnedPostgresTransactionConnection(
 ): object | undefined {
   const client = getPinnedPostgresTransactionClient(db);
   return client === undefined ? undefined : (
-      (OBSERVED_CLIENT_TARGETS.get(client) ?? client)
+      (nativeTransactionRegistry.observedClientTargets.get(client) ?? client)
     );
 }
 
@@ -274,7 +268,7 @@ export function replacePinnedPostgresTransactionClient(
   const client = getPinnedPostgresTransactionClient(db);
   if (session === undefined || client === undefined) return undefined;
   const wrapped = wrap(client);
-  OBSERVED_CLIENT_TARGETS.set(wrapped, client);
+  nativeTransactionRegistry.observedClientTargets.set(wrapped, client);
   session.client = wrapped;
   return () => {
     if (session.client === wrapped) session.client = client;

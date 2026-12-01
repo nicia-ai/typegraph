@@ -19,8 +19,8 @@ import {
 } from "../../core/temporal";
 import {
   type AnyEdgeType,
+  type AnyNodeType,
   type EdgeType,
-  type NodeType,
   type TemporalMode,
 } from "../../core/types";
 import {
@@ -148,6 +148,7 @@ import {
 import {
   hasQuerySource,
   refuseMisplacedRelevancePredicate,
+  snapshotHybridFusionOptions,
   validateHybridFusionOptions,
   validateQueryRange,
   validateQuerySource,
@@ -2382,10 +2383,15 @@ export class QueryBuilder<
   fuseWith(
     options: HybridFusionOptions,
   ): QueryBuilder<G, Aliases, EdgeAliases, RecursiveAliases, CoordinateState> {
-    validateHybridFusionOptions(options);
+    // A snapshot, validated and then kept: the query compiles and
+    // fingerprints its cursor from the options supplied here, read however
+    // the caller's object holds them, never from a caller object mutated
+    // later.
+    const fusion = snapshotHybridFusionOptions(options);
+    validateHybridFusionOptions(fusion);
     return new QueryBuilder(this.#config, {
       ...this.#state,
-      fusion: options,
+      fusion,
     });
   }
 
@@ -2497,7 +2503,7 @@ export class QueryBuilder<
     return buildFieldBuilderForTypeInfo(ref, typeInfo);
   }
 
-  #createNodeAccessor(alias: string): NodeAccessor<NodeType> {
+  #createNodeAccessor(alias: string): NodeAccessor<AnyNodeType> {
     const kindNames = this.#getKindNamesForAlias(alias);
     const idAccessor = stringField(
       fieldRef(alias, ["id"], { valueType: "string" }),
@@ -2528,11 +2534,11 @@ export class QueryBuilder<
             kindNames,
             "node",
           ),
-      } as unknown as NodeAccessor<NodeType>;
+      } as unknown as NodeAccessor<AnyNodeType>;
     }
 
     // Use a Proxy to provide flattened property access
-    return new Proxy({} as NodeAccessor<NodeType>, {
+    return new Proxy({} as NodeAccessor<AnyNodeType>, {
       get: (_, property: string | symbol) => {
         // Handle symbols and special properties to avoid infinite loops
         if (typeof property === "symbol") return;

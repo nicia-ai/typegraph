@@ -133,7 +133,7 @@ describe("recorded graph-write advisory lock churn", () => {
     );
 
     statements.length = 0;
-    await db.transaction(async (externalTx) => {
+    await backend.transactionWithNative(async (_target, externalTx) => {
       await store.withRecordedTransaction(externalTx, async (tx) => {
         // The fence is acquired before this callback. Rolling back a savepoint
         // created here therefore cannot release it, and both writes can reuse
@@ -153,7 +153,7 @@ describe("recorded graph-write advisory lock churn", () => {
     // the adopted callback finishes: a later caller transaction must acquire
     // its own schema fence.
     statements.length = 0;
-    await db.transaction(async (externalTx) => {
+    await backend.transactionWithNative(async (_target, externalTx) => {
       await store.withRecordedTransaction(externalTx, async (tx) => {
         await tx.nodes.Person.create({ name: "later" }, { id: "adopted-3" });
       });
@@ -178,7 +178,7 @@ describe("recorded graph-write advisory lock churn", () => {
     );
 
     statements.length = 0;
-    await db.transaction(async (externalTx) => {
+    await backend.transactionWithNative(async (_target, externalTx) => {
       await store.withRecordedTransaction(externalTx, async (tx) => {
         await tx.nodes.Person.create({ name: "first" }, { id: "plain-1" });
         await tx.nodes.Person.create({ name: "second" }, { id: "plain-2" });

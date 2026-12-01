@@ -895,24 +895,11 @@ describe("composition cascade — delete", () => {
       executionProfile: { transactionMode: "none", isSync: true },
     });
     try {
+      const control = createStore(graph, createSqliteBackend(db));
+      const podcast = await control.nodes.Podcast.create({ title: "p" });
+      const episode = await control.nodes.Episode.create({ title: "e" });
+      await control.edges.episodeOf.create(episode, podcast, {});
       const store = createStore(graph, backend);
-      const podcast = await store.nodes.Podcast.create({ title: "p" });
-      const episode = await store.nodes.Episode.create({ title: "e" });
-      // Seeded through the raw backend, not `store.edges.episodeOf.create`:
-      // `episodeOf` ALSO declares `cardinality: "one"`, an unrelated
-      // constraint that would itself refuse on this transactionless
-      // backend — this test is about the composition fence on DELETE, not
-      // about edge-create's own fence.
-      await backend.insertEdge({
-        graphId: graph.id,
-        kind: "episodeOf",
-        id: "episode-of-seed",
-        fromKind: "Episode",
-        fromId: episode.id,
-        toKind: "Podcast",
-        toId: podcast.id,
-        props: {},
-      });
 
       // MUTATION: make `nodeDeleteConstraintProbe` always return `undefined`
       // (drop the composition classification) and this refusal disappears;

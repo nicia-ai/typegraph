@@ -27,6 +27,24 @@ import {
 } from "../async-context";
 import { type BackendCapabilities } from "../types";
 
+/** A Store preflight that cannot proceed safely while its attempt holds locks. */
+class TransactionReplayRequired extends Error {}
+
+/**
+ * Names a TypeGraph refusal to proceed in this transaction. The owner may
+ * replay from a fresh transaction under the same explicit retry budget it
+ * uses for database conflicts. No driver SQLSTATE is invented.
+ */
+export function transactionReplayRequired(
+  operation: string,
+  message: string,
+): TransactionConflictError {
+  return new TransactionConflictError(
+    { operation, attempts: 1 },
+    { cause: new TransactionReplayRequired(message) },
+  );
+}
+
 /**
  * Whether `backend`'s declared tier requires every unit of work it opens to
  * run as a retried unit: `capabilities.execution.unitOfWork` reads
@@ -195,10 +213,11 @@ function classifyRetriedUnitFailure(
 ): RetriedUnitFailureDisposition {
   const unwrapped = unwrapNestedConflict(error);
   const retryable =
-    error instanceof TransactionConflictError ?
+    unwrapped instanceof TransactionReplayRequired ||
+    (error instanceof TransactionConflictError ?
       isSerializationFailure(error, options.target) ||
       isSerializationFailure(unwrapped, options.target)
-    : isSerializationFailure(error, options.target);
+    : isSerializationFailure(unwrapped, options.target));
   if (!retryable) {
     return { retry: false, reported: error };
   }

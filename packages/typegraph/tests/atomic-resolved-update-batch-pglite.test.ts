@@ -16,7 +16,7 @@ import {
 import { NODE_ROW_LOCK_CLAUSES } from "../src/backend/drizzle/operations/strategy";
 import { tables } from "../src/backend/drizzle/schema/postgres";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
-import { rowPropsToObject } from "../src/backend/types";
+import { rowPropsToJsonText, rowPropsToObject } from "../src/backend/types";
 import { defineEdge, defineGraph, defineNode } from "../src/core";
 import { createStoreWithSchema } from "../src/store";
 import { requireDefined } from "../src/utils/presence";
@@ -81,6 +81,7 @@ describe("resolved update sets on a real PostgreSQL engine", () => {
             id: row.id,
             props: { ...rowPropsToObject(row.props), score: 10 },
             expectedVersion: row.version,
+            expectedProps: rowPropsToJsonText(row.props),
           })),
           timestamp,
           schemaFence,
@@ -167,6 +168,7 @@ describe("resolved update sets on a real PostgreSQL engine", () => {
           id: nodeBefore.id,
           props: { ...rowPropsToObject(nodeBefore.props), score: 6 },
           expectedVersion: nodeBefore.version,
+          expectedProps: rowPropsToJsonText(nodeBefore.props),
         },
       ];
       await expect(

@@ -75,6 +75,7 @@ import type { PostgresTables } from "../schema/postgres";
 import type { SqliteTables } from "../schema/sqlite";
 import {
   type AtomicNodeClaimEntry,
+  atomicNodeOwnerRowLockGroups,
   buildAtomicDeletedNodeClaimReleaseWithSchemaFence,
   buildAtomicNodeClaimCleanupWithSchemaFence,
   buildAtomicNodeClaimGatePredicateWithSchemaFence,
@@ -177,6 +178,7 @@ import {
   buildInsertNodesBatchReturning,
   buildInsertNodesBatchWithSchemaFence,
   buildInsertNodeWithSchemaFence,
+  buildLockNodeIds,
   buildLockNodes,
   buildLockNodesForAtomicDeleteWithSchemaFence,
   buildReadAtomicNodeMutationPostimages,
@@ -342,10 +344,21 @@ export type CommonOperationStrategy = Readonly<{
     schemaLockClause: SQL,
     writeGate?: SQL,
   ) => SQL;
+  /**
+   * Takes the claims of an atomic node create. `ownerRowLock`, when stated,
+   * locks the named nodes' rows (in the schema fence's graph, in kind and then
+   * id code-point order) after the schema fence and before any claim row is
+   * touched (see `buildAtomicNodeClaimUpsertWithSchemaFence`). A strategy that
+   * ignores it takes the claims before the rows.
+   */
   buildAtomicNodeClaimUpsertWithSchemaFence: (
     entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
     schemaFence: SchemaWriteFenceParams,
     schemaLockClause: SQL,
+    ownerRowLock?: Readonly<{
+      owners: readonly Readonly<{ kind: string; id: string }>[];
+      rowLock: RowLockClause;
+    }>,
   ) => SQL;
   buildAtomicNodeClaimGatePredicateWithSchemaFence: (
     entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
@@ -367,12 +380,37 @@ export type CommonOperationStrategy = Readonly<{
     schemaFence: SchemaWriteFenceParams,
     schemaLockClause: SQL,
   ) => SQL;
+  /**
+   * Releases every live claim of the listed owners (the pass before claims).
+   * `ownerRowLock`, when stated, locks the owners' node rows before any claim
+   * row is touched (see `buildAtomicNodeReplacementClaimReleaseWithSchemaFence`).
+   */
   buildAtomicNodeReplacementClaimReleaseWithSchemaFence: (
     input: Readonly<{
       graphId: string;
       kind: string;
       ids: readonly string[];
       timestamp: string;
+      ownerRowLock?: RowLockClause;
+    }>,
+    schemaFence: SchemaWriteFenceParams,
+    schemaLockClause: SQL,
+  ) => SQL;
+  /**
+   * Releases every live claim of the listed owners except `kept` (the pass
+   * after the row statements). A member of its own, so a strategy written
+   * before the keep list existed cannot release the claims its submission just
+   * took through the first pass's builder. Optional: a strategy without it
+   * declares no released claim family, so a node kind with claims takes the
+   * portable replacement path instead of the atomic submission.
+   */
+  buildAtomicNodeReplacementClaimReleaseKeepingWithSchemaFence?: (
+    input: Readonly<{
+      graphId: string;
+      kind: string;
+      ids: readonly string[];
+      timestamp: string;
+      kept: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[];
     }>,
     schemaFence: SchemaWriteFenceParams,
     schemaLockClause: SQL,
@@ -925,7 +963,9 @@ const CLAIM_PURGE_LOCKS_ROWS = {
   sqlite: false,
 } satisfies Record<SqlDialect, boolean>;
 
-function postgresRowLock(strength: "FOR KEY SHARE" | "FOR UPDATE") {
+function postgresRowLock(
+  strength: "FOR KEY SHARE" | "FOR NO KEY UPDATE" | "FOR UPDATE",
+) {
   return (of?: readonly string[]): SQL =>
     of === undefined || of.length === 0 ?
       sql.raw(strength)
@@ -944,6 +984,7 @@ const EMPTY_ROW_LOCK: RowLockClause = () => sql.empty();
 export const NO_NODE_ROW_LOCK_CLAUSES: NodeRowLockClauses = {
   edgeEndpoint: EMPTY_ROW_LOCK,
   delete: EMPTY_ROW_LOCK,
+  update: EMPTY_ROW_LOCK,
 };
 
 /**
@@ -951,13 +992,17 @@ export const NO_NODE_ROW_LOCK_CLAUSES: NodeRowLockClauses = {
  * endpoint (see `NodeRowLock`). PostgreSQL takes the locks a foreign key's
  * referential check pairs with a referenced-row delete: an edge write holds
  * `FOR KEY SHARE` on both endpoints, which no ordinary node update conflicts
- * with, and a delete takes `FOR UPDATE` before it reads connected edges.
- * SQLite admits one writer before any statement runs, so both are empty.
+ * with, and a delete takes `FOR UPDATE` before it reads connected edges. A
+ * node update's planning read takes `FOR NO KEY UPDATE`: it excludes every
+ * other writer of the row, delete included, and not an edge write's
+ * `FOR KEY SHARE`, exactly as the update's own `UPDATE` statement would.
+ * SQLite admits one writer before any statement runs, so all are empty.
  */
 export const NODE_ROW_LOCK_CLAUSES = {
   postgres: {
     edgeEndpoint: postgresRowLock("FOR KEY SHARE"),
     delete: postgresRowLock("FOR UPDATE"),
+    update: postgresRowLock("FOR NO KEY UPDATE"),
   },
   sqlite: NO_NODE_ROW_LOCK_CLAUSES,
 } satisfies Record<SqlDialect, NodeRowLockClauses>;
@@ -1405,6 +1450,10 @@ function createCommonOperationStrategy(
       entries: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[],
       schemaFence: SchemaWriteFenceParams,
       schemaLockClause: SQL,
+      ownerRowLock?: Readonly<{
+        owners: readonly Readonly<{ kind: string; id: string }>[];
+        rowLock: RowLockClause;
+      }>,
     ): SQL {
       return buildAtomicNodeClaimUpsertWithSchemaFence(
         tables,
@@ -1412,6 +1461,19 @@ function createCommonOperationStrategy(
         entries,
         schemaFence,
         schemaLockClause,
+        ownerRowLock === undefined ?
+          []
+        : atomicNodeOwnerRowLockGroups(ownerRowLock.owners).map(
+            ({ kind, ids }) =>
+              buildLockNodeIds(
+                tables,
+                dialect,
+                schemaFence.graphId,
+                kind,
+                ids,
+                ownerRowLock.rowLock,
+              ),
+          ),
       );
     },
     buildAtomicNodeClaimGatePredicateWithSchemaFence(
@@ -1461,6 +1523,41 @@ function createCommonOperationStrategy(
         kind: string;
         ids: readonly string[];
         timestamp: string;
+        ownerRowLock?: RowLockClause;
+      }>,
+      schemaFence: SchemaWriteFenceParams,
+      schemaLockClause: SQL,
+    ): SQL {
+      const { ownerRowLock, ...owners } = input;
+      return buildAtomicNodeReplacementClaimReleaseWithSchemaFence(
+        tables,
+        {
+          ...owners,
+          kept: [],
+          ...(ownerRowLock === undefined ?
+            {}
+          : {
+              ownerRowLock: buildLockNodeIds(
+                tables,
+                dialect,
+                owners.graphId,
+                owners.kind,
+                owners.ids,
+                ownerRowLock,
+              ),
+            }),
+        },
+        schemaFence,
+        schemaLockClause,
+      );
+    },
+    buildAtomicNodeReplacementClaimReleaseKeepingWithSchemaFence(
+      input: Readonly<{
+        graphId: string;
+        kind: string;
+        ids: readonly string[];
+        timestamp: string;
+        kept: readonly AtomicNodeClaimEntry<AtomicNodePostimageEntry>[];
       }>,
       schemaFence: SchemaWriteFenceParams,
       schemaLockClause: SQL,

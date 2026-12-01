@@ -937,10 +937,13 @@ describe("Uniqueness sidecar for a field named after a prototype member", () => 
 
   function contextFor(graph: typeof binaryProtoGraph) {
     return createUniquenessContext(
-      graph.id,
-      buildKindRegistry(graph),
+      {
+        graph,
+        graphId: graph.id,
+        registry: buildKindRegistry(graph),
+        uniqueSidecarBatch: uniqueSidecarBatchVerdict(backend),
+      },
       backend,
-      uniqueSidecarBatchVerdict(backend),
     );
   }
 
@@ -955,6 +958,7 @@ describe("Uniqueness sidecar for a field named after a prototype member", () => 
   ): Promise<undefined> {
     return withNodeCreateClaims(
       {
+        graph,
         graphId: graph.id,
         registry: buildKindRegistry(graph),
         lock: uncapturedGraphWriteLock(),

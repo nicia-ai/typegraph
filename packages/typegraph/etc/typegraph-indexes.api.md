@@ -10,7 +10,10 @@ import { z } from 'zod';
 export function andWhere(...predicates: [IndexWhereExpression, ...IndexWhereExpression[]]): IndexWhereExpression;
 
 // @public
-type AnyEdgeType = EdgeType<string, z.ZodObject<z.ZodRawShape>, readonly NodeType[] | undefined, EdgeTargets | undefined>;
+type AnyEdgeType = EdgeType<string, KindSchema, readonly AnyNodeType[] | undefined, EdgeTargets | undefined>;
+
+// @public
+type AnyNodeType = NodeType<string, KindSchema>;
 
 // @public
 type DeclaredIndex = Readonly<{
@@ -28,7 +31,7 @@ type Decrement<Current extends Depth> = DepthDecrementMap[Current];
 export function defineEdgeIndex<E extends AnyEdgeType>(edge: E, config: EdgeIndexConfig<E>): EdgeIndexDeclaration;
 
 // @public (undocumented)
-export function defineNodeIndex<N extends NodeType>(node: N, config: NodeIndexConfig<N>): NodeIndexDeclaration;
+export function defineNodeIndex<N extends AnyNodeType>(node: N, config: NodeIndexConfig<N>): NodeIndexDeclaration;
 
 // @public (undocumented)
 type Depth = 0 | 1 | 2 | 3 | 4 | 5;
@@ -96,13 +99,13 @@ export type EdgeIndexWhereBuilder<E extends AnyEdgeType> = Readonly<{
 }>;
 
 // @public
-type EdgeTargetMap = Readonly<Record<string, readonly NodeType[]>>;
+type EdgeTargetMap = Readonly<Record<string, readonly AnyNodeType[]>>;
 
 // @public
-type EdgeTargets = readonly NodeType[] | EdgeTargetMap;
+type EdgeTargets = readonly AnyNodeType[] | EdgeTargetMap;
 
 // @public
-type EdgeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
+type EdgeType<K extends string = string, S extends KindSchema = z.ZodObject<z.ZodRawShape>, From extends readonly AnyNodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
     [EDGE_TYPE_BRAND]: true;
     kind: K;
     schema: S;
@@ -273,6 +276,9 @@ type KindAnnotations = Readonly<Record<string, JsonValue>>;
 // @public
 type KindEntity = "node" | "edge";
 
+// @public
+type KindSchema = z.ZodObject<z.ZodRawShape> | z.ZodReadonly<z.ZodObject<z.ZodRawShape>>;
+
 // @public (undocumented)
 export type LiveColumn = "graph_id" | "kind" | "id" | "deleted_at" | "valid_from" | "valid_to" | "created_at";
 
@@ -286,7 +292,7 @@ export const NODE_SYSTEM_COLUMN_NAMES: readonly ["graph_id", "kind", "id", "dele
 const NODE_TYPE_BRAND: "__nodeType";
 
 // @public (undocumented)
-export type NodeIndexConfig<N extends NodeType> = Readonly<{
+export type NodeIndexConfig<N extends AnyNodeType> = Readonly<{
     coveringFields?: readonly IndexFieldInput<z.infer<N["schema"]>>[] | undefined;
     name?: string | undefined;
     scope?: IndexScope | undefined;
@@ -340,7 +346,7 @@ export type NodeIndexKeyInput<T> = Readonly<{
 }>;
 
 // @public (undocumented)
-export type NodeIndexWhereBuilder<N extends NodeType> = Readonly<{
+export type NodeIndexWhereBuilder<N extends AnyNodeType> = Readonly<{
     graphId: IndexWhereFieldBuilder<string>;
     kind: IndexWhereFieldBuilder<string>;
     id: IndexWhereFieldBuilder<string>;
@@ -358,7 +364,7 @@ export type NodeIndexWhereBuilder<N extends NodeType> = Readonly<{
 export type NodeSystemColumnName = (typeof NODE_SYSTEM_COLUMN_NAMES)[number];
 
 // @public
-type NodeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+type NodeType<K extends string = string, S extends KindSchema = z.ZodObject<z.ZodRawShape>> = Readonly<{
     [NODE_TYPE_BRAND]: true;
     __nodeKind?: K;
     kind: K;

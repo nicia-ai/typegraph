@@ -25,6 +25,7 @@ import {
   subClassOf,
 } from "../src";
 import type {
+  AnyNodeType,
   EquivalentToCheck,
   OntologyRelation,
   PolymorphicNodeType,
@@ -492,7 +493,7 @@ describe("an options bag forwarded into from() / to()", () => {
     >().toEqualTypeOf<Polymorphic>();
     expectTypeOf<
       ExpansionAliasNodeType<AliasExpansionAxis, Exact, Exact, Polymorphic>
-    >().toEqualTypeOf<NodeType>();
+    >().toEqualTypeOf<AnyNodeType>();
   });
 
   it("compiles an optional bag, typed by the axes it can carry", () => {

@@ -141,8 +141,6 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
 => ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
 
 ### node.bulkReplaceById
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" IN (?, ?)
-    ["<graph1>","Item","item-a","item-new"]
 => ConfigurationError[CONFIGURATION_ERROR:SCHEMA_WRITE_FENCE_UNSUPPORTED]
 
 ### node.compareAndSet match

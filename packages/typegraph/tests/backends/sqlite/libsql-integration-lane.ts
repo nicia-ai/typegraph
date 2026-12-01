@@ -69,6 +69,15 @@ export function registerLibsqlIntegrationLane(
               );
               return wrapper;
             },
+            // The same, through the factory module the registry resolves now.
+            createWrapperOfLoadedCopy: async () => {
+              const loaded = await import("../../../src/backend/sqlite/libsql");
+              const { backend: wrapper } = await loaded.createLibsqlBackend(
+                serializedClient,
+                serializedOptions,
+              );
+              return wrapper;
+            },
             close: async () => {
               await serializedBackend.close();
               serializedClient.close();

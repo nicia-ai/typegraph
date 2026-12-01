@@ -11,10 +11,10 @@
  * that does not exist. Nothing else would ever release it: the lifecycle
  * release is driven by a node, and there is no node.
  *
- * The failure is injected rather than provoked, because every NATURAL failure
- * of this insert also rolls the transaction back, which would hide a missing
- * compensation. Here the caller catches inside a live transaction and keeps
- * writing, so the only thing that can free the key is the give-back itself.
+ * The injected INSERT failure carries no proof of what reached the database.
+ * The Store refuses further calls even though it issued the compensation.
+ * Observe the completed give-back directly so the rollback cannot hide it,
+ * then prove a fresh transaction can claim the same key.
  */
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -71,7 +71,7 @@ const compensationGraph = defineGraph({
 });
 
 const DOOMED_ID = "compensation-victim";
-const INSERT_FAILURE = "injected node insert failure";
+const INSERT_FAILURE = new Error("injected node insert failure");
 
 /**
  * The same backend whose node insert fails for ONE id — the gated write of the
@@ -82,12 +82,15 @@ function failingInsertNode(
   insert: GraphBackend["insertNode"],
 ): GraphBackend["insertNode"] {
   return async (params) => {
-    if (params.id === DOOMED_ID) throw new Error(INSERT_FAILURE);
+    if (params.id === DOOMED_ID) throw INSERT_FAILURE;
     return insert(params);
   };
 }
 
-function backendFailingOneInsert(backend: GraphBackend): GraphBackend {
+function backendFailingOneInsert(
+  backend: GraphBackend,
+  onCompensated?: () => void,
+): GraphBackend {
   // Over a PROJECTION, not over the store's own backend object: that one is
   // frozen, and a decoration Proxy cannot shadow a non-configurable member.
   // `projectGraphBackend` is the audited way to get an unfrozen copy.
@@ -109,6 +112,10 @@ function backendFailingOneInsert(backend: GraphBackend): GraphBackend {
               insertNode: failingInsertNode((params) =>
                 target.insertNode(params),
               ),
+              async deleteUnique(params) {
+                await target.deleteUnique(params);
+                if (params.nodeId === DOOMED_ID) onCompensated?.();
+              },
             }),
           ),
         options,
@@ -220,31 +227,46 @@ export function registerClaimCompensationIntegrationTests(
       }
     });
 
-    it("frees the key for a sibling kind inside the same transaction", async () => {
+    it("compensates the reservation and refuses continuation after an unproved insert rejection", async () => {
       const store = await context.createStore(compensationGraph);
+      let compensated = false;
       const doomedStore = createStore(
         compensationGraph,
-        backendFailingOneInsert(store.backend),
+        backendFailingOneInsert(store.backend, () => {
+          compensated = true;
+        }),
       );
 
-      await doomedStore.transaction(async (tx) => {
-        await expect(
-          tx.nodes.CompEmployee.create(
-            { email: "shared@compensation.example" },
-            { id: DOOMED_ID },
-          ),
-        ).rejects.toThrow(INSERT_FAILURE);
+      await expect(
+        doomedStore.transaction(async (tx) => {
+          await expect(
+            tx.nodes.CompEmployee.create(
+              { email: "shared@compensation.example" },
+              { id: DOOMED_ID },
+            ),
+          ).rejects.toBe(INSERT_FAILURE);
 
-        // The reservation the failed create took is gone, so the key is free
-        // for a sibling kind on the same axis. Without the give-back this is
-        // refused — permanently, since no node exists to release it.
-        const survivor = await tx.nodes.CompContractor.create(
-          { email: "shared@compensation.example" },
-          { id: "compensation-survivor" },
-        );
-        expect(survivor.id).toBe("compensation-survivor");
+          expect(compensated).toBe(true);
+          await expect(
+            tx.nodes.CompContractor.create(
+              { email: "shared@compensation.example" },
+              { id: "compensation-survivor" },
+            ),
+          ).rejects.toMatchObject({
+            code: "TRANSACTION_DOOMED",
+            cause: INSERT_FAILURE,
+          });
+        }),
+      ).rejects.toMatchObject({
+        code: "TRANSACTION_DOOMED",
+        cause: INSERT_FAILURE,
       });
 
+      const survivor = await store.nodes.CompContractor.create(
+        { email: "shared@compensation.example" },
+        { id: "compensation-survivor" },
+      );
+      expect(survivor.id).toBe("compensation-survivor");
       const contractors = await store.nodes.CompContractor.find();
       expect(contractors.map((node) => node.email)).toEqual([
         "shared@compensation.example",

@@ -109,11 +109,14 @@ const OtherBystander = defineNode("GateOtherBystander", {
   schema: z.object({}),
 });
 
-function hierarchyGraph(id: string, related: boolean) {
+function hierarchyGraph(id: string, related: boolean, personUnique = true) {
   return defineGraph({
     id,
     nodes: {
-      GatePerson: { type: Person, unique: [HIERARCHY_EMAIL_UNIQUE] },
+      GatePerson: {
+        type: Person,
+        unique: personUnique ? [HIERARCHY_EMAIL_UNIQUE] : [],
+      },
       GateEmployee: { type: Employee, unique: [HIERARCHY_EMAIL_UNIQUE] },
       GateBystander: { type: Bystander },
       GateOtherBystander: { type: OtherBystander },
@@ -489,7 +492,7 @@ export function registerUniquenessClaimGateIntegrationTests(
       ]);
       expect(await activeVersion(context, id)).toBe(1);
     });
-    // MUTATION CHECK: making `uniqueConstraintEnforcementChange` return
+    // MUTATION CHECK: making `uniqueConstraintTransitions` return
     // `undefined` for a same-named constraint of a different shape commits
     // the reshape, and this case fails.
 
@@ -797,17 +800,57 @@ export function registerUniquenessClaimGateIntegrationTests(
       ).rejects.toBeInstanceOf(UniquenessError);
     });
 
-    it("drops a unique constraint from a populated kind", async () => {
-      const id = "uniqueness_gate_drop";
-      const store = await context.createStore(accountGraph(id, "kind"));
-      await store.nodes.GateAccount.create({ email: DUPLICATE_EMAIL });
+    for (const direction of ["forward", "rollback"] as const) {
+      it(`refuses a ${direction} unique declaration removal until its kind is empty`, async () => {
+        const id = `uniqueness_gate_drop_${direction}`;
+        const backend = context.getBackend();
+        const without = hierarchyGraph(id, true, false);
+        if (direction === "rollback") await context.createStore(without);
+        const store = await context.createStore(hierarchyGraph(id, true));
+        const holder = await store.nodes.GatePerson.create({
+          email: DUPLICATE_EMAIL,
+        });
+        const drop = () =>
+          direction === "forward" ?
+            createAdapterStoreWithSchema(without, backend)
+          : rollbackSchema(backend, id, 1);
+        const error = await drop().catch((error_: unknown) => error_);
+        expect(gatedConstraints(error)).toEqual([
+          {
+            cause: "constraint-removed",
+            kind: "GatePerson",
+            constraintName: "gate_hierarchy_email",
+            axis: "GateEmployee",
+          },
+        ]);
+        expect(await activeVersion(context, id)).toBe(
+          direction === "forward" ? 1 : 2,
+        );
+        await expect(
+          store.nodes.GateEmployee.create({ email: DUPLICATE_EMAIL }),
+        ).rejects.toBeInstanceOf(UniquenessError);
+        await store.nodes.GatePerson.delete(holder.id);
+        await drop();
+        const current = await context.createStore(without);
+        await current.nodes.GateEmployee.create({ email: DUPLICATE_EMAIL });
+        expect(await current.nodes.GateEmployee.count()).toBe(1);
+      });
+    }
 
-      await createAdapterStoreWithSchema(
-        accountGraph(id, "none"),
+    it("refuses a populated constrained kind removal even with discardDroppedKindRows", async () => {
+      const id = "uniqueness_gate_drop_kind";
+      const store = await context.createStore(revenantGraph(id, "unique"));
+      await store.nodes.GateRevenant.create({ email: DUPLICATE_EMAIL });
+      const refused = await migrateSchema(
         context.getBackend(),
-      );
-
-      expect(await activeVersion(context, id)).toBe(2);
+        revenantGraph(id, "dropped"),
+        1,
+        { discardDroppedKindRows: true },
+      ).catch((error: unknown) => error);
+      expect(gatedConstraints(refused)).toMatchObject([
+        { cause: "constraint-removed", kind: "GateRevenant" },
+      ]);
+      expect(await activeVersion(context, id)).toBe(1);
     });
 
     it("refuses rolling back to a version that declares a unique constraint the populated kind lacks", async () => {
@@ -1064,6 +1107,27 @@ export function registerUniquenessClaimGateIntegrationTests(
       expect(await activeVersion(context, id)).toBe(3);
     });
 
+    it("plans and refuses removal of an extension kind's populated unique constraint", async () => {
+      const id = "uniqueness_gate_evolve_drop";
+      const store = await context.createStore(hostGraph(id));
+      const evolved = await store.evolve(taggedExtension(true));
+      await evolved
+        .getNodeCollectionOrThrow("GateTag")
+        .create({ label: "value" });
+      const removal = taggedExtension(false);
+      const plan = await evolved.planEvolution(removal);
+      expect(plan).toMatchObject({
+        status: "change",
+        requirements: [
+          { kind: "require-empty", entity: "node", kindName: "GateTag" },
+        ],
+      });
+      await expect(evolved.evolve(removal)).rejects.toMatchObject({
+        changes: [{ type: "REMOVE_UNIQUE_ON_POPULATED", kind: "GateTag" }],
+      });
+      expect(await activeVersion(context, id)).toBe(2);
+    });
+
     it("refuses adding a unique constraint to a populated extension kind through evolve and an adopted plan", async () => {
       const id = "uniqueness_gate_evolve";
       const backend = context.getBackend();
@@ -1137,7 +1201,7 @@ export function registerUniquenessClaimGateIntegrationTests(
       ).rejects.toBeInstanceOf(UniquenessError);
     });
     // MUTATION CHECK: comparing the declarations as written in
-    // `uniqueConstraintEnforcementChange` reads the stated defaults as a
+    // `uniqueConstraintTransitions` reads the stated defaults as a
     // reshape, `classifyUnique` records `ADD_UNIQUE_ON_POPULATED`, and this
     // case fails.
 
