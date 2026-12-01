@@ -27,9 +27,11 @@
  *
  * It holds nothing yet: state moves onto it in later changes.
  */
+import { backendDerivationRoot } from "../backend/derive-backend";
 import { resolveNativeTransactionHandle } from "../backend/native-transaction-handle";
 import { type SchemaClearFenceMode } from "../backend/schema-clear-fence";
 import { settingScopeOfTransaction } from "../backend/transaction-local-settings";
+import { registerSavepointState } from "./savepoint-state";
 
 // Module-private: only this module builds a state, so no other value (a
 // session, an operation, an empty literal) is assignable to one.
@@ -67,6 +69,21 @@ const lowerOrderLockGraphsByState = new WeakMap<
  */
 const externalSqlExposedStates = new WeakSet<NativeTransactionState>();
 
+/**
+ * Graphs for which one TypeGraph-owned native transaction currently holds the
+ * Position 0 unversioned write fence (savepoint-restored via
+ * {@link registerSavepointState}). Allows repeated unversioned writes inside
+ * one TypeGraph-owned transaction without `tx.sql` to stay on the portable
+ * `"acquire"` path even on derived backends without first-party fence leases,
+ * while never bypassing `"upgrade"` for `tx.clear()`, adopted transactions,
+ * `tx.sql` exposure, or writes following an unfenced lower-order lock.
+ */
+const unversionedWriteFenceGraphsByState = new WeakMap<
+  NativeTransactionState,
+  Set<string>
+>();
+const checkpointedUnversionedWriteFenceSessions = new WeakSet<object>();
+
 /** Records that this native transaction may hold a shared or lower-order lock for `graphId`. */
 export function markNativeTransactionLowerOrderLock(
   state: NativeTransactionState | undefined,
@@ -92,6 +109,47 @@ function hasNativeTransactionLowerOrderLock(
   );
 }
 
+/**
+ * Records that this transaction session currently holds the Position 0
+ * unversioned write fence for `graphId`, rolling back the record if an
+ * enclosing TypeGraph savepoint rolls back.
+ */
+export function markNativeTransactionUnversionedWriteFenceHeld(
+  target: object,
+  state: NativeTransactionState | undefined,
+  graphId: string,
+): void {
+  if (state === undefined) return;
+  let graphs = unversionedWriteFenceGraphsByState.get(state);
+  if (graphs === undefined) {
+    graphs = new Set();
+    unversionedWriteFenceGraphsByState.set(state, graphs);
+  }
+  const sessionRoot = backendDerivationRoot(target);
+  if (!checkpointedUnversionedWriteFenceSessions.has(sessionRoot)) {
+    checkpointedUnversionedWriteFenceSessions.add(sessionRoot);
+    const trackedGraphs = graphs;
+    registerSavepointState(target, () => {
+      const before = new Set(trackedGraphs);
+      return () => {
+        trackedGraphs.clear();
+        for (const heldGraphId of before) trackedGraphs.add(heldGraphId);
+      };
+    });
+  }
+  graphs.add(graphId);
+}
+
+function hasNativeTransactionUnversionedWriteFence(
+  state: NativeTransactionState | undefined,
+  graphId: string,
+): boolean {
+  return (
+    state !== undefined &&
+    unversionedWriteFenceGraphsByState.get(state)?.has(graphId) === true
+  );
+}
+
 /** Records that caller code obtained a raw SQL handle on this native transaction. */
 export function markNativeTransactionExternalSqlExposed(
   state: NativeTransactionState | undefined,
@@ -114,26 +172,40 @@ function hasNativeTransactionExternalSqlExposed(
  *
  * Blocking acquisition is deadlock-free only when this transaction is known to
  * hold no lower-order lock (such as `FOR SHARE` on `schema_versions`, a graph
- * write lock, or an identity lock). Whenever raw SQL was exposed (`tx.sql` or
- * transaction adoption), TypeGraph did not open the transaction itself
- * (`settingScopeOfTransaction(target) !== "transaction"`), or an earlier
- * TypeGraph write already took a lower-order lock on this native transaction
- * for `graphId`, prior lock ownership is unknown — acquire nonblockingly.
+ * write lock, or an identity lock), or when a repeated unversioned write runs
+ * inside a TypeGraph-owned transaction without `tx.sql` that already holds the
+ * Position 0 unversioned write fence for `graphId`. Whenever raw SQL was
+ * exposed (`tx.sql` or transaction adoption), TypeGraph did not open the
+ * transaction itself (`settingScopeOfTransaction(target) !== "transaction"`),
+ * or an earlier TypeGraph operation already took a lower-order lock on this
+ * native transaction for `graphId`, prior lock ownership is unknown — acquire
+ * nonblockingly.
  */
 export function resolveTransactionClearFenceMode(
   target: object,
   state: NativeTransactionState | undefined,
   graphId: string,
-  externalSqlExposed = false,
+  options?: Readonly<{
+    externalSqlExposed?: boolean;
+    forUnversionedWrite?: boolean;
+  }>,
 ): SchemaClearFenceMode {
-  return (
-      externalSqlExposed ||
-        hasNativeTransactionExternalSqlExposed(state) ||
-        settingScopeOfTransaction(target) !== "transaction" ||
-        hasNativeTransactionLowerOrderLock(state, graphId)
-    ) ?
-      "upgrade"
-    : "acquire";
+  if (
+    options?.externalSqlExposed === true ||
+    hasNativeTransactionExternalSqlExposed(state) ||
+    settingScopeOfTransaction(target) !== "transaction"
+  ) {
+    return "upgrade";
+  }
+  if (
+    options?.forUnversionedWrite === true &&
+    hasNativeTransactionUnversionedWriteFence(state, graphId)
+  ) {
+    return "acquire";
+  }
+  return hasNativeTransactionLowerOrderLock(state, graphId) ? "upgrade" : (
+      "acquire"
+    );
 }
 
 /**

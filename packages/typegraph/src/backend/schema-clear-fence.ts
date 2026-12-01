@@ -68,6 +68,7 @@ export type UnversionedWriteFenceParams = Readonly<{
  */
 export type UnversionedWriteFence = (
   params: UnversionedWriteFenceParams,
+  target: object,
 ) => Promise<void>;
 
 const SCHEMA_CLEAR_FENCES = new WeakMap<object, SchemaClearFence>();

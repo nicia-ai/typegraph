@@ -1309,6 +1309,132 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       expect(finalPeople.map((person) => person.name)).toEqual([
         "Row Upgrade Retried Winner",
       ]);
+
+      // Subcase 4: Adopted unversioned write under mechanism: "row" +
+      // conflict: "wait" MUST use nonblocking row-fence acquisition so holding
+      // a node row lock while a concurrent clear holds the schema row fence
+      // and waits to delete that node fails fast with TransactionConflictError
+      // instead of deadlocking (40P01). Covers both store.clear() and
+      // tx.clear() as well as brand-new uncommitted vs pre-existing fence rows.
+      for (const testCase of [
+        { clearMode: "store.clear" as const, preseedFenceRow: false },
+        { clearMode: "tx.clear" as const, preseedFenceRow: true },
+      ]) {
+        const graph4 = graphNamed(
+          `pg_row_adopted_unversioned_write_${testCase.clearMode.replace(".", "_")}`,
+        );
+        const storeA4 = createAdapterStore(graph4, rowBackendA);
+        const storeB4 = createStore(graph4, rowBackendB);
+        if (testCase.preseedFenceRow) {
+          await storeB4.clear();
+        }
+        const seeded = await storeB4.nodes.Person.create({
+          name: "Locked Target",
+        });
+        if (!testCase.preseedFenceRow) {
+          // Remove the schema-commit fence row committed by seeding so the
+          // concurrent clear inserts a brand-new uncommitted fence row and the
+          // adopted upgrade exercises the 1ms lock_timeout savepoint branch.
+          await dbA.execute(drizzleSql`
+            DELETE FROM "typegraph_fences"
+            WHERE key = ${`typegraph:schema-commit:${graph4.id}`}
+          `);
+        }
+
+        const nodeLocked = createGate();
+        const releaseAdoptedWrite = createGate();
+
+        const adoptedOutcome = dbA
+          .transaction(async (nativeTx) => {
+            await nativeTx.execute(drizzleSql`
+              SELECT id
+              FROM "typegraph_nodes"
+              WHERE graph_id = ${graph4.id} AND id = ${seeded.id}
+              FOR UPDATE
+            `);
+            nodeLocked.release();
+            await releaseAdoptedWrite.promise;
+            const adopted = storeA4.withTransaction(nativeTx);
+            await adopted.nodes.Person.create({
+              name: "Adopted Row Write Contender",
+            });
+          })
+          .catch((error: unknown) => error);
+
+        await nodeLocked.promise;
+
+        const clearPromise =
+          testCase.clearMode === "store.clear" ?
+            storeB4.clear()
+          : storeB4.transaction(async (tx) => {
+              await tx.clear();
+              await tx.nodes.Person.create({ name: "Row Clear Winner" });
+            });
+
+        // Give Connection B time to take the schema-commit fence row and block
+        // on DELETE FROM typegraph_nodes behind Connection A's FOR UPDATE lock.
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        releaseAdoptedWrite.release();
+
+        const adoptedError = await adoptedOutcome;
+        expect(hasPostgresDeadlockCode(adoptedError)).toBe(false);
+        expect(adoptedError).toBeInstanceOf(TransactionConflictError);
+
+        await expect(clearPromise).resolves.toBeUndefined();
+        const afterClear = await storeB4.nodes.Person.find();
+        expect(afterClear.map((person) => person.name)).toEqual(
+          testCase.clearMode === "store.clear" ? [] : ["Row Clear Winner"],
+        );
+      }
+
+      // Subcase 5: store.transaction() exposing tx.sql locks a node row FOR
+      // UPDATE before issuing a typed unversioned write under wait-mode row
+      // fence while concurrent clear waits on that node -> fails fast with
+      // TransactionConflictError instead of deadlocking (40P01).
+      const graph5 = graphNamed("pg_row_tx_sql_unversioned_write_no_deadlock");
+      const storeA5 = createAdapterStore(graph5, rowBackendA);
+      const storeB5 = createStore(graph5, rowBackendB);
+      const seeded5 = await storeB5.nodes.Person.create({
+        name: "Locked TxSql Target",
+      });
+
+      const txSqlLocked = createGate();
+      const releaseTxSqlWrite = createGate();
+      let caughtTxSqlRowWrite: unknown;
+
+      const txSqlOutcome = storeA5
+        .transaction(async (tx) => {
+          if (tx.sqlAvailability !== "available") {
+            throw new Error("expected PostgreSQL adapter tx.sql");
+          }
+          await tx.sql.execute(drizzleSql`
+            SELECT id
+            FROM "typegraph_nodes"
+            WHERE graph_id = ${graph5.id} AND id = ${seeded5.id}
+            FOR UPDATE
+          `);
+          txSqlLocked.release();
+          await releaseTxSqlWrite.promise;
+          try {
+            await tx.nodes.Person.create({ name: "TxSql Row Write Contender" });
+          } catch (error) {
+            caughtTxSqlRowWrite = error;
+            throw error;
+          }
+        })
+        .catch((error: unknown) => error);
+
+      await txSqlLocked.promise;
+      const clearPromise5 = storeB5.clear();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      releaseTxSqlWrite.release();
+
+      const txSqlError = await txSqlOutcome;
+      expect(hasPostgresDeadlockCode(txSqlError)).toBe(false);
+      expect(hasPostgresDeadlockCode(caughtTxSqlRowWrite)).toBe(false);
+      expect(caughtTxSqlRowWrite).toBeInstanceOf(TransactionConflictError);
+      await expect(clearPromise5).resolves.toBeUndefined();
+      expect(await storeB5.nodes.Person.count()).toBe(0);
     });
 
     it("uses nonblocking shared unversioned write acquisition after schema-managed writes or raw SQL so mixed-store transactions never deadlock with clear()", async () => {

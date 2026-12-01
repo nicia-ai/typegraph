@@ -96,6 +96,7 @@ import { CONSTRAINT_FENCE_DECIDES_UNDER_LOCK_ONLY } from "../claims/backing";
 import { type ConstraintFenceReason } from "../constraints";
 import {
   markNativeTransactionLowerOrderLock,
+  markNativeTransactionUnversionedWriteFenceHeld,
   resolveTransactionClearFenceMode,
 } from "../native-transaction-state";
 import {
@@ -591,13 +592,17 @@ export async function lockSchemaVersionForStoreWrite(
       backend,
       nativeState,
       ctx.graphId,
+      { forUnversionedWrite: true },
     );
     markNativeTransactionLowerOrderLock(nativeState, ctx.graphId);
 
-    const acquisition = unversionedFence({
-      graphId: ctx.graphId,
-      mode: fenceMode,
-    });
+    const acquisition = unversionedFence(
+      {
+        graphId: ctx.graphId,
+        mode: fenceMode,
+      },
+      backend,
+    );
     leases?.set(leaseKey, acquisition);
     try {
       await acquisition;
@@ -605,6 +610,11 @@ export async function lockSchemaVersionForStoreWrite(
       if (leases?.get(leaseKey) === acquisition) leases.delete(leaseKey);
       throw error;
     }
+    markNativeTransactionUnversionedWriteFenceHeld(
+      backend,
+      nativeState,
+      ctx.graphId,
+    );
     return;
   }
 

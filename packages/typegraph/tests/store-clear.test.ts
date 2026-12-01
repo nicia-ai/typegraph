@@ -1304,7 +1304,8 @@ describe("row-mechanism clear fence profile portability", () => {
         "After Clear",
       ]);
 
-      // Adopted caller-owned transaction (mode: "upgrade") also stays portable.
+      // Adopted caller-owned unversioned write + clear (mode: "upgrade") stay
+      // portable without emitting NOWAIT or lock_timeout.
       capturedSql.length = 0;
       const unversionedStore = createAdapterStore(rowGraph, backend);
       await db.transaction(async (nativeTx) => {
@@ -1322,12 +1323,48 @@ describe("row-mechanism clear fence profile portability", () => {
 
       expect(
         capturedSql.some((statement) =>
+          /INSERT\s+INTO\s+"typegraph_fences"[\s\S]*ON\s+CONFLICT/i.test(
+            statement,
+          ),
+        ),
+      ).toBe(true);
+      expect(
+        capturedSql.some((statement) =>
           UNSUPPORTED_ROW_UPGRADE_PRIMITIVE.test(statement),
         ),
       ).toBe(false);
       const afterAdopted = await unversionedStore.nodes.Person.find();
       expect(afterAdopted.map((person) => person.name)).toEqual([
         "Adopted Post",
+      ]);
+
+      // Standalone adopted unversioned write (no clear) also uses the portable
+      // fence upsert without emitting NOWAIT or lock_timeout.
+      capturedSql.length = 0;
+      await db.transaction(async (nativeTx) => {
+        const adopted = unversionedStore.withTransaction(nativeTx);
+        await adopted.nodes.Person.create({
+          email: "adopted-write-only@example.com",
+          name: "Adopted Write Only",
+        });
+      });
+
+      expect(
+        capturedSql.some((statement) =>
+          /INSERT\s+INTO\s+"typegraph_fences"[\s\S]*ON\s+CONFLICT/i.test(
+            statement,
+          ),
+        ),
+      ).toBe(true);
+      expect(
+        capturedSql.some((statement) =>
+          UNSUPPORTED_ROW_UPGRADE_PRIMITIVE.test(statement),
+        ),
+      ).toBe(false);
+      const afterWriteOnly = await unversionedStore.nodes.Person.find();
+      expect(afterWriteOnly.map((person) => person.name).toSorted()).toEqual([
+        "Adopted Post",
+        "Adopted Write Only",
       ]);
     } finally {
       await client.close();
@@ -1367,13 +1404,18 @@ describe("row-mechanism clear fence profile portability", () => {
         name: "Seed",
       });
 
-      // Fresh tx.clear() (mode: "acquire") succeeds cleanly with portable SQL.
+      // Fresh tx.clear() (mode: "acquire") followed by multiple typed writes in
+      // one TypeGraph-owned transaction succeeds cleanly with portable SQL.
       capturedSql.length = 0;
       await store.transaction(async (tx) => {
         await tx.clear();
         await tx.nodes.Person.create({
           email: "fresh@example.com",
           name: "Fresh Winner",
+        });
+        await tx.nodes.Person.create({
+          email: "fresh-second@example.com",
+          name: "Fresh Second",
         });
       });
       expect(
@@ -1382,7 +1424,8 @@ describe("row-mechanism clear fence profile portability", () => {
         ),
       ).toBe(false);
       const freshPeople = await store.nodes.Person.find();
-      expect(freshPeople.map((person) => person.name)).toEqual([
+      expect(freshPeople.map((person) => person.name).toSorted()).toEqual([
+        "Fresh Second",
         "Fresh Winner",
       ]);
 
@@ -1418,6 +1461,7 @@ describe("row-mechanism clear fence profile portability", () => {
       ).toBe(false);
       const surviving = await store.nodes.Person.find();
       expect(surviving.map((person) => person.name).toSorted()).toEqual([
+        "Fresh Second",
         "Fresh Winner",
         "Keep Me",
       ]);
@@ -1437,6 +1481,73 @@ describe("row-mechanism clear fence profile portability", () => {
       expect(caughtAdopted).toBeInstanceOf(UnsupportedBackendCapabilityError);
       expect(
         (caughtAdopted as UnsupportedBackendCapabilityError).details,
+      ).toMatchObject({
+        code: "ROW_FENCE_UPGRADE_UNSUPPORTED",
+        graphId: rowGraph.id,
+        mechanism: "row",
+        conflict: "wait",
+      });
+      expect(
+        capturedSql.some((statement) =>
+          UNSUPPORTED_ROW_UPGRADE_PRIMITIVE.test(statement),
+        ),
+      ).toBe(false);
+
+      // Adopted unversioned write (mode: "upgrade") refuses upfront with
+      // ROW_FENCE_UPGRADE_UNSUPPORTED without issuing NOWAIT or lock_timeout.
+      capturedSql.length = 0;
+      let caughtAdoptedWrite: unknown;
+      await db.transaction(async (nativeTx) => {
+        const adopted = store.withTransaction(nativeTx);
+        try {
+          await adopted.nodes.Person.create({
+            email: "adopted-refused@example.com",
+            name: "Adopted Refused",
+          });
+        } catch (error) {
+          caughtAdoptedWrite = error;
+        }
+      });
+      expect(caughtAdoptedWrite).toBeInstanceOf(
+        UnsupportedBackendCapabilityError,
+      );
+      expect(
+        (caughtAdoptedWrite as UnsupportedBackendCapabilityError).details,
+      ).toMatchObject({
+        code: "ROW_FENCE_UPGRADE_UNSUPPORTED",
+        graphId: rowGraph.id,
+        mechanism: "row",
+        conflict: "wait",
+      });
+      expect(
+        capturedSql.some((statement) =>
+          UNSUPPORTED_ROW_UPGRADE_PRIMITIVE.test(statement),
+        ),
+      ).toBe(false);
+
+      // Exposing tx.sql before an unversioned write inside store.transaction()
+      // also selects upgrade mode and refuses upfront without NOWAIT/lock_timeout.
+      capturedSql.length = 0;
+      let caughtRawSqlWrite: unknown;
+      await store.transaction(async (tx) => {
+        if (tx.sqlAvailability !== "available") {
+          throw new Error("expected adapter tx.sql");
+        }
+        void tx.sql;
+        try {
+          await tx.nodes.Person.create({
+            email: "raw-sql-refused@example.com",
+            name: "Raw SQL Refused",
+          });
+        } catch (error) {
+          caughtRawSqlWrite = error;
+        }
+      });
+      expect(caughtRawSqlWrite).toBeInstanceOf(
+        UnsupportedBackendCapabilityError,
+      );
+      expect(
+        (caughtRawSqlWrite as UnsupportedBackendCapabilityError).details,
       ).toMatchObject({
         code: "ROW_FENCE_UPGRADE_UNSUPPORTED",
         graphId: rowGraph.id,

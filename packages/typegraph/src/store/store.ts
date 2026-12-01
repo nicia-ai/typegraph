@@ -6616,7 +6616,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         controlTarget,
         operationEntrySession(entry)?.native,
         this.graphId,
-        execution.externalSqlExposed,
+        { externalSqlExposed: execution.externalSqlExposed },
       );
       await schemaClearFence(
         {
