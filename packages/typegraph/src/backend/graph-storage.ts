@@ -33,6 +33,7 @@ import {
   type GraphBackend,
   type GraphCommandIsolation,
   type OptionalTransactionExecution,
+  readOptionsForTransactionOpen,
   runOptionallyInTransaction,
   type TransactionBackend,
   type TransactionOptions,
@@ -441,7 +442,7 @@ export async function listGraphIds(
       );
       return rows.map((row) => row.graph_id);
     },
-    { transaction: { accessMode: "read_only" } },
+    readOptionsForTransactionOpen(backend, { accessMode: "read_only" }),
   );
 }
 
@@ -539,9 +540,9 @@ function storageConsistency(
 }
 
 /**
- * Counts one graph's rows in each of `relations` inside one read-only
- * transaction requested at `repeatable read`, where the backend has
- * transactions. A relation whose table does not exist counts as zero.
+ * Counts one graph's rows in each of `relations`. An inspection that opens a
+ * transaction requests read-only `repeatable read`. An inspection in a caller's
+ * transaction inherits its settings. A missing table counts as zero.
  *
  * The result says whether the counts share one snapshot rather than promising
  * it: the effective isolation level is read on the counting session, folded
@@ -593,7 +594,7 @@ export async function countGraphStorage(
         }),
       };
     },
-    { transaction: STORAGE_COUNT_TRANSACTION },
+    readOptionsForTransactionOpen(backend, STORAGE_COUNT_TRANSACTION),
   );
 }
 

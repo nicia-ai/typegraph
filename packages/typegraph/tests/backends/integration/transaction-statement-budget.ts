@@ -271,13 +271,16 @@ const BUDGETS = {
       lockNodes: 3,
       updateNode: 3,
     },
+    // The three updates read their rows through `lockNodes` with `"update"`
+    // (`FOR NO KEY UPDATE`) where SQLite reads them through `getNode`: the
+    // same twelve reads, three of them locked.
     postgres: {
       deleteNode: 3,
       findEdgesConnectedTo: 3,
-      getNode: 6,
+      getNode: 3,
       insertNode: 3,
       insertNodeWithSchemaFence: 1,
-      lockNodes: 3,
+      lockNodes: 6,
       updateNode: 3,
     },
   },

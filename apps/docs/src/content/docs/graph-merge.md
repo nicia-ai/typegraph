@@ -189,14 +189,15 @@ diagnostics, warnings, and other report material known before apply.
 ### Apply a plan with application writes
 
 Use `applyMergePlanInTransaction(target, tx, artifact)` when the merge, a graph
-receipt or anchor, and application SQL must share one caller-owned commit. Build
+receipt or anchor, and application SQL must share one caller-owned commit. Here `backend` is the
+adapter backend used to create the target Store. Build
 `tx` by passing the native transaction to the **same target Store's**
 `withRecordedTransaction()` callback. Apply the plan before any other write to
 the target graph in that transaction; after it returns, the callback may make
 more graph writes and the caller may run more SQL on the native handle.
 
 ```typescript
-await db.transaction(async (nativeTx) => {
+await backend.transactionWithNative(async (_target, nativeTx) => {
   const { result: report, receipt } = await target.withRecordedTransaction(
     nativeTx,
     async (tx) => {
@@ -218,7 +219,11 @@ await db.transaction(async (nativeTx) => {
 ```
 
 The adopted applier returns `Promise<MergeReport>` and throws a typed
-`MergeError` on refusal or failure. It does not open, commit, or retry a
+`MergeError` on refusal or failure, except when the transaction's state refuses
+the apply: an overlapping call's refusal is thrown as the
+`TransactionCallRefusedError` itself, so `instanceof` and `details.reason`
+work on it, and an apply on a doomed transaction throws the
+`TransactionDoomedError` itself, the signal to roll a transaction you own back. It does not open, commit, or retry a
 transaction. It runs the plan behind a savepoint inside the caller's
 transaction: a refusal or failure, including one raised after some of the
 plan's rows were written, rolls every merge row back before the error reaches
@@ -234,10 +239,15 @@ revision clock, so `receipt.recorded` and `revisionNow()` reflect only the
 transaction's other writes. Let the
 exception reject the outer callback anyway, so the application writes that
 depended on the merge roll back with it. Await the apply before starting
-other calls on the same transaction: the savepoint's rollback undoes every
-statement issued on the transaction since the apply began, including those of
-an overlapping call (see
+other calls on the same transaction: the savepoint's rollback would undo every
+statement issued on the transaction since the apply began, so an apply started
+beside running calls, and a call started on the same transaction context while
+the apply runs (a hook's write through a captured `tx` included), is refused
+with `TransactionCallRefusedError` (see
 [Overlapping calls in one transaction](/schemas-stores#overlapping-calls-in-one-transaction)).
+The apply is admitted before its first asynchronous step, the plan's
+validation included: an apply started while another call's unit is open is
+refused even if that unit closes while the plan would still be validating.
 A target whose transactions expose no statement execution cannot take the savepoint and is refused with
 `MergePlanCapabilityError` (`details.capability: "mergeTransactionSavepoint"`)
 before anything is applied. When the driver reports a retryable transaction failure, retry
@@ -294,7 +304,7 @@ try {
     await planMergeForEvolution(target, evolutionPlan, [futureBranch]),
   );
 
-  await db.transaction(async (nativeTx) => {
+  await backend.transactionWithNative(async (_target, nativeTx) => {
     const { result: report, receipt } = await target.withEvolvedTransaction(
       nativeTx,
       evolutionPlan,
@@ -364,7 +374,7 @@ const { plan: mergePlan } = unwrap(await planCandidateWriteSetForEvolution({
   writeSet,
 }));
 
-await db.transaction(async (nativeTx) =>
+await backend.transactionWithNative(async (_target, nativeTx) =>
   target.withEvolvedTransaction(nativeTx, evolutionPlan, (tx) =>
     applyMergePlanInTransaction(target, tx, mergePlan),
   ),
@@ -2953,6 +2963,12 @@ transaction attempt. A deterministic callback failure is `not-committed` at `cal
 cause, and is not automatically retryable. Lost commit or replay responses report `unknown` at `commit`;
 transient contention, expired-session, and transport failures are retryable.
 A failed attempt never proves that the caller key has no committed outcome from an earlier attempt.
+
+`operateStore` runs only on a Store built by the same copy of TypeGraph. Called from another copy of
+the same release (its ES module and CommonJS builds loaded in one process), it returns
+`DurableOperationUnsupportedError` with `details.state: "store-from-another-copy"` before any
+statement, without invoking the callback: the Store would not run the pre-commit hook that writes the
+evidence, so it would commit the mutation without it.
 
 When this attempt is known not to have committed, retry classification excludes
 PostgreSQL protocol violations (`08P01`), explicit

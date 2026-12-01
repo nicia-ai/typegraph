@@ -15,6 +15,12 @@ import {
 } from "../json-pointer";
 import { sql, type SqlFragment } from "../sql-fragment";
 import { applyAggregateFilter } from "./aggregate-filter";
+import {
+  NEGATIVE_INFINITY_TEXT,
+  parseExactDoubleText,
+  POSITIVE_INFINITY_TEXT,
+  sqliteExactDoubleText,
+} from "./exact-double-text";
 import { fts5Strategy } from "./fulltext-strategy";
 import { likeEscapeClause, sqliteGlobFromLikePattern } from "./like-escape";
 import {
@@ -126,6 +132,35 @@ function mergeJsonObjects(parts: readonly SqlFragment[]): SqlFragment {
 /**
  * SQLite dialect adapter implementation.
  */
+/**
+ * The text `sqliteExactDoubleText` renders a REAL infinity as, and the
+ * literal SQLite reads as that infinity (a decimal past the largest double).
+ */
+const SQLITE_INFINITY_LITERALS: ReadonlyMap<string, string> = new Map([
+  [POSITIVE_INFINITY_TEXT, "9e999"],
+  [NEGATIVE_INFINITY_TEXT, "-9e999"],
+]);
+
+/** Nonzero decimal integer text without a sign or leading zero, up to 19 digits. */
+const SQLITE_INTEGER_TEXT = /^-?[1-9]\d{0,18}$/;
+/** The text SQLite renders an INTEGER as: `0`, or nonzero digits with an optional `-`. */
+const SQLITE_INTEGER_KEY_TEXT = /^(?:0|-?[1-9]\d{0,18})$/;
+const SQLITE_INTEGER_MINIMUM = -(2n ** 63n);
+const SQLITE_INTEGER_MAXIMUM = 2n ** 63n - 1n;
+
+/**
+ * Whether `text` is the text SQLite renders a nonzero INTEGER as and reads
+ * back, written as a literal, as that INTEGER: within a 64-bit integer, its
+ * minimum included (SQLite reads the negated literal
+ * `-9223372036854775808` as that INTEGER). A zero renders as the exact
+ * double text `0`, which compares equal to it.
+ */
+function isSqliteIntegerLiteral(text: string): boolean {
+  if (!SQLITE_INTEGER_TEXT.test(text)) return false;
+  const value = BigInt(text);
+  return value >= SQLITE_INTEGER_MINIMUM && value <= SQLITE_INTEGER_MAXIMUM;
+}
+
 export const sqliteDialect: BuiltinDialectAdapter = {
   dateValue(value) {
     return value;
@@ -171,11 +206,57 @@ export const sqliteDialect: BuiltinDialectAdapter = {
     supportsFulltext: true,
     subgraphMembershipStrategy: "inline-cte",
     textIndexOrderIsBinary: true,
+    textAdmitsNul: true,
+    jsonIntegersReadAsInt64: true,
     transactionReadsShareOneSnapshot: true,
   },
 
   binaryText(expression) {
     return expression;
+  },
+
+  relevanceCursorKey: {
+    value: (expression) => expression,
+    // The key's exact binary text (`sqliteExactDoubleText`), which reads
+    // back as the very double the statement computed: no decimal rendering
+    // SQLite offers is guaranteed to. An infinity (an L2 distance or a fused
+    // score past the largest double) renders as `Inf` / `-Inf`. No driver
+    // binds an infinite parameter, so that text stays the bound value and
+    // `compare` writes it as a literal SQLite reads as the infinity. An
+    // INTEGER key (a custom full-text strategy's rank) renders as its own
+    // text, which SQLite writes exactly, and is compared as that INTEGER:
+    // as a double, 2^53 and 2^53 + 1 would be one key.
+    select: (expression) =>
+      sql`CASE WHEN typeof(${expression}) = 'integer' THEN CAST(${expression} AS TEXT) ELSE ${sqliteExactDoubleText(expression)} END`,
+    bind: (text) => {
+      if (SQLITE_INFINITY_LITERALS.has(text)) return text;
+      if (isSqliteIntegerLiteral(text)) return text;
+      return parseExactDoubleText(text);
+    },
+    compare: (expression, _source, operator, bound) => {
+      const literal =
+        typeof bound === "string" ?
+          isSqliteIntegerLiteral(bound) ? bound
+          : SQLITE_INFINITY_LITERALS.get(bound)
+        : undefined;
+      const operand = literal === undefined ? sql`${bound}` : sql.raw(literal);
+      return sql`${expression} ${sql.raw(operator)} ${operand}`;
+    },
+  },
+
+  batchExactDouble: (expression) =>
+    sql`CASE WHEN typeof(${expression}) = 'real' THEN ${sqliteExactDoubleText(expression)} END`,
+
+  numberCursorKey: {
+    exactText: (expression) =>
+      sql`CASE WHEN typeof(${expression}) = 'integer' THEN CAST(${expression} AS TEXT) END`,
+    // A driver binds a number as its double, which SQLite compares with an
+    // INTEGER exactly.
+    // `exactText` is INTEGER text, zero included.
+    carries: (value, exactText) =>
+      Number.isInteger(value) &&
+      SQLITE_INTEGER_KEY_TEXT.test(exactText) &&
+      BigInt(value) === BigInt(exactText),
   },
 
   keyText(expression) {

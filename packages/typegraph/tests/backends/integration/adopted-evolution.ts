@@ -21,6 +21,7 @@ import {
   type MigrationErrorDetails,
   SchemaContentConflictError,
   TransactionClosedError,
+  TransactionDoomedError,
   UnsupportedBackendCapabilityError,
 } from "../../../src/errors-entry";
 import {
@@ -337,6 +338,112 @@ export function registerAdoptedEvolutionIntegrationTests(
   context: IntegrationTestContext,
 ): void {
   describe("Adopted schema evolution", () => {
+    it.each([
+      "recorded write",
+      "recorded no-op",
+      "evolved schema only",
+    ] as const)(
+      "#930 rejects a caught %s callback failure and rolls back the outer Store transaction",
+      async (variant) => {
+        const backend = context.getBackend();
+        const [store] = await createAdapterStoreWithSchema(graph, backend);
+        const [history] = await createAdapterStoreWithSchema(graph, backend, {
+          history: true,
+        });
+        const baseline = await backend.getActiveSchema(graph.id);
+        const recordedBefore = await history.recordedNow();
+        const plan = await store.planEvolution(extension);
+        if (
+          variant === "evolved schema only" &&
+          backend.adoptSchemaWriteTransaction === undefined
+        ) {
+          await backend.transactionWithNative(async (_target, native) => {
+            await assertUnsupportedAdoption(() =>
+              store.withEvolvedTransaction(native, plan, () =>
+                Promise.reject(new Error("callback must not be invoked")),
+              ),
+            );
+            await store.withTransaction(native).nodes.AdoptedPerson.count();
+          });
+          return;
+        }
+        const failure = new Error("application callback rejected");
+        let adoptionFailure: unknown;
+        let followUp: unknown;
+        const outcome = await store
+          .transaction(async (outer) => {
+            if (outer.sqlAvailability !== "available") {
+              throw new Error("Expected an exposed native transaction.");
+            }
+            const native = outer.sql;
+            const adoption =
+              variant === "evolved schema only" ?
+                store.withEvolvedTransaction(native, plan, () =>
+                  Promise.reject(failure),
+                )
+              : history.withRecordedTransaction(native, async (tx) => {
+                  if (variant === "recorded write") {
+                    await tx.nodes.AdoptedPerson.create({ name: "unrecorded" });
+                  }
+                  throw failure;
+                });
+            adoptionFailure = await adoption.catch((error: unknown) => error);
+            // Catch further refusals too so the outer commit gate must reject.
+            followUp = await outer.nodes.AdoptedPerson.count().catch(
+              (error: unknown) => error,
+            );
+            return "caught";
+          })
+          .catch((error: unknown) => error);
+        expect(adoptionFailure).toBe(failure);
+        expect(followUp).toBeInstanceOf(TransactionDoomedError);
+        expect(followUp).toMatchObject({ cause: failure });
+        expect(outcome).toBeInstanceOf(TransactionDoomedError);
+        expect(outcome).toMatchObject({ cause: failure });
+        expect(await backend.getActiveSchema(graph.id)).toEqual(baseline);
+        expect(await store.nodes.AdoptedPerson.count()).toBe(0);
+        expect(await history.recordedNow()).toEqual(recordedBefore);
+      },
+    );
+
+    it("#930 keeps a pre-callback refusal and a handled callback error recoverable", async () => {
+      const backend = context.getBackend();
+      const [store] = await createAdapterStoreWithSchema(graph, backend);
+      const [history] = await createAdapterStoreWithSchema(graph, backend, {
+        history: true,
+      });
+      const plan = await store.planEvolution(extension);
+
+      await store.transaction(async (outer) => {
+        if (outer.sqlAvailability !== "available") {
+          throw new Error("Expected an exposed native transaction.");
+        }
+        const native = outer.sql;
+        let invoked = false;
+        await expect(
+          store.withEvolvedTransaction(
+            native,
+            plan,
+            () => {
+              invoked = true;
+              return Promise.resolve();
+            },
+            { waitBudgetMs: 0 },
+          ),
+        ).rejects.toMatchObject({
+          details: { code: "INVALID_SCHEMA_FENCE_BUDGET" },
+        });
+        expect(invoked).toBe(false);
+        await history.withRecordedTransaction(native, async (tx) => {
+          const failure = new Error("handled inside the callback");
+          await expect(Promise.reject(failure)).rejects.toBe(failure);
+          await tx.nodes.AdoptedPerson.create({ name: "recorded" });
+        });
+      });
+      expect(await store.nodes.AdoptedPerson.count()).toBe(1);
+      expect(await history.recordedNow()).toBeDefined();
+    });
+
     it("applies a cached Store's plan through a compatible rebound Store", async () => {
       const backend = context.getBackend();
       const [cachedStore] = await createAdapterStoreWithSchema(graph, backend);
@@ -388,7 +495,11 @@ export function registerAdoptedEvolutionIntegrationTests(
 
       await expect(
         adopt(endedTransaction, graph.id, { waitBudgetMs: 1000 }),
-      ).rejects.toBeInstanceOf(ConfigurationError);
+      ).rejects.toBeInstanceOf(
+        backend.dialect === "postgres" ?
+          TransactionClosedError
+        : ConfigurationError,
+      );
 
       const person = await store.nodes.AdoptedPerson.create({
         name: "after the refused adoption",

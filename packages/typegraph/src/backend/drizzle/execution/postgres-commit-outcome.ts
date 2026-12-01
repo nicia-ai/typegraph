@@ -11,7 +11,8 @@
  * while the server is still running the statement, which can then fail there
  * with nobody listening. The server answers the closing `COMMIT` of an
  * aborted transaction with the command tag `ROLLBACK` instead of `COMMIT`,
- * which node-postgres, neon-serverless and PGlite resolve as a success.
+ * which node-postgres, neon-serverless and PGlite 0.5 resolve as a success.
+ * PGlite 0.6 rejects its transaction after reading that same tag.
  * TypeGraph reads the tag of the `COMMIT` that ends the transaction it
  * opened, and adds no statement to do so:
  *
@@ -643,6 +644,20 @@ function rolledBack(
 }
 
 /**
+ * PostgreSQL can answer COMMIT with a ROLLBACK tag. A driver may resolve or
+ * reject its transaction promise after receiving that same command reply.
+ */
+function rollbackFromCommitReply(
+  evidence: AttemptEvidence,
+): TransactionRolledBackError | undefined {
+  const reply = evidence.commitReply.reply;
+  if (reply?.statement !== COMMIT_STATEMENT || reply.tag !== ROLLED_BACK_TAG) {
+    return undefined;
+  }
+  return rolledBack(evidence, "commit-reply");
+}
+
+/**
  * The outcome of an attempt that failed after a raw-SQL port was handed out:
  * unknown, and never retried. `cause` is the failure.
  */
@@ -691,6 +706,7 @@ function sendPlant(
   }
   if (!hasFunctionProperty(rawClient, "query")) return undefined;
   let handedAt = 0;
+  // eslint-disable-next-line no-restricted-properties -- Waits on statements the gate already tracks; it starts none.
   const planted = Promise.allSettled(gate.inFlight).then(() => {
     observer.sent();
     handedAt = recordHandOff(gate.ledger, statement);
@@ -859,6 +875,7 @@ async function createTransactionEvidence(
     async settle(): Promise<void> {
       const gate = observed?.gate;
       if (gate !== undefined) {
+        // eslint-disable-next-line no-restricted-properties -- Waits on statements the gate already tracks; it starts none.
         await Promise.allSettled([gate.blocker, ...gate.inFlight]);
       }
       await session
@@ -915,6 +932,8 @@ function attemptFailure(
   ) {
     return error;
   }
+  const rollback = rollbackFromCommitReply(evidence);
+  if (rollback !== undefined) return rollback;
   const substitutedByDriver =
     evidence.handedToDriver &&
     typeof error === "object" &&
@@ -944,12 +963,10 @@ function assertCommitReplied(
 ): void {
   if (source !== "client-result" && source !== "pglite-protocol") return;
   const reply = evidence.commitReply.reply;
-  if (reply?.statement === COMMIT_STATEMENT) {
-    if (reply.tag === COMMITTED_TAG) return;
-    if (reply.tag === ROLLED_BACK_TAG) {
-      throw rolledBack(evidence, "commit-reply");
-    }
-  }
+  if (reply?.statement === COMMIT_STATEMENT && reply.tag === COMMITTED_TAG)
+    return;
+  const rollback = rollbackFromCommitReply(evidence);
+  if (rollback !== undefined) throw rollback;
   throw new TransactionOutcomeUnknownError(
     { reason: "commit-reply-unread" },
     { cause: evidence.firstEngineError },

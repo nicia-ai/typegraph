@@ -1,48 +1,47 @@
 /**
- * A set update refused by schema validation inside `store.transaction()`
- * leaves nothing behind.
+ * A set update refused inside `store.transaction()` leaves nothing behind.
  *
- * `updateWhere` and `compareAndSet` run their UPDATE first and validate the
- * after-images it returns. When a returned row violates the schema the call
- * throws `ValidationError`. A caller that catches that refusal and lets its
- * transaction commit must find the database — rows, recorded history, the
- * receipt, hooks and every sidecar — exactly as it was before the call.
- *
- * Every case here is a known defect (#948): the UPDATE is not undone when
- * validation refuses, so the caught refusal commits the schema-invalid row
- * while the sidecars the call never rebuilt keep describing the old one. Each
- * case runs its setup and the refused call as ordinary assertions and checks
- * the whole end state in one observation with `expectObservation`
- * (`tests/helpers/known-defect.ts`): the correct value, and the exact value
- * #948 produces on every lane today. The repair flips each case to a failure
- * naming the fix; any other change to the end state fails it as a changed
- * defect, so a broken setup or an unrelated error can no longer pass it.
+ * `updateWhere` and `compareAndSet` run their UPDATE inside one rollback
+ * unit and then validate the rows it returned. A refusal — the schema, the
+ * normalization check, the uniqueness verdict across the resolved set — rolls
+ * the unit back before the error reaches the caller. A caller that catches it
+ * and lets its transaction commit must find the database — rows, recorded
+ * history, the receipt, hooks and every sidecar — exactly as it was before the
+ * call (#948). Each case checks the whole end state in one assertion.
  */
-import { describe, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
+  ConfigurationError,
+  createAdapterStoreWithSchema,
+  createStoreWithSchema,
   defineGraph,
   defineNode,
   embedding,
   searchable,
+  UniquenessError,
   ValidationError,
 } from "../../../src";
+import {
+  deriveBackend,
+  projectBackendWithout,
+  projectGraphBackend,
+} from "../../../src/backend/derive-backend";
+import { rowPropsToObject } from "../../../src/backend/types";
 import { computeUniqueKey } from "../../../src/constraints";
+import { TransactionDoomedError } from "../../../src/errors";
 import { buildKindRegistry } from "../../../src/registry";
 import { uniquenessClaimAxis } from "../../../src/store/claims/axis";
 import { requireDefined } from "../../../src/utils/presence";
-import {
-  type DefectScope,
-  expectObservation,
-} from "../../helpers/known-defect";
+import { createGate } from "../../concurrency-utils";
 import { type IntegrationTestContext } from "./test-context";
-
-/** #948 reproduces on every lane: a scope naming no facet covers them all. */
-const ON_EVERY_LANE: DefectScope = {};
-
-/** The issue tracking the defect every case in this file pins. */
-const KNOWN_DEFECT = "known defect #948";
+import {
+  callerTransactionBackendOn,
+  gatedBackend,
+  refusalOf,
+  SAVEPOINT_OPEN_REFUSAL,
+} from "./transaction-session-hazards";
 
 const SET_UPDATE_VERBS = ["updateWhere", "compareAndSet"] as const;
 
@@ -120,6 +119,19 @@ const vectorRefusalGraph = defineGraph({
   edges: {},
 });
 
+const TieredAccount = defineNode("TieredAccount", {
+  schema: z.object({
+    name: z.string(),
+    tier: z.string().default("basic"),
+  }),
+});
+
+const normalizationGraph = defineGraph({
+  id: "set_update_refusal_normalization",
+  nodes: { TieredAccount: { type: TieredAccount } },
+  edges: {},
+});
+
 /** What a call threw, or `"resolved"` when it did not throw. */
 async function settle(call: Promise<unknown>): Promise<unknown> {
   return call.then(
@@ -134,27 +146,136 @@ function refusalClass(thrown: unknown): string {
 }
 
 /**
- * Asserts a case's end state: today's value under #948 on every lane, and a
- * failure naming the fix once the refusal leaves nothing behind.
+ * Asserts a case's whole end state in one observation: the state with the
+ * refused call undone.
  */
 function expectRefusal<TValue>(
-  store: Readonly<{ backend: Readonly<{ dialect: string }> }>,
   observed: TValue,
   correct: NoInfer<TValue>,
-  today: NoInfer<TValue>,
 ): void {
-  expectObservation({
-    lane: { dialect: store.backend.dialect },
-    observed,
-    correct,
-    defects: [{ label: "#948", on: ON_EVERY_LANE, today }],
-  });
+  expect(observed).toEqual(correct);
 }
 
 export function registerSetUpdateRefusalIntegrationTests(
   context: IntegrationTestContext,
 ): void {
-  describe(`a set update refused by validation leaves nothing behind (${KNOWN_DEFECT})`, () => {
+  describe.runIf(context.serverLaneConcurrency)(
+    "set update sibling over a caller-owned PostgreSQL handle",
+    () => {
+      it.for(SET_UPDATE_VERBS)(
+        "%s refuses a second binding while the UPDATE is parked and preserves earlier and later siblings",
+        async (verb) => {
+          const root = context.getBackend();
+          const siblingPort = gatedBackend(root, { adoptions: true });
+          const [store] = await createAdapterStoreWithSchema(
+            refusalGraph,
+            siblingPort.backend as typeof root,
+          );
+          const account = await store.nodes.RefusalAccount.create({
+            name: "Target",
+            plan: "free",
+          });
+
+          const observed = await root.transactionWithNative(
+            async (_target, native) => {
+              const sibling = store.withTransaction(native);
+              const before = await sibling.nodes.RefusalAccount.create({
+                name: "Before",
+                plan: "free",
+              });
+              const reached = createGate();
+              const release = createGate();
+              const port = gatedBackend(
+                callerTransactionBackendOn(context.driver, native),
+                {
+                  after: {
+                    [verb === "updateWhere" ? "updateNodeSet" : (
+                      "compareAndSetNode"
+                    )]: async () => {
+                      reached.open();
+                      await release.opened;
+                    },
+                  },
+                },
+              );
+              const [writer] = await createStoreWithSchema(
+                refusalGraph,
+                projectGraphBackend(port.backend),
+              );
+              const pending = settle(
+                verb === "updateWhere" ?
+                  writer.nodes.RefusalAccount.updateWhere({
+                    patch: { plan: "enterprise" },
+                    where: (candidate) => candidate.id.eq(account.id),
+                  })
+                : writer.nodes.RefusalAccount.compareAndSet(account.id, {
+                    expected: { plan: "free" },
+                    patch: { plan: "enterprise" },
+                  }),
+              );
+              const parked = await Promise.race([
+                reached.opened.then(() => true),
+                pending.then(() => false),
+              ]);
+              if (!parked)
+                throw new Error(
+                  "Set update did not reach its post-statement barrier",
+                  { cause: await pending },
+                );
+              const mark = siblingPort.trace.length;
+              try {
+                const refusal = await refusalOf(
+                  sibling.nodes.RefusalAccount.create({
+                    name: "Overlapping",
+                    plan: "free",
+                  }),
+                );
+                const siblingStatements = siblingPort.trace.length - mark;
+                release.open();
+                const failure = await pending;
+                const after = await sibling.nodes.RefusalAccount.create({
+                  name: "After",
+                  plan: "free",
+                });
+                return {
+                  refusal,
+                  siblingStatements,
+                  failure: refusalClass(failure),
+                  retained: [before.id, after.id],
+                };
+              } finally {
+                release.open();
+                await pending;
+              }
+            },
+          );
+          expect(observed).toMatchObject({
+            refusal: SAVEPOINT_OPEN_REFUSAL,
+            siblingStatements: 0,
+            failure: "ValidationError",
+          });
+          const rows = await store.nodes.RefusalAccount.find();
+          expect(rows.map((row) => row.name).toSorted()).toEqual([
+            "After",
+            "Before",
+            "Target",
+          ]);
+          expect(
+            rows.filter((row) => observed.retained.includes(row.id)),
+          ).toHaveLength(2);
+          const retained = requireDefined(
+            rows.find((row) => row.id === account.id),
+          );
+          expect([retained.plan, retained.meta.version]).toEqual([
+            "free",
+            account.meta.version,
+          ]);
+        },
+      );
+    },
+  );
+
+  describe("a set update refused by validation leaves nothing behind", () => {
     describe.for(SET_UPDATE_VERBS)("%s", (verb) => {
       it("does not commit the refused row, and reports the refusal through onError only", async () => {
         const events: string[] = [];
@@ -198,7 +319,6 @@ export function registerSetUpdateRefusalIntegrationTests(
           await store.nodes.RefusalAccount.getById(account.id),
         );
         expectRefusal(
-          store,
           {
             thrown: refusalClass(thrown),
             plan: stored.plan,
@@ -211,13 +331,308 @@ export function registerSetUpdateRefusalIntegrationTests(
             version: account.meta.version,
             events: [`start:${verb}`, "error"],
           },
-          {
-            thrown: "ValidationError",
-            plan: "enterprise",
-            version: account.meta.version + 1,
-            events: [`start:${verb}`, "error"],
+        );
+      });
+
+      it("rolls a caught child back after its sidecar write, keeping the other writes and the receipt", async () => {
+        const root = context.getBackend();
+        const failure = new Error(
+          "rejected after rebuilding the fulltext sidecar",
+        );
+        let fail = false;
+        const port = gatedBackend(root, {
+          after: {
+            upsertFulltextBatch: () => {
+              if (fail) throw failure;
+            },
+          },
+        });
+        const [store] = await createStoreWithSchema(
+          searchRefusalGraph,
+          port.backend,
+        );
+        const account = await store.nodes.SearchAccount.create({
+          plan: "free",
+          bio: "aardvark",
+        });
+
+        const { receipt, result } = await store.transactionWithReceipt(
+          async (tx) => {
+            await tx.nodes.SearchAccount.create({
+              plan: "free",
+              bio: "wombat",
+            });
+            const child = await tx.measure(async (scope) => {
+              fail = true;
+              try {
+                return await settle(
+                  verb === "updateWhere" ?
+                    scope.nodes.SearchAccount.updateWhere({
+                      patch: { bio: "pangolin" },
+                      where: (candidate) => candidate.id.eq(account.id),
+                    })
+                  : scope.nodes.SearchAccount.compareAndSet(account.id, {
+                      expected: { plan: "free" },
+                      patch: { bio: "pangolin" },
+                    }),
+                );
+              } finally {
+                fail = false;
+              }
+            });
+            await tx.nodes.SearchAccount.create({
+              plan: "free",
+              bio: "marmot",
+            });
+            return child;
           },
         );
+        expect(result.result).toBe(failure);
+        expect(result.receipt.writes.total).toBe(0);
+        expect(receipt.writes.total).toBe(2);
+        const rows = await store.nodes.SearchAccount.find();
+        expect(rows.map((node) => node.bio).toSorted()).toEqual([
+          "aardvark",
+          "marmot",
+          "wombat",
+        ]);
+        expect(
+          await store.search.fulltext("SearchAccount", {
+            query: "pangolin",
+            limit: 10,
+          }),
+        ).toHaveLength(0);
+        expect(
+          await store.search.fulltext("SearchAccount", {
+            query: "aardvark",
+            limit: 10,
+          }),
+        ).toHaveLength(1);
+      });
+
+      it("rolls back the row when an adopted call's final revision advance fails", async () => {
+        const root = context.getBackend();
+        const failure = new Error("revision advance refused");
+        let fail = false;
+        const adapter = deriveBackend(root, {
+          adoptTransaction: (native: unknown) => {
+            const target = root.adoptTransaction(native);
+            const executeStatement = requireDefined(target.executeStatement);
+            return deriveBackend(target, {
+              executeStatement: (statement) =>
+                (
+                  fail &&
+                  JSON.stringify(statement).includes(
+                    "revision = excluded.revision",
+                  )
+                ) ?
+                  Promise.reject(failure)
+                : executeStatement(statement),
+            });
+          },
+        });
+        const [store] = await createAdapterStoreWithSchema(
+          refusalGraph,
+          adapter,
+          { revisionTracking: true },
+        );
+        const account = await store.nodes.RefusalAccount.create({
+          name: "Before",
+          plan: "free",
+        });
+
+        const observation = await root.transactionWithNative(
+          async (_target, native) => {
+            const tx = store.withTransaction(native);
+            fail = true;
+            const error = await settle(
+              verb === "updateWhere" ?
+                tx.nodes.RefusalAccount.updateWhere({
+                  patch: { name: "Failed" },
+                  where: (candidate) => candidate.id.eq(account.id),
+                })
+              : tx.nodes.RefusalAccount.compareAndSet(account.id, {
+                  expected: { name: "Before" },
+                  patch: { name: "Failed" },
+                }),
+            );
+            fail = false;
+            const row = await tx.nodes.RefusalAccount.getById(account.id);
+            const healthy = await tx.nodes.RefusalAccount.create({
+              name: "Later",
+              plan: "free",
+            });
+            return { error, row, healthy };
+          },
+        );
+        expect(observation.error).toBe(failure);
+        expect([observation.row?.name, observation.row?.meta.version]).toEqual([
+          "Before",
+          account.meta.version,
+        ]);
+        expect(
+          await store.nodes.RefusalAccount.getById(observation.healthy.id),
+        ).toBeDefined();
+      });
+
+      it("runs at the executing port's bind limit and refuses one parameter over", async () => {
+        const root = context.getBackend();
+        const ordinary = await context.createStore(refusalGraph);
+        const account = await ordinary.nodes.RefusalAccount.create({
+          name: "Before",
+          plan: "free",
+        });
+        // Five bindings in the selected query, one patch binding, graph,
+        // kind and timestamp. CAS also binds the non-null expectation.
+        const required = verb === "updateWhere" ? 9 : 10;
+        let budget = required;
+        const port = deriveBackend(root, {
+          transaction: (run, options) =>
+            root.transaction(
+              (target) =>
+                run(
+                  deriveBackend(target, {
+                    capabilities: {
+                      ...target.capabilities,
+                      maxBindParameters: budget,
+                    },
+                  }),
+                ),
+              options,
+            ),
+        });
+        const [store] = await createStoreWithSchema(refusalGraph, port);
+        const update = (expected: string, next: string) =>
+          verb === "updateWhere" ?
+            store.nodes.RefusalAccount.updateWhere({
+              patch: { name: next },
+              where: (candidate) => candidate.id.eq(account.id),
+            })
+          : store.nodes.RefusalAccount.compareAndSet(account.id, {
+              expected: { name: expected },
+              patch: { name: next },
+            });
+
+        await expect(update("Before", "At limit")).resolves.toEqual(
+          verb === "updateWhere" ? { affectedCount: 1 } : true,
+        );
+        budget -= 1;
+        const refusal = await settle(update("At limit", "Over limit"));
+        expect(refusal).toBeInstanceOf(ConfigurationError);
+        expect((refusal as ConfigurationError).details["code"]).toBe(
+          "SET_UPDATE_BIND_BUDGET_EXCEEDED",
+        );
+        const stored = await ordinary.nodes.RefusalAccount.getById(account.id);
+        expect(stored?.name).toBe("At limit");
+      });
+
+      it("refuses a missing claim writer before issuing statements on the executing transaction", async () => {
+        const root = context.getBackend();
+        const ordinary = await context.createStore(refusalGraph);
+        const account = await ordinary.nodes.RefusalAccount.create({
+          name: "Original",
+          plan: "free",
+        });
+        const narrowed = deriveBackend(root, {
+          transaction: (run, options) =>
+            root.transaction(
+              (target) =>
+                run(projectBackendWithout(target, ["insertUniqueBatch"])),
+              options,
+            ),
+        });
+        const port = gatedBackend(narrowed, {});
+        const [store] = await createStoreWithSchema(refusalGraph, port.backend);
+        const refusal = await store.transaction(async (tx) => {
+          const mark = port.trace.length;
+          const failure = await settle(
+            verb === "updateWhere" ?
+              tx.nodes.RefusalAccount.updateWhere({
+                patch: { name: "Changed" },
+                where: (candidate) => candidate.id.eq(account.id),
+              })
+            : tx.nodes.RefusalAccount.compareAndSet(account.id, {
+                expected: { name: "Original" },
+                patch: { name: "Changed" },
+              }),
+          );
+          expect(port.trace.slice(mark)).toEqual([]);
+          return failure;
+        });
+        expect(refusal).toMatchObject({
+          name: "ConfigurationError",
+          details: { code: "SET_UPDATE_UNIQUENESS_UNSUPPORTED" },
+        });
+        const stored = await ordinary.nodes.RefusalAccount.getById(account.id);
+        expect(stored?.name).toBe("Original");
+      });
+
+      it("dooms the transaction if the set update's savepoint cannot be restored", async () => {
+        const root = context.getBackend();
+        let breakRecovery = false;
+        const port = deriveBackend(root, {
+          transaction: (run, options) =>
+            root.transaction((target) => {
+              const executeStatement = requireDefined(target.executeStatement);
+              return run(
+                deriveBackend(target, {
+                  executeStatement: (statement) => {
+                    if (
+                      breakRecovery &&
+                      JSON.stringify(statement).includes(
+                        "ROLLBACK TO SAVEPOINT typegraph_set_update",
+                      )
+                    ) {
+                      throw new Error("recovery refused");
+                    }
+                    return executeStatement(statement);
+                  },
+                }),
+              );
+            }, options),
+        });
+        const [store] = await createStoreWithSchema(refusalGraph, port);
+        const account = await store.nodes.RefusalAccount.create({
+          name: "Before",
+          plan: "free",
+        });
+        let updateFailure: unknown;
+        let laterFailure: unknown;
+        const transaction = await settle(
+          store.transaction(async (tx) => {
+            await tx.nodes.RefusalAccount.create({
+              name: "Sibling",
+              plan: "free",
+            });
+            breakRecovery = true;
+            updateFailure = await settle(
+              verb === "updateWhere" ?
+                tx.nodes.RefusalAccount.updateWhere({
+                  patch: { plan: "enterprise" },
+                  where: (candidate) => candidate.id.eq(account.id),
+                })
+              : tx.nodes.RefusalAccount.compareAndSet(account.id, {
+                  expected: { plan: "free" },
+                  patch: { plan: "enterprise" },
+                }),
+            );
+            breakRecovery = false;
+            laterFailure = await settle(tx.nodes.RefusalAccount.count());
+          }),
+        );
+        expect(updateFailure).toMatchObject({
+          name: "SavepointRecoveryFailure",
+        });
+        expect(laterFailure).toBeInstanceOf(TransactionDoomedError);
+        expect(transaction).toBeInstanceOf(TransactionDoomedError);
+        expect(laterFailure).toMatchObject({ cause: updateFailure });
+        const [stored] = await store.nodes.RefusalAccount.find();
+        expect(stored).toMatchObject({
+          name: "Before",
+          plan: "free",
+          meta: { version: account.meta.version },
+        });
+        expect(await store.nodes.RefusalAccount.count()).toBe(1);
       });
 
       it("leaves the recorded history of a history store unchanged", async () => {
@@ -256,7 +671,6 @@ export function registerSetUpdateRefusalIntegrationTests(
             .nodes.RefusalAccount.getById(account.id),
         );
         expectRefusal(
-          store,
           {
             thrown: refusalClass(thrown),
             recordedAdvanced: afterCommit !== beforeRefusal,
@@ -270,13 +684,6 @@ export function registerSetUpdateRefusalIntegrationTests(
             livePlan: "free",
             recordedPlan: "free",
             recordedVersion: account.meta.version,
-          },
-          {
-            thrown: "ValidationError",
-            recordedAdvanced: true,
-            livePlan: "enterprise",
-            recordedPlan: "enterprise",
-            recordedVersion: account.meta.version + 1,
           },
         );
       });
@@ -310,7 +717,6 @@ export function registerSetUpdateRefusalIntegrationTests(
           await store.nodes.RefusalAccount.getById(account.id),
         );
         expectRefusal(
-          store,
           {
             thrown: refusalClass(outcome.result),
             receiptNodes: outcome.receipt.writes.nodes,
@@ -322,12 +728,6 @@ export function registerSetUpdateRefusalIntegrationTests(
             receiptNodes: {},
             receiptTotal: 0,
             plan: "free",
-          },
-          {
-            thrown: "ValidationError",
-            receiptNodes: {},
-            receiptTotal: 0,
-            plan: "enterprise",
           },
         );
       });
@@ -393,7 +793,6 @@ export function registerSetUpdateRefusalIntegrationTests(
           where: (candidate) => candidate.name.eq("After"),
         });
         expectRefusal(
-          store,
           {
             thrown: refusalClass(thrown),
             name: stored.name,
@@ -409,14 +808,6 @@ export function registerSetUpdateRefusalIntegrationTests(
             oldKeyOwner: account.id,
             newKeyOwner: undefined,
             rowsCarryingNewName: 1,
-          },
-          {
-            thrown: "ValidationError",
-            name: "After",
-            plan: "enterprise",
-            oldKeyOwner: account.id,
-            newKeyOwner: undefined,
-            rowsCarryingNewName: 2,
           },
         );
       });
@@ -462,7 +853,6 @@ export function registerSetUpdateRefusalIntegrationTests(
           await store.nodes.SearchAccount.getById(account.id),
         );
         expectRefusal(
-          store,
           {
             thrown: refusalClass(thrown),
             bio: stored.bio,
@@ -475,13 +865,6 @@ export function registerSetUpdateRefusalIntegrationTests(
             bio: "giraffe",
             plan: "free",
             oldTermHits: [`${account.id}:giraffe`],
-            newTermHits: [],
-          },
-          {
-            thrown: "ValidationError",
-            bio: "zebra",
-            plan: "enterprise",
-            oldTermHits: [`${account.id}:zebra`],
             newTermHits: [],
           },
         );
@@ -527,7 +910,6 @@ export function registerSetUpdateRefusalIntegrationTests(
           await store.nodes.VectorAccount.getById(account.id),
         );
         expectRefusal(
-          store,
           {
             thrown: refusalClass(thrown),
             vector: [...stored.vector],
@@ -539,13 +921,6 @@ export function registerSetUpdateRefusalIntegrationTests(
             thrown: "ValidationError",
             vector: [1, 0, 0, 0],
             plan: "free",
-            nearestId: account.id,
-            nearestScore: 1,
-          },
-          {
-            thrown: "ValidationError",
-            vector: [0, 1, 0, 0],
-            plan: "enterprise",
             nearestId: account.id,
             nearestScore: 1,
           },
@@ -590,21 +965,136 @@ export function registerSetUpdateRefusalIntegrationTests(
         ).plan;
       }
       expectRefusal(
-        store,
         { thrown: refusalClass(thrown), plans },
         {
           thrown: "ValidationError",
           plans: { ownedA: "free", unowned: "free", ownedB: "free" },
         },
-        {
-          thrown: "ValidationError",
-          plans: {
-            ownedA: "enterprise",
-            unowned: "enterprise",
-            ownedB: "enterprise",
-          },
-        },
       );
+    });
+    describe.for(SET_UPDATE_VERBS)("%s", (verb) => {
+      it("refuses a rename onto another row's unique key and leaves both rows and their claims as they were", async () => {
+        const store = await context.createStore(refusalGraph);
+        const renamed = await store.nodes.RefusalAccount.create({
+          name: "Alpha",
+          plan: "free",
+        });
+        const holder = await store.nodes.RefusalAccount.create({
+          name: "Beta",
+          plan: "free",
+        });
+
+        const outcome = await store.transactionWithReceipt(async (tx) =>
+          settle(
+            verb === "updateWhere" ?
+              tx.nodes.RefusalAccount.updateWhere({
+                patch: { name: "Beta" },
+                where: (candidate) => candidate.id.eq(renamed.id),
+              })
+            : tx.nodes.RefusalAccount.compareAndSet(renamed.id, {
+                expected: { name: "Alpha" },
+                patch: { name: "Beta" },
+              }),
+          ),
+        );
+
+        const axis = uniquenessClaimAxis(
+          "RefusalAccount",
+          REFUSAL_NAME_UNIQUE.scope,
+          refusalRegistry,
+        );
+        async function claimOwner(name: string): Promise<string | undefined> {
+          const row = await store.backend.checkUnique({
+            graphId: refusalGraph.id,
+            nodeKind: axis,
+            constraintName: REFUSAL_NAME_UNIQUE.name,
+            key: computeUniqueKey(
+              { name },
+              REFUSAL_NAME_UNIQUE.fields,
+              REFUSAL_NAME_UNIQUE.collation,
+            ),
+            includeDeleted: false,
+          });
+          return row?.node_id;
+        }
+        const stored = requireDefined(
+          await store.nodes.RefusalAccount.getById(renamed.id),
+        );
+        const carryingBeta = await store.nodes.RefusalAccount.find({
+          where: (candidate) => candidate.name.eq("Beta"),
+        });
+        expectRefusal(
+          {
+            thrown:
+              outcome.result instanceof UniquenessError ?
+                "UniquenessError"
+              : String(outcome.result),
+            receiptTotal: outcome.receipt.writes.total,
+            name: stored.name,
+            version: stored.meta.version,
+            alphaOwner: await claimOwner("Alpha"),
+            betaOwner: await claimOwner("Beta"),
+            rowsCarryingBeta: carryingBeta.map((row) => row.id),
+          },
+          {
+            thrown: "UniquenessError",
+            receiptTotal: 0,
+            name: "Alpha",
+            version: renamed.meta.version,
+            alphaOwner: renamed.id,
+            betaOwner: holder.id,
+            rowsCarryingBeta: [holder.id],
+          },
+        );
+      });
+
+      it("refuses an after-image that needs schema normalization and leaves the row as it was", async () => {
+        const store = await context.createStore(normalizationGraph);
+        // Stored before the kind declared its default: the row lacks `tier`,
+        // so every after-image of it needs the default filled in.
+        await store.backend.insertNode({
+          graphId: normalizationGraph.id,
+          kind: "TieredAccount",
+          id: "tiered-legacy",
+          props: { name: "Legacy" },
+        });
+
+        const thrown = await store.transaction(async (tx) =>
+          settle(
+            verb === "updateWhere" ?
+              tx.nodes.TieredAccount.updateWhere({
+                patch: { name: "Renamed" },
+                where: (candidate) => candidate.name.eq("Legacy"),
+              })
+            : tx.nodes.TieredAccount.compareAndSet(
+                "tiered-legacy" as Parameters<
+                  typeof tx.nodes.TieredAccount.compareAndSet
+                >[0],
+                { expected: { name: "Legacy" }, patch: { name: "Renamed" } },
+              ),
+          ),
+        );
+
+        const stored = requireDefined(
+          await store.backend.getNode(
+            normalizationGraph.id,
+            "TieredAccount",
+            "tiered-legacy",
+          ),
+        );
+        expectRefusal(
+          {
+            thrown: refusalClass(thrown),
+            props: rowPropsToObject(stored.props),
+            version: stored.version,
+          },
+          {
+            thrown: "ValidationError",
+            props: { name: "Legacy" },
+            version: 1,
+          },
+        );
+      });
     });
   });
 }

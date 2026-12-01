@@ -38,22 +38,19 @@ await store.transaction(async (tx) => {
 
 ### Mixed Drizzle + TypeGraph Transactions
 
-When combining TypeGraph operations with direct Drizzle queries in the same atomic transaction,
-create a temporary backend from the Drizzle transaction:
+Create an adapter Store for access to the transaction’s native Drizzle handle:
 
 ```typescript
-await db.transaction(async (tx) => {
-  // Direct Drizzle operations
-  await tx.insert(auditLog).values({ action: "user_created" });
-
-  // TypeGraph operations in the same transaction
-  const txBackend = createPostgresBackend(tx);
-  const txStore = createStore(graph, txBackend);
-  await txStore.nodes.Person.create({ name: "Alice" });
+const adapterStore = createAdapterStore(graph, backend);
+await adapterStore.transaction(async (tx) => {
+  if (tx.sqlAvailability !== "available") throw new Error("This operation requires native SQL");
+  await tx.sql.insert(auditLog).values({ action: "user_created" });
+  await tx.nodes.Person.create({ name: "Alice" });
 });
 ```
 
-This pattern is only needed when you must combine both in one atomic transaction.
+Both writes roll back if the callback throws. Import `createAdapterStore` from
+`@nicia-ai/typegraph`.
 
 **When to use:**
 

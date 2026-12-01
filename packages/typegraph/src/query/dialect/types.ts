@@ -7,7 +7,7 @@
  */
 import { type VectorMetric } from "../../backend/types";
 import { type JsonScalar, type JsonValue } from "../../core/types";
-import { type ValueType } from "../ast";
+import { type RelevanceSortSource, type ValueType } from "../ast";
 import { type JsonPointer } from "../json-pointer";
 import { type SqlFragment } from "../sql-fragment";
 import { type FulltextStrategy } from "./fulltext-strategy";
@@ -16,6 +16,9 @@ import { type FulltextStrategy } from "./fulltext-strategy";
  * Supported SQL dialects.
  */
 export type SqlDialect = "sqlite" | "postgres";
+
+/** The operator a keyset cursor compares a numeric relevance key with. */
+export type RelevanceCursorKeyOperator = "=" | ">" | "<";
 
 /**
  * A transaction-local engine setting a dialect asks for: the parameter name
@@ -138,6 +141,26 @@ export type DialectCapabilities = Readonly<{
   textIndexOrderIsBinary: boolean;
 
   /**
+   * Whether the engine's text (and the strings inside its JSON) can hold a
+   * NUL character. SQLite's can; PostgreSQL's `text` and `jsonb` cannot, and
+   * binding one is a database error, so a value carrying one (a forged
+   * cursor's) is refused before it is bound.
+   */
+  textAdmitsNul: boolean;
+
+  /**
+   * Whether the engine reads an integral JSON number as a 64-bit integer.
+   * SQLite's `json_extract` does: `10 ** 17 + 16`, which JavaScript writes as
+   * `100000000000000020`, reads back as that integer, not as the double the
+   * row holds, and compares greater than it. A JavaScript number past
+   * `Number.MAX_SAFE_INTEGER` then cannot carry the value a row's key sorts
+   * by, so a cursor positioned there is refused rather than issued
+   * (`requireCursorKeyCarriedExactly`). PostgreSQL compares a number property
+   * as the double the row holds.
+   */
+  jsonIntegersReadAsInt64: boolean;
+
+  /**
    * Whether every read inside one interactive transaction sees one snapshot
    * whatever isolation level was requested, so a multi-statement read needs no
    * evidence beyond running inside the transaction. SQLite does: its readers
@@ -206,6 +229,128 @@ export interface DialectAdapter {
    * labels or query tie-breaks.
    */
   readonly binaryText: (this: void, expression: SqlFragment) => SqlFragment;
+
+  /**
+   * How a keyset cursor carries a numeric relevance sort key (a full-text
+   * rank, a vector distance, a fused hybrid score) so that comparing it back
+   * against the key is exact. `select` renders the key as text, the text the
+   * cursor stores: text survives every driver and the JSON a
+   * `store.batchOnce()` envelope carries rows in, where a number would be
+   * printed again. `bind` turns that text into the value the cursor's
+   * comparison binds, or `undefined` for text this dialect never renders or
+   * a value its key type cannot hold, which the cursor then refuses before
+   * the database sees it.
+   *
+   * Every member takes the key's source, because a key is compared in the
+   * type its source computes on that engine. PostgreSQL sorts a full-text
+   * rank in the type its strategy computes it in, the type the strategy's
+   * top-k cut ordered: a custom strategy's `numeric` or `bigint` rank holds
+   * values a double cannot tell apart. Its cursor compares the pair (the
+   * rank as a double, the rank as a `numeric` unless the rank is a float),
+   * an order that matches the rank's own for every numeric type: a float
+   * rank is told apart by its double, and any other rank is exact as a
+   * `numeric` and ordered by it wherever its doubles tie. PostgreSQL
+   * compares a distance as `double precision` (`value`); a float's text is
+   * the shortest text that reads back as the same value at the default
+   * `extra_float_digits` of 1 or above (below it the key renders text the
+   * cursor refuses). The fused hybrid score is the `numeric` it is
+   * computed in, whose text is exact and whose range holds every score valid
+   * fusion options produce (a double does not: weights near the largest
+   * double overflow it). An untyped parameter compared with a key takes the
+   * key's type. SQLite's keys are
+   * REAL, but for a custom full-text strategy's INTEGER rank, which renders
+   * as its own text and is compared as that INTEGER; a REAL renders as its
+   * exact binary text
+   * (`sqliteExactDoubleText`: an integral significand and a power of two,
+   * computed with exact REAL arithmetic), an infinity as `Inf` / `-Inf`,
+   * and binds the double that text denotes (`parseExactDoubleText`),
+   * relying on none of the engine's decimal conversions: the SQLite libSQL
+   * ships (3.45.1) renders a REAL with 15 significant digits in
+   * `CAST(x AS TEXT)` and in JSON, and SQLite does not promise that any
+   * `printf` rendering reads back as the same double.
+   */
+  readonly relevanceCursorKey: Readonly<{
+    /**
+     * The value of a numeric relevance key that the statement sorts by and a
+     * cursor carries and compares, in one SQL type per dialect and source.
+     * PostgreSQL keeps a full-text rank in its strategy's type, casts a
+     * distance to `double precision` and a fused score to `numeric`;
+     * SQLite's keys are REAL already.
+     */
+    value: (
+      this: void,
+      expression: SqlFragment,
+      source: Exclude<RelevanceSortSource, "hybrid_node_id">,
+    ) => SqlFragment;
+    /**
+     * The text of a non-NULL {@link value}; a NULL key is carried as NULL by
+     * the shared compiler and never reaches this.
+     */
+    select: (
+      this: void,
+      expression: SqlFragment,
+      source: Exclude<RelevanceSortSource, "hybrid_node_id">,
+    ) => SqlFragment;
+    bind: (
+      this: void,
+      text: string,
+      source: Exclude<RelevanceSortSource, "hybrid_node_id">,
+    ) => string | number | undefined;
+    /**
+     * The cursor's comparison of a numeric key's {@link value} with a value
+     * {@link bind} returned, in the order the statement sorts the key by.
+     * The bound value is a parameter, or a literal where no driver binds it
+     * (SQLite's infinities). The hybrid node-id key is text and never
+     * reaches this: the shared compiler compares it with a text parameter.
+     */
+    compare: (
+      this: void,
+      expression: SqlFragment,
+      source: Exclude<RelevanceSortSource, "hybrid_node_id">,
+      operator: RelevanceCursorKeyOperator,
+      bound: string | number,
+    ) => SqlFragment;
+  }>;
+
+  /**
+   * The companion value a `store.batchOnce()` page carries beside each of its
+   * keyset keys, so the page's cursor reads back exactly the double the
+   * statement computed, as a page read alone does: the key's exact binary
+   * text (`sqliteExactDoubleText`) where the value the engine returns is a
+   * REAL, and NULL for any other value. It follows the runtime value, not
+   * the key's declared type: a property typed as a union of a string and a
+   * number, or of unknown type, holds a REAL as surely as one declared a
+   * number. The SQLite libSQL ships (3.45.1) renders a REAL inside JSON with
+   * 15 significant digits, which puts two nearly equal keys at one cursor
+   * position, and no decimal text SQLite renders is guaranteed to read back
+   * as the same double. PostgreSQL's JSON renders a number as its own
+   * shortest exact text, so its companion is always NULL. The cursor reads a
+   * text back with `parseExactDoubleText`.
+   */
+  readonly batchExactDouble: (
+    this: void,
+    expression: SqlFragment,
+  ) => SqlFragment;
+
+  /**
+   * How a full-text, vector or hybrid statement's cursor carries a key over a
+   * property declared a number exactly, or refuses at the page that would
+   * issue one it cannot. `exactText` renders the text of the value the
+   * statement sorts the key by, where a JavaScript number may not be that
+   * value: PostgreSQL's `numeric`, as its own exact decimal text, and
+   * SQLite's INTEGER, as its text. A SQLite REAL is a double, which a
+   * JavaScript number carries exactly, and renders NULL. `carries` says
+   * whether a cursor holding `value`, the key as the row returned it, binds
+   * exactly the key whose exact text is `exactText`. PostgreSQL binds a number
+   * as its shortest decimal text and compares it as a `numeric`, so the two
+   * decimals must be one value; SQLite binds the number's double, so the
+   * INTEGER must equal that double. A stored `9223372036854775807` reads
+   * back as `2 ** 63`, which neither carries.
+   */
+  readonly numberCursorKey: Readonly<{
+    exactText: (this: void, expression: SqlFragment) => SqlFragment;
+    carries: (this: void, value: number, exactText: string) => boolean;
+  }>;
 
   /**
    * Builds the dialect's planner-statistics refresh for a temporary table.

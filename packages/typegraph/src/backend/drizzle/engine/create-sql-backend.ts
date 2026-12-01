@@ -12,7 +12,9 @@
  * only what genuinely differs between engines.
  */
 import { ConfigurationError } from "../../../errors";
+import { recordReadOnlyEngineHandle } from "../../../store/native-transaction-state";
 import { WRITE_MEMBER_KEYS } from "../../../store/operations/write-members";
+import { markOneCallAtATimeRoot } from "../../../store/root-savepoint-units";
 import { requireDefined } from "../../../utils/presence";
 import { registerSerializationFailureClassifier } from "../../../utils/sql-errors";
 import {
@@ -48,6 +50,7 @@ import { createIndexMaterializationMembers } from "./members/index-materializati
 import { createKindRemovalMembers } from "./members/kind-removal-members";
 import { createSchemaVersionMembers } from "./members/schema-version-members";
 import type { EngineAssemblyContext, SqlEngineProfile } from "./profile";
+import { buildRootCallAdmissionOverlay } from "./root-call-admission";
 
 /**
  * `provisioning`-class members excluded from the caller-serialized queue
@@ -341,6 +344,10 @@ function buildQueuedWriteUnits<TTx>(
   const overlay: Partial<Record<keyof AdapterBackend<TTx>, unknown>> =
     Object.fromEntries([
       ...queuedEntries,
+      // Restated: every queued member forwards its arguments unchanged, so
+      // the node row writes still apply the read-row predicate the backend
+      // declares (`nodeUpdatePrecondition`).
+      ["capabilities", backend.capabilities],
       ["close", close],
       [
         "adoptTransaction",
@@ -353,9 +360,10 @@ function buildQueuedWriteUnits<TTx>(
   // mutation-capable classes plus the transaction openers — and every value
   // either re-wraps that exact member's own function (same signature, same
   // return type), narrows `commands` to the identical `GraphCommandPort`
-  // shape, or (for `close`/`adoptTransaction`) implements the exact member
+  // shape, restates `capabilities` unchanged, or (for `close`/
+  // `adoptTransaction`) implements the exact member
   // signature `AdapterBackend<TTx>` declares. The cast states a fact the
-  // loop above and the two named entries already establish; it is not a
+  // loop above and the three named entries already establish; it is not a
   // widening.
   return overlay as unknown as ExactBackendOverlay<
     AdapterBackend<TTx>,
@@ -530,9 +538,8 @@ export function createSqlBackend<TTx>(
   // hand-built profile whose `assembly` is not one of the two bundled
   // builders' own values throws here instead of silently producing a
   // half-assembled backend.
-  const { buildOperations, lateMembers } = resolveEngineAssembly(
-    profile.assembly,
-  );
+  const { buildOperations, lateMembers, transactionRoot } =
+    resolveEngineAssembly(profile.assembly);
 
   // The contribution materializer's destructive rebuild runs under the SAME
   // per-graph fence a schema commit does — `late.fence.runSchemaWriteTransaction`
@@ -756,10 +763,28 @@ export function createSqlBackend<TTx>(
   // function actually returns, instead of always to the pre-queue `backend`
   // nothing outside this function can still reach, is what keeps every mark
   // and registration attached to the backend a caller actually holds.
-  const queuedBackend: AdapterBackend<TTx> =
+  const serializedBackend: AdapterBackend<TTx> =
     fencePlan.kind === "caller-serialized" ?
       buildCallerSerializedBackend(backend)
     : backend;
+
+  // Over a caller's transaction, every member a caller reaches is admitted as
+  // a call of that transaction (`./root-call-admission`). The root comes
+  // from the opaque assembly, never from a profile field (`./assembly`), so
+  // no profile can reach this point without it. Built before the
+  // marks below for the same reason as the queue above: they key the exact
+  // object this function returns.
+  const queuedBackend: AdapterBackend<TTx> =
+    transactionRoot === undefined ? serializedBackend : (
+      deriveBackend(
+        serializedBackend,
+        buildRootCallAdmissionOverlay(serializedBackend, transactionRoot),
+      )
+    );
+  if (transactionRoot !== undefined) {
+    markOneCallAtATimeRoot(queuedBackend);
+    recordReadOnlyEngineHandle(queuedBackend, transactionRoot.handle);
+  }
 
   // Read off `queuedBackend`, not the `capabilities` local above: a root
   // atomic SQL/mutation program dispatches its whole multi-statement batch

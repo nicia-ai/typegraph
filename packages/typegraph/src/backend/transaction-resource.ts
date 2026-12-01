@@ -204,6 +204,7 @@
  *   fall under the residual gap above.
  */
 import { ConfigurationError } from "../errors";
+import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import { type GraphBackend } from "./types";
 
 /**
@@ -257,7 +258,38 @@ export type SerializedResourceDeclaration =
   | Readonly<{ mode: "shared"; resource: object }>
   | Readonly<{ mode: "independent" }>;
 
-const BACKEND_RESOURCE_AUDITS = new WeakMap<object, BackendResourceAudit>();
+/**
+ * The verdict recorded for each backend. ONE registry for the process, under
+ * a global symbol, like the stream leases below: a copy of TypeGraph handed a
+ * backend another copy's factory built reads the verdict that factory
+ * recorded, so it resolves the same connection and the same lease key. A
+ * registry per copy left such a backend unaudited in the other copy, which
+ * then claimed no lease and reached the driver with a nested `BEGIN` while the
+ * first copy's snapshot held the connection.
+ */
+const BACKEND_RESOURCE_AUDIT_REGISTRY: unique symbol = typeGraphGlobalSymbol(
+  "backend-resource-audits-v1",
+);
+const globalWithBackendResourceAudits = globalThis as typeof globalThis &
+  Readonly<{
+    [BACKEND_RESOURCE_AUDIT_REGISTRY]?: WeakMap<object, BackendResourceAudit>;
+  }>;
+const BACKEND_RESOURCE_AUDITS =
+  globalWithBackendResourceAudits[BACKEND_RESOURCE_AUDIT_REGISTRY] ??
+  (() => {
+    const registry = new WeakMap<object, BackendResourceAudit>();
+    Object.defineProperty(
+      globalWithBackendResourceAudits,
+      BACKEND_RESOURCE_AUDIT_REGISTRY,
+      {
+        configurable: false,
+        enumerable: false,
+        value: registry,
+        writable: false,
+      },
+    );
+    return registry;
+  })();
 
 /**
  * The kinds of long-lived interchange stream that hold a serialized connection
@@ -286,8 +318,38 @@ export type SerializedStreamLease =
  * The one long-lived stream holding each serialized resource. An entry exists
  * only while that stream is in flight; its release deletes the key, so a
  * finished stream retains nothing and refuses nobody.
+ *
+ * ONE registry for the process, under a global symbol, not one per copy of
+ * TypeGraph. Two copies (an ES module and a CommonJS build of one release)
+ * that each build a backend over the same driver client detect the same
+ * resource object, so a stream one copy holds on that connection must refuse
+ * the other copy's stream on it: a registry per copy let a snapshot export in
+ * one copy and a streaming import in the other both claim the connection, and
+ * the import's chunk transaction reached the driver as a nested `BEGIN`.
  */
-const ACTIVE_SERIALIZED_STREAMS = new Map<object, SerializedStreamKind>();
+const SERIALIZED_STREAM_LEASES: unique symbol = typeGraphGlobalSymbol(
+  "serialized-stream-leases-v1",
+);
+const globalWithSerializedStreamLeases = globalThis as typeof globalThis &
+  Readonly<{
+    [SERIALIZED_STREAM_LEASES]?: WeakMap<object, SerializedStreamKind>;
+  }>;
+const ACTIVE_SERIALIZED_STREAMS =
+  globalWithSerializedStreamLeases[SERIALIZED_STREAM_LEASES] ??
+  (() => {
+    const registry = new WeakMap<object, SerializedStreamKind>();
+    Object.defineProperty(
+      globalWithSerializedStreamLeases,
+      SERIALIZED_STREAM_LEASES,
+      {
+        configurable: false,
+        enumerable: false,
+        value: registry,
+        writable: false,
+      },
+    );
+    return registry;
+  })();
 
 /** Whether two audits are the same verdict about the same connection. */
 function auditsAgree(

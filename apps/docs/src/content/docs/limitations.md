@@ -737,10 +737,18 @@ for the worked example.
 
 ### A bulk refusal caught inside `store.transaction` can keep earlier rows
 
-A bulk method called on the store runs in its own transaction, so a refused
-batch rolls back entirely. The same method called on `tx` runs on the
-caller's transaction and has no savepoint of its own, so it reaches every
-verdict its items can raise by reading before its first write instead:
+A batch that runs in a Store-owned transaction rolls back if it fails.
+Inside a caller's existing transaction, node and edge `bulkHardDelete`
+use a savepoint and roll back the call's writes before returning a failure.
+They refuse before writing if the executing transaction lacks savepoint
+control. A failure in a single `hardDelete` after a possible write dooms
+the transaction. A TypeGraph-owned transaction then rolls back even if
+its callback caught the error. Roll back a native transaction you own.
+
+A row-only bulk operation that documents partial completion can leave
+earlier successful rows in its caller's transaction. Other bulk methods
+without a savepoint reach their read-based refusals before dispatch where
+the method can determine them. For example,
 `bulkUpsertById` and `bulkReplaceById` judge the update half (merged
 properties, the validity window, unique keys, a restore's disjointness,
 composition and identity verdicts, an edge resurrection's or reopen's
@@ -771,11 +779,26 @@ What can still follow a write of the same batch:
   When such a writer moves a row's stored window, the batch converges as a
   single update does and prepares its remaining items again, after its
   earlier items wrote, so a refusal reached there follows those writes.
+  `bulkUpsertById`, `bulkReplaceById` and `bulkGetOrCreateByConstraint` are
+  the exception: a refusal that follows an earlier write of the same batch
+  (the create half's, or an earlier leg's) reaches the callback as the
+  original error. If the callback catches it, further TypeGraph calls reject
+  with [`TransactionDoomedError`](/errors#transactiondoomederror) and
+  `store.transaction(...)` rolls back and rejects with that error, preserving
+  the original failure as its cause. Before their first write they hold the
+  rows they update (on PostgreSQL), so
+  another writer cannot change one of them in between.
 - **An identity fold that depends on another restored row of the same
   batch.** A restored row's fold is judged against the identity state as
   stored, so a contradiction that only appears once another row of the batch
   has been restored is raised when the batch reaches that row: before the
   row itself is written, after the rows ahead of it.
+
+A node create can leave an earlier complete row-only insert in the transaction
+when the engine confirms that a later insert statement was refused and the
+transaction remains usable. A possible incomplete row or a lost insert reply
+instead refuses commit, so a row cannot persist without its required claim or
+projection.
 
 Let the refusal propagate so the transaction rolls back, or rethrow after
 handling it. See
@@ -783,19 +806,57 @@ handling it. See
 
 ## Overlapping Calls Inside One Transaction
 
-Node and edge `bulkHardDelete`, `importGraph` writing into a transaction other calls also use, and
-`applyMergePlanInTransaction` run their writes behind a TypeGraph savepoint. A savepoint's rollback undoes
-every statement issued on its transaction since the savepoint was taken, not only the statements of the
-call that took it. Inside `store.transaction()`, a call started without awaiting one of these calls (for
-example under `Promise.all`) can have its completed, successfully reported writes undone when the
-savepoint-guarded call fails, the callback catches the failure, and the transaction commits. The same
-rollback can drop that call's recorded-history row and its count in the transaction receipt while its
-write commits.
+Node and edge `bulkHardDelete` and `applyMergePlanInTransaction` run their writes behind a TypeGraph
+savepoint. A savepoint's rollback undoes every statement issued on its transaction since the savepoint was
+taken, not only the statements of the call that took it. TypeGraph refuses a call or an adoption that
+would overlap such a unit with `TransactionCallRefusedError`, across every transaction context it can
+prove runs on the same native transaction (see
+[Overlapping calls in one transaction](/schemas-stores#overlapping-calls-in-one-transaction)).
 
-Await those calls before starting other work on the same transaction. TypeGraph does not detect or refuse
-the overlap. See
-[Overlapping calls in one transaction](/schemas-stores#overlapping-calls-in-one-transaction) and
-issue #909 in the TypeGraph repository.
+A transaction you begin yourself on better-sqlite3 (`BEGIN` on the connection, then adopting a Drizzle
+handle of it) is identified by its connection: adoptions are checked as one transaction whether they are
+handed the same Drizzle object or two Drizzle wrappers of that connection. Two connections to one
+database file run two transactions and are not joined.
+
+On node-postgres and postgres-js, adoption requires a native handle from a TypeGraph transaction
+callback. A new Drizzle wrapper for an application-opened transaction or savepoint does not identify
+its lifetime. Adoption raises `ConfigurationError` with `details.code === "UNWITNESSED_POSTGRES_TRANSACTION"`.
+Use `store.transaction` for graph and application writes, or `backend.transactionWithNative`
+when a recorded or evolved Store needs a native handle.
+
+Sequence application SQL on `tx.sql` with graph operations. A raw statement issued while a graph call
+holds a savepoint runs inside that savepoint and rolls back if the graph call rolls back.
+
+A Store-owned transaction waits for admitted reads and writes to finish after its callback settles.
+The callback view refuses fresh calls with `TransactionClosedError`. Keep awaiting every call the
+callback starts, including after a sibling rejects, to observe each result. `Promise.allSettled`
+waits for all of them.
+
+A Store over a backend built on a live adapter transaction (`createPostgresTransactionBackend(tx)`)
+takes a savepoint on that transaction for each write, and refuses a TypeGraph call that would overlap one,
+any member of the backend included
+(see [Overlapping calls in one transaction](/schemas-stores#overlapping-calls-in-one-transaction)). The
+application's own statements on `tx` are not TypeGraph calls and are not refused. One issued while a
+TypeGraph call's savepoint is open runs inside it: if that call fails, its savepoint rolls back and takes
+the application's statement with it, although the statement itself succeeded. Run application statements
+between TypeGraph calls, not beside them. A backend built over a TypeGraph savepoint's own handle (code
+running inside the call that opened it) is the call's own work and is not refused. The refusal relies on
+the driver proving which native transaction the handle runs in: TypeGraph-witnessed PostgreSQL transactions and live libSQL
+transaction handles supply that evidence. On a Drizzle-framed SQLite transaction handle whose driver offers no such proof
+(`sqlite-proxy`, for example), backends built over the same handle object are checked against each
+other, but a backend over a different handle object of the same transaction, and a Store context adopted on
+the handle, are not; await each call on a Store built over one. A transaction TypeGraph opens on such a
+backend is a savepoint, which takes no transaction settings: an `isolationLevel` or `accessMode` passed
+to it is not applied, and the savepoint runs at the application's transaction's settings.
+
+The bindings of one handle are checked against each other in both directions: such a backend's members
+and savepoints, a Store context adopted on `tx`, and a transaction backend you adopt yourself with
+`backend.adoptTransaction(tx)`. Two overlaps are still not refused, because TypeGraph cannot tell which
+running call a statement or a savepoint belongs to. A statement of a transaction backend you adopted
+yourself, issued while a savepoint unit of a Store context on `tx` is open (a `bulkHardDelete`, say), runs
+inside that unit, like a statement through `tx.sql`. And a savepoint a transaction backend opens itself on
+its handle (a schema commit through an adopted backend) is not checked against a member of such a backend
+already running there. Await every call on one binding before starting a call on another.
 
 ## Graph Analytics Limits
 
@@ -1114,3 +1175,17 @@ Automatic migrations (`createStoreWithSchema`) only handle additive changes:
 | Change property type | No |
 
 Breaking changes throw `MigrationError` and require manual migration.
+
+### Installing the first schema over raw writes is offline
+
+A raw Store (`createStore()` or `createAdapterStore()` without `{ reconciled }`) takes no
+schema-version fence. Its writes can race the first schema installation. The first schema
+also starts without a prior version to compare for uniqueness changes. If a raw Store wrote
+`BOB` under a `"binary"` constraint and the first schema declares it `"caseInsensitive"`,
+the managed Store can accept `bob` because the existing claim keeps its original key.
+
+1. Stop all raw writers for the graph and let in-flight writes finish.
+2. Install the first schema using the same uniqueness fields, scope, collation, and predicate as
+   the raw writers. Make changes in a later schema commit, where the
+   [empty-kind gate](/schema-evolution#unique-constraints-need-an-empty-kind) checks existing rows.
+3. Resume writes through managed Stores.

@@ -2,7 +2,8 @@
  * Whether a unique-constraint declaration changes what existing rows owe.
  *
  * A uniqueness constraint is enforced by claim rows written alongside each
- * node write. A constraint that is new, or whose shape differs from the one
+ * node write. Removing a declaration can strand existing reservations.
+ * A constraint that is new, or whose shape differs from the one
  * its name carried before, is a constraint no existing row has a claim for —
  * so it can only be declared on a kind that holds no rows. Both the
  * graph-extension classifier (`Store.evolve` / `planEvolution`) and the
@@ -17,7 +18,8 @@ import {
 import { canonicalEqual } from "./canonical";
 
 /** How a declaration differs from the one its name carried before. */
-export type UniqueConstraintEnforcementChange = "added" | "reshaped";
+export type UniqueConstraintEnforcementChange =
+  "added" | "reshaped" | "removed";
 
 type UniqueConstraintDeclaration = Readonly<{
   name: string;
@@ -36,32 +38,38 @@ function enforcedShape(
   return shape;
 }
 
-/**
- * `"added"` when `existing` declares no constraint named like `next`,
- * `"reshaped"` when it declares one whose remaining members differ, and
- * `undefined` when the declaration is unchanged.
- *
- * Shapes are compared with `canonicalEqual` in their enforced form — an
- * omitted `scope` or `collation` read as `defaults`, the ones of the document
- * shape both sides come from — so key order, an absent member versus one
- * explicitly `undefined`, and an implied default versus the same value
- * written out never read as a reshape.
- */
-export function uniqueConstraintEnforcementChange<
+/** All resulting declarations, followed by the declarations lost in this change. */
+export function uniqueConstraintTransitions<
   C extends UniqueConstraintDeclaration,
 >(
   existing: readonly C[],
-  next: C,
+  next: readonly C[],
   defaults: UniqueConstraintDefaults,
-): UniqueConstraintEnforcementChange | undefined {
-  const previous = existing.find((constraint) => constraint.name === next.name);
-  if (previous === undefined) return "added";
-  return (
-      canonicalEqual(
-        enforcedShape(previous, defaults),
-        enforcedShape(next, defaults),
-      )
-    ) ?
-      undefined
-    : "reshaped";
+): readonly Readonly<{
+  constraint: C;
+  change: UniqueConstraintEnforcementChange | undefined;
+}>[] {
+  const before = new Map(
+    existing.map((constraint) => [constraint.name, constraint]),
+  );
+  const after = new Set(next.map((constraint) => constraint.name));
+  return [
+    ...next.map((constraint) => {
+      const previous = before.get(constraint.name);
+      const change =
+        previous === undefined ? ("added" as const)
+        : (
+          canonicalEqual(
+            enforcedShape(previous, defaults),
+            enforcedShape(constraint, defaults),
+          )
+        ) ?
+          undefined
+        : ("reshaped" as const);
+      return { constraint, change };
+    }),
+    ...existing
+      .filter((constraint) => !after.has(constraint.name))
+      .map((constraint) => ({ constraint, change: "removed" as const })),
+  ];
 }

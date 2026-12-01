@@ -33,12 +33,14 @@ import { z } from "zod";
 import {
   asEdgeId,
   createAdapterStore,
+  createAdapterStoreWithSchema,
   createStore,
   defineEdge,
   defineGraph,
   defineNode,
   TransactionOutcomeUnknownError,
   TransactionRolledBackError,
+  ValidationError,
 } from "../../../src";
 import { resolveRegisteredAtomicSqlBatchExecutor } from "../../../src/backend/capabilities/atomic-sql-program";
 import {
@@ -46,6 +48,8 @@ import {
   deriveBackend,
   projectGraphBackend,
 } from "../../../src/backend/derive-backend";
+import { createPostgresTables } from "../../../src/backend/drizzle/schema/postgres";
+import { createPostgresTransactionBackend } from "../../../src/backend/postgres";
 import {
   type AdapterBackend,
   type BackendCapabilities,
@@ -53,10 +57,22 @@ import {
   type NodeRow,
   type TransactionBackend,
 } from "../../../src/backend/types";
+import {
+  TransactionCallRefusedError,
+  TransactionDoomedError,
+} from "../../../src/errors";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
+import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
+import { requireDefined } from "../../../src/utils/presence";
 import { isSerializationFailure } from "../../../src/utils/sql-errors";
+import {
+  savepointUnitChild,
+  savepointUnitEntry,
+} from "../../helpers/savepoint-unit";
+import { prefixedTableNames } from "../../helpers/traced-connection";
 import { type IntegrationTestContext } from "./test-context";
+import { savepointStatements } from "./transaction-session-hazards";
 
 const OutcomeNote = defineNode("OutcomeNote", {
   schema: z.object({ body: z.string() }),
@@ -354,59 +370,211 @@ export function registerTransactionCommitOutcomeIntegrationTests(
   context: IntegrationTestContext,
 ): void {
   describe("a transaction commits only while it is the transaction TypeGraph opened", () => {
-    it("rejects after a caught duplicate edge id on PostgreSQL, and commits on SQLite", async () => {
-      const errors: unknown[] = [];
-      const store = await context.createStore(outcomeGraph, {
-        hooks: {
-          onError: (_ctx, error) => {
-            errors.push(error);
-          },
-        },
-      });
-      const marked = usesSessionMarker(store.backend);
-      const from = await store.nodes.OutcomeNote.create({ body: "from" });
-      const to = await store.nodes.OutcomeNote.create({ body: "to" });
-      await store.edges.outcomeLink.create(
-        from,
-        to,
-        {},
-        { id: asEdgeId("outcome-duplicate") },
-      );
-
-      const transaction = store.transaction(async (tx) => {
-        await tx.nodes.OutcomeNote.create(
-          { body: "written before the failure" },
-          { id: "outcome-earlier" },
+    it("dooms a PostgreSQL transaction after a caught duplicate edge id and keeps SQLite usable", async () => {
+      const connection = await context.openTracedConnection([
+        prefixedTableNames("outcome_dup"),
+      ]);
+      const backend = requireDefined(connection.backends[0]);
+      try {
+        const [store] = await createAdapterStoreWithSchema(
+          outcomeGraph,
+          backend,
         );
-        await expect(
-          tx.edges.outcomeLink.create(
-            from,
-            to,
-            {},
-            { id: asEdgeId("outcome-duplicate") },
-          ),
-        ).rejects.toThrow();
-        return "callback returned";
-      });
-      const outcome = await outcomeOf(transaction);
-      const rejection = await transaction.then(
-        () => "resolved",
-        (error: unknown) => error,
-      );
+        const postgres = usesSessionMarker(backend);
+        const from = await store.nodes.OutcomeNote.create({ body: "from" });
+        const to = await store.nodes.OutcomeNote.create({ body: "to" });
+        const id = asEdgeId<typeof outcomeLink>("outcome-duplicate");
+        await store.edges.outcomeLink.create(from, to, {}, { id });
 
-      expect(outcome).toEqual(
-        marked ?
-          rolledBack("23505")
-        : { kind: "committed", value: "callback returned" },
-      );
-      expect(await noteBody(store, "outcome-earlier")).toBe(
-        marked ? undefined : "written before the failure",
-      );
-      // The edge create reports its own failure. On PostgreSQL the buffered
-      // node create is then reported once, with the transaction's own error.
-      expect(errors.slice(1)).toEqual(marked ? [rejection] : []);
-      expect(errors).toHaveLength(marked ? 2 : 1);
+        const doom = expect.any(TransactionDoomedError) as unknown;
+        let refusalCause: unknown;
+        const transaction = store.transaction(async (tx) => {
+          const sibling = store.withTransaction(nativeHandleOf(tx));
+          await tx.nodes.OutcomeNote.create(
+            { body: "earlier" },
+            { id: "outcome-earlier" },
+          );
+          // A validation-only refusal keeps native execution available.
+          await expect(
+            tx.nodes.OutcomeNote.create({ body: 0 } as never),
+          ).rejects.toBeInstanceOf(ValidationError);
+          expect(await noteBody(tx, "outcome-earlier")).toBe("earlier");
+          const duplicate = await tx.edges.outcomeLink
+            .create(from, to, {}, { id })
+            .catch((error: unknown) => error);
+          expect(duplicate).toBeInstanceOf(ValidationError);
+          expect(engineCodeOf(duplicate)).toBe(postgres ? "23505" : undefined);
+
+          const mark = connection.statements().length;
+          const laterRead = await noteBody(tx, "outcome-earlier").catch(
+            (error: unknown) => error,
+          );
+          const laterWrite = await sibling.nodes.OutcomeNote.create(
+            { body: "later" },
+            { id: "outcome-later" },
+          ).then(
+            () => "wrote",
+            (error: unknown) => error,
+          );
+          refusalCause =
+            laterRead instanceof TransactionDoomedError ?
+              laterRead.cause
+            : undefined;
+          expect(laterRead).toEqual(postgres ? doom : "earlier");
+          expect(laterWrite).toEqual(postgres ? doom : "wrote");
+          expect(engineCodeOf(refusalCause)).toBe(
+            postgres ? "23505" : undefined,
+          );
+          expect(
+            laterWrite instanceof TransactionDoomedError &&
+              laterWrite.cause === refusalCause,
+          ).toBe(postgres);
+          expect(postgres ? connection.statements().slice(mark) : []).toEqual(
+            [],
+          );
+          return "callback returned";
+        });
+        const settlement = await transaction.catch((error: unknown) => error);
+        expect(settlement).toEqual(postgres ? doom : "callback returned");
+        expect(
+          settlement instanceof TransactionDoomedError &&
+            settlement.cause === refusalCause,
+        ).toBe(postgres);
+        expect(await noteBody(store, "outcome-earlier")).toBe(
+          postgres ? undefined : "earlier",
+        );
+        expect(await noteBody(store, "outcome-later")).toBe(
+          postgres ? undefined : "later",
+        );
+        expect(await store.edges.outcomeLink.getById(id)).toMatchObject({ id });
+        await store.transaction((tx) =>
+          tx.nodes.OutcomeNote.create(
+            { body: "fresh" },
+            { id: "outcome-fresh" },
+          ),
+        );
+        expect(await noteBody(store, "outcome-fresh")).toBe("fresh");
+        // An existing TypeGraph unit owns recovery of its failing statement.
+        // The duplicate must escape the unit so its driver can roll back.
+        await store.transaction(async (tx) => {
+          const unit = savepointUnitEntry(tx);
+          const child = savepointUnitChild(tx, unit[0]);
+          await expect(
+            runRecordedTransactionSavepoint(
+              ...unit,
+              savepointStatements(backend),
+              "outcome_duplicate_recovery",
+              async () => {
+                await child.edges.outcomeLink.create(from, to, {}, { id });
+                return { action: "release", value: undefined };
+              },
+            ),
+          ).rejects.toBeInstanceOf(ValidationError);
+          await tx.nodes.OutcomeNote.create(
+            { body: "after unit" },
+            { id: "outcome-after-unit" },
+          );
+        });
+        expect(await noteBody(store, "outcome-after-unit")).toBe("after unit");
+      } finally {
+        await connection.close();
+      }
     });
+
+    it.runIf(
+      context.driver === "node-postgres" ||
+        context.driver === "postgres-js" ||
+        context.driver === "pglite",
+    )(
+      "recovers an engine-owned savepoint after its callback catches the duplicate",
+      async () => {
+        const names = prefixedTableNames("nested_947");
+        const connection = await context.openTracedConnection([names]);
+        const root = requireDefined(connection.backends[0]);
+        try {
+          const [store] = await createAdapterStoreWithSchema(
+            outcomeGraph,
+            root,
+          );
+          const from = await store.nodes.OutcomeNote.create({ body: "from" });
+          const to = await store.nodes.OutcomeNote.create({ body: "to" });
+          const id = asEdgeId<typeof outcomeLink>("nested-duplicate");
+          await store.edges.outcomeLink.create(from, to, {}, { id });
+          await root.transactionWithNative(async (_target, native) => {
+            const enclosing = store.withTransaction(native);
+            await enclosing.nodes.OutcomeNote.create(
+              { body: "outer" },
+              { id: "nested-outer" },
+            );
+            const nested = createAdapterStore(
+              outcomeGraph,
+              createPostgresTransactionBackend(native as never, {
+                tables: createPostgresTables(names),
+              }),
+            );
+            let firstCause: unknown;
+            const unit = nested.transaction(async (tx) => {
+              await tx.nodes.OutcomeNote.create(
+                { body: "nested" },
+                { id: "nested-before" },
+              );
+              const mark = connection.statements().length;
+              await expect(
+                enclosing.nodes.OutcomeNote.create(
+                  { body: "sibling" },
+                  { id: "nested-sibling" },
+                ),
+              ).rejects.toBeInstanceOf(TransactionCallRefusedError);
+              expect(connection.statements().slice(mark)).toEqual([]);
+              const duplicate = await tx.edges.outcomeLink
+                .create(from, to, {}, { id })
+                .catch((error: unknown) => error);
+              expect(duplicate).toBeInstanceOf(ValidationError);
+              expect(engineCodeOf(duplicate)).toBe("23505");
+              const after = connection.statements().length;
+              const refusedRead = await tx.nodes.OutcomeNote.count().catch(
+                (error: unknown) => error,
+              );
+              const refusedWrite = await tx.nodes.OutcomeNote.create(
+                { body: "nested" },
+                { id: "nested-after" },
+              ).catch((error: unknown) => error);
+              expect(refusedRead).toBeInstanceOf(TransactionDoomedError);
+              expect(refusedWrite).toBeInstanceOf(TransactionDoomedError);
+              expect(connection.statements().slice(after)).toEqual([]);
+              firstCause =
+                refusedRead instanceof TransactionDoomedError ?
+                  refusedRead.cause
+                : undefined;
+              expect(engineCodeOf(firstCause)).toBe("23505");
+              expect(
+                refusedWrite instanceof TransactionDoomedError &&
+                  refusedWrite.cause === firstCause,
+              ).toBe(true);
+            });
+            const settlement = await unit.catch((error: unknown) => error);
+            expect(
+              settlement instanceof TransactionDoomedError &&
+                settlement.cause === firstCause,
+            ).toBe(true);
+            await enclosing.nodes.OutcomeNote.create(
+              { body: "after" },
+              { id: "nested-outer-after" },
+            );
+          });
+          expect(await noteBody(store, "nested-before")).toBeUndefined();
+          expect(await noteBody(store, "nested-after")).toBeUndefined();
+          expect(await noteBody(store, "nested-sibling")).toBeUndefined();
+          expect(await noteBody(store, "nested-outer")).toBe("outer");
+          expect(await noteBody(store, "nested-outer-after")).toBe("after");
+          expect(await store.edges.outcomeLink.getById(id)).toMatchObject({
+            id,
+          });
+        } finally {
+          await connection.close();
+        }
+      },
+    );
 
     it("rejects after a caught failing read on PostgreSQL, and commits on SQLite", async () => {
       const store = await context.createStore(outcomeGraph);
@@ -1441,12 +1609,15 @@ export function registerTransactionCommitOutcomeIntegrationTests(
           })),
       );
 
-      // The capture flush after the callback meets the aborted session and is
-      // refused with 25P02; that refusal is reported as the rollback, with the
-      // duplicate as its cause, never as a raw driver error.
+      // A classified duplicate marks the native generation before capture
+      // flush. Settlement refuses with the first driver error and no receipt.
       expect(outcome).toEqual(
         marked ?
-          rolledBack("23505")
+          {
+            kind: "rejected",
+            errorName: TransactionDoomedError.name,
+            engineCode: "23505",
+          }
         : {
             kind: "committed",
             value: {

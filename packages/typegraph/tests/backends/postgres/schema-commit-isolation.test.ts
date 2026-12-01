@@ -16,7 +16,7 @@
  * writer's transaction open while the commit waits.
  */
 import { sql } from "drizzle-orm";
-import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
+import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -30,6 +30,7 @@ import {
   MigrationError,
 } from "../../../src";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
+import type { AnyPgTransaction } from "../../../src/backend/drizzle/execution";
 import {
   createPostgresBackend,
   createPostgresTransactionBackend,
@@ -136,17 +137,18 @@ type SessionState = Readonly<{
 
 /** The caller-visible state a refused schema write must leave untouched. */
 async function readSessionState(
-  tx: Pick<NodePgDatabase, "execute">,
+  tx: Pick<AnyPgTransaction, "execute">,
 ): Promise<SessionState> {
-  const { rows } = await tx.execute(sql`
-    SELECT current_setting('lock_timeout') AS lock_timeout,
-      (SELECT count(*) FROM pg_locks
-        WHERE locktype = 'advisory' AND pid = pg_backend_pid()) AS advisory_locks
+  const result = await tx.execute(sql`
+    SELECT current_setting('lock_timeout') AS "lockTimeout",
+      (SELECT count(*)::integer FROM pg_locks
+        WHERE locktype = 'advisory' AND pid = pg_backend_pid()) AS "advisoryLocks"
   `);
-  return {
-    lockTimeout: String(rows[0]?.["lock_timeout"]),
-    advisoryLocks: Number(rows[0]?.["advisory_locks"]),
-  };
+  const state = z.object({
+    lockTimeout: z.string(),
+    advisoryLocks: z.number(),
+  });
+  return z.object({ rows: z.tuple([state]) }).parse(result).rows[0];
 }
 
 /** The error `work` rejects with; a resolved `work` fails the test. */
@@ -220,17 +222,16 @@ describe.runIf(process.env["POSTGRES_URL"])(
 
     it("refuses to fence a schema write on a caller's repeatable read transaction", async () => {
       const db = drizzle(requireDefined(writerPool));
-      const adopt = requireDefined(
-        createPostgresBackend(db).adoptSchemaWriteTransaction,
-      );
+      const backend = createPostgresBackend(db);
+      const adopt = requireDefined(backend.adoptSchemaWriteTransaction);
 
       const refusal = await rejection(
-        db.transaction(
-          (tx) =>
+        backend.transactionWithNative(
+          (_target, tx) =>
             adopt(tx, "schema-commit-isolation-adopted", {
               waitBudgetMs: 5000,
             }),
-          { isolationLevel: "repeatable read" },
+          { isolationLevel: "repeatable_read" },
         ),
       );
 
@@ -243,12 +244,11 @@ describe.runIf(process.env["POSTGRES_URL"])(
 
     it("leaves a caller's repeatable read transaction as it found it after refusing to fence a schema write", async () => {
       const db = drizzle(requireDefined(writerPool));
-      const adopt = requireDefined(
-        createPostgresBackend(db).adoptSchemaWriteTransaction,
-      );
+      const backend = createPostgresBackend(db);
+      const adopt = requireDefined(backend.adoptSchemaWriteTransaction);
 
-      const { before, refusal, after } = await db.transaction(
-        async (tx) => {
+      const { before, refusal, after } = await backend.transactionWithNative(
+        async (_target, tx) => {
           await tx.execute(sql`SET LOCAL lock_timeout = '30s'`);
           const stateBefore = await readSessionState(tx);
           const caught = await rejection(
@@ -262,7 +262,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
             after: await readSessionState(tx),
           };
         },
-        { isolationLevel: "repeatable read" },
+        { isolationLevel: "repeatable_read" },
       );
 
       expect(refusal).toBeInstanceOf(ConfigurationError);
@@ -275,10 +275,11 @@ describe.runIf(process.env["POSTGRES_URL"])(
 
     it("refuses a schema write through a transaction-scoped backend on a caller's repeatable read transaction, holding no schema fence afterwards", async () => {
       const db = drizzle(requireDefined(writerPool));
+      const backend = createPostgresBackend(db);
       const graphId = "schema-commit-isolation-transaction-scoped";
 
-      const { refusal, after } = await db.transaction(
-        async (tx) => {
+      const { refusal, after } = await backend.transactionWithNative(
+        async (_target, tx) => {
           const caught = await rejection(
             createStoreWithSchema(
               taskGraph(graphId, false),
@@ -287,7 +288,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
           );
           return { refusal: caught, after: await readSessionState(tx) };
         },
-        { isolationLevel: "repeatable read" },
+        { isolationLevel: "repeatable_read" },
       );
 
       expect(refusal).toBeInstanceOf(ConfigurationError);
@@ -297,25 +298,26 @@ describe.runIf(process.env["POSTGRES_URL"])(
         isolation: "repeatable_read",
       });
       expect(after.advisoryLocks).toBe(0);
-      const active = await createPostgresBackend(db).getActiveSchema(graphId);
+      const active = await backend.getActiveSchema(graphId);
       expect(active).toBeUndefined();
     });
 
     it("commits a schema write through a transaction-scoped backend on a caller's read committed transaction", async () => {
       const db = drizzle(requireDefined(writerPool));
+      const backend = createPostgresBackend(db);
       const graphId = "schema-commit-isolation-transaction-scoped-rc";
 
-      await db.transaction(
-        async (tx) => {
+      await backend.transactionWithNative(
+        async (_target, tx) => {
           await createStoreWithSchema(
             taskGraph(graphId, false),
             createPostgresTransactionBackend(tx),
           );
         },
-        { isolationLevel: "read committed" },
+        { isolationLevel: "read_committed" },
       );
 
-      const active = await createPostgresBackend(db).getActiveSchema(graphId);
+      const active = await backend.getActiveSchema(graphId);
       expect(active?.version).toBe(1);
     });
   },

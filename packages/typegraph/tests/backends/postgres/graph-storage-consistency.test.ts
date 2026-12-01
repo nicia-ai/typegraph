@@ -32,7 +32,10 @@ import { createPostgresBackend } from "../../../src/backend/postgres";
 import {
   type GraphStorageInspection,
   inspectGraphStorage,
+  listGraphIds,
 } from "../../../src/maintenance";
+import { sql } from "../../../src/query/sql-fragment";
+import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
 
@@ -226,6 +229,80 @@ describe("inspectGraphStorage consistency on PostgreSQL", () => {
     expect(inspection.relations).toEqual(baseline.relations);
   });
 
+  for (const expected of ["snapshot", "per-statement"] as const) {
+    const isolationLevel =
+      expected === "snapshot" ? "repeatable_read" : "read_committed";
+    it(`reports ${expected} when the caller already owns a ${isolationLevel} transaction`, async (ctx) => {
+      if (pools === undefined) {
+        ctx.skip();
+        return;
+      }
+      const { baseline, writing } = await populatedGraph(pools.readCommitted, {
+        dropRequestedOptions: false,
+      });
+      const enclosing = createPostgresBackend(drizzle(pools.readCommitted));
+      const cleared = { count: 0 };
+      const inspection = await enclosing.transactionWithNative(
+        async (_caller, native) => {
+          const overCaller = createPostgresBackend(native);
+          const observed = readingBackend(overCaller, {
+            dropRequestedOptions: false,
+            afterFirstCount: async () => {
+              await writing.clear();
+              cleared.count += 1;
+            },
+          });
+          return inspectGraphStorage(createStore(writing.graph, observed));
+        },
+        { isolationLevel, accessMode: "read_write" },
+      );
+
+      expect(cleared.count).toBe(1);
+      expect(inspection.consistency).toBe(expected);
+      expect(rowsOf(baseline, "nodes")).toBe(1);
+      expect(rowsOf(baseline, "schemaVersions")).toBeGreaterThan(0);
+      expect(rowsOf(inspection, "nodes")).toBe(1);
+      expect(rowsOf(inspection, "schemaVersions")).toBe(
+        expected === "snapshot" ? rowsOf(baseline, "schemaVersions") : 0,
+      );
+    });
+  }
+
+  it("does not retry a caller-bound inspection after its counting target fails", async (ctx) => {
+    if (pools === undefined) {
+      ctx.skip();
+      return;
+    }
+    const { writing } = await populatedGraph(pools.readCommitted, {
+      dropRequestedOptions: false,
+    });
+    const enclosing = createPostgresBackend(drizzle(pools.readCommitted));
+    const failure = new Error(
+      "the counting target failed after its first read",
+    );
+    const attempts = { count: 0 };
+    await enclosing.transactionWithNative(
+      async (_caller, native) => {
+        const overCaller = createPostgresBackend(native);
+        const observed = readingBackend(overCaller, {
+          dropRequestedOptions: false,
+          afterFirstCount: () => {
+            attempts.count += 1;
+            return Promise.reject(failure);
+          },
+        });
+        await expect(
+          inspectGraphStorage(createStore(writing.graph, observed)),
+        ).rejects.toBe(failure);
+        expect(
+          await createStore(writing.graph, overCaller).nodes.Note.count(),
+        ).toBe(1);
+      },
+      { isolationLevel: "read_committed", accessMode: "read_write" },
+    );
+    expect(attempts.count).toBe(1);
+  });
+
   it("reports per-statement when the transaction declares no session isolation read, although repeatable read was requested", async (ctx) => {
     if (pools === undefined) {
       ctx.skip();
@@ -243,5 +320,61 @@ describe("inspectGraphStorage consistency on PostgreSQL", () => {
     // fact to observe, the result must not claim what it cannot prove.
     expect(inspection.relations).toEqual(baseline.relations);
     expect(inspection.consistency).toBe("per-statement");
+  });
+});
+
+describe("listGraphIds transaction boundary on PostgreSQL", () => {
+  it("lists an uncommitted graph on the caller's read-write session and leaves rollback to that caller", async (ctx) => {
+    if (pools === undefined) {
+      ctx.skip();
+      return;
+    }
+    const root = createPostgresBackend(drizzle(pools.readCommitted));
+    const graph = defineGraph({
+      id: "inventory_uncommitted",
+      nodes: { Note: { type: Note } },
+      edges: {},
+    });
+    const rollback = new Error("rollback owned by the caller");
+    const options = { prefix: graph.id };
+    await expect(
+      root.transactionWithNative(
+        async (_caller, native) => {
+          const overCaller = createPostgresBackend(native);
+          const [store] = await createStoreWithSchema(graph, overCaller);
+          await store.nodes.Note.create({ body: "only visible to the caller" });
+          expect(await listGraphIds(overCaller, options)).toEqual([graph.id]);
+          expect(await listGraphIds(root, options)).toEqual([]);
+          throw rollback;
+        },
+        { isolationLevel: "read_committed", accessMode: "read_write" },
+      ),
+    ).rejects.toBe(rollback);
+    expect(await listGraphIds(root, options)).toEqual([]);
+  });
+
+  it("opens a read-only transaction for a root inventory", async (ctx) => {
+    if (pools === undefined) {
+      ctx.skip();
+      return;
+    }
+    const root = createPostgresBackend(drizzle(pools.readCommitted));
+    const modes: (string | undefined)[] = [];
+    const observed = deriveBackend(root, {
+      transaction: (body, options) =>
+        root.transaction(async (target) => {
+          const [settings] = await target.execute<{ mode: string }>(
+            asCompiledRowsSql(
+              sql`SELECT current_setting('transaction_read_only') AS mode`,
+            ),
+          );
+          modes.push(settings?.mode);
+          return body(target);
+        }, options),
+    });
+    expect(
+      await listGraphIds(observed, { prefix: "inventory_no_match" }),
+    ).toEqual([]);
+    expect(modes).toEqual(["on"]);
   });
 });

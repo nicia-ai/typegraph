@@ -120,6 +120,14 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # tests/store-runtime-version.test.ts loads the previous Store runtime
+      # port version from a pinned commit in the local object store and never
+      # fetches it; this shallow checkout lacks it, so it is provisioned here,
+      # before the runner starts. Under CI the suite fails, never skips, when
+      # the commit is absent.
+      - name: Provision the previous runtime port version
+        run: pnpm --filter @nicia-ai/typegraph exec node --import tsx scripts/previous-runtime-version.ts
+
       - name: Run unit tests
         env:
           TYPEGRAPH_LIBSQL_TMPDIR: /dev/shm
@@ -231,6 +239,14 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      # tests/store-runtime-version.test.ts loads the previous Store runtime
+      # port version from a pinned commit in the local object store and never
+      # fetches it; this shallow checkout lacks it, so it is provisioned here,
+      # before the runner starts. Under CI the suite fails, never skips, when
+      # the commit is absent.
+      - name: Provision the previous runtime port version
+        run: pnpm --filter @nicia-ai/typegraph exec node --import tsx scripts/previous-runtime-version.ts
 
       - name: Run coverage shard
         env:

@@ -41,6 +41,14 @@ export type SerializedBackendHandle = Readonly<{
    * derivation of `backend`. Closed by `close`.
    */
   createWrapper: () => Promise<AdapterBackend<unknown>>;
+  /**
+   * Builds the same second wrapper as {@link createWrapper}, through the
+   * lane's factory module as the module registry resolves it at the call:
+   * after `vi.resetModules()` and a fresh import of the package, the factory
+   * of that second copy of TypeGraph, so the wrapper is the one another copy
+   * builds over the same connection. Closed by `close`.
+   */
+  createWrapperOfLoadedCopy: () => Promise<AdapterBackend<unknown>>;
   close: () => Promise<void>;
 }>;
 

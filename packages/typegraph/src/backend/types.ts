@@ -150,6 +150,62 @@ export type VectorSearchFrontierTuning =
     }>;
 
 /**
+ * Whether an approximate vector search served by the engine's ANN form
+ * returns the same rows on every execution over an unchanged database.
+ *
+ * Cursor pagination needs it: every page of a search re-runs the search and
+ * positions itself among the candidates that run returns, so a search whose
+ * candidates change between runs skips and repeats rows. An approximate
+ * search on an engine that declares `repeatable: false`, or declares
+ * nothing, is refused by
+ * `paginate()`, `page()` and `stream()` with an
+ * `UnsupportedBackendCapabilityError` on
+ * `vector.repeatableApproximateSearch`; its `execute()` still runs, and two
+ * executions may return different neighbors.
+ *
+ * A repeatable declaration states the condition it holds under (`holds`):
+ *
+ * - `"always"`: the engine form has one retrieval path, so every execution
+ *   over an unchanged database returns the same rows.
+ * - `"for-unchanged-plan"`: the rows depend on the plan the database picks
+ *   and the settings that tune it, so executions return the same rows only
+ *   while what `holdConstant` names stays as it was. A page walk that
+ *   changes one of them between pages can page a different candidate set
+ *   than its first page (and `execute()`) ranked, skipping and repeating
+ *   rows; nothing detects that.
+ *
+ * - **pgvector**: `repeatable: true`, `holds: "for-unchanged-plan"`. An HNSW
+ *   or IVFFlat index scan is a deterministic walk of the index, and the cut
+ *   breaks distance ties by node id over the rows it returns, but the
+ *   planner may instead take an exact scan, and the index's search settings
+ *   change which candidates the walk reaches.
+ * - **sqlite-vec**: `repeatable: true`, `holds: "always"`. vec0's KNN is a
+ *   deterministic brute-force scan; tied neighbors at the `k` cut follow its
+ *   storage order.
+ * - **libSQL DiskANN**: `repeatable: false`. `vector_top_k` starts its graph
+ *   search from a randomly chosen node.
+ *
+ * A slot declared `indexType: "none"` is always served by an exact scan and
+ * is never refused.
+ */
+export type RepeatableApproximateSearch =
+  | Readonly<{ repeatable: true; holds: "always" }>
+  | Readonly<{
+      repeatable: true;
+      holds: "for-unchanged-plan";
+      /**
+       * What a caller paging an approximate search must hold constant
+       * between its pages for the walk to read one candidate set.
+       */
+      holdConstant: string;
+    }>
+  | Readonly<{
+      repeatable: false;
+      /** Why the engine's approximate search is not repeatable. */
+      reason: string;
+    }>;
+
+/**
  * Vector search capabilities.
  */
 export type VectorCapabilities = Readonly<{
@@ -177,6 +233,17 @@ export type VectorCapabilities = Readonly<{
    * option instead of inheriting silence — the exact defect this closes.
    */
   searchFrontierTuning: VectorSearchFrontierTuning;
+  /**
+   * Whether an approximate search returns the same rows on every execution
+   * over an unchanged database, and under what condition, which cursor
+   * pagination of one requires. See {@link RepeatableApproximateSearch}.
+   *
+   * Optional so an existing strategy keeps compiling, but never assumed: a
+   * strategy that does not state it resolves to `repeatable: false`
+   * (`resolveRepeatableApproximateSearch`), so it does not inherit a promise
+   * its engine may not keep.
+   */
+  repeatableApproximateSearch?: RepeatableApproximateSearch;
 }>;
 
 // ============================================================
@@ -446,6 +513,47 @@ export type BackendCapabilities = Readonly<{
    * coalescing, or write instead of making support depend on row state.
    */
   clearValidTo?: boolean;
+  /**
+   * What protects a node update between the read it is planned from and its
+   * row write. Two levels, each a promise about this backend's members:
+   *
+   * - `"version-and-props"`: the write is the only fence. `updateNode`
+   *   applies {@link UpdateNodeParams.expectedVersion} and
+   *   {@link UpdateNodeParams.expectedProps} in its UPDATE's own `WHERE`, and
+   *   `updateResolvedNodesBatch` applies each entry's `expectedVersion` and
+   *   `expectedProps`, so a row that no longer holds the version and props
+   *   that were read matches nothing. That closes every decision derived from
+   *   those two columns alone (the merged patch). It does not close one
+   *   derived from state beside the row (a uniqueness claim plan and its
+   *   probes): a peer that moves the row's claims and then restores the
+   *   row's version and props in between is not seen. So the store runs no
+   *   update of a kind with a unique constraint at this level: it is refused
+   *   before any statement, with `NODE_UPDATE_CLAIMS_REQUIRE_HELD_READ` on
+   *   an interactive backend and `CONSTRAINT_WRITE_FENCE_UNSUPPORTED` on
+   *   one without transactions. The bundled transactionless backends declare
+   *   this level.
+   * - `"held-read"`: the above, and the read is held to the write as well:
+   *   inside one transaction, {@link GraphBackend.lockNodes} with `"update"`
+   *   keeps every other session from writing the row until that transaction
+   *   ends (PostgreSQL `FOR NO KEY UPDATE`, a fence row under a `row` write
+   *   fence), or the declared write fence admits one writer at a time and
+   *   holds the writer slot before the read (SQLite `BEGIN IMMEDIATE`). The
+   *   predicate is then a backstop. The bundled backends with interactive
+   *   transactions declare this level.
+   *
+   * Every store node update is planned from a row it read and states both
+   * columns, so the store refuses a node update through a backend that
+   * declares neither level, with a `ConfigurationError`
+   * (`code: "NODE_UPDATE_PRECONDITION_UNSUPPORTED"`) raised before the write
+   * issues a statement. Absent: not declared. Backends built by the bundled
+   * factories declare it (`finalizeEngineCapabilities`). A backend derived
+   * through `deriveBackend` whose overlay replaces `updateNode` or
+   * `updateResolvedNodesBatch` does not inherit it, and one whose overlay
+   * replaces `lockNodes` inherits `"held-read"` only as
+   * `"version-and-props"`: the overlay restates it by overriding
+   * `capabilities` too.
+   */
+  nodeUpdatePrecondition?: "version-and-props" | "held-read";
   /**
    * Whether the backend's `execute()` supports `UPDATE … RETURNING`. Absent or
    * `true` means supported (every engine TypeGraph ships — SQLite ≥ 3.35,
@@ -882,6 +990,58 @@ export type UpdateNodeParams = Readonly<{
    * zero rows and surfaces as a `no_row_returned` `DatabaseOperationError`.
    */
   expectedValidFrom?: string | null;
+  /**
+   * The row `version` this write ASSERTS the target row still carries: the
+   * version of the row the caller read and decided this write from.
+   *
+   * A node update is a read-then-write pair. Its props are merged over, and its
+   * uniqueness claims planned from, the row it read; under PostgreSQL READ
+   * COMMITTED another session can commit a write to the same row between the
+   * two. An UPDATE predicated on identity alone then writes props computed from
+   * a superseded row over the newer one, and leaves claims planned for neither.
+   * Stating the version puts it in the UPDATE's own `WHERE`, where a row that
+   * moved matches nothing and surfaces as the `no_row_returned`
+   * `DatabaseOperationError`: the store's cue to re-read and decide again.
+   *
+   * The version counts a row's writes, not its incarnations: a node hard
+   * deleted and created again under the same id starts again at version 1, so
+   * the store states {@link expectedProps} beside it.
+   *
+   * The store states it on every node update it plans from a read row, only
+   * through a backend that declares
+   * {@link BackendCapabilities.nodeUpdatePrecondition}, and checks that the
+   * returned row's `version` is exactly one past it. A backend that declares
+   * the capability MUST apply the predicate when it is present, on the same
+   * terms as {@link expectedValidFrom}.
+   */
+  expectedVersion?: number;
+  /**
+   * The stored `props` this write ASSERTS the target row still holds: the
+   * props of the row the caller read, as JSON text (`rowPropsToJsonText`).
+   *
+   * Everything a node update decides is derived from them: the patch it
+   * merges over them and the uniqueness claim transition it plans from them.
+   * With {@link expectedVersion} they make the write land only on a row that
+   * holds exactly what the decision read. A row hard-deleted and recreated
+   * under the same id with other props matches nothing, even when its version
+   * and every timestamp equal the row that was read (same-millisecond
+   * recreate); one recreated with the same props is, for every decision the
+   * write made, the row that was read.
+   *
+   * A backend that declares {@link BackendCapabilities.nodeUpdatePrecondition}
+   * MUST compare it with the stored column as the column's own type compares
+   * (SQLite text equality, PostgreSQL `jsonb` equality), so that a mismatch
+   * matches no row and surfaces as the `no_row_returned`
+   * `DatabaseOperationError`.
+   *
+   * SQLite drivers hand back the stored text, which is stated unchanged. The
+   * PostgreSQL drivers hand back the parsed value, which is stated
+   * re-serialized, and `jsonb` equality matches it for every value a
+   * JavaScript string, boolean or number holds. A stored number no JavaScript
+   * number represents exactly (written outside the store) makes the write
+   * match nothing every time: the update is refused, never misapplied.
+   */
+  expectedProps?: string;
   incrementVersion?: boolean;
   /** If true, clears deleted_at (un-deletes the node). Used by upsert. */
   clearDeleted?: boolean;
@@ -955,6 +1115,11 @@ export type ResolvedNodeUpdateBatchEntry = Readonly<{
   props: Readonly<Record<string, unknown>>;
   /** The preimage version the batch must still observe for every member. */
   expectedVersion: number;
+  /**
+   * The preimage's stored props, as JSON text, the batch must still observe
+   * for every member: see {@link UpdateNodeParams.expectedProps}.
+   */
+  expectedProps: string;
 }>;
 
 /**
@@ -990,12 +1155,21 @@ export type DeleteNodeParams = Readonly<{
  *   edge write holds, so the edge read that follows sees that edge once it
  *   commits. PostgreSQL spells it `FOR UPDATE`.
  *
+ * - `"update"`: a node update's planning read, the read its merged props,
+ *   uniqueness claim plan and uniqueness probes are all derived from. It is
+ *   held to the update's row write, so no other session can update, move,
+ *   soft-delete or hard-delete the row in between: every other writer of the
+ *   row takes `"update"` or `"delete"`, or writes the row, and waits. It does
+ *   not wait on endpoint locks, which never change the row. PostgreSQL spells
+ *   it `FOR NO KEY UPDATE`, the lock its own `UPDATE` of a non-key column
+ *   takes.
+ *
  * An engine that admits one writer at a time (SQLite) already serializes the
- * two writes, so it takes neither lock. An engine with no row locks (declared
- * `writeFence: { mechanism: "row" }`) takes one keyed fence row per node for
- * both purposes, before the read and in the same transaction.
+ * writes, so it takes none of these locks. An engine with no row locks
+ * (declared `writeFence: { mechanism: "row" }`) takes one keyed fence row per
+ * node for every purpose, before the read and in the same transaction.
  */
-export type NodeRowLock = "edgeEndpoint" | "delete";
+export type NodeRowLock = "edgeEndpoint" | "delete" | "update";
 
 /**
  * Parameters for inserting an edge.
@@ -4013,7 +4187,7 @@ export type AdapterBackend<TNativeTransaction> = GraphBackend &
       ) => Promise<T>,
       options?: TransactionOptions,
     ) => Promise<T>;
-    /** Adopts a caller-owned, already-open adapter transaction. */
+    /** Adopts a live adapter transaction. Server PostgreSQL drivers require a TypeGraph-witnessed handle. */
     adoptTransaction: (
       this: void,
       externalTransaction: TNativeTransaction,
@@ -4361,6 +4535,20 @@ export type SchemaCommitPreflightBackend = TransactionBackend &
   }>;
 
 /**
+ * How each read member of a {@link createTransactionReadBackend} projection
+ * is admitted on its transaction's session: `enter` admits one read call and
+ * returns the transaction its statements go through, refusing it with a
+ * thrown error when it may not run, and `exit` releases it once it has
+ * settled.
+ *
+ * @internal
+ */
+export type TransactionReadAdmission = Readonly<{
+  enter: () => TransactionBackend;
+  exit: () => void;
+}>;
+
+/**
  * Builds the actual runtime projection exposed as `TransactionContext.backend`.
  * This is an explicit object rather than a type-only narrowing so portable
  * callers cannot discover write or statement-execution methods on the
@@ -4368,17 +4556,22 @@ export type SchemaCommitPreflightBackend = TransactionBackend &
  *
  * `backend` supplies what the projection exposes without a statement: its
  * identity, its compiler, and which optional read members it implements.
- * Every read member's call goes through the transaction `reads()` returns at
- * that call — the Store hands one operation of the transaction's session per
- * call — which is the same transaction `backend` is.
+ * Every read member's call is one read call of the transaction's session:
+ * admitted by `reads.enter()` (the transaction it returns is the same
+ * transaction `backend` is) and released by `reads.exit()` once its promise
+ * has settled. Every read member returns a promise and never throws
+ * synchronously: a refused admission, or a member's own throw, rejects it.
  *
  * @internal
  */
 export function createTransactionReadBackend(
   backend: TransactionBackend,
-  reads: () => TransactionBackend,
+  reads: TransactionReadAdmission,
 ): TransactionReadBackend {
   const compileSql = backend.compileSql;
+  // Every read member is async, so a refusal `reads.enter()` raises before
+  // the call's statement (an overlapping unit, a doomed transaction) rejects
+  // that member's promise instead of escaping synchronously.
 
   return Object.freeze({
     dialect: backend.dialect,
@@ -4392,48 +4585,176 @@ export function createTransactionReadBackend(
     ...(backend.vectorStrategy === undefined ?
       {}
     : { vectorStrategy: backend.vectorStrategy }),
-    getNode: (graphId, kind, id) => reads().getNode(graphId, kind, id),
+    getNode: async (graphId, kind, id) => {
+      const transaction = reads.enter();
+      try {
+        return await transaction.getNode(graphId, kind, id);
+      } finally {
+        reads.exit();
+      }
+    },
     ...(backend.getNodes === undefined ?
       {}
     : {
-        getNodes: (graphId: string, kind: string, ids: readonly string[]) =>
-          presentReadMember(reads(), "getNodes")(graphId, kind, ids),
+        getNodes: async (
+          graphId: string,
+          kind: string,
+          ids: readonly string[],
+        ) => {
+          const transaction = reads.enter();
+          try {
+            return await presentReadMember(transaction, "getNodes")(
+              graphId,
+              kind,
+              ids,
+            );
+          } finally {
+            reads.exit();
+          }
+        },
       }),
-    getEdge: (graphId, id) => reads().getEdge(graphId, id),
+    getEdge: async (graphId, id) => {
+      const transaction = reads.enter();
+      try {
+        return await transaction.getEdge(graphId, id);
+      } finally {
+        reads.exit();
+      }
+    },
     ...(backend.getEdges === undefined ?
       {}
     : {
-        getEdges: (graphId: string, ids: readonly string[]) =>
-          presentReadMember(reads(), "getEdges")(graphId, ids),
+        getEdges: async (graphId: string, ids: readonly string[]) => {
+          const transaction = reads.enter();
+          try {
+            return await presentReadMember(transaction, "getEdges")(
+              graphId,
+              ids,
+            );
+          } finally {
+            reads.exit();
+          }
+        },
       }),
-    countEdgesAtEndpoint: (params) => reads().countEdgesAtEndpoint(params),
-    edgeExistsBetween: (params) => reads().edgeExistsBetween(params),
-    findEdgesConnectedTo: (params) => reads().findEdgesConnectedTo(params),
-    findNodesByKind: (params) => reads().findNodesByKind(params),
+    countEdgesAtEndpoint: async (params) => {
+      const transaction = reads.enter();
+      try {
+        return await transaction.countEdgesAtEndpoint(params);
+      } finally {
+        reads.exit();
+      }
+    },
+    edgeExistsBetween: async (params) => {
+      const transaction = reads.enter();
+      try {
+        return await transaction.edgeExistsBetween(params);
+      } finally {
+        reads.exit();
+      }
+    },
+    findEdgesConnectedTo: async (params) => {
+      const transaction = reads.enter();
+      try {
+        return await transaction.findEdgesConnectedTo(params);
+      } finally {
+        reads.exit();
+      }
+    },
+    findNodesByKind: async (params) => {
+      const transaction = reads.enter();
+      try {
+        return await transaction.findNodesByKind(params);
+      } finally {
+        reads.exit();
+      }
+    },
     ...(backend.findNodesAcrossKinds === undefined ?
       {}
     : {
-        findNodesAcrossKinds: (params: FindRowsAcrossKindsParams) =>
-          presentReadMember(reads(), "findNodesAcrossKinds")(params),
+        findNodesAcrossKinds: async (params: FindRowsAcrossKindsParams) => {
+          const transaction = reads.enter();
+          try {
+            return await presentReadMember(
+              transaction,
+              "findNodesAcrossKinds",
+            )(params);
+          } finally {
+            reads.exit();
+          }
+        },
       }),
-    countNodesByKind: (params) => reads().countNodesByKind(params),
-    findEdgesByKind: (params) => reads().findEdgesByKind(params),
+    countNodesByKind: async (params) => {
+      const transaction = reads.enter();
+      try {
+        return await transaction.countNodesByKind(params);
+      } finally {
+        reads.exit();
+      }
+    },
+    findEdgesByKind: async (params) => {
+      const transaction = reads.enter();
+      try {
+        return await transaction.findEdgesByKind(params);
+      } finally {
+        reads.exit();
+      }
+    },
     ...(backend.findActiveEdgesBySourceV1 === undefined ?
       {}
     : {
-        findActiveEdgesBySourceV1: (params: FindActiveEdgesBySourceV1Params) =>
-          presentReadMember(reads(), "findActiveEdgesBySourceV1")(params),
+        findActiveEdgesBySourceV1: async (
+          params: FindActiveEdgesBySourceV1Params,
+        ) => {
+          const transaction = reads.enter();
+          try {
+            return await presentReadMember(
+              transaction,
+              "findActiveEdgesBySourceV1",
+            )(params);
+          } finally {
+            reads.exit();
+          }
+        },
       }),
     ...(backend.findEdgesAcrossKinds === undefined ?
       {}
     : {
-        findEdgesAcrossKinds: (params: FindRowsAcrossKindsParams) =>
-          presentReadMember(reads(), "findEdgesAcrossKinds")(params),
+        findEdgesAcrossKinds: async (params: FindRowsAcrossKindsParams) => {
+          const transaction = reads.enter();
+          try {
+            return await presentReadMember(
+              transaction,
+              "findEdgesAcrossKinds",
+            )(params);
+          } finally {
+            reads.exit();
+          }
+        },
       }),
-    countEdgesByKind: (params) => reads().countEdgesByKind(params),
-    getActiveSchema: (graphId) => reads().getActiveSchema(graphId),
-    getSchemaVersion: (graphId, version) =>
-      reads().getSchemaVersion(graphId, version),
+    countEdgesByKind: async (params) => {
+      const transaction = reads.enter();
+      try {
+        return await transaction.countEdgesByKind(params);
+      } finally {
+        reads.exit();
+      }
+    },
+    getActiveSchema: async (graphId) => {
+      const transaction = reads.enter();
+      try {
+        return await transaction.getActiveSchema(graphId);
+      } finally {
+        reads.exit();
+      }
+    },
+    getSchemaVersion: async (graphId, version) => {
+      const transaction = reads.enter();
+      try {
+        return await transaction.getSchemaVersion(graphId, version);
+      } finally {
+        reads.exit();
+      }
+    },
     ...(compileSql === undefined ?
       {}
     : { compileSql: (query: SqlFragment) => compileSql(query) }),
@@ -4444,8 +4765,9 @@ export function createTransactionReadBackend(
  * `transaction`'s optional read member `key`, which
  * {@link createTransactionReadBackend} offers only when the transaction
  * implements it — and the transaction a read goes through is that same
- * transaction. Returned detached, as the projection always called it, so a
- * member's own synchronous throw stays synchronous.
+ * transaction. Returned detached, as the projection always called it; the
+ * projection's member awaits it, so its own throw rejects that member's
+ * promise.
  */
 function presentReadMember<
   Key extends
@@ -4505,6 +4827,20 @@ export type RunOptionallyInTransactionOptions = Readonly<{
    */
   transaction?: TransactionOptions;
 }>;
+
+/**
+ * Settings chosen by an internal read when it opens its own transaction.
+ * A savepoint inherits the caller's settings and still runs through the
+ * backend's normal admission path.
+ */
+export function readOptionsForTransactionOpen(
+  backend: Pick<GraphBackend, "commands">,
+  transaction: TransactionOptions,
+): Pick<RunOptionallyInTransactionOptions, "transaction"> | undefined {
+  return backend.commands.session === "transaction" ?
+      undefined
+    : { transaction };
+}
 
 /** What {@link runOptionallyInTransaction} actually did for this invocation. */
 export type OptionalTransactionExecution =

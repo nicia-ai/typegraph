@@ -9,17 +9,20 @@ import {
   type WriteFencePlan,
 } from "../../backend/capabilities/write-fence";
 import {
-  assertFencedSnapshotIsFresh,
+  assertFenceAcquisitionIsFresh,
   graphCommandCoordinationAcquisition,
   mintGraphCommandCoordination,
   normalizeGraphCommandIsolation,
   readGraphWriteFenceAcquisition,
 } from "../../backend/command-contract";
+import { isBackendDerivedFrom } from "../../backend/derive-backend";
 import { postgresFenceSql } from "../../backend/drizzle/postgres-fence-sql";
+import { resolveNativeTransactionHandle } from "../../backend/native-transaction-handle";
 import type {
   GraphBackend,
   GraphCommandCoordination,
   GraphCommandIsolation,
+  GraphCommandPort,
   GraphWriteFenceAcquisition,
 } from "../../backend/types";
 import {
@@ -29,7 +32,11 @@ import {
   RECORDED_MAX_REVISION,
   type RecordedInstant,
 } from "../../core/temporal";
-import { ConfigurationError, TransactionConflictError } from "../../errors";
+import {
+  CompilerInvariantError,
+  ConfigurationError,
+  TransactionConflictError,
+} from "../../errors";
 import {
   recordedAnchorsTable,
   type SqlSchema,
@@ -43,6 +50,14 @@ import {
   isSerializationFailure,
   withRecordedRelationsPrecondition,
 } from "../../utils/sql-errors";
+import {
+  nativeBackendReadOnlyGraph,
+  transactionWriteAccessRefusal,
+} from "../native-transaction-state";
+import {
+  isSessionStatementSurface,
+  type TransactionSession,
+} from "../operation-scope";
 import { recordedAnchorOwner } from "../recorded-anchor-origin";
 import { executeStatement } from "./guards";
 
@@ -167,33 +182,116 @@ declare const GRAPH_WRITE_LOCK_BRAND: unique symbol;
 export type GraphWriteLock = Readonly<{
   [GRAPH_WRITE_LOCK_BRAND]: true;
   coordination: GraphCommandCoordination | undefined;
+  /**
+   * The single-flight memo of the session the lock was taken in, when a
+   * capture scope bound one ({@link RecordedGraphLockMemo}): a later decision
+   * made under this evidence ({@link lockRecordedGraphDecision}) reads and
+   * updates the same memo.
+   */
+  graphLocks: RecordedGraphLockMemo | undefined;
 }>;
 
 const UNCOORDINATED_GRAPH_WRITE_LOCK = Object.freeze({
   coordination: undefined,
+  graphLocks: undefined,
 }) as GraphWriteLock;
 
+type GraphWriteLockEvidence = Readonly<{
+  graphId: string;
+  target: object;
+  nativeTransaction: object | undefined;
+  acquisition: GraphWriteFenceAcquisition;
+}>;
+
+type OwnedGraphWriteLock = GraphWriteLock &
+  Readonly<{ evidence?: GraphWriteLockEvidence }>;
+
+/**
+ * Evidence is recorded on the acquired lock itself. A command port or
+ * capture memo can be shared by wrappers, so neither can replace the native
+ * transaction proof. Without an engine record only the exact issuing
+ * backend and its direct derivation chain are trusted.
+ */
 function acquiredGraphWriteLock(
   target: Pick<GraphBackend, "commands">,
   graphId: string,
   acquisition: GraphWriteFenceAcquisition,
+  graphLocks: RecordedGraphLockMemo | undefined,
 ): GraphWriteLock {
-  return Object.freeze({
+  const evidence: GraphWriteLockEvidence = Object.freeze({
+    graphId,
+    target,
+    nativeTransaction: resolveNativeTransactionHandle(target),
+    acquisition,
+  });
+  const lock = {
     coordination: mintGraphCommandCoordination(
       target.commands,
       graphId,
       acquisition,
     ),
-  }) as GraphWriteLock;
+    graphLocks,
+  } as GraphWriteLock;
+  Object.defineProperty(lock, "evidence", { value: evidence });
+  return Object.freeze(lock);
+}
+
+/** Reads the acquisition only on the graph and native transaction that earned it. */
+export function graphWriteLockAcquisitionFor(
+  target: object,
+  graphId: string,
+  lock: OwnedGraphWriteLock,
+): GraphWriteFenceAcquisition | undefined {
+  if (lock.coordination === undefined) return undefined;
+  const evidence = lock.evidence;
+  const owner =
+    evidence?.nativeTransaction === undefined ?
+      target === evidence?.target ||
+      (evidence !== undefined && isBackendDerivedFrom(target, evidence.target))
+    : resolveNativeTransactionHandle(target) === evidence.nativeTransaction;
+  if (evidence?.graphId !== graphId || !owner) {
+    throw new CompilerInvariantError(
+      "A keyed graph write lock cannot serve another graph or transaction.",
+      { graphId },
+    );
+  }
+  return evidence.acquisition;
+}
+
+/**
+ * Bind verified evidence to the exact port read by this command. A getter
+ * may provide a different transparent wrapper for every dispatch.
+ */
+export function graphWriteLockCoordinationFor(
+  target: object,
+  graphId: string,
+  lock: GraphWriteLock,
+  port: GraphCommandPort,
+): GraphCommandCoordination | undefined {
+  const acquisition = graphWriteLockAcquisitionFor(target, graphId, lock);
+  const coordination = lock.coordination;
+  if (acquisition === undefined || coordination === undefined) return undefined;
+  return (
+      graphCommandCoordinationAcquisition(port, coordination, graphId) ===
+        acquisition
+    ) ?
+      coordination
+    : mintGraphCommandCoordination(port, graphId, acquisition);
 }
 
 /** Record a graph write fence acquired by a combined backend primitive. */
 export function acquiredGraphWriteLockFromCombinedFence(
-  target: Pick<GraphBackend, "commands">,
+  target: Pick<GraphBackend, "commands" | "dialect">,
   graphId: string,
   acquisition: GraphWriteFenceAcquisition,
+  graphLocks: RecordedGraphLockMemo | undefined,
 ): GraphWriteLock {
-  return acquiredGraphWriteLock(target, graphId, acquisition);
+  return acquiredGraphWriteLock(
+    target,
+    graphId,
+    acquisition,
+    ownGraphLockMemo(target, graphId, graphLocks),
+  );
 }
 
 /**
@@ -206,20 +304,34 @@ export function uncapturedGraphWriteLock(): GraphWriteLock {
   return UNCOORDINATED_GRAPH_WRITE_LOCK;
 }
 
+// Module-private: only `createRecordedGraphLockMemo` records a memo's owner,
+// and only `ownGraphLockMemo` reads it.
+const GRAPH_LOCK_MEMO_OWNER: unique symbol = Symbol(
+  "typegraph.recordedGraphLockMemoOwner",
+);
+
 /**
  * Per-transaction memo of graphs whose advisory lock is already held.
  *
  * `pg_advisory_xact_lock` is reentrant and held until the top-level
  * transaction ends, so re-acquiring it on every captured write inside one
  * transaction is pure round-trip churn — a multi-write transaction paid one
- * lock round trip per write. The capture layer registers its per-transaction
- * backend here; every lock path that receives that backend (the capture
- * delegate's own writes, `runInWriteTransaction`, provenance) then skips the
+ * lock round trip per write. A capture scope creates one and binds it to the
+ * transaction session it captures (`recordedGraphLockMemoOf`); every lock
+ * path that runs in an operation of that session (the capture delegate's own
+ * writes, `runInWriteTransaction`, provenance) passes it, and a lock taken
+ * into it carries it (`GraphWriteLock.graphLocks`), so it skips the
  * `SqlFragment` once the graph's lock is held.
  *
- * Keyed weakly by the backend object: the delegate is created per transaction,
- * so memo lifetime equals lock lifetime. The recorded savepoint coordinator
- * checkpoints and restores this memo with captured touches. No other
+ * It is bound to the transaction session it was created on, and every path
+ * that reads, fills or carries it refuses it on any other
+ * ({@link ownGraphLockMemo}): its entries are acquisitions that session
+ * made, and a lock minted from one on another transaction would certify a
+ * fence that transaction never took.
+ *
+ * Its lifetime is the capture scope's, one transaction. The scope registers
+ * it as a savepoint checkpoint with its captured touches, so a unit that
+ * rolls back restores both. No other
  * savepoint can sit between two writes of a Store-owned history transaction:
  * its callback holds no raw SQL handle (`tx.sql` is withheld under capture,
  * and `tx.backend` executes no statements). A `withRecordedTransaction`
@@ -240,14 +352,51 @@ export type RecordedGraphLockMemo = Map<
   Promise<GraphWriteFenceAcquisition>
 >;
 
-export function createRecordedGraphLockMemo(): RecordedGraphLockMemo {
-  return new Map();
+/** A memo as {@link ownGraphLockMemo} reads its owner. */
+type OwnedGraphLockMemo = RecordedGraphLockMemo &
+  Readonly<{ [GRAPH_LOCK_MEMO_OWNER]?: TransactionSession }>;
+
+/** A new memo, bound to `session`, the transaction session it serves. */
+export function createRecordedGraphLockMemo(
+  session: TransactionSession,
+): RecordedGraphLockMemo {
+  const memo: RecordedGraphLockMemo = new Map();
+  Object.defineProperty(memo, GRAPH_LOCK_MEMO_OWNER, { value: session });
+  return memo;
 }
 
-const recordedGraphLockMemos = new WeakMap<object, RecordedGraphLockMemo>();
 /**
- * Seeds the registered single-flight memo after another statement acquired the
- * same transaction-scoped graph lock.
+ * THE gate every path that reads, fills or carries a memo passes it through,
+ * before any statement and only on a path that goes on to consult it: `memo`
+ * when `target`, the surface the fence statement runs on, is a statement
+ * surface of the session the memo was created for
+ * ({@link isSessionStatementSurface}), refused otherwise. A memo with no owner
+ * was not made by {@link createRecordedGraphLockMemo} and is refused as well.
+ *
+ * The test is on the backend `target` is and was derived from, never on a
+ * value read off one of its members: a backend may hand out a new command
+ * port wrapper on every read of the same pinned transaction.
+ */
+function ownGraphLockMemo(
+  target: Pick<GraphBackend, "dialect">,
+  graphId: string,
+  memo: OwnedGraphLockMemo | undefined,
+): RecordedGraphLockMemo | undefined {
+  if (memo === undefined) return undefined;
+  const owner = memo[GRAPH_LOCK_MEMO_OWNER];
+  if (owner === undefined || !isSessionStatementSurface(owner, target)) {
+    throw new CompilerInvariantError(
+      "A graph-lock memo filled on one transaction cannot serve another.",
+      { graphId },
+    );
+  }
+  return memo;
+}
+
+/**
+ * Seeds the session's single-flight memo (`memo`, when a capture scope bound
+ * one) after another statement acquired the same transaction-scoped graph
+ * lock.
  *
  * The combined schema/graph fence is the only caller: it invokes this only
  * after its statement succeeds. An existing entry is never replaced — it may
@@ -255,30 +404,14 @@ const recordedGraphLockMemos = new WeakMap<object, RecordedGraphLockMemo>();
  * eviction/error semantics.
  */
 export function memoizeAcquiredRecordedGraphWriteLock(
-  backend: object,
+  target: Pick<GraphBackend, "dialect">,
+  graphLocks: RecordedGraphLockMemo | undefined,
   graphId: string,
   acquisition: GraphWriteFenceAcquisition,
 ): void {
-  const memo = recordedGraphLockMemos.get(backend);
+  const memo = ownGraphLockMemo(target, graphId, graphLocks);
   if (memo === undefined || memo.has(graphId)) return;
   memo.set(graphId, Promise.resolve(acquisition));
-}
-
-/**
- * The single-flight memo registered for `backend`, so a lock taken through a
- * different statement target of the same transaction shares it.
- */
-export function registeredRecordedGraphLockMemo(
-  backend: object,
-): RecordedGraphLockMemo | undefined {
-  return recordedGraphLockMemos.get(backend);
-}
-
-export function registerRecordedGraphLockMemo(
-  backend: object,
-  memo: RecordedGraphLockMemo,
-): void {
-  recordedGraphLockMemos.set(backend, memo);
 }
 
 /** The operation a stale-snapshot refusal of the graph write fence names. */
@@ -362,6 +495,21 @@ function keyedRecordedGraphFence(
 }
 
 /**
+ * Whether {@link lockRecordedGraphWrite} on `target` writes: under a `row`
+ * write fence the per-graph lock is an upsert of the graph's fence row, which
+ * a transaction opened `read_only` must not run (PostgreSQL rejects it with
+ * `25006`; SQLite would let it write). Every other plan takes no row: an
+ * advisory lock, the engine's writer slot or the caller's serialization.
+ */
+export function recordedGraphWriteLockWrites(
+  target: Pick<GraphBackend, "capabilities" | "dialect">,
+): boolean {
+  return (
+    keyedRecordedGraphFence(target, "recorded graph write")?.kind === "row"
+  );
+}
+
+/**
  * Takes the per-graph write fence: the keyed exclusion and the session's
  * isolation fact, and nothing else. Under an advisory `lock` plan the graph's
  * fence row is left alone — a holder that only captures history, advances a
@@ -373,10 +521,11 @@ function keyedRecordedGraphFence(
 export async function lockRecordedGraphWrite(
   target: GraphWriteFenceTarget,
   graphId: string,
-  memo?: RecordedGraphLockMemo,
+  graphLocks: RecordedGraphLockMemo | undefined,
 ): Promise<GraphWriteLock> {
   const fence = keyedRecordedGraphFence(target, "recorded graph write");
   if (fence === undefined) return uncapturedGraphWriteLock();
+  const memo = ownGraphLockMemo(target, graphId, graphLocks);
   const acquire = (): Promise<GraphWriteFenceAcquisition> =>
     executeGraphWriteFenceStatement(
       target,
@@ -385,34 +534,67 @@ export async function lockRecordedGraphWrite(
         graphId,
       ),
     );
-  const effectiveMemo = memo ?? recordedGraphLockMemos.get(target);
-  if (effectiveMemo === undefined) {
-    return acquiredGraphWriteLock(target, graphId, await acquire());
+  if (memo === undefined) {
+    return acquiredGraphWriteLock(target, graphId, await acquire(), undefined);
   }
-  let pending = effectiveMemo.get(graphId);
+  let pending = memo.get(graphId);
   if (pending === undefined) {
     pending = acquire().catch((error: unknown) => {
-      effectiveMemo.delete(graphId);
+      memo.delete(graphId);
       throw error;
     });
-    effectiveMemo.set(graphId, pending);
+    memo.set(graphId, pending);
   }
   const acquisition = await pending;
-  return acquiredGraphWriteLock(target, graphId, acquisition);
+  return acquiredGraphWriteLock(target, graphId, acquisition, memo);
 }
 
-function advancedFenceRow(
-  target: Pick<GraphBackend, "commands">,
+/**
+ * THE refusal of a held lock paired with another session's memo. A lock
+ * carries the memo of the session that took it, so a held lock and a session
+ * memo that disagree are a lock from one session handed to a decision of
+ * another; that is refused, before any statement, rather than resolved in
+ * favour of either. It compares the two values and reads neither memo, so it
+ * runs before every return that hands `held` back, an already advanced fence
+ * included.
+ */
+function assertDecisionLockOfSession(
   graphId: string,
-  lock: GraphWriteLock,
-): boolean {
-  return (
-    lock.coordination !== undefined &&
-    graphCommandCoordinationAcquisition(
-      target.commands,
-      lock.coordination,
-      graphId,
-    ).fenceRow === "advanced"
+  held: GraphWriteLock | undefined,
+  sessionGraphLocks: RecordedGraphLockMemo | undefined,
+): void {
+  const heldGraphLocks = held?.graphLocks;
+  if (
+    heldGraphLocks !== undefined &&
+    sessionGraphLocks !== undefined &&
+    heldGraphLocks !== sessionGraphLocks
+  ) {
+    throw new CompilerInvariantError(
+      "A graph write lock taken in one transaction session cannot serve a lock-only decision of another session.",
+      { graphId },
+    );
+  }
+}
+
+/**
+ * The single-flight memo a lock-only decision reads and updates: the memo of
+ * the caller's session when it names one, otherwise the one `held` was taken
+ * into ({@link assertDecisionLockOfSession} has already refused a pair that
+ * disagrees). Whichever memo it is, it must be this transaction's
+ * ({@link ownGraphLockMemo}): a memo filled on another transaction, named on
+ * its own or carried by that transaction's lock, would hand this one
+ * acquisitions it never made.
+ */
+function decisionGraphLockMemo(
+  target: GraphWriteFenceTarget,
+  graphId: string,
+  held: GraphWriteLock | undefined,
+  sessionGraphLocks: RecordedGraphLockMemo | undefined,
+): RecordedGraphLockMemo | undefined {
+  return ownGraphLockMemo(
+    target,
+    graphId,
+    sessionGraphLocks ?? held?.graphLocks,
   );
 }
 
@@ -428,7 +610,9 @@ function advancedFenceRow(
  * the "other decider" of someone else's stale snapshot.
  *
  * `held` is the fence evidence the caller already works under. Evidence that
- * the row was advanced is returned as it is, at no statement. Evidence of the
+ * the row was advanced is returned as it is, at no statement, after the
+ * lock's graph and issuing transaction are verified: a lock earned on another
+ * transaction is refused, whatever command port the two handles expose. Evidence of the
  * exclusion alone is upgraded by re-issuing the deciding acquisition, which
  * re-enters the exclusion this transaction holds and advances the row behind
  * it. With no `held`, this is the acquisition itself, in one statement.
@@ -436,7 +620,7 @@ function advancedFenceRow(
  * Two cases yield evidence with no advanced row: a serialized engine or
  * deployment, which has no stale snapshot to detect, and an advisory fence
  * naming no fences relation, on which
- * {@link assertFencedSnapshotIsFresh} then refuses a snapshot isolation. A
+ * {@link assertFenceAcquisitionIsFresh} then refuses a snapshot isolation. A
  * `held` lock carrying no coordination is a frame that holds no keyed fence —
  * a serialized engine's, or a lock-free plan-time read; it is returned
  * unchanged rather than fenced late, out of lock order.
@@ -445,24 +629,32 @@ export async function lockRecordedGraphDecision(
   target: GraphWriteFenceTarget,
   graphId: string,
   held?: GraphWriteLock,
+  // The memo of the caller's session; defaults to the one `held` was taken
+  // into, and must be that one when both are present.
+  sessionGraphLocks?: RecordedGraphLockMemo,
 ): Promise<GraphWriteLock> {
-  // Decided before the plan is resolved: evidence with no coordination is a
-  // frame that holds no keyed fence, whatever its target could take.
+  // A frame that holds no keyed fence cannot acquire one out of lock order.
   if (held !== undefined && held.coordination === undefined) return held;
+  const heldAcquisition =
+    held === undefined ? undefined : (
+      graphWriteLockAcquisitionFor(target, graphId, held)
+    );
   const fence = keyedRecordedGraphFence(target, "recorded graph write");
   if (fence === undefined) return held ?? uncapturedGraphWriteLock();
-  if (held !== undefined && advancedFenceRow(target, graphId, held)) {
+  assertDecisionLockOfSession(graphId, held, sessionGraphLocks);
+  const memo = decisionGraphLockMemo(target, graphId, held, sessionGraphLocks);
+  if (held !== undefined && heldAcquisition?.fenceRow === "advanced")
     return held;
-  }
-  const memo = recordedGraphLockMemos.get(target);
   const memoized = memo?.get(graphId);
   if (memoized !== undefined) {
-    const lock = acquiredGraphWriteLock(target, graphId, await memoized);
-    if (advancedFenceRow(target, graphId, lock)) return lock;
+    const acquisition = await memoized;
+    if (acquisition.fenceRow === "advanced") {
+      return acquiredGraphWriteLock(target, graphId, acquisition, memo);
+    }
   }
   const { acquireKeyedSnapshotFence } = fence.sql;
   if (acquireKeyedSnapshotFence === undefined) {
-    return held ?? lockRecordedGraphWrite(target, graphId);
+    return held ?? lockRecordedGraphWrite(target, graphId, memo);
   }
   const pending = executeGraphWriteFenceStatement(
     target,
@@ -472,7 +664,7 @@ export async function lockRecordedGraphDecision(
     ),
   );
   if (memo === undefined) {
-    return acquiredGraphWriteLock(target, graphId, await pending);
+    return acquiredGraphWriteLock(target, graphId, await pending, undefined);
   }
   // The memo is what a later frame of this transaction reads, and what the
   // recorded savepoint coordinator checkpoints: a rollback to a savepoint
@@ -486,7 +678,7 @@ export async function lockRecordedGraphDecision(
     throw error;
   });
   memo.set(graphId, memoizedPending);
-  return acquiredGraphWriteLock(target, graphId, await memoizedPending);
+  return acquiredGraphWriteLock(target, graphId, await memoizedPending, memo);
 }
 
 /**
@@ -499,7 +691,7 @@ export async function lockRecordedGraphDecision(
  * one without the other: advance the graph's fence row under `held`
  * ({@link lockRecordedGraphDecision}), then require that this session observes
  * the deciders that held the fence before it
- * ({@link assertFencedSnapshotIsFresh}).
+ * ({@link assertFenceAcquisitionIsFresh}).
  *
  * @throws TransactionConflictError when another decider committed after this
  *   session's snapshot
@@ -513,12 +705,10 @@ export async function fenceLockOnlyDecision(
   refusal: Readonly<{ code: string; subject: string }>,
 ): Promise<void> {
   const lock = await lockRecordedGraphDecision(target, graphId, held);
-  assertFencedSnapshotIsFresh(
-    target.commands,
-    graphId,
-    lock.coordination,
-    refusal,
-  );
+  const acquisition = graphWriteLockAcquisitionFor(target, graphId, lock);
+  if (acquisition !== undefined) {
+    assertFenceAcquisitionIsFresh(graphId, acquisition, refusal);
+  }
 }
 
 function failInvalidClock(value: unknown, cause?: unknown): never {
@@ -752,6 +942,16 @@ export async function ensureRevisionOrigin(
   schema: SqlSchema,
   graphId: string,
 ): Promise<string> {
+  const readOnlyGraph = nativeBackendReadOnlyGraph(target);
+  if (readOnlyGraph !== undefined) {
+    const existing = await readRevisionOrigin(target, schema, graphId);
+    if (existing !== undefined) return existing;
+    throw transactionWriteAccessRefusal(
+      "store.allocationOwner()",
+      readOnlyGraph,
+      "Initialize the allocation owner outside the read-only transaction.",
+    );
+  }
   await ensureRevisionOriginsRelation(target, verdict);
   return ensureRevisionOriginRow(target, schema, graphId);
 }

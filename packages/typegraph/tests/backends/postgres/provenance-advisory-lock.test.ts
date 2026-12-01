@@ -362,13 +362,14 @@ describe.runIf(process.env["POSTGRES_URL"])(
       await acquireLock(clientA, recordedGraphWriteAdvisoryLockSql(graph.id));
 
       let callbackEntered = false;
-      const pendingTransaction = db.transaction((externalTx) =>
-        store.withRecordedTransaction(externalTx, async (tx) => {
-          callbackEntered = true;
-          await tx.nodes.Source.update(source.id, {
-            label: "updated-inside-adopted-transaction",
-          });
-        }),
+      const pendingTransaction = backend.transactionWithNative(
+        (_target, externalTx) =>
+          store.withRecordedTransaction(externalTx, async (tx) => {
+            callbackEntered = true;
+            await tx.nodes.Source.update(source.id, {
+              label: "updated-inside-adopted-transaction",
+            });
+          }),
       );
 
       const blocked = await raceTimeout(pendingTransaction, 500);

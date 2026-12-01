@@ -16,6 +16,7 @@ import type {
   AdapterBackend,
   GraphBackend,
   TransactionBackend,
+  TransactionOptions,
 } from "../../../src/backend/types";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
@@ -100,6 +101,7 @@ export function requirePostgres(
 export async function inCallerTransaction<T>(
   root: AdapterBackend<unknown>,
   body: (caller: TransactionBackend, overCaller: OverCaller) => Promise<T>,
+  transactionOptions?: TransactionOptions,
 ): Promise<T> {
   const outcome: { value?: T } = {};
   await root
@@ -112,7 +114,7 @@ export async function inCallerTransaction<T>(
         createPostgresBackend(native as never, options),
       );
       throw ROLLBACK;
-    })
+    }, transactionOptions)
     .catch((error: unknown) => {
       if (error !== ROLLBACK) throw error;
     });

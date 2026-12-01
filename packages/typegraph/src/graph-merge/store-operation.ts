@@ -15,9 +15,13 @@ import { asRecordedInstant } from "../core/temporal";
 import { type JsonValue } from "../core/types";
 import { storeOperationsTableName } from "../query/compiler/schema";
 import { sql } from "../query/sql-fragment";
-import { asCompiledRowsSql, asCompiledStatementSql } from "../query/sql-intent";
+import {
+  asCompiledRowsSql,
+  asCompiledWriteStatementSql,
+} from "../query/sql-intent";
 import {
   enterTransactionOperation,
+  type Operation,
   type OperationBackend,
   type StatementBackend,
 } from "../store/operation-scope";
@@ -56,6 +60,7 @@ import {
 import { err, ok, type Result } from "./result";
 import {
   type GraphDef,
+  isOwnStore,
   sha256Hex,
   type Store,
   storeBackend,
@@ -235,6 +240,22 @@ function assertStoreOperationSupport<G extends GraphDef>(
     );
   }
   requireOperationStatementMembers(backend);
+}
+
+/**
+ * Refuses a Store another copy of TypeGraph built, before any statement. The
+ * evidence row is written by a pre-commit hook attached under this copy's
+ * private option key, which that Store never reads: it would commit the
+ * mutation without the evidence, and a replay of the same key would apply the
+ * mutation again.
+ */
+function assertOwnOperationStore<G extends GraphDef>(store: Store<G>): void {
+  if (!isOwnStore(store)) {
+    throw new DurableOperationUnsupportedError(
+      "A durable Store operation needs the Store to be built by the same copy of TypeGraph that runs the operation; this Store was built by another copy.",
+      { details: { state: "store-from-another-copy" } },
+    );
+  }
 }
 
 async function operationScope<G extends GraphDef>(
@@ -437,6 +458,10 @@ export async function getStoreOperation<G extends GraphDef>(
 /**
  * Atomically persists native transaction writes and their terminal outcome.
  * Identical requests replay before invoking apply; conflicting payloads refuse.
+ *
+ * A Store another copy of TypeGraph built is refused with
+ * {@link DurableOperationUnsupportedError} (`details.state:
+ * "store-from-another-copy"`) before any statement and before `apply` runs.
  */
 export async function operateStore<G extends GraphDef>(
   store: Store<G>,
@@ -448,6 +473,7 @@ export async function operateStore<G extends GraphDef>(
     commitBoundary: boolean;
   } = { phase: "preflight", commitBoundary: false };
   try {
+    assertOwnOperationStore(store);
     assertStoreOperationSupport(store);
     const validated = requestSchema.safeParse(input);
     if (!validated.success)
@@ -467,12 +493,20 @@ export async function operateStore<G extends GraphDef>(
       result: JsonValue;
       receipt: TransactionReceipt;
       before: string | undefined;
+      /** The operation this attempt's callback entered. */
+      operation: Operation;
     }>;
     let pending: Pending | undefined;
     const options = withTransactionPreCommitHook(
+      store,
       { isolationLevel: "read_committed" },
-      async ({ backend }) => {
+      async () => {
         if (pending === undefined) return;
+        // The evidence is this call's own statement: it goes through the
+        // operation the callback entered, beneath any surface its session
+        // hands out (a history Store's capture surface refuses raw SQL), as
+        // every recorded control statement does.
+        const backend = pending.operation.control;
         const recorded =
           store.historyEnabled ?
             await readRecordedClock(
@@ -497,7 +531,7 @@ export async function operateStore<G extends GraphDef>(
         const serialized = JSON.stringify(evidence);
         const { executeStatement } = requireOperationStatementMembers(backend);
         await executeStatement(
-          asCompiledStatementSql(sql`
+          asCompiledWriteStatementSql(sql`
             INSERT INTO ${sql.identifier(storeOperationsTableName(store.revisionSchema))}
               (graph_id, origin, scope, idempotency_key, operation_digest, evidence)
             VALUES (${store.graphId}, ${request.target.owner.origin}, ${request.target.scope}, ${request.idempotencyKey}, ${operationDigest}, ${serialized})
@@ -552,7 +586,12 @@ export async function operateStore<G extends GraphDef>(
       assertJsonValue(measured.result, "result", "Durable Store operation");
       const result = structuredClone(measured.result);
       assertJsonValue(result, "result", "Durable Store operation");
-      const attempt: Pending = { result, receipt: measured.receipt, before };
+      const attempt: Pending = {
+        result,
+        receipt: measured.receipt,
+        before,
+        operation,
+      };
       pending = attempt;
       attemptState.phase = "evidence";
       return { outcome: "applied" as const, attempt };

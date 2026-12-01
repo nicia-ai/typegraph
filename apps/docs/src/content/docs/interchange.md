@@ -970,9 +970,27 @@ persisted a `validTo` below the new row's `validFrom`).
 The bound is read — and so restated — when the document states a `validFrom` to
 compare against it, or a lone `validTo` to check for an inverted window. A
 document that states **neither** makes no claim about the row's window, so its
-properties update is not fenced on the bound and a concurrent recreate that only
-moved the bound does not refuse it. This matches `store.nodes.*.update` exactly:
-a write asserts what its decision read, and nothing more.
+properties update is not fenced on the bound. This matches
+`store.nodes.*.update` exactly: a write asserts what its decision read, and
+nothing more.
+
+A node update is also protected against another session's write of the row
+between the import's read and its write. Under `onConflict: "update"` the
+import reads the rows it may update locked, inside its transaction, where the
+backend has row locks (PostgreSQL `FOR NO KEY UPDATE`; SQLite's writer slot
+already excludes every other writer): another session's update, delete, or
+hard delete and create under the same id waits for the import to commit, and
+the import's uniqueness transition is planned from the row it writes. The
+write is also fenced on the row's `version` and stored props, whatever the
+document states, as a backstop: it lands only on a row that still holds what
+was probed, and a row that does not is reported with the prefix below instead
+of being overwritten. The import then reads the row again and counts the
+unique values it holds now, not the ones it probed, when it checks the creates
+later in the same batch: a value the row gave up can be created, and one it
+took is refused for that row only. A row update refused for a unique value
+another session claimed after the batch probed it is reconciled the same way,
+so a later create of that value is refused for its row instead of aborting
+the import.
 
 A write that matches no row is reported per row, so an import whose earlier
 rows are already written is not aborted for it:

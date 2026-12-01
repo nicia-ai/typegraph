@@ -105,11 +105,13 @@ const ownerConstraintGraph = defineGraph({
 });
 
 /**
- * A child whose same-name constraint is scoped to its own kind, under a parent
- * whose declaration spans the hierarchy. `ScopeZChild` sorts after
- * `ScopeParent`, so the hierarchy axis is the parent's kind — an axis the
- * child's own scope does not claim, which is the shape a scope narrowed after
- * the claim was written leaves behind.
+ * A parent and child whose same-name constraint is scoped to each kind, after
+ * a declaration that spanned the hierarchy. `ScopeZChild` sorts after
+ * `ScopeParent`, so the hierarchy axis was the parent's kind; a child claim
+ * written then sits at an axis the child's own scope no longer claims, which
+ * is the shape a scope narrowed after the claim was written leaves behind.
+ * (Narrowing only the child's scope is refused: one name at two scopes in one
+ * hierarchy is `UNIQUE_CONSTRAINT_SCOPE_CONFLICT`.)
  */
 const SCOPED_CONSTRAINT = "scoped_email";
 
@@ -129,7 +131,7 @@ const scopeChangeGraph = defineGraph({
         {
           name: SCOPED_CONSTRAINT,
           fields: ["email"],
-          scope: "kindWithSubClasses",
+          scope: "kind",
           collation: "binary",
         },
       ],

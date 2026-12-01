@@ -80,7 +80,7 @@ function resolveAtomicMutationProfile(input: CommonAtomicMutationEligibility) {
   return resolveAtomicMutationPrograms(input.backend);
 }
 
-function atomicNodeProjectionFamilies(
+export function nodeProjectionFamilies(
   registration: NonNullable<GraphDef["nodes"][string]>,
 ): readonly ("embedding" | "fulltext")[] {
   return [
@@ -158,7 +158,7 @@ export function resolveAtomicNodeBatchExecutor(
     if (
       !supportsAtomicNodeProjections(
         projectionSupport,
-        atomicNodeProjectionFamilies(registration),
+        nodeProjectionFamilies(registration),
       )
     ) {
       return false;
@@ -236,7 +236,7 @@ export function resolveAtomicNodeReplacementBatchProgram(
   if (
     !supportsAtomicNodeProjections(
       executor.projectionSupport,
-      atomicNodeProjectionFamilies(registration),
+      nodeProjectionFamilies(registration),
     )
   ) {
     return;
@@ -461,8 +461,7 @@ export function resolveAtomicNodeDeleteBatchExecutor(
   ) {
     return;
   }
-  if (getSearchableFields(registration.type.schema).length > 0) return;
-  if (getEmbeddingFields(registration.type.schema).length > 0) return;
+  if (nodeProjectionFamilies(registration).length > 0) return;
   return executor;
 }
 
@@ -499,10 +498,7 @@ function supportsAtomicResolvedNodeKindProjections(
   const registration = input.graph.nodes[input.kind];
   return (
     registration !== undefined &&
-    supportsAtomicNodeProjections(
-      support,
-      atomicNodeProjectionFamilies(registration),
-    )
+    supportsAtomicNodeProjections(support, nodeProjectionFamilies(registration))
   );
 }
 

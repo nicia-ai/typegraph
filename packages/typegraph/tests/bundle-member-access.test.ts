@@ -89,7 +89,12 @@ const REASONED_FLOOR = 133;
 // write overlay, declared at its live count: 239 -> 244 live, 245 -> 250
 // declared. Its batch embedding delete shares the batch sync's
 // `deleteEmbedding`/`deleteEmbeddingBatch` choice, so those counts hold.
-const DEFERRED_LIVE_TOTAL = 244;
+// Set updates share one sidecar preflight between entry and execution.
+// That removes one duplicate access to each of the four fulltext and four
+// vector members, without widening their individual ceilings.
+// The insert dispatcher captures each optional node insert member once and
+// calls that exact member for refusal proof: 236 -> 232 live.
+const DEFERRED_LIVE_TOTAL = 232;
 const DEFERRED_DECLARED_TOTAL = 250;
 const EXCLUDED_COUNT = 5;
 // Lineage source selection reads the backend's own `lineage` once instead of
@@ -97,15 +102,17 @@ const EXCLUDED_COUNT = 5;
 // One `deleteEdgesBatch` read left the edge write pipeline: 386 -> 385.
 // Node bulkHardDelete (#460): one `findEdgesConnectedToNodes` and five
 // `hardDeleteNodesBatch` reads: 385 -> 391.
-const TOTAL_ROW_COUNT = 391;
+// The shared set-update preflight removes eight duplicate reads: 391 -> 383.
+// Capturing the four optional node insert members removes four duplicate reads.
+const TOTAL_ROW_COUNT = 379;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:168#executeStatement",
   "backend/migrate-recorded-time.ts:175#executeStatement",
   "identity/sql-target.ts:101#executeStatement",
   "identity/sql-target.ts:155#executeStatement",
   "store/recorded-capture/guards.ts:78#executeStatement",
-  "store/recorded-capture/guards.ts:95#executeStatement",
-  "store/recorded-capture/guards.ts:240#executeStatement",
+  "store/recorded-capture/guards.ts:99#executeStatement",
+  "store/recorded-capture/guards.ts:244#executeStatement",
 ] as const;
 
 function rowKey(
@@ -219,6 +226,21 @@ describe("live bundle member access scan (I6, T21)", () => {
     expect(scan.byClass.reasoned).toBe(REASONED_FLOOR);
   });
 
+  it("counts each captured optional node insert member once", () => {
+    const nodeInsertAccesses = scan.rows.filter(
+      (row) =>
+        row.file === "store/insert-dispatch.ts" &&
+        row.class === "deferred" &&
+        row.member.startsWith("insertNode"),
+    );
+    expect(nodeInsertAccesses.map((row) => row.member).toSorted()).toEqual([
+      "insertNodeIfAbsent",
+      "insertNodeNoReturn",
+      "insertNodesBatch",
+      "insertNodesBatchReturning",
+    ]);
+  });
+
   it("no deferred member exceeds its ceiling", () => {
     const overages: string[] = [];
     let deferredLiveTotal = 0;
@@ -244,7 +266,7 @@ describe("live bundle member access scan (I6, T21)", () => {
     expect(scan.byClass.deferred).toBe(DEFERRED_LIVE_TOTAL);
   });
 
-  it("the class partition covers every scanned row (total 385)", () => {
+  it("the class partition covers every scanned row", () => {
     // STATICALLY_REQUIRED_SITES asserted positively: each must appear in the
     // scan output, so an arm-(b) regression that stops resolving them fails
     // loudly here rather than silently shrinking the bucket.

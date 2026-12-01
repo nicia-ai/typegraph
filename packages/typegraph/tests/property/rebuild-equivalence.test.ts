@@ -872,9 +872,9 @@ async function applyWrite(
       // Inside a transaction an edge-create refusal propagates and rolls the
       // transaction back. On PostgreSQL a duplicate edge id reaches the
       // database as a failed INSERT: the store reports it as a
-      // `ValidationError`, but the transaction is left aborted and the next
-      // statement on it throws an untyped driver error, so catching it and
-      // writing on is not a sequence the store can complete.
+      // `ValidationError` and marks the generation doomed before a follow-up
+      // call can submit a statement. Propagate the original refusal so the
+      // rebuild oracle compares the transaction that actually rolled back.
       if (surface.inTransaction) await create();
       else await attempt("createEdge", create);
       return;

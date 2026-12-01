@@ -54,7 +54,7 @@ import { sql, type SqlFragment } from "../../query/sql-fragment";
 import { markFixedSchemaWorkingCopyBackend } from "../../store/fixed-schema-working-copy";
 import {
   enterOperation,
-  openTransactionSession,
+  openRootTransaction,
 } from "../../store/operation-scope";
 import {
   createStore,
@@ -64,6 +64,7 @@ import {
 import type { StoreOptions, WorkingCopyOptions } from "../../store/types";
 import { sha256Hex } from "../../utils/hash";
 import { err, ok, type Result } from "../../utils/result";
+import { settleAll } from "../../utils/settle-all";
 import { deriveBackend } from "../derive-backend";
 import type { TransactionLocalSetting } from "../transaction-local-settings";
 import type { VectorIndexType, VectorMetric } from "../types";
@@ -684,10 +685,10 @@ async function resolveAllocationIndexNames(
 ): Promise<ReadonlyMap<string, string>> {
   const prefix = allocationPhysicalPrefix(names);
   const reserved = resolveSystemIndexNames(names);
-  const entries = await Promise.all(
+  const entries = await settleAll(
     declarations
       .filter((declaration) => declaration.entity !== "vector")
-      .map(async (declaration) => {
+      .map((declaration) => async () => {
         const identity = relationalIndexIdentity(declaration);
         const digest = await sha256Hex(identity, 12);
         return [identity, `${prefix}gix_${digest}`] as const;
@@ -2115,12 +2116,11 @@ export function createPostgresWorkingCopyManager<G extends GraphDef>(
         ownershipToken,
         { schema, table: names.nodes },
       );
-      await sourceBackend.transaction(async (sourceTransaction) => {
-        // The clone opened this transaction on the source: its session opens
-        // here, and the clone is its one operation.
-        const operation = enterOperation(
-          openTransactionSession(sourceTransaction),
-        );
+      await openRootTransaction(sourceBackend, async (session) => {
+        // The clone opens this transaction on the source, in the one session
+        // of it (a history source's capture overlay opens its own), and the
+        // clone is its one operation.
+        const operation = enterOperation(session);
         const transaction = operation.backend;
         await assertAllocationSession(
           transaction,

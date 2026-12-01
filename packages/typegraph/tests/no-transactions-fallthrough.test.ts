@@ -78,10 +78,12 @@ const identityGraph = defineGraph({
 });
 
 describe("backends without interactive transactions fail closed at Store transactions", () => {
+  let controlBackend: GraphBackend;
   let backend: GraphBackend;
 
   beforeEach(() => {
-    backend = disableTransactions(createTestBackend());
+    controlBackend = createTestBackend();
+    backend = disableTransactions(controlBackend);
   });
 
   it("synthetic backend rejects backend.transaction() (sanity)", async () => {
@@ -188,17 +190,21 @@ describe("backends without interactive transactions fail closed at Store transac
       nodes: { Document: { type: Document } },
       edges: {},
     });
-    const store = await createRawInitializedStore(documentGraph, backend);
+    const control = await createRawInitializedStore(
+      documentGraph,
+      controlBackend,
+    );
 
-    await store.nodes.Document.create({
+    await control.nodes.Document.create({
       title: "First",
       body: "alpha beta",
     });
-    await store.nodes.Document.create({
+    await control.nodes.Document.create({
       title: "Second",
       body: "gamma delta",
     });
 
+    const store = createStore(documentGraph, backend);
     const result = await store.search.rebuildFulltext();
     expect(result.kinds).toContain("Document");
     expect(result.processed).toBe(2);

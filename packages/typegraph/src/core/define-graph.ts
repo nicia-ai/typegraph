@@ -10,7 +10,12 @@ import {
 } from "../indexes/auto-derive";
 import { type IndexDeclaration } from "../indexes/types";
 import { type OntologyRelation } from "../ontology/types";
+import {
+  computeClosuresFromOntology,
+  KindRegistry,
+} from "../registry/kind-registry";
 import { assertClaimAxisSafe } from "../store/claims/axis";
+import { assertUniquenessScopesCompatible } from "../store/claims/uniqueness-scope-conflict";
 import { createDataKeyedBag, hasOwnKey } from "../utils/object";
 import {
   isEdgeTargetMap,
@@ -47,6 +52,7 @@ import {
 import {
   assertUniqueConstraintOptions,
   NODE_UNIQUE_CONSTRAINT_DEFAULTS,
+  registeredUniquenessScopeDeclarations,
   type StatedUniqueConstraintOptions,
   withUniqueConstraintDefaults,
 } from "./unique-constraint-options";
@@ -618,6 +624,7 @@ function defineGraphUnchecked<
   assertClaimNamesAreSafe(config.nodes, normalizedEdges);
   const nodes = withUniqueConstraintDefaultsWritten(config.nodes);
   assertUniqueConstraintsAreDeclared(nodes);
+  assertUniqueConstraintScopesAgree(nodes, config.ontology ?? []);
   // Vector indexes are auto-derived from `embedding()` brands on node
   // schemas (see `autoDeriveVectorIndexes`). Explicit declarations
   // passed via `defineGraph({ indexes })` win on (kind, fieldPath)
@@ -770,6 +777,33 @@ function withUniqueConstraintDefaultsWritten<
   // Spread at the boundary: this becomes `GraphDef.nodes`. See
   // `createDataKeyedBag` in ../utils/object.ts.
   return { ...written } as TNodes;
+}
+
+/**
+ * Refuses a unique constraint name declared on two kinds of one `subClassOf`
+ * hierarchy at scopes whose claims would be decided by insertion order (see
+ * `uniquenessScopesCompatible`).
+ *
+ * The registry here is built from the ontology's closures alone, without the
+ * validation `buildKindRegistry` runs: the scope check needs only each kind's
+ * subclass component, and an ontology defect keeps being reported where it is
+ * reported today, when a Store or a schema commit builds the full registry.
+ *
+ * @throws ConfigurationError (`UNIQUE_CONSTRAINT_SCOPE_CONFLICT`)
+ */
+function assertUniqueConstraintScopesAgree(
+  nodes: Record<string, NodeRegistration>,
+  ontology: readonly OntologyRelation[],
+): void {
+  assertUniquenessScopesCompatible(
+    registeredUniquenessScopeDeclarations(nodes),
+    () =>
+      new KindRegistry(
+        new Map(),
+        new Map(),
+        computeClosuresFromOntology(ontology),
+      ),
+  );
 }
 
 /**

@@ -523,6 +523,14 @@ plans based on PostgreSQL's initial one-row estimate for a new temporary table.
 The policy is automatic, applies to WCC, label propagation, PageRank, and growing traversal frontiers, and is
 a no-op on SQLite.
 
+PostgreSQL working-table operations use one `repeatable_read` snapshot across
+rounds. When running one inside an existing PostgreSQL transaction, open the
+outer transaction with `repeatable_read` isolation and `read_write` access.
+PostgreSQL requires write access to create the temporary working table.
+TypeGraph refuses mismatched settings before it applies `workingMemory` or
+creates the working table. Provision the graph schema before opening this
+transaction.
+
 Iterative operations (WCC, label propagation, PageRank, and the working-table traversals) accept an opt-in
 `workingMemory` override of the session's `work_mem` for their rounds. When
 set, it is applied with `SET LOCAL work_mem` semantics for the operation only —

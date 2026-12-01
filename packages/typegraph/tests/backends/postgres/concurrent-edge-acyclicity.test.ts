@@ -423,10 +423,8 @@ describe.runIf(process.env["POSTGRES_URL"])(
         // `tail -> head` closes a cycle, so a probe that ran to completion
         // would refuse it with `EdgeAcyclicityError`; only a cut-short probe
         // reports indeterminate.
-        const adapterStore = createAdapterStore(
-          graph,
-          createPostgresBackend(live.holder),
-        );
+        const backend = createPostgresBackend(live.holder);
+        const adapterStore = createAdapterStore(graph, backend);
         const tableLock = await live.probe.connect();
         try {
           await tableLock.query("BEGIN");
@@ -435,7 +433,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
           );
 
           await expect(
-            live.holder.transaction(async (sqlTx) => {
+            backend.transactionWithNative(async (_target, sqlTx) => {
               await sqlTx.execute(
                 sql.raw(
                   `SET LOCAL statement_timeout = '${String(PROBE_STATEMENT_TIMEOUT_MS)}ms'`,

@@ -148,6 +148,7 @@ import {
 import {
   hasQuerySource,
   refuseMisplacedRelevancePredicate,
+  snapshotHybridFusionOptions,
   validateHybridFusionOptions,
   validateQueryRange,
   validateQuerySource,
@@ -2382,10 +2383,15 @@ export class QueryBuilder<
   fuseWith(
     options: HybridFusionOptions,
   ): QueryBuilder<G, Aliases, EdgeAliases, RecursiveAliases, CoordinateState> {
-    validateHybridFusionOptions(options);
+    // A snapshot, validated and then kept: the query compiles and
+    // fingerprints its cursor from the options supplied here, read however
+    // the caller's object holds them, never from a caller object mutated
+    // later.
+    const fusion = snapshotHybridFusionOptions(options);
+    validateHybridFusionOptions(fusion);
     return new QueryBuilder(this.#config, {
       ...this.#state,
-      fusion: options,
+      fusion,
     });
   }
 

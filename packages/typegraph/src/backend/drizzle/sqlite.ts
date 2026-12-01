@@ -51,7 +51,11 @@ import {
 } from "drizzle-orm";
 import { BaseSQLiteDatabase, SQLiteTransaction } from "drizzle-orm/sqlite-core";
 
-import { ConfigurationError, SchemaFenceTimeoutError } from "../../errors";
+import {
+  ConfigurationError,
+  SchemaFenceTimeoutError,
+  TransactionClosedError,
+} from "../../errors";
 import {
   adjacencyIndexAdoptionDdl,
   sinceIndexAdoptionDdl,
@@ -74,6 +78,16 @@ import {
   asCompiledRowsSql,
   type CompiledRowsSql,
 } from "../../query/sql-intent";
+import {
+  nativeReadOnlyWriteRefusal,
+  refuseDoomedCommit,
+  resolveNativeTransactionStateOfHandle,
+} from "../../store/native-transaction-state";
+import {
+  admitBindingStatement,
+  rootStatementRefusal,
+  runRootSavepointUnit,
+} from "../../store/root-savepoint-units";
 import { requireDefined } from "../../utils/presence";
 import {
   isMissingTableError,
@@ -106,6 +120,7 @@ import {
 import { FIND_EDGES_ENDPOINT_FIXED_PARAM_COUNT } from "../edge-endpoint-sets";
 import { buildLiveNodeCandidates } from "../live-node-candidates";
 import {
+  assertNativeAdoptionLive,
   type ConnectionTransactionProbe,
   createNativeTransactionToken,
   type NativeHandle,
@@ -113,6 +128,8 @@ import {
   recordEngineSavepoint,
   recordNativeTransactionHandle,
   recordOpenedNativeTransaction,
+  registerNativeAdoptionClassifier,
+  resolveNativeTransactionOfHandle,
 } from "../native-transaction-handle";
 import {
   REVISION_JOURNAL_ENTITY,
@@ -120,10 +137,15 @@ import {
 } from "../revision-journal";
 import {
   createSerializedExecutionQueue,
+  refusingSerializedExecutionQueue,
   runWithSerializedQueue,
   type SerializedExecutionQueue,
 } from "../serialized-execution-queue";
-import { engineSerializedWriterSlotStatement } from "../sqlite-writer-slot";
+import { registerSavepointlessSession } from "../session-savepoint";
+import {
+  engineSerializedWriterSlotStatement,
+  withOwnedSqliteWriterSlot,
+} from "../sqlite-writer-slot";
 import {
   type AdapterBackend,
   type AdoptedSchemaWriteTransaction,
@@ -235,6 +257,7 @@ import {
   type EngineOperationsContext,
   resolveSchemaProvisioning,
 } from "./engine/profile";
+import { holdBindingMembers } from "./engine/root-call-admission";
 import {
   buildMaterializationInsertValues,
   buildMaterializationOnConflictSet,
@@ -908,7 +931,7 @@ function createSqliteOperationBackend(
         return;
       }
       await compiledRun(executionAdapter.compile(query));
-    });
+    }, query);
   }
 
   const batchConfig = computeSqliteBatchChunkSizes(
@@ -1326,7 +1349,10 @@ export function createSqliteBackend(
   db: AnySqliteDatabase,
   options: SqliteBackendOptions = {},
 ): AdapterBackend<AnySqliteDatabase> {
-  return createSqlBackend(buildSqliteEngineProfile(db, options));
+  return registerNativeAdoptionClassifier(
+    createSqlBackend(buildSqliteEngineProfile(db, options)),
+    (native) => sqliteNativeHandle(native as AnySqliteDatabase, undefined),
+  );
 }
 
 /**
@@ -1484,6 +1510,17 @@ export function buildSqliteEngineProfile(
         subject: "sqlite",
       })
     );
+  // The queue the backend's operations submit to. Over a caller's
+  // transaction object, an operation's statement on it is refused while
+  // another call's savepoint unit is open there; the transactions this
+  // backend opens submit to `serializedQueue` itself and are refused by
+  // their own unit instead (`runSqliteEngineTransaction`).
+  const operationQueue =
+    serializedQueue === undefined || !isSqliteTransactionHandle(db) ?
+      serializedQueue
+    : refusingSerializedExecutionQueue(serializedQueue, () =>
+        sqliteRootStatementRefusal(db, serializedResource),
+      );
 
   // Durable fulltext + vector materialization (#135): the dialect-specific
   // marker-table primitives. Orchestration (materialize / assert /
@@ -1500,6 +1537,10 @@ export function buildSqliteEngineProfile(
   // contribution members' `ensureTable` dep and `provisioning.ensureTable`
   // below.
   const runDdlStatement = async (ddl: string): Promise<void> => {
+    // Straight through `db`: over a caller's transaction object, refused
+    // while another call's savepoint unit is open on it.
+    const refusal = sqliteRootStatementRefusal(db, serializedResource);
+    if (refusal !== undefined) throw refusal;
     await db.run(sql.raw(ddl));
   };
 
@@ -1647,7 +1688,9 @@ export function buildSqliteEngineProfile(
       contributionMaterializer: ctx.contributionMaterializer,
       transactionScoped: false,
       fenceTarget: ctx.fenceTarget,
-      ...(serializedQueue === undefined ? {} : { serializedQueue }),
+      ...(operationQueue === undefined ?
+        {}
+      : { serializedQueue: operationQueue }),
       // The SAME object exposed as `backend.catalog` (via
       // `provisioning.catalog`), not a second one built from this call's own
       // `executionAdapter` — see `CreateSqliteOperationBackendOptions.catalog`.
@@ -1728,15 +1771,13 @@ export function buildSqliteEngineProfile(
   }
 
   const provisioning: EngineProvisioning = {
-    executeDdl: async (ddl) => {
-      await db.run(sql.raw(ddl));
-    },
+    executeDdl: runDdlStatement,
     ensureTable: runDdlStatement,
     generateDdl: () => generateSqliteDDL(tables, fulltextStrategy ?? false),
     catalog: createSqliteCatalogProbes(
       executionAdapter,
       operationStrategy,
-      serializedQueue,
+      operationQueue,
     ),
   };
 
@@ -2087,23 +2128,24 @@ export function buildSqliteEngineProfile(
           const nativeTransaction = createNativeTransactionToken(
             sqliteConnectionProbe(db, serializedResource),
           );
-          const txBackend = createTransactionBackend({
-            capabilities,
-            serializedResource,
-            db,
-            executionAdapter,
-            operationStrategy,
-            profileHints: { isSync },
-            tableNames,
-            fulltextStrategy,
-            vectorStrategy,
-            contributionMaterializer: ctx.contributionMaterializer,
-            fenceTarget,
-            lineage: provisioning.lineage,
-            recordedTime: provisioning.recordedTime,
-            isFirstParty,
-            nativeTransaction,
-          });
+          const { backend: txBackend, closeStatements } =
+            createTransactionBackend({
+              capabilities,
+              serializedResource,
+              db,
+              executionAdapter,
+              operationStrategy,
+              profileHints: { isSync },
+              tableNames,
+              fulltextStrategy,
+              vectorStrategy,
+              contributionMaterializer: ctx.contributionMaterializer,
+              fenceTarget,
+              lineage: provisioning.lineage,
+              recordedTime: provisioning.recordedTime,
+              isFirstParty,
+              nativeTransaction,
+            });
           await runFrameStatement(sql`BEGIN IMMEDIATE`);
           // Published from BEGIN succeeding to COMMIT or ROLLBACK finishing:
           // a bind on this connection records this transaction only while it
@@ -2112,7 +2154,12 @@ export function buildSqliteEngineProfile(
             nativeTransaction,
             async () => {
               try {
-                const result = await fn(txBackend);
+                // Doomed by a session of it, it rolls back instead.
+                const result = await refuseDoomedCommit(
+                  txBackend,
+                  () => fn(txBackend),
+                  closeStatements,
+                );
                 await runFrameStatement(sql`COMMIT`);
                 return result;
               } catch (error) {
@@ -2133,23 +2180,28 @@ export function buildSqliteEngineProfile(
         // data-only; administrative removal cleanup may use the target's
         // transaction-scoped DDL primitive.
         return runDoSqliteStorageTransaction(async (nativeTransaction) => {
-          const txBackend = createTransactionBackend({
-            capabilities,
-            serializedResource,
-            db,
-            operationStrategy,
-            profileHints: { isSync },
-            tableNames,
-            fulltextStrategy,
-            vectorStrategy,
-            contributionMaterializer: ctx.contributionMaterializer,
-            fenceTarget,
-            lineage: provisioning.lineage,
-            recordedTime: provisioning.recordedTime,
-            isFirstParty,
-            nativeTransaction,
-          });
-          return fn(txBackend);
+          const { backend: txBackend, closeStatements } =
+            createTransactionBackend({
+              capabilities,
+              serializedResource,
+              db,
+              operationStrategy,
+              profileHints: { isSync },
+              tableNames,
+              fulltextStrategy,
+              vectorStrategy,
+              contributionMaterializer: ctx.contributionMaterializer,
+              fenceTarget,
+              lineage: provisioning.lineage,
+              recordedTime: provisioning.recordedTime,
+              isFirstParty,
+              nativeTransaction,
+            });
+          return refuseDoomedCommit(
+            txBackend,
+            () => fn(txBackend),
+            closeStatements,
+          );
         });
       }
 
@@ -2157,31 +2209,38 @@ export function buildSqliteEngineProfile(
       // accepts a `behavior` option that maps to BEGIN / BEGIN IMMEDIATE /
       // BEGIN EXCLUSIVE; "immediate" is what we need to acquire a reserved
       // write lock at the start of the transaction.
-      return runWithSerializedQueue(
-        serializedQueue,
-        async () =>
-          db.transaction(
-            async (tx) => {
-              recordSqliteEngineSavepoint(db, tx, serializedResource);
-              const txBackend = createTransactionBackend({
-                capabilities,
-                serializedResource,
-                db: tx,
-                operationStrategy,
-                profileHints: { isSync },
-                tableNames,
-                fulltextStrategy,
-                vectorStrategy,
-                contributionMaterializer: ctx.contributionMaterializer,
-                fenceTarget,
-                lineage: provisioning.lineage,
-                recordedTime: provisioning.recordedTime,
-                isFirstParty,
-              });
-              return fn(txBackend);
-            },
-            { behavior: "immediate" },
-          ) as Promise<T>,
+      return runSqliteEngineTransaction(db, serializedResource, () =>
+        runWithSerializedQueue(
+          serializedQueue,
+          async () =>
+            db.transaction(
+              async (tx) => {
+                recordSqliteEngineSavepoint(db, tx, serializedResource);
+                const { backend: txBackend, closeStatements } =
+                  createTransactionBackend({
+                    capabilities,
+                    serializedResource,
+                    db: tx,
+                    operationStrategy,
+                    profileHints: { isSync },
+                    tableNames,
+                    fulltextStrategy,
+                    vectorStrategy,
+                    contributionMaterializer: ctx.contributionMaterializer,
+                    fenceTarget,
+                    lineage: provisioning.lineage,
+                    recordedTime: provisioning.recordedTime,
+                    isFirstParty,
+                  });
+                return refuseDoomedCommit(
+                  txBackend,
+                  () => fn(txBackend),
+                  closeStatements,
+                );
+              },
+              { behavior: "immediate" },
+            ) as Promise<T>,
+        ),
       );
     }
 
@@ -2198,8 +2257,8 @@ export function buildSqliteEngineProfile(
       tx: AnySqliteDatabase,
       txIsFirstParty: boolean,
       nativeTransaction?: object,
-    ): TransactionBackend {
-      const txBackend = createTransactionBackend({
+    ): SqliteTransactionBinding {
+      const binding = createTransactionBackend({
         capabilities,
         serializedResource,
         db: tx,
@@ -2215,11 +2274,19 @@ export function buildSqliteEngineProfile(
         isFirstParty: txIsFirstParty,
         nativeTransaction,
       });
-      return gateFulltext(
-        txBackend,
-        ctx.contributionMaterializer.assertInitialized,
-        ctx.contributionMaterializer.refuseUnavailableFulltext,
-      );
+      if (transactionMode === "do-sqlite")
+        registerSavepointlessSession(binding.backend);
+      return {
+        ...binding,
+        backend: gateFulltext(
+          binding.backend,
+          (graphId) =>
+            runWithSqliteStatementLifetime(binding.statementRefusal, () =>
+              ctx.contributionMaterializer.assertInitialized(graphId),
+            ),
+          ctx.contributionMaterializer.refuseUnavailableFulltext,
+        ),
+      };
     }
 
     function bindPrivilegedTransactionBackend(
@@ -2239,7 +2306,7 @@ export function buildSqliteEngineProfile(
         lineage: provisioning.lineage,
         recordedTime: provisioning.recordedTime,
         isFirstParty: false,
-      });
+      }).backend;
     }
 
     return {
@@ -2257,6 +2324,8 @@ export function buildSqliteEngineProfile(
         ): Promise<T> {
           const temporaryWrites =
             options?.temporaryWrites === INTERNAL_TEMPORARY_WRITES;
+          const writeTransaction =
+            options?.accessMode !== "read_only" && !temporaryWrites;
           if (temporaryWrites && options.accessMode !== "read_only") {
             throw new ConfigurationError(
               "Temporary-write transactions must be semantically read-only.",
@@ -2271,6 +2340,12 @@ export function buildSqliteEngineProfile(
                 "or use individual operations with manual error handling.",
             );
           }
+
+          const callback =
+            writeTransaction ? fn : (
+              (target: TransactionBackend, native: AnySqliteDatabase) =>
+                fn(holdBindingMembers(target), native)
+            );
 
           // #134/#135: NO DDL or ensure here. The tx-scoped backend
           // exposes raw fulltext methods without self-ensure wrappers; the
@@ -2291,7 +2366,11 @@ export function buildSqliteEngineProfile(
               const nativeTransaction = createNativeTransactionToken(
                 sqliteConnectionProbe(db, serializedResource),
               );
-              const txBackend = createTransactionBackend({
+              const {
+                backend: txBackend,
+                closeStatements,
+                statementRefusal,
+              } = createTransactionBackend({
                 capabilities,
                 serializedResource,
                 db,
@@ -2312,9 +2391,7 @@ export function buildSqliteEngineProfile(
               // reserve SQLite's single writer slot. Business transactions retain
               // BEGIN IMMEDIATE so read-then-write cannot lose a lock-upgrade race.
               await runFrameStatement(
-                options?.accessMode === "read_only" || temporaryWrites ?
-                  sql`BEGIN`
-                : sql`BEGIN IMMEDIATE`,
+                writeTransaction ? sql`BEGIN IMMEDIATE` : sql`BEGIN`,
               );
 
               // Published from BEGIN succeeding to COMMIT or ROLLBACK
@@ -2324,16 +2401,31 @@ export function buildSqliteEngineProfile(
                 nativeTransaction,
                 async () => {
                   try {
-                    const result = await fn(
-                      markSchemaFencedInsertEligibleUnderFence(
-                        gateFulltext(
-                          txBackend,
-                          ctx.contributionMaterializer.assertInitialized,
-                          ctx.contributionMaterializer.refuseUnavailableFulltext,
-                        ),
-                        fencePlan,
+                    // A transaction this backend opened is TypeGraph's to
+                    // commit: doomed by any session or adoption of it, it
+                    // rolls back even when the callback caught the failure.
+                    const target = markSchemaFencedInsertEligibleUnderFence(
+                      gateFulltext(
+                        txBackend,
+                        (graphId) =>
+                          runWithSqliteStatementLifetime(statementRefusal, () =>
+                            ctx.contributionMaterializer.assertInitialized(
+                              graphId,
+                            ),
+                          ),
+                        ctx.contributionMaterializer.refuseUnavailableFulltext,
                       ),
-                      db,
+                      fencePlan,
+                    );
+                    const result = await refuseDoomedCommit(
+                      txBackend,
+                      () =>
+                        writeTransaction ?
+                          withOwnedSqliteWriterSlot(target, () =>
+                            callback(target, db),
+                          )
+                        : callback(target, db),
+                      closeStatements,
                     );
                     await runFrameStatement(sql`COMMIT`);
                     return result;
@@ -2347,40 +2439,66 @@ export function buildSqliteEngineProfile(
           }
 
           if (transactionMode === "do-sqlite") {
-            return runDoSqliteStorageTransaction(async (nativeTransaction) =>
-              fn(
-                markSchemaFencedInsertEligibleUnderFence(
-                  bindTransactionBackend(db, isFirstParty, nativeTransaction),
-                  fencePlan,
-                ),
-                db,
-              ),
-            );
+            return runDoSqliteStorageTransaction(async (nativeTransaction) => {
+              const { backend: txBackend, closeStatements } =
+                bindTransactionBackend(db, isFirstParty, nativeTransaction);
+              // Doomed by any session of it, the storage transaction rolls
+              // back: the rejection reaches its runner.
+              const target = markSchemaFencedInsertEligibleUnderFence(
+                txBackend,
+                fencePlan,
+              );
+              return refuseDoomedCommit(
+                txBackend,
+                () =>
+                  writeTransaction ?
+                    withOwnedSqliteWriterSlot(target, () =>
+                      callback(target, db),
+                    )
+                  : callback(target, db),
+                closeStatements,
+              );
+            });
           }
 
           // transactionMode === "drizzle". Read-only work uses a deferred snapshot;
           // business transactions retain BEGIN IMMEDIATE for safe lock upgrades.
-          return runWithSerializedQueue(
-            serializedQueue,
-            async () =>
-              db.transaction(
-                async (tx) => {
-                  recordSqliteEngineSavepoint(db, tx, serializedResource);
-                  return fn(
-                    markSchemaFencedInsertEligibleUnderFence(
-                      bindTransactionBackend(tx, isFirstParty),
+          return runSqliteEngineTransaction(db, serializedResource, () =>
+            runWithSerializedQueue(
+              serializedQueue,
+              async () =>
+                db.transaction(
+                  async (tx) => {
+                    recordSqliteEngineSavepoint(db, tx, serializedResource);
+                    const { backend: txBackend, closeStatements } =
+                      bindTransactionBackend(tx, isFirstParty);
+                    const target = markSchemaFencedInsertEligibleUnderFence(
+                      txBackend,
                       fencePlan,
-                    ),
-                    tx,
-                  );
-                },
-                {
-                  behavior:
-                    options?.accessMode === "read_only" || temporaryWrites ?
-                      "deferred"
-                    : "immediate",
-                },
-              ) as Promise<T>,
+                    );
+                    // A nested opener creates a savepoint. Only the top-level
+                    // libSQL default write opener pins a new writer here.
+                    const reservedWriter =
+                      writeTransaction &&
+                      !isSqliteTransactionHandle(db) &&
+                      pinnedLibsqlTransaction(tx) !== undefined;
+                    // Doomed by any session of it, Drizzle rolls it back.
+                    return refuseDoomedCommit(
+                      txBackend,
+                      () =>
+                        reservedWriter ?
+                          withOwnedSqliteWriterSlot(target, () =>
+                            callback(target, tx),
+                          )
+                        : callback(target, tx),
+                      closeStatements,
+                    );
+                  },
+                  {
+                    behavior: writeTransaction ? "immediate" : "deferred",
+                  },
+                ) as Promise<T>,
+            ),
           );
         },
 
@@ -2400,6 +2518,9 @@ export function buildSqliteEngineProfile(
             );
           }
           assertAdoptedDialect(externalTx, isSqliteDrizzleHandle, "sqlite");
+          assertNativeAdoptionLive(
+            sqliteNativeHandle(externalTx, serializedResource),
+          );
           // serializedQueue is deliberately NOT applied to an adopted tx: a
           // sync better-sqlite3 driver runs the adopted statements on the
           // caller's stack, so wrapping a caller-driven tx in our queue
@@ -2408,7 +2529,11 @@ export function buildSqliteEngineProfile(
           // the caller opened this transaction, its lifetime is not one
           // TypeGraph has audited, and it must not qualify for the
           // dialect-derivation fallback or the lazy schema-fence lease.
-          return bindTransactionBackend(externalTx, false);
+          // Each member holds its admission from its first statement to its
+          // last (`holdBindingMembers`).
+          return holdBindingMembers(
+            bindTransactionBackend(externalTx, false).backend,
+          );
         },
 
         ...(supportsSchemaWriteAdoption ?
@@ -2434,6 +2559,11 @@ export function buildSqliteEngineProfile(
                   "sqlite",
                 );
 
+                const adoptedHandle = sqliteNativeHandle(
+                  externalTx,
+                  serializedResource,
+                );
+                assertNativeAdoptionLive(adoptedHandle);
                 // SQLite has no SQL transaction-state query. The official sync
                 // client's inTransaction fact belongs to the exact connection this
                 // Drizzle transaction/session will execute on. A transaction-shaped
@@ -2456,6 +2586,12 @@ export function buildSqliteEngineProfile(
                     },
                   );
                 }
+
+                const readOnly = nativeReadOnlyWriteRefusal(
+                  resolveNativeTransactionStateOfHandle(adoptedHandle),
+                  "backend.adoptSchemaWriteTransaction()",
+                );
+                if (readOnly !== undefined) throw readOnly;
 
                 const backend = bindPrivilegedTransactionBackend(externalTx);
                 if (!(await backend.tableExists(tableNames.nodes))) {
@@ -2590,6 +2726,10 @@ export function buildSqliteEngineProfile(
 
       maintenance: {
         async refreshStatistics(): Promise<void> {
+          // Straight through `db`: over a caller's transaction object,
+          // refused while another call's savepoint unit is open on it.
+          const refusal = sqliteRootStatementRefusal(db, serializedResource);
+          if (refusal !== undefined) throw refusal;
           // `ANALYZE` populates `sqlite_stat1`. With no stat table, the
           // planner falls back to heuristics that, at least for FTS5
           // virtual-table queries and multi-column index selection, can be
@@ -2712,14 +2852,51 @@ export function buildSqliteEngineProfile(
       serializedQueue?.dispose();
       return Promise.resolve();
     },
-    assembly: assembleEngine({ buildOperations, lateMembers }),
+    assembly: assembleEngine({
+      buildOperations,
+      lateMembers,
+      transactionRoot:
+        isSqliteTransactionHandle(db) ||
+        resolveNativeTransactionOfHandle(sqliteNativeHandle(db, serializedResource)) !== undefined ?
+          {
+            handle: sqliteNativeHandle(db, serializedResource),
+            handleOf: (transaction: unknown) =>
+              typeof transaction === "object" && transaction !== null ?
+                sqliteNativeHandle(
+                  transaction as AnySqliteDatabase,
+                  serializedResource,
+                )
+              : undefined,
+          }
+        : undefined,
+    }),
   };
   return registerFirstPartyProfile(profile);
 }
 
+/** The transaction owner closes its own statement dispatcher after Store
+ * work drains. A nested savepoint has a dispatcher of its own. An adopted
+ * backend stays under its caller's own native lifetime checks.
+ */
+type SqliteTransactionBinding<
+  T extends TransactionBackend = TransactionBackend,
+> = Readonly<{
+  backend: T;
+  closeStatements: () => Promise<void>;
+  statementRefusal: () => TransactionClosedError | undefined;
+}>;
+
+function runWithSqliteStatementLifetime<T>(
+  statementRefusal: SqliteTransactionBinding["statementRefusal"],
+  work: () => Promise<T>,
+): Promise<T> {
+  const refusal = statementRefusal();
+  return refusal === undefined ? work() : Promise.reject(refusal);
+}
+
 function createTransactionBackend(
   options: CreateSqliteTransactionBackendOptions,
-): InternalOperationBackend {
+): SqliteTransactionBinding<InternalOperationBackend> {
   const txExecutionAdapter =
     options.executionAdapter ??
     createSqliteExecutionAdapter(options.db, {
@@ -2732,10 +2909,31 @@ function createTransactionBackend(
   // only ASSERTS the durable marker (SELECT, never DDL) and can't poison
   // anything on rollback. The shared per-instance cache means a slot
   // confirmed once stays a pure `Set.has` inside every later transaction.
-  const txBackend = createSqliteOperationBackend({
+  // Each statement is one of the native transaction's: refused while an
+  // engine unit is open on the caller's handle this backend is bound over,
+  // or an engine member other than a read is running there, and held as
+  // running until it settles (`admitBindingStatement`,
+  // `root-savepoint-units.ts`). It serializes nothing.
+  let closed = false;
+  function statementRefusal(): TransactionClosedError | undefined {
+    return closed ? new TransactionClosedError() : undefined;
+  }
+  const bindingStatements: SerializedExecutionQueue = {
+    dispose: () => {
+      // Owns no queue.
+    },
+    runExclusive: (task, query) => {
+      const refusal = statementRefusal();
+      return refusal === undefined ?
+          admitBindingStatement(txBackend, task, query)
+        : Promise.reject(refusal);
+    },
+  };
+  const txBackend: InternalOperationBackend = createSqliteOperationBackend({
     capabilities: downgradeAtomicBatch(options.capabilities),
     db: options.db,
     executionAdapter: txExecutionAdapter,
+    serializedQueue: bindingStatements,
     operationStrategy: options.operationStrategy,
     tableNames: options.tableNames,
     fulltextStrategy: options.fulltextStrategy,
@@ -2747,7 +2945,15 @@ function createTransactionBackend(
     recordedTime: options.recordedTime,
   });
   recordSqliteNativeTransaction(txBackend, options);
-  return options.isFirstParty ? markFirstPartyFactory(txBackend) : txBackend;
+  return {
+    backend:
+      options.isFirstParty ? markFirstPartyFactory(txBackend) : txBackend,
+    closeStatements: () => {
+      closed = true;
+      return Promise.resolve();
+    },
+    statementRefusal,
+  };
 }
 
 /**
@@ -2833,35 +3039,35 @@ function sqliteNativeHandle(
   const pinned = pinnedLibsqlTransaction(db);
   if (pinned === undefined) {
     const identity = sqliteConnectionIdentity(db, serializedResource);
+    const probe = sqliteConnectionProbe(db, serializedResource);
     return {
       kind: "connection",
       handle: db,
       connection: identity?.connection ?? db,
       detected: identity?.source === "detected",
+      ...(probe === undefined ?
+        {}
+      : { isTransactionOpen: probe.isTransactionOpen }),
     };
   }
   return {
     kind: "pinned",
     handle: db,
     pinned,
-        // A libSQL transaction handle reports `closed` once its transaction
-        // has ended, committed, rolled back or ended by the engine, and
-        // refuses every statement from then on.
-    isOpen: () => !(pinned as Readonly<{ closed: boolean }>).closed,
+    // A libSQL transaction handle reports `closed` once its transaction
+    // has ended, committed, rolled back or ended by the engine, and
+    // refuses every statement from then on.
+    isOpen: () => (pinned as Readonly<{ closed?: unknown }>).closed !== true,
   };
 }
 
-/**
- * Whether the driver reports a transaction open on `client` right now. A
- * read that throws (a closed database) is not a confirmation.
- */
+/** Reads the native flag. An unavailable flag cannot confirm an idle connection. */
 function readSqliteInTransaction(client: object): boolean {
-  try {
-    return (client as Readonly<{ inTransaction?: unknown }>).inTransaction ===
-      true;
-  } catch {
-    return false;
+  const open: unknown = Reflect.get(client, "inTransaction");
+  if (typeof open !== "boolean") {
+    throw new TypeError("SQLite did not report a transaction state.");
   }
+  return open;
 }
 
 /**
@@ -2876,22 +3082,22 @@ function sqliteConnectionProbe(
   db: AnySqliteDatabase,
   serializedResource: SerializedResourceDeclaration | undefined,
 ): ConnectionTransactionProbe | undefined {
-  const client = (db as Readonly<{ $client?: unknown }>).$client;
+  const client = sqliteHandleClient(db);
   if (
     (!isBetterSqlite3Client(client) && !isBunSqliteClient(client)) ||
-    typeof (client as Readonly<{ inTransaction?: unknown }>).inTransaction !==
-      "boolean"
+    typeof client !== "object" ||
+    client === null ||
+    !("inTransaction" in client)
   ) {
     return undefined;
   }
-  const driverClient = client as object;
   // The connection the record publishes the token on: the one the audit
   // names, detected on this very client.
   const identity = sqliteConnectionIdentity(db, serializedResource);
   if (identity?.source !== "detected") return undefined;
   return {
     connection: identity.connection,
-    isTransactionOpen: () => readSqliteInTransaction(driverClient),
+    isTransactionOpen: () => readSqliteInTransaction(client),
   };
 }
 
@@ -2907,6 +3113,37 @@ function recordSqliteEngineSavepoint(
   if (isSqliteTransactionHandle(db)) {
     recordEngineSavepoint(tx, sqliteNativeHandle(db, serializedResource));
   }
+}
+
+/**
+ * Runs `open`, which opens one transaction with the engine's own
+ * `db.transaction()`. On a transaction object that transaction is a savepoint
+ * on the caller's transaction, so it runs as a unit of it: refused, before
+ * its SAVEPOINT, while another call's unit is open on `db`
+ * (`root-savepoint-units.ts`). On a database it is a BEGIN of its own.
+ */
+function runSqliteEngineTransaction<T>(
+  db: AnySqliteDatabase,
+  serializedResource: SerializedResourceDeclaration | undefined,
+  open: () => Promise<T>,
+): Promise<T> {
+  return isSqliteTransactionHandle(db) ?
+      runRootSavepointUnit(sqliteNativeHandle(db, serializedResource), open)
+    : open();
+}
+
+/**
+ * The refusal of a statement a backend built over `db` issues on it directly:
+ * over a caller's transaction object, while another call's savepoint unit is
+ * open on it (`root-savepoint-units.ts`).
+ */
+function sqliteRootStatementRefusal(
+  db: AnySqliteDatabase,
+  serializedResource: SerializedResourceDeclaration | undefined,
+): Error | undefined {
+  return isSqliteTransactionHandle(db) ?
+      rootStatementRefusal(sqliteNativeHandle(db, serializedResource))
+    : undefined;
 }
 
 /**

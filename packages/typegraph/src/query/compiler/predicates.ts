@@ -26,6 +26,7 @@ import {
   type ParameterRef,
   type PredicateExpression,
   type QueryAst,
+  type RelevanceComparisonPredicate,
   type ValueType,
   type VectorSimilarityPredicate,
 } from "../ast";
@@ -66,6 +67,7 @@ import {
   type SqlSchema,
   type VectorSlotMap,
 } from "./schema";
+import type { StatementPaging } from "./search-paging";
 import { type ReadInstantMode } from "./temporal";
 
 const COMPARISON_OP_SQL: Record<string, string> = {
@@ -487,6 +489,22 @@ function compileParameterizedStringPattern(
  */
 export type PredicateCompilerContext = Readonly<{
   dialect: DialectAdapter;
+  /**
+   * Whether the query this statement belongs to is being read a cursor page
+   * at a time ({@link StatementPaging}). Every statement nested in it
+   * compiles with the same value, so a search that decides a page's
+   * membership from inside a subquery is checked as the outer search is.
+   */
+  paging: StatementPaging;
+  /**
+   * Compiles a keyset cursor's `relevance_comparison`. Supplied only where
+   * the comparison means something: the completed-match filter of a
+   * full-text, vector or hybrid statement (`buildStandardResultWhere`). A
+   * `relevance_comparison` compiled anywhere else is refused.
+   */
+  compileRelevanceComparison?: (
+    predicate: RelevanceComparisonPredicate,
+  ) => SqlFragment;
   schema: SqlSchema;
   compileQuery: (ast: QueryAst, graphId: string) => SqlFragment;
   compileExpressionSubquery?: (ast: QueryAst) => SqlFragment;
@@ -813,6 +831,15 @@ export function compilePredicateExpression(
     case "vector_similarity":
     case "fulltext_match": {
       return compileRelevancePredicatePosition(expr, ctx);
+    }
+
+    case "relevance_comparison": {
+      if (ctx.compileRelevanceComparison === undefined)
+        throw new CompilerInvariantError(
+          "A relevance cursor comparison reached a predicate outside the completed-match filter of a relevance-ordered statement",
+          { phase: "relevance-cursor-key" },
+        );
+      return ctx.compileRelevanceComparison(expr);
     }
   }
 }
@@ -1384,7 +1411,8 @@ function extractStructuralPredicates<T extends PredicateExpression>(
       case "exists":
       case "in_subquery":
       case "vector_similarity":
-      case "fulltext_match": {
+      case "fulltext_match":
+      case "relevance_comparison": {
         return;
       }
       case "database_expression_predicate": {

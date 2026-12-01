@@ -39,6 +39,7 @@ export {
 } from "./edge-operations";
 export {
   applyIdentityWindowEnd,
+  assertNodeKindUpdateSupported,
   executeNodeBulkFindByConstraint,
   executeNodeBulkFindByIndex,
   executeNodeBulkGetOrCreateByConstraint,
@@ -66,6 +67,7 @@ export {
   type NodeOperationContext,
   nodeUpsertDirtyCheck,
   prepareNodeReplacement,
+  runNodeReplacementPartitionFrame,
 } from "./node-operations";
 export { runWritePlan } from "./write-executor";
 export {

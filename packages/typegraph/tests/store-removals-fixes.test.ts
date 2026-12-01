@@ -444,15 +444,18 @@ describe("materializeRemovals against a backend with a custom `uniques` table", 
       }),
     );
 
-    // Insert a row so there's something concrete to delete.
-    const dynamicNodes = evolved.nodes as unknown as {
-      Tag: {
-        create: (props: { label: string }) => Promise<unknown>;
-      };
-    };
-    await dynamicNodes.Tag.create({ label: "alice" });
+    const tags = evolved.getNodeCollectionOrThrow("Tag");
+    const owner = await tags.create({ label: "alice" });
+    await expect(evolved.removeKinds(["Tag"])).rejects.toMatchObject({
+      details: {
+        reason: "unique-constraint-requires-empty-kind",
+        constraints: [{ kind: "Tag", cause: "constraint-removed" }],
+      },
+    });
+    await tags.delete(owner.id);
 
-    // Pre-removal: a row exists in the custom uniques table.
+    // Soft deletion releases the key. Kind cleanup still has to remove its
+    // physical claim history from the configured table.
     const beforeRows = await backend.execute<{ count: number }>(
       asCompiledRowsSql(
         sql`SELECT COUNT(*) AS count FROM ${sql.identifier("myapp_uniques")} WHERE node_kind = 'Tag'`,

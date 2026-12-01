@@ -2058,6 +2058,36 @@ describe("Identity interchange streaming", () => {
     });
   });
 
+  it("refuses a direct export across copies sharing one unaudited SQLite backend before opening a snapshot", async () => {
+    // A third-party backend with no resource audit still has object identity.
+    const backend = new Proxy(createTestBackend(), {});
+    const source = await createInitializedStore(identityGraph, backend);
+    vi.resetModules();
+    const other = await import("../src");
+    const interchange = await import("../src/interchange");
+    const [target] = await other.createStoreWithSchema(
+      identitySameBackendTargetGraph,
+      backend,
+    );
+    const open = vi
+      .spyOn(backend, "transaction")
+      .mockRejectedValue(new Error("unexpected snapshot open"));
+    try {
+      await expect(
+        interchange.importGraphStream(
+          target,
+          exportGraphStream(source),
+          importOptions({ onConflict: "error" }),
+        ),
+      ).rejects.toMatchObject({
+        details: { code: "INTERCHANGE_SAME_SQLITE_BACKEND_SNAPSHOT" },
+      });
+      expect(open).not.toHaveBeenCalled();
+    } finally {
+      open.mockRestore();
+    }
+  });
+
   it("holds one repeatable-read snapshot across the complete export", async () => {
     const backend = createTestBackend();
     const source = await createInitializedStore(identityGraph, backend);

@@ -16,26 +16,10 @@ import { delay } from "../../../src/utils/delay";
 import { requireDefined } from "../../../src/utils/presence";
 import { isPostgresLockTimeout } from "../../../src/utils/sql-errors";
 import { raceTimeout } from "../../concurrency-utils";
-import {
-  asForeignTransaction,
-  ForeignPgTransaction,
-} from "../../helpers/foreign-drizzle-handles";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
+import { NODE_POSTGRES_TEST_DRIVERS } from "./node-postgres-test-drivers";
 
 const databaseUrl = await provisionPostgresTestDatabase(import.meta.url);
-/**
- * A caller's transaction as this copy of Drizzle hands it out, and as a
- * transaction of another loaded copy of Drizzle is seen: adoption must open
- * its savepoint in either.
- */
-const CALLER_TRANSACTION_VIEWS = [
-  { name: "own copy", view: <T extends object>(handle: T): T => handle },
-  {
-    name: "another loaded copy",
-    view: <T extends object>(handle: T): T =>
-      asForeignTransaction(handle, ForeignPgTransaction),
-  },
-] as const;
 
 // Harness observations need scheduler slack; adoption's database budget stays 1s.
 const OBSERVER_TIMEOUT_MS = 5000;
@@ -208,15 +192,15 @@ describe.skipIf(!process.env["POSTGRES_URL"])(
       await requireDefined(backend.assertBaseSchemaCurrent)();
     });
 
-    it.each(CALLER_TRANSACTION_VIEWS)(
+    it.each(NODE_POSTGRES_TEST_DRIVERS)(
       "preserves caller settings after queued adoption inside a savepoint ($name)",
-      async ({ view }) => {
+      async ({ connect }) => {
         await dropRetention();
         const release = await holdWriter();
-        const adopting = drizzle(pool, { logger })
-          .transaction(async (transaction) => {
+        const adopting = createPostgresBackend(connect(pool, { logger }))
+          .transactionWithNative(async (_target, transaction) => {
             await transaction.execute("SET LOCAL lock_timeout = '2500ms'");
-            const attached = createPostgresBackend(view(transaction), {
+            const attached = createPostgresBackend(transaction, {
               vector: false,
               fulltext: false,
             });
@@ -224,7 +208,7 @@ describe.skipIf(!process.env["POSTGRES_URL"])(
             const setting = await transaction.execute<{ value: string }>(
               "SELECT current_setting('lock_timeout') AS value",
             );
-            return setting.rows;
+            return setting;
           })
           .catch((error: unknown) => error);
         try {
@@ -232,7 +216,7 @@ describe.skipIf(!process.env["POSTGRES_URL"])(
         } finally {
           await release();
         }
-        expect(await adopting).toEqual([{ value: "2500ms" }]);
+        expect(await adopting).toMatchObject({ rows: [{ value: "2500ms" }] });
         expect(adoptionAttempts()).toBe(1);
       },
     );
@@ -279,15 +263,17 @@ describe.skipIf(!process.env["POSTGRES_URL"])(
       await requireDefined(backend.assertBaseSchemaCurrent)();
     });
 
-    it.each(CALLER_TRANSACTION_VIEWS)(
+    it.each(NODE_POSTGRES_TEST_DRIVERS)(
       "honors a stricter caller timeout and rolls back the failed savepoint ($name)",
-      async ({ view }) => {
+      async ({ connect }) => {
         await dropRetention();
         const release = await holdWriter();
         try {
-          await drizzle(pool, { logger }).transaction(async (transaction) => {
+          await createPostgresBackend(
+            connect(pool, { logger }),
+          ).transactionWithNative(async (_target, transaction) => {
             await transaction.execute("SET LOCAL lock_timeout = '50ms'");
-            const attached = createPostgresBackend(view(transaction), {
+            const attached = createPostgresBackend(transaction, {
               vector: false,
               fulltext: false,
             });
@@ -303,7 +289,7 @@ describe.skipIf(!process.env["POSTGRES_URL"])(
             const setting = await transaction.execute<{ value: string }>(
               "SELECT current_setting('lock_timeout') AS value",
             );
-            expect(setting.rows).toEqual([{ value: "50ms" }]);
+            expect(setting).toMatchObject({ rows: [{ value: "50ms" }] });
           });
         } finally {
           await release();

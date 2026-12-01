@@ -54,28 +54,14 @@ import {
 } from "../../../src/query/dialect/vector/pgvector-strategy";
 import { renderPostgres } from "../../../src/query/sql-fragment";
 import { createStore, createStoreWithSchema } from "../../../src/store/store";
-import {
-  asForeignTransaction,
-  ForeignPgTransaction,
-} from "../../helpers/foreign-drizzle-handles";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
+import { NODE_POSTGRES_TEST_DRIVERS } from "./node-postgres-test-drivers";
 
 /**
  * A caller's transaction as this copy of Drizzle hands it out, and as a
  * transaction of another loaded copy of Drizzle is seen: every site that asks
  * whether the backend runs on a caller's transaction must classify both alike.
  */
-const CALLER_TRANSACTION_VIEWS = [
-  {
-    name: "own copy",
-    view: (transaction: AnyPgTransaction): AnyPgTransaction => transaction,
-  },
-  {
-    name: "another loaded copy",
-    view: (transaction: AnyPgTransaction): AnyPgTransaction =>
-      asForeignTransaction(transaction, ForeignPgTransaction),
-  },
-] as const;
 
 const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
 
@@ -1118,8 +1104,9 @@ describe.runIf(process.env["POSTGRES_URL"])(
         if (adopt === undefined) throw new Error("Adoption is unavailable.");
 
         const refusal = await rejectionOf(
-          drizzle(skewed).transaction((transaction) =>
-            adopt(transaction, personGraph.id, { waitBudgetMs: 1000 }),
+          createPostgresBackend(drizzle(skewed)).transactionWithNative(
+            (_target, transaction) =>
+              adopt(transaction, personGraph.id, { waitBudgetMs: 1000 }),
           ),
         );
         expect(refusal).toBeInstanceOf(ConfigurationError);
@@ -1128,8 +1115,9 @@ describe.runIf(process.env["POSTGRES_URL"])(
         );
 
         // A session already in the allocation schema is adopted.
-        await drizzle(pool).transaction((transaction) =>
-          adopt(transaction, personGraph.id, { waitBudgetMs: 1000 }),
+        await createPostgresBackend(drizzle(pool)).transactionWithNative(
+          (_target, transaction) =>
+            adopt(transaction, personGraph.id, { waitBudgetMs: 1000 }),
         );
         await backend.close();
       } finally {
@@ -1138,9 +1126,9 @@ describe.runIf(process.env["POSTGRES_URL"])(
       }
     }, 60_000);
 
-    it.each(CALLER_TRANSACTION_VIEWS)(
+    it.each(NODE_POSTGRES_TEST_DRIVERS)(
       "checks a caller-owned transaction's schema for lazy DDL instead of rewriting its search_path ($name)",
-      async ({ view }) => {
+      async ({ connect }) => {
         const pool = new Pool({ connectionString: TEST_DATABASE_URL, max: 8 });
         const skewed = skewedPool();
         try {
@@ -1162,16 +1150,18 @@ describe.runIf(process.env["POSTGRES_URL"])(
           let skewedPathBefore = "";
           let skewedPathAfter = "";
           let refusal: unknown;
-          await drizzle(skewed).transaction(async (transaction) => {
-            skewedPathBefore = await searchPathOf(transaction);
-            const callerBackend = createPostgresBackend(view(transaction), {
-              tables: createPostgresTables(names),
-            });
-            refusal = await rejectionOf(
-              createStoreWithSchema(personGraph, callerBackend),
-            );
-            skewedPathAfter = await searchPathOf(transaction);
-          });
+          await createPostgresBackend(connect(skewed)).transactionWithNative(
+            async (_target, transaction) => {
+              skewedPathBefore = await searchPathOf(transaction);
+              const callerBackend = createPostgresBackend(transaction, {
+                tables: createPostgresTables(names),
+              });
+              refusal = await rejectionOf(
+                createStoreWithSchema(personGraph, callerBackend),
+              );
+              skewedPathAfter = await searchPathOf(transaction);
+            },
+          );
           expect(configurationCodesOf(refusal)).toContain(
             "ALLOCATION_SCHEMA_SESSION_MISMATCH",
           );
@@ -1181,14 +1171,16 @@ describe.runIf(process.env["POSTGRES_URL"])(
           // keeps the search_path it brought.
           let matchingPathBefore = "";
           let matchingPathAfter = "";
-          await drizzle(pool).transaction(async (transaction) => {
-            matchingPathBefore = await searchPathOf(transaction);
-            const callerBackend = createPostgresBackend(view(transaction), {
-              tables: createPostgresTables(names),
-            });
-            await createStoreWithSchema(personGraph, callerBackend);
-            matchingPathAfter = await searchPathOf(transaction);
-          });
+          await createPostgresBackend(connect(pool)).transactionWithNative(
+            async (_target, transaction) => {
+              matchingPathBefore = await searchPathOf(transaction);
+              const callerBackend = createPostgresBackend(transaction, {
+                tables: createPostgresTables(names),
+              });
+              await createStoreWithSchema(personGraph, callerBackend);
+              matchingPathAfter = await searchPathOf(transaction);
+            },
+          );
           expect(matchingPathAfter).toBe(matchingPathBefore);
           await owner.close();
         } finally {
@@ -1199,9 +1191,9 @@ describe.runIf(process.env["POSTGRES_URL"])(
       60_000,
     );
 
-    it.each(CALLER_TRANSACTION_VIEWS)(
+    it.each(NODE_POSTGRES_TEST_DRIVERS)(
       "refuses lazy DDL on a caller-owned transaction whose session is not in the allocation schema, before any schema write ($name)",
-      async ({ view }) => {
+      async ({ connect }) => {
         const pool = new Pool({ connectionString: TEST_DATABASE_URL, max: 8 });
         const skewed = skewedPool();
         try {
@@ -1222,15 +1214,17 @@ describe.runIf(process.env["POSTGRES_URL"])(
           const before = await relationsOf(pool, names);
 
           let refusal: unknown;
-          await drizzle(skewed).transaction(async (transaction) => {
-            const callerBackend = createPostgresBackend(view(transaction), {
-              tables: createPostgresTables(names),
-            });
-            const callerStore = createStore(articleGraph, callerBackend);
-            refusal = await rejectionOf(
-              callerStore.rebuildContribution("fulltext"),
-            );
-          });
+          await createPostgresBackend(connect(skewed)).transactionWithNative(
+            async (_target, transaction) => {
+              const callerBackend = createPostgresBackend(transaction, {
+                tables: createPostgresTables(names),
+              });
+              const callerStore = createStore(articleGraph, callerBackend);
+              refusal = await rejectionOf(
+                callerStore.rebuildContribution("fulltext"),
+              );
+            },
+          );
 
           expect(configurationCodesOf(refusal)).toContain(
             "ALLOCATION_SCHEMA_SESSION_MISMATCH",

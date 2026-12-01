@@ -1779,6 +1779,13 @@ ontology checks around it raise these `ConfigurationError` codes:
 | `SET_UPDATE_CANDIDATE_MULTIPLE_KINDS_UNSUPPORTED` | The candidate query of `updateWhere()` selects more than one concrete node kind (`details.candidateKinds`), typically because its source expands through subclasses. Pass `{ expansion: "exact" }` to `from()` or run one `updateWhere()` per kind. |
 | `EMPTY_KIND_SET` | `toKindSet()` was given no kinds. An empty set would compile to a filter nothing matches. |
 
+#### Set update rollback and budget codes
+
+| `details.code` | Raised when |
+| --- | --- |
+| `SET_UPDATE_UNIT_UNAVAILABLE` | An existing transaction cannot protect `updateWhere()` or `compareAndSet()` with a savepoint. `details.state` describes the missing transaction support. Use a transaction that supports savepoints or run the update on a Store that can open its own transaction. |
+| `SET_UPDATE_BIND_BUDGET_EXCEEDED` | The built-in statement would exceed the executing transaction port's budget. `details.bindCount` and `details.bindBudget` give the required and available counts. Reduce the bound values in the selection, patch or expectations. |
+
 #### Composition read and write guard codes
 
 | `details.code` | Raised when |
@@ -1841,6 +1848,7 @@ registration, the values the store has always enforced for an omitted member:
 | `details.code` | Raised when |
 | --- | --- |
 | `UNIQUE_CONSTRAINT_OPTION_INVALID` | `scope` is not `"kind"` or `"kindWithSubClasses"`, or `collation` is not `"binary"` or `"caseInsensitive"`. `details.option` names the option, `details.value` is what was stated, `details.kind` is the node kind and `details.constraintName` the constraint. |
+| `UNIQUE_CONSTRAINT_SCOPE_CONFLICT` | Two declarations of the same unique constraint have overlapping, unequal scopes. `details.constraintName` names the constraint. `details.kinds` and `details.scopes` pair each kind with its scope. Definition, schema installation, evolution, rollback and graph template instantiation check this rule. On an existing graph with conflicting scopes, a write raises this error when it would acquire a claim for the conflicting constraint. For correction options, see [Scope Options](/core-concepts#scope-options). |
 
 #### Export temporal-field codes
 
@@ -1895,7 +1903,20 @@ position itself, instead of returning pages that silently lose rows:
 
 | `details.code` | Meaning |
 | --- | --- |
+| `GROUPED_SEARCH_PAGINATION_UNSUPPORTED` | A `ConfigurationError`: the query is a full-text, vector or hybrid search whose rows are groups (`groupByNode()`). A cursor positions match rows, and a group's relevance is an aggregate of its members. Read the groups with `execute()` and an explicit `limit()`, or page the search without `groupByNode()`. |
+| `CURSOR_KEY_UNREPRESENTABLE` | A `ConfigurationError` raised while issuing a cursor: on SQLite, a row's sort key is an integer past `Number.MAX_SAFE_INTEGER` (and within a 64-bit integer), which SQLite holds as a 64-bit integer no JavaScript number equals; on any dialect, a full-text, vector or hybrid query's number key holds a value no JavaScript number is (a stored `9223372036854775807` reads as `2 ** 63`). Either way the next page would repeat or skip the row. Store such numbers as strings, or page by a key that holds none. See [Pagination Parameters](/queries/execute#pagination-parameters). |
+| `SEARCH_CURSOR_KEY_UNAVAILABLE` | A `ConfigurationError` raised while issuing a search cursor: the database returned no exact text a cursor can carry for a row's relevance key. On PostgreSQL this means the session's `extra_float_digits` is below 1, where float output is rounded (keep it at its default of 1 or above for sessions that page searches), or a custom full-text strategy's rank is outside the double range. |
 | `RECURSIVE_PAGINATION_UNSUPPORTED` | The query contains a recursive traversal (`recursive()`, `parts()` or `wholes()`). A recursive row has no single edge to extend the start node's keyset cursor with, so the rows of one start node that straddle a page boundary would be dropped. `details.operation` names the refused surface. Read the walk with `execute()` and an explicit `limit()` or `recursive({ maxHops })`, or page the start nodes in a query without the recursive traversal and run the walk for each page. See [Recursive traversals are not paginated](/queries/execute#recursive-traversals-are-not-paginated). |
+
+A cursor that cannot position a full-text, vector or hybrid query is refused with a
+`ValidationError` whose `details.issues[0].code` is `SEARCH_CURSOR_MISMATCH`: a cursor issued for
+another search, over another graph, under another configuration the backend resolves for the search
+(its strategy, a slot's metric, dimensions or index type, the full-text language, the fusion
+constants), for a hybrid search under other candidate filters, for a query without a
+search, by another backend dialect, or for a search query by
+a release before relevance keys were part of the cursor. A search's cursor passed to a query
+without a search is refused the same way. Start the walk again without a cursor. See
+[Paging a full-text, vector or hybrid query](/queries/execute#paging-a-full-text-vector-or-hybrid-query).
 
 #### Query option codes
 
@@ -2282,8 +2303,8 @@ try {
 ```
 
 The `details.reason` value `"unique-constraint-requires-empty-kind"` means the
-commit would leave a uniqueness constraint unenforced over rows that already
-exist: it adds or reshapes a unique constraint on a kind that holds rows
+schema change could strand a uniqueness reservation or leave existing rows
+unenforced. It adds, removes or reshapes a unique constraint on a kind that holds rows
 (including a kind the commit re-adds over rows a discarded drop left behind),
 or drops a member that sorts before the kind from the subclass component of a
 populated kind's `kindWithSubClasses` constraint (a removed `subClassOf` /
@@ -2291,8 +2312,8 @@ populated kind's `kindWithSubClasses` constraint (a removed `subClassOf` /
 commit neither validates existing rows against a unique constraint nor
 rebuilds its claims, so the kind must be empty. `details.constraints` names
 each blocked constraint — `kind`, `constraintName`, `cause`
-(`"constraint-added"`, `"constraint-reshaped"` or `"claim-axis-moved"`) and
-the claim `axis`, plus `lostKinds` for a component that dropped members. Declare the
+(`"constraint-added"`, `"constraint-reshaped"`, `"constraint-removed"` or `"claim-axis-moved"`) and
+the claim `axis` (the previous axis for a removal), plus `lostKinds` for a component that dropped members. Declare the
 constraint before the kind is populated, or empty the kind, commit, and write
 the rows back. See
 [Unique constraints need an empty kind](/schema-evolution#unique-constraints-need-an-empty-kind).
@@ -2359,6 +2380,7 @@ data check atomically:
 | `UNIQUE_CONSTRAINT_CHANGE_REQUIRES_ATOMIC_BACKEND` | The backend cannot verify that a kind is empty atomically with the schema-version compare-and-swap. A commit that adds or reshapes a unique constraint on a kind — a kind the commit adds included, since it may own rows a previous removal left behind — or moves a `kindWithSubClasses` claim, owes that check even when the kind is empty. Run the migration through a backend built by `createSqliteBackend` or `createPostgresBackend`, or implement `commitSchemaVersionWithPreflight`. |
 | `CONSTRAINT_FENCE_AUDIT_UNSUPPORTED` | The backend does not implement `readConstraintFenceViolations` at all, so neither `store.verifyConstraintFences()` nor a schema-tightening preflight can run. |
 | `CONSTRAINT_FENCE_AUDIT_FAMILY_UNSUPPORTED` | The backend ran the audit but did not answer the `edgeEndpointAssignability` family it was asked for (`misassignedEdgeEndpointRows` was left `undefined`). An empty report there would be indistinguishable from a clean database, so the audit refuses rather than reporting one. |
+| `UNWITNESSED_POSTGRES_TRANSACTION` | TypeGraph cannot establish the lifetime of the supplied node-postgres or postgres-js transaction handle. For graph and application writes use an adapter Store’s `transaction` callback and its `tx.sql`. For recorded or evolved adoption, pass the native handle from `backend.transactionWithNative`. |
 | `SCHEMA_WRITE_REQUIRES_READ_COMMITTED` | A PostgreSQL schema write took the advisory schema fence on a session that reports an isolation other than `read_committed` (`details.isolation`). Managed writers hold the schema row `FOR SHARE` without changing it, so only a fresh snapshot per statement lets the data check see what they committed while the schema write waited. TypeGraph opens its own schema-write transactions at `read_committed`, so this is raised for a caller-owned `REPEATABLE READ` or `SERIALIZABLE` transaction it cannot move: one handed to `adoptSchemaWriteTransaction`, or one under a transaction-scoped backend (`createPostgresTransactionBackend(tx)`), where every schema write — a commit, an activation, an identity schema transition, the provenance sidecar claim, removal materialization, a contribution rebuild — runs in a savepoint of the caller's transaction. Run the schema write in a `READ COMMITTED` transaction. The caller's transaction is left as it was: no lock held, no setting changed. |
 
 ### `BaseSchemaAdoptionTimeoutError`
@@ -2441,42 +2463,158 @@ traversal. `having()` and `whereEdge()` throw it when they are called with a pre
 
 ### `TransactionClosedError`
 
-Thrown when a statement reaches a transaction-scoped backend after its
-transaction boundary has already returned.
+Thrown when a fresh call starts through a closed Store transaction view or a statement reaches
+a transaction-scoped backend after its owner ended it. The refused call or statement sends no SQL.
 
-A transaction pins one database connection, which carries one statement at a
-time. When `store.transaction(...)` resolves or rejects, the driver emits
-`COMMIT` or `ROLLBACK` on that connection and hands it back to the pool. Any
-statement still in flight then has nowhere safe to go — it would execute inside
-somebody else's transaction — so TypeGraph refuses it.
+A Store callback view closes to new calls as soon as the callback settles. TypeGraph then lets
+calls it already admitted finish before releasing the connection. An adopted recorded callback
+retains its capture-sealed configuration error for a call started through that closed view.
+If you opened the native transaction yourself, await your graph operations before committing it.
 
-The usual source is a callback that lets work escape it. `Promise.all` rejects
-on its first rejection while its siblings keep running:
+### `TransactionCallRefusedError`
+
+Thrown when a call inside a transaction would overlap another call's TypeGraph savepoint unit on the same
+native transaction, through the same transaction context or another one. Node and edge `bulkHardDelete`
+and `applyMergePlanInTransaction` hold such a unit;
+its rollback undoes every statement issued on the transaction since it opened, so an overlapping call
+could otherwise report success for a write that was then removed. On a Store whose backend is built over
+a live adapter transaction (`createPostgresTransactionBackend(tx)`), every write and every
+`store.transaction()` holds such a unit: a call on that transaction handle started while one is open is
+refused with `"savepoint-open"`, a read included, and so is any member of a backend built over the handle
+(DDL, `ensureExtension`, statistics, a catalog probe). A read there is a call until it settles: any call
+other than a read (a write, `store.transaction()`, DDL) started while one is running is refused with
+`"siblings-in-flight"`. The bindings of one handle are checked against each other as one transaction: a
+member of such a backend is refused inside a savepoint unit of a Store context adopted on the same handle
+(`"savepoint-open"`) and, other than a read, while a call of that context is running
+(`"siblings-in-flight"`); a call or unit of that context is refused while such a member is running
+(`"siblings-in-flight"`); and a statement of a transaction backend returned by `adoptTransaction` is
+refused while such a backend's savepoint is open on its handle (`"savepoint-open"`). A member of a
+backend returned by `adoptTransaction` is running from its first statement to its last, a batch insert
+between two of its chunks included: `adoptSchemaWriteTransaction` of the same handle is refused while one
+is running, or while a call of a context adopted on the handle is, other than the `withEvolvedTransaction`
+call that runs the adoption (`"siblings-in-flight"`), so its probe savepoint never refuses the next
+statement of a member that has already applied its first.
+
+`details.reason` says which side was refused:
+
+| `reason` | Refused call | When |
+| --- | --- | --- |
+| `"savepoint-open"` | any call, read or write (each stream page is its own call) | another call's unit is open on the transaction. Refused before the call issues any statement. |
+| `"siblings-in-flight"` | `bulkHardDelete`, adopted merge apply; on a backend over the application's transaction, any call other than a read; a call through a context adopted on that transaction's handle | other calls, reads included, are still running on the transaction (on that backend, a read on the same handle; for a member of that backend, also a call of a context adopted on the handle; for a call of such a context, a member of that backend other than a read). Refused before the call's first statement. |
+| `"adopted-under-savepoint"` | `withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction`; a backend's `adoptSchemaWriteTransaction`, and on a backend over the application's transaction its `adoptTransaction` | another call's unit is open on the native transaction being adopted. Refused before the adoption's callback runs. TypeGraph issues no statement for it; on better-sqlite3 the adapter's bind of the transaction has read the connection's compile options (`PRAGMA compile_options`), one read-only probe. |
+
+A refused call that returns a promise rejects it; the refusal is never thrown synchronously. The
+synchronous adoptions throw it: a backend's `adoptTransaction`, and `withTransaction`, which is also
+refused with `"siblings-in-flight"` while a member of a backend over the handle it adopts, other than a
+read, is running.
+`applyMergePlanInTransaction` throws this error itself, not wrapped in a `MergeError`.
 
 ```typescript
 await store.transaction(async (tx) => {
-  // If `a` fails, `b`'s remaining statements are orphaned.
-  await Promise.all([tx.nodes.Doc.create(a), tx.nodes.Doc.create(b)]);
+  try {
+    await Promise.all([
+      tx.nodes.Doc.bulkHardDelete(staleIds),
+      tx.nodes.Doc.create(props),
+    ]);
+  } catch (error) {
+    if (error instanceof TransactionCallRefusedError) {
+      console.log(error.details.reason); // "savepoint-open", "siblings-in-flight" or "adopted-under-savepoint"
+    }
+    throw error;
+  }
 });
 ```
 
-You will normally never see this error: `Promise.all` has already rejected with
-the original failure and discards the orphan's. It surfaces only if you await
-the orphaned promise yourself. To avoid orphaning writes at all, use
-`Promise.allSettled` and inspect the results, or await the writes in sequence.
+Await the calls one after another, and adopt a transaction only once no call on it holds a unit open.
+The refusal is not a retryable conflict: re-running the same overlap is refused again. See
+[Overlapping calls in one transaction](/schemas-stores#overlapping-calls-in-one-transaction).
 
-`adoptTransaction()` never closes its queue — only the caller knows when their
-transaction ends — so this error cannot arise there. It remains the caller's
-job to await every graph write before committing.
+### `TransactionDoomedError`
+
+The error for a call on a doomed transaction: nothing TypeGraph wrote on it may commit, and the call is
+refused before it issues any statement.
+Its `cause` is the failure that doomed the transaction. It is exported from
+`@nicia-ai/typegraph/errors`.
+
+A transaction is doomed when the rollback of a savepoint TypeGraph took for one of its own steps
+fails, and the step fails with the recovery failure (`SavepointRecoveryFailure`). Either part of the
+rollback can fail:
+
+- The SQL: the adapter rejects or fails `ROLLBACK TO SAVEPOINT` or the `RELEASE` after it, so the
+  step's writes may still be applied.
+- TypeGraph's own state: a recorded-capture scope flushed inside the savepoint over writes it captured
+  before the savepoint opened, so the rollback removes the history rows the flush wrote and keeps the
+  live rows. A scope that had captured nothing when the savepoint opened loses nothing, and its step
+  recovers.
+
+The transaction is doomed before the step's discarded operations are reported to `onError`, so a hook
+that calls back into the transaction is refused like any later call.
+
+A transaction is also doomed when a recorded-capture flush does not complete over writes it captured:
+the flush `withRecordedTransaction` (or a schema commit's preflight) sends after its callback is
+refused, for example because another call's savepoint unit is still open, or it fails. The captured
+writes are then live with nothing recording them, and the cause is the flush's refusal or failure. A
+scope that captured no write (nothing, or only a `requestRecordedRevision()`) dooms nothing.
+
+A PostgreSQL atomic mutation program (an eligible `bulkUpsertById`, say) runs inside a savepoint of the
+backend's own. If its rollback fails, the call raises `CompilerInvariantError` with the
+`SavepointRecoveryFailure` as its `cause`, and the program dooms the transaction with that failure
+first, so a callback that catches the error cannot commit the statements of the program that ran.
+Nothing TypeGraph wrote on the transaction may then commit. Once a transaction is doomed:
+
+- Every later TypeGraph call on it, read or write, through any transaction context or adoption of the
+  same native transaction, or from another copy of the same release (its ES module or CommonJS build)
+  calling into the Store, is refused with this error before it issues any statement. A call that
+  returns a promise rejects it. `withTransaction()`, which returns its context synchronously, throws
+  it; the adapter may already have run its own connection probes (SQLite reads its bind limit) while
+  building the adoption's backend.
+  `applyMergePlanInTransaction` throws this error itself, not wrapped in a `MergeError`.
+- A transaction TypeGraph owns rolls back even when the callback catches the failure and returns
+  normally: `store.transaction()` and `store.transactionWithReceipt()` reject with this error, and a
+  call that opened its own transaction rejects with it too, including a transaction another copy of
+  the same release opened through a history Store, which rolls back without flushing history. A
+  transaction a bundled adapter opened is TypeGraph's too: its `transaction()`,
+  `transactionWithNative()` and `schemaWriteTransaction()` check the transaction before `COMMIT` and
+  roll back and reject with this error instead, also when the callback adopted the native handle it
+  was given (`store.withTransaction(native)`) and the doom came through that adoption.
+- A transaction the caller owns (`withTransaction`, `withRecordedTransaction`,
+  `withEvolvedTransaction`) cannot be rolled back by TypeGraph. `withRecordedTransaction` and
+  `withEvolvedTransaction` reject with this error instead of flushing history, and every later call is
+  refused. **The owner must roll the transaction back.** Committing it can keep part of a failed write, or
+  live rows without the history that records them.
+
+Sessions of one native transaction share this state where the engine can prove they run on the same
+transaction. A transaction you begin yourself on a better-sqlite3 connection is identified by the
+connection, which outlives it: every context adopted before the doom is refused, and so is one adopted
+while a call or savepoint unit of the doomed transaction is still running. A context adopted once none
+is gets state of its own, so the next transaction on the connection is not refused for this one's
+failure, and neither is a new adoption inside the doomed transaction. Rolling back is the owner's job
+either way.
+
+```typescript
+try {
+  await store.transaction(async (tx) => {
+    try {
+      await doWork(tx);
+    } catch {
+      // Swallowing the failure does not let the transaction commit.
+    }
+  });
+} catch (error) {
+  if (error instanceof TransactionDoomedError) {
+    console.log(error.cause); // the savepoint recovery failure
+  }
+}
+```
 
 ### `TransactionConflictError`
 
-Thrown when a transaction was aborted by a serialization failure or deadlock
-on every attempt available to it. `details.operation` names the transaction
-that failed, `details.attempts` the number tried, and `cause` is the last
-attempt's driver error — PostgreSQL's own protocol for both conditions is to
-re-run the whole transaction from the top, which is what this error reports
-as exhausted.
+Thrown when every available transaction attempt encountered a conflict.
+PostgreSQL can report a serialization failure or deadlock. TypeGraph also
+requires a fresh transaction when a batch would have to lock a recreated
+lower ID after it already locked a higher one. `details.operation` names
+the failed operation, `details.attempts` gives the number tried, and
+`cause` preserves the last failure. Retry the whole transaction.
 
 `store.transaction()` and `store.transactionWithReceipt()` raise it with
 `attempts: 1` for a conflict on their single attempt; passing
@@ -2866,12 +3004,12 @@ try {
 | `MIGRATION_ERROR` | `MigrationError` | system | Migration failed |
 | `BASE_SCHEMA_MIGRATION_REQUIRED` | `BaseSchemaMigrationError` | system | Deployment-wide base storage requires privileged adoption |
 | `UNSUPPORTED_PREDICATE` | `UnsupportedPredicateError` | system | Predicate not supported. Also raised, before any SQL is sent, when a `whereNode()` or `whereEdge()` predicate reads an alias other than its own (`details.targetAlias`, `details.readAlias`); compare aliases in `where()` and correlate subqueries with `$exists()` / `$scalar()`; and for a `$fulltext.matches()` or `.similarTo()` predicate on an alias a recursive traversal walks from or to (`details.reason` is `"recursive_traversal"`), for `.fuseWith()` on a recursive query (`details.option` is `"fuseWith"`), and for either predicate in `having()` or `whereEdge()` (`details.reason` is `"having"` or `"edge_predicate"`) |
-| `UNSUPPORTED_BACKEND_CAPABILITY` | `UnsupportedBackendCapabilityError` | user | The backend does not advertise a capability the call needs. `details.capability` names it — for example `vector.searchFrontierTuning` for `efSearch` on any SQLite vector or hybrid search, where the engine has no per-search ANN frontier, with `details.reason` naming the limitation, or `clearGraphPreservingContributionMaterializations` for `store.clear({ preserveContributionMaterializations: true })` on a custom backend without that member (refused before anything is deleted) |
+| `UNSUPPORTED_BACKEND_CAPABILITY` | `UnsupportedBackendCapabilityError` | user | The backend does not advertise a capability the call needs. `details.capability` names it — for example `vector.searchFrontierTuning` for `efSearch` on any SQLite vector or hybrid search, where the engine has no per-search ANN frontier, with `details.reason` naming the limitation, `vector.repeatableApproximateSearch` for `paginate()`, `page()` or `stream()` on an approximate vector or hybrid search over an engine whose approximate search changes from run to run (libSQL's DiskANN), with `details.reason`, `nodeKind` and `fieldPath`, or `clearGraphPreservingContributionMaterializations` for `store.clear({ preserveContributionMaterializations: true })` on a custom backend without that member (refused before anything is deleted) |
 | `INTERCHANGE_EXPORT_STREAM_ABORTED` | `ExportStreamCancelledError` | user | An export stream's `signal` fired, after the export gave back everything it took. On a transactional backend that is the snapshot transaction and the connection's stream lease; on one without transactions the export held neither and simply abandoned its remaining reads. The message says which |
 | `INTERCHANGE_EXPORT_STREAM_IDLE_TIMEOUT` | `ExportStreamIdleTimeoutError` | user | An export stream's consumer left a delivered chunk unacknowledged past its configured `idleTimeoutMs`; the export settled its snapshot and lease before reporting the timeout |
 | `READ_SET_CHANGED` | `ReadSetChangedError` | system | A scope declared to `tx.assertUnchangedSince()` changed after the anchor. `details.changes` lists each changed scope and its keys |
 | `READ_SET_UNVERIFIABLE` | `ReadSetUnverifiableError` | system | The lineage source could not prove the span since the anchor, so "unchanged" cannot be established |
-| `TRANSACTION_CONFLICT` | `TransactionConflictError` | system | A transaction was aborted by a serialization failure or deadlock on every attempt available to it. `details.attempts` is the number tried; `cause` is the last driver error |
+| `TRANSACTION_CONFLICT` | `TransactionConflictError` | system | Every available transaction attempt encountered a conflict. `details.attempts` gives the number tried and `cause` preserves the last failure |
 | `TRANSACTION_ROLLED_BACK` | `TransactionRolledBackError` | system | A PostgreSQL transaction TypeGraph opened, whose callback never read `tx.sql`, was rolled back although its callback returned, typically after a failed statement the callback caught. Nothing it wrote was saved; `cause` is the first error the database reported, and `details.conflict` says whether any of them was a serialization failure or deadlock |
 | `TRANSACTION_OUTCOME_UNKNOWN` | `TransactionOutcomeUnknownError` | system | A PostgreSQL transaction whose callback read `tx.sql` did not commit: it was ended by a statement TypeGraph did not issue (`details.reason` `"transaction-ended"`), or it was aborted or hit a conflict (`"native-handle-released"`, `cause` is the failure). TypeGraph cannot tell what was saved. Never retried automatically, even on a conflict |
 
