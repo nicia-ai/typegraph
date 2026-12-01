@@ -51,14 +51,26 @@ declare const __nodeId: unique symbol;
 /** Brand symbol for EdgeId */
 declare const __edgeId: unique symbol;
 
-function assertNonEmptyId(value: string, path: string): void {
-  if (value.length > 0) {
+export function isNonEmptyId(value: string): boolean {
+  return value.length > 0;
+}
+
+export function assertNonEmptyId(
+  value: string,
+  path: string,
+  context?: Readonly<{
+    entityType?: KindEntity;
+    kind?: string;
+  }>,
+): void {
+  if (isNonEmptyId(value)) {
     return;
   }
 
   throw new ValidationError(
     `${path} must be a non-empty string.`,
     {
+      ...context,
       issues: [
         {
           path,
@@ -274,7 +286,9 @@ export type EdgeId<E extends AnyEdgeType = AnyEdgeType> = string &
  * Use this when a persisted edge id has round-tripped through untyped storage
  * or an external boundary and must be passed back to read/update/delete
  * surfaces such as `getById`, `getByIds`, `update`, or `delete`.
- * Write surfaces that mint ids intentionally accept plain strings.
+ * Write surfaces that mint or claim ids, such as `create(..., { id })`,
+ * `bulkCreate`, `bulkInsert`, and `bulkUpsertById`, intentionally accept
+ * plain strings.
  *
  * @throws {ValidationError} when `value` is empty.
  */

@@ -77,7 +77,7 @@ describe("atomic resolved mutation sets", () => {
         props: { label: "Updated" },
       },
       {
-        id: "new-edge" as never,
+        id: "new-edge",
         from: requireDefined(from),
         to: requireDefined(to),
         props: { label: "New" },
@@ -132,7 +132,7 @@ describe("atomic resolved mutation sets", () => {
         props: { label: `${edge.label} updated` },
       })),
       {
-        id: "edge-new" as never,
+        id: "edge-new",
         from: requireDefined(from),
         to: requireDefined(to),
         props: { label: "Edge New" },
@@ -460,13 +460,13 @@ describe("atomic resolved mutation sets", () => {
 
     const rows = await root.edges.relates.bulkUpsertById([
       {
-        id: "existing" as never,
+        id: "existing",
         from: requireDefined(from),
         to: requireDefined(to),
         props: { label: "Updated" },
       },
       {
-        id: "new" as never,
+        id: "new",
         from: requireDefined(from),
         to: requireDefined(to),
         props: { label: "New" },

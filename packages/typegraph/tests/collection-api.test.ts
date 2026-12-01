@@ -3,30 +3,38 @@
  *
  * Tests the ergonomic store.nodes and store.edges collection APIs.
  */
+import { createClient } from "@libsql/client";
 import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
+  asEdgeId,
   defineEdge,
   defineGraph,
   defineNode,
   type EdgeId,
   type NodeId,
 } from "../src";
+import { resolveBundledRootAtomicMutationPrograms } from "../src/backend/capabilities/atomic-mutation-program";
 import {
   deriveBackend,
   type ExactBackendOverlay,
   projectBackendWithout,
 } from "../src/backend/derive-backend";
 import { createSqliteBackend } from "../src/backend/sqlite";
+import { createLibsqlBackend } from "../src/backend/sqlite/libsql";
 import type {
   GraphBackend,
   NodeRowLock,
   TransactionBackend,
 } from "../src/backend/types";
 import { ValidationError } from "../src/errors";
-import { createStore } from "../src/store";
+import {
+  createStore,
+  createStoreWithSchema,
+  createVerifiedStore,
+} from "../src/store";
 import { requireDefined } from "../src/utils/presence";
 import { createTestBackend, createTestDatabase } from "./test-utils";
 
@@ -1555,13 +1563,13 @@ describe("Bulk Operations (SQLite)", () => {
 
       const edges = await store.edges.worksAt.bulkUpsertById([
         {
-          id: "edge-1" as EdgeId<typeof worksAt>,
+          id: "edge-1",
           from: alice,
           to: acme,
           props: { role: "Engineer" },
         },
         {
-          id: "edge-2" as EdgeId<typeof worksAt>,
+          id: "edge-2",
           from: alice,
           to: techCorp,
           props: { role: "Consultant" },
@@ -1589,7 +1597,7 @@ describe("Bulk Operations (SQLite)", () => {
 
       const edges = await store.edges.worksAt.bulkUpsertById([
         {
-          id: "edge-1" as EdgeId<typeof worksAt>,
+          id: "edge-1",
           from: alice,
           to: acme,
           props: { role: "Senior Engineer" },
@@ -1614,13 +1622,13 @@ describe("Bulk Operations (SQLite)", () => {
 
       const edges = await store.edges.worksAt.bulkUpsertById([
         {
-          id: "edge-existing" as EdgeId<typeof worksAt>,
+          id: "edge-existing",
           from: alice,
           to: acme,
           props: { role: "Lead Engineer" },
         },
         {
-          id: "edge-new" as EdgeId<typeof worksAt>,
+          id: "edge-new",
           from: alice,
           to: techCorp,
           props: { role: "Advisor" },
@@ -1657,7 +1665,7 @@ describe("Bulk Operations (SQLite)", () => {
 
       const edges = await store.edges.worksAt.bulkUpsertById([
         {
-          id: "edge-del" as EdgeId<typeof worksAt>,
+          id: "edge-del",
           from: alice,
           to: acme,
           props: { role: "Engineer Reborn" },
@@ -1671,6 +1679,521 @@ describe("Bulk Operations (SQLite)", () => {
       const fetched = await store.edges.worksAt.getById(edge.id);
       expect(fetched).toBeDefined();
       expect(requireDefined(fetched).role).toBe("Engineer Reborn");
+    });
+
+    it("accepts plain string and branded IDs on store and transaction, returning branded edge IDs", async () => {
+      const alice = await store.nodes.Person.create({ name: "Alice" });
+      const acme = await store.nodes.Company.create({ name: "Acme Inc" });
+      const techCorp = await store.nodes.Company.create({ name: "TechCorp" });
+
+      const brandedId = asEdgeId<typeof worksAt>("edge:branded");
+      const [plainCreated, brandedCreated] =
+        await store.edges.worksAt.bulkUpsertById([
+          {
+            id: "edge:plain",
+            from: alice,
+            to: acme,
+            props: { role: "Engineer" },
+          },
+          {
+            id: brandedId,
+            from: alice,
+            to: techCorp,
+            props: { role: "Advisor" },
+          },
+        ]);
+
+      const plainEdge = requireDefined(plainCreated);
+      const brandedEdge = requireDefined(brandedCreated);
+      expect(plainEdge.id).toBe("edge:plain");
+      expect(brandedEdge.id).toBe("edge:branded");
+
+      // Returned IDs keep their EdgeId brand and pass directly to ID-referencing operations.
+      const fetched = await store.edges.worksAt.getById(plainEdge.id);
+      expect(requireDefined(fetched).role).toBe("Engineer");
+
+      const txResults = await store.transaction(async (tx) => {
+        return tx.edges.worksAt.bulkUpsertById([
+          {
+            id: "edge:plain",
+            from: alice,
+            to: acme,
+            props: { role: "Staff Engineer" },
+          },
+          {
+            id: brandedEdge.id,
+            from: alice,
+            to: techCorp,
+            props: { role: "Principal Advisor" },
+          },
+        ]);
+      });
+
+      const updatedPlain = requireDefined(txResults[0]);
+      const updatedBranded = requireDefined(txResults[1]);
+      expect(updatedPlain.role).toBe("Staff Engineer");
+      expect(updatedBranded.role).toBe("Principal Advisor");
+
+      await store.edges.worksAt.delete(updatedPlain.id);
+      expect(
+        await store.edges.worksAt.getById(updatedPlain.id),
+      ).toBeUndefined();
+    });
+
+    it("rejects empty string IDs atomically without writing any rows on store, tx, or dynamic collection", async () => {
+      const alice = await store.nodes.Person.create({ name: "Alice" });
+      const acme = await store.nodes.Company.create({ name: "Acme Inc" });
+      const techCorp = await store.nodes.Company.create({ name: "TechCorp" });
+
+      const existing = await store.edges.worksAt.create(
+        alice,
+        acme,
+        { role: "Engineer" },
+        { id: "edge:existing" },
+      );
+
+      async function expectEmptyIdValidationError(
+        operation: Promise<unknown>,
+      ): Promise<void> {
+        const caught: unknown = await operation.then(
+          () => {
+            throw new Error("Expected empty id validation error");
+          },
+          (error: unknown) => error,
+        );
+        expect(caught).toBeInstanceOf(ValidationError);
+        const validationError = caught as ValidationError;
+        expect(validationError.message).toBe("id must be a non-empty string.");
+        expect(validationError.details.entityType).toBe("edge");
+        expect(validationError.details.kind).toBe("worksAt");
+        expect(validationError.details.issues).toEqual([
+          { path: "id", message: "Expected a non-empty string." },
+        ]);
+      }
+
+      // Single empty-ID create on store
+      await expectEmptyIdValidationError(
+        store.edges.worksAt.bulkUpsertById([
+          {
+            id: "",
+            from: alice,
+            to: techCorp,
+            props: { role: "Advisor" },
+          },
+        ]),
+      );
+
+      // Mixed batch (valid update + valid create + empty ID) refuses atomically
+      await expectEmptyIdValidationError(
+        store.edges.worksAt.bulkUpsertById([
+          {
+            id: existing.id,
+            from: alice,
+            to: acme,
+            props: { role: "Should Not Update" },
+          },
+          {
+            id: "edge:new-valid",
+            from: alice,
+            to: techCorp,
+            props: { role: "Should Not Create" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: techCorp,
+            props: { role: "Invalid" },
+          },
+        ]),
+      );
+
+      // Same refusal inside a transaction
+      await expectEmptyIdValidationError(
+        store.transaction(async (tx) => {
+          return tx.edges.worksAt.bulkUpsertById([
+            {
+              id: existing.id,
+              from: alice,
+              to: acme,
+              props: { role: "Should Not Update In Tx" },
+            },
+            {
+              id: "",
+              from: alice,
+              to: techCorp,
+              props: { role: "Invalid In Tx" },
+            },
+          ]);
+        }),
+      );
+
+      // Same refusal via dynamic edge collection
+      await expectEmptyIdValidationError(
+        store.getEdgeCollectionOrThrow("worksAt").bulkUpsertById([
+          {
+            id: "",
+            from: alice,
+            to: techCorp,
+            props: { role: "Invalid Dynamic" },
+          },
+        ]),
+      );
+
+      // Same refusal across direct edge creation methods
+      await expectEmptyIdValidationError(
+        store.edges.worksAt.create(
+          alice,
+          techCorp,
+          { role: "Invalid Create" },
+          { id: "" },
+        ),
+      );
+      await expectEmptyIdValidationError(
+        store.edges.worksAt.bulkCreate([
+          {
+            id: "edge:bulk-create-valid",
+            from: alice,
+            to: techCorp,
+            props: { role: "Should Not Create" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: techCorp,
+            props: { role: "Invalid Bulk Create" },
+          },
+        ]),
+      );
+      await expectEmptyIdValidationError(
+        store.edges.worksAt.bulkInsert([
+          {
+            id: "edge:bulk-insert-valid",
+            from: alice,
+            to: techCorp,
+            props: { role: "Should Not Insert" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: techCorp,
+            props: { role: "Invalid Bulk Insert" },
+          },
+        ]),
+      );
+
+      // Verify zero unintended writes occurred
+      expect(await store.edges.worksAt.count()).toBe(1);
+      expect(
+        requireDefined(await store.edges.worksAt.getById(existing.id)).role,
+      ).toBe("Engineer");
+      expect(
+        await store.edges.worksAt.getById(
+          asEdgeId<typeof worksAt>("edge:new-valid"),
+        ),
+      ).toBeUndefined();
+    });
+
+    it("preserves bulkUpsertById updates and resurrections for pre-existing legacy empty-ID edges", async () => {
+      const alice = await store.nodes.Person.create({ name: "Alice" });
+      const acme = await store.nodes.Company.create({ name: "Acme Inc" });
+      const techCorp = await store.nodes.Company.create({ name: "TechCorp" });
+
+      // Seed a legacy empty-ID edge directly via the backend to simulate a
+      // pre-existing database created before empty edge IDs were rejected.
+      await backend.insertEdge({
+        graphId: testGraph.id,
+        id: "",
+        kind: "worksAt",
+        fromKind: "Person",
+        fromId: alice.id,
+        toKind: "Company",
+        toId: acme.id,
+        props: { role: "Legacy Engineer" },
+      });
+
+      // Standalone update (fused atomic resolved update path)
+      const [standaloneUpdated] = await store.edges.worksAt.bulkUpsertById([
+        {
+          id: "",
+          from: alice,
+          to: acme,
+          props: { role: "Staff Engineer" },
+        },
+      ]);
+      expect(requireDefined(standaloneUpdated).id).toBe("");
+      expect(requireDefined(standaloneUpdated).role).toBe("Staff Engineer");
+
+      // Mixed batch (fused executeEdgeResolvedMutationSet path)
+      const mixedResults = await store.edges.worksAt.bulkUpsertById([
+        {
+          id: "",
+          from: alice,
+          to: acme,
+          props: { role: "Principal Engineer" },
+        },
+        {
+          id: "edge:mixed-sibling",
+          from: alice,
+          to: techCorp,
+          props: { role: "Advisor" },
+        },
+      ]);
+      expect(mixedResults).toHaveLength(2);
+      expect(requireDefined(mixedResults[0]).id).toBe("");
+      expect(requireDefined(mixedResults[0]).role).toBe("Principal Engineer");
+      expect(requireDefined(mixedResults[1]).id).toBe("edge:mixed-sibling");
+      expect(requireDefined(mixedResults[1]).role).toBe("Advisor");
+
+      // Inside a transaction
+      const [txUpdated] = await store.transaction(async (tx) =>
+        tx.edges.worksAt.bulkUpsertById([
+          {
+            id: "",
+            from: alice,
+            to: acme,
+            props: { role: "Tx Engineer" },
+          },
+        ]),
+      );
+      expect(requireDefined(txUpdated).id).toBe("");
+      expect(requireDefined(txUpdated).role).toBe("Tx Engineer");
+
+      // Via dynamic edge collection
+      const [dynamicUpdated] = await store
+        .getEdgeCollectionOrThrow("worksAt")
+        .bulkUpsertById([
+          {
+            id: "",
+            from: alice,
+            to: acme,
+            props: { role: "Dynamic Engineer" },
+          },
+        ]);
+      expect(requireDefined(dynamicUpdated).id).toBe("");
+      expect(
+        (requireDefined(dynamicUpdated) as Readonly<{ role?: string }>).role,
+      ).toBe("Dynamic Engineer");
+
+      // Coalescing unchanged update on a pre-existing legacy empty-ID edge
+      const coalescingStore = createStore(testGraph, backend, {
+        coalesceUnchangedUpserts: true,
+      });
+      const [coalesced] = await coalescingStore.edges.worksAt.bulkUpsertById([
+        {
+          id: "",
+          from: alice,
+          to: acme,
+          props: { role: "Dynamic Engineer" },
+        },
+      ]);
+      expect(requireDefined(coalesced).id).toBe("");
+      expect(requireDefined(coalesced).role).toBe("Dynamic Engineer");
+
+      // Resurrecting a soft-deleted legacy empty-ID edge in a mixed batch
+      // exercises the portable writeEdgeUpdateSet + executeEdgeCreateBatch path.
+      await backend.deleteEdge({
+        graphId: testGraph.id,
+        id: "",
+        kind: "worksAt",
+      });
+      expect(await store.edges.worksAt.count()).toBe(1);
+
+      const resurrectedBatch = await store.edges.worksAt.bulkUpsertById([
+        {
+          id: "",
+          from: alice,
+          to: acme,
+          props: { role: "Resurrected Engineer" },
+        },
+        {
+          id: "edge:after-resurrect",
+          from: alice,
+          to: techCorp,
+          props: { role: "Board Member" },
+        },
+      ]);
+      expect(resurrectedBatch).toHaveLength(2);
+      expect(requireDefined(resurrectedBatch[0]).id).toBe("");
+      expect(requireDefined(resurrectedBatch[0]).role).toBe(
+        "Resurrected Engineer",
+      );
+      expect(requireDefined(resurrectedBatch[1]).id).toBe(
+        "edge:after-resurrect",
+      );
+      expect(await store.edges.worksAt.count()).toBe(3);
+
+      const resurrectedRow = await backend.getEdge(testGraph.id, "");
+      expect(resurrectedRow?.deleted_at).toBeUndefined();
+
+      // Once hard-deleted, creating a missing empty-ID edge is rejected
+      // atomically without writing any sibling items.
+      await backend.hardDeleteEdge({
+        graphId: testGraph.id,
+        id: "",
+        kind: "worksAt",
+      });
+      await expect(
+        store.edges.worksAt.bulkUpsertById([
+          {
+            id: "edge:should-not-create-after-hard-delete",
+            from: alice,
+            to: techCorp,
+            props: { role: "Should Not Persist" },
+          },
+          {
+            id: "",
+            from: alice,
+            to: acme,
+            props: { role: "Should Reject" },
+          },
+        ]),
+      ).rejects.toThrow(ValidationError);
+
+      expect(await backend.getEdge(testGraph.id, "")).toBeUndefined();
+      expect(
+        await backend.getEdge(
+          testGraph.id,
+          "edge:should-not-create-after-hard-delete",
+        ),
+      ).toBeUndefined();
+      expect(await store.edges.worksAt.count()).toBe(2);
+    });
+
+    it("gives identical empty-ID ValidationError precedence over missing endpoints on both native/fused and portable batch paths", async () => {
+      // Native/fused path: transactionless libsql SQLite backend with verified
+      // schema activates resolveAtomicEdgeBatchExecutor (createEdges) and
+      // resolveAtomicEdgeResolvedMutationSetExecutor (mutateEdges).
+      const libsqlClient = createClient({ url: "file::memory:" });
+      try {
+        const { backend: setupBackend, db } =
+          await createLibsqlBackend(libsqlClient);
+        await createStoreWithSchema(testGraph, setupBackend);
+        const fusedBackend = createSqliteBackend(db, {
+          executionProfile: { isSync: false, transactionMode: "none" },
+        });
+        expect(
+          resolveBundledRootAtomicMutationPrograms(fusedBackend)?.createEdges,
+        ).toBeDefined();
+        expect(
+          resolveBundledRootAtomicMutationPrograms(fusedBackend)?.mutateEdges,
+        ).toBeDefined();
+        const [nativeStore] = await createVerifiedStore(
+          testGraph,
+          fusedBackend,
+        );
+
+        // Portable path 1: standard local SQLite backend (no fused edge batch
+        // executor registered) with unmanaged store.
+        const portableBackend = createTestBackend();
+        expect(
+          resolveBundledRootAtomicMutationPrograms(portableBackend)
+            ?.createEdges,
+        ).toBeUndefined();
+        const portableStore = createStore(testGraph, portableBackend);
+
+        // Portable path 2: schema-managed store with history enabled (always
+        // routes through the portable batch frame).
+        const historyBackend = createTestBackend();
+        const [historyStore] = await createStoreWithSchema(
+          testGraph,
+          historyBackend,
+          { history: true },
+        );
+
+        for (const candidateStore of [
+          nativeStore,
+          portableStore,
+          historyStore,
+        ]) {
+          const alice = await candidateStore.nodes.Person.create({
+            name: "Alice",
+          });
+          const acme = await candidateStore.nodes.Company.create({
+            name: "Acme Inc",
+          });
+          const missingPerson = {
+            kind: "Person" as const,
+            id: "person:does-not-exist" as NodeId<typeof Person>,
+          };
+
+          async function expectEmptyIdError(
+            operation: Promise<unknown>,
+          ): Promise<void> {
+            const caught: unknown = await operation.then(
+              () => {
+                throw new Error("Expected empty edge id ValidationError");
+              },
+              (error: unknown) => error,
+            );
+            expect(caught).toBeInstanceOf(ValidationError);
+            const validationError = caught as ValidationError;
+            expect(validationError.message).toBe(
+              "id must be a non-empty string.",
+            );
+            expect(validationError.details.entityType).toBe("edge");
+            expect(validationError.details.kind).toBe("worksAt");
+            expect(validationError.details.issues).toEqual([
+              { path: "id", message: "Expected a non-empty string." },
+            ]);
+          }
+
+          // Item 0 has a missing endpoint, item 1 has id: "".
+          // Both native/fused and portable paths must report the empty-ID
+          // ValidationError rather than diverging on NodeNotFoundError.
+          await expectEmptyIdError(
+            candidateStore.edges.worksAt.bulkCreate([
+              {
+                from: missingPerson,
+                to: acme,
+                props: { role: "Missing Endpoint" },
+              },
+              {
+                id: "",
+                from: alice,
+                to: acme,
+                props: { role: "Empty Id" },
+              },
+            ]),
+          );
+
+          await expectEmptyIdError(
+            candidateStore.edges.worksAt.bulkInsert([
+              {
+                from: missingPerson,
+                to: acme,
+                props: { role: "Missing Endpoint" },
+              },
+              {
+                id: "",
+                from: alice,
+                to: acme,
+                props: { role: "Empty Id" },
+              },
+            ]),
+          );
+
+          await expectEmptyIdError(
+            candidateStore.edges.worksAt.bulkUpsertById([
+              {
+                id: "edge:missing-endpoint",
+                from: missingPerson,
+                to: acme,
+                props: { role: "Missing Endpoint" },
+              },
+              {
+                id: "",
+                from: alice,
+                to: acme,
+                props: { role: "Empty Id" },
+              },
+            ]),
+          );
+
+          expect(await candidateStore.edges.worksAt.count()).toBe(0);
+        }
+      } finally {
+        libsqlClient.close();
+      }
     });
   });
 

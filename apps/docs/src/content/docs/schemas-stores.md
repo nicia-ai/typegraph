@@ -2164,7 +2164,7 @@ Creates or updates multiple edges by ID.
 ```typescript
 store.edges.worksAt.bulkUpsertById(
   items: readonly {
-    id: EdgeId<worksAt>;
+    id: string;
     from: NodeRef<Person>;
     to: NodeRef<Company>;
     props?: { role: string };

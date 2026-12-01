@@ -2161,7 +2161,7 @@ export type EdgeCollection<E extends AnyEdgeType, From extends AnyNodeType = Any
         to?: EdgeEndpointRef<G, To>;
     }>, temporal?: QueryOptions) => Promise<number>;
     bulkCreate: (items: readonly EdgeBulkCreateItem<Pairs, E["schema"], G>[]) => Promise<EdgeInGraph<G, E, From, To>[]>;
-    bulkUpsertById: (items: readonly EdgeBulkUpsertItem<E, Pairs, InputId, G>[]) => Promise<EdgeInGraph<G, E, From, To>[]>;
+    bulkUpsertById: (items: readonly EdgeBulkUpsertItem<E, Pairs, string, G>[]) => Promise<EdgeInGraph<G, E, From, To>[]>;
     bulkInsert: (items: readonly EdgeBulkInsertItem<Pairs, E["schema"], G>[]) => Promise<void>;
     bulkDelete: (ids: readonly InputId[]) => Promise<void>;
     bulkHardDelete: (ids: readonly InputId[]) => Promise<void>;

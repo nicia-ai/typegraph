@@ -2566,7 +2566,7 @@ export type EdgeCollection<
    * (free the slot, then claim it) or to apply those items individually.
    */
   bulkUpsertById: (
-    items: readonly EdgeBulkUpsertItem<E, Pairs, InputId, G>[],
+    items: readonly EdgeBulkUpsertItem<E, Pairs, string, G>[],
   ) => Promise<EdgeInGraph<G, E, From, To>[]>;
 
   /**

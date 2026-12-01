@@ -232,6 +232,8 @@ import {
   compositionWindowConflict,
   compositionWindowWriteSet,
   edgeClaimConflict,
+  emptyEdgeIdArtifactConflict,
+  emptyEdgeIdConflict,
   MERGE_NODE_DELETE_POLICY,
   mergeNodeDeleteSequence,
   plannedEdgeWriteOnlyReleases,
@@ -4072,6 +4074,7 @@ async function compositionOrphanConflict<G extends GraphDef>(
  * entry here.
  */
 const PLAN_STRUCTURAL_CHECKS: readonly PlanStructuralCheck[] = [
+  emptyEdgeIdConflict,
   acyclicityConflict,
   compositionOrphanConflict,
   restrictedDeleteConflict,
@@ -4448,6 +4451,17 @@ async function resolvedMergeArtifact<G extends GraphDef>(
 ): Promise<MergePlanArtifactV3> {
   const { plan, options } = resolved;
   const writes = resolvedMergeWrites(plan);
+  const emptyEdgeIdError = emptyEdgeIdArtifactConflict(writes, {
+    dropped: plan.dropped,
+    validityEnds: plan.validityEnds,
+    conflicts: plan.propertyConflicts,
+    deleteModifyConflicts: plan.deleteModifyConflicts,
+    edgeKinds: new Set(Object.keys(target.graph.edges)),
+    nodeKinds: new Set(Object.keys(target.graph.nodes)),
+  });
+  if (emptyEdgeIdError !== undefined) {
+    throw emptyEdgeIdError;
+  }
   const input: MergePlanArtifactV3Input = {
     formatVersion: MERGE_PLAN_FORMAT_VERSION,
     mode,

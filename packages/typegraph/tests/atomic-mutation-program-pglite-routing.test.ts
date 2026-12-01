@@ -240,7 +240,7 @@ describe("interactive PostgreSQL atomic mutation routing", () => {
           props: { label: "Updated" },
         },
         {
-          id: "session-new-edge" as never,
+          id: "session-new-edge",
           from: requireDefined(to),
           to: requireDefined(from),
           props: { label: "New" },
@@ -310,7 +310,7 @@ describe("interactive PostgreSQL atomic mutation routing", () => {
             props: { label: "Must roll back" },
           },
           {
-            id: "refusal-new" as never,
+            id: "refusal-new",
             from: requireDefined(from),
             to: { kind: Person.kind, id: "missing-endpoint" },
             props: { label: "Invalid" },

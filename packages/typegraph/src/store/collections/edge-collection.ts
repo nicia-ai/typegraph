@@ -17,7 +17,11 @@ import {
   rowPropsToObject,
 } from "../../backend/types";
 import { type GraphDef } from "../../core/define-graph";
-import { type AnyEdgeType, type TemporalMode } from "../../core/types";
+import {
+  type AnyEdgeType,
+  assertNonEmptyId,
+  type TemporalMode,
+} from "../../core/types";
 import {
   ConfigurationError,
   UnsupportedPredicateError,
@@ -1079,6 +1083,12 @@ export function createEdgeCollection<
           const inputProps = item.props ?? {};
 
           if (pendingEntry === undefined && original === undefined) {
+            // Reject empty IDs only when minting a new edge row; pre-existing
+            // legacy rows with `id: ""` remain updatable/resurrectable in place.
+            assertNonEmptyId(item.id, "id", {
+              entityType: "edge",
+              kind,
+            });
             toCreate.push({
               index: itemIndex,
               input: buildCreateEdgeInput(

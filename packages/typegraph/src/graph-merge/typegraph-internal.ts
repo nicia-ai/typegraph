@@ -44,7 +44,14 @@ export {
   type NodeKinds,
 } from "../core/define-graph";
 export { defineNode } from "../core/node";
-export type { AnyNodeType, EdgeId, JsonValue, NodeId } from "../core/types";
+export {
+  type AnyNodeType,
+  assertNonEmptyId,
+  type EdgeId,
+  isNonEmptyId,
+  type JsonValue,
+  type NodeId,
+} from "../core/types";
 export {
   ConfigurationError,
   IdentityContradictionError,
