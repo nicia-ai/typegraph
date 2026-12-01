@@ -5551,6 +5551,7 @@ type LineageSession = Pick<TransactionBackend, "execute" | "executeRaw">;
 export type LocalSqliteBackendOptions = Readonly<{
     schemaProvisioning?: SchemaProvisioning;
     path?: string;
+    openMode?: LocalSqliteOpenMode;
     pragmas?: LocalSqlitePragmaOptions | false;
     tables?: SqliteTables;
     fulltext?: FulltextStrategy | false;
@@ -5565,6 +5566,9 @@ export type LocalSqliteBackendResult = Readonly<{
 
 // @public
 export type LocalSqliteJournalMode = "wal" | "delete" | "truncate" | "persist" | "memory" | "off";
+
+// @public
+export type LocalSqliteOpenMode = "create" | "existing";
 
 // @public
 export type LocalSqlitePragmaOptions = Readonly<{

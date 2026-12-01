@@ -3597,7 +3597,7 @@ export type GraphEdgeCollections<G extends GraphDef> = {
 };
 
 // @public
-export type GraphEdgeForKinds<G extends GraphDef, K extends EdgeKinds<G>> = {
+export type GraphEdgeForKinds<G extends GraphDef, K extends EdgeKinds<G> = EdgeKinds<G>> = {
     [P in K]: EdgeInGraph<G, G["edges"][P]["type"], G["edges"][P]["from"][number], G["edges"][P]["to"] extends readonly (infer N extends AnyNodeType)[] ? N : G["edges"][P]["to"] extends (Record<string, readonly (infer N extends AnyNodeType)[]>) ? N : AnyNodeType>;
 }[K];
 
@@ -3634,7 +3634,7 @@ export type GraphNodeCollections<G extends GraphDef> = {
 };
 
 // @public
-export type GraphNodeForKinds<G extends GraphDef, K extends NodeKinds<G>> = {
+export type GraphNodeForKinds<G extends GraphDef, K extends NodeKinds<G> = NodeKinds<G>> = {
     [P in K]: Node<G["nodes"][P]["type"]>;
 }[K];
 

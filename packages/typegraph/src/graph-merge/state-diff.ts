@@ -1,7 +1,3 @@
-import type { StatementBackend } from "../store/operation-scope";
-import { requireDefined } from "../utils/presence";
-import { settleAll } from "../utils/settle-all";
-import type { CandidateIdentityScope } from "./candidate-identity-closure";
 /**
  * State-diff engine: compute the per-fork delta (new / modified / deleted nodes
  * and edges) of a working copy against the IMMUTABLE original base store.
@@ -14,7 +10,7 @@ import type { CandidateIdentityScope } from "./candidate-identity-closure";
  * Row representation contract (verified against `NodeRow`/`EdgeRow`):
  *   - `props` is a JSON string (SQLite) or a driver-parsed object (Postgres
  *     jsonb) — every comparison routes it through `parseRowProps` before
- *     `canonicalizeProps`, never feeding a raw string to the serializer (that
+ *     `canonicalEqual`, never feeding a raw string to the serializer (that
  *     would key on incidental string-literal order, not canonical structure).
  *   - `deleted_at` is a field, `undefined` for live rows. Liveness is
  *     `row.deleted_at === undefined`.
@@ -28,11 +24,13 @@ import type { CandidateIdentityScope } from "./candidate-identity-closure";
  * Concurrency: P0 assumes quiesced (non-concurrent) forks per design §10.
  * Concurrent-write enumeration is a P1 concern.
  */
-import {
-  canonicalizeProps,
-  edgeStateSignature,
-  parseRowProps,
-} from "./canonical-props";
+import { canonicalEqual } from "../schema/canonical";
+import type { StatementBackend } from "../store/operation-scope";
+import { validityWindowsDiffer } from "../utils/date";
+import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
+import type { CandidateIdentityScope } from "./candidate-identity-closure";
+import { edgeStateSignature, parseRowProps } from "./canonical-props";
 import { assertionIdentityKey, assertionTruthKey } from "./merge-identity";
 import { compareStrings, type MergeKey, mergeKey } from "./node-key";
 import type {
@@ -271,11 +269,6 @@ function validWindowOf(
     validFrom: canonicalizeDatabaseTimestamp(row.valid_from),
     validTo: canonicalizeDatabaseTimestamp(row.valid_to),
   };
-}
-
-/** True when two canonicalized windows differ in either endpoint. */
-function windowsDiffer(left: ValidWindow, right: ValidWindow): boolean {
-  return left.validFrom !== right.validFrom || left.validTo !== right.validTo;
 }
 
 /**
@@ -685,7 +678,7 @@ function diffNodeKind(
       continue;
     }
     const baseProps = parseRowProps(baseRow.props);
-    if (canonicalizeProps(baseProps) !== canonicalizeProps(forkProps)) {
+    if (!canonicalEqual(baseProps, forkProps)) {
       modified.push({
         id: forkRow.id as NodeId<AnyNodeType>,
         kind,
@@ -696,7 +689,7 @@ function diffNodeKind(
     }
     const baseWindow = validWindowOf(baseRow);
     const forkWindow = validWindowOf(forkRow);
-    if (windowsDiffer(baseWindow, forkWindow)) {
+    if (validityWindowsDiffer(baseWindow, forkWindow)) {
       windowed.push({
         id: forkRow.id as NodeId<AnyNodeType>,
         kind,
@@ -768,7 +761,7 @@ function diffEdgeKind(
       continue;
     }
     const baseProps = parseRowProps(baseRow.props);
-    if (canonicalizeProps(baseProps) !== canonicalizeProps(forkProps)) {
+    if (!canonicalEqual(baseProps, forkProps)) {
       modified.push({
         id: forkRow.id as EdgeId,
         kind,
@@ -783,7 +776,7 @@ function diffEdgeKind(
     }
     const baseWindow = validWindowOf(baseRow);
     const forkWindow = validWindowOf(forkRow);
-    if (windowsDiffer(baseWindow, forkWindow)) {
+    if (validityWindowsDiffer(baseWindow, forkWindow)) {
       windowed.push({
         id: forkRow.id as EdgeId,
         kind,

@@ -1,3 +1,6 @@
+/** Whether opening a local SQLite database may create its file. */
+export type LocalSqliteOpenMode = "create" | "existing";
+
 /** Journal modes accepted by local SQLite connections. */
 export type LocalSqliteJournalMode =
   "wal" | "delete" | "truncate" | "persist" | "memory" | "off";

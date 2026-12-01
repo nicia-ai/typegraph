@@ -114,7 +114,9 @@ const ROOT_TYPE_EXPORTS = [
   "GraphAnnotations",
   "GraphBackend",
   "GraphDef",
+  "GraphEdgeForKinds",
   "GraphExtensionVersion",
+  "GraphNodeForKinds",
   "KindAnnotations",
   "Node",
   "NodeCollection",
@@ -136,7 +138,7 @@ const ROOT_TYPE_EXPORTS = [
   "TypedOntologyRelation",
 ] as const;
 
-const EXPECTED_ROOT_EXPORT_COUNT = 109;
+const EXPECTED_ROOT_EXPORT_COUNT = 111;
 
 const PACKAGE_ROOT = path.resolve(import.meta.dirname, "..");
 const ROOT_ENTRY = path.join(PACKAGE_ROOT, "src/index.ts");

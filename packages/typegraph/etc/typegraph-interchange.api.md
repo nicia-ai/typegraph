@@ -1439,6 +1439,14 @@ type DerivedRelation = Readonly<{
 }>;
 
 // @public
+export function diffGraphs(base: GraphData, head: GraphData, options?: DiffGraphsOptions): GraphDiff;
+
+// @public
+export type DiffGraphsOptions = Readonly<{
+    ignoreMeta?: boolean;
+}>;
+
+// @public
 type DirectlyAssignableKeys<Relation, Reached> = Relation extends unknown ? Relation extends ({
     metaEdge: {
         name: infer Name extends string;
@@ -3648,12 +3656,162 @@ type GraphDef<TNodes extends Record<string, NodeRegistration> = Record<string, N
 }>;
 
 // @public
+export type GraphDiff = z.infer<typeof GraphDiffSchema>;
+
+// @public
+export const GraphDiffSchema: z.ZodObject<{
+    nodes: z.ZodObject<{
+        added: z.ZodArray<z.ZodObject<{
+            kind: z.ZodString;
+            id: z.ZodString;
+            properties: z.ZodRecord<z.ZodString, z.ZodUnknown>;
+            validFrom: z.ZodOptional<z.ZodNullable<z.ZodISODateTime>>;
+            validTo: z.ZodOptional<z.ZodISODateTime>;
+            meta: z.ZodOptional<z.ZodObject<{
+                version: z.ZodOptional<z.ZodNumber>;
+                createdAt: z.ZodOptional<z.ZodISODateTime>;
+                updatedAt: z.ZodOptional<z.ZodISODateTime>;
+            }, z.core.$strip>>;
+        }, z.core.$strip>>;
+        removed: z.ZodArray<z.ZodObject<{
+            kind: z.ZodString;
+            id: z.ZodString;
+            properties: z.ZodRecord<z.ZodString, z.ZodUnknown>;
+            validFrom: z.ZodOptional<z.ZodNullable<z.ZodISODateTime>>;
+            validTo: z.ZodOptional<z.ZodISODateTime>;
+            meta: z.ZodOptional<z.ZodObject<{
+                version: z.ZodOptional<z.ZodNumber>;
+                createdAt: z.ZodOptional<z.ZodISODateTime>;
+                updatedAt: z.ZodOptional<z.ZodISODateTime>;
+            }, z.core.$strip>>;
+        }, z.core.$strip>>;
+        modified: z.ZodArray<z.ZodObject<{
+            before: z.ZodObject<{
+                kind: z.ZodString;
+                id: z.ZodString;
+                properties: z.ZodRecord<z.ZodString, z.ZodUnknown>;
+                validFrom: z.ZodOptional<z.ZodNullable<z.ZodISODateTime>>;
+                validTo: z.ZodOptional<z.ZodISODateTime>;
+                meta: z.ZodOptional<z.ZodObject<{
+                    version: z.ZodOptional<z.ZodNumber>;
+                    createdAt: z.ZodOptional<z.ZodISODateTime>;
+                    updatedAt: z.ZodOptional<z.ZodISODateTime>;
+                }, z.core.$strip>>;
+            }, z.core.$strip>;
+            after: z.ZodObject<{
+                kind: z.ZodString;
+                id: z.ZodString;
+                properties: z.ZodRecord<z.ZodString, z.ZodUnknown>;
+                validFrom: z.ZodOptional<z.ZodNullable<z.ZodISODateTime>>;
+                validTo: z.ZodOptional<z.ZodISODateTime>;
+                meta: z.ZodOptional<z.ZodObject<{
+                    version: z.ZodOptional<z.ZodNumber>;
+                    createdAt: z.ZodOptional<z.ZodISODateTime>;
+                    updatedAt: z.ZodOptional<z.ZodISODateTime>;
+                }, z.core.$strip>>;
+            }, z.core.$strip>;
+            changes: z.ZodObject<{
+                properties: z.ZodBoolean;
+                validity: z.ZodBoolean;
+                meta: z.ZodBoolean;
+            }, z.core.$strip>;
+        }, z.core.$strip>>;
+    }, z.core.$strip>;
+    edges: z.ZodObject<{
+        added: z.ZodArray<z.ZodObject<{
+            kind: z.ZodString;
+            id: z.ZodString;
+            from: z.ZodObject<{
+                kind: z.ZodString;
+                id: z.ZodString;
+            }, z.core.$strip>;
+            to: z.ZodObject<{
+                kind: z.ZodString;
+                id: z.ZodString;
+            }, z.core.$strip>;
+            properties: z.ZodDefault<z.ZodRecord<z.ZodString, z.ZodUnknown>>;
+            validFrom: z.ZodOptional<z.ZodNullable<z.ZodISODateTime>>;
+            validTo: z.ZodOptional<z.ZodISODateTime>;
+            meta: z.ZodOptional<z.ZodObject<{
+                createdAt: z.ZodOptional<z.ZodISODateTime>;
+                updatedAt: z.ZodOptional<z.ZodISODateTime>;
+            }, z.core.$strip>>;
+        }, z.core.$strip>>;
+        removed: z.ZodArray<z.ZodObject<{
+            kind: z.ZodString;
+            id: z.ZodString;
+            from: z.ZodObject<{
+                kind: z.ZodString;
+                id: z.ZodString;
+            }, z.core.$strip>;
+            to: z.ZodObject<{
+                kind: z.ZodString;
+                id: z.ZodString;
+            }, z.core.$strip>;
+            properties: z.ZodDefault<z.ZodRecord<z.ZodString, z.ZodUnknown>>;
+            validFrom: z.ZodOptional<z.ZodNullable<z.ZodISODateTime>>;
+            validTo: z.ZodOptional<z.ZodISODateTime>;
+            meta: z.ZodOptional<z.ZodObject<{
+                createdAt: z.ZodOptional<z.ZodISODateTime>;
+                updatedAt: z.ZodOptional<z.ZodISODateTime>;
+            }, z.core.$strip>>;
+        }, z.core.$strip>>;
+        modified: z.ZodArray<z.ZodObject<{
+            before: z.ZodObject<{
+                kind: z.ZodString;
+                id: z.ZodString;
+                from: z.ZodObject<{
+                    kind: z.ZodString;
+                    id: z.ZodString;
+                }, z.core.$strip>;
+                to: z.ZodObject<{
+                    kind: z.ZodString;
+                    id: z.ZodString;
+                }, z.core.$strip>;
+                properties: z.ZodDefault<z.ZodRecord<z.ZodString, z.ZodUnknown>>;
+                validFrom: z.ZodOptional<z.ZodNullable<z.ZodISODateTime>>;
+                validTo: z.ZodOptional<z.ZodISODateTime>;
+                meta: z.ZodOptional<z.ZodObject<{
+                    createdAt: z.ZodOptional<z.ZodISODateTime>;
+                    updatedAt: z.ZodOptional<z.ZodISODateTime>;
+                }, z.core.$strip>>;
+            }, z.core.$strip>;
+            after: z.ZodObject<{
+                kind: z.ZodString;
+                id: z.ZodString;
+                from: z.ZodObject<{
+                    kind: z.ZodString;
+                    id: z.ZodString;
+                }, z.core.$strip>;
+                to: z.ZodObject<{
+                    kind: z.ZodString;
+                    id: z.ZodString;
+                }, z.core.$strip>;
+                properties: z.ZodDefault<z.ZodRecord<z.ZodString, z.ZodUnknown>>;
+                validFrom: z.ZodOptional<z.ZodNullable<z.ZodISODateTime>>;
+                validTo: z.ZodOptional<z.ZodISODateTime>;
+                meta: z.ZodOptional<z.ZodObject<{
+                    createdAt: z.ZodOptional<z.ZodISODateTime>;
+                    updatedAt: z.ZodOptional<z.ZodISODateTime>;
+                }, z.core.$strip>>;
+            }, z.core.$strip>;
+            changes: z.ZodObject<{
+                properties: z.ZodBoolean;
+                validity: z.ZodBoolean;
+                meta: z.ZodBoolean;
+                endpoints: z.ZodBoolean;
+            }, z.core.$strip>;
+        }, z.core.$strip>>;
+    }, z.core.$strip>;
+}, z.core.$strip>;
+
+// @public
 type GraphEdgeCollections<G extends GraphDef> = {
     [K in keyof G["edges"] & string]-?: TypedEdgeCollection<G["edges"][K], G>;
 };
 
 // @public
-type GraphEdgeForKinds<G extends GraphDef, K extends EdgeKinds<G>> = {
+type GraphEdgeForKinds<G extends GraphDef, K extends EdgeKinds<G> = EdgeKinds<G>> = {
     [P in K]: EdgeInGraph<G, G["edges"][P]["type"], G["edges"][P]["from"][number], G["edges"][P]["to"] extends readonly (infer N extends AnyNodeType)[] ? N : G["edges"][P]["to"] extends (Record<string, readonly (infer N extends AnyNodeType)[]>) ? N : AnyNodeType>;
 }[K];
 
@@ -3819,7 +3977,7 @@ type GraphNodeCollections<G extends GraphDef> = {
 };
 
 // @public
-type GraphNodeForKinds<G extends GraphDef, K extends NodeKinds<G>> = {
+type GraphNodeForKinds<G extends GraphDef, K extends NodeKinds<G> = NodeKinds<G>> = {
     [P in K]: Node<G["nodes"][P]["type"]>;
 }[K];
 
