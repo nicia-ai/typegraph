@@ -14,7 +14,6 @@ import { effectiveTargetCardinality } from "../core/edge-integrity-options";
 import {
   type AnyEdgeType,
   type EdgeRegistration,
-  type NodeRegistration,
   type NodeType,
 } from "../core/types";
 import { type NamedOntologyRelation } from "../ontology/validation";
@@ -131,7 +130,8 @@ function extractNodeTypes<G extends GraphDef>(
   const result = new Map<string, NodeType>();
 
   for (const typeName of getNodeKinds(graph)) {
-    const registration = graph.nodes[typeName] as NodeRegistration;
+    const registration = graph.nodes[typeName];
+    if (registration === undefined) continue;
     result.set(typeName, registration.type);
   }
 

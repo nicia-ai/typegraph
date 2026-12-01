@@ -18,6 +18,8 @@ import {
   type GraphIdentityConfig,
   type NodeKinds,
 } from "../core/define-graph";
+import type { EmbeddingBrand } from "../core/embedding";
+import type { KindSchema } from "../core/kind-schema";
 import type {
   RuntimeEdgeKind,
   RuntimeEdgeTypeFor,
@@ -95,6 +97,70 @@ import type {
   SubgraphResult,
   SubgraphResultEdgeKinds,
 } from "./subgraph";
+
+/**
+ * Recursively widens mutable arrays, tuples, and plain objects to accept
+ * `readonly` equivalents at write-input boundaries while preserving primitives,
+ * non-plain objects (`Date`, `Uint8Array`, `ArrayBuffer`, `RegExp`, `Map`,
+ * `Set`, `WeakMap`, `WeakSet`, `Error`, `Promise`, functions), branded types
+ * (including `EmbeddingValue` and Zod `.brand()`), unions, and exact optional
+ * properties unchanged.
+ */
+export type DeepReadonlyInput<T> =
+  T extends (
+
+      | string
+      | number
+      | boolean
+      | bigint
+      | symbol
+      | null
+      | undefined
+      | Date
+      | RegExp
+      | Error
+      | ArrayBufferLike
+      | ArrayBufferView
+      | Promise<unknown>
+      | ((...args: never[]) => unknown)
+      | EmbeddingBrand
+      | Readonly<Record<typeof z.core.$brand, unknown>>
+  ) ?
+    T
+  : T extends ReadonlyMap<infer Key, infer Value> ?
+    Key | Value extends unknown ?
+      T
+    : never
+  : T extends ReadonlySet<infer Value> ?
+    Value extends unknown ?
+      T
+    : never
+  : T extends WeakMap<infer Key, infer Value> ?
+    Key | Value extends unknown ?
+      T
+    : never
+  : T extends WeakSet<infer Value> ?
+    Value extends unknown ?
+      T
+    : never
+  : T extends object ? { readonly [K in keyof T]: DeepReadonlyInput<T[K]> }
+  : T;
+
+/**
+ * Write-input properties accepted for a Zod schema `S`: accepts both
+ * `z.input<S>` directly and its {@link DeepReadonlyInput} form so `readonly`
+ * arrays, tuples, and nested `Readonly<{...}>` objects can be passed without
+ * defensive copies, while generic callers holding `z.input<S>` stay assignable.
+ */
+export type PropsInput<S extends z.ZodType> =
+  z.input<S> | DeepReadonlyInput<z.input<S>>;
+
+/**
+ * Partial write-input properties accepted for a Zod schema `S`: accepts both
+ * `Partial<z.input<S>>` and `Partial<DeepReadonlyInput<z.input<S>>>`.
+ */
+export type PartialPropsInput<S extends z.ZodType> =
+  Partial<z.input<S>> | Partial<DeepReadonlyInput<z.input<S>>>;
 
 /**
  * An explicit validity-end mutation. Omission preserves the stored end,
@@ -275,7 +341,7 @@ export type CompositionHeldEdge = Readonly<{
 }>;
 
 export type CompositionAttachmentProps<Via> =
-  [Via] extends [AnyEdgeType] ? z.input<Via["schema"]>
+  [Via] extends [AnyEdgeType] ? PropsInput<Via["schema"]>
   : Record<string, unknown>;
 
 /** The shape every composition `whole` takes: only `kind` and `id` are read. */
@@ -421,7 +487,7 @@ export type HeterogeneousNodeUpsertInput<
     Readonly<{
       kind: P;
       id: NodeId<N>;
-      props: z.input<N["schema"]>;
+      props: PropsInput<N["schema"]>;
     }>
   : never;
 }[K];
@@ -1351,7 +1417,7 @@ export type EdgeFindByEndpointsOptions<E extends AnyEdgeType> = Readonly<{
    */
   matchOn?: readonly (keyof z.input<E["schema"]>)[];
   /** Property values to match against when matchOn is specified. */
-  props?: Partial<z.input<E["schema"]>>;
+  props?: PartialPropsInput<E["schema"]>;
 }>;
 
 /**
@@ -1443,7 +1509,7 @@ export type NodeCollection<
     const Via extends CompositionViaRef | undefined =
       CompositionViaRef | undefined,
   >(
-    props: z.input<N["schema"]>,
+    props: PropsInput<N["schema"]>,
     options?: NodeCreateOptions<Via, Whole>,
   ): Promise<Node<N>>;
 
@@ -1465,7 +1531,7 @@ export type NodeCollection<
    */
   update: (
     id: NodeId<N>,
-    props: Partial<z.input<N["schema"]>>,
+    props: PartialPropsInput<N["schema"]>,
     options?: ValidityEndMutation,
   ) => Promise<Node<N>>;
 
@@ -1485,7 +1551,7 @@ export type NodeCollection<
     id: NodeId<N>,
     params: Readonly<{
       expected: CompareAndSetExpected<z.input<N["schema"]>>;
-      patch: Partial<z.input<N["schema"]>>;
+      patch: PartialPropsInput<N["schema"]>;
     }>,
   ) => Promise<boolean>;
 
@@ -1497,7 +1563,7 @@ export type NodeCollection<
    */
   updateWhere: (
     params: Readonly<{
-      patch: Partial<z.input<N["schema"]>>;
+      patch: PartialPropsInput<N["schema"]>;
       /**
        * A Store-created query selecting candidate nodes of this collection's
        * kind. The query is intersected with `where`/`exists` when supplied.
@@ -1748,7 +1814,7 @@ export type NodeCollection<
    */
   upsertById: (
     id: string,
-    props: z.input<N["schema"]>,
+    props: PropsInput<N["schema"]>,
     options?: Readonly<{
       validFrom?: string | null;
       onImmutableLowerBound?: "preserve" | "refuse";
@@ -1804,7 +1870,7 @@ export type NodeCollection<
     const Via extends CompositionViaRef | undefined =
       CompositionViaRef | undefined,
   >(
-    items: readonly (Readonly<{ props: z.input<N["schema"]> }> &
+    items: readonly (Readonly<{ props: PropsInput<N["schema"]> }> &
       NodeCreateOptions<Via, Whole>)[],
   ): Promise<Node<N>[]>;
 
@@ -1851,7 +1917,7 @@ export type NodeCollection<
   bulkUpsertById: (
     items: readonly (Readonly<{
       id: string;
-      props: z.input<N["schema"]>;
+      props: PropsInput<N["schema"]>;
       validFrom?: string | null;
       onImmutableLowerBound?: "preserve" | "refuse";
     }> &
@@ -1871,7 +1937,7 @@ export type NodeCollection<
   bulkReplaceById: (
     items: readonly Readonly<{
       id: string;
-      props: z.input<N["schema"]>;
+      props: PropsInput<N["schema"]>;
     }>[],
   ) => Promise<Node<N>[]>;
 
@@ -1890,7 +1956,7 @@ export type NodeCollection<
    */
   bulkInsert: (
     items: readonly Readonly<{
-      props: z.input<N["schema"]>;
+      props: PropsInput<N["schema"]>;
       id?: string;
       validFrom?: string | null;
       validTo?: string;
@@ -1951,7 +2017,7 @@ export type NodeCollection<
    */
   findByConstraint: (
     constraintName: CN,
-    props: z.input<N["schema"]>,
+    props: PropsInput<N["schema"]>,
   ) => Promise<Node<N> | undefined>;
 
   /**
@@ -1963,7 +2029,7 @@ export type NodeCollection<
   bulkFindByConstraint: (
     constraintName: CN,
     items: readonly Readonly<{
-      props: z.input<N["schema"]>;
+      props: PropsInput<N["schema"]>;
     }>[],
   ) => Promise<(Node<N> | undefined)[]>;
 
@@ -1989,7 +2055,7 @@ export type NodeCollection<
   bulkFindByIndex: (
     indexName: string,
     items: readonly Readonly<{
-      props: Partial<z.input<N["schema"]>>;
+      props: PartialPropsInput<N["schema"]>;
     }>[],
     options?: NodeBulkFindByIndexOptions,
   ) => Promise<readonly Node<N>[][]>;
@@ -2010,7 +2076,7 @@ export type NodeCollection<
       CompositionViaRef | undefined,
   >(
     constraintName: CN,
-    props: z.input<N["schema"]>,
+    props: PropsInput<N["schema"]>,
     options?: NodeGetOrCreateByConstraintOptions<Via, Whole>,
   ): Promise<NodeGetOrCreateByConstraintResult<N>>;
 
@@ -2026,7 +2092,7 @@ export type NodeCollection<
   >(
     constraintName: CN,
     items: readonly NodeBulkGetOrCreateByConstraintItem<
-      z.input<N["schema"]>,
+      PropsInput<N["schema"]>,
       Via,
       Whole
     >[],
@@ -2112,8 +2178,8 @@ export type EdgeCreateOptions = Readonly<{
 /* eslint-disable @typescript-eslint/no-empty-object-type -- {} is intentional: checking if empty object satisfies schema */
 export type EdgeCreateArguments<E extends AnyEdgeType> =
   {} extends z.input<E["schema"]> ?
-    [props?: z.input<E["schema"]>, options?: EdgeCreateOptions]
-  : [props: z.input<E["schema"]>, options?: EdgeCreateOptions];
+    [props?: PropsInput<E["schema"]>, options?: EdgeCreateOptions]
+  : [props: PropsInput<E["schema"]>, options?: EdgeCreateOptions];
 /* eslint-enable @typescript-eslint/no-empty-object-type */
 
 /**
@@ -2145,14 +2211,14 @@ export type EdgeEndpointPairTypes = Readonly<{
 
 export type EdgeBulkCreateItem<
   Pairs extends EdgeEndpointPairTypes,
-  Schema extends z.ZodObject<z.ZodRawShape>,
+  Schema extends KindSchema,
   G extends GraphDef,
 > =
   Pairs extends EdgeEndpointPairTypes ?
     Readonly<{
       from: EdgeEndpointRef<G, Pairs["from"]>;
       to: EdgeEndpointRef<G, Pairs["to"]>;
-      props?: z.input<Schema>;
+      props?: PropsInput<Schema>;
       id?: string;
       validFrom?: string | null;
       validTo?: string;
@@ -2170,7 +2236,7 @@ export type EdgeBulkUpsertItem<
       id: Id;
       from: EdgeEndpointRef<G, Pairs["from"]>;
       to: EdgeEndpointRef<G, Pairs["to"]>;
-      props?: z.input<E["schema"]>;
+      props?: PropsInput<E["schema"]>;
       validFrom?: string | null;
     }> &
       ValidityEndMutation
@@ -2178,14 +2244,14 @@ export type EdgeBulkUpsertItem<
 
 export type EdgeBulkInsertItem<
   Pairs extends EdgeEndpointPairTypes,
-  Schema extends z.ZodObject<z.ZodRawShape>,
+  Schema extends KindSchema,
   G extends GraphDef,
 > =
   Pairs extends EdgeEndpointPairTypes ?
     Readonly<{
       from: EdgeEndpointRef<G, Pairs["from"]>;
       to: EdgeEndpointRef<G, Pairs["to"]>;
-      props?: z.input<Schema>;
+      props?: PropsInput<Schema>;
       id?: string;
       validFrom?: string | null;
       validTo?: string;
@@ -2201,7 +2267,7 @@ export type EdgeBulkGetOrCreateItem<
     Readonly<{
       from: EdgeEndpointRef<G, Pairs["from"]>;
       to: EdgeEndpointRef<G, Pairs["to"]>;
-      props: z.input<E["schema"]>;
+      props: PropsInput<E["schema"]>;
       validFrom?: string | null;
       onImmutableLowerBound?: "preserve" | "refuse";
     }> &
@@ -2244,7 +2310,7 @@ export type EdgeGetOrCreateByEndpointsArguments<
     [
       from: EdgeEndpointRef<G, Pairs["from"]>,
       to: EdgeEndpointRef<G, Pairs["to"]>,
-      props: z.input<E["schema"]>,
+      props: PropsInput<E["schema"]>,
       options?: EdgeGetOrCreateByEndpointsOptions<E>,
     ]
   : never;
@@ -2297,7 +2363,7 @@ export type EdgeCollection<
    */
   update: (
     id: InputId,
-    props: Partial<z.input<E["schema"]>>,
+    props: PartialPropsInput<E["schema"]>,
     options?: ValidityEndMutation,
   ) => Promise<EdgeInGraph<G, E, From, To>>;
 

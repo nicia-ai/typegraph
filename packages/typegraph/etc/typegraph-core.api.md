@@ -29,7 +29,7 @@ export type AllNodeTypes<G extends GraphDef> = {
 export type AnyEdgeRegistration = EdgeRegistration<AnyEdgeType, NodeType, NodeType, EdgeTargets>;
 
 // @public
-export type AnyEdgeType = EdgeType<string, z.ZodObject<z.ZodRawShape>, readonly NodeType[] | undefined, EdgeTargets | undefined>;
+export type AnyEdgeType = EdgeType<string, KindSchema, readonly NodeType[] | undefined, EdgeTargets | undefined>;
 
 // @public
 export function asEdgeId<E extends AnyEdgeType = AnyEdgeType>(value: string): EdgeId<E>;
@@ -186,22 +186,22 @@ export const DEFAULT_SEARCHABLE_LANGUAGE: "english";
 export function defineEdge<K extends string>(name: K): EdgeType<K, EmptySchema>;
 
 // @public (undocumented)
-export function defineEdge<K extends string, S extends z.ZodObject<z.ZodRawShape>, From extends readonly NodeType[], To extends readonly NodeType[]>(name: K, options: DefineEdgeOptions<S, From, To> & {
+export function defineEdge<K extends string, S extends KindSchema, From extends readonly NodeType[], To extends readonly NodeType[]>(name: K, options: DefineEdgeOptions<S, From, To> & {
     from: From;
     to: To;
 }): EdgeType<K, S, From, To>;
 
 // @public (undocumented)
-export function defineEdge<K extends string, S extends z.ZodObject<z.ZodRawShape>, From extends readonly NodeType[], To extends Record<From[number]["kind"], readonly [NodeType, ...NodeType[]]>>(name: K, options: DefineEdgeOptions<S, From, To> & {
+export function defineEdge<K extends string, S extends KindSchema, From extends readonly NodeType[], To extends Record<From[number]["kind"], readonly [NodeType, ...NodeType[]]>>(name: K, options: DefineEdgeOptions<S, From, To> & {
     from: From;
     to: To;
 }): EdgeType<K, S, From, To>;
 
 // @public (undocumented)
-export function defineEdge<K extends string, S extends z.ZodObject<z.ZodRawShape>>(name: K, options: DefineEdgeOptions<S, undefined, undefined>): EdgeType<K, S>;
+export function defineEdge<K extends string, S extends KindSchema>(name: K, options: DefineEdgeOptions<S, undefined, undefined>): EdgeType<K, S>;
 
 // @public
-export type DefineEdgeOptions<S extends z.ZodObject<z.ZodRawShape>, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
+export type DefineEdgeOptions<S extends KindSchema, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
     schema?: S;
     description?: string;
     annotations?: KindAnnotations;
@@ -213,10 +213,10 @@ export type DefineEdgeOptions<S extends z.ZodObject<z.ZodRawShape>, From extends
 export function defineGraph<const TNodes extends Record<string, NodeRegistration<NodeType>>, const TEdges extends Record<string, EdgeEntry>, const TOntology extends readonly OntologyRelation[] = readonly [], const TIdentity extends GraphIdentityConfig | undefined = undefined>(config: GraphDefConfig<TNodes, TEdges, TOntology, TIdentity>): GraphDef<TNodes, NormalizedEdges<TNodes, TEdges>, TOntology, TIdentity>;
 
 // @public
-export function defineNode<K extends string, S extends z.ZodObject<z.ZodRawShape>>(name: K, options: DefineNodeOptions<S>): NodeType<K, S>;
+export function defineNode<K extends string, S extends KindSchema>(name: K, options: DefineNodeOptions<S>): NodeType<K, S>;
 
 // @public
-export type DefineNodeOptions<S extends z.ZodObject<z.ZodRawShape>> = Readonly<{
+export type DefineNodeOptions<S extends KindSchema> = Readonly<{
     schema: S;
     description?: string;
     annotations?: KindAnnotations;
@@ -292,7 +292,7 @@ export type EdgeTargetMap = Readonly<Record<string, readonly NodeType[]>>;
 export type EdgeTargets = readonly NodeType[] | EdgeTargetMap;
 
 // @public
-export type EdgeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
+export type EdgeType<K extends string = string, S extends KindSchema = KindSchema, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
     [EDGE_TYPE_BRAND]: true;
     kind: K;
     schema: S;
@@ -303,7 +303,7 @@ export type EdgeType<K extends string = string, S extends z.ZodObject<z.ZodRawSh
 }>;
 
 // @public
-export type EdgeTypeWithEndpoints = EdgeType<string, z.ZodObject<z.ZodRawShape>, readonly NodeType[], EdgeTargets>;
+export type EdgeTypeWithEndpoints = EdgeType<string, KindSchema, readonly NodeType[], EdgeTargets>;
 
 // @public
 export function embedding<D extends number>(dimensions: D, options?: EmbeddingIndexOptions): EmbeddingSchema<D>;
@@ -868,6 +868,9 @@ export class KindRegistry {
 }
 
 // @public
+export type KindSchema = z.ZodObject<z.ZodRawShape> | z.ZodReadonly<z.ZodObject<z.ZodRawShape>>;
+
+// @public
 export type LiteralKeysOf<T> = {
     [K in keyof T]-?: string extends K ? never : K;
 }[keyof T] & string;
@@ -962,7 +965,7 @@ export type NodeRegistration<N extends NodeType = NodeType> = Readonly<{
 }>;
 
 // @public
-export type NodeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+export type NodeType<K extends string = string, S extends KindSchema = KindSchema> = Readonly<{
     [NODE_TYPE_BRAND]: true;
     __nodeKind?: K;
     kind: K;
@@ -1175,7 +1178,7 @@ export type TypeLevelChild<Child, Parent> = Child extends null | undefined ? Chi
 export type TypeLevelElement<Parent> = NonNullable<Parent> extends readonly (infer Element)[] ? Element : unknown;
 
 // @public
-export type UniqueConstraint<S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+export type UniqueConstraint<S extends KindSchema = KindSchema> = Readonly<{
     name: string;
     fields: readonly (keyof z.infer<S> & string)[];
     where?: (props: UniqueConstraintPredicateBuilder<S>) => UniqueConstraintPredicate;
@@ -1197,7 +1200,7 @@ export type UniqueConstraintPredicate = Readonly<{
 }>;
 
 // @public
-export type UniqueConstraintPredicateBuilder<S extends z.ZodObject<z.ZodRawShape>> = Readonly<{
+export type UniqueConstraintPredicateBuilder<S extends KindSchema> = Readonly<{
     [K in keyof z.infer<S>]-?: UniqueConstraintField;
 }>;
 

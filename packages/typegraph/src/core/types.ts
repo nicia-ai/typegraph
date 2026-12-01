@@ -1,6 +1,7 @@
 import { type z } from "zod";
 
 import { ValidationError } from "../errors";
+import { type KindSchema } from "./kind-schema";
 
 // ============================================================
 // Cross-cutting Discriminators
@@ -131,7 +132,7 @@ export type GraphAnnotations = Readonly<Record<string, JsonValue>>;
  */
 export type NodeType<
   K extends string = string,
-  S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>,
+  S extends KindSchema = KindSchema,
 > = Readonly<{
   [NODE_TYPE_BRAND]: true;
   /**
@@ -206,7 +207,7 @@ export type EdgeTargets = readonly NodeType[] | EdgeTargetMap;
  */
 export type EdgeType<
   K extends string = string,
-  S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>,
+  S extends KindSchema = KindSchema,
   From extends readonly NodeType[] | undefined = undefined,
   To extends EdgeTargets | undefined = undefined,
 > = Readonly<{
@@ -224,7 +225,7 @@ export type EdgeType<
  */
 export type AnyEdgeType = EdgeType<
   string,
-  z.ZodObject<z.ZodRawShape>,
+  KindSchema,
   readonly NodeType[] | undefined,
   EdgeTargets | undefined
 >;
@@ -235,7 +236,7 @@ export type AnyEdgeType = EdgeType<
  */
 export type EdgeTypeWithEndpoints = EdgeType<
   string,
-  z.ZodObject<z.ZodRawShape>,
+  KindSchema,
   readonly NodeType[],
   EdgeTargets
 >;
@@ -334,9 +335,7 @@ export type Collation = "binary" | "caseInsensitive";
 /**
  * Uniqueness constraint definition.
  */
-export type UniqueConstraint<
-  S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>,
-> = Readonly<{
+export type UniqueConstraint<S extends KindSchema = KindSchema> = Readonly<{
   name: string;
   fields: readonly (keyof z.infer<S> & string)[];
   where?: (
@@ -350,9 +349,7 @@ export type UniqueConstraint<
  * Predicate builder for uniqueness constraint where clause.
  * Uses -? to make all fields required in the builder, even if optional in the schema.
  */
-export type UniqueConstraintPredicateBuilder<
-  S extends z.ZodObject<z.ZodRawShape>,
-> = Readonly<{
+export type UniqueConstraintPredicateBuilder<S extends KindSchema> = Readonly<{
   [K in keyof z.infer<S>]-?: UniqueConstraintField;
 }>;
 

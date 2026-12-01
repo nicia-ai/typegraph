@@ -84,6 +84,7 @@ import {
   getNodeKinds,
   type GraphDef,
 } from "../core/define-graph";
+import { type KindSchema, objectSchemaShape } from "../core/kind-schema";
 import {
   type EdgeRegistration,
   type NodeRegistration,
@@ -1847,13 +1848,13 @@ async function refreshStatisticsAfterImport<G extends GraphDef>(
  */
 export type NodeSchemaEntry = Readonly<{
   registration: NodeRegistration;
-  schema: z.ZodObject<z.ZodRawShape>;
+  schema: KindSchema;
 }>;
 
 /** See {@link NodeSchemaEntry}. */
 export type EdgeSchemaEntry = Readonly<{
   registration: EdgeRegistration;
-  schema: z.ZodObject<z.ZodRawShape>;
+  schema: KindSchema;
 }>;
 
 /**
@@ -1868,7 +1869,8 @@ export function buildNodeSchemaMap(
   const map = new Map<string, NodeSchemaEntry>();
 
   for (const kindName of getNodeKinds(graph)) {
-    const registration = graph.nodes[kindName] as NodeRegistration;
+    const registration = graph.nodes[kindName];
+    if (registration === undefined) continue;
     map.set(kindName, {
       registration,
       schema: registration.type.schema,
@@ -6172,7 +6174,7 @@ function storableParsedProperties(
 
 export function validateImportProperties(
   documentProperties: Record<string, unknown>,
-  schema: z.ZodObject<z.ZodRawShape>,
+  schema: KindSchema,
   unknownStrategy: UnknownPropertyStrategy,
 ):
   | { success: true; data: Record<string, unknown> }
@@ -6189,7 +6191,8 @@ export function validateImportProperties(
     const properties = reviveStoredDateProps(schema, documentProperties);
 
     // Get the schema's known keys
-    const knownKeys = new Set(Object.keys(schema.shape));
+    const shape = objectSchemaShape(schema) ?? {};
+    const knownKeys = new Set(Object.keys(shape));
 
     // Check for unknown properties
     const unknownKeys = Object.keys(properties).filter(

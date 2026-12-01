@@ -8,6 +8,7 @@ import type {
 } from "../backend/types";
 import type { GraphDef } from "../core/define-graph";
 import { resolveGraphVectorSlots } from "../core/embedding";
+import { objectSchemaShape } from "../core/kind-schema";
 import { getSearchableFields } from "../core/searchable";
 import type { EdgeRegistration } from "../core/types";
 import { TrustedImportError } from "../errors";
@@ -305,10 +306,11 @@ function datedFieldResolver<G extends GraphDef>(
     if (cached !== undefined) return cached;
     const registration =
       entity === "node" ? store.graph.nodes[kind] : store.graph.edges[kind];
-    const fieldNames =
-      registration === undefined ?
-        []
-      : Object.keys(registration.type.schema.shape);
+    const shape =
+      registration === undefined ? undefined : (
+        objectSchemaShape(registration.type.schema)
+      );
+    const fieldNames = shape === undefined ? [] : Object.keys(shape);
     const dated = fieldNames.flatMap((fieldName) => {
       const info =
         entity === "node" ?

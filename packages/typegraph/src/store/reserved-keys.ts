@@ -6,6 +6,7 @@
  */
 import { z } from "zod";
 
+import { type KindSchema, objectSchemaShape } from "../core/kind-schema";
 import type { KindEntity } from "../core/types";
 import { ConfigurationError } from "../errors";
 import { createDataKeyedBag, isPlainObject } from "../utils/object";
@@ -256,7 +257,7 @@ function isReservedPropertyName(name: string): boolean {
 export function assertSchemaKeysAreFree(
   entityKind: "Node" | "Edge",
   name: string,
-  schema: z.ZodObject<z.ZodRawShape>,
+  schema: KindSchema,
   reservedStructuralKeys: ReadonlySet<string>,
 ): void {
   // A field named `__proto__` is UNSTORABLE, not merely reserved: Zod accepts
@@ -320,7 +321,8 @@ export function assertSchemaKeysAreFree(
     );
   }
 
-  const keys = Object.keys(schema.shape);
+  const shape = objectSchemaShape(schema);
+  const keys = shape === undefined ? [] : Object.keys(shape);
   const structuralConflicts = keys.filter((key) =>
     reservedStructuralKeys.has(key),
   );

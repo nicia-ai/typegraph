@@ -121,7 +121,7 @@ export type AndPredicate = Readonly<{
 }>;
 
 // @public
-type AnyEdgeType = EdgeType<string, z.ZodObject<z.ZodRawShape>, readonly NodeType[] | undefined, EdgeTargets | undefined>;
+type AnyEdgeType = EdgeType<string, KindSchema, readonly NodeType[] | undefined, EdgeTargets | undefined>;
 
 // @public (undocumented)
 export type AnyFragmentShape = FragmentShape<GraphDef, FragmentRequirements<GraphDef>, AliasMap, EdgeAliasMap, RecursiveAliasMap>;
@@ -1304,7 +1304,7 @@ type EdgeTargetMap = Readonly<Record<string, readonly NodeType[]>>;
 type EdgeTargets = readonly NodeType[] | EdgeTargetMap;
 
 // @public
-type EdgeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
+type EdgeType<K extends string = string, S extends KindSchema = KindSchema, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
     [EDGE_TYPE_BRAND]: true;
     kind: K;
     schema: S;
@@ -3017,6 +3017,9 @@ type KindRemovalRow = Readonly<{
 }>;
 
 // @public
+type KindSchema = z.ZodObject<z.ZodRawShape> | z.ZodReadonly<z.ZodObject<z.ZodRawShape>>;
+
+// @public
 export function limitFragment<G extends GraphDef>(n: number): QueryFragment<G>;
 
 // @public
@@ -3324,7 +3327,7 @@ type NodeRow = Readonly<{
 type NodeRowLock = "edgeEndpoint" | "delete";
 
 // @public
-type NodeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+type NodeType<K extends string = string, S extends KindSchema = KindSchema> = Readonly<{
     [NODE_TYPE_BRAND]: true;
     __nodeKind?: K;
     kind: K;
@@ -4214,7 +4217,7 @@ type RowProps = string | Readonly<Record<string, unknown>>;
 const RUNTIME_KIND_TOKEN_BRAND: unique symbol;
 
 // @public
-type RuntimeEdgeKind<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+type RuntimeEdgeKind<K extends string = string, S extends KindSchema = KindSchema> = Readonly<{
     entity: "edge";
     kind: K;
     [RUNTIME_KIND_TOKEN_BRAND]: S;
@@ -4224,7 +4227,7 @@ type RuntimeEdgeKind<K extends string = string, S extends z.ZodObject<z.ZodRawSh
 type RuntimeEdgeTypeFor<T extends RuntimeEdgeKind> = T extends RuntimeEdgeKind<infer K, infer S> ? EdgeType<K, S, readonly NodeType[] | undefined, readonly NodeType[] | undefined> : never;
 
 // @public
-type RuntimeNodeKind<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+type RuntimeNodeKind<K extends string = string, S extends KindSchema = KindSchema> = Readonly<{
     entity: "node";
     kind: K;
     [RUNTIME_KIND_TOKEN_BRAND]: S;
@@ -4953,7 +4956,7 @@ export type UnionFragmentErrors<Fragment> = true extends IsUnion<Fragment> ? "Er
 export type UniqueAlias<A extends string, Aliases extends AliasMap> = A extends keyof Aliases ? `Error: Alias '${A}' is already in use` : A;
 
 // @public
-type UniqueConstraint<S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+type UniqueConstraint<S extends KindSchema = KindSchema> = Readonly<{
     name: string;
     fields: readonly (keyof z.infer<S> & string)[];
     where?: (props: UniqueConstraintPredicateBuilder<S>) => UniqueConstraintPredicate;
@@ -4978,7 +4981,7 @@ type UniqueConstraintPredicate = Readonly<{
 }>;
 
 // @public
-type UniqueConstraintPredicateBuilder<S extends z.ZodObject<z.ZodRawShape>> = Readonly<{
+type UniqueConstraintPredicateBuilder<S extends KindSchema> = Readonly<{
     [K in keyof z.infer<S>]-?: UniqueConstraintField;
 }>;
 

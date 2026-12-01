@@ -45,7 +45,7 @@ import { requireDefined } from "../src/utils/presence";
 // Helpers
 // ============================================================
 
-function compileSingleNode(document: GraphExtension): NodeType {
+function compileSingleNode(document: GraphExtension) {
   const compiled = compileGraphExtension(document);
   expect(compiled.nodes).toHaveLength(1);
   return requireDefined(compiled.nodes[0]).type;

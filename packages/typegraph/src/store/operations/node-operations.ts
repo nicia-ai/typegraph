@@ -103,6 +103,7 @@ import {
 } from "../../constraints";
 import { type GraphDef } from "../../core/define-graph";
 import { assertJsonValue } from "../../core/json-value";
+import { type KindSchema, objectSchemaShape } from "../../core/kind-schema";
 import {
   type JsonScalar,
   type JsonValue,
@@ -6426,21 +6427,23 @@ export async function executeNodeUpdate<G extends GraphDef>(
 }
 
 function validateNodePropertySubset(
-  schema: z.ZodObject<z.ZodRawShape>,
+  schema: KindSchema,
   properties: Record<string, unknown>,
   context: Readonly<{ kind: string; operation: "update" }>,
 ) {
-  // Reconstruct from `.shape` so object-level refinements stay on the complete
-  // after-image. Zod 4 throws if `schema.partial()` is called on a refined object.
-  // Pick before parsing: Zod 4 applies defaults even inside optional fields,
-  // so a partial schema alone would inject values for omitted properties.
+  // Reconstruct from the object shape so object-level refinements stay on the
+  // complete after-image. Zod 4 throws if `schema.partial()` is called on a
+  // refined object. Pick before parsing: Zod 4 applies defaults even inside
+  // optional fields, so a partial schema alone would inject values for omitted
+  // properties.
   const suppliedProperties = Object.fromEntries(
     Object.keys(properties).map((property) => [property, true as const]),
   );
+  const shape = (objectSchemaShape(schema) ?? {}) as z.ZodRawShape;
   // Parsed only: the storability of a `Date` is decided by the encoder, from
   // the one rendering it writes (`encodeSetUpdateValue`).
   return parseNodeProps(
-    z.object(schema.shape).pick(suppliedProperties).partial(),
+    z.object(shape).pick(suppliedProperties).partial(),
     properties,
     context,
   );
@@ -6454,7 +6457,7 @@ function validateNodePropertySubset(
  * from it would not match the one a create takes for that `Date`.
  */
 function encodeSetUpdateValue(
-  schema: z.ZodObject<z.ZodRawShape>,
+  schema: KindSchema,
   kind: string,
   property: string,
   value: unknown,
@@ -6500,7 +6503,7 @@ function encodeSetUpdateValue(
  * noon matched a row holding the midnight a normalizing schema writes.
  */
 function expectedDateText(
-  schema: z.ZodObject<z.ZodRawShape>,
+  schema: KindSchema,
   kind: string,
   property: string,
   value: Date,
@@ -6516,7 +6519,7 @@ function expectedDateText(
 }
 
 function normalizeCompareAndSetExpectations(
-  schema: z.ZodObject<z.ZodRawShape>,
+  schema: KindSchema,
   kind: string,
   inputExpected: Record<string, unknown>,
 ): Readonly<Record<string, NodePropertyExpectation>> {
@@ -6528,8 +6531,9 @@ function normalizeCompareAndSetExpectations(
       issues: [{ path: "expected", message: "Provide at least one property" }],
     });
   }
+  const shape = objectSchemaShape(schema) ?? {};
   const unknownExpectedProperty = Object.keys(inputExpected).find(
-    (property) => !Object.hasOwn(schema.shape, property),
+    (property) => !Object.hasOwn(shape, property),
   );
   if (unknownExpectedProperty !== undefined) {
     throw new ValidationError(
@@ -6669,8 +6673,9 @@ export async function executeNodeSetUpdate<G extends GraphDef>(
       issues: [{ path: "patch", message: "Provide at least one property" }],
     });
   }
+  const shape = objectSchemaShape(schema) ?? {};
   const unknownProperty = Object.keys(inputPatch).find(
-    (property) => !Object.hasOwn(schema.shape, property),
+    (property) => !Object.hasOwn(shape, property),
   );
   if (unknownProperty !== undefined) {
     throw new ValidationError(

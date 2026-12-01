@@ -3,8 +3,6 @@
  *
  * Provides an ergonomic API for CRUD operations on a specific node type.
  */
-import { type z } from "zod";
-
 import { bindExtraIfReachable } from "../../backend/capabilities/bind";
 import { BATCH_POINT_READ } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
@@ -72,6 +70,8 @@ import {
   type NodeGetOrCreateByConstraintResult,
   type NodeReparentOptions,
   type NodeReparentResult,
+  type PartialPropsInput,
+  type PropsInput,
   type QueryOptions,
   type UpdateNodeInput,
   type ValidityEndMutation,
@@ -505,7 +505,7 @@ export function createNodeCollection<
 
   return {
     async create(
-      props: z.input<N["schema"]>,
+      props: PropsInput<N["schema"]>,
       options?: NodeCreateOptions,
     ): Promise<Node<N>> {
       return this.createFromRecord(props, options);
@@ -557,7 +557,7 @@ export function createNodeCollection<
 
     async update(
       id: NodeId<N>,
-      props: Partial<z.input<N["schema"]>>,
+      props: PartialPropsInput<N["schema"]>,
       options?: ValidityEndMutation,
     ): Promise<Node<N>> {
       const result = await executeNodeUpdate(
@@ -884,7 +884,7 @@ export function createNodeCollection<
 
     async upsertById(
       id: string,
-      props: z.input<N["schema"]>,
+      props: PropsInput<N["schema"]>,
       options?: NodeUpsertOptions,
     ): Promise<Node<N>> {
       return this.upsertByIdFromRecord(id, props, options);
@@ -995,7 +995,7 @@ export function createNodeCollection<
     },
 
     async bulkCreate(
-      items: readonly (Readonly<{ props: z.input<N["schema"]> }> &
+      items: readonly (Readonly<{ props: PropsInput<N["schema"]> }> &
         NodeCreateOptions)[],
     ): Promise<Node<N>[]> {
       const batchInputs = mapBulkNodeInputs(kind, items);
@@ -1010,7 +1010,7 @@ export function createNodeCollection<
     async bulkReplaceById(
       items: readonly Readonly<{
         id: string;
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
       }>[],
     ): Promise<Node<N>[]> {
       if (items.length === 0) return [];
@@ -1095,7 +1095,7 @@ export function createNodeCollection<
     async bulkUpsertById(
       items: readonly Readonly<{
         id: string;
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
         validFrom?: string | null;
         validTo?: string;
         clearValidTo?: true;
@@ -1391,7 +1391,7 @@ export function createNodeCollection<
 
     async bulkInsert(
       items: readonly Readonly<{
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
         id?: string;
         validFrom?: string | null;
         validTo?: string;
@@ -1423,7 +1423,7 @@ export function createNodeCollection<
 
     async findByConstraint(
       constraintName: string,
-      props: z.input<N["schema"]>,
+      props: PropsInput<N["schema"]>,
     ): Promise<Node<N> | undefined> {
       const result = await executeFindByConstraint(
         kind,
@@ -1437,7 +1437,7 @@ export function createNodeCollection<
     async bulkFindByConstraint(
       constraintName: string,
       items: readonly Readonly<{
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
       }>[],
     ): Promise<(Node<N> | undefined)[]> {
       if (items.length === 0) return [];
@@ -1460,7 +1460,7 @@ export function createNodeCollection<
     async bulkFindByIndex(
       indexName: string,
       items: readonly Readonly<{
-        props: Partial<z.input<N["schema"]>>;
+        props: PartialPropsInput<N["schema"]>;
       }>[],
       options?: NodeBulkFindByIndexOptions,
     ): Promise<readonly Node<N>[][]> {
@@ -1482,7 +1482,7 @@ export function createNodeCollection<
 
     async getOrCreateByConstraint(
       constraintName: string,
-      props: z.input<N["schema"]>,
+      props: PropsInput<N["schema"]>,
       options?: NodeGetOrCreateByConstraintOptions,
     ): Promise<NodeGetOrCreateByConstraintResult<N>> {
       // No enclosing transaction: the found path is a pure read and must not
@@ -1503,7 +1503,7 @@ export function createNodeCollection<
     async bulkGetOrCreateByConstraint(
       constraintName: string,
       items: readonly NodeBulkGetOrCreateByConstraintItem<
-        z.input<N["schema"]>
+        PropsInput<N["schema"]>
       >[],
       options?: NodeBulkGetOrCreateByConstraintOptions,
     ): Promise<NodeGetOrCreateByConstraintResult<N>[]> {

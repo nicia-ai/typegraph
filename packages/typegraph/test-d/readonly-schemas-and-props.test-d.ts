@@ -1,0 +1,431 @@
+/**
+ * Type tests for root-level `.readonly()` Zod schemas on `defineNode` /
+ * `defineEdge`, and deeply-readonly write-input `props` (`DeepReadonlyInput`,
+ * `PropsInput`, `PartialPropsInput`) across Store and Transaction CRUD methods.
+ */
+import { expectError, expectType } from "tsd";
+import { z } from "zod";
+
+import {
+  type EmbeddingValue,
+  type Store,
+  defineEdge,
+  defineGraph,
+  defineNode,
+  embedding,
+  subClassOf,
+} from "..";
+import { type UniqueConstraint } from "../dist/core";
+import { type DeepReadonlyInput } from "../dist/store-entry";
+
+// ============================================================
+// Part A: Root-level `.readonly()` Zod schemas
+// ============================================================
+
+const ReadonlyBase = defineNode("ReadonlyBase", {
+  schema: z.object({ name: z.string() }).readonly(),
+});
+
+const ReadonlyChild = defineNode("ReadonlyChild", {
+  schema: z
+    .object({
+      name: z.string(),
+      tags: z.array(z.string()).readonly(),
+      nested: z.object({ scores: z.array(z.number()) }),
+    })
+    .readonly(),
+});
+
+const ReadonlyStrict = defineNode("ReadonlyStrict", {
+  schema: z.strictObject({ code: z.string() }).readonly(),
+});
+
+const ReadonlyLoose = defineNode("ReadonlyLoose", {
+  schema: z.looseObject({ code: z.string() }).readonly(),
+});
+
+const ReadonlyRefined = defineNode("ReadonlyRefined", {
+  schema: z
+    .object({ code: z.string() })
+    .refine((value) => value.code.length > 0)
+    .readonly(),
+});
+
+const RefinedReadonly = defineNode("RefinedReadonly", {
+  schema: z
+    .object({ code: z.string() })
+    .readonly()
+    .refine((value) => value.code.length > 0),
+});
+
+const EmailSchema = z.string().brand<"Email">();
+type Email = z.infer<typeof EmailSchema>;
+const StrictEmailInputSchema = z.custom<Email>(
+  (value): value is Email => typeof value === "string",
+);
+
+const BrandedTagsSchema = z.array(z.string()).brand<"BrandedTags">();
+type BrandedTags = z.infer<typeof BrandedTagsSchema>;
+const StrictBrandedTagsInputSchema = z.custom<BrandedTags>(
+  (value): value is BrandedTags => Array.isArray(value),
+);
+
+const RichNode = defineNode("RichNode", {
+  schema: z.object({
+    name: z.string(),
+    email: StrictEmailInputSchema,
+    tags: z.array(z.string()),
+    brandedTags: StrictBrandedTagsInputSchema,
+    nested: z.object({
+      items: z.array(
+        z.object({ label: z.string(), weights: z.array(z.number()) }),
+      ),
+      coords: z.tuple([z.number(), z.number()]),
+    }),
+    createdAt: z.date(),
+    vector: embedding(3),
+    note: z.string().optional(),
+    nullableTags: z.array(z.string()).nullable(),
+  }),
+});
+
+const readonlyEdge = defineEdge("readonlyEdge", {
+  schema: z
+    .object({
+      role: z.string(),
+      scopes: z.array(z.string()),
+    })
+    .readonly(),
+  from: [ReadonlyChild, RichNode],
+  to: [ReadonlyBase, RichNode],
+});
+
+const emptyReadonlyEdge = defineEdge("emptyReadonlyEdge", {
+  schema: z.object({}).readonly(),
+  from: [ReadonlyBase],
+  to: [ReadonlyBase],
+});
+
+// Negative tests: non-object schemas remain refused even when wrapped in `.readonly()`
+expectError(defineNode("BadString", { schema: z.string().readonly() }));
+expectError(
+  defineNode("BadOptional", {
+    schema: z.object({ name: z.string() }).optional().readonly(),
+  }),
+);
+expectError(
+  defineNode("BadUnion", {
+    schema: z
+      .union([z.object({ a: z.string() }), z.object({ b: z.number() })])
+      .readonly(),
+  }),
+);
+expectError(defineEdge("badEdge", { schema: z.string().readonly() }));
+
+const typedReadonlyConstraint: UniqueConstraint<
+  (typeof ReadonlyChild)["schema"]
+> = {
+  name: "name_unique",
+  fields: ["name"],
+  where: (props) => props.name.isNotNull(),
+  scope: "kind",
+  collation: "binary",
+};
+void typedReadonlyConstraint;
+
+const graph = defineGraph({
+  id: "readonly_type_test",
+  nodes: {
+    ReadonlyBase: { type: ReadonlyBase },
+    ReadonlyChild: {
+      type: ReadonlyChild,
+      unique: [
+        {
+          name: "name_unique",
+          fields: ["name"],
+          where: (props) => {
+            const field = props["name"];
+            if (field === undefined) throw new Error("Missing name field");
+            return field.isNotNull();
+          },
+          scope: "kind",
+          collation: "binary",
+        },
+      ],
+    },
+    ReadonlyStrict: { type: ReadonlyStrict },
+    ReadonlyLoose: { type: ReadonlyLoose },
+    ReadonlyRefined: { type: ReadonlyRefined },
+    RefinedReadonly: { type: RefinedReadonly },
+    RichNode: {
+      type: RichNode,
+      unique: [
+        {
+          name: "rich_email",
+          fields: ["email"],
+          scope: "kind",
+          collation: "binary",
+        },
+      ],
+    },
+  },
+  edges: {
+    readonlyEdge: {
+      type: readonlyEdge,
+      from: [ReadonlyChild, RichNode],
+      to: [ReadonlyBase, RichNode],
+      matchIdentity: { name: "role_id", fields: ["role"] },
+    },
+    emptyReadonlyEdge,
+  },
+  ontology: [subClassOf(ReadonlyChild, ReadonlyBase)],
+});
+
+declare const store: Store<typeof graph>;
+declare const email: Email;
+declare const brandedTags: BrandedTags;
+declare const vector: EmbeddingValue;
+declare const readonlyTags: readonly string[];
+declare const readonlyItems: readonly Readonly<{
+  label: string;
+  weights: readonly number[];
+}>[];
+declare const readonlyCoords: readonly [number, number];
+declare const richId: Awaited<
+  ReturnType<typeof store.nodes.RichNode.create>
+>["id"];
+declare const edgeId: Awaited<
+  ReturnType<typeof store.edges.readonlyEdge.create>
+>["id"];
+declare const baseNode: Awaited<
+  ReturnType<typeof store.nodes.ReadonlyBase.create>
+>;
+declare const richNode: Awaited<ReturnType<typeof store.nodes.RichNode.create>>;
+
+// ============================================================
+// Part B: ReadonlyArray / Deeply-readonly props on Store & Transaction
+// ============================================================
+
+const readonlyRichProps: Readonly<{
+  name: string;
+  email: Email;
+  tags: readonly string[];
+  brandedTags: BrandedTags;
+  nested: Readonly<{
+    items: typeof readonlyItems;
+    coords: readonly [number, number];
+  }>;
+  createdAt: Date;
+  vector: EmbeddingValue;
+  nullableTags: readonly string[] | null;
+}> = {
+  name: "Alice",
+  email,
+  tags: readonlyTags,
+  brandedTags,
+  nested: { items: readonlyItems, coords: readonlyCoords },
+  createdAt: new Date(),
+  vector,
+  nullableTags: readonlyTags,
+};
+
+// Node CRUD & bulk methods on Store
+void store.nodes.RichNode.create(readonlyRichProps);
+void store.nodes.RichNode.update(richId, {
+  tags: readonlyTags,
+  nested: { items: readonlyItems, coords: readonlyCoords },
+  note: undefined,
+});
+void store.nodes.RichNode.upsertById("id-1", readonlyRichProps);
+void store.nodes.RichNode.bulkCreate([{ props: readonlyRichProps }]);
+void store.nodes.RichNode.bulkInsert([{ props: readonlyRichProps }]);
+void store.nodes.RichNode.bulkUpsertById([
+  { id: "id-1", props: readonlyRichProps },
+]);
+void store.nodes.RichNode.bulkReplaceById([
+  { id: "id-1", props: readonlyRichProps },
+]);
+void store.nodes.RichNode.findByConstraint("rich_email", readonlyRichProps);
+void store.nodes.RichNode.bulkFindByConstraint("rich_email", [
+  { props: readonlyRichProps },
+]);
+void store.nodes.RichNode.bulkFindByIndex("idx", [
+  { props: { tags: readonlyTags } },
+]);
+void store.nodes.RichNode.getOrCreateByConstraint(
+  "rich_email",
+  readonlyRichProps,
+);
+void store.nodes.RichNode.bulkGetOrCreateByConstraint("rich_email", [
+  { props: readonlyRichProps },
+]);
+void store.nodes.RichNode.updateWhere({
+  patch: { tags: readonlyTags },
+  all: true,
+});
+void store.nodes.RichNode.compareAndSet(richId, {
+  expected: { name: "Alice" },
+  patch: { tags: readonlyTags },
+});
+
+// Edge CRUD & bulk methods on Store (including optional props on empty readonly schema)
+void store.edges.emptyReadonlyEdge.create(baseNode, baseNode);
+void store.edges.readonlyEdge.create(richNode, baseNode, {
+  role: "author",
+  scopes: readonlyTags,
+});
+void store.edges.readonlyEdge.update(edgeId, { scopes: readonlyTags });
+void store.edges.readonlyEdge.bulkCreate([
+  {
+    from: richNode,
+    to: baseNode,
+    props: { role: "author", scopes: readonlyTags },
+  },
+]);
+void store.edges.readonlyEdge.bulkInsert([
+  {
+    from: richNode,
+    to: baseNode,
+    props: { role: "author", scopes: readonlyTags },
+  },
+]);
+void store.edges.readonlyEdge.bulkUpsertById([
+  {
+    id: edgeId,
+    from: richNode,
+    to: baseNode,
+    props: { role: "author", scopes: readonlyTags },
+  },
+]);
+void store.edges.readonlyEdge.findByEndpoints(richNode, baseNode, {
+  matchOn: ["role"],
+  props: { role: "author", scopes: readonlyTags },
+});
+void store.edges.readonlyEdge.getOrCreateByEndpoints(richNode, baseNode, {
+  role: "author",
+  scopes: readonlyTags,
+});
+void store.edges.readonlyEdge.bulkGetOrCreateByEndpoints([
+  {
+    from: richNode,
+    to: baseNode,
+    props: { role: "author", scopes: readonlyTags },
+  },
+]);
+
+// TransactionContext accepts the same readonly inputs
+void store.transaction(async (tx) => {
+  await tx.nodes.RichNode.create(readonlyRichProps);
+  await tx.nodes.RichNode.update(richId, { tags: readonlyTags });
+  await tx.edges.readonlyEdge.create(richNode, baseNode, {
+    role: "reviewer",
+    scopes: readonlyTags,
+  });
+});
+
+// ============================================================
+// DeepReadonlyInput preserves non-plain-object types unchanged
+// ============================================================
+
+declare const checkDate: DeepReadonlyInput<Date>;
+expectType<Date>(checkDate);
+
+declare const checkUint8: DeepReadonlyInput<Uint8Array>;
+expectType<Uint8Array>(checkUint8);
+
+declare const checkArrayBuffer: DeepReadonlyInput<ArrayBuffer>;
+expectType<ArrayBuffer>(checkArrayBuffer);
+
+declare const checkRegExp: DeepReadonlyInput<RegExp>;
+expectType<RegExp>(checkRegExp);
+
+declare const checkMap: DeepReadonlyInput<Map<string, number>>;
+expectType<Map<string, number>>(checkMap);
+
+declare const checkSet: DeepReadonlyInput<Set<string>>;
+expectType<Set<string>>(checkSet);
+
+declare const checkFn: DeepReadonlyInput<(value: number) => string>;
+expectType<(value: number) => string>(checkFn);
+
+declare const checkTuple: DeepReadonlyInput<[string, number]>;
+expectType<readonly [string, number]>(checkTuple);
+
+declare const checkEmbedding: DeepReadonlyInput<EmbeddingValue>;
+expectType<EmbeddingValue>(checkEmbedding);
+
+declare const checkBrandedPrimitive: DeepReadonlyInput<Email>;
+expectType<Email>(checkBrandedPrimitive);
+
+declare const checkBrandedArray: DeepReadonlyInput<BrandedTags>;
+expectType<BrandedTags>(checkBrandedArray);
+
+// ============================================================
+// Negative type tests: invalid prop types remain rejected
+// ============================================================
+
+// Wrong array element type
+expectError(
+  store.nodes.RichNode.create({
+    ...readonlyRichProps,
+    tags: [1, 2, 3] as readonly number[],
+  }),
+);
+
+// Missing required field
+expectError(
+  store.nodes.RichNode.create({
+    name: "Alice",
+    tags: readonlyTags,
+  }),
+);
+
+// Excess property
+expectError(
+  store.nodes.ReadonlyBase.create({
+    name: "Alice",
+    unexpected: true,
+  }),
+);
+
+// Unbranded string for branded Email field
+expectError(
+  store.nodes.RichNode.create({
+    ...readonlyRichProps,
+    email: "alice@example.com",
+  }),
+);
+
+// Unbranded readonly string[] for branded BrandedTags field
+expectError(
+  store.nodes.RichNode.create({
+    ...readonlyRichProps,
+    brandedTags: readonlyTags,
+  }),
+);
+
+// Wrong tuple arity
+expectError(
+  store.nodes.RichNode.create({
+    ...readonlyRichProps,
+    nested: {
+      items: readonlyItems,
+      coords: [1, 2, 3] as readonly [number, number, number],
+    },
+  }),
+);
+
+// Wrong Date field type
+expectError(
+  store.nodes.RichNode.create({
+    ...readonlyRichProps,
+    createdAt: "2025-01-01",
+  }),
+);
+
+// Passing `undefined` to a required field in `update` under exactOptionalPropertyTypes
+expectError(
+  store.nodes.RichNode.update(richId, {
+    name: undefined,
+  }),
+);

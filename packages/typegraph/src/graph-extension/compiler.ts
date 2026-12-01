@@ -72,7 +72,7 @@ type CompiledExtension = Readonly<{
 }>;
 
 type CompiledNode = Readonly<{
-  type: NodeType;
+  type: NodeType<string, ZodObject<ZodRawShape>>;
   unique: readonly UniqueConstraint[];
 }>;
 

@@ -27,6 +27,7 @@ import {
   assertGraphAnnotations,
   cloneAndFreezeGraphAnnotations,
 } from "./json-value";
+import { objectSchemaShape } from "./kind-schema";
 import { assertNodeKindNameSafe } from "./node";
 import {
   type AnyEdgeRegistration,
@@ -249,11 +250,7 @@ function canonicalizeMatchIdentity(
     );
   }
 
-  const rawShape = (registration.type.schema as { shape?: unknown }).shape;
-  const shape =
-    typeof rawShape === "object" && rawShape !== null ?
-      (rawShape as Readonly<Record<string, unknown>>)
-    : undefined;
+  const shape = objectSchemaShape(registration.type.schema);
   if (shape === undefined) {
     throw new ConfigurationError(
       `Edge "${edgeName}" match identity cannot be validated because its schema is not an object schema.`,
@@ -795,11 +792,7 @@ function assertUniqueConstraintsAreDeclared(
     const constraints = registration.unique;
     if (constraints === undefined || constraints.length === 0) continue;
 
-    const rawShape = (registration.type.schema as { shape?: unknown }).shape;
-    const shape =
-      typeof rawShape === "object" && rawShape !== null ?
-        (rawShape as Readonly<Record<string, unknown>>)
-      : undefined;
+    const shape = objectSchemaShape(registration.type.schema);
 
     for (const constraint of constraints) {
       // A schema exposing no `.shape` is not an object schema, so there is no

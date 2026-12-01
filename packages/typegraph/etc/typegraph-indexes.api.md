@@ -10,7 +10,7 @@ import { z } from 'zod';
 export function andWhere(...predicates: [IndexWhereExpression, ...IndexWhereExpression[]]): IndexWhereExpression;
 
 // @public
-type AnyEdgeType = EdgeType<string, z.ZodObject<z.ZodRawShape>, readonly NodeType[] | undefined, EdgeTargets | undefined>;
+type AnyEdgeType = EdgeType<string, KindSchema, readonly NodeType[] | undefined, EdgeTargets | undefined>;
 
 // @public
 type DeclaredIndex = Readonly<{
@@ -102,7 +102,7 @@ type EdgeTargetMap = Readonly<Record<string, readonly NodeType[]>>;
 type EdgeTargets = readonly NodeType[] | EdgeTargetMap;
 
 // @public
-type EdgeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
+type EdgeType<K extends string = string, S extends KindSchema = KindSchema, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
     [EDGE_TYPE_BRAND]: true;
     kind: K;
     schema: S;
@@ -273,6 +273,9 @@ type KindAnnotations = Readonly<Record<string, JsonValue>>;
 // @public
 type KindEntity = "node" | "edge";
 
+// @public
+type KindSchema = z.ZodObject<z.ZodRawShape> | z.ZodReadonly<z.ZodObject<z.ZodRawShape>>;
+
 // @public (undocumented)
 export type LiveColumn = "graph_id" | "kind" | "id" | "deleted_at" | "valid_from" | "valid_to" | "created_at";
 
@@ -358,7 +361,7 @@ export type NodeIndexWhereBuilder<N extends NodeType> = Readonly<{
 export type NodeSystemColumnName = (typeof NODE_SYSTEM_COLUMN_NAMES)[number];
 
 // @public
-type NodeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+type NodeType<K extends string = string, S extends KindSchema = KindSchema> = Readonly<{
     [NODE_TYPE_BRAND]: true;
     __nodeKind?: K;
     kind: K;

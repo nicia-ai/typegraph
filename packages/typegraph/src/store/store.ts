@@ -8,8 +8,6 @@
  * - Schema management
  * - Transaction handling
  */
-import type { z } from "zod";
-
 import {
   asGraphWriteBackend,
   asRawBackend,
@@ -106,6 +104,7 @@ import {
   resolveEmbeddingFields,
   resolveGraphVectorSlots,
 } from "../core/embedding";
+import { type KindSchema } from "../core/kind-schema";
 import {
   createRuntimeKindToken,
   resolveRuntimeKindInput,
@@ -953,10 +952,10 @@ export type StoreCore<G extends GraphDef> = Readonly<{
   getNodeByRef: NodeReferenceLookup<G>;
   getEdgeCollection: EdgeCollectionLookup<G>;
   getEdgeCollectionOrThrow: RequiredEdgeCollectionLookup<G>;
-  getNodePropsSchema: (kind: string) => z.ZodObject<z.ZodRawShape> | undefined;
-  getNodePropsSchemaOrThrow: (kind: string) => z.ZodObject<z.ZodRawShape>;
-  getEdgePropsSchema: (kind: string) => z.ZodObject<z.ZodRawShape> | undefined;
-  getEdgePropsSchemaOrThrow: (kind: string) => z.ZodObject<z.ZodRawShape>;
+  getNodePropsSchema: (kind: string) => KindSchema | undefined;
+  getNodePropsSchemaOrThrow: (kind: string) => KindSchema;
+  getEdgePropsSchema: (kind: string) => KindSchema | undefined;
+  getEdgePropsSchemaOrThrow: (kind: string) => KindSchema;
   introspect: () => SchemaIntrospection;
   /** Describe the schema and current population with bounded aggregate statements. */
   describe: () => Promise<StoreDescription>;
@@ -2943,7 +2942,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * wraps (operation-level checks like uniqueness and endpoints stay
    * in `collection.create`).
    */
-  getNodePropsSchema(kind: string): z.ZodObject<z.ZodRawShape> | undefined {
+  getNodePropsSchema(kind: string): KindSchema | undefined {
     if (!Object.hasOwn(this.#graph.nodes, kind)) return undefined;
     return requireDefined(this.#graph.nodes[kind]).type.schema;
   }
@@ -2952,7 +2951,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * Returns the Zod props schema for the given node kind. Throws
    * `KindNotFoundError` when the kind is not registered.
    */
-  getNodePropsSchemaOrThrow(kind: string): z.ZodObject<z.ZodRawShape> {
+  getNodePropsSchemaOrThrow(kind: string): KindSchema {
     const schema = this.getNodePropsSchema(kind);
     if (schema === undefined) {
       throw new KindNotFoundError(kind, "node", {
@@ -2966,7 +2965,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * Returns the Zod props schema for the given edge kind, or `undefined`
    * if the kind is not registered. Symmetric with `getNodePropsSchema`.
    */
-  getEdgePropsSchema(kind: string): z.ZodObject<z.ZodRawShape> | undefined {
+  getEdgePropsSchema(kind: string): KindSchema | undefined {
     if (!Object.hasOwn(this.#graph.edges, kind)) return undefined;
     return requireDefined(this.#graph.edges[kind]).type.schema;
   }
@@ -2975,7 +2974,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * Returns the Zod props schema for the given edge kind. Throws
    * `KindNotFoundError` when the kind is not registered.
    */
-  getEdgePropsSchemaOrThrow(kind: string): z.ZodObject<z.ZodRawShape> {
+  getEdgePropsSchemaOrThrow(kind: string): KindSchema {
     const schema = this.getEdgePropsSchema(kind);
     if (schema === undefined) {
       throw new KindNotFoundError(kind, "edge", {

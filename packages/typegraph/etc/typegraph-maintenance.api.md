@@ -146,7 +146,7 @@ type AndPredicate = Readonly<{
 }>;
 
 // @public
-type AnyEdgeType = EdgeType<string, z.ZodObject<z.ZodRawShape>, readonly NodeType[] | undefined, EdgeTargets | undefined>;
+type AnyEdgeType = EdgeType<string, KindSchema, readonly NodeType[] | undefined, EdgeTargets | undefined>;
 
 // @public (undocumented)
 type ArithmeticExpressionNode = Readonly<{
@@ -837,7 +837,7 @@ type CompositionAttachment<Via extends CompositionViaRef | undefined = Compositi
 // @public (undocumented)
 type CompositionAttachmentProps<Via> = [
 Via
-] extends [AnyEdgeType] ? z.input<Via["schema"]> : Record<string, unknown>;
+] extends [AnyEdgeType] ? PropsInput<Via["schema"]> : Record<string, unknown>;
 
 // @public
 type CompositionCascadedPart = CompositionNodeRef & Readonly<{
@@ -1305,6 +1305,11 @@ type DeclaredCompositionWholeKinds<Relation, K extends string> = Relation extend
 type Decrement<Current extends Depth> = DepthDecrementMap[Current];
 
 // @public
+type DeepReadonlyInput<T> = T extends (string | number | boolean | bigint | symbol | null | undefined | Date | RegExp | Error | ArrayBufferLike | ArrayBufferView | Promise<unknown> | ((...args: never[]) => unknown) | EmbeddingBrand | Readonly<Record<typeof z.core.$brand, unknown>>) ? T : T extends ReadonlyMap<infer Key, infer Value> ? Key | Value extends unknown ? T : never : T extends ReadonlySet<infer Value> ? Value extends unknown ? T : never : T extends WeakMap<infer Key, infer Value> ? Key | Value extends unknown ? T : never : T extends WeakSet<infer Value> ? Value extends unknown ? T : never : T extends object ? {
+    readonly [K in keyof T]: DeepReadonlyInput<T[K]>;
+} : T;
+
+// @public
 type DefaultAliasExpansionAxis = Exclude<AliasExpansionAxis, "narrower">;
 
 // @public
@@ -1603,10 +1608,10 @@ type EdgeAliasMap = Readonly<Record<string, EdgeAlias<EdgeType, boolean>>>;
 type EdgeAllowedPairs<R extends EdgeRegistration> = ExtractAllowedPairs<R["from"], R["to"]>;
 
 // @public (undocumented)
-type EdgeBulkCreateItem<Pairs extends EdgeEndpointPairTypes, Schema extends z.ZodObject<z.ZodRawShape>, G extends GraphDef> = Pairs extends EdgeEndpointPairTypes ? Readonly<{
+type EdgeBulkCreateItem<Pairs extends EdgeEndpointPairTypes, Schema extends KindSchema, G extends GraphDef> = Pairs extends EdgeEndpointPairTypes ? Readonly<{
     from: EdgeEndpointRef<G, Pairs["from"]>;
     to: EdgeEndpointRef<G, Pairs["to"]>;
-    props?: z.input<Schema>;
+    props?: PropsInput<Schema>;
     id?: string;
     validFrom?: string | null;
     validTo?: string;
@@ -1624,16 +1629,16 @@ type EdgeBulkFindOptions = Readonly<{
 type EdgeBulkGetOrCreateItem<E extends AnyEdgeType, Pairs extends EdgeEndpointPairTypes, G extends GraphDef> = Pairs extends EdgeEndpointPairTypes ? Readonly<{
     from: EdgeEndpointRef<G, Pairs["from"]>;
     to: EdgeEndpointRef<G, Pairs["to"]>;
-    props: z.input<E["schema"]>;
+    props: PropsInput<E["schema"]>;
     validFrom?: string | null;
     onImmutableLowerBound?: "preserve" | "refuse";
 }> & ValidityEndMutation : never;
 
 // @public (undocumented)
-type EdgeBulkInsertItem<Pairs extends EdgeEndpointPairTypes, Schema extends z.ZodObject<z.ZodRawShape>, G extends GraphDef> = Pairs extends EdgeEndpointPairTypes ? Readonly<{
+type EdgeBulkInsertItem<Pairs extends EdgeEndpointPairTypes, Schema extends KindSchema, G extends GraphDef> = Pairs extends EdgeEndpointPairTypes ? Readonly<{
     from: EdgeEndpointRef<G, Pairs["from"]>;
     to: EdgeEndpointRef<G, Pairs["to"]>;
-    props?: z.input<Schema>;
+    props?: PropsInput<Schema>;
     id?: string;
     validFrom?: string | null;
     validTo?: string;
@@ -1644,7 +1649,7 @@ type EdgeBulkUpsertItem<E extends AnyEdgeType, Pairs extends EdgeEndpointPairTyp
     id: Id;
     from: EdgeEndpointRef<G, Pairs["from"]>;
     to: EdgeEndpointRef<G, Pairs["to"]>;
-    props?: z.input<E["schema"]>;
+    props?: PropsInput<E["schema"]>;
     validFrom?: string | null;
 }> & ValidityEndMutation : never;
 
@@ -1692,7 +1697,7 @@ type EdgeCollection<E extends AnyEdgeType, From extends NodeType = NodeType, To 
     create: (...args: EdgeCreateArgumentsTuple<E, Pairs, G>) => Promise<EdgeInGraph<G, E, From, To>>;
     getById: (id: InputId, options?: QueryOptions) => Promise<EdgeInGraph<G, E, From, To> | undefined>;
     getByIds: (ids: readonly InputId[], options?: QueryOptions) => Promise<readonly (EdgeInGraph<G, E, From, To> | undefined)[]>;
-    update: (id: InputId, props: Partial<z.input<E["schema"]>>, options?: ValidityEndMutation) => Promise<EdgeInGraph<G, E, From, To>>;
+    update: (id: InputId, props: PartialPropsInput<E["schema"]>, options?: ValidityEndMutation) => Promise<EdgeInGraph<G, E, From, To>>;
     findFrom: (from: EdgeEndpointRef<G, From>, options?: QueryOptions) => Promise<EdgeInGraph<G, E, From, To>[]>;
     findTo: (to: EdgeEndpointRef<G, To>, options?: QueryOptions) => Promise<EdgeInGraph<G, E, From, To>[]>;
     bulkFindFrom: (froms: readonly EdgeEndpointRef<G, From>[], options?: EdgeBulkFindEndpointOptions) => Promise<readonly EdgeInGraph<G, E, From, To>[][]>;
@@ -1771,9 +1776,9 @@ type EdgeConvergenceMatch = Readonly<{
 
 // @public
 type EdgeCreateArguments<E extends AnyEdgeType> = {} extends z.input<E["schema"]> ? [
-props?: z.input<E["schema"]>,
+props?: PropsInput<E["schema"]>,
 options?: EdgeCreateOptions
-] : [props: z.input<E["schema"]>, options?: EdgeCreateOptions];
+] : [props: PropsInput<E["schema"]>, options?: EdgeCreateOptions];
 
 // @public (undocumented)
 type EdgeCreateArgumentsTuple<E extends AnyEdgeType, Pairs extends EdgeEndpointPairTypes, G extends GraphDef> = Pairs extends EdgeEndpointPairTypes ? [
@@ -1858,7 +1863,7 @@ temporal?: QueryOptions
 // @public
 type EdgeFindByEndpointsOptions<E extends AnyEdgeType> = Readonly<{
     matchOn?: readonly (keyof z.input<E["schema"]>)[];
-    props?: Partial<z.input<E["schema"]>>;
+    props?: PartialPropsInput<E["schema"]>;
 }>;
 
 // @public (undocumented)
@@ -1871,7 +1876,7 @@ type EdgeFromTypes<R extends EdgeRegistration> = R["from"] extends readonly (inf
 type EdgeGetOrCreateByEndpointsArguments<E extends AnyEdgeType, Pairs extends EdgeEndpointPairTypes, G extends GraphDef> = Pairs extends EdgeEndpointPairTypes ? [
 from: EdgeEndpointRef<G, Pairs["from"]>,
 to: EdgeEndpointRef<G, Pairs["to"]>,
-props: z.input<E["schema"]>,
+props: PropsInput<E["schema"]>,
 options?: EdgeGetOrCreateByEndpointsOptions<E>
 ] : never;
 
@@ -2025,7 +2030,7 @@ type EdgeToNodeTypes<R extends EdgeRegistration> = EdgeToTypes<R> extends NodeTy
 type EdgeToTypes<R extends EdgeRegistration> = ExtractTargets<R["to"]>;
 
 // @public
-type EdgeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
+type EdgeType<K extends string = string, S extends KindSchema = KindSchema, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
     [EDGE_TYPE_BRAND]: true;
     kind: K;
     schema: S;
@@ -4379,6 +4384,9 @@ type KindRemovalRow = Readonly<{
 }>;
 
 // @public
+type KindSchema = z.ZodObject<z.ZodRawShape> | z.ZodReadonly<z.ZodObject<z.ZodRawShape>>;
+
+// @public
 type LabelPropagationMembership = Readonly<{
     id: string;
     kind: string;
@@ -4777,16 +4785,16 @@ type NodeChange = Readonly<{
 
 // @public
 type NodeCollection<N extends NodeType, CN extends string = string, Whole extends CompositionWholeInput = CompositionWholeInput> = Readonly<{
-    create<const Via extends CompositionViaRef | undefined = CompositionViaRef | undefined>(props: z.input<N["schema"]>, options?: NodeCreateOptions<Via, Whole>): Promise<Node<N>>;
+    create<const Via extends CompositionViaRef | undefined = CompositionViaRef | undefined>(props: PropsInput<N["schema"]>, options?: NodeCreateOptions<Via, Whole>): Promise<Node<N>>;
     getById: (id: NodeId<N>, options?: QueryOptions) => Promise<Node<N> | undefined>;
     getByIds: (ids: readonly NodeId<N>[], options?: QueryOptions) => Promise<readonly (Node<N> | undefined)[]>;
-    update: (id: NodeId<N>, props: Partial<z.input<N["schema"]>>, options?: ValidityEndMutation) => Promise<Node<N>>;
+    update: (id: NodeId<N>, props: PartialPropsInput<N["schema"]>, options?: ValidityEndMutation) => Promise<Node<N>>;
     compareAndSet: (id: NodeId<N>, params: Readonly<{
         expected: CompareAndSetExpected<z.input<N["schema"]>>;
-        patch: Partial<z.input<N["schema"]>>;
+        patch: PartialPropsInput<N["schema"]>;
     }>) => Promise<boolean>;
     updateWhere: (params: Readonly<{
-        patch: Partial<z.input<N["schema"]>>;
+        patch: PartialPropsInput<N["schema"]>;
         candidates?: NodeCandidateQuery;
         where?: (accessor: string extends N["kind"] ? DynamicNodeAccessor : NodeAccessor<N>) => Predicate;
         exists?: readonly Readonly<{
@@ -4815,7 +4823,7 @@ type NodeCollection<N extends NodeType, CN extends string = string, Whole extend
     }>, temporal?: QueryOptions) => Promise<Node<N>[]>;
     count: (temporal?: QueryOptions) => Promise<number>;
     createFromRecord: (data: Record<string, unknown>, options?: NodeCreateOptions) => Promise<Node<N>>;
-    upsertById: (id: string, props: z.input<N["schema"]>, options?: Readonly<{
+    upsertById: (id: string, props: PropsInput<N["schema"]>, options?: Readonly<{
         validFrom?: string | null;
         onImmutableLowerBound?: "preserve" | "refuse";
     }> & ValidityEndMutation) => Promise<Node<N>>;
@@ -4824,35 +4832,35 @@ type NodeCollection<N extends NodeType, CN extends string = string, Whole extend
         onImmutableLowerBound?: "preserve" | "refuse";
     }> & ValidityEndMutation) => Promise<Node<N>>;
     bulkCreate<const Via extends CompositionViaRef | undefined = CompositionViaRef | undefined>(items: readonly (Readonly<{
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
     }> & NodeCreateOptions<Via, Whole>)[]): Promise<Node<N>[]>;
     bulkUpsertById: (items: readonly (Readonly<{
         id: string;
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
         validFrom?: string | null;
         onImmutableLowerBound?: "preserve" | "refuse";
     }> & ValidityEndMutation)[]) => Promise<Node<N>[]>;
     bulkReplaceById: (items: readonly Readonly<{
         id: string;
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
     }>[]) => Promise<Node<N>[]>;
     bulkInsert: (items: readonly Readonly<{
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
         id?: string;
         validFrom?: string | null;
         validTo?: string;
     }>[]) => Promise<void>;
     bulkDelete: (ids: readonly NodeId<N>[]) => Promise<void>;
     bulkHardDelete: (ids: readonly NodeId<N>[]) => Promise<void>;
-    findByConstraint: (constraintName: CN, props: z.input<N["schema"]>) => Promise<Node<N> | undefined>;
+    findByConstraint: (constraintName: CN, props: PropsInput<N["schema"]>) => Promise<Node<N> | undefined>;
     bulkFindByConstraint: (constraintName: CN, items: readonly Readonly<{
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
     }>[]) => Promise<(Node<N> | undefined)[]>;
     bulkFindByIndex: (indexName: string, items: readonly Readonly<{
-        props: Partial<z.input<N["schema"]>>;
+        props: PartialPropsInput<N["schema"]>;
     }>[], options?: NodeBulkFindByIndexOptions) => Promise<readonly Node<N>[][]>;
-    getOrCreateByConstraint<const Via extends CompositionViaRef | undefined = CompositionViaRef | undefined>(constraintName: CN, props: z.input<N["schema"]>, options?: NodeGetOrCreateByConstraintOptions<Via, Whole>): Promise<NodeGetOrCreateByConstraintResult<N>>;
-    bulkGetOrCreateByConstraint<const Via extends CompositionViaRef | undefined = CompositionViaRef | undefined>(constraintName: CN, items: readonly NodeBulkGetOrCreateByConstraintItem<z.input<N["schema"]>, Via, Whole>[], options?: NodeBulkGetOrCreateByConstraintOptions): Promise<NodeGetOrCreateByConstraintResult<N>[]>;
+    getOrCreateByConstraint<const Via extends CompositionViaRef | undefined = CompositionViaRef | undefined>(constraintName: CN, props: PropsInput<N["schema"]>, options?: NodeGetOrCreateByConstraintOptions<Via, Whole>): Promise<NodeGetOrCreateByConstraintResult<N>>;
+    bulkGetOrCreateByConstraint<const Via extends CompositionViaRef | undefined = CompositionViaRef | undefined>(constraintName: CN, items: readonly NodeBulkGetOrCreateByConstraintItem<PropsInput<N["schema"]>, Via, Whole>[], options?: NodeBulkGetOrCreateByConstraintOptions): Promise<NodeGetOrCreateByConstraintResult<N>[]>;
 }>;
 
 // @public (undocumented)
@@ -5102,7 +5110,7 @@ type NodeRow = Readonly<{
 type NodeRowLock = "edgeEndpoint" | "delete";
 
 // @public
-type NodeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+type NodeType<K extends string = string, S extends KindSchema = KindSchema> = Readonly<{
     [NODE_TYPE_BRAND]: true;
     __nodeKind?: K;
     kind: K;
@@ -5384,6 +5392,9 @@ type ParameterRef = Readonly<{
 }>;
 
 // @public
+type PartialPropsInput<S extends z.ZodType> = Partial<z.input<S>> | Partial<DeepReadonlyInput<z.input<S>>>;
+
+// @public
 type PathNode = Readonly<{
     id: string;
     kind: string;
@@ -5551,6 +5562,9 @@ infer Head extends PropertyKey,
 type PropsAccessor<N extends NodeType> = Readonly<{
     [K in CommonPropertyKeys<NodePropsFor<N>>]-?: FieldAccessor<NodePropsFor<N>[K]>;
 }>;
+
+// @public
+type PropsInput<S extends z.ZodType> = z.input<S> | DeepReadonlyInput<z.input<S>>;
 
 // @public (undocumented)
 type PruneRecordedInstantsOptions = Readonly<{
@@ -6379,7 +6393,7 @@ type RuntimeEdgeCollection<T extends RuntimeEdgeKind> = DynamicEdgeCollection<Ru
 type RuntimeEdgeFor<T extends RuntimeEdgeKind> = T extends RuntimeEdgeKind ? Edge<RuntimeEdgeTypeFor<T>, NodeType, NodeType> : never;
 
 // @public
-type RuntimeEdgeKind<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+type RuntimeEdgeKind<K extends string = string, S extends KindSchema = KindSchema> = Readonly<{
     entity: "edge";
     kind: K;
     [RUNTIME_KIND_TOKEN_BRAND]: S;
@@ -6392,7 +6406,7 @@ type RuntimeEdgeTypeFor<T extends RuntimeEdgeKind> = T extends RuntimeEdgeKind<i
 type RuntimeNodeCollection<T extends RuntimeNodeKind> = WidenBrandedIds<NodeCollection<RuntimeNodeTypeFor<T>, string, CompositionWholeInput>>;
 
 // @public
-type RuntimeNodeKind<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+type RuntimeNodeKind<K extends string = string, S extends KindSchema = KindSchema> = Readonly<{
     entity: "node";
     kind: K;
     [RUNTIME_KIND_TOKEN_BRAND]: S;
@@ -6912,10 +6926,10 @@ type StoreCore<G extends GraphDef> = Readonly<{
     getNodeByRef: NodeReferenceLookup<G>;
     getEdgeCollection: EdgeCollectionLookup<G>;
     getEdgeCollectionOrThrow: RequiredEdgeCollectionLookup<G>;
-    getNodePropsSchema: (kind: string) => z.ZodObject<z.ZodRawShape> | undefined;
-    getNodePropsSchemaOrThrow: (kind: string) => z.ZodObject<z.ZodRawShape>;
-    getEdgePropsSchema: (kind: string) => z.ZodObject<z.ZodRawShape> | undefined;
-    getEdgePropsSchemaOrThrow: (kind: string) => z.ZodObject<z.ZodRawShape>;
+    getNodePropsSchema: (kind: string) => KindSchema | undefined;
+    getNodePropsSchemaOrThrow: (kind: string) => KindSchema;
+    getEdgePropsSchema: (kind: string) => KindSchema | undefined;
+    getEdgePropsSchemaOrThrow: (kind: string) => KindSchema;
     introspect: () => SchemaIntrospection;
     describe: () => Promise<StoreDescription>;
     validateStore: (options: ValidateStoreOptions) => Promise<StoreValidationPage>;
@@ -8129,7 +8143,7 @@ const UNIQUE_SIDECAR_BATCH: {
 type UniqueAlias<A extends string, Aliases extends AliasMap> = A extends keyof Aliases ? `Error: Alias '${A}' is already in use` : A;
 
 // @public
-type UniqueConstraint<S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+type UniqueConstraint<S extends KindSchema = KindSchema> = Readonly<{
     name: string;
     fields: readonly (keyof z.infer<S> & string)[];
     where?: (props: UniqueConstraintPredicateBuilder<S>) => UniqueConstraintPredicate;
@@ -8154,7 +8168,7 @@ type UniqueConstraintPredicate = Readonly<{
 }>;
 
 // @public
-type UniqueConstraintPredicateBuilder<S extends z.ZodObject<z.ZodRawShape>> = Readonly<{
+type UniqueConstraintPredicateBuilder<S extends KindSchema> = Readonly<{
     [K in keyof z.infer<S>]-?: UniqueConstraintField;
 }>;
 

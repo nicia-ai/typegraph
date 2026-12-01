@@ -110,6 +110,7 @@ import {
 } from "../../backend/types";
 import { validateEdgeEndpoints } from "../../constraints";
 import { type GraphDef } from "../../core/define-graph";
+import { objectSchemaShape } from "../../core/kind-schema";
 import { type KindEntity, type TemporalMode } from "../../core/types";
 import {
   CardinalityError,
@@ -4517,12 +4518,12 @@ export async function executeEdgeHardDeleteBatch<G extends GraphDef>(
  * Throws a ValidationError for invalid fields.
  */
 function validateMatchOnFields(
-  schema: { shape?: Record<string, unknown> },
+  schema: unknown,
   matchOn: readonly string[],
   edgeKind: string,
 ): void {
   if (matchOn.length === 0) return;
-  const shape = schema.shape;
+  const shape = objectSchemaShape(schema);
   if (shape === undefined) {
     throw new ValidationError(
       `Edge kind "${edgeKind}" has no schema shape to validate matchOn fields against`,

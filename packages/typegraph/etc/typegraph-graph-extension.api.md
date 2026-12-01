@@ -41,7 +41,7 @@ type EdgeTargetMap = Readonly<Record<string, readonly NodeType[]>>;
 type EdgeTargets = readonly NodeType[] | EdgeTargetMap;
 
 // @public
-type EdgeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
+type EdgeType<K extends string = string, S extends KindSchema = KindSchema, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
     [EDGE_TYPE_BRAND]: true;
     kind: K;
     schema: S;
@@ -455,6 +455,9 @@ export type KindReferent = Readonly<{
 }>;
 
 // @public
+type KindSchema = z.ZodObject<z.ZodRawShape> | z.ZodReadonly<z.ZodObject<z.ZodRawShape>>;
+
+// @public
 export const LEGACY_GRAPH_EXTENSION_VERSION: 1;
 
 // @public (undocumented)
@@ -464,7 +467,7 @@ type MetaEdgeName = (typeof ALL_META_EDGE_NAMES)[number];
 const NODE_TYPE_BRAND: "__nodeType";
 
 // @public
-type NodeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+type NodeType<K extends string = string, S extends KindSchema = KindSchema> = Readonly<{
     [NODE_TYPE_BRAND]: true;
     __nodeKind?: K;
     kind: K;
@@ -500,7 +503,7 @@ type Result<T, E = Error> = Readonly<{
 const RUNTIME_KIND_TOKEN_BRAND: unique symbol;
 
 // @public
-export type RuntimeEdgeKind<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+export type RuntimeEdgeKind<K extends string = string, S extends KindSchema = KindSchema> = Readonly<{
     entity: "edge";
     kind: K;
     [RUNTIME_KIND_TOKEN_BRAND]: S;
@@ -520,7 +523,7 @@ export class RuntimeKindTokenError extends TypeGraphError {
 export type RuntimeKindTokenFailure = "invalid" | "wrong-entity" | "wrong-kind" | "wrong-store" | "stale" | "schema-mismatch" | "unreconciled";
 
 // @public
-export type RuntimeNodeKind<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+export type RuntimeNodeKind<K extends string = string, S extends KindSchema = KindSchema> = Readonly<{
     entity: "node";
     kind: K;
     [RUNTIME_KIND_TOKEN_BRAND]: S;
