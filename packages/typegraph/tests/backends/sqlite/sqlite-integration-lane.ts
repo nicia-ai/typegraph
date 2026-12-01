@@ -51,6 +51,14 @@ export function registerSqliteIntegrationLane(
                   executionProfile: { isSync: true },
                 }),
               ),
+            // The same, through the factory module the registry resolves now.
+            createWrapperOfLoadedCopy: async () => {
+              const loaded = await import("../../../src/backend/sqlite");
+              return loaded.createSqliteBackend(serializedDb, {
+                ...serializedOptions,
+                executionProfile: { isSync: true },
+              });
+            },
             close: () => backend.close(),
           });
         },

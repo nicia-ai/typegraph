@@ -691,6 +691,7 @@ function sendPlant(
   }
   if (!hasFunctionProperty(rawClient, "query")) return undefined;
   let handedAt = 0;
+  // eslint-disable-next-line no-restricted-properties -- Waits on statements the gate already tracks; it starts none.
   const planted = Promise.allSettled(gate.inFlight).then(() => {
     observer.sent();
     handedAt = recordHandOff(gate.ledger, statement);
@@ -859,6 +860,7 @@ async function createTransactionEvidence(
     async settle(): Promise<void> {
       const gate = observed?.gate;
       if (gate !== undefined) {
+        // eslint-disable-next-line no-restricted-properties -- Waits on statements the gate already tracks; it starts none.
         await Promise.allSettled([gate.blocker, ...gate.inFlight]);
       }
       await session

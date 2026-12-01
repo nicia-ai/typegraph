@@ -83,6 +83,7 @@ import type {
   BackendCapabilities,
   TransactionBackend,
 } from "../src/backend/types";
+import { CompilerInvariantError } from "../src/errors";
 import { openProvenanceStore } from "../src/graph-merge";
 import { ensureIdentitySchemaStorage } from "../src/identity/schema-transition";
 import { rebuildIdentityClosureForContext } from "../src/identity/service";
@@ -105,9 +106,12 @@ import {
 } from "../src/store/operation-scope";
 import {
   allocateRecordedCommit,
+  createRecordedGraphLockMemo,
+  lockRecordedGraphDecision,
   lockRecordedGraphWrite,
 } from "../src/store/recorded-capture/clock";
 import { STORE_RUNTIME } from "../src/store/runtime-port";
+import { expectObservation } from "./helpers/known-defect";
 import {
   ADVISORY_ONLY_CAPABILITIES,
   createLoggedPostgresBackend,
@@ -239,7 +243,7 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
     try {
       logged.reset();
       await expect(
-        lockRecordedGraphWrite(logged.backend, "graph-a"),
+        lockRecordedGraphWrite(logged.backend, "graph-a", undefined),
       ).resolves.toBeDefined();
       expect(
         advisoryLockIndices(
@@ -257,7 +261,7 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
     try {
       logged.reset();
       await expect(
-        lockRecordedGraphWrite(logged.backend, "graph-a"),
+        lockRecordedGraphWrite(logged.backend, "graph-a", undefined),
       ).resolves.toBeDefined();
       expect(
         advisoryLockIndices(
@@ -277,7 +281,7 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
     try {
       logged.reset();
       await expect(
-        lockRecordedGraphWrite(logged.backend, "graph-a"),
+        lockRecordedGraphWrite(logged.backend, "graph-a", undefined),
       ).resolves.toBeDefined();
       expect(
         advisoryLockIndices(
@@ -297,7 +301,9 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
         logged.backend.capabilities;
       const target = overlayCapabilities(logged.backend, undeclared);
       logged.reset();
-      await expect(lockRecordedGraphWrite(target, "graph-a")).rejects.toThrow(
+      await expect(
+        lockRecordedGraphWrite(target, "graph-a", undefined),
+      ).rejects.toThrow(
         expect.objectContaining({
           details: expect.objectContaining({
             code: "WRITE_FENCE_UNAVAILABLE",
@@ -322,7 +328,7 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
     try {
       logged.reset();
       await expect(
-        lockRecordedGraphWrite(logged.backend, "graph-a"),
+        lockRecordedGraphWrite(logged.backend, "graph-a", undefined),
       ).resolves.toBeDefined();
       expect(
         advisoryLockIndices(
@@ -342,7 +348,7 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
     try {
       logged.reset();
       await expect(
-        lockRecordedGraphWrite(logged.backend, "graph-a"),
+        lockRecordedGraphWrite(logged.backend, "graph-a", undefined),
       ).resolves.toBeDefined();
       expect(
         rowFenceAcquireIndices(
@@ -369,7 +375,7 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
     try {
       logged.reset();
       await expect(
-        lockRecordedGraphWrite(logged.backend, "graph-a"),
+        lockRecordedGraphWrite(logged.backend, "graph-a", undefined),
       ).resolves.toBeDefined();
       expect(
         advisoryLockIndices(
@@ -415,6 +421,257 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
       expect(logged.statements).toHaveLength(0);
     } finally {
       await logged.close();
+    }
+  });
+});
+
+describe("T15 — J1 a lock-only decision reads the memo of the session its lock was taken in", () => {
+  it("updates the memo the held lock carries, and refuses a held lock paired with another session's memo before any statement", async () => {
+    const logged = await createLoggedPostgresBackend();
+    try {
+      await logged.backend.transaction(async (target) => {
+        // Two sessions' single-flight memos over one transaction, as two
+        // capture scopes bind them.
+        const sessionMemo = createRecordedGraphLockMemo(
+          openTransactionSession(target),
+        );
+        const otherSessionMemo = createRecordedGraphLockMemo(
+          openTransactionSession(target),
+        );
+        const held = await lockRecordedGraphWrite(
+          target,
+          "graph-a",
+          sessionMemo,
+        );
+        expect(held.graphLocks).toBe(sessionMemo);
+
+        // With no session memo named, the decision reads and updates the one
+        // the held lock was taken into, and the other session's stays empty.
+        const before = sessionMemo.get("graph-a");
+        const decided = await lockRecordedGraphDecision(
+          target,
+          "graph-a",
+          held,
+        );
+        expect(decided.graphLocks).toBe(sessionMemo);
+        expect(sessionMemo.get("graph-a")).not.toBe(before);
+        expect(otherSessionMemo.size).toBe(0);
+
+        logged.reset();
+        await expect(
+          lockRecordedGraphDecision(target, "graph-a", held, otherSessionMemo),
+        ).rejects.toBeInstanceOf(CompilerInvariantError);
+        expect(logged.statements).toHaveLength(0);
+        expect(otherSessionMemo.size).toBe(0);
+
+        // The same pairing with a lock whose fence row is already advanced,
+        // which the decision would otherwise hand back at no statement.
+        await expect(
+          lockRecordedGraphDecision(
+            target,
+            "graph-a",
+            decided,
+            otherSessionMemo,
+          ),
+        ).rejects.toBeInstanceOf(CompilerInvariantError);
+        expect(logged.statements).toHaveLength(0);
+        expect(otherSessionMemo.size).toBe(0);
+      });
+    } finally {
+      await logged.close();
+    }
+  });
+});
+
+describe("T15 — J1 a lock-only decision never takes a memo from another transaction's lock", () => {
+  it("refuses a held lock earned on another transaction, before any statement on the deciding one", async () => {
+    const first = await createLoggedPostgresBackend();
+    const second = await createLoggedPostgresBackend();
+    try {
+      await first.backend.transaction(async (firstTarget) => {
+        // An advanced fence in the first transaction's memo.
+        const firstMemo = createRecordedGraphLockMemo(
+          openTransactionSession(firstTarget),
+        );
+        const firstLock = await lockRecordedGraphDecision(
+          firstTarget,
+          "graph-a",
+          undefined,
+          firstMemo,
+        );
+        expect(firstLock.graphLocks).toBe(firstMemo);
+        await second.backend.transaction(async (secondTarget) => {
+          second.reset();
+          await expect(
+            lockRecordedGraphDecision(secondTarget, "graph-a", firstLock),
+          ).rejects.toBeInstanceOf(CompilerInvariantError);
+          expect(second.statements).toHaveLength(0);
+        });
+      });
+    } finally {
+      await first.close();
+      await second.close();
+    }
+  });
+});
+
+describe("T15 — J1 a lock-only decision under another transaction's advanced fence, through a shared command port", () => {
+  it("refuses that held lock, before any statement on either transaction", async () => {
+    const first = await createLoggedPostgresBackend();
+    const second = await createLoggedPostgresBackend();
+    try {
+      await first.backend.transaction(async (firstTarget) => {
+        // An advanced fence in the first transaction's memo.
+        const firstMemo = createRecordedGraphLockMemo(
+          openTransactionSession(firstTarget),
+        );
+        const firstLock = await lockRecordedGraphDecision(
+          firstTarget,
+          "graph-a",
+          undefined,
+          firstMemo,
+        );
+        await second.backend.transaction(async (secondTarget) => {
+          // A second, distinct transaction handle exposing the first
+          // transaction's command-port object, as a custom adapter that
+          // caches one port across its handles would. Built by hand: a
+          // `deriveBackend` override would re-key that port to this session.
+          const sharedPortTarget = new Proxy(secondTarget, {
+            get: (handle, member): unknown =>
+              member === "commands" ?
+                firstTarget.commands
+              : (Reflect.get(handle, member, handle) as unknown),
+          });
+          first.reset();
+          second.reset();
+          const outcome = await lockRecordedGraphDecision(
+            sharedPortTarget,
+            "graph-a",
+            firstLock,
+          ).then(
+            (lock) =>
+              lock === firstLock ? "held lock handed back" : "fenced anew",
+            (error: unknown) =>
+              error instanceof CompilerInvariantError ? "refused" : "other",
+          );
+          // The shared port's coordination is no evidence that the lock was
+          // earned here: the memo it carries is the first transaction's, so
+          // the second is refused rather than reading under that fence.
+          expect({
+            outcome,
+            statements: first.statements.length + second.statements.length,
+          }).toEqual({ outcome: "refused", statements: 0 });
+        });
+      });
+    } finally {
+      await first.close();
+      await second.close();
+    }
+  });
+});
+
+describe("T15 — J1 a lock-only decision under another transaction's advanced fence taken with no memo, through a shared command port", () => {
+  it("hands that held lock back today, at no statement (lock-only-decision-memo-less-shared-port-shortcut)", async () => {
+    const first = await createLoggedPostgresBackend();
+    const second = await createLoggedPostgresBackend();
+    try {
+      await first.backend.transaction(async (firstTarget) => {
+        // An advanced fence taken with no memo: a lock that names no session.
+        const firstLock = await lockRecordedGraphDecision(
+          firstTarget,
+          "graph-a",
+        );
+        await second.backend.transaction(async (secondTarget) => {
+          // As in the case above, a distinct handle exposing the first
+          // transaction's command-port object.
+          const sharedPortTarget = new Proxy(secondTarget, {
+            get: (handle, member): unknown =>
+              member === "commands" ?
+                firstTarget.commands
+              : (Reflect.get(handle, member, handle) as unknown),
+          });
+          first.reset();
+          second.reset();
+          const outcome = await lockRecordedGraphDecision(
+            sharedPortTarget,
+            "graph-a",
+            firstLock,
+          ).then(
+            (lock) =>
+              lock === firstLock ? "held lock handed back" : "fenced anew",
+            (error: unknown) =>
+              error instanceof CompilerInvariantError ? "refused" : "other",
+          );
+          expectObservation({
+            lane: { dialect: sharedPortTarget.dialect },
+            observed: {
+              outcome,
+              statements: first.statements.length + second.statements.length,
+            },
+            correct: { outcome: "refused", statements: 0 },
+            defects: [
+              {
+                label: "lock-only-decision-memo-less-shared-port-shortcut",
+                on: {},
+                today: { outcome: "held lock handed back", statements: 0 },
+              },
+            ],
+          });
+        });
+      });
+    } finally {
+      await first.close();
+      await second.close();
+    }
+  });
+});
+
+describe("T15 — J1 a graph-lock memo serves only the transaction that filled it", () => {
+  it("refuses another transaction's memo on every entry path, before any statement on the deciding one", async () => {
+    const first = await createLoggedPostgresBackend();
+    const second = await createLoggedPostgresBackend();
+    try {
+      await first.backend.transaction(async (firstTarget) => {
+        // An advanced fence in the first transaction's memo.
+        const firstMemo = createRecordedGraphLockMemo(
+          openTransactionSession(firstTarget),
+        );
+        const firstLock = await lockRecordedGraphDecision(
+          firstTarget,
+          "graph-a",
+          undefined,
+          firstMemo,
+        );
+        await second.backend.transaction(async (secondTarget) => {
+          second.reset();
+          // The memo named on its own, with no held lock.
+          await expect(
+            lockRecordedGraphDecision(
+              secondTarget,
+              "graph-a",
+              undefined,
+              firstMemo,
+            ),
+          ).rejects.toBeInstanceOf(CompilerInvariantError);
+          // The memo and the lock it came with, together.
+          await expect(
+            lockRecordedGraphDecision(
+              secondTarget,
+              "graph-a",
+              firstLock,
+              firstMemo,
+            ),
+          ).rejects.toBeInstanceOf(CompilerInvariantError);
+          // The plain write lock reads the same memo.
+          await expect(
+            lockRecordedGraphWrite(secondTarget, "graph-a", firstMemo),
+          ).rejects.toBeInstanceOf(CompilerInvariantError);
+          expect(second.statements).toHaveLength(0);
+        });
+      });
+    } finally {
+      await first.close();
+      await second.close();
     }
   });
 });
@@ -860,13 +1117,16 @@ function identityProvisioningOptions(
     enablement: false as const,
     registry,
     recomputeDerivedRelations: (entry: OperationEntry) =>
-      rebuildIdentityClosureForContext({
-        backend: operationEntryBackend(entry),
-        graphId: identityGraph.id,
-        registry,
-        schema,
-        sameIdAcrossKinds: "fold",
-      }),
+      rebuildIdentityClosureForContext(
+        {
+          backend: operationEntryBackend(entry),
+          graphId: identityGraph.id,
+          registry,
+          schema,
+          sameIdAcrossKinds: "fold",
+        },
+        entry,
+      ),
   };
 }
 

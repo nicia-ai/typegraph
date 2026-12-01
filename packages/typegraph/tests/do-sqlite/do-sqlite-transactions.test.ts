@@ -47,12 +47,21 @@ import {
   defineNode,
   searchable,
 } from "../../src";
-import { ContributionUnavailableError } from "../../src/errors-entry";
+import type { TransactionBackend } from "../../src/backend/types";
+import {
+  ContributionUnavailableError,
+  TransactionDoomedError,
+} from "../../src/errors-entry";
 import { defineGraphExtension } from "../../src/graph-extension";
 import { createSqliteBackend } from "../../src/backend/drizzle/sqlite";
 import { tables as defaultTables } from "../../src/backend/sqlite";
 import { DURABLE_OBJECT_MAX_BIND_PARAMETERS } from "../../src/backend/types";
+import {
+  doomNativeTransaction,
+  resolveNativeTransactionState,
+} from "../../src/store/native-transaction-state";
 import { RECORDED_EDGE_COLUMNS } from "../../src/store/recorded-capture";
+import { requireDefined } from "../../src/utils/presence";
 import {
   errorChain,
   isSqliteNotAuthorizedError,
@@ -211,6 +220,74 @@ function expectMissingFulltextError(error: unknown): void {
 }
 
 describe("#140 do-sqlite transactions (Durable Objects, real workerd)", () => {
+  // Every opener of the storage transaction consults the doom decision
+  // before it lets the storage runner commit: once a session of the
+  // transaction is doomed (as a TypeGraph savepoint unit whose rollback
+  // failed dooms it), a callback that returns normally still rolls back, and
+  // the call rejects with the doom.
+  it("rolls back transaction(), transactionWithNative() and schemaWriteTransaction() once a session of the transaction doomed it", async () => {
+    await inObject("doomed-commit", async ({ backend, store }) => {
+      const cause = new Error("a savepoint unit's rollback failed");
+      async function doomAfterWrite(
+        transaction: TransactionBackend,
+        id: string,
+      ): Promise<string> {
+        await transaction.insertNode({
+          graphId: DocGraph.id,
+          kind: "Doc",
+          id,
+          props: { title: id },
+        });
+        doomNativeTransaction(
+          resolveNativeTransactionState(transaction),
+          cause,
+        );
+        return "returned normally";
+      }
+      function outcomeOf(call: Promise<unknown>): Promise<string> {
+        return call.then(
+          () => "committed",
+          (error: unknown) =>
+            error instanceof TransactionDoomedError && error.cause === cause ?
+              "TransactionDoomedError"
+            : `rejected: ${String(error)}`,
+        );
+      }
+      const outcomes = {
+        transaction: await outcomeOf(
+          backend.transaction((transaction) =>
+            doomAfterWrite(transaction, "through-transaction"),
+          ),
+        ),
+        transactionWithNative: await outcomeOf(
+          backend.transactionWithNative(async (_transaction, native) => {
+            await store
+              .withTransaction(native)
+              .nodes.Doc.create(
+                { title: "adopted" },
+                { id: "through-adoption" },
+              );
+            return doomAfterWrite(_transaction, "through-native");
+          }),
+        ),
+        schemaWriteTransaction: await outcomeOf(
+          requireDefined(backend.schemaWriteTransaction)(
+            DocGraph.id,
+            (transaction) => doomAfterWrite(transaction, "through-schema"),
+          ),
+        ),
+      };
+      expect({ outcomes, docs: await store.nodes.Doc.count() }).toEqual({
+        outcomes: {
+          transaction: "TransactionDoomedError",
+          transactionWithNative: "TransactionDoomedError",
+          schemaWriteTransaction: "TransactionDoomedError",
+        },
+        docs: 0,
+      });
+    });
+  });
+
   it("types a missing fulltext table on searchable writes and rolls back the node", async () => {
     await inObject("missing-fulltext-write", async ({ db, store }) => {
       await db.run(sql.raw(`DROP TABLE ${FULLTEXT_TABLE}`));

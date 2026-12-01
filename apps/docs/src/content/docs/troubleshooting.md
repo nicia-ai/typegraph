@@ -861,6 +861,91 @@ requires Node 22 or later, where it can.
 
 ES module consumers and `moduleResolution: "bundler"` are unaffected.
 
+## Package Issues
+
+### "Cannot access this Store's runtime port"
+
+The full message is `TypeError: Cannot access this Store's runtime port. The
+Store may come from an incompatible TypeGraph version.` `importGraph` and
+`importGraphStream` report it as a `ConfigurationError` ("Interchange import
+received an unrecognized ingestion target") with that `TypeError` as its
+`cause`.
+
+**Cause:** Two versions of TypeGraph are loaded in one process, usually because
+a dependency pins its own `@nicia-ai/typegraph`, and a Store built by one is
+handed to a function from the other. Functions reach a Store through an
+internal runtime port whose version is part of its key. Copies of one release,
+such as its ES module and CommonJS builds, share the port. Copies whose port
+versions differ do not, so the function refuses the Store before it runs any
+statement. A release on port version 2 and a release before it refuse each
+other's Stores. What two copies of one release share, and what they refuse,
+is described in the next section.
+
+**Solution:** Resolve every package to one TypeGraph version. Find the second
+copy with `npm ls @nicia-ai/typegraph` or `pnpm why @nicia-ai/typegraph`. Then
+align the version ranges, or deduplicate with `overrides` (npm),
+`pnpm.overrides` or `resolutions` (Yarn).
+
+### Two copies of one release in one process
+
+Two copies of the same release can be loaded in one process: its ES module and
+CommonJS builds of one installation, or two installed copies of one version.
+A Store built by one copy can be handed to functions from the other.
+
+**What works across copies:**
+
+- Plain Store operations: collections, queries, transactions and the identity
+  API work whichever copy's functions call them.
+- Export: `exportGraph` and `exportGraphStream` on another copy's Store are
+  performed by the copy that built the Store. That copy opens the snapshot
+  transaction and holds the connection's stream lease; the calling copy
+  receives the chunks. The result is the same as the Store's own copy's.
+- Ingestion: `importGraph`, `importGraphStream`, `trustedImportGraph` and
+  `trustedImportGraphStream` on another copy's Store are performed by the copy
+  that built the Store, in full: its write transactions, the savepoints an
+  import opens for a node update that states `validTo`, a composition move or
+  an acyclic edge, the capture session of a history Store, and the stream
+  lease. Every Store kind therefore imports exactly as it does from its own
+  copy, including the refusals that copy raises (a trusted import into a
+  history Store, for example). Seeding a working copy from another copy's
+  Store takes the same path.
+- The stream lease on a serialized connection (one SQLite or PGlite
+  connection, or a single-connection pool), and the record of which
+  connection a backend runs on, are one registry each for the whole process.
+  When each copy builds a Store over the same driver client, through its own
+  backend or one the other copy built, a snapshot export one copy holds on
+  that connection refuses the other copy's streaming import on it with the
+  same
+  `INTERCHANGE_SHARED_SERIALIZED_BACKEND_SNAPSHOT` `ConfigurationError` one
+  copy raises, before the import opens a chunk transaction.
+
+**What is refused:**
+
+- Durable Store operations: `operateStore` from one copy on a Store another
+  copy built returns `DurableOperationUnsupportedError`
+  (`GRAPH_MERGE_OPERATION_UNSUPPORTED`, `details.state:
+  "store-from-another-copy"`) before any statement, and the mutation does not
+  run. The operation's evidence row is written by a pre-commit hook the Store
+  runs only when its own copy attached it, so the other copy cannot commit
+  the mutation together with its evidence, and a replay could apply it twice.
+  Run durable operations with the copy that built the Store.
+
+Errors raised by an export or import that the Store's own copy performed are
+that copy's error classes. Match them by `code` rather than with
+`instanceof` against the calling copy's classes.
+
+**Upgrade note:** before this release, an import from another copy into a
+history Store refused a node update that states `validTo`, a composition move
+under `onConflict: "update"` and an acyclic edge with
+`RECORDED_CAPTURE_RAW_SQL_DISABLED`, and `importGraphStream` kept the chunks it
+had committed before the refused one. A snapshot export streamed into another
+copy's `importGraphStream` over one serialized connection waited indefinitely,
+and two copies that each owned a Store on one connection reached the driver
+with a nested `BEGIN`. These now import as from the Store's own copy, or are
+refused with the typed stream-lease error before any chunk transaction.
+Another copy's `operateStore` committed the mutation without its evidence; it
+is now refused.
+
 ## Still Having Issues?
 
 1. **Check the [Limitations](/limitations)** page for known constraints

@@ -473,9 +473,14 @@ outside it.
 Use `withEvolvedTransaction(nativeTx, plan, callback, { waitBudgetMs })` when
 the schema change, TypeGraph writes, and application SQL must share the
 caller's commit. Enter this boundary before other TypeGraph callbacks on the
-same native transaction. The callback receives an evolved transaction context,
-including its reads, collections, and supported composition operations. It
-does not receive a replacement root Store.
+same native transaction. It is refused with `TransactionCallRefusedError`
+(`details.reason: "adopted-under-savepoint"`) before the schema fence and before
+its callback runs while another TypeGraph call holds a savepoint unit open on
+that transaction (see
+[Overlapping calls in one transaction](/schemas-stores#overlapping-calls-in-one-transaction)).
+The callback receives an evolved transaction context, including its reads,
+collections, and supported composition operations. It does not receive a
+replacement root Store.
 
 ```ts
 const cachedStore = store;
@@ -509,10 +514,12 @@ const refreshed = await cachedStore.refreshSchema({
 
 The callback and receipt finish before the outer SQL transaction commits.
 The receipt's schema version/hash and recorded anchor are provisional until
-that commit succeeds. A callback failure must reject the outer transaction;
-catching it and committing does not prove rollback. Callback contexts and
-queries built from them expire when the callback returns, including after a
-failure. Use `refreshSchema()` only after awaiting a successful outer commit.
+that commit succeeds. If the callback rejects, TypeGraph marks its transaction
+doomed, even if the callback appeared to do no work. Existing TypeGraph
+transaction contexts refuse further calls with `TransactionDoomedError`.
+Let the rejection roll back the native transaction or roll it back yourself if
+you catch the error. Callback contexts and queries built from them expire when the
+callback returns, including after a failure. Use `refreshSchema()` only after awaiting a successful outer commit.
 When the cached Store already matches `minVersion`, refresh returns it
 without a read; that shortcut does not check for a newer database version.
 Otherwise refresh reads the active schema, accepts a newer committed version,

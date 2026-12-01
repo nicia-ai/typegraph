@@ -1022,6 +1022,24 @@ on its single pinned connection, including concurrent reads started by the
 same Store operation. Backends created for the same transaction handle share
 one queue. The application owns commit and rollback and must await all work
 using these backends before its transaction callback returns.
+Every transaction this backend opens for a Store call (each write, and each
+`store.transaction()`) is a savepoint on the application's transaction, and a
+savepoint's rollback undoes everything issued on that transaction since it was
+taken. So while one call's savepoint is open, another TypeGraph call on the
+same transaction handle is refused before it issues any statement, with
+[`TransactionCallRefusedError`](/errors#transactioncallrefusederror)
+(`details.reason: "savepoint-open"`). That covers every member of the
+backend, not only Store calls: DDL (`executeDdl`, `ensureExtension`, the
+`ensure*` provisioning members), statistics, template instantiation, schema
+adoption and the catalog probes. A read on the handle is a call until its
+promise settles, and any call other than a read started while one is still
+running is refused with `details.reason: "siblings-in-flight"`. Await each
+call before starting the next, rather than running them under `Promise.all`. Statements the application
+issues on `tx` itself are not refused; one issued while a TypeGraph call's
+savepoint is open runs inside that savepoint and is rolled back if the call
+fails (see
+[Overlapping calls inside one transaction](/limitations#overlapping-calls-inside-one-transaction)).
+
 TypeGraph leaves the transaction's settings as it found them: a unit that sets
 a transaction-local setting for itself (an algorithm's `workingMemory`, a
 working-copy manager's `lock_timeout` and allocation `search_path`, a vector
@@ -1032,6 +1050,7 @@ and either rollback discards the setting. The queue orders statements, not
 units, so await each such call before starting other work on the same
 transaction: two overlapping calls can interleave their set and restore
 statements, and the transaction can then keep one call's value.
+
 `createPostgresBackend(tx)` also routes a PostgreSQL transaction handle to the
 transaction-scoped backend automatically. Use `createPostgresTransactionBackend`
 when you want the transaction-scoped intent to be explicit; a regular database

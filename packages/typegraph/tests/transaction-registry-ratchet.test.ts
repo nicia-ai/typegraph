@@ -69,29 +69,6 @@ type Allowance = Readonly<{
  */
 const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
   // --- keyed by a transaction binding -----------------------------------
-  "store/savepoint-state.ts#checkpoints": {
-    keyedBy: "transaction-binding",
-    reason:
-      "Keyed by the binding's derivation root. Its owner is the native transaction, but keying it by the native transaction joins caller re-adoptions of one handle and changes known defect 'hazard 4a' (transaction-session-hazards.ts); that move is a deliberate behaviour change for its own change.",
-  },
-  "store/savepoint-state.ts#scopes": {
-    keyedBy: "transaction-binding",
-    reason: "As `checkpoints`: moves with it.",
-  },
-  "store/recorded-capture.ts#recordedTransactionBindings": {
-    keyedBy: "transaction-binding",
-    reason:
-      "One recorded-capture scope per Store binding, registered on its overlay and raw target; two history Stores on one transaction each have their own scope, so the owner is the capture scope, not the transaction.",
-  },
-  "store/recorded-capture.ts#recordedRevisionBindings": {
-    keyedBy: "transaction-binding",
-    reason: "The capture scope's revision session; owned like its bindings.",
-  },
-  "store/recorded-capture/clock.ts#recordedGraphLockMemos": {
-    keyedBy: "transaction-binding",
-    reason:
-      "A capture scope's graph-lock memo, set on that scope's overlay and rolled back with its savepoints; owned by the capture scope.",
-  },
   "store/claims/composition-windows.ts#openCompositionWindowVerdicts": {
     keyedBy: "transaction-binding",
     reason:
@@ -111,6 +88,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "root-backend",
     reason: "A per-root cache of reclaim plans; no transaction state.",
   },
+  "store/root-savepoint-units.ts#ONE_CALL_AT_A_TIME_ROOTS": {
+    keyedBy: "root-backend",
+    reason:
+      "Marks the exact engine createSqlBackend built over a caller's transaction, whose members are admitted one call at a time; read through the derivation chain by rootAdmitsConcurrentCalls, so library fan-outs run in order there. Holds no per-transaction state; process lifetime.",
+  },
   "store/recorded-capture/clock.ts#ENSURED_ORIGINS_RELATIONS": {
     keyedBy: "root-backend",
     reason: "Records that a root backend's DDL was ensured; process lifetime.",
@@ -120,11 +102,6 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "native-handle",
     reason:
       "Detects nested adopted scopes on the caller's handle before any adoption exists; on better-sqlite3 the handle is the long-lived database, not a per-BEGIN object.",
-  },
-  "store/native-transaction-state.ts#nativeTransactionStates": {
-    keyedBy: "native-handle",
-    reason:
-      "The state every session of one native transaction shares, keyed by the engine's per-bind record of that transaction (a per-transaction driver handle, a per-BEGIN driver transaction object, or the engine's per-transaction token on a connection-level handle while the driver confirms it is open; never the connection). It exists because each adoption binds a new transaction backend, so no binding-keyed registry can join the bindings of one transaction. It does not absorb `ACTIVE_ADOPTED_TRANSACTIONS`: that registry is consulted on the caller's raw handle before any adoption, and on a caller-opened better-sqlite3 transaction the engine records nothing to join on.",
   },
   // --- keyed by a transaction callback's runtime ------------------------
   "store/runtime-port.ts#transactionStoreOwners": {
@@ -139,6 +116,16 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "other",
     reason:
       "One identity token per Store runtime, so the owner maps compare tokens rather than hold a runtime whose members demand an operation.",
+  },
+  "store/runtime-port.ts#ownStoreRuntimes": {
+    keyedBy: "other",
+    reason:
+      "The runtime ports this copy's Store constructor built, so interchange can hand a call on a Store another copy of TypeGraph built to that copy, and durable operations can refuse such a Store (whose private option keys it never reads).",
+  },
+  "store/runtime-port.ts#interchangeRegistry": {
+    keyedBy: "other",
+    reason:
+      "The process-wide registry, under a global symbol, of each Store runtime port's interchange entry points, filled by the copy of TypeGraph that built the Store, so another copy hands an interchange call on that Store to its own copy.",
   },
   "store/runtime-port.ts#evolvedTransactionStores": {
     keyedBy: "callback-context",
@@ -234,9 +221,10 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "other",
     reason: "Cycle guard over Zod schemas.",
   },
-  "store/savepoint-state.ts#registerSavepointState": {
+  "store/savepoint-state.ts#checkpoints": {
     keyedBy: "other",
-    reason: "Checkpoint functions.",
+    reason:
+      "Checkpoint functions of one native transaction, held on its NativeTransactionState.",
   },
   "store/store.ts#nonEmpty": {
     keyedBy: "other",
@@ -266,7 +254,7 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
  * May only decrease: lower it when a registry moves onto state the
  * transaction carries explicitly.
  */
-const TRANSACTION_BINDING_KEYED_BASELINE = 7;
+const TRANSACTION_BINDING_KEYED_BASELINE = 2;
 
 /** `"transaction" in x` probes in the Store layers. May only decrease. */
 const TRANSACTION_MEMBER_PROBE_BASELINE = 5;

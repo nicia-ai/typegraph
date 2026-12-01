@@ -2469,6 +2469,142 @@ the orphaned promise yourself. To avoid orphaning writes at all, use
 transaction ends — so this error cannot arise there. It remains the caller's
 job to await every graph write before committing.
 
+### `TransactionCallRefusedError`
+
+Thrown when a call inside a transaction would overlap another call's TypeGraph savepoint unit on the same
+native transaction, through the same transaction context or another one. Node and edge `bulkHardDelete`
+and `applyMergePlanInTransaction` hold such a unit;
+its rollback undoes every statement issued on the transaction since it opened, so an overlapping call
+could otherwise report success for a write that was then removed. On a Store whose backend is built over
+the application's own transaction (`createPostgresTransactionBackend(tx)`), every write and every
+`store.transaction()` holds such a unit: a call on that transaction handle started while one is open is
+refused with `"savepoint-open"`, a read included, and so is any member of a backend built over the handle
+(DDL, `ensureExtension`, statistics, a catalog probe). A read there is a call until it settles: any call
+other than a read (a write, `store.transaction()`, DDL) started while one is running is refused with
+`"siblings-in-flight"`. The bindings of one handle are checked against each other as one transaction: a
+member of such a backend is refused inside a savepoint unit of a Store context adopted on the same handle
+(`"savepoint-open"`) and, other than a read, while a call of that context is running
+(`"siblings-in-flight"`); a call or unit of that context is refused while such a member is running
+(`"siblings-in-flight"`); and a statement of a transaction backend returned by `adoptTransaction` is
+refused while such a backend's savepoint is open on its handle (`"savepoint-open"`). A member of a
+backend returned by `adoptTransaction` is running from its first statement to its last, a batch insert
+between two of its chunks included: `adoptSchemaWriteTransaction` of the same handle is refused while one
+is running, or while a call of a context adopted on the handle is, other than the `withEvolvedTransaction`
+call that runs the adoption (`"siblings-in-flight"`), so its probe savepoint never refuses the next
+statement of a member that has already applied its first.
+
+`details.reason` says which side was refused:
+
+| `reason` | Refused call | When |
+| --- | --- | --- |
+| `"savepoint-open"` | any call, read or write (each stream page is its own call) | another call's unit is open on the transaction. Refused before the call issues any statement. |
+| `"siblings-in-flight"` | `bulkHardDelete`, adopted merge apply; on a backend over the application's transaction, any call other than a read; a call through a context adopted on that transaction's handle | other calls, reads included, are still running on the transaction (on that backend, a read on the same handle; for a member of that backend, also a call of a context adopted on the handle; for a call of such a context, a member of that backend other than a read). Refused before the call's first statement. |
+| `"adopted-under-savepoint"` | `withTransaction`, `withRecordedTransaction`, `withEvolvedTransaction`; a backend's `adoptSchemaWriteTransaction`, and on a backend over the application's transaction its `adoptTransaction` | another call's unit is open on the native transaction being adopted. Refused before the adoption's callback runs. TypeGraph issues no statement for it; on better-sqlite3 the adapter's bind of the transaction has read the connection's compile options (`PRAGMA compile_options`), one read-only probe. |
+
+A refused call that returns a promise rejects it; the refusal is never thrown synchronously. The
+synchronous adoptions throw it: a backend's `adoptTransaction`, and `withTransaction`, which is also
+refused with `"siblings-in-flight"` while a member of a backend over the handle it adopts, other than a
+read, is running.
+`applyMergePlanInTransaction` throws this error itself, not wrapped in a `MergeError`.
+
+```typescript
+await store.transaction(async (tx) => {
+  try {
+    await Promise.all([
+      tx.nodes.Doc.bulkHardDelete(staleIds),
+      tx.nodes.Doc.create(props),
+    ]);
+  } catch (error) {
+    if (error instanceof TransactionCallRefusedError) {
+      console.log(error.details.reason); // "savepoint-open", "siblings-in-flight" or "adopted-under-savepoint"
+    }
+    throw error;
+  }
+});
+```
+
+Await the calls one after another, and adopt a transaction only once no call on it holds a unit open.
+The refusal is not a retryable conflict: re-running the same overlap is refused again. See
+[Overlapping calls in one transaction](/schemas-stores#overlapping-calls-in-one-transaction).
+
+### `TransactionDoomedError`
+
+The error for a call on a doomed transaction: nothing TypeGraph wrote on it may commit, and the call is
+refused before it issues any statement.
+Its `cause` is the failure that doomed the transaction. It is exported from
+`@nicia-ai/typegraph/errors`.
+
+A transaction is doomed when the rollback of a savepoint TypeGraph took for one of its own steps
+fails, and the step fails with the recovery failure (`SavepointRecoveryFailure`). Either part of the
+rollback can fail:
+
+- The SQL: the adapter rejects or fails `ROLLBACK TO SAVEPOINT` or the `RELEASE` after it, so the
+  step's writes may still be applied.
+- TypeGraph's own state: a recorded-capture scope flushed inside the savepoint over writes it captured
+  before the savepoint opened, so the rollback removes the history rows the flush wrote and keeps the
+  live rows. A scope that had captured nothing when the savepoint opened loses nothing, and its step
+  recovers.
+
+The transaction is doomed before the step's discarded operations are reported to `onError`, so a hook
+that calls back into the transaction is refused like any later call.
+
+A transaction is also doomed when a recorded-capture flush does not complete over writes it captured:
+the flush `withRecordedTransaction` (or a schema commit's preflight) sends after its callback is
+refused, for example because another call's savepoint unit is still open, or it fails. The captured
+writes are then live with nothing recording them, and the cause is the flush's refusal or failure. A
+scope that captured no write (nothing, or only a `requestRecordedRevision()`) dooms nothing.
+
+A PostgreSQL atomic mutation program (an eligible `bulkUpsertById`, say) runs inside a savepoint of the
+backend's own. If its rollback fails, the call raises `CompilerInvariantError` with the
+`SavepointRecoveryFailure` as its `cause`, and the program dooms the transaction with that failure
+first, so a callback that catches the error cannot commit the statements of the program that ran.
+Nothing TypeGraph wrote on the transaction may then commit. Once a transaction is doomed:
+
+- Every later TypeGraph call on it, read or write, through any transaction context or adoption of the
+  same native transaction, or from another copy of the same release (its ES module or CommonJS build)
+  calling into the Store, is refused with this error before it issues any statement. A call that
+  returns a promise rejects it. `withTransaction()`, which returns its context synchronously, throws
+  it; the adapter may already have run its own connection probes (SQLite reads its bind limit) while
+  building the adoption's backend.
+  `applyMergePlanInTransaction` throws this error itself, not wrapped in a `MergeError`.
+- A transaction TypeGraph owns rolls back even when the callback catches the failure and returns
+  normally: `store.transaction()` and `store.transactionWithReceipt()` reject with this error, and a
+  call that opened its own transaction rejects with it too, including a transaction another copy of
+  the same release opened through a history Store, which rolls back without flushing history. A
+  transaction a bundled adapter opened is TypeGraph's too: its `transaction()`,
+  `transactionWithNative()` and `schemaWriteTransaction()` check the transaction before `COMMIT` and
+  roll back and reject with this error instead, also when the callback adopted the native handle it
+  was given (`store.withTransaction(native)`) and the doom came through that adoption.
+- A transaction the caller owns (`withTransaction`, `withRecordedTransaction`,
+  `withEvolvedTransaction`) cannot be rolled back by TypeGraph. `withRecordedTransaction` and
+  `withEvolvedTransaction` reject with this error instead of flushing history, and every later call is
+  refused. **The owner must roll the transaction back.** Committing it can keep part of a failed write, or
+  live rows without the history that records them.
+
+Sessions of one native transaction share this state where the engine can prove they run on the same
+transaction. A transaction you begin yourself on a better-sqlite3 connection is identified by the
+connection, which outlives it: every context adopted before the doom is refused, and so is one adopted
+while a call or savepoint unit of the doomed transaction is still running. A context adopted once none
+is gets state of its own, so the next transaction on the connection is not refused for this one's
+failure, and neither is a new adoption inside the doomed transaction. Rolling back is the owner's job
+either way.
+
+```typescript
+try {
+  await store.transaction(async (tx) => {
+    try {
+      await doWork(tx);
+    } catch {
+      // Swallowing the failure does not let the transaction commit.
+    }
+  });
+} catch (error) {
+  if (error instanceof TransactionDoomedError) {
+    console.log(error.cause); // the savepoint recovery failure
+  }
+}
+```
+
 ### `TransactionConflictError`
 
 Thrown when a transaction was aborted by a serialization failure or deadlock

@@ -60,6 +60,12 @@ same for every engine:
   operation-backend builder and late-member factory, then assembling the
   mirrored member groups (contribution, identity, graph-template,
   base-schema, index-materialization, kind-removal, schema-version).
+- **Call admission** — on a profile a builder produced over a caller's
+  transaction handle, admitting every member of the backend as a call of
+  that transaction, so none runs inside another call's savepoint. The
+  handle rides in the opaque `assembly`, not in a profile field, so a
+  profile you write or derive supplies nothing for it and cannot turn it
+  off.
 - **Marks** — auditing the backend's resource shape and applying the
   trust marks (root-autocommit eligibility, schema-fenced-insert
   eligibility, first-party standing) that gate optimizations elsewhere.

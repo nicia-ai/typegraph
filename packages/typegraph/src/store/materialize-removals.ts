@@ -32,6 +32,7 @@ import type { SerializedSchema } from "../schema/types";
 import { nowIso } from "../utils/date";
 import { hasOwnKey } from "../utils/object";
 import { requireDefined } from "../utils/presence";
+import { settleAll } from "../utils/settle-all";
 import { isMissingTableError } from "../utils/sql-errors";
 import {
   buildHardDeleteEdgeClaimsByEdgeKind,
@@ -424,19 +425,20 @@ async function reconcilePendingRemovals(
 
   if (reconciliations.length > 0) {
     const attemptedAt = nowIso();
-    await Promise.all(
-      reconciliations.map((entry) =>
-        recordKindRemoval(
-          buildPendingKindRemoval({
-            graphId,
-            kindName: entry.kindName,
-            entity: entry.entity,
-            schemaVersion: entry.schemaVersion,
-            attemptedAt,
-          }),
-        ),
-      ),
-    );
+    // One after another: on a backend built over a caller's transaction a
+    // second member started beside a running one is refused
+    // (`root-savepoint-units.ts`).
+    for (const entry of reconciliations) {
+      await recordKindRemoval(
+        buildPendingKindRemoval({
+          graphId,
+          kindName: entry.kindName,
+          entity: entry.entity,
+          schemaVersion: entry.schemaVersion,
+          attemptedAt,
+        }),
+      );
+    }
   }
 
   // Persist the new high-water mark so the next call walks only
@@ -599,8 +601,10 @@ async function closeRecordedAndDeleteLiveRows(
     recordedSchema.tables.recordedEdges,
     ...(row.entity === "node" ? [recordedSchema.tables.recordedNodes] : []),
   ];
-  const recordedTablesExist = await Promise.all(
-    requiredRecordedTables.map((tableName) => target.tableExists(tableName)),
+  const recordedTablesExist = await settleAll(
+    requiredRecordedTables.map(
+      (tableName) => () => target.tableExists(tableName),
+    ),
   );
   if (recordedTablesExist.some((exists) => !exists)) {
     await executeDeleteStatements(target, deleteStatements);

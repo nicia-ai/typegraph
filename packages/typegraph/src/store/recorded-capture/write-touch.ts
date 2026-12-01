@@ -55,8 +55,15 @@ import {
   runInsertBatchReturning,
   runInsertNoReturn,
 } from "../insert-dispatch";
-import type { OperationBackend } from "../operation-scope";
-import { registerSavepointState } from "../savepoint-state";
+import {
+  type OperationBackend,
+  sessionSurfaceMembers,
+  type TransactionSession,
+} from "../operation-scope";
+import {
+  registerSavepointState,
+  releaseSavepointState,
+} from "../savepoint-state";
 import type {
   RECORDED_OPTIONAL_WRITE_METHODS,
   RECORDED_REQUIRED_WRITE_METHODS,
@@ -628,7 +635,16 @@ export function buildRecordedCommandsPort(
  * routed through a member this witness can see.
  */
 export function createMutationWitness(): Readonly<{
-  wrap: (target: OperationBackend) => OperationBackend;
+  wrap: (
+    target: OperationBackend,
+    owner: TransactionSession,
+  ) => OperationBackend;
+  /**
+   * Withdraws what `wrap` registered on `owner`'s native transaction, once
+   * the transaction context it wrapped has ended: a native transaction state
+   * can outlive one adoption of it (`native-transaction-state.ts`).
+   */
+  release: (owner: TransactionSession) => void;
   readonly mutated: boolean;
   /** The sink `wrap` installs, for `registerRecordedIdentityMutationWitness`
    * to register against the same wrapped target so an identity assertion
@@ -654,12 +670,21 @@ export function createMutationWitness(): Readonly<{
     };
   };
   return {
-    wrap(target: OperationBackend): OperationBackend {
-      registerSavepointState(target, checkpoint);
-      return deriveBackend(target, {
-        ...buildRecordedWriteMembers(target, sink),
-        commands: buildRecordedCommandsPort(target, sink),
-      });
+    wrap(
+      target: OperationBackend,
+      owner: TransactionSession,
+    ): OperationBackend {
+      registerSavepointState(owner.native, checkpoint);
+      return deriveBackend(
+        target,
+        sessionSurfaceMembers(owner, {
+          ...buildRecordedWriteMembers(target, sink),
+          commands: buildRecordedCommandsPort(target, sink),
+        }),
+      );
+    },
+    release(owner: TransactionSession): void {
+      releaseSavepointState(owner.native, checkpoint);
     },
     get mutated(): boolean {
       return mutated;

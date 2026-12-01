@@ -65,6 +65,7 @@ import {
   ConfigurationError,
   SchemaFenceTimeoutError,
   StaleVersionError,
+  TransactionCallRefusedError,
 } from "../../errors";
 import {
   adjacencyIndexAdoptionDdl,
@@ -96,8 +97,20 @@ import {
   asCompiledRowsSql,
   type CompiledRowsSql,
 } from "../../query/sql-intent";
+import {
+  doomNativeTransaction,
+  refuseDoomedCommit,
+  resolveNativeTransactionState,
+} from "../../store/native-transaction-state";
+import {
+  admitBindingStatement,
+  admitRootSchemaWriteAdoption,
+  rootStatementRefusal,
+  runRootSavepointUnit,
+} from "../../store/root-savepoint-units";
 import { resolveStampedValidityLowerBound } from "../../utils/date";
 import { requireDefined } from "../../utils/presence";
+import { settleAll } from "../../utils/settle-all";
 import {
   isInsufficientResourcesError,
   isMissingTableError,
@@ -283,6 +296,7 @@ import {
   type EngineOperationsContext,
   resolveSchemaProvisioning,
 } from "./engine/profile";
+import { holdBindingMembers } from "./engine/root-call-admission";
 import { runMarkedPostgresTransaction } from "./execution/postgres-commit-outcome";
 import {
   type AnyPgDatabase,
@@ -1184,8 +1198,38 @@ function postgresNativeHandle(
         pinned,
         // PGlite marks its transaction client closed once the transaction
         // has committed or rolled back, and refuses statements from then on.
-        isOpen: () => (pinned as Readonly<{ closed?: unknown }>).closed !== true,
+        isOpen: () =>
+          (pinned as Readonly<{ closed?: unknown }>).closed !== true,
       };
+}
+
+/**
+ * THE one opener of a transaction this engine runs with Drizzle's own
+ * `db.transaction()`. On a database it is a BEGIN of its own. On a
+ * transaction handle (a backend built over a caller's transaction, or a
+ * savepoint of one) it is a savepoint of that transaction, and runs as a unit
+ * of it (`runRootSavepointUnit`, `src/store/root-savepoint-units.ts`):
+ * refused, before its SAVEPOINT, while another call's unit is open on `db` or
+ * a read is in flight there, and recorded as running in `db`'s native
+ * transaction. `tests/root-savepoint-unit-ratchet.test.ts` holds every other
+ * Drizzle transaction opener in this package to a named exemption.
+ */
+function openPostgresEngineTransaction<T>(
+  db: AnyPgDatabase,
+  body: (tx: AnyPgTransaction) => Promise<T>,
+  config?: PgTransactionConfig,
+): Promise<T> {
+  if (!isPostgresTransactionHandle(db)) return db.transaction(body, config);
+  // A savepoint takes no transaction config: Drizzle's nested transaction
+  // has none to apply. A transaction handle is classified by itself; only a
+  // connection's classification reads a serialized-resource declaration.
+  const handle = postgresNativeHandle(db, undefined);
+  return runRootSavepointUnit(handle, () =>
+    db.transaction((tx) => {
+      recordEngineSavepoint(tx, handle);
+      return body(tx);
+    }),
+  );
 }
 
 /**
@@ -1369,8 +1413,7 @@ function buildPostgresEngineProfileInternal(
   // object carries one anyway, so it is read as what it may be.
   const requestedCommitOutcome: unknown = (
     options.capabilities?.execution as
-      | Readonly<{ commitOutcome?: unknown }>
-      | undefined
+      Readonly<{ commitOutcome?: unknown }> | undefined
   )?.commitOutcome;
   if (transactionScoped && requestedCommitOutcome === "commit-reply") {
     throw new ConfigurationError(
@@ -1461,7 +1504,34 @@ function buildPostgresEngineProfileInternal(
   const executionAdapter =
     queueOwner === undefined ?
       unqueuedExecutionAdapter
-    : createSerialExecutionAdapter(unqueuedExecutionAdapter, queueOwner);
+    : createSerialExecutionAdapter(
+        unqueuedExecutionAdapter,
+        queueOwner,
+        // Over a caller's transaction, a statement this backend issues on it
+        // directly is refused while another call's savepoint is open there.
+        transactionScoped ?
+          (submit) => {
+            const refusal = rootStatementRefusalOnDb();
+            return refusal === undefined ? submit() : Promise.reject(refusal);
+          }
+        : undefined,
+      );
+  /**
+   * Over a caller's transaction, the refusal of a statement this backend
+   * issues on it directly (through its queued adapter, or straight through
+   * `db`) while another call's savepoint unit is open there
+   * (`root-savepoint-units.ts`); `undefined` on a pooled backend.
+   */
+  function rootStatementRefusalOnDb(): Error | undefined {
+    return transactionScoped ?
+        rootStatementRefusal(postgresNativeHandle(db, serializedResource))
+      : undefined;
+  }
+  /** Throws {@link rootStatementRefusalOnDb}'s refusal, for a path that executes on `db` itself. */
+  function refuseDirectStatementOnDb(): void {
+    const refusal = rootStatementRefusalOnDb();
+    if (refusal !== undefined) throw refusal;
+  }
   const atomicSqlProgramExecutor =
     createAtomicSqlProgramExecutor(executionAdapter);
   // `declaredCapabilities` above is this profile's contribution; the
@@ -1596,6 +1666,7 @@ function buildPostgresEngineProfileInternal(
   async function runDdlStatement(
     statement: ReturnType<typeof sql.raw>,
   ): Promise<void> {
+    refuseDirectStatementOnDb();
     if (allocationSchema === undefined) {
       await db.execute(statement);
       return;
@@ -1609,7 +1680,7 @@ function buildPostgresEngineProfileInternal(
       await db.execute(statement);
       return;
     }
-    await db.transaction(async (transaction) => {
+    await openPostgresEngineTransaction(db, async (transaction) => {
       await pinAllocationSearchPath(transaction, allocationSchema);
       await transaction.execute(statement);
     });
@@ -1730,7 +1801,7 @@ function buildPostgresEngineProfileInternal(
       return;
     }
     await withConcurrentCreateRetry(async () => {
-      await db.transaction(async (tx) => {
+      await openPostgresEngineTransaction(db, async (tx) => {
         await tx.execute(
           toDrizzleSql(
             fencePlan.sql.acquireKeyed(extensionDdlLockKey(validated), 0),
@@ -2045,7 +2116,7 @@ function buildPostgresEngineProfileInternal(
       // reuses a rolled-back attempt's connection state (the attempt-factory
       // contract `runRetriedUnit` requires of `attempt`).
       const attempt = (): Promise<readonly Record<string, unknown>[]> =>
-        db.transaction(async (tx) => {
+        openPostgresEngineTransaction(db, async (tx) => {
           const txAdapter = createPostgresExecutionAdapter(tx, adapterOptions);
           await txAdapter.execute(
             fencePlan.sql.acquireKeyed(
@@ -2156,7 +2227,7 @@ function buildPostgresEngineProfileInternal(
         if (isPostgresTransactionHandle(db)) {
           // Savepoint rollback restores both the caller's session and GUC after a timeout.
           await withConcurrentCreateRetry(() =>
-            db.transaction(async (transaction: AnyPgTransaction) => {
+            openPostgresEngineTransaction(db, async (transaction) => {
               await bindSchemaWriteSessionToAllocation(transaction);
               await transaction.execute(sql.raw(ddl));
             }),
@@ -2318,25 +2389,14 @@ function buildPostgresEngineProfileInternal(
       config: PgTransactionConfig | undefined,
       body: (tx: AnyPgTransaction) => Promise<T>,
     ): Promise<T> {
-      // On a transaction-scoped backend `tx` is a savepoint on `db`: it runs
-      // in `db`'s native transaction, not one of its own.
-      const run = (tx: AnyPgTransaction): Promise<T> => {
-        if (isPostgresTransactionHandle(db)) {
-          recordEngineSavepoint(
-            tx,
-            postgresNativeHandle(db, serializedResource),
-          );
-        }
-        return body(tx);
-      };
       if (capabilities.execution.commitOutcome !== "commit-reply") {
-        return db.transaction((tx) => run(tx), config);
+        return openPostgresEngineTransaction(db, body, config);
       }
       return runMarkedPostgresTransaction(
         db,
-        (markedBody) => db.transaction(markedBody, config),
+        (markedBody) => openPostgresEngineTransaction(db, markedBody, config),
         (error) => isSerializationFailure(error, ctx.self()),
-        (tx) => run(tx),
+        body,
       );
     }
 
@@ -2596,59 +2656,60 @@ function buildPostgresEngineProfileInternal(
           SCHEMA_WRITE_ADVISORY_FENCE_TRANSACTION
         : undefined;
       const attempt = (): Promise<T> =>
-        openCommittingTransaction(
-          transactionConfig,
-          async (tx) => {
-            await acquireSchemaWriteFence(tx, graphId, fence, {
-              kind: "read-with-lock",
+        openCommittingTransaction(transactionConfig, async (tx) => {
+          await acquireSchemaWriteFence(tx, graphId, fence, {
+            kind: "read-with-lock",
+          });
+          // Schema writes run DDL: over an allocation, where it lives.
+          await bindSchemaWriteSessionToAllocation(tx);
+          // The fence resolved above is held here, so the schema-write-capable
+          // InternalOperationBackend is used intentionally (see its type).
+          const { backend: txBackend, drainAndClose } =
+            createTransactionBackend({
+              db: tx,
+              serializedResource,
+              connection: nestedTransactionConnection,
+              adapterOptions,
+              operationStrategy,
+              tableNames,
+              capabilities,
+              fulltextStrategy,
+              vectorStrategy,
+              contributionMaterializer: ctx.contributionMaterializer,
+              iterativeScanProbe,
+              schemaVersionsTable: tables.schemaVersions,
+              contributionMaterializationsTable:
+                tables.contributionMaterializations,
+              fenceTarget,
+              allocationSchema,
+              lineage: provisioning.lineage,
+              recordedTime: provisioning.recordedTime,
+              isFirstParty,
             });
-            // Schema writes run DDL: over an allocation, where it lives.
-            await bindSchemaWriteSessionToAllocation(tx);
-            // The fence resolved above is held here, so the schema-write-capable
-            // InternalOperationBackend is used intentionally (see its type).
-            const { backend: txBackend, drainAndClose } =
-              createTransactionBackend({
-                db: tx,
-                serializedResource,
-                connection: nestedTransactionConnection,
-                adapterOptions,
-                operationStrategy,
-                tableNames,
-                capabilities,
-                fulltextStrategy,
-                vectorStrategy,
-                contributionMaterializer: ctx.contributionMaterializer,
-                iterativeScanProbe,
-                schemaVersionsTable: tables.schemaVersions,
-                contributionMaterializationsTable:
-                  tables.contributionMaterializations,
-                fenceTarget,
-                allocationSchema,
-                lineage: provisioning.lineage,
-                recordedTime: provisioning.recordedTime,
-                isFirstParty,
-              });
-            // `executeSchemaDdl` forwards any SQL text, transaction control
-            // included: the view handed to code TypeGraph does not own (a
-            // preflight, a public `schemaWriteTransaction` callback)
-            // releases control of the transaction before its statement is
-            // sent.
-            registerRawSqlReleasingView(
-              txBackend,
-              deriveBackend(txBackend, {
-                executeSchemaDdl(ddl: string): Promise<void> {
-                  releaseNativeTransaction(tx);
-                  return txBackend.executeSchemaDdl(ddl);
-                },
-              }),
-            );
+          // `executeSchemaDdl` forwards any SQL text, transaction control
+          // included: the view handed to code TypeGraph does not own (a
+          // preflight, a public `schemaWriteTransaction` callback)
+          // releases control of the transaction before its statement is
+          // sent.
+          registerRawSqlReleasingView(
+            txBackend,
+            deriveBackend(txBackend, {
+              executeSchemaDdl(ddl: string): Promise<void> {
+                releaseNativeTransaction(tx);
+                return txBackend.executeSchemaDdl(ddl);
+              },
+            }),
+          );
+          // Doomed by a session of it, the transaction rolls back
+          // (`refuseDoomedCommit`), the drain of its queue included.
+          return refuseDoomedCommit(txBackend, async () => {
             try {
               return await fn(txBackend);
             } finally {
               await drainAndClose();
             }
-          },
-        );
+          });
+        });
 
       if (!isOptimisticRetryTier(fenceTarget)) return attempt();
       return runRetriedUnit(
@@ -2776,23 +2837,27 @@ function buildPostgresEngineProfileInternal(
               }
             : undefined;
 
-          return openCommittingTransaction(
-            txConfig,
-            async (tx) => {
-              const { backend: txBackend, drainAndClose } =
-                bindTransactionBackend(
-                  tx,
-                  isFirstParty,
-                  nestedTransactionConnection,
-                );
-              // Over a pool or client this backend issued the BEGIN and will
-              // end the transaction, so a transaction-local setting a unit on
-              // it changes ends with it. Over a caller transaction `tx` is a
-              // savepoint whose RELEASE keeps such a setting, so it records
-              // nothing and the unit restores what it changes.
-              if (!isPostgresTransactionHandle(db)) {
-                recordTypeGraphOwnedTransaction(txBackend);
-              }
+          return openCommittingTransaction(txConfig, async (tx) => {
+            const { backend: txBackend, drainAndClose } =
+              bindTransactionBackend(
+                tx,
+                isFirstParty,
+                nestedTransactionConnection,
+              );
+            // Over a pool or client this backend issued the BEGIN and will
+            // end the transaction, so a transaction-local setting a unit on
+            // it changes ends with it. Over a caller transaction `tx` is a
+            // savepoint whose RELEASE keeps such a setting, so it records
+            // nothing and the unit restores what it changes.
+            if (!isPostgresTransactionHandle(db)) {
+              recordTypeGraphOwnedTransaction(txBackend);
+            }
+            // A transaction this backend opened is TypeGraph's to commit:
+            // doomed by any session or adoption of it, including one the
+            // callback made of the handle it is given, it rolls back even
+            // when the callback caught the failure (`refuseDoomedCommit`).
+            // Checked after the drain, which can still settle a program.
+            return refuseDoomedCommit(txBackend, async () => {
               try {
                 return await fn(
                   markSchemaFencedInsertEligibleUnderFence(
@@ -2811,8 +2876,8 @@ function buildPostgresEngineProfileInternal(
                 // the pool had already handed to somebody else.
                 await drainAndClose();
               }
-            },
-          );
+            });
+          });
         },
 
         adoptTransaction(externalTx: AnyPgTransaction): TransactionBackend {
@@ -2852,7 +2917,13 @@ function buildPostgresEngineProfileInternal(
           // the caller opened this transaction, its lifetime is not one
           // TypeGraph has audited, and it must not qualify for the
           // dialect-derivation fallback or the lazy schema-fence lease.
-          return bindTransactionBackend(externalTx, false).backend;
+          // Each member holds its admission from its first statement to its
+          // last (`holdBindingMembers`).
+          const adopted = bindTransactionBackend(externalTx, false).backend;
+          return carryAtomicMutationSessionRegistration(
+            adopted,
+            holdBindingMembers(adopted),
+          );
         },
 
         ...(capabilities.execution.interactiveTransactions ?
@@ -2897,217 +2968,243 @@ function buildPostgresEngineProfileInternal(
                   );
                 }
 
-                // SAVEPOINT refuses outside an explicit transaction. Release it
-                // immediately: this proves the literal pinned session is active,
-                // without opening another transaction or changing application data.
-                // The scope issues nothing, so no driver scope is needed to
-                // attribute a failure inside it.
-                try {
-                  await runSessionSavepoint(
-                    {
-                      executeControl: (statement) =>
-                        externalTx.execute(sql.raw(statement)),
-                    },
-                    "typegraph_schema_adoption_probe",
-                    () =>
-                      Promise.resolve({ action: "release", value: undefined }),
-                  );
-                } catch (error) {
-                  throw new ConfigurationError(
-                    "Schema adoption requires a live caller-owned PostgreSQL transaction on this session.",
-                    { capability: "postgres.activeNativeTransaction" },
-                    { cause: error },
-                  );
-                }
-
-                const { privilegedBackend } = bindTransactionBackend(
+                // From the liveness probe until the active schema is read under
+                // the fence, the adoption is one call of the caller's
+                // transaction (`admitRootSchemaWriteAdoption`, refused as an
+                // adoption, as every adoption is): a unit another backend over
+                // the same handle tried to open in between would hold the fence
+                // inside its savepoint, and its rollback would release the fence
+                // under the privileged backend this returns. The probe is this
+                // call's own unit.
+                const adoptedHandle = postgresNativeHandle(
                   externalTx,
-                  false,
+                  serializedResource,
                 );
-                const schemaVersionsTableName = getTableName(
-                  tables.schemaVersions,
-                );
-                if (
-                  !(await privilegedBackend.tableExists(
-                    schemaVersionsTableName,
-                  ))
-                ) {
-                  throw new ConfigurationError(
-                    "Schema adoption requires TypeGraph bootstrap storage before the caller transaction.",
-                    { tableName: schemaVersionsTableName },
-                  );
-                }
-                // The commit this adoption admits must not land on a database
-                // an earlier release still opens. The marker is read on the
-                // caller's session: a root read would wait for the connection
-                // this very transaction holds. A missing marker table is
-                // checked first, since a failed read would abort the caller's
-                // transaction rather than refuse it.
-                assertBaseSchemaVersionCurrent(
-                  (
-                    (await privilegedBackend.tableExists(
-                      getTableName(tables.baseSchemaVersions),
-                    ))
-                  ) ?
-                    await readBaseSchemaVersion(externalTx)
-                  : undefined,
-                );
-
-                const settingAdapter = createPostgresExecutionAdapter(
-                  externalTx,
-                  adapterOptions,
-                );
-                if (allocationSchema !== undefined) {
-                  await assertCallerSessionInAllocationSchema(
-                    settingAdapter,
-                    allocationSchema,
-                    "Schema adoption",
-                  );
-                }
-                // The caller's transaction outlives a refusal, so its
-                // isolation is read here — already fixed by the statements
-                // above, and before anything is acquired or changed on it —
-                // for the schema fence to refuse before its first statement.
-                const isolationFactExpression =
-                  schemaFencePlan.sql.isolationFactExpression;
-                const [setting] = await settingAdapter.execute<
-                  Record<string, unknown>
-                >(
-                  asCompiledRowsSql(
-                    isolationFactExpression === undefined ?
-                      portableSql`SELECT current_setting('lock_timeout') AS value`
-                    : portableSql`SELECT current_setting('lock_timeout') AS value, ${isolationFactExpression()} AS ${portableSql.raw(FENCE_ISOLATION_COLUMN)}`,
-                  ),
-                );
-                const previousTimeout =
-                  typeof setting?.["value"] === "string" ?
-                    setting["value"]
-                  : undefined;
-                const callerTimeout =
-                  previousTimeout === undefined ? undefined : (
-                    postgresLockTimeoutMilliseconds(previousTimeout)
-                  );
-                if (
-                  callerTimeout === undefined ||
-                  previousTimeout === undefined
-                ) {
-                  throw new ConfigurationError(
-                    "Cannot preserve this transaction's PostgreSQL lock_timeout setting.",
-                    { lockTimeout: previousTimeout },
-                  );
-                }
-
-                const deadline = performance.now() + options.waitBudgetMs;
-                let phase: "schema-advisory" | "schema-row" = "schema-advisory";
-                // The caller's lock_timeout, read above in the isolation
-                // statement, is restored when the fence is taken and when one
-                // of the fence's own deadline checks refuses it: each refusal
-                // is thrown between statements, with none in flight and the
-                // transaction not aborted, so the caller may go on with it.
-                // Any other failure takes no restore: an engine error has
-                // aborted the session, and a driver-side failure (a client
-                // query timeout) can leave the fence statement still running
-                // on it. The refusal stays the error reported even when the
-                // restore fails; the documented response to it is to roll
-                // the transaction back.
-                await withTransactionLocalSettings(
-                  { execute: (query) => settingAdapter.execute(query) },
-                  "unit",
-                  async (settings) => {
-                    try {
-                      await acquireSchemaWriteFence(
-                        externalTx,
-                        graphId,
-                        schemaFencePlan,
+                return admitRootSchemaWriteAdoption(adoptedHandle, async () => {
+                  // SAVEPOINT refuses outside an explicit transaction. Release it
+                  // immediately: this proves the literal pinned session is active,
+                  // without opening another transaction or changing application data.
+                  // The scope issues nothing, so no driver scope is needed to
+                  // attribute a failure inside it. The probe is a savepoint on
+                  // the caller's transaction, so it is a unit of it, and its
+                  // refusal is the call's own, never a dead-session verdict.
+                  try {
+                    await runRootSavepointUnit(adoptedHandle, () =>
+                      runSessionSavepoint(
                         {
-                          kind: "observed",
-                          acquisition: readGraphWriteFenceAcquisition(setting),
+                          executeControl: (statement) =>
+                            externalTx.execute(sql.raw(statement)),
                         },
-                        async (acquisitionPhase) => {
-                          phase = acquisitionPhase;
-                          const remainingMs = deadline - performance.now();
-                          if (remainingMs <= 0) {
-                            throw settings.refusal(
-                              new SchemaFenceTimeoutError(
-                                graphId,
-                                acquisitionPhase,
-                                options.waitBudgetMs,
-                              ),
-                            );
-                          }
-                          const effectiveMs =
-                            callerTimeout === 0 ? remainingMs : (
-                              Math.min(callerTimeout, remainingMs)
-                            );
-                          await settings.set({
-                            name: "lock_timeout",
-                            value: `${Math.max(1, Math.floor(effectiveMs))}ms`,
-                          });
-                        },
-                      );
-                    } catch (error) {
-                      // A database lock timeout aborts the native transaction.
-                      // Do not issue a restore or diagnostic statement on that
-                      // failed session.
-                      if (isPostgresLockTimeout(error)) {
-                        throw new SchemaFenceTimeoutError(
+                        "typegraph_schema_adoption_probe",
+                        () =>
+                          Promise.resolve({
+                            action: "release",
+                            value: undefined,
+                          }),
+                      ),
+                    );
+                  } catch (error) {
+                    if (error instanceof TransactionCallRefusedError)
+                      throw error;
+                    throw new ConfigurationError(
+                      "Schema adoption requires a live caller-owned PostgreSQL transaction on this session.",
+                      { capability: "postgres.activeNativeTransaction" },
+                      { cause: error },
+                    );
+                  }
+
+                  const { privilegedBackend } = bindTransactionBackend(
+                    externalTx,
+                    false,
+                  );
+                  const schemaVersionsTableName = getTableName(
+                    tables.schemaVersions,
+                  );
+                  if (
+                    !(await privilegedBackend.tableExists(
+                      schemaVersionsTableName,
+                    ))
+                  ) {
+                    throw new ConfigurationError(
+                      "Schema adoption requires TypeGraph bootstrap storage before the caller transaction.",
+                      { tableName: schemaVersionsTableName },
+                    );
+                  }
+                  // The commit this adoption admits must not land on a database
+                  // an earlier release still opens. The marker is read on the
+                  // caller's session: a root read would wait for the connection
+                  // this very transaction holds. A missing marker table is
+                  // checked first, since a failed read would abort the caller's
+                  // transaction rather than refuse it.
+                  assertBaseSchemaVersionCurrent(
+                    (
+                      (await privilegedBackend.tableExists(
+                        getTableName(tables.baseSchemaVersions),
+                      ))
+                    ) ?
+                      await readBaseSchemaVersion(externalTx)
+                    : undefined,
+                  );
+
+                  const settingAdapter = createPostgresExecutionAdapter(
+                    externalTx,
+                    adapterOptions,
+                  );
+                  if (allocationSchema !== undefined) {
+                    await assertCallerSessionInAllocationSchema(
+                      settingAdapter,
+                      allocationSchema,
+                      "Schema adoption",
+                    );
+                  }
+                  // The caller's transaction outlives a refusal, so its
+                  // isolation is read here — already fixed by the statements
+                  // above, and before anything is acquired or changed on it —
+                  // for the schema fence to refuse before its first statement.
+                  const isolationFactExpression =
+                    schemaFencePlan.sql.isolationFactExpression;
+                  const [setting] = await settingAdapter.execute<
+                    Record<string, unknown>
+                  >(
+                    asCompiledRowsSql(
+                      isolationFactExpression === undefined ?
+                        portableSql`SELECT current_setting('lock_timeout') AS value`
+                      : portableSql`SELECT current_setting('lock_timeout') AS value, ${isolationFactExpression()} AS ${portableSql.raw(FENCE_ISOLATION_COLUMN)}`,
+                    ),
+                  );
+                  const previousTimeout =
+                    typeof setting?.["value"] === "string" ?
+                      setting["value"]
+                    : undefined;
+                  const callerTimeout =
+                    previousTimeout === undefined ? undefined : (
+                      postgresLockTimeoutMilliseconds(previousTimeout)
+                    );
+                  if (
+                    callerTimeout === undefined ||
+                    previousTimeout === undefined
+                  ) {
+                    throw new ConfigurationError(
+                      "Cannot preserve this transaction's PostgreSQL lock_timeout setting.",
+                      { lockTimeout: previousTimeout },
+                    );
+                  }
+
+                  const deadline = performance.now() + options.waitBudgetMs;
+                  let phase: "schema-advisory" | "schema-row" =
+                    "schema-advisory";
+                  // The caller's lock_timeout, read above in the isolation
+                  // statement, is restored when the fence is taken and when one
+                  // of the fence's own deadline checks refuses it: each refusal
+                  // is thrown between statements, with none in flight and the
+                  // transaction not aborted, so the caller may go on with it.
+                  // Any other failure takes no restore: an engine error has
+                  // aborted the session, and a driver-side failure (a client
+                  // query timeout) can leave the fence statement still running
+                  // on it. The refusal stays the error reported even when the
+                  // restore fails; the documented response to it is to roll
+                  // the transaction back.
+                  await withTransactionLocalSettings(
+                    { execute: (query) => settingAdapter.execute(query) },
+                    "unit",
+                    async (settings) => {
+                      try {
+                        await acquireSchemaWriteFence(
+                          externalTx,
                           graphId,
-                          phase,
-                          options.waitBudgetMs,
-                          error,
+                          schemaFencePlan,
+                          {
+                            kind: "observed",
+                            acquisition: readGraphWriteFenceAcquisition(setting),
+                          },
+                          async (acquisitionPhase) => {
+                            phase = acquisitionPhase;
+                            const remainingMs = deadline - performance.now();
+                            if (remainingMs <= 0) {
+                              throw settings.refusal(
+                                new SchemaFenceTimeoutError(
+                                  graphId,
+                                  acquisitionPhase,
+                                  options.waitBudgetMs,
+                                ),
+                              );
+                            }
+                            const effectiveMs =
+                              callerTimeout === 0 ? remainingMs : (
+                                Math.min(callerTimeout, remainingMs)
+                              );
+                            await settings.set({
+                              name: "lock_timeout",
+                              value: `${Math.max(1, Math.floor(effectiveMs))}ms`,
+                            });
+                          },
+                        );
+                      } catch (error) {
+                        // A database lock timeout aborts the native transaction.
+                        // Do not issue a restore or diagnostic statement on that
+                        // failed session.
+                        if (isPostgresLockTimeout(error)) {
+                          throw new SchemaFenceTimeoutError(
+                            graphId,
+                            phase,
+                            options.waitBudgetMs,
+                            error,
+                          );
+                        }
+                        throw error;
+                      }
+                      // A lock_timeout is per acquisition, so confirm that the
+                      // entire ordered advisory/row sequence respected the
+                      // caller's deadline.
+                      if (performance.now() >= deadline) {
+                        throw settings.refusal(
+                          new SchemaFenceTimeoutError(
+                            graphId,
+                            phase,
+                            options.waitBudgetMs,
+                          ),
                         );
                       }
-                      throw error;
-                    }
-                    // A lock_timeout is per acquisition, so confirm that the
-                    // entire ordered advisory/row sequence respected the
-                    // caller's deadline.
-                    if (performance.now() >= deadline) {
-                      throw settings.refusal(
-                        new SchemaFenceTimeoutError(
-                          graphId,
-                          phase,
-                          options.waitBudgetMs,
-                        ),
-                      );
-                    }
-                  },
-                  [{ name: "lock_timeout", previous: previousTimeout }],
-                );
-
-                const activeSchema =
-                  await privilegedBackend.getActiveSchema(graphId);
-                return {
-                  backend: Object.defineProperty(
-                    privilegedBackend,
-                    "ensureVectorSlotContributions",
-                    {
-                      value: (
-                        slots: readonly VectorSlot[],
-                        slotOptions?: Readonly<{ onDrift?: "throw" | "skip" }>,
-                      ) =>
-                        ensureAdoptedVectorSlots(
-                          privilegedBackend,
-                          slots,
-                          slotOptions,
-                          {
-                            dialect: "postgres",
-                            fenceTarget,
-                            vectorStrategy,
-                            fulltextStrategy,
-                            fulltextTableName: tables.fulltextTableName,
-                            markerTableName: getTableName(
-                              tables.contributionMaterializations,
-                            ),
-                            decodeMarkerTimestamp:
-                              POSTGRES_CONTRIBUTION_MAT_TIMESTAMPS.decode,
-                          },
-                        ),
-                      enumerable: true,
                     },
-                  ) as unknown as AdoptedSchemaWriteTransaction["backend"],
-                  activeSchema,
-                };
+                    [{ name: "lock_timeout", previous: previousTimeout }],
+                  );
+
+                  const activeSchema =
+                    await privilegedBackend.getActiveSchema(graphId);
+                  return {
+                    backend: Object.defineProperty(
+                      privilegedBackend,
+                      "ensureVectorSlotContributions",
+                      {
+                        value: (
+                          slots: readonly VectorSlot[],
+                          slotOptions?: Readonly<{
+                            onDrift?: "throw" | "skip";
+                          }>,
+                        ) =>
+                          ensureAdoptedVectorSlots(
+                            privilegedBackend,
+                            slots,
+                            slotOptions,
+                            {
+                              dialect: "postgres",
+                              fenceTarget,
+                              vectorStrategy,
+                              fulltextStrategy,
+                              fulltextTableName: tables.fulltextTableName,
+                              markerTableName: getTableName(
+                                tables.contributionMaterializations,
+                              ),
+                              decodeMarkerTimestamp:
+                                POSTGRES_CONTRIBUTION_MAT_TIMESTAMPS.decode,
+                            },
+                          ),
+                        enumerable: true,
+                      },
+                    ) as unknown as AdoptedSchemaWriteTransaction["backend"],
+                    activeSchema,
+                  };
+                });
               },
           }
         : {}),
@@ -3140,6 +3237,7 @@ function buildPostgresEngineProfileInternal(
 
       maintenance: {
         async refreshStatistics(): Promise<void> {
+          refuseDirectStatementOnDb();
           // Scoped to TypeGraph-managed tables only — we don't touch
           // unrelated tables in the same database. Without fresh stats
           // after a bulk load the planner can pick a reverse-index scan
@@ -3153,8 +3251,8 @@ function buildPostgresEngineProfileInternal(
           // before recorded-time history or Operational Identity landed
           // (bring-your-own-pool, no DDL re-run). Postgres fails an ANALYZE naming
           // a missing relation, so ANALYZE only the guarded tables that exist.
-          const tablePresence = await Promise.all(
-            guardedAnalyzeTables.map(async (tableName) => ({
+          const tablePresence = await settleAll(
+            guardedAnalyzeTables.map((tableName) => async () => ({
               tableName,
               exists: await guardedTableExists(tableName),
             })),
@@ -3239,6 +3337,7 @@ function buildPostgresEngineProfileInternal(
         async claimIndexMaterialization(
           params: ClaimIndexMaterializationParams,
         ): Promise<boolean> {
+          refuseDirectStatementOnDb();
           const t = tables.indexMaterializations;
           // Atomic claim: insert a fresh claim row, or take over an existing
           // row only when no live claim is on it (NULL or lease-expired
@@ -3276,6 +3375,7 @@ function buildPostgresEngineProfileInternal(
         async releaseIndexMaterializationClaim(
           params: ReleaseIndexMaterializationClaimParams,
         ): Promise<void> {
+          refuseDirectStatementOnDb();
           const t = tables.indexMaterializations;
           // Token-guarded: a lease-expired claim taken over by another
           // materializer must not be released by the original holder.
@@ -3323,7 +3423,20 @@ function buildPostgresEngineProfileInternal(
       // Drizzle doesn't expose a close method
       // Users manage connection lifecycle themselves
     },
-    assembly: assembleEngine({ buildOperations, lateMembers }),
+    assembly: assembleEngine({
+      buildOperations,
+      lateMembers,
+      transactionRoot:
+        transactionScoped ?
+          {
+            handle: postgresNativeHandle(db, serializedResource),
+            handleOf: (transaction: unknown) =>
+              typeof transaction === "object" && transaction !== null ?
+                postgresNativeHandle(transaction, serializedResource)
+              : undefined,
+          }
+        : undefined,
+    }),
   };
   // The caller controls a supplied transaction's lifetime. The factory can
   // serialize its statements, but it cannot attest that the transaction was
@@ -3567,7 +3680,13 @@ export function createIterativeScanProbe(): IterativeScanProbe {
           const supported = major > 0 || (major === 0 && minor >= 8);
           if (!supported) warnUnavailable(row.v);
           return supported;
-        } catch {
+        } catch (error) {
+          // A refused probe read nothing: refuse its caller and probe again
+          // on the next search, rather than settle on "unsupported".
+          if (error instanceof TransactionCallRefusedError) {
+            probe = undefined;
+            throw error;
+          }
           return false;
         }
       })();
@@ -3896,7 +4015,7 @@ function createPostgresOperationBackend(
       // transaction-scoped adapter (see `createTransactionBackend`).
       return runVectorSearchGucGroup(overrides, query);
     }
-    return db.transaction(async (tx) => {
+    return openPostgresEngineTransaction(db, async (tx) => {
       // Bind an equivalently-configured adapter to the tx client so the
       // SELECT keeps the driver result-shape normalization rather than a
       // bespoke execute. A Drizzle transaction carries no `$client`, so this
@@ -4554,11 +4673,18 @@ function createTransactionBackend(
   // compiled-text seam; changing every statement to that seam would also
   // bypass driver logging and other Drizzle session behavior merely because
   // this transaction can execute programs.
+  // Each statement is one of the native transaction's: refused while an
+  // engine unit is open on the caller's handle this backend is bound over,
+  // or an engine member other than a read is running there, and held as
+  // running until it settles (`admitBindingStatement`,
+  // `root-savepoint-units.ts`). `backend` is the object the
+  // native-transaction record below is kept on.
   const txExecutionAdapter = createSerialExecutionAdapter(
     session.operation,
     options.connection ??
       getPinnedPostgresTransactionConnection(options.db) ??
       options.db,
+    (submit) => admitBindingStatement(backend, submit),
   );
   const runExclusive = txExecutionAdapter.runExclusive;
   const sessionAtomicBatchAdapter =
@@ -4568,6 +4694,15 @@ function createTransactionBackend(
         runExclusive,
         enterDriverScope,
         guardSavepoint,
+        // The doom owner every session of the transaction reads
+        // (`native-transaction-state.ts`), resolved from this backend's
+        // native-transaction record as a Store session over it resolves it.
+        doom: (failure) => {
+          doomNativeTransaction(
+            resolveNativeTransactionState(backend),
+            failure,
+          );
+        },
       })
     );
   const sessionAtomicSqlProgramExecutor =

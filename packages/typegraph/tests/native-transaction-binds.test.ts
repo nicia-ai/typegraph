@@ -271,17 +271,15 @@ describe("engine binds on better-sqlite3", () => {
     await expect(attempt).rejects.toThrow("no transaction is active");
   });
 
-  it("gives each binding of a caller-opened transaction, and of its savepoint, a state of its own: a better-sqlite3 transaction object runs on whatever transaction the connection has", () => {
+  it("shares one state for every SQLite binding in the observed open interval, including a caller savepoint", () => {
     const database = drizzle(openClient());
     const backend = createSqliteBackend(database);
     database.transaction((transaction) => {
       const first = stateOfAdoption(backend, transaction);
-      expect(stateOfAdoption(backend, transaction)).not.toBe(first);
-      expect(stateOfAdoption(backend, database)).not.toBe(first);
+      expect(stateOfAdoption(backend, transaction)).toBe(first);
+      expect(stateOfAdoption(backend, database)).toBe(first);
       transaction.transaction((savepoint) => {
-        expect(stateOfAdoption(backend, savepoint)).not.toBe(
-          stateOfAdoption(backend, savepoint),
-        );
+        expect(stateOfAdoption(backend, savepoint)).toBe(first);
       });
     });
   });
@@ -341,11 +339,9 @@ describe("engine binds on better-sqlite3", () => {
         graph.id,
         { waitBudgetMs: 1000 },
       );
-      // A caller-opened transaction on a connection-level handle: no proof,
-      // so no adoption shares a state with another.
-      expect(stateOf(adopted.backend)).not.toBe(
-        stateOfAdoption(backend, foreign),
-      );
+      // Both bindings see the same observed open interval on the detected
+      // connection, regardless of the wrapper's copy of Drizzle.
+      expect(stateOf(adopted.backend)).toBe(stateOfAdoption(backend, foreign));
     } finally {
       client.exec("ROLLBACK");
     }

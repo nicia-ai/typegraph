@@ -143,6 +143,7 @@ import {
 import { generateId } from "../../utils/id";
 import { hasOwnKey, readOwnProperty } from "../../utils/object";
 import { requireDefined } from "../../utils/presence";
+import { settleAll } from "../../utils/settle-all";
 import { storedRendering } from "../../utils/stored-rendering";
 import { encodeTupleKey, nodeRefKey } from "../../utils/tuple-key";
 import {
@@ -304,6 +305,7 @@ import {
   hasLeasedSchemaFence,
   lockSchemaVersionForStoreWrite,
   memoizeLeasedSchemaFence,
+  runFrameWriteCall,
   runFrameWritesAsUnit,
   runInWriteEntryTransaction,
   type WriteTransactionMode,
@@ -1875,8 +1877,8 @@ async function readAtomicEdgeBatchEndpointRows<G extends GraphDef>(
     string,
     Awaited<ReturnType<GraphBackend["getNode"]>>
   >();
-  await Promise.all(
-    [...idsByKind].map(async ([kind, ids]) => {
+  await settleAll(
+    [...idsByKind].map(([kind, ids]) => async () => {
       const orderedIds = [...ids];
       if (readNodes !== undefined) {
         const rows = await readNodes(kind, orderedIds);
@@ -1886,8 +1888,8 @@ async function readAtomicEdgeBatchEndpointRows<G extends GraphDef>(
         }
         return;
       }
-      const rows = await Promise.all(
-        orderedIds.map((id) => backend.getNode(ctx.graphId, kind, id)),
+      const rows = await settleAll(
+        orderedIds.map((id) => () => backend.getNode(ctx.graphId, kind, id)),
       );
       for (const [index, id] of orderedIds.entries()) {
         rowsByEndpoint.set(edgeEndpointRowKey(kind, id), rows[index]);
@@ -1981,8 +1983,8 @@ async function assertAtomicEdgeBatchCardinality<G extends GraphDef>(
     preparedCreates,
     ATOMIC_EDGE_SCALAR_DIAGNOSTIC_WINDOW_SIZE,
   )) {
-    const errors = await Promise.all(
-      window.map(async (prepared) => {
+    const errors = await settleAll(
+      window.map((prepared) => async () => {
         try {
           await checkEdgeCardinalityConstraints(
             constraintContext,
@@ -4464,12 +4466,27 @@ export async function executeEdgeHardDeleteBatch<G extends GraphDef>(
   ids: readonly string[],
   entry: OperationEntry,
 ): Promise<void> {
+  // Inside a caller's transaction the batch's writes take a savepoint unit
+  // where the backend can take one, so it holds that unit from before its
+  // first statement; where it cannot, it holds none.
+  await runFrameWriteCall(ctx, entry, () =>
+    hardDeleteEdgeBatch(ctx, expectedKind, ids, entry),
+  );
+}
+
+/** {@link executeEdgeHardDeleteBatch} once its unit is held. */
+async function hardDeleteEdgeBatch<G extends GraphDef>(
+  ctx: EdgeOperationContext<G>,
+  expectedKind: string,
+  ids: readonly string[],
+  entry: OperationEntry,
+): Promise<void> {
   const holdsCardinalityClaim = edgeHardDeleteReleasesClaim(ctx, expectedKind);
   await runWritePlan(
     ctx,
     edgeWritePlan(edgeDetachNeedsConstraintFence(ctx.registry, expectedKind)),
     entry,
-    async (session, target, _overlaidSession, lock, transactionMode) => {
+    async (session, target, _overlaidSession, lock, transactionMode, frame) => {
       const rowsById = await getEdgeRowsByIds(
         target,
         ctx.batchPointRead,
@@ -4499,7 +4516,7 @@ export async function executeEdgeHardDeleteBatch<G extends GraphDef>(
       // Every refusal is behind us; what is left is the rows and their claim
       // releases, which a caller catching a failure among them inside its own
       // transaction must not keep half of.
-      await runFrameWritesAsUnit(ctx, target, transactionMode, () =>
+      await runFrameWritesAsUnit(ctx, frame, target, transactionMode, () =>
         session.purgeEdges(purges),
       );
       return purges.length;

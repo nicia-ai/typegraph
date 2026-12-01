@@ -63,6 +63,7 @@ import {
   type StoreTransactionBackend,
 } from "../store/operation-scope";
 import { freezeDeep } from "../utils/object";
+import { settleAll } from "../utils/settle-all";
 import { isMissingTableError } from "../utils/sql-errors";
 import { canonicalEqual } from "./canonical";
 import {
@@ -1679,7 +1680,7 @@ async function prepareIdentityKindCascade<G extends GraphDef>(
     options.droppedNodeKinds,
     resolveSchemaCommitCapture(backend, undefined),
   );
-  return (operation) => cascade(operation.backend);
+  return (operation) => cascade(operation);
 }
 
 /**
@@ -1746,7 +1747,7 @@ async function prepareIdentitySchemaCommit<G extends GraphDef>(
       capture: resolveSchemaCommitCapture(backend, options.historyEnabled),
     },
   );
-  return (operation) => preflight(operation.backend);
+  return (operation) => preflight(operation);
 }
 
 /**
@@ -1760,8 +1761,8 @@ async function assertDroppedKindsEmpty(
   currentVersion: number,
   dropped: readonly DroppedKind[],
 ): Promise<void> {
-  const counts = await Promise.all(
-    dropped.map(async (entry) => ({
+  const counts = await settleAll(
+    dropped.map((entry) => async () => ({
       entity: entry.entity,
       kind: entry.kind,
       rows: "nonDeleted" as const,

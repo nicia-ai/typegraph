@@ -2,8 +2,9 @@
  * The engine profile's opaque operation assembly.
  *
  * `SqlEngineProfile.assembly` (`./profile`) carries a dialect's
- * `buildOperations`/`lateMembers` pair without exposing either closure's
- * type on the profile itself: {@link assembleEngine} wraps the pair into one
+ * `buildOperations`/`lateMembers` pair, and the caller's transaction its
+ * members are admitted on (`transactionRoot`), without exposing any of them
+ * on the profile itself: {@link assembleEngine} wraps the pair into one
  * {@link EngineAssembly} value, storing the pair in a module-private
  * `WeakMap` keyed by the assembly object rather than on the object as an
  * inspectable property, and {@link resolveEngineAssembly} is the only way
@@ -11,6 +12,14 @@
  * assembled by hand — including one that copies every other field off a
  * bundled builder's result but builds its own `assembly` value — resolves to
  * nothing, because nothing outside this module can add an entry to the map.
+ *
+ * `transactionRoot` rides here, not as a profile field, because the
+ * admission it drives (`./root-call-admission`) is what keeps a member from
+ * running inside another call's savepoint on the caller's transaction: a
+ * field an author could leave out of a profile they write would turn it off.
+ * A profile can only reach `createSqlBackend` with an assembly a bundled
+ * builder minted, so every backend built from any profile carries the
+ * builder's own verdict, and an author supplies nothing for it.
  *
  * This is what keeps `EngineOperationsContext`, `EngineAssemblyContext`,
  * `EngineLateMembers`, and everything reachable only through them
@@ -29,6 +38,7 @@ import type {
   EngineLateMembers,
   EngineOperationsContext,
 } from "./profile";
+import type { RootCallAdmission } from "./root-call-admission";
 
 // A `unique symbol` brand key, declared but never assigned a runtime value —
 // the property it names is never actually present on an assembly object, so
@@ -52,10 +62,17 @@ export type EngineAssembly<TTx> = Readonly<{
   readonly [ENGINE_ASSEMBLY_BRAND]: (transaction: TTx) => TTx;
 }>;
 
-/** The pair {@link assembleEngine} wraps and {@link resolveEngineAssembly} returns. */
+/** The parts {@link assembleEngine} wraps and {@link resolveEngineAssembly} returns. */
 type EngineAssemblyParts<TTx> = Readonly<{
   buildOperations: (ctx: EngineOperationsContext) => InternalOperationBackend;
   lateMembers: (ctx: EngineAssemblyContext<TTx>) => EngineLateMembers<TTx>;
+  /**
+   * On an engine built over a caller's transaction handle, the handle every
+   * member of the backend is admitted as a call on (`./root-call-admission`);
+   * `undefined` on one built over a connection or pool. Required, so a
+   * builder states it either way.
+   */
+  transactionRoot: RootCallAdmission | undefined;
 }>;
 
 /**

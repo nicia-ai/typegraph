@@ -32,6 +32,7 @@ import {
   GRAPH_BACKEND_PROJECTION_KEYS,
   type ProjectedGraphBackendKey,
 } from "./graph-backend-keys";
+import { nativeTransactionRegistry } from "./native-transaction-registry";
 import { carryBackendResourceAudit } from "./transaction-resource";
 import {
   type AdapterBackend,
@@ -41,10 +42,8 @@ import {
   type TransactionBackend,
 } from "./types";
 
-const BACKEND_DERIVATION_SOURCES = new WeakMap<object, object>();
-
 function recordBackendDerivation(derived: object, source: object): void {
-  BACKEND_DERIVATION_SOURCES.set(derived, source);
+  nativeTransactionRegistry.derivationSources.set(derived, source);
 }
 
 /**
@@ -57,11 +56,11 @@ export function backendDerivationChain(
 ): readonly [object, ...object[]] {
   const chain: [object, ...object[]] = [backend];
   const visited = new Set<object>(chain);
-  let source = BACKEND_DERIVATION_SOURCES.get(backend);
+  let source = nativeTransactionRegistry.derivationSources.get(backend);
   while (source !== undefined && !visited.has(source)) {
     chain.push(source);
     visited.add(source);
-    source = BACKEND_DERIVATION_SOURCES.get(source);
+    source = nativeTransactionRegistry.derivationSources.get(source);
   }
   return chain;
 }

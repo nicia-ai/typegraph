@@ -11,8 +11,11 @@ import {
   type SqlFragment,
 } from "../sql-fragment";
 import { asCompiledRowsSql, recursivePlanCount } from "../sql-intent";
-import { groupOneStatementBatchItems } from "./one-statement-sharing";
-import { enterQueryExecution } from "./query-operation";
+import {
+  groupOneStatementBatchItems,
+  type OneStatementBatchGroup,
+} from "./one-statement-sharing";
+import { enterQueryExecution, exitQueryExecution } from "./query-operation";
 import type {
   EmbeddableOneStatementRead,
   OneStatementBatchableQuery,
@@ -254,8 +257,29 @@ export async function executeOneStatementBatch<
       },
     );
   }
-  const envelopes =
-    await enterQueryExecution(execution).execute<BatchEnvelopeRow>(statement);
+  const target = enterQueryExecution(execution);
+  try {
+    // Decoding runs the reads' result mappers, application selectors
+    // included, so it stays inside the call: a unit a selector tries to open
+    // is refused as it would be during the statement.
+    return decodeBatch<Queries>(
+      items.length,
+      groups,
+      await target.execute<BatchEnvelopeRow>(statement),
+    );
+  } finally {
+    exitQueryExecution(execution);
+  }
+}
+
+/** The batch's results, decoded from its envelope rows in request order. */
+function decodeBatch<
+  const Queries extends readonly EmbeddableOneStatementRead<unknown>[],
+>(
+  requests: number,
+  groups: readonly OneStatementBatchGroup[],
+  envelopes: readonly BatchEnvelopeRow[],
+): OneStatementBatchResults<Queries> {
   const payloads = new Map<number, Record<string, unknown>[]>();
   for (const envelope of envelopes) {
     const index = Number(envelope.batch_index);
@@ -264,7 +288,7 @@ export async function executeOneStatementBatch<
     payloads.set(index, rows);
   }
 
-  const results: unknown[] = Array.from({ length: items.length });
+  const results: unknown[] = Array.from({ length: requests });
   for (const [index, group] of groups.entries()) {
     const values = group.item.mapRows(payloads.get(index) ?? []);
     for (const [offset, requestIndex] of group.indices.entries())

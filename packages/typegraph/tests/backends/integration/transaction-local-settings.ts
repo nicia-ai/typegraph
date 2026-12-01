@@ -45,7 +45,6 @@ import { asBranchId } from "../../../src/graph-merge/types";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
-import { expectObservation } from "../../helpers/known-defect";
 import {
   CALLER_LOCK_TIMEOUT,
   CALLER_WORK_MEM,
@@ -159,11 +158,10 @@ function statementsNaming(
 
 async function seededStore(backend: GraphBackend, graph: SettingGraph) {
   const [store] = await createStoreWithSchema(graph, backend);
-  const [alpha, beta, gamma] = await Promise.all([
-    store.nodes.SettingPerson.create({ name: "alpha" }),
-    store.nodes.SettingPerson.create({ name: "beta" }),
-    store.nodes.SettingPerson.create({ name: "gamma" }),
-  ]);
+  // The backend over a caller's handle refuses overlapping savepoint units.
+  const alpha = await store.nodes.SettingPerson.create({ name: "alpha" });
+  const beta = await store.nodes.SettingPerson.create({ name: "beta" });
+  const gamma = await store.nodes.SettingPerson.create({ name: "gamma" });
   await store.edges.settingKnows.create(alpha, beta, {});
   await store.edges.settingKnows.create(beta, gamma, {});
   return store;
@@ -411,19 +409,18 @@ export function registerTransactionLocalSettingIntegrationTests(
         expect(observed.after).toEqual(observed.before);
       });
 
-      // Two algorithms started together on one caller transaction run their
-      // savepoint units on one session whose statements are serialized one at
-      // a time, not unit by unit, so their apply and restore statements can
-      // interleave. That is the session hazard of overlapping units on a
-      // caller transaction, which main has for every unit; it is pinned here
-      // at the value it produces, not fixed: the documented contract is that
-      // a caller awaits each setting-changing call before starting other work.
-      it("two algorithms started together on a caller transaction", async (ctx) => {
+      it("refuses an overlapping algorithm and restores the caller's work_mem", async (ctx) => {
         const root = requirePostgres(context, ctx);
         const observed = await inCallerTransaction(
           root,
           async (caller, overCaller) => {
             const store = await seededStore(overCaller(), buildGraph());
+            const before = await readSettings(caller);
+            // These are ordinary sibling reads and open no savepoint unit.
+            const siblingReads = await Promise.all([
+              store.nodes.SettingPerson.count(),
+              store.nodes.SettingPerson.find().then((nodes) => nodes.length),
+            ]);
             const outcomes = await Promise.allSettled([
               store.algorithms.pageRank({
                 edges: ["settingKnows"],
@@ -435,34 +432,28 @@ export function registerTransactionLocalSettingIntegrationTests(
               }),
             ]);
             return {
-              outcomes: outcomes.map((outcome) => outcome.status),
-              workMemRestored: await readSettings(caller).then(
-                (settings) => settings.work_mem === CALLER_WORK_MEM,
+              before: before.work_mem,
+              after: (await readSettings(caller)).work_mem,
+              siblingReads,
+              successes: outcomes.filter(
+                (outcome) => outcome.status === "fulfilled",
+              ).length,
+              failures: outcomes.flatMap((outcome) =>
+                outcome.status === "rejected" ?
+                  [outcome.reason as unknown]
+                : [],
               ),
             };
           },
         );
 
-        expectObservation({
-          lane: { driver: context.driver },
-          observed,
-          correct: {
-            outcomes: ["fulfilled", "fulfilled"],
-            workMemRestored: true,
-          },
-          defects: [
-            {
-              label: "overlapping savepoint units on a caller transaction",
-              on: { driver: ["pglite", "node-postgres", "postgres-js"] },
-              // One unit reads the other's value as its prior and restores it
-              // last (on PGlite the first call's 48MB survives).
-              today: {
-                outcomes: ["fulfilled", "fulfilled"],
-                workMemRestored: false,
-              },
-            },
-          ],
-        });
+        expect(observed.successes).toBe(1);
+        expect(observed.failures).toEqual([
+          expect.objectContaining({ code: "TRANSACTION_CALL_REFUSED" }),
+        ]);
+        expect(observed.siblingReads).toEqual([3, 3]);
+        expect(observed.before).toBe(CALLER_WORK_MEM);
+        expect(observed.after).toBe(observed.before);
       });
 
       it("adds no statement on a transaction TypeGraph opens", async (ctx) => {
