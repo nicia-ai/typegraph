@@ -101,8 +101,8 @@ scalar field, applying the plan needs no entity scans and no DDL.
 
 Applying takes _your_ transaction. better-sqlite3 is synchronous, so Drizzle's
 `db.transaction()` can't take an async callback, and a small helper drives
-`BEGIN`/`COMMIT`/`ROLLBACK` on the one connection. With node-postgres or libSQL
-you'd pass the `nativeTx` from `db.transaction(async (nativeTx) => …)` instead;
+`BEGIN`/`COMMIT`/`ROLLBACK` on the one connection. With node-postgres or libSQL,
+use the native handle from `backend.transactionWithNative(async (_target, nativeTx) => …)`;
 [the cross-store transactions recipe](/recipes#cross-store-transactions-drizzle--typegraph)
 covers both.
 

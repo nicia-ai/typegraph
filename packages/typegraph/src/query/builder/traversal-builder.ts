@@ -7,7 +7,7 @@ import {
   type RuntimeNodeKind,
   type RuntimeNodeTypeFor,
 } from "../../core/runtime-kind";
-import { type AnyEdgeType, type NodeType } from "../../core/types";
+import { type AnyEdgeType, type AnyNodeType } from "../../core/types";
 import {
   ConfigurationError,
   EndpointError,
@@ -685,7 +685,7 @@ export class TraversalBuilder<
   ):
     | QueryBuilder<
         G,
-        Aliases & Record<A, NodeAlias<NodeType, Optional>>,
+        Aliases & Record<A, NodeAlias<AnyNodeType, Optional>>,
         EdgeAliases & Record<EA, EdgeAlias<G["edges"][EK]["type"], Optional>>,
         RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>,
         CoordinateState
@@ -729,7 +729,7 @@ export class TraversalBuilder<
     // The runtime QueryBuilderClass is the correct implementation
     return new QueryBuilderClass(this.#config, newState) as QueryBuilder<
       G,
-      Aliases & Record<A, NodeAlias<NodeType, Optional>>,
+      Aliases & Record<A, NodeAlias<AnyNodeType, Optional>>,
       EdgeAliases & Record<EA, EdgeAlias<G["edges"][EK]["type"], Optional>>,
       RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>,
       CoordinateState
@@ -808,7 +808,7 @@ export class TraversalBuilder<
     options?: AliasExpansionOptions,
   ): QueryBuilder<
     G,
-    Aliases & Record<A, NodeAlias<NodeType, Optional>>,
+    Aliases & Record<A, NodeAlias<AnyNodeType, Optional>>,
     EdgeAliases & Record<EA, EdgeAlias<ET, Optional>>,
     RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>,
     CoordinateState
@@ -840,7 +840,7 @@ export class TraversalBuilder<
 
     return new QueryBuilderClass(this.#config, newState) as QueryBuilder<
       G,
-      Aliases & Record<A, NodeAlias<NodeType, Optional>>,
+      Aliases & Record<A, NodeAlias<AnyNodeType, Optional>>,
       EdgeAliases & Record<EA, EdgeAlias<ET, Optional>>,
       RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>,
       CoordinateState

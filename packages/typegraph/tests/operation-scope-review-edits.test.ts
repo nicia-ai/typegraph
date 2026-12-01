@@ -89,11 +89,11 @@ const STATEMENT_ON_PUBLIC_PARAMETER: Edit = {
   replacements: [
     [
       `    return this.#executeOnStatementBackend(() =>
-      operationEntryBackend(enterTargetOperation(backend)),
+      enterTargetRead(enterTargetOperation(backend)),
     );`,
       `    void backend.getNode("graph", "Kind", "id");
     return this.#executeOnStatementBackend(() =>
-      operationEntryBackend(enterTargetOperation(backend)),
+      enterTargetRead(enterTargetOperation(backend)),
     );`,
     ],
   ],

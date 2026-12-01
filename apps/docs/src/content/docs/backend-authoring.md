@@ -60,6 +60,12 @@ same for every engine:
   operation-backend builder and late-member factory, then assembling the
   mirrored member groups (contribution, identity, graph-template,
   base-schema, index-materialization, kind-removal, schema-version).
+- **Call admission** — on a profile a builder produced over a caller's
+  transaction handle, admitting every member of the backend as a call of
+  that transaction, so none runs inside another call's savepoint. The
+  handle rides in the opaque `assembly`, not in a profile field, so a
+  profile you write or derive supplies nothing for it and cannot turn it
+  off.
 - **Marks** — auditing the backend's resource shape and applying the
   trust marks (root-autocommit eligibility, schema-fenced-insert
   eligibility, first-party standing) that gate optimizations elsewhere.
@@ -568,6 +574,29 @@ what the store does with that value, and what the store does when an optional
 member is absent. It does not cover the schema, materialization, contribution
 or search members.
 
+A capability is a promise about the members that implement it. A backend
+derived through `deriveBackend` or `decorateBackend` whose overlay replaces
+`updateNode` or `updateResolvedNodesBatch` does not inherit
+`capabilities.nodeUpdatePrecondition`: an overlay that forwards their params
+unchanged restates it by overriding `capabilities` as well (for example
+`capabilities: target.capabilities`), and one that does not loses it, so the
+store refuses its node updates. One whose overlay replaces `lockNodes` keeps
+only the `"version-and-props"` level of it, unless it restates `capabilities`.
+
+The two levels are not interchangeable for every update. An update of a kind
+that declares a unique constraint plans its claims from the claims beside the
+row, which the `version` + `props` predicate does not cover, so the store runs
+it only where the transaction target it runs on declares `"held-read"`. On an
+interactive backend that declares `"version-and-props"` such an update (every
+update entry point, the resurrecting and upsert legs included, and
+`importGraph()` with `onConflict: "update"`; the atomic `bulkReplaceById()`
+submission, which reads nothing before it writes, is not such an update) is
+refused before any statement
+with a `ConfigurationError` (`NODE_UPDATE_CLAIMS_REQUIRE_HELD_READ`, with the
+kind and the constraint in its details); on one without transactions with
+`CONSTRAINT_WRITE_FENCE_UNSUPPORTED`. Updates of a kind with no unique
+constraint run at either level.
+
 The types are exported from the authoring entrypoint only:
 
 ```typescript
@@ -621,8 +650,8 @@ contracts before upgrading.
 | `insertNodeNoReturn` | Optional | Insert one node row, returning nothing. | Absent: `insertNode`, with the row discarded. |
 | `insertNodesBatch` | Optional | Insert many node rows, returning nothing. | Absent: one `insertNodeNoReturn` (or `insertNode`) per row, in input order. |
 | `insertNodesBatchReturning` | Optional | Insert many node rows and return them. | Rows are matched by `(kind, id)`, so order does not matter. A missing row is an error. Absent: one `insertNode` per row. |
-| `updateNode` | Required | Update the `(kind, id)` row and return its after-image. Apply `expectedValidFrom` when it is present: a mismatch matches no row. | The returned row is the after-image the store syncs sidecars from. A miss must be the `no_row_returned` error above. |
-| `updateResolvedNodesBatch` | Optional | Update a resolved set all-or-nothing behind its version gate. Return every updated row, or `[]` when the gate refused. | Rows are matched by id and checked against the entries. `[]` makes the store recover row by row through `updateNode`; a partial count is a `ConfigurationError`. Absent: the per-row path. |
+| `updateNode` | Required | Update the `(kind, id)` row and return its after-image. Apply `expectedValidFrom`, `expectedVersion` (`version = expectedVersion`) and `expectedProps` (`props = expectedProps`, compared as the column's type compares: text on SQLite, `jsonb` on PostgreSQL) when they are present: a mismatch matches no row. | The returned row is the after-image the store syncs sidecars from. A miss must be the `no_row_returned` error above. The store states `expectedVersion` and `expectedProps` on every node update, and takes node updates only through a backend that declares `capabilities.nodeUpdatePrecondition` — `"version-and-props"` when the predicate is the only fence, `"held-read"` when the backend also holds the update's planning read to its write (`lockNodes` with `"update"` inside a transaction, or a writer slot taken before the read); without it they are refused with `NODE_UPDATE_PRECONDITION_UNSUPPORTED` before the update writes anything. A declaring backend whose returned row's `version` is not exactly one past `expectedVersion` is refused with a `ConfigurationError` once the write's claims are settled. |
+| `updateResolvedNodesBatch` | Optional | Update a resolved set all-or-nothing behind its gate: every entry's `expectedVersion` and `expectedProps`. Return every updated row, or `[]` when the gate refused. | Rows are matched by id and checked against the entries. `[]` makes the store recover row by row through `updateNode`; a partial count is a `ConfigurationError`. Absent: the per-row path. |
 | `updateNodeSet`, `compareAndSetNode` | Optional | Apply one set-based update. Return `{ affectedCount, rows }`, with `rows` holding the after-image of every affected row. | `rows` drive validation and the sidecar and claim rebuild; `affectedCount` is returned to the caller. Absent: `updateWhere()` and compare-and-set refuse with `SET_UPDATE_UNSUPPORTED` / `COMPARE_AND_SET_UNSUPPORTED`. They also need interactive transactions. |
 | `upsertHeterogeneousNodes` | Optional | Upsert plain caller-id nodes across kinds behind the stated schema fence. Return one row per entry, in entry order. | Read positionally. A row count different from the entry count is `HETEROGENEOUS_NODE_BATCH_STALE_SCHEMA`. Absent: `tx.writeNodeUpsertBatch()` refuses with `UnsupportedBackendCapabilityError`. |
 | `deleteNode` | Required | Tombstone one node row, returning nothing. | The store then releases the node's uniqueness and `disjointWith` entries through `releaseUniquesByOwner`, and removes its embeddings and fulltext row, through the sidecar members below. |

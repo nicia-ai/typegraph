@@ -67,6 +67,7 @@ import {
   type GraphCommandExecutionContext,
   type LiveNodeRow,
   type NodeRow,
+  rowPropsToJsonText,
   type TombstonedNodeRow,
   type TransactionBackend,
 } from "../src/backend/types";
@@ -248,6 +249,9 @@ function withCallCounts(backend: GraphBackend): Readonly<{
         return (original as (...a: unknown[]) => unknown).apply(target, args);
       };
     }
+    // Restated: every counted member forwards its arguments unchanged, so the
+    // node row writes still apply the read-row predicate the target declares.
+    overlay["capabilities"] = target.capabilities;
     overlay["commands"] = {
       session: target.commands.session,
       execute(command: GraphCommand, context: GraphCommandExecutionContext) {
@@ -275,6 +279,7 @@ function withCallCounts(backend: GraphBackend): Readonly<{
 
 function writeContext(backend: GraphBackend): WritePlanContext {
   return {
+    graph,
     graphId: GRAPH_ID,
     registry,
     schemaVersion: undefined,
@@ -304,7 +309,10 @@ function createWork(id: string): NodeCreateWork {
   return {
     params: { graphId: GRAPH_ID, kind: "Doc", id, props: documentProps(id) },
     claim,
-    claimPlan: planNodeCreateClaims({ graphId: GRAPH_ID, registry }, claim),
+    claimPlan: planNodeCreateClaims(
+      { graph, graphId: GRAPH_ID, registry },
+      claim,
+    ),
     sideEffects: {
       kind: "Doc",
       id,
@@ -322,7 +330,10 @@ function claimFreeCreateWork(id: string): NodeCreateWork {
   return {
     ...work,
     claim,
-    claimPlan: planNodeCreateClaims({ graphId: GRAPH_ID, registry }, claim),
+    claimPlan: planNodeCreateClaims(
+      { graph, graphId: GRAPH_ID, registry },
+      claim,
+    ),
   };
 }
 
@@ -737,6 +748,7 @@ const CASES: Record<keyof WriteSession, Case> = {
                 email: "resolved-revised@example.com",
               },
               expectedVersion: row.version,
+              expectedProps: rowPropsToJsonText(row.props),
             },
           ],
         });

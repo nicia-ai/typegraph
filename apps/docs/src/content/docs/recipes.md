@@ -630,60 +630,41 @@ async function cascadeDelete(documentId: NodeId<typeof Document>): Promise<void>
 
 ### Cross-Store Transactions (Drizzle + TypeGraph)
 
-When your app writes to the **same database** through both a directly-owned
-Drizzle connection (relational rows) and a TypeGraph `Store`, use
-`store.withTransaction(sqlTx)` to enlist both layers in **one** transaction.
-The caller owns the transaction boundary; TypeGraph adopts that exact
-connection, so a failure rolls back both layers — no stray relational row, no
-graph node with a dangling foreign reference.
-
-:::caution[Do not use the root store inside a caller-owned transaction]
-Inside `db.transaction(async (sqlTx) => ...)`, do not call a managed write on
-the root `store` (for example, `store.nodes.Document.create(...)`). On a
-single-connection PostgreSQL handle, Drizzle starts that root-store write with
-`BEGIN` and finishes it with `COMMIT`; PostgreSQL treats the nested `BEGIN` as
-a warning and the `COMMIT` ends the caller's transaction. Use
-`store.withTransaction(sqlTx)` and make every graph write through the returned
-transaction context instead. For a history-enabled store, use
-`store.withRecordedTransaction(sqlTx, async (tx) => ...)`.
-:::
-
-This is the explicit adapter surface: create the store with
-`createAdapterStore` or `createAdapterStoreWithSchema`. The portable
-`createStore` factories intentionally do not expose native handles or
-caller-owned transaction adoption.
-
-How you open the transaction depends on whether your driver is async or
-synchronous. `withTransaction` itself is driver-agnostic — it adopts whatever
-connection you hand it.
-
-:::caution[One connection — sequence your writes, don't overlap them]
-A transaction pins one connection, and both layers share it. TypeGraph
-serializes the statements *its own* collections issue, but your raw Drizzle
-writes are yours to order. Awaiting each write (as every example below does) is
-correct; a `Promise.all` that mixes a graph write with a relational write — or
-runs two relational writes at once — races two queries on the one connection,
-the overlap PostgreSQL removes in `pg@9`. The same holds for
-`store.withRecordedTransaction(...)`.
-:::
-
-**Async drivers** — node-postgres, `neon-serverless` (Pool/WebSocket), libsql.
-Use Drizzle's `db.transaction(async …)`:
+Use an adapter Store to commit graph and application rows in one transaction.
+On node-postgres and postgres-js, open it with TypeGraph so the adapter can
+track the native handle from callback entry through settlement.
 
 ```typescript
-await db.transaction(async (sqlTx) => {
-  const [connector] = await sqlTx
+await store.transaction(async (tx) => {
+  if (tx.sqlAvailability !== "available") throw new Error("This operation requires native SQL");
+  const [connector] = await tx.sql
     .insert(connectors)
     .values({ name: "github" })
     .returning({ id: connectors.id });
-
-  const txStore = store.withTransaction(sqlTx);
-  await txStore.nodes.ArtifactSource.create({
+  await tx.nodes.ArtifactSource.create({
     connectorId: connector.id,
     label: "primary",
   });
-}); // one COMMIT / ROLLBACK across both layers
+});
 ```
+
+For a history Store, retain the adapter backend and open the outer transaction
+with `backend.transactionWithNative(async (_target, nativeTx) => …)`. Use
+`store.withRecordedTransaction(nativeTx, …)` for graph writes and `nativeTx`
+for application rows. Await each operation before starting the next on the
+shared connection.
+
+:::caution[Do not use the root store inside a caller-owned transaction]
+On a single PostgreSQL connection, a managed write on the root Store opens its
+own `BEGIN` and `COMMIT`. PostgreSQL accepts the second `BEGIN` with a warning,
+then the `COMMIT` ends the caller's transaction. Even an outer rollback can no
+longer undo those writes. Use the graph context passed to `store.transaction`,
+or bind a live handle from `backend.transactionWithNative` with
+`store.withTransaction(sqlTx)` for a plain Store.
+:::
+
+On libSQL, a live transaction from Drizzle’s `db.transaction` can also be
+passed to `store.withTransaction` or `store.withRecordedTransaction`.
 
 **Synchronous `better-sqlite3`.** better-sqlite3 is a synchronous driver:
 Drizzle's `db.transaction()` rejects an `async` callback (`Transaction

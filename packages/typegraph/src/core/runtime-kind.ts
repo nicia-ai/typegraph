@@ -1,7 +1,11 @@
-import { type z } from "zod";
-
 import { RuntimeKindTokenError } from "../errors";
-import { type EdgeType, type KindEntity, type NodeType } from "./types";
+import { type KindSchema } from "./kind-schema";
+import {
+  type AnyNodeType,
+  type EdgeType,
+  type KindEntity,
+  type NodeType,
+} from "./types";
 
 declare const RUNTIME_KIND_TOKEN_BRAND: unique symbol;
 
@@ -15,7 +19,7 @@ export type RuntimeKindSchemaBinding = Readonly<{
 /** Store-issued evidence for one persisted runtime node kind. */
 export type RuntimeNodeKind<
   K extends string = string,
-  S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>,
+  S extends KindSchema = KindSchema,
 > = Readonly<{
   entity: "node";
   kind: K;
@@ -25,7 +29,7 @@ export type RuntimeNodeKind<
 /** Store-issued evidence for one persisted runtime edge kind. */
 export type RuntimeEdgeKind<
   K extends string = string,
-  S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>,
+  S extends KindSchema = KindSchema,
 > = Readonly<{
   entity: "edge";
   kind: K;
@@ -42,8 +46,8 @@ export type RuntimeEdgeTypeFor<T extends RuntimeEdgeKind> =
     EdgeType<
       K,
       S,
-      readonly NodeType[] | undefined,
-      readonly NodeType[] | undefined
+      readonly AnyNodeType[] | undefined,
+      readonly AnyNodeType[] | undefined
     >
   : never;
 
@@ -66,7 +70,7 @@ const TOKEN_METADATA = new WeakMap<object, RuntimeKindTokenMetadata>();
 
 export function createRuntimeKindToken<
   const K extends string,
-  S extends z.ZodObject<z.ZodRawShape>,
+  S extends KindSchema,
 >(
   owner: object,
   binding: RuntimeKindSchemaBinding,
@@ -75,7 +79,7 @@ export function createRuntimeKindToken<
 ): RuntimeNodeKind<K, S>;
 export function createRuntimeKindToken<
   const K extends string,
-  S extends z.ZodObject<z.ZodRawShape>,
+  S extends KindSchema,
 >(
   owner: object,
   binding: RuntimeKindSchemaBinding,

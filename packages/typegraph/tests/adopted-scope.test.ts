@@ -5,21 +5,27 @@ import { withAdoptedTransactionScope } from "../src/store/evolution";
 
 describe("adopted callback scope", () => {
   it("preserves nested ordinary callback composition", async () => {
+    const backend = {};
     const session = {};
-    const result = await withAdoptedTransactionScope(session, async () =>
-      withAdoptedTransactionScope(session, async () => {
-        await Promise.resolve();
-        return "nested ordinary";
-      }),
+    const result = await withAdoptedTransactionScope(
+      backend,
+      session,
+      async () =>
+        withAdoptedTransactionScope(backend, session, async () => {
+          await Promise.resolve();
+          return "nested ordinary";
+        }),
     );
     expect(result).toBe("nested ordinary");
   });
 
   it("refuses evolution inside an ordinary callback", async () => {
+    const backend = {};
     const session = {};
     await expect(
-      withAdoptedTransactionScope(session, async () =>
+      withAdoptedTransactionScope(backend, session, async () =>
         withAdoptedTransactionScope(
+          backend,
           session,
           async () => {
             await Promise.resolve();
@@ -32,12 +38,14 @@ describe("adopted callback scope", () => {
   });
 
   it("refuses an ordinary callback inside evolution and releases scope on failure", async () => {
+    const backend = {};
     const session = {};
     await expect(
       withAdoptedTransactionScope(
+        backend,
         session,
         async () => {
-          await withAdoptedTransactionScope(session, async () => {
+          await withAdoptedTransactionScope(backend, session, async () => {
             await Promise.resolve();
             return "unreached";
           });
@@ -46,7 +54,7 @@ describe("adopted callback scope", () => {
       ),
     ).rejects.toThrow(ConfigurationError);
     await expect(
-      withAdoptedTransactionScope(session, async () => {
+      withAdoptedTransactionScope(backend, session, async () => {
         await Promise.resolve();
         return "released";
       }),

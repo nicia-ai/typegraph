@@ -105,12 +105,12 @@ import {
 } from "./node-key";
 import type { StagedWindowedEdge, StagedWindowedNode } from "./staging";
 import type { ValidWindow } from "./state-diff";
-import type { EdgeId, NodeId, NodeType } from "./typegraph-internal";
+import type { AnyNodeType, EdgeId, NodeId } from "./typegraph-internal";
 import type { BranchId, DroppedItem, ValidityEndResolution } from "./types";
 import { VALIDITY_END_TARGET_PRECEDENCE } from "./types";
 
 /** A node id in its untyped (`NodeType`-default) branded form. */
-type AnyNodeId = NodeId<NodeType>;
+type AnyNodeId = NodeId<AnyNodeType>;
 
 /**
  * Reason recorded on a {@link DroppedItem} for a window delta the commit cannot

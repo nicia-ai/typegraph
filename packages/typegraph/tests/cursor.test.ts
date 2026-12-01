@@ -9,17 +9,35 @@
  * - Column identifiers for validation
  */
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 
-import { ValidationError } from "../src";
+import {
+  ConfigurationError,
+  defineGraph,
+  defineNode,
+  embedding,
+  searchable,
+  ValidationError,
+} from "../src";
 import { type OrderSpec } from "../src/query/ast";
+import { createQueryBuilder } from "../src/query/builder";
+import {
+  type VectorSlotDescriptor,
+  vectorSlotKey,
+} from "../src/query/compiler/schema";
 import {
   buildColumnId,
   buildCursorFromRow,
   decodeCursor,
   encodeCursor,
   extractCursorValue,
+  requireCursorFieldKeysCarriedExactly,
+  searchCursorFingerprint,
   validateCursorColumns,
 } from "../src/query/cursor";
+import { pgvectorStrategy } from "../src/query/dialect/vector/pgvector-strategy";
+import { sqliteVecStrategy } from "../src/query/dialect/vector/sqlite-vec-strategy";
+import { buildKindRegistry } from "../src/registry";
 
 describe("Cursor Encoding", () => {
   it("encodes cursor data to URL-safe base64", () => {
@@ -134,6 +152,17 @@ describe("Cursor Decoding", () => {
     );
     expect(() => decodeCursor(mismatchedCounts)).toThrow(ValidationError);
     expect(() => decodeCursor(mismatchedCounts)).toThrow(/mismatch/i);
+  });
+
+  it("throws ValidationError for a column that is not a string", () => {
+    // An object whose conversion to text throws reached a refusal's message
+    // as a TypeError.
+    for (const column of [{ toString: false }, 1, true]) {
+      const forged = btoa(
+        JSON.stringify({ v: 1, d: "f", vals: [1], cols: [column] }),
+      );
+      expect(() => decodeCursor(forged)).toThrow(ValidationError);
+    }
   });
 });
 
@@ -326,7 +355,10 @@ describe("validateCursorColumns", () => {
 
     // Should not throw
     expect(() => {
-      validateCursorColumns(cursorData, orderSpecs);
+      validateCursorColumns(cursorData, orderSpecs, {
+        textAdmitsNul: true,
+        jsonIntegersReadAsInt64: false,
+      });
     }).not.toThrow();
   });
 
@@ -350,7 +382,10 @@ describe("validateCursorColumns", () => {
     ];
 
     expect(() => {
-      validateCursorColumns(cursorData, orderSpecs);
+      validateCursorColumns(cursorData, orderSpecs, {
+        textAdmitsNul: true,
+        jsonIntegersReadAsInt64: false,
+      });
     }).toThrow(ValidationError);
   });
 
@@ -374,7 +409,344 @@ describe("validateCursorColumns", () => {
     ];
 
     expect(() => {
-      validateCursorColumns(cursorData, orderSpecs);
+      validateCursorColumns(cursorData, orderSpecs, {
+        textAdmitsNul: true,
+        jsonIntegersReadAsInt64: false,
+      });
     }).toThrow(ValidationError);
+  });
+});
+
+describe("searchCursorFingerprint", () => {
+  const Document = defineNode("Doc", {
+    schema: z.object({ title: searchable({ language: "english" }) }),
+  });
+  const Post = defineNode("Post", {
+    schema: z.object({ title: searchable({ language: "english" }) }),
+  });
+  const graph = defineGraph({
+    id: "fingerprint",
+    nodes: { Doc: { type: Document }, Post: { type: Post } },
+    edges: {},
+  });
+  const search = (kind: "Doc" | "Post", text: string) =>
+    createQueryBuilder<typeof graph>(graph.id, buildKindRegistry(graph))
+      .from(kind, "a")
+      .whereNode("a", (a) => a.$fulltext.matches(text, 10))
+      .select((ctx) => ({ id: ctx.a.id }))
+      .toAst();
+
+  it("tells apart searches over different kinds, texts and dialects", () => {
+    const document = searchCursorFingerprint(
+      search("Doc", "climate"),
+      graph.id,
+      { dialect: "sqlite" },
+    );
+    expect(
+      searchCursorFingerprint(search("Doc", "climate"), graph.id, {
+        dialect: "sqlite",
+      }),
+    ).toBe(document);
+    expect(
+      new Set([
+        document,
+        searchCursorFingerprint(search("Post", "climate"), graph.id, {
+          dialect: "sqlite",
+        }),
+        searchCursorFingerprint(search("Doc", "report"), graph.id, {
+          dialect: "sqlite",
+        }),
+        searchCursorFingerprint(search("Doc", "climate"), graph.id, {
+          dialect: "postgres",
+        }),
+      ]).size,
+    ).toBe(4);
+  });
+
+  const searchDocuments = (text: string) =>
+    createQueryBuilder<typeof graph>(graph.id, buildKindRegistry(graph))
+      .from("Doc", "d")
+      .whereNode("d", (d) => d.$fulltext.matches(text, 10))
+      .select((ctx) => ({ id: ctx.d.id }))
+      .toAst();
+
+  it("does not collide where a 32-bit hash did", () => {
+    // Both texts hashed to 97757315 under the 32-bit fingerprint, so each
+    // search accepted the other's cursor.
+    for (const dialect of ["sqlite", "postgres"] as const) {
+      expect(
+        searchCursorFingerprint(searchDocuments("climate 2957"), graph.id, {
+          dialect: dialect,
+        }),
+      ).not.toBe(
+        searchCursorFingerprint(searchDocuments("climate 52473"), graph.id, {
+          dialect: dialect,
+        }),
+      );
+    }
+  });
+
+  it("binds the graph and the configuration the backend resolves for the search", () => {
+    const Embedded = defineNode("Emb", {
+      schema: z.object({
+        title: searchable({ language: "english" }),
+        vec: embedding(3),
+      }),
+    });
+    const embeddedGraph = defineGraph({
+      id: "fingerprint_embedded",
+      nodes: { Emb: { type: Embedded } },
+      edges: {},
+    });
+    const builder = () =>
+      createQueryBuilder<typeof embeddedGraph>(
+        embeddedGraph.id,
+        buildKindRegistry(embeddedGraph),
+      ).from("Emb", "e");
+    const vectorSearch = (metric?: "cosine" | "l2") =>
+      builder()
+        .whereNode("e", (node) =>
+          node.vec.similarTo(
+            [1, 0, 0],
+            5,
+            metric === undefined ? {} : { metric },
+          ),
+        )
+        .select((ctx) => ({ id: ctx.e.id }))
+        .toAst();
+    const hybridSearch = (
+      fusion: Parameters<ReturnType<typeof builder>["fuseWith"]>[0],
+    ) =>
+      builder()
+        .whereNode("e", (node) => node.vec.similarTo([1, 0, 0], 5))
+        .whereNode("e", (node) => node.$fulltext.matches("climate", 5))
+        .fuseWith(fusion)
+        .select((ctx) => ({ id: ctx.e.id }))
+        .toAst();
+    const slots = (slot: Partial<VectorSlotDescriptor>) =>
+      new Map([
+        [
+          vectorSlotKey("Emb", "vec"),
+          {
+            dimensions: 3,
+            metric: "cosine" as const,
+            indexType: "hnsw" as const,
+            ...slot,
+          },
+        ],
+      ]);
+    const options = (
+      overrides: Readonly<{
+        slot?: Partial<VectorSlotDescriptor>;
+        strategy?: typeof pgvectorStrategy;
+        languages?: ReadonlyMap<string, string>;
+      }> = {},
+    ) => ({
+      dialect: "postgres" as const,
+      vectorStrategy: overrides.strategy ?? pgvectorStrategy,
+      vectorSlots: slots(overrides.slot ?? {}),
+      fulltextLanguages: overrides.languages ?? new Map([["Emb", "english"]]),
+    });
+    const fingerprint = searchCursorFingerprint(
+      vectorSearch(),
+      embeddedGraph.id,
+      options(),
+    );
+    // The metric the slot supplies is the one the search ranks by, stated
+    // or not.
+    expect(
+      searchCursorFingerprint(
+        vectorSearch("cosine"),
+        embeddedGraph.id,
+        options(),
+      ),
+    ).toBe(fingerprint);
+    // Defaulted and stated fusion constants rank alike.
+    expect(
+      searchCursorFingerprint(
+        hybridSearch({ k: 60, weights: { vector: 1, fulltext: 1 } }),
+        embeddedGraph.id,
+        options(),
+      ),
+    ).toBe(
+      searchCursorFingerprint(hybridSearch({}), embeddedGraph.id, options()),
+    );
+    const hybrid = searchCursorFingerprint(
+      hybridSearch({}),
+      embeddedGraph.id,
+      options(),
+    );
+    expect(
+      new Set([
+        fingerprint,
+        // Another graph.
+        searchCursorFingerprint(vectorSearch(), "fingerprint_other", options()),
+        // The slot supplies another metric to a search that states none.
+        searchCursorFingerprint(
+          vectorSearch(),
+          embeddedGraph.id,
+          options({ slot: { metric: "l2" } }),
+        ),
+        // Another dimension count or index type.
+        searchCursorFingerprint(
+          vectorSearch(),
+          embeddedGraph.id,
+          options({ slot: { dimensions: 4 } }),
+        ),
+        searchCursorFingerprint(
+          vectorSearch(),
+          embeddedGraph.id,
+          options({ slot: { indexType: "ivfflat" } }),
+        ),
+        // Another strategy.
+        searchCursorFingerprint(
+          vectorSearch(),
+          embeddedGraph.id,
+          options({ strategy: sqliteVecStrategy }),
+        ),
+      ]).size,
+    ).toBe(6);
+    expect(
+      new Set([
+        hybrid,
+        // Another fusion constant or declared language.
+        searchCursorFingerprint(
+          hybridSearch({ k: 61 }),
+          embeddedGraph.id,
+          options(),
+        ),
+        searchCursorFingerprint(
+          hybridSearch({ weights: { vector: 2 } }),
+          embeddedGraph.id,
+          options(),
+        ),
+        searchCursorFingerprint(
+          hybridSearch({}),
+          embeddedGraph.id,
+          options({ languages: new Map([["Emb", "german"]]) }),
+        ),
+      ]).size,
+    ).toBe(4);
+  });
+
+  it("is a 128-bit digest", () => {
+    expect(
+      searchCursorFingerprint(search("Doc", "climate"), graph.id, {
+        dialect: "sqlite",
+      }),
+    ).toMatch(/^[\da-f]{32}$/);
+  });
+});
+
+describe("encodeCursor", () => {
+  it("encodes values outside Latin-1 and decodes them unchanged", () => {
+    const data = {
+      v: 1,
+      d: "f",
+      vals: ["東京", "😀", "é"],
+      cols: ["a", "b", "c"],
+    } as const;
+    expect(decodeCursor(encodeCursor(data))).toEqual(data);
+  });
+});
+
+/**
+ * A cursor carrying `valueJson` for the key `p.rank`, written as JSON text:
+ * `encodeCursor` cannot stringify a value nested as deep as a test needs.
+ */
+function cursorCarrying(valueJson: string): string {
+  return btoa(`{"v":1,"d":"f","vals":[${valueJson}],"cols":["p.rank"]}`)
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+}
+
+/** `"leaf"` inside `depth` nested arrays. */
+function nestedArrays(depth: number): unknown {
+  let value: unknown = "leaf";
+  for (let level = 0; level < depth; level += 1) value = [value];
+  return value;
+}
+
+describe("a cursor value nested past any depth a key holds", () => {
+  // A key of unknown type carries its JSON value, which may be an array or
+  // an object; one nested deeper than any stack walks must be refused as a
+  // cursor not issued for the query, not escape validation as a RangeError.
+  const unknownTypeKey: OrderSpec = {
+    field: { __type: "field_ref", alias: "p", path: ["props", "rank"] },
+    direction: "asc",
+  };
+  const depth = 200_000;
+
+  for (const [shape, open, close] of [
+    ["array", "[", "]"],
+    ["object", '{"key":', "}"],
+  ] as const) {
+    it(`refuses a deeply nested ${shape} with a ValidationError`, () => {
+      const cursor = cursorCarrying(
+        `${open.repeat(depth)}"leaf"${close.repeat(depth)}`,
+      );
+      expect(() =>
+        validateCursorColumns(decodeCursor(cursor), [unknownTypeKey], {
+          textAdmitsNul: true,
+          jsonIntegersReadAsInt64: false,
+        }),
+      ).toThrow(ValidationError);
+    });
+  }
+});
+
+describe("requireCursorFieldKeysCarriedExactly", () => {
+  const key: OrderSpec = {
+    field: { __type: "field_ref", alias: "p", path: ["props", "rank"] },
+    direction: "asc",
+  };
+  function refusal(value: unknown, jsonIntegersReadAsInt64: boolean) {
+    try {
+      requireCursorFieldKeysCarriedExactly([value], [key], {
+        jsonIntegersReadAsInt64,
+      });
+      return "issued";
+    } catch (error) {
+      return error instanceof ConfigurationError ?
+          error.details["code"]
+        : error;
+    }
+  }
+
+  it("refuses an integer key past 2^53 where the engine reads it as a 64-bit integer, and only there", () => {
+    expect(
+      [
+        2 ** 53 - 1,
+        2 ** 53,
+        -(10 ** 17 + 16),
+        2 ** 63 - 1024,
+        2 ** 63,
+        1e21,
+        0.5,
+        "100000000000000020",
+      ].map((value) => [refusal(value, true), refusal(value, false)]),
+    ).toEqual([
+      ["issued", "issued"],
+      ["CURSOR_KEY_UNREPRESENTABLE", "issued"],
+      ["CURSOR_KEY_UNREPRESENTABLE", "issued"],
+      ["CURSOR_KEY_UNREPRESENTABLE", "issued"],
+      ["issued", "issued"],
+      ["issued", "issued"],
+      ["issued", "issued"],
+      ["issued", "issued"],
+    ]);
+  });
+
+  it("refuses a key nested deeper than a cursor's validation walks, on every engine", () => {
+    expect(
+      [1000, 1001].map((depth) => [
+        refusal(nestedArrays(depth), true),
+        refusal(nestedArrays(depth), false),
+      ]),
+    ).toEqual([
+      ["issued", "issued"],
+      ["CURSOR_KEY_UNREPRESENTABLE", "CURSOR_KEY_UNREPRESENTABLE"],
+    ]);
   });
 });

@@ -88,6 +88,14 @@ not participate in the schema-version fence. Direct backend writes have the
 same raw semantics. Use this mode only when the application accepts
 responsibility for quiescing writers around schema changes.
 
+That includes the first schema installation. Moving a graph that basic Stores
+have been writing to a managed Store is an offline step: stop the basic Stores'
+writes and let those in flight finish, then install the first schema with the
+unique constraints the basic Stores enforced. The first commit has no schema
+fence that coordinates raw writes. It also does not check existing rows
+against the unique constraints it declares. See
+[Installing the first schema over raw writes is offline](/limitations#installing-the-first-schema-over-raw-writes-is-offline).
+
 :::caution[Fulltext requires the managed store]
 `createStore()` is attach-only. If the graph has `searchable()` fields,
 use `createStoreWithSchema()` (below) at boot — it durably materializes

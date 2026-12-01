@@ -114,6 +114,7 @@ type OperationFusionHooks = Readonly<{
 export type CommonOperationOptionsDeps = Readonly<{
   batchConfig: CommonOperationOptions["batchConfig"];
   commandSession: CommonOperationOptions["commandSession"];
+  observeEdgeInsertAbort?: CommonOperationOptions["observeEdgeInsertAbort"];
   execution: CommonOperationOptions["execution"];
   /** Absent on a connection with no atomic-program support at all. */
   atomicSqlProgramExecutor: AtomicSqlProgramExecutor | undefined;
@@ -159,6 +160,7 @@ export function buildCommonOperationOptions(
   return {
     batchConfig: deps.batchConfig,
     commandSession: deps.commandSession,
+    observeEdgeInsertAbort: deps.observeEdgeInsertAbort,
     execution: deps.execution,
     ...(atomicSqlProgramExecutorExcludedAtScope ||
     deps.atomicSqlProgramExecutor === undefined ?

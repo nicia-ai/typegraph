@@ -73,21 +73,22 @@ describe.runIf(process.env["POSTGRES_URL"])(
       await store.nodes.Person.delete(asNodeId<typeof Person>("person"));
       queries.length = 0;
 
-      const outcome = await db.transaction(async (pgTx) =>
-        store.withRecordedTransaction(pgTx, async (tx) =>
-          tx.writeNodeUpsertBatch([
-            {
-              kind: "Person",
-              id: asNodeId<typeof Person>("person"),
-              props: { name: "after" },
-            },
-            {
-              kind: "Company",
-              id: asNodeId<typeof Company>("company"),
-              props: { title: "Nicia" },
-            },
-          ] as const),
-        ),
+      const outcome = await backend.transactionWithNative(
+        async (_target, pgTx) =>
+          store.withRecordedTransaction(pgTx, async (tx) =>
+            tx.writeNodeUpsertBatch([
+              {
+                kind: "Person",
+                id: asNodeId<typeof Person>("person"),
+                props: { name: "after" },
+              },
+              {
+                kind: "Company",
+                id: asNodeId<typeof Company>("company"),
+                props: { title: "Example Company" },
+              },
+            ] as const),
+          ),
       );
 
       expect(outcome.result).toHaveLength(2);
@@ -98,7 +99,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
       expect(resurrected).not.toHaveProperty("age");
       expect(
         await store.nodes.Company.getById(asNodeId<typeof Company>("company")),
-      ).toMatchObject({ title: "Nicia" });
+      ).toMatchObject({ title: "Example Company" });
       expect(
         queries.filter((query) => query.includes('WITH "schema_fence"')),
       ).toHaveLength(1);
@@ -115,7 +116,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
           .nodes.Person.getById(asNodeId<typeof Person>("person")),
       ).resolves.toMatchObject({ name: "after" });
 
-      await db.transaction(async (pgTx) =>
+      await backend.transactionWithNative(async (_target, pgTx) =>
         store.withRecordedTransaction(pgTx, async (tx) =>
           tx.writeNodeUpsertBatch([
             {
@@ -129,7 +130,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
       await expect(
         store.nodes.Person.getById(asNodeId<typeof Person>("person")),
       ).resolves.toMatchObject({ name: "merged", age: 2 });
-      await db.transaction(async (pgTx) =>
+      await backend.transactionWithNative(async (_target, pgTx) =>
         store.withRecordedTransaction(pgTx, async (tx) =>
           tx.writeNodeUpsertBatch([
             {
@@ -156,7 +157,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
         { id: "live" },
       );
 
-      await db.transaction(async (pgTx) =>
+      await backend.transactionWithNative(async (_target, pgTx) =>
         store.withRecordedTransaction(pgTx, async (tx) =>
           tx.writeNodeUpsertBatch([
             {
@@ -187,7 +188,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
       await store.nodes.ConfiguredPerson.delete(
         asNodeId<typeof ConfiguredPerson>("live"),
       );
-      await db.transaction(async (pgTx) =>
+      await backend.transactionWithNative(async (_target, pgTx) =>
         store.withRecordedTransaction(pgTx, async (tx) =>
           tx.writeNodeUpsertBatch([
             {
@@ -224,7 +225,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
       queries.length = 0;
 
       await expect(
-        db.transaction(async (pgTx) =>
+        backend.transactionWithNative(async (_target, pgTx) =>
           store.withRecordedTransaction(pgTx, async (tx) =>
             tx.writeNodeUpsertBatch([
               {
@@ -267,7 +268,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
       queries.length = 0;
 
       await expect(
-        db.transaction(async (pgTx) =>
+        backend.transactionWithNative(async (_target, pgTx) =>
           store.withRecordedTransaction(pgTx, async (tx) =>
             tx.writeNodeUpsertBatch([
               {
@@ -293,7 +294,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
       ).resolves.toBeUndefined();
 
       await expect(
-        db.transaction(async (pgTx) =>
+        backend.transactionWithNative(async (_target, pgTx) =>
           store.withRecordedTransaction(pgTx, async (tx) =>
             tx.writeNodeUpsertBatch([
               {

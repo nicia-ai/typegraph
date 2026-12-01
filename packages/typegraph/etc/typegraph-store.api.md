@@ -197,7 +197,7 @@ type AliasExpressions<Entry extends Readonly<{
 }>;
 
 // @public
-type AliasMap = Readonly<Record<string, NodeAlias<NodeType, boolean>>>;
+type AliasMap = Readonly<Record<string, NodeAlias<AnyNodeType, boolean>>>;
 
 // @public
 type AliasNodeType<G extends GraphDef, K extends string> = SubsumedNodeType<G, G["nodes"][K]["type"]>;
@@ -231,12 +231,15 @@ export type AnyEdge<G extends GraphDef> = {
 }[EdgeKinds<G>];
 
 // @public
-type AnyEdgeType = EdgeType<string, z.ZodObject<z.ZodRawShape>, readonly NodeType[] | undefined, EdgeTargets | undefined>;
+type AnyEdgeType = EdgeType<string, KindSchema, readonly AnyNodeType[] | undefined, EdgeTargets | undefined>;
 
 // @public
 export type AnyNode<G extends GraphDef> = {
     [K in NodeKinds<G>]: Node<G["nodes"][K]["type"]>;
 }[NodeKinds<G>];
+
+// @public
+type AnyNodeType = NodeType<string, KindSchema>;
 
 // @public (undocumented)
 type ArithmeticExpressionNode = Readonly<{
@@ -296,7 +299,7 @@ never
 type AssignableNodeKinds<G extends GraphDef, K extends string> = true extends SubsumptionLiteralsErased<G["ontology"][number]> ? K | (keyof G["nodes"] & string) : K | Extract<AssignableKeyClosure<G["ontology"][number], K>, keyof G["nodes"] & string>;
 
 // @public (undocumented)
-export type AssignableNodeTypes<G extends GraphDef, N extends NodeType> = N extends NodeType ? KindNodeTypes<G, Exclude<AssignableNodeKinds<G, N["kind"]>, N["kind"]>> : never;
+export type AssignableNodeTypes<G extends GraphDef, N extends AnyNodeType> = N extends AnyNodeType ? KindNodeTypes<G, Exclude<AssignableNodeKinds<G, N["kind"]>, N["kind"]>> : never;
 
 // @public
 type BackendCapabilities = Readonly<{
@@ -312,6 +315,7 @@ type BackendCapabilities = Readonly<{
     windowFunctions: boolean;
     orderedAggregates?: boolean;
     clearValidTo?: boolean;
+    nodeUpdatePrecondition?: "version-and-props" | "held-read";
     returning?: boolean;
     maxBindParameters?: number;
     readonly constraintClaims?: boolean;
@@ -713,6 +717,9 @@ export type CheckedReadScopeBoundary<G extends GraphDef> = Readonly<{
 }>;
 
 // @public
+type Checkpoint = () => () => void;
+
+// @public
 type CheckUniqueBatchParams = Readonly<{
     graphId: string;
     nodeKind: string;
@@ -927,7 +934,7 @@ export type CompositionAttachment<Via extends CompositionViaRef | undefined = Co
 // @public (undocumented)
 export type CompositionAttachmentProps<Via> = [
 Via
-] extends [AnyEdgeType] ? z.input<Via["schema"]> : Record<string, unknown>;
+] extends [AnyEdgeType] ? PropsInput<Via["schema"]> : Record<string, unknown>;
 
 // @public
 export type CompositionCascadedPart = CompositionNodeRef & Readonly<{
@@ -1340,7 +1347,7 @@ export type CreateEdgeInput<E extends AnyEdgeType = EdgeType> = Readonly<{
 }>;
 
 // @public
-export type CreateNodeInput<N extends NodeType = NodeType> = Readonly<{
+export type CreateNodeInput<N extends AnyNodeType = AnyNodeType> = Readonly<{
     kind: N["kind"];
     id?: string;
     props: z.infer<N["schema"]>;
@@ -1428,6 +1435,11 @@ type DeclaredCompositionWholeKinds<Relation, K extends string> = Relation extend
 
 // @public (undocumented)
 type Decrement<Current extends Depth> = DepthDecrementMap[Current];
+
+// @public
+export type DeepReadonlyInput<T> = T extends (string | number | boolean | bigint | symbol | null | undefined | Date | RegExp | ArrayBufferLike | ArrayBufferView | Promise<unknown> | ((...args: never[]) => unknown) | EmbeddingBrand | Readonly<Record<typeof z.core.$brand, unknown>>) ? T : T extends ReadonlyMap<infer Key, infer Value> ? Key | Value extends unknown ? T : never : T extends ReadonlySet<infer Value> ? Value extends unknown ? T : never : T extends WeakMap<infer Key, infer Value> ? Key | Value extends unknown ? T : never : T extends WeakSet<infer Value> ? Value extends unknown ? T : never : T extends object ? {
+    readonly [K in keyof T]: DeepReadonlyInput<T[K]>;
+} : T;
 
 // @public
 type DefaultAliasExpansionAxis = Exclude<AliasExpansionAxis, "narrower">;
@@ -1593,9 +1605,9 @@ type DynamicEdgeAccessor = Readonly<{
 }>;
 
 // @public
-export type DynamicEdgeCollection<E extends AnyEdgeType = AnyEdgeType> = Omit<EdgeCollection<E, NodeType, NodeType, {
-    from: NodeType;
-    to: NodeType;
+export type DynamicEdgeCollection<E extends AnyEdgeType = AnyEdgeType> = Omit<EdgeCollection<E, AnyNodeType, AnyNodeType, {
+    from: AnyNodeType;
+    to: AnyNodeType;
 }, string>, "create"> & Readonly<{
     create: (from: NodeRef, to: NodeRef, ...args: EdgeCreateArguments<E>) => Promise<Edge<E>>;
 }>;
@@ -1676,7 +1688,7 @@ export type DynamicStoreViewEdgeCollection<E extends AnyEdgeType = AnyEdgeType> 
 }>;
 
 // @public
-type Edge<E extends AnyEdgeType = EdgeType, From extends NodeType = NodeType, To extends NodeType = NodeType> = Readonly<{
+type Edge<E extends AnyEdgeType = EdgeType, From extends AnyNodeType = AnyNodeType, To extends AnyNodeType = AnyNodeType> = Readonly<{
     id: EdgeId<E>;
     kind: E["kind"];
     fromKind: From["kind"];
@@ -1728,16 +1740,16 @@ type EdgeAliasMap = Readonly<Record<string, EdgeAlias<EdgeType, boolean>>>;
 export type EdgeAllowedPairs<R extends EdgeRegistration> = ExtractAllowedPairs<R["from"], R["to"]>;
 
 // @public
-export type EdgeBatchReads<E extends AnyEdgeType, From extends NodeType = NodeType, To extends NodeType = NodeType, Pairs extends EdgeEndpointPairTypes = {
+export type EdgeBatchReads<E extends AnyEdgeType, From extends AnyNodeType = AnyNodeType, To extends AnyNodeType = AnyNodeType, Pairs extends EdgeEndpointPairTypes = {
     from: From;
     to: To;
 }, InputId extends string = EdgeId<E>, G extends GraphDef = GraphWithoutOntology> = Pick<EdgeCollection<E, From, To, Pairs, InputId, G>, (typeof EDGE_BATCH_READ_NAMES)[number]>;
 
 // @public (undocumented)
-export type EdgeBulkCreateItem<Pairs extends EdgeEndpointPairTypes, Schema extends z.ZodObject<z.ZodRawShape>, G extends GraphDef> = Pairs extends EdgeEndpointPairTypes ? Readonly<{
+export type EdgeBulkCreateItem<Pairs extends EdgeEndpointPairTypes, Schema extends KindSchema, G extends GraphDef> = Pairs extends EdgeEndpointPairTypes ? Readonly<{
     from: EdgeEndpointRef<G, Pairs["from"]>;
     to: EdgeEndpointRef<G, Pairs["to"]>;
-    props?: z.input<Schema>;
+    props?: PropsInput<Schema>;
     id?: string;
     validFrom?: string | null;
     validTo?: string;
@@ -1755,16 +1767,16 @@ export type EdgeBulkFindOptions = Readonly<{
 export type EdgeBulkGetOrCreateItem<E extends AnyEdgeType, Pairs extends EdgeEndpointPairTypes, G extends GraphDef> = Pairs extends EdgeEndpointPairTypes ? Readonly<{
     from: EdgeEndpointRef<G, Pairs["from"]>;
     to: EdgeEndpointRef<G, Pairs["to"]>;
-    props: z.input<E["schema"]>;
+    props: PropsInput<E["schema"]>;
     validFrom?: string | null;
     onImmutableLowerBound?: "preserve" | "refuse";
 }> & ValidityEndMutation : never;
 
 // @public (undocumented)
-export type EdgeBulkInsertItem<Pairs extends EdgeEndpointPairTypes, Schema extends z.ZodObject<z.ZodRawShape>, G extends GraphDef> = Pairs extends EdgeEndpointPairTypes ? Readonly<{
+export type EdgeBulkInsertItem<Pairs extends EdgeEndpointPairTypes, Schema extends KindSchema, G extends GraphDef> = Pairs extends EdgeEndpointPairTypes ? Readonly<{
     from: EdgeEndpointRef<G, Pairs["from"]>;
     to: EdgeEndpointRef<G, Pairs["to"]>;
-    props?: z.input<Schema>;
+    props?: PropsInput<Schema>;
     id?: string;
     validFrom?: string | null;
     validTo?: string;
@@ -1775,7 +1787,7 @@ export type EdgeBulkUpsertItem<E extends AnyEdgeType, Pairs extends EdgeEndpoint
     id: Id;
     from: EdgeEndpointRef<G, Pairs["from"]>;
     to: EdgeEndpointRef<G, Pairs["to"]>;
-    props?: z.input<E["schema"]>;
+    props?: PropsInput<E["schema"]>;
     validFrom?: string | null;
 }> & ValidityEndMutation : never;
 
@@ -1816,14 +1828,14 @@ type EdgeClaimOutcome = Readonly<{
 }>;
 
 // @public
-type EdgeCollection<E extends AnyEdgeType, From extends NodeType = NodeType, To extends NodeType = NodeType, Pairs extends EdgeEndpointPairTypes = {
+type EdgeCollection<E extends AnyEdgeType, From extends AnyNodeType = AnyNodeType, To extends AnyNodeType = AnyNodeType, Pairs extends EdgeEndpointPairTypes = {
     from: From;
     to: To;
 }, InputId extends string = EdgeId<E>, G extends GraphDef = GraphWithoutOntology> = Readonly<{
     create: (...args: EdgeCreateArgumentsTuple<E, Pairs, G>) => Promise<EdgeInGraph<G, E, From, To>>;
     getById: (id: InputId, options?: QueryOptions) => Promise<EdgeInGraph<G, E, From, To> | undefined>;
     getByIds: (ids: readonly InputId[], options?: QueryOptions) => Promise<readonly (EdgeInGraph<G, E, From, To> | undefined)[]>;
-    update: (id: InputId, props: Partial<z.input<E["schema"]>>, options?: ValidityEndMutation) => Promise<EdgeInGraph<G, E, From, To>>;
+    update: (id: InputId, props: PartialPropsInput<E["schema"]>, options?: ValidityEndMutation) => Promise<EdgeInGraph<G, E, From, To>>;
     findFrom: (from: EdgeEndpointRef<G, From>, options?: QueryOptions) => Promise<EdgeInGraph<G, E, From, To>[]>;
     findTo: (to: EdgeEndpointRef<G, To>, options?: QueryOptions) => Promise<EdgeInGraph<G, E, From, To>[]>;
     bulkFindFrom: (froms: readonly EdgeEndpointRef<G, From>[], options?: EdgeBulkFindEndpointOptions) => Promise<readonly EdgeInGraph<G, E, From, To>[][]>;
@@ -1902,9 +1914,9 @@ type EdgeConvergenceMatch = Readonly<{
 
 // @public
 export type EdgeCreateArguments<E extends AnyEdgeType> = {} extends z.input<E["schema"]> ? [
-props?: z.input<E["schema"]>,
+props?: PropsInput<E["schema"]>,
 options?: EdgeCreateOptions
-] : [props: z.input<E["schema"]>, options?: EdgeCreateOptions];
+] : [props: PropsInput<E["schema"]>, options?: EdgeCreateOptions];
 
 // @public (undocumented)
 export type EdgeCreateArgumentsTuple<E extends AnyEdgeType, Pairs extends EdgeEndpointPairTypes, G extends GraphDef> = Pairs extends EdgeEndpointPairTypes ? [
@@ -1952,12 +1964,12 @@ type EdgeEndpointAllowance = Readonly<{
 
 // @public
 export type EdgeEndpointPairTypes = Readonly<{
-    from: NodeType;
-    to: NodeType;
+    from: AnyNodeType;
+    to: AnyNodeType;
 }>;
 
 // @public
-export type EdgeEndpointRef<G extends GraphDef, N extends NodeType> = NodeRef<N | AssignableNodeTypes<G, N>> | PolymorphicNodeReference<N | AssignableNodeTypes<G, N>>;
+export type EdgeEndpointRef<G extends GraphDef, N extends AnyNodeType> = NodeRef<N | AssignableNodeTypes<G, N>> | PolymorphicNodeReference<N | AssignableNodeTypes<G, N>>;
 
 // @public
 type EdgeEndpointSide = "from" | "to";
@@ -1989,11 +2001,11 @@ temporal?: QueryOptions
 // @public
 export type EdgeFindByEndpointsOptions<E extends AnyEdgeType> = Readonly<{
     matchOn?: readonly (keyof z.input<E["schema"]>)[];
-    props?: Partial<z.input<E["schema"]>>;
+    props?: PartialPropsInput<E["schema"]>;
 }>;
 
 // @public (undocumented)
-export type EdgeFromNodeTypes<R extends EdgeRegistration> = EdgeFromTypes<R> extends NodeType ? EdgeFromTypes<R> : NodeType;
+export type EdgeFromNodeTypes<R extends EdgeRegistration> = EdgeFromTypes<R> extends AnyNodeType ? EdgeFromTypes<R> : AnyNodeType;
 
 // @public
 export type EdgeFromTypes<R extends EdgeRegistration> = R["from"] extends readonly (infer N)[] ? N : never;
@@ -2002,7 +2014,7 @@ export type EdgeFromTypes<R extends EdgeRegistration> = R["from"] extends readon
 export type EdgeGetOrCreateByEndpointsArguments<E extends AnyEdgeType, Pairs extends EdgeEndpointPairTypes, G extends GraphDef> = Pairs extends EdgeEndpointPairTypes ? [
 from: EdgeEndpointRef<G, Pairs["from"]>,
 to: EdgeEndpointRef<G, Pairs["to"]>,
-props: z.input<E["schema"]>,
+props: PropsInput<E["schema"]>,
 options?: EdgeGetOrCreateByEndpointsOptions<E>
 ] : never;
 
@@ -2015,7 +2027,7 @@ export type EdgeGetOrCreateByEndpointsOptions<E extends AnyEdgeType> = Readonly<
 }> & ValidityEndMutation;
 
 // @public
-export type EdgeGetOrCreateByEndpointsResult<E extends AnyEdgeType, From extends NodeType = NodeType, To extends NodeType = NodeType> = Readonly<{
+export type EdgeGetOrCreateByEndpointsResult<E extends AnyEdgeType, From extends AnyNodeType = AnyNodeType, To extends AnyNodeType = AnyNodeType> = Readonly<{
     edge: Edge<E, From, To>;
     action: GetOrCreateAction;
 }>;
@@ -2036,7 +2048,7 @@ type EdgeIndexDeclaration = IndexDeclarationBase & Readonly<{
 type EdgeIndexDirection = "out" | "in" | "none";
 
 // @public
-export type EdgeInGraph<G extends GraphDef, E extends AnyEdgeType, From extends NodeType, To extends NodeType> = Edge<E, SubsumedNodeType<G, From>, SubsumedNodeType<G, To>>;
+export type EdgeInGraph<G extends GraphDef, E extends AnyEdgeType, From extends AnyNodeType, To extends AnyNodeType> = Edge<E, SubsumedNodeType<G, From>, SubsumedNodeType<G, To>>;
 
 // @public (undocumented)
 export type EdgeIntrospection = Readonly<{
@@ -2100,6 +2112,14 @@ type EdgePropsAccessor<E extends AnyEdgeType> = Readonly<{
 }>;
 
 // @public
+export interface EdgePropsSchemaLookup<G extends GraphDef = GraphDef> {
+    // (undocumented)
+    <K extends EdgeKinds<G>>(kind: K): G["edges"][K]["type"]["schema"] | undefined;
+    // (undocumented)
+    (kind: string): KindSchema | undefined;
+}
+
+// @public
 export type EdgeReadWindow = Readonly<{
     limit: number;
     direction?: "both" | "in" | "out";
@@ -2110,7 +2130,7 @@ export type EdgeReadWindow = Readonly<{
 }>;
 
 // @public
-type EdgeRegistration<E extends AnyEdgeType = AnyEdgeType, FromTypes extends NodeType = NodeType, ToTypes extends NodeType = NodeType, ToDef extends EdgeTargets = [NodeType] extends [ToTypes] ? EdgeTargets : readonly ToTypes[]> = Readonly<{
+type EdgeRegistration<E extends AnyEdgeType = AnyEdgeType, FromTypes extends AnyNodeType = AnyNodeType, ToTypes extends AnyNodeType = AnyNodeType, ToDef extends EdgeTargets = [AnyNodeType] extends [ToTypes] ? EdgeTargets : readonly ToTypes[]> = Readonly<{
     type: E;
     from: readonly FromTypes[];
     to: ToDef;
@@ -2144,25 +2164,25 @@ type EdgeRow = Readonly<{
 type EdgeTargetKinds<T> = T extends unknown ? ArrayNodeKinds<T> | ArrayNodeKinds<T[keyof T]> : never;
 
 // @public
-type EdgeTargetMap = Readonly<Record<string, readonly NodeType[]>>;
+type EdgeTargetMap = Readonly<Record<string, readonly AnyNodeType[]>>;
 
 // @public
-type EdgeTargets = readonly NodeType[] | EdgeTargetMap;
+type EdgeTargets = readonly AnyNodeType[] | EdgeTargetMap;
 
 // @public
-export type EdgeTemporalReads<E extends AnyEdgeType, From extends NodeType = NodeType, To extends NodeType = NodeType, Pairs extends EdgeEndpointPairTypes = {
+export type EdgeTemporalReads<E extends AnyEdgeType, From extends AnyNodeType = AnyNodeType, To extends AnyNodeType = AnyNodeType, Pairs extends EdgeEndpointPairTypes = {
     from: From;
     to: To;
 }, InputId extends string = EdgeId<E>, G extends GraphDef = GraphWithoutOntology> = Pick<EdgeCollection<E, From, To, Pairs, InputId, G>, (typeof EDGE_TEMPORAL_READ_NAMES)[number]>;
 
 // @public (undocumented)
-export type EdgeToNodeTypes<R extends EdgeRegistration> = EdgeToTypes<R> extends NodeType ? EdgeToTypes<R> : NodeType;
+export type EdgeToNodeTypes<R extends EdgeRegistration> = EdgeToTypes<R> extends AnyNodeType ? EdgeToTypes<R> : AnyNodeType;
 
 // @public
 export type EdgeToTypes<R extends EdgeRegistration> = ExtractTargets<R["to"]>;
 
 // @public
-type EdgeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>, From extends readonly NodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
+type EdgeType<K extends string = string, S extends KindSchema = z.ZodObject<z.ZodRawShape>, From extends readonly AnyNodeType[] | undefined = undefined, To extends EdgeTargets | undefined = undefined> = Readonly<{
     [EDGE_TYPE_BRAND]: true;
     kind: K;
     schema: S;
@@ -2176,7 +2196,7 @@ type EdgeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = 
 type EdgeTypeForKey<G extends GraphDef, EK> = string extends EK ? DynamicEdgeType : EK extends keyof G["edges"] & string ? G["edges"][EK]["type"] : DynamicEdgeType;
 
 // @public
-export type EdgeWrites<E extends AnyEdgeType, From extends NodeType = NodeType, To extends NodeType = NodeType, Pairs extends EdgeEndpointPairTypes = {
+export type EdgeWrites<E extends AnyEdgeType, From extends AnyNodeType = AnyNodeType, To extends AnyNodeType = AnyNodeType, Pairs extends EdgeEndpointPairTypes = {
     from: From;
     to: To;
 }, InputId extends string = EdgeId<E>, G extends GraphDef = GraphWithoutOntology> = Pick<EdgeCollection<E, From, To, Pairs, InputId, G>, (typeof EDGE_WRITE_NAMES)[number]>;
@@ -2508,7 +2528,7 @@ class ExecutableProjectionQuery<Fields extends DatabaseProjection, Context, Resu
     }>;
 }
 
-// @public
+// @public (undocumented)
 class ExecutableQuery<G extends GraphDef, Aliases extends AliasMap, EdgeAliases extends EdgeAliasMap = {}, RecursiveAliases extends RecursiveAliasMap = {}, R = unknown> {
     constructor(config: QueryBuilderConfig, state: QueryBuilderState, selectFunction: (context: SelectContext<Aliases, EdgeAliases, RecursiveAliases>) => R);
     // @internal
@@ -2676,13 +2696,13 @@ type ExistsSubqueryExpressionNode = Readonly<{
 }>;
 
 // @public
-type ExpansionAliasNodeType<Axes, Exact extends NodeType, Default extends NodeType, Polymorphic extends NodeType> = [
+type ExpansionAliasNodeType<Axes, Exact extends AnyNodeType, Default extends AnyNodeType, Polymorphic extends AnyNodeType> = [
 Extract<Axes, "narrower">
 ] extends [never] ? [
 Extract<Axes, "subclasses">
 ] extends [never] ? [
 Extract<Axes, undefined>
-] extends [never] ? Exact : Default : Polymorphic : NodeType;
+] extends [never] ? Exact : Default : Polymorphic : AnyNodeType;
 
 // @public (undocumented)
 type ExpressionAliasContext<Aliases extends AliasMap, Edges extends EdgeAliasMap, Scope extends string = (keyof Aliases | keyof Edges) & string> = {
@@ -2942,23 +2962,23 @@ type ExternalRecordedReadSource = Readonly<{
 }> & RecordedReadSource;
 
 // @public (undocumented)
-export type ExtractAllowedPairs<From, To> = To extends readonly (infer ToNode extends NodeType)[] ? {
-    from: From extends readonly (infer FromNode extends NodeType)[] ? FromNode : NodeType;
+export type ExtractAllowedPairs<From, To> = To extends readonly (infer ToNode extends AnyNodeType)[] ? {
+    from: From extends readonly (infer FromNode extends AnyNodeType)[] ? FromNode : AnyNodeType;
     to: ToNode;
-} : To extends Record<string, readonly NodeType[]> ? {
+} : To extends Record<string, readonly AnyNodeType[]> ? {
     [K in keyof To & string]: {
-        from: Extract<From extends readonly (infer FromNode extends NodeType)[] ? FromNode : NodeType, {
+        from: Extract<From extends readonly (infer FromNode extends AnyNodeType)[] ? FromNode : AnyNodeType, {
             kind: K;
         }>;
-        to: To[K] extends readonly (infer ToNode extends NodeType)[] ? ToNode : NodeType;
+        to: To[K] extends readonly (infer ToNode extends AnyNodeType)[] ? ToNode : AnyNodeType;
     };
 }[keyof To & string] : {
-    from: NodeType;
-    to: NodeType;
+    from: AnyNodeType;
+    to: AnyNodeType;
 };
 
 // @public (undocumented)
-export type ExtractTargets<T> = T extends readonly (infer N extends NodeType)[] ? N : T extends Record<string, readonly (infer N extends NodeType)[]> ? N : never;
+export type ExtractTargets<T> = T extends readonly (infer N extends AnyNodeType)[] ? N : T extends Record<string, readonly (infer N extends AnyNodeType)[]> ? N : never;
 
 // @public
 type ExtraVerdict<M extends OptionalGraphBackendMember> = Readonly<{
@@ -3184,7 +3204,7 @@ export type FulltextSearchHit<N = Node> = Readonly<{
 }>;
 
 // @public (undocumented)
-export type FulltextSearchOptions<N extends NodeType = NodeType> = SearchScopeOptions<N> & Readonly<{
+export type FulltextSearchOptions<N extends AnyNodeType = AnyNodeType> = SearchScopeOptions<N> & Readonly<{
     query: string;
     limit: number;
     mode?: FulltextQueryMode;
@@ -3578,7 +3598,7 @@ export type GraphEdgeCollections<G extends GraphDef> = {
 
 // @public
 export type GraphEdgeForKinds<G extends GraphDef, K extends EdgeKinds<G>> = {
-    [P in K]: EdgeInGraph<G, G["edges"][P]["type"], G["edges"][P]["from"][number], G["edges"][P]["to"] extends readonly (infer N extends NodeType)[] ? N : G["edges"][P]["to"] extends (Record<string, readonly (infer N extends NodeType)[]>) ? N : NodeType>;
+    [P in K]: EdgeInGraph<G, G["edges"][P]["type"], G["edges"][P]["from"][number], G["edges"][P]["to"] extends readonly (infer N extends AnyNodeType)[] ? N : G["edges"][P]["to"] extends (Record<string, readonly (infer N extends AnyNodeType)[]>) ? N : AnyNodeType>;
 }[K];
 
 // @public (undocumented)
@@ -3650,6 +3670,7 @@ type GraphWriteFenceAcquisition = Readonly<{
 type GraphWriteLock = Readonly<{
     [GRAPH_WRITE_LOCK_BRAND]: true;
     coordination: GraphCommandCoordination | undefined;
+    graphLocks: RecordedGraphLockMemo | undefined;
 }>;
 
 // @public
@@ -3704,7 +3725,7 @@ export type HasMeta<Selection extends readonly string[] | undefined> = Selection
 
 // @public (undocumented)
 export type HeterogeneousNodeForKind<G extends GraphDef, K extends NodeKinds<G>> = G["nodes"][K] extends Readonly<{
-    type: infer N extends NodeType;
+    type: infer N extends AnyNodeType;
 }> ? Node<N> : never;
 
 // @public
@@ -3717,12 +3738,12 @@ type HeterogeneousNodeUpsertEntry = Readonly<{
 
 // @public
 export type HeterogeneousNodeUpsertInput<G extends GraphDef, K extends NodeKinds<G> = NodeKinds<G>> = {
-    [P in K]: G["nodes"][P] extends Readonly<{
-        type: infer N extends NodeType;
-    }> ? Readonly<{
+    [P in K]: G["nodes"][P] extends (Readonly<{
+        type: infer N extends AnyNodeType;
+    }>) ? Readonly<{
         kind: P;
         id: NodeId<N>;
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
     }> : never;
 }[K];
 
@@ -3803,7 +3824,7 @@ export type HybridSearchHit<N = Node> = Readonly<{
 }>;
 
 // @public (undocumented)
-export type HybridSearchOptions<N extends NodeType = NodeType> = SearchScopeOptions<N> & Readonly<{
+export type HybridSearchOptions<N extends AnyNodeType = AnyNodeType> = SearchScopeOptions<N> & Readonly<{
     vector: HybridVectorOptions;
     fulltext: HybridFulltextOptions;
     fusion?: HybridFusionOptions;
@@ -4469,7 +4490,7 @@ export type KindPopulationStatistics = Readonly<{
 
 // @public
 class KindRegistry {
-    constructor(nodeKinds: ReadonlyMap<string, NodeType>, edgeKinds: ReadonlyMap<string, AnyEdgeType>, closures: RegistryClosures, identity?: GraphIdentityConfig, composition?: CompositionRelation, edgeFacts?: ReadonlyMap<string, EdgeKindFacts>);
+    constructor(nodeKinds: ReadonlyMap<string, AnyNodeType>, edgeKinds: ReadonlyMap<string, AnyEdgeType>, closures: RegistryClosures, identity?: GraphIdentityConfig, composition?: CompositionRelation, edgeFacts?: ReadonlyMap<string, EdgeKindFacts>);
     areDisjoint(a: string, b: string): boolean;
     areEquivalent(a: string, b: string): boolean;
     // (undocumented)
@@ -4515,7 +4536,7 @@ class KindRegistry {
     getImpliedEdges(edgeKind: string): readonly string[];
     getImplyingEdges(edgeKind: string): readonly string[];
     getInverseEdge(edgeKind: string): string | undefined;
-    getNodeType(name: string): NodeType | undefined;
+    getNodeType(name: string): AnyNodeType | undefined;
     getParts(whole: string): readonly string[];
     getRelatedKinds(kind: string): readonly string[];
     getSubClassComponent(kind: string): readonly string[];
@@ -4539,7 +4560,7 @@ class KindRegistry {
     // (undocumented)
     readonly narrowerClosure: ReadonlyMap<string, ReadonlySet<string>>;
     // (undocumented)
-    readonly nodeKinds: ReadonlyMap<string, NodeType>;
+    readonly nodeKinds: ReadonlyMap<string, AnyNodeType>;
     // (undocumented)
     readonly partOfClosure: ReadonlyMap<string, ReadonlySet<string>>;
     // (undocumented)
@@ -4561,6 +4582,9 @@ type KindRemovalRow = Readonly<{
     lastAttemptedAt: string;
     lastError: string | undefined;
 }>;
+
+// @public
+type KindSchema = z.ZodObject<z.ZodRawShape> | z.ZodReadonly<z.ZodObject<z.ZodRawShape>>;
 
 // @public
 export type LabelPropagationMembership = Readonly<{
@@ -4789,8 +4813,42 @@ export type MisassignedEdgeEndpointRow = Readonly<{
 const NATIVE_TRANSACTION_STATE: unique symbol;
 
 // @public
+interface NativeTransactionCalls {
+    adoptionsInFlight?: number;
+    ending?: {
+        drain?: Promise<void>;
+        resolve?: () => void;
+    };
+    inFlight: number;
+    readOnlyScopes?: {
+        graphId: string;
+    }[];
+    recordedGraphCaptures?: Set<string>;
+    unitDepth: number;
+    unitRoot: object | undefined;
+}
+
+// @public
 type NativeTransactionState = Readonly<{
     [NATIVE_TRANSACTION_STATE]: true;
+    calls: NativeTransactionCalls;
+    savepoints: SavepointRegistry;
+    engineSavepointLevels: object[];
+    engineSavepointRecoveries: {
+        failure: Readonly<{
+            cause: unknown;
+        }> | undefined;
+    }[];
+    engineReadsInFlight: object[];
+    engineCallsInFlight: object[];
+    storeCallsInFlight: object[];
+    schemaWriteAdoptingCalls: object[];
+    bindingStatementsInFlight: object[];
+    doom: {
+        failure: Readonly<{
+            cause: unknown;
+        }> | undefined;
+    };
 }>;
 
 // @public
@@ -4840,7 +4898,7 @@ export type NeighborsOptions<G extends GraphDef> = TemporalAlgorithmOptions & It
 }>;
 
 // @public
-type Node<N extends NodeType = NodeType> = Readonly<{
+type Node<N extends AnyNodeType = AnyNodeType> = Readonly<{
     kind: N["kind"];
     id: NodeId<N>;
     meta: NodeMeta;
@@ -4856,7 +4914,7 @@ const NODE_TYPE_BRAND: "__nodeType";
 const NODE_WRITE_NAMES: readonly ["create", "createFromRecord", "update", "reparent", "bulkReparent", "compareAndSet", "updateWhere", "delete", "hardDelete", "upsertById", "upsertByIdFromRecord", "bulkCreate", "bulkReplaceById", "bulkUpsertById", "bulkInsert", "bulkDelete", "bulkHardDelete", "getOrCreateByConstraint", "bulkGetOrCreateByConstraint"];
 
 // @public
-type NodeAccessor<N extends NodeType> = IsDynamicNodeType<N> extends true ? DynamicNodeAccessor : Readonly<{
+type NodeAccessor<N extends AnyNodeType> = IsDynamicNodeType<N> extends true ? DynamicNodeAccessor : Readonly<{
     id: StringFieldAccessor;
     kind: StringFieldAccessor;
     $fulltext: FulltextAccessor;
@@ -4864,7 +4922,7 @@ type NodeAccessor<N extends NodeType> = IsDynamicNodeType<N> extends true ? Dyna
 }> & PropsAccessor<N>;
 
 // @public
-type NodeAlias<K extends NodeType = NodeType, Optional extends boolean = false> = Readonly<{
+type NodeAlias<K extends AnyNodeType = AnyNodeType, Optional extends boolean = false> = Readonly<{
     type: K;
     alias: string;
     optional: Optional;
@@ -4913,17 +4971,17 @@ type NodeChange = Readonly<{
 }>;
 
 // @public
-type NodeCollection<N extends NodeType, CN extends string = string, Whole extends CompositionWholeInput = CompositionWholeInput> = Readonly<{
-    create<const Via extends CompositionViaRef | undefined = CompositionViaRef | undefined>(props: z.input<N["schema"]>, options?: NodeCreateOptions<Via, Whole>): Promise<Node<N>>;
+type NodeCollection<N extends AnyNodeType, CN extends string = string, Whole extends CompositionWholeInput = CompositionWholeInput> = Readonly<{
+    create<const Via extends CompositionViaRef | undefined = CompositionViaRef | undefined>(props: PropsInput<N["schema"]>, options?: NodeCreateOptions<Via, Whole>): Promise<Node<N>>;
     getById: (id: NodeId<N>, options?: QueryOptions) => Promise<Node<N> | undefined>;
     getByIds: (ids: readonly NodeId<N>[], options?: QueryOptions) => Promise<readonly (Node<N> | undefined)[]>;
-    update: (id: NodeId<N>, props: Partial<z.input<N["schema"]>>, options?: ValidityEndMutation) => Promise<Node<N>>;
+    update: (id: NodeId<N>, props: PartialPropsInput<N["schema"]>, options?: ValidityEndMutation) => Promise<Node<N>>;
     compareAndSet: (id: NodeId<N>, params: Readonly<{
         expected: CompareAndSetExpected<z.input<N["schema"]>>;
-        patch: Partial<z.input<N["schema"]>>;
+        patch: PartialPropsInput<N["schema"]>;
     }>) => Promise<boolean>;
     updateWhere: (params: Readonly<{
-        patch: Partial<z.input<N["schema"]>>;
+        patch: PartialPropsInput<N["schema"]>;
         candidates?: NodeCandidateQuery;
         where?: (accessor: string extends N["kind"] ? DynamicNodeAccessor : NodeAccessor<N>) => Predicate;
         exists?: readonly Readonly<{
@@ -4952,7 +5010,7 @@ type NodeCollection<N extends NodeType, CN extends string = string, Whole extend
     }>, temporal?: QueryOptions) => Promise<Node<N>[]>;
     count: (temporal?: QueryOptions) => Promise<number>;
     createFromRecord: (data: Record<string, unknown>, options?: NodeCreateOptions) => Promise<Node<N>>;
-    upsertById: (id: string, props: z.input<N["schema"]>, options?: Readonly<{
+    upsertById: (id: string, props: PropsInput<N["schema"]>, options?: Readonly<{
         validFrom?: string | null;
         onImmutableLowerBound?: "preserve" | "refuse";
     }> & ValidityEndMutation) => Promise<Node<N>>;
@@ -4961,35 +5019,35 @@ type NodeCollection<N extends NodeType, CN extends string = string, Whole extend
         onImmutableLowerBound?: "preserve" | "refuse";
     }> & ValidityEndMutation) => Promise<Node<N>>;
     bulkCreate<const Via extends CompositionViaRef | undefined = CompositionViaRef | undefined>(items: readonly (Readonly<{
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
     }> & NodeCreateOptions<Via, Whole>)[]): Promise<Node<N>[]>;
     bulkUpsertById: (items: readonly (Readonly<{
         id: string;
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
         validFrom?: string | null;
         onImmutableLowerBound?: "preserve" | "refuse";
     }> & ValidityEndMutation)[]) => Promise<Node<N>[]>;
     bulkReplaceById: (items: readonly Readonly<{
         id: string;
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
     }>[]) => Promise<Node<N>[]>;
     bulkInsert: (items: readonly Readonly<{
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
         id?: string;
         validFrom?: string | null;
         validTo?: string;
     }>[]) => Promise<void>;
     bulkDelete: (ids: readonly NodeId<N>[]) => Promise<void>;
     bulkHardDelete: (ids: readonly NodeId<N>[]) => Promise<void>;
-    findByConstraint: (constraintName: CN, props: z.input<N["schema"]>) => Promise<Node<N> | undefined>;
+    findByConstraint: (constraintName: CN, props: PropsInput<N["schema"]>) => Promise<Node<N> | undefined>;
     bulkFindByConstraint: (constraintName: CN, items: readonly Readonly<{
-        props: z.input<N["schema"]>;
+        props: PropsInput<N["schema"]>;
     }>[]) => Promise<(Node<N> | undefined)[]>;
     bulkFindByIndex: (indexName: string, items: readonly Readonly<{
-        props: Partial<z.input<N["schema"]>>;
+        props: PartialPropsInput<N["schema"]>;
     }>[], options?: NodeBulkFindByIndexOptions) => Promise<readonly Node<N>[][]>;
-    getOrCreateByConstraint<const Via extends CompositionViaRef | undefined = CompositionViaRef | undefined>(constraintName: CN, props: z.input<N["schema"]>, options?: NodeGetOrCreateByConstraintOptions<Via, Whole>): Promise<NodeGetOrCreateByConstraintResult<N>>;
-    bulkGetOrCreateByConstraint<const Via extends CompositionViaRef | undefined = CompositionViaRef | undefined>(constraintName: CN, items: readonly NodeBulkGetOrCreateByConstraintItem<z.input<N["schema"]>, Via, Whole>[], options?: NodeBulkGetOrCreateByConstraintOptions): Promise<NodeGetOrCreateByConstraintResult<N>[]>;
+    getOrCreateByConstraint<const Via extends CompositionViaRef | undefined = CompositionViaRef | undefined>(constraintName: CN, props: PropsInput<N["schema"]>, options?: NodeGetOrCreateByConstraintOptions<Via, Whole>): Promise<NodeGetOrCreateByConstraintResult<N>>;
+    bulkGetOrCreateByConstraint<const Via extends CompositionViaRef | undefined = CompositionViaRef | undefined>(constraintName: CN, items: readonly NodeBulkGetOrCreateByConstraintItem<PropsInput<N["schema"]>, Via, Whole>[], options?: NodeBulkGetOrCreateByConstraintOptions): Promise<NodeGetOrCreateByConstraintResult<N>[]>;
 }>;
 
 // @public (undocumented)
@@ -5028,7 +5086,7 @@ export type NodeCreateOptions<Via extends CompositionViaRef | undefined = Compos
 }>;
 
 // @public
-export type NodeCurrentReads<N extends NodeType, CN extends string = string> = Pick<NodeCollection<N, CN>, (typeof CURRENT_ONLY_READ_NAMES)[number]>;
+export type NodeCurrentReads<N extends AnyNodeType, CN extends string = string> = Pick<NodeCollection<N, CN>, (typeof CURRENT_ONLY_READ_NAMES)[number]>;
 
 // @public
 export type NodeDeleteOptions = Readonly<{
@@ -5062,13 +5120,13 @@ export type NodeGetOrCreateByConstraintOptions<Via extends CompositionViaRef | u
 }>;
 
 // @public
-export type NodeGetOrCreateByConstraintResult<N extends NodeType> = Readonly<{
+export type NodeGetOrCreateByConstraintResult<N extends AnyNodeType> = Readonly<{
     node: Node<N>;
     action: GetOrCreateAction;
 }>;
 
 // @public
-type NodeId<N extends NodeType> = string & Readonly<{
+type NodeId<N extends AnyNodeType = AnyNodeType> = string & Readonly<{
     [__nodeId]: N;
 }>;
 
@@ -5147,7 +5205,7 @@ type NodeMetadataAccessor = Readonly<{
 }>;
 
 // @public
-type NodeOrderField<N extends NodeType> = IsDynamicNodeType<N> extends true ? string : "id" | "kind" | `meta.${keyof SelectableNodeMeta}` | (keyof z.infer<N["schema"]> & string);
+type NodeOrderField<N extends AnyNodeType> = IsDynamicNodeType<N> extends true ? string : "id" | "kind" | `meta.${keyof SelectableNodeMeta}` | (keyof z.infer<N["schema"]> & string);
 
 // @public
 type NodePredicate = Readonly<{
@@ -5157,7 +5215,7 @@ type NodePredicate = Readonly<{
 }>;
 
 // @public (undocumented)
-export type NodeProjectionPropertyKey<N extends NodeType> = Exclude<keyof Node<N>, "id" | "kind" | "meta"> & string;
+export type NodeProjectionPropertyKey<N extends AnyNodeType> = Exclude<keyof Node<N>, "id" | "kind" | "meta"> & string;
 
 // @public
 type NodePropertyExpectation = Readonly<{
@@ -5175,7 +5233,15 @@ type NodePropsFor<N extends Readonly<{
 }> ? z.infer<N["schema"]> : never;
 
 // @public
-type NodeRef<N extends NodeType = NodeType> = Node<N> | Readonly<{
+export interface NodePropsSchemaLookup<G extends GraphDef = GraphDef> {
+    // (undocumented)
+    <K extends NodeKinds<G>>(kind: K): G["nodes"][K]["type"]["schema"] | undefined;
+    // (undocumented)
+    (kind: string): KindSchema | undefined;
+}
+
+// @public
+type NodeRef<N extends AnyNodeType = AnyNodeType> = Node<N> | Readonly<{
     kind: N["kind"];
     id: string;
 }>;
@@ -5204,7 +5270,7 @@ export interface NodeReferenceLookup<G extends GraphDef> {
 }
 
 // @public
-type NodeRegistration<N extends NodeType = NodeType> = Readonly<{
+type NodeRegistration<N extends AnyNodeType = AnyNodeType> = Readonly<{
     type: N;
     unique?: readonly UniqueConstraint<N["schema"]>[];
     onDelete?: DeleteBehavior;
@@ -5236,13 +5302,13 @@ type NodeRow = Readonly<{
 }>;
 
 // @public
-type NodeRowLock = "edgeEndpoint" | "delete";
+type NodeRowLock = "edgeEndpoint" | "delete" | "update";
 
 // @public
-export type NodeTemporalReads<N extends NodeType, CN extends string = string> = Pick<NodeCollection<N, CN>, (typeof NODE_TEMPORAL_READ_NAMES)[number]>;
+export type NodeTemporalReads<N extends AnyNodeType, CN extends string = string> = Pick<NodeCollection<N, CN>, (typeof NODE_TEMPORAL_READ_NAMES)[number]>;
 
 // @public
-type NodeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+type NodeType<K extends string = string, S extends KindSchema = z.ZodObject<z.ZodRawShape>> = Readonly<{
     [NODE_TYPE_BRAND]: true;
     __nodeKind?: K;
     kind: K;
@@ -5252,7 +5318,7 @@ type NodeType<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = 
 }>;
 
 // @public
-export type NodeWrites<N extends NodeType, CN extends string = string, Whole extends CompositionWholeInput = CompositionWholeInput> = Pick<NodeCollection<N, CN, Whole>, (typeof NODE_WRITE_NAMES)[number]>;
+export type NodeWrites<N extends AnyNodeType, CN extends string = string, Whole extends CompositionWholeInput = CompositionWholeInput> = Pick<NodeCollection<N, CN, Whole>, (typeof NODE_WRITE_NAMES)[number]>;
 
 // @public (undocumented)
 type NonNegativeIntegerString = Exclude<`${bigint}`, `-${string}`>;
@@ -5411,15 +5477,41 @@ export type OntologyIntrospection = Readonly<{
 // @public
 type OntologyRelation = Readonly<{
     metaEdge: MetaEdge;
-    from: NodeType | AnyEdgeType | string;
-    to: NodeType | AnyEdgeType | string;
+    from: AnyNodeType | AnyEdgeType | string;
+    to: AnyNodeType | AnyEdgeType | string;
 }> & CompositionRealization;
 
 // @public
-type Operation<Engine extends TransactionBackend = TransactionBackend> = OperationScoped<Readonly<{
+type Operation<Engine extends TransactionBackend = TransactionBackend> = OperationScoped<{
+    [OPERATION_IN_FLIGHT]: boolean;
+    [OPERATION_ROLLBACK_RECOVERY]: {
+        failure: Readonly<{
+            cause: unknown;
+        }> | undefined;
+    } | undefined;
+    [OPERATION_EFFECT_DISPATCH]?: (() => void) | undefined;
+} & Readonly<{
     [OPERATION_SESSION]: TransactionSession<Engine>;
+    [OPERATION_ROOT]: Operation;
+    [OPERATION_PARENT]: Operation | undefined;
     backend: OperationScoped<Engine>;
+    control: OperationScoped<Engine>;
 }>>;
+
+// @public (undocumented)
+const OPERATION_EFFECT_DISPATCH: unique symbol;
+
+// @public (undocumented)
+const OPERATION_IN_FLIGHT: unique symbol;
+
+// @public (undocumented)
+const OPERATION_PARENT: unique symbol;
+
+// @public (undocumented)
+const OPERATION_ROLLBACK_RECOVERY: unique symbol;
+
+// @public (undocumented)
+const OPERATION_ROOT: unique symbol;
 
 // @public (undocumented)
 const OPERATION_SCOPED: unique symbol;
@@ -5527,6 +5619,9 @@ type ParameterRef = Readonly<{
 }>;
 
 // @public
+export type PartialPropsInput<S extends z.ZodType> = Partial<z.input<S>> | Partial<DeepReadonlyInput<z.input<S>>>;
+
+// @public
 export type PathNode = Readonly<{
     id: string;
     kind: string;
@@ -5581,13 +5676,13 @@ type PointerSegmentsForObject<T, Current extends Depth> = {
 }[ObjectPointerKey<T>];
 
 // @public
-export type PolymorphicNodeReference<N extends NodeType> = N extends NodeType ? Readonly<{
+export type PolymorphicNodeReference<N extends AnyNodeType> = N extends AnyNodeType ? Readonly<{
     kind: string;
     id: NodeId<PolymorphicNodeType<N>>;
 }> : never;
 
 // @public
-type PolymorphicNodeType<N extends NodeType> = Omit<N, "kind" | "__nodeKind"> & Readonly<{
+type PolymorphicNodeType<N extends AnyNodeType> = Omit<N, "kind" | "__nodeKind"> & Readonly<{
     kind: string;
     __nodeKind?: N["kind"];
 }>;
@@ -5606,7 +5701,7 @@ type Predicate = Readonly<{
 }>;
 
 // @public
-type PredicateExpression = ComparisonPredicate | TupleComparisonPredicate | StringPredicate | NullPredicate | BetweenPredicate | ArrayPredicate | ObjectPredicate | AndPredicate | OrPredicate | NotPredicate | AggregateComparisonPredicate | ExistsSubquery | InSubquery | VectorSimilarityPredicate | FulltextMatchPredicate | DatabaseExpressionPredicate;
+type PredicateExpression = ComparisonPredicate | TupleComparisonPredicate | StringPredicate | NullPredicate | BetweenPredicate | ArrayPredicate | ObjectPredicate | AndPredicate | OrPredicate | NotPredicate | AggregateComparisonPredicate | ExistsSubquery | InSubquery | VectorSimilarityPredicate | FulltextMatchPredicate | RelevanceComparisonPredicate | DatabaseExpressionPredicate;
 
 // @public (undocumented)
 type PreparedBindings<Parameters extends PreparedParameterDeclaration> = {
@@ -5653,10 +5748,11 @@ type ProjectedField = Readonly<{
     outputName: string;
     source: AggregateExpr | DatabaseExpression | FieldRef;
     cteAlias?: string;
+    batchExactDouble?: true;
 }>;
 
 // @public (undocumented)
-export type ProjectedNodeResult<N extends NodeType, Selection extends readonly string[] | undefined> = Readonly<Pick<Node<N>, "id" | "kind">> & Readonly<SelectedNodeProps<N, Selection>> & (HasMeta<Selection> extends true ? Readonly<{
+export type ProjectedNodeResult<N extends AnyNodeType, Selection extends readonly string[] | undefined> = Readonly<Pick<Node<N>, "id" | "kind">> & Readonly<SelectedNodeProps<N, Selection>> & (HasMeta<Selection> extends true ? Readonly<{
     meta: NodeMeta;
 }> : EmptyShape);
 
@@ -5691,9 +5787,12 @@ infer Head extends PropertyKey,
 ]) ? Head extends keyof Value ? PropertyValue<Value[Head], Tail> : unknown : unknown;
 
 // @public
-type PropsAccessor<N extends NodeType> = Readonly<{
+type PropsAccessor<N extends AnyNodeType> = Readonly<{
     [K in CommonPropertyKeys<NodePropsFor<N>>]-?: FieldAccessor<NodePropsFor<N>[K]>;
 }>;
+
+// @public
+export type PropsInput<S extends z.ZodType> = z.input<S> | DeepReadonlyInput<z.input<S>>;
 
 // @public (undocumented)
 export type PruneRecordedInstantsOptions = Readonly<{
@@ -5752,6 +5851,7 @@ type QueryAst = Readonly<{
     temporalMode: TemporalOptions;
     recordedAsOf?: string;
     orderBy?: readonly OrderSpec[];
+    reverseSelectionOrder?: true;
     limit?: number;
     offset?: number;
     groupBy?: GroupBySpec;
@@ -5890,6 +5990,7 @@ type QueryBuilderState = Readonly<{
     resultPredicate?: PredicateExpression;
     projection: readonly ProjectedField[];
     orderBy: readonly OrderSpec[];
+    reverseSelectionOrder?: true;
     aggregateOrderBy: readonly AggregateOrderSpec[];
     limit: number | undefined;
     offset: number | undefined;
@@ -6080,6 +6181,9 @@ export type RecordedAdjacencyPage<T> = Readonly<{
 }>;
 
 // @public
+type RecordedGraphLockMemo = Map<string, Promise<GraphWriteFenceAcquisition>>;
+
+// @public
 export type RecordedHeterogeneousNodeWriteBatch<G extends GraphDef> = Readonly<{
     writeNodeUpsertBatch: <const Entries extends readonly HeterogeneousNodeUpsertInput<G>[]>(entries: Entries) => Promise<HeterogeneousNodeUpsertResult<G, Entries>>;
 }>;
@@ -6151,6 +6255,11 @@ export type RecordedScanPage<T> = Readonly<{
 }>;
 
 // @public
+interface RecordedSessionState {
+    binding: unknown;
+}
+
+// @public
 type RecordedSourceTable = "nodes" | "edges" | "identityAssertions";
 
 // @public
@@ -6160,7 +6269,7 @@ export type RecordedStoreView<G extends GraphDef> = RecordedStoreViewImplementat
 export const RecordedStoreView: new <G extends GraphDef>(store: Store<G>, coordinate: ReadCoordinate) => RecordedStoreView<G>;
 
 // @public
-export type RecordedStoreViewEdgeCollection<E extends AnyEdgeType, From extends NodeType = NodeType, To extends NodeType = NodeType, Pairs extends EdgeEndpointPairTypes = {
+export type RecordedStoreViewEdgeCollection<E extends AnyEdgeType, From extends AnyNodeType = AnyNodeType, To extends AnyNodeType = AnyNodeType, Pairs extends EdgeEndpointPairTypes = {
     from: From;
     to: To;
 }, G extends GraphDef = GraphWithoutOntology> = Pick<StoreViewEdgeCollection<E, From, To, Pairs, G>, (typeof RECORDED_POINT_READ_NAMES)[number]> & Readonly<{
@@ -6182,7 +6291,7 @@ export class RecordedStoreViewImplementation<G extends GraphDef> extends Coordin
 }
 
 // @public
-export type RecordedStoreViewNodeCollection<N extends NodeType> = Pick<StoreViewNodeCollection<N>, (typeof RECORDED_POINT_READ_NAMES)[number]> & Readonly<{
+export type RecordedStoreViewNodeCollection<N extends AnyNodeType> = Pick<StoreViewNodeCollection<N>, (typeof RECORDED_POINT_READ_NAMES)[number]> & Readonly<{
     scan: (options?: RecordedScanOptions) => Promise<RecordedScanPage<Node<N>>>;
 }>;
 
@@ -6410,8 +6519,36 @@ type ReleaseUniquesByOwnerParams = Readonly<{
     keep: readonly KeptUniqueClaim[];
 }>;
 
+// @public
+type RelevanceComparisonPredicate = Readonly<{
+    __type: "relevance_comparison";
+    source: RelevanceSortSource;
+    op: "eq" | "gt" | "lt";
+    value: string | number;
+}> | Readonly<{
+    __type: "relevance_comparison";
+    source: RelevanceSortSource;
+    op: "isNull" | "isNotNull";
+}>;
+
+// @public
+type RelevanceSortSource = "fulltext_rank" | "vector_distance" | "hybrid_score" | "hybrid_node_id";
+
 // @public (undocumented)
 type RemovalMaterializationBackend = Pick<GraphBackend, "ensureKindRemovalsTable" | "getPendingKindRemovals" | "getAllKindRemovals" | "recordKindRemoval" | "ensureReconciliationMarkersTable" | "getReconciliationMarker" | "setReconciliationMarker">;
+
+// @public
+type RepeatableApproximateSearch = Readonly<{
+    repeatable: true;
+    holds: "always";
+}> | Readonly<{
+    repeatable: true;
+    holds: "for-unchanged-plan";
+    holdConstant: string;
+}> | Readonly<{
+    repeatable: false;
+    reason: string;
+}>;
 
 // @public (undocumented)
 export interface RequiredEdgeCollectionLookup<G extends GraphDef = GraphDef> {
@@ -6423,12 +6560,28 @@ export interface RequiredEdgeCollectionLookup<G extends GraphDef = GraphDef> {
     (kind: string): DynamicEdgeCollection;
 }
 
+// @public
+export interface RequiredEdgePropsSchemaLookup<G extends GraphDef = GraphDef> {
+    // (undocumented)
+    <K extends EdgeKinds<G>>(kind: K): G["edges"][K]["type"]["schema"];
+    // (undocumented)
+    (kind: string): KindSchema;
+}
+
 // @public (undocumented)
 export interface RequiredNodeCollectionLookup {
     // (undocumented)
     <T extends RuntimeNodeKind>(token: T): RuntimeNodeCollection<T>;
     // (undocumented)
     <const K extends string>(kind: K): DynamicNodeCollection<K>;
+}
+
+// @public
+export interface RequiredNodePropsSchemaLookup<G extends GraphDef = GraphDef> {
+    // (undocumented)
+    <K extends NodeKinds<G>>(kind: K): G["nodes"][K]["type"]["schema"];
+    // (undocumented)
+    (kind: string): KindSchema;
 }
 
 // @public
@@ -6444,6 +6597,7 @@ type ResolvedNodeUpdateBatchEntry = Readonly<{
     id: string;
     props: Readonly<Record<string, unknown>>;
     expectedVersion: number;
+    expectedProps: string;
 }>;
 
 // @public
@@ -6485,10 +6639,10 @@ export type ResolvedStoreCore<G extends GraphDef> = StoreCore<G> & AddedStoreRea
 }>;
 
 // @public
-export type ResolveNode<G extends GraphDef, K extends string, E extends DefaultAliasExpansionAxis> = K extends NodeKinds<G> ? G["nodes"][K] extends NodeRegistration<infer N extends NodeType> ? Node<SearchNodeType<N, E>> : Node : Node;
+export type ResolveNode<G extends GraphDef, K extends string, E extends DefaultAliasExpansionAxis> = K extends NodeKinds<G> ? G["nodes"][K] extends NodeRegistration<infer N extends AnyNodeType> ? Node<SearchNodeType<N, E>> : Node : Node;
 
 // @public
-export type ResolveNodeType<G extends GraphDef, K extends string> = K extends NodeKinds<G> ? G["nodes"][K] extends NodeRegistration<infer N extends NodeType> ? N : NodeType : NodeType;
+export type ResolveNodeType<G extends GraphDef, K extends string> = K extends NodeKinds<G> ? G["nodes"][K] extends NodeRegistration<infer N extends AnyNodeType> ? N : NodeType : NodeType;
 
 // @public
 type ResolvePathAlias<PC, A extends string> = PC extends string ? PC : PC extends true ? `${A}_path` : PC extends QualifiedRecursivePathOption ? PC["alias"] extends string ? PC["alias"] : `${A}_path` : never;
@@ -6525,23 +6679,23 @@ export type RuntimeBulkEdgeSourceGroup<T extends RuntimeNodeKind> = T extends Ru
 export type RuntimeEdgeCollection<T extends RuntimeEdgeKind> = DynamicEdgeCollection<RuntimeEdgeTypeFor<T>>;
 
 // @public
-export type RuntimeEdgeFor<T extends RuntimeEdgeKind> = T extends RuntimeEdgeKind ? Edge<RuntimeEdgeTypeFor<T>, NodeType, NodeType> : never;
+export type RuntimeEdgeFor<T extends RuntimeEdgeKind> = T extends RuntimeEdgeKind ? Edge<RuntimeEdgeTypeFor<T>, AnyNodeType, AnyNodeType> : never;
 
 // @public
-type RuntimeEdgeKind<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+type RuntimeEdgeKind<K extends string = string, S extends KindSchema = KindSchema> = Readonly<{
     entity: "edge";
     kind: K;
     [RUNTIME_KIND_TOKEN_BRAND]: S;
 }>;
 
 // @public
-type RuntimeEdgeTypeFor<T extends RuntimeEdgeKind> = T extends RuntimeEdgeKind<infer K, infer S> ? EdgeType<K, S, readonly NodeType[] | undefined, readonly NodeType[] | undefined> : never;
+type RuntimeEdgeTypeFor<T extends RuntimeEdgeKind> = T extends RuntimeEdgeKind<infer K, infer S> ? EdgeType<K, S, readonly AnyNodeType[] | undefined, readonly AnyNodeType[] | undefined> : never;
 
 // @public
 export type RuntimeNodeCollection<T extends RuntimeNodeKind> = WidenBrandedIds<NodeCollection<RuntimeNodeTypeFor<T>, string, CompositionWholeInput>>;
 
 // @public
-type RuntimeNodeKind<K extends string = string, S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+type RuntimeNodeKind<K extends string = string, S extends KindSchema = KindSchema> = Readonly<{
     entity: "node";
     kind: K;
     [RUNTIME_KIND_TOKEN_BRAND]: S;
@@ -6555,6 +6709,34 @@ export type RuntimeNodeReferenceFor<T extends RuntimeNodeKind> = T extends Runti
 
 // @public
 type RuntimeNodeTypeFor<T extends RuntimeNodeKind> = T extends RuntimeNodeKind<infer K, infer S> ? NodeType<K, S> : never;
+
+// @public (undocumented)
+type SavepointEffect = Readonly<{
+    publish: () => void;
+    discard: (cause: unknown) => void;
+}>;
+
+// @public
+interface SavepointRegistry {
+    // (undocumented)
+    readonly checkpoints: Set<Checkpoint>;
+    // (undocumented)
+    scope: SavepointScope | undefined;
+}
+
+// @public (undocumented)
+interface SavepointScope {
+    // (undocumented)
+    parent: SavepointScope | undefined;
+    // (undocumented)
+    pending: SavepointEffect[];
+    // (undocumented)
+    restores: (() => void)[];
+    // (undocumented)
+    rollback: Readonly<{
+        cause: unknown;
+    }> | undefined;
+}
 
 // @public (undocumented)
 type ScalarExpressionSubqueryRelation<T> = ExpressionSubqueryRelation<readonly [ExpressionProjectionEntry<T>]>;
@@ -6676,10 +6858,10 @@ type SearchableMetadata = Readonly<{
 }>;
 
 // @public
-export type SearchNodeType<N extends NodeType, E extends DefaultAliasExpansionAxis> = [E] extends ["exact"] ? N : PolymorphicNodeType<N>;
+export type SearchNodeType<N extends AnyNodeType, E extends DefaultAliasExpansionAxis> = [E] extends ["exact"] ? N : PolymorphicNodeType<N>;
 
 // @public
-export type SearchScopeOptions<N extends NodeType = NodeType> = Readonly<{
+export type SearchScopeOptions<N extends AnyNodeType = AnyNodeType> = Readonly<{
     where?: (accessor: NodeAccessor<N>) => Predicate;
     offset?: number;
     expansion?: DefaultAliasExpansionAxis | undefined;
@@ -6704,7 +6886,7 @@ type SelectableEdgeMeta = Readonly<{
 }>;
 
 // @public
-type SelectableNode<N extends NodeType> = N extends NodeType ? IsDynamicNodeType<N> extends true ? DynamicSelectableNode : Readonly<{
+type SelectableNode<N extends AnyNodeType> = N extends AnyNodeType ? IsDynamicNodeType<N> extends true ? DynamicSelectableNode : Readonly<{
     id: NodeId<N>;
     kind: N["kind"];
     meta: SelectableNodeMeta;
@@ -6733,7 +6915,7 @@ type SelectContext<Aliases extends AliasMap, EdgeAliases extends EdgeAliasMap = 
 export type SelectedEdgeProps<E extends AnyEdgeType, Selection extends readonly string[] | undefined> = Selection extends readonly string[] ? Pick<Edge<E>, Extract<Selection[number], EdgeProjectionPropertyKey<E>>> : EmptyShape;
 
 // @public (undocumented)
-export type SelectedNodeProps<N extends NodeType, Selection extends readonly string[] | undefined> = Selection extends readonly string[] ? Pick<Node<N>, Extract<Selection[number], NodeProjectionPropertyKey<N>>> : EmptyShape;
+export type SelectedNodeProps<N extends AnyNodeType, Selection extends readonly string[] | undefined> = Selection extends readonly string[] ? Pick<Node<N>, Extract<Selection[number], NodeProjectionPropertyKey<N>>> : EmptyShape;
 
 // @public
 type SelectiveField = Readonly<{
@@ -6835,6 +7017,9 @@ type SerializedUniqueConstraint = Readonly<{
     scope: UniquenessScope;
     collation: Collation;
 }>;
+
+// @public (undocumented)
+const SESSION_CONTROL: unique symbol;
 
 // @public (undocumented)
 const SESSION_TRANSACTION: unique symbol;
@@ -7075,10 +7260,10 @@ export type StoreCore<G extends GraphDef> = Readonly<{
     getNodeByRef: NodeReferenceLookup<G>;
     getEdgeCollection: EdgeCollectionLookup<G>;
     getEdgeCollectionOrThrow: RequiredEdgeCollectionLookup<G>;
-    getNodePropsSchema: (kind: string) => z.ZodObject<z.ZodRawShape> | undefined;
-    getNodePropsSchemaOrThrow: (kind: string) => z.ZodObject<z.ZodRawShape>;
-    getEdgePropsSchema: (kind: string) => z.ZodObject<z.ZodRawShape> | undefined;
-    getEdgePropsSchemaOrThrow: (kind: string) => z.ZodObject<z.ZodRawShape>;
+    getNodePropsSchema: NodePropsSchemaLookup<G>;
+    getNodePropsSchemaOrThrow: RequiredNodePropsSchemaLookup<G>;
+    getEdgePropsSchema: EdgePropsSchemaLookup<G>;
+    getEdgePropsSchemaOrThrow: RequiredEdgePropsSchemaLookup<G>;
     introspect: () => SchemaIntrospection;
     describe: () => Promise<StoreDescription>;
     validateStore: (options: ValidateStoreOptions) => Promise<StoreValidationPage>;
@@ -7208,9 +7393,9 @@ type StoreRuntime<G extends GraphDef> = Readonly<{
     endpointSetRead: BundleVerdictOf<typeof ENDPOINT_SET_READ>;
     queryBackend: (target?: OperationEntry) => GraphBackend;
     sealedQuery: (coordinate: ReadCoordinate) => InitialQueryBuilder<G, "sealed">;
-    recordedNodeGetById: <N extends NodeType>(kind: string, id: NodeId<N>, coordinate: ReadCoordinate) => Promise<Node<N> | undefined>;
-    recordedNodeGetByIds: <N extends NodeType>(kind: string, ids: readonly NodeId<N>[], coordinate: ReadCoordinate) => Promise<readonly (Node<N> | undefined)[]>;
-    recordedNodeScan: <N extends NodeType>(kind: string, coordinate: ReadCoordinate, options?: RecordedScanOptions) => Promise<RecordedScanPage<Node<N>>>;
+    recordedNodeGetById: <N extends AnyNodeType>(kind: string, id: NodeId<N>, coordinate: ReadCoordinate) => Promise<Node<N> | undefined>;
+    recordedNodeGetByIds: <N extends AnyNodeType>(kind: string, ids: readonly NodeId<N>[], coordinate: ReadCoordinate) => Promise<readonly (Node<N> | undefined)[]>;
+    recordedNodeScan: <N extends AnyNodeType>(kind: string, coordinate: ReadCoordinate, options?: RecordedScanOptions) => Promise<RecordedScanPage<Node<N>>>;
     recordedEdgeGetById: <E extends AnyEdgeType>(kind: string, id: EdgeId<E>, coordinate: ReadCoordinate) => Promise<Edge<E> | undefined>;
     recordedEdgeGetByIds: <E extends AnyEdgeType>(kind: string, ids: readonly EdgeId<E>[], coordinate: ReadCoordinate) => Promise<readonly (Edge<E> | undefined)[]>;
     recordedAdjacency?: (root: Readonly<{
@@ -7384,20 +7569,20 @@ type StoreRuntime<G extends GraphDef> = Readonly<{
         done: boolean;
     }>>;
     lockIdentityImportTarget: (target: Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>) => Promise<void>;
-    foldImportedIdentityNodes: (target: Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, references: readonly Readonly<{
+    foldImportedIdentityNodes: (entry: OperationEntry, references: readonly Readonly<{
         kind: string;
         id: string;
     }>[]) => Promise<void>;
-    applyImportedNodeWindowEnd: (target: Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, input: Readonly<{
+    applyImportedNodeWindowEnd: (entry: OperationEntry, input: Readonly<{
         kind: string;
         id: string;
         validTo?: string;
     }>) => Promise<void>;
-    detachDeletedImportedIdentityNode: (target: Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, reference: Readonly<{
+    detachDeletedImportedIdentityNode: (entry: OperationEntry, reference: Readonly<{
         kind: string;
         id: string;
     }>) => Promise<void>;
-    importIdentityAssertionsAtTarget: (target: Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, assertions: readonly Readonly<{
+    importIdentityAssertionsAtTarget: (entry: OperationEntry, assertions: readonly Readonly<{
         id: string;
         relation: "same" | "different";
         a: Readonly<{
@@ -7427,7 +7612,7 @@ type StoreRuntime<G extends GraphDef> = Readonly<{
         done: boolean;
     }>>;
     identityTransitionRetentionAtTarget: (target: OperationEntry) => Promise<IdentityTransitionRetention>;
-    importIdentityTransitionsAtTarget: (target: Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>, transitions: readonly IdentityTransitionTransfer[], carriedCut: IdentityTransitionCut | undefined) => Promise<Readonly<{
+    importIdentityTransitionsAtTarget: (entry: OperationEntry, transitions: readonly IdentityTransitionTransfer[], carriedCut: IdentityTransitionCut | undefined) => Promise<Readonly<{
         created: number;
     }>>;
     applyIdentityMergeAtTarget: (target: OperationEntry, retractions: readonly Readonly<{
@@ -7558,7 +7743,7 @@ export type StoreViewCoordinate = Readonly<{
 export type StoreViewDegreeOptions<G extends GraphDef> = Omit<DegreeOptions<G>, keyof TemporalAlgorithmOptions>;
 
 // @public
-export type StoreViewEdgeCollection<E extends AnyEdgeType, From extends NodeType = NodeType, To extends NodeType = NodeType, Pairs extends EdgeEndpointPairTypes = {
+export type StoreViewEdgeCollection<E extends AnyEdgeType, From extends AnyNodeType = AnyNodeType, To extends AnyNodeType = AnyNodeType, Pairs extends EdgeEndpointPairTypes = {
     from: From;
     to: To;
 }, G extends GraphDef = GraphWithoutOntology> = Readonly<{
@@ -7625,7 +7810,7 @@ export type StoreViewLabelPropagationOptions<G extends GraphDef> = Omit<LabelPro
 export type StoreViewNeighborsOptions<G extends GraphDef> = Omit<NeighborsOptions<G>, keyof TemporalAlgorithmOptions>;
 
 // @public
-export type StoreViewNodeCollection<N extends NodeType, CN extends string = string> = Readonly<{
+export type StoreViewNodeCollection<N extends AnyNodeType, CN extends string = string> = Readonly<{
     getById: (id: NodeId<N>) => Promise<Node<N> | undefined>;
     getByIds: (ids: readonly NodeId<N>[]) => Promise<readonly (Node<N> | undefined)[]>;
     find: (filter?: Readonly<{
@@ -7757,7 +7942,7 @@ export type SubgraphNodeKey<K extends string = string> = Readonly<{
 export type SubgraphNodeLookup<N extends SubgraphNodeKey> = <const K extends string>(node: SubgraphNodeKey<string extends K ? K : K & N["kind"]>) => (string extends K ? N : SubgraphKindSelection<N, K>) | undefined;
 
 // @public (undocumented)
-export type SubgraphNodeProjectionField<N extends NodeType = NodeType> = NodeProjectionPropertyKey<N> | "meta";
+export type SubgraphNodeProjectionField<N extends AnyNodeType = AnyNodeType> = NodeProjectionPropertyKey<N> | "meta";
 
 // @public (undocumented)
 export type SubgraphNodeProjectionMap<G extends GraphDef, NK extends NodeKinds<G> = NodeKinds<G>> = Readonly<{
@@ -7822,7 +8007,7 @@ export type SubsetNode<G extends GraphDef, K extends NodeKinds<G>> = {
 }[K];
 
 // @public
-type SubsumedNodeType<G extends GraphDef, N extends NodeType> = N extends NodeType ? SubsumptionAffected<G, N["kind"]> extends true ? PolymorphicNodeType<N> : N : never;
+type SubsumedNodeType<G extends GraphDef, N extends AnyNodeType> = N extends AnyNodeType ? SubsumptionAffected<G, N["kind"]> extends true ? PolymorphicNodeType<N> : N : never;
 
 // @public
 type SubsumptionAffected<G extends GraphDef, K extends string> = true extends SubsumptionLiteralsErased<G["ontology"][number]> ? true : true extends SubsumptionElementNamesKind<G["ontology"][number], K> ? true : false;
@@ -8020,7 +8205,11 @@ type TransactionRuntime = Readonly<{
         operation: string;
         suggestion: string;
     }>) => Promise<void>;
-    acquireReadFences: () => Promise<void>;
+    refuseReadOnlyWriteFences?: (refusal: Readonly<{
+        operation: string;
+        suggestion: string;
+    }>) => void;
+    acquireReadFences: (operation: string) => Promise<void>;
     assertWritable: (operation: string) => void;
 }>;
 
@@ -8028,9 +8217,12 @@ type TransactionRuntime = Readonly<{
 type TransactionSession<Engine extends TransactionBackend = TransactionBackend> = OperationScoped<{
     [SESSION_TRANSACTION]: OperationScoped<Engine>;
 } & Readonly<{
+    [SESSION_CONTROL]: OperationScoped<Engine>;
     heldGraphWriteLocks: Map<string, Promise<GraphWriteLock>>;
     managedWrite: ManagedWriteState;
     native: NativeTransactionState;
+    boundHandle: object | undefined;
+    recorded: RecordedSessionState;
 }>>;
 
 // @public (undocumented)
@@ -8168,11 +8360,11 @@ export type UnboundLiveStoreOptions = LiveStoreOptions & Readonly<{
 }>;
 
 // @public
-export type UnbrandParam<T> = T extends NodeId<NodeType> ? string : T extends EdgeId<AnyEdgeType> ? string : T extends readonly NodeId<NodeType>[] ? readonly string[] : T extends readonly EdgeId<AnyEdgeType>[] ? readonly string[] : T extends readonly (infer Item extends Record<string, unknown>)[] ? readonly UnbrandRecord<Item>[] : T;
+export type UnbrandParam<T> = T extends NodeId<AnyNodeType> ? string : T extends EdgeId<AnyEdgeType> ? string : T extends readonly NodeId<AnyNodeType>[] ? readonly string[] : T extends readonly EdgeId<AnyEdgeType>[] ? readonly string[] : T extends readonly (infer Item extends Record<string, unknown>)[] ? readonly UnbrandRecord<Item>[] : T;
 
 // @public
 export type UnbrandRecord<T extends Record<string, unknown>> = {
-    readonly [K in keyof T]: T[K] extends NodeId<NodeType> ? string : T[K] extends EdgeId<AnyEdgeType> ? string : T[K];
+    readonly [K in keyof T]: T[K] extends NodeId<AnyNodeType> ? string : T[K] extends EdgeId<AnyEdgeType> ? string : T[K];
 };
 
 // @public (undocumented)
@@ -8359,7 +8551,7 @@ const UNIQUE_SIDECAR_BATCH: {
 type UniqueAlias<A extends string, Aliases extends AliasMap> = A extends keyof Aliases ? `Error: Alias '${A}' is already in use` : A;
 
 // @public
-type UniqueConstraint<S extends z.ZodObject<z.ZodRawShape> = z.ZodObject<z.ZodRawShape>> = Readonly<{
+type UniqueConstraint<S extends KindSchema = KindSchema> = Readonly<{
     name: string;
     fields: readonly (keyof z.infer<S> & string)[];
     where?: (props: UniqueConstraintPredicateBuilder<S>) => UniqueConstraintPredicate;
@@ -8384,7 +8576,7 @@ type UniqueConstraintPredicate = Readonly<{
 }>;
 
 // @public
-type UniqueConstraintPredicateBuilder<S extends z.ZodObject<z.ZodRawShape>> = Readonly<{
+type UniqueConstraintPredicateBuilder<S extends KindSchema> = Readonly<{
     [K in keyof z.infer<S>]-?: UniqueConstraintField;
 }>;
 
@@ -8436,7 +8628,7 @@ type UpdateEdgeParams = Readonly<{
 }> & BackendValidityEndMutation;
 
 // @public
-export type UpdateNodeInput<N extends NodeType = NodeType> = Readonly<{
+export type UpdateNodeInput<N extends AnyNodeType = AnyNodeType> = Readonly<{
     kind: N["kind"];
     id: NodeId<N>;
     props: Partial<z.infer<N["schema"]>>;
@@ -8450,6 +8642,8 @@ type UpdateNodeParams = Readonly<{
     props: Readonly<Record<string, unknown>>;
     validFrom?: string | null;
     expectedValidFrom?: string | null;
+    expectedVersion?: number;
+    expectedProps?: string;
     incrementVersion?: boolean;
     clearDeleted?: boolean;
 }> & BackendValidityEndMutation;
@@ -8580,6 +8774,7 @@ type VectorCapabilities = Readonly<{
     maxDimensions: number;
     filteredApproximateSearch: FilteredApproximateSearch;
     searchFrontierTuning: VectorSearchFrontierTuning;
+    repeatableApproximateSearch?: RepeatableApproximateSearch;
 }>;
 
 // @public
@@ -8639,7 +8834,7 @@ export type VectorSearchHit<N = Node> = Readonly<{
 }>;
 
 // @public
-export type VectorSearchOptions<N extends NodeType = NodeType> = SearchScopeOptions<N> & Readonly<{
+export type VectorSearchOptions<N extends AnyNodeType = AnyNodeType> = SearchScopeOptions<N> & Readonly<{
     fieldPath: string;
     queryEmbedding: readonly number[];
     limit: number;

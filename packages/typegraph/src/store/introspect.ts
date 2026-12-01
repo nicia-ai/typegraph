@@ -23,13 +23,12 @@ import { projectTargetKinds } from "../core/edge-endpoints";
 import { effectiveTargetCardinality } from "../core/edge-integrity-options";
 import { canonicalAnnotations } from "../core/json-value";
 import {
+  type AnyEdgeType,
+  type AnyNodeType,
   type Cardinality,
   type Collation,
-  type EdgeType,
   type GraphAnnotations,
   type KindAnnotations,
-  type NodeRegistration,
-  type NodeType,
   type TargetCardinality,
   type UniquenessScope,
 } from "../core/types";
@@ -152,7 +151,7 @@ export function introspectSchema<G extends GraphDef>(
 
   const kinds: KindIntrospection[] = [];
   for (const [name, registration] of Object.entries(graph.nodes)) {
-    const reg = registration as NodeRegistration<NodeType>;
+    const reg = registration;
     kinds.push({
       name,
       origin: runtimeNodeNames.has(name) ? "runtime" : "compile-time",
@@ -178,12 +177,14 @@ export function introspectSchema<G extends GraphDef>(
   const edges: EdgeIntrospection[] = [];
   for (const [name, registration] of Object.entries(graph.edges)) {
     const reg = registration;
-    const edgeType = reg.type as AllEdgeTypes<G> & EdgeType;
+    const edgeType = reg.type as AllEdgeTypes<G> & AnyEdgeType;
     edges.push({
       name,
       origin: runtimeEdgeNames.has(name) ? "runtime" : "compile-time",
       description: edgeType.description,
-      from: reg.from.map((entry) => (entry as AllNodeTypes<G> & NodeType).kind),
+      from: reg.from.map(
+        (entry) => (entry as AllNodeTypes<G> & AnyNodeType).kind,
+      ),
       to: projectTargetKinds(reg.to),
       cardinality: reg.cardinality ?? "many",
       targetCardinality: effectiveTargetCardinality(reg.targetCardinality),

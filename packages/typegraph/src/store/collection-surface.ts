@@ -1,5 +1,5 @@
 import { type GraphDef } from "../core/define-graph";
-import { type AnyEdgeType, type NodeType } from "../core/types";
+import { type AnyEdgeType, type AnyNodeType } from "../core/types";
 import { type IdentityFacade } from "../identity/types";
 import type {
   EdgeCollection,
@@ -31,7 +31,7 @@ export const NODE_TEMPORAL_READ_NAMES = [
   "getByIds",
   "find",
   "count",
-] as const satisfies readonly (keyof NodeCollection<NodeType, string>)[];
+] as const satisfies readonly (keyof NodeCollection<AnyNodeType, string>)[];
 
 /** Current-state-only node reads (constraint / index lookups, delete plans). */
 export const CURRENT_ONLY_READ_NAMES = [
@@ -39,7 +39,7 @@ export const CURRENT_ONLY_READ_NAMES = [
   "bulkFindByConstraint",
   "bulkFindByIndex",
   "planDelete",
-] as const satisfies readonly (keyof NodeCollection<NodeType, string>)[];
+] as const satisfies readonly (keyof NodeCollection<AnyNodeType, string>)[];
 
 /** Node write method names: never available on a read-only StoreView. */
 export const NODE_WRITE_NAMES = [
@@ -62,7 +62,7 @@ export const NODE_WRITE_NAMES = [
   "bulkHardDelete",
   "getOrCreateByConstraint",
   "bulkGetOrCreateByConstraint",
-] as const satisfies readonly (keyof NodeCollection<NodeType, string>)[];
+] as const satisfies readonly (keyof NodeCollection<AnyNodeType, string>)[];
 
 /** Temporal-aware edge read method names. */
 export const EDGE_TEMPORAL_READ_NAMES = [
@@ -77,8 +77,8 @@ export const EDGE_TEMPORAL_READ_NAMES = [
   "findByEndpoints",
 ] as const satisfies readonly (keyof EdgeCollection<
   AnyEdgeType,
-  NodeType,
-  NodeType
+  AnyNodeType,
+  AnyNodeType
 >)[];
 
 /** Deferred edge batch-read method names. */
@@ -88,8 +88,8 @@ export const EDGE_BATCH_READ_NAMES = [
   "batchFindByEndpoints",
 ] as const satisfies readonly (keyof EdgeCollection<
   AnyEdgeType,
-  NodeType,
-  NodeType
+  AnyNodeType,
+  AnyNodeType
 >)[];
 
 /** Edge write method names: never available on a read-only StoreView. */
@@ -107,8 +107,8 @@ export const EDGE_WRITE_NAMES = [
   "bulkGetOrCreateByEndpoints",
 ] as const satisfies readonly (keyof EdgeCollection<
   AnyEdgeType,
-  NodeType,
-  NodeType
+  AnyNodeType,
+  AnyNodeType
 >)[];
 
 /** Identity facade read method names: available on a read-only StoreView. */
@@ -151,5 +151,5 @@ export const IDENTITY_WRITE_NAMES = [
 export const RECORDED_POINT_READ_NAMES = [
   "getById",
   "getByIds",
-] as const satisfies readonly (keyof StoreViewNodeCollection<NodeType> &
-  keyof StoreViewEdgeCollection<AnyEdgeType, NodeType, NodeType>)[];
+] as const satisfies readonly (keyof StoreViewNodeCollection<AnyNodeType> &
+  keyof StoreViewEdgeCollection<AnyEdgeType, AnyNodeType, AnyNodeType>)[];

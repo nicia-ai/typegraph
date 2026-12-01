@@ -15,9 +15,13 @@
  * - **Session.** Where a Store opens or joins a transaction it opens a
  *   {@link TransactionSession}: that transaction as this binding holds it
  *   ({@link openTransactionSession}, or {@link openBoundTransactionSession}
- *   where the binding builds a statement surface over the transaction). A
- *   transaction context carries its session to privileged internals on its
- *   runtime ({@link transactionRuntimeSession}).
+ *   where the binding builds a statement surface over the transaction).
+ *   Where it opens a transaction on a root, {@link openRootTransaction}
+ *   hands it the one session of that transaction: the session a backend
+ *   layer opened itself (recorded capture's overlay, bound over the capture
+ *   surface), or one opened over what the root handed out. A transaction
+ *   context carries its session to privileged internals on its runtime
+ *   ({@link transactionRuntimeSession}).
  * - **Operation.** Each public Store call inside the transaction enters one
  *   {@link Operation} of that session when it executes: {@link enterOperation}
  *   from a session the caller holds, {@link enterTransactionOperation} from a
@@ -41,9 +45,9 @@
  * nothing else may appear.
  *
  * The backend brand is a phantom: a minted backend is the SAME object it was
- * minted from. That is deliberate. Store state not carried by a session is
- * keyed by the target object's identity (the savepoint-state registry,
- * recorded capture's bindings), and the layers above
+ * minted from. That is deliberate. Store state not carried by a session or
+ * its native transaction is keyed by the target object's identity (a merge
+ * apply's composition frames), and the layers above
  * discriminate a root from a transaction with `"transaction" in target`; a
  * derived object per operation would change both. An {@link Operation} is
  * therefore a separate small value that CARRIES the handle and its session,
@@ -61,7 +65,15 @@
  * mints below. ESLint's `OPERATION_BRAND_RESTRICTIONS` reports the
  * spellings a selector can see before the test runs.
  */
-import { isBackendDerivedFrom } from "../backend/derive-backend";
+import {
+  backendDerivationChain,
+  isBackendDerivedFrom,
+} from "../backend/derive-backend";
+import {
+  resolveBoundTransactionHandle,
+  usesObservedAdoptionInterval,
+} from "../backend/native-transaction-handle";
+import type { SavepointDecision } from "../backend/session-savepoint";
 import type {
   AdapterBackend,
   AdoptedSchemaWriteTransaction,
@@ -72,12 +84,21 @@ import type {
   SqlCompilationBackend,
   TransactionBackend,
 } from "../backend/types";
+import { TransactionClosedError, TransactionDoomedError } from "../errors";
+import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
+  assertNativeTransactionLive,
+  closeNativeTransactionCalls,
+  doomNativeTransaction,
+  isNativeTransactionEnding,
   type NativeTransactionState,
+  releaseNativeTransactionWork,
   resolveNativeTransactionState,
 } from "./native-transaction-state";
 import type { ManagedWriteState } from "./operations/managed-write-state";
 import type { GraphWriteLock } from "./recorded-capture/clock";
+import type { RecordedSessionState } from "./recorded-capture/session-state";
+import { nativeTransactionStartRefusal } from "./root-savepoint-units";
 import { TRANSACTION_RUNTIME } from "./types";
 
 // Declared only and never exported: the brand cannot be spelled outside this
@@ -190,8 +211,26 @@ type EngineEvidence<Engine extends TransactionBackend> =
 // Module-private runtime keys: no other module can read a session's
 // transaction, build a session or an operation from a literal, or tell an
 // operation from a root backend except through the functions below.
+const SESSION_LIFETIME: unique symbol = typeGraphGlobalSymbol(
+  "transaction-view-lifetime-v1",
+);
+const SESSION_CALLBACK: unique symbol = typeGraphGlobalSymbol(
+  "transaction-callback-end-v1",
+);
 const SESSION_TRANSACTION: unique symbol = Symbol("typegraph.session");
 const OPERATION_SESSION: unique symbol = Symbol("typegraph.operation");
+const SESSION_CONTROL: unique symbol = Symbol("typegraph.sessionControl");
+const OPERATION_ROOT: unique symbol = Symbol("typegraph.operationRoot");
+const OPERATION_EFFECT_DISPATCH: unique symbol = Symbol(
+  "typegraph.operationEffectDispatch",
+);
+const OPERATION_ROLLBACK_RECOVERY: unique symbol = Symbol(
+  "typegraph.operationRollbackRecovery",
+);
+const OPERATION_PARENT: unique symbol = Symbol("typegraph.operationParent");
+const OPERATION_IN_FLIGHT: unique symbol = Symbol(
+  "typegraph.operationInFlight",
+);
 
 /**
  * One native transaction as one Store binding opened or joined it: the value
@@ -210,11 +249,17 @@ const OPERATION_SESSION: unique symbol = Symbol("typegraph.operation");
  * write locks its frames hold or are acquiring
  * ({@link GraphWriteLock}, see `write-transaction.ts`), and the managed
  * write state of the `store.transaction` attempt that opened it with the
- * schema fences it leased (`managed-write-state.ts`). It never hands out
- * its transaction; an operation entered from it does.
+ * schema fences it leased (`managed-write-state.ts`), and the recorded
+ * capture scope or engine-native mutation witness bound to it
+ * (`recorded-capture/session-state.ts`). It never hands out its
+ * transaction; an operation entered from it does, as its statement surface
+ * (`Operation.backend`) and as the undecorated holding beneath it
+ * (`Operation.control`).
  *
  * State about the native transaction alone, shared by every binding of it,
- * is on {@link TransactionSession.native}, not on the session.
+ * is on {@link TransactionSession.native}, not on the session: which root
+ * calls are running and which one holds a savepoint unit open, and the
+ * savepoint-local state a unit restores (`savepoint-state.ts`).
  */
 export type TransactionSession<
   Engine extends TransactionBackend = TransactionBackend,
@@ -228,6 +273,13 @@ export type TransactionSession<
      */
     [SESSION_TRANSACTION]: OperationScoped<Engine>;
   } & Readonly<{
+    /**
+     * The transaction as the session holds it, undecorated: what
+     * {@link Operation.control} hands out. The same object as what the
+     * session's operations hand out, unless the session was bound over a
+     * statement surface.
+     */
+    [SESSION_CONTROL]: OperationScoped<Engine>;
     /**
      * Graph write locks a still-running write frame on this session holds or
      * is still acquiring, by graph id: owned by `write-transaction.ts`.
@@ -246,6 +298,20 @@ export type TransactionSession<
      * session's own when it recorded none.
      */
     native: NativeTransactionState;
+    /**
+     * The exact driver handle the session's transaction was bound over (a
+     * caller's transaction object, or a savepoint handle of it), as the
+     * engine recorded it; `undefined` when it recorded none. While an engine
+     * built over that same handle holds a savepoint unit open on it, every
+     * operation of the session is refused (`root-savepoint-units.ts`).
+     */
+    boundHandle: object | undefined;
+    /**
+     * The recorded-capture scope or engine-native mutation witness bound to
+     * this session, read through `recordedSessionBinding` from the operation
+     * a reader holds: owned by `recorded-capture.ts`.
+     */
+    recorded: RecordedSessionState;
   }>
 >;
 
@@ -256,12 +322,44 @@ export type TransactionSession<
  * executes; work the call composes (a nested write frame, a mutation set's
  * legs, a query's selective attempt and its fallback) runs under the same
  * operation rather than entering another.
+ *
+ * A call that another call composes through a public surface of its own
+ * (merge apply's collection writes, say) is a CHILD: it is entered with its
+ * parent operation, passed explicitly, and belongs to the parent's root call.
+ * A savepoint unit is held by a root call, and a call of any other root is
+ * refused while it is open ({@link enterOperation}).
  */
 export type Operation<Engine extends TransactionBackend = TransactionBackend> =
   OperationScoped<
-    Readonly<{
+    {
+      /**
+       * On a root call: whether {@link enterCall} counted it as running on
+       * its session and {@link exitCall} has not yet released it.
+       */
+      [OPERATION_IN_FLIGHT]: boolean;
+      /** The acquired rollback callback currently owned by this call root. */
+      [OPERATION_ROLLBACK_RECOVERY]:
+        { failure: Readonly<{ cause: unknown }> | undefined } | undefined;
+      [OPERATION_EFFECT_DISPATCH]?: (() => void) | undefined;
+    } & Readonly<{
       [OPERATION_SESSION]: TransactionSession<Engine>;
+      /**
+       * The root call this operation belongs to: itself when it was entered
+       * without a parent, its parent's root otherwise.
+       */
+      [OPERATION_ROOT]: Operation;
+      /** The operation this one was entered as a child of, if any. */
+      [OPERATION_PARENT]: Operation | undefined;
       backend: OperationScoped<Engine>;
+      /**
+       * The session's undecorated holding, as this operation holds it: the
+       * transaction beneath the statement surface `backend` hands out, or
+       * `backend` itself when the session was bound over none. The Store's
+       * own control statements (a savepoint, a fence that bypasses row
+       * capture, a recorded identity write) go through it, in the operation
+       * the call entered.
+       */
+      control: OperationScoped<Engine>;
     }>
   >;
 
@@ -295,9 +393,12 @@ export function openTransactionSession<
   /* eslint-disable no-restricted-syntax -- This module is the mint: a session over a transaction the Store opened or joined is built here and nowhere else. */
   return {
     [SESSION_TRANSACTION]: transaction,
+    [SESSION_CONTROL]: transaction,
     heldGraphWriteLocks: new Map<string, Promise<GraphWriteLock>>(),
     managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
     native: resolveNativeTransactionState(transaction),
+    boundHandle: resolveBoundTransactionHandle(transaction),
+    recorded: { binding: undefined },
   } as TransactionSession<Engine>;
   /* eslint-enable no-restricted-syntax */
 }
@@ -331,8 +432,8 @@ export type TransactionSessionBinding<
  * own holding, not an operation's handle, so a later operation's
  * statements go through that operation alone — and returns it; from then on
  * every operation entered from the session hands out that surface. The
- * session reaches no one but `bind` before it is bound, and is never
- * rebound.
+ * session reaches no one but `bind` before it is bound, and is rebound
+ * only by narrowing ({@link narrowSessionSurface}).
  *
  * `Engine` is as for {@link openTransactionSession}: the session it opens is
  * that mint's, specialised only when `transaction` carries the evidence of
@@ -359,22 +460,586 @@ export async function openBoundTransactionSession<
   return { session, binding: bound.binding };
 }
 
+// Module-private: only `withSessionOpener` puts an opener on a backend's
+// `transaction` member, and only `openRootTransaction` reads one back.
+const SESSION_OPENER: unique symbol = Symbol("typegraph.sessionOpener");
+
+/**
+ * A backend layer's own way to open a transaction for a Store: it opens the
+ * transaction, opens the one session over it, and hands the Store that
+ * session, bound over whatever statement surface the layer builds.
+ */
+export type SessionTransactionOpener = <T>(
+  fn: (session: TransactionSession) => Promise<T>,
+  options?: Parameters<GraphBackend["transaction"]>[1],
+) => Promise<T>;
+
+type SessionOpeningTransaction = GraphBackend["transaction"] &
+  Readonly<{ [SESSION_OPENER]?: SessionTransactionOpener }>;
+
+/**
+ * Marks `transaction`, a backend layer's `transaction` member, as one whose
+ * layer opens the session for the transaction it opens (recorded capture's
+ * overlay): {@link openRootTransaction} then hands the Store that session
+ * instead of opening a second one over the surface the member hands out.
+ * Carried by the member function itself, so a derivation that overrides
+ * `transaction` (and so opens its transaction some other way) carries none.
+ */
+export function withSessionOpener(
+  transaction: GraphBackend["transaction"],
+  opener: SessionTransactionOpener,
+): GraphBackend["transaction"] {
+  Object.defineProperty(transaction, SESSION_OPENER, { value: opener });
+  return transaction;
+}
+
+/**
+ * Narrows the statement surface `session`'s later operations hand out to
+ * `surface`, a derivation of the surface it hands out now, and returns the
+ * session. For a backend layer that opened the transaction with its session
+ * ({@link openRootTransaction}) and guards the statements its caller issues
+ * (the recorded read overlay's origin checks) before it hands the session on
+ * through its own opener ({@link withSessionOpener}): the caller runs in that
+ * one session, not in a second one opened over the guarded surface.
+ * Operations entered before the narrowing keep the surface they hold; the
+ * undecorated holding ({@link Operation.control}) is unchanged.
+ *
+ * Refuses a `surface` that is not derived from the current one through
+ * `src/backend/derive-backend.ts`: anything else would drop the layers
+ * beneath it, a capture surface among them.
+ */
+export function narrowSessionSurface<Engine extends TransactionBackend>(
+  session: TransactionSession<Engine>,
+  surface: OperationScoped<Engine>,
+): TransactionSession<Engine> {
+  if (!isBackendDerivedFrom(surface, session[SESSION_TRANSACTION])) {
+    throw new TypeError(
+      "A session's statement surface can only be narrowed to a derivation of it.",
+    );
+  }
+  session[SESSION_TRANSACTION] = surface;
+  return session;
+}
+
+/**
+ * The mint where a Store opens a transaction on a root backend: `fn`
+ * receives the one session of the transaction `root` opens. When `root`'s
+ * `transaction` member opens a session of its own (recorded capture's
+ * overlay, {@link withSessionOpener}), that session is the one; otherwise
+ * the session opens here, over what the member hands out.
+ */
+export function openRootTransaction<T>(
+  root: Pick<GraphBackend, "transaction">,
+  fn: (session: TransactionSession) => Promise<T>,
+  options?: Parameters<GraphBackend["transaction"]>[1],
+): Promise<T> {
+  const member: SessionOpeningTransaction = root.transaction;
+  const opener = member[SESSION_OPENER];
+  // The transaction is this Store's to commit: a unit whose savepoint could
+  // not be rolled back doomed it, so it rolls back even when `fn` caught that
+  // failure and returned.
+  const run = async (session: TransactionSession): Promise<T> => {
+    const result = await fn(session);
+    assertNativeTransactionLive(session.native);
+    return result;
+  };
+  if (opener !== undefined) return opener(run, options);
+  return root.transaction(
+    (transaction: StoreTransactionBackend) =>
+      run(openTransactionSession(transaction)),
+    options,
+  );
+}
+
 /**
  * The mint at a public Store member: the root backend as itself, or a new
  * {@link Operation} of the session.
+ *
+ * `parent` is the operation of the call that composes this one, passed
+ * explicitly by that call and never looked up: the new operation is its
+ * child and belongs to its root call. Without one, the operation is a root
+ * call of its own.
+ *
+ * A call that starts while a call of another root holds a savepoint unit open
+ * on the session's native transaction ({@link openOperationUnit}) is refused
+ * here, before it can issue any statement, with a
+ * {@link TransactionCallRefusedError} (`"savepoint-open"`): its writes would
+ * run inside that savepoint and be lost if the unit rolled back. The unit is
+ * the native transaction's ({@link TransactionSession.native}), so the call is
+ * refused whichever binding of that transaction (this Store's session or
+ * another's) holds the unit.
+ *
+ * The operation is not counted as running: a call that brackets its extent
+ * hands it to {@link enterCall}, and a read to {@link countReadCall}, so a
+ * unit opening beside it, through any binding of the native transaction, is
+ * refused.
  */
 export function enterOperation<Engine extends TransactionBackend>(
   scope: TransactionSession<Engine>,
+  parent?: Operation,
 ): Operation<Engine>;
-export function enterOperation(scope: EntryScope): OperationEntry;
-export function enterOperation(scope: EntryScope): OperationEntry {
-  if (!(SESSION_TRANSACTION in scope)) return scope;
-  /* eslint-disable no-restricted-syntax -- This module is the mint: an operation of a session is built here and nowhere else. */
-  return {
-    [OPERATION_SESSION]: scope,
-    backend: scope[SESSION_TRANSACTION],
-  } as Operation;
-  /* eslint-enable no-restricted-syntax */
+export function enterOperation(
+  scope: EntryScope,
+  parent?: Operation,
+): OperationEntry;
+export function enterOperation(
+  scope: EntryScope,
+  parent?: Operation,
+): OperationEntry {
+  const admission = admitCall(scope, parent);
+  if (admission.root !== undefined) return admission.root;
+  const session = admission.session;
+  // This module is the mint: an operation of a session is built here and
+  // nowhere else. Its root is set once the object exists, so a root call's
+  // root is the operation itself.
+  const operation = {
+    [OPERATION_SESSION]: session,
+    [OPERATION_ROOT]: undefined,
+    [OPERATION_PARENT]: parent,
+    [OPERATION_IN_FLIGHT]: false,
+    [OPERATION_ROLLBACK_RECOVERY]: undefined,
+    backend: session[SESSION_TRANSACTION],
+    control: session[SESSION_CONTROL],
+  } as unknown as MintedOperation;
+  operation[OPERATION_ROOT] = parent?.[OPERATION_ROOT] ?? operation;
+  return operation;
+}
+
+/**
+ * The adoption's own call resumes for its flush after it has sealed the
+ * callback view. It still has to earn admission on the native transaction.
+ */
+export function resumeAdoptionForFlush(operation: Operation): Operation {
+  const refusal = callRefusal(operation[OPERATION_SESSION], operation);
+  if (refusal !== undefined) throw refusal;
+  return enterCall(operation);
+}
+
+/** An operation as its mint builds it, before its root is set. */
+type MintedOperation = { -readonly [Key in keyof Operation]: Operation[Key] };
+
+/**
+ * Counts `entry`, the operation a call just entered ({@link enterOperation}),
+ * as running on its session's native transaction until {@link exitCall}
+ * releases it, so a savepoint unit another root call tries to open meanwhile,
+ * through any binding of that transaction, is refused
+ * (`"siblings-in-flight"`), and returns it. For a call whose extent the
+ * caller brackets: call {@link exitCall} in a `finally` once the call's work
+ * has settled. A child (entered with a `parent`) is not counted: it runs
+ * within its root call's extent. The pooled root has no session to count on.
+ */
+export function enterCall<Entry extends OperationEntry>(entry: Entry): Entry {
+  if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
+    return entry;
+  }
+  const root = entry[OPERATION_ROOT];
+  if (!root[OPERATION_IN_FLIGHT]) {
+    root[OPERATION_IN_FLIGHT] = true;
+    countRootCall(entry[OPERATION_SESSION]);
+  }
+  return entry;
+}
+
+/**
+ * Marks the root call `entry` counts ({@link enterCall}) as running a
+ * schema-write adoption of its native transaction as its own work
+ * (`store.withEvolvedTransaction()`), until the returned release is called
+ * once the adoption settles (`NativeTransactionState.schemaWriteAdoptingCalls`):
+ * the adoption is refused beside every other Store call running at the handle
+ * the call's session is bound over (`nativeTransactionStartRefusal`), not
+ * beside the call that encloses it. Mark before the adoption is called.
+ */
+export function markOwnSchemaWriteAdoption(entry: Operation): () => void {
+  const session = entry[OPERATION_SESSION];
+  const at = session.boundHandle;
+  if (at === undefined) return noRelease;
+  const adopting = session.native.schemaWriteAdoptingCalls;
+  adopting.push(at);
+  return () => {
+    adopting.splice(adopting.lastIndexOf(at), 1);
+  };
+}
+
+/** The release of a mark that marked nothing. */
+function noRelease(): void {
+  // Nothing was marked.
+}
+
+/**
+ * Closes this callback's view to fresh calls and waits for the calls it already
+ * admitted to publish their results. Existing operations can still run child
+ * calls and finish their receipt and savepoint bookkeeping.
+ */
+export async function settleStoreTransactionCallback<T>(
+  session: SessionCallbackView,
+  invoke: () => Promise<T>,
+  options: Readonly<{
+    closesNativeTransaction?: true;
+    refusal?: (() => Error) | undefined;
+  }> = {},
+): Promise<T> {
+  // The callback is the first code that can start a call on this view.
+  // An adoption has released its setup call before reaching this boundary.
+  const end: CallbackEnd = { inFlight: 0 };
+  session[SESSION_CALLBACK] = end;
+  let result: T;
+  try {
+    result = await invoke();
+  } finally {
+    end.refusal = options.refusal ?? closedCallbackError;
+    const nativeDrain =
+      options.closesNativeTransaction === true ?
+        closeNativeTransactionCalls(session[SESSION_CONTROL], session.native)
+      : undefined;
+    if (nativeDrain !== undefined) {
+      await nativeDrain;
+    } else if (end.inFlight > 0) {
+      await new Promise<void>((resolve) => {
+        end.drained = resolve;
+      });
+    }
+  }
+  assertNativeTransactionLive(session.native);
+  return result;
+}
+
+/** Prevents a normally returned callback from committing a late failed write. */
+export function failWriteCall(entry: OperationEntry, failure: unknown): void {
+  if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
+    return;
+  }
+  const session: SessionCallbackView = entry[OPERATION_SESSION];
+  if (
+    session[SESSION_CALLBACK]?.refusal !== undefined ||
+    isNativeTransactionEnding(session.native)
+  ) {
+    doomNativeTransaction(session.native, failure);
+  }
+}
+
+/** Releases a call {@link enterCall} counted as running; idempotent. */
+export function exitCall(entry: OperationEntry): void {
+  if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
+    return;
+  }
+  const root = entry[OPERATION_ROOT];
+  if (!root[OPERATION_IN_FLIGHT]) return;
+  root[OPERATION_IN_FLIGHT] = false;
+  releaseRootCall(entry[OPERATION_SESSION]);
+}
+
+/**
+ * Admits a read call on `scope` and returns what its statements go through:
+ * the root backend as itself, or the session's transaction handle. A read is
+ * a call like any other: it is refused here, before any statement, while a
+ * savepoint unit of another root call is open (`"savepoint-open"`, the
+ * decision {@link enterOperation} makes), and a root read is counted as
+ * running on its native transaction until {@link exitReadCall} releases it,
+ * so a unit another call tries to open meanwhile, through any binding of the
+ * transaction, is refused (`"siblings-in-flight"`).
+ *
+ * No operation is minted: for a read whose statements go through the
+ * session's transaction handle as it already holds it (a collection's point
+ * and list reads), admission costs a counter update. A read that routes its
+ * statements through an operation's handle enters one and is counted with
+ * {@link countReadCall} instead, by the same decision. A read with a
+ * `parent` (merge apply's own collection reads) is that call's child:
+ * checked against the parent's root, and not counted, as it runs within its
+ * root call's extent. Call
+ * {@link exitReadCall} with the same arguments in a `finally` once the read
+ * has settled; a stream admits each page on its own.
+ */
+export function enterReadCall<Engine extends TransactionBackend>(
+  scope: TransactionSession<Engine>,
+  parent?: Operation,
+): OperationScoped<Engine>;
+export function enterReadCall(
+  scope: EntryScope,
+  parent?: Operation,
+): StatementBackend;
+export function enterReadCall(
+  scope: EntryScope,
+  parent?: Operation,
+): StatementBackend {
+  const admission = admitCall(scope, parent, "read");
+  if (admission.root !== undefined) return admission.root;
+  if (parent === undefined) countRootCall(admission.session);
+  return admission.session[SESSION_TRANSACTION];
+}
+
+/**
+ * Where a call admitted by {@link admitCall} runs: the pooled root as
+ * itself, or a session of a transaction.
+ */
+export type CallAdmission =
+  | Readonly<{ root: GraphBackend; session?: undefined }>
+  | Readonly<{ root?: undefined; session: TransactionSession }>;
+
+/**
+ * THE admission of a call on `scope`, as `parent`'s child when one is given:
+ * the decision {@link enterOperation} and {@link enterReadCall} both make
+ * before any statement. The pooled root admits every call (a child there is
+ * a `TypeError`). On a session, a child entered on another session than its
+ * parent's is a `TypeError`; a doomed native transaction admits no further
+ * call through any of its sessions (`TransactionDoomedError`); and a call is
+ * refused while a savepoint unit of another root call is open on the
+ * session (`TransactionCallRefusedError`, `"savepoint-open"`).
+ */
+export function admitCall(
+  scope: EntryScope,
+  parent: Operation | undefined,
+  kind: "call" | "read" = "call",
+): CallAdmission {
+  if (!(SESSION_TRANSACTION in scope)) {
+    if (parent !== undefined) {
+      throw new TypeError(
+        "A call on the root backend cannot be the child of an operation of a transaction session.",
+      );
+    }
+    return { root: scope };
+  }
+  if (parent !== undefined && parent[OPERATION_SESSION] !== scope) {
+    throw new TypeError(
+      "A child operation must be entered on its parent's session.",
+    );
+  }
+  if (parent === undefined) assertTransactionSessionAdmitting(scope);
+  assertTransactionSessionOpen(scope);
+  const refusal = callRefusal(scope, parent?.[OPERATION_ROOT], kind);
+  if (refusal !== undefined) throw refusal;
+  return { session: scope };
+}
+
+/**
+ * Counts a read call that entered `entry` ({@link enterOperation}, whose
+ * refusal it has passed) as running on its native transaction until
+ * {@link exitReadCall} releases it with `entry`'s session: for a read whose
+ * statements go through an operation's handle (a query terminal, a
+ * `tx.backend` member), admitted by the same decision as
+ * {@link enterReadCall}. A child, or the pooled root, is not counted.
+ */
+export function countReadCall(entry: OperationEntry): void {
+  if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
+    return;
+  }
+  countRootCall(entry[OPERATION_SESSION]);
+}
+
+/**
+ * Releases a read {@link enterReadCall} admitted with the same arguments, or
+ * one {@link countReadCall} counted on `scope` (its entry's session, no
+ * parent).
+ */
+export function exitReadCall(scope: EntryScope, parent?: Operation): void {
+  if (!(SESSION_TRANSACTION in scope) || parent !== undefined) return;
+  releaseRootCall(scope);
+}
+
+// Only the lifetime helpers see this view of the session. The key still
+// lives on the runtime object so another module format reads the same guard.
+type SessionLifetimeView = TransactionSession & {
+  [SESSION_LIFETIME]?: () => void;
+};
+
+/** A Store adoption closes only its own context, not the surrounding driver. */
+interface CallbackEnd {
+  inFlight: number;
+  refusal?: () => Error;
+  drained?: () => void;
+}
+
+type SessionCallbackView = TransactionSession & {
+  [SESSION_CALLBACK]?: CallbackEnd;
+};
+
+/** Refuses a fresh call before it reaches a closed callback's statement view. */
+export function assertTransactionSessionAdmitting(
+  session: SessionCallbackView,
+): void {
+  const refusal = session[SESSION_CALLBACK]?.refusal;
+  if (refusal !== undefined) throw refusal();
+}
+
+function closedCallbackError(): TransactionClosedError {
+  return new TransactionClosedError();
+}
+
+/** Binds one callback view's lifetime before handing it to the caller. */
+export function guardTransactionSessionLifetime(
+  session: SessionLifetimeView,
+  assertOpen: () => void,
+): void {
+  session[SESSION_LIFETIME] = assertOpen;
+}
+
+export function assertTransactionSessionOpen(
+  session: SessionLifetimeView,
+): void {
+  session[SESSION_LIFETIME]?.();
+}
+
+/**
+ * Whether an operation of root call `root` (`undefined` for a new root call)
+ * may start `kind` on `session` now: THE decision every layer binding the
+ * native transaction shares (`nativeTransactionStartRefusal`,
+ * `root-savepoint-units.ts`), asked as a Store start at the handle the
+ * session is bound over. Refused while the transaction is doomed, while a
+ * unit of another root call is open on it, through any binding, while an
+ * engine built over that handle holds a savepoint unit open there or has a
+ * member other than a read running there, and, for a unit, while another
+ * root call or an engine read is running beside it.
+ */
+function callRefusal(
+  session: TransactionSession,
+  root: Operation | undefined,
+  kind: "call" | "read" | "unit" = "call",
+): Error | undefined {
+  const recovery = root?.[OPERATION_ROLLBACK_RECOVERY];
+  const recoveryFailure = recovery?.failure;
+  if (recoveryFailure !== undefined) {
+    return new TransactionDoomedError({ cause: recoveryFailure.cause });
+  }
+  return nativeTransactionStartRefusal(session.native, {
+    layer: "store",
+    kind,
+    at: session.boundHandle,
+    root,
+    rootInFlight: root?.[OPERATION_IN_FLIGHT] ?? false,
+  });
+}
+
+/**
+ * Counts a root call as running on `session`'s native transaction: in
+ * {@link NativeTransactionCalls.inFlight}, which a Store unit reads, and at
+ * the handle the session is bound over, which an engine member there reads.
+ */
+function countRootCall(session: SessionCallbackView): void {
+  const end = session[SESSION_CALLBACK];
+  if (end !== undefined) end.inFlight += 1;
+  session.native.calls.inFlight += 1;
+  if (session.boundHandle !== undefined) {
+    session.native.storeCallsInFlight.push(session.boundHandle);
+  }
+}
+
+/** Releases one root call {@link countRootCall} counted on `session`. */
+function releaseRootCall(session: SessionCallbackView): void {
+  session.native.calls.inFlight -= 1;
+  const bound = session.boundHandle;
+  if (bound !== undefined) {
+    const inFlight = session.native.storeCallsInFlight;
+    inFlight.splice(inFlight.lastIndexOf(bound), 1);
+  }
+  const end = session[SESSION_CALLBACK];
+  if (end !== undefined) {
+    end.inFlight -= 1;
+    if (end.inFlight === 0 && end.drained !== undefined) {
+      const notifyDrained = end.drained;
+      delete end.drained;
+      notifyDrained();
+    }
+  }
+  releaseNativeTransactionWork(session.native);
+}
+
+/**
+ * Admits `session`, just opened where a Store adopts a caller's native
+ * transaction (`withTransaction`, `withRecordedTransaction`,
+ * `withEvolvedTransaction`), and returns it. Refused with a
+ * {@link TransactionCallRefusedError} (`"adopted-under-savepoint"`) while any
+ * call holds a savepoint unit open on that native transaction, through any
+ * binding of it, or an engine built over the handle being adopted holds one
+ * open on it (`rootAdoptionRefusal`, which an engine's `adoptTransaction`
+ * reaches first on a Store built over that handle): an adoption is a new binding, never a call of the unit's
+ * root, and everything it wrote, the recorded version and the receipt it
+ * returns included, would be lost if the unit rolled back. Refused first with
+ * `TransactionDoomedError` on a doomed native transaction. Call it where the
+ * session opens, before the adoption issues any statement and before its
+ * callback runs.
+ */
+export function admitAdoptedSession<Engine extends TransactionBackend>(
+  session: TransactionSession<Engine>,
+  backend?: object,
+  handle?: unknown,
+): TransactionSession<Engine> {
+  const refusal = nativeTransactionStartRefusal(session.native, {
+    layer: "store",
+    kind: "adoption",
+    at: session.boundHandle,
+    root: undefined,
+    rootInFlight: false,
+  });
+  if (refusal !== undefined) {
+    if (
+      refusal instanceof TransactionDoomedError &&
+      backend !== undefined &&
+      usesObservedAdoptionInterval(backend, session[SESSION_CONTROL], handle)
+    ) {
+      Object.defineProperty(refusal, "suggestion", {
+        value:
+          'Roll back the active raw transaction. While the same physical connection is idle, run await store.transaction(async () => {}, { accessMode: "read_only" }) using its ordinary Store. Then begin the next raw transaction and adopt it.',
+      });
+    }
+    throw refusal;
+  }
+  return session;
+}
+
+/**
+ * Opens a savepoint unit of `entry`'s root call on its session's native
+ * transaction, before the unit's first statement. Refused with a
+ * {@link TransactionCallRefusedError} while a unit of another root call is
+ * open on that transaction (`"savepoint-open"`), and while a root call other
+ * than `entry`'s own is running on it through any of its bindings
+ * (`"siblings-in-flight"`), whose statements would otherwise land inside the
+ * savepoint. A unit the same root call already holds open nests. Refused
+ * first with `TransactionDoomedError` on a doomed native transaction, whichever
+ * binding's call doomed it. Pair with {@link closeOperationUnit} in a
+ * `finally`. The pooled root has no session
+ * and opens nothing.
+ */
+export function openOperationUnit(entry: OperationEntry): void {
+  if (!(OPERATION_SESSION in entry)) return;
+  const session = entry[OPERATION_SESSION];
+  const calls = session.native.calls;
+  const root = entry[OPERATION_ROOT];
+  // An operation admitted before its transaction was doomed opens no unit on
+  // it after: refused before the unit's savepoint statement.
+  assertTransactionSessionOpen(session);
+  const refusal = callRefusal(session, root, "unit");
+  if (refusal !== undefined) throw refusal;
+  calls.unitDepth += 1;
+  calls.unitRoot = root;
+}
+
+/**
+ * Runs `run`, the whole of a call that takes a savepoint unit on its session,
+ * holding that unit open from before the call's first statement: the call is
+ * refused before any statement beside running sibling calls, and a call
+ * started while it runs (its pre-savepoint reads included) is refused before
+ * any statement of its own. The savepoints the call takes inside nest in it.
+ */
+export async function runOperationUnit<T>(
+  entry: OperationEntry,
+  run: () => Promise<T>,
+): Promise<T> {
+  openOperationUnit(entry);
+  try {
+    return await run();
+  } finally {
+    closeOperationUnit(entry);
+  }
+}
+
+/** Closes the unit {@link openOperationUnit} opened for `entry`. */
+export function closeOperationUnit(entry: OperationEntry): void {
+  if (!(OPERATION_SESSION in entry)) return;
+  const calls = entry[OPERATION_SESSION].native.calls;
+  calls.unitDepth -= 1;
+  if (calls.unitDepth === 0) {
+    calls.unitRoot = undefined;
+    releaseNativeTransactionWork(entry[OPERATION_SESSION].native);
+  }
 }
 
 /**
@@ -398,6 +1063,59 @@ export function enterTargetOperation(
 }
 
 /**
+ * A read call entered on its target: what its statements go through, and the
+ * release to call in a `finally` once the read, its row decoding included,
+ * has settled.
+ */
+export type EnteredRead = Readonly<{
+  backend: StatementBackend;
+  release: () => void;
+}>;
+
+/**
+ * Counts the read a public `executeOn` makes on the outside target it is
+ * handed as a read call of its own: `entry` is what
+ * {@link enterTargetOperation} entered for that target (refused there, before
+ * any statement, on a doomed native transaction or while another root call's
+ * savepoint unit is open on it), and it is counted as running on the native
+ * transaction the target joins until its release ({@link countReadCall}).
+ * Sessions over one native transaction share its call state, so a unit
+ * another binding of that transaction tries to open while the read runs is
+ * refused (`"siblings-in-flight"`).
+ *
+ * The one owner of an `executeOn` read's count: the query, projection,
+ * relation, set-operation and edge batch-read terminals hand their entry
+ * here ({@link runTargetRead}), after their own refusals.
+ */
+export function enterTargetRead(entry: OperationEntry): EnteredRead {
+  countReadCall(entry);
+  const session = operationEntrySession(entry);
+  return {
+    backend: operationEntryBackend(entry),
+    release: () => {
+      if (session !== undefined) exitReadCall(session);
+    },
+  };
+}
+
+/**
+ * Runs `read` as the read call {@link enterTargetRead} counts for `entry`,
+ * released once `read` has settled. `read` receives what its statements go
+ * through.
+ */
+export async function runTargetRead<T>(
+  entry: OperationEntry,
+  read: (backend: StatementBackend) => Promise<T>,
+): Promise<T> {
+  const entered = enterTargetRead(entry);
+  try {
+    return await read(entered.backend);
+  } finally {
+    entered.release();
+  }
+}
+
+/**
  * THE one owner of the root-or-transaction decision for a value held as a
  * backend or an entry: only the pooled root has a `transaction` member.
  */
@@ -412,8 +1130,8 @@ function isRootBackend(
 // ---------------------------------------------------------------------------
 
 // Module-private: only `transactionRuntimeSession` puts a session on a
-// transaction context's runtime, and only `enterTransactionOperation` reads
-// one back.
+// transaction context's runtime, and only `enterTransactionOperation` and
+// `transactionContextNativeState` read one back.
 const RUNTIME_SESSION: unique symbol = Symbol("typegraph.runtimeSession");
 
 /**
@@ -480,6 +1198,25 @@ export function enterTransactionOperation(
 }
 
 /**
+ * The native transaction state of the session a transaction context's runtime
+ * carries, read WITHOUT entering an operation: for a call whose refusal is
+ * decided on that state (provenance's section, `src/provenance/section.ts`)
+ * and which, per {@link enterTransactionOperation}, enters its operation only
+ * after its refusals. A runtime without a session resolves the state its
+ * transaction's engine record gives, which is the state the session
+ * `enterTransactionOperation` would open for it carries.
+ */
+export function transactionContextNativeState(
+  transaction: SessionCarryingContext,
+): NativeTransactionState {
+  const runtime = requireTransactionRuntime(transaction);
+  return (
+    runtime[RUNTIME_SESSION]?.native ??
+    resolveNativeTransactionState(runtime.backend)
+  );
+}
+
+/**
  * The mint where an operation's own work decorates its handle (recorded
  * capture's overlay over a schema-commit preflight's transaction): the same
  * call's operation, of the same session, whose statements go through
@@ -497,8 +1234,17 @@ export function decorateOperation<Engine extends TransactionBackend>(
     );
   }
   const session: TransactionSession = operation[OPERATION_SESSION];
+  const control: OperationBackend = operation.control;
   /* eslint-disable no-restricted-syntax -- This module is the mint: an operation of a session is built here and nowhere else. */
-  return { [OPERATION_SESSION]: session, backend: decorated } as Operation;
+  return {
+    [OPERATION_SESSION]: session,
+    [OPERATION_ROOT]: operation[OPERATION_ROOT],
+    [OPERATION_PARENT]: operation[OPERATION_PARENT],
+    [OPERATION_IN_FLIGHT]: false,
+    [OPERATION_ROLLBACK_RECOVERY]: undefined,
+    backend: decorated,
+    control,
+  } as Operation;
   /* eslint-enable no-restricted-syntax */
 }
 
@@ -508,19 +1254,114 @@ export function decorateOperation<Engine extends TransactionBackend>(
  *
  * An operation another copy of TypeGraph minted (the same release loaded as
  * both an ES module and a CommonJS build) reaches this copy's Store through
- * the port's global symbol but carries that copy's private keys, so its
- * session is invisible here: its handle joins as a binding of its own
- * ({@link enterTargetOperation}), exactly as a bare transaction handed across
- * the port did. Read off the value handed in; nothing is looked up.
+ * the port's global symbol but carries that copy's private keys, so its own
+ * session is invisible here. When it was opened over a surface this copy
+ * built for one of its sessions ({@link sessionSurfaceMembers}: a Store's
+ * recorded capture overlay its importer opened a transaction through), it
+ * becomes an operation of that session, keeping its handle: the member runs
+ * under the session's recorded binding and graph-lock memo, and its recorded
+ * control statements go through the session's undecorated holding. Otherwise
+ * its handle joins as a binding of its own ({@link enterTargetOperation}),
+ * exactly as a bare transaction handed across the port did. Read off the
+ * value handed in; nothing is looked up. Either way a doomed native
+ * transaction refuses the entry before the member issues any statement.
+ *
+ * Only a copy of the same port version reaches this: a copy whose members
+ * took the caller's transaction itself reads another port symbol and is
+ * refused before it gets here (`storeRuntime`).
  */
 export function portOperationEntry(entry: OperationEntry): OperationEntry {
   if (isRootBackend(entry) || isOwnOperation(entry)) return entry;
-  return enterTargetOperation(entry.backend);
+  const session = surfaceSession(entry.control);
+  if (session === undefined) return enterTargetOperation(entry.backend);
+  // The entry joins `session`, and is handed its undecorated holding: a
+  // doomed native transaction admits it no more than a call this copy
+  // entered (`enterOperation`), refused before the member issues any
+  // statement.
+  assertTransactionSessionOpen(session);
+  assertNativeTransactionLive(session.native);
+  // This module is the mint: an operation of a session is built here and
+  // nowhere else. A foreign operation is a root call of its own.
+  const operation = {
+    [OPERATION_SESSION]: session,
+    [OPERATION_ROOT]: undefined,
+    [OPERATION_PARENT]: undefined,
+    [OPERATION_IN_FLIGHT]: false,
+    [OPERATION_ROLLBACK_RECOVERY]: undefined,
+    backend: entry.backend,
+    control: session[SESSION_CONTROL],
+  } as unknown as MintedOperation;
+  operation[OPERATION_ROOT] = operation;
+  return operation;
+}
+
+// Module-private: only `sessionSurfaceMembers` puts a session on a statement
+// surface's members, and only `portOperationEntry` reads one back.
+const SURFACE_SESSION: unique symbol = Symbol("typegraph.surfaceSession");
+
+/**
+ * Marks `members`, the overlay members of a statement surface a backend layer
+ * builds for `session` alone (recorded capture's overlay, an engine-native
+ * mutation witness), as that session's, and returns them: the surface
+ * `deriveBackend` builds from them, and every derivation of it, carries the
+ * session. An operation another copy of TypeGraph opened over that surface
+ * hands it back as its undecorated holding, and {@link portOperationEntry}
+ * re-enters it as an operation of `session`, so a runtime port member it
+ * calls runs under the session's recorded binding and graph-lock memo. The
+ * key is non-enumerable and module-private: no backend member lists or copies
+ * it, and nothing else reads it.
+ */
+export function sessionSurfaceMembers<Members extends object>(
+  session: TransactionSession,
+  members: Members,
+): Members {
+  Object.defineProperty(members, SURFACE_SESSION, { value: session });
+  return members;
+}
+
+/** A statement surface as {@link surfaceSession} reads it. */
+type SessionCarryingSurface = Pick<OperationBackend, "dialect"> &
+  Readonly<{ [SURFACE_SESSION]?: TransactionSession }>;
+
+/** The session `surface` was built for ({@link sessionSurfaceMembers}), if any. */
+function surfaceSession(
+  surface: SessionCarryingSurface,
+): TransactionSession | undefined {
+  return surface[SURFACE_SESSION];
+}
+
+/**
+ * THE test of whether `target` is a statement surface of `session`: what the
+ * session holds or hands out, a backend derived from either through
+ * `src/backend/derive-backend.ts`, or a surface a backend layer built for the
+ * session ({@link sessionSurfaceMembers}), which carries the session through
+ * every derivation of it, another copy of TypeGraph's included. Evidence the
+ * session's operations earned (a recorded graph-lock memo) serves a statement
+ * on `target` only when this holds. It reads which backend `target` is and
+ * was derived from, never a value off one of its members.
+ */
+export function isSessionStatementSurface(
+  session: TransactionSession,
+  target: Pick<OperationBackend, "dialect">,
+): boolean {
+  if (surfaceSession(target) === session) return true;
+  const chain: readonly object[] = backendDerivationChain(target);
+  return (
+    chain.includes(session[SESSION_CONTROL]) ||
+    chain.includes(session[SESSION_TRANSACTION])
+  );
 }
 
 /** Whether `operation` was minted by this copy of the module. */
 function isOwnOperation(operation: Operation): boolean {
   return OPERATION_SESSION in operation;
+}
+
+/** The session `operation` belongs to. */
+export function operationSession<Engine extends TransactionBackend>(
+  operation: Operation<Engine>,
+): TransactionSession {
+  return operation[OPERATION_SESSION];
 }
 
 /** The session `entry` belongs to, or `undefined` for the root backend. */
@@ -530,9 +1371,82 @@ export function operationEntrySession(
   return OPERATION_SESSION in entry ? entry[OPERATION_SESSION] : undefined;
 }
 
+/**
+ * Only an actual savepoint callback can accept a possible write failure.
+ * Merely reserving an operation unit does not prove that it can roll back.
+ */
+export async function withOperationRollbackRecovery<T>(
+  entry: OperationEntry,
+  run: () => Promise<SavepointDecision<T>>,
+): Promise<SavepointDecision<T>> {
+  if (!(OPERATION_SESSION in entry)) return run();
+  const root = entry[OPERATION_ROOT];
+  const enclosing = root[OPERATION_ROLLBACK_RECOVERY];
+  const recovery: NonNullable<Operation[typeof OPERATION_ROLLBACK_RECOVERY]> = {
+    failure: undefined,
+  };
+  root[OPERATION_ROLLBACK_RECOVERY] = recovery;
+  try {
+    const decision = await run();
+    if (decision.action === "release" && recovery.failure !== undefined) {
+      throw recovery.failure.cause;
+    }
+    return decision;
+  } finally {
+    root[OPERATION_ROLLBACK_RECOVERY] = enclosing;
+  }
+}
+
+/** Records a rejected write whose effects the caller cannot rule out. */
+export function recordPossibleOperationEffects(
+  entry: OperationEntry,
+  cause: unknown,
+): void {
+  if (!(OPERATION_SESSION in entry)) return;
+  const recovery = entry[OPERATION_ROOT][OPERATION_ROLLBACK_RECOVERY];
+  if (recovery === undefined)
+    doomNativeTransaction(entry[OPERATION_SESSION].native, cause);
+  else recovery.failure ??= { cause };
+}
+
+/** Marks the first write at its actual member-dispatch boundary. */
+export function observeOperationEffectDispatch(entry: OperationEntry): void {
+  if (OPERATION_SESSION in entry) entry[OPERATION_EFFECT_DISPATCH]?.();
+}
+
+/** Holds effect evidence through row work, sidecars, and revision advancement. */
+export async function withOperationEffectBoundary<T>(
+  entry: OperationEntry,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (!(OPERATION_SESSION in entry)) return run();
+  const enclosing = entry[OPERATION_EFFECT_DISPATCH];
+  const effect = { possiblyApplied: false };
+  entry[OPERATION_EFFECT_DISPATCH] = () => {
+    effect.possiblyApplied = true;
+    enclosing?.();
+  };
+  try {
+    return await run();
+  } catch (error) {
+    if (effect.possiblyApplied) recordPossibleOperationEffects(entry, error);
+    throw error;
+  } finally {
+    entry[OPERATION_EFFECT_DISPATCH] = enclosing;
+  }
+}
+
 /** What `entry`'s statements go through: the root, or the operation's handle. */
 export function operationEntryBackend(entry: OperationEntry): StatementBackend {
   return OPERATION_SESSION in entry ? entry.backend : entry;
+}
+
+/**
+ * What `entry`'s control statements go through: the root, or the
+ * operation's {@link Operation.control}.
+ */
+export function operationEntryControl(entry: OperationEntry): StatementBackend {
+  return OPERATION_SESSION in entry ? entry.control : entry;
 }
 
 /**

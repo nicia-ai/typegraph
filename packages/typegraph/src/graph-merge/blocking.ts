@@ -43,7 +43,11 @@ import { requireDefined } from "../utils/presence";
  * read synchronously by the caller and passed in); it performs no I/O.
  */
 import { compareStrings } from "./node-key";
-import type { Node, NodeType, UniqueIntrospection } from "./typegraph-internal";
+import type {
+  AnyNodeType,
+  Node,
+  UniqueIntrospection,
+} from "./typegraph-internal";
 import { uniqueFieldsKey } from "./typegraph-internal";
 import type { ResolveConfig } from "./types";
 
@@ -122,7 +126,7 @@ const NO_DECLARED_FIELDS: z.ZodType = z.object({});
  * silently over-merged).
  */
 function constraintSignature(
-  node: Node<NodeType>,
+  node: Node<AnyNodeType>,
   constraint: UniqueIntrospection,
   keySchema: z.ZodType,
 ): string | undefined {
@@ -157,7 +161,7 @@ function constraintSignature(
  * disjoint. No constraint ordering is needed — each is an independent bucket.
  */
 function bucketKeysFor(
-  node: Node<NodeType>,
+  node: Node<AnyNodeType>,
   block: ResolveConfig["block"],
   constraints: readonly UniqueIntrospection[],
   keySchema: z.ZodType,
@@ -201,7 +205,7 @@ function bucketKeysFor(
  *   function of the input node SET. A node may appear in several buckets;
  *   candidate-gen dedups pairs so each is scored once.
  */
-export function blockNodes<K extends NodeType>(
+export function blockNodes<K extends AnyNodeType>(
   newNodes: readonly Node<K>[],
   resolveConfig: Pick<ResolveConfig, "block">,
   uniqueConstraints: readonly UniqueIntrospection[] = [],

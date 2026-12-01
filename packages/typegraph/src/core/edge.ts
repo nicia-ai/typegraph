@@ -6,13 +6,13 @@ import {
 } from "../store/reserved-keys";
 import { normalizeTargetMap, validateTargetMapEntries } from "./edge-endpoints";
 import { assertJsonValue } from "./json-value";
-import { assertKindSchemaIsObject } from "./kind-schema";
+import { assertKindSchemaIsObject, type KindSchema } from "./kind-schema";
 import {
+  type AnyNodeType,
   EDGE_TYPE_BRAND,
   type EdgeTargets,
   type EdgeType,
   type KindAnnotations,
-  type NodeType,
 } from "./types";
 
 // ============================================================
@@ -23,8 +23,8 @@ import {
  * Options for defining an edge type.
  */
 export type DefineEdgeOptions<
-  S extends z.ZodObject<z.ZodRawShape>,
-  From extends readonly NodeType[] | undefined = undefined,
+  S extends KindSchema,
+  From extends readonly AnyNodeType[] | undefined = undefined,
   To extends EdgeTargets | undefined = undefined,
 > = Readonly<{
   /** Zod schema for edge properties (defaults to empty object) */
@@ -56,10 +56,7 @@ export type EmptySchema = typeof EMPTY_SCHEMA;
 // Edge Factory
 // ============================================================
 
-function validateSchemaKeys(
-  schema: z.ZodObject<z.ZodRawShape>,
-  name: string,
-): void {
+function validateSchemaKeys(schema: KindSchema, name: string): void {
   assertSchemaKeysAreFree("Edge", name, schema, RESERVED_EDGE_KEYS);
 }
 
@@ -103,9 +100,9 @@ export function defineEdge<K extends string>(name: K): EdgeType<K, EmptySchema>;
 // Overload: options with Cartesian from/to arrays
 export function defineEdge<
   K extends string,
-  S extends z.ZodObject<z.ZodRawShape>,
-  From extends readonly NodeType[],
-  To extends readonly NodeType[],
+  S extends KindSchema,
+  From extends readonly AnyNodeType[],
+  To extends readonly AnyNodeType[],
 >(
   name: K,
   options: DefineEdgeOptions<S, From, To> & { from: From; to: To },
@@ -114,25 +111,28 @@ export function defineEdge<
 // Overload: options with source-dependent target mapping
 export function defineEdge<
   K extends string,
-  S extends z.ZodObject<z.ZodRawShape>,
-  From extends readonly NodeType[],
-  To extends Record<From[number]["kind"], readonly [NodeType, ...NodeType[]]>,
+  S extends KindSchema,
+  From extends readonly AnyNodeType[],
+  To extends Record<
+    From[number]["kind"],
+    readonly [AnyNodeType, ...AnyNodeType[]]
+  >,
 >(
   name: K,
   options: DefineEdgeOptions<S, From, To> & { from: From; to: To },
 ): EdgeType<K, S, From, To>;
 
 // Overload: options without from/to - returns edge without domain/range
-export function defineEdge<
-  K extends string,
-  S extends z.ZodObject<z.ZodRawShape>,
->(name: K, options: DefineEdgeOptions<S, undefined, undefined>): EdgeType<K, S>;
+export function defineEdge<K extends string, S extends KindSchema>(
+  name: K,
+  options: DefineEdgeOptions<S, undefined, undefined>,
+): EdgeType<K, S>;
 
 // Implementation
 export function defineEdge<
   K extends string,
-  S extends z.ZodObject<z.ZodRawShape>,
-  From extends readonly NodeType[] | undefined,
+  S extends KindSchema,
+  From extends readonly AnyNodeType[] | undefined,
   To extends EdgeTargets | undefined,
 >(
   name: K,

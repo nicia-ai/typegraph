@@ -632,11 +632,12 @@ Both guards carry a branchable `details.code`; see
 [Recorded-capture guard codes](/errors/#recorded-capture-guard-codes).
 
 To write your own relational tables atomically with graph writes on a history
-store, pass your transaction handle to `withRecordedTransaction` and write your
+store, open a transaction on the adapter backend used to create the Store,
+pass its native transaction handle to `withRecordedTransaction` and write your
 tables through **that** handle (not `tx.sql`):
 
 ```typescript
-await db.transaction(async (pgTx) => {
+await backend.transactionWithNative(async (_target, pgTx) => {
   const { receipt } = await store.withRecordedTransaction(pgTx, async (tx) => {
     await tx.nodes.Document.update(documentId, props); // graph write
   });

@@ -45,12 +45,12 @@ export {
 } from "../core/define-graph";
 export { defineNode } from "../core/node";
 export {
+  type AnyNodeType,
   assertNonEmptyId,
   type EdgeId,
   isNonEmptyId,
   type JsonValue,
   type NodeId,
-  type NodeType,
 } from "../core/types";
 export {
   ConfigurationError,
@@ -155,6 +155,7 @@ export {
   mintsOriginNamespacedAnchor,
   readRecordedClock,
   readRevisionOrigin,
+  recordedGraphLockMemoOf,
   recordedRelationsLineage,
   resolveLineage,
   withRecordedIdentityDecision,
@@ -166,11 +167,13 @@ export {
 } from "../store/recorded-capture/clock";
 export {
   hasScopedIdentityReads,
+  isOwnStore,
   storeBackend,
   storeCaptureEnabled,
   storeQueryBackend,
   storeRuntime,
   transactionAssertWritable,
+  transactionChildSurface,
   type TransactionDeleteNodeWithPolicy,
   transactionDeleteNodeWithPolicy,
 } from "../store/runtime-port";

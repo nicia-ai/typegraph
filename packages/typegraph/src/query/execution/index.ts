@@ -17,6 +17,7 @@ export {
 export {
   adjustOrderByForDirection,
   applyCursorFilters,
+  applyRelevanceCursorFilter,
   buildCursorFromContext,
   buildCursorPredicate,
   buildPaginatedResult,
@@ -47,4 +48,8 @@ export {
   containsSelectableAliasObject,
   SELECTABLE_ALIAS_MARKER,
 } from "./selectable-alias";
-export { decodeSelectedValue, nullToUndefined } from "./value-decoder";
+export {
+  decodeSelectedValue,
+  decodeSelectedValueOfType,
+  nullToUndefined,
+} from "./value-decoder";

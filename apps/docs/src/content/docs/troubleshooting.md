@@ -59,30 +59,31 @@ The root package and other portable entrypoints do not require Drizzle. Explicit
 so a missing peer there appears as the runtime's raw module-resolution error instead of
 `MISSING_PEER_DEPENDENCY`. See [Managed Store Entrypoints](/backend-setup#managed-store-entrypoints).
 
-### "Module not found: drizzle-orm/better-sqlite3"
+### Missing `drizzle-orm/better-sqlite3` or `better-sqlite3`
 
-**Cause:** An explicit Drizzle adapter import is missing `drizzle-orm`, or the application imported
-the wrong Drizzle subpath.
-
-**Solution:** First install `drizzle-orm`, then ensure the import matches the driver:
+Both `@nicia-ai/typegraph/sqlite/local` and
+`@nicia-ai/typegraph/adapters/drizzle/sqlite/local` need the Drizzle package
+and the native SQLite addon at runtime. Install both in the application:
 
 ```bash
-npm install drizzle-orm
+npm install drizzle-orm better-sqlite3
 ```
 
-```typescript
-// Correct
-import { drizzle } from "drizzle-orm/better-sqlite3";
-
-// Incorrect
-import { drizzle } from "drizzle-orm";
-```
+`drizzle-orm/better-sqlite3` is an import path within `drizzle-orm`. The
+managed Store loads these packages when you call `createLocalSqliteStore()`.
+The explicit adapter loads them when you import it. If the packages resolve
+but the native binding does not load, check whether your package manager
+blocked the `better-sqlite3` dependency build.
 
 ## Schema Definition Errors
 
 ### "Node schema contains reserved property names"
 
-**Cause:** Using reserved keys (`id`, `kind`, `meta`) in your Zod schema.
+**Cause:** TypeGraph flattens each schema's properties onto the returned
+node or edge. Top-level `id`, `kind`, and `meta` belong to TypeGraph.
+Edges also reserve `fromKind`, `fromId`, `toKind`, and `toId`. An
+incompatible `kind` literal can cause TypeScript to infer the returned
+node as `never` if the schema collision goes unchecked.
 
 **Solution:** Rename your properties:
 
@@ -104,7 +105,10 @@ const User = defineNode("User", {
 });
 ```
 
-TypeGraph automatically provides `id`, `kind`, and `meta` on all nodes.
+Use the reserved names inside a nested object if they describe your own data.
+`defineNode()` and `defineEdge()` throw a `ConfigurationError` at declaration
+time, even when TypeScript accepts the schema. To set TypeGraph's structural
+`id`, pass it in the create options.
 
 ### `ConfigurationError`: edge registration outside the edge type's endpoints
 
@@ -860,6 +864,91 @@ requires Node 22 or later, where it can.
 ```
 
 ES module consumers and `moduleResolution: "bundler"` are unaffected.
+
+## Package Issues
+
+### "Cannot access this Store's runtime port"
+
+The full message is `TypeError: Cannot access this Store's runtime port. The
+Store may come from an incompatible TypeGraph version.` `importGraph` and
+`importGraphStream` report it as a `ConfigurationError` ("Interchange import
+received an unrecognized ingestion target") with that `TypeError` as its
+`cause`.
+
+**Cause:** Two versions of TypeGraph are loaded in one process, usually because
+a dependency pins its own `@nicia-ai/typegraph`, and a Store built by one is
+handed to a function from the other. Functions reach a Store through an
+internal runtime port whose version is part of its key. Copies of one release,
+such as its ES module and CommonJS builds, share the port. Copies whose port
+versions differ do not, so the function refuses the Store before it runs any
+statement. A release on port version 2 and a release before it refuse each
+other's Stores. What two copies of one release share, and what they refuse,
+is described in the next section.
+
+**Solution:** Resolve every package to one TypeGraph version. Find the second
+copy with `npm ls @nicia-ai/typegraph` or `pnpm why @nicia-ai/typegraph`. Then
+align the version ranges, or deduplicate with `overrides` (npm),
+`pnpm.overrides` or `resolutions` (Yarn).
+
+### Two copies of one release in one process
+
+Two copies of the same release can be loaded in one process: its ES module and
+CommonJS builds of one installation, or two installed copies of one version.
+A Store built by one copy can be handed to functions from the other.
+
+**What works across copies:**
+
+- Plain Store operations: collections, queries, transactions and the identity
+  API work whichever copy's functions call them.
+- Export: `exportGraph` and `exportGraphStream` on another copy's Store are
+  performed by the copy that built the Store. That copy opens the snapshot
+  transaction and holds the connection's stream lease; the calling copy
+  receives the chunks. The result is the same as the Store's own copy's.
+- Ingestion: `importGraph`, `importGraphStream`, `trustedImportGraph` and
+  `trustedImportGraphStream` on another copy's Store are performed by the copy
+  that built the Store, in full: its write transactions, the savepoints an
+  import opens for a node update that states `validTo`, a composition move or
+  an acyclic edge, the capture session of a history Store, and the stream
+  lease. Every Store kind therefore imports exactly as it does from its own
+  copy, including the refusals that copy raises (a trusted import into a
+  history Store, for example). Seeding a working copy from another copy's
+  Store takes the same path.
+- The stream lease on a serialized connection (one SQLite or PGlite
+  connection, or a single-connection pool), and the record of which
+  connection a backend runs on, are one registry each for the whole process.
+  When each copy builds a Store over the same driver client, through its own
+  backend or one the other copy built, a snapshot export one copy holds on
+  that connection refuses the other copy's streaming import on it with the
+  same
+  `INTERCHANGE_SHARED_SERIALIZED_BACKEND_SNAPSHOT` `ConfigurationError` one
+  copy raises, before the import opens a chunk transaction.
+
+**What is refused:**
+
+- Durable Store operations: `operateStore` from one copy on a Store another
+  copy built returns `DurableOperationUnsupportedError`
+  (`GRAPH_MERGE_OPERATION_UNSUPPORTED`, `details.state:
+  "store-from-another-copy"`) before any statement, and the mutation does not
+  run. The operation's evidence row is written by a pre-commit hook the Store
+  runs only when its own copy attached it, so the other copy cannot commit
+  the mutation together with its evidence, and a replay could apply it twice.
+  Run durable operations with the copy that built the Store.
+
+Errors raised by an export or import that the Store's own copy performed are
+that copy's error classes. Match them by `code` rather than with
+`instanceof` against the calling copy's classes.
+
+**Upgrade note:** before this release, an import from another copy into a
+history Store refused a node update that states `validTo`, a composition move
+under `onConflict: "update"` and an acyclic edge with
+`RECORDED_CAPTURE_RAW_SQL_DISABLED`, and `importGraphStream` kept the chunks it
+had committed before the refused one. A snapshot export streamed into another
+copy's `importGraphStream` over one serialized connection waited indefinitely,
+and two copies that each owned a Store on one connection reached the driver
+with a nested `BEGIN`. These now import as from the Store's own copy, or are
+refused with the typed stream-lease error before any chunk transaction.
+Another copy's `operateStore` committed the mutation without its evidence; it
+is now refused.
 
 ## Still Having Issues?
 

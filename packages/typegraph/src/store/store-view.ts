@@ -34,7 +34,7 @@ import {
 } from "../core/temporal";
 import {
   type AnyEdgeType,
-  type NodeType,
+  type AnyNodeType,
   type TemporalMode,
 } from "../core/types";
 import { ConfigurationError, ValidationError } from "../errors";
@@ -548,20 +548,20 @@ function recordedCollectionProxy<T extends object>(
 }
 
 function pinnedNodeCollection(
-  live: NodeCollection<NodeType, string>,
+  live: NodeCollection<AnyNodeType, string>,
   coordinate: ReadCoordinate,
-): StoreViewNodeCollection<NodeType> {
+): StoreViewNodeCollection<AnyNodeType> {
   const temporal = withValidCoordinate(coordinate);
   // Only the temporal reads live in the literal; the proxy serves the
   // current-only reads (delegate on a `current` pin, refuse on a temporal pin).
   const reads: Omit<
-    StoreViewNodeCollection<NodeType>,
-    keyof NodeCurrentReads<NodeType>
+    StoreViewNodeCollection<AnyNodeType>,
+    keyof NodeCurrentReads<AnyNodeType>
   > &
     Readonly<{
       [
         Method in (typeof NODE_TEMPORAL_READ_NAMES)[number]
-      ]: StoreViewNodeCollection<NodeType>[Method];
+      ]: StoreViewNodeCollection<AnyNodeType>[Method];
     }> = {
     getById: async (id, stated?: unknown) => {
       assertNoStatedCoordinate("getById", stated, coordinate);
@@ -585,19 +585,19 @@ function pinnedNodeCollection(
     live,
     coordinate,
     "node",
-  ) as StoreViewNodeCollection<NodeType>;
+  ) as StoreViewNodeCollection<AnyNodeType>;
 }
 
 function pinnedEdgeCollection(
-  live: EdgeCollection<AnyEdgeType, NodeType, NodeType>,
+  live: EdgeCollection<AnyEdgeType, AnyNodeType, AnyNodeType>,
   coordinate: ReadCoordinate,
-): StoreViewEdgeCollection<AnyEdgeType, NodeType, NodeType> {
+): StoreViewEdgeCollection<AnyEdgeType, AnyNodeType, AnyNodeType> {
   const temporal = withValidCoordinate(coordinate);
-  const reads: StoreViewEdgeCollection<AnyEdgeType, NodeType, NodeType> &
+  const reads: StoreViewEdgeCollection<AnyEdgeType, AnyNodeType, AnyNodeType> &
     Readonly<{
       [
         Method in (typeof EDGE_TEMPORAL_READ_NAMES)[number]
-      ]: StoreViewEdgeCollection<AnyEdgeType, NodeType, NodeType>[Method];
+      ]: StoreViewEdgeCollection<AnyEdgeType, AnyNodeType, AnyNodeType>[Method];
     }> = {
     getById: async (id, stated?: unknown) => {
       assertNoStatedCoordinate("getById", stated, coordinate);
@@ -689,7 +689,7 @@ function pinnedNodeCollectionsFor<G extends GraphDef, W>(
   coordinate: ReadCoordinate,
   wrap: (
     kind: string,
-    live: NodeCollection<NodeType, string>,
+    live: NodeCollection<AnyNodeType, string>,
     coordinate: ReadCoordinate,
   ) => W,
 ): Record<string, W> {
@@ -706,7 +706,7 @@ function pinnedEdgeCollectionsFor<G extends GraphDef, W>(
   coordinate: ReadCoordinate,
   wrap: (
     kind: string,
-    live: EdgeCollection<AnyEdgeType, NodeType, NodeType>,
+    live: EdgeCollection<AnyEdgeType, AnyNodeType, AnyNodeType>,
     coordinate: ReadCoordinate,
   ) => W,
 ): Record<string, W> {
@@ -721,14 +721,14 @@ function pinnedEdgeCollectionsFor<G extends GraphDef, W>(
 function recordedNodeCollection<G extends GraphDef>(
   store: Store<G>,
   kind: string,
-  live: NodeCollection<NodeType, string>,
+  live: NodeCollection<AnyNodeType, string>,
   coordinate: ReadCoordinate,
-): RecordedStoreViewNodeCollection<NodeType> {
-  const reads: RecordedStoreViewNodeCollection<NodeType> &
+): RecordedStoreViewNodeCollection<AnyNodeType> {
+  const reads: RecordedStoreViewNodeCollection<AnyNodeType> &
     Readonly<{
       [
         Method in (typeof RECORDED_POINT_READ_NAMES)[number]
-      ]: RecordedStoreViewNodeCollection<NodeType>[Method];
+      ]: RecordedStoreViewNodeCollection<AnyNodeType>[Method];
     }> = {
     getById: async (id, stated?: unknown) => {
       assertNoStatedCoordinate("getById", stated, coordinate);
@@ -749,21 +749,21 @@ function recordedNodeCollection<G extends GraphDef>(
 function recordedEdgeCollection<G extends GraphDef>(
   store: Store<G>,
   kind: string,
-  live: EdgeCollection<AnyEdgeType, NodeType, NodeType>,
+  live: EdgeCollection<AnyEdgeType, AnyNodeType, AnyNodeType>,
   coordinate: ReadCoordinate,
-): RecordedStoreViewEdgeCollection<AnyEdgeType, NodeType, NodeType> {
+): RecordedStoreViewEdgeCollection<AnyEdgeType, AnyNodeType, AnyNodeType> {
   const reads: RecordedStoreViewEdgeCollection<
     AnyEdgeType,
-    NodeType,
-    NodeType
+    AnyNodeType,
+    AnyNodeType
   > &
     Readonly<{
       [
         Method in (typeof RECORDED_POINT_READ_NAMES)[number]
       ]: RecordedStoreViewEdgeCollection<
         AnyEdgeType,
-        NodeType,
-        NodeType
+        AnyNodeType,
+        AnyNodeType
       >[Method];
     }> = {
     getById: async (id, stated?: unknown) => {
@@ -1227,7 +1227,7 @@ export class StoreViewImplementation<
     this.#nodes ??= pinnedNodeCollectionsFor(
       this.store,
       this.coordinate,
-      (_kind, live: NodeCollection<NodeType, string>, coordinate) =>
+      (_kind, live: NodeCollection<AnyNodeType, string>, coordinate) =>
         pinnedNodeCollection(live, coordinate),
     ) as unknown as StoreViewNodeCollections<G>;
     return this.#nodes;
@@ -1240,7 +1240,7 @@ export class StoreViewImplementation<
       this.coordinate,
       (
         _kind,
-        live: EdgeCollection<AnyEdgeType, NodeType, NodeType>,
+        live: EdgeCollection<AnyEdgeType, AnyNodeType, AnyNodeType>,
         coordinate,
       ) => pinnedEdgeCollection(live, coordinate),
     ) as unknown as StoreViewEdgeCollections<G>;
@@ -1430,7 +1430,7 @@ export class RecordedStoreViewImplementation<
     this.#nodes ??= pinnedNodeCollectionsFor(
       this.store,
       this.coordinate,
-      (kind, live: NodeCollection<NodeType, string>, coordinate) =>
+      (kind, live: NodeCollection<AnyNodeType, string>, coordinate) =>
         recordedNodeCollection(this.store, kind, live, coordinate),
     ) as unknown as RecordedStoreViewNodeCollections<G>;
     return this.#nodes;
@@ -1443,7 +1443,7 @@ export class RecordedStoreViewImplementation<
       this.coordinate,
       (
         kind,
-        live: EdgeCollection<AnyEdgeType, NodeType, NodeType>,
+        live: EdgeCollection<AnyEdgeType, AnyNodeType, AnyNodeType>,
         coordinate,
       ) => recordedEdgeCollection(this.store, kind, live, coordinate),
     ) as unknown as RecordedStoreViewEdgeCollections<G>;

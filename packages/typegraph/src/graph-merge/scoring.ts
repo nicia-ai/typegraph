@@ -53,7 +53,7 @@ import type { Result } from "./result";
 import { err, isErr, ok } from "./result";
 import type { SimilarityContext } from "./similarity";
 import { createPairScorer } from "./similarity";
-import type { Node, NodeType } from "./typegraph-internal";
+import type { AnyNodeType, Node } from "./typegraph-internal";
 import type { ComparisonCeilingPolicy, ResolveConfig } from "./types";
 
 /**
@@ -100,7 +100,7 @@ export type CandidateGenResult = Readonly<{
  * respectively, but {@link scorePair} is symmetric so their roles are
  * interchangeable for scoring.
  */
-export type CandidatePair<K extends NodeType = NodeType> = Readonly<{
+export type CandidatePair<K extends AnyNodeType = AnyNodeType> = Readonly<{
   a: MergeKey;
   b: MergeKey;
   left: Node<K>;
@@ -112,7 +112,7 @@ export type CandidatePair<K extends NodeType = NodeType> = Readonly<{
  * The proposals the scoring stage consumes for one kind: the fuzzy pairs to score
  * and the forced (definitional) edges to pass through unscored.
  */
-export type ScoringInput<K extends NodeType = NodeType> = Readonly<{
+export type ScoringInput<K extends AnyNodeType = AnyNodeType> = Readonly<{
   pairs: readonly CandidatePair<K>[];
   forcedEdges: readonly CandidateEdge[];
 }>;
@@ -176,7 +176,7 @@ function withSources(
  * @returns `ok({ edges, warnings })`, or `err(...)` when the `"error"` ceiling
  *   fires or a `vector`/`hybrid` guard trips.
  */
-export function scoreCandidates<K extends NodeType>(
+export function scoreCandidates<K extends AnyNodeType>(
   input: ScoringInput<K>,
   resolveConfig: ResolveConfig,
   ctx: SimilarityContext,

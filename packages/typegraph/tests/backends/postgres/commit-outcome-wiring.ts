@@ -62,6 +62,7 @@ import {
   type NodeRow,
   type TransactionBackend,
 } from "../../../src/backend/types";
+import { TransactionCallRefusedError } from "../../../src/errors";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
@@ -857,6 +858,7 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
       const { backend } = requireDefined(opened);
       statementLog.reset();
 
+      let enclosing = "never sent";
       // A `transactionWithNative` callback receives the handle: released.
       await backend.transactionWithNative(async (outer, native) => {
         const nested = backendWithRead(
@@ -866,15 +868,26 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
         await nested.transactionWithNative(async (inner, nestedNative) => {
           expect(nestedNative).toBeDefined();
           // Not awaited: the nested transaction's slow read holds the
-          // connection while the enclosing transaction sends a statement.
+          // connection while the enclosing transaction tries to send a
+          // statement. The nested transaction is a savepoint unit on the
+          // enclosing transaction's handle, so that statement is refused
+          // before it is queued (it would run inside the savepoint), and
+          // nothing reaches the connection during the slow read.
           const slowRead = inner.getNode(wiringGraph.id, "WiringNote", "x");
-          await outer.execute(
-            asCompiledRowsSql(sql.raw("select 'enclosing statement'")),
-          );
+          enclosing = await outer
+            .execute(asCompiledRowsSql(sql.raw("select 'enclosing statement'")))
+            .then(
+              () => "sent",
+              (error: unknown) =>
+                error instanceof TransactionCallRefusedError ?
+                  error.details.reason
+                : String(error),
+            );
           await slowRead;
         });
       });
 
+      expect(enclosing).toBe("savepoint-open");
       expect(statementLog.count(PLANT_PREFIX)).toBe(1);
       expect(statementLog.count(READ_PREFIX)).toBe(1);
       expect(sentDuringSlowRead(statementLog.sent())).toEqual([]);

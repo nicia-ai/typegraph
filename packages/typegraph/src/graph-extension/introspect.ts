@@ -1,5 +1,5 @@
 /** Pure JSON-Schema introspection for a graph-extension document. */
-import type { KindAnnotations, NodeType } from "../core/types";
+import type { AnyNodeType, KindAnnotations } from "../core/types";
 import { serializeSchemaProperties } from "../schema/serializer";
 import type { JsonSchema } from "../schema/types";
 import { compileGraphExtension } from "./compiler";
@@ -28,15 +28,15 @@ export type GraphExtensionEdgeIntrospection = Readonly<{
   annotations: KindAnnotations | undefined;
 }>;
 
-function endpointName(endpoint: NodeType | string): string {
+function endpointName(endpoint: AnyNodeType | string): string {
   return typeof endpoint === "string" ? endpoint : endpoint.kind;
 }
 
 function isEndpointList(
   value:
-    | readonly (NodeType | string)[]
-    | Readonly<Record<string, readonly (NodeType | string)[]>>,
-): value is readonly (NodeType | string)[] {
+    | readonly (AnyNodeType | string)[]
+    | Readonly<Record<string, readonly (AnyNodeType | string)[]>>,
+): value is readonly (AnyNodeType | string)[] {
   return Array.isArray(value);
 }
 
@@ -75,7 +75,7 @@ export function introspectGraphExtension(extension: GraphExtension): Readonly<{
       : [
           ...new Set(
             Object.values(edge.to).flatMap((targets) =>
-              targets.map((endpoint: NodeType | string) =>
+              targets.map((endpoint: AnyNodeType | string) =>
                 endpointName(endpoint),
               ),
             ),

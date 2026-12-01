@@ -1,3 +1,4 @@
+import { type VectorIndexType } from "../../../backend/types";
 import {
   CompilerInvariantError,
   UnsupportedPredicateError,
@@ -5,23 +6,34 @@ import {
 import { requireDefined } from "../../../utils/presence";
 import {
   type AggregateExpr,
-  DEFAULT_RRF_K,
-  DEFAULT_RRF_WEIGHT,
   type FieldRef,
   type FulltextMatchPredicate,
   type HybridFusionOptions,
+  type OrderSpec,
   type QueryAst,
+  type RelevanceComparisonPredicate,
+  type RelevanceSortSource,
   type SelectiveField,
   type VectorSimilarityPredicate,
 } from "../../ast";
-import { type DialectAdapter } from "../../dialect/types";
+import {
+  type DialectAdapter,
+  type RelevanceCursorKeyOperator,
+} from "../../dialect/types";
 import {
   assertApproximateMetricSupported,
+  vectorDefinedDistanceConditions,
   vectorMinScoreCondition,
   vectorScoreExpression,
+  type VectorStrategy,
 } from "../../dialect/vector-strategy";
 import { type DatabaseExpression } from "../../expressions";
-import { compileOrderTerm, resolveNullOrdering } from "../../order";
+import {
+  compileOrderTerm,
+  compileRelevanceCandidateOrder,
+  resolveNullOrdering,
+  reverseOrder,
+} from "../../order";
 import { sql, type SqlFragment } from "../../sql-fragment";
 import { validateAggregateOperand } from "../aggregate-validation";
 import {
@@ -58,19 +70,38 @@ import {
 import {
   compileFieldValue,
   compilePredicateExpression,
+  extractFulltextMatchPredicates,
+  extractVectorSimilarityPredicates,
   type PredicateCompilerContext,
 } from "../predicates";
 import {
+  carriesFieldCursorKey,
+  carriesFieldCursorKeyExactText,
+  describeRelevanceOrder,
+  describeSelectionOrder,
+  fieldCursorKeyColumn,
+  fieldCursorKeyExactTextColumn,
+  optionalRelevanceTargets,
+  relevanceCursorKeyColumn,
   type RelevanceSortKey,
-  type RelevanceSortSource,
   SELECTION_ORDER_COLUMN,
+  type SelectionOrderKey,
 } from "../relevance-order";
+import {
+  resolveEmbeddingFieldPath,
+  resolveFulltextLanguage,
+  resolveHybridFusion,
+  resolveVectorSearchBranches,
+} from "../resolved-search";
 import {
   EMBEDDINGS_CTE_ALIAS,
   FULLTEXT_CTE_ALIAS,
   HYBRID_CANDIDATES_CTE_ALIAS,
-  vectorSlotKey,
 } from "../schema";
+import {
+  assertRepeatableApproximateSearch,
+  observePagedSearch,
+} from "../search-paging";
 import {
   declareAliasColumn,
   declareAliasCte,
@@ -85,7 +116,7 @@ import { compileSelectivePropsExtraction } from "../typed-json-extract";
 import {
   EDGE_COLUMNS,
   EMPTY_REQUIRED_COLUMNS,
-  findSelectivePropsFieldForFieldRef,
+  findSelectiveFieldHoldingOrderValue,
   isAggregateExpr,
   mapSelectiveSystemFieldToColumn,
   NODE_COLUMNS,
@@ -647,6 +678,22 @@ function compileAggregateExprFromSource(
 function compileProjectedSource(
   field: {
     cteAlias?: string;
+    batchExactDouble?: true;
+    source: DatabaseExpression | FieldRef | AggregateExpr;
+  },
+  ast: QueryAst,
+  ctx: PredicateCompilerContext,
+  cteAliasOverride?: string,
+): SqlFragment {
+  const value = compileProjectedValue(field, ast, ctx, cteAliasOverride);
+  return field.batchExactDouble === true ?
+      ctx.dialect.batchExactDouble(value)
+    : value;
+}
+
+function compileProjectedValue(
+  field: {
+    cteAlias?: string;
     source: DatabaseExpression | FieldRef | AggregateExpr;
   },
   ast: QueryAst,
@@ -802,7 +849,7 @@ function compileOrderFieldValue(
   if (field.__type === "database_expression") {
     return compileStandardDatabaseExpression(ast, field, dialect, cteAlias);
   }
-  const selectiveField = findSelectivePropsFieldForFieldRef(
+  const selectiveField = findSelectiveFieldHoldingOrderValue(
     ast.selectiveFields,
     field,
   );
@@ -851,36 +898,60 @@ function isPredicateCompilerContext(
   return "schema" in context;
 }
 
+/** One relevance-relation join and the node alias whose rows it filters. */
+type RelevanceJoin = Readonly<{ nodeAlias: string; join: SqlFragment }>;
+
 function buildRelevanceJoins(
   vectorPredicate: VectorSimilarityPredicate | undefined,
   fulltextPredicate: FulltextMatchPredicate | undefined,
-): SqlFragment[] {
+): readonly RelevanceJoin[] {
   const hybridTargetAlias = getHybridTargetAlias(
     vectorPredicate,
     fulltextPredicate,
   );
   if (hybridTargetAlias !== undefined) {
     return [
-      buildRelevanceJoin(
-        HYBRID_CANDIDATES_CTE_ALIAS,
-        hybridTargetAlias,
-        "INNER JOIN",
-      ),
-      buildRelevanceJoin(EMBEDDINGS_CTE_ALIAS, hybridTargetAlias, "LEFT JOIN"),
-      buildRelevanceJoin(FULLTEXT_CTE_ALIAS, hybridTargetAlias, "LEFT JOIN"),
+      {
+        nodeAlias: hybridTargetAlias,
+        join: buildRelevanceJoin(
+          HYBRID_CANDIDATES_CTE_ALIAS,
+          hybridTargetAlias,
+          "INNER JOIN",
+        ),
+      },
+      {
+        nodeAlias: hybridTargetAlias,
+        join: buildRelevanceJoin(
+          EMBEDDINGS_CTE_ALIAS,
+          hybridTargetAlias,
+          "LEFT JOIN",
+        ),
+      },
+      {
+        nodeAlias: hybridTargetAlias,
+        join: buildRelevanceJoin(
+          FULLTEXT_CTE_ALIAS,
+          hybridTargetAlias,
+          "LEFT JOIN",
+        ),
+      },
     ];
   }
 
-  const joins: SqlFragment[] = [];
+  const joins: RelevanceJoin[] = [];
   if (vectorPredicate) {
-    joins.push(
-      buildRelevanceJoin(EMBEDDINGS_CTE_ALIAS, vectorPredicate.field.alias),
-    );
+    const nodeAlias = vectorPredicate.field.alias;
+    joins.push({
+      nodeAlias,
+      join: buildRelevanceJoin(EMBEDDINGS_CTE_ALIAS, nodeAlias),
+    });
   }
   if (fulltextPredicate) {
-    joins.push(
-      buildRelevanceJoin(FULLTEXT_CTE_ALIAS, fulltextPredicate.field.alias),
-    );
+    const nodeAlias = fulltextPredicate.field.alias;
+    joins.push({
+      nodeAlias,
+      join: buildRelevanceJoin(FULLTEXT_CTE_ALIAS, nodeAlias),
+    });
   }
   return joins;
 }
@@ -926,24 +997,46 @@ export function buildStandardFromClause(
     ...relevanceRelations(vectorPredicate, fulltextPredicate),
   ];
 
+  // Node IDs are unique only within a kind (PK is graph_id, kind, id),
+  // so the relevance-CTE joins must include node_kind. Without it,
+  // polymorphic queries would cross-join on user-supplied ids shared
+  // across kinds.
+  const relevanceJoins = buildRelevanceJoins(
+    vectorPredicate,
+    fulltextPredicate,
+  );
+  // A relevance relation on an optional traversal's target filters that
+  // traversal's rows, as an ordinary predicate on the target does: it is
+  // joined inside the optional join, `LEFT JOIN (cte INNER JOIN relevance)`,
+  // so a start row whose targets all fail the search keeps one row with the
+  // optional side absent. Joined after it, its inner join dropped that row.
+  const optionalTargets = optionalRelevanceTargets(ast);
+  const isNestedJoin = (join: RelevanceJoin) =>
+    optionalTargets.has(join.nodeAlias);
+
   const joins: SqlFragment[] = [];
   for (const traversal of ast.traversals) {
     const cteAlias = aliasCteName(traversal.nodeAlias);
     const previousAlias = traversal.joinFromAlias;
     const previousCteName = aliasCteName(previousAlias);
     const joinType = traversal.optional ? "LEFT JOIN" : "INNER JOIN";
+    const nestedJoins = relevanceJoins
+      .filter(
+        (join) => isNestedJoin(join) && join.nodeAlias === traversal.nodeAlias,
+      )
+      .map((join) => join.join);
+    const joinedRelation =
+      nestedJoins.length === 0 ?
+        sql.raw(cteAlias)
+      : sql`(${sql.raw(cteAlias)} ${sql.join(nestedJoins, sql` `)})`;
     // The join reads the previous alias's id and kind by name on both sides.
     joins.push(
-      sql`${sql.raw(joinType)} ${sql.raw(cteAlias)} ON ${readAliasColumn(cteAlias, previousAlias, "id")} = ${readAliasColumn(previousCteName, previousAlias, "id")} AND ${readAliasColumn(cteAlias, previousAlias, "kind")} = ${readAliasColumn(previousCteName, previousAlias, "kind")}`,
+      sql`${sql.raw(joinType)} ${joinedRelation} ON ${readAliasColumn(cteAlias, previousAlias, "id")} = ${readAliasColumn(previousCteName, previousAlias, "id")} AND ${readAliasColumn(cteAlias, previousAlias, "kind")} = ${readAliasColumn(previousCteName, previousAlias, "kind")}`,
     );
   }
 
-  // Node IDs are unique only within a kind (PK is graph_id, kind, id),
-  // so the relevance-CTE joins must include node_kind. Without it,
-  // polymorphic queries would cross-join on user-supplied ids shared
-  // across kinds.
-  for (const join of buildRelevanceJoins(vectorPredicate, fulltextPredicate)) {
-    joins.push(join);
+  for (const relevanceJoin of relevanceJoins) {
+    if (!isNestedJoin(relevanceJoin)) joins.push(relevanceJoin.join);
   }
 
   return {
@@ -1002,61 +1095,103 @@ export function buildStandardOrderBy(
 function compileStandardOrderTerms(
   input: BuildStandardOrderByInput,
 ): readonly SqlFragment[] {
-  const { ast, collapsedTraversalCteAlias, compileOutputValue, dialect } =
-    input;
+  const { ast } = input;
   const fieldOrderBy = ast.orderBy ?? [];
   const aggregateOrderBy = ast.aggregateOrderBy ?? [];
   if (fieldOrderBy.length === 0 && aggregateOrderBy.length === 0) {
     return [];
   }
 
-  // Only built when there's a FieldRef-based order spec to resolve against
-  // a CTE — the aggregate-alias loop below references the SELECT-list
-  // output alias directly and never needs it, which matters because the
-  // common case for `.aggregate().orderBy(...)` has `fieldOrderBy` empty.
-  const aliasToCte =
-    fieldOrderBy.length > 0 ? buildAliasToCteMap(ast) : undefined;
-  const parts: SqlFragment[] = [];
-  for (const orderSpec of fieldOrderBy) {
-    const valueType = orderSpec.field.valueType;
-    if (valueType === "array" || valueType === "object") {
-      throw new UnsupportedPredicateError(
-        "Ordering by JSON arrays or objects is not supported",
+  const compileTerm = createStandardOrderTermCompiler(input);
+  return [
+    ...fieldOrderBy.map((orderSpec) =>
+      compileTerm({ kind: "field", spec: orderSpec }),
+    ),
+    ...aggregateOrderBy.map((orderSpec) =>
+      compileTerm({ kind: "output", spec: orderSpec }),
+    ),
+  ];
+}
+
+/**
+ * Compiles one ordering term of `input.ast` that reads a field or names an
+ * output, with the term's own direction and null placement.
+ */
+function createStandardOrderTermCompiler(
+  input: BuildStandardOrderByInput,
+): (
+  key: Exclude<SelectionOrderKey, Readonly<{ kind: "relevance" }>>,
+) => SqlFragment {
+  const { ast, collapsedTraversalCteAlias, compileOutputValue, dialect } =
+    input;
+  // Built on first use: only a FieldRef-based order spec resolves against a
+  // CTE. An aggregate-alias term references the SELECT-list output alias
+  // directly and never needs it, and the common case for
+  // `.aggregate().orderBy(...)` has no field term at all.
+  let aliasToCte: ReadonlyMap<string, string> | undefined;
+  return (key) => {
+    if (key.kind === "output") {
+      // Aggregate ordering references the projected SELECT-list output alias
+      // directly rather than recompiling a FieldRef/AggregateExpr — every
+      // `.aggregate()` field (grouped or aggregated) is always projected with
+      // an alias, and both SQLite and PostgreSQL allow ORDER BY to reference
+      // it, so this needs no per-CTE or per-dialect resolution.
+      const column =
+        compileOutputValue === undefined ?
+          quoteIdentifier(key.spec.outputName)
+        : compileOutputValue(key.spec.outputName);
+      return compileOrderTerm(
+        column,
+        key.spec.direction,
+        resolveNullOrdering(key.spec),
       );
     }
-    const cteAlias =
-      collapsedTraversalCteAlias ??
-      (orderSpec.field.__type === "field_ref" ?
-        (aliasToCte?.get(orderSpec.field.alias) ??
-        aliasCteName(orderSpec.field.alias))
-      : undefined) ??
-      "";
-    const field = compileOrderFieldValue(
-      ast,
-      orderSpec.field,
-      dialect,
-      cteAlias,
+    const orderSpec = key.spec;
+    aliasToCte ??= buildAliasToCteMap(ast);
+    const field = compileOrderSpecValue(
+      { ast, dialect, aliasToCte, collapsedTraversalCteAlias },
+      orderSpec,
     );
-    const nulls = resolveNullOrdering(orderSpec);
-    parts.push(compileOrderTerm(field, orderSpec.direction, nulls));
-  }
+    return compileOrderTerm(
+      field,
+      orderSpec.direction,
+      resolveNullOrdering(orderSpec),
+    );
+  };
+}
 
-  // Aggregate ordering references the projected SELECT-list output alias
-  // directly rather than recompiling a FieldRef/AggregateExpr — every
-  // `.aggregate()` field (grouped or aggregated) is always projected with
-  // an alias, and both SQLite and PostgreSQL allow ORDER BY to reference
-  // it, so this needs no per-CTE or per-dialect resolution.
-  //
-  for (const orderSpec of aggregateOrderBy) {
-    const column =
-      compileOutputValue === undefined ?
-        quoteIdentifier(orderSpec.outputName)
-      : compileOutputValue(orderSpec.outputName);
-    const nulls = resolveNullOrdering(orderSpec);
-    parts.push(compileOrderTerm(column, orderSpec.direction, nulls));
-  }
+type OrderSpecValueInput = Readonly<{
+  ast: QueryAst;
+  aliasToCte: ReadonlyMap<string, string>;
+  collapsedTraversalCteAlias: string | undefined;
+  dialect: DialectAdapter;
+}>;
 
-  return parts;
+/**
+ * The value a field ordering term sorts by: the one owner of that value, for
+ * the ORDER BY term and for the cursor key a search statement projects for
+ * the term (`buildStandardRelevanceCursorKeyColumns`), which a keyset
+ * cursor then compares against the same value.
+ */
+function compileOrderSpecValue(
+  input: OrderSpecValueInput,
+  orderSpec: OrderSpec,
+): SqlFragment {
+  const { ast, aliasToCte, collapsedTraversalCteAlias, dialect } = input;
+  const valueType = orderSpec.field.valueType;
+  if (valueType === "array" || valueType === "object") {
+    throw new UnsupportedPredicateError(
+      "Ordering by JSON arrays or objects is not supported",
+    );
+  }
+  const cteAlias =
+    collapsedTraversalCteAlias ??
+    (orderSpec.field.__type === "field_ref" ?
+      (aliasToCte.get(orderSpec.field.alias) ??
+      aliasCteName(orderSpec.field.alias))
+    : undefined) ??
+    "";
+  return compileOrderFieldValue(ast, orderSpec.field, dialect, cteAlias);
 }
 
 // ============================================================
@@ -1242,22 +1377,6 @@ function fieldRefKey(field: FieldRef): string {
   return `${field.alias}:${field.path.join(".")}:${pointer}`;
 }
 
-function resolveEmbeddingFieldPath(field: FieldRef): string {
-  if (
-    field.jsonPointer !== undefined &&
-    field.jsonPointer !== "" &&
-    field.jsonPointer !== "/"
-  ) {
-    return field.jsonPointer.replace(/^\//u, "").replaceAll("/", ".");
-  }
-
-  if (field.path[0] === "props") {
-    return field.path.slice(1).join(".");
-  }
-
-  return field.path.join(".");
-}
-
 type BuildStandardGroupByInput = Readonly<{
   ast: QueryAst;
   dialect: DialectAdapter;
@@ -1362,6 +1481,20 @@ type BuildStandardEmbeddingsCteInput = Readonly<{
   vectorPredicate: VectorSimilarityPredicate;
 }>;
 
+/**
+ * Whether a vector branch served through the strategy's engine form
+ * (`buildSearch`) retrieves its candidates approximately: never for a
+ * strategy whose engine form is exact (`searchIsExact`, which then serves
+ * the exact and the approximate search alike), nor for a slot whose index
+ * type is `"none"`, which compiles to the strategy's exact scan.
+ */
+function engineFormIsApproximate(
+  strategy: VectorStrategy,
+  indexType: VectorIndexType,
+): boolean {
+  return strategy.searchIsExact !== true && indexType !== "none";
+}
+
 /** The columns `cte_embeddings` emits, in its SELECT list's order. */
 const EMBEDDINGS_CTE_COLUMNS = [
   "node_id",
@@ -1415,17 +1548,22 @@ export function buildStandardEmbeddingsCte(
   }
 
   const fieldPath = resolveEmbeddingFieldPath(field);
-  const vectorSlots = ctx.vectorSlots;
   const scopedNodes = buildScopedNodeIdsSubquery(field.alias);
 
   // Only the kinds in this alias that actually DECLARE the embedding
   // field back a per-field table. Skipping kinds without a slot keeps
   // similarTo() from referencing a table that was never created and
   // stops rank weight leaking from kinds that happen to share a
-  // field_path but don't embed it.
-  const declaringKinds = nodeKinds.filter((kind) =>
-    vectorSlots?.has(vectorSlotKey(kind, fieldPath)),
-  );
+  // field_path but don't embed it. Each branch's metric and engine form
+  // are resolved where a search cursor's fingerprint resolves them.
+  const resolvedBranches = resolveVectorSearchBranches({
+    nodeKinds,
+    fieldPath,
+    requestedMetric: metric,
+    approximate: vectorPredicate.approximate,
+    vectorSlots: ctx.vectorSlots,
+    vectorStrategy,
+  });
 
   // Per-kind relevance scan against the strategy's typed per-field
   // table. The strategy owns the engine-specific distance fragment
@@ -1433,13 +1571,9 @@ export function buildStandardEmbeddingsCte(
   // and minScore math around it stays shared so the OUTPUT columns
   // (node_id, node_kind, distance, score, ord) are identical across
   // engines and the hybrid RRF / vector ORDER BY paths are untouched.
-  const branches = declaringKinds.map((kind) => {
+  const branches = resolvedBranches.map((branch) => {
+    const { kind, slot: slotDescriptor, metric: branchMetric } = branch;
     const tableName = vectorStrategy.tableName(graphId, kind, fieldPath);
-    const slotDescriptor = vectorSlots?.get(vectorSlotKey(kind, fieldPath));
-    // Use the predicate's explicit metric if given, else this kind's DECLARED
-    // metric (the one its ANN index was built for). Resolving per kind keeps a
-    // subclass-expanded union correct when subkinds declare different metrics.
-    const branchMetric = metric ?? slotDescriptor?.metric ?? "cosine";
 
     // Approximate opt-in: retrieve this kind's candidates via the
     // strategy's own search SQL — the engine's native ANN form — scoped to
@@ -1469,24 +1603,24 @@ export function buildStandardEmbeddingsCte(
     // metric matches (identical results to the SQL distance scan at engine
     // speed: 489ms -> 113ms at 50k on the SQLite lane) and through the SQL
     // scan when it does not.
-    if (slotDescriptor !== undefined) {
-      assertApproximateMetricSupported({
-        approximate: vectorPredicate.approximate,
-        requestedMetric: metric,
-        declaredMetric: slotDescriptor.metric,
-        indexType: slotDescriptor.indexType,
-        nodeKind: kind,
-        fieldPath,
-      });
-    }
-    const engineFormEligible =
-      vectorPredicate.approximate === true ||
-      vectorStrategy.searchIsExact === true;
-    const annSlot =
-      engineFormEligible && branchMetric === slotDescriptor?.metric ?
-        slotDescriptor
-      : undefined;
+    assertApproximateMetricSupported({
+      approximate: vectorPredicate.approximate,
+      requestedMetric: metric,
+      declaredMetric: slotDescriptor.metric,
+      indexType: slotDescriptor.indexType,
+      nodeKind: kind,
+      fieldPath,
+    });
+    const annSlot = branch.engineForm ? slotDescriptor : undefined;
     if (annSlot !== undefined) {
+      if (engineFormIsApproximate(vectorStrategy, annSlot.indexType)) {
+        // Nested queries share the same paging check and its observation.
+        assertRepeatableApproximateSearch(ctx.paging, {
+          engine: vectorStrategy.name,
+          nodeKind: kind,
+          fieldPath,
+        });
+      }
       ctx.annIndexTypes?.add(annSlot.indexType);
       // Membership candidates WITHOUT the scoped subquery's DISTINCT:
       // strategies embed these as `node_id IN (...)`, where duplicates
@@ -1551,6 +1685,7 @@ export function buildStandardEmbeddingsCte(
 
     const conditions: SqlFragment[] = [
       sql`${qualifyColumn(tableName, "graph_id")} = ${graphId}`,
+      ...vectorDefinedDistanceConditions(distanceExpr, branchMetric),
     ];
     if (minScore !== undefined) {
       // minScore validation (finiteness, cosine range) is handled by the
@@ -1593,6 +1728,15 @@ export function buildStandardEmbeddingsCte(
   // assign vector ordinals to every candidate, letting documents far
   // outside the requested top-k contribute to the RRF fused score and
   // reorder final results.
+  // The cut reads the candidates through `vec_candidates`: its order
+  // compares the identity in byte order (`binaryText`), an expression,
+  // which PostgreSQL resolves against a branch's FROM list, where `node_id`
+  // is ambiguous, and refuses on a UNION's result.
+  // Both take the candidates in `compileRelevanceCandidateOrder`, as the
+  // fulltext CTE does and as each strategy's own engine cut does where the
+  // engine allows it: which tied match makes the k cut, and the hybrid
+  // ordinal each tied match gets, are then the same in every statement, so
+  // every execution and cursor page of a search ranks the same candidates.
   declareFixedCteWithColumns(
     names,
     EMBEDDINGS_CTE_ALIAS,
@@ -1606,10 +1750,17 @@ export function buildStandardEmbeddingsCte(
         ${readDerivedTableColumn("node_kind")},
         ${readDerivedTableColumn("distance")},
         ${readDerivedTableColumn("score")},
-        ROW_NUMBER() OVER (ORDER BY ${readDerivedTableColumn("distance")} ASC) AS ord
+        ROW_NUMBER() OVER (ORDER BY ${compileRelevanceCandidateOrder(readDerivedTableColumn("distance"), "asc", { nodeKind: readDerivedTableColumn("node_kind"), nodeId: readDerivedTableColumn("node_id") }, ctx.dialect)}) AS ord
       FROM (
-        ${unionBody}
-        ORDER BY ${readDerivedTableColumn("distance")} ASC
+        SELECT
+          ${readDerivedTableColumn("node_id")},
+          ${readDerivedTableColumn("node_kind")},
+          ${readDerivedTableColumn("distance")},
+          ${readDerivedTableColumn("score")}
+        FROM (
+          ${unionBody}
+        ) AS vec_candidates
+        ORDER BY ${compileRelevanceCandidateOrder(readDerivedTableColumn("distance"), "asc", { nodeKind: readDerivedTableColumn("node_kind"), nodeId: readDerivedTableColumn("node_id") }, ctx.dialect)}
         LIMIT ${vectorPredicate.limit}
       ) AS vec_inner
     )
@@ -1665,6 +1816,7 @@ export function buildStandardFulltextCte(
       `Fulltext match predicates are not supported for dialect "${dialect.name}"`,
     );
   }
+  observePagedSearch(ctx.paging, { kind: "fulltext" });
   // Parse the query with a CONSTANT language whenever possible: the
   // caller's explicit override, else the one declared language shared by
   // every kind in the alias (rows are written with their kind's declared
@@ -1673,8 +1825,11 @@ export function buildStandardFulltextCte(
   // serve the match — the per-row `websearch_to_tsquery("language", ...)`
   // fallback (mixed-language aliases only) forces a scan of the kinds'
   // rows.
-  const effectiveLanguage =
-    language ?? sharedDeclaredLanguage(ctx.fulltextLanguages, nodeKinds);
+  const effectiveLanguage = resolveFulltextLanguage(
+    language,
+    ctx.fulltextLanguages,
+    nodeKinds,
+  );
   const matchCondition = fulltextStrategy.matchCondition(
     tableName,
     query,
@@ -1711,7 +1866,7 @@ export function buildStandardFulltextCte(
         ${readDerivedTableColumn("node_id")},
         ${readDerivedTableColumn("node_kind")},
         ${readDerivedTableColumn("rank")},
-        ROW_NUMBER() OVER (ORDER BY ${readDerivedTableColumn("rank")} DESC, ${readDerivedTableColumn("node_id")} ASC) AS ord
+        ROW_NUMBER() OVER (ORDER BY ${compileRelevanceCandidateOrder(readDerivedTableColumn("rank"), "desc", { nodeKind: readDerivedTableColumn("node_kind"), nodeId: readDerivedTableColumn("node_id") }, dialect)}) AS ord
       FROM (
         SELECT
           ${qualifyColumn(tableName, "node_id")} AS node_id,
@@ -1724,30 +1879,11 @@ export function buildStandardFulltextCte(
          AND ${sql.raw(`${SCOPED_RELEVANCE_NODES_ALIAS}.node_kind`)} =
              ${qualifyColumn(tableName, "node_kind")}
         WHERE ${sql.join(conditions, sql` AND `)}
-        ORDER BY ${readDerivedTableColumn("rank")} DESC, ${qualifyColumn(tableName, "node_id")} ASC
+        ORDER BY ${compileRelevanceCandidateOrder(readDerivedTableColumn("rank"), "desc", { nodeKind: qualifyColumn(tableName, "node_kind"), nodeId: qualifyColumn(tableName, "node_id") }, dialect)}
         LIMIT ${limit}
       ) AS fts_inner
     )
   `;
-}
-
-/**
- * The single declared language shared by every kind in the alias that
- * declares searchable fields, or `undefined` when they disagree (or none
- * declares any — such kinds contribute no fulltext rows either way).
- */
-function sharedDeclaredLanguage(
-  fulltextLanguages: ReadonlyMap<string, string> | undefined,
-  nodeKinds: readonly string[],
-): string | undefined {
-  if (fulltextLanguages === undefined) return undefined;
-  const languages = new Set<string>();
-  for (const kind of nodeKinds) {
-    const language = fulltextLanguages.get(kind);
-    if (language !== undefined) languages.add(language);
-  }
-  if (languages.size !== 1) return undefined;
-  return [...languages][0];
 }
 
 export function buildStandardHybridCandidateCte(
@@ -1770,6 +1906,7 @@ export function buildStandardHybridCandidateCte(
 type RelevanceSortValueInput = Readonly<{
   /** Whether the statement's result rows are groups (`isAggregatedStatement`). */
   aggregated: boolean;
+  ast: QueryAst;
   dialect: DialectAdapter;
   fusion: HybridFusionOptions | undefined;
 }>;
@@ -1787,9 +1924,7 @@ type RelevanceSortValueInput = Readonly<{
 function compileHybridRrfScore(
   fusion: HybridFusionOptions | undefined,
 ): SqlFragment {
-  const k = fusion?.k ?? DEFAULT_RRF_K;
-  const vectorWeight = fusion?.weights?.vector ?? DEFAULT_RRF_WEIGHT;
-  const fulltextWeight = fusion?.weights?.fulltext ?? DEFAULT_RRF_WEIGHT;
+  const { k, vectorWeight, fulltextWeight } = resolveHybridFusion(fusion);
 
   // Invariant: validateHybridFusionOptions has already rejected
   // non-finite / negative values before we reach here. sql.raw on these
@@ -1806,20 +1941,37 @@ function compileRelevancePerMatchValue(
   source: RelevanceSortSource,
   input: RelevanceSortValueInput,
 ): SqlFragment {
+  // A numeric key is read as `relevanceCursorKey.value`, the one type the
+  // ORDER BY sorts, the cursor key renders and the cursor comparison binds.
+  const { value } = input.dialect.relevanceCursorKey;
   switch (source) {
     case "fulltext_rank": {
-      return readColumn(FULLTEXT_CTE_ALIAS, "rank");
+      return value(readColumn(FULLTEXT_CTE_ALIAS, "rank"), source);
     }
     case "vector_distance": {
-      return readColumn(EMBEDDINGS_CTE_ALIAS, "distance");
+      return value(readColumn(EMBEDDINGS_CTE_ALIAS, "distance"), source);
     }
     case "hybrid_score": {
-      return compileHybridRrfScore(input.fusion);
+      const score = compileHybridRrfScore(input.fusion);
+      const searchedAlias = getHybridTargetAlias(
+        extractVectorSimilarityPredicates(input.ast.predicates)[0],
+        extractFulltextMatchPredicates(input.ast.predicates)[0],
+      );
+      const optionalHybrid =
+        searchedAlias !== undefined &&
+        optionalRelevanceTargets(input.ast).has(searchedAlias);
+      return value(
+        optionalHybrid ?
+          sql`CASE WHEN ${readColumn(HYBRID_CANDIDATES_CTE_ALIAS, "node_id")} IS NULL THEN NULL ELSE ${score} END`
+        : score,
+        source,
+      );
     }
     case "hybrid_node_id": {
       // Deterministic tiebreak on the CTE-projected node_id. At least one of
-      // the two CTEs always has a non-NULL node_id for any row returned by
-      // the LEFT JOIN-union shape, so COALESCE always resolves. It compares
+      // the two CTEs has a non-NULL node_id for any matched row of the
+      // LEFT JOIN-union shape, so COALESCE resolves; it is NULL only for a
+      // row whose optional side is absent, which sorts last. It compares
       // in byte order (`binaryText`) on every backend, the order of
       // `store.search.hybrid`'s JS-side code-unit tiebreak and of SQLite's
       // BINARY collation, so ties never follow a PostgreSQL database's
@@ -1849,38 +2001,51 @@ function compileRelevanceSortValue(
 
 type BuildStandardRelevanceOrderByInput = RelevanceSortValueInput &
   Readonly<{
+    /** A statement with a relevance order (`describeRelevanceOrder`). */
     ast: QueryAst;
-    /** `describeRelevanceOrder(ast)`; never empty. */
-    keys: readonly RelevanceSortKey[];
   }>;
 
 /**
- * The order a full-text, vector or hybrid statement selects its rows in: the
- * leading relevance keys (rank DESC, distance ASC, or the fused RRF score
- * DESC), then the caller's `orderBy()` terms as tiebreakers, then the
- * trailing relevance keys (the hybrid node_id tiebreak), so pagination stays
- * stable across ties. The one owner of that order: the statement's ORDER BY
- * and its selection-order column (the rank a wrapping statement orders by)
- * both read it, and differ only in how a term naming an output is spelled.
+ * The terms of the order a full-text, vector or hybrid statement selects its
+ * rows in, as `describeSelectionOrder` describes it, reversed when the
+ * statement carries `reverseSelectionOrder`. The one owner of that order in
+ * SQL: the statement's ORDER BY and its selection-order column (the rank a
+ * wrapping statement orders by) both read it, and differ only in how a term
+ * naming an output is spelled.
  */
 function compileStandardRelevanceOrderTerms(
   input: BuildStandardRelevanceOrderByInput &
     Pick<BuildStandardOrderByInput, "compileOutputValue">,
 ): readonly SqlFragment[] {
-  const { ast, compileOutputValue, dialect, keys } = input;
-  const terms = (placement: RelevanceSortKey["placement"]) =>
-    keys
-      .filter((key) => key.placement === placement)
-      .map(
-        (key) =>
-          sql`${compileRelevanceSortValue(key, input)} ${sql.raw(key.direction === "desc" ? "DESC" : "ASC")}`,
-      );
-  const userOrders = compileStandardOrderTerms({
+  const { ast, compileOutputValue, dialect } = input;
+  const reversed = ast.reverseSelectionOrder === true;
+  const compileTerm = createStandardOrderTermCompiler({
     ast,
     dialect,
     ...(compileOutputValue === undefined ? {} : { compileOutputValue }),
   });
-  return [...terms("leading"), ...userOrders, ...terms("trailing")];
+  return describeSelectionOrder(ast).map((key) => {
+    switch (key.kind) {
+      case "relevance": {
+        const order = reversed ? reverseOrder(key.key) : key.key;
+        return compileOrderTerm(
+          compileRelevanceSortValue(key.key, input),
+          order.direction,
+          resolveNullOrdering(order),
+        );
+      }
+      case "field": {
+        return compileTerm(
+          reversed ? { kind: "field", spec: reverseOrder(key.spec) } : key,
+        );
+      }
+      case "output": {
+        return compileTerm(
+          reversed ? { kind: "output", spec: reverseOrder(key.spec) } : key,
+        );
+      }
+    }
+  });
 }
 
 /**
@@ -1920,6 +2085,155 @@ export function buildStandardSelectionOrderColumn(
     "the rank of the order the statement selects its rows in",
   );
   return sql`RANK() OVER (ORDER BY ${sql.join(compileStandardRelevanceOrderTerms(input), sql`, `)}) AS ${quoteIdentifier(outputName)}`;
+}
+
+/**
+ * The value a keyset cursor carries for one relevance sort key of a match
+ * row: a numeric key (rank, distance, fused score) rendered by
+ * `DialectAdapter.relevanceCursorKey`, which keeps it exact across the round
+ * trip, and NULL when the key is NULL (a cosine distance to a zero
+ * embedding), which the cursor carries as NULL; the hybrid node-id tiebreak
+ * as the text it compares as.
+ */
+function compileRelevanceCursorKeyValue(
+  source: RelevanceSortSource,
+  input: RelevanceSortValueInput,
+): SqlFragment {
+  const value = compileRelevancePerMatchValue(source, input);
+  return source === "hybrid_node_id" ? value : (
+      sql`CASE WHEN ${value} IS NULL THEN NULL ELSE ${input.dialect.relevanceCursorKey.select(value, source)} END`
+    );
+}
+
+/**
+ * The relevance cursor-key columns of a full-text, vector or hybrid statement
+ * compiled in the `cursor-keyed` shape: for each relevance sort key, in
+ * `describeRelevanceOrder` order, the row's value as a keyset cursor carries
+ * it ({@link compileRelevanceCursorKeyValue}), named
+ * `relevanceCursorKeyColumn(index)`. A cursor positions match rows, never
+ * groups, so a statement whose rows are groups is refused.
+ */
+export function buildStandardRelevanceCursorKeyColumns(
+  input: RelevanceSortValueInput &
+    Readonly<{
+      ast: QueryAst;
+      collapsedTraversalCteAlias: string | undefined;
+      names: SqlStatementNames;
+    }>,
+): readonly SqlFragment[] {
+  if (input.aggregated)
+    throw new CompilerInvariantError(
+      "A relevance cursor key was requested for a statement whose rows are groups",
+      { phase: "relevance-cursor-key" },
+    );
+  const relevanceKeys = describeRelevanceOrder(input.ast).map((key, index) => {
+    const outputName = declareResultColumn(
+      input.names,
+      relevanceCursorKeyColumn(index),
+      `the cursor key of the ${key.source} relevance sort key`,
+    );
+    return sql`${compileRelevanceCursorKeyValue(key.source, input)} AS ${quoteIdentifier(outputName)}`;
+  });
+  const valueInput: OrderSpecValueInput = {
+    ast: input.ast,
+    aliasToCte: buildAliasToCteMap(input.ast),
+    collapsedTraversalCteAlias: input.collapsedTraversalCteAlias,
+    dialect: input.dialect,
+  };
+  const fieldKeys = describeSelectionOrder(input.ast).flatMap((key) =>
+    key.kind === "field" ? [key.spec] : [],
+  );
+  const fieldKeyColumns = fieldKeys.flatMap((spec, index) => {
+    if (!carriesFieldCursorKey(spec)) return [];
+    const outputName = declareResultColumn(
+      input.names,
+      fieldCursorKeyColumn(index),
+      `the cursor key of field sort key ${index}`,
+    );
+    return [
+      sql`${compileOrderSpecValue(valueInput, spec)} AS ${quoteIdentifier(outputName)}`,
+    ];
+  });
+  const fieldKeyExactTextColumns = fieldKeys.flatMap((spec, index) => {
+    if (!carriesFieldCursorKeyExactText(spec)) return [];
+    const outputName = declareResultColumn(
+      input.names,
+      fieldCursorKeyExactTextColumn(index),
+      `the exact text of field sort key ${index}`,
+    );
+    return [
+      sql`${input.dialect.numberCursorKey.exactText(compileOrderSpecValue(valueInput, spec))} AS ${quoteIdentifier(outputName)}`,
+    ];
+  });
+  return [...relevanceKeys, ...fieldKeyColumns, ...fieldKeyExactTextColumns];
+}
+
+/**
+ * Compiles a keyset cursor's comparison of a match row's relevance sort key
+ * with the value the cursor carries. The value is what
+ * {@link compileRelevanceCursorKeyValue} rendered, written as
+ * {@link compileRelevanceCursorOperand} writes it, so it compares exactly
+ * against the same per-match value the ORDER BY sorts by.
+ */
+export function compileRelevanceComparison(
+  predicate: RelevanceComparisonPredicate,
+  input: RelevanceSortValueInput,
+): SqlFragment {
+  if (input.aggregated)
+    throw new CompilerInvariantError(
+      "A relevance cursor comparison was compiled for a statement whose rows are groups",
+      { phase: "relevance-cursor-key" },
+    );
+  const value = compileRelevancePerMatchValue(predicate.source, input);
+  switch (predicate.op) {
+    case "isNull": {
+      return sql`${value} IS NULL`;
+    }
+    case "isNotNull": {
+      return sql`${value} IS NOT NULL`;
+    }
+    case "eq":
+    case "gt":
+    case "lt": {
+      const operator: RelevanceCursorKeyOperator =
+        predicate.op === "eq" ? "="
+        : predicate.op === "gt" ? ">"
+        : "<";
+      return compileRelevanceCursorComparison(
+        predicate.source,
+        value,
+        operator,
+        predicate.value,
+        input.dialect,
+      );
+    }
+  }
+}
+
+/**
+ * The comparison of one relevance key's per-match `value` with the value a
+ * cursor carries for it. A numeric key is compared as its dialect compares
+ * it (`relevanceCursorKey.compare`: SQLite turns the infinities into
+ * literals; PostgreSQL compares a full-text rank as a pair that orders as
+ * the rank's own type does). The hybrid node-id tiebreak is text and is
+ * always bound as a text parameter: an id such as `Inf` or `-Inf` is an id,
+ * not an infinity.
+ */
+function compileRelevanceCursorComparison(
+  source: RelevanceSortSource,
+  value: SqlFragment,
+  operator: RelevanceCursorKeyOperator,
+  bound: string | number,
+  dialect: DialectAdapter,
+): SqlFragment {
+  if (source !== "hybrid_node_id")
+    return dialect.relevanceCursorKey.compare(value, source, operator, bound);
+  if (typeof bound !== "string")
+    throw new CompilerInvariantError(
+      "A cursor's hybrid node-id key reached the comparison as a non-text value",
+      { phase: "relevance-cursor-key" },
+    );
+  return sql`${value} ${sql.raw(operator)} ${bound}`;
 }
 
 /**

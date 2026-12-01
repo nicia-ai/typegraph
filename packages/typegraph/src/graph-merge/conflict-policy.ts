@@ -17,11 +17,11 @@ import { requireDefined } from "../utils/presence";
 import { canonicalValueKey } from "./canonical-props";
 import { compareStrings } from "./node-key";
 import type {
+  AnyNodeType,
   EdgeId,
   GraphDef,
   JsonValue,
   NodeId,
-  NodeType,
 } from "./typegraph-internal";
 import type {
   BranchId,
@@ -314,7 +314,7 @@ function resolveConflictValue<G extends GraphDef = GraphDef>(
  */
 export function resolvePropertyUnion<G extends GraphDef = GraphDef>(
   input: Readonly<{
-    entityId: NodeId<NodeType> | EdgeId;
+    entityId: NodeId<AnyNodeType> | EdgeId;
     kind: string;
     property: string;
     values: readonly ConflictingValue[];

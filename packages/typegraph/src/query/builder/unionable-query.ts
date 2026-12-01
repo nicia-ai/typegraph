@@ -10,7 +10,7 @@ import { type GraphDef } from "../../core/define-graph";
 import { ConfigurationError } from "../../errors";
 import {
   enterTargetOperation,
-  operationEntryBackend,
+  runTargetRead,
   type StatementBackend,
   type StoreTransactionBackend,
 } from "../../store/operation-scope";
@@ -33,7 +33,7 @@ import { buildCompileOptions } from "./compile-options";
 import { getQueryBuilderInternalContext } from "./internal-context";
 import { assertCompatibleSetOperationProvenance } from "./one-statement-provenance";
 import { composableQueryHasParameterReferences } from "./prepared-query";
-import { enterQueryExecution } from "./query-operation";
+import { enterQueryExecution, exitQueryExecution } from "./query-operation";
 import {
   buildReadInstantTemplate,
   type CompiledTemplate,
@@ -395,13 +395,14 @@ export class UnionableQuery<G extends GraphDef, R> {
       );
     }
 
-    return this.#mapRows(
-      await this.#fetchRows(
-        enterQueryExecution(this.#config) ?? backend,
-        ast,
-        "recorded-query",
-      ),
-    );
+    const target = enterQueryExecution(this.#config) ?? backend;
+    try {
+      return this.#mapRows(
+        await this.#fetchRows(target, ast, "recorded-query"),
+      );
+    } finally {
+      exitQueryExecution(this.#config);
+    }
   }
 
   /**
@@ -425,12 +426,8 @@ export class UnionableQuery<G extends GraphDef, R> {
       );
     }
 
-    return this.#mapRows(
-      await this.#fetchRows(
-        operationEntryBackend(enterTargetOperation(backend)),
-        ast,
-        "recorded-batch-query",
-      ),
+    return runTargetRead(enterTargetOperation(backend), async (target) =>
+      this.#mapRows(await this.#fetchRows(target, ast, "recorded-batch-query")),
     );
   }
 

@@ -437,6 +437,7 @@ describe("behavioral rows (B8)", () => {
     try {
       await applyResolvedNodeClaims(
         {
+          graph: uniqueRefusalGraph,
           graphId: uniqueRefusalGraph.id,
           registry,
           lock: uncapturedGraphWriteLock(),
@@ -464,10 +465,13 @@ describe("behavioral rows (B8)", () => {
     const backend = projectBackendWithout(base, ["hardDeleteUniquesByNodeIds"]);
     const registry = buildKindRegistry(uniqueRefusalGraph);
     const ctx = createUniquenessContext(
-      uniqueRefusalGraph.id,
-      registry,
+      {
+        graph: uniqueRefusalGraph,
+        graphId: uniqueRefusalGraph.id,
+        registry,
+        uniqueSidecarBatch: uniqueSidecarBatchVerdict(backend),
+      },
       backend,
-      uniqueSidecarBatchVerdict(backend),
     );
     await expect(
       hardDeleteClaimsByNodeIds(ctx, "UniqueRefusalWidget", ["id-1"]),

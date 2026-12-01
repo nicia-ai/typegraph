@@ -15,10 +15,10 @@ import { type EmbeddingValue } from "../../core/embedding";
 import { type RecordedInstant } from "../../core/temporal";
 import {
   type AnyEdgeType,
+  type AnyNodeType,
   type EdgeRegistration,
   type EdgeType,
   type NodeId,
-  type NodeType,
   type TemporalMode,
 } from "../../core/types";
 import { type ConfigurationError } from "../../errors";
@@ -206,7 +206,7 @@ export type ValidEdgeTargets<
  * A node alias with its associated type.
  */
 export type NodeAlias<
-  K extends NodeType = NodeType,
+  K extends AnyNodeType = AnyNodeType,
   Optional extends boolean = false,
 > = Readonly<{
   type: K;
@@ -402,8 +402,8 @@ export type SubsumptionAffected<G extends GraphDef, K extends string> =
  * declared endpoint all read through it, so a row typed one way by a query
  * is typed the same way by the edge that points at it.
  */
-export type SubsumedNodeType<G extends GraphDef, N extends NodeType> =
-  N extends NodeType ?
+export type SubsumedNodeType<G extends GraphDef, N extends AnyNodeType> =
+  N extends AnyNodeType ?
     SubsumptionAffected<G, N["kind"]> extends true ?
       PolymorphicNodeType<N>
     : N
@@ -655,9 +655,9 @@ export type ForwardedExpansionAxes<O> =
  */
 export type ExpansionAliasNodeType<
   Axes,
-  Exact extends NodeType,
-  Default extends NodeType,
-  Polymorphic extends NodeType,
+  Exact extends AnyNodeType,
+  Default extends AnyNodeType,
+  Polymorphic extends AnyNodeType,
 > =
   [Extract<Axes, "narrower">] extends [never] ?
     [Extract<Axes, "subclasses">] extends [never] ?
@@ -665,12 +665,14 @@ export type ExpansionAliasNodeType<
         Exact
       : Default
     : Polymorphic
-  : NodeType;
+  : AnyNodeType;
 
 /**
  * A map of alias names to their node aliases.
  */
-export type AliasMap = Readonly<Record<string, NodeAlias<NodeType, boolean>>>;
+export type AliasMap = Readonly<
+  Record<string, NodeAlias<AnyNodeType, boolean>>
+>;
 export type EmptyAliasMap = Readonly<Record<never, never>>;
 
 /**
@@ -814,7 +816,7 @@ export type UniqueAlias<A extends string, Aliases extends AliasMap> =
 /**
  * Creates typed field accessors for a node kind's properties.
  */
-export type PropsAccessor<N extends NodeType> = Readonly<{
+export type PropsAccessor<N extends AnyNodeType> = Readonly<{
   // Remove optional modifier so optional fields still have accessor methods.
   [K in CommonPropertyKeys<NodePropsFor<N>>]-?: FieldAccessor<
     NodePropsFor<N>[K]
@@ -1043,7 +1045,7 @@ export type EdgeMetadataAccessor = Readonly<{
  * dynamic brand and this resolves to `DynamicNodeAccessor` — schema
  * properties go through a `.field(name)` discriminator.
  */
-export type NodeAccessor<N extends NodeType> =
+export type NodeAccessor<N extends AnyNodeType> =
   IsDynamicNodeType<N> extends true ? DynamicNodeAccessor
   : Readonly<{
       id: StringFieldAccessor;
@@ -1114,8 +1116,8 @@ export type SelectableNodeMeta = Readonly<{
  * so a projected id can be passed straight back into `getById`/`getByIds`
  * without a cast.
  */
-export type SelectableNode<N extends NodeType> =
-  N extends NodeType ?
+export type SelectableNode<N extends AnyNodeType> =
+  N extends AnyNodeType ?
     IsDynamicNodeType<N> extends true ?
       DynamicSelectableNode
     : Readonly<{
@@ -1203,7 +1205,7 @@ export type SelectableEdge<E extends AnyEdgeType = EdgeType> =
  * selected row (`meta.createdAt`, `meta.version`, …). A dynamic alias accepts
  * any name and refuses an unknown one at runtime.
  */
-export type NodeOrderField<N extends NodeType> =
+export type NodeOrderField<N extends AnyNodeType> =
   IsDynamicNodeType<N> extends true ? string
   : | "id"
     | "kind"
@@ -1374,6 +1376,8 @@ export type QueryBuilderState = Readonly<{
   resultPredicate?: PredicateExpression;
   projection: readonly ProjectedField[];
   orderBy: readonly OrderSpec[];
+  /** `QueryAst.reverseSelectionOrder`: set only by a backward cursor page of a search. */
+  reverseSelectionOrder?: true;
   /** ORDER BY entries added via `ExecutableAggregateQuery.orderBy()`. */
   aggregateOrderBy: readonly AggregateOrderSpec[];
   limit: number | undefined;

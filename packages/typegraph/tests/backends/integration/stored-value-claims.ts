@@ -31,11 +31,14 @@ import {
 } from "../../../src";
 import { type GraphBackend } from "../../../src/backend/types";
 import { computeUniqueKey } from "../../../src/constraints";
+import { defineGraphExtension } from "../../../src/graph-extension";
+import { mergeGraphExtension } from "../../../src/graph-extension/merge";
 import { FORMAT_VERSION, importGraph } from "../../../src/interchange";
 import { createRetractionCapability } from "../../../src/provenance";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
+import { computeSchemaHash, serializeSchema } from "../../../src/schema";
 import { compareStrings } from "../../../src/utils/compare";
 import { requireDefined } from "../../../src/utils/presence";
 import { expectObservation } from "../../helpers/known-defect";
@@ -102,14 +105,6 @@ const VAULT_CODE_UNIQUE = {
   collation: "binary",
 } as const;
 
-/**
- * A parent and child that declare one constraint name under DIFFERENT scopes:
- * the parent's is kind-scoped (its axis is its own kind), the child's spans
- * the hierarchy (its axis is the child, the code-point least kind). A child
- * claim left at the parent's kind is off the child's axis and exactly where
- * the parent's own claims sit, so no claim at the child's axis can stand in
- * for it when a parent row is probed.
- */
 const SvcShelf = defineNode("SvcShelf", {
   schema: z.object({ code: z.string() }),
 });
@@ -117,6 +112,26 @@ const SvcBookShelf = defineNode("SvcBookShelf", {
   schema: z.object({ code: z.string() }),
 });
 const SHELF_CODE_NAME = "SvcShelf_code";
+const SHELF_CODE_UNIQUE = {
+  name: SHELF_CODE_NAME,
+  fields: ["code"],
+  scope: "kind",
+  collation: "binary",
+} as const;
+
+function buildLegacyShelfBase(id: string) {
+  return defineGraph({
+    id,
+    nodes: {
+      SvcShelf: { type: SvcShelf, unique: [SHELF_CODE_UNIQUE] },
+      SvcBookShelf: {
+        type: SvcBookShelf,
+        unique: [{ ...SHELF_CODE_UNIQUE, scope: "kindWithSubClasses" }],
+      },
+    },
+    edges: {},
+  });
+}
 
 const ACCOUNT_CODE_UNIQUE = {
   name: "SvcAccount_code",
@@ -169,28 +184,6 @@ function buildGraph(id: string) {
         type: SvcPartnerAccount,
         unique: [ACCOUNT_CODE_UNIQUE],
       },
-      SvcShelf: {
-        type: SvcShelf,
-        unique: [
-          {
-            name: SHELF_CODE_NAME,
-            fields: ["code"],
-            scope: "kind",
-            collation: "binary",
-          },
-        ],
-      },
-      SvcBookShelf: {
-        type: SvcBookShelf,
-        unique: [
-          {
-            name: SHELF_CODE_NAME,
-            fields: ["code"],
-            scope: "kindWithSubClasses",
-            collation: "binary",
-          },
-        ],
-      },
       SvcSource: { type: SvcSource },
       SvcJustification: { type: SvcJustification },
     },
@@ -209,7 +202,6 @@ function buildGraph(id: string) {
     ontology: [
       subClassOf(SvcPartnerAccount, SvcAccount),
       subClassOf(SvcAgentVault, SvcVault),
-      subClassOf(SvcBookShelf, SvcShelf),
     ],
   });
 }
@@ -244,7 +236,11 @@ async function liveClaims(
   );
   return rows
     .map((row) => ({ key: row.key, node_id: row.node_id }))
-    .toSorted((left, right) => compareStrings(left.node_id, right.node_id));
+    .toSorted(
+      (left, right) =>
+        compareStrings(left.node_id, right.node_id) ||
+        compareStrings(left.key, right.key),
+    );
 }
 
 /**
@@ -545,8 +541,8 @@ export function registerStoredValueClaimIntegrationTests(
     }
     // A claim written before the axis move sits under its owner's own concrete
     // kind. A child whose update moves its code onto a key it holds there is
-    // probed as already holding it, so the update claims nothing new and its
-    // release keeps the legacy row. A parent create of the same key later in
+    // accepted as its owner, and releasing its old key keeps the legacy row.
+    // A parent create of the same key later in
     // the same import slice must be refused for that row alone, not fail the
     // import's flush and roll the child's update back.
     for (const shape of LEGACY_AXIS_SHAPES) {
@@ -580,6 +576,15 @@ export function registerStoredValueClaimIntegrationTests(
           ),
         );
         const child = await store.nodes[shape.child].getById("child" as never);
+        const parent = await store.nodes[shape.parent].getById(
+          "parent" as never,
+        );
+        const legacyClaim = await store.backend.checkUnique({
+          graphId,
+          nodeKind: shape.legacyAxis,
+          constraintName: shape.constraintName,
+          key: codeKey("k"),
+        });
 
         expect({
           import:
@@ -587,74 +592,117 @@ export function registerStoredValueClaimIntegrationTests(
               imported.errors.map((error) => error.id)
             ),
           childCode: child?.code,
-        }).toEqual({ import: ["parent"], childCode: "k" });
+          parent,
+          legacyClaimOwner: legacyClaim?.concrete_kind,
+        }).toEqual({
+          import: ["parent"],
+          childCode: "k",
+          parent: undefined,
+          legacyClaimOwner: shape.child,
+        });
+        expect(
+          await liveClaims(store.backend, graphId, shape.constraintName),
+        ).not.toContainEqual({ key: codeKey("j"), node_id: "child" });
       });
     }
 
-    // The child's update keeps its legacy claim of `k` at the parent's kind
-    // (the release keeps the key it moves onto at every axis). The parent's
-    // kind-scoped constraint of the same name probes only that kind, so a
-    // later parent row of `k` must meet the kept claim there: refused for that
-    // row alone, not passed by the import's cache and then failing the flush,
-    // which would roll the child's update back.
-    it("an import update keeps a legacy-axis claim that a later kind-scoped row of the same constraint name is refused against", async () => {
+    it("refuses the legacy mixed-scope import before either row or claim changes", async () => {
       const graphId = nextGraphId();
-      const store = await context.createStore(buildGraph(graphId));
-      await store.nodes.SvcBookShelf.create({ code: "j" }, { id: "child" });
-      await store.backend.insertUnique({
+      const base = buildLegacyShelfBase(graphId);
+      const initial = await context.createStore(base);
+      const child = await initial.nodes.SvcBookShelf.create(
+        { code: "j" },
+        { id: "child" },
+      );
+
+      // An earlier schema could join the kinds and leave the child's claim
+      // for k at the parent's kind. This is the original import-cache
+      // counterexample: the update keeps that row, but the cache reflects
+      // its owner at the child's canonical axis. A later kind-scoped parent
+      // only looks at its own axis and so never sees that cached owner.
+      const legacy = mergeGraphExtension(
+        base,
+        defineGraphExtension({
+          ontology: [
+            {
+              metaEdge: "subClassOf",
+              from: "SvcBookShelf",
+              to: "SvcShelf",
+            },
+          ],
+        }),
+      );
+      const schemaDocument = serializeSchema(legacy, 2);
+      await initial.backend.commitSchemaVersion({
+        graphId,
+        expected: { kind: "active", version: 1 },
+        version: 2,
+        schemaDoc: schemaDocument,
+        schemaHash: await computeSchemaHash(schemaDocument),
+      });
+      const legacyClaim = {
         graphId,
         nodeKind: "SvcShelf",
         constraintName: SHELF_CODE_NAME,
         key: codeKey("k"),
-        nodeId: "child",
-        concreteKind: "SvcBookShelf",
+      };
+      await initial.backend.insertUnique({
+        ...legacyClaim,
+        nodeId: child.id,
+        concreteKind: child.kind,
       });
 
-      const imported = await outcomeOf(() =>
+      const store = await context.createStore(base);
+      expect(store.introspect().schemaVersion).toBe(2);
+      expect(await store.nodes.SvcBookShelf.getById(child.id)).toMatchObject({
+        code: "j",
+      });
+      const before = await liveClaims(store.backend, graphId, SHELF_CODE_NAME);
+      expect(before).toEqual([
+        { key: codeKey("j"), node_id: child.id },
+        { key: codeKey("k"), node_id: child.id },
+      ]);
+
+      await expect(
         importGraph(
           store,
           {
             formatVersion: FORMAT_VERSION,
             exportedAt: new Date().toISOString(),
-            source: { type: "external", description: "legacy axis" },
+            source: { type: "external", description: "legacy mixed scope" },
             nodes: [
-              { kind: "SvcBookShelf", id: "child", properties: { code: "k" } },
+              { kind: "SvcBookShelf", id: child.id, properties: { code: "k" } },
               { kind: "SvcShelf", id: "parent", properties: { code: "k" } },
             ],
             edges: [],
           },
           { onConflict: "update", onUnknownProperty: "error" },
         ),
-      );
-      const child = await store.nodes.SvcBookShelf.getById("child" as never);
-      const parent = await store.nodes.SvcShelf.getById("parent" as never);
-
-      expectObservation({
-        lane: { driver: context.driver },
-        observed: {
-          import:
-            typeof imported === "string" ? imported : (
-              imported.errors.map((error) => error.id)
-            ),
-          childCode: child?.code,
-          parentCode: parent?.code,
+      ).rejects.toMatchObject({
+        name: "ConfigurationError",
+        details: {
+          code: "UNIQUE_CONSTRAINT_SCOPE_CONFLICT",
+          constraintName: SHELF_CODE_NAME,
+          kinds: ["SvcBookShelf", "SvcShelf"],
+          scopes: ["kindWithSubClasses", "kind"],
         },
-        correct: { import: ["parent"], childCode: "k", parentCode: undefined },
-        defects: [
-          {
-            // Main's `src` produces the same value: the import cache records
-            // the moved-onto key as vacant at every axis but the canonical
-            // one, while the claim the owner kept sits at one of them.
-            label: "import cache marks a kept legacy-axis claim vacant",
-            on: {},
-            today: {
-              import: "UniquenessError",
-              childCode: "j",
-              parentCode: undefined,
-            },
-          },
-        ],
       });
+
+      await expect(
+        store.nodes.SvcBookShelf.getById(child.id),
+      ).resolves.toMatchObject({
+        code: "j",
+      });
+      await expect(store.nodes.SvcShelf.count()).resolves.toBe(0);
+      await expect(
+        store.backend.checkUnique(legacyClaim),
+      ).resolves.toMatchObject({
+        node_id: child.id,
+        concrete_kind: child.kind,
+      });
+      expect(await liveClaims(store.backend, graphId, SHELF_CODE_NAME)).toEqual(
+        before,
+      );
     });
   });
 }

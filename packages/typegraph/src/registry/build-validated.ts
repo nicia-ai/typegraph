@@ -1,5 +1,5 @@
 import { type GraphIdentityConfig } from "../core/define-graph";
-import { type AnyEdgeType, type NodeType } from "../core/types";
+import { type AnyEdgeType, type AnyNodeType } from "../core/types";
 import { ConfigurationError } from "../errors";
 import {
   META_EDGE_EQUIVALENT_TO,
@@ -204,7 +204,7 @@ function assertStructuralSubsumption(
 
 /** Everything {@link buildValidatedKindRegistry} needs to build a registry. */
 type ValidatedKindRegistryInput = Readonly<{
-  nodeKinds: ReadonlyMap<string, NodeType>;
+  nodeKinds: ReadonlyMap<string, AnyNodeType>;
   edgeKinds: ReadonlyMap<string, AnyEdgeType>;
   ontology: readonly NamedOntologyRelation[];
   edgeFacts: ReadonlyMap<string, EdgeKindFacts>;

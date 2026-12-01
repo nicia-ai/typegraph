@@ -956,6 +956,8 @@ export function registerValidityLowerBoundIntegrationTests(
         transaction: (fn, options) =>
           backend.transaction((transactionTarget) => {
             const racingTarget = deriveBackend(transactionTarget, {
+              // Restated: the wrapper forwards the read-row precondition.
+              capabilities: transactionTarget.capabilities,
               updateNode: async (params) => {
                 if (
                   params.id === id &&

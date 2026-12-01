@@ -21,9 +21,9 @@ import {
 import { type ReadCoordinate } from "../core/temporal";
 import {
   type AnyEdgeType,
+  type AnyNodeType,
   type EdgeId,
   type NodeId,
-  type NodeType,
 } from "../core/types";
 import { ConfigurationError } from "../errors";
 import { type IdentityServiceContext } from "../identity/service-types";
@@ -35,6 +35,14 @@ import {
   type IdentityTransitionTransfer,
 } from "../identity/transition-log";
 import { type IdentityReadFacade } from "../identity/types";
+import { type TrustedImportResult } from "../interchange/trusted-import";
+import {
+  type ExportStreamOptionsInput,
+  type GraphData,
+  type GraphInterchangeChunk,
+  type ImportOptions,
+  type ImportResult,
+} from "../interchange/types";
 import { type InitialQueryBuilder } from "../query/builder";
 import { type RecordedReadBinding } from "../query/compiler/schema";
 import type { EvolutionPlan } from "../schema/evolution-plan";
@@ -69,7 +77,7 @@ import {
 } from "./types";
 
 export const STORE_RUNTIME: unique symbol =
-  typeGraphGlobalSymbol("store-runtime-v1");
+  typeGraphGlobalSymbol("store-runtime-v2");
 
 /**
  * @internal Operations used by Store-owned views. The port is absent from the
@@ -82,8 +90,16 @@ export const STORE_RUNTIME: unique symbol =
  * caller holds. It runs in that operation, of that operation's session, and
  * never opens a session of its own over a transaction its caller already
  * holds. An operation another copy of TypeGraph minted joins as a binding of
- * its own (`portOperationEntry`). The import members below take the narrow
- * statement projection of an import frame instead, and open no session.
+ * its own (`portOperationEntry`).
+ *
+ * `lockIdentityImportTarget` alone takes an import frame's narrow statement
+ * projection, and opens no session.
+ *
+ * The port's symbol names its version (`store-runtime-v2`, under which the
+ * members take an entry rather than the caller's transaction). A copy of
+ * TypeGraph built against another version reads another symbol, finds no
+ * port on this Store, and refuses it in {@link storeRuntime} before any
+ * statement. Change the version whenever a member's call shape changes.
  */
 export type StoreRuntime<G extends GraphDef> = Readonly<{
   backend: GraphBackend;
@@ -162,17 +178,17 @@ export type StoreRuntime<G extends GraphDef> = Readonly<{
    */
   queryBackend: (target?: OperationEntry) => GraphBackend;
   sealedQuery: (coordinate: ReadCoordinate) => InitialQueryBuilder<G, "sealed">;
-  recordedNodeGetById: <N extends NodeType>(
+  recordedNodeGetById: <N extends AnyNodeType>(
     kind: string,
     id: NodeId<N>,
     coordinate: ReadCoordinate,
   ) => Promise<Node<N> | undefined>;
-  recordedNodeGetByIds: <N extends NodeType>(
+  recordedNodeGetByIds: <N extends AnyNodeType>(
     kind: string,
     ids: readonly NodeId<N>[],
     coordinate: ReadCoordinate,
   ) => Promise<readonly (Node<N> | undefined)[]>;
-  recordedNodeScan: <N extends NodeType>(
+  recordedNodeScan: <N extends AnyNodeType>(
     kind: string,
     coordinate: ReadCoordinate,
     options?: RecordedScanOptions,
@@ -439,15 +455,7 @@ export type StoreRuntime<G extends GraphDef> = Readonly<{
     >,
   ) => Promise<void>;
   foldImportedIdentityNodes: (
-    target: Readonly<
-      BackendIdentity &
-        GraphEntityReadBackend &
-        SchemaReadBackend &
-        QueryExecutionBackend &
-        SqlCompilationBackend &
-        RawQueryExecutionBackend &
-        Pick<GraphBackend, "executeStatement">
-    >,
+    entry: OperationEntry,
     references: readonly Readonly<{ kind: string; id: string }>[],
   ) => Promise<void>;
   /**
@@ -461,15 +469,7 @@ export type StoreRuntime<G extends GraphDef> = Readonly<{
    * assertion's window.
    */
   applyImportedNodeWindowEnd: (
-    target: Readonly<
-      BackendIdentity &
-        GraphEntityReadBackend &
-        SchemaReadBackend &
-        QueryExecutionBackend &
-        SqlCompilationBackend &
-        RawQueryExecutionBackend &
-        Pick<GraphBackend, "executeStatement">
-    >,
+    entry: OperationEntry,
     input: Readonly<{ kind: string; id: string; validTo?: string }>,
   ) => Promise<void>;
   /**
@@ -478,27 +478,11 @@ export type StoreRuntime<G extends GraphDef> = Readonly<{
    * `assertImportedRequiredPartsAttached` (`src/interchange/import.ts`).
    */
   detachDeletedImportedIdentityNode: (
-    target: Readonly<
-      BackendIdentity &
-        GraphEntityReadBackend &
-        SchemaReadBackend &
-        QueryExecutionBackend &
-        SqlCompilationBackend &
-        RawQueryExecutionBackend &
-        Pick<GraphBackend, "executeStatement">
-    >,
+    entry: OperationEntry,
     reference: Readonly<{ kind: string; id: string }>,
   ) => Promise<void>;
   importIdentityAssertionsAtTarget: (
-    target: Readonly<
-      BackendIdentity &
-        GraphEntityReadBackend &
-        SchemaReadBackend &
-        QueryExecutionBackend &
-        SqlCompilationBackend &
-        RawQueryExecutionBackend &
-        Pick<GraphBackend, "executeStatement">
-    >,
+    entry: OperationEntry,
     assertions: readonly Readonly<{
       id: string;
       relation: "same" | "different";
@@ -539,15 +523,7 @@ export type StoreRuntime<G extends GraphDef> = Readonly<{
    * graph's restored cut (see `importIdentityTransitionsIntoTarget`).
    */
   importIdentityTransitionsAtTarget: (
-    target: Readonly<
-      BackendIdentity &
-        GraphEntityReadBackend &
-        SchemaReadBackend &
-        QueryExecutionBackend &
-        SqlCompilationBackend &
-        RawQueryExecutionBackend &
-        Pick<GraphBackend, "executeStatement">
-    >,
+    entry: OperationEntry,
     transitions: readonly IdentityTransitionTransfer[],
     carriedCut: IdentityTransitionCut | undefined,
   ) => Promise<Readonly<{ created: number }>>;
@@ -609,6 +585,12 @@ export function hasScopedIdentityReads<G extends GraphDef>(
   );
 }
 
+/**
+ * THE refusal of a Store whose runtime port this copy of TypeGraph cannot
+ * read: a Store another port version built (see {@link StoreRuntime}), or an
+ * object that is not a Store. Every port read goes through it, so a mixed
+ * pair of copies fails here, before any statement.
+ */
 export function storeRuntime<G extends GraphDef>(
   store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
 ): StoreRuntime<G> {
@@ -619,6 +601,127 @@ export function storeRuntime<G extends GraphDef>(
     );
   }
   return runtime;
+}
+
+/**
+ * The interchange entry points of one copy of TypeGraph, bound to one Store
+ * that copy built. Each performs the public function of the same name on that
+ * Store, in that copy: its snapshot transaction, connection lease, savepoints
+ * and capture session are that copy's own, and the caller receives only data
+ * and the result.
+ */
+export type StoreCopyInterchange = Readonly<{
+  exportGraphStream: (
+    options?: ExportStreamOptionsInput,
+  ) => AsyncIterable<GraphInterchangeChunk>;
+  importGraph: (
+    data: GraphData,
+    options: ImportOptions,
+  ) => Promise<ImportResult>;
+  importGraphStream: (
+    chunks: AsyncIterable<GraphInterchangeChunk>,
+    options: ImportOptions,
+  ) => Promise<ImportResult>;
+  trustedImportGraphStream: (
+    chunks:
+      AsyncIterable<GraphInterchangeChunk> | Iterable<GraphInterchangeChunk>,
+  ) => Promise<TrustedImportResult>;
+}>;
+
+// Module-private: only the Store constructor adds a runtime, through
+// `registerOwnStoreRuntime`, and only `isOwnStore` and `anotherCopyInterchange`
+// read the set.
+const ownStoreRuntimes = new WeakSet<object>();
+
+/**
+ * The interchange entry points of every Store built in this process, keyed by
+ * the Store's runtime port: ONE registry for every copy of TypeGraph, under a
+ * global symbol, so a copy finds the entry points of the copy that built a
+ * Store it did not. Kept beside the port rather than on it so the Store's
+ * declared type does not change; its symbol names the entry points' call
+ * shape, and is versioned with it.
+ */
+const STORE_COPY_INTERCHANGE: unique symbol = typeGraphGlobalSymbol(
+  "store-copy-interchange-v1",
+);
+const globalWithStoreCopyInterchange = globalThis as typeof globalThis &
+  Readonly<{
+    [STORE_COPY_INTERCHANGE]?: WeakMap<object, StoreCopyInterchange>;
+  }>;
+const storeCopyInterchanges =
+  globalWithStoreCopyInterchange[STORE_COPY_INTERCHANGE] ??
+  (() => {
+    const interchangeRegistry = new WeakMap<object, StoreCopyInterchange>();
+    Object.defineProperty(
+      globalWithStoreCopyInterchange,
+      STORE_COPY_INTERCHANGE,
+      {
+        configurable: false,
+        enumerable: false,
+        value: interchangeRegistry,
+        writable: false,
+      },
+    );
+    return interchangeRegistry;
+  })();
+
+/**
+ * @internal Records `runtime` as the port of a Store this copy of TypeGraph
+ * built, with this copy's interchange entry points bound to that Store.
+ * Called once, by the Store constructor, on the port it assigns.
+ */
+export function registerOwnStoreRuntime<G extends GraphDef>(
+  runtime: StoreRuntime<G>,
+  interchange: StoreCopyInterchange,
+): void {
+  ownStoreRuntimes.add(runtime);
+  storeCopyInterchanges.set(runtime, interchange);
+}
+
+/**
+ * THE test of whether this copy of TypeGraph built `store`. Another copy of
+ * the same release reaches the Store through the port's global symbol, and the
+ * two share plain Store operations, but that Store reads its own copy's
+ * module-private option keys: an option this copy attaches by its own key (a
+ * transaction pre-commit hook, and with it a durable operation's evidence) is
+ * never seen there. A caller whose correctness rests on such an option refuses
+ * a Store this does not recognise, before any statement.
+ */
+export function isOwnStore<G extends GraphDef>(
+  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
+): boolean {
+  const runtime = store[STORE_RUNTIME];
+  return runtime !== undefined && ownStoreRuntimes.has(runtime);
+}
+
+/**
+ * THE decision of which copy of TypeGraph performs an interchange call on
+ * `store`: `undefined` when this copy built the Store, so the caller performs
+ * the call itself, or else the entry points of the copy that did, which the
+ * caller hands the whole call to.
+ *
+ * Interchange rests on state private to the copy that built the Store: the
+ * snapshot transaction and its stream lease, the importer's savepoints in the
+ * session of the Store's capture overlay, the ingestion-branch registry. Only
+ * that copy can manage them, so a call on another copy's Store runs there and
+ * this copy receives the data or the result. A Store of an incompatible port
+ * version is refused first, by {@link storeRuntime}'s `TypeError`, and a Store
+ * whose copy registered no entry points of this call shape by this
+ * function's own, before any statement.
+ */
+export function anotherCopyInterchange<G extends GraphDef>(
+  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
+): StoreCopyInterchange | undefined {
+  const runtime = storeRuntime(store);
+  if (ownStoreRuntimes.has(runtime)) return undefined;
+  const owningCopy = storeCopyInterchanges.get(runtime);
+  if (owningCopy === undefined) {
+    // A Store whose copy registered no entry points under this call shape.
+    throw new TypeError(
+      "Cannot reach the interchange of the TypeGraph copy that built this Store. The Store may come from an incompatible TypeGraph version.",
+    );
+  }
+  return owningCopy;
 }
 
 export function storeBackend<G extends GraphDef>(
@@ -660,6 +763,63 @@ export function storeQueryBackend<G extends GraphDef>(
 type TransactionRuntimePort = Readonly<{
   [TRANSACTION_RUNTIME]?: TransactionRuntime;
 }>;
+
+// Module-private: only `transactionChildSurfaceCarrier` puts a child-surface
+// builder on a transaction context's runtime, and only
+// `transactionChildSurface` reads one back.
+const TRANSACTION_CHILD_SURFACE: unique symbol = Symbol(
+  "typegraph.transactionChildSurface",
+);
+
+/**
+ * A transaction's write surface whose calls are children of one call's
+ * operation: the same collections, receipt chain and policy delete as the
+ * context it was built from, each entering its operation with that parent.
+ */
+export type TransactionChildSurface = Readonly<{
+  nodes: Readonly<Record<string, unknown>>;
+  edges: Readonly<Record<string, unknown>>;
+  deleteNodeWithPolicy: TransactionDeleteNodeWithPolicy;
+}>;
+
+type TransactionChildSurfaceBuilder = (
+  parent: Operation,
+) => TransactionChildSurface;
+
+/**
+ * What a transaction context's runtime carries for its child surfaces, spread
+ * into the runtime where the context's surface is built: `build`, under a
+ * module-private key, as {@link transactionRuntimeSession} carries the
+ * session. Nothing is looked up from the object.
+ */
+export function transactionChildSurfaceCarrier(
+  build: TransactionChildSurfaceBuilder,
+): Readonly<{ [TRANSACTION_CHILD_SURFACE]: TransactionChildSurfaceBuilder }> {
+  return { [TRANSACTION_CHILD_SURFACE]: build };
+}
+
+/**
+ * The write surface of `transaction` whose calls run as children of
+ * `parent`, the operation of a call that composes collection writes of its
+ * own inside one savepoint unit (an adopted merge apply). Its writes belong to
+ * `parent`'s root call, so the unit that call holds open does not refuse them,
+ * while a call started beside it through `transaction` itself still is.
+ */
+export function transactionChildSurface(
+  transaction: Readonly<{ [TRANSACTION_RUNTIME]?: object }>,
+  parent: Operation,
+): TransactionChildSurface {
+  const runtime: Readonly<{
+    [TRANSACTION_CHILD_SURFACE]?: TransactionChildSurfaceBuilder;
+  }> = requireTransactionRuntime(transaction);
+  const build = runtime[TRANSACTION_CHILD_SURFACE];
+  if (build === undefined) {
+    throw new TypeError(
+      "Cannot build a child surface of this transaction. The transaction may come from an incompatible TypeGraph version.",
+    );
+  }
+  return build(parent);
+}
 
 /**
  * A node delete bound to the transaction it is invoked from — see
@@ -741,6 +901,21 @@ export function bindEvolvedTransactionStore<TStore extends object>(
     storeRuntimeToken(storeRuntime(originalStore)),
   );
   evolvedTransactionStores.set(runtime, evolvedStore);
+}
+
+/**
+ * Whether `value` is a transaction context some Store built — active or
+ * expired, this Store's or another's. Ownership and liveness are
+ * {@link activeTransactionStore}'s decision; this one only tells a context
+ * apart from a value that never was one (a number, `null`, a plain object),
+ * so a consumer can name that mistake instead of reporting it as a foreign
+ * transaction.
+ */
+export function isTransactionContext(
+  value: unknown,
+): value is TransactionRuntimePort {
+  if (typeof value !== "object" || value === null) return false;
+  return (value as TransactionRuntimePort)[TRANSACTION_RUNTIME] !== undefined;
 }
 
 /**
@@ -857,19 +1032,26 @@ export function transactionReviveNode(
 }
 
 /**
- * Takes this transaction's write fences without writing — the schema-version
- * fence, then the per-graph write lock — through THIS transaction's own
+ * THIS transaction's write fences — the schema-version fence, then the
+ * per-graph write lock — taken without writing through THIS transaction's own
  * node-operation context, so the acquisition is the managed write path's and
- * not a second spelling of its order. A read-only transaction is refused
- * before any statement, naming `refusal.operation`. Today's callers are
- * provenance's retraction transitions and its commit-time assert, which read
- * under those fences before, or without, a write of their own.
+ * not a second spelling of its order. In two steps: a read-only transaction
+ * is refused here, synchronously, before any statement and before the caller
+ * enters anything, naming `refusal.operation` (by every runtime this release
+ * builds; a runtime without `refuseReadOnlyWriteFences` refuses when the
+ * fences are taken); the returned function takes
+ * the fences, so a caller can take them inside a call it enters afterwards.
+ * Today's callers are provenance's retraction transitions and its
+ * commit-time assert, which read under those fences before, or without, a
+ * write of their own.
  */
-export function transactionAcquireWriteFences(
+export function transactionWriteFences(
   transaction: TransactionRuntimePort,
   refusal: Readonly<{ operation: string; suggestion: string }>,
-): Promise<void> {
-  return requireTransactionRuntime(transaction).acquireWriteFences(refusal);
+): () => Promise<void> {
+  const runtime = requireTransactionRuntime(transaction);
+  runtime.refuseReadOnlyWriteFences?.(refusal);
+  return () => runtime.acquireWriteFences(refusal);
 }
 
 /**
@@ -886,13 +1068,16 @@ export function transactionAssertWritable(
 
 /**
  * Takes the fences a multi-statement read on THIS transaction needs, without
- * writing: {@link transactionAcquireWriteFences}'s schema-version fence and
+ * writing: {@link transactionWriteFences}'s schema-version fence and
  * per-graph write lock in a transaction that can write, or the per-graph write
  * lock alone in one opened with `accessMode: "read_only"`. The transaction's
- * own read-only flag decides. Today's caller is provenance's `holding(tx)`.
+ * own read-only flag decides. In a transaction that can write, a session that
+ * cannot prove its reads observe every earlier holder of the graph lock is
+ * refused, naming `operation`. Today's caller is provenance's `holding(tx)`.
  */
 export function transactionAcquireReadFences(
   transaction: TransactionRuntimePort,
+  operation: string,
 ): Promise<void> {
-  return requireTransactionRuntime(transaction).acquireReadFences();
+  return requireTransactionRuntime(transaction).acquireReadFences(operation);
 }

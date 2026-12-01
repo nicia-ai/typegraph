@@ -238,34 +238,203 @@ describe("withRecordedTransaction (adopted-tx recorded capture)", () => {
     expect(await store.recordedNow()).toBeUndefined();
   });
 
-  it("does not flush capture when the callback throws before a caller-owned commit", async () => {
+  it("#930 refuses further TypeGraph calls when a caller-owned recorded callback rejects", async () => {
     const backend = createSqliteBackend(db, {
       executionProfile: { isSync: true },
       tables: defaultTables,
     });
     const store = createAdapterStore(graph, backend, { history: true });
+    const plain = createAdapterStore(graph, backend);
+    const failure = new Error("caller catches the callback rejection");
 
     sqlite.exec("BEGIN");
-    let nodeId: string | undefined;
-    let caught: unknown;
     try {
-      await store.withRecordedTransaction(db, async (tx) => {
-        const node = await tx.nodes.Person.create({ name: "Committed Anyway" });
-        nodeId = node.id;
-        throw new Error("caller catches and commits");
+      // Bind before the rejection to prove already-returned contexts see doom.
+      const later = plain.withTransaction(db);
+      await expect(
+        store.withRecordedTransaction(db, async (tx) => {
+          await tx.nodes.Person.create({ name: "Unrecorded" });
+          throw failure;
+        }),
+      ).rejects.toBe(failure);
+      expect(sqlite.inTransaction).toBe(true);
+      await expect(later.nodes.Person.count()).rejects.toMatchObject({
+        code: "TRANSACTION_DOOMED",
+        cause: failure,
       });
-    } catch (error) {
-      caught = error;
+    } finally {
+      sqlite.exec("ROLLBACK");
     }
-    sqlite.exec("COMMIT");
 
-    expect((caught as Error).message).toBe("caller catches and commits");
-    // Committing after a rejected callback is caller misuse, but TypeGraph must
-    // not run capture on the error path: doing so can mask the real error on an
-    // aborted PostgreSQL transaction.
-    const live = await store.nodes.Person.getById(nodeId as never);
-    expect(live?.name).toBe("Committed Anyway");
+    expect(await store.nodes.Person.find()).toEqual([]);
     expect(await store.recordedNow()).toBeUndefined();
+  });
+
+  it.each(["recorded write", "no-op"] as const)(
+    "#930 raw generation: refuses a fresh SQLite adoption after a rejected %s callback until the connection witnesses a new transaction",
+    async (variant) => {
+      const backend = createSqliteBackend(db, {
+        executionProfile: { isSync: true },
+        tables: defaultTables,
+      });
+      const secondWrapper = drizzle(sqlite);
+      expect(secondWrapper).not.toBe(db);
+      const history = createAdapterStore(graph, backend, { history: true });
+      const plain = createAdapterStore(graph, backend);
+      const failure = new Error("rejected adoption");
+      const expectFreshRefusals = async (): Promise<void> => {
+        for (const handle of [db, secondWrapper]) {
+          expect(() => plain.withTransaction(handle)).toThrow(
+            expect.objectContaining({
+              code: "TRANSACTION_DOOMED",
+              cause: failure,
+              suggestion: expect.stringContaining(
+                'accessMode: "read_only"',
+              ) as unknown,
+            }),
+          );
+          await expect(
+            history.withRecordedTransaction(handle, () => Promise.resolve()),
+          ).rejects.toMatchObject({
+            code: "TRANSACTION_DOOMED",
+            cause: failure,
+            suggestion: expect.stringContaining(
+              'accessMode: "read_only"',
+            ) as unknown,
+          });
+        }
+      };
+
+      sqlite.exec("BEGIN IMMEDIATE");
+      try {
+        const previous = plain.withTransaction(secondWrapper);
+        const previousBackend = backend.adoptTransaction(secondWrapper);
+        expect(
+          await previousBackend.countNodesByKind({
+            graphId: graph.id,
+            kind: "Person",
+          }),
+        ).toBe(0);
+        await expect(
+          history.withRecordedTransaction(db, async (tx) => {
+            if (variant === "recorded write") {
+              await tx.nodes.Person.create({ name: "unrecorded" });
+            }
+            throw failure;
+          }),
+        ).rejects.toBe(failure);
+        await expectFreshRefusals();
+        const freshBackend = backend.adoptTransaction(db);
+        for (const adopted of [previousBackend, freshBackend]) {
+          await expect(
+            adopted.countNodesByKind({ graphId: graph.id, kind: "Person" }),
+          ).rejects.toMatchObject({
+            code: "TRANSACTION_DOOMED",
+            cause: failure,
+          });
+        }
+
+        let ownedCallbackRan = false;
+        await expect(
+          plain.transaction(() => {
+            ownedCallbackRan = true;
+            return Promise.resolve();
+          }),
+        ).rejects.toThrow();
+        expect(ownedCallbackRan).toBe(false);
+        await expectFreshRefusals();
+
+        // Its raw owner rolled the transaction back, but TypeGraph missed the
+        // idle interval. A different Drizzle wrapper cannot establish it.
+        sqlite.exec("ROLLBACK");
+        sqlite.exec("BEGIN IMMEDIATE");
+        await expectFreshRefusals();
+        sqlite.exec("ROLLBACK");
+
+        expect(
+          await plain.transaction(
+            () => Promise.resolve(sqlite.inTransaction),
+            variant === "no-op" ? { accessMode: "read_only" } : undefined,
+          ),
+        ).toBe(true);
+        expect(sqlite.inTransaction).toBe(false);
+
+        sqlite.exec("BEGIN IMMEDIATE");
+        const { receipt } = await history.withRecordedTransaction(
+          secondWrapper,
+          (tx) => tx.nodes.Person.create({ name: "next generation" }),
+        );
+        sqlite.exec("COMMIT");
+        expect(receipt.recorded).toBeDefined();
+        expect(await plain.nodes.Person.count()).toBe(1);
+        await expect(previous.nodes.Person.count()).rejects.toMatchObject({
+          code: "TRANSACTION_DOOMED",
+          cause: failure,
+          suggestion: expect.not.stringContaining(
+            'accessMode: "read_only"',
+          ) as unknown,
+        });
+      } finally {
+        if (sqlite.inTransaction) sqlite.exec("ROLLBACK");
+      }
+    },
+  );
+
+  it("keeps the poisoned raw SQLite generation when its idle probe fails", async () => {
+    const probeFailure = new Error("inTransaction is temporarily unavailable");
+    const originalCause = new Error("the raw adoption failed");
+    let probeReadsBeforeFailure: number | undefined;
+    let failedReads = 0;
+    const client = new Proxy(sqlite, {
+      get(target, key) {
+        if (key === "inTransaction" && probeReadsBeforeFailure !== undefined) {
+          if (probeReadsBeforeFailure === 0) {
+            failedReads += 1;
+            throw probeFailure;
+          }
+          probeReadsBeforeFailure -= 1;
+        }
+        const member: unknown = Reflect.get(target, key, target);
+        return typeof member === "function" ?
+            (...args: readonly unknown[]) =>
+              Reflect.apply(member, target, args) as unknown
+          : member;
+      },
+    });
+    const first = drizzle(client);
+    const second = drizzle(client);
+    const backend = createSqliteBackend(first);
+    const recorded = createAdapterStore(graph, backend, { history: true });
+    const plain = createAdapterStore(graph, backend);
+    const expectedDoom = { code: "TRANSACTION_DOOMED", cause: originalCause };
+
+    sqlite.exec("BEGIN IMMEDIATE");
+    try {
+      await expect(
+        recorded.withRecordedTransaction(first, () =>
+          Promise.reject(originalCause),
+        ),
+      ).rejects.toBe(originalCause);
+      probeReadsBeforeFailure = 1;
+      const refusedWhileUnknown = await recorded
+        .withRecordedTransaction(second, () => Promise.resolve("callback ran"))
+        .catch((error: unknown) => error);
+      expect(failedReads).toBeGreaterThan(0);
+      probeReadsBeforeFailure = undefined;
+
+      // A failed probe supplied no evidence that this active transaction ended.
+      expect(() => plain.withTransaction(second)).toThrow(
+        expect.objectContaining(expectedDoom),
+      );
+      expect(refusedWhileUnknown).toMatchObject({
+        ...expectedDoom,
+        suggestion: expect.stringContaining(
+          'accessMode: "read_only"',
+        ) as unknown,
+      });
+    } finally {
+      sqlite.exec("ROLLBACK");
+    }
   });
 
   it("returns a receipt with the recorded anchor on the history adopted path (#255)", async () => {

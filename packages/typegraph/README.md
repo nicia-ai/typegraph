@@ -73,7 +73,11 @@ semver: the root and the `/store`, `/query`, `/errors`, `/identity`,
 `/adapters/drizzle/engine`. See
 [Stability](https://typegraph.dev/backend-authoring#stability).
 
-## Optional Peer: drizzle-orm
+## Database runtime peers
+
+The local SQLite entrypoints require both `better-sqlite3` and `drizzle-orm`
+at runtime. If your package manager blocks dependency build scripts, allow
+the `better-sqlite3` build so its native addon can load.
 
 `drizzle-orm` is an optional peer dependency. `@nicia-ai/typegraph/sqlite/local`
 and `@nicia-ai/typegraph/postgres/pglite` load it only when their factory is

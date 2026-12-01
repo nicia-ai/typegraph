@@ -17,7 +17,11 @@ import {
 } from "../backend/capabilities/resolve";
 import { type GraphBackend } from "../backend/types";
 import { type GraphDef, type NodeKinds } from "../core/define-graph";
-import { type NodeRegistration, type NodeType } from "../core/types";
+import {
+  type AnyNodeType,
+  type NodeRegistration,
+  type NodeType,
+} from "../core/types";
 import { KindNotFoundError } from "../errors";
 import { type PolymorphicNodeType } from "../ontology/types";
 import { type DefaultAliasExpansionAxis } from "../query/builder/alias-expansion";
@@ -77,7 +81,7 @@ export type StatedExpansion<E extends DefaultAliasExpansionAxis> = Readonly<{
  *   conservative reading.
  */
 export type SearchNodeType<
-  N extends NodeType,
+  N extends AnyNodeType,
   E extends DefaultAliasExpansionAxis,
 > = [E] extends ["exact"] ? N : PolymorphicNodeType<N>;
 
@@ -98,7 +102,7 @@ export type ResolveNode<
   E extends DefaultAliasExpansionAxis,
 > =
   K extends NodeKinds<G> ?
-    G["nodes"][K] extends NodeRegistration<infer N extends NodeType> ?
+    G["nodes"][K] extends NodeRegistration<infer N extends AnyNodeType> ?
       Node<SearchNodeType<N, E>>
     : Node
   : Node;
@@ -110,7 +114,7 @@ export type ResolveNode<
  */
 export type ResolveNodeType<G extends GraphDef, K extends string> =
   K extends NodeKinds<G> ?
-    G["nodes"][K] extends NodeRegistration<infer N extends NodeType> ?
+    G["nodes"][K] extends NodeRegistration<infer N extends AnyNodeType> ?
       N
     : NodeType
   : NodeType;
