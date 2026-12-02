@@ -332,7 +332,7 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
   {
     path: "src/store/recorded-capture/write-touch.ts",
     reason:
-      "The write-member overlay recorded-time capture's transaction backend AND the engine-native mutation witness both install; it wraps every write member and sits BELOW the session, so it cannot route through one.",
+      "The write-member overlay recorded-time capture's transaction backend AND the engine-native mutation witness both install; it wraps every write member and sits BELOW the session, so it cannot route through one. It captures the no-return and batch insert members it reaches through the insert dispatch, to register each wrapper as admitting the receipts that member mints.",
     permanent: true,
     allowedMembers: [
       "insertNode",
@@ -340,6 +340,9 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
       "insertNodeIfAbsentWithSchemaFence",
       "insertNodeWithSchemaFence",
       "commands",
+      "insertNodeNoReturn",
+      "insertNodesBatch",
+      "insertNodesBatchReturning",
       "updateNode",
       "upsertHeterogeneousNodes",
       "updateResolvedNodesBatch",
@@ -349,6 +352,9 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
       "hardDeleteNode",
       "hardDeleteNodesBatch",
       "insertEdge",
+      "insertEdgeNoReturn",
+      "insertEdgesBatch",
+      "insertEdgesBatchReturning",
       "insertEdgesDurableBatchReturning",
       "updateEdge",
       "deleteEdge",

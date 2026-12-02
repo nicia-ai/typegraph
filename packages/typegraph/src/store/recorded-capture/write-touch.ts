@@ -45,6 +45,8 @@ import {
   type InsertNodeParams,
   type NodeRow,
   type SchemaWriteFenceParams,
+  type UpdateEdgeParams,
+  type UpdateNodeParams,
 } from "../../backend/types";
 import { type IdentityAssertionStorageRow } from "../../identity/storage-types";
 import { requireDefined } from "../../utils/presence";
@@ -242,7 +244,15 @@ export function buildRecordedWriteMembers(
     insertNodeIfAbsent,
     insertNodeIfAbsentWithSchemaFence,
     insertNodeWithSchemaFence,
+    insertNodeNoReturn,
+    insertNodesBatch,
+    insertNodesBatchReturning,
+    updateNode,
     insertEdge,
+    insertEdgeNoReturn,
+    insertEdgesBatch,
+    insertEdgesBatchReturning,
+    updateEdge,
   } = target;
 
   return {
@@ -311,20 +321,22 @@ export function buildRecordedWriteMembers(
         ),
       }),
 
-    ...(target.insertNodeNoReturn === undefined ?
+    ...(insertNodeNoReturn === undefined ?
       {}
     : {
-        async insertNodeNoReturn(params: InsertNodeParams): Promise<void> {
+        insertNodeNoReturn: admitted(async function insertNodeNoReturnMember(
+          params: InsertNodeParams,
+        ): Promise<void> {
           await hooks.beforeOne?.(params.graphId);
           await runInsertNoReturn(nodeDispatch, params);
           sink.touchNode(params.graphId, params.kind, params.id);
-        },
+        }, insertNodeNoReturn),
       }),
 
-    ...(target.insertNodesBatch === undefined ?
+    ...(insertNodesBatch === undefined ?
       {}
     : {
-        async insertNodesBatch(
+        insertNodesBatch: admitted(async function insertNodesBatchMember(
           params: readonly InsertNodeParams[],
         ): Promise<void> {
           await hooks.beforeMany?.(params);
@@ -332,38 +344,43 @@ export function buildRecordedWriteMembers(
           for (const node of params) {
             sink.touchNode(node.graphId, node.kind, node.id);
           }
-        },
+        }, insertNodesBatch),
       }),
 
-    ...(target.insertNodesBatchReturning === undefined ?
+    ...(insertNodesBatchReturning === undefined ?
       {}
     : {
-        async insertNodesBatchReturning(
-          params: readonly InsertNodeParams[],
-        ): Promise<readonly NodeRow[]> {
-          await hooks.beforeMany?.(params);
-          const rows = await runInsertBatchReturning(nodeDispatch, params);
-          const rowsByIdentity = new Map(
-            rows.map((row) => [nodeRowIdentityKey(row), row] as const),
-          );
-          for (const node of params) {
-            sink.touchNode(
-              node.graphId,
-              node.kind,
-              node.id,
-              rowsByIdentity.get(nodeParamsIdentityKey(node)),
+        insertNodesBatchReturning: admitted(
+          async function insertNodesBatchReturningMember(
+            params: readonly InsertNodeParams[],
+          ): Promise<readonly NodeRow[]> {
+            await hooks.beforeMany?.(params);
+            const rows = await runInsertBatchReturning(nodeDispatch, params);
+            const rowsByIdentity = new Map(
+              rows.map((row) => [nodeRowIdentityKey(row), row] as const),
             );
-          }
-          return rows;
-        },
+            for (const node of params) {
+              sink.touchNode(
+                node.graphId,
+                node.kind,
+                node.id,
+                rowsByIdentity.get(nodeParamsIdentityKey(node)),
+              );
+            }
+            return rows;
+          },
+          insertNodesBatchReturning,
+        ),
       }),
 
-    async updateNode(params) {
+    updateNode: admitted(async function updateNodeMember(
+      params: UpdateNodeParams,
+    ): Promise<NodeRow> {
       await hooks.beforeOne?.(params.graphId);
-      const row = await target.updateNode(params);
+      const row = await updateNode(params);
       sink.touchNode(params.graphId, params.kind, params.id, row);
       return row;
-    },
+    }, updateNode),
 
     ...(target.upsertHeterogeneousNodes === undefined ?
       {}
@@ -474,20 +491,22 @@ export function buildRecordedWriteMembers(
       return row;
     }, insertEdge),
 
-    ...(target.insertEdgeNoReturn === undefined ?
+    ...(insertEdgeNoReturn === undefined ?
       {}
     : {
-        async insertEdgeNoReturn(params: InsertEdgeParams): Promise<void> {
+        insertEdgeNoReturn: admitted(async function insertEdgeNoReturnMember(
+          params: InsertEdgeParams,
+        ): Promise<void> {
           await hooks.beforeOne?.(params.graphId);
           await runInsertNoReturn(edgeDispatch, params);
           sink.touchEdge(params.graphId, params.id);
-        },
+        }, insertEdgeNoReturn),
       }),
 
-    ...(target.insertEdgesBatch === undefined ?
+    ...(insertEdgesBatch === undefined ?
       {}
     : {
-        async insertEdgesBatch(
+        insertEdgesBatch: admitted(async function insertEdgesBatchMember(
           params: readonly InsertEdgeParams[],
         ): Promise<void> {
           await hooks.beforeMany?.(params);
@@ -495,29 +514,32 @@ export function buildRecordedWriteMembers(
           for (const edge of params) {
             sink.touchEdge(edge.graphId, edge.id);
           }
-        },
+        }, insertEdgesBatch),
       }),
 
-    ...(target.insertEdgesBatchReturning === undefined ?
+    ...(insertEdgesBatchReturning === undefined ?
       {}
     : {
-        async insertEdgesBatchReturning(
-          params: readonly InsertEdgeParams[],
-        ): Promise<readonly EdgeRow[]> {
-          await hooks.beforeMany?.(params);
-          const rows = await runInsertBatchReturning(edgeDispatch, params);
-          const rowsByIdentity = new Map(
-            rows.map((row) => [edgeRowIdentityKey(row), row] as const),
-          );
-          for (const edge of params) {
-            sink.touchEdge(
-              edge.graphId,
-              edge.id,
-              rowsByIdentity.get(edgeParamsIdentityKey(edge)),
+        insertEdgesBatchReturning: admitted(
+          async function insertEdgesBatchReturningMember(
+            params: readonly InsertEdgeParams[],
+          ): Promise<readonly EdgeRow[]> {
+            await hooks.beforeMany?.(params);
+            const rows = await runInsertBatchReturning(edgeDispatch, params);
+            const rowsByIdentity = new Map(
+              rows.map((row) => [edgeRowIdentityKey(row), row] as const),
             );
-          }
-          return rows;
-        },
+            for (const edge of params) {
+              sink.touchEdge(
+                edge.graphId,
+                edge.id,
+                rowsByIdentity.get(edgeParamsIdentityKey(edge)),
+              );
+            }
+            return rows;
+          },
+          insertEdgesBatchReturning,
+        ),
       }),
 
     ...(target.insertEdgesDurableBatchReturning === undefined ?
@@ -537,12 +559,14 @@ export function buildRecordedWriteMembers(
         },
       }),
 
-    async updateEdge(params) {
+    updateEdge: admitted(async function updateEdgeMember(
+      params: UpdateEdgeParams,
+    ): Promise<EdgeRow> {
       await hooks.beforeOne?.(params.graphId);
-      const row = await target.updateEdge(params);
+      const row = await updateEdge(params);
       sink.touchEdge(params.graphId, params.id, row);
       return row;
-    },
+    }, updateEdge),
 
     async deleteEdge(params) {
       await hooks.beforeOne?.(params.graphId);
