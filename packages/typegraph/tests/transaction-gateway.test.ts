@@ -869,6 +869,23 @@ describe("the call layer consumes the adapter's no-change receipts", () => {
     expect(charges()).toBe(0);
   });
 
+  it("charges a member returning a row, whatever receipt rides on its argument", async () => {
+    const { session } = createFakeSession();
+    function insertNodeIfAbsent(params: Params): Promise<object> {
+      mintNoChangeReceipt({
+        subject: params,
+        branch: "node-insert-if-absent.occupied",
+        attempt: { member: insertNodeIfAbsent, params: [params] },
+      });
+      return Promise.resolve({ id: params.id });
+    }
+    Reflect.set(session, "insertNodeIfAbsent", insertNodeIfAbsent);
+    const { binding, charges } = chargedBinding(session);
+
+    await callMember(binding, "insertNodeIfAbsent", [{ id: "a" }]);
+    expect(charges()).toBe(1);
+  });
+
   it("does not charge a command the adapter reports unsupported", async () => {
     const { session } = createFakeSession();
     const unsupported = { outcome: "unsupported" };

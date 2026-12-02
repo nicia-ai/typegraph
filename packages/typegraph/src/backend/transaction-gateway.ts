@@ -302,11 +302,11 @@ function leftNoChange(
     Array.isArray(first) ? first.filter((entry) => isObject(entry))
     : isObject(first) ? [first]
     : [];
-  for (const subject of [settled, first]) {
-    const receipt = takeNoChangeReceipt(subject, submitted, attempt.member);
-    if (receipt !== undefined) return receipt.scope === "whole-submission";
-  }
-  return false;
+  // A member that settles with an object answers for itself; only one that
+  // returns nothing leaves its receipt on the argument it was handed.
+  const subject = isObject(settled) ? settled : first;
+  const receipt = takeNoChangeReceipt(subject, submitted, attempt.member);
+  return receipt?.scope === "whole-submission";
 }
 
 function isObject(value: unknown): value is object {
