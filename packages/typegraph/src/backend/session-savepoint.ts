@@ -20,12 +20,14 @@
  * the rest of the transaction.
  */
 import type { CompiledStatementSql } from "../query/sql-intent";
+import type { NativeTransactionState } from "../store/native-transaction-state";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
   backendDerivationChain,
   backendDerivationRoot,
 } from "./derive-backend";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
+import { recordSavepointRestoration } from "./statement-failure-evidence";
 
 /** Submit exactly one cleanup statement on the binding that opened the unit. */
 export async function executeOwnedSavepointCleanup(
@@ -89,6 +91,12 @@ type SessionSavepointPort = Readonly<{
   executeCleanup?: (statement: string) => Promise<unknown>;
   enterDriverScope?: DriverSavepointScope | undefined;
   guardSavepoint?: SavepointGuard | undefined;
+  /**
+   * The native transaction the session runs on. When given, an error the
+   * scope rethrows after its savepoint was restored carries restoration
+   * evidence bound to it (`statement-failure-evidence.ts`).
+   */
+  generation?: NativeTransactionState | undefined;
 }>;
 
 /** The scope failed and rolling its savepoint back failed too. */
@@ -138,7 +146,8 @@ async function decideInsideDriverScope<T>(
  * A `release` decision releases the savepoint and returns its value. A
  * `rollback` decision, or a throw, rolls back to the savepoint, calls
  * `onRolledBack` with the rollback cause, and releases it; the decision's value is returned, the
- * thrown error rethrown. A failed rollback is reported as a
+ * thrown error rethrown, carrying restoration evidence for `port.generation`
+ * when given. A failed rollback is reported as a
  * {@link SavepointRecoveryFailure}, since the session can no longer be
  * trusted to be at the savepoint's state.
  */
@@ -153,6 +162,7 @@ export async function runSessionSavepoint<T>(
     executeCleanup = executeControl,
     enterDriverScope,
     guardSavepoint,
+    generation,
   } = port;
   const openStatement = `SAVEPOINT ${savepoint}`;
   const afterRollback = guardSavepoint?.(openStatement);
@@ -178,6 +188,11 @@ export async function runSessionSavepoint<T>(
     }
   } catch (error) {
     await rollBack(error);
+    if (generation !== undefined)
+      recordSavepointRestoration(error, generation, {
+        restoredBy: "session-savepoint",
+        savepoint,
+      });
     throw error;
   }
   await rollBack(decision.cause);

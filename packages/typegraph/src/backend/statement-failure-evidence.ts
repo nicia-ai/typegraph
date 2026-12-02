@@ -1,0 +1,249 @@
+/**
+ * What a failed statement did to the transaction session it ran on, as
+ * evidence the layer that ran the statement attaches to the error.
+ *
+ * Two kinds of evidence exist:
+ *
+ * - An **abort receipt**: PostgreSQL rejected the statement with a server
+ *   error, which aborts the innermost open level of the transaction. With a
+ *   Store savepoint unit (`calls.unitDepth`) or an engine savepoint unit
+ *   (`engineSavepointRecoveries`) open, only that unit is aborted and its own
+ *   `ROLLBACK TO` can still recover it; with neither open, the transaction is
+ *   aborted. A server error that ends the session itself aborts the
+ *   transaction whatever is open. Minted by the PostgreSQL transaction
+ *   session for every statement it admits
+ *   ({@link observePostgresStatementFailure}).
+ * - **Restoration evidence**: the scope the failure escaped from opened a
+ *   savepoint before its first statement and rolled back to it afterwards, so
+ *   the session is back at the state the scope began in and whatever the
+ *   failure aborted inside it no longer is. Minted where a member restores
+ *   its own savepoint: `runSessionSavepoint` (the session atomic batch, and
+ *   every unit that runs through it) and the PostgreSQL engine savepoint unit
+ *   (`openPostgresEngineTransaction`). It supersedes an abort receipt the
+ *   same error already carries.
+ *
+ * A failure with no evidence is undetermined, never assumed live or aborted:
+ * a driver-side error (no SQLSTATE: a lost connection, or a value the driver
+ * refused to serialize before sending anything) may have ended the session
+ * or left it untouched, and only a later statement can tell.
+ *
+ * Evidence is kept in a module-private side table keyed by the error object,
+ * not on a property of the error: a property, even under an unregistered
+ * symbol, is enumerable through `Object.getOwnPropertySymbols` and can be
+ * copied onto another error by a decorator, while this table can be neither
+ * read nor written outside this module. Each entry is bound to the native
+ * transaction that earned it (`NativeTransactionState`), so an error carried
+ * from one transaction into another reads as undetermined there. A second
+ * loaded copy of TypeGraph has a table of its own, so evidence never crosses
+ * package copies: the reader sees an undetermined failure, the safe side.
+ */
+import type { NativeTransactionState } from "../store/native-transaction-state";
+import { errorChain } from "../utils/sql-errors";
+
+/** The level of the transaction a PostgreSQL server error aborted. */
+export type StatementAbortLevel =
+  | Readonly<{ scope: "transaction" }>
+  | Readonly<{
+      scope: "unit";
+      /** A Store savepoint unit, `depth` levels deep when the error arrived. */
+      owner: "store";
+      depth: number;
+    }>
+  | Readonly<{
+      scope: "unit";
+      /** The engine savepoint unit whose recovery entry this is. */
+      owner: "engine";
+      recovery: NativeTransactionState["engineSavepointRecoveries"][number];
+    }>;
+
+/** The scope that rolled its own savepoint back after a failure. */
+export type StatementRestoration =
+  | Readonly<{
+      /** A scope run by `runSessionSavepoint`, under its own savepoint name. */
+      restoredBy: "session-savepoint";
+      savepoint: string;
+    }>
+  | Readonly<{
+      /** An engine savepoint unit, whose savepoint the driver names. */
+      restoredBy: "engine-unit";
+    }>;
+
+/** What a failed statement did to its session, as the layer that ran it saw. */
+export type StatementFailureEvidence =
+  | Readonly<{
+      kind: "aborted";
+      /** The server's SQLSTATE for the failure. */
+      sqlState: string;
+      level: StatementAbortLevel;
+    }>
+  | (Readonly<{ kind: "restored" }> & StatementRestoration);
+
+type EvidenceEntry = Readonly<{
+  evidence: StatementFailureEvidence;
+  generation: NativeTransactionState;
+}>;
+
+const EVIDENCE = new WeakMap<object, EvidenceEntry>();
+
+const SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
+
+/**
+ * Fields only a server ErrorResponse fills in: node-postgres, PGlite and
+ * neon-serverless decode its `S` field into `severity`; postgres-js decodes
+ * `V` into `severity` and `S` into `severity_local`. A driver-side error
+ * carries neither, even when its `code` happens to look like a SQLSTATE (a
+ * Node socket's `EPIPE`).
+ */
+const SERVER_SEVERITY_FIELDS = ["severity", "severity_local"] as const;
+
+/**
+ * SQLSTATEs with which the server ends the session rather than one level of
+ * the transaction: connection exceptions (class 08), operator intervention
+ * that terminates the backend (57P01 to 57P05), and the idle and transaction
+ * timeouts (25P03, 25P04). A savepoint cannot recover from them.
+ */
+const SESSION_ENDING_SQLSTATE_CLASS = "08";
+const SESSION_ENDING_SQLSTATES: ReadonlySet<string> = new Set([
+  "57P01",
+  "57P02",
+  "57P03",
+  "57P04",
+  "57P05",
+  "25P03",
+  "25P04",
+]);
+
+function isObject(value: unknown): value is object {
+  return (
+    (typeof value === "object" && value !== null) || typeof value === "function"
+  );
+}
+
+/**
+ * THE predicate of whether `error` is a PostgreSQL server error, and its
+ * SQLSTATE when it is: a link of its cause chain carrying both a SQLSTATE-
+ * shaped `code` and the severity only a server ErrorResponse supplies.
+ * `undefined` for a driver-side error.
+ */
+export function postgresServerSqlState(error: unknown): string | undefined {
+  for (const link of errorChain(error)) {
+    if (!isObject(link)) continue;
+    const code: unknown = Reflect.get(link, "code");
+    if (typeof code !== "string" || !SQLSTATE_PATTERN.test(code)) continue;
+    const hasSeverity = SERVER_SEVERITY_FIELDS.some(
+      (field) => typeof Reflect.get(link, field) === "string",
+    );
+    if (hasSeverity) return code;
+  }
+  return undefined;
+}
+
+function endsSession(sqlState: string): boolean {
+  return (
+    sqlState.startsWith(SESSION_ENDING_SQLSTATE_CLASS) ||
+    SESSION_ENDING_SQLSTATES.has(sqlState)
+  );
+}
+
+/**
+ * THE decision of which level of the native transaction `native` a
+ * PostgreSQL server error with `sqlState` aborts: the innermost open unit
+ * (a Store unit, opened inside any engine unit, before an engine unit), or
+ * the transaction when none is open or the error ended the session.
+ */
+export function postgresAbortedLevel(
+  native: NativeTransactionState,
+  sqlState: string,
+): StatementAbortLevel {
+  if (endsSession(sqlState)) return { scope: "transaction" };
+  const depth = native.calls.unitDepth;
+  if (depth > 0) return { scope: "unit", owner: "store", depth };
+  const recovery = native.engineSavepointRecoveries.at(-1);
+  return recovery === undefined ?
+      { scope: "transaction" }
+    : { scope: "unit", owner: "engine", recovery };
+}
+
+/** The first evidence along `error`'s cause chain, outermost first. */
+function findEvidence(error: unknown): EvidenceEntry | undefined {
+  for (const link of errorChain(error)) {
+    if (!isObject(link)) continue;
+    const entry = EVIDENCE.get(link);
+    if (entry !== undefined) return entry;
+  }
+  return undefined;
+}
+
+/**
+ * Mints the abort receipt for a statement the PostgreSQL transaction session
+ * on `native` ran and `error` rejected: a server error aborted the level
+ * {@link postgresAbortedLevel} names. An error already carrying evidence, or
+ * a driver-side one, gets none. Returns the evidence `error` carries now.
+ */
+export function recordPostgresStatementFailure(
+  error: unknown,
+  native: NativeTransactionState,
+): StatementFailureEvidence | undefined {
+  const existing = findEvidence(error);
+  if (existing !== undefined) {
+    return existing.generation === native ? existing.evidence : undefined;
+  }
+  if (!isObject(error)) return undefined;
+  const sqlState = postgresServerSqlState(error);
+  if (sqlState === undefined) return undefined;
+  const evidence: StatementFailureEvidence = {
+    kind: "aborted",
+    sqlState,
+    level: postgresAbortedLevel(native, sqlState),
+  };
+  EVIDENCE.set(error, { evidence, generation: native });
+  return evidence;
+}
+
+/**
+ * Settles as `statement` does, recording the abort receipt of its rejection
+ * first ({@link recordPostgresStatementFailure}). `native` is resolved only
+ * when the statement fails.
+ */
+export function observePostgresStatementFailure<T>(
+  statement: Promise<T>,
+  native: () => NativeTransactionState,
+): Promise<T> {
+  return statement.catch((error: unknown) => {
+    recordPostgresStatementFailure(error, native());
+    throw error;
+  });
+}
+
+/**
+ * Records that `error` escaped `restoration`, a scope that rolled back to its
+ * own savepoint on the native transaction `generation` after it failed,
+ * superseding any abort receipt `error` carries: what the failure aborted
+ * inside the scope was rolled back with it.
+ */
+export function recordSavepointRestoration(
+  error: unknown,
+  generation: NativeTransactionState,
+  restoration: StatementRestoration,
+): void {
+  if (!isObject(error)) return;
+  EVIDENCE.set(error, {
+    evidence: { kind: "restored", ...restoration },
+    generation,
+  });
+}
+
+/**
+ * The evidence the layer that ran the failed statement left on `error`, its
+ * cause chain included, for the native transaction `generation`: the
+ * outermost evidence found, so a restoration recorded on a wrapper outranks
+ * a receipt on the error it wraps. `undefined` when the failure is
+ * undetermined, or its evidence belongs to another transaction.
+ */
+export function readStatementFailureEvidence(
+  error: unknown,
+  generation: NativeTransactionState,
+): StatementFailureEvidence | undefined {
+  const entry = findEvidence(error);
+  return entry?.generation === generation ? entry.evidence : undefined;
+}

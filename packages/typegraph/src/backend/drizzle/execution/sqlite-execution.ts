@@ -248,7 +248,7 @@ function isDurableObjectBySessionName(db: AnySqliteDatabase): boolean {
   );
 }
 
-function isDurableObjectStorageClient(
+export function isDurableObjectStorageClient(
   value: unknown,
 ): value is DurableObjectStorageClient {
   if (typeof value !== "object" || value === null) return false;
