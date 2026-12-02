@@ -174,6 +174,13 @@ export const queryPeople = (store: DeclaredStore) =>
     .from("Person", "person")
     .select((context) => context.person);
 
+export const relationships = (store: DeclaredStore) =>
+  store
+    .query()
+    .from("Person", "person")
+    .traverse(["knows", "mentors"], "relationship", { expand: "none" })
+    .to("Person", "other");
+
 export const preparedPeople = (store: DeclaredStore) =>
   store
     .query()

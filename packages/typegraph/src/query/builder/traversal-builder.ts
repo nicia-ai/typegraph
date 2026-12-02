@@ -24,12 +24,8 @@ import {
 import { MAX_EXPLICIT_RECURSIVE_DEPTH } from "../compiler";
 import { jsonPointer } from "../json-pointer";
 import {
-  arrayField,
-  baseField,
-  dateField,
+  buildFieldBuilderForTypeInfo,
   fieldRef,
-  numberField,
-  objectField,
   type Predicate,
   stringField,
 } from "../predicates";
@@ -504,41 +500,13 @@ export class TraversalBuilder<
           propertyName,
         );
 
-      const valueType = typeInfo?.valueType;
-      const elementType = typeInfo?.elementType;
-
       const ref = fieldRef(alias, ["props"], {
         jsonPointer: jsonPointer([propertyName]),
-        valueType,
-        elementType,
+        valueType: typeInfo?.valueType,
+        elementType: typeInfo?.elementType,
       });
 
-      switch (valueType) {
-        case "string": {
-          return stringField(ref) as unknown as BaseFieldAccessor;
-        }
-        case "number": {
-          return numberField(ref) as unknown as BaseFieldAccessor;
-        }
-        case "boolean": {
-          return baseField(ref);
-        }
-        case "date": {
-          return dateField(ref) as unknown as BaseFieldAccessor;
-        }
-        case "array": {
-          return arrayField(ref) as unknown as BaseFieldAccessor;
-        }
-        case "object": {
-          return objectField(ref) as unknown as BaseFieldAccessor;
-        }
-        case "embedding":
-        case "unknown":
-        case undefined: {
-          // Embedding, unknown, or unresolved type - return base field
-          return baseField(ref);
-        }
-      }
+      return buildFieldBuilderForTypeInfo(ref, typeInfo);
     };
 
     if (this.#state.dynamicEdgeAliases.has(alias)) {
@@ -616,7 +584,7 @@ export class TraversalBuilder<
   ): QueryBuilder<
     G,
     Aliases & Record<A, NodeAlias<AliasNodeType<G, K & string>, Optional>>,
-    EdgeAliases & Record<EA, EdgeAlias<G["edges"][EK]["type"], Optional>>,
+    EdgeAliases & Record<EA, EdgeAlias<ET, Optional>>,
     RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>,
     CoordinateState
   >;
@@ -628,7 +596,7 @@ export class TraversalBuilder<
   ): QueryBuilder<
     G,
     Aliases & Record<A, NodeAlias<G["nodes"][K]["type"], Optional>>,
-    EdgeAliases & Record<EA, EdgeAlias<G["edges"][EK]["type"], Optional>>,
+    EdgeAliases & Record<EA, EdgeAlias<ET, Optional>>,
     RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>,
     CoordinateState
   >;
@@ -644,7 +612,7 @@ export class TraversalBuilder<
         A,
         NodeAlias<PolymorphicNodeType<G["nodes"][K]["type"]>, Optional>
       >,
-    EdgeAliases & Record<EA, EdgeAlias<G["edges"][EK]["type"], Optional>>,
+    EdgeAliases & Record<EA, EdgeAlias<ET, Optional>>,
     RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>,
     CoordinateState
   >;
@@ -673,7 +641,7 @@ export class TraversalBuilder<
           Optional
         >
       >,
-    EdgeAliases & Record<EA, EdgeAlias<G["edges"][EK]["type"], Optional>>,
+    EdgeAliases & Record<EA, EdgeAlias<ET, Optional>>,
     RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>,
     CoordinateState
   >;
@@ -686,21 +654,21 @@ export class TraversalBuilder<
     | QueryBuilder<
         G,
         Aliases & Record<A, NodeAlias<AnyNodeType, Optional>>,
-        EdgeAliases & Record<EA, EdgeAlias<G["edges"][EK]["type"], Optional>>,
+        EdgeAliases & Record<EA, EdgeAlias<ET, Optional>>,
         RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>,
         CoordinateState
       >
     | QueryBuilder<
         G,
         Aliases & Record<A, NodeAlias<AliasNodeType<G, K & string>, Optional>>,
-        EdgeAliases & Record<EA, EdgeAlias<G["edges"][EK]["type"], Optional>>,
+        EdgeAliases & Record<EA, EdgeAlias<ET, Optional>>,
         RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>,
         CoordinateState
       >
     | QueryBuilder<
         G,
         Aliases & Record<A, NodeAlias<G["nodes"][K]["type"], Optional>>,
-        EdgeAliases & Record<EA, EdgeAlias<G["edges"][EK]["type"], Optional>>,
+        EdgeAliases & Record<EA, EdgeAlias<ET, Optional>>,
         RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>,
         CoordinateState
       >
@@ -711,7 +679,7 @@ export class TraversalBuilder<
             A,
             NodeAlias<PolymorphicNodeType<G["nodes"][K]["type"]>, Optional>
           >,
-        EdgeAliases & Record<EA, EdgeAlias<G["edges"][EK]["type"], Optional>>,
+        EdgeAliases & Record<EA, EdgeAlias<ET, Optional>>,
         RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>,
         CoordinateState
       > {
@@ -730,7 +698,7 @@ export class TraversalBuilder<
     return new QueryBuilderClass(this.#config, newState) as QueryBuilder<
       G,
       Aliases & Record<A, NodeAlias<AnyNodeType, Optional>>,
-      EdgeAliases & Record<EA, EdgeAlias<G["edges"][EK]["type"], Optional>>,
+      EdgeAliases & Record<EA, EdgeAlias<ET, Optional>>,
       RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>,
       CoordinateState
     >;

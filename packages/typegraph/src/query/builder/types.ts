@@ -857,6 +857,22 @@ export type CommonPropertyKeys<Props, Keys extends keyof Props = keyof Props> =
     }[Keys]
   : Keys;
 
+declare const traversalEdgeList: unique symbol;
+
+/** Marks an edge alias that exposes the shared shape of a traversal's edge list. */
+export type TraversalEdgeList<E extends AnyEdgeType> = E &
+  Readonly<{ [traversalEdgeList]: true }>;
+
+export type EdgeAliasPropertyKeys<E extends AnyEdgeType> =
+  [E] extends [TraversalEdgeList<AnyEdgeType>] ?
+    CommonPropertyKeys<z.infer<E["schema"]>>
+  : keyof z.infer<E["schema"]>;
+
+export type EdgeAliasProperties<E extends AnyEdgeType> =
+  [E] extends [TraversalEdgeList<AnyEdgeType>] ?
+    Pick<z.infer<E["schema"]>, EdgeAliasPropertyKeys<E>>
+  : z.infer<E["schema"]>;
+
 /**
  * A field accessor with type-appropriate predicate methods.
  * Uses NonNullable to handle optional fields correctly.
@@ -1060,7 +1076,7 @@ export type NodeAccessor<N extends AnyNodeType> =
  */
 export type EdgePropsAccessor<E extends AnyEdgeType> = Readonly<{
   // Remove optional modifier so optional fields still have accessor methods.
-  [K in keyof z.infer<E["schema"]>]-?: FieldAccessor<z.infer<E["schema"]>[K]>;
+  [K in EdgeAliasPropertyKeys<E>]-?: FieldAccessor<z.infer<E["schema"]>[K]>;
 }>;
 
 /**
@@ -1197,7 +1213,7 @@ export type SelectableEdge<E extends AnyEdgeType = EdgeType> =
       toId: string;
       meta: SelectableEdgeMeta;
     }> &
-      Readonly<z.infer<E["schema"]>>;
+      Readonly<EdgeAliasProperties<E>>;
 
 /**
  * The field names `orderBy(alias, field)` accepts for a node alias: a
@@ -1224,7 +1240,7 @@ export type EdgeOrderField<E extends AnyEdgeType> =
     | "fromId"
     | "toId"
     | `meta.${keyof SelectableEdgeMeta}`
-    | (keyof z.infer<E["schema"]> & string);
+    | (EdgeAliasPropertyKeys<E> & string);
 
 /** The field names `orderBy(alias, field)` accepts for `alias`. */
 export type AliasOrderField<

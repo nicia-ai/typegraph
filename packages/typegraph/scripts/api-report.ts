@@ -1144,6 +1144,10 @@ const EMPTY_FORGOTTEN_EXPORT_DEBT: ForgottenExportDebt = {
 // transitively and gain exactly five forgotten exports apiece.
 // The Store-bearing entrypoints reach the five cycle option and result types
 // through algorithms and pinned views. Their public import path is ./store.
+// Disjunctive traversal adds NonEmptyEdgeKindList, TraversalEdgeList,
+// EdgeAliasPropertyKeys and EdgeAliasProperties through QueryBuilder.
+// ./query exports them directly. The twelve Store-bearing entrypoints
+// reference all four through the query builder returned by Store.query().
 const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // Meta-edge removal: removing the public `InferenceType`
   // union (never re-exported from most entrypoints, only pulled in
@@ -1342,8 +1346,8 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // core types without re-exporting them pick up those names transitively.
   // The root exports `GraphEdgeForKinds` and `GraphNodeForKinds` (#1027).
   ".": {
-    count: 1120,
-    sha256: "63ddd16cc567015aa0d6b93ee1988bfe4212dc463e63ba9043e3bca024b787c5",
+    count: 1124,
+    sha256: "fb831b974700c4c064fe7fa7222a08d49d84a467f9657bdef892c9978ce98365",
   },
   // `CommonOperationStrategy.buildOwnerClaimKeys` takes
   // `OwnerClaimKeysParams` (the owner release's read for a constraint whose
@@ -1405,8 +1409,8 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // `./postgres/pglite` and `./sqlite/local` 972→975, `./profiler`
   // 968→971, `./provenance` 981→984).
   "./adapters/drizzle/postgres/working-copy": {
-    count: 1039,
-    sha256: "69bad7e7dfeb8703c3ed276999a9c29785eb062fd2a205906f7b2011fcd0859a",
+    count: 1043,
+    sha256: "8d8499995e5f8221205e71b802f7c8fb5a28c42ef487b4d3c06743f1cd5afcad",
   },
   "./adapters/drizzle/postgres/pglite": {
     count: 287,
@@ -1458,36 +1462,36 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // Exact apply receipts expose TransactionReceipt as a named export here:
   // measured forgotten-export debt drops from 874 to 873, with no new symbols.
   "./graph-merge": {
-    count: 1022,
-    sha256: "1ee47a24a12fa4c3e39952cee9bfe1b67231c29af4231f8433fb98f93674aa8b",
+    count: 1026,
+    sha256: "459f0f4fb42082d8abda836dc7317813bd6c723aa8f466327247c3979ec0432d",
   },
   "./identity": {
-    count: 991,
-    sha256: "b12963221027278b10f25b9b1bf53fff4b7d04a71cc497439d6e4d39e6270b8c",
+    count: 995,
+    sha256: "4e85dec910940b8d6dd311ccd4dd09db71a69b3380bc161a4ead468ca6b20c2f",
   },
   "./indexes": {
     count: 33,
     sha256: "339e6eb6c177c4d3c0f5899493b783a882039a4614a3b91571828b39820f0a3a",
   },
   "./interchange": {
-    count: 1018,
-    sha256: "57a31cd26e9cbec885d8be2a4ba00aa39478b300101633779cd178c711fd382b",
+    count: 1022,
+    sha256: "4d1208dfc2a903e94ad5e1fffbdbd0ed0d9fc2a9027a78049cb379bcccff7ab0",
   },
   "./maintenance": {
-    count: 1026,
-    sha256: "a1e6a8fc5a63dc45c9d9511457fec610438ddef7218dbc299624baaec407e87e",
+    count: 1030,
+    sha256: "26f882e05a8f91118ab524e28f82e48961147ea8240a7a1432d7eb33a40917ae",
   },
   "./postgres/pglite": {
-    count: 1024,
-    sha256: "6f447d4d3bae042284f5a4ea77679c000bdfe55cdccb6be6e783f8b5ab5a39c5",
+    count: 1028,
+    sha256: "300aa0900173aa03ea0af791d1e0f6f88dfcdd9f8974ef539991cafe3a1763f9",
   },
   "./profiler": {
-    count: 1018,
-    sha256: "57a31cd26e9cbec885d8be2a4ba00aa39478b300101633779cd178c711fd382b",
+    count: 1022,
+    sha256: "4d1208dfc2a903e94ad5e1fffbdbd0ed0d9fc2a9027a78049cb379bcccff7ab0",
   },
   "./provenance": {
-    count: 1026,
-    sha256: "7b6d6cc9a08b39e3aa98608bf8c02b7496a6b0c858c8ded31577e83457c734e4",
+    count: 1030,
+    sha256: "e4bb6bae07e88551e8bbeb038150396aaeacf40187f2167f9b9b4b4770cc3d4c",
   },
   // Declared-alias fragments (#863): `QueryFragment`'s call signature and
   // brand, and `composeFragments`' signature, are typed by private helpers in
@@ -1515,18 +1519,18 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // signature does. +1, only on `./schema` — the sole entrypoint that
   // names `ensureSchema`.
   "./schema": {
-    count: 1023,
-    sha256: "d6364641579dc37797e7c0eb28b51f37c83f450d19e573c5212727225a50b1b3",
+    count: 1027,
+    sha256: "c38fabd00e1b8e3a235228d3af9d99984a3b8779a7dbe8ae614620c8b717a1cd",
   },
   // The local interchange loader additionally reaches ImportOptions and
   // ImportOptionsSchema through its public options type.
   "./sqlite/local": {
-    count: 1026,
-    sha256: "b513f132006cdd728aa63595ce37ea83822ed19b2dc4fa74c1a515834429a309",
+    count: 1030,
+    sha256: "148b88a4b6633d5af35d8764d3e2f7a5aa5c26872b5ec828461fd133f8c9a5c2",
   },
   "./store": {
-    count: 731,
-    sha256: "8dd9bdd6a97a50e85d5b5a5c773972a8158034cb163acd602b879516c49ca072",
+    count: 735,
+    sha256: "9df8d506ee32470394714de1aa403c48bbc90da9da9897acb3acd3c0a4c48a1c",
   },
 };
 

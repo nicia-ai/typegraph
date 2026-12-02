@@ -35,7 +35,7 @@ const employments = await store
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `edgeKind` | `string` | The edge kind to traverse |
+| `edgeKind` | `string` or `readonly string[]` | One registered edge kind or a nonempty list of registered edge kinds |
 | `edgeAlias` | `string` | Unique alias for referencing this edge |
 | `options.direction` | `"out" \| "in"` | Traversal direction (default: `"out"`) |
 | `options.expand` | `"none" \| "implying" \| "inverse" \| "all"` | Ontology edge expansion mode (default: `"inverse"`) |
@@ -158,6 +158,35 @@ const projectTasks = await store
 ```
 
 Each hop starts from the previous node set and arrives at new nodes.
+
+### Alternative Edge Kinds
+
+Pass a nonempty list to follow any of its edge kinds in one step. `.to()` accepts targets from any
+listed edge in the chosen direction. The step uses one edge alias, with properties that every listed
+kind declares with compatible types. A kind repeated in the list is considered once.
+
+```typescript
+const dependencies = await store
+  .query()
+  .from("Person", "person")
+  .traverse(["leads", "supports"], "participation", { expand: "none" })
+  .to("Project", "project")
+  .traverse("dependsOn", "dependency")
+  .recursive({ minHops: 1 })
+  .to("Project", "prerequisite")
+  .select(({ participation, prerequisite }) => ({
+    via: participation.kind, // "leads" | "supports"
+    prerequisite,
+  }))
+  .execute();
+```
+
+`optionalTraverse()` accepts the same lists and keeps start rows when none of the listed kinds
+matches. Either method throws `ConfigurationError` for an empty array supplied at runtime.
+
+Ontology expansion applies to each listed kind. The alias is typed from the listed kinds. Use
+`expand: "none"` when the returned edge must have a listed `kind` and its declared properties, since
+an inverse or implying edge can have its own kind and schema.
 
 ### Mixed Directions
 

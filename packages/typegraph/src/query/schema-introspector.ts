@@ -679,17 +679,18 @@ function resolveFieldTypeInfoValue(
     return { valueType: "date" };
   }
   if (schemaType === "literal") {
-    const literalValue = (unwrapped.def as { value?: unknown }).value;
-    return resolveLiteralTypeInfo(literalValue);
+    const { values } = (unwrapped as z.ZodLiteral).def;
+    return { valueType: resolveLiteralValuesType(values) };
   }
   if (schemaType === "enum") {
-    return { valueType: "string" };
+    const { options } = unwrapped as z.ZodEnum;
+    return { valueType: resolveLiteralValuesType(options) };
   }
   if (schemaType === "nativeEnum") {
     const values = Object.values(
       (unwrapped.def as { values?: Record<string, unknown> }).values ?? {},
     );
-    const valueType = resolveEnumValueType(values);
+    const valueType = resolveLiteralValuesType(values);
     return { valueType };
   }
   if (schemaType === "array") {
@@ -756,23 +757,7 @@ function resolveFieldTypeInfoValue(
   return mergeFieldTypeInfos([leftInfo, rightInfo]) ?? { valueType: "unknown" };
 }
 
-function resolveLiteralTypeInfo(value: unknown): FieldTypeInfo {
-  if (value instanceof Date) {
-    return { valueType: "date" };
-  }
-  if (typeof value === "string") {
-    return { valueType: "string" };
-  }
-  if (typeof value === "number") {
-    return { valueType: "number" };
-  }
-  if (typeof value === "boolean") {
-    return { valueType: "boolean" };
-  }
-  return { valueType: "unknown" };
-}
-
-function resolveEnumValueType(values: readonly unknown[]): ValueType {
+function resolveLiteralValuesType(values: readonly unknown[]): ValueType {
   const uniqueTypes = new Set(values.map((value) => typeof value));
   if (uniqueTypes.size !== 1) {
     return "unknown";
