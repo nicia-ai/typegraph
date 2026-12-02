@@ -227,6 +227,17 @@ export const FAULT_SWEEP: readonly Readonly<{
       ]),
   },
   {
+    // Runs its writes as one savepoint unit inside the transaction: on
+    // PostgreSQL a failed write aborts only that unit, nothing more is sent
+    // in it, and its rollback leaves the transaction usable.
+    call: "tx.nodes.Person.bulkHardDelete",
+    run: (tx) =>
+      tx.nodes.Person.bulkHardDelete([
+        asNodeId<typeof Person>("p1"),
+        asNodeId<typeof Person>("p2"),
+      ]),
+  },
+  {
     call: "tx.nodes.Person.getOrCreateByConstraint",
     run: (tx) =>
       tx.nodes.Person.getOrCreateByConstraint("email", { email: "goc@x" }),
@@ -265,11 +276,6 @@ export function sweptScenario(
 /** Recorded defects of one engine, by scenario name. */
 export type KnownNonconformance = Readonly<Record<string, string>>;
 
-const PG_NEXT_CALL_ON_ABORTED_TRANSACTION =
-  "PostgreSQL aborted the transaction at the failed statement, no savepoint unit was open, and TypeGraph did not doom: it admitted the next call, whose first statement hit the aborted transaction (a driver error instead of TRANSACTION_DOOMED)";
-const PG_FOLLOW_UP_ON_ABORTED_TRANSACTION =
-  "the failed statement aborted the PostgreSQL transaction and the same call then sent a follow-up statement (a re-read or claim release) on it; TypeGraph did doom afterwards, so the next call was refused";
-
 /**
  * Recorded defects, by engine and scenario name. Its entries must fail
  * conformance: remove an entry when its fix lands.
@@ -284,35 +290,8 @@ export const KNOWN_NONCONFORMANCE: Readonly<
       "edge creates track no effects: a failed edge insert after its claim commits the orphan claim",
     "tx.edges.worksAt.bulkCreate survives a failure at write 2":
       "edge creates track no effects: a failed edge batch insert after its claims commits the orphan claims",
-    "no statement follows SQLite ending the transaction":
-      "claim compensation runs after SQLite ended the transaction, so it autocommits outside any transaction",
   },
-  pg: {
-    "a caught edge batch with a duplicate id leaves nothing behind":
-      PG_NEXT_CALL_ON_ABORTED_TRANSACTION,
-    "tx.nodes.Person.create survives a failure at write 1":
-      PG_NEXT_CALL_ON_ABORTED_TRANSACTION,
-    "tx.nodes.Person.getOrCreateByConstraint survives a failure at write 1":
-      PG_NEXT_CALL_ON_ABORTED_TRANSACTION,
-    "tx.edges.worksAt.create survives a failure at write 1":
-      PG_NEXT_CALL_ON_ABORTED_TRANSACTION,
-    "tx.edges.worksAt.bulkCreate survives a failure at write 1":
-      PG_NEXT_CALL_ON_ABORTED_TRANSACTION,
-    "tx.edges.worksAt.bulkCreate survives a failure at write 2":
-      PG_NEXT_CALL_ON_ABORTED_TRANSACTION,
-    "tx.nodes.Person.update survives a failure at write 2":
-      PG_FOLLOW_UP_ON_ABORTED_TRANSACTION,
-    "tx.nodes.Person.upsertById survives a failure at write 2":
-      PG_FOLLOW_UP_ON_ABORTED_TRANSACTION,
-    "tx.nodes.Person.upsertById survives a failure at write 3":
-      PG_FOLLOW_UP_ON_ABORTED_TRANSACTION,
-    "tx.nodes.Person.bulkCreate survives a failure at write 2":
-      PG_FOLLOW_UP_ON_ABORTED_TRANSACTION,
-    "tx.nodes.Person.bulkUpsertById survives a failure at write 2":
-      PG_FOLLOW_UP_ON_ABORTED_TRANSACTION,
-    "tx.nodes.Person.bulkUpsertById survives a failure at write 5":
-      PG_FOLLOW_UP_ON_ABORTED_TRANSACTION,
-  },
+  pg: {},
 };
 
 export type Verdict = Readonly<{

@@ -162,6 +162,9 @@ export function postgresAbortedLevel(
     : { scope: "unit", depth, ...innermost };
 }
 
+/** How many savepoints were established when each one was, it included. */
+const ESTABLISHED_DEPTHS = new WeakMap<EstablishedSavepoint, number>();
+
 /** Ends the record {@link establishSavepoint} made; repeated calls do nothing. */
 export type SavepointClosure = () => void;
 
@@ -177,10 +180,92 @@ export function establishSavepoint(
   savepoint: EstablishedSavepoint,
 ): SavepointClosure {
   native.establishedSavepoints.push(savepoint);
+  ESTABLISHED_DEPTHS.set(savepoint, native.establishedSavepoints.length);
   return () => {
     const index = native.establishedSavepoints.lastIndexOf(savepoint);
     if (index !== -1) native.establishedSavepoints.splice(index, 1);
   };
+}
+
+/** How a savepoint unit failed, as {@link recordSavepointUnitFailure} records it. */
+export type SavepointUnitFailureState =
+  NativeTransactionState["failedUnits"][number]["state"];
+
+/**
+ * Records that `unit`, a savepoint still established on the connection of
+ * `native`, failed with `cause`: the engine aborted it (`"aborted"`, an abort
+ * receipt at unit level), or a failure after an effect inside it left it
+ * pending (`"pending"`, the gateway's boundary rule). From then on no
+ * statement reaches the transaction but the owned `ROLLBACK TO` of a
+ * TypeGraph unit, until that rollback restores `unit` or a unit enclosing it
+ * ({@link restoreSavepointUnit}); a unit that must roll back can never
+ * release. A unit no longer established is not recorded: whatever it
+ * aborted was rolled back with it. A pending unit the engine then aborts is
+ * aborted; an aborted unit stays aborted.
+ *
+ * An engine savepoint unit records its failure on its own recovery, which
+ * already refuses every start on the transaction until Drizzle rolls the unit
+ * back, and makes the unit roll back rather than release.
+ */
+export function recordSavepointUnitFailure(
+  native: NativeTransactionState,
+  unit: EstablishedSavepoint,
+  state: SavepointUnitFailureState,
+  cause: unknown,
+): void {
+  if (!native.establishedSavepoints.includes(unit)) return;
+  if (unit.owner === "engine") {
+    unit.recovery.failure ??= { cause };
+    return;
+  }
+  const failures = native.failedUnits;
+  const index = failures.findIndex((failure) => failure.unit === unit);
+  const recorded = index === -1 ? undefined : failures[index];
+  if (recorded?.state === "aborted") return;
+  if (recorded !== undefined && state === "pending") return;
+  const failure = {
+    unit,
+    depth: ESTABLISHED_DEPTHS.get(unit) ?? native.establishedSavepoints.length,
+    state,
+    cause,
+  };
+  if (index === -1) failures.push(failure);
+  else failures.splice(index, 1, failure);
+}
+
+/**
+ * The established savepoint an abort receipt at unit level names, while it
+ * is still established; `undefined` once its record has ended.
+ */
+export function abortedSavepointUnit(
+  native: NativeTransactionState,
+  level: Extract<StatementAbortLevel, { scope: "unit" }>,
+): EstablishedSavepoint | undefined {
+  const unit = native.establishedSavepoints[level.depth - 1];
+  if (unit === undefined) return undefined;
+  const named =
+    unit.owner === "engine" ?
+      level.owner === "engine" && unit.recovery === level.recovery
+    : level.owner === unit.owner && level.savepoint === unit.savepoint;
+  return named ? unit : undefined;
+}
+
+/**
+ * Records that the `ROLLBACK TO` of `unit`, a savepoint established on the
+ * connection of `native`, succeeded: every failure recorded for it or for a
+ * unit nested inside it ({@link recordSavepointUnitFailure}) is undone, and
+ * the transaction takes statements again.
+ */
+export function restoreSavepointUnit(
+  native: NativeTransactionState,
+  unit: EstablishedSavepoint,
+): void {
+  const depth = ESTABLISHED_DEPTHS.get(unit);
+  if (depth === undefined) return;
+  const failures = native.failedUnits;
+  for (let index = failures.length - 1; index >= 0; index -= 1) {
+    if ((failures[index]?.depth ?? 0) >= depth) failures.splice(index, 1);
+  }
 }
 
 /** The first evidence along `error`'s cause chain, outermost first. */

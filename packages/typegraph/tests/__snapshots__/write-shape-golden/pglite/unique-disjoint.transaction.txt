@@ -161,8 +161,6 @@ sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_n
     ["<graph1>","\u001edisjoint\u001eItem|Other","\u001edisjointWith","item-a","item-a","Item","<graph1>","\u001edisjoint\u001eItem|Other","\u001edisjointWith","<id1>","<id1>","Item"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ($1, $2, $3, $4, 1, $5, NULL, $6, $7), ($8, $9, $10, $11, 1, $12, NULL, $13, $14) RETURNING *
     ["<graph1>","Item","item-a","{\"name\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","<id1>","{\"name\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql UPDATE "typegraph_node_uniques" SET "deleted_at" = $1 WHERE "typegraph_node_uniques"."graph_id" = $2 AND "typegraph_node_uniques"."concrete_kind" = $3 AND "typegraph_node_uniques"."node_id" = $4 AND "typegraph_node_uniques"."constraint_name" = $5 AND "typegraph_node_uniques"."key" = $6 AND "typegraph_node_uniques"."node_kind" = $7 AND "typegraph_node_uniques"."deleted_at" IS NULL
-    ["<timestamp>","<graph1>","Item","<id1>","\u001edisjointWith","<id1>","\u001edisjoint\u001eItem|Other"]
 sql ROLLBACK
 => ValidationError[VALIDATION_ERROR]
 
@@ -212,8 +210,6 @@ sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_n
     ["<graph1>","\u001edisjoint\u001eItem|Other","\u001edisjointWith","item-a","item-a","Item","<graph1>","\u001edisjoint\u001eItem|Other","\u001edisjointWith","<id1>","<id1>","Item"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ($1, $2, $3, $4, 1, $5, NULL, $6, $7), ($8, $9, $10, $11, 1, $12, NULL, $13, $14)
     ["<graph1>","Item","item-a","{\"name\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","<id1>","{\"name\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql UPDATE "typegraph_node_uniques" SET "deleted_at" = $1 WHERE "typegraph_node_uniques"."graph_id" = $2 AND "typegraph_node_uniques"."concrete_kind" = $3 AND "typegraph_node_uniques"."node_id" = $4 AND "typegraph_node_uniques"."constraint_name" = $5 AND "typegraph_node_uniques"."key" = $6 AND "typegraph_node_uniques"."node_kind" = $7 AND "typegraph_node_uniques"."deleted_at" IS NULL
-    ["<timestamp>","<graph1>","Item","<id1>","\u001edisjointWith","<id1>","\u001edisjoint\u001eItem|Other"]
 sql ROLLBACK
 => ValidationError[VALIDATION_ERROR]
 

@@ -28,24 +28,59 @@ import {
 } from "./derive-backend";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
 import {
+  type EstablishedSavepoint,
   establishSavepoint,
   recordSavepointRestoration,
+  restoreSavepointUnit,
 } from "./statement-failure-evidence";
 
-/** Submit exactly one cleanup statement on the binding that opened the unit. */
+/**
+ * Which cleanup statement of a savepoint unit is issued: the `ROLLBACK TO`
+ * that recovers it, or the `RELEASE` that ends it.
+ */
+export type SavepointCleanup = "rollback" | "release";
+
+/**
+ * Submit exactly one cleanup statement on the binding that opened the unit:
+ * the owned recovery grant, which the refusals of a doomed transaction and
+ * (for a `ROLLBACK TO`) of a failed unit admit.
+ */
 export async function executeOwnedSavepointCleanup(
   query: CompiledStatementSql,
   target: object,
   generation: object,
+  cleanup: SavepointCleanup,
   submit: (query: CompiledStatementSql) => Promise<unknown>,
 ): Promise<void> {
   const evidence = nativeTransactionRegistry.savepointCleanup;
-  evidence.set(query, { binding: backendDerivationRoot(target), generation });
+  evidence.set(query, {
+    binding: backendDerivationRoot(target),
+    generation,
+    cleanup,
+  });
   try {
     await submit(query);
   } finally {
     evidence.delete(query);
   }
+}
+
+/** The grant of `query`, when it was issued at the same binding and generation. */
+function ownedSavepointCleanupGrant(
+  query: unknown,
+  target: object,
+  generation: object,
+) {
+  const grant =
+    typeof query === "object" && query !== null ?
+      nativeTransactionRegistry.savepointCleanup.get(query)
+    : undefined;
+  return (
+      grant?.generation === generation &&
+        grant.binding === backendDerivationRoot(target)
+    ) ?
+      grant
+    : undefined;
 }
 
 /** Consume the grant only at the same bound driver and native generation. */
@@ -54,15 +89,25 @@ export function takeOwnedSavepointCleanup(
   target: object,
   generation: object,
 ): boolean {
-  if (query === undefined) return false;
-  const evidence = nativeTransactionRegistry.savepointCleanup;
-  const grant = evidence.get(query);
   if (
-    grant?.generation !== generation ||
-    grant.binding !== backendDerivationRoot(target)
+    query === undefined ||
+    ownedSavepointCleanupGrant(query, target, generation) === undefined
   )
     return false;
-  return evidence.delete(query);
+  return nativeTransactionRegistry.savepointCleanup.delete(query);
+}
+
+/**
+ * Which owned cleanup `query`, dispatched through `target` on the native
+ * transaction `generation`, is ({@link executeOwnedSavepointCleanup}), without
+ * consuming its grant; `undefined` for any other statement.
+ */
+export function ownedSavepointCleanup(
+  query: unknown,
+  target: object,
+  generation: object,
+): SavepointCleanup | undefined {
+  return ownedSavepointCleanupGrant(query, target, generation)?.cleanup;
 }
 
 /** What a savepoint scope decided once its work ran without throwing. */
@@ -91,7 +136,11 @@ export type SavepointGuard = (
 type SessionSavepointPort = Readonly<{
   /** Issues one savepoint control statement on the enclosing session handle. */
   executeControl: (statement: string) => Promise<unknown>;
-  executeCleanup?: (statement: string) => Promise<unknown>;
+  /** Issues the savepoint's `cleanup` statement; `executeControl` by default. */
+  executeCleanup?: (
+    statement: string,
+    cleanup: SavepointCleanup,
+  ) => Promise<unknown>;
   enterDriverScope?: DriverSavepointScope | undefined;
   guardSavepoint?: SavepointGuard | undefined;
   /**
@@ -182,21 +231,30 @@ export async function runSessionSavepoint<T>(
   await executeControl(openStatement);
   // Established only once its SAVEPOINT succeeded, and no longer once its
   // cleanup is issued: a failed cleanup statement is not one it can recover.
-  const closeEstablished =
+  const established:
+    | Readonly<{ native: NativeTransactionState; unit: EstablishedSavepoint }>
+    | undefined =
     establishment === undefined ? undefined : (
-      establishSavepoint(establishment.native, {
-        owner: establishment.owner,
-        savepoint,
-      })
+      {
+        native: establishment.native,
+        unit: { owner: establishment.owner, savepoint },
+      }
+    );
+  const closeEstablished =
+    established === undefined ? undefined : (
+      establishSavepoint(established.native, established.unit)
     );
 
   async function rollBack(cause: unknown): Promise<void> {
     closeEstablished?.();
     try {
-      await executeCleanup(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+      await executeCleanup(`ROLLBACK TO SAVEPOINT ${savepoint}`, "rollback");
+      // Whatever a failure inside the unit aborted or left pending is undone.
+      if (established !== undefined)
+        restoreSavepointUnit(established.native, established.unit);
       afterRollback?.();
       onRolledBack?.(cause);
-      await executeCleanup(`RELEASE SAVEPOINT ${savepoint}`);
+      await executeCleanup(`RELEASE SAVEPOINT ${savepoint}`, "release");
     } catch (recoveryError) {
       throw new SavepointRecoveryFailure(cause, recoveryError);
     }
@@ -207,7 +265,8 @@ export async function runSessionSavepoint<T>(
     decision = await decideInsideDriverScope(enterDriverScope, scope);
     if (decision.action === "release") {
       closeEstablished?.();
-      await executeCleanup(`RELEASE SAVEPOINT ${savepoint}`);
+      // Refused while the unit failed: the throw rolls it back instead.
+      await executeCleanup(`RELEASE SAVEPOINT ${savepoint}`, "release");
       return decision.value;
     }
   } catch (error) {
