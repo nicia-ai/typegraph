@@ -76,6 +76,8 @@ function readsStating(
       view.stronglyConnectedComponents(options),
     "algorithms.stronglyConnectedComponents": () =>
       view.algorithms.stronglyConnectedComponents(options),
+    findCycles: () => view.findCycles(options),
+    "algorithms.findCycles": () => view.algorithms.findCycles(options),
     pageRank: () => view.pageRank(options),
     personalizedPageRank: () =>
       view.personalizedPageRank({
@@ -277,6 +279,13 @@ describe("a StoreView read refuses a caller-stated coordinate", () => {
             call(knowsEdges, "scan", { limit: 10, ...stated }),
           degree: () =>
             view.degree(alice, { edges: ["knows"], ...stated } as never),
+          findCycles: () =>
+            view.findCycles({ edges: ["knows"], ...stated } as never),
+          "algorithms.findCycles": () =>
+            view.algorithms.findCycles({
+              edges: ["knows"],
+              ...stated,
+            } as never),
         };
 
         expect(await refusalCodes(reads)).toEqual(

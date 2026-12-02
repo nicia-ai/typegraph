@@ -612,6 +612,7 @@ export class EndpointError extends TypeGraphError {
 // @public
 export type EndpointErrorDetails = Readonly<{
     edgeKind: string;
+    edgeKinds?: readonly string[];
     endpoint: "from" | "to";
     actualKind: string;
     expectedKinds: readonly string[];
@@ -746,6 +747,11 @@ export class GraphAlgorithmConvergenceError extends TypeGraphError {
     constructor(algorithm: string, maxIterations: number, options?: Readonly<{
         oscillating?: boolean;
     }>);
+}
+
+// @public
+export class GraphAlgorithmSearchLimitError extends TypeGraphError {
+    constructor(algorithm: string, maxSearchSteps: number);
 }
 
 // @public

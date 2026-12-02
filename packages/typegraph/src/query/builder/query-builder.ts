@@ -219,6 +219,18 @@ export type SourceKindList<G extends GraphDef> = readonly [
   ...(keyof G["nodes"] & string)[],
 ];
 
+/** Refuses an empty tuple while allowing arrays with a runtime length. */
+export type NonEmptyEdgeKindList<Kinds extends readonly string[]> =
+  [Kinds] extends [readonly []] ? never : unknown;
+
+/** Runtime options shared by both statically named traversal methods. */
+type StaticTraversalOptions = Readonly<{
+  direction?: TraversalDirection;
+  expand?: TraversalExpansion;
+  from?: string;
+  includeIdentityMembers?: boolean;
+}>;
+
 /**
  * Options shared by `parts()` and `wholes()`. There is deliberately no
  * `expand`: `expand` means "same relation, more members" (ontology
@@ -1015,7 +1027,7 @@ export class QueryBuilder<
   }
 
   /**
-   * Traverses an edge to another node (outgoing direction).
+   * Traverses one edge kind or any kind in a nonempty list (outgoing direction).
    *
    * By default, traverses from the current node (last traversal target, or start node).
    * Use the `from` option to traverse from a different alias (fan-out pattern).
@@ -1023,6 +1035,56 @@ export class QueryBuilder<
    * @param options.expand - Ontology expansion mode for implying/inverse edges
    * @param options.from - Alias to traverse from (defaults to current/last traversal target)
    */
+  traverse<
+    const Kinds extends readonly (keyof G["edges"] & string)[],
+    EA extends string,
+  >(
+    edgeKinds: Kinds & NonEmptyEdgeKindList<Kinds>,
+    edgeAlias: EA,
+    options?: {
+      direction?: "out";
+      expand?: TraversalExpansion;
+      from?: keyof Aliases & string;
+    } & IdentityTraversalOption<G>,
+  ): TraversalBuilder<
+    G,
+    Aliases,
+    EdgeAliases,
+    Kinds[number],
+    EA,
+    "out",
+    false,
+    false,
+    false,
+    RecursiveAliases,
+    CoordinateState
+  >;
+
+  traverse<
+    const Kinds extends readonly (keyof G["edges"] & string)[],
+    EA extends string,
+  >(
+    edgeKinds: Kinds & NonEmptyEdgeKindList<Kinds>,
+    edgeAlias: EA,
+    options: {
+      direction: "in";
+      expand?: TraversalExpansion;
+      from?: keyof Aliases & string;
+    } & IdentityTraversalOption<G>,
+  ): TraversalBuilder<
+    G,
+    Aliases,
+    EdgeAliases,
+    Kinds[number],
+    EA,
+    "in",
+    false,
+    false,
+    false,
+    RecursiveAliases,
+    CoordinateState
+  >;
+
   traverse<EK extends keyof G["edges"] & string, EA extends string>(
     edgeKind: EK,
     edgeAlias: EA,
@@ -1077,76 +1139,12 @@ export class QueryBuilder<
     CoordinateState
   >;
 
-  traverse<EK extends keyof G["edges"] & string, EA extends string>(
-    edgeKind: EK,
-    edgeAlias: EA,
-    options?: {
-      direction?: TraversalDirection;
-      expand?: TraversalExpansion;
-      from?: keyof Aliases & string;
-    } & IdentityTraversalOption<G>,
-  ): TraversalBuilder<
-    G,
-    Aliases,
-    EdgeAliases,
-    EK,
-    EA,
-    TraversalDirection,
-    false,
-    false,
-    false,
-    RecursiveAliases,
-    CoordinateState
-  > {
-    // Validate edge alias to prevent SQL injection
-    validateSqlIdentifier(edgeAlias);
-
-    const direction = options?.direction ?? "out";
-    this.#assertIdentityTraversalAllowed(options);
-    const expansion = options?.expand ?? this.#config.defaultTraversalExpansion;
-    validateQuerySource(this.#state, false);
-    validateTraversalOptions(direction, expansion);
-    const includeImplyingEdges =
-      expansion === "implying" || expansion === "all";
-    const includeInverseEdges = expansion === "inverse" || expansion === "all";
-    // Use explicit `from` if provided, otherwise chain from currentAlias
-    const fromAlias = options?.from ?? this.#state.currentAlias;
-
-    // Expand edge kinds if including implying edges
-    const edgeKinds = this.#expandTraversalEdgeKinds(
-      edgeKind,
-      includeImplyingEdges,
-    );
-    const inverseEdgeKinds =
-      includeInverseEdges ?
-        this.#expandInverseTraversalEdgeKinds(edgeKinds, includeImplyingEdges)
-      : [];
-
-    return new TraversalBuilder<
-      G,
-      Aliases,
-      EdgeAliases,
-      EK,
-      EA,
-      TraversalDirection,
-      false,
-      false,
-      false,
-      RecursiveAliases,
-      CoordinateState
-    >(
-      this.#config,
-      this.#state,
-      edgeKinds,
-      edgeAlias,
-      direction,
-      fromAlias,
-      inverseEdgeKinds,
-      false,
-      undefined, // variableLength — default
-      undefined, // pendingEdgePredicates — default
-      options?.includeIdentityMembers ?? false,
-    );
+  traverse(
+    edgeKind: string | readonly string[],
+    edgeAlias: string,
+    options?: StaticTraversalOptions,
+  ): unknown {
+    return this.#beginStaticTraversal(edgeKind, edgeAlias, false, options);
   }
 
   /**
@@ -1499,7 +1497,7 @@ export class QueryBuilder<
   }
 
   /**
-   * Optionally traverses an edge to another node (LEFT JOIN semantics).
+   * Optionally traverses one edge kind or any kind in a nonempty list (LEFT JOIN semantics).
    * If no matching edge/node exists, the result will include null values.
    *
    * By default, traverses from the current node (last traversal target, or start node).
@@ -1509,6 +1507,56 @@ export class QueryBuilder<
    * @param options.expand - Ontology expansion mode for implying/inverse edges
    * @param options.from - Alias to traverse from (defaults to current/last traversal target)
    */
+  optionalTraverse<
+    const Kinds extends readonly (keyof G["edges"] & string)[],
+    EA extends string,
+  >(
+    edgeKinds: Kinds & NonEmptyEdgeKindList<Kinds>,
+    edgeAlias: EA,
+    options?: {
+      direction?: "out";
+      expand?: TraversalExpansion;
+      from?: keyof Aliases & string;
+    } & IdentityTraversalOption<G>,
+  ): TraversalBuilder<
+    G,
+    Aliases,
+    EdgeAliases,
+    Kinds[number],
+    EA,
+    "out",
+    true,
+    false,
+    false,
+    RecursiveAliases,
+    CoordinateState
+  >;
+
+  optionalTraverse<
+    const Kinds extends readonly (keyof G["edges"] & string)[],
+    EA extends string,
+  >(
+    edgeKinds: Kinds & NonEmptyEdgeKindList<Kinds>,
+    edgeAlias: EA,
+    options: {
+      direction: "in";
+      expand?: TraversalExpansion;
+      from?: keyof Aliases & string;
+    } & IdentityTraversalOption<G>,
+  ): TraversalBuilder<
+    G,
+    Aliases,
+    EdgeAliases,
+    Kinds[number],
+    EA,
+    "in",
+    true,
+    false,
+    false,
+    RecursiveAliases,
+    CoordinateState
+  >;
+
   optionalTraverse<EK extends keyof G["edges"] & string, EA extends string>(
     edgeKind: EK,
     edgeAlias: EA,
@@ -1553,72 +1601,72 @@ export class QueryBuilder<
     CoordinateState
   >;
 
-  optionalTraverse<EK extends keyof G["edges"] & string, EA extends string>(
-    edgeKind: EK,
-    edgeAlias: EA,
-    options?: {
-      direction?: TraversalDirection;
-      expand?: TraversalExpansion;
-      from?: keyof Aliases & string;
-    } & IdentityTraversalOption<G>,
-  ): TraversalBuilder<
-    G,
-    Aliases,
-    EdgeAliases,
-    EK,
-    EA,
-    TraversalDirection,
-    true,
-    false,
-    false,
-    RecursiveAliases,
-    CoordinateState
-  > {
-    // Validate edge alias to prevent SQL injection
-    validateSqlIdentifier(edgeAlias);
+  optionalTraverse(
+    edgeKind: string | readonly string[],
+    edgeAlias: string,
+    options?: StaticTraversalOptions,
+  ): unknown {
+    return this.#beginStaticTraversal(edgeKind, edgeAlias, true, options);
+  }
 
+  #beginStaticTraversal(
+    edgeKind: string | readonly string[],
+    edgeAlias: string,
+    optional: boolean,
+    options: StaticTraversalOptions | undefined,
+  ) {
+    validateSqlIdentifier(edgeAlias);
     const direction = options?.direction ?? "out";
     this.#assertIdentityTraversalAllowed(options);
     const expansion = options?.expand ?? this.#config.defaultTraversalExpansion;
     validateQuerySource(this.#state, false);
     validateTraversalOptions(direction, expansion);
-    const includeImplyingEdges =
-      expansion === "implying" || expansion === "all";
-    const includeInverseEdges = expansion === "inverse" || expansion === "all";
-    // Use explicit `from` if provided, otherwise chain from currentAlias
-    const fromAlias = options?.from ?? this.#state.currentAlias;
 
-    // Expand edge kinds if including implying edges
-    const edgeKinds = this.#expandTraversalEdgeKinds(
-      edgeKind,
-      includeImplyingEdges,
+    const requestedKinds =
+      typeof edgeKind === "string" ?
+        [edgeKind]
+      : Object.freeze([...new Set(edgeKind)]);
+    if (requestedKinds.length === 0) {
+      const method = optional ? "optionalTraverse" : "traverse";
+      throw new ConfigurationError(
+        `${method}() requires a nonempty edge kind list.`,
+        {
+          code: "EMPTY_TRAVERSAL_EDGE_KINDS",
+          edgeAlias,
+        },
+      );
+    }
+    // Scalar names retain their existing late-bound lookup behavior.
+    if (typeof edgeKind !== "string") {
+      for (const kind of requestedKinds) {
+        if (!this.#config.registry.hasEdgeType(kind)) {
+          throw new KindNotFoundError(kind, "edge", {
+            graphId: this.#config.graphId,
+          });
+        }
+      }
+    }
+    const { edgeKinds, inverseEdgeKinds } = this.#resolveTraversalEdgeKinds(
+      requestedKinds,
+      expansion,
     );
-    const inverseEdgeKinds =
-      includeInverseEdges ?
-        this.#expandInverseTraversalEdgeKinds(edgeKinds, includeImplyingEdges)
-      : [];
 
-    return new TraversalBuilder<
-      G,
-      Aliases,
-      EdgeAliases,
-      EK,
-      EA,
-      TraversalDirection,
-      true,
-      false,
-      false,
-      RecursiveAliases,
-      CoordinateState
-    >(
+    return new TraversalBuilder(
       this.#config,
-      this.#state,
+      requestedKinds.length > 1 ?
+        {
+          ...this.#state,
+          requestedEdgeKindsByAlias: new Map(
+            this.#state.requestedEdgeKindsByAlias,
+          ).set(edgeAlias, requestedKinds),
+        }
+      : this.#state,
       edgeKinds,
       edgeAlias,
       direction,
-      fromAlias,
+      options?.from ?? this.#state.currentAlias,
       inverseEdgeKinds,
-      true,
+      optional,
       undefined, // variableLength — default
       undefined, // pendingEdgePredicates — default
       options?.includeIdentityMembers ?? false,
@@ -1711,19 +1759,11 @@ export class QueryBuilder<
     const expansion = options?.expand ?? this.#config.defaultTraversalExpansion;
     validateQuerySource(this.#state, false);
     validateTraversalOptions(direction, expansion);
-    const includeImplyingEdges =
-      expansion === "implying" || expansion === "all";
-    const includeInverseEdges = expansion === "inverse" || expansion === "all";
     const fromAlias = options?.from ?? this.#state.currentAlias;
-
-    const edgeKinds = this.#expandTraversalEdgeKinds(
-      edgeKindName,
-      includeImplyingEdges,
+    const { edgeKinds, inverseEdgeKinds } = this.#resolveTraversalEdgeKinds(
+      [edgeKindName],
+      expansion,
     );
-    const inverseEdgeKinds =
-      includeInverseEdges ?
-        this.#expandInverseTraversalEdgeKinds(edgeKinds, includeImplyingEdges)
-      : [];
 
     const newState: QueryBuilderState = {
       ...this.#state,
@@ -2164,16 +2204,10 @@ export class QueryBuilder<
     if (field === undefined)
       throw new ConfigurationError("orderBy() requires a field.");
     validateSortDirection(direction);
-    const edgeKindNames = this.#getEdgeKindNamesForAlias(alias);
-    const nodeKindNames = this.#getKindNamesForAlias(alias);
     const orderSpec = resolveAliasOrderSpec(
       this.#config.schemaIntrospector,
+      this.#state,
       alias,
-      edgeKindNames === undefined ?
-        nodeKindNames === undefined ?
-          undefined
-        : { isEdge: false, nodeKindNames }
-      : { isEdge: true, edgeKindNames },
       field,
       direction,
     );
@@ -2592,13 +2626,28 @@ export class QueryBuilder<
     );
   }
 
-  #expandTraversalEdgeKinds(
-    edgeKind: string,
-    includeImplyingEdges: boolean,
-  ): readonly string[] {
-    return includeImplyingEdges ?
-        this.#config.registry.expandImplyingEdges(edgeKind)
-      : [edgeKind];
+  #resolveTraversalEdgeKinds(
+    requestedKinds: readonly string[],
+    expansion: TraversalExpansion,
+  ): Readonly<{
+    edgeKinds: readonly string[];
+    inverseEdgeKinds: readonly string[];
+  }> {
+    const includeImplyingEdges =
+      expansion === "implying" || expansion === "all";
+    const includeInverseEdges = expansion === "inverse" || expansion === "all";
+    const directKinds =
+      includeImplyingEdges ?
+        requestedKinds.flatMap((kind) =>
+          this.#config.registry.expandImplyingEdges(kind),
+        )
+      : requestedKinds;
+    const edgeKinds = [...new Set(directKinds)];
+    const inverseEdgeKinds =
+      includeInverseEdges ?
+        this.#expandInverseTraversalEdgeKinds(edgeKinds, includeImplyingEdges)
+      : [];
+    return { edgeKinds, inverseEdgeKinds };
   }
 
   #expandInverseTraversalEdgeKinds(

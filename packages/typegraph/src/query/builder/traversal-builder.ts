@@ -24,12 +24,8 @@ import {
 import { MAX_EXPLICIT_RECURSIVE_DEPTH } from "../compiler";
 import { jsonPointer } from "../json-pointer";
 import {
-  arrayField,
-  baseField,
-  dateField,
+  buildFieldBuilderForTypeInfo,
   fieldRef,
-  numberField,
-  objectField,
   type Predicate,
   stringField,
 } from "../predicates";
@@ -80,11 +76,10 @@ import {
 /**
  * Resolves the edge type for an edge alias based on its kind type parameter.
  *
- * For `traverse(...)`, `EK` is a literal like `"authoredBy"` and the
- * type comes from the typed graph. For string-keyed `traverseDynamic(...)`,
- * `EK` is widened to `string`, so this falls back to `DynamicEdgeType`.
- * Store-issued runtime-kind evidence overrides that fallback through the
- * `TraversalBuilder`'s `ET` parameter.
+ * A registered kind literal resolves to its graph edge type. Broader or
+ * unregistered keys fall back to `DynamicEdgeType`. `TraversalBuilder`
+ * handles statically named widened keys separately in its `ET` default,
+ * and the dynamic entry points supply `ET` explicitly.
  */
 export type EdgeTypeForKey<G extends GraphDef, EK> =
   string extends EK ? DynamicEdgeType
@@ -257,7 +252,8 @@ export class TraversalBuilder<
   PC extends boolean | string | QualifiedRecursivePathOption = false,
   RecAliases extends RecursiveAliasMap = EmptyRecursiveAliasMap,
   CoordinateState extends QueryCoordinateState = "open",
-  ET extends AnyEdgeType = EdgeTypeForKey<G, EK>,
+  ET extends AnyEdgeType = string extends EK ? AnyEdgeType
+  : EdgeTypeForKey<G, EK>,
 > {
   readonly #config: QueryBuilderConfig;
   readonly #state: QueryBuilderState;
@@ -504,41 +500,13 @@ export class TraversalBuilder<
           propertyName,
         );
 
-      const valueType = typeInfo?.valueType;
-      const elementType = typeInfo?.elementType;
-
       const ref = fieldRef(alias, ["props"], {
         jsonPointer: jsonPointer([propertyName]),
-        valueType,
-        elementType,
+        valueType: typeInfo?.valueType,
+        elementType: typeInfo?.elementType,
       });
 
-      switch (valueType) {
-        case "string": {
-          return stringField(ref) as unknown as BaseFieldAccessor;
-        }
-        case "number": {
-          return numberField(ref) as unknown as BaseFieldAccessor;
-        }
-        case "boolean": {
-          return baseField(ref);
-        }
-        case "date": {
-          return dateField(ref) as unknown as BaseFieldAccessor;
-        }
-        case "array": {
-          return arrayField(ref) as unknown as BaseFieldAccessor;
-        }
-        case "object": {
-          return objectField(ref) as unknown as BaseFieldAccessor;
-        }
-        case "embedding":
-        case "unknown":
-        case undefined: {
-          // Embedding, unknown, or unresolved type - return base field
-          return baseField(ref);
-        }
-      }
+      return buildFieldBuilderForTypeInfo(ref, typeInfo);
     };
 
     if (this.#state.dynamicEdgeAliases.has(alias)) {
@@ -881,23 +849,24 @@ export class TraversalBuilder<
     rootKind: string,
     expandedKinds: readonly string[],
   ): void {
-    const edgeKind = this.#edgeKinds[0] ?? "(unknown)";
     for (const kind of expandedKinds) {
       try {
         this.#assertValidEndpoint(kind);
       } catch (error) {
         if (!(error instanceof EndpointError)) throw error;
+        const { edgeKind, edgeKinds } = error.details;
         throw new ConfigurationError(
           `expansion: "narrower" on "${rootKind}" includes "${kind}", ` +
-            `which is not an admitted endpoint of edge "${edgeKind}".`,
+            `which is not an admitted endpoint. ${error.message}`,
           {
             code: "ONTOLOGY_NARROWER_ENDPOINT_NOT_ADMITTED",
             rootKind,
             narrowerKind: kind,
             edgeKind,
+            ...(edgeKinds === undefined ? {} : { edgeKinds }),
           },
           {
-            suggestion: `Widen edge "${edgeKind}"'s declared endpoints to admit "${kind}", or drop its broader/narrower relation to "${rootKind}".`,
+            suggestion: `Widen the declared traversal endpoints to admit "${kind}", or drop its broader/narrower relation to "${rootKind}".`,
             cause: error,
           },
         );
@@ -1093,8 +1062,12 @@ export class TraversalBuilder<
       if (this.#config.registry.isAssignableTo(targetKind, expected)) return;
     }
 
+    const edgeKinds = this.#state.requestedEdgeKindsByAlias?.get(
+      this.#edgeAlias,
+    );
     throw new EndpointError({
-      edgeKind: this.#edgeKinds[0] ?? "(unknown)",
+      edgeKind: edgeKinds?.[0] ?? this.#edgeKinds[0] ?? "(unknown)",
+      ...(edgeKinds === undefined ? {} : { edgeKinds }),
       endpoint: forwardSide,
       actualKind: targetKind,
       expectedKinds: [...expectedKinds],

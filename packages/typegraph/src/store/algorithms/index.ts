@@ -11,6 +11,7 @@ import { type KindRegistry } from "../../registry/kind-registry";
 import { assertNoRecordedCoordinate } from "../recorded-coordinate-guard";
 import { type AlgorithmContext } from "./context";
 import { executeDegree } from "./degree";
+import { executeFindCycles } from "./find-cycles";
 import { executeLabelPropagation } from "./label-propagation";
 import { executePageRank, executePersonalizedPageRank } from "./page-rank";
 import {
@@ -23,8 +24,11 @@ import { executeStronglyConnectedComponents } from "./strongly-connected-compone
 import type {
   BaseTraversalOptions,
   DegreeOptions,
+  FindCyclesOptions,
+  FindCyclesResult,
   InternalBaseTraversalOptions,
   InternalDegreeOptions,
+  InternalFindCyclesOptions,
   InternalLabelPropagationOptions,
   InternalNeighborsOptions,
   InternalPageRankOptions,
@@ -186,6 +190,13 @@ export type GraphAlgorithms<G extends GraphDef> = Readonly<{
   ) => Promise<readonly StronglyConnectedComponentMembership[]>;
 
   /**
+   * Finds a bounded sample of elementary directed cycles in the visible
+   * induced graph. Every TypeGraph store supplies this method; hand-authored
+   * facades may omit it.
+   */
+  findCycles?: (options: FindCyclesOptions<G>) => Promise<FindCyclesResult>;
+
+  /**
    * Computes global PageRank over the visible induced graph. Scores sum to
    * approximately one and are returned from highest to lowest. With
    * `weightProperty`, rank follows each out-edge in proportion to its
@@ -204,7 +215,9 @@ export type GraphAlgorithms<G extends GraphDef> = Readonly<{
 
 /** Graph algorithms provided by a concrete TypeGraph Store. */
 export type ResolvedGraphAlgorithms<G extends GraphDef> = GraphAlgorithms<G> &
-  Required<Pick<GraphAlgorithms<G>, "stronglyConnectedComponents">>;
+  Required<
+    Pick<GraphAlgorithms<G>, "stronglyConnectedComponents" | "findCycles">
+  >;
 
 export type InternalGraphAlgorithms<G extends GraphDef> = Readonly<{
   shortestPath: (
@@ -243,6 +256,9 @@ export type InternalGraphAlgorithms<G extends GraphDef> = Readonly<{
   stronglyConnectedComponents?: (
     options: InternalStronglyConnectedComponentsOptions<G>,
   ) => Promise<readonly StronglyConnectedComponentMembership[]>;
+  findCycles?: (
+    options: InternalFindCyclesOptions<G>,
+  ) => Promise<FindCyclesResult>;
   pageRank: (
     options: InternalPageRankOptions<G>,
   ) => Promise<readonly PageRankScore[]>;
@@ -253,7 +269,12 @@ export type InternalGraphAlgorithms<G extends GraphDef> = Readonly<{
 
 type ResolvedInternalGraphAlgorithms<G extends GraphDef> =
   InternalGraphAlgorithms<G> &
-    Required<Pick<InternalGraphAlgorithms<G>, "stronglyConnectedComponents">>;
+    Required<
+      Pick<
+        InternalGraphAlgorithms<G>,
+        "stronglyConnectedComponents" | "findCycles"
+      >
+    >;
 
 export type CreateGraphAlgorithmsParams = Readonly<{
   graphId: string;
@@ -368,6 +389,10 @@ export function createGraphAlgorithms<G extends GraphDef>(
       );
       return executeStronglyConnectedComponents(ctx, options);
     },
+    findCycles(options) {
+      assertRecordedAsOfInternalOnly(options, "findCycles", allowRecordedAsOf);
+      return executeFindCycles(ctx, options);
+    },
     pageRank(options) {
       assertRecordedAsOfInternalOnly(options, "pageRank", allowRecordedAsOf);
       return executePageRank(ctx, options);
@@ -387,8 +412,12 @@ export type {
   AlgorithmCyclePolicy,
   BaseTraversalOptions,
   DegreeOptions,
+  ElementaryCycle,
+  FindCyclesOptions,
+  FindCyclesResult,
   InternalBaseTraversalOptions,
   InternalDegreeOptions,
+  InternalFindCyclesOptions,
   InternalLabelPropagationOptions,
   InternalNeighborsOptions,
   InternalPageRankOptions,
@@ -404,6 +433,7 @@ export type {
   NeighborsOptions,
   PageRankOptions,
   PageRankScore,
+  PathEdge,
   PathNode,
   PersonalizedPageRankOptions,
   PersonalizedPageRankSeed,

@@ -10,7 +10,7 @@ interface SearchFrame<Vertex> {
 /** Partitions a directed graph in linear time using an explicit DFS stack. */
 export function findStronglyConnectedComponents<Vertex>(
   vertices: Iterable<Vertex>,
-  outgoing: (vertex: Vertex) => readonly Vertex[],
+  outgoing: (vertex: Vertex) => Iterable<Vertex>,
 ): readonly (readonly Vertex[])[] {
   const components: Vertex[][] = [];
   // A missing entry is unvisited, a frame is active, and undefined is assigned.
@@ -24,7 +24,7 @@ export function findStronglyConnectedComponents<Vertex>(
       vertex,
       index,
       lowlink: index,
-      neighbors: outgoing(vertex).values(),
+      neighbors: outgoing(vertex)[Symbol.iterator](),
     };
     visited.set(vertex, frame);
     active.push(frame);
