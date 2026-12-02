@@ -124,23 +124,22 @@ export function faultGatedBackend(base: GraphBackend): FaultGatedBackend {
     return members;
   }
 
-  const backend = deriveBackend(base, {
-    ...(gatedMembers(base) as Partial<GraphBackend>),
-    transaction: <T>(
-      run: (transaction: TransactionBackend) => Promise<T>,
-      options?: Parameters<GraphBackend["transaction"]>[1],
-    ): Promise<T> =>
-      base.transaction(
-        (transaction) =>
-          run(
-            deriveBackend(
-              transaction,
-              gatedMembers(transaction) as Partial<TransactionBackend>,
-            ),
+  const overlay: Record<string, unknown> = gatedMembers(base);
+  overlay["transaction"] = <T>(
+    run: (transaction: TransactionBackend) => Promise<T>,
+    options?: Parameters<GraphBackend["transaction"]>[1],
+  ): Promise<T> =>
+    base.transaction(
+      (transaction) =>
+        run(
+          deriveBackend(
+            transaction,
+            gatedMembers(transaction) as Partial<TransactionBackend>,
           ),
-        options,
-      ),
-  });
+        ),
+      options,
+    );
+  const backend = deriveBackend(base, overlay as Partial<GraphBackend>);
 
   return {
     backend,
