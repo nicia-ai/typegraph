@@ -18,6 +18,10 @@ import {
   resolveRegisteredAtomicSqlBatchExecutor,
 } from "../src/backend/capabilities/atomic-sql-program";
 import {
+  graphCommandCoordinationAcquisition,
+  mintGraphCommandCoordination,
+} from "../src/backend/command-contract";
+import {
   backendDerivationChain,
   deriveBackend,
 } from "../src/backend/derive-backend";
@@ -35,6 +39,8 @@ import {
   observeGatewayDispatches,
 } from "../src/backend/transaction-gateway";
 import {
+  type GraphCommandPort,
+  type GraphWriteFenceAcquisition,
   SQLITE_CAPABILITIES,
   type TransactionBackend,
 } from "../src/backend/types";
@@ -218,6 +224,14 @@ function handedOutForAbsentMember(): string {
 /** A member a test writes onto a derivation directly; never called. */
 function insertEdgeWrittenDirectly(): Promise<never> {
   return Promise.reject(new Error("never called"));
+}
+
+/** A transaction command port of its own; its commands are never executed. */
+function commandsPort(): GraphCommandPort {
+  return {
+    session: "transaction",
+    execute: () => Promise.reject(new Error("never executed")),
+  };
 }
 
 function callMember(
@@ -539,6 +553,49 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
     expect({ dispatches, charges }).toEqual({ dispatches: [], charges: 0 });
     expect(isSameSessionBackend(decorated, sibling)).toBe(true);
     expect(isSameSessionBackend(sibling, decorated)).toBe(true);
+  });
+
+  it("carries the session's command identity onto each commands port it wraps, a replaced one included", () => {
+    const { session } = createFakeSession();
+    const binding = bindGatewayCharge(deriveTransactionGateway(session), () => {
+      // Charges are not under test here.
+    });
+    const acquired: GraphWriteFenceAcquisition = {
+      isolation: "read_committed",
+      fenceRow: "advanced",
+    };
+    function acquisitionThrough(
+      wrapped: GraphCommandPort,
+      sessionPort: GraphCommandPort,
+    ): GraphWriteFenceAcquisition {
+      return graphCommandCoordinationAcquisition(
+        wrapped,
+        mintGraphCommandCoordination(sessionPort, "graph", acquired),
+        "graph",
+      );
+    }
+
+    const first = commandsPort();
+    Reflect.set(session, "commands", first);
+    const wrappedFirst = binding.commands;
+    // Read between the swaps: the derivation now holds a computed member.
+    expect(acquisitionThrough(wrappedFirst, first)).toEqual(acquired);
+
+    const replaced = commandsPort();
+    Reflect.set(session, "commands", replaced);
+    const wrappedReplaced = binding.commands;
+
+    const observed = {
+      rewrapped: wrappedReplaced !== wrappedFirst,
+      replacedSession: acquisitionThrough(wrappedReplaced, replaced),
+      firstSession: acquisitionThrough(wrappedReplaced, first),
+    };
+    console.log("coordination read through the rewrapped port:", observed);
+    expect(observed).toEqual({
+      rewrapped: true,
+      replacedSession: acquired,
+      firstSession: { isolation: "unknown", fenceRow: "none" },
+    });
   });
 
   it("binds a call only over a session's gateway", () => {
