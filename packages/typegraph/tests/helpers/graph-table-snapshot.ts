@@ -35,6 +35,13 @@ function normalizeCell(value: unknown, timestamps: TimestampMode): unknown {
   return value;
 }
 
+/**
+ * Columns whose value is a random surrogate by construction: the revision
+ * journal's `entry_id` (`randomblob` on SQLite, `md5(random() ...)` on
+ * PostgreSQL). Two runs that journal the same changes differ only there.
+ */
+const RANDOM_SURROGATE_COLUMNS: ReadonlySet<string> = new Set(["entry_id"]);
+
 function normalizeRow(
   row: Readonly<Record<string, unknown>>,
   timestamps: TimestampMode,
@@ -42,7 +49,15 @@ function normalizeRow(
   const entries = Object.keys(row)
     .filter((column) => column !== "graph_id")
     .toSorted()
-    .map((column) => [column, normalizeCell(row[column], timestamps)] as const);
+    .map(
+      (column) =>
+        [
+          column,
+          RANDOM_SURROGATE_COLUMNS.has(column) ? "<surrogate>" : (
+            normalizeCell(row[column], timestamps)
+          ),
+        ] as const,
+    );
   return JSON.stringify(Object.fromEntries(entries));
 }
 
