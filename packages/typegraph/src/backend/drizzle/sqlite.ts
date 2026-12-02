@@ -41,6 +41,7 @@
 import {
   and,
   eq,
+  fillPlaceholders,
   getTableName,
   inArray,
   is,
@@ -174,6 +175,7 @@ import {
   type TransactionBackend,
   type TrustedImportOptions,
   type TrustedImportSession,
+  type UpdateNodeParams,
   type VectorSearchParams,
 } from "../types";
 import {
@@ -275,6 +277,7 @@ import {
   type InternalOperationBackend,
 } from "./operation-backend-core";
 import { mapHybridSearchRow } from "./operations/hybrid";
+import { NODE_UPDATE_PLACEHOLDERS } from "./operations/nodes";
 import {
   createSqliteOperationStrategy,
   tableExistsFromRow,
@@ -866,6 +869,17 @@ type CreateSqliteTransactionBackendOptions = Readonly<{
   serializedResource: SerializedResourceDeclaration | undefined;
 }>;
 
+// The profile's manual transactions share its adapter. Cache only SQL text
+// and named placeholders: no handle, queue, result, or execution's values.
+const guardedUpdateTemplates = new WeakMap<
+  SqliteExecutionAdapter,
+  Readonly<{
+    strategy: CreateSqliteOperationBackendOptions["operationStrategy"];
+    sql: string;
+    params: unknown[];
+  }>
+>();
+
 function createSqliteOperationBackend(
   options: CreateSqliteOperationBackendOptions,
 ): InternalOperationBackend {
@@ -909,6 +923,56 @@ function createSqliteOperationBackend(
         return rows[0];
       }
       const rows = await compiledExecute<T>(executionAdapter.compile(query));
+      return rows[0];
+    });
+  }
+
+  function tryGuardedNodeUpdate(params: UpdateNodeParams, timestamp: string) {
+    if (
+      compiledExecute === undefined ||
+      params.incrementVersion !== true ||
+      params.expectedVersion === undefined ||
+      params.expectedProps === undefined ||
+      params.clearDeleted ||
+      params.clearValidTo ||
+      params.validFrom !== undefined ||
+      params.validTo !== undefined ||
+      params.expectedValidFrom !== undefined
+    ) {
+      return;
+    }
+
+    let template = guardedUpdateTemplates.get(executionAdapter);
+    if (template?.strategy !== operationStrategy) {
+      const statement = executionAdapter.compile(
+        operationStrategy.buildUpdateNode(
+          params,
+          timestamp,
+          NODE_UPDATE_PLACEHOLDERS,
+        ),
+      );
+      template = {
+        strategy: operationStrategy,
+        sql: statement.sql,
+        params: [...statement.params],
+      };
+      guardedUpdateTemplates.set(executionAdapter, template);
+    }
+    const values = {
+      props: JSON.stringify(params.props),
+      timestamp,
+      graphId: params.graphId,
+      kind: params.kind,
+      id: params.id,
+      expectedVersion: params.expectedVersion,
+      expectedProps: params.expectedProps,
+    } satisfies Record<keyof typeof NODE_UPDATE_PLACEHOLDERS, string | number>;
+    const bound = {
+      sql: template.sql,
+      params: fillPlaceholders(template.params, values),
+    };
+    return runWithSerializedQueue(serializedQueue, async () => {
+      const rows = await compiledExecute<Record<string, unknown>>(bound);
       return rows[0];
     });
   }
@@ -959,6 +1023,9 @@ function createSqliteOperationBackend(
       commandSession: transactionScoped ? "transaction" : "root",
       execution: {
         compile: executionAdapter.compile,
+        ...(transactionScoped && compiledExecute !== undefined ?
+          { tryGuardedNodeUpdate }
+        : {}),
         execAll,
         execGet,
         execRun,

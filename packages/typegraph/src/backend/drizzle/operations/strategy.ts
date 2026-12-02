@@ -185,6 +185,7 @@ import {
   buildResolvedNodeUpdateBatch,
   buildUpdateNode,
   buildUpdateNodeSet,
+  type NODE_UPDATE_PLACEHOLDERS,
 } from "./nodes";
 import {
   buildGetActiveSchema,
@@ -430,7 +431,11 @@ export type CommonOperationStrategy = Readonly<{
     ids: readonly string[],
     rowLock: RowLockClause,
   ) => SQL;
-  buildUpdateNode: (params: UpdateNodeParams, timestamp: string) => SQL;
+  buildUpdateNode: (
+    params: UpdateNodeParams,
+    timestamp: string,
+    placeholders?: typeof NODE_UPDATE_PLACEHOLDERS,
+  ) => SQL;
   buildAtomicNodeResolvedUpdateBatch: (
     entries: readonly AtomicNodeResolvedUpdateEntry[],
     timestamp: string,
