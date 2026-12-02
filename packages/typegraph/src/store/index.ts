@@ -141,6 +141,7 @@ export type {
   StoreViewSubgraphOptions,
   StoreViewWeaklyConnectedComponentsOptions,
   StoreViewWeightedShortestPathOptions,
+  StoreViewWidestPathScoresOptions,
 } from "./store-view";
 export { RecordedStoreView, StoreView } from "./store-view";
 

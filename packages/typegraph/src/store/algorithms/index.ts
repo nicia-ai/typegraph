@@ -1,6 +1,7 @@
 import { type GraphBackend } from "../../backend/types";
-import { type GraphDef } from "../../core/define-graph";
+import { type GraphDef, type NodeKinds } from "../../core/define-graph";
 import { type TemporalMode } from "../../core/types";
+import { ConfigurationError } from "../../errors";
 import {
   createSqlSchema,
   type RecordedReadBinding,
@@ -8,7 +9,9 @@ import {
 } from "../../query/compiler/schema";
 import { getDialect } from "../../query/dialect";
 import { type KindRegistry } from "../../registry/kind-registry";
+import { isObjectRecord } from "../../utils/object";
 import { assertNoRecordedCoordinate } from "../recorded-coordinate-guard";
+import { assertRegisteredNodeKinds } from "../registered-kinds";
 import { type AlgorithmContext } from "./context";
 import { executeDegree } from "./degree";
 import { executeFindCycles } from "./find-cycles";
@@ -38,11 +41,13 @@ import type {
   InternalStronglyConnectedComponentsOptions,
   InternalWeaklyConnectedComponentsOptions,
   InternalWeightedShortestPathOptions,
+  InternalWidestPathScoresOptions,
   LabelPropagationMembership,
   LabelPropagationOptions,
   NeighborsOptions,
   PageRankOptions,
   PageRankScore,
+  PathNode,
   PersonalizedPageRankOptions,
   ReachableNode,
   ReachableOptions,
@@ -54,9 +59,12 @@ import type {
   WeaklyConnectedComponentsOptions,
   WeightedShortestPathOptions,
   WeightedShortestPathResult,
+  WidestPathScore,
+  WidestPathScoresOptions,
 } from "./types";
 import { executeWeaklyConnectedComponents } from "./weakly-connected-components";
 import { executeWeightedShortestPath } from "./weighted-shortest-path";
+import { executeWidestPathScores } from "./widest-path-scores";
 
 /**
  * Raw node id or any object with an `id: string` field. Covers `Node`,
@@ -124,6 +132,18 @@ export type GraphAlgorithms<G extends GraphDef> = Readonly<{
     to: NodeIdentifier,
     options: WeightedShortestPathOptions<G>,
   ) => Promise<WeightedShortestPathResult | undefined>;
+
+  /**
+   * Returns the highest path bottleneck score for each reachable node. A path's
+   * bottleneck is its lowest edge weight. Results are ordered by `(kind, id)`
+   * in binary order and exclude the exact source. Returns an empty array when
+   * the source is outside the visible graph.
+   * Every TypeGraph store supplies this method; hand-authored facades may omit it.
+   */
+  widestPathScores?: (
+    source: Readonly<{ kind: NodeKinds<G>; id: string }>,
+    options: WidestPathScoresOptions<G>,
+  ) => Promise<readonly WidestPathScore[]>;
 
   /**
    * Returns every node reachable from `from` within `maxHops` edges of the
@@ -216,7 +236,10 @@ export type GraphAlgorithms<G extends GraphDef> = Readonly<{
 /** Graph algorithms provided by a concrete TypeGraph Store. */
 export type ResolvedGraphAlgorithms<G extends GraphDef> = GraphAlgorithms<G> &
   Required<
-    Pick<GraphAlgorithms<G>, "stronglyConnectedComponents" | "findCycles">
+    Pick<
+      GraphAlgorithms<G>,
+      "stronglyConnectedComponents" | "findCycles" | "widestPathScores"
+    >
   >;
 
 export type InternalGraphAlgorithms<G extends GraphDef> = Readonly<{
@@ -230,6 +253,10 @@ export type InternalGraphAlgorithms<G extends GraphDef> = Readonly<{
     to: NodeIdentifier,
     options: InternalWeightedShortestPathOptions<G>,
   ) => Promise<WeightedShortestPathResult | undefined>;
+  widestPathScores?: (
+    source: PathNode,
+    options: InternalWidestPathScoresOptions<G>,
+  ) => Promise<readonly WidestPathScore[]>;
   reachable: (
     from: NodeIdentifier,
     options: InternalReachableOptions<G>,
@@ -272,7 +299,7 @@ type ResolvedInternalGraphAlgorithms<G extends GraphDef> =
     Required<
       Pick<
         InternalGraphAlgorithms<G>,
-        "stronglyConnectedComponents" | "findCycles"
+        "stronglyConnectedComponents" | "findCycles" | "widestPathScores"
       >
     >;
 
@@ -342,6 +369,37 @@ export function createGraphAlgorithms<G extends GraphDef>(
         resolveNodeId(from),
         resolveNodeId(to),
         options,
+      );
+    },
+    async widestPathScores(source: unknown, options) {
+      const request = { ...options };
+      assertRecordedAsOfInternalOnly(
+        request,
+        "widestPathScores",
+        allowRecordedAsOf,
+      );
+      const reference = isObjectRecord(source) ? source : undefined;
+      const kind = reference?.["kind"];
+      const id = reference?.["id"];
+      if (typeof kind !== "string" || typeof id !== "string") {
+        throw new ConfigurationError(
+          "widestPathScores requires a source with a string kind and id.",
+          { code: "WIDEST_PATH_SCORES_INVALID_SOURCE" },
+          { suggestion: "Pass a source node or a { kind, id } reference." },
+        );
+      }
+      assertRegisteredNodeKinds(ctx.graph, [kind]);
+      const edges = request.edges;
+      if (!Array.isArray(edges)) {
+        throw new ConfigurationError(
+          "widestPathScores requires an array of edge kinds.",
+        );
+      }
+      // Keep validation, the weight audit and every relaxation round on the same inputs.
+      return executeWidestPathScores(
+        ctx,
+        { kind, id },
+        { ...request, edges: [...request.edges] },
       );
     },
     reachable(from, options) {
@@ -428,6 +486,7 @@ export type {
   InternalTemporalAlgorithmOptions,
   InternalWeaklyConnectedComponentsOptions,
   InternalWeightedShortestPathOptions,
+  InternalWidestPathScoresOptions,
   LabelPropagationMembership,
   LabelPropagationOptions,
   NeighborsOptions,
@@ -449,4 +508,6 @@ export type {
   WeaklyConnectedComponentsOptions,
   WeightedShortestPathOptions,
   WeightedShortestPathResult,
+  WidestPathScore,
+  WidestPathScoresOptions,
 } from "./types";

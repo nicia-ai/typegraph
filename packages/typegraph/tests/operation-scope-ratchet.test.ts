@@ -101,7 +101,8 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   claims: 16,
   "search-sync": 0,
   collections: 0,
-  store: 36,
+  // Iterative algorithms hold a root or operation-scoped statement target.
+  store: 28,
 } as const satisfies Record<StoreFamily, number>;
 
 /** The forge sites `src` may contain: one assertion per mint. */

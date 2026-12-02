@@ -65,6 +65,8 @@ import {
   type WeaklyConnectedComponentsOptions,
   type WeightedShortestPathOptions,
   type WeightedShortestPathResult,
+  type WidestPathScore,
+  type WidestPathScoresOptions,
 } from "./algorithms";
 import {
   CURRENT_ONLY_READ_NAMES,
@@ -171,6 +173,12 @@ export type StoreViewWeightedShortestPathOptions<G extends GraphDef> = Omit<
   keyof TemporalAlgorithmOptions
 >;
 
+/** Widest-path score options pinned to the view's temporal coordinate. */
+export type StoreViewWidestPathScoresOptions<G extends GraphDef> = Omit<
+  WidestPathScoresOptions<G>,
+  "temporalMode" | "asOf"
+>;
+
 /** `canReach` options with the temporal axis removed (the pin supplies it). */
 export type StoreViewCanReachOptions<G extends GraphDef> = Omit<
   BaseTraversalOptions<G>,
@@ -233,6 +241,10 @@ export type StoreViewGraphAlgorithms<G extends GraphDef> = Readonly<{
     to: NodeIdentifier,
     options: StoreViewWeightedShortestPathOptions<G>,
   ) => Promise<WeightedShortestPathResult | undefined>;
+  widestPathScores?: (
+    source: Readonly<{ kind: NodeKinds<G>; id: string }>,
+    options: StoreViewWidestPathScoresOptions<G>,
+  ) => Promise<readonly WidestPathScore[]>;
   reachable: (
     from: NodeIdentifier,
     options: StoreViewReachableOptions<G>,
@@ -273,7 +285,9 @@ export type StoreViewGraphAlgorithms<G extends GraphDef> = Readonly<{
 /** Pinned algorithm facade supplied by built-in StoreViews. */
 export type ResolvedStoreViewGraphAlgorithms<G extends GraphDef> =
   StoreViewGraphAlgorithms<G> &
-    Required<Pick<StoreViewGraphAlgorithms<G>, "findCycles">>;
+    Required<
+      Pick<StoreViewGraphAlgorithms<G>, "findCycles" | "widestPathScores">
+    >;
 
 function isReadCoordinate(
   coordinate: StoreViewCoordinate | ReadCoordinate,
@@ -1062,6 +1076,8 @@ export abstract class CoordinatePinnedView<G extends GraphDef> {
       shortestPath: (from, to, options) => this.shortestPath(from, to, options),
       weightedShortestPath: (from, to, options) =>
         this.weightedShortestPath(from, to, options),
+      widestPathScores: (source, options) =>
+        this.widestPathScores(source, options),
       reachable: (from, options) => this.reachable(from, options),
       canReach: (from, to, options) => this.canReach(from, to, options),
       neighbors: (node, options) => this.neighbors(node, options),
@@ -1119,6 +1135,24 @@ export abstract class CoordinatePinnedView<G extends GraphDef> {
       to,
       this.#pinned("weightedShortestPath", options),
     );
+  }
+
+  /** Widest-path scores from one source at this view's pinned coordinate. */
+  async widestPathScores(
+    source: Readonly<{ kind: NodeKinds<G>; id: string }>,
+    options: StoreViewWidestPathScoresOptions<G>,
+  ): Promise<readonly WidestPathScore[]> {
+    const pinned = this.#pinned("widestPathScores", options);
+    const algorithms = this.internalAlgorithms();
+    if (algorithms.widestPathScores === undefined) {
+      throw new ConfigurationError(
+        "This Store does not supply widestPathScores.",
+        {
+          method: "widestPathScores",
+        },
+      );
+    }
+    return algorithms.widestPathScores(source, pinned);
   }
 
   /** Nodes reachable from `from` at this view's pinned coordinate. */

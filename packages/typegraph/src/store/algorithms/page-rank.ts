@@ -212,8 +212,7 @@ function normalizeSeeds<G extends GraphDef>(
 
   const combined = new Map<NodeIdentityKey, NormalizedSeed>();
   for (const seed of seeds) {
-    // Node-identity keys join kind and id with a NUL separator, so an
-    // embedded NUL could alias two distinct seeds onto one key.
+    // Keep seed identities portable to PostgreSQL, whose text type rejects NUL.
     if (
       typeof seed.id !== "string" ||
       seed.id.length === 0 ||

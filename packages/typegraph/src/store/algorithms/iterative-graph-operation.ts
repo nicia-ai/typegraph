@@ -3,7 +3,6 @@ import {
   withTransactionLocalSettings,
 } from "../../backend/transaction-local-settings";
 import {
-  type GraphBackend,
   INTERNAL_TEMPORARY_WRITES,
   type InternalTransactionOptions,
 } from "../../backend/types";
@@ -45,17 +44,17 @@ import {
   enterOperation,
   openRootTransaction,
   type OperationBackend,
+  type StatementBackend,
 } from "../operation-scope";
 import type { AlgorithmContext, InternalTraversalOptions } from "./context";
 import { resolveReadSchema, resolveTemporalOptions } from "./context";
 import type { PathNode, TraversalDirection } from "./types";
 
-type QueryBackend = Pick<GraphBackend, "capabilities" | "execute">;
 type WorkingTableIdentifier = ReturnType<typeof sql.identifier>;
 type CapturedFailure = Readonly<{ error: unknown }>;
 
 export type IterativeGraphOperation = Readonly<{
-  backend: QueryBackend;
+  backend: StatementBackend;
   ctx: AlgorithmContext;
   edgeKindChunks: readonly (readonly string[])[];
   direction: TraversalDirection;
@@ -88,8 +87,7 @@ export type NodeExpansion = Readonly<{
   weight?: number;
 }>;
 
-type TemporaryStatementBackend = QueryBackend &
-  Pick<OperationBackend, "executeTemporaryStatement"> &
+type TemporaryStatementBackend = OperationBackend &
   Readonly<{
     executeTemporaryStatement: NonNullable<
       OperationBackend["executeTemporaryStatement"]
@@ -723,7 +721,7 @@ export async function reduceExpandedWorkingSet<T>(
 }
 
 export function nodeIdentityKey(node: PathNode): NodeIdentityKey {
-  return `${node.kind}\u0000${node.id}` as NodeIdentityKey;
+  return JSON.stringify([node.kind, node.id]) as NodeIdentityKey;
 }
 
 /**
@@ -946,7 +944,7 @@ function chunkValues<T>(
 function createOperation(
   ctx: AlgorithmContext,
   options: InternalTraversalOptions,
-  backend: QueryBackend | OperationBackend,
+  backend: StatementBackend,
 ): IterativeGraphOperation {
   const temporal = resolveTemporalOptions(ctx, options);
   const currentTimestamp = currentReadInstant();
