@@ -206,6 +206,43 @@ export type WeightedShortestPathResult = Readonly<{
   totalWeight: number;
 }>;
 
+/** Options for finding the highest bottleneck score from one source. */
+export type WidestPathScoresOptions<G extends GraphDef> =
+  TemporalAlgorithmOptions &
+    Readonly<{
+      /** Edge kinds to follow. At least one kind is required. */
+      edges: readonly EdgeKinds<G>[];
+      /** Direction of traversal (default: `"out"`). */
+      direction?: TraversalDirection;
+      /**
+       * Non-empty top-level edge property supplying a numeric weight. A
+       * missing weight without `defaultWeight` or an invalid weight on a
+       * visible selected edge throws `InvalidEdgeWeightError`.
+       */
+      weightProperty: string;
+      /**
+       * Weight for an absent or JSON-null `weightProperty`. Both stored and default
+       * weights may be negative and must have magnitude at most ~9.7e288.
+       */
+      defaultWeight?: number;
+      /**
+       * Maximum relaxation rounds before throwing. Must be a positive safe
+       * integer. Defaults to 1000.
+       */
+      maxIterations?: number;
+    }>;
+
+export type InternalWidestPathScoresOptions<G extends GraphDef> =
+  InternalTemporalAlgorithmOptions &
+    Omit<WidestPathScoresOptions<G>, keyof TemporalAlgorithmOptions>;
+
+/** The highest minimum edge weight on a path to this node. */
+export type WidestPathScore = Readonly<{
+  id: string;
+  kind: string;
+  score: number;
+}>;
+
 /**
  * Options for `reachable`.
  *

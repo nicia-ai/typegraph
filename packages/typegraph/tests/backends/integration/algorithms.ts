@@ -39,6 +39,7 @@ import { type IntegrationStore, integrationTestGraph } from "./fixtures";
 import { seedKnowsChain } from "./seed-helpers";
 import { registerStronglyConnectedComponentsTests } from "./strongly-connected-components";
 import { type IntegrationTestContext } from "./test-context";
+import { registerWidestPathScoresTests } from "./widest-path-scores";
 
 type AlgorithmFixture = Readonly<{
   aliceId: string;
@@ -514,6 +515,45 @@ export function registerAlgorithmIntegrationTests(
   describe("Graph Algorithms", () => {
     registerStronglyConnectedComponentsTests(context);
     registerFindCyclesTests(context);
+    registerWidestPathScoresTests(context);
+
+    it("preserves widestPathScores rounds across edge-kind chunks", async () => {
+      const store = context.getStore();
+      const source = await store.nodes.Person.create({ name: "source" });
+      const early = await store.nodes.Person.create(
+        { name: "early" },
+        { id: "early" },
+      );
+      const via = await store.nodes.Person.create(
+        { name: "via" },
+        { id: "via" },
+      );
+      const company = await store.nodes.Company.create({ name: "target" });
+      await store.edges.knows.create(source, early, { weight: 1 });
+      await store.edges.knows.create(source, via, { weight: 9 });
+      await store.edges.knows.create(via, early, { weight: 8 });
+      await store.edges.worksAt.create(early, company, { role: "member" });
+
+      // In round two, "knows" improves early while "worksAt" still needs
+      // to expand its previous score. Both routes to company bottleneck at 0.
+      // Updating the frontier between chunks would require an extra round.
+      const limited = createStore(
+        integrationTestGraph,
+        withBindLimit(store.backend, 20),
+      );
+      await expect(
+        limited.algorithms.widestPathScores(source, {
+          edges: ["knows", "worksAt"],
+          weightProperty: "weight",
+          defaultWeight: 0,
+          maxIterations: 3,
+        }),
+      ).resolves.toEqual([
+        { kind: "Company", id: company.id, score: 0 },
+        { kind: "Person", id: early.id, score: 8 },
+        { kind: "Person", id: via.id, score: 9 },
+      ]);
+    });
 
     it("chunks every iterative node-kind initializer within the bind budget", async () => {
       const store = await context.createStore(nodeKindInitializationGraph);

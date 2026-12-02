@@ -11,6 +11,7 @@ import {
 } from "../../query/json-pointer";
 import { sql } from "../../query/sql-fragment";
 import { asCompiledRowsSql } from "../../query/sql-intent";
+import { compareCodePoints } from "../../utils/compare";
 import type { IterativeGraphOperation } from "./iterative-graph-operation";
 
 /**
@@ -48,6 +49,8 @@ const UNADDRESSABLE_WEIGHT_PROPERTY_EXPLANATIONS: Readonly<
     "a name containing a double quote is not found by the JSON path of some backends",
 };
 
+export type EdgeWeightDomain = "non_negative" | "signed";
+
 type WeightAuditRow = Readonly<{
   edge_id: string;
   edge_kind: string;
@@ -65,6 +68,7 @@ export function assertWeightOptions(
   algorithm: string,
   weightProperty: string,
   defaultWeight: number | undefined,
+  domain: EdgeWeightDomain = "non_negative",
 ): void {
   if (typeof weightProperty !== "string" || weightProperty.length === 0) {
     throw new ConfigurationError(
@@ -87,11 +91,15 @@ export function assertWeightOptions(
   if (
     defaultWeight !== undefined &&
     (!Number.isFinite(defaultWeight) ||
-      defaultWeight < 0 ||
-      defaultWeight > MAX_EDGE_WEIGHT)
+      (domain === "non_negative" && defaultWeight < 0) ||
+      Math.abs(defaultWeight) > MAX_EDGE_WEIGHT)
   ) {
+    const range =
+      domain === "non_negative" ?
+        `a non-negative number no greater than ${MAX_EDGE_WEIGHT}`
+      : `a finite number with magnitude no greater than ${MAX_EDGE_WEIGHT}`;
     throw new ConfigurationError(
-      `${algorithm} defaultWeight must be a non-negative number no greater than ${MAX_EDGE_WEIGHT}, got ${String(defaultWeight)}.`,
+      `${algorithm} defaultWeight must be ${range}, got ${String(defaultWeight)}.`,
       { defaultWeight, maximum: MAX_EDGE_WEIGHT },
     );
   }
@@ -99,8 +107,9 @@ export function assertWeightOptions(
 
 /**
  * Fails fast on the first visible edge of the selected kinds whose weight
- * violates the weighted-algorithm contract: a non-numeric value, a negative
- * or out-of-range number, or a missing value with no configured default.
+ * violates the weight domain: a non-numeric or out-of-range value, a
+ * negative value in the non-negative domain, or a missing value with no
+ * configured default.
  * Runs inside the operation's snapshot before any round, so a weighted call
  * either observes a fully valid weight domain or throws — the expansion's
  * own weight cast never sees a value it could silently mangle.
@@ -114,6 +123,7 @@ export async function assertValidEdgeWeights(
   operation: IterativeGraphOperation,
   weightProperty: string,
   defaultWeight: number | undefined,
+  domain: EdgeWeightDomain = "non_negative",
 ): Promise<void> {
   const { dialect } = operation.ctx;
   const pointer = jsonPointer([weightProperty]);
@@ -139,15 +149,25 @@ export async function assertValidEdgeWeights(
     defaultWeight === undefined ?
       sql`audited.is_missing = 1`
     : dialect.booleanLiteral(false);
-  const negativeViolation = sql`audited.is_number = 1 AND audited.weight_number < 0`;
+  const negativeViolation =
+    domain === "non_negative" ?
+      sql`audited.is_number = 1 AND audited.weight_number < 0`
+    : dialect.booleanLiteral(false);
   // CAST the bounds to NUMERIC so PostgreSQL compares in the arbitrary-
   // precision domain — a numeric-vs-float8 comparison would coerce the
   // out-of-range value to float8 and overflow before comparing. The lower
   // arm rejects sub-denormal magnitudes (float8 cast underflow on
   // PostgreSQL); on SQLite they parsed to exactly 0 and the arm cannot
   // fire, which is the declared engine caveat on MIN_EDGE_WEIGHT.
-  const outOfRangeViolation = sql`audited.is_number = 1 AND (ABS(audited.weight_number) > CAST(${MAX_EDGE_WEIGHT} AS NUMERIC) OR (audited.weight_number <> 0 AND ABS(audited.weight_number) < CAST(${MIN_EDGE_WEIGHT} AS NUMERIC)))`;
+  // Adding a real zero makes SQLite's ABS safe for its minimum signed
+  // integer. PostgreSQL keeps this expression in the exact numeric domain.
+  const magnitude =
+    domain === "signed" ?
+      sql`ABS(audited.weight_number + 0.0)`
+    : sql`ABS(audited.weight_number)`;
+  const outOfRangeViolation = sql`audited.is_number = 1 AND (${magnitude} > CAST(${MAX_EDGE_WEIGHT} AS NUMERIC) OR (audited.weight_number <> 0 AND ${magnitude} < CAST(${MIN_EDGE_WEIGHT} AS NUMERIC)))`;
 
+  let firstInvalidRow: WeightAuditRow | undefined;
   for (const edgeKinds of operation.edgeKindChunks) {
     const edgeKindFilter = compileKindFilter(sql.raw("e.kind"), edgeKinds);
     const rows = await operation.backend.execute<WeightAuditRow>(
@@ -174,17 +194,27 @@ export async function assertValidEdgeWeights(
       `),
     );
     const row = rows[0];
-    if (row !== undefined) {
-      throw createInvalidEdgeWeightError(row, weightProperty);
+    if (
+      row !== undefined &&
+      (firstInvalidRow === undefined ||
+        compareCodePoints(row.edge_id, firstInvalidRow.edge_id) < 0)
+    ) {
+      firstInvalidRow = row;
     }
+  }
+  // Each chunk supplies its first violation. Compare across chunks as well
+  // so different backend bind limits report the same first invalid edge.
+  if (firstInvalidRow !== undefined) {
+    throw createInvalidEdgeWeightError(firstInvalidRow, weightProperty, domain);
   }
 }
 
 function createInvalidEdgeWeightError(
   row: WeightAuditRow,
   weightProperty: string,
+  domain: EdgeWeightDomain,
 ): InvalidEdgeWeightError {
-  const reason = resolveInvalidWeightReason(row);
+  const reason = resolveInvalidWeightReason(row, domain);
   const value =
     reason === "missing" || row.weight_text === null ?
       undefined
@@ -200,13 +230,14 @@ function createInvalidEdgeWeightError(
 
 function resolveInvalidWeightReason(
   row: WeightAuditRow,
+  domain: EdgeWeightDomain,
 ): InvalidEdgeWeightReason {
   if (flagIsSet(row.is_missing)) return "missing";
   if (!flagIsSet(row.is_number)) return "non_numeric";
-  // A numeric violation is either negative or outside the accepted
-  // magnitude range; the sign distinguishes them (Number() of an oversized
-  // magnitude yields ±Infinity, whose sign still holds).
-  return Number(row.weight_text) < 0 ? "negative" : "out_of_range";
+  // Numeric violations in the signed domain are always magnitude failures.
+  return domain === "non_negative" && Number(row.weight_text) < 0 ?
+      "negative"
+    : "out_of_range";
 }
 
 /** Coerces a driver-shaped 0/1 flag (number, bigint, or boolean) to boolean. */

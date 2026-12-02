@@ -124,6 +124,7 @@ export {
   type StoreViewSubgraphOptions,
   type StoreViewWeaklyConnectedComponentsOptions,
   type StoreViewWeightedShortestPathOptions,
+  type StoreViewWidestPathScoresOptions,
   type TypedRecordedStoreViewEdgeCollection,
   type TypedStoreViewEdgeCollection,
   type UniqueIntrospection,
@@ -162,6 +163,8 @@ export type {
   WeaklyConnectedComponentsOptions,
   WeightedShortestPathOptions,
   WeightedShortestPathResult,
+  WidestPathScore,
+  WidestPathScoresOptions,
 } from "./store/algorithms";
 export type {
   EdgeCardinalityAxisRef,
@@ -323,6 +326,7 @@ export type {
   InternalTemporalAlgorithmOptions,
   InternalWeaklyConnectedComponentsOptions,
   InternalWeightedShortestPathOptions,
+  InternalWidestPathScoresOptions,
   IterativeMemoryOptions,
 } from "./store/algorithms/types";
 export type { ClaimRelation } from "./store/claims/axis";

@@ -1,10 +1,5 @@
 import { z } from "zod";
 
-import { normalizeGraphCommandIsolation } from "../backend/command-contract";
-import {
-  sessionIsolationExpression,
-  sessionReadsShareOneSnapshot,
-} from "../backend/graph-storage";
 import { serializedStreamRefusal } from "../backend/serialized-stream-refusal";
 import { acquireSerializedStreamLease } from "../backend/transaction-resource";
 import {
@@ -22,8 +17,6 @@ import {
   ConfigurationError,
   UnsupportedBackendCapabilityError,
 } from "../errors";
-import { sql } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
 import { compareCodePoints } from "../utils/compare";
 import { requireDefined } from "../utils/presence";
 import { resolveTemporalReadParams } from "./collections/temporal-read-params";
@@ -31,10 +24,10 @@ import {
   enterOperation,
   openRootTransaction,
   operationEntryBackend,
-  type StatementBackend,
 } from "./operation-scope";
 import { rowToEdge, rowToNode } from "./row-mappers";
 import { storeBackend } from "./runtime-port";
+import { assertSnapshotIsolation } from "./snapshot-isolation";
 import { type Store } from "./store";
 import { decodeStoredProps, storedPropsReadPlan } from "./stored-date-revival";
 import { type GraphEdgeForKinds, type GraphNodeForKinds } from "./types";
@@ -87,31 +80,6 @@ function selectKinds(
     }
   }
   return new Set(selected);
-}
-
-async function assertSnapshotIsolation(
-  target: StatementBackend,
-  graphId: string,
-): Promise<void> {
-  const execution = { mode: "interactive-transaction" } as const;
-  const expression = sessionIsolationExpression(target, execution);
-  const isolationRows =
-    expression === undefined ?
-      []
-    : await target.execute<Readonly<{ transaction_isolation: unknown }>>(
-        asCompiledRowsSql(sql`SELECT ${expression} AS "transaction_isolation"`),
-      );
-  const isolation = normalizeGraphCommandIsolation(
-    isolationRows[0]?.transaction_isolation,
-  );
-  if (!sessionReadsShareOneSnapshot(target, execution, isolation)) {
-    throw new UnsupportedBackendCapabilityError(
-      "materializeGraph()",
-      "repeatableReadSnapshot",
-      { graphId, dialect: target.dialect, isolation },
-      "Use a backend that provides a snapshot transaction, and on PostgreSQL exposes its effective isolation through fenceSql.",
-    );
-  }
 }
 
 type StoredRow = Readonly<{ id: string; props: RowProps }>;
@@ -221,7 +189,7 @@ export async function materializeGraph<G extends GraphDef>(
       backend,
       async (session) => {
         const target = operationEntryBackend(enterOperation(session));
-        await assertSnapshotIsolation(target, graphId);
+        await assertSnapshotIsolation(target, graphId, "materializeGraph()");
         const temporal = resolveTemporalReadParams(
           undefined,
           graph.defaults.temporalMode,

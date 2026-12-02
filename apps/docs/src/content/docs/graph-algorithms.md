@@ -60,6 +60,7 @@ silently switch to a second full algorithm implementation.
 |----------------|-----|
 | Find the fewest-hop route between two nodes | `shortestPath` |
 | Find the cheapest route by a numeric edge property | `weightedShortestPath` |
+| Score each reachable node by the strongest bottleneck route | `widestPathScores` |
 | List every node reachable from a source | `reachable` |
 | Check whether a node is reachable at all | `canReach` |
 | Get the k-hop neighborhood of a node | `neighbors` |
@@ -82,7 +83,7 @@ Use `store.nodes.<Kind>.getByIds(...)` when you need the full node data.
 
 ## Shared Options
 
-Every traversal algorithm takes the same base options:
+The unweighted traversal methods share the following options. Weighted methods list their options below.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
@@ -219,6 +220,41 @@ working-table operations the algorithm requires; TypeGraph reconstructs the same
 predecessors instead, using `path.depth + 1` extraction statements. This affects round trips, not
 the selected path or its weight. The unweighted traversal algorithms do not emit a recursive CTE
 and are unaffected by this capability.
+
+## widestPathScores
+
+For each node reachable from a source, `widestPathScores` returns the highest minimum edge weight over all
+routes to that node. For example, a direct link with capacity 3 loses to a two-hop route with capacities 8
+and 5. The best bottleneck score is 5.
+
+```typescript
+const scores = await store.algorithms.widestPathScores(alice, {
+  edges: ["knows"],
+  weightProperty: "capacity",
+  direction: "out",
+});
+// Each row has { kind, id, score }, ordered by kind then ID.
+```
+
+Pass a node or an explicit `{ kind, id }` so nodes of different kinds can share an ID. The result omits the
+source, even when a cycle leads back to it. A missing or invisible source yields an empty array after the
+weight audit.
+
+Weights may be negative, zero, or positive. Every visible edge of the selected kinds must have a numeric
+weight within the supported magnitude (about 9.7e288), including edges disconnected from the source. Set
+`defaultWeight` to supply a value for an absent property or JSON null. Without a default, either raises
+`InvalidEdgeWeightError`. Other nonnumeric values, including numeric strings, raise the same error even with
+a default.
+
+The traversal accepts `direction` (`"out"`, `"in"`, or `"both"`), `temporalMode`, and `asOf`. Valid-time and
+recorded-time views supply their pinned coordinates. Each round propagates improvements until scores settle.
+`maxIterations` defaults to 1000 and includes the final round that confirms convergence. An exhausted bound
+raises `GraphAlgorithmConvergenceError`.
+
+The weight audit and traversal share one transaction snapshot. Backends with interactive transactions can
+use a temporary working table or a chunked inline frontier. A backend without interactive transactions
+raises `UnsupportedBackendCapabilityError` before reading the graph. PostgreSQL must report repeatable-read
+or serializable isolation on the actual transaction.
 
 ## reachable
 
@@ -674,12 +710,12 @@ const historical = await store
 
 ## Passing Nodes or IDs
 
-Every node-oriented algorithm accepts either a raw ID string or any object with
+The point-to-point and unweighted traversal methods accept either a raw ID string or any object with
 an `id: string` field — `Node`, `NodeRef`, the lightweight records returned by
 traversals, and `store.subgraph()` results all work. WCC is a whole-graph
 operation and does not take a node identifier. Global PageRank is also
 whole-graph; personalized PageRank instead takes explicit `{ id, kind, weight? }`
-seed identities.
+seed identities. `widestPathScores` likewise takes a source with both kind and ID.
 
 ```typescript
 const alice = await store.nodes.Person.getById(aliceId);
@@ -705,7 +741,7 @@ const knew = await store.algorithms.canReach(dave, alice, {
 });
 ```
 
-Cycles cannot multiply work: a node enters the visited set once, at its minimum
+For unweighted reachability, a node enters the visited set once, at its minimum
 depth. This differs from `.recursive()`, whose path-returning semantics use the
 per-path behavior described in
 [Cycle Detection](/queries/recursive#cycle-detection). The algorithm

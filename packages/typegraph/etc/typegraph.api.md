@@ -1496,6 +1496,10 @@ abstract class CoordinatePinnedView<G extends GraphDef> {
     subgraph<const EK extends EdgeKinds<G>, const NK extends NodeKinds<G> = NodeKinds<G>, const P extends SubgraphProjectFor<G, NK, EK, C> | undefined = undefined, const C extends SubgraphCompositionSelection | undefined = undefined>(root: GraphNodeReferenceInput<G>, options: StoreViewSubgraphOptions<G, EK, NK, P, C>): Promise<SubgraphResult<G, NK, SubgraphResultEdgeKinds<G, EK, C>, P>>;
     weaklyConnectedComponents(options: StoreViewWeaklyConnectedComponentsOptions<G>): Promise<readonly WeaklyConnectedComponentMembership[]>;
     weightedShortestPath(from: NodeIdentifier, to: NodeIdentifier, options: StoreViewWeightedShortestPathOptions<G>): Promise<WeightedShortestPathResult | undefined>;
+    widestPathScores(source: Readonly<{
+        kind: NodeKinds<G>;
+        id: string;
+    }>, options: StoreViewWidestPathScoresOptions<G>): Promise<readonly WidestPathScore[]>;
 }
 
 // @public
@@ -3967,6 +3971,10 @@ const GRAPH_WRITE_LOCK_BRAND: unique symbol;
 type GraphAlgorithms<G extends GraphDef> = Readonly<{
     shortestPath: (from: NodeIdentifier, to: NodeIdentifier, options: ShortestPathOptions<G>) => Promise<ShortestPathResult | undefined>;
     weightedShortestPath: (from: NodeIdentifier, to: NodeIdentifier, options: WeightedShortestPathOptions<G>) => Promise<WeightedShortestPathResult | undefined>;
+    widestPathScores?: (source: Readonly<{
+        kind: NodeKinds<G>;
+        id: string;
+    }>, options: WidestPathScoresOptions<G>) => Promise<readonly WidestPathScore[]>;
     reachable: (from: NodeIdentifier, options: ReachableOptions<G>) => Promise<readonly ReachableNode[]>;
     canReach: (from: NodeIdentifier, to: NodeIdentifier, options: BaseTraversalOptions<G>) => Promise<boolean>;
     neighbors: (node: NodeIdentifier, options: NeighborsOptions<G>) => Promise<readonly ReachableNode[]>;
@@ -5041,6 +5049,7 @@ type InternalFindCyclesOptions<G extends GraphDef> = InternalTemporalAlgorithmOp
 type InternalGraphAlgorithms<G extends GraphDef> = Readonly<{
     shortestPath: (from: NodeIdentifier, to: NodeIdentifier, options: InternalShortestPathOptions<G>) => Promise<ShortestPathResult | undefined>;
     weightedShortestPath: (from: NodeIdentifier, to: NodeIdentifier, options: InternalWeightedShortestPathOptions<G>) => Promise<WeightedShortestPathResult | undefined>;
+    widestPathScores?: (source: PathNode, options: InternalWidestPathScoresOptions<G>) => Promise<readonly WidestPathScore[]>;
     reachable: (from: NodeIdentifier, options: InternalReachableOptions<G>) => Promise<readonly ReachableNode[]>;
     canReach: (from: NodeIdentifier, to: NodeIdentifier, options: InternalBaseTraversalOptions<G>) => Promise<boolean>;
     neighbors: (node: NodeIdentifier, options: InternalNeighborsOptions<G>) => Promise<readonly ReachableNode[]>;
@@ -5089,6 +5098,9 @@ type InternalWeaklyConnectedComponentsOptions<G extends GraphDef> = InternalTemp
 
 // @public (undocumented)
 type InternalWeightedShortestPathOptions<G extends GraphDef> = InternalTemporalAlgorithmOptions & Omit<WeightedShortestPathOptions<G>, keyof TemporalAlgorithmOptions>;
+
+// @public (undocumented)
+type InternalWidestPathScoresOptions<G extends GraphDef> = InternalTemporalAlgorithmOptions & Omit<WidestPathScoresOptions<G>, keyof TemporalAlgorithmOptions>;
 
 // @public
 export function inverseOf<A extends AnyEdgeType, B extends AnyEdgeType>(edgeA: A, edgeB: B): TypedOntologyRelation<typeof META_EDGE_INVERSE_OF, A, B>;
@@ -7657,7 +7669,7 @@ type ResolvedEmbeddingIndex = Readonly<{
 type ResolveDepthAlias<DC, A extends string> = DC extends string ? DC : DC extends true ? `${A}_depth` : never;
 
 // @public
-type ResolvedGraphAlgorithms<G extends GraphDef> = GraphAlgorithms<G> & Required<Pick<GraphAlgorithms<G>, "stronglyConnectedComponents" | "findCycles">>;
+type ResolvedGraphAlgorithms<G extends GraphDef> = GraphAlgorithms<G> & Required<Pick<GraphAlgorithms<G>, "stronglyConnectedComponents" | "findCycles" | "widestPathScores">>;
 
 // @public
 type ResolvedNodeUpdateBatchEntry = Readonly<{
@@ -7708,7 +7720,7 @@ type ResolvedStoreCore<G extends GraphDef> = StoreCore<G, ResolvedGraphAlgorithm
 }>;
 
 // @public
-type ResolvedStoreViewGraphAlgorithms<G extends GraphDef> = StoreViewGraphAlgorithms<G> & Required<Pick<StoreViewGraphAlgorithms<G>, "findCycles">>;
+type ResolvedStoreViewGraphAlgorithms<G extends GraphDef> = StoreViewGraphAlgorithms<G> & Required<Pick<StoreViewGraphAlgorithms<G>, "findCycles" | "widestPathScores">>;
 
 // @public
 type ResolveNode<G extends GraphDef, K extends string, E extends DefaultAliasExpansionAxis> = K extends NodeKinds<G> ? G["nodes"][K] extends NodeRegistration<infer N extends AnyNodeType> ? Node<SearchNodeType<N, E>> : Node : Node;
@@ -8978,6 +8990,10 @@ type StoreViewFindCyclesOptions<G extends GraphDef> = Omit<FindCyclesOptions<G>,
 type StoreViewGraphAlgorithms<G extends GraphDef> = Readonly<{
     shortestPath: (from: NodeIdentifier, to: NodeIdentifier, options: StoreViewShortestPathOptions<G>) => Promise<ShortestPathResult | undefined>;
     weightedShortestPath: (from: NodeIdentifier, to: NodeIdentifier, options: StoreViewWeightedShortestPathOptions<G>) => Promise<WeightedShortestPathResult | undefined>;
+    widestPathScores?: (source: Readonly<{
+        kind: NodeKinds<G>;
+        id: string;
+    }>, options: StoreViewWidestPathScoresOptions<G>) => Promise<readonly WidestPathScore[]>;
     reachable: (from: NodeIdentifier, options: StoreViewReachableOptions<G>) => Promise<readonly ReachableNode[]>;
     canReach: (from: NodeIdentifier, to: NodeIdentifier, options: StoreViewCanReachOptions<G>) => Promise<boolean>;
     neighbors: (node: NodeIdentifier, options: StoreViewNeighborsOptions<G>) => Promise<readonly ReachableNode[]>;
@@ -9050,6 +9066,9 @@ type StoreViewWeaklyConnectedComponentsOptions<G extends GraphDef> = Omit<Weakly
 
 // @public
 type StoreViewWeightedShortestPathOptions<G extends GraphDef> = Omit<WeightedShortestPathOptions<G>, keyof TemporalAlgorithmOptions>;
+
+// @public
+type StoreViewWidestPathScoresOptions<G extends GraphDef> = Omit<WidestPathScoresOptions<G>, "temporalMode" | "asOf">;
 
 // @public
 type StrategyTableContribution = TableContribution;
@@ -10302,6 +10321,22 @@ type WidenBrandedIds<T> = {
         [P in keyof A]: UnbrandParam<A[P]>;
     }) => R : T[K];
 };
+
+// @public
+type WidestPathScore = Readonly<{
+    id: string;
+    kind: string;
+    score: number;
+}>;
+
+// @public
+type WidestPathScoresOptions<G extends GraphDef> = TemporalAlgorithmOptions & Readonly<{
+    edges: readonly EdgeKinds<G>[];
+    direction?: TraversalDirection$1;
+    weightProperty: string;
+    defaultWeight?: number;
+    maxIterations?: number;
+}>;
 
 // @public (undocumented)
 type WithAliasOptionality<Value, Aliases extends AggregateAliasMap, Alias extends string> = AliasValue<Aliases, Alias>["optional"] extends true ? Value | undefined : Value;

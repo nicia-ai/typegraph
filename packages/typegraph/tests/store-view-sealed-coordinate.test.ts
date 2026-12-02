@@ -57,15 +57,20 @@ function readsStating(
   stated: Readonly<Record<string, unknown>>,
 ): Readonly<Record<string, () => Promise<unknown>>> {
   const options = { edges: ["knows"], ...stated } as never;
+  const weightedOptions = {
+    edges: ["knows"],
+    weightProperty: "weight",
+    defaultWeight: 0,
+    ...stated,
+  } as never;
   return {
     subgraph: () => view.subgraph(alice, options),
     shortestPath: () => view.shortestPath(alice, bob, options),
     weightedShortestPath: () =>
-      view.weightedShortestPath(alice, bob, {
-        edges: ["knows"],
-        weight: "weight",
-        ...stated,
-      } as never),
+      view.weightedShortestPath(alice, bob, weightedOptions),
+    widestPathScores: () => view.widestPathScores(alice, weightedOptions),
+    "algorithms.widestPathScores": () =>
+      view.algorithms.widestPathScores(alice, weightedOptions),
     reachable: () => view.reachable(alice, options),
     canReach: () => view.canReach(alice, bob, options),
     neighbors: () => view.neighbors(alice, options),
@@ -267,6 +272,12 @@ describe("a StoreView read refuses a caller-stated coordinate", () => {
         const view = store.asOfRecorded(pin);
         const people: Reader = view.nodes.Person as never;
         const knowsEdges: Reader = view.edges.knows as never;
+        const weightedOptions = {
+          edges: ["knows"],
+          weightProperty: "weight",
+          defaultWeight: 0,
+          ...stated,
+        } as never;
 
         const reads = {
           "nodes.getById": () => call(people, "getById", alice.id, stated),
@@ -286,6 +297,9 @@ describe("a StoreView read refuses a caller-stated coordinate", () => {
               edges: ["knows"],
               ...stated,
             } as never),
+          widestPathScores: () => view.widestPathScores(alice, weightedOptions),
+          "algorithms.widestPathScores": () =>
+            view.algorithms.widestPathScores(alice, weightedOptions),
         };
 
         expect(await refusalCodes(reads)).toEqual(
