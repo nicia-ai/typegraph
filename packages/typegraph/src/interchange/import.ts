@@ -1570,7 +1570,10 @@ function isIdentityAssertionValidationError(
  * thrown import — discarding the valid node and edge work alongside it.
  *
  * Assertions the coordinator applied before the failing one stay committed,
- * exactly as rows accepted before a failing node do. The tagged error carries
+ * exactly as rows accepted before a failing node do. The coordinator judges
+ * each assertion as one row (`rowOutcome`), so a failure caught here wrote
+ * nothing; one that followed the assertion's write has already failed the
+ * import's transaction, whatever this section records. The tagged error carries
  * the coordinator's completed counts so the returned result describes those
  * durable partial effects accurately.
  */
