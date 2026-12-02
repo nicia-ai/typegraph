@@ -22,7 +22,10 @@ import { loadDrizzleBackedModule } from "../missing-peer-ledger";
 import { type BundledBackendCapabilityOverrides } from "../types";
 export type { BundledBackendCapabilityOverrides } from "../types";
 import { type FulltextStrategy } from "../../query/dialect/fulltext-strategy";
-import { type LocalSqlitePragmaOptions } from "./local-options";
+import {
+  type LocalSqliteOpenMode,
+  type LocalSqlitePragmaOptions,
+} from "./local-options";
 
 export type { GraphIdentityConfig } from "../../core/define-graph";
 export type {
@@ -46,6 +49,7 @@ export type {
 export {
   DEFAULT_LOCAL_SQLITE_PRAGMAS,
   type LocalSqliteJournalMode,
+  type LocalSqliteOpenMode,
   type LocalSqlitePragmaOptions,
   type LocalSqliteSynchronousMode,
 } from "./local-options";
@@ -55,6 +59,8 @@ export type LocalSqliteStoreOptions<
 > = Readonly<{
   /** SQLite file path. Defaults to an in-memory database. */
   path?: string;
+  /** Defaults to `"create"`. Use `"existing"` to require an existing database file. */
+  openMode?: LocalSqliteOpenMode;
   /** Connection pragmas applied when the owned database is opened. */
   pragmas?: LocalSqlitePragmaOptions | false;
   /** Optional backend capability overrides, primarily for controlled hosts. */

@@ -1306,8 +1306,11 @@ export type BulkEdgeSourceGroup<G extends GraphDef> = NodeReferenceGroup<
   GraphNodeReferenceInput<G>
 >;
 
-/** Runtime edge union narrowed to the selected graph edge kinds. */
-export type GraphEdgeForKinds<G extends GraphDef, K extends EdgeKinds<G>> = {
+/** Kind-discriminated edge union over the selected kinds, defaulting to all declared edge kinds. */
+export type GraphEdgeForKinds<
+  G extends GraphDef,
+  K extends EdgeKinds<G> = EdgeKinds<G>,
+> = {
   [P in K]: EdgeInGraph<
     G,
     G["edges"][P]["type"],
@@ -1321,8 +1324,11 @@ export type GraphEdgeForKinds<G extends GraphDef, K extends EdgeKinds<G>> = {
   >;
 }[K];
 
-/** Kind-discriminated node union over the selected graph node kinds. */
-export type GraphNodeForKinds<G extends GraphDef, K extends NodeKinds<G>> = {
+/** Kind-discriminated node union over the selected kinds, defaulting to all declared node kinds. */
+export type GraphNodeForKinds<
+  G extends GraphDef,
+  K extends NodeKinds<G> = NodeKinds<G>,
+> = {
   [P in K]: Node<G["nodes"][P]["type"]>;
 }[K];
 

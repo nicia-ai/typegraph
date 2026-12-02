@@ -138,6 +138,8 @@ export type {
   Edge,
   EdgeCollection,
   EdgeInGraph,
+  GraphEdgeForKinds,
+  GraphNodeForKinds,
   Node,
   NodeCollection,
   NodeRef,

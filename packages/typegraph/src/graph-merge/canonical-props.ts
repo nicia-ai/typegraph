@@ -30,14 +30,14 @@
  * `propsKey` would NOT be stable across staged-vs-committed representations.
  */
 
-import type { JsonValue } from "./typegraph-internal";
-import { sortedReplacer } from "./typegraph-internal";
+import type { JsonValue } from "../core/types";
+import { canonicalJson } from "../schema/canonical";
 
 /**
  * Produces a deterministic, recursively key-sorted JSON serialization of a
  * parsed property object.
  *
- * Delegates to the schema layer's {@link sortedReplacer} — the single canonical
+ * Delegates to the schema layer's {@link canonicalJson} — the single canonical
  * JSON serializer in the codebase (also used by `computeSchemaHash` /
  * `computeSchemaDiff`) — so the merge primitive and the schema layer can never
  * drift on what "canonical form" means. The replacer sorts object keys at every
@@ -53,7 +53,7 @@ import { sortedReplacer } from "./typegraph-internal";
 export function canonicalizeProps(
   props: Readonly<Record<string, unknown>>,
 ): string {
-  return JSON.stringify(props, sortedReplacer);
+  return canonicalJson(props);
 }
 
 /**
@@ -68,7 +68,7 @@ export function canonicalizeProps(
  * @returns A canonical JSON string suitable for equality / dedupe / ordering.
  */
 export function canonicalValueKey(value: JsonValue): string {
-  return JSON.stringify(value, sortedReplacer);
+  return canonicalJson(value);
 }
 
 /**

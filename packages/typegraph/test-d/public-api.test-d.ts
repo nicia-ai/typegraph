@@ -55,6 +55,8 @@ import {
   type Edge,
   type EdgeId,
   type GraphBackend,
+  type GraphEdgeForKinds,
+  type GraphNodeForKinds,
   type NodeId,
   type NodeRef,
   type Store,
@@ -854,6 +856,29 @@ const edgeKinds = getEdgeKinds(graph);
 
 expectType<readonly ("Person" | "Company" | "Project")[]>(nodeKinds);
 expectType<readonly ("worksAt" | "knows")[]>(edgeKinds);
+
+declare const graphNode: GraphNodeForKinds<typeof graph>;
+declare const graphEdge: GraphEdgeForKinds<typeof graph>;
+declare const companyOrProject: GraphNodeForKinds<
+  typeof graph,
+  "Company" | "Project"
+>;
+declare const employment: GraphEdgeForKinds<typeof graph, "worksAt">;
+
+expectType<"Person" | "Company" | "Project">(graphNode.kind);
+expectType<"Company" | "Project">(companyOrProject.kind);
+expectType<"worksAt" | "knows">(graphEdge.kind);
+expectType<"worksAt">(employment.kind);
+if (graphNode.kind === "Project") {
+  expectType<NodeId<typeof Project>>(graphNode.id);
+  expectType<string>(graphNode.title);
+}
+if (graphEdge.kind === "worksAt") {
+  expectType<EdgeId<typeof worksAt>>(graphEdge.id);
+  expectType<NodeId<typeof Company>>(graphEdge.toId);
+  expectType<string>(graphEdge.role);
+}
+
 expectType<KindAnnotations | undefined>(Incident.annotations);
 expectType<KindAnnotations | undefined>(reportedBy.annotations);
 

@@ -21,6 +21,7 @@
  * const store = createStore(graph, backend);
  * ```
  */
+import { statSync } from "node:fs";
 import { createRequire } from "node:module";
 
 import Database from "better-sqlite3";
@@ -64,6 +65,7 @@ import {
 import {
   DEFAULT_LOCAL_SQLITE_PRAGMAS,
   type LocalSqliteJournalMode,
+  type LocalSqliteOpenMode,
   type LocalSqlitePragmaOptions,
   type LocalSqliteSynchronousMode,
 } from "./local-options";
@@ -71,6 +73,7 @@ import {
 export {
   DEFAULT_LOCAL_SQLITE_PRAGMAS,
   type LocalSqliteJournalMode,
+  type LocalSqliteOpenMode,
   type LocalSqlitePragmaOptions,
   type LocalSqliteSynchronousMode,
 } from "./local-options";
@@ -183,10 +186,54 @@ function parseNodeModuleVersionMismatchMessage(
   return { compiled, required };
 }
 
-function createDatabase(path: string): Database.Database {
+function isMissingDatabaseFile(error: unknown, path: string): boolean {
+  // The native driver's CANTOPEN also covers inaccessible files and
+  // directories. Its JS wrapper handles a missing parent before native open.
+  const couldBeMissing =
+    (error instanceof Database.SqliteError &&
+      error.code === "SQLITE_CANTOPEN") ||
+    (error instanceof TypeError &&
+      error.message ===
+        "Cannot open database because the directory does not exist");
+  if (!couldBeMissing) return false;
   try {
-    return new Database(path);
+    // The open flags enforce existence. Inspect the path only to classify a
+    // failed open, matching the driver's trimming of the input path.
+    return statSync(path.trim(), { throwIfNoEntry: false }) === undefined;
+  } catch {
+    return false;
+  }
+}
+
+function createDatabase(path: string, openMode: unknown): Database.Database {
+  if (openMode !== "create" && openMode !== "existing") {
+    throw new ConfigurationError(
+      'Local SQLite openMode must be "create" or "existing".',
+      { code: "LOCAL_SQLITE_INVALID_OPEN_MODE", openMode },
+    );
+  }
+
+  if (openMode === "existing") {
+    const filename = typeof path === "string" ? path.trim() : "";
+    if (filename === "" || filename === ":memory:" || filename.includes("\0")) {
+      throw new ConfigurationError(
+        'Local SQLite openMode "existing" requires a database file path.',
+        { code: "LOCAL_SQLITE_OPEN_MODE_REQUIRES_FILE_PATH", openMode, path },
+      );
+    }
+  }
+
+  try {
+    return new Database(path, { fileMustExist: openMode === "existing" });
   } catch (error) {
+    if (openMode === "existing" && isMissingDatabaseFile(error, path)) {
+      throw new ConfigurationError(
+        `Local SQLite database file does not exist: ${path}`,
+        { code: "LOCAL_SQLITE_DATABASE_NOT_FOUND", path },
+        { cause: error, suggestion: "Check the SQLite database file path." },
+      );
+    }
+
     const message = getUnknownErrorMessage(error);
     const mismatch = parseNodeModuleVersionMismatchMessage(message);
     if (!mismatch) throw error;
@@ -332,6 +379,8 @@ export type LocalSqliteBackendOptions = Readonly<{
    * Defaults to ":memory:" for an in-memory database.
    */
   path?: string;
+  /** Defaults to `"create"`. Use `"existing"` to require an existing database file. */
+  openMode?: LocalSqliteOpenMode;
 
   /**
    * Connection pragmas applied at open. Defaults to
@@ -422,10 +471,11 @@ export function createLocalSqliteBackend(
   options: LocalSqliteBackendOptions = {},
 ): LocalSqliteBackendResult {
   assertNoLegacyTransactionCapability(options.capabilities);
+  const { openMode = "create" } = options;
   const path = options.path ?? ":memory:";
   const tables = options.tables ?? defaultTables;
 
-  const sqlite = createDatabase(path);
+  const sqlite = createDatabase(path, openMode);
   try {
     applyConnectionPragmas(sqlite, options.pragmas);
 

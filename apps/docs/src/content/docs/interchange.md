@@ -446,6 +446,41 @@ to reach the stream's internals, and a registry holds its state strongly, so
 doing so would keep the abandoned stream reachable and the finalizer would never
 run. Explicit cancellation and the idle timeout are the mechanisms.
 
+## Comparing Snapshots
+
+Use `diffGraphs` to compare two parsed `GraphData` snapshots in a CLI, CI job,
+or audit report. The helper works without a database connection.
+
+```typescript
+import { diffGraphs, GraphDataSchema } from "@nicia-ai/typegraph/interchange";
+
+const diff = diffGraphs(
+  GraphDataSchema.parse(baseJson),
+  GraphDataSchema.parse(headJson),
+);
+
+for (const { after, changes } of diff.edges.modified) {
+  if (changes.endpoints) {
+    console.log(`Edge ${after.kind}/${after.id} changed endpoints`);
+  }
+}
+```
+
+The diff matches records by kind and ID. Each of `diff.nodes` and `diff.edges`
+has `added`, `removed`, and `modified` lists ordered by kind and then ID. Added
+and removed entries contain the respective
+snapshot records. Modified entries carry `before` and `after` records and flags
+for property, validity, and metadata differences. Edges also have an
+`endpoints` flag. Property comparison ignores object key order and preserves
+array order. A duplicate (kind, ID) pair within either snapshot throws a
+`ValidationError` because the records have no unique correspondence.
+
+Entity metadata such as timestamps and node versions is ignored by default.
+Set `{ ignoreMeta: false }` to report metadata changes as well. Validity windows
+and edge endpoints are always compared. Document-level fields such as
+`exportedAt` and the identity ledger are outside the node and edge comparison.
+Use `GraphDiffSchema` to validate a stored or received diff report.
+
 ## Importing Data
 
 Use `importGraph` to load data into a store:

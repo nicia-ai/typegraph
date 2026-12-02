@@ -217,6 +217,37 @@ type WorksAtProps = EdgeProps<typeof worksAt>;
 // { role: string; startDate?: string }
 ```
 
+### `GraphEdgeForKinds<G, K>` and `GraphNodeForKinds<G, K>`
+
+These helpers build kind-discriminated unions of the edges or nodes declared by
+a graph. Omit `K` to include every declared kind, or pass a kind name or union
+of names to narrow the result. Edge members retain their graph-specific
+endpoint types, and narrowing by `kind` preserves each member's branded ID.
+
+For example, a graph may define several relations that all have a
+`confidence: number` property:
+
+```typescript
+import type { GraphEdgeForKinds, GraphNodeForKinds } from "@nicia-ai/typegraph";
+
+type GraphNode = GraphNodeForKinds<typeof graph>;
+type GraphEdge = GraphEdgeForKinds<typeof graph>;
+type ClaimRelation = GraphEdgeForKinds<
+  typeof graph,
+  "contradicts" | "supersedes" | "entails" | "extends"
+>;
+
+function describeRelation(edge: ClaimRelation): string {
+  return `${edge.kind} (confidence ${edge.confidence})`;
+}
+```
+
+When you supply an ID while creating a node or edge, the `id` option accepts a
+plain string. Operations that reference an existing typed row, such as
+`getById()`, take the kind's branded `NodeId` or `EdgeId`. Use the returned
+row's `id`. For example, inside an `edge.kind === "contradicts"` check,
+`store.edges.contradicts.getById(edge.id)` uses the narrowed edge ID directly.
+
 ### `SelectableEdge<E>`
 
 The edge type available in `select()` context. Properties are flattened.
