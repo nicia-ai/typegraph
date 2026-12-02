@@ -13,7 +13,7 @@ import {
 } from "../errors";
 import { type SqlSchema } from "../query/compiler/schema";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { type IdentityTransitionNoteFunction } from "../store/recorded-capture";
 import { chunk } from "../utils/array";
 import { canonicalizeDatabaseTimestamp } from "../utils/date";
@@ -213,7 +213,7 @@ export async function currentAssertionForPair(
   b: PlainNodeRef,
 ): Promise<IdentityAssertionStorageRow | undefined> {
   const rows = await target.execute<RawIdentityAssertionRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM ${schema.identityAssertionsTable}
       WHERE graph_id = ${graphId}
@@ -246,7 +246,7 @@ export async function assertionForExactWindow(
       sql`valid_to IS NULL`
     : sql`valid_to = ${window.validTo}`;
   const rows = await target.execute<RawIdentityAssertionRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM ${schema.identityAssertionsTable}
       WHERE graph_id = ${graphId}
@@ -547,7 +547,7 @@ async function loadIdentityWindowLedger(
       `;
     rows.push(
       ...(await target.execute<RawIdentityWindowLedgerRow>(
-        asCompiledRowsSql(sql`
+        asCompiledSelectSql(sql`
           WITH RECURSIVE
           seeds(seed_kind, seed_id) AS (VALUES ${seedRows}),
           ${component},
@@ -886,7 +886,7 @@ export async function loadAssertionsByIds(
       sql`, `,
     );
     const rows = await target.execute<RawIdentityAssertionRow>(
-      asCompiledRowsSql(sql`
+      asCompiledSelectSql(sql`
         SELECT ${IDENTITY_ASSERTION_COLUMNS}
         FROM ${schema.identityAssertionsTable}
         WHERE graph_id = ${graphId} AND id IN (${idList})
@@ -929,7 +929,7 @@ async function loadCurrentClassAnchors(
       sql`, `,
     );
     const rows = await target.execute<RawSeedClassAnchorRow>(
-      asCompiledRowsSql(sql`
+      asCompiledSelectSql(sql`
         WITH seeds(seed_kind, seed_id) AS (
           VALUES ${seedRows}
         )

@@ -20,7 +20,7 @@ import {
 import { recordedAnchorsTable, type SqlSchema } from "../query/compiler/schema";
 import { sql } from "../query/sql-fragment";
 import {
-  asCompiledRowsSql,
+  asCompiledSelectSql,
   asCompiledWriteRowsSql,
   markForceCustomPlan,
 } from "../query/sql-intent";
@@ -99,7 +99,7 @@ async function readRecordedAnchorSnapshot(
   // Selecting the complete clock row keeps pre-v9 allocations readable without
   // probing a marker or naming a column their storage does not have yet.
   // Candidate coordinates have distinct aliases: the clock time may be timestamptz.
-  const query = asCompiledRowsSql(sql`
+  const query = asCompiledSelectSql(sql`
     SELECT clock.*, origins.origin,
       candidate.revision AS anchor_revision, candidate.recorded_at AS anchor_recorded_at,
       first_retained.revision AS first_revision, first_retained.recorded_at AS first_recorded_at
@@ -353,7 +353,7 @@ export async function pruneRecordedAnchors(
             has_more: unknown;
           }>
         >(
-          asCompiledRowsSql(sql`
+          asCompiledSelectSql(sql`
             SELECT deletion_range.*, EXISTS (
               SELECT 1 FROM ${recordedAnchorsTable(schema)} anchors
               WHERE ${recordedAnchorScope(schema, graphId, row.origin)}

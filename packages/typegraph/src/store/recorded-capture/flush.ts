@@ -19,7 +19,7 @@ import { sqlValueList } from "../../query/compiler/predicate-utils";
 import { type SqlSchema } from "../../query/compiler/schema";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
 import {
-  asCompiledRowsSql,
+  asCompiledSelectSql,
   asCompiledWriteRowsSql,
 } from "../../query/sql-intent";
 import { chunk } from "../../utils/array";
@@ -237,7 +237,7 @@ async function getIdentityAssertionRowsByIds(
 ): Promise<ReadonlyMap<string, IdentityAssertionStorageRow>> {
   if (ids.length === 0) return new Map();
   const rows = await target.execute<IdentityAssertionStorageRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM ${schema.identityAssertionsTable}
       WHERE graph_id = ${graphId}
@@ -419,7 +419,7 @@ export async function queryConnectedEdgeIds(
   params: HardDeleteNodeParams,
 ): Promise<readonly string[]> {
   const rows = await target.execute<IdRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT id
       FROM ${schema.edgesTable}
       WHERE (graph_id = ${params.graphId} AND from_kind = ${params.kind} AND from_id = ${params.id})

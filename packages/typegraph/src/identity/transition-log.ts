@@ -33,7 +33,10 @@ import {
 import { type SqlSchema } from "../query/compiler/schema";
 import { getDialect } from "../query/dialect";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql, asCompiledWriteRowsSql } from "../query/sql-intent";
+import {
+  asCompiledSelectSql,
+  asCompiledWriteRowsSql,
+} from "../query/sql-intent";
 import { readGraphAllocationOwner } from "../store/allocation-owner";
 import { type OperationEntry } from "../store/operation-scope";
 import { assertRecordedAnchorOrigin } from "../store/recorded-anchor-origin";
@@ -812,7 +815,7 @@ export async function readIdentityTransitions(
     target.dialect,
     "transition-read",
     target.execute<RawIdentityTransitionRow>(
-      asCompiledRowsSql(sql`
+      asCompiledSelectSql(sql`
         SELECT ${IDENTITY_TRANSITION_COLUMNS}
         FROM ${schema.identityTransitionsTable}
         WHERE graph_id = ${graphId}
@@ -866,7 +869,7 @@ export async function readIdentityTransitionPageForInterchange(
     target.dialect,
     "transition-read",
     target.execute<RawIdentityTransitionRow>(
-      asCompiledRowsSql(sql`
+      asCompiledSelectSql(sql`
         SELECT ${IDENTITY_TRANSITION_COLUMNS}
         FROM ${schema.identityTransitionsTable}
         WHERE graph_id = ${graphId}
@@ -905,7 +908,7 @@ export async function countRestoredIdentityTransitions(
     target.dialect,
     "transition-read",
     target.execute<RawRestoredTransitionCountRow>(
-      asCompiledRowsSql(sql`
+      asCompiledSelectSql(sql`
         SELECT COUNT(*) AS restored
         FROM ${schema.identityTransitionsTable}
         WHERE graph_id = ${graphId} AND restored_at IS NOT NULL
@@ -1012,7 +1015,7 @@ export async function readIdentityTransitionRetention(
     target.dialect,
     surface,
     target.execute<RawRetentionRow>(
-      asCompiledRowsSql(sql`
+      asCompiledSelectSql(sql`
         SELECT pruned_before_revision, pruned_before_recorded_at,
                restored_pruned_before_revision, restored_pruned_before_recorded_at
         FROM ${schema.identityTransitionRetentionTable}
@@ -1161,7 +1164,7 @@ async function readHighestRetainedTransitionRevision(
     target.dialect,
     "transition-prune",
     target.execute<Readonly<{ highest: unknown }>>(
-      asCompiledRowsSql(sql`
+      asCompiledSelectSql(sql`
         SELECT MAX(recorded_revision) AS highest
         FROM ${schema.identityTransitionsTable}
         WHERE graph_id = ${graphId}

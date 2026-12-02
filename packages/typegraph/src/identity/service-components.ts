@@ -6,7 +6,7 @@ import {
 } from "../errors";
 import { type SqlSchema } from "../query/compiler/schema";
 import { sql } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { type KindRegistry } from "../registry/kind-registry";
 import { chunk } from "../utils/array";
 import { nowIso } from "../utils/date";
@@ -435,7 +435,7 @@ export async function readClosureRowsForGraph(
   graphId: string,
 ): Promise<readonly RawClosureMemberClassRow[]> {
   return target.execute<RawClosureMemberClassRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT member_kind, member_id, class_kind, class_id
       FROM ${schema.identityClosureTable}
       WHERE graph_id = ${graphId}
@@ -577,7 +577,7 @@ export async function loadLiveReferences(
   }
   const matches = referenceCondition(sql`kind`, sql`id`, references);
   const rows = await target.execute<Readonly<{ kind: string; id: string }>>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT kind, id
       FROM ${schema.nodesTable}
       WHERE graph_id = ${graphId}
@@ -632,7 +632,7 @@ export async function requireStructuralEndpoints(
   for (const refChunk of chunk(unique, chunkSize)) {
     const matches = referenceCondition(sql`kind`, sql`id`, refChunk);
     const rows = await target.execute<Readonly<{ kind: string; id: string }>>(
-      asCompiledRowsSql(sql`
+      asCompiledSelectSql(sql`
         SELECT kind, id
         FROM ${schema.nodesTable}
         WHERE graph_id = ${graphId}
