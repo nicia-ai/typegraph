@@ -98,6 +98,7 @@ import { isSqlFragment, sql as portableSql } from "../../query/sql-fragment";
 import {
   annIndexScanTypes,
   asCompiledRowsSql,
+  asCompiledSelectSql,
   type CompiledRowsSql,
 } from "../../query/sql-intent";
 import {
@@ -1259,7 +1260,7 @@ async function assertPostgresSavepointOptions(
     isolation_level: unknown;
     access_mode: unknown;
   }>(
-    asCompiledRowsSql(portableSql`
+    asCompiledSelectSql(portableSql`
       SELECT replace(${isolation()}, ' ', '_') AS isolation_level,
              CASE current_setting('transaction_read_only')
                WHEN 'on' THEN 'read_only'

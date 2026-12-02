@@ -16,7 +16,7 @@ import { type JsonValue } from "../core/types";
 import { storeOperationsTableName } from "../query/compiler/schema";
 import { sql } from "../query/sql-fragment";
 import {
-  asCompiledRowsSql,
+  asCompiledSelectSql,
   asCompiledWriteStatementSql,
 } from "../query/sql-intent";
 import {
@@ -410,7 +410,7 @@ async function readOperation<G extends GraphDef>(
   lookup: StoreOperationLookup,
 ): Promise<StoreOperationEvidence | undefined> {
   const rows = await backend.execute<StoredOperationRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT origins.origin, operations.operation_digest, operations.evidence
       FROM ${store.revisionSchema.revisionOriginsTable} origins
       LEFT JOIN ${sql.identifier(storeOperationsTableName(store.revisionSchema))} operations

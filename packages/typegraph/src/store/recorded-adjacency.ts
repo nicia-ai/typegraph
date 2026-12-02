@@ -9,7 +9,7 @@ import { compileTemporalFilter } from "../query/compiler/temporal";
 import { decodeCursor, encodeCursor } from "../query/cursor";
 import { getDialect } from "../query/dialect";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { compareCodePoints } from "../utils/compare";
 import { sha256Hex } from "../utils/hash";
 import { requireDefined } from "../utils/presence";
@@ -221,7 +221,7 @@ export async function readRecordedAdjacency(
   }
   const roots = await withRecordedRelationsPrecondition(
     backend.execute(
-      asCompiledRowsSql(
+      asCompiledSelectSql(
         sql`SELECT 1 WHERE ${nodeVisible(sql`${root.kind}`, sql`${root.id}`)}`,
       ),
     ),
@@ -241,7 +241,7 @@ export async function readRecordedAdjacency(
       const remaining = candidateLimit + 1 - candidates.length;
       const rows = await withRecordedRelationsPrecondition(
         backend.execute<Record<string, unknown>>(
-          asCompiledRowsSql(sql`
+          asCompiledSelectSql(sql`
             SELECT e.*,
               CASE WHEN ${temporal("e")}
                 ${direction === "both" && phase === "in" ? sql`AND NOT (e.from_kind = ${root.kind} AND e.from_id = ${root.id})` : sql.raw("")}

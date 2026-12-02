@@ -22,7 +22,10 @@ import {
   type SqlTableNames,
 } from "../query/compiler/schema";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql, asCompiledStatementSql } from "../query/sql-intent";
+import {
+  asCompiledSelectSql,
+  asCompiledStatementSql,
+} from "../query/sql-intent";
 import { recordedAnchorOwner } from "../store/recorded-anchor-origin";
 import { readRecordedClock } from "../store/recorded-capture";
 import { canonicalizeDatabaseTimestamp } from "../utils/date";
@@ -230,7 +233,7 @@ async function readLegacyInstants(
   tables: ResolvedSqlTableNames,
 ): Promise<readonly MappingRow[]> {
   const rows = await target.execute<LegacyInstantRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT graph_id, recorded_from AS recorded_at
       FROM ${sql.identifier(tables.recordedNodes)}
       UNION
@@ -469,7 +472,7 @@ async function assertRecordedRelationMappings(
   const fromMatch = mappingMatch(target.dialect, "from_map", "recorded_from");
   const toMatch = mappingMatch(target.dialect, "to_map", "recorded_to");
   const rows = await target.execute<MissingMappingRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT COUNT(*) AS missing
       FROM ${sql.identifier(options.legacyTable)} AS legacy
       LEFT JOIN ${sql.identifier(options.mappingTable)} AS from_map
@@ -501,7 +504,7 @@ async function assertRecordedClockMappings(
 ): Promise<void> {
   const match = mappingMatch(target.dialect, "anchor_map", "recorded_at");
   const rows = await target.execute<MissingMappingRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT COUNT(*) AS missing
       FROM ${sql.identifier(options.legacyTable)} AS legacy
       LEFT JOIN ${sql.identifier(options.mappingTable)} AS anchor_map
@@ -758,7 +761,7 @@ export async function migrateLegacyRecordedTime(
         };
       }
       const rows = await target.execute<MappingCountRow>(
-        asCompiledRowsSql(sql`
+        asCompiledSelectSql(sql`
           SELECT COUNT(*) AS anchors, COUNT(DISTINCT graph_id) AS graphs
           FROM ${sql.identifier(mapTable)}
         `),
@@ -857,7 +860,7 @@ async function bindLegacyAnchor(
     );
   const tables = resolvedTableNames(options.backend, options.tableNames);
   const rows = await options.backend.execute<Readonly<{ origin: unknown }>>(
-    asCompiledRowsSql(
+    asCompiledSelectSql(
       sql`SELECT origin FROM ${sql.identifier(tables.revisionOrigins)} WHERE graph_id = ${options.graphId}`,
     ),
   );
@@ -915,7 +918,7 @@ export async function migrateRecordedAnchor(
   const tables = resolvedTableNames(options.backend, options.tableNames);
   const mapTable = mappingTableName(tables, options.mappingTableName);
   const rows = await options.backend.execute<RemapRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT revision, recorded_at
       FROM ${sql.identifier(mapTable)}
       WHERE graph_id = ${options.graphId}
@@ -960,7 +963,7 @@ export async function deleteLegacyRecordedAnchorMap(
     );
     if (options.dropWhenEmpty !== true) return;
     const rows = await target.execute<MappingCountRow>(
-      asCompiledRowsSql(sql`
+      asCompiledSelectSql(sql`
         SELECT COUNT(*) AS anchors, COUNT(DISTINCT graph_id) AS graphs
         FROM ${sql.identifier(mapTable)}
       `),

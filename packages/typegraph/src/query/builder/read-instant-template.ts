@@ -29,7 +29,11 @@ import { getDialect } from "../dialect";
 import { bindSqlValue } from "../dialect/profile";
 import { type SqlDialect } from "../dialect/types";
 import { isSqlPlaceholder, type SqlFragment } from "../sql-fragment";
-import { type CompiledSelectSql, isRawExecutable } from "../sql-intent";
+import {
+  type CompiledSelectSql,
+  isRawExecutable,
+  registerReadTemplate,
+} from "../sql-intent";
 
 /**
  * A compiled statement ready for `executeRaw`: SQL text plus a positional
@@ -142,6 +146,7 @@ export function buildReadInstantTemplate(
   if (args.needsReadInstant && !templateHasReadInstant(template)) {
     return undefined;
   }
+  registerReadTemplate(compiled, template);
   return template;
 }
 

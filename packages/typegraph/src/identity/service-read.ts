@@ -11,7 +11,7 @@ import { type ReadCoordinate } from "../core/temporal";
 import { KindNotFoundError } from "../errors";
 import { type SqlSchema } from "../query/compiler/schema";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledRowsSql, asCompiledSelectSql } from "../query/sql-intent";
 import { chunk } from "../utils/array";
 import { compareCodePoints } from "../utils/compare";
 import { nowIso } from "../utils/date";
@@ -349,7 +349,7 @@ export async function loadNodeSnapshot(
 ): Promise<readonly NodeSnapshot[]> {
   const sqlCoordinate = identitySqlCoordinate(coordinate, nowIso());
   const rows = await target.execute<RawNodeSnapshotRow>(
-    asCompiledRowsSql(
+    asCompiledSelectSql(
       identityNodeSnapshotSource(schema, graphId, sqlCoordinate),
     ),
   );
@@ -404,7 +404,7 @@ export async function loadCurrentStructuralClasses(
     sql`, `,
   );
   const rows = await target.execute<RawSeedClassMemberRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       WITH seeds(seed_kind, seed_id) AS (
         VALUES ${seedRows}
       ), anchors AS (
@@ -472,7 +472,7 @@ export async function loadCurrentStructuralClassComponents(
       sql`, `,
     );
     const rows = await target.execute<RawDistinctClassMemberRow>(
-      asCompiledRowsSql(sql`
+      asCompiledSelectSql(sql`
         WITH seeds(seed_kind, seed_id) AS (
           VALUES ${seedRows}
         ), anchors AS (
@@ -535,7 +535,7 @@ export async function loadCurrentVisibleMembers(
   // already consumed this row's timestamps in SQL, so hydrating them into JS
   // would validate columns nothing downstream reads.
   const rows = await target.execute<PlainNodeRef>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       WITH anchor AS (
         SELECT class_kind, class_id
         FROM ${schema.identityClosureTable}
@@ -655,7 +655,7 @@ export async function loadHistoricalClasses(
     recursiveTraversal: resolveRecursiveTraversal(target.capabilities),
   });
   const rows = await target.execute<RawHistoricalClassMemberRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       WITH RECURSIVE
       ${reconstruction}
       SELECT member.seed_kind, member.seed_id,
@@ -742,7 +742,7 @@ export async function loadAssertions(
     undefined,
   );
   const rows = await target.execute<RawIdentityAssertionRow>(
-    asCompiledRowsSql(source),
+    asCompiledSelectSql(source),
   );
   return rows.map((row) => normalizeIdentityAssertionRow(row));
 }
@@ -807,7 +807,7 @@ export async function loadAssertionsTouching(
     references,
   );
   const rows = await target.execute<RawIdentityAssertionRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM (${source}) identity_assertions
       WHERE ${aMatches} OR ${bMatches}

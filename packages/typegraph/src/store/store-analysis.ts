@@ -27,7 +27,7 @@ import {
   type JsonPointer,
 } from "../query/json-pointer";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { sortedReplacer } from "../schema/canonical";
 import { activeSchemaHash } from "../schema/manager";
 import { serializeSchemaProperties } from "../schema/serializer";
@@ -440,7 +440,9 @@ async function readEntityPopulation<G extends GraphDef>(
   const batches = pathBatches(paths);
   for (const [batchIndex, batch] of batches.entries()) {
     const rows = await ctx.backend.execute<PopulationRow>(
-      asCompiledRowsSql(populationSelect(ctx, entity, batch, currentTimestamp)),
+      asCompiledSelectSql(
+        populationSelect(ctx, entity, batch, currentTimestamp),
+      ),
     );
     for (const row of rows) {
       const aggregate = aggregates.get(row.kind) ?? {
@@ -542,7 +544,7 @@ async function readValidationRows<G extends GraphDef>(
   });
   const keyset = afterId === undefined ? sql`` : sql` AND id > ${afterId}`;
   const query = sql`SELECT id, props FROM ${table} WHERE graph_id = ${ctx.graphId} AND kind = ${options.kind} AND ${temporal}${keyset} ORDER BY id LIMIT ${limit}`;
-  return ctx.backend.execute<ValidationRow>(asCompiledRowsSql(query));
+  return ctx.backend.execute<ValidationRow>(asCompiledSelectSql(query));
 }
 
 export async function describeStore<G extends GraphDef>(

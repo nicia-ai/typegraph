@@ -6,7 +6,10 @@ import {
   UnsupportedBackendCapabilityError,
 } from "../../errors";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import {
+  asCompiledScratchRowsSql,
+  asCompiledSelectSql,
+} from "../../query/sql-intent";
 import { assertSnapshotIsolation } from "../snapshot-isolation";
 import {
   type AlgorithmContext,
@@ -23,6 +26,7 @@ import {
   frontierIndexIdentifier,
   type IterativeGraphOperation,
   type IterativeGraphRunContext,
+  iterativeWorkingRelationIdentifier,
   type NodeIdentityKey,
   nodeIdentityKey,
   reduceExpandedWorkingSet,
@@ -157,8 +161,9 @@ function scoreWithWorkingTable(
             CREATE INDEX ${frontierIndexIdentifier(context)}
             ON ${context.workingTable} (graph_id, run_id, improved_round)
           `);
-          const pendingIndex = sql.identifier(
-            `typegraph_widest_pending_${context.runId.replaceAll("-", "_")}`,
+          const pendingIndex = iterativeWorkingRelationIdentifier(
+            context.runId,
+            (runToken) => `${runToken}_pending`,
           );
           await context.executeTemporary(sql`
             CREATE INDEX ${pendingIndex}
@@ -181,7 +186,7 @@ async function seedWorkingTable(
 ): Promise<number> {
   const { operation, workingTable, graphId, runId } = context;
   const seeded = await context.backend.execute<Readonly<{ node_id: string }>>(
-    asCompiledRowsSql(sql`
+    asCompiledScratchRowsSql(sql`
       INSERT INTO ${workingTable}
         (graph_id, run_id, node_id, node_kind, improved_round)
       SELECT ${graphId}, ${runId}, visible.id, visible.kind, 0
@@ -211,7 +216,7 @@ async function relaxWorkingTableRound(
   }
 
   const improved = await context.backend.execute<Readonly<{ node_id: string }>>(
-    asCompiledRowsSql(sql`
+    asCompiledScratchRowsSql(sql`
       UPDATE ${workingTable}
       SET score = pending_score, pending_score = NULL, improved_round = ${iteration}
       WHERE graph_id = ${graphId}
@@ -277,7 +282,7 @@ async function readWorkingTableScores({
   runId,
 }: IterativeGraphRunContext): Promise<readonly WidestPathScore[]> {
   const rows = await backend.execute<ScoreRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT node_id, node_kind, score
       FROM ${workingTable}
       WHERE graph_id = ${graphId} AND run_id = ${runId} AND score IS NOT NULL
@@ -299,7 +304,7 @@ function scoreInline(
   return withInlineIterativeGraphOperation(ctx, options, async (operation) => {
     await auditWeightsInSnapshot(operation, options);
     const sourceRows = await operation.backend.execute<PathNode>(
-      asCompiledRowsSql(selectVisibleSource(operation, source)),
+      asCompiledSelectSql(selectVisibleSource(operation, source)),
     );
     if (sourceRows.length === 0) return [];
 

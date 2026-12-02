@@ -3,27 +3,44 @@
  * transaction session: decided where the statement is issued, once, and read
  * by the write gateway (`transaction-gateway.ts`).
  *
- * - **read**: never an effect.
+ * - **read**: never an effect. A member whose access is read
+ *   (`member-access.ts`, the one owner of member access: `compileSql`
+ *   included, which renders a fragment and sends nothing), a raw statement
+ *   carrying the read brand (`asCompiledSelectSql`: one `SELECT`, no lock, no
+ *   writing function), and an `executeRaw` of the exact text of a live read
+ *   template the query layer registered when it minted it.
  * - **control**: a lock or fence a write takes before it decides anything
  *   (the graph write fence, the writer slot, `set_config`, the `SELECT 1`
  *   health probe, `LOCK TABLE` and advisory locks, savepoint statements), and
  *   the `control` member class. It changes no graph, sidecar or history row;
  *   a fence-row advance is excluded from every no-change definition by
  *   construction. Never an effect.
+ * - **scratch**: a write to a connection-local temporary working relation of
+ *   an iterative graph operation (`asCompiledScratchRowsSql`,
+ *   `asCompiledTemporaryStatementSql`). It touches no graph, sidecar or
+ *   history table, so it is never an effect; like control, it is subject to
+ *   the session's liveness.
  * - **effect**: everything else, including every raw statement that carries
- *   no control brand and every member no class names. Fail closed.
+ *   no brand and every member no class names. Fail closed.
  *
- * Control is an ALLOWLIST. A raw statement is control only when it was
- * compiled through {@link asControlSql}, the one constructor that mints the
- * brand: a statement nobody branded is effect-bearing, so a forgotten brand
- * over-reports an effect and never hides one.
+ * Every brand is an ALLOWLIST minted by one constructor. A raw statement
+ * nobody branded is effect-bearing, so a forgotten brand over-reports an
+ * effect and never hides one. A write brand (`asCompiledWriteStatementSql`)
+ * outranks the read and scratch brands; only control outranks it (the writer
+ * slot is a write-branded control statement).
  */
 import type { SqlFragment } from "../query/sql-fragment";
+import {
+  hasReadIntent,
+  hasScratchIntent,
+  hasWriteIntent,
+  isReadTemplateText,
+} from "../query/sql-intent";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import { backendMemberAccess } from "./member-access";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "./member-classes";
 
-export type StatementClass = "read" | "control" | "effect";
+export type StatementClass = "read" | "control" | "scratch" | "effect";
 
 // Shared across package copies (ESM and CJS), like the write-intent brand: a
 // statement one copy compiled is dispatched through another copy's gateway.
@@ -70,6 +87,15 @@ const CONTROL_MEMBER_KEYS: ReadonlySet<PropertyKey> = new Set(
   GRAPH_BACKEND_MEMBER_CLASSES.control,
 );
 
+/** The class of a raw statement (a fragment, or `executeRaw`'s SQL text) by its brand. */
+function rawStatementClass(statement: unknown): StatementClass {
+  if (hasControlIntent(statement)) return "control";
+  if (hasWriteIntent(statement)) return "effect";
+  if (hasScratchIntent(statement)) return "scratch";
+  if (hasReadIntent(statement) || isReadTemplateText(statement)) return "read";
+  return "effect";
+}
+
 /**
  * The dispatches that send no statement: synchronous members that compile
  * or describe SQL and return it, by the name the gateway dispatches them as
@@ -92,9 +118,9 @@ export function dispatchesNoStatement(member: string): boolean {
 /**
  * The class of one dispatch of backend member `member` (a nested port's
  * function is classified by the port's key) with `args`: the `control`
- * member class and a raw statement carrying the control brand are control,
- * a member whose access is read is a read, and everything else is
- * effect-bearing, a member no class names included.
+ * member class is control, a member whose access is read is a read, a raw
+ * statement is classified by its brand ({@link rawStatementClass}), and
+ * everything else is effect-bearing, a member no class names included.
  */
 export function dispatchStatementClass(
   member: PropertyKey,
@@ -106,7 +132,7 @@ export function dispatchStatementClass(
       return "read";
     }
     case "raw": {
-      return hasControlIntent(args[0]) ? "control" : "effect";
+      return rawStatementClass(args[0]);
     }
     case "write":
     case undefined: {

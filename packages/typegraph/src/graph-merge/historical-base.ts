@@ -10,7 +10,7 @@ import {
 import type { IdentityTransferAssertion } from "../identity/service-types";
 import { getDialect } from "../query/dialect";
 import { sql } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { requireDefined } from "../utils/presence";
 import type { EdgeRow, NodeRow, StateDiffBaseReader } from "./state-diff";
 import type { GraphDef, Store } from "./typegraph-internal";
@@ -140,7 +140,7 @@ export function createRecordedBaseReader<G extends GraphDef>(
           const afterFilter =
             after === undefined ? sql`` : sql`AND ${idOrder} > ${after}`;
           return backend.execute<T>(
-            asCompiledRowsSql(sql`
+            asCompiledSelectSql(sql`
               SELECT r.* FROM ${table} r
               WHERE r.graph_id = ${target.graphId} AND r.kind = ${kind}
                 ${intervalFilter} ${idFilter} ${afterFilter}
@@ -166,7 +166,7 @@ export function createRecordedBaseReader<G extends GraphDef>(
       const afterFilter =
         after === undefined ? sql`` : sql`AND ${idOrder} > ${after}`;
       return backend.execute<RawIdentityAssertionRow>(
-        asCompiledRowsSql(sql`
+        asCompiledSelectSql(sql`
           SELECT r.* FROM ${table} r
           WHERE r.graph_id = ${target.graphId}
             AND r.deleted_at IS NULL ${stateFilter}

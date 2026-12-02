@@ -106,8 +106,8 @@ const EXCLUDED_COUNT = 5;
 // Capturing the four optional node insert members removes four duplicate reads.
 const TOTAL_ROW_COUNT = 379;
 const ANNOTATED_RESIDUE_KEYS = [
-  "backend/migrate-recorded-time.ts:168#executeStatement",
-  "backend/migrate-recorded-time.ts:175#executeStatement",
+  "backend/migrate-recorded-time.ts:171#executeStatement",
+  "backend/migrate-recorded-time.ts:178#executeStatement",
   "identity/sql-target.ts:101#executeStatement",
   "identity/sql-target.ts:155#executeStatement",
   "store/recorded-capture/guards.ts:78#executeStatement",
