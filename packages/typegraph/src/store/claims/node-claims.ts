@@ -626,9 +626,9 @@ export type NodeClaimContext = Readonly<{
   registry: KindRegistry;
   lock: GraphWriteLock;
   /**
-   * The operation the claims run in: the write frame's. A compensation that
-   * finds the transaction failed marks the managed write session of that
-   * operation's session (`markWriteTransactionAborted`).
+   * The operation the claims run in: the write frame's. Its session decides
+   * whether a failed write's reservations are given back (no transaction)
+   * or left to the boundary rule (`giveBackClaims`).
    */
   operation: OperationEntry;
   claimsVerdict: ClaimsVerdictThunk;
