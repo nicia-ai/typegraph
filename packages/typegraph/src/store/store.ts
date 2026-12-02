@@ -5846,7 +5846,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           },
         };
       } catch (error) {
-        exitCall(txOperation);
+        settleCall(txOperation, callFailed(error));
         releaseCapture?.();
         releaseGraphCapture?.();
         throw error;
@@ -5951,15 +5951,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           scope.abandon(error);
           throw error;
         }
-        let recordedByGraph: RecordedFlushInstants;
-        try {
-          recordedByGraph =
+        const recordedByGraph: RecordedFlushInstants = await runSettledCall(
+          flushCall,
+          () =>
             mutationWitness?.mutated === true ?
-              await this.#engineRecordedFlushInstants(txBackend)
-            : await scope.flush();
-        } finally {
-          exitCall(flushCall);
-        }
+              this.#engineRecordedFlushInstants(txBackend)
+            : scope.flush(),
+        );
         return transactionOutcome(
           result,
           receiptRecorder,
@@ -7780,38 +7778,39 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         ),
       );
       const target = baselineOperation.backend;
-      let outcome: TransactionOutcome<T>;
       let releaseGraphCapture: (() => void) | undefined;
+      let outcome: TransactionOutcome<T>;
       try {
-        refuseNativeReadOnlyWrite(
-          operationSession(baselineOperation),
-          "store.withEvolvedTransaction()",
-        );
-        releaseGraphCapture = this.#holdRecordedGraphCapture(
-          operationSession(baselineOperation),
-        );
-        await lockSchemaVersionForStoreWrite(
-          {
-            graphId: this.graphId,
-            schemaVersion: plan.baseline.version,
-          },
-          baselineOperation,
-        );
-        await assertEvolutionPlanBaseline(
-          plan,
-          await target.getActiveSchema(this.graphId),
-        );
-        // The admission is handed over to the recorded transaction's own
-        // call, never released before it (`#runAdoptedRecordedTransaction`).
-        outcome = await candidate.#runAdoptedRecordedTransaction(
-          target,
-          externalTx,
-          fn,
-          this,
-          baselineOperation,
-        );
+        outcome = await runSettledCall(baselineOperation, async () => {
+          refuseNativeReadOnlyWrite(
+            operationSession(baselineOperation),
+            "store.withEvolvedTransaction()",
+          );
+          releaseGraphCapture = this.#holdRecordedGraphCapture(
+            operationSession(baselineOperation),
+          );
+          await lockSchemaVersionForStoreWrite(
+            {
+              graphId: this.graphId,
+              schemaVersion: plan.baseline.version,
+            },
+            baselineOperation,
+          );
+          await assertEvolutionPlanBaseline(
+            plan,
+            await target.getActiveSchema(this.graphId),
+          );
+          // The admission is handed over to the recorded transaction's own
+          // call, never released before it (`#runAdoptedRecordedTransaction`).
+          return candidate.#runAdoptedRecordedTransaction(
+            target,
+            externalTx,
+            fn,
+            this,
+            baselineOperation,
+          );
+        });
       } finally {
-        exitCall(baselineOperation);
         releaseGraphCapture?.();
       }
       return {
@@ -7890,6 +7889,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ),
     );
     let releaseGraphCapture: (() => void) | undefined;
+    // The schema writes run under an operation of the schema-write adoption's
+    // own session, so a failure is judged against its marks as well as the
+    // preflight call's.
+    let adoptedOperation: OperationEntry | undefined;
     const { adoptedBackend, committed } = await (async () => {
       try {
         refuseNativeReadOnlyWrite(
@@ -7922,10 +7925,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // statement, by the call `preflight` counts, which is running on this
         // native transaction, so no unit of another call can have opened on
         // it since (`openOperationUnit` refuses one beside a running call).
-        const adoptedOperation = enterOperation(
+        const schemaWriteOperation = enterOperation(
           openTransactionSession(adopted.backend),
         );
-        const adoptedBackend = adoptedOperation.backend;
+        adoptedOperation = schemaWriteOperation;
+        const adoptedBackend = schemaWriteOperation.backend;
         const active = adopted.activeSchema;
         await assertEvolutionPlanBaseline(plan, active);
         await this.#assertNoPendingRemovalFor(
@@ -7961,7 +7965,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                   storage.provisionInCommit,
                 );
               },
-        })(adoptedOperation);
+        })(schemaWriteOperation);
         if (requirements.vectorSlots.length > 0) {
           const provision = adoptedBackend.ensureVectorSlotContributions;
           if (provision === undefined) {
@@ -7984,7 +7988,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         });
         return { adoptedBackend, committed };
       } catch (error) {
-        exitCall(preflight);
+        if (adoptedOperation !== undefined) {
+          settleCall(adoptedOperation, callFailed(error));
+        }
+        settleCall(preflight, callFailed(error));
         releaseGraphCapture?.();
         throw error;
       }
@@ -7993,15 +8000,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     try {
       // The admission is handed over to the recorded transaction's own
       // call, never released before it (`#runAdoptedRecordedTransaction`).
-      outcome = await candidate.#runAdoptedRecordedTransaction(
-        adoptedBackend,
-        externalTx,
-        fn,
-        this,
-        preflight,
+      outcome = await runSettledCall(preflight, () =>
+        candidate.#runAdoptedRecordedTransaction(
+          adoptedBackend,
+          externalTx,
+          fn,
+          this,
+          preflight,
+        ),
       );
     } finally {
-      exitCall(preflight);
       releaseGraphCapture?.();
     }
     return {
