@@ -26,7 +26,9 @@ import {
 import {
   enterCall,
   enterOperation,
-  exitCall,
+  CALL_SUCCEEDED,
+  callFailed,
+  settleCall,
   type OperationBackend,
   type TransactionSession,
 } from "./operation-scope";
@@ -154,6 +156,7 @@ export async function assertReadSetUnchangedSince<G extends GraphDef>(
   // unit is open, and in flight until its last statement has settled.
   const operation = enterCall(enterOperation(session));
   let delta: Awaited<ReturnType<typeof changesInReadSet>>;
+  let outcome = CALL_SUCCEEDED;
   try {
     const txBackend = operation.backend;
     // The open engine callback must have reserved the writer slot. A plan or
@@ -192,8 +195,11 @@ export async function assertReadSetUnchangedSince<G extends GraphDef>(
       anchor,
       regions,
     );
+  } catch (error) {
+    outcome = callFailed(error);
+    throw error;
   } finally {
-    exitCall(operation);
+    settleCall(operation, outcome);
   }
   if (delta.kind === "unbounded") {
     throw new ReadSetUnverifiableError({ graphId, anchor });

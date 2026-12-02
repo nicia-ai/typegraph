@@ -41,9 +41,8 @@ import {
   enterOperation,
   enterReadCall,
   type EntryScope,
-  exitCall,
+  runSettledCall,
   exitReadCall,
-  failWriteCall,
   type Operation,
   type OperationEntry,
   operationEntryBackend,
@@ -568,16 +567,11 @@ export function createNodeCollection<
   ): Promise<T> {
     const record = pinNodeWriteIntent(receiptRecorders, kind, method, args);
     const call = enterCall(enterOperation(writes, parent));
-    try {
+    return runSettledCall(call, async () => {
       const result = await run(call);
       record();
       return result;
-    } catch (error) {
-      failWriteCall(call, error);
-      throw error;
-    } finally {
-      exitCall(call);
-    }
+    });
   }
 
   return {
@@ -917,11 +911,7 @@ export function createNodeCollection<
 
     async planDelete(id: NodeId<N>): Promise<NodeDeletePlan | undefined> {
       const call = enterCall(enterOperation(writes, parent));
-      try {
-        return await executeNodeDeletePlan(kind, id, call);
-      } finally {
-        exitCall(call);
-      }
+      return runSettledCall(call, () => executeNodeDeletePlan(kind, id, call));
     },
 
     async find(

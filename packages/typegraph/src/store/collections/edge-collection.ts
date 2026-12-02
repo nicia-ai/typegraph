@@ -38,9 +38,8 @@ import {
   enterReadCall,
   enterTargetOperation,
   type EntryScope,
-  exitCall,
+  runSettledCall,
   exitReadCall,
-  failWriteCall,
   type Operation,
   type OperationEntry,
   operationEntryBackend,
@@ -512,16 +511,11 @@ export function createEdgeCollection<
   ): Promise<T> {
     const record = pinEdgeWriteIntent(receiptRecorders, kind, method, args);
     const call = enterCall(enterOperation(writes, parent));
-    try {
+    return runSettledCall(call, async () => {
       const result = await run(call);
       record();
       return result;
-    } catch (error) {
-      failWriteCall(call, error);
-      throw error;
-    } finally {
-      exitCall(call);
-    }
+    });
   }
 
   const mapRows = (rows: readonly EdgeRow[]): Edge<E>[] =>
