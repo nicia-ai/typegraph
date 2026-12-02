@@ -35,7 +35,11 @@ import {
   type TransactionBackend,
 } from "../src/backend/types";
 import { defineEdge, defineGraph, defineNode } from "../src/core";
-import { CompilerInvariantError, EdgeAcyclicityError } from "../src/errors";
+import {
+  CompilerInvariantError,
+  EdgeAcyclicityError,
+  TransactionClosedError,
+} from "../src/errors";
 import { sql } from "../src/query/sql-fragment";
 import {
   asCompiledRowsSql,
@@ -46,7 +50,10 @@ import {
   asCompiledWriteRowsSql,
   registerReadTemplate,
 } from "../src/query/sql-intent";
-import { resolveNativeTransactionState } from "../src/store/native-transaction-state";
+import {
+  recordNativeGenerationEnd,
+  resolveNativeTransactionState,
+} from "../src/store/native-transaction-state";
 import {
   enterOperation,
   observeOperationEffectMarks,
@@ -325,7 +332,7 @@ describe("the write gateway classifies every dispatch", () => {
 
   it("classifies raw SQL by its read and scratch brands, a write brand outranking both", async () => {
     const { session } = createFakeSession();
-    const gateway = deriveTransactionGateway(session);
+    const gateway = sessionLayer(session);
     const { dispatches, restore } = observeDispatches();
     restores.push(restore);
 
@@ -354,9 +361,64 @@ describe("the write gateway classifies every dispatch", () => {
     ]);
   });
 
+  it("refuses every class of statement, scratch included, once the engine ended the session's transaction", async () => {
+    const { session, invocations } = createFakeSession();
+    const gateway = sessionLayer(session);
+    const { dispatches, restore } = observeDispatches();
+    restores.push(restore);
+    const cause = new Error("the engine ended the transaction");
+    recordNativeGenerationEnd(
+      resolveNativeTransactionState(session),
+      "ended",
+      cause,
+    );
+
+    const refusals = await Promise.all(
+      [
+        () => gateway.execute(asCompiledSelectSql(sql`SELECT 1`)),
+        () =>
+          gateway.execute(
+            asCompiledScratchRowsSql(
+              sql`UPDATE "typegraph_iterative_run" SET depth = 1 RETURNING node_id`,
+            ),
+          ),
+        () =>
+          gateway.executeTemporaryStatement?.(
+            asCompiledTemporaryStatementSql(
+              sql`DROP TABLE IF EXISTS "typegraph_iterative_run"`,
+            ),
+          ),
+        () => gateway.execute(asControlSql(asCompiledRowsSql(sql`SELECT 2`))),
+        () => gateway.execute(asCompiledRowsSql(sql`DELETE FROM t`)),
+      ].map(async (dispatch) => {
+        try {
+          await dispatch();
+        } catch (error) {
+          return error instanceof TransactionClosedError && error.cause;
+        }
+        return "sent";
+      }),
+    );
+
+    expect(dispatches.map((dispatch) => dispatch.statementClass)).toEqual([
+      "read",
+      "scratch",
+      "scratch",
+      "control",
+      "effect",
+    ]);
+    expect(refusals).toEqual([cause, cause, cause, cause, cause]);
+    expect(invocations).toEqual([]);
+    // A member that sends no statement still answers.
+    gateway.compileSql?.(sql`SELECT 3`);
+    expect(invocations.map((invocation) => invocation.member)).toEqual([
+      "compileSql",
+    ]);
+  });
+
   it("classifies an executeRaw read only for the exact text of a live read template", async () => {
     const { session } = createFakeSession();
-    const gateway = deriveTransactionGateway(session);
+    const gateway = sessionLayer(session);
     const { dispatches, restore } = observeDispatches();
     restores.push(restore);
     const compiled = asCompiledSelectSql(sql`SELECT 'registered' AS id`);
@@ -483,7 +545,7 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
 
   it("never charges a read- or scratch-branded statement or compileSql, and charges a locking read", async () => {
     const { session } = createFakeSession();
-    const gateway = deriveTransactionGateway(session);
+    const gateway = sessionLayer(session);
     let charges = 0;
     const binding = bindGatewayCharge(gateway, () => {
       charges += 1;
