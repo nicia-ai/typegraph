@@ -5754,6 +5754,17 @@ type NativeTransactionState = Readonly<{
             cause: unknown;
         }> | undefined;
     }[];
+    establishedSavepoints: (Readonly<{
+        owner: "store" | "member";
+        savepoint: string;
+    }> | Readonly<{
+        owner: "engine";
+        recovery: {
+            failure: Readonly<{
+                cause: unknown;
+            }> | undefined;
+        };
+    }>)[];
     engineReadsInFlight: object[];
     engineCallsInFlight: object[];
     storeCallsInFlight: object[];
@@ -5764,6 +5775,18 @@ type NativeTransactionState = Readonly<{
             cause: unknown;
         }> | undefined;
     };
+    generation: {
+        end: Readonly<{
+            state: "aborted" | "ended";
+            cause: unknown;
+        }> | undefined;
+    };
+    failedUnits: Readonly<{
+        unit: object;
+        depth: number;
+        state: "aborted" | "pending";
+        cause: unknown;
+    }>[];
 }>;
 
 // @public
@@ -6442,6 +6465,8 @@ type Operation<Engine extends TransactionBackend = TransactionBackend> = Operati
         }> | undefined;
     } | undefined;
     [OPERATION_EFFECT_DISPATCH]?: (() => void) | undefined;
+    [OPERATION_MARKS]: number;
+    [OPERATION_BINDINGS]: OperationGatewayBinding[] | undefined;
 } & Readonly<{
     [OPERATION_SESSION]: TransactionSession<Engine>;
     [OPERATION_ROOT]: Operation;
@@ -6451,10 +6476,16 @@ type Operation<Engine extends TransactionBackend = TransactionBackend> = Operati
 }>>;
 
 // @public (undocumented)
+const OPERATION_BINDINGS: unique symbol;
+
+// @public (undocumented)
 const OPERATION_EFFECT_DISPATCH: unique symbol;
 
 // @public (undocumented)
 const OPERATION_IN_FLIGHT: unique symbol;
+
+// @public (undocumented)
+const OPERATION_MARKS: unique symbol;
 
 // @public (undocumented)
 const OPERATION_PARENT: unique symbol;
@@ -6473,6 +6504,12 @@ const OPERATION_SESSION: unique symbol;
 
 // @public
 type OperationEntry = GraphBackend | Operation;
+
+// @public
+type OperationGatewayBinding = readonly [
+gateway: object,
+binding: OperationScoped<TransactionBackend>
+];
 
 // @public
 type OperationHookContext = HookContext & OperationOutcomeFacts & Readonly<{
