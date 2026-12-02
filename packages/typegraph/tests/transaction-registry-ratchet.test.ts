@@ -206,6 +206,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "other",
     reason: "Keyed by a Store (an evolved view).",
   },
+  "store/algorithms/tarjan.ts#visited": {
+    keyedBy: "call-local",
+    reason:
+      "Tracks each vertex during a single strongly connected components traversal.",
+  },
   "store/acyclicity.ts#byRegistry": {
     keyedBy: "other",
     reason: "KindRegistry.",

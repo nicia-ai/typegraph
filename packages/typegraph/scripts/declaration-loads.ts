@@ -19,11 +19,11 @@
  * brings the subpath into the consumer's program without a runtime import,
  * and TypeScript then names the type through the subpath's public specifier.
  *
- * The map is a star through the root: the root loads each subpath that
- * exports a name some covered entrypoint needs, and every other entrypoint
- * loads the root, except the adapters' runtime-specific variants
+ * Most entrypoints load the root directly. The local SQLite store loads
+ * interchange for its bootstrap options and reaches the root through it.
+ * The root loads the owners of the shared names. The runtime-specific adapters
  * (`/adapters/drizzle/sqlite/local`, `/adapters/drizzle/sqlite/libsql`,
- * `/adapters/drizzle/postgres/pglite`), which load nothing: the only types
+ * `/adapters/drizzle/postgres/pglite`) load nothing. The only types
  * they reference from elsewhere are reached through their adapter's
  * `SqliteTables` / `PostgresTables`, aliases of `ReturnType<typeof …>` that
  * declaration emit always spells out, never names. An entrypoint with no
@@ -66,7 +66,8 @@ export const DECLARATION_LOADS: Readonly<Record<string, readonly string[]>> = {
   "./interchange": LOADS_ROOT,
   "./profiler": LOADS_ROOT,
   "./provenance": LOADS_ROOT,
-  "./sqlite/local": LOADS_ROOT,
+  // The bootstrap loader names the portable import options. Interchange also loads the root.
+  "./sqlite/local": ["./interchange"],
   "./postgres/pglite": LOADS_ROOT,
   "./adapters/drizzle/sqlite": LOADS_ROOT,
   "./adapters/drizzle/postgres": LOADS_ROOT,

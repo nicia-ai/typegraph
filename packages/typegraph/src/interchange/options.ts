@@ -4,7 +4,11 @@ import { ConfigurationError } from "../errors";
 
 /** The public interchange entry points whose options are parsed here. */
 export type InterchangeOperation =
-  "importGraph" | "importGraphStream" | "exportGraph" | "exportGraphStream";
+  | "importGraph"
+  | "importGraphStream"
+  | "exportGraph"
+  | "exportGraphStream"
+  | "openLocalSqliteStoreFromInterchange";
 
 /**
  * Parses one interchange entry point's options, refusing a key the entry

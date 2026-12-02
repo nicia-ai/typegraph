@@ -313,6 +313,42 @@ export type WeaklyConnectedComponentMembership = Readonly<{
   size: number;
 }>;
 
+/** Options for exact directed strongly connected components. */
+export type StronglyConnectedComponentsOptions<G extends GraphDef> =
+  TemporalAlgorithmOptions &
+    Readonly<{
+      /** Edge kinds to follow in their stored direction. At least one is required. */
+      edges: readonly EdgeKinds<G>[];
+      /** Exact node kinds in the induced subgraph. Defaults to all node kinds. */
+      nodeKinds?: readonly NodeKinds<G>[];
+      /** Omit singletons without a visible self-loop. Defaults to false. */
+      cyclesOnly?: boolean;
+      /**
+       * Maximum total visible node and edge rows in the induced subgraph.
+       * Parallel edges count individually. Must be a positive safe integer.
+       * Defaults to 100,000. Exceeding it throws GraphAlgorithmWorkingSetLimitError.
+       */
+      maxWorkingSetSize?: number;
+    }>;
+
+export type InternalStronglyConnectedComponentsOptions<G extends GraphDef> =
+  InternalTemporalAlgorithmOptions &
+    Omit<StronglyConnectedComponentsOptions<G>, keyof TemporalAlgorithmOptions>;
+
+/** One visible node's membership in an exact strongly connected component. */
+export type StronglyConnectedComponentMembership = Readonly<{
+  id: string;
+  kind: string;
+  /** Id of the smallest member by (kind, id) in binary order. */
+  componentId: string;
+  /** Kind paired with componentId to identify the representative. */
+  componentKind: string;
+  /** Number of nodes in the component. */
+  componentSize: number;
+  /** True when the component has multiple members or a visible self-loop. */
+  hasCycle: boolean;
+}>;
+
 /**
  * Options for deterministic Community Detection using Label Propagation
  * (CDLP).

@@ -29,6 +29,8 @@ import type {
   DynamicNodeCollection,
   DynamicNodeReference,
   EdgeBulkUpsertItem,
+  GraphAlgorithms,
+  InternalGraphAlgorithms,
   AdapterHistoryStore,
   AdapterHistoryTransactionContext,
   AdapterRecordedReadStore,
@@ -41,6 +43,9 @@ import type {
   RecordedReadStore,
   ScopedMeasure,
   StoreRef,
+  StoreViewStronglyConnectedComponentsOptions,
+  StronglyConnectedComponentMembership,
+  StronglyConnectedComponentsOptions,
   TransactionOutcome,
   TransactionReceipt,
 } from "../dist/store-entry";
@@ -506,6 +511,54 @@ declare const nativeTransaction: NativeTransaction;
 expectNotAssignable<AdapterBackend<OtherNativeTransaction>>(adapterBackend);
 const portableStore = createStore(graph, backend);
 expectType<Store<typeof graph>>(portableStore);
+
+expectAssignable<GraphAlgorithms<typeof graph>>(
+  {} as Omit<GraphAlgorithms<typeof graph>, "stronglyConnectedComponents">,
+);
+expectAssignable<InternalGraphAlgorithms<typeof graph>>(
+  {} as Omit<
+    InternalGraphAlgorithms<typeof graph>,
+    "stronglyConnectedComponents"
+  >,
+);
+const sccOptions: StronglyConnectedComponentsOptions<typeof graph> = {
+  edges: ["knows"],
+  nodeKinds: ["Person"],
+  cyclesOnly: true,
+  maxWorkingSetSize: 100,
+  temporalMode: "includeEnded",
+};
+expectType<Promise<readonly StronglyConnectedComponentMembership[]>>(
+  portableStore.algorithms.stronglyConnectedComponents(sccOptions),
+);
+expectError(
+  portableStore.algorithms.stronglyConnectedComponents({ edges: ["missing"] }),
+);
+expectError(
+  portableStore.algorithms.stronglyConnectedComponents({
+    edges: ["knows"],
+    nodeKinds: ["Missing"],
+  }),
+);
+const sccView = portableStore.asOf("2025-01-01T00:00:00.000Z");
+const sccViewOptions: StoreViewStronglyConnectedComponentsOptions<
+  typeof graph
+> = {
+  edges: ["knows"],
+  cyclesOnly: true,
+};
+expectType<Promise<readonly StronglyConnectedComponentMembership[]>>(
+  sccView.algorithms.stronglyConnectedComponents(sccViewOptions),
+);
+expectType<Promise<readonly StronglyConnectedComponentMembership[]>>(
+  sccView.stronglyConnectedComponents(sccViewOptions),
+);
+expectError(
+  sccView.stronglyConnectedComponents({
+    edges: ["knows"],
+    temporalMode: "current",
+  }),
+);
 expectType<BackendCapabilities>(portableStore.capabilities);
 expectNotAssignable<AdapterStore<typeof graph, NativeTransaction>>(
   portableStore,

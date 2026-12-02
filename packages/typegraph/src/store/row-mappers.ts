@@ -42,8 +42,10 @@ function nullToUndefined<T>(value: T | null | undefined): T | undefined {
  * Reserved keys (id, kind, meta) in props are filtered out to prevent collisions.
  * Null values from database are normalized to undefined.
  */
-export function rowToNode(row: NodeRow): Node {
-  const rawProps = rowPropsToObject(row.props);
+export function rowToNode(
+  row: NodeRow,
+  rawProps = rowPropsToObject(row.props),
+): Node {
   const props = filterReservedKeys(rawProps, RESERVED_NODE_KEYS);
   return {
     kind: row.kind,
@@ -81,8 +83,10 @@ export function rowToNodeMeta(
  * Reserved keys in props are filtered out to prevent collisions.
  * Null values from database are normalized to undefined.
  */
-export function rowToEdge(row: EdgeRow): Edge {
-  const rawProps = rowPropsToObject(row.props);
+export function rowToEdge(
+  row: EdgeRow,
+  rawProps = rowPropsToObject(row.props),
+): Edge {
   const props = filterReservedKeys(rawProps, RESERVED_EDGE_KEYS);
   return {
     id: row.id,

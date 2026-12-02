@@ -22,6 +22,7 @@ import {
   type GraphBackend,
   implies,
   inverseOf,
+  materializeGraph,
   narrower,
   param,
   partOf,
@@ -197,3 +198,6 @@ export const peopleNamedCount = (store: DeclaredStore) =>
 
 export const minimalStore = (backend: GraphBackend) =>
   createStore(minimalGraph, backend);
+
+export const materialized = (store: Store<typeof graph>) =>
+  materializeGraph(store);

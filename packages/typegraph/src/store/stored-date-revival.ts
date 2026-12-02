@@ -57,7 +57,8 @@
  * JSON rather than props (the set-update patch and the `compareAndSet`
  * expectation), and refuses a `Date` whose text would not read back as one.
  *
- * Reads are unchanged: they return the stored text.
+ * The materialized graph read uses the output-side plan below. Collection
+ * reads return stored props, with dates represented as text.
  */
 import { type z } from "zod";
 
@@ -67,6 +68,10 @@ import {
   hasOverwriteCheckInWrapperChain,
   unwrapTransparentWrappers,
 } from "../core/schema-wrappers";
+import {
+  type FieldTypeInfo,
+  kindShapeTypeInfo,
+} from "../query/schema-introspector";
 import { isPortableTimestamp } from "../utils/date";
 import { isPlainObject } from "../utils/object";
 import {
@@ -103,9 +108,7 @@ function reviveStoredDatesInner(schema: z.ZodType, value: unknown): unknown {
   if (hasOverwriteCheck(unwrapped)) return value;
   const def = unwrapped.def as SchemaDef;
   if (unwrapped.type === "date") {
-    return typeof value === "string" && isPortableTimestamp(value) ?
-        new Date(value)
-      : value;
+    return decodeStoredDate(value);
   }
   const shape = objectSchemaShape(unwrapped);
   if (shape !== undefined) {
@@ -217,4 +220,162 @@ export function encodeStoredDatesFor(
     : unrevived.path.startsWith("[") ? `${path}${unrevived.path}`
     : `${path}.${unrevived.path}`;
   return { kind: "not-revivable", path: prefixed };
+}
+
+/**
+ * A stored value at a position whose schema output is a `Date`, as a read
+ * returns it: portable timestamp text ({@link isPortableTimestamp}) becomes the
+ * `Date` it encodes, a `Date` (a driver's `timestamptz`, or a custom backend
+ * that already decoded) passes through, and every other value is returned
+ * exactly as stored.
+ */
+function decodeStoredDate(value: unknown): unknown {
+  return typeof value === "string" && isPortableTimestamp(value) ?
+      new Date(value)
+    : value;
+}
+
+/**
+ * The positions under a value that lead to a date, compiled from its field
+ * typing: the date itself, the declared keys of an object that lead to one,
+ * the element of an array, or the value of a record. A value with no date
+ * position has no plan.
+ */
+export type StoredReadPlan =
+  | Readonly<{ form: "date" }>
+  | Readonly<{
+      form: "object";
+      keys: readonly (readonly [key: string, plan: StoredReadPlan])[];
+    }>
+  | Readonly<{ form: "array"; element: StoredReadPlan }>
+  | Readonly<{ form: "record"; value: StoredReadPlan }>;
+
+const DATE_PLAN: StoredReadPlan = Object.freeze({ form: "date" });
+
+function storedReadPlan(info: FieldTypeInfo): StoredReadPlan | undefined {
+  switch (info.valueType) {
+    case "date": {
+      return DATE_PLAN;
+    }
+    case "array": {
+      const element =
+        info.elementTypeInfo === undefined ?
+          undefined
+        : storedReadPlan(info.elementTypeInfo);
+      return element === undefined ? undefined : (
+          Object.freeze({ form: "array", element })
+        );
+    }
+    case "object": {
+      if (info.shape !== undefined) return shapeReadPlan(info.shape);
+      const value =
+        info.recordValueType === undefined ?
+          undefined
+        : storedReadPlan(info.recordValueType);
+      return value === undefined ? undefined : (
+          Object.freeze({ form: "record", value })
+        );
+    }
+    case "boolean":
+    case "embedding":
+    case "number":
+    case "string":
+    case "unknown": {
+      return undefined;
+    }
+  }
+}
+
+function shapeReadPlan(
+  shape: Readonly<Record<string, FieldTypeInfo>>,
+): StoredReadPlan | undefined {
+  const keys = Object.entries(shape).flatMap(([key, info]) => {
+    const plan = storedReadPlan(info);
+    return plan === undefined ? [] : [[key, plan] as const];
+  });
+  return keys.length === 0 ?
+      undefined
+    : Object.freeze({ form: "object", keys: Object.freeze(keys) });
+}
+
+function decodeObjectPositions(
+  keys: readonly (readonly [string, StoredReadPlan])[],
+  value: Record<string, unknown>,
+): Record<string, unknown> {
+  const changed: (readonly [string, unknown])[] = [];
+  for (const [key, plan] of keys) {
+    if (!Object.hasOwn(value, key)) continue;
+    const element = value[key];
+    const next = decodeStoredValue(plan, element);
+    if (next !== element) changed.push([key, next]);
+  }
+  if (changed.length === 0) return value;
+  // Copied, never mutated: `value` may be an object a driver or a custom
+  // backend handed over. `Object.fromEntries` and the spread define own data
+  // properties, so a stored `__proto__` key stays a property rather than
+  // reaching the setter, and every key keeps its stored position.
+  return { ...value, ...Object.fromEntries(changed) };
+}
+
+function decodeRecordPositions(
+  plan: StoredReadPlan,
+  value: Record<string, unknown>,
+): Record<string, unknown> {
+  return decodeObjectPositions(
+    Object.keys(value).map((key) => [key, plan] as const),
+    value,
+  );
+}
+
+/**
+ * `value`, as stored at a position whose read plan is `plan`, with every
+ * date position decoded ({@link decodeStoredDate}). Returns `value` itself
+ * when there is no plan or nothing changed, and never mutates it.
+ */
+function decodeStoredValue(
+  plan: StoredReadPlan | undefined,
+  value: unknown,
+): unknown {
+  if (plan === undefined) return value;
+  switch (plan.form) {
+    case "date": {
+      return decodeStoredDate(value);
+    }
+    case "array": {
+      if (!Array.isArray(value)) return value;
+      const items = value as readonly unknown[];
+      const decoded = items.map((item) =>
+        decodeStoredValue(plan.element, item),
+      );
+      return decoded.some((item, index) => item !== items[index]) ? decoded : (
+          value
+        );
+    }
+    case "object": {
+      return isPlainObject(value) ?
+          decodeObjectPositions(plan.keys, value)
+        : value;
+    }
+    case "record": {
+      return isPlainObject(value) ?
+          decodeRecordPositions(plan.value, value)
+        : value;
+    }
+  }
+}
+
+/** The decoder plan for the date positions declared in a kind's output. */
+export function storedPropsReadPlan(
+  schema: z.ZodType,
+): StoredReadPlan | undefined {
+  const shape = kindShapeTypeInfo(schema);
+  return shape === undefined ? undefined : shapeReadPlan(shape);
+}
+
+/** Decode a row's stored props without re-running its Zod schema. */
+export function decodeStoredProps(
+  plan: StoredReadPlan | undefined,
+  props: Record<string, unknown>,
+): Record<string, unknown> {
+  return decodeStoredValue(plan, props) as Record<string, unknown>;
 }
