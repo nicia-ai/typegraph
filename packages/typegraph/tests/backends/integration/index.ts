@@ -20,6 +20,7 @@ export { registerClaimKeyOwnerIntegrationTests } from "./claim-key-owner";
 export { registerClaimLookupPreferenceIntegrationTests } from "./claim-lookup-preference";
 export { registerClaimOwnerIdentityIntegrationTests } from "./claim-owner-identity";
 export { registerClearIntegrationTests } from "./clear";
+export { registerClearFenceGatewayIntegrationTests } from "./clear-fence-gateway";
 export { registerCoalesceUpsertIntegrationTests } from "./coalesce-upserts";
 export { registerCollectionAggregateIntegrationTests } from "./collection-aggregates";
 export { registerCompositionAttachmentIntegrationTests } from "./composition-attachment";

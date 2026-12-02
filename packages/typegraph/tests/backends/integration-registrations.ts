@@ -36,6 +36,7 @@ import {
   registerClaimKeyOwnerIntegrationTests,
   registerClaimLookupPreferenceIntegrationTests,
   registerClaimOwnerIdentityIntegrationTests,
+  registerClearFenceGatewayIntegrationTests,
   registerClearIntegrationTests,
   registerCoalesceUpsertIntegrationTests,
   registerCollectionAggregateIntegrationTests,
@@ -381,6 +382,7 @@ export const INTEGRATION_REGISTRATIONS: readonly IntegrationRegistration[] = [
   { register: registerDateClaimKeyUpgradeIntegrationTests, weight: 1 },
   { register: registerStoreAnalysisIntegrationTests, weight: 2 },
   { register: registerClearIntegrationTests, weight: 3 },
+  { register: registerClearFenceGatewayIntegrationTests, weight: 1 },
   { register: registerGraphStorageIntegrationTests, weight: 10 },
   { register: registerAlgorithmIntegrationTests, weight: 19 },
   {
