@@ -110,9 +110,10 @@ describe.each(GUARDS)("the allowlist for $label", (guard) => {
   });
 
   it("states a reason for every entry", () => {
-    for (const [file, reason] of Object.entries(guard.allowlist)) {
-      expect(reason.length, file).toBeGreaterThan(MIN_REASON_LENGTH);
-    }
+    const unexplained = Object.entries(guard.allowlist)
+      .filter(([, reason]) => reason.length <= MIN_REASON_LENGTH)
+      .map(([file]) => file);
+    expect(unexplained).toEqual([]);
   });
 
   it("is enforced by a lint rule that fires on a use", () => {
