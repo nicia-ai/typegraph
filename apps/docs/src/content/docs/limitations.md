@@ -861,8 +861,9 @@ already running there. Await every call on one binding before starting a call on
 ## Graph Analytics Limits
 
 TypeGraph ships focused algorithms on `store.algorithms.*` — shortest path
-(weighted and unweighted), reachability, k-hop neighborhoods, degree, exact
-weakly connected components, deterministic label propagation, and
+(weighted and unweighted), widest path scores, reachability, k-hop
+neighborhoods, degree, exact weakly and strongly connected components, bounded
+elementary cycle enumeration, deterministic label propagation, and
 global/personalized PageRank. See
 [Graph Algorithms](/graph-algorithms) for the full API.
 
@@ -870,7 +871,6 @@ The following heavier analytics are **not** provided:
 
 - Modularity-optimizing community detection such as Leiden or Louvain
 - Centrality measures beyond degree (betweenness, closeness, eigenvector)
-- Strongly connected components
 - Topological sort
 - Graph partitioning
 

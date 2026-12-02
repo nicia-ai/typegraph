@@ -116,9 +116,9 @@ export function registerWidestPathScoresTests(
       await store.edges.worksAt.create(end, company, { role: "Member" });
 
       const expectedOut = [
-        scoreNode(company, -3),
         scoreNode(right, 5),
         scoreNode(end, 5),
+        scoreNode(company, -3),
         scoreNode(left, 9),
       ];
       const options = {
@@ -152,10 +152,10 @@ export function registerWidestPathScoresTests(
             direction: "both",
           }),
         ).resolves.toEqual([
-          scoreNode(company, -3),
           scoreNode(right, 5),
           scoreNode(end, 5),
           scoreNode(incoming, -4),
+          scoreNode(company, -3),
           scoreNode(left, 9),
         ]);
       }
@@ -168,7 +168,9 @@ export function registerWidestPathScoresTests(
           { kind: "Person", id: company.id },
           OPTIONS,
         ),
-      ).resolves.toEqual(expectedOut.slice(1));
+      ).resolves.toEqual(
+        expectedOut.filter((score) => score.kind === "Person"),
+      );
       await expect(
         store.algorithms.widestPathScores(
           { kind: "Product", id: source.id },
@@ -367,6 +369,126 @@ export function registerWidestPathScoresTests(
       await expect(
         store.algorithms.widestPathScores(expired, OPTIONS),
       ).resolves.toEqual([]);
+    });
+
+    it("takes the option shape of weightedShortestPath and honors workingMemory", async () => {
+      const store = context.getStore();
+      const source = await store.nodes.Person.create({ name: "Source" });
+      const end = await store.nodes.Person.create({ name: "End" });
+      await store.edges.knows.create(source, end, { weight: 2 });
+      await store.edges.knows.create(source, end, { weight: 7 });
+      const sharedOptions = {
+        edges: ["knows"],
+        direction: "out",
+        weightProperty: "weight",
+        defaultWeight: 1,
+        maxIterations: 10,
+        workingMemory: "32MB",
+        temporalMode: "current",
+      } as const;
+
+      await expect(
+        store.algorithms.widestPathScores(source, sharedOptions),
+      ).resolves.toEqual([scoreNode(end, 7)]);
+      await expect(
+        store.algorithms.weightedShortestPath(source, end, sharedOptions),
+      ).resolves.toMatchObject({ totalWeight: 2, depth: 1 });
+      await expect(
+        store.algorithms.widestPathScores(source, {
+          ...sharedOptions,
+          workingMemory: "lots",
+        }),
+      ).rejects.toMatchObject({ name: "ConfigurationError" });
+    });
+
+    it("orders scores by id then kind and resolves ties and degenerate shapes", async () => {
+      const store = context.getStore();
+      const source = await store.nodes.Person.create(
+        { name: "Source" },
+        { id: "m-source" },
+      );
+      const low = await store.nodes.Person.create({ name: "Low" }, { id: "a" });
+      const tied = await store.nodes.Person.create(
+        { name: "Tied" },
+        { id: "z-tied" },
+      );
+      const zero = await store.nodes.Person.create(
+        { name: "Zero" },
+        { id: "b-zero" },
+      );
+      const company = await store.nodes.Company.create(
+        { name: "Same ID as source" },
+        { id: "m-source" },
+      );
+      const unreachable = await store.nodes.Person.create(
+        { name: "Disconnected" },
+        { id: "unreachable" },
+      );
+      await store.edges.knows.create(source, source, { weight: 50 });
+      await store.edges.knows.create(source, low, { weight: -1.5 });
+      await store.edges.knows.create(source, low, { weight: -9 });
+      await store.edges.knows.create(source, tied, { weight: 4 });
+      await store.edges.knows.create(source, zero, { weight: 6 });
+      await store.edges.knows.create(zero, tied, { weight: 4 });
+      await store.edges.knows.create(zero, zero, { weight: 100 });
+      await store.edges.knows.create(unreachable, unreachable, { weight: 3 });
+      await store.edges.worksAt.create(low, company, { role: "Member" });
+
+      await expect(
+        store.algorithms.widestPathScores(source, {
+          ...OPTIONS,
+          defaultWeight: 0,
+        }),
+      ).resolves.toEqual([
+        scoreNode(low, -1.5),
+        scoreNode(zero, 6),
+        scoreNode(tied, 4),
+      ]);
+      await expect(
+        store.algorithms.widestPathScores(source, {
+          edges: ["knows", "worksAt"],
+          weightProperty: "weight",
+          defaultWeight: 0,
+        }),
+      ).resolves.toEqual([
+        scoreNode(low, -1.5),
+        scoreNode(zero, 6),
+        scoreNode(company, -1.5),
+        scoreNode(tied, 4),
+      ]);
+    });
+
+    it("refuses NaN, infinite, and out-of-range default weights like weightedShortestPath", async () => {
+      const store = context.getStore();
+      const source = await store.nodes.Person.create({ name: "Source" });
+      const end = await store.nodes.Person.create({ name: "End" });
+      await store.edges.knows.create(source, end, { weight: 1 });
+
+      for (const defaultWeight of [
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+        Number.MAX_VALUE,
+      ]) {
+        await expect(
+          store.algorithms.widestPathScores(source, {
+            ...OPTIONS,
+            defaultWeight,
+          }),
+        ).rejects.toMatchObject({
+          code: "CONFIGURATION_ERROR",
+          details: { defaultWeight },
+        });
+        await expect(
+          store.algorithms.weightedShortestPath(source, end, {
+            ...OPTIONS,
+            defaultWeight,
+          }),
+        ).rejects.toMatchObject({
+          code: "CONFIGURATION_ERROR",
+          details: { defaultWeight },
+        });
+      }
     });
 
     it("refuses to return partial scores at the iteration limit", async () => {

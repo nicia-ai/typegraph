@@ -75,8 +75,10 @@ silently switch to a second full algorithm implementation.
 | Hydrate an entity plus all its relationships | `store.subgraph()` |
 
 Traversal algorithms return lightweight `{ id, kind, depth }` records rather
-than fully hydrated nodes. WCC returns one
-`{ id, kind, componentId, componentKind, size }` membership per visible node.
+than fully hydrated nodes. WCC and SCC return one
+`{ id, kind, componentId, componentKind, size }` membership per visible node
+(SCC adds `hasCycle`), so the two results join on `(componentKind, componentId)`.
+`widestPathScores` returns `{ id, kind, score }` records ordered by `(id, kind)`.
 Label propagation returns `{ id, kind, labelId, labelKind }` memberships.
 PageRank returns `{ id, kind, score }` records ordered by descending score.
 Use `store.nodes.<Kind>.getByIds(...)` when you need the full node data.
@@ -233,7 +235,7 @@ const scores = await store.algorithms.widestPathScores(alice, {
   weightProperty: "capacity",
   direction: "out",
 });
-// Each row has { kind, id, score }, ordered by kind then ID.
+// Each row has { id, kind, score }, ordered by (id, kind) in binary order.
 ```
 
 Pass a node or an explicit `{ kind, id }` so nodes of different kinds can share an ID. The result omits the
@@ -246,7 +248,10 @@ weight within the supported magnitude (about 9.7e288), including edges disconnec
 `InvalidEdgeWeightError`. Other nonnumeric values, including numeric strings, raise the same error even with
 a default.
 
-The traversal accepts `direction` (`"out"`, `"in"`, or `"both"`), `temporalMode`, and `asOf`. Valid-time and
+The options match `weightedShortestPath` except that `maxHops` and `cyclePolicy` do not apply and weights may be
+negative: `edges`, `direction` (`"out"`, `"in"`, or `"both"`), `weightProperty`, `defaultWeight`, `maxIterations`,
+`workingMemory`, `temporalMode`, and `asOf`. Both algorithms refuse NaN, infinite, and nonnumeric weights with
+`InvalidEdgeWeightError`; only `weightedShortestPath` also refuses negative weights. Valid-time and
 recorded-time views supply their pinned coordinates. Each round propagates improvements until scores settle.
 `maxIterations` defaults to 1000 and includes the final round that confirms convergence. An exhausted bound
 raises `GraphAlgorithmConvergenceError`.
@@ -523,15 +528,18 @@ const cyclicMemberships = await store.algorithms.stronglyConnectedComponents({
   cyclesOnly: true,
   maxWorkingSetSize: 100_000, // default
 });
-// [{ id, kind, componentId, componentKind, componentSize, hasCycle }, ...]
+// [{ id, kind, componentId, componentKind, size, hasCycle }, ...]
 ```
 
 `edges` requires at least one registered edge kind. `nodeKinds` matches exact
 kinds and defaults to all visible nodes. An edge participates when both
 endpoints are in the selection and the edge is visible at the same temporal
-coordinate. The component representative is the smallest member by `(kind, id)`
-in binary order. Memberships are ordered by the representative's `(kind, id)`,
-then by the member's `(kind, id)`.
+coordinate. As in WCC, the component identity is the smallest `(id, kind)` member
+under portable binary ordering, `size` counts the component's visible nodes, and
+memberships are ordered by `(componentId, componentKind)`, then by the member's
+`(id, kind)`. Joining an SCC result to a WCC result on `(componentKind,
+componentId)` therefore needs no translation. `hasCycle` is true when the
+component has multiple members or a visible self-loop.
 
 One SQL statement reads the selected node and edge rows at a consistent
 snapshot, including on adapters without a temporary-table capability. TypeGraph
@@ -566,18 +574,21 @@ for (const cycle of cycles) {
 }
 ```
 
-Each cycle starts at its smallest node by `(kind, id)` in binary order.
+Each cycle starts at its smallest node by `(id, kind)` in binary order.
 `edges[i]` connects `nodes[i]` to `nodes[(i + 1) % length]`, so an edge
 closing a cycle requires no repeated node. A self-loop has length 1. When
 selected parallel edges connect the same two nodes, the hop uses the smallest
 edge ID in binary order, with edge kind breaking ties.
 
-The result is sorted by length and then by the canonical node sequence. A
-truncated sample follows deterministic depth-first discovery order before
-sorting and may omit shorter cycles. `truncated` is true when the search
-finds another cycle within `maxLength` after reaching `maxCycles`. Exactly
-`maxCycles` qualifying cycles returns `truncated: false` when the search
-exhausts the graph.
+The result is sorted by length and then by the canonical node sequence, which
+compares nodes by `(id, kind)`. When `maxCycles` truncates, the result is the
+first `maxCycles` cycles of that order: truncation drops the longest cycles and
+the canonically last cycles of the cut length, and never a shorter cycle in
+favor of a longer one. The same graph therefore returns the same cycles on
+every backend and run. `truncated` is true when the search finds another
+cycle within `maxLength` after reaching `maxCycles`. Exactly `maxCycles`
+qualifying cycles returns `truncated: false` when the search exhausts the
+graph.
 
 | Option | Default | Bound |
 |--------|---------|-------|
@@ -822,12 +833,11 @@ file — a good starting point for your own RAG + graph workloads.
 
 ## What's Not Included
 
-These algorithms cover shortest path (weighted and unweighted),
-reachability, neighborhoods, degree, weakly connected components,
-deterministic label propagation, and global and personalized PageRank. They
-do **not** cover:
+These algorithms cover shortest path (weighted and unweighted), widest path
+scores, reachability, neighborhoods, degree, weakly and strongly connected
+components, bounded elementary cycle enumeration, deterministic label
+propagation, and global and personalized PageRank. They do **not** cover:
 
-- Strongly connected components
 - Topological sort
 - Centrality measures beyond degree (betweenness, closeness, eigenvector)
 - Modularity-optimizing community detection such as Leiden or Louvain

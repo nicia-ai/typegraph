@@ -185,13 +185,14 @@ function indexWorkingNodes(rows: readonly WorkingRow[]): Iterable<WorkingNode> {
   return nodes.values();
 }
 
-export function compareKindThenId(
-  leftKind: string,
+/** Binary `(id, kind)` order: the component-representative rule shared with weakly connected components. */
+export function compareIdThenKind(
   leftId: string,
-  rightKind: string,
+  leftKind: string,
   rightId: string,
+  rightKind: string,
 ): number {
   return (
-    compareCodePoints(leftKind, rightKind) || compareCodePoints(leftId, rightId)
+    compareCodePoints(leftId, rightId) || compareCodePoints(leftKind, rightKind)
   );
 }

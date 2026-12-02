@@ -156,6 +156,60 @@ export function registerFindCyclesTests(context: IntegrationTestContext): void {
       });
     });
 
+    it("truncates shortest-first, dropping the longest cycles and the canonically last of the cut length", async () => {
+      const store = await context.createStore(graph);
+      const a = await store.nodes.Part.create({}, { id: "a" });
+      const b = await store.nodes.Part.create({}, { id: "b" });
+      const c = await store.nodes.Part.create({}, { id: "c" });
+      const d = await store.nodes.Part.create({}, { id: "d" });
+      const sink = await store.nodes.Part.create({}, { id: "e" });
+      const ab = await store.edges.link.create(a, b, {});
+      const bc = await store.edges.link.create(b, c, {});
+      const ca = await store.edges.link.create(c, a, {});
+      const ba = await store.edges.link.create(b, a, {});
+      const de = await store.edges.link.create(d, sink, {});
+      const ed = await store.edges.link.create(sink, d, {});
+      const loop = await store.edges.link.create(sink, sink, {});
+
+      const selfLoop = cycle([sink], [loop]);
+      const firstPair = cycle([a, b], [ab, ba]);
+      const secondPair = cycle([d, sink], [de, ed]);
+      const triangle = cycle([a, b, c], [ab, bc, ca]);
+      // Depth-first discovery finds the triangle from "a" before the later
+      // loop, but truncation must still keep the shorter cycles.
+      await expect(store.algorithms.findCycles(options)).resolves.toEqual({
+        cycles: [selfLoop, firstPair, secondPair, triangle],
+        truncated: false,
+      });
+      await expect(
+        store.algorithms.findCycles({ ...options, maxCycles: 3 }),
+      ).resolves.toEqual({
+        cycles: [selfLoop, firstPair, secondPair],
+        truncated: true,
+      });
+      await expect(
+        store.algorithms.findCycles({ ...options, maxCycles: 2 }),
+      ).resolves.toEqual({
+        cycles: [selfLoop, firstPair],
+        truncated: true,
+      });
+      await expect(
+        store.algorithms.findCycles({ ...options, maxCycles: 1 }),
+      ).resolves.toEqual({ cycles: [selfLoop], truncated: true });
+      await expect(
+        store.algorithms.findCycles({ ...options, maxCycles: 4 }),
+      ).resolves.toEqual({
+        cycles: [selfLoop, firstPair, secondPair, triangle],
+        truncated: false,
+      });
+      await expect(
+        store.algorithms.findCycles({ ...options, maxCycles: 3, maxLength: 2 }),
+      ).resolves.toEqual({
+        cycles: [selfLoop, firstPair, secondPair],
+        truncated: false,
+      });
+    });
+
     it("bounds a single read on an adapter without transactions or temporary tables", async () => {
       const store = await context.createStore(graph);
       const first = await store.nodes.Part.create({}, { id: "first" });

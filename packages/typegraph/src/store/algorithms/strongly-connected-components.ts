@@ -2,7 +2,7 @@ import type { GraphDef } from "../../core/define-graph";
 import { requireDefined } from "../../utils/presence";
 import type { AlgorithmContext } from "./context";
 import {
-  compareKindThenId,
+  compareIdThenKind,
   isCyclicComponent,
   loadDirectedWorkingGraph,
   partitionDirectedWorkingGraph,
@@ -25,12 +25,12 @@ export async function executeStronglyConnectedComponents<G extends GraphDef>(
   );
   return memberships.toSorted(
     (left, right) =>
-      compareKindThenId(
-        left.componentKind,
+      compareIdThenKind(
         left.componentId,
-        right.componentKind,
+        left.componentKind,
         right.componentId,
-      ) || compareKindThenId(left.kind, left.id, right.kind, right.id),
+        right.componentKind,
+      ) || compareIdThenKind(left.id, left.kind, right.id, right.kind),
   );
 }
 
@@ -44,11 +44,11 @@ function describeMemberships(
   let representative = requireDefined(members[0]).identity;
   for (const { identity } of members) {
     if (
-      compareKindThenId(
-        identity.kind,
+      compareIdThenKind(
         identity.id,
-        representative.kind,
+        identity.kind,
         representative.id,
+        representative.kind,
       ) < 0
     ) {
       representative = identity;
@@ -58,7 +58,7 @@ function describeMemberships(
     ...identity,
     componentId: representative.id,
     componentKind: representative.kind,
-    componentSize: members.length,
+    size: members.length,
     hasCycle,
   }));
 }
