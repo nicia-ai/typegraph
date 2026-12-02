@@ -1076,7 +1076,12 @@ export type TransactionReceipt = Readonly<{
     edges: Readonly<Record<string, number>>;
     /** Completed identity assertion and retraction write intents. */
     identity: IdentityWriteSummary;
-    /** Sum of all node, edge, and identity write intents. */
+    /**
+     * Completed `tx.clear()` calls. Each one counts as a single write intent,
+     * however many rows it deleted.
+     */
+    clears: number;
+    /** Sum of all node, edge, identity, and clear write intents. */
     total: number;
   }>;
   /**

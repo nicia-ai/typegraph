@@ -6068,6 +6068,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         ...(identity === undefined ? {} : { identity }),
         ...this.#edgeCollectionAccess(scopedEdges),
         ...this.#nodeCollectionAccess(scopedNodes),
+        // The enclosing context's clear counts it in every enclosing receipt.
+        clear: async (
+          options?: Parameters<TransactionContext<G>["clear"]>[0],
+        ): Promise<void> => {
+          await context.clear(options);
+          scopeRecorder.recordClear();
+        },
         [TRANSACTION_RUNTIME]: surface.runtime,
       });
       // Non-enumerable, matching the outer context's own definition, so the
@@ -6788,6 +6795,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           });
           clearPendingRecordedGraphWrites(call, this.graphId);
           resetWriteTransactionAfterClear(call, graphLock);
+          receiptRecorder?.recordClear();
           registerSavepointState(session.native, activeClearState.checkpoint);
           activeClearState.cleared = true;
         } catch (error) {

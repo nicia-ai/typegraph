@@ -652,6 +652,34 @@ export function registerClearIntegrationTests(
       ]);
     });
 
+    it("counts each tx.clear() as a write intent on the receipt and on every enclosing tx.measure scope", async () => {
+      const store = context.getStore();
+      if (!store.backend.capabilities.execution.interactiveTransactions) return;
+      await store.nodes.Person.create({ name: "Before Clear" });
+
+      const clearOnly = await store.transactionWithReceipt(async (tx) => {
+        await tx.clear();
+      });
+      expect(clearOnly.receipt.writes).toMatchObject({ clears: 1, total: 1 });
+
+      const measured = await store.transactionWithReceipt(async (tx) => {
+        await tx.nodes.Person.create({ name: "Outer Write" });
+        const scope = await tx.measure(async (scoped) => {
+          await scoped.clear();
+        });
+        await tx.nodes.Person.create({ name: "After Clear" });
+        return scope.receipt.writes;
+      });
+      expect(measured.result).toMatchObject({ clears: 1, total: 1 });
+      expect(measured.receipt.writes).toMatchObject({
+        nodes: { Person: 2 },
+        clears: 1,
+        total: 3,
+      });
+      const people = await store.nodes.Person.find();
+      expect(people.map((person) => person.name)).toEqual(["After Clear"]);
+    });
+
     it("honors preserveContributionMaterializations: false and refuses stated preserve on backends without it", async () => {
       const store = context.getStore();
       const backend = store.backend;
@@ -786,6 +814,7 @@ export function registerClearIntegrationTests(
         },
       );
       expect(clearOnlyOutcome.receipt.recorded).toBeUndefined();
+      expect(clearOnlyOutcome.receipt.writes.clears).toBe(1);
       expect(await historyStore.recordedNow()).toBeUndefined();
       expect(await historyStore.nodes.Person.count()).toBe(0);
       const inspectionAfterEmptyClear = await inspectGraphStorage(historyStore);

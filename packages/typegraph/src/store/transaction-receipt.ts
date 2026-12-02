@@ -79,6 +79,8 @@ export type TransactionReceiptRecorder = Readonly<{
   recordNode: (kind: string, count: number) => void;
   recordEdge: (kind: string, count: number) => void;
   recordIdentity: (kind: IdentityWriteCounterName, count: number) => void;
+  /** Records one completed `tx.clear()`, a write intent of its own. */
+  recordClear: () => void;
   /**
    * Records `count` identity transition-log notes flushed for this
    * transaction's graph — an annotation of the writes `recordIdentity`
@@ -238,6 +240,7 @@ interface WriteCounters {
   readonly nodes: Record<string, number>;
   readonly edges: Record<string, number>;
   readonly identity: { -readonly [K in keyof IdentityWriteSummary]: number };
+  clears: number;
   total: number;
   /** Appended in delete order; each entry is one cascade's leaf-first closure. */
   readonly cascadedParts: CompositionCascadedPart[];
@@ -256,6 +259,7 @@ export function createTransactionReceiptRecorder(
       transitions: 0,
       total: 0,
     },
+    clears: 0,
     total: 0,
     cascadedParts: [],
   };
@@ -278,6 +282,11 @@ export function createTransactionReceiptRecorder(
       counters.total += count;
     },
 
+    recordClear(): void {
+      counters.clears += 1;
+      counters.total += 1;
+    },
+
     recordIdentityTransitions(count): void {
       if (count === 0) return;
       counters.identity.transitions += count;
@@ -291,12 +300,13 @@ export function createTransactionReceiptRecorder(
       const nodes = { ...counters.nodes };
       const edges = { ...counters.edges };
       const identity = { ...counters.identity };
-      const { total } = counters;
+      const { clears, total } = counters;
       const cascadedPartCount = counters.cascadedParts.length;
       return () => {
         restoreCounts(counters.nodes, nodes);
         restoreCounts(counters.edges, edges);
         Object.assign(counters.identity, identity);
+        counters.clears = clears;
         counters.total = total;
         counters.cascadedParts.length = cascadedPartCount;
       };
@@ -316,6 +326,7 @@ export function createTransactionReceiptRecorder(
           nodes: Object.freeze({ ...counters.nodes }),
           edges: Object.freeze({ ...counters.edges }),
           identity: Object.freeze({ ...counters.identity }),
+          clears: counters.clears,
           total: counters.total,
         }),
         cascadedParts: Object.freeze([...counters.cascadedParts]),

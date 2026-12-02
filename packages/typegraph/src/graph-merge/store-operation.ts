@@ -161,6 +161,9 @@ const evidenceSchema = z
                 total: countSchema,
               })
               .strict(),
+            // Absent from evidence written before receipts counted
+            // `tx.clear()`; no clear could be recorded then.
+            clears: countSchema.optional(),
             total: countSchema,
           })
           .strict(),
@@ -389,6 +392,7 @@ async function decodeEvidence(
             ...evidence.receipt.writes.identity,
             transitions: evidence.receipt.writes.identity.transitions ?? 0,
           },
+          clears: evidence.receipt.writes.clears ?? 0,
         },
         cascadedParts: evidence.receipt.cascadedParts ?? [],
         ...(evidence.receipt.recorded === undefined ?
