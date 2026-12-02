@@ -282,17 +282,25 @@ export function isDerivedFromGatewayCallLayer(backend: object): boolean {
 }
 
 /**
- * The session backend `backend` dispatches to when it is a gateway layer (a
- * session layer, or a call layer bound over one), and `backend` itself
- * otherwise: the identity a per-session memo keys by, so the call layers of
- * one session share one entry, and the session object an engine member that
- * takes a session argument (`recordedTime.revisionNow`, `lineage`) is handed,
- * as it was before the gateway existed.
+ * The session backend `backend` dispatches to: beneath the nearest gateway
+ * layer on its derivation chain (a session layer, a call layer bound over
+ * one, or either beneath a derivation such as a decorated operation's
+ * handle), and `backend` itself when no gateway layer is on it. The identity
+ * a per-session memo keys by, so the call layers of one session share one
+ * entry, and the session object an engine member that takes a session
+ * argument (`recordedTime.revisionNow`, `lineage`) is handed, as it was
+ * before the gateway existed.
  */
 export function gatewaySessionBackend<Backend extends object>(
   backend: Backend,
 ): Backend {
-  return (GATEWAY_BASES.get(backend) as Backend | undefined) ?? backend;
+  const own = GATEWAY_BASES.get(backend);
+  if (own !== undefined) return own as unknown as Backend;
+  for (const link of backendDerivationChain(backend)) {
+    const base = GATEWAY_BASES.get(link);
+    if (base !== undefined) return base as unknown as Backend;
+  }
+  return backend;
 }
 
 /**

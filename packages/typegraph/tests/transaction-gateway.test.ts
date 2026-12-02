@@ -17,7 +17,10 @@ import {
   registerAtomicSqlProgram,
   resolveRegisteredAtomicSqlBatchExecutor,
 } from "../src/backend/capabilities/atomic-sql-program";
-import { backendDerivationChain } from "../src/backend/derive-backend";
+import {
+  backendDerivationChain,
+  deriveBackend,
+} from "../src/backend/derive-backend";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../src/backend/member-classes";
 import {
   asControlSql,
@@ -28,6 +31,7 @@ import {
   deriveTransactionGateway,
   type GatewayDispatch,
   gatewaySessionBackend,
+  isSameSessionBackend,
   observeGatewayDispatches,
 } from "../src/backend/transaction-gateway";
 import {
@@ -504,6 +508,37 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
 
     expect(binding.insertEdge).toBe(insertEdgeWrittenDirectly);
     expect(session.insertEdge).not.toBe(insertEdgeWrittenDirectly);
+  });
+
+  it("resolves a derivation over a call layer to the session backend beneath it", async () => {
+    const { session } = createFakeSession();
+    const gateway = deriveTransactionGateway(session);
+    let charges = 0;
+    const binding = bindGatewayCharge(gateway, () => {
+      charges += 1;
+    });
+    const sibling = bindGatewayCharge(gateway, () => {
+      // Charges are not under test here.
+    });
+    // A decorated operation's handle (`decorateOperation`).
+    const decorated = deriveBackend(binding, {});
+    const { dispatches, restore } = observeDispatches();
+    restores.push(restore);
+
+    // What an engine member handed the session object issues on it
+    // (`lineage.revision`, `recordedTime.revisionNow`).
+    const engineSession = gatewaySessionBackend(decorated);
+    await engineSession.getNode("graph", "Kind", "id");
+    await engineSession.insertEdge({} as never);
+
+    console.log("dispatches through the gateway beneath the engine:", {
+      dispatches,
+      charges,
+    });
+    expect(engineSession).toBe(session);
+    expect({ dispatches, charges }).toEqual({ dispatches: [], charges: 0 });
+    expect(isSameSessionBackend(decorated, sibling)).toBe(true);
+    expect(isSameSessionBackend(sibling, decorated)).toBe(true);
   });
 
   it("binds a call only over a session's gateway", () => {
