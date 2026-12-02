@@ -5,13 +5,13 @@ import type { WorkingNode } from "../src/store/algorithms/directed-working-graph
 import { enumerateElementaryCycles } from "../src/store/algorithms/find-cycles";
 import { requireDefined } from "../src/utils/presence";
 
-function ring(size: number): WorkingNode[] {
+function ring(size: number, step: 1 | -1 = 1): WorkingNode[] {
   const nodes = Array.from({ length: size }, (_, index): WorkingNode => ({
     identity: { kind: "Node", id: String(index).padStart(5, "0") },
     outgoing: [],
   }));
   for (const [index, node] of nodes.entries()) {
-    const target = requireDefined(nodes[(index + 1) % size]);
+    const target = requireDefined(nodes[(index + step + size) % size]);
     node.outgoing.push({
       identity: { kind: "Link", id: `next-${index}` },
       target,
@@ -47,20 +47,48 @@ describe("bounded directed cycle search", () => {
     ).toMatchObject({ cycles: [{ length: 1 }], truncated: true });
   });
 
+  it("prunes sparse branches that cannot close within the length bound", () => {
+    const nodes = ring(43);
+    const first = requireDefined(nodes[0]);
+    const loop = { kind: "Link", id: "self" };
+    first.outgoing.push({ identity: loop, target: first });
+    for (let index = 1; index + 2 < nodes.length; index += 1) {
+      requireDefined(nodes[index]).outgoing.push({
+        identity: { kind: "Link", id: `skip-${index}` },
+        target: requireDefined(nodes[index + 2]),
+      });
+    }
+
+    // Every path through the overlapping diamonds needs more than twenty
+    // hops to return to the first vertex.
+    for (const maxCycles of [1, 100]) {
+      expect(
+        enumerateElementaryCycles(nodes, {
+          maxCycles,
+          maxLength: 20,
+          maxSearchSteps: 1_000_000,
+        }),
+      ).toEqual({
+        cycles: [{ nodes: [first.identity], edges: [loop], length: 1 }],
+        truncated: false,
+      });
+    }
+  });
+
   it("bounds work even when a cyclic component has no qualifying cycle", () => {
     const nodes = ring(20);
     expect(() =>
       enumerateElementaryCycles(nodes, {
         maxLength: 19,
         maxCycles: 100,
-        maxSearchSteps: 15,
+        maxSearchSteps: 18,
       }),
     ).toThrow(GraphAlgorithmSearchLimitError);
     expect(
       enumerateElementaryCycles(nodes, {
         maxLength: 19,
         maxCycles: 100,
-        maxSearchSteps: 210,
+        maxSearchSteps: 19,
       }),
     ).toEqual({ cycles: [], truncated: false });
   });
@@ -71,36 +99,34 @@ describe("bounded directed cycle search", () => {
       enumerateElementaryCycles(nodes, {
         maxLength: 3,
         maxCycles: 1,
-        // Six examined hops plus two copied pairs require eight steps.
-        maxSearchSteps: 7,
+        // Two reverse hops, three forward hops, and two copied pairs.
+        maxSearchSteps: 6,
       }),
     ).toThrow(GraphAlgorithmSearchLimitError);
     expect(
       enumerateElementaryCycles(nodes, {
         maxLength: 3,
         maxCycles: 1,
-        maxSearchSteps: 8,
+        maxSearchSteps: 7,
       }),
     ).toMatchObject({ cycles: [{ length: 3 }], truncated: false });
   });
 
-  it("enumerates cycles deeper than the JavaScript call stack", () => {
-    const size = 25_000;
-    const nodes = ring(size);
-    requireDefined(nodes.at(-2)).outgoing.push({
-      identity: { kind: "Link", id: "shortcut" },
-      target: requireDefined(nodes[0]),
-    });
-    const result = enumerateElementaryCycles(nodes, {
-      maxCycles: 1,
-      maxLength: size,
-      maxSearchSteps: size * 2,
-    });
-    expect(result.truncated).toBe(true);
-    const cycle = requireDefined(result.cycles[0]);
-    expect(cycle.length).toBe(size - 1);
-    expect(cycle.nodes).toHaveLength(size - 1);
-    expect(cycle.edges).toHaveLength(size - 1);
-    expect(cycle.edges.at(-1)).toEqual({ kind: "Link", id: "shortcut" });
-  });
+  it.each([1, -1] as const)(
+    "exhausts a deep ring within a linear search budget (direction %i)",
+    (step) => {
+      const size = 25_000;
+      const nodes = ring(size, step);
+      const result = enumerateElementaryCycles(nodes, {
+        maxCycles: 1,
+        maxLength: size,
+        maxSearchSteps: size * 3 - 2,
+      });
+      expect(result.truncated).toBe(false);
+      const cycle = requireDefined(result.cycles[0]);
+      expect(cycle.length).toBe(size);
+      expect(cycle.nodes).toHaveLength(size);
+      expect(cycle.edges).toHaveLength(size);
+    },
+  );
 });

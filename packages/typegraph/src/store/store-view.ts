@@ -270,6 +270,11 @@ export type StoreViewGraphAlgorithms<G extends GraphDef> = Readonly<{
   ) => Promise<readonly PageRankScore[]>;
 }>;
 
+/** Pinned algorithm facade supplied by built-in StoreViews. */
+export type ResolvedStoreViewGraphAlgorithms<G extends GraphDef> =
+  StoreViewGraphAlgorithms<G> &
+    Required<Pick<StoreViewGraphAlgorithms<G>, "findCycles">>;
+
 function isReadCoordinate(
   coordinate: StoreViewCoordinate | ReadCoordinate,
 ): coordinate is ReadCoordinate {
@@ -969,7 +974,7 @@ function recordedSearch<G extends GraphDef>(
 export abstract class CoordinatePinnedView<G extends GraphDef> {
   protected readonly store: Store<G>;
   protected readonly coordinate: ReadCoordinate;
-  #algorithmFacade: CoordinatePinnedView<G>["algorithms"] | undefined;
+  #algorithmFacade: ResolvedStoreViewGraphAlgorithms<G> | undefined;
   #internalAlgorithms: InternalGraphAlgorithms<G> | undefined;
 
   constructor(store: Store<G>, coordinate: ReadCoordinate) {
@@ -1052,8 +1057,7 @@ export abstract class CoordinatePinnedView<G extends GraphDef> {
   }
 
   /** Graph algorithms pinned to this view's immutable temporal coordinate. */
-  get algorithms(): StoreViewGraphAlgorithms<G> &
-    Required<Pick<StoreViewGraphAlgorithms<G>, "findCycles">> {
+  get algorithms(): ResolvedStoreViewGraphAlgorithms<G> {
     this.#algorithmFacade ??= Object.freeze({
       shortestPath: (from, to, options) => this.shortestPath(from, to, options),
       weightedShortestPath: (from, to, options) =>

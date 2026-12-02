@@ -164,7 +164,7 @@ function sharedCacheKey(
   kindNames: readonly string[],
   fieldName: string,
 ): string {
-  return `${[...kindNames].toSorted().join("|")}|${fieldName}`;
+  return JSON.stringify([kindNames.toSorted(), fieldName]);
 }
 
 export function createSchemaIntrospector(

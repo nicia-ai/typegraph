@@ -20,7 +20,7 @@ import {
   nodeIdentityKey,
 } from "./iterative-graph-operation";
 import { findStronglyConnectedComponents } from "./tarjan";
-import type { PathNode } from "./types";
+import type { PathEdge, PathNode } from "./types";
 
 const DEFAULT_MAX_WORKING_SET_SIZE = 100_000;
 
@@ -49,7 +49,7 @@ export type WorkingNode = Readonly<{
 }>;
 
 export type WorkingEdge = Readonly<{
-  identity: Readonly<{ id: string; kind: string }>;
+  identity: PathEdge;
   target: WorkingNode;
 }>;
 

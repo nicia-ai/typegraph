@@ -433,6 +433,7 @@ export type {
   NeighborsOptions,
   PageRankOptions,
   PageRankScore,
+  PathEdge,
   PathNode,
   PersonalizedPageRankOptions,
   PersonalizedPageRankSeed,

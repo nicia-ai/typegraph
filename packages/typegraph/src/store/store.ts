@@ -3376,7 +3376,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       executeDeletePlan: (kind, id, entry) =>
         executeNodeDeletePlan(ctx, kind, id, entry),
       temporalRowMatcher: (options) => this.#temporalRowMatcher(options),
-      createQuery: () => this.#createUnscopedQuery<GraphDef>(),
+      createQuery: () => this.query(),
       executeGetOrCreateByConstraint: (
         kind,
         constraintName,
@@ -3466,7 +3466,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       executeHardDeleteBatch: (kind, ids, entry) =>
         executeEdgeHardDeleteBatch(ctx, kind, ids, entry),
       temporalRowMatcher: (options) => this.#temporalRowMatcher(options),
-      createQuery: () => this.#createUnscopedQuery<GraphDef>(),
+      createQuery: () => this.query(),
       executeGetOrCreateByEndpoints: (
         kind,
         fromKind,
@@ -3527,15 +3527,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * ```
    */
   query(): InitialQueryBuilder<G, "open"> {
-    return this.#createUnscopedQuery<G>();
-  }
-
-  // Collection and search candidates resolve their kinds at runtime. Build
-  // their query with that broad graph type at the source.
-  #createUnscopedQuery<
-    QueryGraph extends GraphDef,
-  >(): InitialQueryBuilder<QueryGraph> {
-    return this.#createQueryForBackend<"open", QueryGraph>(
+    return this.#createQueryForBackend(
       this.#backend,
       undefined,
       1,
@@ -4059,7 +4051,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         graphId: this.graphId,
         backend: this.#backend,
         registry: this.#registry,
-        createQuery: () => this.#createUnscopedQuery<GraphDef>(),
+        createQuery: () => this.query(),
         batchPointRead: this.#batchPointRead,
       });
     }
@@ -6244,7 +6236,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       const nodeOperations: NodeOperations = {
         ...this.#buildNodeOperations(nodeOperationContext),
         createQuery: () =>
-          this.#createQueryForBackend<"open", GraphDef>(
+          this.#createQueryForBackend(
             txBackend,
             undefined,
             attempt,
@@ -6258,7 +6250,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           this.#createEdgeOperationContext(runHooks, attempt),
         ),
         createQuery: () =>
-          this.#createQueryForBackend<"open", GraphDef>(
+          this.#createQueryForBackend(
             txBackend,
             undefined,
             attempt,
@@ -9408,18 +9400,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * and its hook-observed form is what an operation of the session whose
    * handle is that same transaction runs its statements through.
    */
-  #createQueryForBackend<
-    CoordinateState extends QueryCoordinateState = "open",
-    QueryGraph extends GraphDef = G,
-  >(
+  #createQueryForBackend<CoordinateState extends QueryCoordinateState = "open">(
     backend: StatementBackend,
     sealedCoordinate: ReadCoordinate | undefined,
     attempt: number,
     expectedSchemaVersion: Readonly<{ value: number | undefined }> | undefined,
     session: TransactionSession | undefined,
-  ): InitialQueryBuilder<QueryGraph, CoordinateState> {
+  ): InitialQueryBuilder<G, CoordinateState> {
     const queryBackend = this.#createHookedQueryBackend(backend, attempt);
-    return createInternalQueryBuilder<QueryGraph, CoordinateState>(
+    return createInternalQueryBuilder<G, CoordinateState>(
       this.graphId,
       this.#registry,
       {

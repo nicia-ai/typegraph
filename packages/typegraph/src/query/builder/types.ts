@@ -857,22 +857,6 @@ export type CommonPropertyKeys<Props, Keys extends keyof Props = keyof Props> =
     }[Keys]
   : Keys;
 
-declare const traversalEdgeList: unique symbol;
-
-/** Marks an edge alias that exposes the shared shape of a traversal's edge list. */
-export type TraversalEdgeList<E extends AnyEdgeType> = E &
-  Readonly<{ [traversalEdgeList]: true }>;
-
-export type EdgeAliasPropertyKeys<E extends AnyEdgeType> =
-  [E] extends [TraversalEdgeList<AnyEdgeType>] ?
-    CommonPropertyKeys<z.infer<E["schema"]>>
-  : keyof z.infer<E["schema"]>;
-
-export type EdgeAliasProperties<E extends AnyEdgeType> =
-  [E] extends [TraversalEdgeList<AnyEdgeType>] ?
-    Pick<z.infer<E["schema"]>, EdgeAliasPropertyKeys<E>>
-  : z.infer<E["schema"]>;
-
 /**
  * A field accessor with type-appropriate predicate methods.
  * Uses NonNullable to handle optional fields correctly.
@@ -1071,12 +1055,18 @@ export type NodeAccessor<N extends AnyNodeType> =
     }> &
       PropsAccessor<N>;
 
+/** Property shape for an edge alias. Distinct kinds expose compatible shared fields. */
+export type EdgeAliasProps<E extends AnyEdgeType> =
+  true extends IsUnion<E["kind"]> ?
+    Pick<z.infer<E["schema"]>, CommonPropertyKeys<z.infer<E["schema"]>>>
+  : z.infer<E["schema"]>;
+
 /**
- * Creates typed field accessors for an edge kind's properties.
+ * Creates typed field accessors for an edge alias's properties.
  */
 export type EdgePropsAccessor<E extends AnyEdgeType> = Readonly<{
   // Remove optional modifier so optional fields still have accessor methods.
-  [K in EdgeAliasPropertyKeys<E>]-?: FieldAccessor<z.infer<E["schema"]>[K]>;
+  [K in keyof EdgeAliasProps<E>]-?: FieldAccessor<EdgeAliasProps<E>[K]>;
 }>;
 
 /**
@@ -1213,7 +1203,7 @@ export type SelectableEdge<E extends AnyEdgeType = EdgeType> =
       toId: string;
       meta: SelectableEdgeMeta;
     }> &
-      Readonly<EdgeAliasProperties<E>>;
+      Readonly<EdgeAliasProps<E>>;
 
 /**
  * The field names `orderBy(alias, field)` accepts for a node alias: a
@@ -1240,7 +1230,7 @@ export type EdgeOrderField<E extends AnyEdgeType> =
     | "fromId"
     | "toId"
     | `meta.${keyof SelectableEdgeMeta}`
-    | (EdgeAliasPropertyKeys<E> & string);
+    | (keyof EdgeAliasProps<E> & string);
 
 /** The field names `orderBy(alias, field)` accepts for `alias`. */
 export type AliasOrderField<
@@ -1410,6 +1400,8 @@ export type QueryBuilderState = Readonly<{
    * predicate surfaces.
    */
   dynamicNodeAliases: ReadonlySet<string>;
+  /** Distinct explicitly listed edge kinds, before ontology expansion, for multi-kind aliases. */
+  requestedEdgeKindsByAlias?: ReadonlyMap<string, readonly string[]>;
   /** Edge aliases declared via `traverseDynamic` / `optionalTraverseDynamic`. */
   dynamicEdgeAliases: ReadonlySet<string>;
 }>;

@@ -7,7 +7,9 @@ import type {
   FindCyclesResult,
   GraphAlgorithms,
   InternalGraphAlgorithms,
+  PathEdge,
   RecordedStoreView,
+  ResolvedStoreViewGraphAlgorithms,
   StoreView,
   StoreViewFindCyclesOptions,
   StoreViewGraphAlgorithms,
@@ -48,7 +50,8 @@ expectType<Promise<FindCyclesResult>>(view.algorithms.findCycles(options));
 expectType<Promise<FindCyclesResult>>(recorded.findCycles(options));
 expectType<Promise<FindCyclesResult>>(recorded.algorithms.findCycles(options));
 
-expectType<readonly Readonly<{ id: string; kind: string }>[]>(cycle.edges);
+expectType<ResolvedStoreViewGraphAlgorithms<typeof graph>>(view.algorithms);
+expectType<readonly PathEdge[]>(cycle.edges);
 expectType<number>(cycle.length);
 
 expectError(store.algorithms.findCycles({ edges: ["unknown"] }));

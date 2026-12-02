@@ -1109,15 +1109,8 @@ export type EdgeAlias<E extends AnyEdgeType = EdgeType, Optional extends boolean
 // @public
 export type EdgeAliasMap = Readonly<Record<string, EdgeAlias<EdgeType, boolean>>>;
 
-// @public (undocumented)
-export type EdgeAliasProperties<E extends AnyEdgeType> = [
-E
-] extends [TraversalEdgeList<AnyEdgeType>] ? Pick<z.infer<E["schema"]>, EdgeAliasPropertyKeys<E>> : z.infer<E["schema"]>;
-
-// @public (undocumented)
-export type EdgeAliasPropertyKeys<E extends AnyEdgeType> = [
-E
-] extends [TraversalEdgeList<AnyEdgeType>] ? CommonPropertyKeys<z.infer<E["schema"]>> : keyof z.infer<E["schema"]>;
+// @public
+export type EdgeAliasProps<E extends AnyEdgeType> = true extends IsUnion<E["kind"]> ? Pick<z.infer<E["schema"]>, CommonPropertyKeys<z.infer<E["schema"]>>> : z.infer<E["schema"]>;
 
 // @public
 type EdgeCardinalityAxisRef = Readonly<{
@@ -1270,11 +1263,11 @@ export type EdgeMetadataAccessor = Readonly<{
 }>;
 
 // @public
-export type EdgeOrderField<E extends AnyEdgeType> = IsDynamicEdgeType<E> extends true ? string : "id" | "kind" | "fromId" | "toId" | `meta.${keyof SelectableEdgeMeta}` | (EdgeAliasPropertyKeys<E> & string);
+export type EdgeOrderField<E extends AnyEdgeType> = IsDynamicEdgeType<E> extends true ? string : "id" | "kind" | "fromId" | "toId" | `meta.${keyof SelectableEdgeMeta}` | (keyof EdgeAliasProps<E> & string);
 
 // @public
 export type EdgePropsAccessor<E extends AnyEdgeType> = Readonly<{
-    [K in EdgeAliasPropertyKeys<E>]-?: FieldAccessor<z.infer<E["schema"]>[K]>;
+    [K in keyof EdgeAliasProps<E>]-?: FieldAccessor<EdgeAliasProps<E>[K]>;
 }>;
 
 // @public
@@ -3780,13 +3773,13 @@ export class QueryBuilder<G extends GraphDef, Aliases extends AliasMap = EmptyAl
         direction?: "out";
         expand?: TraversalExpansion;
         from?: keyof Aliases & string;
-    } & IdentityTraversalOption<G>): TraversalBuilder<G, Aliases, EdgeAliases, Kinds[number], EA, "out", true, false, false, RecursiveAliases, CoordinateState, TraversalEdgeList<G["edges"][Kinds[number]]["type"]>>;
+    } & IdentityTraversalOption<G>): TraversalBuilder<G, Aliases, EdgeAliases, Kinds[number], EA, "out", true, false, false, RecursiveAliases, CoordinateState>;
     // (undocumented)
     optionalTraverse<const Kinds extends readonly (keyof G["edges"] & string)[], EA extends string>(edgeKinds: Kinds & NonEmptyEdgeKindList<Kinds>, edgeAlias: EA, options: {
         direction: "in";
         expand?: TraversalExpansion;
         from?: keyof Aliases & string;
-    } & IdentityTraversalOption<G>): TraversalBuilder<G, Aliases, EdgeAliases, Kinds[number], EA, "in", true, false, false, RecursiveAliases, CoordinateState, TraversalEdgeList<G["edges"][Kinds[number]]["type"]>>;
+    } & IdentityTraversalOption<G>): TraversalBuilder<G, Aliases, EdgeAliases, Kinds[number], EA, "in", true, false, false, RecursiveAliases, CoordinateState>;
     // (undocumented)
     optionalTraverse<EK extends keyof G["edges"] & string, EA extends string>(edgeKind: EK, edgeAlias: EA, options?: {
         direction?: "out";
@@ -3820,13 +3813,13 @@ export class QueryBuilder<G extends GraphDef, Aliases extends AliasMap = EmptyAl
         direction?: "out";
         expand?: TraversalExpansion;
         from?: keyof Aliases & string;
-    } & IdentityTraversalOption<G>): TraversalBuilder<G, Aliases, EdgeAliases, Kinds[number], EA, "out", false, false, false, RecursiveAliases, CoordinateState, TraversalEdgeList<G["edges"][Kinds[number]]["type"]>>;
+    } & IdentityTraversalOption<G>): TraversalBuilder<G, Aliases, EdgeAliases, Kinds[number], EA, "out", false, false, false, RecursiveAliases, CoordinateState>;
     // (undocumented)
     traverse<const Kinds extends readonly (keyof G["edges"] & string)[], EA extends string>(edgeKinds: Kinds & NonEmptyEdgeKindList<Kinds>, edgeAlias: EA, options: {
         direction: "in";
         expand?: TraversalExpansion;
         from?: keyof Aliases & string;
-    } & IdentityTraversalOption<G>): TraversalBuilder<G, Aliases, EdgeAliases, Kinds[number], EA, "in", false, false, false, RecursiveAliases, CoordinateState, TraversalEdgeList<G["edges"][Kinds[number]]["type"]>>;
+    } & IdentityTraversalOption<G>): TraversalBuilder<G, Aliases, EdgeAliases, Kinds[number], EA, "in", false, false, false, RecursiveAliases, CoordinateState>;
     // (undocumented)
     traverse<EK extends keyof G["edges"] & string, EA extends string>(edgeKind: EK, edgeAlias: EA, options?: {
         direction?: "out";
@@ -3887,6 +3880,7 @@ export type QueryBuilderState = Readonly<{
     having: PredicateExpression | undefined;
     fusion: HybridFusionOptions | undefined;
     dynamicNodeAliases: ReadonlySet<string>;
+    requestedEdgeKindsByAlias?: ReadonlyMap<string, readonly string[]>;
     dynamicEdgeAliases: ReadonlySet<string>;
 }>;
 
@@ -4383,7 +4377,7 @@ export type SelectableEdge<E extends AnyEdgeType = EdgeType> = IsDynamicEdgeType
     fromId: string;
     toId: string;
     meta: SelectableEdgeMeta;
-}> & Readonly<EdgeAliasProperties<E>>;
+}> & Readonly<EdgeAliasProps<E>>;
 
 // @public
 export type SelectableEdgeMeta = Readonly<{
@@ -4873,7 +4867,7 @@ export type Traversal = Readonly<{
 }>;
 
 // @public
-export class TraversalBuilder<G extends GraphDef, Aliases extends AliasMap, EdgeAliases extends EdgeAliasMap = EmptyEdgeAliasMap, EK extends keyof G["edges"] & string = keyof G["edges"] & string, EA extends string = string, Dir extends TraversalDirection = "out", Optional extends boolean = false, DC extends boolean | string = false, PC extends boolean | string | QualifiedRecursivePathOption = false, RecAliases extends RecursiveAliasMap = EmptyRecursiveAliasMap, CoordinateState extends QueryCoordinateState = "open", ET extends AnyEdgeType = EdgeTypeForKey<G, EK>> {
+export class TraversalBuilder<G extends GraphDef, Aliases extends AliasMap, EdgeAliases extends EdgeAliasMap = EmptyEdgeAliasMap, EK extends keyof G["edges"] & string = keyof G["edges"] & string, EA extends string = string, Dir extends TraversalDirection = "out", Optional extends boolean = false, DC extends boolean | string = false, PC extends boolean | string | QualifiedRecursivePathOption = false, RecAliases extends RecursiveAliasMap = EmptyRecursiveAliasMap, CoordinateState extends QueryCoordinateState = "open", ET extends AnyEdgeType = string extends EK ? AnyEdgeType : EdgeTypeForKey<G, EK>> {
     constructor(config: QueryBuilderConfig, state: QueryBuilderState, edgeKinds: readonly string[], edgeAlias: EA, direction: Dir, fromAlias: string, inverseEdgeKinds?: readonly string[], optional?: Optional, variableLength?: VariableLengthState, pendingEdgePredicates?: readonly NodePredicate[], includeIdentityMembers?: boolean, compositionMembership?: Traversal["compositionMembership"]);
     recursive<const O extends RecursiveTraversalOptions = Record<string, never>>(options?: O): TraversalBuilder<G, Aliases, EdgeAliases, EK, EA, Dir, Optional, O extends {
         depth: infer D extends boolean | string;
@@ -4882,16 +4876,16 @@ export class TraversalBuilder<G extends GraphDef, Aliases extends AliasMap, Edge
     }) ? P : PC, RecAliases, CoordinateState, ET>;
     to<K extends ValidEdgeTargets<G, EK, Dir>, A extends string>(kind: K, alias: UniqueAlias<A, Aliases>, options?: {
         expansion?: undefined;
-    }): QueryBuilder<G, Aliases & Record<A, NodeAlias<AliasNodeType<G, K & string>, Optional>>, EdgeAliases & Record<EA, EdgeAlias<ET, Optional>>, RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>, CoordinateState>;
+    }): QueryBuilder<G, Aliases & Record<A, NodeAlias<AliasNodeType<G, K & string>, Optional>>, EdgeAliases & Record<EA, EdgeAlias<G["edges"][EK]["type"], Optional>>, RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>, CoordinateState>;
     // (undocumented)
     to<K extends ValidEdgeTargets<G, EK, Dir>, A extends string>(kind: K, alias: UniqueAlias<A, Aliases>, options: {
         expansion: "exact";
-    }): QueryBuilder<G, Aliases & Record<A, NodeAlias<G["nodes"][K]["type"], Optional>>, EdgeAliases & Record<EA, EdgeAlias<ET, Optional>>, RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>, CoordinateState>;
+    }): QueryBuilder<G, Aliases & Record<A, NodeAlias<G["nodes"][K]["type"], Optional>>, EdgeAliases & Record<EA, EdgeAlias<G["edges"][EK]["type"], Optional>>, RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>, CoordinateState>;
     // (undocumented)
     to<K extends ValidEdgeTargets<G, EK, Dir>, A extends string>(kind: K, alias: UniqueAlias<A, Aliases>, options: {
         expansion: "subclasses";
-    }): QueryBuilder<G, Aliases & Record<A, NodeAlias<PolymorphicNodeType<G["nodes"][K]["type"]>, Optional>>, EdgeAliases & Record<EA, EdgeAlias<ET, Optional>>, RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>, CoordinateState>;
-    to<K extends ValidEdgeTargets<G, EK, Dir>, A extends string, O extends AliasExpansionOptions | undefined>(kind: K, alias: UniqueAlias<A, Aliases>, options: O): QueryBuilder<G, Aliases & Record<A, NodeAlias<ExpansionAliasNodeType<ForwardedExpansionAxes<O>, G["nodes"][K]["type"], AliasNodeType<G, K & string>, PolymorphicNodeType<G["nodes"][K]["type"]>>, Optional>>, EdgeAliases & Record<EA, EdgeAlias<ET, Optional>>, RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>, CoordinateState>;
+    }): QueryBuilder<G, Aliases & Record<A, NodeAlias<PolymorphicNodeType<G["nodes"][K]["type"]>, Optional>>, EdgeAliases & Record<EA, EdgeAlias<G["edges"][EK]["type"], Optional>>, RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>, CoordinateState>;
+    to<K extends ValidEdgeTargets<G, EK, Dir>, A extends string, O extends AliasExpansionOptions | undefined>(kind: K, alias: UniqueAlias<A, Aliases>, options: O): QueryBuilder<G, Aliases & Record<A, NodeAlias<ExpansionAliasNodeType<ForwardedExpansionAxes<O>, G["nodes"][K]["type"], AliasNodeType<G, K & string>, PolymorphicNodeType<G["nodes"][K]["type"]>>, Optional>>, EdgeAliases & Record<EA, EdgeAlias<G["edges"][EK]["type"], Optional>>, RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>, CoordinateState>;
     toDynamic<T extends string | RuntimeNodeKind, A extends string>(kind: T, alias: UniqueAlias<A, Aliases>, options: {
         expansion: "exact";
     }): QueryBuilder<G, Aliases & Record<A, NodeAlias<DynamicNodeTypeFor<T>, Optional>>, EdgeAliases & Record<EA, EdgeAlias<ET, Optional>>, RecAliases & BuildRecursiveAliases<DC, PC, A, Optional>, CoordinateState>;
@@ -4906,14 +4900,6 @@ export class TraversalBuilder<G extends GraphDef, Aliases extends AliasMap, Edge
 
 // @public
 export type TraversalDirection = "out" | "in";
-
-// @public
-export type TraversalEdgeList<E extends AnyEdgeType> = E & Readonly<{
-    [traversalEdgeList]: true;
-}>;
-
-// @public (undocumented)
-const traversalEdgeList: unique symbol;
 
 // @public
 export type TraversalExpansion = "none" | "implying" | "inverse" | "all";

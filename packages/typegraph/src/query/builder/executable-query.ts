@@ -24,7 +24,6 @@ import { compareStrings } from "../../utils/compare";
 import { requireDefined } from "../../utils/presence";
 import { withRecordedRelationsPrecondition } from "../../utils/sql-errors";
 import {
-  mergeEdgeKinds,
   type NodePredicate,
   type OrderSpec,
   type PredicateExpression,
@@ -263,23 +262,10 @@ export class ExecutableQuery<
     direction: SortDirection = "asc",
   ): ExecutableQuery<G, Aliases, EdgeAliases, RecursiveAliases, R> {
     validateSortDirection(direction);
-    const edgeTraversal = this.#state.traversals.find(
-      (traversal) => traversal.edgeAlias === alias,
-    );
-    const nodeKindNames =
-      alias === this.#state.startAlias ?
-        this.#state.startKinds
-      : this.#state.traversals.find(
-          (traversal) => traversal.nodeAlias === alias,
-        )?.nodeKinds;
     const orderSpec = resolveAliasOrderSpec(
       this.#config.schemaIntrospector,
+      this.#state,
       alias,
-      edgeTraversal === undefined ?
-        nodeKindNames === undefined ?
-          undefined
-        : { isEdge: false, nodeKindNames }
-      : { isEdge: true, edgeKindNames: mergeEdgeKinds(edgeTraversal) },
       field,
       direction,
     );

@@ -163,7 +163,9 @@ Each hop starts from the previous node set and arrives at new nodes.
 
 Pass a nonempty list to follow any of its edge kinds in one step. `.to()` accepts targets from any
 listed edge in the chosen direction. The step uses one edge alias, with properties that every listed
-kind declares with compatible types. A kind repeated in the list is considered once.
+kind declares with compatible types. This applies to filters, selections, and alias-form
+`orderBy()`. Selecting `kind` identifies the relationship. Select a single edge kind when you need
+properties specific to it. A kind repeated in the list is considered once.
 
 ```typescript
 const dependencies = await store

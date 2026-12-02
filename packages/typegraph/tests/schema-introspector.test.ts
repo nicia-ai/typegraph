@@ -580,6 +580,22 @@ describe("getSharedFieldTypeInfo", () => {
   ]);
   const introspector = createSchemaIntrospector(nodeKinds);
 
+  it("keeps a field containing a delimiter distinct from a larger edge kind list", () => {
+    const schema = z.object({ "C|value": z.number() });
+    const edges = new Map([
+      ["A", { schema }],
+      ["B", { schema }],
+      ["C", { schema }],
+    ]);
+    const info = createSchemaIntrospector(new Map(), edges);
+    expect(
+      info.getSharedEdgeFieldTypeInfo(["B", "A"], "C|value")?.valueType,
+    ).toBe("number");
+    expect(
+      info.getSharedEdgeFieldTypeInfo(["A", "B", "C"], "value"),
+    ).toBeUndefined();
+  });
+
   it("returns shared field info when all kinds have the field", () => {
     const info = introspector.getSharedFieldTypeInfo(["User", "Admin"], "name");
 

@@ -20,6 +20,7 @@ import {
   expr,
   field,
   type GraphBackend,
+  type GraphDef,
   implies,
   inverseOf,
   materializeGraph,
@@ -180,6 +181,14 @@ export const relationships = (store: DeclaredStore) =>
     .from("Person", "person")
     .traverse(["knows", "mentors"], "relationship", { expand: "none" })
     .to("Person", "other");
+
+function acceptBroadQuery(query: ReturnType<Store<GraphDef>["query"]>) {
+  return query;
+}
+
+export function broadQuery<G extends GraphDef>(store: Store<G>) {
+  return acceptBroadQuery(store.query());
+}
 
 export const preparedPeople = (store: DeclaredStore) =>
   store

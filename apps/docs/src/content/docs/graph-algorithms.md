@@ -548,7 +548,7 @@ exhausts the graph.
 | `maxLength` | 20 | Number of edges per qualifying cycle |
 | `maxCycles` | 100 | Number of returned cycles |
 | `maxWorkingSetSize` | 100,000 | Total selected node and edge rows before filtering to cyclic components, including each parallel edge |
-| `maxSearchSteps` | 1,000,000 | One step per examined candidate hop inside a cyclic component, plus `length - 1` steps per recorded cycle |
+| `maxSearchSteps` | 1,000,000 | One step per hop examined during forward search or reverse distance pruning, plus `length - 1` steps per recorded cycle |
 
 All four limits must be positive safe integers. An oversized selection throws
 `GraphAlgorithmWorkingSetLimitError`. Exhausting the search budget throws
@@ -558,10 +558,14 @@ Use `stronglyConnectedComponents({ edges, cyclesOnly: true })` when you need
 every node that participates in a cycle.
 
 `findCycles` reads the induced graph in one SQL statement, so it works without
-temporary-table support. The same method is available on `store.asOf(validAt)`
-and `store.asOfRecorded(recordedAt)` and on either view's `algorithms` facade.
-Import `FindCyclesOptions`, `FindCyclesResult`, and `ElementaryCycle` from
-`@nicia-ai/typegraph/store` when you need the named types.
+temporary-table support. It searches only cyclic strongly connected components.
+Reverse distances prune paths that cannot close within `maxLength`, and
+later multi-vertex searches skip finished start vertices and those with no
+remaining incoming hops from other vertices. The same method is available on
+`store.asOf(validAt)`, `store.asOfRecorded(recordedAt)`, and either view's
+`algorithms` facade. Import `FindCyclesOptions`, `FindCyclesResult`,
+`ElementaryCycle`, and `PathEdge` from `@nicia-ai/typegraph/store` when you
+need the named types.
 
 ## weaklyConnectedComponents
 

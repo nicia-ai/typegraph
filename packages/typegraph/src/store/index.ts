@@ -125,6 +125,7 @@ export { compareAndSetAbsent } from "./types";
 
 // StoreView (read-only as-of lens)
 export type {
+  ResolvedStoreViewGraphAlgorithms,
   StoreViewCanReachOptions,
   StoreViewCoordinate,
   StoreViewDegreeOptions,

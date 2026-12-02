@@ -5,13 +5,20 @@ import {
   isCanonicalDateOperand,
   validateCanonicalIsoDate,
 } from "../../utils/date";
-import { type FieldRef, type OrderSpec, type SortDirection } from "../ast";
+import {
+  type FieldRef,
+  mergeEdgeKinds,
+  type OrderSpec,
+  type SortDirection,
+} from "../ast";
 import { jsonPointer } from "../json-pointer";
 import { assertDateFieldOperand, fieldRef } from "../predicates";
 import {
   type FieldTypeInfo,
   type SchemaIntrospector,
 } from "../schema-introspector";
+import type { QueryBuilderState } from "./types";
+import { hasQuerySource } from "./validation";
 
 type SystemOrderOwner = "both" | "edge" | "node";
 
@@ -451,10 +458,29 @@ function refuseUnknownOrderField(
 }
 
 /** The kinds an `orderBy` alias resolves to. */
-export type OrderAliasKinds = Readonly<
+type OrderAliasKinds = Readonly<
   | { isEdge: true; edgeKindNames: readonly string[] }
   | { isEdge: false; nodeKindNames: readonly string[] }
 >;
+
+function resolveOrderAliasKinds(
+  state: QueryBuilderState,
+  alias: string,
+): OrderAliasKinds | undefined {
+  const edge = state.traversals.find(
+    (traversal) => traversal.edgeAlias === alias,
+  );
+  if (edge !== undefined)
+    return { isEdge: true, edgeKindNames: mergeEdgeKinds(edge) };
+  const nodeKindNames =
+    hasQuerySource(state) && alias === state.startAlias ?
+      state.startKinds
+    : state.traversals.find((traversal) => traversal.nodeAlias === alias)
+        ?.nodeKinds;
+  return nodeKindNames === undefined ? undefined : (
+      { isEdge: false, nodeKindNames }
+    );
+}
 
 /**
  * Builds the ORDER BY entry for `orderBy(alias, field, direction)`: a system
@@ -463,11 +489,12 @@ export type OrderAliasKinds = Readonly<
  */
 export function resolveAliasOrderSpec(
   introspector: SchemaIntrospector,
+  state: QueryBuilderState,
   alias: string,
-  kinds: OrderAliasKinds | undefined,
   field: string,
   direction: SortDirection,
 ): OrderSpec {
+  const kinds = resolveOrderAliasKinds(state, alias);
   if (kinds === undefined) {
     throw new ConfigurationError(
       `orderBy("${alias}", "${field}"): "${alias}" is not an alias of this query.`,
@@ -499,8 +526,24 @@ export function resolveAliasOrderSpec(
     kinds.isEdge ?
       introspector.getSharedEdgeFieldTypeInfo(kinds.edgeKindNames, field)
     : introspector.getSharedFieldTypeInfo(kinds.nodeKindNames, field);
-  if (!kinds.isEdge)
+  if (kinds.isEdge) {
+    const requested = state.requestedEdgeKindsByAlias?.get(alias);
+    if (
+      requested !== undefined &&
+      introspector.getSharedEdgeFieldTypeInfo(requested, field) === undefined
+    ) {
+      throw new ConfigurationError(
+        `Unknown or incompatible shared edge field "${field}".`,
+        {
+          alias,
+          field,
+          edgeKinds: requested,
+        },
+      );
+    }
+  } else {
     assertSharedNodeField(kinds.nodeKindNames, field, typeInfo);
+  }
 
   return {
     field: fieldRef(alias, ["props"], {

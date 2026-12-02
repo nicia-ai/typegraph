@@ -599,6 +599,8 @@ export class EndpointNotFoundError extends TypeGraphError {
  */
 export type EndpointErrorDetails = Readonly<{
   edgeKind: string;
+  /** All requested kinds for a disjunctive traversal. */
+  edgeKinds?: readonly string[];
   endpoint: "from" | "to";
   actualKind: string;
   expectedKinds: readonly string[];
@@ -612,8 +614,11 @@ export class EndpointError extends TypeGraphError {
 
   constructor(details: EndpointErrorDetails, options?: { cause?: unknown }) {
     const expected = details.expectedKinds.join(" | ");
+    const edges =
+      details.edgeKinds?.map((kind) => `"${kind}"`).join(" | ") ??
+      `"${details.edgeKind}"`;
     super(
-      `Invalid ${details.endpoint} endpoint for edge "${details.edgeKind}": got "${details.actualKind}", expected ${expected}`,
+      `Invalid ${details.endpoint} endpoint for edge ${edges}: got "${details.actualKind}", expected ${expected}`,
       "ENDPOINT_ERROR",
       {
         details,
@@ -3013,7 +3018,7 @@ export class GraphAlgorithmSearchLimitError extends TypeGraphError {
         details: { algorithm, maxSearchSteps },
         category: "user",
         suggestion:
-          "Reduce the selected graph or increase maxSearchSteps before retrying.",
+          "Reduce the selected graph, lower maxLength or maxCycles, or increase maxSearchSteps before retrying.",
       },
     );
     this.name = "GraphAlgorithmSearchLimitError";

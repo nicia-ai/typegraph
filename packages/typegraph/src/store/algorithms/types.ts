@@ -367,8 +367,9 @@ export type FindCyclesOptions<G extends GraphDef> = TemporalAlgorithmOptions &
      */
     maxWorkingSetSize?: number;
     /**
-     * Maximum cycle search steps. Examining each candidate hop costs one
-     * step, and recording a cycle of length L costs L - 1 more steps.
+     * Maximum cycle search steps. Each hop examined during forward search
+     * or reverse distance pruning costs one step. Recording a cycle of
+     * length L costs L - 1 more steps.
      * Defaults to 1,000,000. Exceeding it throws GraphAlgorithmSearchLimitError.
      */
     maxSearchSteps?: number;
@@ -378,6 +379,9 @@ export type InternalFindCyclesOptions<G extends GraphDef> =
   InternalTemporalAlgorithmOptions &
     Omit<FindCyclesOptions<G>, keyof TemporalAlgorithmOptions>;
 
+/** The physical edge chosen for one directed hop. */
+export type PathEdge = Readonly<{ id: string; kind: string }>;
+
 /** One directed cycle with no repeated node identities. */
 export type ElementaryCycle = Readonly<{
   /** Nodes in traversal order starting at the least (kind, id) in binary order. */
@@ -386,7 +390,7 @@ export type ElementaryCycle = Readonly<{
    * edges[i] connects nodes[i] to nodes[(i + 1) % length].
    * Parallel hops use the smallest edge ID in binary order, then edge kind.
    */
-  edges: readonly Readonly<{ id: string; kind: string }>[];
+  edges: readonly PathEdge[];
   /** Number of edges, equal to the number of nodes. A self-loop has length 1. */
   length: number;
 }>;

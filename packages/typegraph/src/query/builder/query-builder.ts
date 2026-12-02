@@ -143,7 +143,6 @@ import {
   type RecursiveAliasMap,
   type RecursiveTraversalOptions,
   type SelectContext,
-  type TraversalEdgeList,
   type UniqueAlias,
 } from "./types";
 import {
@@ -223,6 +222,14 @@ export type SourceKindList<G extends GraphDef> = readonly [
 /** Refuses an empty tuple while allowing arrays with a runtime length. */
 export type NonEmptyEdgeKindList<Kinds extends readonly string[]> =
   [Kinds] extends [readonly []] ? never : unknown;
+
+/** Runtime options shared by both statically named traversal methods. */
+type StaticTraversalOptions = Readonly<{
+  direction?: TraversalDirection;
+  expand?: TraversalExpansion;
+  from?: string;
+  includeIdentityMembers?: boolean;
+}>;
 
 /**
  * Options shared by `parts()` and `wholes()`. There is deliberately no
@@ -1050,8 +1057,7 @@ export class QueryBuilder<
     false,
     false,
     RecursiveAliases,
-    CoordinateState,
-    TraversalEdgeList<G["edges"][Kinds[number]]["type"]>
+    CoordinateState
   >;
 
   traverse<
@@ -1076,8 +1082,7 @@ export class QueryBuilder<
     false,
     false,
     RecursiveAliases,
-    CoordinateState,
-    TraversalEdgeList<G["edges"][Kinds[number]]["type"]>
+    CoordinateState
   >;
 
   traverse<EK extends keyof G["edges"] & string, EA extends string>(
@@ -1134,42 +1139,11 @@ export class QueryBuilder<
     CoordinateState
   >;
 
-  traverse<EK extends keyof G["edges"] & string, EA extends string>(
-    edgeKind: EK | readonly EK[],
-    edgeAlias: EA,
-    options?: {
-      direction?: TraversalDirection;
-      expand?: TraversalExpansion;
-      from?: keyof Aliases & string;
-    } & IdentityTraversalOption<G>,
-  ):
-    | TraversalBuilder<
-        G,
-        Aliases,
-        EdgeAliases,
-        EK,
-        EA,
-        TraversalDirection,
-        false,
-        false,
-        false,
-        RecursiveAliases,
-        CoordinateState
-      >
-    | TraversalBuilder<
-        G,
-        Aliases,
-        EdgeAliases,
-        EK,
-        EA,
-        TraversalDirection,
-        false,
-        false,
-        false,
-        RecursiveAliases,
-        CoordinateState,
-        TraversalEdgeList<G["edges"][EK]["type"]>
-      > {
+  traverse(
+    edgeKind: string | readonly string[],
+    edgeAlias: string,
+    options?: StaticTraversalOptions,
+  ): unknown {
     return this.#beginStaticTraversal(edgeKind, edgeAlias, false, options);
   }
 
@@ -1555,8 +1529,7 @@ export class QueryBuilder<
     false,
     false,
     RecursiveAliases,
-    CoordinateState,
-    TraversalEdgeList<G["edges"][Kinds[number]]["type"]>
+    CoordinateState
   >;
 
   optionalTraverse<
@@ -1581,8 +1554,7 @@ export class QueryBuilder<
     false,
     false,
     RecursiveAliases,
-    CoordinateState,
-    TraversalEdgeList<G["edges"][Kinds[number]]["type"]>
+    CoordinateState
   >;
 
   optionalTraverse<EK extends keyof G["edges"] & string, EA extends string>(
@@ -1629,71 +1601,20 @@ export class QueryBuilder<
     CoordinateState
   >;
 
-  optionalTraverse<EK extends keyof G["edges"] & string, EA extends string>(
-    edgeKind: EK | readonly EK[],
-    edgeAlias: EA,
-    options?: {
-      direction?: TraversalDirection;
-      expand?: TraversalExpansion;
-      from?: keyof Aliases & string;
-    } & IdentityTraversalOption<G>,
-  ):
-    | TraversalBuilder<
-        G,
-        Aliases,
-        EdgeAliases,
-        EK,
-        EA,
-        TraversalDirection,
-        true,
-        false,
-        false,
-        RecursiveAliases,
-        CoordinateState
-      >
-    | TraversalBuilder<
-        G,
-        Aliases,
-        EdgeAliases,
-        EK,
-        EA,
-        TraversalDirection,
-        true,
-        false,
-        false,
-        RecursiveAliases,
-        CoordinateState,
-        TraversalEdgeList<G["edges"][EK]["type"]>
-      > {
+  optionalTraverse(
+    edgeKind: string | readonly string[],
+    edgeAlias: string,
+    options?: StaticTraversalOptions,
+  ): unknown {
     return this.#beginStaticTraversal(edgeKind, edgeAlias, true, options);
   }
 
-  #beginStaticTraversal<
-    EK extends keyof G["edges"] & string,
-    EA extends string,
-    Optional extends boolean,
-  >(
-    edgeKind: EK | readonly EK[],
-    edgeAlias: EA,
-    optional: Optional,
-    options?: {
-      direction?: TraversalDirection;
-      expand?: TraversalExpansion;
-      from?: keyof Aliases & string;
-    } & IdentityTraversalOption<G>,
-  ): TraversalBuilder<
-    G,
-    Aliases,
-    EdgeAliases,
-    EK,
-    EA,
-    TraversalDirection,
-    Optional,
-    false,
-    false,
-    RecursiveAliases,
-    CoordinateState
-  > {
+  #beginStaticTraversal(
+    edgeKind: string | readonly string[],
+    edgeAlias: string,
+    optional: boolean,
+    options: StaticTraversalOptions | undefined,
+  ) {
     validateSqlIdentifier(edgeAlias);
     const direction = options?.direction ?? "out";
     this.#assertIdentityTraversalAllowed(options);
@@ -1701,7 +1622,10 @@ export class QueryBuilder<
     validateQuerySource(this.#state, false);
     validateTraversalOptions(direction, expansion);
 
-    const requestedKinds = typeof edgeKind === "string" ? [edgeKind] : edgeKind;
+    const requestedKinds =
+      typeof edgeKind === "string" ?
+        [edgeKind]
+      : Object.freeze([...new Set(edgeKind)]);
     if (requestedKinds.length === 0) {
       const method = optional ? "optionalTraverse" : "traverse";
       throw new ConfigurationError(
@@ -1712,6 +1636,7 @@ export class QueryBuilder<
         },
       );
     }
+    // Scalar names retain their existing late-bound lookup behavior.
     if (typeof edgeKind !== "string") {
       for (const kind of requestedKinds) {
         if (!this.#config.registry.hasEdgeType(kind)) {
@@ -1726,21 +1651,16 @@ export class QueryBuilder<
       expansion,
     );
 
-    return new TraversalBuilder<
-      G,
-      Aliases,
-      EdgeAliases,
-      EK,
-      EA,
-      TraversalDirection,
-      Optional,
-      false,
-      false,
-      RecursiveAliases,
-      CoordinateState
-    >(
+    return new TraversalBuilder(
       this.#config,
-      this.#state,
+      requestedKinds.length > 1 ?
+        {
+          ...this.#state,
+          requestedEdgeKindsByAlias: new Map(
+            this.#state.requestedEdgeKindsByAlias,
+          ).set(edgeAlias, requestedKinds),
+        }
+      : this.#state,
       edgeKinds,
       edgeAlias,
       direction,
@@ -2284,16 +2204,10 @@ export class QueryBuilder<
     if (field === undefined)
       throw new ConfigurationError("orderBy() requires a field.");
     validateSortDirection(direction);
-    const edgeKindNames = this.#getEdgeKindNamesForAlias(alias);
-    const nodeKindNames = this.#getKindNamesForAlias(alias);
     const orderSpec = resolveAliasOrderSpec(
       this.#config.schemaIntrospector,
+      this.#state,
       alias,
-      edgeKindNames === undefined ?
-        nodeKindNames === undefined ?
-          undefined
-        : { isEdge: false, nodeKindNames }
-      : { isEdge: true, edgeKindNames },
       field,
       direction,
     );

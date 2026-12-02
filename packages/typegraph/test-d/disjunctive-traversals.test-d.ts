@@ -1,7 +1,14 @@
 import { expectError, expectType } from "tsd";
 import { z } from "zod";
 
-import { defineEdge, defineGraph, defineNode, type Store } from "..";
+import {
+  defineEdge,
+  defineGraph,
+  defineNode,
+  type GraphDef,
+  type Store,
+} from "..";
+import type { DynamicEdgeAccessor, QueryBuilder } from "../dist/query-entry";
 
 const Person = defineNode("Person", { schema: z.object({}) });
 const Company = defineNode("Company", { schema: z.object({}) });
@@ -13,6 +20,10 @@ const leads = defineEdge("leads", {
     role: z.string(),
     detail: z.object({ score: z.number(), leadOnly: z.string() }),
     status: z.union([z.literal("new"), z.literal("pending")]),
+    payload: z.discriminatedUnion("category", [
+      z.object({ category: z.literal("primary"), score: z.number() }),
+      z.object({ category: z.literal("secondary"), label: z.string() }),
+    ]),
   }),
 });
 const employs = defineEdge("employs", {
@@ -24,7 +35,13 @@ const employs = defineEdge("employs", {
     status: z.enum(["ready", "done"]),
   }),
 });
-const joins = defineEdge("joins");
+declare const useWeight: boolean;
+const joins = defineEdge("joins", {
+  schema:
+    useWeight ?
+      z.object({ mode: z.literal("weight"), score: z.number() })
+    : z.object({ mode: z.literal("label"), score: z.string() }),
+});
 const graph = defineGraph({
   id: "disjunctive_traversal_types",
   nodes: {
@@ -41,9 +58,87 @@ const graph = defineGraph({
 
 declare const store: Store<typeof graph>;
 declare const configured: readonly ("leads" | "employs")[];
+declare const chosen: "leads" | "employs";
+declare const runtimeKind: string;
 
 const requested = ["leads", "employs"] as const;
 const personQuery = store.query().from("Person", "person");
+
+function widen<G extends GraphDef>(
+  query: QueryBuilder<G>,
+): QueryBuilder<GraphDef> {
+  return query;
+}
+const broadQuery: QueryBuilder<GraphDef> = store.query();
+const widened = widen(broadQuery).from("Person", "person");
+const runtimeField = (edge: DynamicEdgeAccessor) =>
+  edge.field("weight").number().gt(0);
+const wideRequired = widened.traverse(runtimeKind, "relationship");
+const wideOptional = widened.optionalTraverse(runtimeKind, "relationship");
+expectError(wideRequired.whereEdge("relationship", runtimeField));
+expectError(wideOptional.whereEdge("relationship", runtimeField));
+expectError(
+  wideRequired.to("Project", "project").whereEdge("relationship", runtimeField),
+);
+expectError(
+  wideOptional
+    .toDynamic("Project", "project")
+    .whereEdge("relationship", runtimeField),
+);
+void widened
+  .traverseDynamic(runtimeKind, "relationship")
+  .whereEdge("relationship", runtimeField)
+  .toDynamic("Project", "project")
+  .whereEdge("relationship", runtimeField);
+void widened
+  .optionalTraverseDynamic(runtimeKind, "relationship")
+  .whereEdge("relationship", runtimeField);
+
+const scalar = personQuery.traverse("leads", "relationship");
+expectType<typeof scalar>(personQuery.traverse(["leads"], "relationship"));
+const optionalScalar = personQuery.optionalTraverse("leads", "relationship");
+expectType<typeof optionalScalar>(
+  personQuery.optionalTraverse(["leads"], "relationship"),
+);
+expectType<Promise<readonly (number | string)[]>>(
+  scalar
+    .to("Project", "project")
+    .select(({ relationship: { payload } }) =>
+      payload.category === "primary" ? payload.score : payload.label,
+    )
+    .execute(),
+);
+const scalarShape = store
+  .query()
+  .from("Company", "company")
+  .traverse("joins", "membership")
+  .whereEdge("membership", (edge) => edge.score.eq(1))
+  .to("Project", "project")
+  .orderBy("membership", "score");
+expectType<Promise<readonly number[]>>(
+  scalarShape
+    .select(({ membership }) =>
+      membership.mode === "weight" ? membership.score : membership.score.length,
+    )
+    .execute(),
+);
+
+const chosenTraversal = personQuery.traverse(chosen, "relationship");
+expectError(
+  chosenTraversal.whereEdge("relationship", (edge) =>
+    edge.sharedName.eq("str"),
+  ),
+);
+const chosenQuery = chosenTraversal.to("Project", "project");
+void chosenQuery
+  .whereEdge("relationship", (edge) => edge.weight.gt(0))
+  .orderBy("relationship", "weight");
+expectError(
+  chosenQuery.whereEdge("relationship", (edge) => edge.sharedName.eq("str")),
+);
+expectError(chosenQuery.orderBy("relationship", "sharedName"));
+expectError(chosenQuery.select(({ relationship }) => relationship.sharedName));
+
 const outgoing = personQuery.traverse(requested, "relationship", {
   expand: "none",
 });

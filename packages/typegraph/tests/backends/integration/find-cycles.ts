@@ -15,7 +15,11 @@ import {
   GraphAlgorithmWorkingSetLimitError,
 } from "../../../src/errors-entry";
 import type { CompiledRowsSql } from "../../../src/query/sql-intent";
-import type { ElementaryCycle, PathNode } from "../../../src/store-entry";
+import type {
+  ElementaryCycle,
+  PathEdge,
+  PathNode,
+} from "../../../src/store-entry";
 import { requireDefined } from "../../../src/utils/presence";
 import type { IntegrationTestContext } from "./test-context";
 
@@ -39,7 +43,7 @@ const options = { edges: ["link"] } as const;
 
 function cycle(
   nodes: readonly PathNode[],
-  edges: ElementaryCycle["edges"],
+  edges: readonly PathEdge[],
 ): ElementaryCycle {
   return {
     nodes: nodes.map(({ id, kind }) => ({ id, kind })),

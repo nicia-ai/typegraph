@@ -210,13 +210,13 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "call-local",
     reason: "Tracks the vertices on one depth-first search path.",
   },
-  "store/algorithms/find-cycles.ts#adjacency": {
+  "store/algorithms/find-cycles.ts#distances": {
     keyedBy: "call-local",
-    reason: "Indexes outgoing cycle hops for one loaded graph.",
+    reason: "Tracks shortest return distances to one cycle start.",
   },
-  "store/algorithms/find-cycles.ts#members": {
+  "store/algorithms/find-cycles.ts#vertices": {
     keyedBy: "call-local",
-    reason: "Restricts cycle hops to one strongly connected component.",
+    reason: "Indexes search vertices in one strongly connected component.",
   },
   "store/algorithms/find-cycles.ts#representativeHops": {
     keyedBy: "call-local",

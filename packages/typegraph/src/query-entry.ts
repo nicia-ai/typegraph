@@ -294,8 +294,7 @@ export type {
   DirectlyAssignableKeys,
   EdgeAlias,
   EdgeAliasMap,
-  EdgeAliasProperties,
-  EdgeAliasPropertyKeys,
+  EdgeAliasProps,
   EdgePropsAccessor,
   EmbeddingFieldAccessor,
   EndpointKindErased,
@@ -331,7 +330,6 @@ export type {
   SubsumptionEndpointKeys,
   SubsumptionLiteralsErased,
   SubsumptionMetaEdgeName,
-  TraversalEdgeList,
   UniqueAlias,
   ValidEdgeTargets,
 } from "./query/builder/types";

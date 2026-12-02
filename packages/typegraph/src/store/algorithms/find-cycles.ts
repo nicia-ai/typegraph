@@ -18,6 +18,8 @@ import type {
   ElementaryCycle,
   FindCyclesResult,
   InternalFindCyclesOptions,
+  PathEdge,
+  PathNode,
 } from "./types";
 
 const ALGORITHM = "findCycles";
@@ -31,9 +33,24 @@ type CycleSearchLimits = Readonly<{
   maxSearchSteps: number;
 }>;
 
+type CycleVertex = Readonly<{
+  identity: PathNode;
+  outgoing: CycleHop[];
+  incoming: CycleVertex[];
+}> & {
+  selfLoop: CycleHop | undefined;
+  // Zero marks a vertex retired from searches for cycles of length > 1.
+  activeIncoming: number;
+};
+
+type CycleHop = Readonly<{
+  identity: PathEdge;
+  target: CycleVertex;
+}>;
+
 type SearchFrame = Readonly<{
-  node: WorkingNode;
-  outgoing: Iterator<WorkingEdge>;
+  node: CycleVertex;
+  outgoing: Iterator<CycleHop>;
 }>;
 
 export async function executeFindCycles<G extends GraphDef>(
@@ -57,9 +74,8 @@ export function enumerateElementaryCycles(
   nodes: Iterable<WorkingNode>,
   { maxCycles, maxLength, maxSearchSteps }: CycleSearchLimits,
 ): FindCyclesResult {
-  const adjacency = canonicalCycleAdjacency(nodes);
-  const starts = [...adjacency.keys()].toSorted((left, right) =>
-    compareNodes(left, right),
+  const starts = buildCycleVertices(nodes).toSorted((left, right) =>
+    compareNodes(left.identity, right.identity),
   );
   const cyclesByLength = new Map<number, ElementaryCycle[]>();
   let cycleCount = 0;
@@ -73,19 +89,23 @@ export function enumerateElementaryCycles(
   }
 
   for (const start of starts) {
-    const stack: SearchFrame[] = [];
-    const pathNodes = new Set<WorkingNode>();
-    const pathEdges: WorkingEdge["identity"][] = [];
+    const startHops =
+      maxLength > 1 && start.activeIncoming > 0 ? start.outgoing
+      : start.selfLoop === undefined ? []
+      : [start.selfLoop];
+    if (startHops.length === 0) continue;
 
-    function enter(node: WorkingNode): void {
-      stack.push({
-        node,
-        outgoing: requireDefined(adjacency.get(node)).values(),
-      });
+    const stack: SearchFrame[] = [];
+    const pathNodes = new Set<CycleVertex>();
+    const pathEdges: PathEdge[] = [];
+    let returnDistances: ReadonlyMap<CycleVertex, number> | undefined;
+
+    function enter(node: CycleVertex, outgoing = node.outgoing): void {
+      stack.push({ node, outgoing: outgoing.values() });
       pathNodes.add(node);
     }
 
-    enter(start);
+    enter(start, startHops);
     while (stack.length > 0) {
       const frame = requireDefined(stack.at(-1));
       const edge = frame.outgoing.next();
@@ -116,17 +136,27 @@ export function enumerateElementaryCycles(
         if (sameLength === undefined) cyclesByLength.set(length, [cycle]);
         else sameLength.push(cycle);
         cycleCount += 1;
-      } else if (
-        stack.length < maxLength &&
-        !pathNodes.has(target) &&
-        compareNodes(target, start) > 0
+        continue;
+      }
+
+      if (
+        stack.length >= maxLength ||
+        target.activeIncoming === 0 ||
+        pathNodes.has(target)
       ) {
-        // The least vertex is the only start allowed to visit the whole
-        // cycle. Other rotations terminate when they meet a lower vertex.
+        continue;
+      }
+
+      returnDistances ??= findReturnDistances(start, maxLength, spendSteps);
+      const distance = returnDistances.get(target);
+      // Shortest return distance is a lower bound, since it can use vertices
+      // already on the path. Pruning here preserves the order of all cycles.
+      if (distance !== undefined && stack.length + distance <= maxLength) {
         enter(target);
         pathEdges.push(identity);
       }
     }
+    if (maxLength > 1) retireCycleVertex(start);
   }
   return cycleResult(cyclesByLength, false);
 }
@@ -142,17 +172,66 @@ function cycleResult(
   return { cycles, truncated };
 }
 
-function canonicalCycleAdjacency(
-  nodes: Iterable<WorkingNode>,
-): ReadonlyMap<WorkingNode, readonly WorkingEdge[]> {
-  const adjacency = new Map<WorkingNode, readonly WorkingEdge[]>();
+function findReturnDistances(
+  start: CycleVertex,
+  maxLength: number,
+  spendSteps: (steps: number) => void,
+): ReadonlyMap<CycleVertex, number> {
+  const distances = new Map<CycleVertex, number>([[start, 0]]);
+  const queue = [start];
+  for (const target of queue) {
+    const distance = requireDefined(distances.get(target)) + 1;
+    if (distance >= maxLength) break;
+    for (const source of target.incoming) {
+      spendSteps(1);
+      if (source.activeIncoming === 0 || distances.has(source)) continue;
+      distances.set(source, distance);
+      queue.push(source);
+    }
+  }
+  return distances;
+}
+
+/**
+ * Removes the current start and any vertices that lose their last incoming
+ * non-loop hop. No later multi-vertex cycle can contain those vertices and
+ * each outgoing hop is processed at most once by this bookkeeping.
+ */
+function retireCycleVertex(start: CycleVertex): void {
+  if (start.activeIncoming === 0) return;
+  start.activeIncoming = 0;
+  const retired = [start];
+  for (const vertex of retired) {
+    for (const { target } of vertex.outgoing) {
+      if (target.activeIncoming === 0) continue;
+      target.activeIncoming -= 1;
+      if (target.activeIncoming === 0) retired.push(target);
+    }
+  }
+}
+
+function buildCycleVertices(nodes: Iterable<WorkingNode>): CycleVertex[] {
+  const starts: CycleVertex[] = [];
   for (const component of partitionDirectedWorkingGraph(nodes)) {
     if (!isCyclicComponent(component)) continue;
-    const members = new Set(component);
+    const vertices = new Map<WorkingNode, CycleVertex>();
     for (const node of component) {
+      const vertex: CycleVertex = {
+        identity: node.identity,
+        outgoing: [],
+        incoming: [],
+        selfLoop: undefined,
+        activeIncoming: 0,
+      };
+      vertices.set(node, vertex);
+      starts.push(vertex);
+    }
+
+    for (const node of component) {
+      const source = requireDefined(vertices.get(node));
       const representativeHops = new Map<WorkingNode, WorkingEdge>();
       for (const edge of node.outgoing) {
-        if (!members.has(edge.target)) continue;
+        if (!vertices.has(edge.target)) continue;
         const existing = representativeHops.get(edge.target);
         if (
           existing === undefined ||
@@ -162,22 +241,25 @@ function canonicalCycleAdjacency(
           representativeHops.set(edge.target, edge);
         }
       }
-      adjacency.set(
-        node,
-        [...representativeHops.values()].toSorted((left, right) =>
-          compareNodes(left.target, right.target),
-        ),
+      const hops = [...representativeHops.values()].toSorted((left, right) =>
+        compareNodes(left.target.identity, right.target.identity),
       );
+      for (const edge of hops) {
+        const target = requireDefined(vertices.get(edge.target));
+        const hop = { identity: edge.identity, target };
+        source.outgoing.push(hop);
+        if (target === source) {
+          target.selfLoop = hop;
+        } else {
+          target.incoming.push(source);
+          target.activeIncoming += 1;
+        }
+      }
     }
   }
-  return adjacency;
+  return starts;
 }
 
-function compareNodes(left: WorkingNode, right: WorkingNode): number {
-  return compareKindThenId(
-    left.identity.kind,
-    left.identity.id,
-    right.identity.kind,
-    right.identity.id,
-  );
+function compareNodes(left: PathNode, right: PathNode): number {
+  return compareKindThenId(left.kind, left.id, right.kind, right.id);
 }
