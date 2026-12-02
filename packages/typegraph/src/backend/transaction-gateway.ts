@@ -67,6 +67,9 @@ const GATEWAY_PORT_KEYS: ReadonlySet<PropertyKey> = new Set([
 // The undecorated session backend each gateway layer dispatches to.
 const GATEWAY_BASES = new WeakMap<object, TransactionBackend>();
 
+// The call layers `bindGatewayCharge` minted: each charges one root call.
+const CALL_LAYERS = new WeakSet<object>();
+
 let dispatchObserver: ((dispatch: GatewayDispatch) => void) | undefined;
 
 /**
@@ -265,7 +268,17 @@ export function bindGatewayCharge<T extends TransactionBackend>(
     gateway,
   );
   GATEWAY_BASES.set(binding, base);
+  CALL_LAYERS.add(binding);
   return carryGatewayAtomicRegistration(base, binding, charge);
+}
+
+/**
+ * Whether a call layer ({@link bindGatewayCharge}) is on `backend`'s
+ * derivation chain, `backend` itself included: a backend whose every
+ * effect-bearing statement is charged to that one root call.
+ */
+export function isDerivedFromGatewayCallLayer(backend: object): boolean {
+  return backendDerivationChain(backend).some((link) => CALL_LAYERS.has(link));
 }
 
 /**

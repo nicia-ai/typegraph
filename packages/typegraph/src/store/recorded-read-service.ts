@@ -38,7 +38,8 @@ import { settleAll } from "../utils/settle-all";
 import { withRecordedRelationsPrecondition } from "../utils/sql-errors";
 import { type GraphAllocationOwnerRead } from "./allocation-owner";
 import {
-  enterOperation,
+  enterReadCall,
+  exitReadCall,
   narrowSessionSurface,
   openRootTransaction,
   type OperationBackend,
@@ -218,8 +219,9 @@ function createRecordedReadBackend(
   /**
    * The overlay's transaction: it opens the transaction with its one session
    * (`openRootTransaction`, the capture overlay's beneath a history Store),
-   * runs its origin checks as one operation of it, narrows the session to the
-   * guarded surface, and hands `fn` that session and surface. A caller that
+   * runs its origin checks as one read call of it, narrows the session to a
+   * guard built over the session's own surface (beneath every root call's
+   * write-gateway layer), and hands `fn` that session and surface. A caller that
    * opens through `openRootTransaction` (an iterative algorithm) receives the
    * session itself and opens no second one over the surface.
    */
@@ -231,11 +233,13 @@ function createRecordedReadBackend(
     const result = await openRootTransaction(
       backend,
       async (session) => {
-        const target = enterOperation(session).backend;
+        const target = enterReadCall(session);
         // The owner read resolves snapshot evidence on THIS target. A confirmed
         // snapshot covers every subsequent read until this callback ends;
         // the root check below still rejects retirement outside that snapshot.
-        const pinned = await assertSnapshotOrigin(target);
+        const pinned = await assertSnapshotOrigin(target).finally(() => {
+          exitReadCall(session);
+        });
         const guarded = deriveBackend(
           target,
           recordedReadExecutionMembers(

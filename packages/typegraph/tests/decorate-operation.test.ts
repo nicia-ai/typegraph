@@ -11,12 +11,16 @@ import { describe, expect, it } from "vitest";
 import { deriveBackend } from "../src/backend/derive-backend";
 import { gatewaySessionBackend } from "../src/backend/transaction-gateway";
 import type { TransactionBackend } from "../src/backend/types";
+import { CompilerInvariantError } from "../src/errors";
 import {
   decorateOperation,
   enterOperation,
+  enterReadCall,
+  exitReadCall,
   narrowSessionSurface,
   openTransactionSession,
   operationEntrySession,
+  type TransactionSession,
 } from "../src/store/operation-scope";
 import { createTestBackend } from "./test-utils";
 
@@ -61,11 +65,20 @@ describe("decorateOperation", () => {
   });
 });
 
+/** The statement surface `session` hands out now, beneath every root call's layer. */
+function sessionSurface(session: TransactionSession) {
+  const surface = enterReadCall(session);
+  exitReadCall(session);
+  return surface;
+}
+
 /**
  * `narrowSessionSurface`: a layer that opened a transaction with its session
  * narrows what the session's later operations hand out to a guard it built
  * over the current surface. Anything not derived from that surface would drop
- * the layers beneath it, so it is refused and the session is left as it was.
+ * the layers beneath it, and a guard built over one root call's write-gateway
+ * layer would charge that call for every later call's statements, so both are
+ * refused and the session is left as it was.
  */
 describe("narrowSessionSurface", () => {
   it("hands the narrowed surface to later operations of the same session, keeping earlier operations and the undecorated holding", async () => {
@@ -73,7 +86,7 @@ describe("narrowSessionSurface", () => {
     await backend.transaction((transaction: TransactionBackend) => {
       const session = openTransactionSession(transaction);
       const earlier = enterOperation(session);
-      const guarded = deriveBackend(earlier.backend, {});
+      const guarded = deriveBackend(sessionSurface(session), {});
       expect(narrowSessionSurface(session, guarded)).toBe(session);
       const later = enterOperation(session);
       // Each root call hands out its own write-gateway layer; beneath it is
@@ -98,6 +111,26 @@ describe("narrowSessionSurface", () => {
           "A session's statement surface can only be narrowed to a derivation of it.",
         ),
       );
+      expect(gatewaySessionBackend(enterOperation(session).backend)).toBe(
+        transaction,
+      );
+      return Promise.resolve();
+    });
+  });
+
+  it("refuses a surface derived from one root call's write-gateway layer", async () => {
+    const backend = createTestBackend();
+    await backend.transaction((transaction: TransactionBackend) => {
+      const session = openTransactionSession(transaction);
+      const callLayer = enterOperation(session).backend;
+      const overCallLayer = deriveBackend(callLayer, {});
+      for (const surface of [callLayer, overCallLayer]) {
+        expect(() => narrowSessionSurface(session, surface)).toThrow(
+          new CompilerInvariantError(
+            "A session's statement surface cannot be narrowed to a derivation of one root call's write-gateway layer.",
+          ),
+        );
+      }
       expect(gatewaySessionBackend(enterOperation(session).backend)).toBe(
         transaction,
       );

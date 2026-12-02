@@ -79,6 +79,7 @@ import {
   bindGatewayCharge,
   deriveTransactionGateway,
   gatewaySessionBackend,
+  isDerivedFromGatewayCallLayer,
   isSameSessionBackend,
 } from "../backend/transaction-gateway";
 import type {
@@ -91,7 +92,11 @@ import type {
   SqlCompilationBackend,
   TransactionBackend,
 } from "../backend/types";
-import { TransactionClosedError, TransactionDoomedError } from "../errors";
+import {
+  CompilerInvariantError,
+  TransactionClosedError,
+  TransactionDoomedError,
+} from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
   assertNativeTransactionLive,
@@ -555,7 +560,11 @@ export function withSessionOpener(
  *
  * Refuses a `surface` that is not derived from the current one through
  * `src/backend/derive-backend.ts`: anything else would drop the layers
- * beneath it, a capture surface among them.
+ * beneath it, a capture surface among them. Refuses, with a
+ * `CompilerInvariantError`, a `surface` built over a root call's write-gateway
+ * layer (an operation's `backend`): every later call's statements would be
+ * charged to that one call. Build it over the session's own surface
+ * ({@link enterReadCall}).
  */
 export function narrowSessionSurface<Engine extends TransactionBackend>(
   session: TransactionSession<Engine>,
@@ -569,6 +578,11 @@ export function narrowSessionSurface<Engine extends TransactionBackend>(
   ) {
     throw new TypeError(
       "A session's statement surface can only be narrowed to a derivation of it.",
+    );
+  }
+  if (isDerivedFromGatewayCallLayer(surface)) {
+    throw new CompilerInvariantError(
+      "A session's statement surface cannot be narrowed to a derivation of one root call's write-gateway layer.",
     );
   }
   session[SESSION_TRANSACTION] = sessionGateway(surface);
