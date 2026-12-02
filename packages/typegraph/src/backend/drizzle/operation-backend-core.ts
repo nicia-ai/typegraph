@@ -4782,6 +4782,7 @@ export function createCommonOperationBackend(
       async function executeEdgeCardinalityInsert(
         params: InsertEdgeParams,
         claim: ClaimEdgeCardinalityParams,
+        attempt: NativeAttempt,
       ): Promise<EdgeRow | undefined> {
         assertMatchingFusedEdgeClaim(params, claim);
         const query = buildEdgeCardinalityInsert(
@@ -4792,8 +4793,10 @@ export function createCommonOperationBackend(
         );
         const row = await withEdgeInsertClassification(
           () =>
-            classifyDirectEdgeInsert(params, () =>
-              execEndpointGuardedGet(params, query),
+            classifyDirectEdgeInsert(
+              params,
+              () => execEndpointGuardedGet(params, query),
+              attempt,
             ),
           [params],
         );
@@ -4805,13 +4808,15 @@ export function createCommonOperationBackend(
     operationStrategy.buildInsertNodeWithProjections;
 
   /**
-   * `result`, a command refusal which ran no statement or whose insert selected
-   * no row, carrying a receipt bound to the command port's execute member.
+   * `result`, a command answer that left every table as it found it (it ran
+   * no statement, its insert selected no row, or its convergence matched an
+   * existing row), carrying a receipt bound to the command port's execute
+   * member.
    */
   function noChangeCommandResult<Result extends GraphCommandResult>(
     result: Result,
     command: GraphCommand,
-    branch: "command.unsupported" | "command.rejected",
+    branch: "command.unsupported" | "command.rejected" | "command.found",
   ): Result {
     mintNoChangeReceipt({
       subject: result,
@@ -5018,6 +5023,7 @@ export function createCommonOperationBackend(
 
   async function executeEdgeEndpointInsert(
     params: InsertEdgeParams,
+    attempt: NativeAttempt,
   ): Promise<EdgeRow | undefined> {
     const query = operationStrategy.buildInsertEdgeIfEndpointsLive(
       params,
@@ -5026,8 +5032,10 @@ export function createCommonOperationBackend(
     );
     const row = await withEdgeInsertClassification(
       () =>
-        classifyDirectEdgeInsert(params, () =>
-          execEndpointGuardedGet(params, query),
+        classifyDirectEdgeInsert(
+          params,
+          () => execEndpointGuardedGet(params, query),
+          attempt,
         ),
       [params],
     );
@@ -5037,6 +5045,7 @@ export function createCommonOperationBackend(
   async function executeEdgeSchemaFencedInsert(
     params: InsertEdgeParams,
     schemaFence: SchemaWriteFenceParams,
+    attempt: NativeAttempt,
   ): Promise<EdgeRow | undefined> {
     const schemaLockClause = options.schemaFenceLockClause;
     if (schemaLockClause === undefined) {
@@ -5059,8 +5068,10 @@ export function createCommonOperationBackend(
       );
     const row = await withEdgeInsertClassification(
       () =>
-        classifyDirectEdgeInsert(params, () =>
-          execEndpointGuardedGet(params, query),
+        classifyDirectEdgeInsert(
+          params,
+          () => execEndpointGuardedGet(params, query),
+          attempt,
         ),
       [params],
     );
@@ -5126,11 +5137,21 @@ export function createCommonOperationBackend(
       };
     }
 
+    // A duplicate id the engine refused atomically left nothing behind: its
+    // receipt is bound to the command port's execute member.
+    const attempt: NativeAttempt = {
+      member: executeCommand,
+      params: [command],
+    };
     let row: EdgeRow | undefined;
     if (plan.schemaFence !== undefined) {
-      row = await executeEdgeSchemaFencedInsert(params, plan.schemaFence);
+      row = await executeEdgeSchemaFencedInsert(
+        params,
+        plan.schemaFence,
+        attempt,
+      );
     } else if (claims.length === 0) {
-      row = await executeEdgeEndpointInsert(params);
+      row = await executeEdgeEndpointInsert(params, attempt);
     } else {
       // The unsupported case is returned above before any SQL executes.
       if (executeEdgeCardinalityInsert === undefined) {
@@ -5144,7 +5165,7 @@ export function createCommonOperationBackend(
         );
       }
       const claim = requireDefined(claims[0]);
-      row = await executeEdgeCardinalityInsert(params, claim);
+      row = await executeEdgeCardinalityInsert(params, claim, attempt);
     }
 
     return row === undefined ?
@@ -5217,8 +5238,10 @@ export function createCommonOperationBackend(
     );
     const row = await withEdgeInsertClassification(
       () =>
-        classifyDirectEdgeInsert(params, () =>
-          execEndpointGuardedGet(params, query),
+        classifyDirectEdgeInsert(
+          params,
+          () => execEndpointGuardedGet(params, query),
+          { member: executeCommand, params: [command] },
         ),
       [params],
       command.match.kind === "durable" ?
@@ -5235,11 +5258,11 @@ export function createCommonOperationBackend(
     switch (row["write_discriminator"]) {
       case 0:
       case "0": {
-        return {
-          outcome: "found",
-          entity: "edge",
-          row: rowMappers.toEdgeRow(row),
-        };
+        return noChangeCommandResult(
+          { outcome: "found", entity: "edge", row: rowMappers.toEdgeRow(row) },
+          command,
+          "command.found",
+        );
       }
       case 1:
       case "1": {

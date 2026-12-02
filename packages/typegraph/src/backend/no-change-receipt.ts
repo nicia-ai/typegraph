@@ -22,6 +22,9 @@ const NO_CHANGE_RECEIPT = typeGraphGlobalSymbol("no-change-receipt-v1");
  * - `command.unsupported`: the port answered before running any statement.
  * - `command.rejected`: the create's insert selected no row (dead endpoint,
  *   stale fence, occupied axis or identity).
+ * - `command.found`: a single convergent edge create matched an existing row:
+ *   the durable conflict arm rewrote its identity key with its own value, and
+ *   the dynamic one inserted nothing.
  * - `node-insert-if-absent.occupied`: `ON CONFLICT DO NOTHING` returned no row.
  * - `node-insert-schema-fence.refused`: the fence predicate selected no row.
  * - `node-insert.duplicate-key`: the engine refused the statement atomically.
@@ -37,6 +40,7 @@ export const NO_CHANGE_BRANCHES = [
   "node-claim-fused.conflict",
   "command.unsupported",
   "command.rejected",
+  "command.found",
   "node-insert-if-absent.occupied",
   "node-insert-schema-fence.refused",
   "node-insert.duplicate-key",
@@ -67,14 +71,34 @@ export type NativeAttempt = Readonly<{
 
 // The adapter which mints a receipt also owns its admission wrappers.
 // A custom replacement has no entry, even when it forwards to a bundled member.
+// Each entry names the wrapper's own delegate. The chain is walked when a
+// receipt is claimed, not folded when a wrapper registers: the gateway
+// registers its wrapper lazily, at the first call, after a wrapper above it
+// may already have registered over it.
 const admittedMembers = new WeakMap<object, object>();
 
-/** Records the single native call made by an adapter's own admission wrapper. */
+/**
+ * Records the single call a first-party wrapper makes to `delegate`, with the
+ * arguments it was handed, writing nothing else when that call changes
+ * nothing.
+ */
 export function registerAdmittedMember(
   wrapper: object,
   delegate: object,
 ): void {
-  admittedMembers.set(wrapper, admittedMembers.get(delegate) ?? delegate);
+  admittedMembers.set(wrapper, delegate);
+}
+
+/** Whether `member` is `native` or a chain of wrappers admitted down to it. */
+function admitsNativeMember(member: object, native: object): boolean {
+  for (
+    let current: object | undefined = member;
+    current !== undefined;
+    current = admittedMembers.get(current)
+  ) {
+    if (current === native) return true;
+  }
+  return false;
 }
 
 type ReceiptFunction = (
@@ -101,11 +125,7 @@ export function mintNoChangeReceipt(
   let consumed = false;
   const receipt: ReceiptFunction = (claimed, submitted, member) => {
     if (claimed !== subject || consumed) return;
-    if (
-      member !== attempt.member &&
-      admittedMembers.get(member) !== attempt.member
-    )
-      return;
+    if (!admitsNativeMember(member, attempt.member)) return;
     consumed = true;
     const writes = new Set(submitted);
     if (attempt.params.length === 0 || writes.size !== submitted.length) return;

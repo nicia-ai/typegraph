@@ -29,6 +29,7 @@
  */
 import { assertCommandResultMatchesCommand } from "../../backend/command-contract";
 import { deriveBackend } from "../../backend/derive-backend";
+import { registerAdmittedMember } from "../../backend/no-change-receipt";
 import {
   type DeleteEdgesBatchParams,
   type EdgeRow,
@@ -207,6 +208,22 @@ type _writeTouchOverlayMatchesChecklist = Assert<
 >;
 
 /**
+ * `wrapper`, admitted to carry the receipts `delegate` mints. Only for a
+ * wrapper that makes the one `delegate` call with the arguments it was given
+ * and, when that call changed nothing, touches nothing either: its lock hook
+ * changes no table, and its sink records only a call that wrote a row. A
+ * caught refusal through a recorded member then keeps the transaction exactly
+ * as the bundled member's own refusal would.
+ */
+function admitted<Wrapper extends object>(
+  wrapper: Wrapper,
+  delegate: object,
+): Wrapper {
+  registerAdmittedMember(wrapper, delegate);
+  return wrapper;
+}
+
+/**
  * Builds the graph-entity write member overlay both recorded-time capture and
  * the engine-native mutation witness install on a transaction backend. See
  * the module doc comment for the division of responsibility between this
@@ -220,64 +237,78 @@ export function buildRecordedWriteMembers(
   const nodeDispatch = nodeInsertDispatch(target);
   const edgeDispatch = edgeInsertDispatch(target);
 
+  const {
+    insertNode,
+    insertNodeIfAbsent,
+    insertNodeIfAbsentWithSchemaFence,
+    insertNodeWithSchemaFence,
+    insertEdge,
+  } = target;
+
   return {
-    async insertNode(params) {
+    insertNode: admitted(async function insertNodeMember(
+      params: InsertNodeParams,
+    ) {
       await hooks.beforeOne?.(params.graphId);
-      const row = await target.insertNode(params);
+      const row = await insertNode(params);
       sink.touchNode(params.graphId, params.kind, params.id, row);
       return row;
-    },
+    }, insertNode),
 
-    ...(target.insertNodeIfAbsent === undefined ?
+    ...(insertNodeIfAbsent === undefined ?
       {}
     : {
-        async insertNodeIfAbsent(
+        insertNodeIfAbsent: admitted(async function insertNodeIfAbsentMember(
           params: InsertNodeParams,
         ): Promise<NodeRow | undefined> {
           await hooks.beforeOne?.(params.graphId);
-          const row = await requireDefined(target.insertNodeIfAbsent)(params);
+          const row = await insertNodeIfAbsent(params);
           if (row !== undefined) {
             sink.touchNode(params.graphId, params.kind, params.id, row);
           }
           return row;
-        },
+        }, insertNodeIfAbsent),
       }),
 
-    ...(target.insertNodeIfAbsentWithSchemaFence === undefined ?
+    ...(insertNodeIfAbsentWithSchemaFence === undefined ?
       {}
     : {
-        async insertNodeIfAbsentWithSchemaFence(
-          params: InsertNodeParams,
-          schemaFence: SchemaWriteFenceParams,
-        ): Promise<NodeRow | undefined> {
-          await hooks.beforeOne?.(params.graphId);
-          const row = await requireDefined(
-            target.insertNodeIfAbsentWithSchemaFence,
-          )(params, schemaFence);
-          if (row !== undefined) {
-            sink.touchNode(params.graphId, params.kind, params.id, row);
-          }
-          return row;
-        },
+        insertNodeIfAbsentWithSchemaFence: admitted(
+          async function insertNodeIfAbsentWithSchemaFenceMember(
+            params: InsertNodeParams,
+            schemaFence: SchemaWriteFenceParams,
+          ): Promise<NodeRow | undefined> {
+            await hooks.beforeOne?.(params.graphId);
+            const row = await insertNodeIfAbsentWithSchemaFence(
+              params,
+              schemaFence,
+            );
+            if (row !== undefined) {
+              sink.touchNode(params.graphId, params.kind, params.id, row);
+            }
+            return row;
+          },
+          insertNodeIfAbsentWithSchemaFence,
+        ),
       }),
 
-    ...(target.insertNodeWithSchemaFence === undefined ?
+    ...(insertNodeWithSchemaFence === undefined ?
       {}
     : {
-        async insertNodeWithSchemaFence(
-          params: InsertNodeParams,
-          schemaFence: SchemaWriteFenceParams,
-        ): Promise<NodeRow | undefined> {
-          await hooks.beforeOne?.(params.graphId);
-          const row = await requireDefined(target.insertNodeWithSchemaFence)(
-            params,
-            schemaFence,
-          );
-          if (row !== undefined) {
-            sink.touchNode(params.graphId, params.kind, params.id, row);
-          }
-          return row;
-        },
+        insertNodeWithSchemaFence: admitted(
+          async function insertNodeWithSchemaFenceMember(
+            params: InsertNodeParams,
+            schemaFence: SchemaWriteFenceParams,
+          ): Promise<NodeRow | undefined> {
+            await hooks.beforeOne?.(params.graphId);
+            const row = await insertNodeWithSchemaFence(params, schemaFence);
+            if (row !== undefined) {
+              sink.touchNode(params.graphId, params.kind, params.id, row);
+            }
+            return row;
+          },
+          insertNodeWithSchemaFence,
+        ),
       }),
 
     ...(target.insertNodeNoReturn === undefined ?
@@ -434,12 +465,14 @@ export function buildRecordedWriteMembers(
         },
       }),
 
-    async insertEdge(params) {
+    insertEdge: admitted(async function insertEdgeMember(
+      params: InsertEdgeParams,
+    ) {
       await hooks.beforeOne?.(params.graphId);
-      const row = await target.insertEdge(params);
+      const row = await insertEdge(params);
       sink.touchEdge(params.graphId, params.id, row);
       return row;
-    },
+    }, insertEdge),
 
     ...(target.insertEdgeNoReturn === undefined ?
       {}
@@ -565,14 +598,15 @@ export function buildRecordedCommandsPort(
   sink: WriteTouchSink,
   hooks: WriteMemberHooks = {},
 ): GraphCommandPort {
+  const { session, execute } = target.commands;
   return {
-    session: target.commands.session,
-    execute: async (
+    session,
+    execute: admitted(async function executeRecordedCommand(
       command: GraphCommand,
       context: GraphCommandExecutionContext,
-    ): Promise<GraphCommandResult> => {
+    ): Promise<GraphCommandResult> {
       await hooks.beforeOne?.(command.plan.params.graphId);
-      const result = await target.commands.execute(command, context);
+      const result = await execute(command, context);
       assertCommandResultMatchesCommand(command, result);
       if (result.outcome === "created") {
         if (result.entity === "node") {
@@ -591,7 +625,7 @@ export function buildRecordedCommandsPort(
         }
       }
       return result;
-    },
+    }, execute),
   };
 }
 
