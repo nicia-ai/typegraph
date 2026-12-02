@@ -26,7 +26,7 @@ import { createSqlSchema, type SqlSchema } from "../../query/compiler/schema";
 import type { SqlDialect } from "../../query/dialect/types";
 import { type SqlFragment } from "../../query/sql-fragment";
 import {
-  asCompiledRowsSql,
+  asCompiledSelectSql,
   asCompiledWriteStatementSql,
   type CompiledStatementSql,
 } from "../../query/sql-intent";
@@ -153,8 +153,12 @@ export async function assertRecordedCaptureTransactionIsolation(
   if (target.fenceSql === undefined) {
     refuseFenceSqlSessionFactUnavailable(target.dialect);
   }
+  // A read by the `isolationFactExpression` contract, so it is never charged
+  // as an effect: a refusal after it is judged as one that wrote nothing.
   const rows = await target.execute<IsolationRow>(
-    asCompiledRowsSql(resolveFenceStatements(target.fenceSql).isolationFact()),
+    asCompiledSelectSql(
+      resolveFenceStatements(target.fenceSql).isolationFact(),
+    ),
   );
   const isolationLevel = normalizeGraphCommandIsolation(
     rows[0]?.transaction_isolation,
