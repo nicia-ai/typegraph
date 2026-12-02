@@ -65,7 +65,7 @@ import {
 import { backendMemberAccess } from "../../member-access";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../../member-classes";
 import type { NativeHandle } from "../../native-transaction-handle";
-import { registerAdmittedNodeInsertMember } from "../../node-insert-refusal";
+import { registerAdmittedMember } from "../../no-change-receipt";
 import type {
   AdapterBackend,
   GraphCommandPort,
@@ -278,11 +278,14 @@ function holdBindingPort(
   const members = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
   for (const key of Reflect.ownKeys(port)) {
     const value: unknown = Reflect.get(port, key, port);
-    members[key] =
-      typeof value === "function" ?
-        (...args: readonly unknown[]) =>
-          holdBindingCall(backend, () => Reflect.apply(value, port, args), writeOperation)
-      : value;
+    if (typeof value === "function") {
+      const held = (...args: readonly unknown[]) =>
+        holdBindingCall(backend, () => Reflect.apply(value, port, args), writeOperation);
+      registerAdmittedMember(held, value);
+      members[key] = held;
+    } else {
+      members[key] = value;
+    }
   }
   return members;
 }
@@ -311,7 +314,7 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
     if (typeof value === "function") {
       const admitted = (...args: readonly unknown[]) =>
         holdBindingCall(backend, () => Reflect.apply(value, backend, args), admittedWriteOperation(key, writeOperation, args));
-      registerAdmittedNodeInsertMember(key, admitted, value);
+      registerAdmittedMember(admitted, value);
       overlay[key] = admitted;
     } else if (
       BINDING_MEMBER_PORTS.has(key) &&

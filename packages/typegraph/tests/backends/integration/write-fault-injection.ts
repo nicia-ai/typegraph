@@ -47,10 +47,14 @@ import {
 } from "../../../src/interchange";
 import { createRetractionCapability } from "../../../src/provenance";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
-import { sql } from "../../../src/query/sql-fragment";
-import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import { type HistoryStore } from "../../../src/store/store";
 import { requireDefined } from "../../../src/utils/presence";
+import {
+  sameRows,
+  snapshotGraphTables,
+  tableDiff,
+  type TableRows,
+} from "../../helpers/graph-table-snapshot";
 import {
   faultGatedBackend,
   type WriteFaultGate,
@@ -671,116 +675,6 @@ const ITEM_REFUSALS: readonly ItemFamily[] = [
 // Table snapshots
 // ---------------------------------------------------------------------------
 
-type TableRows = Readonly<Record<string, readonly string[]>>;
-
-const TIMESTAMP_TEXT = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}/;
-
-function normalizeCell(value: unknown): unknown {
-  if (value instanceof Date) return "<ts>";
-  if (typeof value === "string" && TIMESTAMP_TEXT.test(value)) return "<ts>";
-  if (typeof value === "bigint") return value.toString();
-  return value;
-}
-
-function normalizeRow(row: Readonly<Record<string, unknown>>): string {
-  const entries = Object.keys(row)
-    .filter((column) => column !== "graph_id")
-    .toSorted()
-    .map((column) => [column, normalizeCell(row[column])] as const);
-  return JSON.stringify(Object.fromEntries(entries));
-}
-
-/**
- * Relations the schema manager owns. A write never touches them, and their
- * rows embed the graph id and install time.
- */
-const SCHEMA_LIFECYCLE_TABLES: ReadonlySet<string> = new Set([
-  "schemaVersions",
-  "baseSchemaVersions",
-  "graphTemplates",
-]);
-
-/** The graph-scoped relations a lane backend has, found once per backend. */
-const presentTables = new WeakMap<GraphBackend, Promise<readonly string[]>>();
-
-async function graphScopedRows(
-  backend: GraphBackend,
-  table: string,
-  graphId: string,
-): Promise<readonly Readonly<Record<string, unknown>>[]> {
-  return backend.execute<Readonly<Record<string, unknown>>>(
-    asCompiledRowsSql(
-      sql`SELECT * FROM ${sql.identifier(table)} WHERE graph_id = ${graphId}`,
-    ),
-  );
-}
-
-function tablesOf(backend: GraphBackend): Promise<readonly string[]> {
-  const known = presentTables.get(backend);
-  if (known !== undefined) return known;
-  const found = (async () => {
-    const tables = createSqlSchema(backend.tableNames).tables as Readonly<
-      Record<string, string>
-    >;
-    const names = [
-      ...new Set(
-        Object.entries(tables)
-          .filter(([logical]) => !SCHEMA_LIFECYCLE_TABLES.has(logical))
-          .map(([, physical]) => physical),
-      ),
-    ];
-    const present: string[] = [];
-    for (const name of names) {
-      try {
-        await graphScopedRows(backend, name, "write-fault-table-probe");
-        present.push(name);
-      } catch {
-        // Not provisioned on this backend, or not graph-scoped.
-      }
-    }
-    return present;
-  })();
-  presentTables.set(backend, found);
-  return found;
-}
-
-async function snapshot(
-  backend: GraphBackend,
-  graphId: string,
-): Promise<TableRows> {
-  const rows: Record<string, readonly string[]> = {};
-  for (const table of await tablesOf(backend)) {
-    const tableRows = await graphScopedRows(backend, table, graphId);
-    if (tableRows.length > 0) {
-      rows[table] = tableRows.map((row) => normalizeRow(row)).toSorted();
-    }
-  }
-  return rows;
-}
-
-function tableDiff(expected: TableRows, actual: TableRows): readonly string[] {
-  const lines: string[] = [];
-  for (const table of new Set([
-    ...Object.keys(expected),
-    ...Object.keys(actual),
-  ])) {
-    const left = expected[table] ?? [];
-    const right = actual[table] ?? [];
-    const remaining = [...right];
-    for (const row of left) {
-      const index = remaining.indexOf(row);
-      if (index === -1) lines.push(`    - ${table} ${row}`);
-      else remaining.splice(index, 1);
-    }
-    for (const row of remaining) lines.push(`    + ${table} ${row}`);
-  }
-  return lines;
-}
-
-function sameRows(expected: TableRows, actual: TableRows): boolean {
-  return tableDiff(expected, actual).length === 0;
-}
-
 // ---------------------------------------------------------------------------
 // Attribution: which completed mutating call can have landed a residue
 // ---------------------------------------------------------------------------
@@ -873,7 +767,7 @@ async function runCase<S, Tx>(
   const backend = sweep.context.getBackend();
   const graphId = sweep.nextGraphId();
   const base = await sweep.fixture.install(backend, graphId);
-  const pre = await snapshot(backend, graphId);
+  const pre = await snapshotGraphTables(backend, graphId);
   const gated = faultGatedBackend(backend);
   const store = sweep.fixture.reopen(gated.backend, graphId);
   const plan = fault === "unfaulted" ? undefined : fault;
@@ -917,7 +811,7 @@ async function runCase<S, Tx>(
     base,
     graphId,
     pre,
-    post: await snapshot(backend, graphId),
+    post: await snapshotGraphTables(backend, graphId),
     calls: gated.gate.calls(),
     fired: gated.gate.fired(),
     callError,

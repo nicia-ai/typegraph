@@ -1,4 +1,4 @@
-import { takeNodeInsertStatementRefusal } from "../backend/node-insert-refusal";
+import { takeNoChangeReceipt } from "../backend/no-change-receipt";
 import {
   type EdgeRow,
   type InsertEdgeParams,
@@ -50,7 +50,11 @@ export async function observeNodeInsert<T>(
       observeOperationEffectDispatch(operation);
     return result;
   } catch (error) {
-    const refusal = takeNodeInsertStatementRefusal(error, submitted, member);
+    const receipt = takeNoChangeReceipt(error, submitted, member);
+    const refusal =
+      receipt?.branch === "node-insert.duplicate-key" ?
+        receipt.scope
+      : undefined;
     if (
       refusal === undefined ||
       (refusal === "failed-chunk" && options?.completeEarlierRows === false)

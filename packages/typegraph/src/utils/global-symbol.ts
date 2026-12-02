@@ -12,7 +12,7 @@ type TypeGraphGlobalSymbolName =
   | "native-transaction-registry"
   | "native-transaction-state"
   | "native-transaction-release-v1"
-  | "node-insert-statement-refusal-v3"
+  | "no-change-receipt-v1"
   | "serialized-stream-leases-v1"
   | "backend-resource-audits-v1"
   | "external-recorded-read-source-v1"

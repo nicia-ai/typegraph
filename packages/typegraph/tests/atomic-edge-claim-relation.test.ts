@@ -173,8 +173,7 @@ const SINGLE_ROW_BUILDERS: readonly (readonly [
 ])[] = [
   [
     "buildLockEdgeClaimGuarded",
-    (tables, params) =>
-      buildLockEdgeClaimGuarded(tables, dialectOf(tables), params, TIMESTAMP),
+    (tables, params) => buildLockEdgeClaimGuarded(tables, params, TIMESTAMP),
   ],
   [
     "buildTakeOverEdgeClaim",
@@ -449,14 +448,6 @@ describe("buildInsertEdgeIfEndpointsLiveWithCardinalityClaim on PostgreSQL", () 
   });
 });
 
-function requireClaim(
-  entries: readonly ClaimEdgeCardinalityParams[],
-): ClaimEdgeCardinalityParams {
-  const [first] = entries;
-  if (first === undefined) throw new Error("no claim");
-  return first;
-}
-
 describe.each(DIALECTS)(
   "incumbent order on %s",
   (_dialectName, tables, dialect) => {
@@ -465,16 +456,6 @@ describe.each(DIALECTS)(
         "buildReadEdgeClaimIncumbents",
         (entries: readonly ClaimEdgeCardinalityParams[]) =>
           buildReadEdgeClaimIncumbents(tables, dialectOf(tables), entries)[0],
-      ],
-      [
-        "buildLockEdgeClaimGuarded",
-        (entries: readonly ClaimEdgeCardinalityParams[]) =>
-          buildLockEdgeClaimGuarded(
-            tables,
-            dialectOf(tables),
-            requireClaim(entries),
-            TIMESTAMP,
-          ),
       ],
     ] as const)("%s orders by code point", (_name, build) => {
       const statement = build([claim(0, "one")]);
