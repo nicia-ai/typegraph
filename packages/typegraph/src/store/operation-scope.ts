@@ -1392,7 +1392,11 @@ export function portOperationEntry(entry: OperationEntry): OperationEntry {
   assertTransactionSessionOpen(session);
   assertNativeTransactionLive(session.native);
   // This module is the mint: an operation of a session is built here and
-  // nowhere else. A foreign operation is a root call of its own.
+  // nowhere else. A foreign operation is a root call of its own, and its
+  // statements are charged to that root: the other copy's gateway beneath
+  // charges only the other copy's root, which this copy's effect boundaries
+  // cannot read.
+  const foreignSurface = sessionGateway(entry.backend);
   const operation = {
     [OPERATION_SESSION]: session,
     [OPERATION_ROOT]: undefined,
@@ -1401,7 +1405,9 @@ export function portOperationEntry(entry: OperationEntry): OperationEntry {
     [OPERATION_ROLLBACK_RECOVERY]: undefined,
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
-    backend: entry.backend,
+    get backend() {
+      return callStatementBinding(operation, foreignSurface);
+    },
     get control() {
       return callStatementBinding(operation, session[SESSION_CONTROL]);
     },
