@@ -7,8 +7,8 @@
  * own member inside `backend.transaction()`: every graph-scoped relation is
  * read before and after the call, timestamps included, and must be identical,
  * and the receipt must be consumable for exactly that member and those
- * arguments. `PROOFS` is keyed by the branch union, so a branch without a proof
- * does not compile, and `tests/no-change-receipt-ratchet.test.ts` keeps the
+ * arguments. `PROOFS` is keyed by the branch union and holds a non-empty tuple
+ * per branch, so a branch without a proof does not compile, and `tests/no-change-receipt-ratchet.test.ts` keeps the
  * union equal to the branches the source mints.
  *
  * The negative controls run the neighbouring calls that DO write (a claimed
@@ -109,6 +109,9 @@ type Proof = Readonly<{
   name: string;
   run: (harness: ProofHarness) => Promise<void>;
 }>;
+
+/** A branch's proofs: at least one, so an empty list does not compile. */
+type ProofList = readonly [Proof, ...(readonly Proof[])];
 
 async function settle<Result>(
   run: () => Promise<Result>,
@@ -297,7 +300,7 @@ async function plantUniqueHolder(
 // Proofs, one list per branch
 // ---------------------------------------------------------------------------
 
-const PROOFS: Readonly<Record<NoChangeBranch, readonly Proof[]>> = {
+const PROOFS: Readonly<Record<NoChangeBranch, ProofList>> = {
   "insert-unique.foreign-holder": [
     {
       name: "refuses a key a different live owner holds",
@@ -841,7 +844,7 @@ async function proveEdgeDuplicateKey(
   expectIdentical(observation, "edge-insert.duplicate-key");
 }
 
-function edgeDuplicateKeyProofs(): readonly Proof[] {
+function edgeDuplicateKeyProofs(): ProofList {
   return [
     {
       name: "insertEdge on an occupied id",
@@ -907,7 +910,7 @@ async function proveDuplicateKey(
   expectIdentical(observation, "node-insert.duplicate-key");
 }
 
-function duplicateKeyProofs(): readonly Proof[] {
+function duplicateKeyProofs(): ProofList {
   return [
     {
       name: "insertNode on an occupied id",

@@ -6,6 +6,7 @@ import {
   DECLARED_REFUSAL_CATCH_ALLOWLIST,
   declaredRefusalCatchPlugin,
   DOOM_CALL_ALLOWLIST,
+  EFFECT_COUNTER_ALLOWLIST,
 } from "./eslint/declared-refusal-catch.mjs";
 import {
   profileCovers,
@@ -1368,6 +1369,7 @@ const LINT_BLOCKS = [
     rules: {
       "typegraph-boundary/no-declared-refusal-catch": "error",
       "typegraph-boundary/no-unlisted-doom": "error",
+      "typegraph-boundary/no-unlisted-effect-counter": "error",
     },
   },
   ...writeBoundaryAllowlistBlocks(
@@ -1379,6 +1381,11 @@ const LINT_BLOCKS = [
     "doom-allowlist",
     "typegraph-boundary/no-unlisted-doom",
     DOOM_CALL_ALLOWLIST,
+  ),
+  ...writeBoundaryAllowlistBlocks(
+    "effect-counter-allowlist",
+    "typegraph-boundary/no-unlisted-effect-counter",
+    EFFECT_COUNTER_ALLOWLIST,
   ),
 
   // The reference-backend tree (B5's `tests/reference/**`, not yet created):
