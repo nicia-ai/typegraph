@@ -27,6 +27,14 @@ const LOCALE_API_MESSAGE =
   "environments. Use compareStrings from src/utils/compare (or toSorted() " +
   "with no comparator) for deterministic code-unit ordering.";
 
+const GC_OBSERVER_GLOBALS = ["FinalizationRegistry", "WeakRef"];
+
+const GC_OBSERVER_MESSAGE =
+  "FinalizationRegistry and WeakRef do not exist on Cloudflare workerd, so " +
+  "the library fails to load there, and collection timing is unspecified " +
+  "everywhere else. Release a lifetime from an explicit owner (an eviction, " +
+  "a dispose, or the extent of the call that holds it) instead.";
+
 const GLOBAL_SYMBOL_MESSAGE =
   "Register TypeGraph process-wide symbols through typeGraphGlobalSymbol so " +
   "the closed symbol inventory and ESM/CJS identity contract stay audited.";
@@ -1062,6 +1070,13 @@ const LINT_BLOCKS = [
   // Whether a fan-out runs inside such a call is its caller's extent, which
   // no rule can see, so the ban covers the whole library source. No other
   // block sets this rule.
+  //
+  // The same block bans garbage-collection observers. Cloudflare workerd has
+  // no `FinalizationRegistry` or `WeakRef`, so a module that touches either
+  // fails to load there, and on every other runtime collection timing is
+  // unspecified: a lifetime the library depends on is released by an explicit
+  // owner (see `executeReadTemplate` in src/query/sql-intent.ts). No file is
+  // exempt.
   {
     files: ["src/**/*.ts"],
     rules: {
@@ -1072,6 +1087,18 @@ const LINT_BLOCKS = [
           property,
           message:
             "Use settleAll (src/utils/settle-all.ts): it starts every branch itself and settles every branch before it rejects, so a call counted as running on a transaction session stays in flight until its last statement settles.",
+        })),
+        ...GC_OBSERVER_GLOBALS.map((property) => ({
+          object: "globalThis",
+          property,
+          message: GC_OBSERVER_MESSAGE,
+        })),
+      ],
+      "no-restricted-globals": [
+        "error",
+        ...GC_OBSERVER_GLOBALS.map((name) => ({
+          name,
+          message: GC_OBSERVER_MESSAGE,
         })),
       ],
     },
