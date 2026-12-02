@@ -592,9 +592,11 @@ describe("a read enters its operation at execution", () => {
       });
       const [session] = opened;
       // Beneath the history Store's capture overlay: the overlay's own
-      // isolation check and flush, the recorded read's origin checks, then
-      // the algorithm's rounds, each one operation of that session.
-      expectEnteredFrom(label, requireDefined(session), 3);
+      // isolation check and flush, then the algorithm's rounds, each one
+      // operation of that session. The recorded read's origin check is a
+      // read call of the session, which enters no operation: its guard is
+      // built over the session's own surface, never one root call's layer.
+      expectEnteredFrom(label, requireDefined(session), 2);
     }
   });
 
