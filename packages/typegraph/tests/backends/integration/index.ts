@@ -192,5 +192,6 @@ export { registerValidityLowerBoundIntegrationTests } from "./validity-lower-bou
 export { registerVectorSearchFreshSessionIntegrationTests } from "./vector-search-fresh-session";
 export { registerVersionComparisonRecipeTests } from "./version-comparison-recipe";
 export { registerWeightedShortestPathExtractionIntegrationTests } from "./weighted-shortest-path-extraction";
+export { registerNoChangeReceiptIntegrationTests } from "./no-change-receipts";
 export { registerWriteFaultInjectionIntegrationTests } from "./write-fault-injection";
 export { registerWriteFenceConformanceIntegrationTests } from "./write-fence-conformance";

@@ -203,6 +203,7 @@ import {
   registerVectorSearchFreshSessionIntegrationTests,
   registerVersionComparisonRecipeTests,
   registerWeightedShortestPathExtractionIntegrationTests,
+  registerNoChangeReceiptIntegrationTests,
   registerWriteFaultInjectionIntegrationTests,
   registerWriteFenceConformanceIntegrationTests,
 } from "./integration";
@@ -421,6 +422,7 @@ export const INTEGRATION_REGISTRATIONS: readonly IntegrationRegistration[] = [
   { register: registerTrustedImportIntegrationTests, weight: 1 },
   { register: registerWriteFenceConformanceIntegrationTests, weight: 20 },
   { register: registerWriteFaultInjectionIntegrationTests, weight: 40 },
+  { register: registerNoChangeReceiptIntegrationTests, weight: 6 },
   { register: registerFirstSchemaInstallIntegrationTests },
   { register: registerUniquenessScopeConflictIntegrationTests },
 ];

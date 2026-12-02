@@ -101,10 +101,7 @@ import {
   resolveEdgeEndpointIds,
   resolveHeterogeneousEdgeRead,
 } from "../edge-endpoint-sets";
-import {
-  type NativeNodeInsertAttempt,
-  recordNodeInsertStatementRefusal,
-} from "../node-insert-refusal";
+import { mintNoChangeReceipt, type NativeAttempt } from "../no-change-receipt";
 import { markBundledNodeSetUpdateMember } from "../node-set-update-bindings";
 import { resolvedNodeUpdateBatchFitsBindBudget } from "../resolved-node-update-batch";
 import { nowIso as defaultNowIso } from "../row-mappers";
@@ -132,6 +129,7 @@ import type {
   EdgeClaimOutcome,
   EdgeConvergeCreateCommand,
   EdgeConvergeCreateCommandResult,
+  EdgeCreateCommand,
   EdgeCreateCommandResult,
   EdgeEndpointAllowance,
   EdgeExistsBetweenParams,
@@ -159,9 +157,9 @@ import type {
   InsertNodeParams,
   InsertUniqueParams,
   KeptUniqueClaim,
-  ManagedEdgeCreatePlan,
   ManagedNodeCreatePlan,
   MisassignedEdgeEndpointRow,
+  NodeCreateCommand,
   NodeCreateCommandResult,
   NodeRow,
   NodeRowLock,
@@ -253,6 +251,11 @@ function nodeSetEdgeChunkSize(maxBindParameters: number): number {
     1,
     Math.floor((maxBindParameters - NODE_SET_EDGE_FIXED_PARAM_COUNT) / 2),
   );
+}
+
+function edgeClaimEntryKey(entry: ClaimEdgeCardinalityParams): string {
+  const target = edgeCardinalityClaimTarget(entry);
+  return claimTargetKey(target.axis, target.key);
 }
 
 function claimTargetKey(axis: string, key: string): string {
@@ -1031,7 +1034,7 @@ async function withDuplicateKeyClassification<T>(
     relation: PrimaryKeyRelation;
     attempted: readonly AttemptedInsert[];
     observeAbort?: ((error: unknown) => void) | undefined;
-    nodeInsertAttempt?: NativeNodeInsertAttempt;
+    nodeInsertAttempt?: NativeAttempt;
     matchIdentities?: readonly AttemptedEdgeMatchIdentity[] | undefined;
   }>,
 ): Promise<T> {
@@ -1050,7 +1053,11 @@ async function withDuplicateKeyClassification<T>(
         !duplicate.abortsTransaction &&
         context.nodeInsertAttempt !== undefined
       )
-        recordNodeInsertStatementRefusal(classified, context.nodeInsertAttempt);
+        mintNoChangeReceipt({
+          subject: classified,
+          branch: "node-insert.duplicate-key",
+          attempt: context.nodeInsertAttempt,
+        });
       throw classified;
     }
     if (
@@ -2035,9 +2042,10 @@ export function createCommonOperationBackend(
    * COMMITTED, so two concurrent writers would both see "the incumbent is not
    * live yet" and both commit. Statement 1 is therefore decision-free — it only
    * makes the row exist, takes its lock and reports the COMMITTED holder — and
-   * statement 2 re-evaluates liveness after that lock is held. Between them,
+   * statement 2 re-evaluates liveness after that lock is held. Before them,
    * {@link readClaimlessIncumbents} refuses a composition claim whose axis a
-   * claimless live edge already occupies.
+   * claimless live edge already occupies, and only the claims it did not refuse
+   * reach the lock, so a refusal by an incumbent writes nothing.
    *
    * Duplicate conflict targets are refused rather than collapsed: a multi-row
    * upsert cannot affect one row twice, so two entries claiming one axis would
@@ -2045,15 +2053,40 @@ export function createCommonOperationBackend(
    * cardinality state refuses in-batch collisions first, which makes this a
    * defensive invariant rather than a semantic path.
    */
+  /**
+   * `subject`, carrying a no-change receipt when every outcome of the call is a
+   * refusal. A refusal writes nothing: an incumbent refuses before any claim
+   * statement, and a foreign holder's row is only rewritten with its own values.
+   * Any claimed outcome may have inserted or refreshed a claim row, so a call
+   * which claimed anything is not no-change.
+   */
+  function mintWhenAllRefused<Subject extends object>(
+    subject: Subject,
+    outcomes: readonly EdgeClaimOutcome[],
+    mint: Readonly<{
+      branch: "edge-claim.refused" | "edge-claim-guarded.refused";
+      member: object;
+      params: readonly ClaimEdgeCardinalityParams[];
+    }>,
+  ): Subject {
+    if (
+      outcomes.length > 0 &&
+      outcomes.every((outcome) => outcome.status === "refused")
+    )
+      mintNoChangeReceipt({
+        subject,
+        branch: mint.branch,
+        attempt: { member: mint.member, params: mint.params },
+      });
+    return subject;
+  }
+
   async function claimEdgeCardinalityEntries(
     entries: readonly ClaimEdgeCardinalityParams[],
   ): Promise<readonly EdgeClaimOutcome[]> {
     if (entries.length === 0) return [];
 
-    const targetKey = (entry: ClaimEdgeCardinalityParams): string => {
-      const target = edgeCardinalityClaimTarget(entry);
-      return claimTargetKey(target.axis, target.key);
-    };
+    const targetKey = edgeClaimEntryKey;
     const seen = new Set<string>();
     for (const entry of entries) {
       const key = targetKey(entry);
@@ -2074,26 +2107,28 @@ export function createCommonOperationBackend(
     // chunking claims at the same size never exceeds the bind budget an edge
     // insert of that size already clears.
     for (const chunk of chunkArray(entries, batchConfig.edgeInsertBatchSize)) {
-      const lockQuery = operationStrategy.buildLockEdgeClaims(chunk, nowIso());
+      const incumbentByTarget = await readClaimlessIncumbents(chunk);
+      const unoccupied: ClaimEdgeCardinalityParams[] = [];
+      for (const entry of chunk) {
+        const key = targetKey(entry);
+        const incumbent = incumbentByTarget.get(key);
+        if (incumbent === undefined) unoccupied.push(entry);
+        else outcomes.set(key, { status: "refused", holderEdgeId: incumbent });
+      }
+      if (unoccupied.length === 0) continue;
       const rows = await execution.execAll<{
         axis: string;
         key: string;
         holder_edge_id: string;
-      }>(lockQuery);
+      }>(operationStrategy.buildLockEdgeClaims(unoccupied, nowIso()));
       const holderByTarget = new Map(
         rows.map((row) => [
           claimTargetKey(row.axis, row.key),
           row.holder_edge_id,
         ]),
       );
-      const incumbentByTarget = await readClaimlessIncumbents(chunk);
-      for (const entry of chunk) {
+      for (const entry of unoccupied) {
         const key = targetKey(entry);
-        const incumbent = incumbentByTarget.get(key);
-        if (incumbent !== undefined) {
-          outcomes.set(key, { status: "refused", holderEdgeId: incumbent });
-          continue;
-        }
         const holder = holderByTarget.get(key);
         if (holder === undefined || holder === entry.edgeId) {
           outcomes.set(key, { status: "claimed" });
@@ -2126,13 +2161,19 @@ export function createCommonOperationBackend(
   async function readClaimlessIncumbents(
     entries: readonly ClaimEdgeCardinalityParams[],
   ): Promise<ReadonlyMap<string, string>> {
-    const compositionEntries = entries.filter(
-      (entry) => entry.scope !== undefined,
+    return readEdgeClaimIncumbents(
+      entries.filter((entry) => entry.scope !== undefined),
     );
+  }
+
+  /** The live edge occupying each claim's axis, whatever kind of axis it is. */
+  async function readEdgeClaimIncumbents(
+    entries: readonly ClaimEdgeCardinalityParams[],
+  ): Promise<ReadonlyMap<string, string>> {
     const incumbents = new Map<string, string>();
-    if (compositionEntries.length === 0) return incumbents;
+    if (entries.length === 0) return incumbents;
     for (const query of operationStrategy.buildReadEdgeClaimIncumbents(
-      compositionEntries,
+      entries,
     )) {
       const rows = await execution.execAll<{
         axis: string;
@@ -2157,20 +2198,27 @@ export function createCommonOperationBackend(
   async function claimEdgeCardinalityGuarded(
     params: ClaimEdgeCardinalityParams,
   ): Promise<EdgeClaimOutcome> {
-    const rows = await execution.execAll<{
-      holder_edge_id: string;
-      incumbent_edge_id: string | null;
-    }>(operationStrategy.buildLockEdgeClaimGuarded(params, nowIso()));
-    const locked = rows[0];
+    const refused = (holderEdgeId: string): EdgeClaimOutcome => {
+      const outcome: EdgeClaimOutcome = { status: "refused", holderEdgeId };
+      return mintWhenAllRefused(outcome, [outcome], {
+        branch: "edge-claim-guarded.refused",
+        member: claimEdgeCardinalityGuarded,
+        params: [params],
+      });
+    };
+    const [locked] = await execution.execAll<{ holder_edge_id: string }>(
+      operationStrategy.buildLockEdgeClaimGuarded(params, nowIso()),
+    );
     if (locked === undefined) {
-      throw new DatabaseOperationError(
-        "Guarded edge claim did not return its locked claim row.",
-        { operation: "insert", entity: "edge" },
-      );
-    }
-    const incumbent = locked.incumbent_edge_id ?? undefined;
-    if (incumbent !== undefined) {
-      return { status: "refused", holderEdgeId: incumbent };
+      const incumbents = await readEdgeClaimIncumbents([params]);
+      const incumbent = incumbents.get(edgeClaimEntryKey(params));
+      if (incumbent === undefined) {
+        throw new DatabaseOperationError(
+          "Guarded edge claim returned neither its claim row nor an incumbent.",
+          { operation: "insert", entity: "edge" },
+        );
+      }
+      return refused(incumbent);
     }
     if (locked.holder_edge_id === params.edgeId) {
       return { status: "claimed" };
@@ -2181,7 +2229,7 @@ export function createCommonOperationBackend(
     );
     return takeOver.length > 0 ?
         { status: "claimed" }
-      : { status: "refused", holderEdgeId: locked.holder_edge_id };
+      : refused(locked.holder_edge_id);
   }
 
   // Returns 0 when no row is currently active — that's the sentinel
@@ -2198,7 +2246,8 @@ export function createCommonOperationBackend(
     schemaFenceLockClause === undefined ?
       {}
     : {
-        async insertNodeIfAbsentWithSchemaFence(
+        insertNodeIfAbsentWithSchemaFence:
+          async function insertNodeIfAbsentWithSchemaFence(
           params: InsertNodeParams,
           schemaFence: SchemaWriteFenceParams,
         ): Promise<NodeRow | undefined> {
@@ -2211,7 +2260,13 @@ export function createCommonOperationBackend(
               schemaFenceLockClause,
             );
           const row = await execution.execGet<Record<string, unknown>>(query);
-          return row === undefined ? undefined : rowMappers.toNodeRow(row);
+          if (row !== undefined) return rowMappers.toNodeRow(row);
+          mintNoChangeReceipt({
+            subject: params,
+            branch: "node-insert-schema-fence.refused",
+            attempt: { member: insertNodeIfAbsentWithSchemaFence, params: [params] },
+          });
+          return undefined;
         },
 
         insertNodeWithSchemaFence: async function insertNodeWithSchemaFence(
@@ -2237,7 +2292,13 @@ export function createCommonOperationBackend(
               },
             },
           );
-          return row === undefined ? undefined : rowMappers.toNodeRow(row);
+          if (row !== undefined) return rowMappers.toNodeRow(row);
+          mintNoChangeReceipt({
+            subject: params,
+            branch: "node-insert-schema-fence.refused",
+            attempt: { member: insertNodeWithSchemaFence, params: [params] },
+          });
+          return undefined;
         },
       };
 
@@ -4738,9 +4799,27 @@ export function createCommonOperationBackend(
   const buildInsertNodeWithProjections =
     operationStrategy.buildInsertNodeWithProjections;
 
+  /**
+   * `result`, a command refusal which ran no statement or whose insert selected
+   * no row, carrying a receipt bound to the command port's execute member.
+   */
+  function noChangeCommandResult<Result extends GraphCommandResult>(
+    result: Result,
+    command: GraphCommand,
+    branch: "command.unsupported" | "command.rejected",
+  ): Result {
+    mintNoChangeReceipt({
+      subject: result,
+      branch,
+      attempt: { member: executeCommand, params: [command] },
+    });
+    return result;
+  }
+
   async function executeNodeManagedCreate(
-    plan: ManagedNodeCreatePlan,
+    command: NodeCreateCommand,
   ): Promise<NodeCreateCommandResult> {
+    const { plan } = command;
     if (plan.mode.kind === "schema-fenced") {
       assertMatchingNodeSchemaFence(plan.params, plan.mode.schemaFence);
     }
@@ -4820,7 +4899,11 @@ export function createCommonOperationBackend(
         },
       );
       return row === undefined ?
-          { outcome: "rejected", entity: "node", reason: "unknown" }
+          noChangeCommandResult(
+            { outcome: "rejected", entity: "node", reason: "unknown" },
+            command,
+            "command.rejected",
+          )
         : {
             outcome: "created",
             entity: "node",
@@ -4901,7 +4984,7 @@ export function createCommonOperationBackend(
         conflictingClaim?.verdict.kind === "uniqueness" ?
           conflictingClaim.verdict.fields
         : [];
-      throw new UniquenessError({
+      const refusal = new UniquenessError({
         constraintName,
         kind: holderKind,
         existingId: holderId,
@@ -4909,6 +4992,13 @@ export function createCommonOperationBackend(
         fields,
         axis,
       });
+      // Every claim refusal is read before a data-modifying CTE writes.
+      mintNoChangeReceipt({
+        subject: refusal,
+        branch: "node-claim-fused.conflict",
+        attempt: { member: executeCommand, params: [command] },
+      });
+      throw refusal;
     }
     if (row === undefined && executablePlan.mode.kind === "ordinary") {
       throw new DatabaseOperationError(
@@ -4973,8 +5063,9 @@ export function createCommonOperationBackend(
   }
 
   async function executeEdgeManagedCreate(
-    plan: ManagedEdgeCreatePlan,
+    command: EdgeCreateCommand,
   ): Promise<EdgeCreateCommandResult> {
+    const { plan } = command;
     const { params } = plan;
     const claims = plan.cardinalityClaims ?? [];
     if (
@@ -5052,7 +5143,11 @@ export function createCommonOperationBackend(
     }
 
     return row === undefined ?
-        { outcome: "rejected", entity: "edge", reason: "unknown" }
+        noChangeCommandResult(
+          { outcome: "rejected", entity: "edge", reason: "unknown" },
+          command,
+          "command.rejected",
+        )
       : { outcome: "created", entity: "edge", row };
   }
 
@@ -5126,7 +5221,11 @@ export function createCommonOperationBackend(
       : undefined,
     );
     if (row === undefined) {
-      return { outcome: "rejected", entity: "edge", reason: "unknown" };
+      return noChangeCommandResult(
+        { outcome: "rejected", entity: "edge", reason: "unknown" },
+        command,
+        "command.rejected",
+      );
     }
     switch (row["write_discriminator"]) {
       case 0:
@@ -5154,6 +5253,19 @@ export function createCommonOperationBackend(
     }
   }
 
+  /**
+   * Every `unsupported` answer returns before any statement runs
+   * (`tests/backends/integration/no-change-receipts.ts` drives each).
+   */
+  function refusedBeforeAnyStatement<Result extends GraphCommandResult>(
+    result: Result,
+    command: GraphCommand,
+  ): Result {
+    return result.outcome === "unsupported" ?
+        noChangeCommandResult(result, command, "command.unsupported")
+      : result;
+  }
+
   async function executeCommand(
     command: GraphCommand,
     context: GraphCommandExecutionContext,
@@ -5174,10 +5286,16 @@ export function createCommonOperationBackend(
     }
     switch (command.kind) {
       case "node.create": {
-        return executeNodeManagedCreate(command.plan);
+        return refusedBeforeAnyStatement(
+          await executeNodeManagedCreate(command),
+          command,
+        );
       }
       case "edge.create": {
-        return executeEdgeManagedCreate(command.plan);
+        return refusedBeforeAnyStatement(
+          await executeEdgeManagedCreate(command),
+          command,
+        );
       }
       case "edge.converge-create": {
         if (context.coordination !== "none") {
@@ -5189,7 +5307,10 @@ export function createCommonOperationBackend(
             context.coordination,
           );
         }
-        return executeEdgeConvergeCreate(command, context);
+        return refusedBeforeAnyStatement(
+          await executeEdgeConvergeCreate(command, context),
+          command,
+        );
       }
       default: {
         command satisfies never;
@@ -5367,12 +5488,18 @@ export function createCommonOperationBackend(
       return rowMappers.toNodeRow(row);
     },
 
-    async insertNodeIfAbsent(
+    insertNodeIfAbsent: async function insertNodeIfAbsent(
       params: InsertNodeParams,
     ): Promise<NodeRow | undefined> {
       const query = operationStrategy.buildInsertNodeIfAbsent(params, nowIso());
       const row = await execution.execGet<Record<string, unknown>>(query);
-      return row === undefined ? undefined : rowMappers.toNodeRow(row);
+      if (row !== undefined) return rowMappers.toNodeRow(row);
+      mintNoChangeReceipt({
+        subject: params,
+        branch: "node-insert-if-absent.occupied",
+        attempt: { member: insertNodeIfAbsent, params: [params] },
+      });
+      return undefined;
     },
 
     insertNodeNoReturn: async function insertNodeNoReturn(
@@ -6123,7 +6250,9 @@ export function createCommonOperationBackend(
       return Number(row?.count ?? 0);
     },
 
-    async insertUnique(params: InsertUniqueParams): Promise<void> {
+    insertUnique: async function insertUnique(
+      params: InsertUniqueParams,
+    ): Promise<void> {
       const query = operationStrategy.buildInsertUnique(params);
       const result = await execution.execGet<{
         node_id: string;
@@ -6137,7 +6266,7 @@ export function createCommonOperationBackend(
           claimOwnerOf(params),
         )
       ) {
-        throw new UniquenessError({
+        const refusal = new UniquenessError({
           constraintName: params.constraintName,
           // The holder's own kind, never `nodeKind`: that column carries the
           // claim AXIS, which a shared scope folds across kinds, so it need not
@@ -6151,10 +6280,18 @@ export function createCommonOperationBackend(
           // apart, since `constraintName` alone does not.
           axis: params.nodeKind,
         });
+        // A foreign live holder leaves the upsert's conflict arm rewriting the
+        // holder's own values.
+        mintNoChangeReceipt({
+          subject: refusal,
+          branch: "insert-unique.foreign-holder",
+          attempt: { member: insertUnique, params: [params] },
+        });
+        throw refusal;
       }
     },
 
-    async insertUniqueBatch(
+    insertUniqueBatch: async function insertUniqueBatch(
       entries: readonly InsertUniqueParams[],
     ): Promise<void> {
       if (entries.length === 0) return;
@@ -6188,10 +6325,10 @@ export function createCommonOperationBackend(
       }
       const deduped = [...byTarget.values()];
 
-      for (const chunk of chunkArray(
+      for (const [chunkIndex, chunk] of chunkArray(
         deduped,
         batchConfig.uniqueInsertBatchSize,
-      )) {
+      ).entries()) {
         const query = operationStrategy.buildInsertUniqueBatch(chunk);
         const rows = await execution.execAll<{
           node_kind: string;
@@ -6212,7 +6349,7 @@ export function createCommonOperationBackend(
             owner !== undefined &&
             !isSameClaimOwner(owner, claimOwnerOf(entry))
           ) {
-            throw new UniquenessError({
+            const refusal = new UniquenessError({
               constraintName: entry.constraintName,
               kind: owner.concreteKind,
               existingId: owner.nodeId,
@@ -6220,6 +6357,23 @@ export function createCommonOperationBackend(
               fields: [],
               axis: entry.nodeKind,
             });
+            // A returned owner equal to the entry's own may be a fresh insert,
+            // so only a first statement whose every entry is held by a foreign
+            // live owner proves nothing was written.
+            const everyEntryHeldByForeignOwner = chunk.every((candidate) => {
+              const holder = ownerByTarget.get(targetKey(candidate));
+              return (
+                holder !== undefined &&
+                !isSameClaimOwner(holder, claimOwnerOf(candidate))
+              );
+            });
+            if (chunkIndex === 0 && everyEntryHeldByForeignOwner)
+              mintNoChangeReceipt({
+                subject: refusal,
+                branch: "insert-unique-batch.foreign-holder",
+                attempt: { member: insertUniqueBatch, params: entries },
+              });
+            throw refusal;
           }
         }
       }
@@ -6295,19 +6449,29 @@ export function createCommonOperationBackend(
       await execution.execRun(query);
     },
 
-    async claimEdgeCardinality(
+    claimEdgeCardinality: async function claimEdgeCardinality(
       params: ClaimEdgeCardinalityParams,
     ): Promise<EdgeClaimOutcome> {
-      const [outcome] = await claimEdgeCardinalityEntries([params]);
-      return outcome ?? { status: "claimed" };
+      const [first] = await claimEdgeCardinalityEntries([params]);
+      const outcome = first ?? { status: "claimed" };
+      return mintWhenAllRefused(outcome, [outcome], {
+        branch: "edge-claim.refused",
+        member: claimEdgeCardinality,
+        params: [params],
+      });
     },
 
     claimEdgeCardinalityGuarded,
 
-    claimEdgeCardinalityBatch(
+    claimEdgeCardinalityBatch: async function claimEdgeCardinalityBatch(
       entries: readonly ClaimEdgeCardinalityParams[],
     ): Promise<readonly EdgeClaimOutcome[]> {
-      return claimEdgeCardinalityEntries(entries);
+      const outcomes = await claimEdgeCardinalityEntries(entries);
+      return mintWhenAllRefused(outcomes, outcomes, {
+        branch: "edge-claim.refused",
+        member: claimEdgeCardinalityBatch,
+        params: entries,
+      });
     },
 
     async purgeEdgeClaims(params: PurgeEdgeClaimsParams): Promise<void> {

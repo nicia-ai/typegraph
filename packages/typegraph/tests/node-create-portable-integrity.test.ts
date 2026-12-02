@@ -209,7 +209,7 @@ describe("portable node create effect boundary", () => {
       if (receipt === "throwing") {
         Object.defineProperty(
           counterfeit,
-          typeGraphGlobalSymbol("node-insert-statement-refusal-v3"),
+          typeGraphGlobalSymbol("no-change-receipt-v1"),
           {
             value() {
               throw new Error("receipt unavailable");
