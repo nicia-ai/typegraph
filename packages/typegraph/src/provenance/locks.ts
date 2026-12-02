@@ -55,12 +55,13 @@ const READ_ONLY_TRANSACTION_SUGGESTION =
  * write frame: the schema-version fence, then the per-graph write lock. A
  * read-only transaction is refused here, synchronously and before any
  * statement, naming `operation`; the returned function takes the locks, so
- * a caller can take them inside a call it enters only once not refused.
+ * a caller can take them, as a child of the operation of the call it enters,
+ * only once not refused.
  */
 export function capabilityWriteLocks<G extends GraphDef>(
   tx: TransactionContext<G>,
   operation: string,
-): () => Promise<void> {
+): (parent: Operation) => Promise<void> {
   return transactionWriteFences(tx, {
     operation,
     suggestion: READ_ONLY_TRANSACTION_SUGGESTION,
@@ -68,14 +69,16 @@ export function capabilityWriteLocks<G extends GraphDef>(
 }
 
 /**
- * Takes the capability's write locks now ({@link capabilityWriteLocks}),
- * rejecting for a read-only transaction before any statement.
+ * Takes the capability's write locks now ({@link capabilityWriteLocks}) as a
+ * child of `parent`, the operation of the running call, rejecting for a
+ * read-only transaction before any statement.
  */
 export async function acquireCapabilityWriteLocks<G extends GraphDef>(
   tx: TransactionContext<G>,
   operation: string,
+  parent: Operation,
 ): Promise<void> {
-  await capabilityWriteLocks(tx, operation)();
+  await capabilityWriteLocks(tx, operation)(parent);
 }
 
 /**
@@ -83,13 +86,15 @@ export async function acquireCapabilityWriteLocks<G extends GraphDef>(
  * caller supplied: the write locks, in their canonical order and with their
  * fresh-snapshot proof, when the transaction can write, or the per-graph write
  * lock alone when it was opened read-only. The transaction decides which, from
- * its own read-only flag; `operation` names a refusal.
+ * its own read-only flag; `operation` names a refusal. Taken as a child of
+ * `parent`, the operation of the running call.
  */
 export function acquireCallerTransactionReadLocks<G extends GraphDef>(
   tx: TransactionContext<G>,
   operation: string,
+  parent: Operation,
 ): Promise<void> {
-  return transactionAcquireReadFences(tx, operation);
+  return transactionAcquireReadFences(tx, operation, parent);
 }
 
 /**

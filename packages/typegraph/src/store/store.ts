@@ -6660,7 +6660,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             return {
               nodes: wrapped.nodes,
               edges: wrapped.edges,
+              getNodeCollection: this.#nodeCollectionAccess(wrapped.nodes)
+                .getNodeCollection,
               deleteNodeWithPolicy: surface.runtime.deleteNodeWithPolicy,
+              reviveNode: surface.runtime.reviveNode,
+              acquireWriteFences: surface.runtime.acquireWriteFences,
+              acquireReadFences: surface.runtime.acquireReadFences,
             };
           }),
         },

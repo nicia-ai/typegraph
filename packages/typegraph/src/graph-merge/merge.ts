@@ -335,7 +335,6 @@ import {
   storeRuntime,
   transactionAssertWritable,
   transactionChildSurface,
-  transactionDeleteNodeWithPolicy,
   TypeGraphError,
   uncapturedGraphWriteLock,
   withDecidedCompositionWindows,
@@ -2384,7 +2383,7 @@ function plannedNodeUpserts<G extends GraphDef>(
  * itself — rather than re-derived from `target`: the outer Store's hook runner
  * reports a delete's `onOperationEnd` the instant it runs, so a context built
  * from `target` here would report success for a delete inside a merge that
- * later rolls back. See {@link transactionDeleteNodeWithPolicy}.
+ * later rolls back. See {@link transactionChildSurface}.
  */
 /**
  * For each node the plan deletes, the instant each of its assertions the plan
@@ -3100,13 +3099,14 @@ export async function commitPlan<G extends GraphDef>(
           // that claimed a planned id in the window and was then ended would pass
           // the token check and fail generically inside the applier.
           await assertPlannedIdentityIdsFresh(target, operation, plan);
+          const child = transactionChildSurface(tx, operation);
           return applyInternalMergePlan(
             plan,
-            tx.nodes as unknown as TxNodes,
-            tx.edges as unknown as TxEdges,
+            child.nodes as unknown as TxNodes,
+            child.edges as unknown as TxEdges,
             target,
             operation,
-            (work, policy) => transactionDeleteNodeWithPolicy(tx, work, policy),
+            (work, policy) => child.deleteNodeWithPolicy(work, policy),
             decision,
           );
         }, mergeCommitTransactionOptions(target)),
@@ -7759,8 +7759,9 @@ async function commitIncrementalPlan<G extends GraphDef>(
           // baseline was derived under, and on a revision-anchored fork point it
           // is an O(1) read.
           await assertForkPointUnchanged(guard.forkPoint, txBackend);
-          const nodesApi = tx.nodes as unknown as TxNodes;
-          const edgesApi = tx.edges as unknown as TxEdges;
+          const child = transactionChildSurface(tx, operation);
+          const nodesApi = child.nodes as unknown as TxNodes;
+          const edgesApi = child.edges as unknown as TxEdges;
           // Identity-resolution TOCTOU guard: the base-source lookups ran OUTSIDE
           // this transaction, so re-derive them here (tx snapshot) and refuse the
           // plan if a matching committed row appeared in the window. `tx` exposes
@@ -7792,7 +7793,7 @@ async function commitIncrementalPlan<G extends GraphDef>(
             edgesApi,
             target,
             operation,
-            (work, policy) => transactionDeleteNodeWithPolicy(tx, work, policy),
+            (work, policy) => child.deleteNodeWithPolicy(work, policy),
             decision,
           );
         }, mergeCommitTransactionOptions(target)),
