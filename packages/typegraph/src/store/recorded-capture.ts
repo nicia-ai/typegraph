@@ -25,6 +25,8 @@ import {
   type SavepointDecision,
   SavepointRecoveryFailure,
 } from "../backend/session-savepoint";
+import { asControlSql } from "../backend/statement-class";
+import { gatewaySessionBackend } from "../backend/transaction-gateway";
 import {
   type DeleteEdgesBatchParams,
   type EdgeRow,
@@ -916,14 +918,18 @@ export async function runRecordedTransactionSavepoint<T>(
           {
             executeControl: (statement) =>
               executeStatement(
-                asCompiledStatementSql(portableSql.raw(statement)),
+                asControlSql(
+                  asCompiledStatementSql(portableSql.raw(statement)),
+                ),
               ),
             ...(native === undefined ?
               {}
             : {
                 executeCleanup: (statement) =>
                   executeOwnedSavepointCleanup(
-                    asCompiledStatementSql(portableSql.raw(statement)),
+                    asControlSql(
+                      asCompiledStatementSql(portableSql.raw(statement)),
+                    ),
                     control,
                     native,
                     executeStatement,
@@ -1332,7 +1338,14 @@ export function createRecordedTransactionScope<
   ownsWriteLock = false,
 ): RecordedTransactionScope {
   const flushTarget: OperationBackend = operation.backend;
-  if (flushTarget !== target && !isBackendDerivedFrom(flushTarget, target)) {
+  // Compared beneath the write gateway's layers: each root call hands out its
+  // own layer over the one session backend they all dispatch to.
+  const flushSurface = gatewaySessionBackend(flushTarget);
+  const capturedSurface = gatewaySessionBackend(target);
+  if (
+    flushSurface !== capturedSurface &&
+    !isBackendDerivedFrom(flushSurface, capturedSurface)
+  ) {
     throw new ConfigurationError(
       "A recorded-time capture scope's flush target is not of the transaction whose writes it captures.",
       { surface: "capture-flush" },

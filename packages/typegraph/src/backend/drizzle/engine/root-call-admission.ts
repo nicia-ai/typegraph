@@ -74,8 +74,8 @@ import type {
 
 function backendWriteOperation(key: PropertyKey): string | undefined {
   return typeof key === "string" && backendMemberAccess(key) === "write" ?
-    `backend.${key}()`
-  : undefined;
+      `backend.${key}()`
+    : undefined;
 }
 
 function admittedWriteOperation(
@@ -179,7 +179,11 @@ function admittedCommandPort(
   return {
     session: port.session,
     execute: (command, context) =>
-      admitRootCall(handle, () => port.execute(command, context), "backend.commands.execute()"),
+      admitRootCall(
+        handle,
+        () => port.execute(command, context),
+        "backend.commands.execute()",
+      ),
   };
 }
 
@@ -280,7 +284,11 @@ function holdBindingPort(
     const value: unknown = Reflect.get(port, key, port);
     if (typeof value === "function") {
       const held = (...args: readonly unknown[]) =>
-        holdBindingCall(backend, () => Reflect.apply(value, port, args), writeOperation);
+        holdBindingCall(
+          backend,
+          () => Reflect.apply(value, port, args),
+          writeOperation,
+        );
       registerAdmittedMember(held, value);
       members[key] = held;
     } else {
@@ -313,7 +321,11 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
     const writeOperation = backendWriteOperation(key);
     if (typeof value === "function") {
       const admitted = (...args: readonly unknown[]) =>
-        holdBindingCall(backend, () => Reflect.apply(value, backend, args), admittedWriteOperation(key, writeOperation, args));
+        holdBindingCall(
+          backend,
+          () => Reflect.apply(value, backend, args),
+          admittedWriteOperation(key, writeOperation, args),
+        );
       registerAdmittedMember(admitted, value);
       overlay[key] = admitted;
     } else if (

@@ -5,6 +5,7 @@ import {
   requireWriteFence,
   resolveWriteFencePlan,
 } from "../backend/capabilities/write-fence";
+import { asControlSql } from "../backend/statement-class";
 import { type GraphDef } from "../core/define-graph";
 import { type ReadCoordinate } from "../core/temporal";
 import { KindNotFoundError } from "../errors";
@@ -266,8 +267,10 @@ export async function lockIdentityGraph(
     case "lock":
     case "row": {
       await target.execute(
-        asCompiledRowsSql(
-          fence.sql.acquireKeyed(IDENTITY_ADVISORY_LOCK_NAMESPACE, graphId),
+        asControlSql(
+          asCompiledRowsSql(
+            fence.sql.acquireKeyed(IDENTITY_ADVISORY_LOCK_NAMESPACE, graphId),
+          ),
         ),
       );
       return;

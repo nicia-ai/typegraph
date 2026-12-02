@@ -99,6 +99,15 @@ const PROVISIONING_PROBE_MEMBER_KEYS = [
 const RAW_SQL_DERIVATION_MEMBER_KEYS = ["compileSql"] as const;
 
 /**
+ * The `control`-class member excluded because it writes nothing: `lockNodes`
+ * locks the node rows it reads (and, under a `fence-row` plan, advances their
+ * fence rows inside the caller's transaction), so it serializes nothing a
+ * root write unit owns. The class's two schema fences are queued: each opens
+ * on the root as a write of the schema relation's lock.
+ */
+const CONTROL_LOCKING_READ_MEMBER_KEYS = ["lockNodes"] as const;
+
+/**
  * The `lifecycle`-class member excluded from the generic per-member wrap:
  * `"close"` is handled by {@link buildQueuedWriteUnits}'s own disposal
  * wrapper below (it must run, and dispose the queue, even with queued work
@@ -155,6 +164,7 @@ const TRANSACTION_OPENER_MEMBER_KEYS = ["transactionWithNative"] as const;
  */
 export const QUEUED_ROOT_MEMBER_KEYS = [
   ...WRITE_MEMBER_KEYS,
+  ...GRAPH_BACKEND_MEMBER_CLASSES.control,
   ...GRAPH_BACKEND_MEMBER_CLASSES.maintenance,
   ...GRAPH_BACKEND_MEMBER_CLASSES.schema,
   ...GRAPH_BACKEND_MEMBER_CLASSES.provisioning,
@@ -168,6 +178,7 @@ export const QUEUED_ROOT_MEMBER_KEYS = [
         ...PROVISIONING_DERIVATION_MEMBER_KEYS,
         ...PROVISIONING_PROBE_MEMBER_KEYS,
         ...RAW_SQL_DERIVATION_MEMBER_KEYS,
+        ...CONTROL_LOCKING_READ_MEMBER_KEYS,
         ...LIFECYCLE_EXCLUDED_MEMBER_KEYS,
       ] as readonly string[]
     ).includes(key),
@@ -220,6 +231,15 @@ export const UNQUEUED_ROOT_MEMBER_REASONS: Readonly<Record<string, string>> = {
         [
           key,
           "provisioning probe: a bag of read-only introspection functions, not itself callable",
+        ] as const,
+    ),
+  ),
+  ...Object.fromEntries(
+    CONTROL_LOCKING_READ_MEMBER_KEYS.map(
+      (key) =>
+        [
+          key,
+          "control locking read: locks the rows it reads and writes no graph row",
         ] as const,
     ),
   ),

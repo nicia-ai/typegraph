@@ -57,6 +57,7 @@ const SEAM_CONSTRUCTORS = [
   "decorateBackend",
   "deriveBackend",
   "deriveTransactionSessionBackend",
+  "deriveTransactionSessionBackendByMember",
   "projectBackend",
   "projectBackendWithout",
   "projectGraphBackend",
@@ -87,6 +88,18 @@ const INVENTORY: readonly InventoryEntry[] = [
     line: "return deriveTransactionSessionBackend(backend, overlay as Backend);",
     reason:
       "The transaction backend an adapter's adoptTransaction returns, with each member held as running at its bound handle from its call until it settles; deriving keeps its session, resource and native-transaction records.",
+  },
+  {
+    file: "backend/transaction-gateway.ts",
+    line: "const gateway = deriveTransactionSessionBackendByMember(base, (key, value) =>",
+    reason:
+      "The write gateway's session layer: every member, nested port function and atomic executor of a transaction session is classified (read, control, effect) at one wrapper; deriving per member keeps the session declaration, the atomic-session evidence and every resource proof without wrapping members no call reaches.",
+  },
+  {
+    file: "backend/transaction-gateway.ts",
+    line: "const binding = deriveTransactionSessionBackendByMember(",
+    reason:
+      "The write gateway's call layer, minted lazily per root call over the session layer: the same session, each settled effect-bearing dispatch charged to the root call's own counter rather than to the session its sibling calls share.",
   },
   {
     file: "store/execution-lifetime.ts",

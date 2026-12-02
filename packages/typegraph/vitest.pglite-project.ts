@@ -84,6 +84,7 @@ export const PGLITE_TEST_FILES = [
   "tests/store-clear-pglite.test.ts",
   "tests/store-runtime-version.test.ts",
   "tests/subgraph-membership-postgres.test.ts",
+  "tests/transaction-gateway-pglite.test.ts",
   "tests/transaction-retry.test.ts",
   "tests/transaction-session-write-locks-pglite.test.ts",
   "tests/write-plan-fence-threading.test.ts",

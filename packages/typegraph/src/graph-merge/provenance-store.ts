@@ -136,6 +136,7 @@
 
 import { z } from "zod";
 
+import { asControlSql } from "../backend/statement-class";
 import type { SchemaWriteTransactionBackend } from "../backend/types";
 import {
   enterOperation,
@@ -512,10 +513,12 @@ async function drainUnfencedRowWriters(tx: SidecarClaimPort): Promise<void> {
       // `schema.nodesTable/.edgesTable` would.
       const schema = createSqlSchema(tx.tableNames);
       await tx.executeStatement(
-        asCompiledStatementSql(
-          requireFenceLockTables(fence, "drainUnfencedRowWriters")(
-            [schema.tables.nodes, schema.tables.edges],
-            "share-row-exclusive",
+        asControlSql(
+          asCompiledStatementSql(
+            requireFenceLockTables(fence, "drainUnfencedRowWriters")(
+              [schema.tables.nodes, schema.tables.edges],
+              "share-row-exclusive",
+            ),
           ),
         ),
       );

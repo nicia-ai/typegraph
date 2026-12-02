@@ -123,6 +123,10 @@ export default defineConfig({
   },
   test: {
     globals: false,
+    // The write gateway's shadow differential: a possible effect the
+    // hand-placed effect boundary records must also advance the gateway's
+    // per-root counter.
+    setupFiles: ["tests/gateway-shadow.setup.ts"],
     // `--shard` splits by recorded duration, not by vitest's path hash.
     sequence: { sequencer: DurationBalancedSequencer },
     coverage: {

@@ -38,6 +38,7 @@ import {
   backendDerivationChain,
   backendDerivationRoot,
 } from "../../backend/derive-backend";
+import { gatewaySessionBackend } from "../../backend/transaction-gateway";
 import {
   type EdgeRow,
   type GraphBackend,
@@ -734,17 +735,18 @@ export async function withDecidedCompositionWindows<Output>(
   verdict: CompositionWindowVerdict,
   write: () => Promise<Output>,
 ): Promise<Output> {
-  if (openCompositionWindowVerdicts.has(target)) {
+  const transaction = gatewaySessionBackend(target);
+  if (openCompositionWindowVerdicts.has(transaction)) {
     throw new ConfigurationError(
       "A composition window verdict is already open on this transaction.",
       { code: "COMPOSITION_WINDOW_VERDICT_NESTED" },
     );
   }
-  openCompositionWindowVerdicts.set(target, verdict);
+  openCompositionWindowVerdicts.set(transaction, verdict);
   try {
     return await write();
   } finally {
-    openCompositionWindowVerdicts.delete(target);
+    openCompositionWindowVerdicts.delete(transaction);
   }
 }
 

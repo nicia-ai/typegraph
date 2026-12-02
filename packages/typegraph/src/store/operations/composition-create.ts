@@ -41,6 +41,7 @@ import { bindExtraIfReachable } from "../../backend/capabilities/bind";
 import { BATCH_POINT_READ } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
 import { backendDerivationChain } from "../../backend/derive-backend";
+import { gatewaySessionBackend } from "../../backend/transaction-gateway";
 import {
   type EdgeRow,
   type GraphBackend,
@@ -664,20 +665,21 @@ export async function withDeferredCompositionExistence<Output>(
   write: () => Promise<Output>,
 ): Promise<Output> {
   if (parts.length === 0) return write();
-  if (deferredExistenceFrames.has(target)) {
+  const transaction = gatewaySessionBackend(target);
+  if (deferredExistenceFrames.has(transaction)) {
     throw new ConfigurationError(
       "A composition existence deferral is already open on this transaction.",
       { code: "COMPOSITION_EXISTENCE_DEFERRAL_NESTED" },
     );
   }
   deferredExistenceFrames.set(
-    target,
+    transaction,
     new Set(parts.map((part) => nodeRefKey(part))),
   );
   try {
     return await write();
   } finally {
-    deferredExistenceFrames.delete(target);
+    deferredExistenceFrames.delete(transaction);
   }
 }
 

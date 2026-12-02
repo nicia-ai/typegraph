@@ -46,6 +46,7 @@
 import { CompilerInvariantError } from "../errors";
 import { sql, type SqlFragment } from "../query/sql-fragment";
 import { backendDerivationChain } from "./derive-backend";
+import { asControlSql } from "./statement-class";
 
 /**
  * One transaction-local setting.
@@ -138,10 +139,12 @@ function settingValue(
 
 /** The setting statement that reads nothing. */
 function applyStatement(setting: TransactionLocalSetting): SqlFragment {
-  return sql`SELECT set_config(${setting.name}, ${settingValue(
-    setting,
-    sql`current_setting(${setting.name})`,
-  )}, true)`;
+  return asControlSql(
+    sql`SELECT set_config(${setting.name}, ${settingValue(
+      setting,
+      sql`current_setting(${setting.name})`,
+    )}, true)`,
+  );
 }
 
 /**
@@ -154,10 +157,12 @@ function applyStatement(setting: TransactionLocalSetting): SqlFragment {
 function applyReadingPriorStatement(
   setting: TransactionLocalSetting,
 ): SqlFragment {
-  return sql`WITH prior AS MATERIALIZED (SELECT current_setting(${setting.name}, true) AS previous) SELECT prior.previous, set_config(${setting.name}, ${settingValue(
-    setting,
-    sql`prior.previous`,
-  )}, true) AS applied FROM prior`;
+  return asControlSql(
+    sql`WITH prior AS MATERIALIZED (SELECT current_setting(${setting.name}, true) AS previous) SELECT prior.previous, set_config(${setting.name}, ${settingValue(
+      setting,
+      sql`prior.previous`,
+    )}, true) AS applied FROM prior`,
+  );
 }
 
 /**
@@ -165,14 +170,16 @@ function applyReadingPriorStatement(
  * NULL, which resets the parameter to its default.
  */
 function restoreStatement(priors: readonly PriorSetting[]): SqlFragment {
-  return sql`SELECT ${sql.join(
-    priors.map((prior) =>
-      prior.previous === undefined ?
-        sql`set_config(${prior.name}, NULL, true)`
-      : sql`set_config(${prior.name}, ${prior.previous}, true)`,
-    ),
-    sql`, `,
-  )}`;
+  return asControlSql(
+    sql`SELECT ${sql.join(
+      priors.map((prior) =>
+        prior.previous === undefined ?
+          sql`set_config(${prior.name}, NULL, true)`
+        : sql`set_config(${prior.name}, ${prior.previous}, true)`,
+      ),
+      sql`, `,
+    )}`,
+  );
 }
 
 function priorValue(

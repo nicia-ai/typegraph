@@ -12,6 +12,7 @@ import {
   resolveGraphRelationNames,
 } from "../backend/graph-relations";
 import { RECORDED_ANCHOR_RETENTION_COLUMN } from "../backend/recorded-storage";
+import { asControlSql } from "../backend/statement-class";
 import type { GraphBackend } from "../backend/types";
 import type { GraphDef } from "../core/define-graph";
 import { resolveGraphVectorSlots } from "../core/embedding";
@@ -803,7 +804,9 @@ async function assertIndependentDatabase(
   const aliasKey = crypto.randomUUID();
   await queryRows(
     sourceTx,
-    sql`SELECT pg_advisory_xact_lock(hashtext(${graphId}), hashtext(${aliasKey}))`,
+    asControlSql(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${graphId}), hashtext(${aliasKey}))`,
+    ),
   );
   await targetBackend.transaction(
     async (targetTransaction: StoreTransactionBackend) => {
@@ -812,7 +815,9 @@ async function assertIndependentDatabase(
       ).backend;
       const aliasProbe = await queryRows<LockRow>(
         targetTx,
-        sql`SELECT pg_try_advisory_xact_lock(hashtext(${graphId}), hashtext(${aliasKey})) AS acquired`,
+        asControlSql(
+          sql`SELECT pg_try_advisory_xact_lock(hashtext(${graphId}), hashtext(${aliasKey})) AS acquired`,
+        ),
       );
       if (aliasProbe[0]?.acquired !== true) {
         throw new BranchError(
