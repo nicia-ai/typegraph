@@ -30,6 +30,7 @@ import {
 } from "../../../src";
 import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../../../src/backend/advisory-lock-namespaces";
 import { deriveBackend } from "../../../src/backend/derive-backend";
+import { gatewaySessionBackend } from "../../../src/backend/transaction-gateway";
 import type { GraphBackend } from "../../../src/backend/types";
 import { isSqlFragment, sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
@@ -194,6 +195,23 @@ function sessionsRouted(
   return [
     ...new Set(calls.map((call) => routing.sessions.indexOf(call.session))),
   ].toSorted((left, right) => left - right);
+}
+
+/**
+ * The index of each session whose operation's handle resolves to an engine
+ * session argument in `handed`: the session the engine read on.
+ */
+function sessionsHanded(
+  routing: Routing,
+  handed: readonly object[],
+): readonly number[] {
+  const indexes = handed.map((session) => {
+    const handle = routing.handles.findIndex(
+      (candidate) => gatewaySessionBackend(candidate) === session,
+    );
+    return routing.sessions.indexOf(requireDefined(routing.entered[handle]));
+  });
+  return [...new Set(indexes)].toSorted((left, right) => left - right);
 }
 
 const PRE_COMMIT_MARKER = "routed-pre-commit";
@@ -590,13 +608,19 @@ export function registerCaptureFlushOperationRoutingIntegrationTests(
       }
     });
 
+    // The engine is handed the session backend beneath the operation's
+    // handle (`gatewaySessionBackend`), never a layer over it: the routing
+    // decoration is one, so the read is attributed by what the engine was
+    // handed rather than by a call routed through the decoration.
     it("an engine-native transaction reads its pending instant through the first operation of its session", async (ctx) => {
       if (!runsEngineNativeScenarios(context)) ctx.skip();
       const engine = await PGlite.create();
+      const handed: object[] = [];
       try {
         const backend = await createEngineNativeBackend(
           engine,
           async (session) => {
+            handed.push(session);
             await session.execute(markerStatement(ENGINE_INSTANT_MARKER));
             return {
               revision: "engine-routing-r1",
@@ -629,15 +653,14 @@ export function registerCaptureFlushOperationRoutingIntegrationTests(
           ],
         ] as const) {
           const routing = routeOperations();
+          handed.length = 0;
           try {
             routing.enter("transaction");
             const outcome = await run();
             observed.push({
               at: label,
               recorded: outcome.receipt.recorded !== undefined,
-              instant: sessionsRouted(routing, "transaction", (call) =>
-                call.text.includes(ENGINE_INSTANT_MARKER),
-              ),
+              instant: sessionsHanded(routing, handed),
             });
           } finally {
             routing.restore();
