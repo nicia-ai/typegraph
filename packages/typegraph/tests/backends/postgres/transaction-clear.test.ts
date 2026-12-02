@@ -655,8 +655,9 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
         isolation: "serializable",
       });
 
-      // Adopted REPEATABLE READ transaction that catches the refusal holds no
-      // leftover advisory locks afterwards.
+      // An adopted transaction of this schema-managed Store refuses tx.clear()
+      // before any statement — before the isolation probe and before any
+      // clear lock — so the caught refusal leaves no advisory lock behind.
       const adoptedOutcome = await backendA.transactionWithNative(
         async (_txBackend, nativeTx) => {
           let caught: unknown;
@@ -684,9 +685,8 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       expect(
         (adoptedOutcome.caught as ConfigurationError).details,
       ).toMatchObject({
-        code: "SCHEMA_WRITE_REQUIRES_READ_COMMITTED",
+        code: "ADOPTED_TRANSACTION_CLEAR_UNSUPPORTED",
         graphId: graph.id,
-        isolation: "repeatable_read",
       });
       expect(adoptedOutcome.advisoryLocks).toBe(0);
 
@@ -721,8 +721,10 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
 
       // Subcase 1: Adopted transaction holding a schema FOR SHARE lock through
       // native SQL before tx.clear(), racing against a competing fresh clear.
+      // The adopting Store is unversioned: an adopted transaction of a
+      // schema-managed Store refuses tx.clear() before any lock.
       const graph1 = graphNamed("pg_tx_clear_adopted_raw_share_lock");
-      const [storeA1] = await createAdapterStoreWithSchema(graph1, backendA);
+      const storeA1 = createAdapterStore(graph1, backendA);
       const [storeB1] = await createAdapterStoreWithSchema(graph1, backendB);
       await storeA1.nodes.Person.create({ name: "Initial Adopted" });
 
