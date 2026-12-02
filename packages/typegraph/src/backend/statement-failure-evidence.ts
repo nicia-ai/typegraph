@@ -5,13 +5,14 @@
  * Two kinds of evidence exist:
  *
  * - An **abort receipt**: PostgreSQL rejected the statement with a server
- *   error, which aborts the innermost open level of the transaction. With a
- *   Store savepoint unit (`calls.unitDepth`) or an engine savepoint unit
- *   (`engineSavepointRecoveries`) open, only that unit is aborted and its own
- *   `ROLLBACK TO` can still recover it; with neither open, the transaction is
- *   aborted. A server error that ends the session itself aborts the
- *   transaction whatever is open. Minted by the PostgreSQL transaction
- *   session for every statement it admits
+ *   error, which aborts the innermost savepoint ESTABLISHED on the
+ *   connection ({@link establishSavepoint}), whose `ROLLBACK TO` can still
+ *   recover it, or the whole transaction when none is. A unit held for
+ *   admission whose `SAVEPOINT` has not succeeded yet (its pre-savepoint
+ *   reads, or that statement itself) protects nothing: its failure aborts
+ *   the transaction. A server error that ends the session itself aborts the
+ *   transaction whatever is established. Minted by the PostgreSQL
+ *   transaction session for every statement it admits
  *   ({@link observePostgresStatementFailure}).
  * - **Restoration evidence**: the scope the failure escaped from opened a
  *   savepoint before its first statement and rolled back to it afterwards, so
@@ -43,18 +44,16 @@ import { errorChain } from "../utils/sql-errors";
 /** The level of the transaction a PostgreSQL server error aborted. */
 export type StatementAbortLevel =
   | Readonly<{ scope: "transaction" }>
-  | Readonly<{
+  | (Readonly<{
       scope: "unit";
-      /** A Store savepoint unit, `depth` levels deep when the error arrived. */
-      owner: "store";
+      /** How many savepoints were established, this innermost one included. */
       depth: number;
-    }>
-  | Readonly<{
-      scope: "unit";
-      /** The engine savepoint unit whose recovery entry this is. */
-      owner: "engine";
-      recovery: NativeTransactionState["engineSavepointRecoveries"][number];
-    }>;
+    }> &
+      EstablishedSavepoint);
+
+/** A savepoint established on a native transaction's connection. */
+export type EstablishedSavepoint =
+  NativeTransactionState["establishedSavepoints"][number];
 
 /** The scope that rolled its own savepoint back after a failure. */
 export type StatementRestoration =
@@ -147,21 +146,41 @@ function endsSession(sqlState: string): boolean {
 
 /**
  * THE decision of which level of the native transaction `native` a
- * PostgreSQL server error with `sqlState` aborts: the innermost open unit
- * (a Store unit, opened inside any engine unit, before an engine unit), or
- * the transaction when none is open or the error ended the session.
+ * PostgreSQL server error with `sqlState` aborts: the innermost savepoint
+ * established on its connection, at its depth, or the transaction when none
+ * is or the error ended the session.
  */
 export function postgresAbortedLevel(
   native: NativeTransactionState,
   sqlState: string,
 ): StatementAbortLevel {
   if (endsSession(sqlState)) return { scope: "transaction" };
-  const depth = native.calls.unitDepth;
-  if (depth > 0) return { scope: "unit", owner: "store", depth };
-  const recovery = native.engineSavepointRecoveries.at(-1);
-  return recovery === undefined ?
+  const depth = native.establishedSavepoints.length;
+  const innermost = native.establishedSavepoints.at(-1);
+  return innermost === undefined ?
       { scope: "transaction" }
-    : { scope: "unit", owner: "engine", recovery };
+    : { scope: "unit", depth, ...innermost };
+}
+
+/** Ends the record {@link establishSavepoint} made; repeated calls do nothing. */
+export type SavepointClosure = () => void;
+
+/**
+ * Records `savepoint` as established on `native`'s connection: called once
+ * its `SAVEPOINT` statement has succeeded, never before. The returned
+ * closure ends the record, and is called before the savepoint's `RELEASE`
+ * or `ROLLBACK TO` is issued: a failure of either statement is not one the
+ * savepoint can still recover, so it is classified by the level outside it.
+ */
+export function establishSavepoint(
+  native: NativeTransactionState,
+  savepoint: EstablishedSavepoint,
+): SavepointClosure {
+  native.establishedSavepoints.push(savepoint);
+  return () => {
+    const index = native.establishedSavepoints.lastIndexOf(savepoint);
+    if (index !== -1) native.establishedSavepoints.splice(index, 1);
+  };
 }
 
 /** The first evidence along `error`'s cause chain, outermost first. */

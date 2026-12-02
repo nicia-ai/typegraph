@@ -26,6 +26,7 @@ import {
   SavepointRecoveryFailure,
 } from "../src/backend/session-savepoint";
 import {
+  establishSavepoint,
   observePostgresStatementFailure,
   postgresAbortedLevel,
   postgresServerSqlState,
@@ -145,51 +146,71 @@ describe("postgresServerSqlState", () => {
 });
 
 describe("postgresAbortedLevel", () => {
-  it("names the transaction when no unit is open", () => {
+  it("names the transaction when no savepoint is established", () => {
     expect(postgresAbortedLevel(freshNative(), "42P01")).toEqual({
       scope: "transaction",
     });
   });
 
-  it("names the innermost Store unit, at its depth", () => {
+  it("names the transaction while a unit is only held for admission", () => {
     const native = freshNative();
     native.calls.unitDepth = 2;
-    expect(postgresAbortedLevel(native, "23505")).toEqual({
-      scope: "unit",
-      owner: "store",
-      depth: 2,
+    expect(postgresAbortedLevel(native, "42P01")).toEqual({
+      scope: "transaction",
     });
   });
 
-  it("names the innermost engine unit by its recovery entry", () => {
+  it("names the innermost established savepoint, at its depth", () => {
     const native = freshNative();
-    const outer = { failure: undefined };
-    const inner = { failure: undefined };
-    native.engineSavepointRecoveries.push(outer, inner);
-    const level = postgresAbortedLevel(native, "23505");
-    expect(level).toEqual({ scope: "unit", owner: "engine", recovery: inner });
-    expect(
-      level.scope === "unit" && level.owner === "engine" && level.recovery,
-    ).toBe(inner);
-  });
-
-  it("prefers a Store unit, which opens inside an engine unit, over the engine unit", () => {
-    const native = freshNative();
-    native.engineSavepointRecoveries.push({ failure: undefined });
-    native.calls.unitDepth = 1;
+    const recovery = { failure: undefined };
+    establishSavepoint(native, { owner: "engine", recovery });
+    establishSavepoint(native, { owner: "store", savepoint: "unit_sp" });
     expect(postgresAbortedLevel(native, "23505")).toEqual({
       scope: "unit",
+      depth: 2,
       owner: "store",
+      savepoint: "unit_sp",
+    });
+  });
+
+  it("names an engine unit by its recovery entry", () => {
+    const native = freshNative();
+    const recovery = { failure: undefined };
+    establishSavepoint(native, { owner: "engine", recovery });
+    const level = postgresAbortedLevel(native, "23505");
+    expect(level).toEqual({
+      scope: "unit",
       depth: 1,
+      owner: "engine",
+      recovery,
+    });
+    expect(
+      level.scope === "unit" && level.owner === "engine" && level.recovery,
+    ).toBe(recovery);
+  });
+
+  it("falls back to the level outside a savepoint once its record is closed", () => {
+    const native = freshNative();
+    establishSavepoint(native, { owner: "store", savepoint: "outer_sp" });
+    const closeInner = establishSavepoint(native, {
+      owner: "member",
+      savepoint: "inner_sp",
+    });
+    closeInner();
+    closeInner();
+    expect(postgresAbortedLevel(native, "42P01")).toEqual({
+      scope: "unit",
+      depth: 1,
+      owner: "store",
+      savepoint: "outer_sp",
     });
   });
 
   it.each(["08006", "08P01", "57P01", "57P05", "25P03", "25P04"])(
-    "names the transaction for session-ending SQLSTATE %s even inside a unit",
+    "names the transaction for session-ending SQLSTATE %s even inside a savepoint",
     (sqlState) => {
       const native = freshNative();
-      native.calls.unitDepth = 1;
-      native.engineSavepointRecoveries.push({ failure: undefined });
+      establishSavepoint(native, { owner: "store", savepoint: "unit_sp" });
       expect(postgresAbortedLevel(native, sqlState)).toEqual({
         scope: "transaction",
       });
@@ -236,7 +257,7 @@ describe("abort receipts", () => {
     const native = freshNative();
     const error = nodePostgresServerError("42P01");
     recordPostgresStatementFailure(error, native);
-    native.calls.unitDepth = 1;
+    establishSavepoint(native, { owner: "store", savepoint: "unit_sp" });
     expect(recordPostgresStatementFailure(error, native)).toEqual({
       kind: "aborted",
       sqlState: "42P01",
@@ -284,7 +305,7 @@ describe("abort receipts", () => {
 describe("restoration evidence", () => {
   it("supersedes an abort receipt the same error carries", () => {
     const native = freshNative();
-    native.calls.unitDepth = 1;
+    establishSavepoint(native, { owner: "store", savepoint: "sp" });
     const error = nodePostgresServerError("42P01");
     recordPostgresStatementFailure(error, native);
     recordSavepointRestoration(error, native, {
@@ -321,7 +342,7 @@ describe("restoration evidence", () => {
     const escaped = await runSessionSavepoint(
       {
         executeControl: savepointPort(new Set(), statements),
-        generation: native,
+        establishment: { native, owner: "member" },
       },
       "unit_sp",
       () => {
@@ -342,12 +363,65 @@ describe("restoration evidence", () => {
     });
   });
 
+  it("records runSessionSavepoint's savepoint as established only while its scope runs", async () => {
+    const native = freshNative();
+    const levels: unknown[] = [];
+    const port = (statement: string) => {
+      levels.push([statement, postgresAbortedLevel(native, "42P01")]);
+      return Promise.resolve();
+    };
+    await runSessionSavepoint(
+      { executeControl: port, establishment: { native, owner: "store" } },
+      "unit_sp",
+      () => {
+        levels.push(["scope", postgresAbortedLevel(native, "42P01")]);
+        return Promise.reject(new Error("scope failed"));
+      },
+    ).catch((error: unknown) => error);
+    const transaction = { scope: "transaction" };
+    expect(levels).toEqual([
+      // A failure of the SAVEPOINT statement itself has nothing to roll back to.
+      ["SAVEPOINT unit_sp", transaction],
+      [
+        "scope",
+        { scope: "unit", depth: 1, owner: "store", savepoint: "unit_sp" },
+      ],
+      ["ROLLBACK TO SAVEPOINT unit_sp", transaction],
+      ["RELEASE SAVEPOINT unit_sp", transaction],
+    ]);
+    expect(native.establishedSavepoints).toEqual([]);
+  });
+
+  it("closes runSessionSavepoint's record before a released scope's RELEASE", async () => {
+    const native = freshNative();
+    const levels: unknown[] = [];
+    await runSessionSavepoint(
+      {
+        executeControl: (statement) => {
+          levels.push([statement, native.establishedSavepoints.length]);
+          return Promise.resolve();
+        },
+        establishment: { native, owner: "member" },
+      },
+      "unit_sp",
+      () => {
+        levels.push(["scope", native.establishedSavepoints.length]);
+        return Promise.resolve({ action: "release", value: undefined });
+      },
+    );
+    expect(levels).toEqual([
+      ["SAVEPOINT unit_sp", 0],
+      ["scope", 1],
+      ["RELEASE SAVEPOINT unit_sp", 0],
+    ]);
+  });
+
   it("is not minted when the savepoint never opened", async () => {
     const native = freshNative();
     const escaped = await runSessionSavepoint(
       {
         executeControl: savepointPort(new Set(["SAVEPOINT unit_sp"]), []),
-        generation: native,
+        establishment: { native, owner: "member" },
       },
       "unit_sp",
       () => Promise.resolve({ action: "release", value: undefined }),
@@ -364,7 +438,7 @@ describe("restoration evidence", () => {
           new Set(["ROLLBACK TO SAVEPOINT unit_sp"]),
           [],
         ),
-        generation: native,
+        establishment: { native, owner: "member" },
       },
       "unit_sp",
       () => Promise.reject(failure),

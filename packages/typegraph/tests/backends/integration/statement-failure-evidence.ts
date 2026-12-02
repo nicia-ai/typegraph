@@ -33,6 +33,7 @@ import {
   asCompiledStatementSql,
 } from "../../../src/query/sql-intent";
 import { resolveNativeTransactionState } from "../../../src/store/native-transaction-state";
+import { runOperationUnit } from "../../../src/store/operation-scope";
 import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
 import { errorChain } from "../../../src/utils/sql-errors";
 import { savepointUnitEntry } from "../../helpers/savepoint-unit";
@@ -47,6 +48,11 @@ const UNDEFINED_TABLE_SQLSTATE = "42P01";
 const FAILED_TRANSACTION_SQLSTATE = "25P02";
 const ATOMIC_PROGRAM_SAVEPOINT = "typegraph_atomic_program";
 const ENGINE_ENDED_TABLE = "typegraph_engine_ended_probe";
+const SYNTAX_ERROR_SQLSTATE = "42601";
+const OUTER_UNIT_SAVEPOINT = "test_statement_failure_outer_unit";
+const INNER_UNIT_SAVEPOINT = "test_statement_failure_inner_unit";
+/** A savepoint name the server rejects: its `SAVEPOINT` statement itself fails. */
+const REJECTED_SAVEPOINT_NAME = "test_statement_failure_unit rejected";
 
 const ROLLBACK = new Error("roll the test transaction back");
 
@@ -146,6 +152,13 @@ function engineCodesOf(error: unknown): readonly unknown[] {
     if (isSqlite || isServer) codes.push(code);
   }
   return codes;
+}
+
+function requireStatementExecution(context: IntegrationTestContext) {
+  const statements = statementExecutionVerdict(context.getBackend());
+  if (!statements.supported)
+    throw new Error("Fixture requires statement execution");
+  return statements;
 }
 
 /**
@@ -254,16 +267,10 @@ export function registerStatementFailureEvidenceIntegrationTests(
       },
     );
 
-    it("records a server error inside a Store savepoint unit as aborting only the unit", async () => {
+    it("records a server error after a Store unit's savepoint is established as aborting only that unit", async () => {
       const store = await context.createStore(evidenceGraph);
-      const statements = statementExecutionVerdict(context.getBackend());
-      if (!statements.supported)
-        throw new Error("Fixture requires statement execution");
-
-      let observed: Readonly<{ inner: unknown; escapedIsInner: boolean }> = {
-        inner: undefined,
-        escapedIsInner: false,
-      };
+      const statements = requireStatementExecution(context);
+      let observed: Readonly<Record<string, unknown>> = {};
       await store.transaction(async (tx) => {
         const [unit, unitBackend] = savepointUnitEntry(tx);
         const native = resolveNativeTransactionState(unitBackend);
@@ -273,16 +280,20 @@ export function registerStatementFailureEvidenceIntegrationTests(
             unit,
             unitBackend,
             statements,
-            "test_statement_failure_unit",
+            OUTER_UNIT_SAVEPOINT,
             async () => {
               inner = await failureOf(execute(unitBackend, selectMissing));
+              observed = {
+                inner: readStatementFailureEvidence(inner, native),
+              };
               throw inner;
             },
           ),
         );
         observed = {
-          inner: readStatementFailureEvidence(inner, native),
+          ...observed,
           escapedIsInner: escaped === inner,
+          escaped: readStatementFailureEvidence(escaped, native),
         };
         // Only the unit was aborted: its rollback recovered the transaction.
         await tx.nodes.EvidenceNote.create({ body: "after the unit" });
@@ -293,13 +304,166 @@ export function registerStatementFailureEvidenceIntegrationTests(
             {
               kind: "aborted",
               sqlState: UNDEFINED_TABLE_SQLSTATE,
-              level: { scope: "unit", owner: "store", depth: 1 },
+              level: {
+                scope: "unit",
+                depth: 1,
+                owner: "store",
+                savepoint: OUTER_UNIT_SAVEPOINT,
+              },
             }
           : undefined,
         escapedIsInner: true,
+        // The unit rolled back to its savepoint before rethrowing.
+        escaped: {
+          kind: "restored",
+          restoredBy: "session-savepoint",
+          savepoint: OUTER_UNIT_SAVEPOINT,
+        },
       });
       expect(await store.nodes.EvidenceNote.find()).toHaveLength(1);
     });
+
+    it.runIf(isPostgres)(
+      "records a server error inside nested Store units as aborting the innermost, at its depth",
+      async () => {
+        const store = await context.createStore(evidenceGraph);
+        const statements = requireStatementExecution(context);
+        let observed: unknown;
+        await store.transaction(async (tx) => {
+          const [outer, outerBackend] = savepointUnitEntry(tx);
+          const native = resolveNativeTransactionState(outerBackend);
+          await runRecordedTransactionSavepoint(
+            outer,
+            outerBackend,
+            statements,
+            OUTER_UNIT_SAVEPOINT,
+            async () => {
+              const [inner, innerBackend] = savepointUnitEntry(tx, outer);
+              await failureOf(
+                runRecordedTransactionSavepoint(
+                  inner,
+                  innerBackend,
+                  statements,
+                  INNER_UNIT_SAVEPOINT,
+                  async () => {
+                    const failure = await failureOf(
+                      execute(innerBackend, selectMissing),
+                    );
+                    observed = readStatementFailureEvidence(failure, native);
+                    throw failure;
+                  },
+                ),
+              );
+              return { action: "release", value: undefined };
+            },
+          );
+          await tx.nodes.EvidenceNote.create({ body: "after the units" });
+        });
+        expect(observed).toEqual({
+          kind: "aborted",
+          sqlState: UNDEFINED_TABLE_SQLSTATE,
+          level: {
+            scope: "unit",
+            depth: 2,
+            owner: "store",
+            savepoint: INNER_UNIT_SAVEPOINT,
+          },
+        });
+        expect(await store.nodes.EvidenceNote.find()).toHaveLength(1);
+      },
+    );
+
+    it.runIf(isPostgres)(
+      "records a server error in a held unit before its savepoint as aborting the transaction",
+      async () => {
+        const store = await context.createStore(evidenceGraph);
+        let observed: unknown;
+        const outcome = await failureOf(
+          store.transaction(async (tx) => {
+            const [unit, unitBackend] = savepointUnitEntry(tx);
+            const native = resolveNativeTransactionState(unitBackend);
+            // The unit is held for admission from before the call's first
+            // statement, but no savepoint protects its pre-savepoint reads.
+            await runOperationUnit(unit, async () => {
+              const failure = await failureOf(
+                execute(unitBackend, selectMissing),
+              );
+              const next = await failureOf(execute(unitBackend, selectOne));
+              observed = {
+                failure: readStatementFailureEvidence(failure, native),
+                next: readStatementFailureEvidence(next, native),
+              };
+            });
+          }),
+        );
+        expect(outcome).toBeInstanceOf(Error);
+        expect(observed).toEqual({
+          failure: {
+            kind: "aborted",
+            sqlState: UNDEFINED_TABLE_SQLSTATE,
+            level: { scope: "transaction" },
+          },
+          // The engine agrees: the whole transaction refuses what follows.
+          next: {
+            kind: "aborted",
+            sqlState: FAILED_TRANSACTION_SQLSTATE,
+            level: { scope: "transaction" },
+          },
+        });
+        expect(await store.nodes.EvidenceNote.find()).toHaveLength(0);
+      },
+    );
+
+    it.runIf(isPostgres)(
+      "records a Store unit's failed SAVEPOINT statement as aborting the transaction",
+      async () => {
+        const store = await context.createStore(evidenceGraph);
+        const statements = requireStatementExecution(context);
+        let observed: unknown;
+        const outcome = await failureOf(
+          store.transaction(async (tx) => {
+            const [unit, unitBackend] = savepointUnitEntry(tx);
+            const native = resolveNativeTransactionState(unitBackend);
+            let ranScope = false;
+            const failure = await failureOf(
+              runRecordedTransactionSavepoint(
+                unit,
+                unitBackend,
+                statements,
+                REJECTED_SAVEPOINT_NAME,
+                () => {
+                  ranScope = true;
+                  return Promise.resolve({
+                    action: "release",
+                    value: undefined,
+                  });
+                },
+              ),
+            );
+            const next = await failureOf(execute(unitBackend, selectOne));
+            observed = {
+              ranScope,
+              failure: readStatementFailureEvidence(failure, native),
+              next: readStatementFailureEvidence(next, native),
+            };
+          }),
+        );
+        expect(outcome).toBeInstanceOf(Error);
+        expect(observed).toEqual({
+          ranScope: false,
+          failure: {
+            kind: "aborted",
+            sqlState: SYNTAX_ERROR_SQLSTATE,
+            level: { scope: "transaction" },
+          },
+          next: {
+            kind: "aborted",
+            sqlState: FAILED_TRANSACTION_SQLSTATE,
+            level: { scope: "transaction" },
+          },
+        });
+      },
+    );
 
     it.runIf(isPostgres)(
       "rethrows a failure inside an engine savepoint unit with restoration evidence",
@@ -340,6 +504,7 @@ export function registerStatementFailureEvidenceIntegrationTests(
             sqlState: UNDEFINED_TABLE_SQLSTATE,
             level: {
               scope: "unit",
+              depth: 1,
               owner: "engine",
               recovery: observed.innerRecovery,
             },

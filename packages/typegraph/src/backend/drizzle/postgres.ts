@@ -226,6 +226,7 @@ import {
   SavepointRecoveryFailure,
 } from "../session-savepoint";
 import {
+  establishSavepoint,
   observePostgresStatementFailure,
   postgresAbortedLevel,
   recordSavepointRestoration,
@@ -1267,7 +1268,8 @@ async function assertPostgresSavepointOptions(
     `),
   );
   if (
-    (isolationLevel === undefined || observed?.isolation_level === isolationLevel) &&
+    (isolationLevel === undefined ||
+      observed?.isolation_level === isolationLevel) &&
     (accessMode === undefined || observed?.access_mode === accessMode)
   ) {
     return;
@@ -1322,13 +1324,21 @@ function openPostgresEngineTransaction<T>(
     const recovery: (typeof state.engineSavepointRecoveries)[number] = {
       failure: undefined,
     };
-    const rollbackSignal = new Error("Roll back the failed PostgreSQL savepoint");
+    const rollbackSignal = new Error(
+      "Roll back the failed PostgreSQL savepoint",
+    );
     let escaped: Readonly<{ cause: unknown }> | undefined;
     let bodyFailure: Readonly<{ cause: unknown }> | undefined;
     try {
       return await db.transaction(async (tx) => {
         recordEngineSavepoint(tx, handle);
         state.engineSavepointRecoveries.push(recovery);
+        // Drizzle calls the body once its SAVEPOINT succeeded, and issues the
+        // RELEASE or ROLLBACK TO after the body settles.
+        const closeEstablished = establishSavepoint(state, {
+          owner: "engine",
+          recovery,
+        });
         try {
           const result = await run(tx);
           if (recovery.failure !== undefined) {
@@ -1343,6 +1353,8 @@ function openPostgresEngineTransaction<T>(
           escaped = { cause: error };
           // Drizzle rethrows this signal only after its native rollback succeeds.
           throw rollbackSignal;
+        } finally {
+          closeEstablished();
         }
       });
     } catch (error) {
@@ -2850,7 +2862,11 @@ function buildPostgresEngineProfileInternal(
               },
             }),
           );
-          return refuseDoomedCommit(txBackend, () => fn(txBackend), drainAndClose);
+          return refuseDoomedCommit(
+            txBackend,
+            () => fn(txBackend),
+            drainAndClose,
+          );
         });
 
       if (!isOptimisticRetryTier(fenceTarget)) return attempt();
@@ -2998,7 +3014,10 @@ function buildPostgresEngineProfileInternal(
             }
             const target =
               options?.accessMode === "read_only" ?
-                carryAtomicMutationSessionRegistration(txBackend, holdBindingMembers(txBackend))
+                carryAtomicMutationSessionRegistration(
+                  txBackend,
+                  holdBindingMembers(txBackend),
+                )
               : txBackend;
             const invoke = () =>
               fn(
@@ -3259,7 +3278,8 @@ function buildPostgresEngineProfileInternal(
                           schemaFencePlan,
                           {
                             kind: "observed",
-                            acquisition: readGraphWriteFenceAcquisition(setting),
+                            acquisition:
+                              readGraphWriteFenceAcquisition(setting),
                           },
                           async (acquisitionPhase) => {
                             phase = acquisitionPhase;
@@ -4699,9 +4719,7 @@ function createPostgresOperationBackend(
       return await params.runSavepoint(params.savepointName, async () => {
         // Nonblocking lock on an already-committed fence row: fails
         // immediately with 55P03 if another transaction holds it.
-        const fencesTable = sql.identifier(
-          requireDefined(tableNames.fences),
-        );
+        const fencesTable = sql.identifier(requireDefined(tableNames.fences));
         const locked = await execGet<{ generation: number }>(sql`
           SELECT generation
           FROM ${fencesTable}
@@ -5535,8 +5553,9 @@ function createTransactionBackend(
         native,
         POSTGRES_UNIQUE_VIOLATION_CODE,
       );
-      // The Store savepoint owns its inner rollback. Otherwise quarantine a
-      // failed engine scope until Drizzle proves its rollback completed.
+      // An established Store savepoint owns its inner rollback. Quarantine a
+      // failed engine scope until Drizzle proves its rollback completed; with
+      // no savepoint established, the transaction itself is aborted.
       if (level.scope === "transaction") doomNativeTransaction(native, error);
       else if (level.owner === "engine")
         level.recovery.failure ??= { cause: error };
