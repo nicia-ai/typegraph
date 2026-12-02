@@ -24,7 +24,7 @@ import { jsonPointer } from "../query/json-pointer";
 import type { FieldTypeInfo } from "../query/schema-introspector";
 import { createSchemaIntrospector } from "../query/schema-introspector";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import type { KindRegistry } from "../registry";
 import { rowToEdge, rowToNode } from "./row-mappers";
 import type {
@@ -153,14 +153,14 @@ export function createNeighborRead<G extends GraphDef, K extends EdgeKinds<G>>(
       const target = enterQueryExecution(ctx);
       try {
         return mapRows(
-          await target.execute<NeighborRow>(asCompiledRowsSql(query)),
+          await target.execute<NeighborRow>(asCompiledSelectSql(query)),
         );
       } finally {
         exitQueryExecution(ctx);
       }
     },
     compileOneStatementBatchItem: () => ({
-      query: asCompiledRowsSql(query),
+      query: asCompiledSelectSql(query),
       provenance: {
         graphId: ctx.graphId,
         executionTarget: backendDerivationRoot(ctx.backend),
@@ -207,14 +207,14 @@ export function createNeighborCountRead<
       const target = enterQueryExecution(ctx);
       try {
         return mapNeighborCountRows(
-          await target.execute<NeighborRow>(asCompiledRowsSql(query)),
+          await target.execute<NeighborRow>(asCompiledSelectSql(query)),
         );
       } finally {
         exitQueryExecution(ctx);
       }
     },
     compileOneStatementBatchItem: () => ({
-      query: asCompiledRowsSql(query),
+      query: asCompiledSelectSql(query),
       provenance: {
         graphId: ctx.graphId,
         executionTarget: backendDerivationRoot(ctx.backend),

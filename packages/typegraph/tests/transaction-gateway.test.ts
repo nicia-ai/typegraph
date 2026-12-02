@@ -35,11 +35,16 @@ import {
   type TransactionBackend,
 } from "../src/backend/types";
 import { defineEdge, defineGraph, defineNode } from "../src/core";
-import { CompilerInvariantError } from "../src/errors";
+import { CompilerInvariantError, EdgeAcyclicityError } from "../src/errors";
 import { sql } from "../src/query/sql-fragment";
 import {
   asCompiledRowsSql,
+  asCompiledScratchRowsSql,
+  asCompiledSelectSql,
   asCompiledStatementSql,
+  asCompiledTemporaryStatementSql,
+  asCompiledWriteRowsSql,
+  registerReadTemplate,
 } from "../src/query/sql-intent";
 import {
   enterOperation,
@@ -306,6 +311,68 @@ describe("the write gateway classifies every dispatch", () => {
     ]);
   });
 
+  it("classifies raw SQL by its read and scratch brands, a write brand outranking both", async () => {
+    const { session } = createFakeSession();
+    const gateway = deriveTransactionGateway(session);
+    const { dispatches, restore } = observeDispatches();
+    restores.push(restore);
+
+    await gateway.execute(asCompiledSelectSql(sql`SELECT 1`));
+    await gateway.execute(
+      asCompiledScratchRowsSql(
+        sql`UPDATE "typegraph_iterative_run" SET depth = 1 RETURNING node_id`,
+      ),
+    );
+    await gateway.executeTemporaryStatement?.(
+      asCompiledTemporaryStatementSql(
+        sql`DROP TABLE IF EXISTS "typegraph_iterative_run"`,
+      ),
+    );
+    await gateway.execute(
+      asCompiledWriteRowsSql(asCompiledSelectSql(sql`SELECT 2`)),
+    );
+    await gateway.execute(asCompiledRowsSql(sql`SELECT 3 FOR UPDATE`));
+
+    expect(dispatches.map((dispatch) => dispatch.statementClass)).toEqual([
+      "read",
+      "scratch",
+      "scratch",
+      "effect",
+      "effect",
+    ]);
+  });
+
+  it("classifies an executeRaw read only for the exact text of a live read template", async () => {
+    const { session } = createFakeSession();
+    const gateway = deriveTransactionGateway(session);
+    const { dispatches, restore } = observeDispatches();
+    restores.push(restore);
+    const compiled = asCompiledSelectSql(sql`SELECT 'registered' AS id`);
+    const template = { sql: "SELECT 'registered' AS id", params: [] };
+    registerReadTemplate(compiled, template);
+    // A statement without the read brand registers nothing.
+    const unbranded = { sql: "SELECT 'unbranded' AS id", params: [] };
+    registerReadTemplate(
+      asCompiledRowsSql(sql`SELECT 'unbranded' AS id`),
+      unbranded,
+    );
+
+    await gateway.executeRaw?.(template.sql, []);
+    await gateway.executeRaw?.(unbranded.sql, []);
+    await gateway.executeRaw?.(
+      'INSERT INTO "typegraph_nodes" SELECT * FROM UNNEST($1::text[])',
+      [],
+    );
+    await gateway.executeRaw?.(`${template.sql} `, []);
+
+    expect(dispatches.map((dispatch) => dispatch.statementClass)).toEqual([
+      "read",
+      "effect",
+      "effect",
+      "effect",
+    ]);
+  });
+
   it("dispatches every executor of the session's atomic registration through the gateway", async () => {
     const { session } = createFakeSession();
     const executed: string[] = [];
@@ -400,6 +467,29 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
 
     await binding.execute(asCompiledRowsSql(sql`SELECT 1`));
     expect(charges).toBe(2);
+  });
+
+  it("never charges a read- or scratch-branded statement or compileSql, and charges a locking read", async () => {
+    const { session } = createFakeSession();
+    const gateway = deriveTransactionGateway(session);
+    let charges = 0;
+    const binding = bindGatewayCharge(gateway, () => {
+      charges += 1;
+    });
+
+    await binding.execute(asCompiledSelectSql(sql`SELECT 1`));
+    await binding.execute(
+      asCompiledScratchRowsSql(
+        sql`INSERT INTO "typegraph_iterative_run" (node_id) VALUES (${"a"}) RETURNING node_id`,
+      ),
+    );
+    binding.compileSql?.(sql`SELECT 1`);
+    expect(charges).toBe(0);
+
+    await binding.execute(
+      asCompiledRowsSql(sql`SELECT id FROM "typegraph_nodes" FOR UPDATE`),
+    );
+    expect(charges).toBe(1);
   });
 
   it("charges an effect-bearing dispatch that throws or rejects", async () => {
@@ -627,6 +717,134 @@ describe("a root call's counter", () => {
       expect(operation.backend.capabilities).toEqual(transaction.capabilities);
       expect(operation.control.capabilities).toEqual(transaction.capabilities);
       return Promise.resolve();
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Statement brands in a real session
+// ---------------------------------------------------------------------------
+
+const dependsOn = defineEdge("dependsOn", { schema: z.object({}) });
+const acyclicGraph = defineGraph({
+  id: "transaction_gateway_acyclic",
+  nodes: { Person: { type: Person } },
+  edges: {
+    dependsOn: {
+      type: dependsOn,
+      from: [Person],
+      to: [Person],
+      cardinality: "many",
+      acyclic: true,
+    },
+  },
+});
+
+/** The classes the gateway gave each dispatch of `member` while `run` ran. */
+async function dispatchedClasses(
+  member: string,
+  run: () => Promise<unknown>,
+): Promise<readonly StatementClass[]> {
+  const { dispatches, restore } = observeDispatches();
+  try {
+    await run();
+  } finally {
+    restore();
+  }
+  return dispatches
+    .filter((dispatch) => dispatch.member === member)
+    .map((dispatch) => dispatch.statementClass);
+}
+
+describe("a root call's counter over branded statements", () => {
+  it("does not advance for a query terminal, run through execute and then through its raw read template", async () => {
+    const store = await createInitializedStore(graph, createTestBackend());
+    await store.nodes.Person.create({ name: "Alice" });
+
+    const { roots, executeRaw } = await store.transaction(async (tx) => {
+      const query = tx
+        .query()
+        .from("Person", "p")
+        .select((ctx) => ({ name: ctx.p.name }));
+      let rawClasses: readonly StatementClass[] = [];
+      const charged = await chargedRoots(async () => {
+        rawClasses = await dispatchedClasses("executeRaw", async () => {
+          expect(await query.execute()).toEqual([{ name: "Alice" }]);
+          expect(await query.execute()).toEqual([{ name: "Alice" }]);
+        });
+      });
+      return { roots: charged, executeRaw: rawClasses };
+    });
+
+    expect(roots).toEqual([]);
+    expect(executeRaw).not.toEqual([]);
+    expect(
+      executeRaw.filter((statementClass) => statementClass !== "read"),
+    ).toEqual([]);
+  });
+
+  it("does not advance for the acyclicity probe that refuses a cycle-closing edge", async () => {
+    const store = await createInitializedStore(
+      acyclicGraph,
+      createTestBackend(),
+    );
+    const alice = await store.nodes.Person.create({ name: "Alice" });
+    const bob = await store.nodes.Person.create({ name: "Bob" });
+    await store.edges.dependsOn.create(alice, bob, {});
+
+    const refused = await store.transaction(async (tx) =>
+      chargedRoots(async () => {
+        await expect(tx.edges.dependsOn.create(bob, alice, {})).rejects.toThrow(
+          EdgeAcyclicityError,
+        );
+      }),
+    );
+
+    expect(refused).toEqual([]);
+  });
+
+  it("does not advance for an iterative algorithm's working-table writes and reads", async () => {
+    const store = await createInitializedStore(graph, createTestBackend());
+    const alice = await store.nodes.Person.create({ name: "Alice" });
+    const bob = await store.nodes.Person.create({ name: "Bob" });
+    await store.edges.knows.create(alice, bob, { since: "2024" });
+
+    const { dispatches, restore } = observeDispatches();
+    restores.push(restore);
+    const roots = await chargedRoots(() =>
+      store.algorithms.weaklyConnectedComponents({ edges: ["knows"] }),
+    );
+
+    expect(roots).toEqual([]);
+    const classes = dispatches.map((dispatch) => dispatch.statementClass);
+    expect(classes).toContain("scratch");
+    expect(classes).not.toContain("effect");
+  });
+
+  it("advances for a raw INSERT through executeRaw and for an unbranded read", async () => {
+    const backend = createTestBackend();
+    await createInitializedStore(graph, backend);
+    await backend.transaction(async (transaction) => {
+      const session = openTransactionSession(
+        transaction as unknown as StoreTransactionBackend,
+      );
+      const root = enterOperation(session);
+
+      await root.backend.execute(
+        asCompiledSelectSql(sql`SELECT COUNT(*) AS count FROM typegraph_nodes`),
+      );
+      expect(operationEffectMarks(root)).toBe(0);
+
+      await root.backend.executeRaw?.(
+        "INSERT INTO typegraph_nodes (graph_id, kind, id, props, version, valid_from, created_at, updated_at) SELECT graph_id, kind, id || '-copy', props, version, valid_from, created_at, updated_at FROM typegraph_nodes WHERE graph_id = ? RETURNING id",
+        ["transaction_gateway"],
+      );
+      expect(operationEffectMarks(root)).toBe(1);
+
+      await root.backend.execute(
+        asCompiledRowsSql(sql`SELECT COUNT(*) AS count FROM typegraph_nodes`),
+      );
+      expect(operationEffectMarks(root)).toBe(2);
     });
   });
 });
