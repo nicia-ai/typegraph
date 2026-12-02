@@ -302,6 +302,7 @@ import {
   createGraphAlgorithms,
   type GraphAlgorithms,
   type InternalGraphAlgorithms,
+  type ResolvedGraphAlgorithms,
 } from "./algorithms";
 import {
   type GraphAllocationOwnerRead,
@@ -1030,7 +1031,10 @@ export type CheckedReadScopeBoundary<G extends GraphDef> = Readonly<{
 export type CheckedReadScope<G extends GraphDef> = CheckedReadScopeBoundary<G> &
   Required<Pick<CheckedReadScopeBoundary<G>, "query">>;
 
-export type StoreCore<G extends GraphDef> = Readonly<{
+export type StoreCore<
+  G extends GraphDef,
+  Algorithms extends GraphAlgorithms<G> = GraphAlgorithms<G>,
+> = Readonly<{
   [STORE_RUNTIME]: StoreRuntime<G>;
   graph: G;
   graphId: string;
@@ -1045,7 +1049,7 @@ export type StoreCore<G extends GraphDef> = Readonly<{
   workingCopyOptions: WorkingCopyOptions;
   nodes: GraphNodeCollections<G>;
   edges: GraphEdgeCollections<G>;
-  algorithms: GraphAlgorithms<G>;
+  algorithms: Algorithms;
   search: StoreSearch<G>;
   runtimeNodeKind: <const K extends string, const D extends ExtensionNodeDef>(
     kind: K,
@@ -1295,7 +1299,10 @@ export type AddedStoreReads<G extends GraphDef> = AddedStoreReadsBoundary<G> &
   Required<Pick<AddedStoreReadsBoundary<G>, AddedStoreReadKey>>;
 
 /** Lifecycle writes are required on concrete Stores, independently of the read boundary. */
-export type ResolvedStoreCore<G extends GraphDef> = StoreCore<G> &
+export type ResolvedStoreCore<G extends GraphDef> = StoreCore<
+  G,
+  ResolvedGraphAlgorithms<G>
+> &
   AddedStoreReads<G> &
   Required<Pick<StoreCore<GraphDef>, "pruneRecordedInstants">> &
   Readonly<{
@@ -1647,7 +1654,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   readonly #options: StoreOptions | undefined;
   #nodeCollections: GraphNodeCollections<G> | undefined;
   #edgeCollections: GraphEdgeCollections<G> | undefined;
-  #algorithms: GraphAlgorithms<G> | undefined;
+  #algorithms: ResolvedGraphAlgorithms<G> | undefined;
   #search: StoreSearch<G> | undefined;
   constructor(
     graph: G,
@@ -2830,7 +2837,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * });
    * ```
    */
-  get algorithms(): GraphAlgorithms<G> {
+  get algorithms(): ResolvedGraphAlgorithms<G> {
     if (this.#algorithms === undefined) {
       this.#algorithms = createGraphAlgorithms<G>({
         graphId: this.graphId,

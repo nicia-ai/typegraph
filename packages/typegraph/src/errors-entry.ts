@@ -65,6 +65,7 @@ export {
   type FactNotHoldingReason,
   getErrorSuggestion,
   GraphAlgorithmConvergenceError,
+  GraphAlgorithmWorkingSetLimitError,
   GraphAllocationMismatchError,
   IMMUTABLE_VALIDITY_LOWER_BOUND_CODE,
   InvalidEdgeWeightError,

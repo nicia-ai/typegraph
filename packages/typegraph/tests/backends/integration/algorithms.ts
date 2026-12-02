@@ -36,6 +36,7 @@ import { requireDefined } from "../../../src/utils/presence";
 import { TEMPORAL_ANCHORS } from "../../test-utils";
 import { type IntegrationStore, integrationTestGraph } from "./fixtures";
 import { seedKnowsChain } from "./seed-helpers";
+import { registerStronglyConnectedComponentsTests } from "./strongly-connected-components";
 import { type IntegrationTestContext } from "./test-context";
 
 type AlgorithmFixture = Readonly<{
@@ -510,6 +511,8 @@ export function registerAlgorithmIntegrationTests(
   context: IntegrationTestContext,
 ): void {
   describe("Graph Algorithms", () => {
+    registerStronglyConnectedComponentsTests(context);
+
     it("chunks every iterative node-kind initializer within the bind budget", async () => {
       const store = await context.createStore(nodeKindInitializationGraph);
       const firstKind = requireDefined(nodeKindInitializationKinds[0]);

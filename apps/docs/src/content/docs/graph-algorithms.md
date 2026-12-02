@@ -22,6 +22,10 @@ store.algorithms.weaklyConnectedComponents({
   edges: ["knows"],
   nodeKinds: ["Person"],
 });
+store.algorithms.stronglyConnectedComponents({
+  edges: ["knows"],
+  cyclesOnly: true,
+});
 store.algorithms.labelPropagation({
   edges: ["knows"],
   nodeKinds: ["Person"],
@@ -60,6 +64,7 @@ silently switch to a second full algorithm implementation.
 | Get the k-hop neighborhood of a node | `neighbors` |
 | Count incident edges (in, out, or both) | `degree` |
 | Partition all visible nodes by undirected connectivity | `weaklyConnectedComponents` |
+| Find mutually reachable groups or nodes in directed cycles | `stronglyConnectedComponents` |
 | Find deterministic communities by neighbor-label voting | `labelPropagation` |
 | Rank nodes by global structural importance | `pageRank` |
 | Rank nodes relative to weighted seed nodes | `personalizedPageRank` |
@@ -88,8 +93,8 @@ Every traversal algorithm takes the same base options:
 | `workingMemory` | `string` | *(inherits server `work_mem`)* | Opt-in, transaction-scoped `work_mem` override for iterative rounds on PostgreSQL (`SET LOCAL` semantics); validated as `<digits>kB\|MB\|GB` within 64kB–2147483647kB, ignored by SQLite |
 
 Every algorithm rejects with `KindNotFoundError` when `edges`, or the
-`nodeKinds` scope of `labelPropagation`, `weaklyConnectedComponents` and
-`pageRank`, names a kind the graph does not register, rather than answering
+`nodeKinds` scope of `labelPropagation`, `weaklyConnectedComponents`,
+`stronglyConnectedComponents`, and `pageRank`, names a kind the graph does not register, rather than answering
 with an empty result. A view returned by `store.asOf(...)` or `store.view(...)`
 exposes the same algorithms with its temporal coordinate sealed: stating
 `temporalMode` or `asOf` on a view call rejects with `ConfigurationError`
@@ -465,6 +470,43 @@ Like WCC and PageRank, label propagation requires
 `backend.capabilities.graphAnalytics?.supported === true`, runs in one
 repeatable snapshot, honors temporal and recorded-time views, and accepts the
 transaction-scoped `workingMemory` option.
+
+## stronglyConnectedComponents
+
+Partitions the visible graph into groups of nodes that can reach each other
+using the selected edges in their stored direction. The default result includes
+isolated nodes and other singletons. Set `cyclesOnly: true` to return just the
+components with multiple members or a visible self-loop.
+
+```typescript
+const cyclicMemberships = await store.algorithms.stronglyConnectedComponents({
+  edges: ["dependsOn"],
+  nodeKinds: ["Task"], // optional
+  cyclesOnly: true,
+  maxWorkingSetSize: 100_000, // default
+});
+// [{ id, kind, componentId, componentKind, componentSize, hasCycle }, ...]
+```
+
+`edges` requires at least one registered edge kind. `nodeKinds` matches exact
+kinds and defaults to all visible nodes. An edge participates when both
+endpoints are in the selection and the edge is visible at the same temporal
+coordinate. The component representative is the smallest member by `(kind, id)`
+in binary order. Memberships are ordered by the representative's `(kind, id)`,
+then by the member's `(kind, id)`.
+
+One SQL statement reads the selected node and edge rows at a consistent
+snapshot, including on adapters without a temporary-table capability. TypeGraph
+computes the components in memory using iterative Tarjan's algorithm. The
+positive safe-integer `maxWorkingSetSize` caps the combined node and edge rows.
+Parallel edges and self-loops each count as rows, and the limit applies before
+`cyclesOnly` filters the output. An oversized selection throws
+`GraphAlgorithmWorkingSetLimitError` from `@nicia-ai/typegraph/errors`.
+
+Use the same method on `store.asOf(validAt).algorithms` or
+`store.asOfRecorded(recordedAt).algorithms` for a pinned view. Import
+`StronglyConnectedComponentsOptions` and `StronglyConnectedComponentMembership`
+from `@nicia-ai/typegraph/store` when you need the named types.
 
 ## weaklyConnectedComponents
 

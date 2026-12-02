@@ -19,6 +19,7 @@ import {
   executeReachable,
 } from "./reachable";
 import { executeShortestPath } from "./shortest-path";
+import { executeStronglyConnectedComponents } from "./strongly-connected-components";
 import type {
   BaseTraversalOptions,
   DegreeOptions,
@@ -30,6 +31,7 @@ import type {
   InternalPersonalizedPageRankOptions,
   InternalReachableOptions,
   InternalShortestPathOptions,
+  InternalStronglyConnectedComponentsOptions,
   InternalWeaklyConnectedComponentsOptions,
   InternalWeightedShortestPathOptions,
   LabelPropagationMembership,
@@ -42,6 +44,8 @@ import type {
   ReachableOptions,
   ShortestPathOptions,
   ShortestPathResult,
+  StronglyConnectedComponentMembership,
+  StronglyConnectedComponentsOptions,
   WeaklyConnectedComponentMembership,
   WeaklyConnectedComponentsOptions,
   WeightedShortestPathOptions,
@@ -172,6 +176,16 @@ export type GraphAlgorithms<G extends GraphDef> = Readonly<{
   ) => Promise<readonly WeaklyConnectedComponentMembership[]>;
 
   /**
+   * Partitions the visible induced graph into groups of mutually reachable
+   * nodes. Returns memberships ordered by component (kind, id), then node
+   * (kind, id), in binary order. Every TypeGraph store supplies this method;
+   * hand-authored facades may omit it.
+   */
+  stronglyConnectedComponents?: (
+    options: StronglyConnectedComponentsOptions<G>,
+  ) => Promise<readonly StronglyConnectedComponentMembership[]>;
+
+  /**
    * Computes global PageRank over the visible induced graph. Scores sum to
    * approximately one and are returned from highest to lowest. With
    * `weightProperty`, rank follows each out-edge in proportion to its
@@ -187,6 +201,10 @@ export type GraphAlgorithms<G extends GraphDef> = Readonly<{
     options: PersonalizedPageRankOptions<G>,
   ) => Promise<readonly PageRankScore[]>;
 }>;
+
+/** Graph algorithms provided by a concrete TypeGraph Store. */
+export type ResolvedGraphAlgorithms<G extends GraphDef> = GraphAlgorithms<G> &
+  Required<Pick<GraphAlgorithms<G>, "stronglyConnectedComponents">>;
 
 export type InternalGraphAlgorithms<G extends GraphDef> = Readonly<{
   shortestPath: (
@@ -222,6 +240,9 @@ export type InternalGraphAlgorithms<G extends GraphDef> = Readonly<{
   weaklyConnectedComponents: (
     options: InternalWeaklyConnectedComponentsOptions<G>,
   ) => Promise<readonly WeaklyConnectedComponentMembership[]>;
+  stronglyConnectedComponents?: (
+    options: InternalStronglyConnectedComponentsOptions<G>,
+  ) => Promise<readonly StronglyConnectedComponentMembership[]>;
   pageRank: (
     options: InternalPageRankOptions<G>,
   ) => Promise<readonly PageRankScore[]>;
@@ -229,6 +250,10 @@ export type InternalGraphAlgorithms<G extends GraphDef> = Readonly<{
     options: InternalPersonalizedPageRankOptions<G>,
   ) => Promise<readonly PageRankScore[]>;
 }>;
+
+type ResolvedInternalGraphAlgorithms<G extends GraphDef> =
+  InternalGraphAlgorithms<G> &
+    Required<Pick<InternalGraphAlgorithms<G>, "stronglyConnectedComponents">>;
 
 export type CreateGraphAlgorithmsParams = Readonly<{
   graphId: string;
@@ -258,7 +283,7 @@ function assertRecordedAsOfInternalOnly(
 
 export function createGraphAlgorithms<G extends GraphDef>(
   params: CreateGraphAlgorithmsParams,
-): InternalGraphAlgorithms<G> {
+): ResolvedInternalGraphAlgorithms<G> {
   const allowRecordedAsOf = params.allowRecordedAsOf === true;
   const ctx: AlgorithmContext = {
     graphId: params.graphId,
@@ -335,6 +360,14 @@ export function createGraphAlgorithms<G extends GraphDef>(
       );
       return executeWeaklyConnectedComponents(ctx, options);
     },
+    stronglyConnectedComponents(options) {
+      assertRecordedAsOfInternalOnly(
+        options,
+        "stronglyConnectedComponents",
+        allowRecordedAsOf,
+      );
+      return executeStronglyConnectedComponents(ctx, options);
+    },
     pageRank(options) {
       assertRecordedAsOfInternalOnly(options, "pageRank", allowRecordedAsOf);
       return executePageRank(ctx, options);
@@ -362,6 +395,7 @@ export type {
   InternalPersonalizedPageRankOptions,
   InternalReachableOptions,
   InternalShortestPathOptions,
+  InternalStronglyConnectedComponentsOptions,
   InternalTemporalAlgorithmOptions,
   InternalWeaklyConnectedComponentsOptions,
   InternalWeightedShortestPathOptions,
@@ -377,6 +411,8 @@ export type {
   ReachableOptions,
   ShortestPathOptions,
   ShortestPathResult,
+  StronglyConnectedComponentMembership,
+  StronglyConnectedComponentsOptions,
   TemporalAlgorithmOptions,
   TraversalDirection,
   WeaklyConnectedComponentMembership,

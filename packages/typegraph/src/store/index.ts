@@ -135,6 +135,7 @@ export type {
   StoreViewPersonalizedPageRankOptions,
   StoreViewReachableOptions,
   StoreViewShortestPathOptions,
+  StoreViewStronglyConnectedComponentsOptions,
   StoreViewSubgraphOptions,
   StoreViewWeaklyConnectedComponentsOptions,
   StoreViewWeightedShortestPathOptions,

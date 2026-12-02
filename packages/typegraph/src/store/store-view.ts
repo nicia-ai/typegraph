@@ -56,6 +56,8 @@ import {
   type ReachableOptions,
   type ShortestPathOptions,
   type ShortestPathResult,
+  type StronglyConnectedComponentMembership,
+  type StronglyConnectedComponentsOptions,
   type TemporalAlgorithmOptions,
   type WeaklyConnectedComponentMembership,
   type WeaklyConnectedComponentsOptions,
@@ -189,6 +191,10 @@ export type StoreViewDegreeOptions<G extends GraphDef> = Omit<
 export type StoreViewWeaklyConnectedComponentsOptions<G extends GraphDef> =
   Omit<WeaklyConnectedComponentsOptions<G>, keyof TemporalAlgorithmOptions>;
 
+/** SCC options with the temporal axis removed (the view's pin supplies it). */
+export type StoreViewStronglyConnectedComponentsOptions<G extends GraphDef> =
+  Omit<StronglyConnectedComponentsOptions<G>, keyof TemporalAlgorithmOptions>;
+
 /** Label-propagation options pinned to the view's temporal coordinate. */
 export type StoreViewLabelPropagationOptions<G extends GraphDef> = Omit<
   LabelPropagationOptions<G>,
@@ -242,6 +248,9 @@ export type StoreViewGraphAlgorithms<G extends GraphDef> = Readonly<{
   weaklyConnectedComponents: (
     options: StoreViewWeaklyConnectedComponentsOptions<G>,
   ) => Promise<readonly WeaklyConnectedComponentMembership[]>;
+  stronglyConnectedComponents: (
+    options: StoreViewStronglyConnectedComponentsOptions<G>,
+  ) => Promise<readonly StronglyConnectedComponentMembership[]>;
   pageRank: (
     options: StoreViewPageRankOptions<G>,
   ) => Promise<readonly PageRankScore[]>;
@@ -1044,6 +1053,8 @@ export abstract class CoordinatePinnedView<G extends GraphDef> {
       labelPropagation: (options) => this.labelPropagation(options),
       weaklyConnectedComponents: (options) =>
         this.weaklyConnectedComponents(options),
+      stronglyConnectedComponents: (options) =>
+        this.stronglyConnectedComponents(options),
       pageRank: (options) => this.pageRank(options),
       personalizedPageRank: (options) => this.personalizedPageRank(options),
     });
@@ -1155,6 +1166,21 @@ export abstract class CoordinatePinnedView<G extends GraphDef> {
     return this.internalAlgorithms().weaklyConnectedComponents(
       this.#pinned("weaklyConnectedComponents", options),
     );
+  }
+
+  /** Exact SCC memberships at this view's pinned coordinate. */
+  async stronglyConnectedComponents(
+    options: StoreViewStronglyConnectedComponentsOptions<G>,
+  ): Promise<readonly StronglyConnectedComponentMembership[]> {
+    const pinned = this.#pinned("stronglyConnectedComponents", options);
+    const algorithms = this.internalAlgorithms();
+    if (algorithms.stronglyConnectedComponents === undefined) {
+      throw new ConfigurationError(
+        "This Store does not supply stronglyConnectedComponents.",
+        { method: "stronglyConnectedComponents" },
+      );
+    }
+    return algorithms.stronglyConnectedComponents(pinned);
   }
 
   /** Global PageRank scores at this view's pinned coordinate. */
