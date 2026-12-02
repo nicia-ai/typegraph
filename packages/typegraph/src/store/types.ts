@@ -3476,14 +3476,42 @@ export type TransactionContext<G extends GraphDef> = TransactionCollections<G> &
      * (every bundled backend installs it with the base schema; on a lazy
      * custom backend, bootstrap it before opening the transaction).
      *
-     * For transactions opened by TypeGraph (`store.transaction` /
-     * `store.transactionWithReceipt`), the Store resets its schema-version
-     * metadata to unversioned only after the transaction commits — a rollback
-     * preserves the prior schema version. Inside an adopted transaction
-     * (`withTransaction` / `withRecordedTransaction`), subsequent writes on
-     * `tx` see the cleared unversioned state, while the outer Store's own
-     * schema metadata is left unchanged because TypeGraph cannot observe
-     * whether the caller commits or rolls back the external transaction.
+     * Clearing deletes the graph's committed schema version, so a
+     * schema-managed Store moves to the unversioned lifecycle once the clear
+     * commits — the same state {@link Store.clear} leaves. In a transaction
+     * TypeGraph opened (`store.transaction` / `store.transactionWithReceipt`)
+     * the Store makes that move after the commit succeeds, and a rollback
+     * keeps the prior schema version; later writes on the same `tx` already
+     * run unversioned. An adopted transaction (`withTransaction` /
+     * `withRecordedTransaction`) is committed by the caller, where TypeGraph
+     * cannot observe it, so on a schema-managed Store `tx.clear()` there is
+     * refused before any statement runs: clear inside `store.transaction`
+     * instead, and write relational rows through `tx.sql`. An adopted
+     * transaction of an unversioned Store clears normally.
+     *
+     * A receipt-enabled transaction counts each completed clear in
+     * `receipt.writes.clears` (and in `writes.total`), including a clear made
+     * through a `tx.measure(...)` scope.
+     *
+     * On PostgreSQL (bundled backends, `writeFence.drain: "table-lock"`), the
+     * clear drains concurrent writers by taking `LOCK TABLE ... IN EXCLUSIVE
+     * MODE NOWAIT` on the content tables (`nodes`, `edges`, `uniques`, and
+     * `edge_claims` when provisioned). Those tables are shared by every graph
+     * in the database, because ordinary unversioned writes take no per-graph
+     * lock that a graph-scoped fence could wait on. Two consequences follow,
+     * on every graph, not only this one:
+     * - The clear fails fast with a retryable {@link TransactionConflictError}
+     *   when any open transaction, on any graph, has written one of those
+     *   tables or holds a `FOR UPDATE` / `FOR SHARE` row lock on one, and
+     *   has not finished yet (a running `VACUUM` or `ANALYZE` of one of them
+     *   conflicts too). Retry it through
+     *   `store.transaction(..., { retry })`.
+     * - Once the clear holds the locks, every other writer and locking
+     *   reader of those tables, on any graph, waits (it is not refused)
+     *   until this transaction commits or rolls back, including while the
+     *   callback repopulates the graph. Plain `SELECT` reads are not blocked.
+     *   Keep the work after `tx.clear()` short. A waiting writer only errors
+     *   when its own `lock_timeout` or `statement_timeout` expires.
      *
      * @throws UnsupportedBackendCapabilityError when the transaction was
      *   opened with `accessMode: "read_only"`, when
@@ -3491,15 +3519,18 @@ export type TransactionContext<G extends GraphDef> = TransactionCollections<G> &
      *   without `clearGraphPreservingContributionMaterializations`, or when
      *   transactional vector row cleanup requires capabilities the backend
      *   does not expose.
-     * @throws ConfigurationError when the transaction context has already been
-     *   sealed, when called inside `withEvolvedTransaction()`
+     * @throws TransactionClosedError when the transaction context is used
+     *   after its callback has returned.
+     * @throws ConfigurationError when called on an adopted transaction of a
+     *   schema-managed Store (`ADOPTED_TRANSACTION_CLEAR_UNSUPPORTED`), when
+     *   called inside `withEvolvedTransaction()`
      *   (`EVOLVED_TRANSACTION_CLEAR_UNSUPPORTED`), or when revision-origin
      *   rotation is required and the revision-origins relation is missing.
      * @throws TransactionConflictError when a concurrent clear, schema commit,
-     *   or content-relation writer contends on PostgreSQL (either during
+     *   or content-table writer on any graph contends on PostgreSQL (during
      *   nonblocking lock upgrades after an earlier write, `tx.sql`, or
-     *   transaction adoption, or during Position 3's `NOWAIT` content-relation
-     *   writer drain). Retryable through `store.transaction(..., { retry })`.
+     *   transaction adoption, or during the `NOWAIT` content-table drain
+     *   described above). Retryable through `store.transaction(..., { retry })`.
      */
     clear: (
       options?: Readonly<{ preserveContributionMaterializations?: boolean }>,

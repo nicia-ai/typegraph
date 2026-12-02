@@ -2242,6 +2242,61 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       }
     });
 
+    it("holds the content-table drain until commit, so a writer on another graph waits through the repopulation while plain reads proceed", async () => {
+      const { poolA: firstPool, poolB: secondPool } = requirePools();
+      const clearingStore = createStore(
+        graphNamed("pg_clear_drain_holder"),
+        createPostgresBackend(drizzle(firstPool)),
+      );
+      const otherStore = createStore(
+        graphNamed("pg_clear_drain_other_graph"),
+        createPostgresBackend(drizzle(secondPool)),
+      );
+      await clearingStore.nodes.Person.create({ name: "Before Clear" });
+      await otherStore.nodes.Person.create({ name: "Other Seed" });
+
+      const repopulated = createGate();
+      const releaseCommit = createGate();
+      const clearPromise = clearingStore.transaction(async (tx) => {
+        await tx.clear();
+        await tx.nodes.Person.create({ name: "Repopulated" });
+        repopulated.release();
+        await releaseCommit.promise;
+      });
+      await Promise.race([repopulated.promise, clearPromise]);
+
+      let otherWriteFinished = false;
+      const otherWrite = otherStore.nodes.Person.create({
+        name: "Other Graph Writer",
+      });
+      void otherWrite.then(() => {
+        otherWriteFinished = true;
+      });
+      let otherReadWhileHeld: number;
+      let writeFinishedWhileHeld: boolean;
+      try {
+        otherReadWhileHeld = await otherStore.nodes.Person.count();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        writeFinishedWhileHeld = otherWriteFinished;
+      } finally {
+        releaseCommit.release();
+      }
+
+      await expect(clearPromise).resolves.toBeUndefined();
+      await expect(otherWrite).resolves.toMatchObject({
+        name: "Other Graph Writer",
+      });
+      expect(otherReadWhileHeld).toBe(1);
+      expect(writeFinishedWhileHeld).toBe(false);
+      const repopulatedPeople = await clearingStore.nodes.Person.find();
+      expect(repopulatedPeople.map((person) => person.name)).toEqual([
+        "Repopulated",
+      ]);
+
+      await otherStore.clear();
+      await clearingStore.clear();
+    });
+
     it("refuses row-fence tx.clear() under REPEATABLE READ and SERIALIZABLE so unversioned writers cannot survive a stale-snapshot clear", async () => {
       const { poolA: firstPool, poolB: secondPool } = requirePools();
       const rowBackendA = createPostgresBackend(drizzle(firstPool), {

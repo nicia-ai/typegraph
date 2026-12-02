@@ -1,0 +1,9 @@
+---
+"@nicia-ai/typegraph": patch
+---
+
+`tx.clear()` on an adopted transaction (`store.withTransaction(externalTx)` or `store.withRecordedTransaction(externalTx, fn)`) of a schema-managed Store is now refused with `ConfigurationError` (`ADOPTED_TRANSACTION_CLEAR_UNSUPPORTED`) before it runs any statement. Before, the clear deleted the graph's schema version inside the caller's transaction, but the Store never saw the caller commit, so every later write through that Store failed with `StaleVersionError` until the Store was recreated. The refusal leaves the adopted transaction usable. To clear and repopulate a schema-managed graph atomically with your own tables, use `store.transaction(...)` and write the relational rows through `tx.sql`. Adopted transactions of an unversioned Store still clear normally.
+
+Transaction receipts now count clears: `receipt.writes.clears` is the number of completed `tx.clear()` calls, and each one also counts in `writes.total`, so a transaction that only cleared the graph no longer looks like a no-op. A clear made through a `tx.measure(...)` scope counts in that scope's receipt and in every enclosing one. `TransactionReceipt.writes` gains the `clears` field.
+
+The `tx.clear()` documentation now says that a sealed context throws `TransactionClosedError`, and it documents what a clear on PostgreSQL does to other graphs. The clear drains concurrent writers by locking the content tables that every graph in the database shares, so it fails fast with a retryable `TransactionConflictError` while any graph has a write in flight. Once it holds the locks, writers on every graph wait until the clearing transaction commits, including while the callback repopulates the graph. The new error codes and `tx.clear()` are covered in the errors and store documentation.

@@ -1589,6 +1589,20 @@ tombstone-resurrection write a supplied id falls through to, a derived
 backend, a provenance mismatch), so it states its plain limitation without
 guessing which of the reasons above, if any, applies.
 
+#### Transactional clear codes
+
+`tx.clear()` and `store.clear()` (see
+[Clearing a graph inside a transaction](/schemas-stores#clearing-a-graph-inside-a-transaction))
+refuse with these codes before deleting anything or taking any clear lock,
+so a caught refusal leaves the transaction usable:
+
+| `details.code` | Error | Raised when |
+| --- | --- | --- |
+| `ADOPTED_TRANSACTION_CLEAR_UNSUPPORTED` | `ConfigurationError` | `tx.clear()` is called on an adopted transaction (`store.withTransaction(externalTx)` or `store.withRecordedTransaction(externalTx, fn)`) of a schema-managed Store. Clearing deletes the graph's schema version, and only a commit TypeGraph observes can move the Store to the unversioned lifecycle that leaves, so the clear is refused before any statement runs. `details.graphId` and `details.schemaVersion` name the Store. Clear inside `store.transaction(...)` and write relational rows through `tx.sql` instead. An unversioned Store's adopted transaction clears normally. |
+| `EVOLVED_TRANSACTION_CLEAR_UNSUPPORTED` | `ConfigurationError` | `tx.clear()` is called inside `store.withEvolvedTransaction(...)`. Clearing would delete the schema version the evolved transaction's receipt reports. Clear before or after the evolution, outside that callback. |
+| `CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED` | `UnsupportedBackendCapabilityError` | A clear runs on a derived (non-bundled) wait-mode PostgreSQL profile (`writeFence.mechanism` `"advisory"`, or `"row"` with `conflict: "wait"`) that declares `drain: "table-lock"`. Draining several content tables without deadlocking needs nonblocking `NOWAIT` table locks, which a derived profile's `lockTables` does not guarantee. `details` names `graphId`, `mechanism`, `drain`, and `mode`. Use the bundled PostgreSQL backend, declare `drain: "quiescent"` when concurrent writers are excluded out of band, or declare `conflict: "commit-time"` for an optimistic engine. |
+| `ROW_FENCE_UPGRADE_UNSUPPORTED` | `UnsupportedBackendCapabilityError` | A `tx.clear()` that must acquire its fences without blocking (after an earlier write in the same transaction, after `tx.sql` was read, or on an adopted transaction) runs on a derived wait-mode `row` profile (`writeFence: { mechanism: "row", conflict: "wait" }`), which does not guarantee PostgreSQL's `FOR UPDATE NOWAIT` or `lock_timeout`. `details` names `graphId`, `mechanism`, and `conflict`. Make `tx.clear()` the first operation of a TypeGraph-owned transaction, use `store.clear()`, or declare `conflict: "commit-time"`. |
+
 #### Write-fence declaration codes
 
 `capabilities.writeFence` resolves one of four write-fence plans a lock site
@@ -2626,7 +2640,10 @@ that names a constraint, in a transaction TypeGraph opened, and every
 replayed whole up to three times on a serialization failure or deadlock and
 raises it with `attempts: 3` once those are spent. Graph-merge's commit paths raise
 `MergeError` on the same exhaustion, with a `TransactionConflictError` as its
-`cause`.
+`cause`. On PostgreSQL, `tx.clear()` raises it as soon as another transaction, on
+any graph, holds a lock that conflicts with its content-table drain, and
+`store.clear()` raises it after 16 such attempts (see
+[Clearing on PostgreSQL blocks writers on every graph](/schemas-stores#clearing-on-postgresql-blocks-writers-on-every-graph)).
 
 ```typescript
 try {

@@ -7113,6 +7113,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * `UnsupportedBackendCapabilityError` before anything is deleted.
    *
    * The store is usable after clearing — new data can be created immediately.
+   *
+   * On PostgreSQL (bundled backends, `writeFence.drain: "table-lock"`), the
+   * clear drains concurrent writers with `LOCK TABLE ... IN EXCLUSIVE MODE
+   * NOWAIT` on the content tables every graph in the database shares, because
+   * ordinary unversioned writes take no per-graph lock. While another open
+   * transaction, on any graph, holds a write or row lock on one of them, the
+   * clear rolls its attempt back, waits for that transaction while holding no
+   * lock, and retries, up to 16 attempts before it throws a retryable
+   * `TransactionConflictError`. While the clear holds the locks, writers and
+   * locking readers of those tables on every graph wait for it to commit;
+   * plain `SELECT` reads do not.
    */
   async clear(
     options: Readonly<{ preserveContributionMaterializations?: boolean }> = {},

@@ -2348,6 +2348,11 @@ protects:
 | `"quiescent"` | The resource is already exclusive for some other reason (an advisory or row lock layered under a deployment's own `caller-serialized` promise, for instance), so the drain site takes NO statement — one it does not need rather than one it cannot spell. |
 | `"none"` | Neither — a drain site refuses, naming the drain. |
 
+A `"table-lock"` drain locks tables that every graph in the database shares. `store.clear()` and
+`tx.clear()` are drain sites. On bundled PostgreSQL they lock the content tables, so a clear on one
+graph conflicts with in-flight writers on every other graph and blocks them until it commits. See
+[Clearing on PostgreSQL blocks writers on every graph](/schemas-stores#clearing-on-postgresql-blocks-writers-on-every-graph).
+
 `conflict` (on `mechanism: "row"` only) is the engine fact for what happens when two writers
 acquire the SAME fence row:
 
