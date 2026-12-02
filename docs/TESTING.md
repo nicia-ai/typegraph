@@ -195,6 +195,38 @@ run-count knob for deep runs:
 TYPEGRAPH_ORACLE_RUNS=100 pnpm test
 ```
 
+### Formal transaction contract
+
+`packages/typegraph/specs/TransactionSession.tla` states what a
+TypeGraph-owned transaction promises, in terms a test can observe from
+outside: which calls are admitted or refused, which statements may reach the
+database, and when the transaction may commit. It is checked two ways, both in
+`tests/formal/` and both in the default lane:
+
+1. **The spec against itself.** `transaction-session-spec.test.ts` model-checks
+   it with [everystate](https://github.com/mattzcarey/everystate) on both
+   engines, then runs each named mutant, a deliberately weakened rule, and
+   requires the checker to report the exact invariant that rule protects. An
+   invariant no mutant breaks is not load-bearing; add the mutant with it.
+2. **The code against the spec.** `transaction-session-conformance.test.ts`
+   records real SQLite transactions and runs `everystate`'s trace conformance
+   over them. The recorder (`session-trace.ts`) reads nothing of TypeGraph's
+   own bookkeeping: calls come from a proxy over the transaction context,
+   statements from a tap on the driver, and each call's net effect from
+   hashing every table before and after it. Whether the transaction is doomed
+   is hidden state the checker infers from what TypeGraph later refuses. A
+   fault sweep fails each write of each listed operation in turn and checks
+   that the caller can catch the failure and keep going without committing a
+   partial write.
+
+`KNOWN_NONCONFORMANCE` lists recorded defects by scenario. Its entries must
+fail conformance, so the fix for one fails the suite until its entry is
+deleted in the same diff.
+
+```bash
+pnpm --filter @nicia-ai/typegraph test:formal
+```
+
 ## Running Tests
 
 ```bash
