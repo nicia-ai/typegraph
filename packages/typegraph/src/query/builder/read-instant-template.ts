@@ -16,6 +16,7 @@
  * or async backends without those members fall back to per-call recompilation,
  * exactly as before.
  */
+import type { GraphBackend } from "../../backend/types";
 import { ConfigurationError } from "../../errors";
 import { nowIso } from "../../utils/date";
 import { readOwnProperty } from "../../utils/object";
@@ -31,6 +32,7 @@ import { type SqlDialect } from "../dialect/types";
 import { isSqlPlaceholder, type SqlFragment } from "../sql-fragment";
 import {
   type CompiledSelectSql,
+  executeReadTemplate,
   isRawExecutable,
   registerReadTemplate,
 } from "../sql-intent";
@@ -177,6 +179,24 @@ export function buildQueryTemplate(
     backend,
     needsReadInstant: queryAstNeedsCurrentReadInstant(ast),
   });
+}
+
+/** A backend's `executeRaw`, which every cached template runs through. */
+type ExecuteRawFunction = NonNullable<GraphBackend["executeRaw"]>;
+
+/**
+ * Runs `template`'s text with its filled `params` through `executeRaw`,
+ * classified as a read for the extent of the execution when the template
+ * carries the read brand ({@link executeReadTemplate}).
+ */
+export function executeTemplate(
+  executeRaw: ExecuteRawFunction,
+  template: CompiledTemplate,
+  params: readonly unknown[],
+): Promise<readonly Record<string, unknown>[]> {
+  return executeReadTemplate(template, () =>
+    executeRaw<Record<string, unknown>>(template.sql, params),
+  );
 }
 
 const EMPTY_LIST_PARAMETERS: ReadonlyMap<string, unknown> = new Map();

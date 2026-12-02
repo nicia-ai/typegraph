@@ -121,6 +121,7 @@ import {
 import {
   buildQueryTemplate,
   type CompiledTemplate,
+  executeTemplate,
   fillTemplateParams,
 } from "./read-instant-template";
 import { executeQueryTerminal } from "./terminal-query";
@@ -680,8 +681,9 @@ export class ExecutableQuery<
     const rawRows = await this.#executeOnBackend(
       backend,
       template !== undefined && executeRaw !== undefined ?
-        executeRaw<Record<string, unknown>>(
-          template.sql,
+        executeTemplate(
+          executeRaw,
+          template,
           fillTemplateParams(template.params, {}, this.#dialect()),
         )
       : backend.execute<Record<string, unknown>>(

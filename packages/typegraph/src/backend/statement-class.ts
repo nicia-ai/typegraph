@@ -7,8 +7,9 @@
  *   (`member-access.ts`, the one owner of member access: `compileSql`
  *   included, which renders a fragment and sends nothing), a raw statement
  *   carrying the read brand (`asCompiledSelectSql`: one `SELECT`, no lock, no
- *   writing function), and an `executeRaw` of the exact text of a live read
- *   template the query layer registered when it minted it.
+ *   writing function), and an `executeRaw` of the exact text of a read
+ *   template the query layer branded when it minted it, while the query layer
+ *   is executing that template (`executeReadTemplate`).
  * - **control**: a lock or fence a write takes before it decides anything
  *   (the graph write fence, the writer slot, `set_config`, the `SELECT 1`
  *   health probe, `LOCK TABLE` and advisory locks, savepoint statements), and

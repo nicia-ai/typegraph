@@ -81,6 +81,7 @@ import {
   assertListBinding,
   buildQueryTemplate,
   type CompiledTemplate,
+  executeTemplate,
   fillTemplateParams,
 } from "./read-instant-template";
 import {
@@ -712,10 +713,7 @@ export class PreparedQuery<R> {
         this.#dialect,
         this.#parameterMetadata.listParameters,
       );
-      const rawRows = await executeRaw<Record<string, unknown>>(
-        template.sql,
-        params,
-      );
+      const rawRows = await executeTemplate(executeRaw, template, params);
       return transformPathColumns(rawRows, this.#state, this.#dialect);
     }
 

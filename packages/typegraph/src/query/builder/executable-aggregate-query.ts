@@ -37,6 +37,7 @@ import { enterQueryExecution, exitQueryExecution } from "./query-operation";
 import {
   buildQueryTemplate,
   type CompiledTemplate,
+  executeTemplate,
   fillTemplateParams,
 } from "./read-instant-template";
 import {
@@ -511,8 +512,9 @@ export class ExecutableAggregateQuery<
         executeRaw === undefined ? undefined : this.#resolveTemplate(ast);
       const rows =
         template !== undefined && executeRaw !== undefined ?
-          await executeRaw<Record<string, unknown>>(
-            template.sql,
+          await executeTemplate(
+            executeRaw,
+            template,
             fillTemplateParams(
               template.params,
               {},

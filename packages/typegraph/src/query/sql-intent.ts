@@ -97,6 +97,7 @@ type SqlIntentRegistry = Readonly<{
   writeIntentQueries?: WeakSet<SqlFragment>;
   readIntentQueries?: WeakSet<SqlFragment>;
   scratchIntentQueries?: WeakSet<SqlFragment>;
+  readTemplates?: WeakSet<Readonly<{ sql: string }>>;
   readTemplateTexts?: Map<string, number>;
 }>;
 
@@ -211,12 +212,24 @@ export function hasScratchIntent(query: unknown): boolean {
   );
 }
 
-// The SQL text of every live read template, counted by the templates that
-// carry it. `executeRaw` takes text, which no object brand can ride on, so the
-// read brand of a template is its exact text. A template's text stays
-// registered while the template does: the compiled-template caches hold the
-// templates, and the count drops as each one is collected, so the registry
-// never outgrows the caches it mirrors.
+/** A compiled template as {@link registerReadTemplate} brands it: its SQL text. */
+type ReadTemplate = Readonly<{ sql: string }>;
+
+// The templates minted with the read brand, extended onto a registry another
+// package instance initialized, as above.
+const readTemplates =
+  sqlIntentRegistry.readTemplates ?? new WeakSet<ReadTemplate>();
+if (sqlIntentRegistry.readTemplates === undefined)
+  Object.defineProperty(sqlIntentRegistry, "readTemplates", {
+    value: readTemplates,
+  });
+
+// The SQL text of every read template being executed, counted by its
+// executions in flight. `executeRaw` takes text, which no object brand can
+// ride on, so the read brand of a template is its exact text, and it holds
+// exactly while an execution of the template does: the compiled-template
+// caches keep a template as long as the query object that owns them, which
+// has no eviction point, so the execution is the template text's owner.
 const readTemplateTexts =
   sqlIntentRegistry.readTemplateTexts ?? new Map<string, number>();
 if (sqlIntentRegistry.readTemplateTexts === undefined)
@@ -224,31 +237,52 @@ if (sqlIntentRegistry.readTemplateTexts === undefined)
     value: readTemplateTexts,
   });
 
-const readTemplateLifetimes = new FinalizationRegistry<string>((text) => {
-  const count = readTemplateTexts.get(text) ?? 0;
-  if (count <= 1) readTemplateTexts.delete(text);
-  else readTemplateTexts.set(text, count - 1);
-});
-
 /**
- * Registers `template`, rendered by the backend from `compiled`, as a read
- * template when `compiled` carries the read brand: while `template` lives, an
- * `executeRaw` of its exact text is a read.
+ * Brands `template`, rendered by the backend from `compiled`, as a read
+ * template when `compiled` carries the read brand: while
+ * {@link executeReadTemplate} runs it, an `executeRaw` of its exact text is a
+ * read.
  */
 export function registerReadTemplate(
   compiled: SqlFragment,
-  template: Readonly<{ sql: string }>,
+  template: ReadTemplate,
 ): void {
   if (!hasReadIntent(compiled)) return;
-  readTemplateTexts.set(
-    template.sql,
-    (readTemplateTexts.get(template.sql) ?? 0) + 1,
-  );
-  readTemplateLifetimes.register(template, template.sql);
+  readTemplates.add(template);
   statementBrandObserver?.({ brand: "read", statement: template.sql });
 }
 
-/** Whether `text` is the exact SQL text of a live read template. */
+function registerReadTemplateText(text: string): void {
+  readTemplateTexts.set(text, (readTemplateTexts.get(text) ?? 0) + 1);
+}
+
+function unregisterReadTemplateText(text: string): void {
+  const count = readTemplateTexts.get(text) ?? 0;
+  if (count <= 1) readTemplateTexts.delete(text);
+  else readTemplateTexts.set(text, count - 1);
+}
+
+/**
+ * Runs `execute`, the `executeRaw` of `template`'s text, with that text
+ * registered as a read for exactly as long as the execution is in flight when
+ * `template` carries the read brand ({@link registerReadTemplate}). The text
+ * is unregistered when the execution settles, fulfilled or rejected, so the
+ * registry holds only the texts of executions in flight.
+ */
+export async function executeReadTemplate<Result>(
+  template: ReadTemplate,
+  execute: () => Promise<Result>,
+): Promise<Result> {
+  if (!readTemplates.has(template)) return execute();
+  registerReadTemplateText(template.sql);
+  try {
+    return await execute();
+  } finally {
+    unregisterReadTemplateText(template.sql);
+  }
+}
+
+/** Whether `text` is the exact SQL text of a read template being executed. */
 export function isReadTemplateText(text: unknown): boolean {
   return typeof text === "string" && readTemplateTexts.has(text);
 }

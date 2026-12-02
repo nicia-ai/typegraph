@@ -38,6 +38,7 @@ import {
   buildReadInstantTemplate,
   type CompiledTemplate,
   composableNeedsCurrentReadInstant,
+  executeTemplate,
   fillTemplateParams,
 } from "./read-instant-template";
 import {
@@ -343,8 +344,9 @@ export class UnionableQuery<G extends GraphDef, R> {
       backend,
       recordedAsOfForComposableQuery(ast),
       template !== undefined && executeRaw !== undefined ?
-        executeRaw<Record<string, unknown>>(
-          template.sql,
+        executeTemplate(
+          executeRaw,
+          template,
           fillTemplateParams(
             template.params,
             {},

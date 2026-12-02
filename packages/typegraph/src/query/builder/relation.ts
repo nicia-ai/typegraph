@@ -62,6 +62,7 @@ import { enterQueryExecution, exitQueryExecution } from "./query-operation";
 import {
   buildReadInstantTemplate,
   type CompiledTemplate,
+  executeTemplate,
   fillTemplateParams,
 } from "./read-instant-template";
 import { renderQuerySql } from "./render-query-sql";
@@ -1204,8 +1205,9 @@ export class ExecutableRelationQuery<
       );
     const operationPromise =
       template !== undefined && executeRaw !== undefined ?
-        executeRaw<Record<string, unknown>>(
-          template.sql,
+        executeTemplate(
+          executeRaw,
+          template,
           fillTemplateParams(template.params, {}, this.#dialect()),
         )
       : backend.execute<Record<string, unknown>>(
@@ -1394,8 +1396,9 @@ export class ExecutableRelationQuery<
       executeRaw === undefined ? undefined : this.#resolveTemplate(relation);
     const operation =
       template !== undefined && executeRaw !== undefined ?
-        executeRaw<Record<string, unknown>>(
-          template.sql,
+        executeTemplate(
+          executeRaw,
+          template,
           fillTemplateParams(
             template.params,
             bindings ?? {},

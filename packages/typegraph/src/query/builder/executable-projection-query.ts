@@ -33,6 +33,7 @@ import {
   buildQueryTemplate,
   buildReadInstantTemplate,
   type CompiledTemplate,
+  executeTemplate,
   fillTemplateParams,
 } from "./read-instant-template";
 import {
@@ -356,8 +357,9 @@ export class ExecutableProjectionQuery<
         executeRaw === undefined ? undefined : this.#resolveRowsTemplate(ast);
       return this.#recorded(
         template !== undefined && executeRaw !== undefined ?
-          executeRaw<Record<string, unknown>>(
-            template.sql,
+          executeTemplate(
+            executeRaw,
+            template,
             fillTemplateParams(
               template.params,
               bindings ?? {},
@@ -494,8 +496,9 @@ export class ExecutableProjectionQuery<
     const rows = await this.#recorded(
       checked === undefined ?
         template !== undefined && executeRaw !== undefined ?
-          executeRaw<Record<string, unknown>>(
-            template.sql,
+          executeTemplate(
+            executeRaw,
+            template,
             fillTemplateParams(
               template.params,
               {},

@@ -58,6 +58,7 @@ import {
   asCompiledStatementSql,
   asCompiledTemporaryStatementSql,
   asCompiledWriteRowsSql,
+  executeReadTemplate,
   registerReadTemplate,
 } from "../src/query/sql-intent";
 import {
@@ -72,6 +73,7 @@ import {
   type OperationEntry,
   type StoreTransactionBackend,
 } from "../src/store/operation-scope";
+import { requireDefined } from "../src/utils/presence";
 import { createInitializedStore, createTestBackend } from "./test-utils";
 
 // ---------------------------------------------------------------------------
@@ -434,9 +436,10 @@ describe("the write gateway classifies every dispatch", () => {
     ]);
   });
 
-  it("classifies an executeRaw read only for the exact text of a live read template", async () => {
+  it("classifies an executeRaw read only for the exact text of a read template being executed", async () => {
     const { session } = createFakeSession();
     const gateway = sessionLayer(session);
+    const executeRaw = requireDefined(gateway.executeRaw);
     const { dispatches, restore } = observeDispatches();
     restores.push(restore);
     const compiled = asCompiledSelectSql(sql`SELECT 'registered' AS id`);
@@ -449,16 +452,23 @@ describe("the write gateway classifies every dispatch", () => {
       unbranded,
     );
 
-    await gateway.executeRaw?.(template.sql, []);
-    await gateway.executeRaw?.(unbranded.sql, []);
-    await gateway.executeRaw?.(
-      'INSERT INTO "typegraph_nodes" SELECT * FROM UNNEST($1::text[])',
-      [],
+    await executeReadTemplate(template, () => executeRaw(template.sql, []));
+    await executeReadTemplate(unbranded, () => executeRaw(unbranded.sql, []));
+    // Once its execution settles, the template's text is no longer a read.
+    await executeRaw(template.sql, []);
+    await executeReadTemplate(template, () =>
+      executeRaw(
+        'INSERT INTO "typegraph_nodes" SELECT * FROM UNNEST($1::text[])',
+        [],
+      ),
     );
-    await gateway.executeRaw?.(`${template.sql} `, []);
+    await executeReadTemplate(template, () =>
+      executeRaw(`${template.sql} `, []),
+    );
 
     expect(dispatches.map((dispatch) => dispatch.statementClass)).toEqual([
       "read",
+      "effect",
       "effect",
       "effect",
       "effect",
