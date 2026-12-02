@@ -949,6 +949,45 @@ a create carrying only a historical `validTo`, which means "born already ended"
 and is read back at any `asOf` coordinate before that end, or through the
 `includeEnded` temporal mode.
 
+### `materializeGraph(store, options?)`
+
+Use this helper to load a small or medium graph into memory for analysis,
+reporting, or snapshot tests.
+
+```typescript
+import { materializeGraph } from "@nicia-ai/typegraph";
+
+const { nodes, edges } = await materializeGraph(store, {
+  nodeKinds: ["Document", "Claim"],
+  edgeKinds: ["cites"],
+  maxRecords: 25_000,
+});
+```
+
+Every declared node and edge kind has a readonly array. Each array carries
+the collection row type, including branded node IDs and typed edge endpoints.
+The arrays are ordered by ascending ID in Unicode code-point order. Each kind
+filter is optional and independent. An empty filter reads no kinds on that
+side, and excluded kinds have empty arrays. A selected edge can refer to a
+node excluded by the node filter.
+
+One read transaction pins the database snapshot. The graph's default
+temporal mode applies, with one valid-time instant for all reads in
+`current` mode. Backends that cannot provide a stable read transaction
+reject with `UnsupportedBackendCapabilityError`.
+
+The helper reads the properties produced by writes and decodes portable
+stored timestamps where the Zod schema declares a date output, including
+nested objects, arrays, and record values. Date-shaped strings declared as
+strings stay text. Collection `find()` reads currently expose stored date
+text. Materialization reads the stored output of any write-time transforms.
+
+`maxRecords` is an optional nonnegative safe integer cap across selected
+nodes and edges combined. Exceeding it rejects with a `ConfigurationError`
+whose `details.code` is `MATERIALIZE_GRAPH_LIMIT_EXCEEDED`. The successful
+result always contains the entire selection. For portable interchange or
+incremental consumption, see [Graph interchange](../interchange/).
+
 ### Node Collections
 
 Each node type has a collection with these methods:

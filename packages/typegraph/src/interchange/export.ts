@@ -3,6 +3,7 @@
  *
  * Exports nodes and edges from a store to the interchange format.
  */
+import { serializedStreamRefusal } from "../backend/serialized-stream-refusal";
 import { acquireSerializedStreamLease } from "../backend/transaction-resource";
 import { type GraphBackend, rowPropsToObject } from "../backend/types";
 import {
@@ -37,7 +38,6 @@ import { type Store } from "../store/store";
 import { compareStrings } from "../utils/compare";
 import { nowIso } from "../utils/date";
 import { requireDefined } from "../utils/presence";
-import { serializedStreamRefusal } from "./import";
 import { parseInterchangeOptions } from "./options";
 import { markExportStreamBackend } from "./stream-source";
 import {

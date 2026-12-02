@@ -3999,6 +3999,30 @@ export type IdentityWriteSummary = Readonly<{
 type IfExistsMode = "return" | "update";
 
 // @public
+type ImportOptions = z.input<typeof ImportOptionsSchema>;
+
+// @public
+const ImportOptionsSchema: z.ZodObject<{
+    onConflict: z.ZodEnum<{
+        error: "error";
+        update: "update";
+        skip: "skip";
+    }>;
+    onUnknownProperty: z.ZodDefault<z.ZodEnum<{
+        strip: "strip";
+        error: "error";
+        allow: "allow";
+    }>>;
+    validateReferences: z.ZodDefault<z.ZodBoolean>;
+    batchSize: z.ZodDefault<z.ZodNumber>;
+    refreshStatistics: z.ZodOptional<z.ZodBoolean>;
+    onStreamChunkError: z.ZodDefault<z.ZodEnum<{
+        abort: "abort";
+        continue: "continue";
+    }>>;
+}, z.core.$strip>;
+
+// @public
 type IndexChange = Readonly<{
     type: ChangeType;
     name: string;
@@ -4493,6 +4517,9 @@ type LiveStoreOptions = BaseStoreOptions & Readonly<{
     history?: false | undefined;
     recordedRead?: ExternalRecordedReadSource | undefined;
 }>;
+
+// @public
+export type LocalSqliteInterchangeOptions = Partial<Omit<ImportOptions, "onStreamChunkError">>;
 
 // @public
 export type LocalSqliteJournalMode = "wal" | "delete" | "truncate" | "persist" | "memory" | "off";
@@ -5342,6 +5369,9 @@ type OntologyRelation = Readonly<{
     from: AnyNodeType | AnyEdgeType | string;
     to: AnyNodeType | AnyEdgeType | string;
 }> & CompositionRealization;
+
+// @public
+export function openLocalSqliteStoreFromInterchange<G extends GraphDef>(graph: G, data: unknown, options?: LocalSqliteInterchangeOptions): Promise<Store<G>>;
 
 // @public
 type Operation<Engine extends TransactionBackend = TransactionBackend> = OperationScoped<{

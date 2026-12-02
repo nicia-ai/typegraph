@@ -62,6 +62,7 @@ const ROOT_VALUE_EXPORTS = [
   "isTypeGraphError",
   "isUserRecoverable",
   "KindNotFoundError",
+  "materializeGraph",
   "max",
   "MigrationError",
   "min",
@@ -118,6 +119,8 @@ const ROOT_TYPE_EXPORTS = [
   "GraphExtensionVersion",
   "GraphNodeForKinds",
   "KindAnnotations",
+  "MaterializedGraph",
+  "MaterializeGraphOptions",
   "Node",
   "NodeCollection",
   "NodeId",
@@ -138,7 +141,7 @@ const ROOT_TYPE_EXPORTS = [
   "TypedOntologyRelation",
 ] as const;
 
-const EXPECTED_ROOT_EXPORT_COUNT = 111;
+const EXPECTED_ROOT_EXPORT_COUNT = 114;
 
 const PACKAGE_ROOT = path.resolve(import.meta.dirname, "..");
 const ROOT_ENTRY = path.join(PACKAGE_ROOT, "src/index.ts");

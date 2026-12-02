@@ -292,10 +292,11 @@ const BACKEND_RESOURCE_AUDITS =
   })();
 
 /**
- * The kinds of long-lived interchange stream that hold a serialized connection
+ * The kinds of long-lived graph operations that hold a serialized connection
  * across many statements — the population the lease is exclusive over.
  */
-export type SerializedStreamKind = "export-snapshot" | "import-stream";
+export type SerializedStreamKind =
+  "export-snapshot" | "import-stream" | "materialize-snapshot";
 
 /**
  * The outcome of claiming a serialized resource for a long-lived stream: the

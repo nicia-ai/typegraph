@@ -1510,9 +1510,11 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
     count: 1013,
     sha256: "f71aa5f8cdca70fcc428da3e7eb8958708ae8b4bf06aff9408d6e0dff489aee8",
   },
+  // The local interchange loader derives its options from ImportOptions, whose
+  // Zod input also reaches ImportOptionsSchema. These are its only new names.
   "./sqlite/local": {
-    count: 1014,
-    sha256: "9c9158c3324175a9b2c91ce86941f3e1f6b7085d6fdf29e24bcc6d04cd8e6f44",
+    count: 1016,
+    sha256: "84a231f42e6040b5f83777c64688e806415416117a046c109019711bbc5cac8d",
   },
   "./store": {
     count: 731,

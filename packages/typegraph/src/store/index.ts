@@ -1,3 +1,9 @@
+export {
+  type MaterializedGraph,
+  materializeGraph,
+  type MaterializeGraphOptions,
+} from "./materialize-graph";
+
 // Types
 export type { EngineRevision, EntityKey, LineageDelta } from "../backend/types";
 export type {

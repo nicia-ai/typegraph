@@ -1,4 +1,5 @@
 import { assertEdgeMatchIdentityBackendSupport } from "../backend/edge-match-identity";
+import { serializedStreamRefusal } from "../backend/serialized-stream-refusal";
 import { snapshotExportContention } from "../backend/transaction-resource";
 import type {
   InsertEdgeParams,
@@ -41,7 +42,7 @@ import {
   renderStoredValue,
   type StoredRendering,
 } from "../utils/stored-rendering";
-import { serializedStreamRefusal, withImportStreamLease } from "./import";
+import { withImportStreamLease } from "./import";
 import { exportStreamBackend } from "./stream-source";
 import type {
   GraphData,

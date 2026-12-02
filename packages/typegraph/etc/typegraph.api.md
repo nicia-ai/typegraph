@@ -5433,6 +5433,26 @@ type MatchesOptions = Readonly<{
 }>;
 
 // @public
+export type MaterializedGraph<G extends GraphDef> = Readonly<{
+    nodes: {
+        readonly [Kind in NodeKinds<G>]: readonly GraphNodeForKinds<G, Kind>[];
+    };
+    edges: {
+        readonly [Kind in EdgeKinds<G>]: readonly GraphEdgeForKinds<G, Kind>[];
+    };
+}>;
+
+// @public
+export function materializeGraph<G extends GraphDef>(store: Store<G>, options?: MaterializeGraphOptions<NoInfer<G>>): Promise<MaterializedGraph<G>>;
+
+// @public
+export type MaterializeGraphOptions<G extends GraphDef> = Readonly<{
+    nodeKinds?: readonly NodeKinds<G>[];
+    edgeKinds?: readonly EdgeKinds<G>[];
+    maxRecords?: number;
+}>;
+
+// @public
 type MaterializeIndexesEntry = Readonly<{
     indexName: string;
     entity: IndexEntity;

@@ -131,6 +131,9 @@ export {
   createAdapterStoreWithSchema,
   createStore,
   createStoreWithSchema,
+  type MaterializedGraph,
+  materializeGraph,
+  type MaterializeGraphOptions,
   type Store,
 } from "./store";
 export type { ReadSetScope } from "./store/read-set";

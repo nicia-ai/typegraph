@@ -5,6 +5,15 @@
  * TypeGraph Store surface rather than the adapter-native Drizzle handle.
  */
 import { type GraphDef } from "../../core/define-graph";
+import { TypeGraphError } from "../../errors";
+import { importGraph, summarizeImportErrors } from "../../interchange/import";
+import { parseInterchangeOptions } from "../../interchange/options";
+import {
+  ConflictStrategySchema,
+  GraphDataSchema,
+  type ImportOptions,
+  ImportOptionsSchema,
+} from "../../interchange/types";
 import { type SchemaManagerOptions } from "../../schema/manager";
 import {
   type HistoryStore,
@@ -19,7 +28,10 @@ import {
   type UnboundLiveStoreOptions,
 } from "../../store/types";
 import { loadDrizzleBackedModule } from "../missing-peer-ledger";
-import { type BundledBackendCapabilityOverrides } from "../types";
+import {
+  type BundledBackendCapabilityOverrides,
+  closeAfterFailure,
+} from "../types";
 export type { BundledBackendCapabilityOverrides } from "../types";
 import { type FulltextStrategy } from "../../query/dialect/fulltext-strategy";
 import {
@@ -117,4 +129,49 @@ export async function createLocalSqliteStore<G extends GraphDef>(
     () => import("./local-store-impl"),
   );
   return impl.createLocalSqliteStoreImpl(graph, options);
+}
+
+/** Import options for a complete snapshot. */
+export type LocalSqliteInterchangeOptions = Partial<
+  Omit<ImportOptions, "onStreamChunkError">
+>;
+
+const LOCAL_SQLITE_INTERCHANGE_OPTIONS_SCHEMA = ImportOptionsSchema.omit({
+  onStreamChunkError: true,
+}).extend({ onConflict: ConflictStrategySchema.default("error") });
+
+/**
+ * Validates decoded interchange data and imports it into a fresh in-memory
+ * SQLite store. The caller owns the returned store and must call `close()`.
+ *
+ * Defaults to `onConflict: "error"`. Any reported row errors reject with a
+ * {@link TypeGraphError} whose code is `LOCAL_SQLITE_INTERCHANGE_IMPORT_FAILED`
+ * and whose `details.errors` holds the import diagnostics. Any import failure
+ * closes the store before the rejection reaches the caller.
+ */
+export async function openLocalSqliteStoreFromInterchange<G extends GraphDef>(
+  graph: G,
+  data: unknown,
+  options?: LocalSqliteInterchangeOptions,
+): Promise<Store<G>> {
+  const validated = GraphDataSchema.parse(data);
+  const importOptions = parseInterchangeOptions(
+    "openLocalSqliteStoreFromInterchange",
+    LOCAL_SQLITE_INTERCHANGE_OPTIONS_SCHEMA,
+    options ?? {},
+  );
+  const store = await createLocalSqliteStore(graph);
+  try {
+    const result = await importGraph(store, validated, importOptions);
+    if (!result.success) {
+      throw new TypeGraphError(
+        `Could not load the graph snapshot. ${summarizeImportErrors(result.errors)}`,
+        "LOCAL_SQLITE_INTERCHANGE_IMPORT_FAILED",
+        { category: "user", details: { errors: result.errors } },
+      );
+    }
+    return store;
+  } catch (error) {
+    return closeAfterFailure(store, error);
+  }
 }

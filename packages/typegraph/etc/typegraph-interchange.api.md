@@ -3491,9 +3491,9 @@ export const GraphDataHeaderSchema: z.ZodObject<{
         description: z.ZodOptional<z.ZodString>;
     }, z.core.$strip>], "type">;
     formatVersion: z.ZodEnum<{
+        "3.0": "3.0";
         "1.0": "1.0";
         "2.0": "2.0";
-        "3.0": "3.0";
     }>;
     exportedAt: z.ZodISODateTime;
     identity: z.ZodOptional<z.ZodObject<{
@@ -3513,9 +3513,9 @@ export const GraphDataHeaderSchema: z.ZodObject<{
 // @public
 export const GraphDataSchema: z.ZodObject<{
     formatVersion: z.ZodEnum<{
+        "3.0": "3.0";
         "1.0": "1.0";
         "2.0": "2.0";
-        "3.0": "3.0";
     }>;
     exportedAt: z.ZodISODateTime;
     source: z.ZodDiscriminatedUnion<[z.ZodObject<{
@@ -3855,9 +3855,9 @@ export const GraphInterchangeChunkSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
             description: z.ZodOptional<z.ZodString>;
         }, z.core.$strip>], "type">;
         formatVersion: z.ZodEnum<{
+            "3.0": "3.0";
             "1.0": "1.0";
             "2.0": "2.0";
-            "3.0": "3.0";
         }>;
         exportedAt: z.ZodISODateTime;
         identity: z.ZodOptional<z.ZodObject<{
