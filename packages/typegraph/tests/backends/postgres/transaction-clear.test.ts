@@ -1632,5 +1632,366 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       await expect(queuedClear).resolves.toBeUndefined();
       expect(await postClearStoreB.nodes.Person.count()).toBe(0);
     });
+
+    it("acquires Position 1 graph-write and Position 2 identity locks BEFORE Position 3 table drain so revision-tracked and identity writers never deadlock with clear()", async () => {
+      const { poolA: firstPool, poolB: secondPool } = requirePools();
+      const backendA = createPostgresBackend(drizzle(firstPool));
+      const backendB = createPostgresBackend(drizzle(secondPool));
+
+      // Subcase 1: Unversioned revision-tracked writer takes Position 1
+      // (`typegraph:recorded-graph-write`) via `tx.assertUnchangedSince(...)`
+      // BEFORE touching `typegraph_nodes` (Position 3), then pauses while a
+      // concurrent clear starts. Because clear acquires Positions 0 -> 1 -> 2
+      // -> 3 in strict global order, clear blocks at Position 1 without
+      // holding `LOCK TABLE typegraph_nodes`, so the writer inserts its node
+      // and commits cleanly with zero `40P01` deadlock.
+      for (const clearVariant of [
+        "tracked-store-clear",
+        "untracked-store-clear",
+        "untracked-tx-clear",
+      ] as const) {
+        const revGraph = graphNamed(
+          `pg_clear_drain_order_rev_${clearVariant.replaceAll("-", "_")}`,
+        );
+        const writerStore = createStore(revGraph, backendA, {
+          history: true,
+        });
+        const clearStore =
+          clearVariant === "tracked-store-clear" ?
+            createStore(revGraph, backendB, { history: true })
+          : createStore(revGraph, backendB);
+        await writerStore.nodes.Person.create({ name: "Seed Revision" });
+        const anchor = requireDefined(await writerStore.lineageRevisionNow());
+
+        const graphLockHeld = createGate();
+        const releaseWriterInsert = createGate();
+        let writerError: unknown;
+        let clearError: unknown;
+
+        const writerPromise = writerStore
+          .transaction(async (tx) => {
+            await tx.assertUnchangedSince(anchor, [{ graph: true }]);
+            graphLockHeld.release();
+            await releaseWriterInsert.promise;
+            await tx.nodes.Person.create({ name: "After Graph Lock" });
+          })
+          .catch((error: unknown) => {
+            writerError = error;
+          });
+
+        await graphLockHeld.promise;
+
+        const clearPromise = (
+          clearVariant === "untracked-tx-clear" ?
+            clearStore.transaction(async (tx) => {
+              await tx.clear();
+            })
+          : clearStore.clear()).catch((error: unknown) => {
+          clearError = error;
+        });
+
+        // Give the concurrent clear time to take Position 0 and reach Position 1.
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        releaseWriterInsert.release();
+
+        await Promise.all([writerPromise, clearPromise]);
+        expect(hasPostgresDeadlockCode(writerError)).toBe(false);
+        expect(hasPostgresDeadlockCode(clearError)).toBe(false);
+        expect(writerError).toBeUndefined();
+        expect(clearError).toBeUndefined();
+        expect(await writerStore.nodes.Person.count()).toBe(0);
+      }
+
+      // Subcase 2: Unversioned identity writer takes Position 2
+      // (`typegraph:identity`) via `tx.identity.assertSame(...)` (which reads
+      // `typegraph_nodes` with `ACCESS SHARE` and writes only identity tables,
+      // taking no `ROW EXCLUSIVE` lock on `typegraph_nodes`) BEFORE inserting a
+      // node, while a concurrent clear runs from a non-identity store. Clear
+      // blocks at Position 2 before acquiring Position 3's table drain, so the
+      // identity writer inserts its node and commits with zero `40P01` deadlock.
+      const identityGraph = defineGraph({
+        id: "pg_clear_drain_order_identity",
+        nodes: { Person: { type: Person } },
+        edges: {},
+        identity: {
+          sameIdAcrossKinds: "fold",
+        },
+      });
+      const plainGraph = graphNamed(identityGraph.id);
+      const identityWriterStore = createStore(identityGraph, backendA);
+      const nonIdentityClearStore = createStore(plainGraph, backendB);
+      const alice = await identityWriterStore.nodes.Person.create({
+        name: "Alice",
+      });
+      const bob = await identityWriterStore.nodes.Person.create({
+        name: "Bob",
+      });
+
+      const identityLockHeld = createGate();
+      const releaseIdentityInsert = createGate();
+      let identityWriterError: unknown;
+      let identityClearError: unknown;
+
+      const identityWriterPromise = identityWriterStore
+        .transaction(async (tx) => {
+          await tx.identity.assertSame(alice, bob);
+          identityLockHeld.release();
+          await releaseIdentityInsert.promise;
+          await tx.nodes.Person.create({ name: "After Identity Lock" });
+        })
+        .catch((error: unknown) => {
+          identityWriterError = error;
+        });
+
+      await identityLockHeld.promise;
+
+      const identityClearPromise = nonIdentityClearStore
+        .clear()
+        .catch((error: unknown) => {
+          identityClearError = error;
+        });
+
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      releaseIdentityInsert.release();
+
+      await Promise.all([identityWriterPromise, identityClearPromise]);
+      expect(hasPostgresDeadlockCode(identityWriterError)).toBe(false);
+      expect(hasPostgresDeadlockCode(identityClearError)).toBe(false);
+      expect(identityWriterError).toBeUndefined();
+      expect(identityClearError).toBeUndefined();
+      expect(await identityWriterStore.nodes.Person.count()).toBe(0);
+    });
+
+    it("drains concurrent unversioned writers during schema-managed tx.clear() so unversioned commits cannot tear across node and edge deletes", async () => {
+      const { poolA: firstPool, poolB: secondPool } = requirePools();
+
+      for (const mechanism of ["advisory", "row"] as const) {
+        const graph = socialGraphNamed(
+          `pg_managed_tx_clear_drains_unversioned_${mechanism}`,
+        );
+        const backendOptions =
+          mechanism === "row" ? { capabilities: ROW_WAIT_CAPABILITIES } : {};
+
+        const seedBackend = createPostgresBackend(
+          drizzle(firstPool),
+          backendOptions,
+        );
+        const [seedManagedStore] = await createAdapterStoreWithSchema(
+          graph,
+          seedBackend,
+        );
+        const seedA = await seedManagedStore.nodes.Person.create({
+          name: "Seed A",
+        });
+        const seedB = await seedManagedStore.nodes.Person.create({
+          name: "Seed B",
+        });
+        await seedManagedStore.edges.knows.create(seedA, seedB);
+
+        const pausedAfterNodesDelete = createGate();
+        const resumeBeforeEdgesDelete = createGate();
+        const pausedPool = createPoolPausingAfterNodeDelete(
+          firstPool,
+          async () => {
+            pausedAfterNodesDelete.release();
+            await resumeBeforeEdgesDelete.promise;
+          },
+        );
+        const managedClearBackend = createPostgresBackend(
+          drizzle(pausedPool),
+          backendOptions,
+        );
+        const unversionedWriterBackend = createPostgresBackend(
+          drizzle(secondPool),
+          backendOptions,
+        );
+        const [managedClearStore] = await createAdapterStoreWithSchema(
+          graph,
+          managedClearBackend,
+        );
+        const unversionedWriterStore = createStore(
+          graph,
+          unversionedWriterBackend,
+        );
+
+        const managedClearPromise = managedClearStore.transaction(
+          async (tx) => {
+            await tx.clear();
+          },
+        );
+
+        await pausedAfterNodesDelete.promise;
+
+        let unversionedFinished = false;
+        const unversionedWriterPromise = unversionedWriterStore
+          .transaction(async (tx) => {
+            const alice = await tx.nodes.Person.create({ name: "Alice" });
+            const bob = await tx.nodes.Person.create({ name: "Bob" });
+            await tx.edges.knows.create(alice, bob);
+          })
+          .then(() => {
+            unversionedFinished = true;
+          });
+
+        let finishedWhileManagedClearPaused: boolean;
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          finishedWhileManagedClearPaused = unversionedFinished;
+        } finally {
+          resumeBeforeEdgesDelete.release();
+        }
+
+        await expect(managedClearPromise).resolves.toBeUndefined();
+        await expect(unversionedWriterPromise).resolves.toBeUndefined();
+
+        const remainingNodes = await unversionedWriterStore.nodes.Person.find();
+        const remainingEdges = await unversionedWriterStore.edges.knows.find();
+        expect(finishedWhileManagedClearPaused).toBe(false);
+        expect([
+          { nodes: 2, edges: 1 },
+          { nodes: 0, edges: 0 },
+        ]).toContainEqual({
+          nodes: remainingNodes.length,
+          edges: remainingEdges.length,
+        });
+      }
+
+      // Reverse order: unversioned writer starts first and pauses between node
+      // and edge creation; schema-managed tx.clear() must block at Position 3's
+      // drain until the unversioned writer commits, then delete all three rows.
+      const reverseGraph = socialGraphNamed(
+        "pg_unversioned_first_then_managed_tx_clear",
+      );
+      const [managedStore] = await createAdapterStoreWithSchema(
+        reverseGraph,
+        createPostgresBackend(drizzle(secondPool)),
+      );
+      const unversionedStore = createStore(
+        reverseGraph,
+        createPostgresBackend(drizzle(firstPool)),
+      );
+      const nodesInserted = createGate();
+      const releaseEdgeInsert = createGate();
+
+      const writerTx = unversionedStore.transaction(async (tx) => {
+        const alice = await tx.nodes.Person.create({ name: "Alice" });
+        const bob = await tx.nodes.Person.create({ name: "Bob" });
+        nodesInserted.release();
+        await releaseEdgeInsert.promise;
+        await tx.edges.knows.create(alice, bob);
+      });
+
+      await nodesInserted.promise;
+      let managedClearCompleted = false;
+      const managedClearTx = managedStore
+        .transaction(async (tx) => {
+          await tx.clear();
+        })
+        .then(() => {
+          managedClearCompleted = true;
+        });
+
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(managedClearCompleted).toBe(false);
+      releaseEdgeInsert.release();
+
+      await expect(writerTx).resolves.toBeUndefined();
+      await expect(managedClearTx).resolves.toBeUndefined();
+      expect(await unversionedStore.nodes.Person.count()).toBe(0);
+      expect(await unversionedStore.edges.knows.count()).toBe(0);
+    });
+
+    it("refuses row-fence tx.clear() under REPEATABLE READ and SERIALIZABLE so unversioned writers cannot survive a stale-snapshot clear", async () => {
+      const { poolA: firstPool, poolB: secondPool } = requirePools();
+      const rowBackendA = createPostgresBackend(drizzle(firstPool), {
+        capabilities: ROW_WAIT_CAPABILITIES,
+      });
+      const rowBackendB = createPostgresBackend(drizzle(secondPool), {
+        capabilities: ROW_WAIT_CAPABILITIES,
+      });
+      const graph = graphNamed("pg_row_fence_clear_repeatable_read_race");
+      const storeA = createStore(graph, rowBackendA);
+      const storeB = createStore(graph, rowBackendB);
+      const initial = await storeA.nodes.Person.create({ name: "Initial" });
+
+      const snapshotTaken = createGate();
+      const writerCommitted = createGate();
+
+      let caughtRepeatableRead: unknown;
+      const clearTx = storeA.transaction(
+        async (tx) => {
+          // Establish the REPEATABLE READ snapshot before connection B commits.
+          const seen = await tx.nodes.Person.find();
+          expect(seen.map((person) => person.name)).toEqual(["Initial"]);
+          snapshotTaken.release();
+          await writerCommitted.promise;
+          try {
+            await tx.clear();
+          } catch (error) {
+            caughtRepeatableRead = error;
+            throw error;
+          }
+        },
+        { isolationLevel: "repeatable_read" },
+      );
+
+      await snapshotTaken.promise;
+      // Unversioned write does NOT advance `typegraph:schema-commit`.
+      const concurrentNode = await storeB.nodes.Person.create({
+        name: "Concurrent Unversioned Writer",
+      });
+      writerCommitted.release();
+
+      const txError = await clearTx.catch((error: unknown) => error);
+      expect(caughtRepeatableRead).toBeInstanceOf(ConfigurationError);
+      expect(txError).toBe(caughtRepeatableRead);
+      expect(
+        (caughtRepeatableRead as ConfigurationError).details,
+      ).toMatchObject({
+        code: "SCHEMA_WRITE_REQUIRES_READ_COMMITTED",
+        graphId: graph.id,
+        isolation: "repeatable_read",
+      });
+
+      const remaining = await storeB.nodes.Person.find();
+      expect(remaining.map((person) => person.id).toSorted()).toEqual(
+        [initial.id, concurrentNode.id].toSorted(),
+      );
+
+      // SERIALIZABLE is also refused with SCHEMA_WRITE_REQUIRES_READ_COMMITTED.
+      const serializableError = await storeA
+        .transaction(
+          async (tx) => {
+            await tx.clear();
+          },
+          { isolationLevel: "serializable" },
+        )
+        .catch((error: unknown) => error);
+      expect(serializableError).toBeInstanceOf(ConfigurationError);
+      expect((serializableError as ConfigurationError).details).toMatchObject({
+        code: "SCHEMA_WRITE_REQUIRES_READ_COMMITTED",
+        graphId: graph.id,
+        isolation: "serializable",
+      });
+
+      // store.clear() explicitly requests read_committed so it succeeds on a
+      // row-fence backend even when the pool default isolation is repeatable read.
+      const repeatableReadDefaultPool = new Pool({
+        connectionString: DATABASE_URL,
+        max: 2,
+        options: String.raw`-c default_transaction_isolation=repeatable\ read`,
+      });
+      try {
+        const defaultRrRowBackend = createPostgresBackend(
+          drizzle(repeatableReadDefaultPool),
+          { capabilities: ROW_WAIT_CAPABILITIES },
+        );
+        const defaultRrRowStore = createStore(graph, defaultRrRowBackend);
+        await expect(defaultRrRowStore.clear()).resolves.toBeUndefined();
+        expect(await storeB.nodes.Person.count()).toBe(0);
+      } finally {
+        await repeatableReadDefaultPool.end();
+      }
+    });
   },
 );

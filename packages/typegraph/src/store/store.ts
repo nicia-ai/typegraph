@@ -79,7 +79,11 @@ import {
   POSTGRES_ROW_MAPPER_CONFIG,
   SQLITE_ROW_MAPPER_CONFIG,
 } from "../backend/row-mappers";
-import { resolveSchemaClearFence } from "../backend/schema-clear-fence";
+import {
+  resolveSchemaClearFence,
+  type SchemaClearFenceMode,
+  type SchemaClearFenceSession,
+} from "../backend/schema-clear-fence";
 import { schemaKindHasRows } from "../backend/schema-kind-emptiness";
 import {
   type AdapterBackend,
@@ -540,7 +544,11 @@ import {
   withRecordedNodeMutationTarget,
   withRecordedRelationsPrecondition,
 } from "./recorded-capture";
-import { type GraphWriteLock } from "./recorded-capture/clock";
+import {
+  acquiredGraphWriteLockFromCombinedFence,
+  type GraphWriteLock,
+  memoizeAcquiredRecordedGraphWriteLock,
+} from "./recorded-capture/clock";
 import { requireCaptureStatements } from "./recorded-capture/guards";
 import { assertNoRecordedCoordinate } from "./recorded-coordinate-guard";
 import {
@@ -7268,9 +7276,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       }
     }
 
-    // Canonical lock order: exclusive schema-clear fence -> per-graph write
-    // lock -> per-graph identity lock -> row work.
+    // Canonical global lock order:
+    //   Position 0: exclusive schema-clear fence
+    //   Position 1: per-graph recorded write lock
+    //   Position 2: per-graph identity lock
+    //   Position 3: content-relation writer drain
+    //   Row work:   DELETEs + vector DML + origin rotation + clock reseed
     const schemaClearFence = resolveSchemaClearFence(controlTarget);
+    let clearFenceSession: SchemaClearFenceSession | undefined;
+    let clearFenceMode: SchemaClearFenceMode | undefined;
     if (
       schemaClearFence !== undefined &&
       (execution.mode === "existing" || execution.ownsWriteLock)
@@ -7281,16 +7295,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // SQL was exposed (`tx.sql` or transaction adoption), or TypeGraph did
       // not open this transaction itself (e.g. a transaction-scoped backend),
       // prior lock ownership is unknown — use nonblocking `"upgrade"` instead.
-      const fenceMode = resolveTransactionClearFenceMode(
+      clearFenceMode = resolveTransactionClearFenceMode(
         controlTarget,
         operationEntrySession(entry)?.native,
         this.graphId,
         { externalSqlExposed: execution.externalSqlExposed },
       );
-      await schemaClearFence({
+      clearFenceSession = await schemaClearFence({
         graphId: this.graphId,
         expectedVersion: execution.schemaVersion,
-        mode: fenceMode,
+        mode: clearFenceMode,
         runSavepoint: (savepoint, scope) => {
           if (targetStatementExecution === undefined) {
             throw new UnsupportedBackendCapabilityError(
@@ -7319,17 +7333,61 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       );
     }
 
+    // Position 1: per-graph recorded write lock (`typegraph:recorded-graph-write`).
+    // Acquired unconditionally under a clear fence session (blocking on
+    // `"acquire"`, nonblocking on `"upgrade"`) even when this store does not
+    // enable revision tracking so Position 3's table drain can never deadlock
+    // with a concurrent revision-tracked writer holding Position 1.
     let graphLock: GraphWriteLock | undefined;
-    if (this.#revisionTrackingEnabled) {
+    const graphLockMemo = recordedGraphLockMemoOf(entry);
+    if (clearFenceSession !== undefined) {
+      if (
+        this.#revisionTrackingEnabled &&
+        (clearFenceMode === "acquire" ||
+          graphLockMemo?.has(this.graphId) === true)
+      ) {
+        graphLock = await lockRecordedGraphWrite(
+          controlTarget,
+          this.graphId,
+          graphLockMemo,
+        );
+      } else {
+        const acquisition = await clearFenceSession.acquireGraphWriteLock();
+        if (this.#revisionTrackingEnabled && acquisition !== undefined) {
+          memoizeAcquiredRecordedGraphWriteLock(
+            controlTarget,
+            graphLockMemo,
+            this.graphId,
+            acquisition,
+          );
+          graphLock = acquiredGraphWriteLockFromCombinedFence(
+            controlTarget,
+            this.graphId,
+            acquisition,
+            graphLockMemo,
+          );
+        }
+      }
+    } else if (this.#revisionTrackingEnabled) {
       graphLock = await lockRecordedGraphWrite(
         controlTarget,
         this.graphId,
-        recordedGraphLockMemoOf(entry),
+        graphLockMemo,
       );
     }
-    if (this.#graph.identity !== undefined) {
+
+    // Position 2: per-graph identity lock (`typegraph:identity`).
+    // Acquired unconditionally under a clear fence session so Position 3's
+    // table drain can never deadlock with a concurrent identity writer.
+    if (clearFenceSession !== undefined) {
+      await clearFenceSession.acquireIdentityLock();
+    } else if (this.#graph.identity !== undefined) {
       await lockIdentityGraph(controlTarget, this.graphId);
     }
+
+    // Position 3: drain concurrent writers on content relations strictly AFTER
+    // Positions 0, 1, and 2 — for both unversioned and schema-managed clears.
+    await clearFenceSession?.drainWriters();
 
     const previousRevision =
       advancesLiveRevisionClock ?

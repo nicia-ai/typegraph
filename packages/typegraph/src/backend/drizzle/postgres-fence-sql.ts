@@ -89,6 +89,22 @@ function advisoryLockExpression(
 }
 
 /**
+ * Non-blocking twin of {@link advisoryLockExpression} for lock-upgrade paths
+ * that already hold a lower-order lock (such as `tx.clear()` acquiring
+ * Position 1 `typegraph:recorded-graph-write` or Position 2 `typegraph:identity`
+ * after an earlier write, raw SQL, or transaction adoption). Returns `true`
+ * when the lock was acquired immediately (or is already held by this
+ * transaction) and `false` when another transaction holds it, avoiding a
+ * deadlock cycle.
+ */
+export function tryAdvisoryLockExpression(
+  namespace: string,
+  key: string | number,
+): SqlFragment {
+  return sql`pg_try_advisory_xact_lock(hashtext(${namespace}), ${advisoryLockKeyExpression(key)})`;
+}
+
+/**
  * The bare ONE-argument `pg_advisory_xact_lock(hashtext($key))` call —
  * never route a namespaced lock through this instead of
  * {@link advisoryLockExpression}. PostgreSQL stores the one- and
@@ -132,7 +148,9 @@ export function postgresTableLockSql(
 }
 
 /**
- * Relation-level writer drain for unversioned PostgreSQL `clear()` calls.
+ * Relation-level writer drain for PostgreSQL `clear()` calls (both unversioned
+ * and schema-managed, acquired at Position 3 strictly after Positions 0, 1,
+ * and 2).
  *
  * Uses `EXCLUSIVE MODE`, which blocks concurrent row writers (`ROW EXCLUSIVE`)
  * and locking reads (`ROW SHARE`, e.g. `SELECT ... FOR UPDATE / FOR KEY SHARE`)

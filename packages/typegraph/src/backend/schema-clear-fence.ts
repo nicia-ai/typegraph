@@ -10,6 +10,7 @@
  * resolves it along the derivation chain of the actual transaction target.
  */
 import { backendDerivationChain } from "./derive-backend";
+import type { GraphWriteFenceAcquisition } from "./types";
 
 /**
  * How the clear fence should acquire the exclusive schema-deletion lock:
@@ -49,9 +50,43 @@ export type SchemaClearFenceParams = Readonly<{
   runSavepoint: AdmittedFenceSavepointRunner;
 }>;
 
+/**
+ * Staged lock handle returned by {@link SchemaClearFence} after acquiring
+ * Position 0 (the exclusive schema-clear fence).
+ *
+ * Separating Positions 1, 2, and 3 onto this session keeps every PostgreSQL
+ * clear strictly in the global lock order `0 -> 1 -> 2 -> 3`:
+ * - Position 0: schema-clear fence (already held when this handle is returned)
+ * - Position 1: {@link acquireGraphWriteLock} (`typegraph:recorded-graph-write`)
+ * - Position 2: {@link acquireIdentityLock} (`typegraph:identity`)
+ * - Position 3: {@link drainWriters} (content-relation writer drain)
+ */
+export type SchemaClearFenceSession = Readonly<{
+  /**
+   * Position 1: acquires the per-graph recorded write lock
+   * (`typegraph:recorded-graph-write`) in the clear's resolved fence mode
+   * (`"acquire"` blocking, or `"upgrade"` nonblocking — returning the observed
+   * acquisition for `GraphWriteLock` memoization, or throwing retryable
+   * `TransactionConflictError` on contention).
+   */
+  acquireGraphWriteLock: () => Promise<GraphWriteFenceAcquisition | undefined>;
+  /**
+   * Position 2: acquires the per-graph identity lock (`typegraph:identity`) in
+   * the clear's resolved fence mode (`"acquire"` blocking, or `"upgrade"`
+   * nonblocking — throwing retryable `TransactionConflictError` on contention).
+   */
+  acquireIdentityLock: () => Promise<void>;
+  /**
+   * Position 3: drains concurrent writers on content relations
+   * (`nodes`, `edges`, `uniques`, `edgeClaims`) strictly AFTER Positions 0, 1,
+   * and 2 have been acquired — for both unversioned and schema-managed clears.
+   */
+  drainWriters: () => Promise<void>;
+}>;
+
 export type SchemaClearFence = (
   params: SchemaClearFenceParams,
-) => Promise<void>;
+) => Promise<SchemaClearFenceSession>;
 
 const SCHEMA_CLEAR_FENCES = new WeakMap<object, SchemaClearFence>();
 
