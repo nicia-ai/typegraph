@@ -78,21 +78,7 @@ function cardinality(
   return `CardinalityError[CARDINALITY_ERROR] ${direction} incumbent=${incumbent}`;
 }
 
-/**
- * D2: on the SQLite drivers a refused one-axis create leaves the claim it
- * issued before its row was refused; with the error caught inside
- * `store.transaction` that claim commits.
- */
-function d2ClaimResidue(
-  error: string,
-  claims: readonly string[],
-): CreateDefect {
-  return {
-    label: "D2",
-    on: { dialect: ["sqlite"], receiver: ["transaction"] },
-    today: { error, added: { edges: [], claims } },
-  };
-}
+const DOOMED = "TransactionDoomedError[TRANSACTION_DOOMED]";
 
 /**
  * D7 (not in the design note): on PostgreSQL a duplicate-id INSERT fails
@@ -109,7 +95,7 @@ const D7_POISONED_TRANSACTION: readonly CreateDefect[] = [
     },
     today: {
       error: DUPLICATE_ID,
-      commit: "TransactionDoomedError[TRANSACTION_DOOMED]",
+      commit: DOOMED,
       sentinel: "lost",
     },
   },
@@ -269,6 +255,14 @@ type MatrixCase = Readonly<{
   carrier: string;
   /** The refusal the Store should raise. */
   wins: string;
+  /**
+   * On the SQLite drivers the carrier issues its cardinality claim before its
+   * row is refused (the portable claim-then-insert path), so inside
+   * `store.transaction` the caught refusal follows an effect and dooms the
+   * transaction (contract G2). PostgreSQL's fused one-claim create refuses in
+   * the one statement that would have claimed, so it changes nothing there.
+   */
+  claimsBeforeRefusalOnSqlite?: true;
   /** Lanes and receivers where today's Store does something else. */
   defects?: readonly CreateDefect[];
   /** Rows this case needs beyond the shared seed, written before it runs. */
@@ -300,13 +294,8 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dupId"],
     carrier: "mxAxes c->d id e-ab",
     wins: DUPLICATE_ID,
-    defects: [
-      d2ClaimResidue(DUPLICATE_ID, [
-        'one:mxAxes ["MxItem","c"] -> e-ab',
-        'to:one:mxAxes ["MxItem","d"] -> e-ab',
-      ]),
-      ...D7_POISONED_TRANSACTION,
-    ],
+    claimsBeforeRefusalOnSqlite: true,
+    defects: D7_POISONED_TRANSACTION,
     run: (s) =>
       s.edges.mxAxes.create(ITEM.c, ITEM.d, { label: "x" }, { id: "e-ab" }),
   },
@@ -339,9 +328,7 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dead"],
     carrier: "mxSource c->dead",
     wins: ENDPOINT,
-    defects: [
-      d2ClaimResidue(ENDPOINT, ['one:mxSource ["MxItem","c"] -> <generated>']),
-    ],
+    claimsBeforeRefusalOnSqlite: true,
     run: (s) => s.edges.mxSource.create(ITEM.c, ITEM.dead, { label: "x" }),
   },
   {
@@ -354,10 +341,8 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dupId"],
     carrier: "mxSource c->d id e-ab",
     wins: DUPLICATE_ID,
-    defects: [
-      d2ClaimResidue(DUPLICATE_ID, ['one:mxSource ["MxItem","c"] -> e-ab']),
-      ...D7_POISONED_TRANSACTION,
-    ],
+    claimsBeforeRefusalOnSqlite: true,
+    defects: D7_POISONED_TRANSACTION,
     run: (s) =>
       s.edges.mxSource.create(ITEM.c, ITEM.d, { label: "x" }, { id: "e-ab" }),
   },
@@ -392,11 +377,7 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dead"],
     carrier: "mxIdentitySource c->dead",
     wins: ENDPOINT,
-    defects: [
-      d2ClaimResidue(ENDPOINT, [
-        'one:mxIdentitySource ["MxItem","c"] -> <generated>',
-      ]),
-    ],
+    claimsBeforeRefusalOnSqlite: true,
     run: (s) =>
       s.edges.mxIdentitySource.create(ITEM.c, ITEM.dead, { label: "x" }),
   },
@@ -476,9 +457,7 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dead", "dupId"],
     carrier: "mxSource c->dead id e-ab",
     wins: ENDPOINT,
-    defects: [
-      d2ClaimResidue(ENDPOINT, ['one:mxSource ["MxItem","c"] -> e-ab']),
-    ],
+    claimsBeforeRefusalOnSqlite: true,
     run: (s) =>
       s.edges.mxSource.create(
         ITEM.c,
@@ -744,13 +723,20 @@ export function registerEdgeCreateRefusalMatrixIntegrationTests(
           );
           const doom = expect.any(TransactionDoomedError) as unknown;
           const isPg = lane["dialect"] === "postgres";
-          const expectedNext = isPg ? [doom, doom] : ["read", "wrote"];
+          const dooms =
+            receiver === "transaction" &&
+            !isPg &&
+            matrixCase.claimsBeforeRefusalOnSqlite === true;
+          const expectedNext = isPg || dooms ? [doom, doom] : ["read", "wrote"];
           expect(next).toEqual(inspectDuplicate ? expectedNext : undefined);
           expectCreateOutcome({
             lane,
             receiver,
             observation,
-            correct: { error: matrixCase.wins },
+            correct:
+              dooms ?
+                { error: matrixCase.wins, commit: DOOMED, sentinel: "lost" }
+              : { error: matrixCase.wins },
             ...(matrixCase.defects === undefined ?
               {}
             : { defects: matrixCase.defects }),

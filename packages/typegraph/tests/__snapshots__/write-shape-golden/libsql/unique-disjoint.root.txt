@@ -139,8 +139,6 @@ sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_n
     ["<graph1>","\u001edisjoint\u001eItem|Other","\u001edisjointWith","item-a","item-a","Item","item-a","Item","item-a","item-a","item-a","Item","Item","Item","item-a","Item"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) RETURNING *
     ["<graph1>","Item","item-a","{\"name\":\"collides\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql UPDATE "typegraph_node_uniques" SET "deleted_at" = ? WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."concrete_kind" = ? AND "typegraph_node_uniques"."node_id" = ? AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" = ? AND "typegraph_node_uniques"."node_kind" = ? AND "typegraph_node_uniques"."deleted_at" IS NULL
-    ["<timestamp>","<graph1>","Item","item-a","\u001edisjointWith","item-a","\u001edisjoint\u001eItem|Other"]
 libsql rollback
 hook error create node ValidationError[VALIDATION_ERROR]
 => ValidationError[VALIDATION_ERROR]

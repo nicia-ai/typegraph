@@ -29,6 +29,7 @@ import {
   type GraphCommandResult,
   type TransactionBackend,
 } from "../src/backend/types";
+import { TransactionDoomedError } from "../src/errors";
 import { createTestBackend } from "./test-utils";
 
 const WholeA = defineNode("WholeA", { schema: z.object({}) });
@@ -143,13 +144,37 @@ function withUnsupportedCommands(backend: GraphBackend): GraphBackend {
   });
 }
 
-const BACKEND_SHAPES: Readonly<Record<string, () => GraphBackend>> = {
-  "first-party": () => createTestBackend(),
-  "custom port answering unsupported": () =>
-    withUnsupportedCommands(createTestBackend()),
-  "no claim relation": () => withoutClaimSupport(createTestBackend()),
-  "no claim relation, port answering unsupported": () =>
-    withUnsupportedCommands(withoutClaimSupport(createTestBackend())),
+type BackendShape = Readonly<{
+  create: () => GraphBackend;
+  /**
+   * Whether a single-edge composition refusal caught inside
+   * `store.transaction` follows an effect. A custom port's `unsupported`
+   * answer carries no proof that it ran no statement, so the write gateway
+   * counts it as one, and the claim refused after it dooms the transaction.
+   * The batch paths never consult the command port, and a backend with no
+   * claim relation refuses in the portable probe before any write dispatch.
+   */
+  caughtSingleRefusal: "commits" | "dooms";
+}>;
+
+const BACKEND_SHAPES: Readonly<Record<string, BackendShape>> = {
+  "first-party": {
+    create: () => createTestBackend(),
+    caughtSingleRefusal: "commits",
+  },
+  "custom port answering unsupported": {
+    create: () => withUnsupportedCommands(createTestBackend()),
+    caughtSingleRefusal: "dooms",
+  },
+  "no claim relation": {
+    create: () => withoutClaimSupport(createTestBackend()),
+    caughtSingleRefusal: "commits",
+  },
+  "no claim relation, port answering unsupported": {
+    create: () =>
+      withUnsupportedCommands(withoutClaimSupport(createTestBackend())),
+    caughtSingleRefusal: "commits",
+  },
 };
 
 async function attachedPart(createBackend: () => GraphBackend) {
@@ -172,7 +197,7 @@ function refusalOf(operation: () => Promise<unknown>): Promise<unknown> {
 
 describe.each(Object.entries(BACKEND_SHAPES))(
   "one whole per part on a %s backend",
-  (_shape, createBackend) => {
+  (_shape, { create: createBackend, caughtSingleRefusal }) => {
     it("refuses a second whole through a different realizing edge kind, naming the incumbent edge", async () => {
       const { store, wholeB, part, incumbent } =
         await attachedPart(createBackend);
@@ -196,22 +221,48 @@ describe.each(Object.entries(BACKEND_SHAPES))(
       const { store, wholeB, part } = await attachedPart(createBackend);
       const second = { from: part, to: wholeB, props: {} };
 
+      const doomed = expect.any(TransactionDoomedError) as unknown;
+      const single = caughtSingleRefusal === "commits" ? ACCEPTED : doomed;
+      type Transaction = Parameters<Parameters<typeof store.transaction>[0]>[0];
+      const attempts: readonly Readonly<{
+        run: (tx: Transaction) => Promise<unknown>;
+        commit: unknown;
+      }>[] = [
+        {
+          run: (tx) => tx.edges.inWholeB.create(part, wholeB, {}),
+          commit: single,
+        },
+        {
+          run: (tx) => tx.edges.inWholeB.bulkCreate([second]),
+          commit: ACCEPTED,
+        },
+        {
+          run: (tx) => tx.edges.inWholeB.bulkInsert([second]),
+          commit: ACCEPTED,
+        },
+        {
+          run: (tx) =>
+            tx.edges.inWholeB.getOrCreateByEndpoints(part, wholeB, {}),
+          commit: single,
+        },
+      ];
       const refusals: unknown[] = [];
-      await store.transaction(async (tx) => {
-        for (const attempt of [
-          () => tx.edges.inWholeB.create(part, wholeB, {}),
-          () => tx.edges.inWholeB.bulkCreate([second]),
-          () => tx.edges.inWholeB.bulkInsert([second]),
-          () => tx.edges.inWholeB.getOrCreateByEndpoints(part, wholeB, {}),
-        ]) {
-          refusals.push(await refusalOf(attempt));
-        }
-      });
+      const commits: unknown[] = [];
+      for (const attempt of attempts) {
+        commits.push(
+          await refusalOf(() =>
+            store.transaction(async (tx) => {
+              refusals.push(await refusalOf(() => attempt.run(tx)));
+            }),
+          ),
+        );
+      }
 
       expect(refusals).toHaveLength(4);
       for (const refusal of refusals) {
         expect(refusal).toBeInstanceOf(CompositionError);
       }
+      expect(commits).toEqual(attempts.map((attempt) => attempt.commit));
       expect(await store.edges.inWholeB.find({})).toEqual([]);
       expect(await store.edges.inWholeA.find({})).toHaveLength(1);
       expect(await store.verifyConstraintFences()).toEqual([]);
