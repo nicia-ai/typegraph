@@ -946,13 +946,13 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "First-party schema-managed insert fast path selected only by the node create session; a missing member retains the ordinary fence then insert path.",
-    accesses: 6,
+    accesses: 5,
   },
   insertNodeWithSchemaFence: {
     kind: "reasoned",
     reason:
       "Same first-party schema-fenced node insert family; generated ids use it only when no earlier lock-bearing work is required.",
-    accesses: 7,
+    accesses: 6,
   },
   bootstrapTables: {
     kind: "reasoned",
