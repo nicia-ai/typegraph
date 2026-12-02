@@ -26,10 +26,9 @@ import { describe, expect, it } from "vitest";
 import { resolveFenceStatements } from "../src/backend/capabilities/write-fence";
 import {
   advisoryLockSingleExpression,
-  advisoryLockSingleSharedExpression,
+  postgresClearTableDrainSql,
   postgresFenceSql,
   tryAdvisoryLockSingleExpression,
-  tryAdvisoryLockSingleSharedExpression,
 } from "../src/backend/drizzle/postgres-fence-sql";
 import { renderPostgres, sql } from "../src/query/sql-fragment";
 import { requireDefined } from "../src/utils/presence";
@@ -273,15 +272,9 @@ describe("postgresFenceSql: every lock site's real call, pinned", () => {
     expect(rendered.params).toEqual([]);
   });
 
-  it("single-argument schema/clear/unversioned advisory lock expressions render exact PostgreSQL forms", () => {
+  it("single-argument schema/clear advisory lock and clear table-drain helpers render exact PostgreSQL forms", () => {
     expect(renderPostgres(advisoryLockSingleExpression("graph-1"))).toEqual({
       sql: "pg_advisory_xact_lock(hashtext($1))",
-      params: ["graph-1"],
-    });
-    expect(
-      renderPostgres(advisoryLockSingleSharedExpression("graph-1")),
-    ).toEqual({
-      sql: "pg_advisory_xact_lock_shared(hashtext($1))",
       params: ["graph-1"],
     });
     expect(renderPostgres(tryAdvisoryLockSingleExpression("graph-1"))).toEqual({
@@ -289,10 +282,27 @@ describe("postgresFenceSql: every lock site's real call, pinned", () => {
       params: ["graph-1"],
     });
     expect(
-      renderPostgres(tryAdvisoryLockSingleSharedExpression("graph-1")),
+      renderPostgres(
+        postgresClearTableDrainSql([
+          "typegraph_nodes",
+          "typegraph_edges",
+          "typegraph_uniques",
+        ]),
+      ),
     ).toEqual({
-      sql: "pg_try_advisory_xact_lock_shared(hashtext($1))",
-      params: ["graph-1"],
+      sql: 'LOCK TABLE "typegraph_nodes", "typegraph_edges", "typegraph_uniques" IN EXCLUSIVE MODE',
+      params: [],
+    });
+    expect(
+      renderPostgres(
+        postgresClearTableDrainSql(
+          ["typegraph_nodes", "typegraph_edges", "typegraph_uniques"],
+          { nowait: true },
+        ),
+      ),
+    ).toEqual({
+      sql: 'LOCK TABLE "typegraph_nodes", "typegraph_edges", "typegraph_uniques" IN EXCLUSIVE MODE NOWAIT',
+      params: [],
     });
   });
 });

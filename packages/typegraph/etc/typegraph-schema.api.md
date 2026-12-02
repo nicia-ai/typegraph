@@ -4934,7 +4934,9 @@ interface NativeTransactionCalls {
         drain?: Promise<void>;
         resolve?: () => void;
     };
+    externalSqlExposed?: true;
     inFlight: number;
+    lowerOrderLockGraphs?: Set<string>;
     readOnlyScopes?: {
         graphId: string;
     }[];
@@ -9196,8 +9198,6 @@ interface WriteTransactionSession {
     }>;
     // (undocumented)
     fenceEvidence: WriteTransactionFenceEvidence;
-    // (undocumented)
-    heldUnversionedWriteFences: Set<string>;
     // (undocumented)
     lock: GraphWriteLock | undefined;
     // (undocumented)

@@ -160,6 +160,7 @@ import {
   isFirstPartyFactory,
   markFirstPartyFactory,
   registerFirstPartyProfile,
+  requireFenceLockTables,
   requireWriteFence,
   resolveWriteFencePlan,
   type WriteFencePlan,
@@ -208,10 +209,8 @@ import {
 import {
   type AdmittedFenceSavepointRunner,
   registerSchemaClearFence,
-  registerUnversionedWriteFence,
   type SchemaClearFenceMode,
   type SchemaClearFenceParams,
-  type UnversionedWriteFenceParams,
 } from "../schema-clear-fence";
 import {
   registerDriverSavepointScope,
@@ -369,11 +368,10 @@ import {
 } from "./postgres-allocation-schema";
 import {
   advisoryLockSingleExpression,
-  advisoryLockSingleSharedExpression,
+  postgresClearTableDrainSql,
   postgresDdlLockStatement,
   postgresFenceSql,
   tryAdvisoryLockSingleExpression,
-  tryAdvisoryLockSingleSharedExpression,
 } from "./postgres-fence-sql";
 import {
   createPostgresTables as buildPostgresTables,
@@ -4588,9 +4586,6 @@ function createPostgresOperationBackend(
    * Acquires the portable `SCHEMA_COMMIT_FENCE_NAMESPACE` fence row for
    * `graphId` under a `row` write-fence plan.
    *
-   * Shared by both `lockUnversionedGraphWrite` and `lockSchemaVersionForClear`
-   * so unversioned writes and clears obey the exact same nonblocking upgrade
-   * and capability-refusal contract under wait-mode `row` profiles:
    * - `conflict: "commit-time"` or `mode: "acquire"` uses the portable fence
    *   upsert without PostgreSQL-only `FOR UPDATE NOWAIT` or `lock_timeout`.
    * - `conflict: "wait"` with `mode: "upgrade"` refuses upfront on derived
@@ -4692,94 +4687,84 @@ function createPostgresOperationBackend(
   }
 
   /**
-   * The shared write-side fence for unversioned PostgreSQL graphs.
+   * Drains concurrent unversioned writers on the required content relations
+   * (`nodes`, `edges`, `unique`) before an unversioned `clear()` executes its
+   * multi-table `DELETE` sequence.
    *
-   * When a graph has no active `schema_versions` row to lock `FOR SHARE`,
-   * ordinary writes still need a shared fence against `clear()` so a clear's
-   * multi-table deletes cannot interleave with a concurrent writer's commit
-   * (for example deleting an edge while leaving its newly inserted endpoints).
-   *
-   * Under `advisory` (`plan.kind === "lock"`), ordinary writes take the
-   * shared one-argument advisory lock `pg_advisory_xact_lock_shared(hashtext(graphId))`,
-   * so unversioned writers stay concurrent with each other while serializing
-   * cleanly against `clear()` and schema commits (which take the exclusive
-   * one-argument form). When prior lock ownership is unknown or a lower-order
-   * lock (such as a schema-managed Store's `FOR SHARE` on `schema_versions` or
-   * a caller-held node row lock) may already be held (`mode: "upgrade"`),
-   * acquiring the fence blockingly would invert the lock order against a
-   * concurrent `clear()`; the upgrade path therefore acquires nonblockingly
-   * (`pg_try_advisory_xact_lock_shared` under `lock`, or
-   * {@link acquireSchemaRowFence} under `row`) and reports contention
-   * immediately as retryable {@link TransactionConflictError} (or refuses
-   * upfront on derived wait-mode `row` profiles).
+   * Ordinary unversioned (`createStore`) writes take no per-write schema or
+   * clear fence (preserving single-statement write fusion, zero-overhead
+   * unmanaged `row`-fence concurrency, and the documented offline first-schema
+   * installation behavior). Draining on the clear side under
+   * `drain: "table-lock"` serializes rare unversioned clears against concurrent
+   * writers with zero cost to ordinary writes:
+   * - `drain: "quiescent"` / `"none"`: takes no table lock.
+   * - `mode: "acquire"` (or optimistic `conflict: "commit-time"`): acquires
+   *   `EXCLUSIVE MODE` on bundled PostgreSQL (blocking row writers and locking
+   *   reads while leaving plain `SELECT`s unblocked), or the profile's own
+   *   `lockTables(..., "access-exclusive")` on custom `FenceSql`.
+   * - `mode: "upgrade"`: on bundled PostgreSQL runs `EXCLUSIVE MODE NOWAIT`
+   *   behind the admitted savepoint so contention with an active writer
+   *   surfaces immediately as retryable {@link TransactionConflictError}
+   *   instead of forming a deadlock cycle.
    */
-  async function lockUnversionedGraphWrite(
-    params: UnversionedWriteFenceParams,
+  async function acquireClearTableDrain(
+    plan: Extract<WriteFencePlan, { kind: "lock" | "row" }>,
+    params: SchemaClearFenceParams,
   ): Promise<void> {
-    if (!transactionScoped) {
-      throw new ConfigurationError(
-        "The unversioned graph write fence requires an explicit PostgreSQL transaction.",
-        {
-          code: "SCHEMA_WRITE_FENCE_TRANSACTION_REQUIRED",
-          graphId: params.graphId,
-        },
-      );
-    }
-    const resolvedPlan = resolveClearFencePlan();
-    if (resolvedPlan.kind === "unfenced") {
+    if (plan.drain !== "table-lock") return;
+    const drainTables = [
+      tableNames.nodes,
+      tableNames.edges,
+      tableNames.uniques,
+    ];
+    if (
+      params.mode === "acquire" ||
+      (plan.kind === "row" && plan.conflict === "commit-time")
+    ) {
+      const statement =
+        isFirstPartyFactory(fenceTarget) ?
+          postgresClearTableDrainSql(drainTables, { nowait: false })
+        : requireFenceLockTables(plan, "lockSchemaVersionForClear")(
+            drainTables,
+            "access-exclusive",
+          );
+      await execRun(toDrizzleSql(statement, "postgres"));
       return;
     }
-    const plan = requireWriteFence(
-      resolvedPlan,
-      "The PostgreSQL unversioned write fence",
-      "keyed",
-    );
-    switch (plan.kind) {
-      case "lock": {
-        if (params.mode === "upgrade") {
-          const lockResult = await execGet<{ acquired: boolean }>(
-            toDrizzleSql(
-              portableSql`SELECT ${tryAdvisoryLockSingleSharedExpression(params.graphId)} AS acquired`,
-              "postgres",
-            ),
-          );
-          if (lockResult?.acquired !== true) {
-            throw markRetryableConflictError(
-              new TransactionConflictError({
-                operation: "unversioned graph write fence",
-                attempts: 1,
-              }),
-            );
-          }
-          return;
-        }
-        await execRun(
-          toDrizzleSql(
-            portableSql`SELECT ${advisoryLockSingleSharedExpression(params.graphId)}`,
-            "postgres",
-          ),
-        );
-        return;
-      }
-      case "row": {
-        await acquireSchemaRowFence(plan, {
+    if (!isFirstPartyFactory(fenceTarget)) {
+      throw new UnsupportedBackendCapabilityError(
+        "tx.clear()",
+        "nonblocking clear table-drain upgrade",
+        {
+          code: "CLEAR_TABLE_LOCK_UPGRADE_UNSUPPORTED",
           graphId: params.graphId,
-          mode: params.mode,
-          operation: "unversioned graph write fence",
-          savepointName: "typegraph_unversioned_write_fence",
-          unsupportedSuggestion:
-            'A derived writeFence: { mechanism: "row", conflict: "wait" } profile does not guarantee PostgreSQL FOR UPDATE NOWAIT or lock_timeout primitives required to safely acquire the unversioned write fence inside an in-progress wait-mode transaction without deadlocking. Run unversioned writes in a TypeGraph-owned transaction without exposing tx.sql, use a schema-managed store, or declare conflict: "commit-time" for an optimistic engine.',
-          runSavepoint: params.runSavepoint,
-        });
-        return;
+          mechanism: plan.kind === "lock" ? "advisory" : "row",
+          drain: plan.drain,
+        },
+        'A derived PostgreSQL profile with drain: "table-lock" does not guarantee nonblocking table locks required to safely drain unversioned writers during an in-progress transaction. Run tx.clear() as the first operation in a TypeGraph-owned transaction, use store.clear(), or use a schema-managed store.',
+      );
+    }
+    const nowaitStatement = toDrizzleSql(
+      postgresClearTableDrainSql(drainTables, { nowait: true }),
+      "postgres",
+    );
+    try {
+      await params.runSavepoint("typegraph_clear_table_drain", async () => {
+        await execRun(nowaitStatement);
+      });
+    } catch (error) {
+      if (
+        error instanceof SavepointRecoveryFailure ||
+        !isPostgresLockTimeout(error)
+      ) {
+        throw error;
       }
-      case "engine-serialized":
-      case "caller-serialized": {
-        return;
-      }
-      default: {
-        plan satisfies never;
-      }
+      throw markRetryableConflictError(
+        new TransactionConflictError(
+          { operation: "tx.clear()", attempts: 1 },
+          { cause: error },
+        ),
+      );
     }
   }
 
@@ -4795,15 +4780,22 @@ function createPostgresOperationBackend(
    * so concurrent clears, schema commits, and managed writes serialize without
    * deadlocking.
    *
+   * For unversioned clears (`expectedVersion === undefined`), when the resolved
+   * write-fence plan declares `drain: "table-lock"`, the clear additionally
+   * drains concurrent unversioned writers on the required content relations via
+   * {@link acquireClearTableDrain} so multi-table deletes cannot tear edges,
+   * claims, and nodes across a concurrent writer's commit.
+   *
    * When an earlier write in the SAME transaction may already hold a shared
-   * schema fence (`FOR SHARE`), shared unversioned write fence, or lower-order
-   * lock (`mode: "upgrade"`), blocking to acquire the advisory lock, `FOR UPDATE`,
-   * or portable fence row could form a deadlock cycle with a concurrent clear,
-   * schema commit, or writer. The upgrade path therefore acquires nonblockingly
-   * (`pg_try_advisory_xact_lock` + `FOR UPDATE NOWAIT` under `lock`;
-   * `FOR UPDATE NOWAIT` on the existing fence row or a 1ms savepoint-bounded
-   * `lock_timeout` on a first-time insert under `row`) and reports contention
-   * immediately as retryable {@link TransactionConflictError}.
+   * schema fence (`FOR SHARE`) or lower-order lock (`mode: "upgrade"`),
+   * blocking to acquire the advisory lock, `FOR UPDATE`, portable fence row, or
+   * table drain could form a deadlock cycle with a concurrent clear, schema
+   * commit, or writer. The upgrade path therefore acquires nonblockingly
+   * (`pg_try_advisory_xact_lock` + `FOR UPDATE NOWAIT` + `LOCK TABLE ... NOWAIT`
+   * under `lock`; `FOR UPDATE NOWAIT` on the existing fence row or a 1ms
+   * savepoint-bounded `lock_timeout` on a first-time insert + `LOCK TABLE ...
+   * NOWAIT` under `row`) and reports contention immediately as retryable
+   * {@link TransactionConflictError}.
    */
   async function lockSchemaVersionForClear(
     params: SchemaClearFenceParams,
@@ -4917,7 +4909,10 @@ function createPostgresOperationBackend(
           lockedRows = await execAll<LockedSchemaRow>(lockRowsQuery);
         }
 
-        if (params.expectedVersion === undefined) return;
+        if (params.expectedVersion === undefined) {
+          await acquireClearTableDrain(plan, params);
+          return;
+        }
         const activeRow = lockedRows.find((row) => row.is_active);
         if (activeRow !== undefined) {
           assertActiveSchemaVersion(
@@ -4946,7 +4941,10 @@ function createPostgresOperationBackend(
             'A derived writeFence: { mechanism: "row", conflict: "wait" } profile does not guarantee PostgreSQL FOR UPDATE NOWAIT or lock_timeout primitives required to safely upgrade an in-progress wait-mode transaction without deadlocking. Run tx.clear() as the first operation in a TypeGraph-owned transaction, use store.clear(), or declare conflict: "commit-time" for an optimistic engine.',
           runSavepoint: params.runSavepoint,
         });
-        if (params.expectedVersion === undefined) return;
+        if (params.expectedVersion === undefined) {
+          await acquireClearTableDrain(plan, params);
+          return;
+        }
         const active = await commonOperationMembers.getActiveSchema(
           params.graphId,
         );
@@ -5108,7 +5106,6 @@ function createPostgresOperationBackend(
   };
   if (transactionScoped) {
     registerSchemaClearFence(result, lockSchemaVersionForClear);
-    registerUnversionedWriteFence(result, lockUnversionedGraphWrite);
   }
   return result;
 }

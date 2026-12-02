@@ -531,7 +531,6 @@ import {
   registerRecordedIdentityMutationWitness,
   resetRevisionOrigin,
   resolveLineage,
-  runAdmittedTransactionSavepoint,
   runRecordedTransactionSavepoint,
   settleTransactionPreCommitHook,
   throwHistoryUnsafeSqlAccess,
@@ -6423,7 +6422,6 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     if (receiptRecorder !== undefined) {
       registerSavepointState(session.native, receiptRecorder.checkpoint);
     }
-    registerSavepointState(session.native, activeClearState.checkpoint);
     // Reads the Store's active schema version until `tx.clear()` wipes the
     // committed schema rows inside this transaction; subsequent writes on this
     // same `tx` then run unversioned instead of failing against version 0,
@@ -6681,10 +6679,6 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 currentSchemaVersion,
                 async (target) => {
                   await reconcileSchemaVersion(target);
-                  markNativeTransactionLowerOrderLock(
-                    session.native,
-                    this.graphId,
-                  );
                 },
               ),
               identityWriteRecorder(receiptRecorders),
@@ -6775,6 +6769,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           });
           clearPendingRecordedGraphWrites(call, this.graphId);
           resetWriteTransactionAfterClear(call, graphLock);
+          registerSavepointState(session.native, activeClearState.checkpoint);
           activeClearState.cleared = true;
         } catch (error) {
           failWriteCall(call, error);
@@ -7296,14 +7291,23 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         graphId: this.graphId,
         expectedVersion: execution.schemaVersion,
         mode: fenceMode,
-        runSavepoint: (savepoint, scope) =>
-          runAdmittedTransactionSavepoint(
+        runSavepoint: (savepoint, scope) => {
+          if (targetStatementExecution === undefined) {
+            throw new UnsupportedBackendCapabilityError(
+              "tx.clear()",
+              "executeStatement",
+              { graphId: this.graphId, dialect: controlTarget.dialect },
+              "Use a backend whose transaction handle supports executeStatement.",
+            );
+          }
+          return runRecordedTransactionSavepoint(
             entry,
             rawTarget,
+            targetStatementExecution,
             savepoint,
             async () => ({ action: "release", value: await scope() }),
-            targetStatementExecution,
-          ),
+          );
+        },
       });
     } else if (
       execution.mode === "existing" &&

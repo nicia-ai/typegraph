@@ -113,6 +113,10 @@ interface NativeTransactionCalls {
   adoptionsInFlight?: number;
   /** Present after the exact native transaction's owning callback settles. */
   ending?: { drain?: Promise<void>; resolve?: () => void };
+  /** Graphs for which this native transaction has acquired a lower-order lock or written rows. */
+  lowerOrderLockGraphs?: Set<string>;
+  /** True once caller code obtained a raw SQL handle (`tx.sql`) on this native transaction. */
+  externalSqlExposed?: true;
 }
 
 /**
@@ -498,35 +502,13 @@ function isRetiredDoomedState(state: NativeTransactionState): boolean {
   );
 }
 
-/**
- * Graphs for which one native transaction has already acquired a shared schema
- * fence (`FOR SHARE`), fused schema-fenced write, graph-write lock, or
- * identity lock. Stored in a module-private WeakMap so `NativeTransactionState`
- * remains opaque in generated declaration files.
- */
-const lowerOrderLockGraphsByState = new WeakMap<
-  NativeTransactionState,
-  Set<string>
->();
-
-/**
- * Native transactions whose raw SQL handle (`tx.sql`) has been released to
- * caller code. Stored in a module-private WeakSet so `NativeTransactionState`
- * remains opaque in generated declaration files.
- */
-const externalSqlExposedStates = new WeakSet<NativeTransactionState>();
-
 /** Records that this native transaction may hold a shared or lower-order lock for `graphId`. */
 export function markNativeTransactionLowerOrderLock(
   state: NativeTransactionState | undefined,
   graphId: string,
 ): void {
   if (state === undefined) return;
-  let graphs = lowerOrderLockGraphsByState.get(state);
-  if (graphs === undefined) {
-    graphs = new Set();
-    lowerOrderLockGraphsByState.set(state, graphs);
-  }
+  const graphs = (state.calls.lowerOrderLockGraphs ??= new Set());
   graphs.add(graphId);
 }
 
@@ -535,10 +517,7 @@ function hasNativeTransactionLowerOrderLock(
   state: NativeTransactionState | undefined,
   graphId: string,
 ): boolean {
-  return (
-    state !== undefined &&
-    lowerOrderLockGraphsByState.get(state)?.has(graphId) === true
-  );
+  return state?.calls.lowerOrderLockGraphs?.has(graphId) === true;
 }
 
 /** Records that caller code obtained a raw SQL handle on this native transaction. */
@@ -546,28 +525,25 @@ export function markNativeTransactionExternalSqlExposed(
   state: NativeTransactionState | undefined,
 ): void {
   if (state === undefined) return;
-  externalSqlExposedStates.add(state);
+  state.calls.externalSqlExposed = true;
 }
 
 /** Whether caller code has obtained a raw SQL handle on this native transaction. */
 function hasNativeTransactionExternalSqlExposed(
   state: NativeTransactionState | undefined,
 ): boolean {
-  return state !== undefined && externalSqlExposedStates.has(state);
+  return state?.calls.externalSqlExposed === true;
 }
 
 /**
- * THE one owner of whether a Position 0 clear or unversioned-write fence on
- * `target` may acquire blockingly (`"acquire"`) or must acquire nonblockingly
- * (`"upgrade"`).
+ * THE one owner of whether a Position 0 clear fence on `target` may acquire
+ * blockingly (`"acquire"`) or must acquire nonblockingly (`"upgrade"`).
  *
  * Blocking acquisition is deadlock-free only when this transaction is known to
  * hold no lower-order lock (such as `FOR SHARE` on `schema_versions`, a graph
- * write lock, or an identity lock), or when a repeated unversioned write runs
- * inside a TypeGraph-owned transaction without `tx.sql` whose current write
- * session already holds the Position 0 unversioned write fence for `graphId`.
- * Whenever raw SQL was exposed (`tx.sql` or transaction adoption), TypeGraph
- * did not open the transaction itself
+ * write lock, an identity lock, or row locks from an earlier write). Whenever
+ * raw SQL was exposed (`tx.sql` or transaction adoption), TypeGraph did not
+ * open the transaction itself
  * (`settingScopeOfTransaction(target) !== "transaction"`), or an earlier
  * TypeGraph operation already took a lower-order lock on this native
  * transaction for `graphId`, prior lock ownership is unknown — acquire
@@ -579,7 +555,6 @@ export function resolveTransactionClearFenceMode(
   graphId: string,
   options?: Readonly<{
     externalSqlExposed?: boolean;
-    unversionedWriteFenceHeld?: boolean;
   }>,
 ): SchemaClearFenceMode {
   if (
@@ -588,9 +563,6 @@ export function resolveTransactionClearFenceMode(
     settingScopeOfTransaction(target) !== "transaction"
   ) {
     return "upgrade";
-  }
-  if (options?.unversionedWriteFenceHeld === true) {
-    return "acquire";
   }
   return hasNativeTransactionLowerOrderLock(state, graphId) ? "upgrade" : (
       "acquire"

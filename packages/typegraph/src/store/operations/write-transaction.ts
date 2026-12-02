@@ -79,7 +79,6 @@ import {
   isFirstPartyFactory,
   resolveWriteFencePlan,
 } from "../../backend/capabilities/write-fence";
-import { resolveUnversionedWriteFence } from "../../backend/schema-clear-fence";
 import { isSavepointlessSession } from "../../backend/session-savepoint";
 import { engineSerializedWriterSlotStatement } from "../../backend/sqlite-writer-slot";
 import { type GraphBackend } from "../../backend/types";
@@ -102,7 +101,6 @@ import {
   assertNativeTransactionLive,
   doomNativeTransaction,
   markNativeTransactionLowerOrderLock,
-  resolveTransactionClearFenceMode,
   transactionWriteAccessRefusal,
 } from "../native-transaction-state";
 import {
@@ -123,7 +121,6 @@ import {
   lockRecordedGraphWrite,
   recordedGraphLockMemoOf,
   recordedTransactionControlTarget,
-  runAdmittedTransactionSavepoint,
   runRecordedTransactionSavepoint,
 } from "../recorded-capture";
 import {
@@ -215,13 +212,8 @@ export async function runRefusingCommitOnFailure<T>(
  * transaction's success.
  */
 
-function schemaFenceLeaseKey(
-  graphId: string,
-  expectedVersion: number | undefined,
-): string {
-  return expectedVersion === undefined ?
-      `${graphId}\u0000unversioned`
-    : `${graphId}\u0000${expectedVersion}`;
+function schemaFenceLeaseKey(graphId: string, expectedVersion: number): string {
+  return `${graphId}\u0000${expectedVersion}`;
 }
 
 /** The schema-fence leases of the session `entry` belongs to, if it holds any. */
@@ -612,21 +604,13 @@ export async function withWriteTransactionSession<T>(
     fenceEvidence,
     lock: undefined,
     wrote: false,
-    heldUnversionedWriteFences: new Set(),
   };
   state.writeSession = session;
   const unregister = registerSavepointState(transactionSession.native, () => {
     const { wrote, lock, aborted } = session;
-    const heldUnversionedWriteFences = new Set(
-      session.heldUnversionedWriteFences,
-    );
     return () => {
       session.wrote = wrote;
       session.lock = lock;
-      session.heldUnversionedWriteFences.clear();
-      for (const graphId of heldUnversionedWriteFences) {
-        session.heldUnversionedWriteFences.add(graphId);
-      }
       if (aborted === undefined) delete session.aborted;
       else session.aborted = aborted;
     };
@@ -668,59 +652,12 @@ export async function withWriteTransactionSession<T>(
  * without a live fence.
  */
 export async function lockSchemaVersionForStoreWrite(
-  ctx: Pick<
-    WriteTransactionContext,
-    "graphId" | "schemaVersion" | "statementExecution"
-  >,
+  ctx: Pick<WriteTransactionContext, "graphId" | "schemaVersion">,
   entry: OperationEntry,
 ): Promise<void> {
   const expectedVersion = ctx.schemaVersion;
+  if (expectedVersion === undefined) return;
   const backend = operationEntryBackend(entry);
-  if (expectedVersion === undefined) {
-    const unversionedFence = resolveUnversionedWriteFence(backend);
-    if (unversionedFence === undefined) return;
-
-    const leases = schemaFenceLeases(entry);
-    const leaseKey = schemaFenceLeaseKey(ctx.graphId, undefined);
-    const existingLease = leases?.get(leaseKey);
-    if (existingLease !== undefined) return existingLease;
-
-    const nativeState = operationEntrySession(entry)?.native;
-    const heldUnversionedWriteFences =
-      writeSessionOf(entry)?.heldUnversionedWriteFences;
-    const fenceMode = resolveTransactionClearFenceMode(
-      backend,
-      nativeState,
-      ctx.graphId,
-      {
-        unversionedWriteFenceHeld:
-          heldUnversionedWriteFences?.has(ctx.graphId) === true,
-      },
-    );
-    markNativeTransactionLowerOrderLock(nativeState, ctx.graphId);
-
-    const acquisition = unversionedFence({
-      graphId: ctx.graphId,
-      mode: fenceMode,
-      runSavepoint: (savepoint, scope) =>
-        runAdmittedTransactionSavepoint(
-          entry,
-          backend,
-          savepoint,
-          async () => ({ action: "release", value: await scope() }),
-          ctx.statementExecution,
-        ),
-    });
-    leases?.set(leaseKey, acquisition);
-    try {
-      await acquisition;
-    } catch (error) {
-      if (leases?.get(leaseKey) === acquisition) leases.delete(leaseKey);
-      throw error;
-    }
-    heldUnversionedWriteFences?.add(ctx.graphId);
-    return;
-  }
 
   markNativeTransactionLowerOrderLock(
     operationEntrySession(entry)?.native,
@@ -1529,12 +1466,13 @@ function runInWriteTransactionAttempt<T>(
           if (!options?.schemaFenceInFirstWrite) {
             await lockSchemaVersionForStoreWrite(ctx, frame);
           }
-          if (needsGraphWriteLock) {
-            markNativeTransactionLowerOrderLock(
-              operationEntrySession(frame)?.native,
-              ctx.graphId,
-            );
-          }
+          // Every write frame acquires row locks (and optionally the graph
+          // write lock) below Position 0, so a subsequent `tx.clear()` on this
+          // native transaction must upgrade nonblockingly.
+          markNativeTransactionLowerOrderLock(
+            operationEntrySession(frame)?.native,
+            ctx.graphId,
+          );
           if (!acquiresLock) {
             const heldEvidence =
               session?.lock ?? (await heldLock) ?? uncapturedGraphWriteLock();

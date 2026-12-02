@@ -22,7 +22,6 @@ import {
   ReadSetUnverifiableError,
   UnsupportedBackendCapabilityError,
 } from "../errors";
-import { markNativeTransactionLowerOrderLock } from "./native-transaction-state";
 import {
   enterCall,
   enterOperation,
@@ -175,7 +174,6 @@ export async function assertReadSetUnchangedSince<G extends GraphDef>(
       ctx.resolveSchemaVersion === undefined ?
         ctx.schemaVersion
       : await ctx.resolveSchemaVersion(txBackend);
-    markNativeTransactionLowerOrderLock(session.native, graphId);
     await lockStoreWriteFence(operation, {
       graphId,
       schemaVersion,

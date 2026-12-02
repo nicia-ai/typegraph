@@ -16,7 +16,12 @@ import {
   TypeGraphError,
   UnsupportedBackendCapabilityError,
 } from "../../errors";
-import type { Operation, OperationBackend } from "../operation-scope";
+import { markNativeTransactionLowerOrderLock } from "../native-transaction-state";
+import {
+  type Operation,
+  type OperationBackend,
+  operationEntrySession,
+} from "../operation-scope";
 import {
   lockRecordedGraphWrite,
   recordedGraphLockMemoOf,
@@ -102,6 +107,10 @@ export async function lockStoreWriteFence(
   }
   if (input.graphLock === "not-required") return;
 
+  markNativeTransactionLowerOrderLock(
+    operationEntrySession(operation)?.native,
+    input.graphId,
+  );
   const lock = await lockRecordedGraphWrite(
     txBackend,
     input.graphId,

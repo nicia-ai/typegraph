@@ -8,6 +8,7 @@ import { type SqlSchema } from "../query/compiler/schema";
 import { getDialect } from "../query/dialect";
 import { sql } from "../query/sql-fragment";
 import { asCompiledRowsSql } from "../query/sql-intent";
+import { markNativeTransactionLowerOrderLock } from "../store/native-transaction-state";
 import {
   enterCall,
   enterOperation,
@@ -16,6 +17,7 @@ import {
   failWriteCall,
   type OperationEntry,
   operationEntryBackend,
+  operationEntrySession,
   type StatementBackend,
 } from "../store/operation-scope";
 import { runInWriteTransaction } from "../store/operations/write-transaction";
@@ -612,6 +614,10 @@ export async function runIdentityMutation<G extends GraphDef, T>(
     entry,
     async (target, _lock, _transactionMode, frame) => {
       touchedBox.touched = false;
+      markNativeTransactionLowerOrderLock(
+        operationEntrySession(frame)?.native,
+        ctx.graphId,
+      );
       await lockIdentityGraph(target, ctx.graphId);
       return withRecordedIdentityMutationTarget(
         frame,

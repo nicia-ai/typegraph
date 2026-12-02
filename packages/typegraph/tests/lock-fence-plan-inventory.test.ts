@@ -308,7 +308,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     line: "const resolvedPlan = resolveWriteFencePlan(fenceTarget);",
     site: "J30",
     reason:
-      "resolveClearFencePlan resolves the shared PostgreSQL clear/unversioned-write fence plan (exclusive clear fence with read_committed check, advisory lock / FOR UPDATE or nonblocking upgrade, portable fence row, and the shared unversioned write fence).",
+      "resolveClearFencePlan resolves the PostgreSQL clear fence plan (exclusive schema-clear fence with read_committed check, advisory lock / FOR UPDATE or nonblocking upgrade, portable fence row, and unversioned clear table drain).",
   },
 ];
 

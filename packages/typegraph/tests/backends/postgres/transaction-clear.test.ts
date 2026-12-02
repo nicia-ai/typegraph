@@ -1161,7 +1161,11 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       });
 
       // Subcase 1: Exact unversioned revision-tracked write + concurrent fresh
-      // tx.clear() + first tx calling tx.clear() — no 40P01 deadlock.
+      // tx.clear() + first tx calling tx.clear() — Tx 2 holds the Position 0
+      // schema-commit fence row and waits for Tx 1 on the clear table drain,
+      // so Tx 1's tx.clear() upgrade MUST fail fast with retryable
+      // TransactionConflictError instead of deadlocking (40P01), while Tx 2
+      // commits cleanly.
       const graph1 = graphNamed("pg_row_fence_upgrade_unversioned_rev");
       const storeA1 = createStore(graph1, rowBackendA, {
         revisionTracking: true,
@@ -1197,9 +1201,12 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       const [result1, result2] = await Promise.all([tx1Promise, tx2Promise]);
       expect(hasPostgresDeadlockCode(result1)).toBe(false);
       expect(hasPostgresDeadlockCode(result2)).toBe(false);
-      // Both transactions finish cleanly without deadlocking.
-      expect(result1).toBeUndefined();
+      expect(result1).toBeInstanceOf(TransactionConflictError);
       expect(result2).toBeUndefined();
+      const afterSubcase1 = await storeB1.nodes.Person.find();
+      expect(afterSubcase1.map((person) => person.name)).toEqual([
+        "Tx2 fresh clear",
+      ]);
 
       // Subcase 2: Load-bearing test for nonblocking row upgrade (both with a
       // brand-new uncommitted schema-commit fence row AND with an already
@@ -1326,11 +1333,11 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       ]);
 
       // Subcase 4: Adopted unversioned write under mechanism: "row" +
-      // conflict: "wait" MUST use nonblocking row-fence acquisition so holding
-      // a node row lock while a concurrent clear holds the schema row fence
-      // and waits to delete that node fails fast with TransactionConflictError
-      // instead of deadlocking (40P01). Covers both store.clear() and
-      // tx.clear() as well as brand-new uncommitted vs pre-existing fence rows.
+      // conflict: "wait" + drain: "table-lock" holding a node row FOR UPDATE
+      // lock while a concurrent clear runs MUST NOT deadlock (40P01). Because
+      // clear's EXCLUSIVE table drain blocks behind Connection A's ROW SHARE
+      // lock and ordinary unversioned writes take no schema fence row,
+      // Connection A commits cleanly and Connection B then clears everything.
       for (const testCase of [
         { clearMode: "store.clear" as const, preseedFenceRow: false },
         { clearMode: "tx.clear" as const, preseedFenceRow: true },
@@ -1347,9 +1354,6 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
           name: "Locked Target",
         });
         if (!testCase.preseedFenceRow) {
-          // Remove the schema-commit fence row committed by seeding so the
-          // concurrent clear inserts a brand-new uncommitted fence row and the
-          // adopted upgrade exercises the 1ms lock_timeout savepoint branch.
           await dbA.execute(drizzleSql`
             DELETE FROM "typegraph_fences"
             WHERE key = ${`typegraph:schema-commit:${graph4.id}`}
@@ -1393,14 +1397,15 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
             });
 
         // Give Connection B time to take the schema-commit fence row and block
-        // on DELETE FROM typegraph_nodes behind Connection A's FOR UPDATE lock.
+        // on the EXCLUSIVE table drain behind Connection A's FOR UPDATE lock.
         await new Promise((resolve) => setTimeout(resolve, 150));
         releaseAdoptedWrite.release();
 
         const adoptedError = await adoptedOutcome;
         expect(hasPostgresDeadlockCode(adoptedError)).toBe(false);
         expect(hasPostgresDeadlockCode(caughtAdoptedRowWrite)).toBe(false);
-        expect(caughtAdoptedRowWrite).toBeInstanceOf(TransactionConflictError);
+        expect(adoptedError).toBeUndefined();
+        expect(caughtAdoptedRowWrite).toBeUndefined();
 
         await expect(clearPromise).resolves.toBeUndefined();
         const afterClear = await storeB4.nodes.Person.find();
@@ -1411,8 +1416,8 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
 
       // Subcase 5: store.transaction() exposing tx.sql locks a node row FOR
       // UPDATE before issuing a typed unversioned write under wait-mode row
-      // fence while concurrent clear waits on that node -> fails fast with
-      // TransactionConflictError instead of deadlocking (40P01).
+      // fence while concurrent clear drains the table — commits cleanly without
+      // deadlocking (40P01), then clear deletes everything.
       const graph5 = graphNamed("pg_row_tx_sql_unversioned_write_no_deadlock");
       const storeA5 = createAdapterStore(graph5, rowBackendA);
       const storeB5 = createStore(graph5, rowBackendB);
@@ -1454,12 +1459,13 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       const txSqlError = await txSqlOutcome;
       expect(hasPostgresDeadlockCode(txSqlError)).toBe(false);
       expect(hasPostgresDeadlockCode(caughtTxSqlRowWrite)).toBe(false);
-      expect(caughtTxSqlRowWrite).toBeInstanceOf(TransactionConflictError);
+      expect(txSqlError).toBeUndefined();
+      expect(caughtTxSqlRowWrite).toBeUndefined();
       await expect(clearPromise5).resolves.toBeUndefined();
       expect(await storeB5.nodes.Person.count()).toBe(0);
     });
 
-    it("uses nonblocking shared unversioned write acquisition after schema-managed writes or raw SQL so mixed-store transactions never deadlock with clear()", async () => {
+    it("serializes mixed-store transactions (schema-managed + unversioned or raw SQL FOR SHARE) with clear() without deadlocks", async () => {
       const { poolA: firstPool, poolB: secondPool } = requirePools();
       const dbA = drizzle(firstPool);
       const backendA = createPostgresBackend(dbA);
@@ -1469,8 +1475,9 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       // Store (retaining FOR SHARE on schema_versions), concurrent clear takes
       // the Position 0 exclusive advisory lock and blocks on schema_versions,
       // then the first transaction writes through an unversioned Store for the
-      // same graph. Nonblocking pg_try_advisory_xact_lock_shared must fail fast
-      // with TransactionConflictError instead of deadlocking (40P01).
+      // same graph. Because ordinary unversioned writes take no Position 0
+      // lock, the mixed transaction completes without deadlocking (40P01) and
+      // the waiting clear removes both writes cleanly.
       for (const clearMode of ["store.clear", "tx.clear"] as const) {
         const graph = graphNamed(
           `pg_mixed_managed_then_unversioned_${clearMode.replace(".", "_")}`,
@@ -1526,7 +1533,8 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
         const mixedError = await mixedTxErrorPromise;
         expect(hasPostgresDeadlockCode(mixedError)).toBe(false);
         expect(hasPostgresDeadlockCode(caughtMixedWrite)).toBe(false);
-        expect(caughtMixedWrite).toBeInstanceOf(TransactionConflictError);
+        expect(mixedError).toBeUndefined();
+        expect(caughtMixedWrite).toBeUndefined();
 
         await expect(clearPromise).resolves.toBeUndefined();
         const remaining = await managedStoreB.nodes.Person.find();
@@ -1537,7 +1545,8 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
 
       // Subcase 3: store.transaction() exposing tx.sql takes raw FOR SHARE on
       // schema_versions before an unversioned write while clear() waits on
-      // schema_versions — must fail fast with TransactionConflictError, not 40P01.
+      // schema_versions — completes cleanly without 40P01 deadlock, then clear
+      // deletes everything.
       const rawSqlGraph = graphNamed("pg_tx_sql_share_then_unversioned_write");
       const [schemaSeedStore] = await createAdapterStoreWithSchema(
         rawSqlGraph,
@@ -1584,7 +1593,8 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       const rawSqlError = await rawSqlErrorPromise;
       expect(hasPostgresDeadlockCode(rawSqlError)).toBe(false);
       expect(hasPostgresDeadlockCode(caughtInTxSql)).toBe(false);
-      expect(caughtInTxSql).toBeInstanceOf(TransactionConflictError);
+      expect(rawSqlError).toBeUndefined();
+      expect(caughtInTxSql).toBeUndefined();
       await expect(clearAfterRawSql).resolves.toBeUndefined();
       expect(await clearStoreB.nodes.Person.count()).toBe(0);
 
