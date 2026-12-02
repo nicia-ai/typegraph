@@ -100,6 +100,7 @@ import { type ConstraintFenceReason } from "../constraints";
 import {
   assertNativeTransactionLive,
   doomNativeTransaction,
+  markNativeTransactionLowerOrderLock,
   transactionWriteAccessRefusal,
 } from "../native-transaction-state";
 import {
@@ -252,26 +253,24 @@ export function memoizeLeasedSchemaFence(
 
 /**
  * Marks a `"reusable"` TypeGraph-owned transaction session as eligible for
- * lazy schema-fence leasing. The first managed write acquires the fence;
- * read-only transactions pay nothing and retain their existing
- * visibility/locking behavior.
+ * lazy schema-fence (and unversioned clear-write fence) leasing. The first
+ * managed write acquires the fence; read-only transactions pay nothing and
+ * retain their existing visibility/locking behavior.
  *
  * Custom transaction backends deliberately take the callback unchanged: their
  * savepoint/connection lifetime has not been audited by TypeGraph, so their
  * managed writes retain the conservative per-call fence behavior.
  */
 async function withTransactionSchemaFenceLease<T>(
-  ctx: Pick<WriteTransactionContext, "graphId" | "schemaVersion">,
   target: OperationBackend,
   transactionSession: TransactionSession,
   fn: () => Promise<T>,
 ): Promise<T> {
-  const state = transactionSession.managedWrite;
-  const expectedVersion = ctx.schemaVersion;
-  if (expectedVersion === undefined || !isFirstPartyFactory(target)) {
+  if (!isFirstPartyFactory(target)) {
     return fn();
   }
 
+  const state = transactionSession.managedWrite;
   const leases = new Map<string, Promise<void>>();
   state.schemaFenceLeases = leases;
   const unregister = registerSavepointState(transactionSession.native, () => {
@@ -366,6 +365,37 @@ export function forceWriteTransactionRevision(
   if (session === undefined) return false;
   session.wrote = true;
   return true;
+}
+
+/**
+ * Reconciles a transaction session's managed write state after `tx.clear()`
+ * wiped the graph inside the still-open transaction:
+ *
+ * - Drops any leased schema fences, because `clearGraph` deleted the graph's
+ *   `schema_versions` rows.
+ * - Clears `writeSession.wrote`, because `tx.clear()` already reseeded the live
+ *   revision clock when revision tracking is enabled; any write after
+ *   `tx.clear()` will flip `wrote` back to `true` and advance once at commit.
+ * - Records `lock` on a reusable write session if it had not yet taken one, so
+ *   subsequent writes in the same transaction reuse the acquired graph lock.
+ */
+export function resetWriteTransactionAfterClear(
+  operation: OperationEntry,
+  lock?: GraphWriteLock,
+): void {
+  const state = managedWriteState(operation);
+  if (state === undefined) return;
+  state.schemaFenceLeases?.clear();
+  const session = state.writeSession;
+  if (session === undefined) return;
+  session.wrote = false;
+  if (
+    lock !== undefined &&
+    session.fenceEvidence === "reusable" &&
+    session.lock === undefined
+  ) {
+    session.lock = lock;
+  }
 }
 
 /*
@@ -587,7 +617,7 @@ export async function withWriteTransactionSession<T>(
   });
   try {
     const result = await (fenceEvidence === "reusable" ?
-      withTransactionSchemaFenceLease(ctx, target, transactionSession, fn)
+      withTransactionSchemaFenceLease(target, transactionSession, fn)
     : fn());
     // A unit whose savepoint could not be rolled back doomed the transaction:
     // the callback may have caught that failure, but the transaction must not
@@ -627,8 +657,12 @@ export async function lockSchemaVersionForStoreWrite(
 ): Promise<void> {
   const expectedVersion = ctx.schemaVersion;
   if (expectedVersion === undefined) return;
-
   const backend = operationEntryBackend(entry);
+
+  markNativeTransactionLowerOrderLock(
+    operationEntrySession(entry)?.native,
+    ctx.graphId,
+  );
   const leases = schemaFenceLeases(entry);
   const leaseKey = schemaFenceLeaseKey(ctx.graphId, expectedVersion);
   const existingLease = leases?.get(leaseKey);
@@ -1403,6 +1437,12 @@ function runInWriteTransactionAttempt<T>(
       if (acquisition !== undefined)
         held?.set(ctx.graphId, acquisition.promise);
       const expectedSchemaVersion = ctx.schemaVersion;
+      if (expectedSchemaVersion !== undefined) {
+        markNativeTransactionLowerOrderLock(
+          operationEntrySession(frame)?.native,
+          ctx.graphId,
+        );
+      }
       const combinedSchemaGraphFence =
         (
           !options?.schemaFenceInFirstWrite &&
@@ -1426,6 +1466,13 @@ function runInWriteTransactionAttempt<T>(
           if (!options?.schemaFenceInFirstWrite) {
             await lockSchemaVersionForStoreWrite(ctx, frame);
           }
+          // Every write frame acquires row locks (and optionally the graph
+          // write lock) below Position 0, so a subsequent `tx.clear()` on this
+          // native transaction must upgrade nonblockingly.
+          markNativeTransactionLowerOrderLock(
+            operationEntrySession(frame)?.native,
+            ctx.graphId,
+          );
           if (!acquiresLock) {
             const heldEvidence =
               session?.lock ?? (await heldLock) ?? uncapturedGraphWriteLock();

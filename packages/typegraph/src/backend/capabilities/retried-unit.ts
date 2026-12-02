@@ -16,7 +16,11 @@
  */
 import { ConfigurationError, TransactionConflictError } from "../../errors";
 import { delay } from "../../utils/delay";
-import { isSerializationFailure } from "../../utils/sql-errors";
+import {
+  isRetryableConflictError,
+  isSerializationFailure,
+  markRetryableConflictError,
+} from "../../utils/sql-errors";
 import {
   type AsyncContextStore,
   createAsyncContextLoader,
@@ -208,19 +212,26 @@ function classifyRetriedUnitFailure(
   options: RetriedUnitOptions,
 ): RetriedUnitFailureDisposition {
   const unwrapped = unwrapNestedConflict(error);
-  if (
-    !(unwrapped instanceof TransactionReplayRequired) &&
-    !isSerializationFailure(unwrapped, options.target)
-  ) {
+  const retryable =
+    unwrapped instanceof TransactionReplayRequired ||
+    (error instanceof TransactionConflictError ?
+      isSerializationFailure(error, options.target) ||
+      isSerializationFailure(unwrapped, options.target)
+    : isSerializationFailure(unwrapped, options.target));
+  if (!retryable) {
     return { retry: false, reported: error };
   }
   if (attemptNumber < options.attempts) return { retry: true };
+  const exhausted = new TransactionConflictError(
+    { operation: options.operation, attempts: options.attempts },
+    { cause: unwrapped },
+  );
   return {
     retry: false,
-    reported: new TransactionConflictError(
-      { operation: options.operation, attempts: options.attempts },
-      { cause: unwrapped },
-    ),
+    reported:
+      isRetryableConflictError(error) ?
+        markRetryableConflictError(exhausted)
+      : exhausted,
   };
 }
 

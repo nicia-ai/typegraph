@@ -16,12 +16,13 @@
  *     J14/J15), plus adopted merge writer-slot acquisition (J20) and
  *     composed merge snapshot enforcement (J21), adopted schema fence
  *     evidence (J22), the store-owned write unit's replay decision (J23),
- *     and the node-row lock omissions under a writer-serializing plan (J24
+ *     the node-row lock omissions under a writer-serializing plan (J24
  *     SQLite's closed node-delete program, J25 hard delete's lock read, J26
  *     import's skipped-node endpoint read, J27 a composition cascade's
- *     member locks, J28 a node update's planning read) — enumerated in both
- *     directions, keyed on `(file, trimmed
- *     line)` so line drift cannot rot the pin.
+ *     member locks, J28 a node update's planning read), J29 SQLite adopted
+ *     read-set writer-slot witness, and the PostgreSQL exclusive schema-clear
+ *     / unversioned-write fence (J30) — enumerated in both directions, keyed
+ *     on `(file, trimmed line)` so line drift cannot rot the pin.
  *
  *     J18 is not one of J1-J8: those eight sites are the ones that used to
  *     spell `dialect === "postgres"` inline before this ratchet, while
@@ -302,6 +303,13 @@ const CALL_SITES: readonly InventoryEntry[] = [
     reason:
       "A SQLite read-set check inside an adopted transaction needs a writer-slot witness from the same native generation before it reads.",
   },
+  {
+    file: "backend/drizzle/postgres.ts",
+    line: "const resolvedPlan = resolveWriteFencePlan(fenceTarget);",
+    site: "J30",
+    reason:
+      "resolveClearFencePlan resolves the PostgreSQL clear fence plan (exclusive schema-clear fence with read_committed check, advisory lock / FOR UPDATE or nonblocking upgrade, portable fence row, and unversioned clear table drain).",
+  },
 ];
 
 /** The 5 files every lock site (J1-J8) lives in — zero dialect literals here. */
@@ -463,13 +471,13 @@ function scanSourceTree<T>(
   );
 }
 
-describe("T17 — resolveWriteFencePlan has exactly 27 call sites", () => {
+describe("T17 — resolveWriteFencePlan has exactly 28 call sites", () => {
   const found = scanSourceTree(scanForResolveCalls);
   const diff = diffAgainstInventory(found, CALL_SITES);
 
-  it("has exactly the 27 declared call sites, both directions", () => {
-    expect(found).toHaveLength(27);
-    expect(CALL_SITES).toHaveLength(27);
+  it("has exactly the 28 declared call sites, both directions", () => {
+    expect(found).toHaveLength(28);
+    expect(CALL_SITES).toHaveLength(28);
     const undeclaredReport = diff.undeclared.map(
       (site) => `${site.file}:${String(site.lineNumber)}  ${site.line}`,
     );

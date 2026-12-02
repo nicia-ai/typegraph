@@ -66,7 +66,9 @@ import {
   SchemaFenceTimeoutError,
   StaleVersionError,
   TransactionCallRefusedError,
+  TransactionConflictError,
   TransactionDoomedError,
+  UnsupportedBackendCapabilityError,
 } from "../../errors";
 import {
   adjacencyIndexAdoptionDdl,
@@ -119,8 +121,12 @@ import {
   isPostgresConcurrentDdlRaceError,
   isPostgresLockTimeout,
   isSerializationFailure,
+  markRetryableConflictError,
 } from "../../utils/sql-errors";
-import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../advisory-lock-namespaces";
+import {
+  IDENTITY_ADVISORY_LOCK_NAMESPACE,
+  RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
+} from "../advisory-lock-namespaces";
 import {
   type AtomicEdgeConvergenceInput,
   type AtomicEdgeConvergenceResult,
@@ -153,8 +159,11 @@ import {
 } from "../capabilities/retried-unit";
 import { markSchemaFencedInsertEligibleUnderFence } from "../capabilities/schema-fenced-insert";
 import {
+  fenceRowKey,
+  isFirstPartyFactory,
   markFirstPartyFactory,
   registerFirstPartyProfile,
+  requireFenceLockTables,
   requireWriteFence,
   resolveWriteFencePlan,
   type WriteFencePlan,
@@ -200,6 +209,14 @@ import {
   nowIso,
   POSTGRES_ROW_MAPPER_CONFIG,
 } from "../row-mappers";
+import {
+  type AdmittedFenceSavepointRunner,
+  markClearTableDrainConflictError,
+  registerSchemaClearFence,
+  type SchemaClearFenceMode,
+  type SchemaClearFenceParams,
+  type SchemaClearFenceSession,
+} from "../schema-clear-fence";
 import {
   registerDriverSavepointScope,
   registerSavepointGuard,
@@ -356,8 +373,11 @@ import {
 } from "./postgres-allocation-schema";
 import {
   advisoryLockSingleExpression,
+  postgresClearTableDrainSql,
   postgresDdlLockStatement,
   postgresFenceSql,
+  tryAdvisoryLockExpression,
+  tryAdvisoryLockSingleExpression,
 } from "./postgres-fence-sql";
 import {
   createPostgresTables as buildPostgresTables,
@@ -712,6 +732,18 @@ async function withConcurrentCreateRetry<T>(run: () => Promise<T>): Promise<T> {
 function extensionDdlLockKey(extension: DatabaseExtensionName): string {
   return `typegraph:extension-ddl:${extension}`;
 }
+
+const NOOP_SCHEMA_CLEAR_FENCE_SESSION: SchemaClearFenceSession = {
+  acquireGraphWriteLock: () => Promise.resolve(undefined),
+  acquireIdentityLock: () => Promise.resolve(),
+  drainWriters: () => Promise.resolve(),
+};
+
+const ROW_FENCE_UPGRADE_UNSUPPORTED_SUGGESTION =
+  'A derived writeFence: { mechanism: "row", conflict: "wait" } profile does not guarantee PostgreSQL FOR UPDATE NOWAIT or lock_timeout primitives required to safely upgrade an in-progress wait-mode transaction without deadlocking. Run tx.clear() as the first operation in a TypeGraph-owned transaction, use store.clear(), or declare conflict: "commit-time" for an optimistic engine.';
+
+const CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED_SUGGESTION =
+  'A derived wait-mode PostgreSQL profile with drain: "table-lock" does not guarantee nonblocking table locks (NOWAIT) required to drain concurrent writers across multiple content tables without deadlocking. Use the bundled PostgreSQL backend, declare drain: "quiescent" when concurrent writers are excluded out of band, or declare writeFence: { mechanism: "row", conflict: "commit-time" } for an optimistic engine.';
 
 /**
  * The keyed-exclusion namespace both halves of the schema fence acquire
@@ -2827,6 +2859,8 @@ function buildPostgresEngineProfileInternal(
       const { backend, contributionReadGate, drainAndClose } =
         createTransactionBackend({
           db: tx,
+          rootDb:
+            txIsFirstParty && !isPostgresTransactionHandle(db) ? db : undefined,
           serializedResource,
           connection,
           adapterOptions,
@@ -3828,6 +3862,14 @@ type CreatePostgresOperationBackendOptions = Readonly<{
   /** Whether this operation backend is bound to an explicit transaction. */
   transactionScoped: boolean;
   /**
+   * The root Drizzle database that opened this transaction, when opened by a
+   * first-party root PostgreSQL backend (never on a transaction-scoped backend
+   * over a caller's transaction or an adopted transaction). Used only by root
+   * `store.clear()`'s zero-lock waiter after a failed clear transaction has
+   * rolled back and released all locks.
+   */
+  rootDb?: AnyPgDatabase | undefined;
+  /**
    * The root backend's own `catalog` bag, threaded through so this call
    * exposes the SAME object rather than building a second one from `db` /
    * `executionAdapter` — see `EngineProvisioning.catalog`. Omitted on the
@@ -3861,6 +3903,8 @@ type CreatePostgresOperationBackendOptions = Readonly<{
 
 type CreatePostgresTransactionBackendOptions = Readonly<{
   db: AnyPgDatabase;
+  /** See {@link CreatePostgresOperationBackendOptions.rootDb}. */
+  rootDb?: AnyPgDatabase | undefined;
   /**
    * The physical connection `db` runs on, the identity of its statement
    * queue. Required when `db` is a savepoint scope on an enclosing
@@ -3926,6 +3970,7 @@ function createPostgresOperationBackend(
     schemaVersionsTable,
     fenceTarget,
     transactionScoped,
+    rootDb,
     catalog,
     allocationSchema,
     lineage,
@@ -4563,6 +4608,622 @@ function createPostgresOperationBackend(
     });
   }
 
+  function resolveClearFencePlan(): WriteFencePlan {
+    const resolvedPlan = resolveWriteFencePlan(fenceTarget);
+    return resolvedPlan;
+  }
+
+  /**
+   * Acquires one keyed portable fence row (`namespace:graphId`) under a `row`
+   * write-fence plan — shared by Position 0 (`SCHEMA_COMMIT_FENCE_NAMESPACE`),
+   * Position 1 (`RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE`), and Position 2
+   * (`IDENTITY_ADVISORY_LOCK_NAMESPACE`).
+   *
+   * - `conflict: "commit-time"` or `mode: "acquire"` uses the portable fence
+   *   upsert without PostgreSQL-only `FOR UPDATE NOWAIT` or `lock_timeout`.
+   * - `conflict: "wait"` with `mode: "upgrade"` refuses upfront on derived
+   *   profiles (`!isFirstPartyFactory(fenceTarget)`) with
+   *   `ROW_FENCE_UPGRADE_UNSUPPORTED`, and on bundled PostgreSQL runs a
+   *   savepoint-guarded `FOR UPDATE NOWAIT` (plus a 1ms `lock_timeout` bound
+   *   for brand-new uncommitted fence rows) surfacing contention as retryable
+   *   {@link TransactionConflictError}.
+   */
+  async function acquireKeyedRowFence(
+    plan: Extract<WriteFencePlan, { kind: "row" }>,
+    params: Readonly<{
+      namespace: string;
+      graphId: string;
+      mode: SchemaClearFenceMode;
+      operation: string;
+      savepointName: string;
+      unsupportedSuggestion: string;
+      runSavepoint: AdmittedFenceSavepointRunner;
+    }>,
+  ): Promise<GraphWriteFenceAcquisition> {
+    const acquireStatement = toDrizzleSql(
+      plan.sql.acquireKeyedWithIsolation(params.namespace, params.graphId),
+      "postgres",
+    );
+    if (plan.conflict === "commit-time" || params.mode === "acquire") {
+      // Optimistic (`conflict: "commit-time"`) engines resolve conflicts at
+      // commit without blocking row-lock waits, and fresh `"acquire"` calls
+      // hold no lower-order lock; both use the portable fence upsert without
+      // PostgreSQL-only `FOR UPDATE NOWAIT` or `lock_timeout`.
+      const row = await execGet<Record<string, unknown>>(acquireStatement);
+      return readGraphWriteFenceAcquisition(row);
+    }
+    // Wait-mode nonblocking row-fence upgrade requires PostgreSQL's
+    // `FOR UPDATE NOWAIT` and `lock_timeout` primitives. The portable `row`
+    // profile does not guarantee those primitives on derived PostgreSQL-wire
+    // engines, so refuse before issuing unsupported SQL.
+    if (!isFirstPartyFactory(fenceTarget)) {
+      throw new UnsupportedBackendCapabilityError(
+        params.operation,
+        "nonblocking row-fence lock upgrade",
+        {
+          code: "ROW_FENCE_UPGRADE_UNSUPPORTED",
+          graphId: params.graphId,
+          mechanism: "row",
+          conflict: plan.conflict,
+        },
+        params.unsupportedSuggestion,
+      );
+    }
+    const fenceKey = fenceRowKey(params.namespace, params.graphId);
+    try {
+      return await params.runSavepoint(params.savepointName, async () => {
+        // Nonblocking lock on an already-committed fence row: fails
+        // immediately with 55P03 if another transaction holds it.
+        const fencesTable = sql.identifier(
+          requireDefined(tableNames.fences),
+        );
+        const locked = await execGet<{ generation: number }>(sql`
+          SELECT generation
+          FROM ${fencesTable}
+          WHERE key = ${fenceKey}
+          FOR UPDATE NOWAIT
+        `);
+        if (locked !== undefined) {
+          const row = await execGet<Record<string, unknown>>(acquireStatement);
+          return readGraphWriteFenceAcquisition(row);
+        }
+        // No committed fence row exists yet in our snapshot. A competing
+        // transaction may have inserted it uncommitted; bound
+        // XactLockTableWait with a 1ms local lock_timeout inside this
+        // savepoint so contention surfaces as 55P03 instead of a 40P01
+        // deadlock, and restore the caller's lock_timeout on success.
+        const setting = await execGet<{ value: string }>(
+          sql`SELECT current_setting('lock_timeout') AS value`,
+        );
+        const previousTimeout = setting?.value;
+        await execRun(sql`SELECT set_config('lock_timeout', '1ms', true)`);
+        const row = await execGet<Record<string, unknown>>(acquireStatement);
+        if (previousTimeout !== undefined) {
+          await execRun(
+            sql`SELECT set_config('lock_timeout', ${previousTimeout}, true)`,
+          );
+        }
+        return readGraphWriteFenceAcquisition(row);
+      });
+    } catch (error) {
+      if (
+        error instanceof SavepointRecoveryFailure ||
+        !isPostgresLockTimeout(error)
+      ) {
+        throw error;
+      }
+      throw markRetryableConflictError(
+        new TransactionConflictError(
+          { operation: params.operation, attempts: 1 },
+          { cause: error },
+        ),
+      );
+    }
+  }
+
+  /**
+   * Zero-lock waiter invoked by root `store.clear()` AFTER its failed clear
+   * transaction has completely rolled back and released Positions 0, 1, 2, and
+   * any Position 3 table locks.
+   *
+   * Opens a fresh `read committed` transaction holding zero locks and probes
+   * each content table one at a time behind a savepoint that is ALWAYS rolled
+   * back (even on success) so no probe lock is ever retained across tables. On
+   * the first contended table (`55P03`), the waiter transaction holds zero
+   * locks in the entire database (in-degree 0 in the wait-for graph -> cannot
+   * deadlock with any writer on any graph), so it safely blocks on that single
+   * table (`EXCLUSIVE MODE`) until the active writer commits or rolls back,
+   * then immediately returns and releases the table lock so `store.clear()`
+   * can retry cleanly.
+   */
+  async function waitForContendedClearDrain(
+    rootDatabase: AnyPgDatabase,
+    drainTables: readonly string[],
+  ): Promise<void> {
+    await openPostgresEngineTransaction(
+      rootDatabase,
+      async (waitTx) => {
+        const waitSession = createPostgresTransactionSession(
+          waitTx,
+          adapterOptions,
+        );
+        for (const table of drainTables) {
+          const nowaitQuery = toDrizzleSql(
+            postgresClearTableDrainSql([table], { nowait: true }),
+            "postgres",
+          );
+          let busy = false;
+          try {
+            await runSessionSavepoint(
+              {
+                executeControl: (statement) =>
+                  waitSession.operation.execute(sql.raw(statement)),
+                enterDriverScope: waitSession.enterDriverScope,
+              },
+              "typegraph_clear_drain_probe",
+              async () => {
+                await waitSession.operation.execute(nowaitQuery);
+                // Always roll back the probe savepoint so an uncontended
+                // table lock is released immediately before probing the next
+                // table (zero locks held across probes).
+                return {
+                  action: "rollback",
+                  value: undefined,
+                  cause: undefined,
+                };
+              },
+            );
+          } catch (error) {
+            if (
+              error instanceof SavepointRecoveryFailure ||
+              !isPostgresLockTimeout(error)
+            ) {
+              throw error;
+            }
+            busy = true;
+          }
+          if (busy) {
+            // Zero locks are held in this transaction (in-degree 0 in the
+            // wait-for graph), so blocking on this single contended table
+            // cannot deadlock with any writer on any graph.
+            const waitQuery = toDrizzleSql(
+              postgresClearTableDrainSql([table], { nowait: false }),
+              "postgres",
+            );
+            await waitSession.operation.execute(waitQuery);
+            return;
+          }
+        }
+      },
+      { isolationLevel: "read committed" },
+    );
+  }
+
+  function assertClearTableDrainSupported(
+    plan: Extract<WriteFencePlan, { kind: "lock" | "row" }>,
+    params: SchemaClearFenceParams,
+  ): void {
+    if (plan.drain !== "table-lock") return;
+    const isOptimisticCommitTime =
+      plan.kind === "row" && plan.conflict === "commit-time";
+    if (isOptimisticCommitTime || isFirstPartyFactory(fenceTarget)) return;
+    throw new UnsupportedBackendCapabilityError(
+      params.operation,
+      "nonblocking clear table-drain",
+      {
+        code: "CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED",
+        graphId: params.graphId,
+        mechanism: plan.kind === "lock" ? "advisory" : "row",
+        drain: plan.drain,
+        mode: params.mode,
+      },
+      CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED_SUGGESTION,
+    );
+  }
+
+  /**
+   * Position 3: drains concurrent writers on the content relations (`nodes`,
+   * `edges`, `uniques`, and `edgeClaims` when provisioned) strictly AFTER
+   * Positions 0, 1, and 2 have been acquired — for both unversioned and
+   * schema-managed `clear()` calls.
+   *
+   * Ordinary unversioned (`createStore`) writes take no per-write schema or
+   * clear fence (preserving single-statement write fusion, zero-overhead
+   * unmanaged `row`-fence concurrency, and the documented offline first-schema
+   * installation behavior). Draining on the clear side under
+   * `drain: "table-lock"` serializes every clear (managed or unversioned)
+   * against concurrent unversioned writers with zero cost to ordinary writes:
+   * - `drain: "quiescent"`: takes no table lock (`drain: "none"` is already
+   *   refused upfront by `requireWriteFence(..., "drain")`).
+   * - Optimistic `conflict: "commit-time"`: runs the portable table lock
+   *   statement (`FenceSql.lockTables` has no `NOWAIT` option, and commit-time
+   *   engines have no blocking lock waits).
+   * - Derived wait-mode profiles (`advisory` or `row` `conflict: "wait"`) with
+   *   `drain: "table-lock"`: refused upfront (for BOTH `mode: "acquire"` and
+   *   `mode: "upgrade"`) by {@link assertClearTableDrainSupported} before any
+   *   isolation or lock SQL is issued, because `FenceSql.lockTables` cannot
+   *   guarantee `NOWAIT` and a blocking multi-table lock can deadlock with a
+   *   writer that touches `edges` before `nodes`.
+   * - Every bundled wait-mode PostgreSQL backend (both `advisory` and `row`
+   *   `conflict: "wait"`), for BOTH `mode: "acquire"` AND `mode: "upgrade"`:
+   *   runs `EXCLUSIVE MODE NOWAIT` behind the admitted savepoint. PostgreSQL
+   *   acquires multi-table locks one at a time, and ordinary writers on any
+   *   graph can touch `edges` before `nodes` (e.g. soft-deleting an edge then
+   *   creating a node). Using `NOWAIT` behind a savepoint immediately rolls back
+   *   and releases any earlier table lock acquired in the statement before
+   *   surfacing contention as retryable {@link TransactionConflictError} — so
+   *   `tx.clear()` fails fast / retries cleanly without deadlocking, and root
+   *   `store.clear()` rolls back all locks, waits zero-lock via
+   *   {@link waitForContendedClearDrain}, and retries.
+   */
+  async function acquireClearTableDrain(
+    plan: Extract<WriteFencePlan, { kind: "lock" | "row" }>,
+    params: SchemaClearFenceParams,
+    onDrainTables: (tables: readonly string[]) => void,
+  ): Promise<void> {
+    if (plan.drain !== "table-lock") return;
+    assertClearTableDrainSupported(plan, params);
+    const isOptimisticCommitTime =
+      plan.kind === "row" && plan.conflict === "commit-time";
+    const edgeClaimsExists = await commonOperationMembers.tableExists(
+      tableNames.edgeClaims,
+    );
+    const drainTables = [
+      tableNames.nodes,
+      tableNames.edges,
+      tableNames.uniques,
+      ...(edgeClaimsExists ? [tableNames.edgeClaims] : []),
+    ];
+    if (isOptimisticCommitTime) {
+      const statement =
+        isFirstPartyFactory(fenceTarget) ?
+          postgresClearTableDrainSql(drainTables, { nowait: false })
+        : requireFenceLockTables(plan, "lockSchemaVersionForClear")(
+            drainTables,
+            "access-exclusive",
+          );
+      await execRun(toDrizzleSql(statement, "postgres"));
+      return;
+    }
+    onDrainTables(drainTables);
+    const nowaitStatement = toDrizzleSql(
+      postgresClearTableDrainSql(drainTables, { nowait: true }),
+      "postgres",
+    );
+    try {
+      await params.runSavepoint("typegraph_clear_table_drain", async () => {
+        await execRun(nowaitStatement);
+      });
+    } catch (error) {
+      if (
+        error instanceof SavepointRecoveryFailure ||
+        !isPostgresLockTimeout(error)
+      ) {
+        throw error;
+      }
+      throw markClearTableDrainConflictError(
+        markRetryableConflictError(
+          new TransactionConflictError(
+            { operation: params.operation, attempts: 1 },
+            { cause: error },
+          ),
+        ),
+      );
+    }
+  }
+
+  /**
+   * The exclusive schema fence for clearing a graph on PostgreSQL, returning a
+   * staged {@link SchemaClearFenceSession} so Store clear follows the strict
+   * global lock order `Position 0 -> Position 1 -> Position 2 -> Position 3`:
+   *
+   * - **Upfront capability refusal:** before issuing any isolation or lock SQL,
+   *   refuses derived wait-mode `row` profiles on `mode: "upgrade"`
+   *   (`ROW_FENCE_UPGRADE_UNSUPPORTED`) and derived wait-mode profiles
+   *   (`advisory` or `row` `conflict: "wait"`) declaring `drain: "table-lock"`
+   *   on BOTH `mode: "acquire"` and `mode: "upgrade"`
+   *   (`CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED`).
+   * - **Position 0 (acquired here):** schema-commit fence (`advisory` +
+   *   `schema_versions FOR UPDATE [NOWAIT]`, or `row` fence on
+   *   `typegraph:schema-commit`), plus the `expectedVersion` check when
+   *   schema-managed. Effective `read_committed` isolation is observed on the
+   *   pinned session BEFORE taking any lock under BOTH `lock` and `row` plans
+   *   so a stale `REPEATABLE READ` / `SERIALIZABLE` snapshot (or an unprovable
+   *   `unknown` isolation) cannot miss concurrent unversioned commits.
+   * - **Position 1 (`session.acquireGraphWriteLock`):** per-graph write lock
+   *   (`typegraph:recorded-graph-write`), blocking on `"acquire"` or
+   *   nonblocking on `"upgrade"`.
+   * - **Position 2 (`session.acquireIdentityLock`):** per-graph identity lock
+   *   (`typegraph:identity`), blocking on `"acquire"` or nonblocking on
+   *   `"upgrade"`.
+   * - **Position 3 (`session.drainWriters`):** relation-level writer drain
+   *   (`LOCK TABLE ... IN EXCLUSIVE MODE NOWAIT` on bundled wait-mode
+   *   PostgreSQL, or portable `lockTables` on optimistic `commit-time` engines)
+   *   for BOTH unversioned and schema-managed clears under
+   *   `drain: "table-lock"`, strictly after Positions 0, 1, and 2 so
+   *   revision-tracked and identity writers never deadlock against the drain
+   *   and unversioned commits never tear against a managed clear.
+   */
+  async function lockSchemaVersionForClear(
+    params: SchemaClearFenceParams,
+  ): Promise<SchemaClearFenceSession> {
+    if (!transactionScoped) {
+      throw new ConfigurationError(
+        "The schema clear fence requires an explicit PostgreSQL transaction.",
+        {
+          code: "SCHEMA_WRITE_FENCE_TRANSACTION_REQUIRED",
+          graphId: params.graphId,
+        },
+      );
+    }
+    const resolvedPlan = resolveClearFencePlan();
+    if (
+      resolvedPlan.kind === "unfenced" &&
+      params.expectedVersion === undefined
+    ) {
+      return NOOP_SCHEMA_CLEAR_FENCE_SESSION;
+    }
+    const plan = requireWriteFence(
+      resolvedPlan,
+      "The PostgreSQL schema clear fence",
+      "drain",
+    );
+    if (
+      plan.kind === "engine-serialized" ||
+      plan.kind === "caller-serialized"
+    ) {
+      if (params.expectedVersion !== undefined) {
+        const active = await commonOperationMembers.getActiveSchema(
+          params.graphId,
+        );
+        assertActiveSchemaVersion(
+          params.graphId,
+          params.expectedVersion,
+          active?.version ?? 0,
+        );
+      }
+      return NOOP_SCHEMA_CLEAR_FENCE_SESSION;
+    }
+
+    // Refuse unsupported fence primitives statically BEFORE observing
+    // isolation or acquiring any lock so a refused clear issues zero SQL.
+    if (
+      plan.kind === "row" &&
+      plan.conflict === "wait" &&
+      params.mode === "upgrade" &&
+      !isFirstPartyFactory(fenceTarget)
+    ) {
+      throw new UnsupportedBackendCapabilityError(
+        params.operation,
+        "nonblocking row-fence lock upgrade",
+        {
+          code: "ROW_FENCE_UPGRADE_UNSUPPORTED",
+          graphId: params.graphId,
+          mechanism: "row",
+          conflict: plan.conflict,
+        },
+        ROW_FENCE_UPGRADE_UNSUPPORTED_SUGGESTION,
+      );
+    }
+    assertClearTableDrainSupported(plan, params);
+
+    // Observe effective transaction isolation on the pinned session BEFORE
+    // acquiring any lock or deleting rows — for BOTH `lock` AND `row` plans.
+    // Ordinary unversioned writers never advance `typegraph:schema-commit`,
+    // and managed writers under `lock` hold `schema_versions` `FOR SHARE`
+    // without modifying it; a snapshot isolation (`repeatable read` or
+    // `serializable`) whose snapshot predates another writer's commit can
+    // acquire the schema fence and table drain and then miss that writer's
+    // newly committed rows during deletion.
+    const isolationRow = await execGet<Record<string, unknown>>(
+      toDrizzleSql(plan.sql.isolationFact(), "postgres"),
+    );
+    const observedAcquisition = readGraphWriteFenceAcquisition(isolationRow);
+    assertSchemaWriteObservesEarlierWriters(
+      params.graphId,
+      observedAcquisition,
+    );
+
+    switch (plan.kind) {
+      case "lock": {
+        if (params.mode === "upgrade") {
+          const lockResult = await execGet<{ acquired: boolean }>(
+            toDrizzleSql(
+              portableSql`SELECT ${tryAdvisoryLockSingleExpression(params.graphId)} AS acquired`,
+              "postgres",
+            ),
+          );
+          if (lockResult?.acquired !== true) {
+            throw markRetryableConflictError(
+              new TransactionConflictError({
+                operation: params.operation,
+                attempts: 1,
+              }),
+            );
+          }
+        } else {
+          await execRun(
+            toDrizzleSql(
+              portableSql`SELECT ${advisoryLockSingleExpression(params.graphId)}`,
+              "postgres",
+            ),
+          );
+        }
+
+        const lockRowsQuery =
+          params.mode === "upgrade" ?
+            sql`
+              SELECT ${schemaVersionsTable.version} AS version,
+                ${schemaVersionsTable.isActive} AS is_active
+              FROM ${schemaVersionsTable}
+              WHERE ${schemaVersionsTable.graphId} = ${params.graphId}
+              ORDER BY ${schemaVersionsTable.version}
+              FOR UPDATE NOWAIT
+            `
+          : sql`
+            SELECT ${schemaVersionsTable.version} AS version,
+              ${schemaVersionsTable.isActive} AS is_active
+            FROM ${schemaVersionsTable}
+            WHERE ${schemaVersionsTable.graphId} = ${params.graphId}
+            ORDER BY ${schemaVersionsTable.version}
+            FOR UPDATE
+          `;
+
+        type LockedSchemaRow = Readonly<{
+          version: number;
+          is_active: boolean;
+        }>;
+        let lockedRows: readonly LockedSchemaRow[];
+        if (params.mode === "upgrade") {
+          try {
+            lockedRows = await params.runSavepoint(
+              "typegraph_clear_schema_fence",
+              () => execAll<LockedSchemaRow>(lockRowsQuery),
+            );
+          } catch (error) {
+            if (
+              error instanceof SavepointRecoveryFailure ||
+              !isPostgresLockTimeout(error)
+            ) {
+              throw error;
+            }
+            throw markRetryableConflictError(
+              new TransactionConflictError(
+                { operation: params.operation, attempts: 1 },
+                { cause: error },
+              ),
+            );
+          }
+        } else {
+          lockedRows = await execAll<LockedSchemaRow>(lockRowsQuery);
+        }
+
+        if (params.expectedVersion !== undefined) {
+          const activeRow = lockedRows.find((row) => row.is_active);
+          if (activeRow === undefined) {
+            const settled = await commonOperationMembers.getActiveSchema(
+              params.graphId,
+            );
+            throw new StaleVersionError({
+              graphId: params.graphId,
+              expected: params.expectedVersion,
+              actual: settled?.version ?? 0,
+            });
+          }
+          assertActiveSchemaVersion(
+            params.graphId,
+            params.expectedVersion,
+            activeRow.version,
+          );
+        }
+        break;
+      }
+      case "row": {
+        await acquireKeyedRowFence(plan, {
+          namespace: SCHEMA_COMMIT_FENCE_NAMESPACE,
+          graphId: params.graphId,
+          mode: params.mode,
+          operation: params.operation,
+          savepointName: "typegraph_clear_schema_fence",
+          unsupportedSuggestion: ROW_FENCE_UPGRADE_UNSUPPORTED_SUGGESTION,
+          runSavepoint: params.runSavepoint,
+        });
+        if (params.expectedVersion !== undefined) {
+          const active = await commonOperationMembers.getActiveSchema(
+            params.graphId,
+          );
+          assertActiveSchemaVersion(
+            params.graphId,
+            params.expectedVersion,
+            active?.version ?? 0,
+          );
+        }
+        break;
+      }
+      default: {
+        plan satisfies never;
+      }
+    }
+
+    const keyedPlan = plan;
+    async function acquireKeyedClearLock(
+      namespace: string,
+      savepointName: string,
+    ): Promise<GraphWriteFenceAcquisition> {
+      if (keyedPlan.kind === "row") {
+        return acquireKeyedRowFence(keyedPlan, {
+          namespace,
+          graphId: params.graphId,
+          mode: params.mode,
+          operation: params.operation,
+          savepointName,
+          unsupportedSuggestion: ROW_FENCE_UPGRADE_UNSUPPORTED_SUGGESTION,
+          runSavepoint: params.runSavepoint,
+        });
+      }
+      if (params.mode === "upgrade") {
+        const lockResult = await execGet<{ acquired: boolean }>(
+          toDrizzleSql(
+            portableSql`SELECT ${tryAdvisoryLockExpression(namespace, params.graphId)} AS acquired`,
+            "postgres",
+          ),
+        );
+        if (lockResult?.acquired !== true) {
+          throw markRetryableConflictError(
+            new TransactionConflictError({
+              operation: params.operation,
+              attempts: 1,
+            }),
+          );
+        }
+        return observedAcquisition;
+      }
+      await execRun(
+        toDrizzleSql(
+          keyedPlan.sql.acquireKeyed(namespace, params.graphId),
+          "postgres",
+        ),
+      );
+      return observedAcquisition;
+    }
+
+    let contendedDrainTables: readonly string[] | undefined;
+    const usesWaitModeTableDrain =
+      keyedPlan.drain === "table-lock" &&
+      isFirstPartyFactory(fenceTarget) &&
+      !(keyedPlan.kind === "row" && keyedPlan.conflict === "commit-time");
+    const waiterRootDb = usesWaitModeTableDrain ? rootDb : undefined;
+
+    return {
+      acquireGraphWriteLock: () =>
+        acquireKeyedClearLock(
+          RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
+          "typegraph_clear_graph_write_lock",
+        ),
+      acquireIdentityLock: async () => {
+        await acquireKeyedClearLock(
+          IDENTITY_ADVISORY_LOCK_NAMESPACE,
+          "typegraph_clear_identity_lock",
+        );
+      },
+      drainWriters: () =>
+        acquireClearTableDrain(keyedPlan, params, (tables) => {
+          contendedDrainTables = tables;
+        }),
+      ...(waiterRootDb === undefined ?
+        {}
+      : {
+          waitForContendedDrain: async () => {
+            if (contendedDrainTables === undefined) return;
+            await waitForContendedClearDrain(
+              waiterRootDb,
+              contendedDrainTables,
+            );
+          },
+        }),
+    };
+  }
+
   const operations = createEngineOperationBackend({
     commonOperationMembers,
     contributionOperationMembers,
@@ -4617,7 +5278,7 @@ function createPostgresOperationBackend(
   // objects exposed as `backend.lineage`/`backend.recordedTime`) so a
   // profile-supplied capability reaches a `transaction()` handle exactly as
   // `catalog` does, and stays absent when the profile declares none.
-  return {
+  const result: InternalOperationBackend = {
     ...operations,
     ...(transactionScoped ?
       {
@@ -4693,6 +5354,10 @@ function createPostgresOperationBackend(
     ...(lineage === undefined ? {} : { lineage }),
     ...(recordedTime === undefined ? {} : { recordedTime }),
   };
+  if (transactionScoped) {
+    registerSchemaClearFence(result, lockSchemaVersionForClear);
+  }
+  return result;
 }
 
 /**
@@ -4859,6 +5524,7 @@ function createTransactionBackend(
     schemaVersionsTable: options.schemaVersionsTable,
     fenceTarget: options.fenceTarget,
     transactionScoped: true,
+    rootDb: options.rootDb,
     allocationSchema: options.allocationSchema,
     lineage: options.lineage,
     recordedTime: options.recordedTime,

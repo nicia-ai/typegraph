@@ -1,3 +1,4 @@
+import { IDENTITY_ADVISORY_LOCK_NAMESPACE } from "../backend/advisory-lock-namespaces";
 import { resolveRecursiveTraversal } from "../backend/capabilities/recursive-traversal";
 import {
   requireFenceLockTables,
@@ -224,8 +225,6 @@ export function publicNodeRef<G extends GraphDef>(
   // Reapply the public per-kind NodeId brand at this storage boundary.
   return ref as IdentityNodeReference<G>;
 }
-
-const IDENTITY_ADVISORY_LOCK_NAMESPACE = "typegraph:identity";
 
 /**
  * Serializes identity-affecting writers on one graph.

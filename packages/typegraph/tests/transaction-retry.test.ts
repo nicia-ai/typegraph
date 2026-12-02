@@ -23,7 +23,11 @@ import {
   __setRetriedUnitAsyncContextForTesting,
   runRetriedUnit,
 } from "../src/backend/capabilities/retried-unit";
-import { ConfigurationError, TransactionConflictError } from "../src/errors";
+import {
+  ConfigurationError,
+  TransactionConflictError,
+  TransactionOutcomeUnknownError,
+} from "../src/errors";
 import {
   buildEdgeSchemaMap,
   buildNodeSchemaMap,
@@ -38,6 +42,7 @@ import {
 import { runWritePlan } from "../src/store/operations/write-executor";
 import { mixedWritePlan } from "../src/store/operations/write-plan";
 import { storeBackend, storeRuntime } from "../src/store/runtime-port";
+import { markRetryableConflictError } from "../src/utils/sql-errors";
 import {
   createTransactionFaultInjector,
   type FaultInjectableEngine,
@@ -194,6 +199,110 @@ describe("runRetriedUnit", () => {
     // minted TransactionConflictError with the same shape.
     expect(thrown).toBeInstanceOf(TransactionConflictError);
     expect(reportedByAttempt[1]).toBe(thrown);
+  });
+
+  it("retries marked clear-contention conflicts (no-cause advisory lock and 55P03 NOWAIT) while keeping unrelated 55P03 and unmarked conflicts non-retryable", async () => {
+    // Advisory-lock refusal shape: marked TransactionConflictError with no cause.
+    let advisoryAttempts = 0;
+    const advisoryResult = await runRetriedUnit(
+      { operation: "store.transaction()", attempts: 3 },
+      async () => {
+        await Promise.resolve();
+        advisoryAttempts += 1;
+        if (advisoryAttempts < 3) {
+          throw markRetryableConflictError(
+            new TransactionConflictError({
+              operation: "tx.clear()",
+              attempts: 1,
+            }),
+          );
+        }
+        return "recovered-advisory";
+      },
+    );
+    expect(advisoryResult).toBe("recovered-advisory");
+    expect(advisoryAttempts).toBe(3);
+
+    // FOR UPDATE NOWAIT refusal shape: marked TransactionConflictError with 55P03 cause.
+    let nowaitAttempts = 0;
+    const lastLockTimeout = pgError("55P03", "could not obtain lock");
+    const exhaustedNowait = await runRetriedUnit(
+      { operation: "store.transaction()", attempts: 2 },
+      async () => {
+        await Promise.resolve();
+        nowaitAttempts += 1;
+        throw markRetryableConflictError(
+          new TransactionConflictError(
+            { operation: "tx.clear()", attempts: 1 },
+            {
+              cause: nowaitAttempts === 2 ? lastLockTimeout : pgError("55P03"),
+            },
+          ),
+        );
+      },
+    ).catch((error: unknown) => error);
+    expect(nowaitAttempts).toBe(2);
+    expect(exhaustedNowait).toBeInstanceOf(TransactionConflictError);
+    expect((exhaustedNowait as TransactionConflictError).details).toEqual({
+      operation: "store.transaction()",
+      attempts: 2,
+    });
+    // Unwrapped: cause is the 55P03 driver error, never a nested TransactionConflictError.
+    expect((exhaustedNowait as TransactionConflictError).cause).toBe(
+      lastLockTimeout,
+    );
+
+    // Raw 55P03 (e.g. caller lock_timeout) is NOT retried.
+    let rawLockTimeoutAttempts = 0;
+    const rawLockTimeout = pgError(
+      "55P03",
+      "canceling statement due to lock timeout",
+    );
+    await expect(
+      runRetriedUnit({ operation: "test", attempts: 3 }, async () => {
+        await Promise.resolve();
+        rawLockTimeoutAttempts += 1;
+        throw rawLockTimeout;
+      }),
+    ).rejects.toBe(rawLockTimeout);
+    expect(rawLockTimeoutAttempts).toBe(1);
+
+    // Unmarked TransactionConflictError with no cause is NOT retried.
+    let unmarkedAttempts = 0;
+    const unmarked = new TransactionConflictError({
+      operation: "custom",
+      attempts: 1,
+    });
+    await expect(
+      runRetriedUnit({ operation: "test", attempts: 3 }, async () => {
+        await Promise.resolve();
+        unmarkedAttempts += 1;
+        throw unmarked;
+      }),
+    ).rejects.toBe(unmarked);
+    expect(unmarkedAttempts).toBe(1);
+
+    // TransactionOutcomeUnknownError wrapping a marked conflict is NEVER retried.
+    let unknownOutcomeAttempts = 0;
+    const unknownOutcome = new TransactionOutcomeUnknownError(
+      { reason: "transaction-ended" },
+      {
+        cause: markRetryableConflictError(
+          new TransactionConflictError({
+            operation: "tx.clear()",
+            attempts: 1,
+          }),
+        ),
+      },
+    );
+    await expect(
+      runRetriedUnit({ operation: "test", attempts: 3 }, async () => {
+        await Promise.resolve();
+        unknownOutcomeAttempts += 1;
+        throw unknownOutcome;
+      }),
+    ).rejects.toBe(unknownOutcome);
+    expect(unknownOutcomeAttempts).toBe(1);
   });
 });
 

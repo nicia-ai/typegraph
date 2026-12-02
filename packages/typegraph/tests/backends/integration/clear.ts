@@ -35,12 +35,18 @@ import type {
   GraphBackend,
 } from "../../../src/backend/types";
 import { resolveGraphVectorSlots } from "../../../src/core";
-import { UnsupportedBackendCapabilityError } from "../../../src/errors-entry";
+import {
+  ReadSetUnverifiableError,
+  TransactionClosedError,
+  UnsupportedBackendCapabilityError,
+} from "../../../src/errors-entry";
+import { inspectGraphStorage } from "../../../src/maintenance";
 import { sql } from "../../../src/query/sql-fragment";
 import {
   asCompiledRowsSql,
   asCompiledStatementSql,
 } from "../../../src/query/sql-intent";
+import type { TransactionContext } from "../../../src/store/types";
 import { requireDefined } from "../../../src/utils/presence";
 import { type IntegrationStore, integrationTestGraph } from "./fixtures";
 import { type IntegrationTestContext } from "./test-context";
@@ -436,6 +442,472 @@ export function registerClearIntegrationTests(
       await store.clear({ preserveContributionMaterializations: false });
 
       await expect(read(markerIdentity)).resolves.toBeUndefined();
+    });
+  });
+
+  describe("tx.clear()", () => {
+    const cleanupStores: {
+      clear: (
+        options?: Readonly<{ preserveContributionMaterializations?: boolean }>,
+      ) => Promise<void>;
+    }[] = [];
+
+    afterEach(async () => {
+      while (cleanupStores.length > 0) {
+        const extra = cleanupStores.pop();
+        if (extra !== undefined) {
+          await extra.clear({ preserveContributionMaterializations: false });
+        }
+      }
+    });
+
+    it("atomically clears and repopulates a schema-managed store in one transaction", async () => {
+      const store = context.getStore();
+      const backend = store.backend;
+      if (!backend.capabilities.execution.interactiveTransactions) return;
+
+      const vectorSupported = backend.capabilities.vector?.supported === true;
+      const oldPerson = await store.nodes.Person.create({ name: "Old Alice" });
+      const oldCompany = await store.nodes.Company.create({ name: "Old Corp" });
+      await store.edges.worksAt.create(oldPerson, oldCompany, {
+        role: "Legacy",
+      });
+      await store.nodes.Article.create({
+        title: "Stale article",
+        body: "Obsolete stalebody content.",
+        category: "archive",
+        published: true,
+        ...(vectorSupported ? { embedding: [1, 0, 0, 0] } : {}),
+      });
+
+      const read = requireDefined(
+        backend.getContributionMaterialization,
+        "backend must read contribution markers",
+      );
+      const fulltextMarkerIdentity = graphMarkerIdentity(
+        store.graphId,
+        fulltextContribution(backend),
+      );
+      const markerBefore = await read(fulltextMarkerIdentity);
+      expect(markerBefore).toBeDefined();
+      expect(store.introspect().schemaVersion).toBeDefined();
+
+      const freshArticleId = await store.transaction(async (tx) => {
+        await tx.clear();
+        await tx.nodes.Person.bulkInsert([
+          { props: { name: "New Bob" } },
+          { props: { name: "New Carol" } },
+        ]);
+        const freshCompany = await tx.nodes.Company.create({
+          name: "Fresh Inc",
+        });
+        const [bob] = await tx.nodes.Person.find({
+          where: (p) => p.name.eq("New Bob"),
+        });
+        if (bob === undefined) {
+          throw new Error("expected bulk-inserted Bob inside transaction");
+        }
+        await tx.edges.worksAt.create(bob, freshCompany, {
+          role: "Architect",
+        });
+        const freshArticle = await tx.nodes.Article.create({
+          title: "Fresh article",
+          body: "Brand new freshbody content.",
+          category: "current",
+          published: true,
+          ...(vectorSupported ? { embedding: [0, 1, 0, 0] } : {}),
+        });
+        return freshArticle.id;
+      });
+
+      // Only repopulated data survives; no stale nodes, edges, fulltext, or vectors.
+      const people = await store.nodes.Person.find();
+      expect(people.map((person) => person.name).toSorted()).toEqual([
+        "New Bob",
+        "New Carol",
+      ]);
+      const companies = await store.nodes.Company.find();
+      expect(companies.map((company) => company.name)).toEqual(["Fresh Inc"]);
+      const edges = await store.edges.worksAt.find();
+      expect(edges).toHaveLength(1);
+      expect(edges[0]?.role).toBe("Architect");
+
+      const staleHits = await store.search.fulltext(ARTICLE_KIND, {
+        query: "stalebody",
+        limit: 10,
+      });
+      expect(staleHits).toEqual([]);
+      const freshHits = await store.search.fulltext(ARTICLE_KIND, {
+        query: "freshbody",
+        limit: 10,
+      });
+      expect(freshHits.map((hit) => hit.node.id)).toEqual([freshArticleId]);
+
+      const rawVectorHits =
+        vectorSupported ?
+          await requireDefined(backend.vectorSearch)({
+            graphId: store.graphId,
+            nodeKind: ARTICLE_KIND,
+            fieldPath: "embedding",
+            queryEmbedding: [1, 0, 0, 0],
+            metric: "cosine",
+            dimensions: 4,
+            indexType: "hnsw",
+            limit: 10,
+          })
+        : undefined;
+      expect(rawVectorHits?.map((hit) => hit.nodeId)).toEqual(
+        vectorSupported ? [freshArticleId] : undefined,
+      );
+
+      // Contribution markers were preserved by default, and schema metadata reset
+      // on commit so post-transaction writes succeed without a stale-version error.
+      await expect(read(fulltextMarkerIdentity)).resolves.toEqual(markerBefore);
+      expect(store.introspect().schemaVersion).toBeUndefined();
+      await expect(
+        store.nodes.Person.create({ name: "Post Commit Person" }),
+      ).resolves.toMatchObject({ name: "Post Commit Person" });
+    });
+
+    it("rolls back tx.clear() and repopulated writes when the transaction throws", async () => {
+      const store = context.getStore();
+      const backend = store.backend;
+      if (!backend.capabilities.execution.interactiveTransactions) return;
+
+      const vectorSupported = backend.capabilities.vector?.supported === true;
+      const alice = await store.nodes.Person.create({ name: "Keep Alice" });
+      const acme = await store.nodes.Company.create({ name: "Keep Acme" });
+      const edge = await store.edges.worksAt.create(alice, acme, {
+        role: "Founder",
+      });
+      const article = await store.nodes.Article.create({
+        title: "Keep Article",
+        body: "Original rollbackbody text.",
+        category: "news",
+        published: true,
+        ...(vectorSupported ? { embedding: [1, 0, 0, 0] } : {}),
+      });
+      const schemaVersionBefore = store.introspect().schemaVersion;
+      expect(schemaVersionBefore).toBeDefined();
+
+      await expect(
+        store.transaction(async (tx) => {
+          await tx.clear();
+          await tx.nodes.Person.create({ name: "Rolled Back Person" });
+          throw new Error("abort after tx.clear");
+        }),
+      ).rejects.toThrow("abort after tx.clear");
+
+      // Original data, fulltext, vectors, and schema metadata all survive rollback.
+      expect(store.introspect().schemaVersion).toBe(schemaVersionBefore);
+      await expect(store.nodes.Person.getById(alice.id)).resolves.toMatchObject(
+        { id: alice.id, name: "Keep Alice" },
+      );
+      expect(await store.nodes.Person.count()).toBe(1);
+      await expect(store.edges.worksAt.getById(edge.id)).resolves.toMatchObject(
+        { id: edge.id, role: "Founder" },
+      );
+      const hits = await store.search.fulltext(ARTICLE_KIND, {
+        query: "rollbackbody",
+        limit: 10,
+      });
+      expect(hits.map((hit) => hit.node.id)).toEqual([article.id]);
+      const vectorHits =
+        vectorSupported ?
+          await requireDefined(backend.vectorSearch)({
+            graphId: store.graphId,
+            nodeKind: ARTICLE_KIND,
+            fieldPath: "embedding",
+            queryEmbedding: [1, 0, 0, 0],
+            metric: "cosine",
+            dimensions: 4,
+            indexType: "hnsw",
+            limit: 10,
+          })
+        : undefined;
+      expect(vectorHits?.map((hit) => hit.nodeId)).toEqual(
+        vectorSupported ? [article.id] : undefined,
+      );
+      // Subsequent write still works under the preserved schema fence.
+      await expect(
+        store.nodes.Person.create({ name: "After Rollback" }),
+      ).resolves.toMatchObject({ name: "After Rollback" });
+    });
+
+    it("wipes earlier writes from the same transaction before repopulating", async () => {
+      const store = context.getStore();
+      if (!store.backend.capabilities.execution.interactiveTransactions) return;
+
+      await store.nodes.Person.create({ name: "Before Tx" });
+
+      await store.transaction(async (tx) => {
+        await tx.nodes.Person.create({ name: "Same Tx Before Clear" });
+        await tx.clear();
+        await tx.nodes.Person.create({ name: "Same Tx After Clear" });
+      });
+
+      const people = await store.nodes.Person.find();
+      expect(people.map((person) => person.name)).toEqual([
+        "Same Tx After Clear",
+      ]);
+    });
+
+    it("honors preserveContributionMaterializations: false and refuses stated preserve on backends without it", async () => {
+      const store = context.getStore();
+      const backend = store.backend;
+      if (!backend.capabilities.execution.interactiveTransactions) return;
+
+      const read = requireDefined(
+        backend.getContributionMaterialization,
+        "backend must read contribution markers",
+      );
+      const markerIdentity = graphMarkerIdentity(
+        store.graphId,
+        fulltextContribution(backend),
+      );
+      const markerBefore = await read(markerIdentity);
+      expect(markerBefore).toBeDefined();
+      const article = await seedArticle(store);
+
+      // Refusal on a custom backend without preserving clear touches nothing.
+      const limited = createStore(
+        integrationTestGraph,
+        withoutPreservingClear(backend),
+      );
+      const refusal = await limited
+        .transaction(async (tx) => {
+          await tx.clear({ preserveContributionMaterializations: true });
+        })
+        .catch((error: unknown) => error);
+
+      expect(refusal).toBeInstanceOf(UnsupportedBackendCapabilityError);
+      expect(
+        (refusal as UnsupportedBackendCapabilityError).details,
+      ).toMatchObject({
+        capability: PRESERVING_CLEAR_MEMBER,
+      });
+      await expect(read(markerIdentity)).resolves.toEqual(markerBefore);
+      await expect(
+        store.nodes.Article.getById(article.id),
+      ).resolves.toMatchObject({ id: article.id });
+      expect(await countFulltextRows(store, store.graphId)).toBe(1);
+
+      // Explicit false removes graph-local markers inside the transaction.
+      await store.transaction(async (tx) => {
+        await tx.clear({ preserveContributionMaterializations: false });
+      });
+      await expect(read(markerIdentity)).resolves.toBeUndefined();
+      expect(await countFulltextRows(store, store.graphId)).toBe(0);
+    });
+
+    it("refuses tx.clear() in read-only transactions and on sealed contexts without deleting data", async () => {
+      const store = context.getStore();
+      if (!store.backend.capabilities.execution.interactiveTransactions) return;
+
+      const alice = await store.nodes.Person.create({ name: "Protected" });
+
+      const readOnlyError = await store
+        .transaction(
+          async (tx) => {
+            await tx.clear();
+          },
+          { accessMode: "read_only" },
+        )
+        .catch((error: unknown) => error);
+      expect(readOnlyError).toBeInstanceOf(UnsupportedBackendCapabilityError);
+      await expect(store.nodes.Person.getById(alice.id)).resolves.toMatchObject(
+        { id: alice.id },
+      );
+
+      let retainedTx:
+        TransactionContext<typeof integrationTestGraph> | undefined;
+      await store.transaction((tx) => {
+        retainedTx = tx;
+        return Promise.resolve();
+      });
+      const sealedError = await requireDefined(retainedTx)
+        .clear()
+        .catch((error: unknown) => error);
+      expect(sealedError).toBeInstanceOf(TransactionClosedError);
+      await expect(store.nodes.Person.getById(alice.id)).resolves.toMatchObject(
+        { id: alice.id },
+      );
+    });
+
+    it("integrates with history capture, transactionWithReceipt, identity, and read-set fences", async () => {
+      const historyGraph = defineGraph({
+        id: "tx_clear_history_integration",
+        nodes: integrationTestGraph.nodes,
+        edges: integrationTestGraph.edges,
+        identity: integrationTestGraph.identity,
+      });
+      const historyStore = await context.createHistoryStore(historyGraph);
+      cleanupStores.push(historyStore);
+
+      const seededA = await historyStore.nodes.Person.create({
+        name: "History Alice",
+      });
+      const seededB = await historyStore.nodes.Person.create({
+        name: "History Bob",
+      });
+      await historyStore.identity.assertSame(seededA, seededB);
+
+      const ownerBefore = await historyStore.allocationOwner();
+      const originBefore = ownerBefore.origin;
+      const recordedBefore = await historyStore.recordedNow();
+      const anchorBefore = requireDefined(
+        await historyStore.lineageRevisionNow(),
+        "history store must mint a lineage anchor",
+      );
+      expect(recordedBefore).toBeDefined();
+
+      // Rollback preserves history, origin, and identity class.
+      await expect(
+        historyStore.transaction(async (tx) => {
+          await tx.clear();
+          throw new Error("rollback history clear");
+        }),
+      ).rejects.toThrow("rollback history clear");
+
+      const ownerAfterRollback = await historyStore.allocationOwner();
+      expect(ownerAfterRollback.origin).toBe(originBefore);
+      expect(await historyStore.recordedNow()).toBe(recordedBefore);
+      expect(await historyStore.identity.areSame(seededA, seededB)).toBe(true);
+
+      // tx.clear() after same-tx writes with NO post-clear writes must drop the
+      // buffered pre-clear touches so flush allocates no revision and leaks no
+      // recorded rows.
+      const clearOnlyOutcome = await historyStore.transactionWithReceipt(
+        async (tx) => {
+          const doomed = await tx.nodes.Person.create({ name: "Doomed" });
+          await tx.identity.assertSame(doomed, seededA);
+          tx.requestRecordedRevision();
+          await tx.clear();
+        },
+      );
+      expect(clearOnlyOutcome.receipt.recorded).toBeUndefined();
+      expect(await historyStore.recordedNow()).toBeUndefined();
+      expect(await historyStore.nodes.Person.count()).toBe(0);
+      const inspectionAfterEmptyClear = await inspectGraphStorage(historyStore);
+      const recordedNodesRows = inspectionAfterEmptyClear.relations.find(
+        (relation) => relation.relation === "recordedNodes",
+      )?.rows;
+      const identityTransitionsRows = inspectionAfterEmptyClear.relations.find(
+        (relation) => relation.relation === "identityTransitions",
+      )?.rows;
+      expect(recordedNodesRows).toBe(0);
+      expect(identityTransitionsRows).toBe(0);
+
+      // tx.clear() + repopulate rotates origin, captures only post-clear rows
+      // and identity transitions, and invalidates pre-clear read-set anchors.
+      const repopulateOutcome = await historyStore.transactionWithReceipt(
+        async (tx) => {
+          const wipedOne = await tx.nodes.Person.create({ name: "Wiped" });
+          const wipedTwo = await tx.nodes.Person.create({ name: "Wiped Two" });
+          await tx.identity.assertSame(wipedOne, wipedTwo);
+          await tx.clear();
+          const freshOne = await tx.nodes.Person.create({ name: "Fresh One" });
+          const freshTwo = await tx.nodes.Person.create({ name: "Fresh Two" });
+          await tx.identity.assertSame(freshOne, freshTwo);
+          return { wipedOne, freshOne, freshTwo };
+        },
+      );
+
+      const recordedAfter = requireDefined(
+        repopulateOutcome.receipt.recorded,
+        "repopulated history transaction must allocate a recorded instant",
+      );
+      expect(recordedAfter).not.toBe(recordedBefore);
+      const ownerAfterRepopulate = await historyStore.allocationOwner();
+      expect(ownerAfterRepopulate.origin).not.toBe(originBefore);
+
+      const atRepopulate = historyStore.asOfRecorded(recordedAfter);
+      const recordedPeople = await atRepopulate
+        .query()
+        .from("Person", "p")
+        .select((ctx) => ctx.p)
+        .execute();
+      expect(recordedPeople.map((person) => person.name).toSorted()).toEqual([
+        "Fresh One",
+        "Fresh Two",
+      ]);
+      expect(
+        await historyStore.identity.areSame(
+          repopulateOutcome.result.freshOne,
+          repopulateOutcome.result.freshTwo,
+        ),
+      ).toBe(true);
+      const transitionsForWiped = await historyStore.identity.transitionsOf(
+        repopulateOutcome.result.wipedOne,
+      );
+      expect(transitionsForWiped.transitions).toEqual([]);
+
+      await expect(
+        historyStore.transaction((tx) =>
+          tx.assertUnchangedSince(anchorBefore, [{ graph: true }]),
+        ),
+      ).rejects.toThrow(ReadSetUnverifiableError);
+    });
+
+    it("rotates origin and advances the revision clock under live revisionTracking", async () => {
+      const trackedGraph = defineGraph({
+        id: "tx_clear_revisions_integration",
+        nodes: integrationTestGraph.nodes,
+        edges: integrationTestGraph.edges,
+        identity: integrationTestGraph.identity,
+      });
+      const trackedStore = await context.createStore(trackedGraph, {
+        revisionTracking: true,
+      });
+      cleanupStores.push(trackedStore);
+
+      const seeded = await trackedStore.nodes.Person.create({
+        name: "Tracked Seed",
+      });
+      const trackedOwnerBefore = await trackedStore.allocationOwner();
+      const originBefore = trackedOwnerBefore.origin;
+      const revBefore = requireDefined(await trackedStore.revisionNow());
+      const anchorBefore = requireDefined(
+        await trackedStore.lineageRevisionNow(),
+      );
+
+      // Rollback leaves revision, origin, and seeded row untouched.
+      await expect(
+        trackedStore.transaction(async (tx) => {
+          await tx.clear();
+          throw new Error("rollback tracked clear");
+        }),
+      ).rejects.toThrow("rollback tracked clear");
+      const trackedOwnerAfterRollback = await trackedStore.allocationOwner();
+      expect(trackedOwnerAfterRollback.origin).toBe(originBefore);
+      expect(await trackedStore.revisionNow()).toBe(revBefore);
+      await expect(
+        trackedStore.nodes.Person.getById(seeded.id),
+      ).resolves.toMatchObject({ id: seeded.id });
+
+      // Clear + repopulate rotates origin, advances revision, and invalidates
+      // the pre-clear read-set anchor.
+      await trackedStore.transaction(async (tx) => {
+        await tx.nodes.Person.create({ name: "Pre Clear Tracked" });
+        await tx.clear();
+        await tx.nodes.Person.create({ name: "Post Clear Tracked" });
+      });
+
+      const trackedOwnerAfter = await trackedStore.allocationOwner();
+      const originAfter = trackedOwnerAfter.origin;
+      const revAfter = requireDefined(await trackedStore.revisionNow());
+      expect(originAfter).not.toBe(originBefore);
+      expect(revAfter).not.toBe(revBefore);
+      const remainingTracked = await trackedStore.nodes.Person.find();
+      expect(remainingTracked.map((person) => person.name)).toEqual([
+        "Post Clear Tracked",
+      ]);
+
+      await expect(
+        trackedStore.transaction((tx) =>
+          tx.assertUnchangedSince(anchorBefore, [{ graph: true }]),
+        ),
+      ).rejects.toThrow(ReadSetUnverifiableError);
     });
   });
 }

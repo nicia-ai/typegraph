@@ -446,5 +446,101 @@
     "kind": "member-removed",
     "reason": "The dialect seam returned a finished `set_config` statement, which cannot be restored on a caller's transaction. It is replaced by `transactionWorkingMemory`, which returns the setting (`DialectTransactionSetting`) so TypeGraph's one transaction-local settings owner builds the statements that apply it and restore the caller's value. A custom dialect adapter renames the member and returns `{ name, value }` (or `undefined`) instead of a statement; the changeset carries the upgrade note.",
     "issue": "#1013"
+  },
+  {
+    "entrypoint": "typegraph-adapters-drizzle-postgres-working-copy.api.md",
+    "declaration": "TransactionContext",
+    "member": "clear",
+    "kind": "required-member-added",
+    "reason": "`TransactionContext` is minted only by the Store (`transaction()`, `transactionWithReceipt()`, `withTransaction()`, and `withRecordedTransaction()`); it appears in input position only where TypeGraph accepts back a context it built itself (`applyMergePlanInTransaction(target, tx, ...)`, provenance helpers), so no external code authors one, and every context the Store builds carries `clear`. Declared in .changeset/transaction-clear.md.",
+    "issue": "#1035"
+  },
+  {
+    "entrypoint": "typegraph-graph-merge.api.md",
+    "declaration": "TransactionContext",
+    "member": "clear",
+    "kind": "required-member-added",
+    "reason": "`TransactionContext` is minted only by the Store (`transaction()`, `transactionWithReceipt()`, `withTransaction()`, and `withRecordedTransaction()`); it appears in input position only where TypeGraph accepts back a context it built itself (`applyMergePlanInTransaction(target, tx, ...)`, provenance helpers), so no external code authors one, and every context the Store builds carries `clear`. Declared in .changeset/transaction-clear.md.",
+    "issue": "#1035"
+  },
+  {
+    "entrypoint": "typegraph-identity.api.md",
+    "declaration": "TransactionContext",
+    "member": "clear",
+    "kind": "required-member-added",
+    "reason": "`TransactionContext` is minted only by the Store (`transaction()`, `transactionWithReceipt()`, `withTransaction()`, and `withRecordedTransaction()`); it appears in input position only where TypeGraph accepts back a context it built itself (`applyMergePlanInTransaction(target, tx, ...)`, provenance helpers), so no external code authors one, and every context the Store builds carries `clear`. Declared in .changeset/transaction-clear.md.",
+    "issue": "#1035"
+  },
+  {
+    "entrypoint": "typegraph-interchange.api.md",
+    "declaration": "TransactionContext",
+    "member": "clear",
+    "kind": "required-member-added",
+    "reason": "`TransactionContext` is minted only by the Store (`transaction()`, `transactionWithReceipt()`, `withTransaction()`, and `withRecordedTransaction()`); it appears in input position only where TypeGraph accepts back a context it built itself (`applyMergePlanInTransaction(target, tx, ...)`, provenance helpers), so no external code authors one, and every context the Store builds carries `clear`. Declared in .changeset/transaction-clear.md.",
+    "issue": "#1035"
+  },
+  {
+    "entrypoint": "typegraph-maintenance.api.md",
+    "declaration": "TransactionContext",
+    "member": "clear",
+    "kind": "required-member-added",
+    "reason": "`TransactionContext` is minted only by the Store (`transaction()`, `transactionWithReceipt()`, `withTransaction()`, and `withRecordedTransaction()`); it appears in input position only where TypeGraph accepts back a context it built itself (`applyMergePlanInTransaction(target, tx, ...)`, provenance helpers), so no external code authors one, and every context the Store builds carries `clear`. Declared in .changeset/transaction-clear.md.",
+    "issue": "#1035"
+  },
+  {
+    "entrypoint": "typegraph-postgres-pglite.api.md",
+    "declaration": "TransactionContext",
+    "member": "clear",
+    "kind": "required-member-added",
+    "reason": "`TransactionContext` is minted only by the Store (`transaction()`, `transactionWithReceipt()`, `withTransaction()`, and `withRecordedTransaction()`); it appears in input position only where TypeGraph accepts back a context it built itself (`applyMergePlanInTransaction(target, tx, ...)`, provenance helpers), so no external code authors one, and every context the Store builds carries `clear`. Declared in .changeset/transaction-clear.md.",
+    "issue": "#1035"
+  },
+  {
+    "entrypoint": "typegraph-profiler.api.md",
+    "declaration": "TransactionContext",
+    "member": "clear",
+    "kind": "required-member-added",
+    "reason": "`TransactionContext` is minted only by the Store (`transaction()`, `transactionWithReceipt()`, `withTransaction()`, and `withRecordedTransaction()`); it appears in input position only where TypeGraph accepts back a context it built itself (`applyMergePlanInTransaction(target, tx, ...)`, provenance helpers), so no external code authors one, and every context the Store builds carries `clear`. Declared in .changeset/transaction-clear.md.",
+    "issue": "#1035"
+  },
+  {
+    "entrypoint": "typegraph-provenance.api.md",
+    "declaration": "TransactionContext",
+    "member": "clear",
+    "kind": "required-member-added",
+    "reason": "`TransactionContext` is minted only by the Store (`transaction()`, `transactionWithReceipt()`, `withTransaction()`, and `withRecordedTransaction()`); it appears in input position only where TypeGraph accepts back a context it built itself (`applyMergePlanInTransaction(target, tx, ...)`, provenance helpers), so no external code authors one, and every context the Store builds carries `clear`. Declared in .changeset/transaction-clear.md.",
+    "issue": "#1035"
+  },
+  {
+    "entrypoint": "typegraph-schema.api.md",
+    "declaration": "TransactionContext",
+    "member": "clear",
+    "kind": "required-member-added",
+    "reason": "`TransactionContext` is minted only by the Store (`transaction()`, `transactionWithReceipt()`, `withTransaction()`, and `withRecordedTransaction()`); it appears in input position only where TypeGraph accepts back a context it built itself (`applyMergePlanInTransaction(target, tx, ...)`, provenance helpers), so no external code authors one, and every context the Store builds carries `clear`. Declared in .changeset/transaction-clear.md.",
+    "issue": "#1035"
+  },
+  {
+    "entrypoint": "typegraph-sqlite-local.api.md",
+    "declaration": "TransactionContext",
+    "member": "clear",
+    "kind": "required-member-added",
+    "reason": "`TransactionContext` is minted only by the Store (`transaction()`, `transactionWithReceipt()`, `withTransaction()`, and `withRecordedTransaction()`); it appears in input position only where TypeGraph accepts back a context it built itself (`applyMergePlanInTransaction(target, tx, ...)`, provenance helpers), so no external code authors one, and every context the Store builds carries `clear`. Declared in .changeset/transaction-clear.md.",
+    "issue": "#1035"
+  },
+  {
+    "entrypoint": "typegraph-store.api.md",
+    "declaration": "TransactionContext",
+    "member": "clear",
+    "kind": "required-member-added",
+    "reason": "`TransactionContext` is minted only by the Store (`transaction()`, `transactionWithReceipt()`, `withTransaction()`, and `withRecordedTransaction()`); it appears in input position only where TypeGraph accepts back a context it built itself (`applyMergePlanInTransaction(target, tx, ...)`, provenance helpers), so no external code authors one, and every context the Store builds carries `clear`. Declared in .changeset/transaction-clear.md.",
+    "issue": "#1035"
+  },
+  {
+    "entrypoint": "typegraph.api.md",
+    "declaration": "TransactionContext",
+    "member": "clear",
+    "kind": "required-member-added",
+    "reason": "`TransactionContext` is minted only by the Store (`transaction()`, `transactionWithReceipt()`, `withTransaction()`, and `withRecordedTransaction()`); it appears in input position only where TypeGraph accepts back a context it built itself (`applyMergePlanInTransaction(target, tx, ...)`, provenance helpers), so no external code authors one, and every context the Store builds carries `clear`. Declared in .changeset/transaction-clear.md.",
+    "issue": "#1035"
   }
 ]

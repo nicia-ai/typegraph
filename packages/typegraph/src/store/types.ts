@@ -3449,6 +3449,56 @@ export type TransactionContext<G extends GraphDef> = TransactionCollections<G> &
       anchor: EngineRevision,
       scopes: readonly ReadSetScope<G>[],
     ) => Promise<void>;
+    /**
+     * Hard-deletes all data for this graph inside the current transaction.
+     *
+     * Shares the same clear contract as {@link Store.clear}, running on this
+     * transaction's session so callers can atomically clear and repopulate a
+     * graph in a single transaction. If the transaction throws and rolls back,
+     * the clear — including per-field vector rows, recorded history/clock
+     * resets, and schema-version metadata — rolls back with it.
+     *
+     * Contribution materialization markers remain by default; pass
+     * `preserveContributionMaterializations: false` to remove them too. On a
+     * custom backend without `clearGraphPreservingContributionMaterializations`,
+     * a stated `preserveContributionMaterializations: true` is refused with
+     * {@link UnsupportedBackendCapabilityError} before acquiring locks or
+     * deleting anything.
+     *
+     * Issues no DDL on the open transaction: on a store that rotates revision
+     * origins (`history: true`, `revisionTracking: true`, or lineage with
+     * revision origins), the revision-origins relation must already exist
+     * (every bundled backend installs it with the base schema; on a lazy
+     * custom backend, bootstrap it before opening the transaction).
+     *
+     * For transactions opened by TypeGraph (`store.transaction` /
+     * `store.transactionWithReceipt`), the Store resets its schema-version
+     * metadata to unversioned only after the transaction commits — a rollback
+     * preserves the prior schema version. Inside an adopted transaction
+     * (`withTransaction` / `withRecordedTransaction`), subsequent writes on
+     * `tx` see the cleared unversioned state, while the outer Store's own
+     * schema metadata is left unchanged because TypeGraph cannot observe
+     * whether the caller commits or rolls back the external transaction.
+     *
+     * @throws UnsupportedBackendCapabilityError when the transaction was
+     *   opened with `accessMode: "read_only"`, when
+     *   `preserveContributionMaterializations: true` is requested on a backend
+     *   without `clearGraphPreservingContributionMaterializations`, or when
+     *   transactional vector row cleanup requires capabilities the backend
+     *   does not expose.
+     * @throws ConfigurationError when the transaction context has already been
+     *   sealed, when called inside `withEvolvedTransaction()`
+     *   (`EVOLVED_TRANSACTION_CLEAR_UNSUPPORTED`), or when revision-origin
+     *   rotation is required and the revision-origins relation is missing.
+     * @throws TransactionConflictError when a concurrent clear, schema commit,
+     *   or content-relation writer contends on PostgreSQL (either during
+     *   nonblocking lock upgrades after an earlier write, `tx.sql`, or
+     *   transaction adoption, or during Position 3's `NOWAIT` content-relation
+     *   writer drain). Retryable through `store.transaction(..., { retry })`.
+     */
+    clear: (
+      options?: Readonly<{ preserveContributionMaterializations?: boolean }>,
+    ) => Promise<void>;
   }>;
 
 /**

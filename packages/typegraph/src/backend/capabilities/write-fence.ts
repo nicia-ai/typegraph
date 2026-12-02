@@ -165,7 +165,7 @@ function advisoryAcquireKeyedWithIsolationStatement(
  * namespace-per-position invariants every keyed site already relies on
  * carry over unchanged to the fences relation.
  */
-function fenceRowKey(namespace: string, key: string | number): string {
+export function fenceRowKey(namespace: string, key: string | number): string {
   return `${namespace}:${key}`;
 }
 

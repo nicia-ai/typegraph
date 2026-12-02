@@ -89,6 +89,22 @@ function advisoryLockExpression(
 }
 
 /**
+ * Non-blocking twin of {@link advisoryLockExpression} for lock-upgrade paths
+ * that already hold a lower-order lock (such as `tx.clear()` acquiring
+ * Position 1 `typegraph:recorded-graph-write` or Position 2 `typegraph:identity`
+ * after an earlier write, raw SQL, or transaction adoption). Returns `true`
+ * when the lock was acquired immediately (or is already held by this
+ * transaction) and `false` when another transaction holds it, avoiding a
+ * deadlock cycle.
+ */
+export function tryAdvisoryLockExpression(
+  namespace: string,
+  key: string | number,
+): SqlFragment {
+  return sql`pg_try_advisory_xact_lock(hashtext(${namespace}), ${advisoryLockKeyExpression(key)})`;
+}
+
+/**
  * The bare ONE-argument `pg_advisory_xact_lock(hashtext($key))` call —
  * never route a namespaced lock through this instead of
  * {@link advisoryLockExpression}. PostgreSQL stores the one- and
@@ -101,6 +117,18 @@ function advisoryLockExpression(
  */
 export function advisoryLockSingleExpression(key: string): SqlFragment {
   return sql`pg_advisory_xact_lock(hashtext(${key}))`;
+}
+
+/**
+ * Non-blocking twin of {@link advisoryLockSingleExpression} for lock-upgrade
+ * paths that already hold a lower-order lock (such as `tx.clear()` after an
+ * earlier write took `FOR SHARE` on `schema_versions` or a row lock). Returns
+ * `true` when the lock was acquired immediately (or upgraded cleanly with no
+ * competing holder) and `false` when another transaction holds it, avoiding a
+ * deadlock cycle.
+ */
+export function tryAdvisoryLockSingleExpression(key: string): SqlFragment {
+  return sql`pg_try_advisory_xact_lock(hashtext(${key}))`;
 }
 
 /** A lock statement embedded in a PostgreSQL `DO` block during owner-only DDL. */
@@ -117,6 +145,33 @@ export function postgresTableLockSql(
     tables.map((table) => sql.identifier(table)),
     sql`, `,
   )} IN ${sql.raw(LOCK_TABLE_MODE_CLAUSE[mode])}`;
+}
+
+/**
+ * Relation-level writer drain for PostgreSQL `clear()` calls (both unversioned
+ * and schema-managed, acquired at Position 3 strictly after Positions 0, 1,
+ * and 2).
+ *
+ * Uses `EXCLUSIVE MODE`, which blocks concurrent row writers (`ROW EXCLUSIVE`)
+ * and locking reads (`ROW SHARE`, e.g. `SELECT ... FOR UPDATE / FOR KEY SHARE`)
+ * while leaving plain `SELECT` readers (`ACCESS SHARE`) unblocked. With
+ * `nowait: true` (used on bundled wait-mode PostgreSQL for both fresh and
+ * upgrade multi-table drains, as well as single-table probe steps), contention
+ * surfaces immediately as PostgreSQL `55P03` instead of holding an earlier
+ * table lock in the list and deadlocking with writers that touch tables in the
+ * opposite order.
+ */
+export function postgresClearTableDrainSql(
+  tables: readonly string[],
+  options?: Readonly<{ nowait?: boolean }>,
+): SqlFragment {
+  const tableList = sql.join(
+    tables.map((table) => sql.identifier(table)),
+    sql`, `,
+  );
+  return options?.nowait === true ?
+      sql`LOCK TABLE ${tableList} IN EXCLUSIVE MODE NOWAIT`
+    : sql`LOCK TABLE ${tableList} IN EXCLUSIVE MODE`;
 }
 
 /**

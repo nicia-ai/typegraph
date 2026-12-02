@@ -24,7 +24,13 @@
 import { describe, expect, it } from "vitest";
 
 import { resolveFenceStatements } from "../src/backend/capabilities/write-fence";
-import { postgresFenceSql } from "../src/backend/drizzle/postgres-fence-sql";
+import {
+  advisoryLockSingleExpression,
+  postgresClearTableDrainSql,
+  postgresFenceSql,
+  tryAdvisoryLockExpression,
+  tryAdvisoryLockSingleExpression,
+} from "../src/backend/drizzle/postgres-fence-sql";
 import { renderPostgres, sql } from "../src/query/sql-fragment";
 import { requireDefined } from "../src/utils/presence";
 
@@ -265,5 +271,67 @@ describe("postgresFenceSql: every lock site's real call, pinned", () => {
       "SELECT current_setting('transaction_isolation') AS transaction_isolation",
     );
     expect(rendered.params).toEqual([]);
+  });
+
+  it("single- and two-argument schema/clear advisory lock and clear table-drain helpers render exact PostgreSQL forms", () => {
+    expect(renderPostgres(advisoryLockSingleExpression("graph-1"))).toEqual({
+      sql: "pg_advisory_xact_lock(hashtext($1))",
+      params: ["graph-1"],
+    });
+    expect(renderPostgres(tryAdvisoryLockSingleExpression("graph-1"))).toEqual({
+      sql: "pg_try_advisory_xact_lock(hashtext($1))",
+      params: ["graph-1"],
+    });
+    expect(
+      renderPostgres(
+        tryAdvisoryLockExpression("typegraph:recorded-graph-write", "graph-1"),
+      ),
+    ).toEqual({
+      sql: "pg_try_advisory_xact_lock(hashtext($1), hashtext($2))",
+      params: ["typegraph:recorded-graph-write", "graph-1"],
+    });
+    expect(
+      renderPostgres(
+        tryAdvisoryLockExpression("typegraph:identity", "graph-1"),
+      ),
+    ).toEqual({
+      sql: "pg_try_advisory_xact_lock(hashtext($1), hashtext($2))",
+      params: ["typegraph:identity", "graph-1"],
+    });
+    expect(
+      renderPostgres(tryAdvisoryLockExpression("typegraph:identity-ddl", 0)),
+    ).toEqual({
+      sql: "pg_try_advisory_xact_lock(hashtext($1), 0)",
+      params: ["typegraph:identity-ddl"],
+    });
+    expect(
+      renderPostgres(
+        postgresClearTableDrainSql([
+          "typegraph_nodes",
+          "typegraph_edges",
+          "typegraph_node_uniques",
+          "typegraph_edge_claims",
+        ]),
+      ),
+    ).toEqual({
+      sql: 'LOCK TABLE "typegraph_nodes", "typegraph_edges", "typegraph_node_uniques", "typegraph_edge_claims" IN EXCLUSIVE MODE',
+      params: [],
+    });
+    expect(
+      renderPostgres(
+        postgresClearTableDrainSql(
+          [
+            "typegraph_nodes",
+            "typegraph_edges",
+            "typegraph_node_uniques",
+            "typegraph_edge_claims",
+          ],
+          { nowait: true },
+        ),
+      ),
+    ).toEqual({
+      sql: 'LOCK TABLE "typegraph_nodes", "typegraph_edges", "typegraph_node_uniques", "typegraph_edge_claims" IN EXCLUSIVE MODE NOWAIT',
+      params: [],
+    });
   });
 });

@@ -202,6 +202,7 @@ const CONTEXT_MEMBERS: Readonly<Record<string, Disposition>> = {
     read: (tx, fixture) =>
       tx.assertUnchangedSince(fixture.anchor, [{ node: S1 }]),
   },
+  clear: { write: (tx) => tx.clear() },
   identity: { notACall: "the identity facade: see IDENTITY_MEMBERS" },
   backend: { notACall: "the read backend: see BACKEND_MEMBERS" },
   getNodeCollection: {

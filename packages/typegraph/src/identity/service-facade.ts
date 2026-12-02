@@ -8,6 +8,7 @@ import { type SqlSchema } from "../query/compiler/schema";
 import { getDialect } from "../query/dialect";
 import { sql } from "../query/sql-fragment";
 import { asCompiledRowsSql } from "../query/sql-intent";
+import { markNativeTransactionLowerOrderLock } from "../store/native-transaction-state";
 import {
   enterCall,
   enterOperation,
@@ -16,6 +17,7 @@ import {
   failWriteCall,
   type OperationEntry,
   operationEntryBackend,
+  operationEntrySession,
   type StatementBackend,
 } from "../store/operation-scope";
 import { runInWriteTransaction } from "../store/operations/write-transaction";
@@ -612,6 +614,10 @@ export async function runIdentityMutation<G extends GraphDef, T>(
     entry,
     async (target, _lock, _transactionMode, frame) => {
       touchedBox.touched = false;
+      markNativeTransactionLowerOrderLock(
+        operationEntrySession(frame)?.native,
+        ctx.graphId,
+      );
       await lockIdentityGraph(target, ctx.graphId);
       return withRecordedIdentityMutationTarget(
         frame,
@@ -819,6 +825,12 @@ export type IdentityFacadeSource<G extends GraphDef> = Readonly<{
   scope: EntryScope;
   /** The context of one call whose statements go through `backend`. */
   callContext: (backend: StatementBackend) => IdentityCallContext<G>;
+  /**
+   * Optional pre-mutation hook run on the entered operation's backend before
+   * reading schema fence metadata or acquiring locks (used by transaction
+   * contexts to reconcile clear state after native savepoint rollbacks).
+   */
+  beforeMutation?: (target: StatementBackend) => Promise<void>;
 }>;
 
 /** One facade call, entered: where it enters, and the context it runs under. */
@@ -1470,6 +1482,7 @@ export function createIdentityFacade<G extends GraphDef>(
   ): Promise<T> {
     const entry = enterCall(enterOperation(source.scope));
     try {
+      await source.beforeMutation?.(operationEntryBackend(entry));
       const result = await runIdentityMutation(
         source.callContext(operationEntryBackend(entry)),
         fn,

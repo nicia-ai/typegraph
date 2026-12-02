@@ -1426,9 +1426,9 @@ describe.runIf(process.env["POSTGRES_URL"])(
     describe("store.clear()", () => {
       it.each([
         { name: "an unconstrained edge", constrained: false, claims: 0 },
-        // Claims clear before nodes, so a claim the waited-for edge wrote
-        // survives; it names a gone edge, so the axis is still takeable.
-        { name: "a cardinality-one edge", constrained: true, claims: 1 },
+        // Unversioned clear drains concurrent writers before deleting any
+        // relation, so the waited-for edge's claim row is removed too.
+        { name: "a cardinality-one edge", constrained: true, claims: 0 },
       ])(
         "insert first: clear removes $name committed while it waited",
         { timeout: CASE_TIMEOUT_MS },
