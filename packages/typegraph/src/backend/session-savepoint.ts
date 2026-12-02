@@ -20,12 +20,17 @@
  * the rest of the transaction.
  */
 import type { CompiledStatementSql } from "../query/sql-intent";
+import type { NativeTransactionState } from "../store/native-transaction-state";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
   backendDerivationChain,
   backendDerivationRoot,
 } from "./derive-backend";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
+import {
+  establishSavepoint,
+  recordSavepointRestoration,
+} from "./statement-failure-evidence";
 
 /** Submit exactly one cleanup statement on the binding that opened the unit. */
 export async function executeOwnedSavepointCleanup(
@@ -89,6 +94,19 @@ type SessionSavepointPort = Readonly<{
   executeCleanup?: (statement: string) => Promise<unknown>;
   enterDriverScope?: DriverSavepointScope | undefined;
   guardSavepoint?: SavepointGuard | undefined;
+  /**
+   * The native transaction the session runs on, and who owns the savepoint.
+   * When given, the savepoint is recorded as established on it from its
+   * successful `SAVEPOINT` until its cleanup is issued, and an error the
+   * scope rethrows after its savepoint was restored carries restoration
+   * evidence bound to it (`statement-failure-evidence.ts`).
+   */
+  establishment?:
+    | Readonly<{
+        native: NativeTransactionState;
+        owner: "store" | "member";
+      }>
+    | undefined;
 }>;
 
 /** The scope failed and rolling its savepoint back failed too. */
@@ -138,7 +156,10 @@ async function decideInsideDriverScope<T>(
  * A `release` decision releases the savepoint and returns its value. A
  * `rollback` decision, or a throw, rolls back to the savepoint, calls
  * `onRolledBack` with the rollback cause, and releases it; the decision's value is returned, the
- * thrown error rethrown. A failed rollback is reported as a
+ * thrown error rethrown, carrying restoration evidence for the native
+ * transaction of `port.establishment` when given, on which the savepoint is
+ * also recorded as established while its scope runs. A failed rollback is
+ * reported as a
  * {@link SavepointRecoveryFailure}, since the session can no longer be
  * trusted to be at the savepoint's state.
  */
@@ -153,11 +174,24 @@ export async function runSessionSavepoint<T>(
     executeCleanup = executeControl,
     enterDriverScope,
     guardSavepoint,
+    establishment,
   } = port;
   const openStatement = `SAVEPOINT ${savepoint}`;
   const afterRollback = guardSavepoint?.(openStatement);
 
+  await executeControl(openStatement);
+  // Established only once its SAVEPOINT succeeded, and no longer once its
+  // cleanup is issued: a failed cleanup statement is not one it can recover.
+  const closeEstablished =
+    establishment === undefined ? undefined : (
+      establishSavepoint(establishment.native, {
+        owner: establishment.owner,
+        savepoint,
+      })
+    );
+
   async function rollBack(cause: unknown): Promise<void> {
+    closeEstablished?.();
     try {
       await executeCleanup(`ROLLBACK TO SAVEPOINT ${savepoint}`);
       afterRollback?.();
@@ -168,16 +202,21 @@ export async function runSessionSavepoint<T>(
     }
   }
 
-  await executeControl(openStatement);
   let decision: SavepointDecision<T>;
   try {
     decision = await decideInsideDriverScope(enterDriverScope, scope);
     if (decision.action === "release") {
+      closeEstablished?.();
       await executeCleanup(`RELEASE SAVEPOINT ${savepoint}`);
       return decision.value;
     }
   } catch (error) {
     await rollBack(error);
+    if (establishment !== undefined)
+      recordSavepointRestoration(error, establishment.native, {
+        restoredBy: "session-savepoint",
+        savepoint,
+      });
     throw error;
   }
   await rollBack(decision.cause);

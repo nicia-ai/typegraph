@@ -122,6 +122,7 @@ import {
   isPostgresLockTimeout,
   isSerializationFailure,
   markRetryableConflictError,
+  POSTGRES_UNIQUE_VIOLATION_CODE,
 } from "../../utils/sql-errors";
 import {
   IDENTITY_ADVISORY_LOCK_NAMESPACE,
@@ -224,6 +225,12 @@ import {
   type SavepointGuard,
   SavepointRecoveryFailure,
 } from "../session-savepoint";
+import {
+  establishSavepoint,
+  observePostgresStatementFailure,
+  postgresAbortedLevel,
+  recordSavepointRestoration,
+} from "../statement-failure-evidence";
 import {
   recordTypeGraphOwnedTransaction,
   withTransactionLocalSettings,
@@ -1261,7 +1268,8 @@ async function assertPostgresSavepointOptions(
     `),
   );
   if (
-    (isolationLevel === undefined || observed?.isolation_level === isolationLevel) &&
+    (isolationLevel === undefined ||
+      observed?.isolation_level === isolationLevel) &&
     (accessMode === undefined || observed?.access_mode === accessMode)
   ) {
     return;
@@ -1316,12 +1324,21 @@ function openPostgresEngineTransaction<T>(
     const recovery: (typeof state.engineSavepointRecoveries)[number] = {
       failure: undefined,
     };
-    const rollbackSignal = new Error("Roll back the failed PostgreSQL savepoint");
+    const rollbackSignal = new Error(
+      "Roll back the failed PostgreSQL savepoint",
+    );
     let escaped: Readonly<{ cause: unknown }> | undefined;
+    let bodyFailure: Readonly<{ cause: unknown }> | undefined;
     try {
       return await db.transaction(async (tx) => {
         recordEngineSavepoint(tx, handle);
         state.engineSavepointRecoveries.push(recovery);
+        // Drizzle calls the body once its SAVEPOINT succeeded, and issues the
+        // RELEASE or ROLLBACK TO after the body settles.
+        const closeEstablished = establishSavepoint(state, {
+          owner: "engine",
+          recovery,
+        });
         try {
           const result = await run(tx);
           if (recovery.failure !== undefined) {
@@ -1329,15 +1346,35 @@ function openPostgresEngineTransaction<T>(
           }
           return result;
         } catch (error) {
-          if (recovery.failure === undefined) throw error;
+          if (recovery.failure === undefined) {
+            bodyFailure = { cause: error };
+            throw error;
+          }
           escaped = { cause: error };
           // Drizzle rethrows this signal only after its native rollback succeeds.
           throw rollbackSignal;
+        } finally {
+          closeEstablished();
         }
       });
     } catch (error) {
-      if (escaped === undefined) throw error;
-      if (error === rollbackSignal) throw escaped.cause;
+      if (escaped === undefined) {
+        // Drizzle rethrows the body's own failure only after its ROLLBACK TO
+        // succeeded; a failed rollback, or a driver that substitutes an
+        // earlier failure of the scope, rethrows something else, which
+        // stays undetermined.
+        if (bodyFailure !== undefined && error === bodyFailure.cause)
+          recordSavepointRestoration(error, state, {
+            restoredBy: "engine-unit",
+          });
+        throw error;
+      }
+      if (error === rollbackSignal) {
+        recordSavepointRestoration(escaped.cause, state, {
+          restoredBy: "engine-unit",
+        });
+        throw escaped.cause;
+      }
       const failure = new SavepointRecoveryFailure(escaped.cause, error);
       doomNativeTransaction(state, failure);
       throw failure;
@@ -2825,7 +2862,11 @@ function buildPostgresEngineProfileInternal(
               },
             }),
           );
-          return refuseDoomedCommit(txBackend, () => fn(txBackend), drainAndClose);
+          return refuseDoomedCommit(
+            txBackend,
+            () => fn(txBackend),
+            drainAndClose,
+          );
         });
 
       if (!isOptimisticRetryTier(fenceTarget)) return attempt();
@@ -2973,7 +3014,10 @@ function buildPostgresEngineProfileInternal(
             }
             const target =
               options?.accessMode === "read_only" ?
-                carryAtomicMutationSessionRegistration(txBackend, holdBindingMembers(txBackend))
+                carryAtomicMutationSessionRegistration(
+                  txBackend,
+                  holdBindingMembers(txBackend),
+                )
               : txBackend;
             const invoke = () =>
               fn(
@@ -3234,7 +3278,8 @@ function buildPostgresEngineProfileInternal(
                           schemaFencePlan,
                           {
                             kind: "observed",
-                            acquisition: readGraphWriteFenceAcquisition(setting),
+                            acquisition:
+                              readGraphWriteFenceAcquisition(setting),
                           },
                           async (acquisitionPhase) => {
                             phase = acquisitionPhase;
@@ -4674,9 +4719,7 @@ function createPostgresOperationBackend(
       return await params.runSavepoint(params.savepointName, async () => {
         // Nonblocking lock on an already-committed fence row: fails
         // immediately with 55P03 if another transaction holds it.
-        const fencesTable = sql.identifier(
-          requireDefined(tableNames.fences),
-        );
+        const fencesTable = sql.identifier(requireDefined(tableNames.fences));
         const locked = await execGet<{ generation: number }>(sql`
           SELECT generation
           FROM ${fencesTable}
@@ -5430,13 +5473,22 @@ function createTransactionBackend(
   // or an engine member other than a read is running there, and held as
   // running until it settles (`admitBindingStatement`,
   // `root-savepoint-units.ts`). `backend` is the object the
-  // native-transaction record below is kept on.
+  // native-transaction record below is kept on. A statement the session
+  // ran and the server rejected carries its abort receipt
+  // (`statement-failure-evidence.ts`); a refused one ran nothing and
+  // carries none.
+  const nativeTransaction = () => resolveNativeTransactionState(backend);
   const txExecutionAdapter = createSerialExecutionAdapter(
     session.operation,
     options.connection ??
       getPinnedPostgresTransactionConnection(options.db) ??
       options.db,
-    (submit, query) => admitBindingStatement(backend, submit, query),
+    (submit, query) =>
+      admitBindingStatement(
+        backend,
+        () => observePostgresStatementFailure(submit(), nativeTransaction),
+        query,
+      ),
   );
   const runExclusive = txExecutionAdapter.runExclusive;
   const sessionAtomicBatchAdapter =
@@ -5450,11 +5502,9 @@ function createTransactionBackend(
         // (`native-transaction-state.ts`), resolved from this backend's
         // native-transaction record as a Store session over it resolves it.
         doom: (failure) => {
-          doomNativeTransaction(
-            resolveNativeTransactionState(backend),
-            failure,
-          );
+          doomNativeTransaction(nativeTransaction(), failure);
         },
+        nativeTransaction,
       })
     );
   const sessionAtomicSqlProgramExecutor =
@@ -5498,13 +5548,17 @@ function createTransactionBackend(
     });
   const txOperationBackend = createPostgresOperationBackend({
     observeEdgeInsertAbort(error) {
-      const native = resolveNativeTransactionState(backend);
-      // The Store savepoint owns its inner rollback. Otherwise quarantine a
-      // failed engine scope until Drizzle proves its rollback completed.
-      if (native.calls.unitDepth > 0) return;
-      const recovery = native.engineSavepointRecoveries.at(-1);
-      if (recovery === undefined) doomNativeTransaction(native, error);
-      else recovery.failure ??= { cause: error };
+      const native = nativeTransaction();
+      const level = postgresAbortedLevel(
+        native,
+        POSTGRES_UNIQUE_VIOLATION_CODE,
+      );
+      // An established Store savepoint owns its inner rollback. Quarantine a
+      // failed engine scope until Drizzle proves its rollback completed; with
+      // no savepoint established, the transaction itself is aborted.
+      if (level.scope === "transaction") doomNativeTransaction(native, error);
+      else if (level.owner === "engine")
+        level.recovery.failure ??= { cause: error };
     },
     db: options.db,
     executionAdapter: txExecutionAdapter,

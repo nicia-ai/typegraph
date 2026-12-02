@@ -931,6 +931,8 @@ export async function runRecordedTransactionSavepoint<T>(
               }),
             enterDriverScope: resolveDriverSavepointScope(control),
             guardSavepoint: resolveSavepointGuard(control),
+            establishment:
+              native === undefined ? undefined : { native, owner: "store" },
           },
           savepoint,
           () => withOperationRollbackRecovery(entry, fn),

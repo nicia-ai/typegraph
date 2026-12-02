@@ -240,6 +240,25 @@ export type NativeTransactionState = Readonly<{
     failure: Readonly<{ cause: unknown }> | undefined;
   }[];
   /**
+   * The savepoints established on the transaction's connection, outermost
+   * first: one entry from the moment its `SAVEPOINT` statement succeeded
+   * until its `RELEASE` or `ROLLBACK TO` is issued. A unit held for admission
+   * (`calls.unitDepth`) is not one until its savepoint is established. Read
+   * and written only by `src/backend/statement-failure-evidence.ts`.
+   */
+  establishedSavepoints: (
+    | Readonly<{
+        /** A Store unit's, or a member's own (`runSessionSavepoint`). */
+        owner: "store" | "member";
+        savepoint: string;
+      }>
+    | Readonly<{
+        /** An engine savepoint unit's, which the driver names. */
+        owner: "engine";
+        recovery: { failure: Readonly<{ cause: unknown }> | undefined };
+      }>
+  )[];
+  /**
    * The handles of this transaction on which a read of an engine built over
    * that handle is in flight, one entry per read, from its call until its
    * promise settles. Written only by `root-savepoint-units.ts`.
@@ -295,6 +314,7 @@ function createNativeTransactionState(): NativeTransactionState {
     savepoints: createSavepointRegistry(),
     engineSavepointLevels: [],
     engineSavepointRecoveries: [],
+    establishedSavepoints: [],
     engineReadsInFlight: [],
     engineCallsInFlight: [],
     storeCallsInFlight: [],
