@@ -242,6 +242,7 @@ const OPERATION_IN_FLIGHT: unique symbol = Symbol(
 );
 const OPERATION_MARKS: unique symbol = Symbol("typegraph.operationMarks");
 const OPERATION_BINDINGS: unique symbol = Symbol("typegraph.operationBindings");
+const OPERATION_SURFACE: unique symbol = Symbol("typegraph.operationSurface");
 
 /**
  * One native transaction as one Store binding opened or joined it: the value
@@ -647,8 +648,8 @@ export function enterOperation(
   // This module is the mint: an operation of a session is built here and
   // nowhere else. Its root is set once the object exists, so a root call's
   // root is the operation itself.
-  const surface = session[SESSION_TRANSACTION];
   const operation = {
+    __proto__: ENTERED_OPERATION_SURFACES,
     [OPERATION_SESSION]: session,
     [OPERATION_ROOT]: undefined,
     [OPERATION_PARENT]: parent,
@@ -656,16 +657,40 @@ export function enterOperation(
     [OPERATION_ROLLBACK_RECOVERY]: undefined,
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
-    get backend() {
-      return callStatementBinding(operation, surface);
-    },
-    get control() {
-      return callStatementBinding(operation, session[SESSION_CONTROL]);
-    },
-  } as unknown as MintedOperation;
+    [OPERATION_SURFACE]: session[SESSION_TRANSACTION],
+  } as unknown as EnteredOperation;
   operation[OPERATION_ROOT] = parent?.[OPERATION_ROOT] ?? operation;
   return operation;
 }
+
+/**
+ * An operation {@link enterOperation} minted: the session's statement surface
+ * as the operation was entered, which its `backend` hands out bound for its
+ * root call.
+ */
+type EnteredOperation = MintedOperation & {
+  [OPERATION_SURFACE]: OperationBackend;
+};
+
+/**
+ * The handles of an operation {@link enterOperation} minted, shared by every
+ * one of them: each binds its root call's statements lazily
+ * ({@link callStatementBinding}), so an operation that issues none mints no
+ * call layer.
+ */
+const ENTERED_OPERATION_SURFACES = {
+  get backend(): OperationBackend {
+    const operation = this as unknown as EnteredOperation;
+    return callStatementBinding(operation, operation[OPERATION_SURFACE]);
+  },
+  get control(): OperationBackend {
+    const operation = this as unknown as EnteredOperation;
+    return callStatementBinding(
+      operation,
+      operation[OPERATION_SESSION][SESSION_CONTROL],
+    );
+  },
+};
 
 /**
  * The adoption's own call resumes for its flush after it has sealed the

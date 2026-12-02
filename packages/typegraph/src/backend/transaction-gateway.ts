@@ -19,11 +19,13 @@
  *   call to report to: what it dispatches for its own reads is classified and
  *   charged to no one.
  * - **Call layer** ({@link bindGatewayCharge}), per root call, minted lazily
- *   over the session layer: its members dispatch through the session layer's
- *   one dispatch, charging the call's own counter on every settled
- *   effect-bearing dispatch. The counter belongs to the caller
- *   (`operation-scope.ts` keeps it on the root operation), never to the
- *   session, since sibling root calls run concurrently on one session.
+ *   and recorded as derived from the session layer. It wraps the session's
+ *   own members as the session layer does (one hop per member read) and
+ *   dispatches through the same one dispatch, charging the call's own
+ *   counter on every settled effect-bearing dispatch. The counter belongs to
+ *   the caller (`operation-scope.ts` keeps it on the root operation), never
+ *   to the session, since sibling root calls run concurrently on one
+ *   session.
  *
  * In this slice the gateway refuses nothing: {@link dispatchThroughGateway}
  * is where the session's liveness refusals and abort receipts will be decided,
@@ -129,7 +131,10 @@ type GatewayFunction = (...args: readonly unknown[]) => unknown;
  * `target` dispatched through the gateway as `member`, classified as
  * `classified`. A `Proxy` with an `apply` trap, so the metadata the adapter
  * marked the member with (its own properties, read by brand) stays readable
- * on what the gateway hands out.
+ * on what the gateway hands out. It is registered as an admitted member of
+ * `target` (`registerAdmittedMember`) as it is first called, before the call
+ * runs: a receipt binds to the member that was called, so a wrapper only read
+ * (a capability probe) never needs the entry.
  */
 function gatewayFunction(
   member: string,
@@ -138,8 +143,13 @@ function gatewayFunction(
   receiver: object,
   charge: GatewayCharge | undefined,
 ): GatewayFunction {
-  return new Proxy(target, {
+  let admitted = false;
+  const wrapped = new Proxy(target, {
     apply(_target, _receiver, args: unknown[]) {
+      if (!admitted) {
+        registerAdmittedMember(wrapped, target);
+        admitted = true;
+      }
       return dispatchThroughGateway(
         member,
         dispatchStatementClass(classified, args),
@@ -148,6 +158,7 @@ function gatewayFunction(
       );
     },
   });
+  return wrapped;
 }
 
 /** `port`, a nested operation port of a session, with every function wrapped. */
@@ -159,19 +170,16 @@ function gatewayPort(
   const members = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
   for (const portKey of Reflect.ownKeys(port)) {
     const value: unknown = Reflect.get(port, portKey, port);
-    if (typeof value === "function") {
-      const wrapped = gatewayFunction(
-        `${key}.${String(portKey)}`,
-        key,
-        value as GatewayFunction,
-        port,
-        charge,
-      );
-      registerAdmittedMember(wrapped, value);
-      members[portKey] = wrapped;
-    } else {
-      members[portKey] = value;
-    }
+    members[portKey] =
+      typeof value === "function" ?
+        gatewayFunction(
+          `${key}.${String(portKey)}`,
+          key,
+          value as GatewayFunction,
+          port,
+          charge,
+        )
+      : value;
   }
   return members;
 }
@@ -188,17 +196,8 @@ function gatewayMember(
   charge: GatewayCharge | undefined,
 ): unknown {
   if (typeof key !== "string") return value;
-  if (typeof value === "function") {
-    const wrapped = gatewayFunction(
-      key,
-      key,
-      value as GatewayFunction,
-      base,
-      charge,
-    );
-    registerAdmittedMember(wrapped, value);
-    return wrapped;
-  }
+  if (typeof value === "function")
+    return gatewayFunction(key, key, value as GatewayFunction, base, charge);
   if (GATEWAY_PORT_KEYS.has(key) && typeof value === "object" && value !== null)
     return gatewayPort(key, value, charge);
   return value;
@@ -258,11 +257,9 @@ export function bindGatewayCharge<T extends TransactionBackend>(
     );
   }
   const binding = deriveTransactionSessionBackendByMember(
+    base as T,
+    (key, value) => gatewayMember(key, value, base, charge),
     gateway,
-    (key, value) =>
-      typeof value === "function" || GATEWAY_PORT_KEYS.has(key) ?
-        gatewayMember(key, Reflect.get(base, key, base), base, charge)
-      : value,
   );
   GATEWAY_BASES.set(binding, base);
   return carryGatewayAtomicRegistration(base, binding, charge);

@@ -17,6 +17,7 @@ import {
   registerAtomicSqlProgram,
   resolveRegisteredAtomicSqlBatchExecutor,
 } from "../src/backend/capabilities/atomic-sql-program";
+import { backendDerivationChain } from "../src/backend/derive-backend";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../src/backend/member-classes";
 import {
   asControlSql,
@@ -201,6 +202,19 @@ const restores: (() => void)[] = [];
 afterEach(() => {
   for (const restore of restores.splice(0).toReversed()) restore();
 });
+
+/** A key no session has, which a proxied session still answers a read of. */
+const ABSENT_MEMBER = "absentMember";
+
+/** What a proxied session hands out for {@link ABSENT_MEMBER}. */
+function handedOutForAbsentMember(): string {
+  return ABSENT_MEMBER;
+}
+
+/** A member a test writes onto a derivation directly; never called. */
+function insertEdgeWrittenDirectly(): Promise<never> {
+  return Promise.reject(new Error("never called"));
+}
 
 function callMember(
   target: object,
@@ -431,6 +445,65 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
     expect({ first, second }).toEqual({ first: 1, second: 2 });
     expect(gatewaySessionBackend(firstBinding)).toBe(session);
     expect(gatewaySessionBackend(gateway)).toBe(session);
+  });
+
+  it("is derived from the session layer while reading each session member live", async () => {
+    const { session, invocations } = createFakeSession();
+    const gateway = deriveTransactionGateway(session);
+    const binding = bindGatewayCharge(gateway, () => {
+      // Charges are not under test here.
+    });
+    const chain = backendDerivationChain(binding);
+    console.log("call layer derivation chain length:", chain.length);
+    expect(chain.slice(0, 3)).toEqual([binding, gateway, session]);
+
+    const handedOut = binding.insertEdge;
+    expect(binding.insertEdge).toBe(handedOut);
+
+    const replaced = function (this: unknown, ...args: readonly unknown[]) {
+      invocations.push({ member: "replaced insertEdge", receiver: this, args });
+      return Promise.resolve({ member: "replaced insertEdge" });
+    };
+    (session as unknown as Record<string, unknown>)["insertEdge"] = replaced;
+    const rewrapped = binding.insertEdge;
+    expect(rewrapped).not.toBe(handedOut);
+    await rewrapped({} as never);
+    console.log("invocations after replacement:", invocations);
+    expect(invocations.at(-1)?.member).toBe("replaced insertEdge");
+  });
+
+  it("forwards, unwrapped and absent, a member the session does not have", () => {
+    const { session } = createFakeSession();
+    expect(ABSENT_MEMBER in session).toBe(false);
+    const answering = new Proxy(session, {
+      get: (target, property, receiver) =>
+        property === ABSENT_MEMBER ?
+          handedOutForAbsentMember
+        : (Reflect.get(target, property, receiver) as unknown),
+    });
+    const binding = bindGatewayCharge(
+      deriveTransactionGateway(answering),
+      () => {
+        // Charges are not under test here.
+      },
+    );
+
+    expect(Reflect.get(binding, ABSENT_MEMBER)).toBe(handedOutForAbsentMember);
+    expect(ABSENT_MEMBER in binding).toBe(false);
+  });
+
+  it("hands back a member written onto it directly, as any derivation does", () => {
+    const { session } = createFakeSession();
+    const binding = bindGatewayCharge(deriveTransactionGateway(session), () => {
+      // Charges are not under test here.
+    });
+    expect(typeof binding.insertEdge).toBe("function");
+
+    (binding as unknown as Record<string, unknown>)["insertEdge"] =
+      insertEdgeWrittenDirectly;
+
+    expect(binding.insertEdge).toBe(insertEdgeWrittenDirectly);
+    expect(session.insertEdge).not.toBe(insertEdgeWrittenDirectly);
   });
 
   it("binds a call only over a session's gateway", () => {
