@@ -79,13 +79,13 @@ import {
   operationEntryBackend,
   operationEntryControl,
   operationEntrySession,
+  operationMarksCheckpoint,
   operationSession,
+  runOperationSavepointScope,
   sessionSurfaceMembers,
   type StatementBackend,
   type StoreTransactionBackend,
   type TransactionSession,
-  operationMarksCheckpoint,
-  runOperationSavepointScope,
   withSessionOpener,
 } from "./operation-scope";
 import {
