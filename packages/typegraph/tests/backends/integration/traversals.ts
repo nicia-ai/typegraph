@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { requireDefined } from "../../../src/utils/presence";
+import { registerDisjunctiveTraversalTests } from "./disjunctive-traversals";
 import {
   seedPeopleCompaniesForMultiHopTraversals,
   seedPeopleCompaniesForOptionalTraversals,
@@ -10,6 +11,8 @@ import { type IntegrationTestContext } from "./test-context";
 export function registerTraversalIntegrationTests(
   context: IntegrationTestContext,
 ): void {
+  registerDisjunctiveTraversalTests(context);
+
   describe("Optional Traversals", () => {
     beforeEach(async () => {
       const store = context.getStore();

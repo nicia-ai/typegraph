@@ -3894,7 +3894,7 @@ queries for one-off operations.
 Lazy-initialized facade exposing the graph algorithms —
 `shortestPath`, `weightedShortestPath`, `reachable`, `canReach`, `neighbors`,
 `degree`, `labelPropagation`, `weaklyConnectedComponents`,
-`stronglyConnectedComponents`, `pageRank`, and `personalizedPageRank`.
+`stronglyConnectedComponents`, `findCycles`, `pageRank`, and `personalizedPageRank`.
 See [Graph Algorithms](/graph-algorithms) for the full API.
 
 ```typescript
@@ -4267,7 +4267,7 @@ coordinate:
 | `view.bulkFindEdgesTo(params, options?)` | pinned |
 | `view.query()` | a pinned query builder with a **sealed** temporal axis — `.temporal(...)` throws |
 | `view.subgraph(root, options)` | pinned |
-| `view.reachable` / `canReach` / `shortestPath` / `neighbors` / `degree`, and `view.algorithms.*` (also includes `weightedShortestPath`, `labelPropagation`, `weaklyConnectedComponents`, `stronglyConnectedComponents`, `pageRank`, `personalizedPageRank`) | pinned |
+| `view.reachable` / `canReach` / `shortestPath` / `neighbors` / `degree`, and `view.algorithms.*` (also includes `weightedShortestPath`, `labelPropagation`, `weaklyConnectedComponents`, `stronglyConnectedComponents`, `findCycles`, `pageRank`, `personalizedPageRank`) | pinned |
 | `view.nodes`: `findByConstraint` / `bulkFindByConstraint` / `bulkFindByIndex` / `planDelete` | current-only reads: delegate on a `"current"` view; reject on any temporal pin |
 | `view.search` reads (`fulltext` / `vector` / `hybrid`) | delegate to the live search on a `"current"` view; reject on any other pin |
 | `view.search.rebuildFulltext()` | rejected on every view (maintenance write) |

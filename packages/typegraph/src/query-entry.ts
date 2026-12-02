@@ -264,6 +264,7 @@ export type {
   CompositionNavigationEdge,
   CompositionNavigationResult,
   DynamicEdgeTypeFor,
+  NonEmptyEdgeKindList,
   SourceKindList,
   TemporalMethod,
 } from "./query/builder/query-builder";
@@ -293,6 +294,7 @@ export type {
   DirectlyAssignableKeys,
   EdgeAlias,
   EdgeAliasMap,
+  EdgeAliasProps,
   EdgePropsAccessor,
   EmbeddingFieldAccessor,
   EndpointKindErased,

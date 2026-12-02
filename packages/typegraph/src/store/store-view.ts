@@ -44,6 +44,8 @@ import { requireDefined } from "../utils/presence";
 import {
   type BaseTraversalOptions,
   type DegreeOptions,
+  type FindCyclesOptions,
+  type FindCyclesResult,
   type InternalGraphAlgorithms,
   type LabelPropagationMembership,
   type LabelPropagationOptions,
@@ -195,6 +197,12 @@ export type StoreViewWeaklyConnectedComponentsOptions<G extends GraphDef> =
 export type StoreViewStronglyConnectedComponentsOptions<G extends GraphDef> =
   Omit<StronglyConnectedComponentsOptions<G>, keyof TemporalAlgorithmOptions>;
 
+/** Cycle search options pinned to the view's temporal coordinate. */
+export type StoreViewFindCyclesOptions<G extends GraphDef> = Omit<
+  FindCyclesOptions<G>,
+  keyof TemporalAlgorithmOptions
+>;
+
 /** Label-propagation options pinned to the view's temporal coordinate. */
 export type StoreViewLabelPropagationOptions<G extends GraphDef> = Omit<
   LabelPropagationOptions<G>,
@@ -251,6 +259,9 @@ export type StoreViewGraphAlgorithms<G extends GraphDef> = Readonly<{
   stronglyConnectedComponents: (
     options: StoreViewStronglyConnectedComponentsOptions<G>,
   ) => Promise<readonly StronglyConnectedComponentMembership[]>;
+  findCycles?: (
+    options: StoreViewFindCyclesOptions<G>,
+  ) => Promise<FindCyclesResult>;
   pageRank: (
     options: StoreViewPageRankOptions<G>,
   ) => Promise<readonly PageRankScore[]>;
@@ -258,6 +269,11 @@ export type StoreViewGraphAlgorithms<G extends GraphDef> = Readonly<{
     options: StoreViewPersonalizedPageRankOptions<G>,
   ) => Promise<readonly PageRankScore[]>;
 }>;
+
+/** Pinned algorithm facade supplied by built-in StoreViews. */
+export type ResolvedStoreViewGraphAlgorithms<G extends GraphDef> =
+  StoreViewGraphAlgorithms<G> &
+    Required<Pick<StoreViewGraphAlgorithms<G>, "findCycles">>;
 
 function isReadCoordinate(
   coordinate: StoreViewCoordinate | ReadCoordinate,
@@ -958,7 +974,7 @@ function recordedSearch<G extends GraphDef>(
 export abstract class CoordinatePinnedView<G extends GraphDef> {
   protected readonly store: Store<G>;
   protected readonly coordinate: ReadCoordinate;
-  #algorithmFacade: StoreViewGraphAlgorithms<G> | undefined;
+  #algorithmFacade: ResolvedStoreViewGraphAlgorithms<G> | undefined;
   #internalAlgorithms: InternalGraphAlgorithms<G> | undefined;
 
   constructor(store: Store<G>, coordinate: ReadCoordinate) {
@@ -1041,7 +1057,7 @@ export abstract class CoordinatePinnedView<G extends GraphDef> {
   }
 
   /** Graph algorithms pinned to this view's immutable temporal coordinate. */
-  get algorithms(): StoreViewGraphAlgorithms<G> {
+  get algorithms(): ResolvedStoreViewGraphAlgorithms<G> {
     this.#algorithmFacade ??= Object.freeze({
       shortestPath: (from, to, options) => this.shortestPath(from, to, options),
       weightedShortestPath: (from, to, options) =>
@@ -1055,6 +1071,7 @@ export abstract class CoordinatePinnedView<G extends GraphDef> {
         this.weaklyConnectedComponents(options),
       stronglyConnectedComponents: (options) =>
         this.stronglyConnectedComponents(options),
+      findCycles: (options) => this.findCycles(options),
       pageRank: (options) => this.pageRank(options),
       personalizedPageRank: (options) => this.personalizedPageRank(options),
     });
@@ -1181,6 +1198,20 @@ export abstract class CoordinatePinnedView<G extends GraphDef> {
       );
     }
     return algorithms.stronglyConnectedComponents(pinned);
+  }
+
+  /** Bounded directed cycle enumeration at this view's pinned coordinate. */
+  async findCycles(
+    options: StoreViewFindCyclesOptions<G>,
+  ): Promise<FindCyclesResult> {
+    const pinned = this.#pinned("findCycles", options);
+    const algorithms = this.internalAlgorithms();
+    if (algorithms.findCycles === undefined) {
+      throw new ConfigurationError("This Store does not supply findCycles.", {
+        method: "findCycles",
+      });
+    }
+    return algorithms.findCycles(pinned);
   }
 
   /** Global PageRank scores at this view's pinned coordinate. */

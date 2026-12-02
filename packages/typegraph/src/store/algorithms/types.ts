@@ -349,6 +349,62 @@ export type StronglyConnectedComponentMembership = Readonly<{
   hasCycle: boolean;
 }>;
 
+/** Options for bounded enumeration of elementary directed cycles. */
+export type FindCyclesOptions<G extends GraphDef> = TemporalAlgorithmOptions &
+  Readonly<{
+    /** Edge kinds to follow in their stored direction. At least one is required. */
+    edges: readonly EdgeKinds<G>[];
+    /** Exact node kinds in the induced subgraph. Defaults to all node kinds. */
+    nodeKinds?: readonly NodeKinds<G>[];
+    /** Maximum number of cycles to return. Defaults to 100. */
+    maxCycles?: number;
+    /** Maximum number of edges in a qualifying cycle. Defaults to 20. */
+    maxLength?: number;
+    /**
+     * Maximum total visible node and edge rows in the induced subgraph.
+     * Parallel edges count individually. Defaults to 100,000.
+     * Exceeding it throws GraphAlgorithmWorkingSetLimitError.
+     */
+    maxWorkingSetSize?: number;
+    /**
+     * Maximum cycle search steps. Each hop examined during forward search
+     * or reverse distance pruning costs one step. Recording a cycle of
+     * length L costs L - 1 more steps.
+     * Defaults to 1,000,000. Exceeding it throws GraphAlgorithmSearchLimitError.
+     */
+    maxSearchSteps?: number;
+  }>;
+
+export type InternalFindCyclesOptions<G extends GraphDef> =
+  InternalTemporalAlgorithmOptions &
+    Omit<FindCyclesOptions<G>, keyof TemporalAlgorithmOptions>;
+
+/** The physical edge chosen for one directed hop. */
+export type PathEdge = Readonly<{ id: string; kind: string }>;
+
+/** One directed cycle with no repeated node identities. */
+export type ElementaryCycle = Readonly<{
+  /** Nodes in traversal order starting at the least (kind, id) in binary order. */
+  nodes: readonly PathNode[];
+  /**
+   * edges[i] connects nodes[i] to nodes[(i + 1) % length].
+   * Parallel hops use the smallest edge ID in binary order, then edge kind.
+   */
+  edges: readonly PathEdge[];
+  /** Number of edges, equal to the number of nodes. A self-loop has length 1. */
+  length: number;
+}>;
+
+export type FindCyclesResult = Readonly<{
+  /**
+   * The deterministic depth-first sample, ordered by length and then by
+   * canonical node sequence. A truncated sample may omit shorter cycles.
+   */
+  cycles: readonly ElementaryCycle[];
+  /** True when another qualifying cycle exists beyond the maxCycles cap. */
+  truncated: boolean;
+}>;
+
 /**
  * Options for deterministic Community Detection using Label Propagation
  * (CDLP).

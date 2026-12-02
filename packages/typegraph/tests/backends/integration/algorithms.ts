@@ -34,6 +34,7 @@ import type {
 } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
 import { TEMPORAL_ANCHORS } from "../../test-utils";
+import { registerFindCyclesTests } from "./find-cycles";
 import { type IntegrationStore, integrationTestGraph } from "./fixtures";
 import { seedKnowsChain } from "./seed-helpers";
 import { registerStronglyConnectedComponentsTests } from "./strongly-connected-components";
@@ -512,6 +513,7 @@ export function registerAlgorithmIntegrationTests(
 ): void {
   describe("Graph Algorithms", () => {
     registerStronglyConnectedComponentsTests(context);
+    registerFindCyclesTests(context);
 
     it("chunks every iterative node-kind initializer within the bind budget", async () => {
       const store = await context.createStore(nodeKindInitializationGraph);
