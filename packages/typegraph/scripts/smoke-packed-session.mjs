@@ -101,8 +101,11 @@ async function checkSessionSharing(owner, adopter) {
 
 // Force a real duplicate in the second SQLite INSERT. A read-only overlay
 // hides the incumbent during preflight, and a 16-bind native budget fits
-// only one of these nine-bind rows in each chunk.
-async function checkCompleteInsertPrefix(adapter, owner) {
+// only one of these nine-bind rows in each chunk, so the first chunk writes
+// its row before the second is refused. A refusal after a write dooms the
+// caller's transaction: the caught refusal leaves every later call refused,
+// the commit rejects, and the first chunk's row is not kept.
+async function checkDuplicateAfterWrittenChunkDooms(adapter, owner) {
   const local = createLocalSqliteBackend();
   const { decorateBackend } = adapter.backend;
   const base = adapter.sqlite.createSqliteBackend(local.db, {
@@ -134,29 +137,44 @@ async function checkCompleteInsertPrefix(adapter, owner) {
       },
     });
     const store = owner.graph.createStore(graph, backend);
-    await store.transaction(async (tx) => {
-      await assert.rejects(
-        tx.nodes.Note.bulkCreate([
-          { id: "prefix", props: { text: "complete" } },
-          { id: "occupied", props: { text: "duplicate" } },
-        ]),
-        (error) => {
-          const refusal =
-            error.details?.reason === "duplicate_key" ? error : error.cause;
-          assert.equal(refusal?.details?.reason, "duplicate_key");
-          assert.deepEqual(refusal.details.attempted, [
-            { kind: "Note", id: "occupied" },
-          ]);
-          return true;
-        },
-      );
-      await tx.nodes.Note.create({ text: "continued" }, { id: "continued" });
-    });
+    let refusal;
+    const isDoomedByRefusal = (error) =>
+      error.code === "TRANSACTION_DOOMED" && error.cause === refusal;
+    await assert.rejects(
+      store.transaction(async (tx) => {
+        await assert.rejects(
+          tx.nodes.Note.bulkCreate([
+            { id: "prefix", props: { text: "complete" } },
+            { id: "occupied", props: { text: "duplicate" } },
+          ]),
+          (error) => {
+            refusal = error;
+            const duplicate =
+              error.details?.reason === "duplicate_key" ? error : error.cause;
+            assert.equal(duplicate?.details?.reason, "duplicate_key");
+            assert.deepEqual(duplicate.details.attempted, [
+              { kind: "Note", id: "occupied" },
+            ]);
+            return true;
+          },
+        );
+        await assert.rejects(
+          async () => tx.nodes.Note.count(),
+          isDoomedByRefusal,
+        );
+        await assert.rejects(
+          async () =>
+            tx.nodes.Note.create({ text: "continued" }, { id: "continued" }),
+          isDoomedByRefusal,
+        );
+      }),
+      isDoomedByRefusal,
+    );
     assert.equal(incumbentHidden, true);
     const rows = await seed.nodes.Note.find();
     assert.deepEqual(
       Object.fromEntries(rows.map(({ id, text }) => [id, text])),
-      { continued: "continued", occupied: "incumbent", prefix: "complete" },
+      { occupied: "incumbent" },
     );
   } finally {
     await local.backend.close();
@@ -165,5 +183,5 @@ async function checkCompleteInsertPrefix(adapter, owner) {
 
 await checkSessionSharing(esm, cjs);
 await checkSessionSharing(cjs, esm);
-await checkCompleteInsertPrefix(esm, cjs);
-await checkCompleteInsertPrefix(cjs, esm);
+await checkDuplicateAfterWrittenChunkDooms(esm, cjs);
+await checkDuplicateAfterWrittenChunkDooms(cjs, esm);
