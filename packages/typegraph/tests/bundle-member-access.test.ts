@@ -117,7 +117,7 @@ const ANNOTATED_RESIDUE_KEYS = [
   "identity/sql-target.ts:155#executeStatement",
   "store/recorded-capture/guards.ts:78#executeStatement",
   "store/recorded-capture/guards.ts:99#executeStatement",
-  "store/recorded-capture/guards.ts:244#executeStatement",
+  "store/recorded-capture/guards.ts:248#executeStatement",
 ] as const;
 
 function rowKey(

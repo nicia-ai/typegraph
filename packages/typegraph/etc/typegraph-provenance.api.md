@@ -2219,6 +2219,9 @@ type EqualityOperand<T> = T | FieldRef<T> | ParameterRef;
 type ErrorCategory = "user" | "constraint" | "system";
 
 // @public
+type EstablishedSavepoint = NativeTransactionState["establishedSavepoints"][number];
+
+// @public
 type EvolutionPlan = (EvolutionPlanBase & Readonly<{
     status: "noop";
 }>) | (EvolutionPlanBase & Readonly<{
@@ -4786,6 +4789,9 @@ type NativeTransactionState = Readonly<{
             state: "aborted" | "ended";
             cause: unknown;
         }> | undefined;
+        undeterminedAbort: Readonly<{
+            cause: unknown;
+        }> | undefined;
     };
     failedUnits: Readonly<{
         unit: object;
@@ -5424,15 +5430,11 @@ type OntologyRelation = Readonly<{
 // @public
 type Operation<Engine extends TransactionBackend = TransactionBackend> = OperationScoped<{
     [OPERATION_IN_FLIGHT]: boolean;
-    [OPERATION_ROLLBACK_RECOVERY]: {
-        failure: Readonly<{
-            cause: unknown;
-        }> | undefined;
-    } | undefined;
-    [OPERATION_EFFECT_DISPATCH]?: (() => void) | undefined;
+    [OPERATION_UNITS]: OperationUnit[] | undefined;
     [OPERATION_MARKS]: number;
     [OPERATION_BINDINGS]: OperationGatewayBinding[] | undefined;
 } & Readonly<{
+    [OPERATION_SINCE]: number;
     [OPERATION_SESSION]: TransactionSession<Engine>;
     [OPERATION_ROOT]: Operation;
     [OPERATION_PARENT]: Operation | undefined;
@@ -5444,9 +5446,6 @@ type Operation<Engine extends TransactionBackend = TransactionBackend> = Operati
 const OPERATION_BINDINGS: unique symbol;
 
 // @public (undocumented)
-const OPERATION_EFFECT_DISPATCH: unique symbol;
-
-// @public (undocumented)
 const OPERATION_IN_FLIGHT: unique symbol;
 
 // @public (undocumented)
@@ -5456,9 +5455,6 @@ const OPERATION_MARKS: unique symbol;
 const OPERATION_PARENT: unique symbol;
 
 // @public (undocumented)
-const OPERATION_ROLLBACK_RECOVERY: unique symbol;
-
-// @public (undocumented)
 const OPERATION_ROOT: unique symbol;
 
 // @public (undocumented)
@@ -5466,6 +5462,12 @@ const OPERATION_SCOPED: unique symbol;
 
 // @public (undocumented)
 const OPERATION_SESSION: unique symbol;
+
+// @public (undocumented)
+const OPERATION_SINCE: unique symbol;
+
+// @public (undocumented)
+const OPERATION_UNITS: unique symbol;
 
 // @public
 type OperationEntry = GraphBackend | Operation;
@@ -5493,6 +5495,12 @@ type OperationOutcomeFacts = Readonly<{
 type OperationScoped<T extends object> = T & Readonly<{
     [OPERATION_SCOPED]: "operation";
 }> & EngineRecordOf<T>;
+
+// @public
+type OperationUnit = Readonly<{
+    marksAtOpen: number;
+    savepoint: EstablishedSavepoint;
+}>;
 
 // @public
 type OptionalGraphBackendMember = OptionalKeys<GraphBackend>;
@@ -8224,6 +8232,7 @@ type TransactionSession<Engine extends TransactionBackend = TransactionBackend> 
     managedWrite: ManagedWriteState;
     native: NativeTransactionState;
     boundHandle: object | undefined;
+    enclosingUnit: EstablishedSavepoint | undefined;
     recorded: RecordedSessionState;
 }>>;
 
@@ -8986,10 +8995,6 @@ type WriteTransactionFenceEvidence = "reusable" | "per-write";
 
 // @public
 interface WriteTransactionSession {
-    // (undocumented)
-    aborted?: Readonly<{
-        error: unknown;
-    }>;
     // (undocumented)
     fenceEvidence: WriteTransactionFenceEvidence;
     // (undocumented)
