@@ -9,6 +9,7 @@ import {
   resolveWriteFencePlan,
 } from "../backend/capabilities/write-fence";
 import { ownSchemaDdl } from "../backend/native-transaction-release";
+import { asControlSql } from "../backend/statement-class";
 import {
   type GraphBackend,
   type IdentityTableNames,
@@ -503,7 +504,9 @@ async function lockIdentityDdl(target: IdentityTarget): Promise<void> {
     case "lock":
     case "row": {
       await target.execute(
-        asCompiledRowsSql(fence.sql.acquireKeyed(IDENTITY_DDL_LOCK_KEY, 0)),
+        asControlSql(
+          asCompiledRowsSql(fence.sql.acquireKeyed(IDENTITY_DDL_LOCK_KEY, 0)),
+        ),
       );
       return;
     }

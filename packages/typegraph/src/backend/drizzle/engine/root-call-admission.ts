@@ -74,8 +74,8 @@ import type {
 
 function backendWriteOperation(key: PropertyKey): string | undefined {
   return typeof key === "string" && backendMemberAccess(key) === "write" ?
-    `backend.${key}()`
-  : undefined;
+      `backend.${key}()`
+    : undefined;
 }
 
 function admittedWriteOperation(
@@ -118,9 +118,18 @@ export type RootCallAdmission = Readonly<{
  */
 const STATEMENT_MEMBER_KEYS = ["execute"] as const;
 
+/**
+ * The control member admitted as a read: `lockNodes` locks the rows it reads
+ * and writes no row, so it runs beside other reads as a read does.
+ */
+const LOCKING_READ_MEMBER_KEYS = [
+  "lockNodes",
+] as const satisfies readonly (typeof GRAPH_BACKEND_MEMBER_CLASSES.control)[number][];
+
 /** Members admitted as reads (see the module comment). */
 const ROOT_READ_MEMBER_KEYS: ReadonlySet<string> = new Set<string>([
   ...GRAPH_BACKEND_MEMBER_CLASSES.read,
+  ...LOCKING_READ_MEMBER_KEYS,
   ...STATEMENT_MEMBER_KEYS,
 ]);
 
@@ -179,7 +188,11 @@ function admittedCommandPort(
   return {
     session: port.session,
     execute: (command, context) =>
-      admitRootCall(handle, () => port.execute(command, context), "backend.commands.execute()"),
+      admitRootCall(
+        handle,
+        () => port.execute(command, context),
+        "backend.commands.execute()",
+      ),
   };
 }
 
@@ -281,7 +294,11 @@ function holdBindingPort(
     members[key] =
       typeof value === "function" ?
         (...args: readonly unknown[]) =>
-          holdBindingCall(backend, () => Reflect.apply(value, port, args), writeOperation)
+          holdBindingCall(
+            backend,
+            () => Reflect.apply(value, port, args),
+            writeOperation,
+          )
       : value;
   }
   return members;
@@ -310,7 +327,11 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
     const writeOperation = backendWriteOperation(key);
     if (typeof value === "function") {
       const admitted = (...args: readonly unknown[]) =>
-        holdBindingCall(backend, () => Reflect.apply(value, backend, args), admittedWriteOperation(key, writeOperation, args));
+        holdBindingCall(
+          backend,
+          () => Reflect.apply(value, backend, args),
+          admittedWriteOperation(key, writeOperation, args),
+        );
       registerAdmittedNodeInsertMember(key, admitted, value);
       overlay[key] = admitted;
     } else if (

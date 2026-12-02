@@ -13,10 +13,13 @@ type ExtraMember = Exclude<
 >;
 
 // A new backend class must choose its default access rule. Provisioning,
-// maintenance and schema members can mutate even when they do not write rows.
+// maintenance and schema members can mutate even when they do not write rows;
+// a control member takes a write lock, or advances a fence row, that a
+// read-only transaction must not take.
 const CLASS_ACCESS = {
   identity: "read",
   read: "read",
+  control: "write",
   entityWrite: "write",
   sidecarWrite: "write",
   bulkWrite: "write",
@@ -43,7 +46,6 @@ const EXTRA_ACCESS = {
 } as const satisfies Record<ExtraMember, BackendMemberAccess>;
 
 const MEMBER_ACCESS_REFINEMENTS = {
-  lockNodes: "write",
   assertBaseSchemaCurrent: "read",
   assertRuntimeContributionsInitialized: "read",
   assertVectorSlotInitialized: "read",

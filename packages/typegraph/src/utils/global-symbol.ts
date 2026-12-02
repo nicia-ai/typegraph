@@ -4,6 +4,7 @@ type TypeGraphGlobalSymbolName =
   | "sql-fragment"
   | "sql-placeholder"
   | "sql-intent-registry"
+  | "control-intent-queries-v1"
   | "batch-paged-search-v1"
   | "internal-temporary-writes-v1"
   | "internal-deferred-native-handle-v1"

@@ -81,6 +81,7 @@ import {
 } from "../../backend/capabilities/write-fence";
 import { isSavepointlessSession } from "../../backend/session-savepoint";
 import { engineSerializedWriterSlotStatement } from "../../backend/sqlite-writer-slot";
+import { asControlSql } from "../../backend/statement-class";
 import { type GraphBackend } from "../../backend/types";
 import {
   CompilerInvariantError,
@@ -628,7 +629,7 @@ export async function withWriteTransactionSession<T>(
       // catching the error. Check the pinned session itself: 25P02 means the
       // transaction is still doomed, while a successful read proves recovery.
       try {
-        await opener.execute(asCompiledRowsSql(sql`SELECT 1`));
+        await opener.execute(asControlSql(asCompiledRowsSql(sql`SELECT 1`)));
       } catch (probeError) {
         if (!isPostgresFailedTransactionError(probeError)) throw probeError;
         throw session.aborted.error;

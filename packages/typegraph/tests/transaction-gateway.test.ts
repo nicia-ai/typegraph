@@ -1,0 +1,559 @@
+/**
+ * The write gateway in shadow mode (`src/backend/transaction-gateway.ts`):
+ * every dispatch through a transaction session is classified, and every
+ * settled effect-bearing dispatch of a root call advances that root's own
+ * counter. Nothing is refused yet.
+ */
+import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
+
+import {
+  ATOMIC_MUTATION_PROGRAM_FAMILIES,
+  type AtomicMutationProgramRegistration,
+  registerAtomicMutationPrograms,
+  resolveAtomicMutationPrograms,
+} from "../src/backend/capabilities/atomic-mutation-program";
+import {
+  registerAtomicSqlProgram,
+  resolveRegisteredAtomicSqlBatchExecutor,
+} from "../src/backend/capabilities/atomic-sql-program";
+import { GRAPH_BACKEND_MEMBER_CLASSES } from "../src/backend/member-classes";
+import {
+  asControlSql,
+  type StatementClass,
+} from "../src/backend/statement-class";
+import {
+  bindGatewayCharge,
+  deriveTransactionGateway,
+  type GatewayDispatch,
+  gatewaySessionBackend,
+  observeGatewayDispatches,
+} from "../src/backend/transaction-gateway";
+import {
+  SQLITE_CAPABILITIES,
+  type TransactionBackend,
+} from "../src/backend/types";
+import { defineEdge, defineGraph, defineNode } from "../src/core";
+import { CompilerInvariantError } from "../src/errors";
+import { sql } from "../src/query/sql-fragment";
+import {
+  asCompiledRowsSql,
+  asCompiledStatementSql,
+} from "../src/query/sql-intent";
+import {
+  enterOperation,
+  observeOperationEffectMarks,
+  openTransactionSession,
+  operationEffectMarks,
+  type OperationEntry,
+  type StoreTransactionBackend,
+} from "../src/store/operation-scope";
+import { createInitializedStore, createTestBackend } from "./test-utils";
+
+// ---------------------------------------------------------------------------
+// The classification ratchet
+// ---------------------------------------------------------------------------
+
+/**
+ * What a dispatch of each member class is, before a member's own access
+ * refinement. Keyed by every class name: a new class fails to typecheck here
+ * until someone decides what its dispatches are.
+ */
+const CLASS_STATEMENT_CLASS = {
+  identity: "description",
+  read: "read",
+  control: "control",
+  entityWrite: "effect",
+  sidecarWrite: "effect",
+  bulkWrite: "effect",
+  maintenance: "effect",
+  schema: "effect",
+  provisioning: "effect",
+  rawSql: "effect",
+  lifecycle: "effect",
+} as const satisfies Record<
+  keyof typeof GRAPH_BACKEND_MEMBER_CLASSES,
+  StatementClass | "description"
+>;
+
+/**
+ * Members of a writing class that only read (`member-access.ts` refines
+ * them). Pinned here, independently of that table, so a refinement that
+ * turns a member's dispatches into reads is a visible change.
+ */
+const READ_REFINED_MEMBERS: ReadonlySet<string> = new Set([
+  "assertBaseSchemaCurrent",
+  "assertRuntimeContributionsInitialized",
+  "assertVectorSlotInitialized",
+  "assertVectorSlotsInitialized",
+  "catalog",
+  "lineage",
+  "recordedTime",
+  "identityTableDdl",
+  "recordedTableDdl",
+  "compileSql",
+  "close",
+]);
+
+/** Nested operation ports: each function is dispatched as its port's key. */
+const PORT_MEMBERS = {
+  commands: "execute",
+  catalog: "tableExists",
+  lineage: "revision",
+  recordedTime: "revisionNow",
+} as const;
+
+/** Members outside the portable partition a session may still carry. */
+const EXTRA_MEMBERS = {
+  // The schema-write session's DDL port.
+  executeSchemaDdl: "effect",
+  // An adapter's own member no class names: fail closed.
+  adapterSpecificMember: "effect",
+} as const satisfies Record<string, StatementClass>;
+
+type Invocation = Readonly<{
+  member: string;
+  receiver: unknown;
+  args: readonly unknown[];
+}>;
+
+type FakeSession = Readonly<{
+  session: TransactionBackend;
+  invocations: Invocation[];
+  results: Map<string, object>;
+}>;
+
+function expectedClassOf(
+  className: keyof typeof GRAPH_BACKEND_MEMBER_CLASSES,
+  member: string,
+): StatementClass | "description" {
+  if (READ_REFINED_MEMBERS.has(member)) return "read";
+  return CLASS_STATEMENT_CLASS[className];
+}
+
+/**
+ * A session carrying every classified member, every nested port and every
+ * extra member, each function recording how it was invoked and returning a
+ * fresh object identifying its member.
+ */
+function createFakeSession(): FakeSession {
+  const invocations: Invocation[] = [];
+  const results = new Map<string, object>();
+  function recorder(member: string) {
+    const result = { member };
+    results.set(member, result);
+    return function (this: unknown, ...args: readonly unknown[]) {
+      invocations.push({ member, receiver: this, args });
+      return Promise.resolve(result);
+    };
+  }
+  const session: Record<string, unknown> = {
+    dialect: "sqlite",
+    capabilities: {
+      ...SQLITE_CAPABILITIES,
+      execution: { ...SQLITE_CAPABILITIES.execution, atomicBatch: "session" },
+      nodeUpdatePrecondition: "held-read",
+    },
+    tableNames: undefined,
+    fulltextStrategy: undefined,
+    vectorStrategy: undefined,
+    fenceSql: undefined,
+  };
+  for (const [className, members] of Object.entries(
+    GRAPH_BACKEND_MEMBER_CLASSES,
+  )) {
+    if (className === "identity") continue;
+    for (const member of members) {
+      if (member in PORT_MEMBERS) {
+        const portMember = PORT_MEMBERS[member as keyof typeof PORT_MEMBERS];
+        session[member] = {
+          ...(member === "commands" ? { session: "transaction" } : {}),
+          [portMember]: recorder(`${member}.${portMember}`),
+        };
+        continue;
+      }
+      session[member] = recorder(member);
+    }
+  }
+  for (const member of Object.keys(EXTRA_MEMBERS)) {
+    session[member] = recorder(member);
+  }
+  return {
+    session: session as unknown as TransactionBackend,
+    invocations,
+    results,
+  };
+}
+
+function observeDispatches(): Readonly<{
+  dispatches: GatewayDispatch[];
+  restore: () => void;
+}> {
+  const dispatches: GatewayDispatch[] = [];
+  const restore = observeGatewayDispatches((dispatch) => {
+    dispatches.push(dispatch);
+  });
+  return { dispatches, restore };
+}
+
+const restores: (() => void)[] = [];
+
+afterEach(() => {
+  for (const restore of restores.splice(0).toReversed()) restore();
+});
+
+function callMember(
+  target: object,
+  member: string,
+  args: readonly unknown[],
+): unknown {
+  const value = Reflect.get(target, member) as (
+    ...callArguments: readonly unknown[]
+  ) => unknown;
+  return value(...args);
+}
+
+describe("the write gateway classifies every dispatch", () => {
+  it("pins the member classes it classifies by", () => {
+    expect(Object.keys(GRAPH_BACKEND_MEMBER_CLASSES).toSorted()).toEqual(
+      Object.keys(CLASS_STATEMENT_CLASS).toSorted(),
+    );
+  });
+
+  it("wraps every classified member, nested port and extra member, forwarding arguments unchanged", async () => {
+    const { session, invocations, results } = createFakeSession();
+    const gateway = deriveTransactionGateway(session);
+    const { dispatches, restore } = observeDispatches();
+    restores.push(restore);
+
+    const cases: { member: string; expected: StatementClass }[] = [];
+    for (const [className, members] of Object.entries(
+      GRAPH_BACKEND_MEMBER_CLASSES,
+    ) as [keyof typeof GRAPH_BACKEND_MEMBER_CLASSES, readonly string[]][]) {
+      for (const member of members) {
+        const expected = expectedClassOf(className, member);
+        if (expected === "description") continue;
+        cases.push({ member, expected });
+      }
+    }
+    for (const [member, expected] of Object.entries(EXTRA_MEMBERS)) {
+      cases.push({ member, expected });
+    }
+
+    for (const { member, expected } of cases) {
+      dispatches.length = 0;
+      invocations.length = 0;
+      const args = [{ argumentOf: member }, 2] as const;
+      const port = PORT_MEMBERS[member as keyof typeof PORT_MEMBERS] as
+        string | undefined;
+      const dispatched = port === undefined ? member : `${member}.${port}`;
+      const result =
+        port === undefined ?
+          await callMember(gateway, member, args)
+        : await callMember(Reflect.get(gateway, member) as object, port, args);
+
+      expect(
+        { member: dispatched, dispatches, invocations: invocations.length },
+        `dispatch of ${dispatched}`,
+      ).toEqual({
+        member: dispatched,
+        dispatches: [{ member: dispatched, statementClass: expected }],
+        invocations: 1,
+      });
+      expect(invocations[0]?.args, `arguments of ${dispatched}`).toEqual(args);
+      expect(
+        invocations[0]?.args[0],
+        `argument identity of ${dispatched}`,
+      ).toBe(args[0]);
+      expect(result, `result of ${dispatched}`).toBe(results.get(dispatched));
+    }
+  });
+
+  it("classifies raw SQL by its control brand, failing closed on an unbranded statement", async () => {
+    const { session } = createFakeSession();
+    const gateway = deriveTransactionGateway(session);
+    const { dispatches, restore } = observeDispatches();
+    restores.push(restore);
+
+    await gateway.execute(asCompiledRowsSql(sql`SELECT 1`));
+    await gateway.execute(asControlSql(asCompiledRowsSql(sql`SELECT 1`)));
+    await gateway.executeStatement?.(
+      asCompiledStatementSql(sql`SAVEPOINT unbranded`),
+    );
+    await gateway.executeStatement?.(
+      asControlSql(asCompiledStatementSql(sql`SAVEPOINT branded`)),
+    );
+
+    expect(dispatches.map((dispatch) => dispatch.statementClass)).toEqual([
+      "effect",
+      "control",
+      "effect",
+      "control",
+    ]);
+  });
+
+  it("dispatches every executor of the session's atomic registration through the gateway", async () => {
+    const { session } = createFakeSession();
+    const executed: string[] = [];
+    registerAtomicSqlProgram(session, () => {
+      executed.push("executeAtomicBatch");
+      return Promise.resolve([]);
+    });
+    // The limits each family's registration validates, so the profile is a
+    // real one and the gateway must keep them readable on its executors.
+    const familyMetadata: Readonly<Record<string, object>> = {
+      replaceNodes: { maxEntries: { plain: 1, claimed: 1 } },
+      updateNodes: { maxEntries: 1 },
+      updateEdges: { maxEntries: 1 },
+      mutateNodes: { maxEntries: 1 },
+      mutateEdges: { maxEntries: { resolvedSet: 1, durableConvergence: 1 } },
+    };
+    const profile = Object.fromEntries(
+      ATOMIC_MUTATION_PROGRAM_FAMILIES.map((family) => [
+        family,
+        Object.assign(() => {
+          executed.push(family);
+          return Promise.resolve(0);
+        }, familyMetadata[family]),
+      ]),
+    ) as unknown as AtomicMutationProgramRegistration;
+    registerAtomicMutationPrograms(session, profile);
+    const gateway = deriveTransactionGateway(session);
+    const { dispatches, restore } = observeDispatches();
+    restores.push(restore);
+
+    await resolveRegisteredAtomicSqlBatchExecutor(gateway)?.([]);
+    const programs = resolveAtomicMutationPrograms(gateway);
+    for (const family of ATOMIC_MUTATION_PROGRAM_FAMILIES) {
+      const executor = programs?.[family] as
+        ((input: unknown) => Promise<unknown>) | undefined;
+      await executor?.({ kind: "convergence", entries: [] });
+    }
+
+    const seams = ["executeAtomicBatch", ...ATOMIC_MUTATION_PROGRAM_FAMILIES];
+    expect(executed).toEqual(seams);
+    for (const [family, metadata] of Object.entries(familyMetadata)) {
+      const executor = programs?.[family as keyof typeof programs] as object;
+      expect(
+        Reflect.get(executor, "maxEntries"),
+        `limits of ${family}`,
+      ).toEqual(Reflect.get(metadata, "maxEntries"));
+    }
+    expect(dispatches).toEqual(
+      seams.map((seam) => ({
+        member: `atomic.${seam}`,
+        statementClass: "effect",
+      })),
+    );
+  });
+
+  it("keeps the base session's capabilities on both layers", () => {
+    const { session } = createFakeSession();
+    const gateway = deriveTransactionGateway(session);
+    const binding = bindGatewayCharge(gateway, () => {
+      // No counter: only the capabilities are under test.
+    });
+
+    expect(gateway.capabilities).toEqual(session.capabilities);
+    expect(binding.capabilities).toEqual(session.capabilities);
+    expect(binding.capabilities.execution.atomicBatch).toBe("session");
+    expect(binding.capabilities.nodeUpdatePrecondition).toBe("held-read");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The call layer's charge
+// ---------------------------------------------------------------------------
+
+describe("the call layer charges a settled effect-bearing dispatch", () => {
+  it("charges effects once each settles, and never a read or a control dispatch", async () => {
+    const { session } = createFakeSession();
+    const gateway = deriveTransactionGateway(session);
+    let charges = 0;
+    const binding = bindGatewayCharge(gateway, () => {
+      charges += 1;
+    });
+
+    await binding.getNode("graph", "Kind", "id");
+    await binding.lockNodes("graph", "Kind", [], "update");
+    await binding.execute(asControlSql(asCompiledRowsSql(sql`SELECT 1`)));
+    expect(charges).toBe(0);
+
+    const pending = binding.insertEdge({} as never);
+    expect(charges).toBe(0);
+    await pending;
+    expect(charges).toBe(1);
+
+    await binding.execute(asCompiledRowsSql(sql`SELECT 1`));
+    expect(charges).toBe(2);
+  });
+
+  it("charges an effect-bearing dispatch that throws or rejects", async () => {
+    const { session } = createFakeSession();
+    Reflect.set(session, "insertNode", () => {
+      throw new Error("synchronous failure");
+    });
+    Reflect.set(session, "updateEdge", () =>
+      Promise.reject(new Error("asynchronous failure")),
+    );
+    const gateway = deriveTransactionGateway(session);
+    let charges = 0;
+    const binding = bindGatewayCharge(gateway, () => {
+      charges += 1;
+    });
+
+    expect(() => binding.insertNode({} as never)).toThrow(
+      "synchronous failure",
+    );
+    await expect(binding.updateEdge({} as never)).rejects.toThrow(
+      "asynchronous failure",
+    );
+    expect(charges).toBe(2);
+  });
+
+  it("charges the call layer's dispatches to the call alone, not the session layer's", async () => {
+    const { session } = createFakeSession();
+    const gateway = deriveTransactionGateway(session);
+    let first = 0;
+    let second = 0;
+    const firstBinding = bindGatewayCharge(gateway, () => {
+      first += 1;
+    });
+    const secondBinding = bindGatewayCharge(gateway, () => {
+      second += 1;
+    });
+
+    await firstBinding.insertEdge({} as never);
+    await gateway.insertEdge({} as never);
+    await secondBinding.deleteEdge({} as never);
+    await secondBinding.deleteEdge({} as never);
+
+    expect({ first, second }).toEqual({ first: 1, second: 2 });
+    expect(gatewaySessionBackend(firstBinding)).toBe(session);
+    expect(gatewaySessionBackend(gateway)).toBe(session);
+  });
+
+  it("binds a call only over a session's gateway", () => {
+    const { session } = createFakeSession();
+
+    expect(() =>
+      bindGatewayCharge(session, () => {
+        // Never reached: the binding is refused.
+      }),
+    ).toThrow(CompilerInvariantError);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Root calls of a real session
+// ---------------------------------------------------------------------------
+
+const Person = defineNode("Person", {
+  schema: z.object({ name: z.string() }),
+});
+const knows = defineEdge("knows", {
+  schema: z.object({ since: z.string() }),
+});
+const graph = defineGraph({
+  id: "transaction_gateway",
+  nodes: { Person: { type: Person } },
+  edges: { knows: { type: knows, from: [Person], to: [Person] } },
+});
+
+/** Every root call the gateway charged while `run` ran, with its final marks. */
+async function chargedRoots(
+  run: () => Promise<unknown>,
+): Promise<readonly number[]> {
+  const roots = new Set<OperationEntry>();
+  const restore = observeOperationEffectMarks((root) => {
+    roots.add(root);
+  });
+  try {
+    await run();
+  } finally {
+    restore();
+  }
+  return [...roots].map((root) => operationEffectMarks(root));
+}
+
+describe("a root call's counter", () => {
+  it("advances for an edge create and an edge update, which the hand-placed boundary does not observe", async () => {
+    const store = await createInitializedStore(graph, createTestBackend());
+    const alice = await store.nodes.Person.create({ name: "Alice" });
+    const bob = await store.nodes.Person.create({ name: "Bob" });
+
+    const { created, updated } = await store.transaction(async (tx) => {
+      let edgeId = "";
+      const createdRoots = await chargedRoots(async () => {
+        const edge = await tx.edges.knows.create(alice, bob, {
+          since: "2024",
+        });
+        edgeId = edge.id;
+      });
+      const updatedRoots = await chargedRoots(() =>
+        tx.edges.knows.update(edgeId as never, { since: "2025" }),
+      );
+      return { created: createdRoots, updated: updatedRoots };
+    });
+
+    expect(created.length).toBeGreaterThan(0);
+    expect(created.every((marks) => marks > 0)).toBe(true);
+    expect(updated.length).toBeGreaterThan(0);
+    expect(updated.every((marks) => marks > 0)).toBe(true);
+  });
+
+  it("does not advance for a pure read inside a transaction", async () => {
+    const store = await createInitializedStore(graph, createTestBackend());
+    const alice = await store.nodes.Person.create({ name: "Alice" });
+
+    const read = await store.transaction(async (tx) =>
+      chargedRoots(async () => {
+        await tx.nodes.Person.getById(alice.id);
+        await tx.nodes.Person.getByIds([alice.id]);
+      }),
+    );
+
+    expect(read).toEqual([]);
+  });
+
+  it("is kept on the root operation: children share the root's binding, sibling roots do not", async () => {
+    const backend = createTestBackend();
+    await backend.transaction(async (transaction) => {
+      const session = openTransactionSession(
+        transaction as unknown as StoreTransactionBackend,
+      );
+      const root = enterOperation(session);
+      const child = enterOperation(session, root);
+      const sibling = enterOperation(session);
+
+      expect(child.backend).toBe(root.backend);
+      expect(root.control).toBe(root.backend);
+      expect(sibling.backend).not.toBe(root.backend);
+
+      await root.backend.execute(
+        asControlSql(asCompiledRowsSql(sql`SELECT 1`)),
+      );
+      await child.backend.getNode("transaction_gateway", "Person", "absent");
+      expect(operationEffectMarks(root)).toBe(0);
+
+      await child.backend.execute(asCompiledRowsSql(sql`SELECT 1`));
+      expect(operationEffectMarks(root)).toBe(1);
+      expect(operationEffectMarks(child)).toBe(1);
+      expect(operationEffectMarks(sibling)).toBe(0);
+    });
+  });
+
+  it("keeps a real session's capabilities on its gateway", async () => {
+    const backend = createTestBackend();
+    await backend.transaction((transaction) => {
+      const session = openTransactionSession(
+        transaction as unknown as StoreTransactionBackend,
+      );
+      const operation = enterOperation(session);
+
+      expect(operation.backend.capabilities).toEqual(transaction.capabilities);
+      expect(operation.control.capabilities).toEqual(transaction.capabilities);
+      return Promise.resolve();
+    });
+  });
+});

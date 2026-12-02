@@ -86,6 +86,7 @@ import {
   type SchemaClearFenceSession,
 } from "../backend/schema-clear-fence";
 import { schemaKindHasRows } from "../backend/schema-kind-emptiness";
+import { gatewaySessionBackend } from "../backend/transaction-gateway";
 import {
   type AdapterBackend,
   type BackendCapabilities,
@@ -3998,7 +3999,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       this.#baseBackend,
       "engine-native recorded time",
     );
-    const revision = await recordedTime.revisionNow(session);
+    // The engine answers for the session object it is handed: the session
+    // backend itself, never a write-gateway layer over it.
+    const revision = await recordedTime.revisionNow(
+      gatewaySessionBackend(session),
+    );
     return createEngineRecordedInstant(revision.revision, revision.recordedAt);
   }
 

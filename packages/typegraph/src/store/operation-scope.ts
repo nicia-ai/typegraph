@@ -44,14 +44,18 @@
  * the declarations whose type the public API spells are listed there, and
  * nothing else may appear.
  *
- * The backend brand is a phantom: a minted backend is the SAME object it was
- * minted from. That is deliberate. Store state not carried by a session or
- * its native transaction is keyed by the target object's identity (a merge
- * apply's composition frames), and the layers above
- * discriminate a root from a transaction with `"transaction" in target`; a
- * derived object per operation would change both. An {@link Operation} is
- * therefore a separate small value that CARRIES the handle and its session,
- * not a replacement for the handle.
+ * The backend brand is a phantom over the write gateway
+ * (`src/backend/transaction-gateway.ts`): a session holds its gateway's
+ * session layer, and an operation hands out the call layer its root call
+ * binds over it, one object per root call that every operation of the call
+ * shares. Both are derived through `derive-backend.ts`, so the layers above
+ * still discriminate a root from a transaction with `"transaction" in
+ * target`, and Store state not carried by a session or its native
+ * transaction but keyed by a target's identity (a merge apply's composition
+ * frames) keys by the session backend the layers dispatch to
+ * (`gatewaySessionBackend`), not by a call's layer. An {@link Operation} is
+ * a separate small value that CARRIES the handle and its session, not a
+ * replacement for the handle.
  *
  * Only this module may produce an {@link OperationScoped} value. The brand key
  * is a declared-only unique symbol that is not exported, so no other module
@@ -74,6 +78,11 @@ import {
   usesObservedAdoptionInterval,
 } from "../backend/native-transaction-handle";
 import type { SavepointDecision } from "../backend/session-savepoint";
+import {
+  bindGatewayCharge,
+  deriveTransactionGateway,
+  gatewaySessionBackend,
+} from "../backend/transaction-gateway";
 import type {
   AdapterBackend,
   AdoptedSchemaWriteTransaction,
@@ -231,6 +240,8 @@ const OPERATION_PARENT: unique symbol = Symbol("typegraph.operationParent");
 const OPERATION_IN_FLIGHT: unique symbol = Symbol(
   "typegraph.operationInFlight",
 );
+const OPERATION_MARKS: unique symbol = Symbol("typegraph.operationMarks");
+const OPERATION_BINDINGS: unique symbol = Symbol("typegraph.operationBindings");
 
 /**
  * One native transaction as one Store binding opened or joined it: the value
@@ -266,18 +277,20 @@ export type TransactionSession<
 > = OperationScoped<
   {
     /**
-     * What the session's operations hand out: the transaction, or the
-     * statement surface {@link openBoundTransactionSession} bound over it.
-     * Written only by this module (the key is module-private), and only
-     * before the session reaches anyone but its binder.
+     * The gateway's session layer over what the session's operations
+     * dispatch to: the transaction, or the statement surface
+     * {@link openBoundTransactionSession} bound over it. Each root call
+     * hands out its own call layer over it. Written only by this module (the
+     * key is module-private), and only before the session reaches anyone but
+     * its binder.
      */
     [SESSION_TRANSACTION]: OperationScoped<Engine>;
   } & Readonly<{
     /**
-     * The transaction as the session holds it, undecorated: what
-     * {@link Operation.control} hands out. The same object as what the
-     * session's operations hand out, unless the session was bound over a
-     * statement surface.
+     * The gateway's session layer over the transaction as the session holds
+     * it, undecorated: what {@link Operation.control} binds over. The same
+     * object as {@link SESSION_TRANSACTION}, unless the session was bound
+     * over a statement surface.
      */
     [SESSION_CONTROL]: OperationScoped<Engine>;
     /**
@@ -341,6 +354,18 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
       [OPERATION_ROLLBACK_RECOVERY]:
         { failure: Readonly<{ cause: unknown }> | undefined } | undefined;
       [OPERATION_EFFECT_DISPATCH]?: (() => void) | undefined;
+      /**
+       * On a root call: how many effect-bearing statements its calls have
+       * dispatched and seen settle, as the write gateway counted them
+       * (`src/backend/transaction-gateway.ts`). Read on the root only.
+       */
+      [OPERATION_MARKS]: number;
+      /**
+       * On a root call: the gateway's call layer its operations dispatch
+       * through, one per session gateway they reached, minted on first use
+       * ({@link callStatementBinding}).
+       */
+      [OPERATION_BINDINGS]: OperationGatewayBinding[] | undefined;
     } & Readonly<{
       [OPERATION_SESSION]: TransactionSession<Engine>;
       /**
@@ -362,6 +387,12 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
       control: OperationScoped<Engine>;
     }>
   >;
+
+/** A session gateway and the call layer a root call bound over it. */
+type OperationGatewayBinding = readonly [
+  gateway: object,
+  binding: OperationScoped<TransactionBackend>,
+];
 
 /**
  * Where a public Store call enters, a write (into the write executor) or a
@@ -390,16 +421,33 @@ export type EntryScope = GraphBackend | TransactionSession;
 export function openTransactionSession<
   Engine extends TransactionBackend = TransactionBackend,
 >(transaction: StoreTransactionBackend<Engine>): TransactionSession<Engine> {
+  const gateway = sessionGateway(transaction);
   /* eslint-disable no-restricted-syntax -- This module is the mint: a session over a transaction the Store opened or joined is built here and nowhere else. */
   return {
-    [SESSION_TRANSACTION]: transaction,
-    [SESSION_CONTROL]: transaction,
+    [SESSION_TRANSACTION]: gateway,
+    [SESSION_CONTROL]: gateway,
     heldGraphWriteLocks: new Map<string, Promise<GraphWriteLock>>(),
     managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
     native: resolveNativeTransactionState(transaction),
     boundHandle: resolveBoundTransactionHandle(transaction),
     recorded: { binding: undefined },
   } as TransactionSession<Engine>;
+  /* eslint-enable no-restricted-syntax */
+}
+
+/**
+ * The write gateway's session layer over `surface`, a session's statement
+ * surface (`src/backend/transaction-gateway.ts`): what the session holds and
+ * hands out in its place, so every statement an operation of the session
+ * dispatches is classified at one wrapper.
+ */
+function sessionGateway<Engine extends TransactionBackend>(
+  surface: StoreTransactionBackend<Engine> | OperationScoped<Engine>,
+): OperationScoped<Engine> {
+  /* eslint-disable no-restricted-syntax -- This module is the mint: the gateway over a session's own transaction is a handle of that session. */
+  return deriveTransactionGateway(
+    surface as unknown as Engine,
+  ) as OperationScoped<Engine>;
   /* eslint-enable no-restricted-syntax */
 }
 
@@ -455,8 +503,10 @@ export async function openBoundTransactionSession<
   Readonly<{ session: TransactionSession<Engine>; binding: Binding }>
 > {
   const session = openTransactionSession(transaction);
-  const bound = await bind(session, session[SESSION_TRANSACTION]);
-  session[SESSION_TRANSACTION] = bound.statements;
+  const held = session[SESSION_TRANSACTION];
+  const bound = await bind(session, held);
+  session[SESSION_TRANSACTION] =
+    bound.statements === held ? held : sessionGateway(bound.statements);
   return { session, binding: bound.binding };
 }
 
@@ -512,12 +562,17 @@ export function narrowSessionSurface<Engine extends TransactionBackend>(
   session: TransactionSession<Engine>,
   surface: OperationScoped<Engine>,
 ): TransactionSession<Engine> {
-  if (!isBackendDerivedFrom(surface, session[SESSION_TRANSACTION])) {
+  if (
+    !isBackendDerivedFrom(
+      surface,
+      gatewaySessionBackend(session[SESSION_TRANSACTION]),
+    )
+  ) {
     throw new TypeError(
       "A session's statement surface can only be narrowed to a derivation of it.",
     );
   }
-  session[SESSION_TRANSACTION] = surface;
+  session[SESSION_TRANSACTION] = sessionGateway(surface);
   return session;
 }
 
@@ -592,14 +647,21 @@ export function enterOperation(
   // This module is the mint: an operation of a session is built here and
   // nowhere else. Its root is set once the object exists, so a root call's
   // root is the operation itself.
+  const surface = session[SESSION_TRANSACTION];
   const operation = {
     [OPERATION_SESSION]: session,
     [OPERATION_ROOT]: undefined,
     [OPERATION_PARENT]: parent,
     [OPERATION_IN_FLIGHT]: false,
     [OPERATION_ROLLBACK_RECOVERY]: undefined,
-    backend: session[SESSION_TRANSACTION],
-    control: session[SESSION_CONTROL],
+    [OPERATION_MARKS]: 0,
+    [OPERATION_BINDINGS]: undefined,
+    get backend() {
+      return callStatementBinding(operation, surface);
+    },
+    get control() {
+      return callStatementBinding(operation, session[SESSION_CONTROL]);
+    },
   } as unknown as MintedOperation;
   operation[OPERATION_ROOT] = parent?.[OPERATION_ROOT] ?? operation;
   return operation;
@@ -617,6 +679,30 @@ export function resumeAdoptionForFlush(operation: Operation): Operation {
 
 /** An operation as its mint builds it, before its root is set. */
 type MintedOperation = { -readonly [Key in keyof Operation]: Operation[Key] };
+
+/**
+ * What `operation`'s statements to `gateway`, a session gateway of its
+ * session, go through: the call layer its root call binds over that gateway
+ * (`bindGatewayCharge`), minted on first use and shared by every operation of
+ * the root call, so each settled effect-bearing statement any of them
+ * dispatches advances the root's {@link OPERATION_MARKS}.
+ */
+function callStatementBinding(
+  operation: Operation,
+  gateway: OperationBackend,
+): OperationBackend {
+  const root = operation[OPERATION_ROOT];
+  const bindings = (root[OPERATION_BINDINGS] ??= []);
+  for (const [bound, binding] of bindings) {
+    if (bound === gateway) return binding;
+  }
+  const binding = bindGatewayCharge(gateway, () => {
+    root[OPERATION_MARKS] += 1;
+    operationMarksObserver?.(root);
+  });
+  bindings.push([gateway, binding]);
+  return binding;
+}
 
 /**
  * Counts `entry`, the operation a call just entered ({@link enterOperation}),
@@ -1242,6 +1328,8 @@ export function decorateOperation<Engine extends TransactionBackend>(
     [OPERATION_PARENT]: operation[OPERATION_PARENT],
     [OPERATION_IN_FLIGHT]: false,
     [OPERATION_ROLLBACK_RECOVERY]: undefined,
+    [OPERATION_MARKS]: 0,
+    [OPERATION_BINDINGS]: undefined,
     backend: decorated,
     control,
   } as Operation;
@@ -1288,8 +1376,12 @@ export function portOperationEntry(entry: OperationEntry): OperationEntry {
     [OPERATION_PARENT]: undefined,
     [OPERATION_IN_FLIGHT]: false,
     [OPERATION_ROLLBACK_RECOVERY]: undefined,
+    [OPERATION_MARKS]: 0,
+    [OPERATION_BINDINGS]: undefined,
     backend: entry.backend,
-    control: session[SESSION_CONTROL],
+    get control() {
+      return callStatementBinding(operation, session[SESSION_CONTROL]);
+    },
   } as unknown as MintedOperation;
   operation[OPERATION_ROOT] = operation;
   return operation;
@@ -1345,10 +1437,12 @@ export function isSessionStatementSurface(
   target: Pick<OperationBackend, "dialect">,
 ): boolean {
   if (surfaceSession(target) === session) return true;
+  // Every gateway layer is derived from the session backend it dispatches
+  // to, so a chain that reaches a layer reaches that backend too.
   const chain: readonly object[] = backendDerivationChain(target);
   return (
-    chain.includes(session[SESSION_CONTROL]) ||
-    chain.includes(session[SESSION_TRANSACTION])
+    chain.includes(gatewaySessionBackend(session[SESSION_CONTROL])) ||
+    chain.includes(gatewaySessionBackend(session[SESSION_TRANSACTION]))
   );
 }
 
@@ -1426,14 +1520,81 @@ export async function withOperationEffectBoundary<T>(
     effect.possiblyApplied = true;
     enclosing?.();
   };
+  const root = entry[OPERATION_ROOT];
+  const since = root[OPERATION_MARKS];
   try {
     return await run();
   } catch (error) {
+    operationEffectShadow?.({
+      possiblyApplied: effect.possiblyApplied,
+      since,
+      marks: root[OPERATION_MARKS],
+      failure: error,
+    });
     if (effect.possiblyApplied) recordPossibleOperationEffects(entry, error);
     throw error;
   } finally {
     entry[OPERATION_EFFECT_DISPATCH] = enclosing;
   }
+}
+
+/**
+ * One failure {@link withOperationEffectBoundary} caught, as the hand-placed
+ * effect observation and the write gateway's root counter each saw it:
+ * whether an effect was observed (`possiblyApplied`), and the root's marks
+ * when the boundary opened (`since`) and when it caught the failure.
+ */
+export type OperationEffectShadowRecord = Readonly<{
+  possiblyApplied: boolean;
+  since: number;
+  marks: number;
+  failure: unknown;
+}>;
+
+let operationEffectShadow:
+  ((record: OperationEffectShadowRecord) => void) | undefined;
+
+/**
+ * @internal Test seam while the gateway runs in shadow mode: `observer` sees
+ * every failure the hand-placed effect boundary catches, until the returned
+ * restore is called. Wherever that boundary records a possible effect, the
+ * gateway's root counter must have advanced (`marks > since`).
+ */
+export function observeOperationEffectShadow(
+  observer: (record: OperationEffectShadowRecord) => void,
+): () => void {
+  const enclosing = operationEffectShadow;
+  operationEffectShadow = observer;
+  return () => {
+    operationEffectShadow = enclosing;
+  };
+}
+
+let operationMarksObserver: ((root: OperationEntry) => void) | undefined;
+
+/**
+ * @internal Test seam: `observer` sees each root call whose counter the
+ * gateway advances, as it advances, until the returned restore is called.
+ */
+export function observeOperationEffectMarks(
+  observer: (root: OperationEntry) => void,
+): () => void {
+  const enclosing = operationMarksObserver;
+  operationMarksObserver = observer;
+  return () => {
+    operationMarksObserver = enclosing;
+  };
+}
+
+/**
+ * @internal Test seam: the effect-bearing statements `entry`'s root call has
+ * dispatched and seen settle, as the write gateway counted them; `0` on the
+ * pooled root, which has no gateway.
+ */
+export function operationEffectMarks(entry: OperationEntry): number {
+  return OPERATION_SESSION in entry ?
+      entry[OPERATION_ROOT][OPERATION_MARKS]
+    : 0;
 }
 
 /** What `entry`'s statements go through: the root, or the operation's handle. */

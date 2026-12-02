@@ -23,6 +23,7 @@
  * `Backend` denotes a whole backend object; a members fragment is named
  * `*Members`.
  */
+import { createDataKeyedBag } from "../utils/object";
 import { carrySerializationFailureClassifier } from "../utils/sql-errors";
 import { downgradeAtomicBatch } from "./capabilities/execution";
 import { carrySchemaFencedInsertEligibility } from "./capabilities/schema-fenced-insert";
@@ -251,6 +252,7 @@ function deriveBackendInternal<
   base: T,
   overrides: ExactBackendOverlay<T, O>,
   preserveAtomicSession: boolean,
+  materializeOverlay?: (property: PropertyKey) => void,
 ): T {
   const derivedCapabilities = deriveExecutionCapabilities(
     base,
@@ -266,6 +268,7 @@ function deriveBackendInternal<
   const decorationShell = Object.create(Reflect.getPrototypeOf(base)) as T;
 
   function hasOverlayProperty(property: PropertyKey): boolean {
+    materializeOverlay?.(property);
     return Object.hasOwn(overrides, property);
   }
 
@@ -285,9 +288,11 @@ function deriveBackendInternal<
     },
 
     ownKeys() {
-      return [
-        ...new Set([...Reflect.ownKeys(base), ...Reflect.ownKeys(overrides)]),
-      ];
+      const baseKeys = Reflect.ownKeys(base);
+      if (materializeOverlay !== undefined) {
+        for (const key of baseKeys) materializeOverlay(key);
+      }
+      return [...new Set([...baseKeys, ...Reflect.ownKeys(overrides)])];
     },
 
     getOwnPropertyDescriptor(_targetObject, property) {
@@ -370,6 +375,44 @@ export function deriveTransactionSessionBackend<
   const O extends Partial<T> = Partial<T>,
 >(base: T, overrides: ExactBackendOverlay<T, O>): T {
   return deriveBackendInternal(base, overrides, true);
+}
+
+/**
+ * {@link deriveTransactionSessionBackend} whose overlay is computed member by
+ * member as each is reached: `overlayMember` receives a key of `base` and its
+ * value, and returns the member the derivation hands out in its place (the
+ * value itself to forward it unchanged). For a derivation that wraps every
+ * member of a session and is minted per call, so a call pays for the members
+ * it reaches rather than for the whole surface. `base`'s member is read on
+ * every access, as any derivation reads it (a getter still runs each time),
+ * and the overlay is recomputed only when that value changes. `commands` is
+ * computed up front, so its command session metadata is carried as for any
+ * overlay that replaces it. The same contract binds `overlayMember`: forward
+ * the underlying predicate and lock arguments unchanged.
+ *
+ * @internal
+ */
+export function deriveTransactionSessionBackendByMember<
+  T extends TransactionBackend,
+>(base: T, overlayMember: (key: PropertyKey, value: unknown) => unknown): T {
+  const members = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
+  const overlaidValues = new Map<PropertyKey, unknown>();
+  function materializeOverlay(property: PropertyKey): void {
+    if (!Reflect.has(base, property)) {
+      overlaidValues.delete(property);
+      Reflect.deleteProperty(members, property);
+      return;
+    }
+    const value: unknown = Reflect.get(base, property, base);
+    if (overlaidValues.has(property) && overlaidValues.get(property) === value)
+      return;
+    overlaidValues.set(property, value);
+    const member = overlayMember(property, value);
+    if (member === value) Reflect.deleteProperty(members, property);
+    else members[property] = member;
+  }
+  materializeOverlay("commands");
+  return deriveBackendInternal(base, members as T, true, materializeOverlay);
 }
 
 /** Public name for the audited, decoration-only backend derivation seam. */

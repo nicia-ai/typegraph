@@ -18,6 +18,8 @@ import {
 import { isBackendDerivedFrom } from "../../backend/derive-backend";
 import { postgresFenceSql } from "../../backend/drizzle/postgres-fence-sql";
 import { resolveNativeTransactionHandle } from "../../backend/native-transaction-handle";
+import { asControlSql } from "../../backend/statement-class";
+import { gatewaySessionBackend } from "../../backend/transaction-gateway";
 import type {
   GraphBackend,
   GraphCommandCoordination,
@@ -460,7 +462,7 @@ async function executeGraphWriteFenceStatement(
 ): Promise<GraphWriteFenceAcquisition> {
   const rows = await acquiringGraphWriteFence(target, () =>
     target.execute<Readonly<Record<string, unknown>>>(
-      asCompiledRowsSql(statement),
+      asControlSql(asCompiledRowsSql(statement)),
     ),
   );
   return readGraphWriteFenceAcquisition(rows[0]);
@@ -914,17 +916,20 @@ export async function ensureRevisionOriginsRelation(
       },
     );
   }
-  if (ENSURED_ORIGINS_RELATIONS.has(target)) return;
+  const relationOwner = gatewaySessionBackend(target);
+  if (ENSURED_ORIGINS_RELATIONS.has(relationOwner)) return;
   const { ensureRevisionOriginsTable: ensureTable } =
     recordedRevisionOriginsMembers(target, verdict);
   await ensureTable();
-  ENSURED_ORIGINS_RELATIONS.add(target);
+  ENSURED_ORIGINS_RELATIONS.add(relationOwner);
 }
 
 /**
  * Backends whose origins relation this process has already ensured. The
  * relation is DDL (`CREATE TABLE IF NOT EXISTS`) and a table never goes
- * away once created, so ensuring it once per backend object is enough; the
+ * away once created, so ensuring it once per backend object is enough (once
+ * per session backend under the write gateway, whose call layers are minted
+ * per root call: `gatewaySessionBackend`); the
  * origin ROW is read fresh on every call because `Store.clear()` rotates
  * it, and that freshness is what callers of {@link ensureRevisionOrigin}
  * pay for — not a DDL round trip per mint.
@@ -1120,10 +1125,12 @@ async function lockRecordedClock(
     case "lock":
     case "row": {
       await target.execute(
-        asCompiledRowsSql(
-          fence.sql.acquireKeyed(
-            RECORDED_CLOCK_ADVISORY_LOCK_NAMESPACE,
-            graphId,
+        asControlSql(
+          asCompiledRowsSql(
+            fence.sql.acquireKeyed(
+              RECORDED_CLOCK_ADVISORY_LOCK_NAMESPACE,
+              graphId,
+            ),
           ),
         ),
       );

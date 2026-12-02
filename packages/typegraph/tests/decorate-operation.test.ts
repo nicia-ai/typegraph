@@ -9,6 +9,7 @@
 import { describe, expect, it } from "vitest";
 
 import { deriveBackend } from "../src/backend/derive-backend";
+import { gatewaySessionBackend } from "../src/backend/transaction-gateway";
 import type { TransactionBackend } from "../src/backend/types";
 import {
   decorateOperation,
@@ -75,9 +76,11 @@ describe("narrowSessionSurface", () => {
       const guarded = deriveBackend(earlier.backend, {});
       expect(narrowSessionSurface(session, guarded)).toBe(session);
       const later = enterOperation(session);
-      expect(later.backend).toBe(guarded);
-      expect(later.control).toBe(transaction);
-      expect(earlier.backend).toBe(transaction);
+      // Each root call hands out its own write-gateway layer; beneath it is
+      // the surface the session dispatches to.
+      expect(gatewaySessionBackend(later.backend)).toBe(guarded);
+      expect(gatewaySessionBackend(later.control)).toBe(transaction);
+      expect(gatewaySessionBackend(earlier.backend)).toBe(transaction);
       expect(operationEntrySession(later)).toBe(session);
       return Promise.resolve();
     });
@@ -95,7 +98,9 @@ describe("narrowSessionSurface", () => {
           "A session's statement surface can only be narrowed to a derivation of it.",
         ),
       );
-      expect(enterOperation(session).backend).toBe(transaction);
+      expect(gatewaySessionBackend(enterOperation(session).backend)).toBe(
+        transaction,
+      );
       return Promise.resolve();
     });
   });

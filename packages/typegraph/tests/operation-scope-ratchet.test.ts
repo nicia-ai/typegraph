@@ -107,7 +107,7 @@ const RAW_STATEMENT_TARGET_BASELINE = {
 
 /** The forge sites `src` may contain: one assertion per mint. */
 const MINT_SITES = [
-  { file: MINT_MODULE, function: "openTransactionSession", route: "assertion" },
+  { file: MINT_MODULE, function: "sessionGateway", route: "assertion" },
   { file: MINT_MODULE, function: "scopeWriteFrameTarget", route: "assertion" },
 ] as const;
 

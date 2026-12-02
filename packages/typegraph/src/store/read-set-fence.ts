@@ -11,6 +11,7 @@
  */
 import { resolveWriteFencePlan } from "../backend/capabilities/write-fence";
 import { hasOwnedSqliteWriterSlot } from "../backend/sqlite-writer-slot";
+import { gatewaySessionBackend } from "../backend/transaction-gateway";
 import {
   type EngineRevision,
   type GraphCommandIsolation,
@@ -183,9 +184,11 @@ export async function assertReadSetUnchangedSince<G extends GraphDef>(
         freshSnapshotUnprovableError(graphId, isolation),
       staleSchemaError: (cause) => cause,
     });
+    // A backend's own lineage reads on the session object it is handed: the
+    // session backend itself, never a write-gateway layer over it.
     delta = await changesInReadSet(
       ctx.lineageStore,
-      operation.backend,
+      gatewaySessionBackend(operation.backend),
       anchor,
       regions,
     );
