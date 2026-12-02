@@ -1266,12 +1266,13 @@ type ContributionScope = "deployment" | "graph";
 // @public
 export abstract class CoordinatePinnedView<G extends GraphDef> {
     constructor(store: Store<G>, coordinate: ReadCoordinate);
-    get algorithms(): StoreViewGraphAlgorithms<G>;
+    get algorithms(): StoreViewGraphAlgorithms<G> & Required<Pick<StoreViewGraphAlgorithms<G>, "findCycles">>;
     get asOf(): string | undefined;
     canReach(from: NodeIdentifier, to: NodeIdentifier, options: StoreViewCanReachOptions<G>): Promise<boolean>;
     // (undocumented)
     protected readonly coordinate: ReadCoordinate;
     degree(node: NodeIdentifier, options?: StoreViewDegreeOptions<G>): Promise<number>;
+    findCycles(options: StoreViewFindCyclesOptions<G>): Promise<FindCyclesResult>;
     getNodeByRef<const K extends NodeKinds<G>>(reference: Readonly<{
         kind: K;
         id: string;
@@ -2203,6 +2204,16 @@ export type EdgeWrites<E extends AnyEdgeType, From extends AnyNodeType = AnyNode
 }, InputId extends string = EdgeId<E>, G extends GraphDef = GraphWithoutOntology> = Pick<EdgeCollection<E, From, To, Pairs, InputId, G>, (typeof EDGE_WRITE_NAMES)[number]>;
 
 // @public
+export type ElementaryCycle = Readonly<{
+    nodes: readonly PathNode[];
+    edges: readonly Readonly<{
+        id: string;
+        kind: string;
+    }>[];
+    length: number;
+}>;
+
+// @public
 type EmbeddableOneStatementRead<R> = OneStatementBatchableQuery<R> & (BatchableQuery<unknown> | CompiledOneStatementRead<R>);
 
 // @public
@@ -3064,6 +3075,22 @@ type FilteredApproximateSearch = Readonly<{
 type FilteredApproximateSearchMode = "filter-pushdown" | "iterative-scan" | "post-filter";
 
 // @public
+export type FindCyclesOptions<G extends GraphDef> = TemporalAlgorithmOptions & Readonly<{
+    edges: readonly EdgeKinds<G>[];
+    nodeKinds?: readonly NodeKinds<G>[];
+    maxCycles?: number;
+    maxLength?: number;
+    maxWorkingSetSize?: number;
+    maxSearchSteps?: number;
+}>;
+
+// @public (undocumented)
+export type FindCyclesResult = Readonly<{
+    cycles: readonly ElementaryCycle[];
+    truncated: boolean;
+}>;
+
+// @public
 type FindEdgesByEndpointSetParams = Readonly<{
     graphId: string;
     kind: string;
@@ -3315,6 +3342,7 @@ export type GraphAlgorithms<G extends GraphDef> = Readonly<{
     labelPropagation: (options: LabelPropagationOptions<G>) => Promise<readonly LabelPropagationMembership[]>;
     weaklyConnectedComponents: (options: WeaklyConnectedComponentsOptions<G>) => Promise<readonly WeaklyConnectedComponentMembership[]>;
     stronglyConnectedComponents?: (options: StronglyConnectedComponentsOptions<G>) => Promise<readonly StronglyConnectedComponentMembership[]>;
+    findCycles?: (options: FindCyclesOptions<G>) => Promise<FindCyclesResult>;
     pageRank: (options: PageRankOptions<G>) => Promise<readonly PageRankScore[]>;
     personalizedPageRank: (options: PersonalizedPageRankOptions<G>) => Promise<readonly PageRankScore[]>;
 }>;
@@ -4329,6 +4357,9 @@ export type InternalBaseTraversalOptions<G extends GraphDef> = InternalTemporalA
 export type InternalDegreeOptions<G extends GraphDef> = InternalTemporalAlgorithmOptions & Omit<DegreeOptions<G>, keyof TemporalAlgorithmOptions>;
 
 // @public (undocumented)
+export type InternalFindCyclesOptions<G extends GraphDef> = InternalTemporalAlgorithmOptions & Omit<FindCyclesOptions<G>, keyof TemporalAlgorithmOptions>;
+
+// @public (undocumented)
 export type InternalGraphAlgorithms<G extends GraphDef> = Readonly<{
     shortestPath: (from: NodeIdentifier, to: NodeIdentifier, options: InternalShortestPathOptions<G>) => Promise<ShortestPathResult | undefined>;
     weightedShortestPath: (from: NodeIdentifier, to: NodeIdentifier, options: InternalWeightedShortestPathOptions<G>) => Promise<WeightedShortestPathResult | undefined>;
@@ -4339,6 +4370,7 @@ export type InternalGraphAlgorithms<G extends GraphDef> = Readonly<{
     labelPropagation: (options: InternalLabelPropagationOptions<G>) => Promise<readonly LabelPropagationMembership[]>;
     weaklyConnectedComponents: (options: InternalWeaklyConnectedComponentsOptions<G>) => Promise<readonly WeaklyConnectedComponentMembership[]>;
     stronglyConnectedComponents?: (options: InternalStronglyConnectedComponentsOptions<G>) => Promise<readonly StronglyConnectedComponentMembership[]>;
+    findCycles?: (options: InternalFindCyclesOptions<G>) => Promise<FindCyclesResult>;
     pageRank: (options: InternalPageRankOptions<G>) => Promise<readonly PageRankScore[]>;
     personalizedPageRank: (options: InternalPersonalizedPageRankOptions<G>) => Promise<readonly PageRankScore[]>;
 }>;
@@ -6597,7 +6629,7 @@ type RequiredRecursiveAliasValue<RA> = RA extends RecursiveAlias<"depth", "ids" 
 type ResolveDepthAlias<DC, A extends string> = DC extends string ? DC : DC extends true ? `${A}_depth` : never;
 
 // @public
-export type ResolvedGraphAlgorithms<G extends GraphDef> = GraphAlgorithms<G> & Required<Pick<GraphAlgorithms<G>, "stronglyConnectedComponents">>;
+export type ResolvedGraphAlgorithms<G extends GraphDef> = GraphAlgorithms<G> & Required<Pick<GraphAlgorithms<G>, "stronglyConnectedComponents" | "findCycles">>;
 
 // @public
 type ResolvedNodeUpdateBatchEntry = Readonly<{
@@ -7785,6 +7817,9 @@ export type StoreViewEdgeCollections<G extends GraphDef> = {
 };
 
 // @public
+export type StoreViewFindCyclesOptions<G extends GraphDef> = Omit<FindCyclesOptions<G>, keyof TemporalAlgorithmOptions>;
+
+// @public
 export type StoreViewGraphAlgorithms<G extends GraphDef> = Readonly<{
     shortestPath: (from: NodeIdentifier, to: NodeIdentifier, options: StoreViewShortestPathOptions<G>) => Promise<ShortestPathResult | undefined>;
     weightedShortestPath: (from: NodeIdentifier, to: NodeIdentifier, options: StoreViewWeightedShortestPathOptions<G>) => Promise<WeightedShortestPathResult | undefined>;
@@ -7795,6 +7830,7 @@ export type StoreViewGraphAlgorithms<G extends GraphDef> = Readonly<{
     labelPropagation: (options: StoreViewLabelPropagationOptions<G>) => Promise<readonly LabelPropagationMembership[]>;
     weaklyConnectedComponents: (options: StoreViewWeaklyConnectedComponentsOptions<G>) => Promise<readonly WeaklyConnectedComponentMembership[]>;
     stronglyConnectedComponents: (options: StoreViewStronglyConnectedComponentsOptions<G>) => Promise<readonly StronglyConnectedComponentMembership[]>;
+    findCycles?: (options: StoreViewFindCyclesOptions<G>) => Promise<FindCyclesResult>;
     pageRank: (options: StoreViewPageRankOptions<G>) => Promise<readonly PageRankScore[]>;
     personalizedPageRank: (options: StoreViewPersonalizedPageRankOptions<G>) => Promise<readonly PageRankScore[]>;
 }>;

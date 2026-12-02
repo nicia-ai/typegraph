@@ -749,6 +749,11 @@ export class GraphAlgorithmConvergenceError extends TypeGraphError {
 }
 
 // @public
+export class GraphAlgorithmSearchLimitError extends TypeGraphError {
+    constructor(algorithm: string, maxSearchSteps: number);
+}
+
+// @public
 export class GraphAlgorithmWorkingSetLimitError extends TypeGraphError {
     constructor(algorithm: string, maxWorkingSetSize: number);
 }

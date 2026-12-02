@@ -3003,6 +3003,23 @@ export class GraphAlgorithmWorkingSetLimitError extends TypeGraphError {
   }
 }
 
+/** Thrown when a bounded graph search exhausts its work budget. */
+export class GraphAlgorithmSearchLimitError extends TypeGraphError {
+  constructor(algorithm: string, maxSearchSteps: number) {
+    super(
+      `${algorithm} exceeded its search budget of ${maxSearchSteps} steps.`,
+      "GRAPH_ALGORITHM_SEARCH_LIMIT_EXCEEDED",
+      {
+        details: { algorithm, maxSearchSteps },
+        category: "user",
+        suggestion:
+          "Reduce the selected graph or increase maxSearchSteps before retrying.",
+      },
+    );
+    this.name = "GraphAlgorithmSearchLimitError";
+  }
+}
+
 /** Stable reasons a weighted traversal can reject an edge's weight value. */
 export type InvalidEdgeWeightReason =
   "missing" | "negative" | "non_numeric" | "out_of_range";

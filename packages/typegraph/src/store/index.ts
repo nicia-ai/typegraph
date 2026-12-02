@@ -128,6 +128,7 @@ export type {
   StoreViewCanReachOptions,
   StoreViewCoordinate,
   StoreViewDegreeOptions,
+  StoreViewFindCyclesOptions,
   StoreViewGraphAlgorithms,
   StoreViewLabelPropagationOptions,
   StoreViewNeighborsOptions,

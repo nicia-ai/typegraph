@@ -26,6 +26,7 @@ store.algorithms.stronglyConnectedComponents({
   edges: ["knows"],
   cyclesOnly: true,
 });
+store.algorithms.findCycles({ edges: ["knows"], maxLength: 4 });
 store.algorithms.labelPropagation({
   edges: ["knows"],
   nodeKinds: ["Person"],
@@ -65,6 +66,7 @@ silently switch to a second full algorithm implementation.
 | Count incident edges (in, out, or both) | `degree` |
 | Partition all visible nodes by undirected connectivity | `weaklyConnectedComponents` |
 | Find mutually reachable groups or nodes in directed cycles | `stronglyConnectedComponents` |
+| Inspect concrete directed cycles | `findCycles` |
 | Find deterministic communities by neighbor-label voting | `labelPropagation` |
 | Rank nodes by global structural importance | `pageRank` |
 | Rank nodes relative to weighted seed nodes | `personalizedPageRank` |
@@ -94,8 +96,8 @@ Every traversal algorithm takes the same base options:
 
 Every algorithm rejects with `KindNotFoundError` when `edges`, or the
 `nodeKinds` scope of `labelPropagation`, `weaklyConnectedComponents`,
-`stronglyConnectedComponents`, and `pageRank`, names a kind the graph does not register, rather than answering
-with an empty result. A view returned by `store.asOf(...)` or `store.view(...)`
+`stronglyConnectedComponents`, `findCycles`, and `pageRank`, names an
+unregistered kind. A view returned by `store.asOf(...)` or `store.view(...)`
 exposes the same algorithms with its temporal coordinate sealed: stating
 `temporalMode` or `asOf` on a view call rejects with `ConfigurationError`
 (`STORE_VIEW_SEALED_COORDINATE`).
@@ -507,6 +509,59 @@ Use the same method on `store.asOf(validAt).algorithms` or
 `store.asOfRecorded(recordedAt).algorithms` for a pinned view. Import
 `StronglyConnectedComponentsOptions` and `StronglyConnectedComponentMembership`
 from `@nicia-ai/typegraph/store` when you need the named types.
+
+## findCycles
+
+Returns a bounded sample of elementary directed cycles. Each cycle visits a
+node identity `(kind, id)` once and follows selected edges in their stored
+direction, including the closing edge. Both endpoints must be visible and
+inside the exact `nodeKinds` selection, which defaults to all kinds.
+
+```typescript
+const { cycles, truncated } = await store.algorithms.findCycles({
+  edges: ["dependsOn"],
+  nodeKinds: ["Task"],
+  maxLength: 10,
+  maxCycles: 50,
+});
+
+for (const cycle of cycles) {
+  console.log(cycle.nodes.map((node) => node.id), cycle.edges);
+}
+```
+
+Each cycle starts at its smallest node by `(kind, id)` in binary order.
+`edges[i]` connects `nodes[i]` to `nodes[(i + 1) % length]`, so an edge
+closing a cycle requires no repeated node. A self-loop has length 1. When
+selected parallel edges connect the same two nodes, the hop uses the smallest
+edge ID in binary order, with edge kind breaking ties.
+
+The result is sorted by length and then by the canonical node sequence. A
+truncated sample follows deterministic depth-first discovery order before
+sorting and may omit shorter cycles. `truncated` is true when the search
+finds another cycle within `maxLength` after reaching `maxCycles`. Exactly
+`maxCycles` qualifying cycles returns `truncated: false` when the search
+exhausts the graph.
+
+| Option | Default | Bound |
+|--------|---------|-------|
+| `maxLength` | 20 | Number of edges per qualifying cycle |
+| `maxCycles` | 100 | Number of returned cycles |
+| `maxWorkingSetSize` | 100,000 | Total selected node and edge rows before filtering to cyclic components, including each parallel edge |
+| `maxSearchSteps` | 1,000,000 | One step per examined candidate hop inside a cyclic component, plus `length - 1` steps per recorded cycle |
+
+All four limits must be positive safe integers. An oversized selection throws
+`GraphAlgorithmWorkingSetLimitError`. Exhausting the search budget throws
+`GraphAlgorithmSearchLimitError`, including when checking whether more
+qualifying cycles exist. Both errors are exported by `@nicia-ai/typegraph/errors`.
+Use `stronglyConnectedComponents({ edges, cyclesOnly: true })` when you need
+every node that participates in a cycle.
+
+`findCycles` reads the induced graph in one SQL statement, so it works without
+temporary-table support. The same method is available on `store.asOf(validAt)`
+and `store.asOfRecorded(recordedAt)` and on either view's `algorithms` facade.
+Import `FindCyclesOptions`, `FindCyclesResult`, and `ElementaryCycle` from
+`@nicia-ai/typegraph/store` when you need the named types.
 
 ## weaklyConnectedComponents
 

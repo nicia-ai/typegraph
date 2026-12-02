@@ -206,6 +206,22 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "other",
     reason: "Keyed by a Store (an evolved view).",
   },
+  "store/algorithms/find-cycles.ts#pathNodes": {
+    keyedBy: "call-local",
+    reason: "Tracks the vertices on one depth-first search path.",
+  },
+  "store/algorithms/find-cycles.ts#adjacency": {
+    keyedBy: "call-local",
+    reason: "Indexes outgoing cycle hops for one loaded graph.",
+  },
+  "store/algorithms/find-cycles.ts#members": {
+    keyedBy: "call-local",
+    reason: "Restricts cycle hops to one strongly connected component.",
+  },
+  "store/algorithms/find-cycles.ts#representativeHops": {
+    keyedBy: "call-local",
+    reason: "Chooses one outgoing edge per target vertex.",
+  },
   "store/algorithms/tarjan.ts#visited": {
     keyedBy: "call-local",
     reason:
