@@ -1372,7 +1372,11 @@ export function registerDoomedTransactionIntegrationTests(
               );
               connection.reset();
               fences = await doomOutcomeOf(() =>
-                transactionAcquireReadFences(tx, "provenance.holding(tx)"),
+                transactionAcquireReadFences(
+                  tx,
+                  "provenance.holding(tx)",
+                  operation,
+                ),
               );
               fenceStatements = connection.statements().length;
               return "returned normally";

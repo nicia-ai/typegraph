@@ -175,7 +175,6 @@ export {
   transactionAssertWritable,
   transactionChildSurface,
   type TransactionDeleteNodeWithPolicy,
-  transactionDeleteNodeWithPolicy,
 } from "../store/runtime-port";
 export type { Store } from "../store/store";
 export { createStore, createStoreWithSchema } from "../store/store";

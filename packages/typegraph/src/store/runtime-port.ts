@@ -65,6 +65,7 @@ import {
   type SubgraphResultEdgeKinds,
 } from "./subgraph";
 import {
+  type DynamicNodeCollection,
   type Edge,
   type GraphNodeReferenceInput,
   type Node,
@@ -773,13 +774,20 @@ const TRANSACTION_CHILD_SURFACE: unique symbol = Symbol(
 
 /**
  * A transaction's write surface whose calls are children of one call's
- * operation: the same collections, receipt chain and policy delete as the
- * context it was built from, each entering its operation with that parent.
+ * operation: the same collections, receipt chain, policy delete, revive and
+ * fences as the context it was built from, each entering its operation with
+ * that parent. Every Store-internal composite that writes while its own call
+ * runs (merge apply, provenance transitions) goes through one, so its
+ * statements belong to its root call.
  */
 export type TransactionChildSurface = Readonly<{
   nodes: Readonly<Record<string, unknown>>;
   edges: Readonly<Record<string, unknown>>;
+  getNodeCollection: (kind: string) => DynamicNodeCollection | undefined;
   deleteNodeWithPolicy: TransactionDeleteNodeWithPolicy;
+  reviveNode: TransactionRuntime["reviveNode"];
+  acquireWriteFences: TransactionRuntime["acquireWriteFences"];
+  acquireReadFences: TransactionRuntime["acquireReadFences"];
 }>;
 
 type TransactionChildSurfaceBuilder = (
@@ -1040,7 +1048,7 @@ export function transactionReviveNode(
  * enters anything, naming `refusal.operation` (by every runtime this release
  * builds; a runtime without `refuseReadOnlyWriteFences` refuses when the
  * fences are taken); the returned function takes
- * the fences, so a caller can take them inside a call it enters afterwards.
+ * the fences as a child of the operation of the call it enters afterwards.
  * Today's callers are provenance's retraction transitions and its
  * commit-time assert, which read under those fences before, or without, a
  * write of their own.
@@ -1048,10 +1056,10 @@ export function transactionReviveNode(
 export function transactionWriteFences(
   transaction: TransactionRuntimePort,
   refusal: Readonly<{ operation: string; suggestion: string }>,
-): () => Promise<void> {
-  const runtime = requireTransactionRuntime(transaction);
-  runtime.refuseReadOnlyWriteFences?.(refusal);
-  return () => runtime.acquireWriteFences(refusal);
+): (parent: Operation) => Promise<void> {
+  requireTransactionRuntime(transaction).refuseReadOnlyWriteFences?.(refusal);
+  return (parent) =>
+    transactionChildSurface(transaction, parent).acquireWriteFences(refusal);
 }
 
 /**
@@ -1073,11 +1081,16 @@ export function transactionAssertWritable(
  * lock alone in one opened with `accessMode: "read_only"`. The transaction's
  * own read-only flag decides. In a transaction that can write, a session that
  * cannot prove its reads observe every earlier holder of the graph lock is
- * refused, naming `operation`. Today's caller is provenance's `holding(tx)`.
+ * refused, naming `operation`. It takes them as a child of `parent`, the
+ * operation of the call that reads. Today's caller is provenance's
+ * `holding(tx)`.
  */
 export function transactionAcquireReadFences(
   transaction: TransactionRuntimePort,
   operation: string,
+  parent: Operation,
 ): Promise<void> {
-  return requireTransactionRuntime(transaction).acquireReadFences(operation);
+  return transactionChildSurface(transaction, parent).acquireReadFences(
+    operation,
+  );
 }

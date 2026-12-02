@@ -93,7 +93,7 @@ export function believedFactsInCallerTransaction<
     tx,
     { graphId: scope.graphId, operation, mode: "shared" },
     async (entry) => {
-      await acquireCallerTransactionReadLocks(tx, operation);
+      await acquireCallerTransactionReadLocks(tx, operation, entry);
       return readBelievedFacts<G, FactKind>(scope, entry);
     },
   );
@@ -165,7 +165,7 @@ export async function assertFactsHold<
       mode: "shared",
     },
     async (entry) => {
-      await takeWriteLocks();
+      await takeWriteLocks(entry);
       const graph = await loadSupportClosure(
         entry.backend,
         scope.registry,
