@@ -25,6 +25,9 @@ const NO_CHANGE_RECEIPT = typeGraphGlobalSymbol("no-change-receipt-v1");
  * - `node-insert-if-absent.occupied`: `ON CONFLICT DO NOTHING` returned no row.
  * - `node-insert-schema-fence.refused`: the fence predicate selected no row.
  * - `node-insert.duplicate-key`: the engine refused the statement atomically.
+ * - `edge-insert.duplicate-key`: the edge counterpart.
+ * - `node-update.no-row`: the one `UPDATE` matched no row.
+ * - `edge-update.no-row`: the edge counterpart.
  */
 export const NO_CHANGE_BRANCHES = [
   "insert-unique.foreign-holder",
@@ -37,6 +40,9 @@ export const NO_CHANGE_BRANCHES = [
   "node-insert-if-absent.occupied",
   "node-insert-schema-fence.refused",
   "node-insert.duplicate-key",
+  "edge-insert.duplicate-key",
+  "node-update.no-row",
+  "edge-update.no-row",
 ] as const;
 
 export type NoChangeBranch = (typeof NO_CHANGE_BRANCHES)[number];
