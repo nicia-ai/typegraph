@@ -31,7 +31,7 @@ import {
 } from "../query/compiler/temporal";
 import { decodeCursor, encodeCursor } from "../query/cursor";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql, type CompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql, type CompiledRowsSql } from "../query/sql-intent";
 import { chunk } from "../utils/array";
 import { requireDefined } from "../utils/presence";
 import { settleAll } from "../utils/settle-all";
@@ -507,7 +507,7 @@ export function createRecordedReadService(
         chunk(uniqueIds, recordedPointReadIdChunk(backend)).map(
           (idChunk) => () =>
             backend.execute<Record<string, unknown>>(
-              asCompiledRowsSql(sql`
+              asCompiledSelectSql(sql`
                 SELECT * FROM ${table} ${aliasSql}
                 WHERE ${aliasSql}.graph_id = ${graphId}
                   AND ${aliasSql}.kind = ${kind}
@@ -562,7 +562,7 @@ export function createRecordedReadService(
     const rows = await withRelationsPrecondition(
       backend,
       backend.execute<Record<string, unknown>>(
-        asCompiledRowsSql(sql`
+        asCompiledSelectSql(sql`
           SELECT * FROM ${table} ${aliasSql}
           WHERE ${aliasSql}.graph_id = ${graphId}
             AND ${aliasSql}.kind = ${kind}

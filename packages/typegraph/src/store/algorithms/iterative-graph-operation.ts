@@ -29,7 +29,9 @@ import {
 } from "../../query/sql-fragment";
 import {
   asCompiledRowsSql,
+  asCompiledSelectSql,
   asCompiledTemporaryStatementSql,
+  SCRATCH_RELATION_PREFIX,
 } from "../../query/sql-intent";
 import { compareCodePoints, compareStrings } from "../../utils/compare";
 import { generateId } from "../../utils/id";
@@ -107,11 +109,27 @@ export type IterativeGraphState = Readonly<{
   workingTableSize: number;
 }>;
 
+/**
+ * The identifier of one connection-local relation of run `runId` (its working
+ * table, an index on it, a plan's auxiliary table), named under
+ * {@link SCRATCH_RELATION_PREFIX}: `name` places the run token (the run id as
+ * identifier text) in the relation's own suffix.
+ */
+export function iterativeWorkingRelationIdentifier(
+  runId: string,
+  name: (runToken: string) => string,
+): ReturnType<typeof sql.identifier> {
+  return sql.identifier(
+    `${SCRATCH_RELATION_PREFIX}${name(runId.replaceAll("-", "_"))}`,
+  );
+}
+
 export function frontierIndexIdentifier(
   context: IterativeGraphRunContext,
 ): SqlFragment {
-  return sql.identifier(
-    `typegraph_iterative_${context.runId.replaceAll("-", "_")}_frontier`,
+  return iterativeWorkingRelationIdentifier(
+    context.runId,
+    (runToken) => `${runToken}_frontier`,
   );
 }
 
@@ -127,7 +145,7 @@ export async function countWorkingTableRows(
   context: IterativeGraphRunContext,
 ): Promise<number> {
   const rows = await context.backend.execute<WorkingTableCountRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT COUNT(*) AS count
       FROM ${context.workingTable}
       WHERE graph_id = ${context.graphId} AND run_id = ${context.runId}
@@ -459,8 +477,9 @@ async function runWorkingTableRounds<State extends IterativeGraphState, Result>(
 ): Promise<Result> {
   const temporaryBackend = requireTemporaryStatements(backend);
   const runId = generateId();
-  const workingTable = sql.identifier(
-    `typegraph_iterative_${runId.replaceAll("-", "_")}`,
+  const workingTable = iterativeWorkingRelationIdentifier(
+    runId,
+    (runToken) => runToken,
   );
   const context: IterativeGraphRunContext = {
     operation: createOperation(ctx, options, temporaryBackend),
@@ -661,7 +680,7 @@ export async function fetchVisibleWorkingNodes(
   for (const chunk of chunkValues(nodeIds, operation.maxWorkingSetSize)) {
     const query = sql`SELECT n.id, n.kind FROM ${operation.schema.nodesTable} n WHERE n.graph_id = ${operation.ctx.graphId} AND n.id IN (${sqlValueList(chunk)}) AND ${operation.nodeTemporalFilter}`;
     const rows = await operation.backend.execute<VisibleNodeRow>(
-      asCompiledRowsSql(query),
+      asCompiledSelectSql(query),
     );
     for (const row of rows) nodes.set(nodeIdentityKey(row), row);
   }
@@ -686,7 +705,7 @@ export async function reduceExpandedWorkingSet<T>(
   for (const edgeKinds of operation.edgeKindChunks) {
     for (const chunk of chunkValues(workingSet, operation.maxWorkingSetSize)) {
       const rows = await operation.backend.execute<ExpansionRow>(
-        asCompiledRowsSql(
+        asCompiledSelectSql(
           compileExpansionQuery(operation, chunk, direction, edgeKinds),
         ),
       );

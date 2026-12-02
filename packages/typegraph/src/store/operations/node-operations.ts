@@ -153,7 +153,7 @@ import { type DialectAdapter } from "../../query/dialect/types";
 import { type JsonPointer, resolveJsonPointer } from "../../query/json-pointer";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
 import type { CompiledSelectSql } from "../../query/sql-intent";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import { asCompiledSelectSql } from "../../query/sql-intent";
 import { compositionViaKind } from "../../registry/composition-relation";
 import { type KindRegistry } from "../../registry/kind-registry";
 import { canonicalEqual } from "../../schema/canonical";
@@ -9513,7 +9513,7 @@ export async function executeNodeBulkFindByIndex<G extends GraphDef>(
 
   // 4. Execute, hydrate matched nodes, and group back to input positions.
   const rawMatches = await backend.execute<ProbeMatch>(
-    asCompiledRowsSql(query),
+    asCompiledSelectSql(query),
   );
   const matches =
     limitPerInput !== undefined && !capInSql ?

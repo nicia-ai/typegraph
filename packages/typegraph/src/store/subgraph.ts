@@ -63,7 +63,7 @@ import {
   type SchemaIntrospector,
 } from "../query/schema-introspector";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql, markForceCustomPlan } from "../query/sql-intent";
+import { asCompiledSelectSql, markForceCustomPlan } from "../query/sql-intent";
 import {
   compositionEdgeKindMembers,
   compositionViaKind,
@@ -1256,7 +1256,7 @@ export function createSubgraphRead<
       try {
         return mapRows(
           await target.execute<OneStatementSubgraphRow>(
-            asCompiledRowsSql(query),
+            asCompiledSelectSql(query),
           ),
         );
       } finally {
@@ -1267,7 +1267,7 @@ export function createSubgraphRead<
       const item: OneStatementBatchItem<
         SubgraphResult<G, NK, SubgraphResultEdgeKinds<G, EK, C>, P>
       > = {
-        query: asCompiledRowsSql(query),
+        query: asCompiledSelectSql(query),
         provenance: {
           graphId: params.graphId,
           executionTarget: backendDerivationRoot(params.backend),
@@ -1400,7 +1400,7 @@ function combineSubgraphBatchItems(
   `;
   if (!sharePayloads) {
     return {
-      query: asCompiledRowsSql(sql`
+      query: asCompiledSelectSql(sql`
         ${commonCtes}
         SELECT ${sql.join(hydratedColumns, sql`, `)}, membership.request_id AS ${sql.identifier(SUBGRAPH_REQUEST_COLUMN)}
         FROM typegraph_shared_hydrated h
@@ -1423,7 +1423,7 @@ function combineSubgraphBatchItems(
       },
     };
   }
-  const query = asCompiledRowsSql(sql`
+  const query = asCompiledSelectSql(sql`
     ${commonCtes},
         typegraph_shared_ordered_membership AS (
           SELECT membership.*, request_id AS typegraph_shared_ordinal
@@ -1844,7 +1844,7 @@ async function fetchIncludedNodes(
   includedIdsCte: SqlFragment,
 ): Promise<readonly SubgraphNodeKey[]> {
   return ctx.backend.execute<SubgraphNodeKey>(
-    asCompiledRowsSql(
+    asCompiledSelectSql(
       sql`${reachableCte}${includedIdsCte} SELECT kind, id FROM included_ids`,
     ),
   );
@@ -2160,7 +2160,7 @@ async function fetchSubgraphNodes(
   if (membership.parameterDependentPlan) markForceCustomPlan(query);
 
   return ctx.backend.execute<SubgraphNodeFetchRow>(
-    asCompiledRowsSql(query),
+    asCompiledSelectSql(query),
   ) as Promise<SubgraphNodeFetchRow[]>;
 }
 
@@ -2203,7 +2203,7 @@ async function fetchSubgraphEdges(
   if (membership.parameterDependentPlan) markForceCustomPlan(query);
 
   return ctx.backend.execute<SubgraphEdgeFetchRow>(
-    asCompiledRowsSql(query),
+    asCompiledSelectSql(query),
   ) as Promise<SubgraphEdgeFetchRow[]>;
 }
 

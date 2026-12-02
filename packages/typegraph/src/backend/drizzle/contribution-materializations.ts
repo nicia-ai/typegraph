@@ -36,6 +36,7 @@ import {
 import { sql as portableSql } from "../../query/sql-fragment";
 import {
   asCompiledRowsSql,
+  asCompiledSelectSql,
   asCompiledStatementSql,
 } from "../../query/sql-intent";
 import { sortedReplacer } from "../../schema/canonical";
@@ -2124,7 +2125,7 @@ export function createContributionMaterializer(
     graphId: string,
   ): Promise<readonly string[]> {
     const rows = await tx.execute<Readonly<{ graph_id: unknown }>>(
-      asCompiledRowsSql(
+      asCompiledSelectSql(
         buildForeignFulltextGraphProbe(
           tableName,
           graphId,
@@ -2520,7 +2521,7 @@ export async function ensureAdoptedVectorSlots(
     },
     getMarkers: async (graphId) => {
       const rows = await target.execute<RawContributionMaterializationRow>(
-        asCompiledRowsSql(portableSql`
+        asCompiledSelectSql(portableSql`
           SELECT graph_id AS "graphId", logical_name AS "logicalName",
             owner, table_name AS "tableName", signature,
             materialized_at AS "materializedAt",

@@ -46,7 +46,7 @@ import {
   type SqlSchema,
 } from "../../query/compiler/schema";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import { asCompiledRowsSql, asCompiledSelectSql } from "../../query/sql-intent";
 import { canonicalizeDatabaseTimestamp, nowIso } from "../../utils/date";
 import { generateId } from "../../utils/id";
 import { decodeRevisionColumn } from "../../utils/revision-column";
@@ -93,7 +93,7 @@ async function readRecordedClockState(
         origin_graph_id: unknown;
       }>
   >(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at,
         origins.graph_id AS origin_graph_id, origins.origin
       FROM (SELECT 1) seed
@@ -823,7 +823,7 @@ async function readRecordedClockParts(
   graphId: string,
 ): Promise<RecordedClockParts | undefined> {
   const rows = await target.execute<ClockRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT revision, recorded_at
       FROM ${schema.recordedClockTable}
       WHERE graph_id = ${graphId}
@@ -857,7 +857,7 @@ export async function readRevisionOriginState(
   const rows = await target.execute<
     RevisionOriginRow & Readonly<{ transaction_isolation: unknown }>
   >(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT origin${isolationExpression === undefined ? sql`` : sql`, ${isolationExpression} AS transaction_isolation`}
       FROM ${schema.revisionOriginsTable}
       WHERE graph_id = ${graphId}

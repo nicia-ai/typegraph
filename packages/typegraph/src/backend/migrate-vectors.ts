@@ -47,7 +47,7 @@ import {
 } from "../core/embedding";
 import { EmbeddingDimensionChangedError } from "../errors";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { createDataKeyedBag } from "../utils/object";
 import { requireDefined } from "../utils/presence";
 import { isMissingTableError } from "../utils/sql-errors";
@@ -429,7 +429,7 @@ async function readLegacyBatch(
     LIMIT ${params.batchSize}
   `;
 
-  return backend.execute<LegacyEmbeddingRow>(asCompiledRowsSql(query));
+  return backend.execute<LegacyEmbeddingRow>(asCompiledSelectSql(query));
 }
 
 /**

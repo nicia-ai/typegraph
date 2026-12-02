@@ -43,7 +43,7 @@ import {
 } from "../errors";
 import { type SqlSchema } from "../query/compiler/schema";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { type KindRegistry } from "../registry/kind-registry";
 import { chunk } from "../utils/array";
 import { compareCodePoints } from "../utils/compare";
@@ -492,7 +492,7 @@ async function probeSeparationPairs(
         sql`(class_key_low = ${pair.low} AND class_key_high = ${pair.high})`,
     );
     const rows = await target.execute<Readonly<Record<string, unknown>>>(
-      asCompiledRowsSql(sql`
+      asCompiledSelectSql(sql`
         SELECT graph_probe.graph_rows AS graph_rows,
                matched.class_key_low AS class_key_low,
                matched.class_key_high AS class_key_high
@@ -679,7 +679,7 @@ async function hasSeparationRows(
   graphId: string,
 ): Promise<boolean> {
   const rows = await target.execute<Readonly<Record<string, unknown>>>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT 1 AS present
       FROM ${schema.identitySeparationTable}
       WHERE graph_id = ${graphId}
@@ -774,7 +774,7 @@ async function probeAnyLiveDifferent(
   graphId: string,
 ): Promise<boolean> {
   const rows = await target.execute<Readonly<Record<string, unknown>>>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT 1 AS present
       FROM (${liveDifferentSource(schema, graphId)}) live_different
       LIMIT 1
@@ -798,7 +798,7 @@ async function probeOwedSeparation(
   kinds: readonly [readonly string[], readonly string[]],
 ): Promise<boolean> {
   const rows = await target.execute<Readonly<Record<string, unknown>>>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT 1 AS present
       FROM (${liveDifferentSource(schema, graphId)}) live_different
       LEFT JOIN ${schema.identityClosureTable} class_a
@@ -858,7 +858,7 @@ export async function readSeparationForGraph(
   graphId: string,
 ): Promise<readonly SeparationPair[]> {
   const rows = await target.execute<RawSeparationRow>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT class_key_low, class_key_high
       FROM ${schema.identitySeparationTable}
       WHERE graph_id = ${graphId}
