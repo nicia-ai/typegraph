@@ -7,15 +7,15 @@ import type { ElementaryCycle } from "../../src/store/algorithms/types";
 import { requireDefined } from "../../src/utils/presence";
 import { propertyRuns } from "./run-budget";
 
-// Already ranked by (kind, id) in UTF-8 binary order. IDs alone cannot
-// distinguish all nodes, and the second and third IDs swap in UTF-16 order.
+// Already ranked by (id, kind) in UTF-8 binary order. The shared "same" ID
+// needs the kind tiebreak, and the last two IDs swap in UTF-16 order.
 const identities = [
+  { kind: "Gamma", id: "a" },
   { kind: "Alpha", id: "same" },
-  { kind: "Alpha", id: "\uE000" },
-  { kind: "Alpha", id: "\u{10000}" },
   { kind: "Beta", id: "same" },
   { kind: "Beta", id: "z" },
-  { kind: "Gamma", id: "a" },
+  { kind: "Alpha", id: "\uE000" },
+  { kind: "Alpha", id: "\u{10000}" },
 ] as const;
 
 const hopVariants = [
@@ -123,13 +123,12 @@ describe("bounded cycle enumeration on arbitrary directed multigraphs", () => {
             // Fixed single-digit vertex ranks make these keys sort in the
             // same order as their vertex tuples, including strict prefixes.
             cycles: full
-              .toSorted((left, right) => compareKeys(left, right))
-              .slice(0, maxCycles)
               .toSorted(
                 (left, right) =>
                   left.cycle.length - right.cycle.length ||
                   compareKeys(left, right),
               )
+              .slice(0, maxCycles)
               .map(({ cycle }) => cycle),
             truncated: full.length > maxCycles,
           };
