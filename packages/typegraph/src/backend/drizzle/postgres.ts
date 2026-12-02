@@ -206,6 +206,7 @@ import {
   POSTGRES_ROW_MAPPER_CONFIG,
 } from "../row-mappers";
 import {
+  type AdmittedFenceSavepointRunner,
   registerSchemaClearFence,
   registerUnversionedWriteFence,
   type SchemaClearFenceMode,
@@ -215,8 +216,6 @@ import {
 import {
   registerDriverSavepointScope,
   registerSavepointGuard,
-  resolveDriverSavepointScope,
-  resolveSavepointGuard,
   runSessionSavepoint,
   type SavepointGuard,
   SavepointRecoveryFailure,
@@ -4609,8 +4608,8 @@ function createPostgresOperationBackend(
       operation: string;
       savepointName: string;
       unsupportedSuggestion: string;
+      runSavepoint: AdmittedFenceSavepointRunner;
     }>,
-    target: object,
   ): Promise<void> {
     const acquireStatement = toDrizzleSql(
       plan.sql.acquireKeyed(SCHEMA_COMMIT_FENCE_NAMESPACE, params.graphId),
@@ -4643,50 +4642,46 @@ function createPostgresOperationBackend(
     }
     const fenceKey = fenceRowKey(SCHEMA_COMMIT_FENCE_NAMESPACE, params.graphId);
     try {
-      await runSessionSavepoint(
-        {
-          executeControl: (statement) => execRun(sql.raw(statement)),
-          enterDriverScope: resolveDriverSavepointScope(target),
-          guardSavepoint: resolveSavepointGuard(target),
-        },
-        params.savepointName,
-        async () => {
-          // Nonblocking lock on an already-committed fence row: fails
-          // immediately with 55P03 if another transaction holds it.
-          const fencesTable = sql.identifier(
-            requireDefined(tableNames.fences),
-          );
-          const locked = await execGet<{ generation: number }>(sql`
-            SELECT generation
-            FROM ${fencesTable}
-            WHERE key = ${fenceKey}
-            FOR UPDATE NOWAIT
-          `);
-          if (locked !== undefined) {
-            await execRun(acquireStatement);
-            return { action: "release", value: undefined };
-          }
-          // No committed fence row exists yet in our snapshot. A competing
-          // transaction may have inserted it uncommitted; bound
-          // XactLockTableWait with a 1ms local lock_timeout inside this
-          // savepoint so contention surfaces as 55P03 instead of a 40P01
-          // deadlock, and restore the caller's lock_timeout on success.
-          const setting = await execGet<{ value: string }>(
-            sql`SELECT current_setting('lock_timeout') AS value`,
-          );
-          const previousTimeout = setting?.value;
-          await execRun(sql`SELECT set_config('lock_timeout', '1ms', true)`);
+      await params.runSavepoint(params.savepointName, async () => {
+        // Nonblocking lock on an already-committed fence row: fails
+        // immediately with 55P03 if another transaction holds it.
+        const fencesTable = sql.identifier(
+          requireDefined(tableNames.fences),
+        );
+        const locked = await execGet<{ generation: number }>(sql`
+          SELECT generation
+          FROM ${fencesTable}
+          WHERE key = ${fenceKey}
+          FOR UPDATE NOWAIT
+        `);
+        if (locked !== undefined) {
           await execRun(acquireStatement);
-          if (previousTimeout !== undefined) {
-            await execRun(
-              sql`SELECT set_config('lock_timeout', ${previousTimeout}, true)`,
-            );
-          }
-          return { action: "release", value: undefined };
-        },
-      );
+          return;
+        }
+        // No committed fence row exists yet in our snapshot. A competing
+        // transaction may have inserted it uncommitted; bound
+        // XactLockTableWait with a 1ms local lock_timeout inside this
+        // savepoint so contention surfaces as 55P03 instead of a 40P01
+        // deadlock, and restore the caller's lock_timeout on success.
+        const setting = await execGet<{ value: string }>(
+          sql`SELECT current_setting('lock_timeout') AS value`,
+        );
+        const previousTimeout = setting?.value;
+        await execRun(sql`SELECT set_config('lock_timeout', '1ms', true)`);
+        await execRun(acquireStatement);
+        if (previousTimeout !== undefined) {
+          await execRun(
+            sql`SELECT set_config('lock_timeout', ${previousTimeout}, true)`,
+          );
+        }
+      });
     } catch (error) {
-      if (!isPostgresLockTimeout(error)) throw error;
+      if (
+        error instanceof SavepointRecoveryFailure ||
+        !isPostgresLockTimeout(error)
+      ) {
+        throw error;
+      }
       throw markRetryableConflictError(
         new TransactionConflictError(
           { operation: params.operation, attempts: 1 },
@@ -4720,7 +4715,6 @@ function createPostgresOperationBackend(
    */
   async function lockUnversionedGraphWrite(
     params: UnversionedWriteFenceParams,
-    target: object,
   ): Promise<void> {
     if (!transactionScoped) {
       throw new ConfigurationError(
@@ -4768,18 +4762,15 @@ function createPostgresOperationBackend(
         return;
       }
       case "row": {
-        await acquireSchemaRowFence(
-          plan,
-          {
-            graphId: params.graphId,
-            mode: params.mode,
-            operation: "unversioned graph write fence",
-            savepointName: "typegraph_unversioned_write_fence",
-            unsupportedSuggestion:
-              'A derived writeFence: { mechanism: "row", conflict: "wait" } profile does not guarantee PostgreSQL FOR UPDATE NOWAIT or lock_timeout primitives required to safely acquire the unversioned write fence inside an in-progress wait-mode transaction without deadlocking. Run unversioned writes in a TypeGraph-owned transaction without exposing tx.sql, use a schema-managed store, or declare conflict: "commit-time" for an optimistic engine.',
-          },
-          target,
-        );
+        await acquireSchemaRowFence(plan, {
+          graphId: params.graphId,
+          mode: params.mode,
+          operation: "unversioned graph write fence",
+          savepointName: "typegraph_unversioned_write_fence",
+          unsupportedSuggestion:
+            'A derived writeFence: { mechanism: "row", conflict: "wait" } profile does not guarantee PostgreSQL FOR UPDATE NOWAIT or lock_timeout primitives required to safely acquire the unversioned write fence inside an in-progress wait-mode transaction without deadlocking. Run unversioned writes in a TypeGraph-owned transaction without exposing tx.sql, use a schema-managed store, or declare conflict: "commit-time" for an optimistic engine.',
+          runSavepoint: params.runSavepoint,
+        });
         return;
       }
       case "engine-serialized":
@@ -4816,7 +4807,6 @@ function createPostgresOperationBackend(
    */
   async function lockSchemaVersionForClear(
     params: SchemaClearFenceParams,
-    target: object,
   ): Promise<void> {
     if (!transactionScoped) {
       throw new ConfigurationError(
@@ -4905,20 +4895,17 @@ function createPostgresOperationBackend(
         let lockedRows: readonly LockedSchemaRow[];
         if (params.mode === "upgrade") {
           try {
-            lockedRows = await runSessionSavepoint(
-              {
-                executeControl: (statement) => execRun(sql.raw(statement)),
-                enterDriverScope: resolveDriverSavepointScope(target),
-                guardSavepoint: resolveSavepointGuard(target),
-              },
+            lockedRows = await params.runSavepoint(
               "typegraph_clear_schema_fence",
-              async () => ({
-                action: "release",
-                value: await execAll<LockedSchemaRow>(lockRowsQuery),
-              }),
+              () => execAll<LockedSchemaRow>(lockRowsQuery),
             );
           } catch (error) {
-            if (!isPostgresLockTimeout(error)) throw error;
+            if (
+              error instanceof SavepointRecoveryFailure ||
+              !isPostgresLockTimeout(error)
+            ) {
+              throw error;
+            }
             throw markRetryableConflictError(
               new TransactionConflictError(
                 { operation: "tx.clear()", attempts: 1 },
@@ -4950,18 +4937,15 @@ function createPostgresOperationBackend(
         });
       }
       case "row": {
-        await acquireSchemaRowFence(
-          plan,
-          {
-            graphId: params.graphId,
-            mode: params.mode,
-            operation: "tx.clear()",
-            savepointName: "typegraph_clear_schema_fence",
-            unsupportedSuggestion:
-              'A derived writeFence: { mechanism: "row", conflict: "wait" } profile does not guarantee PostgreSQL FOR UPDATE NOWAIT or lock_timeout primitives required to safely upgrade an in-progress wait-mode transaction without deadlocking. Run tx.clear() as the first operation in a TypeGraph-owned transaction, use store.clear(), or declare conflict: "commit-time" for an optimistic engine.',
-          },
-          target,
-        );
+        await acquireSchemaRowFence(plan, {
+          graphId: params.graphId,
+          mode: params.mode,
+          operation: "tx.clear()",
+          savepointName: "typegraph_clear_schema_fence",
+          unsupportedSuggestion:
+            'A derived writeFence: { mechanism: "row", conflict: "wait" } profile does not guarantee PostgreSQL FOR UPDATE NOWAIT or lock_timeout primitives required to safely upgrade an in-progress wait-mode transaction without deadlocking. Run tx.clear() as the first operation in a TypeGraph-owned transaction, use store.clear(), or declare conflict: "commit-time" for an optimistic engine.',
+          runSavepoint: params.runSavepoint,
+        });
         if (params.expectedVersion === undefined) return;
         const active = await commonOperationMembers.getActiveSchema(
           params.graphId,

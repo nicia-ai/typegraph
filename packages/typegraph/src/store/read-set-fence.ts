@@ -22,10 +22,12 @@ import {
   ReadSetUnverifiableError,
   UnsupportedBackendCapabilityError,
 } from "../errors";
+import { markNativeTransactionLowerOrderLock } from "./native-transaction-state";
 import {
   enterCall,
   enterOperation,
   exitCall,
+  type OperationBackend,
   type TransactionSession,
 } from "./operation-scope";
 import { lockStoreWriteFence } from "./operations/write-fence-prelude";
@@ -100,6 +102,15 @@ export type ReadSetFenceContext<G extends GraphDef> = Readonly<{
     "historyEnabled" | "revisionTrackingEnabled"
   >;
   schemaVersion: number | undefined;
+  /**
+   * Optional per-call schema version resolver run strictly inside the admitted,
+   * counted call lifetime (after call admission and before taking write
+   * fences), e.g. to reconcile whether an earlier `tx.clear()` was rolled back
+   * via raw SQL.
+   */
+  resolveSchemaVersion?: (
+    target: OperationBackend,
+  ) => Promise<number | undefined>;
   /** The transaction was opened with `accessMode: "read_only"`. */
   readOnly: boolean;
 }>;
@@ -160,9 +171,14 @@ export async function assertReadSetUnchangedSince<G extends GraphDef>(
         },
       );
     }
+    const schemaVersion =
+      ctx.resolveSchemaVersion === undefined ?
+        ctx.schemaVersion
+      : await ctx.resolveSchemaVersion(txBackend);
+    markNativeTransactionLowerOrderLock(session.native, graphId);
     await lockStoreWriteFence(operation, {
       graphId,
-      schemaVersion: ctx.schemaVersion,
+      schemaVersion,
       graphLock: "required",
       requireFreshSnapshot: true,
       freshSnapshotError: (isolation) =>

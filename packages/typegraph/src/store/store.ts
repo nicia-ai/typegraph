@@ -18,6 +18,7 @@ import {
   bindExtra,
   bindExtraIfReachable,
   statementExecutionMembers,
+  statementExecutionMembersReachable,
 } from "../backend/capabilities/bind";
 import type {
   ENDPOINT_SET_READ,
@@ -485,6 +486,7 @@ import {
   refuseReadOnlyTransactionWrite,
   resetWriteTransactionAfterClear,
   resolveBatchWriteVerdict,
+  resolveWriteUnitRefusal,
   runInWriteTransaction,
   withPreAcquiredTransactionSchemaFenceLease,
   withWriteTransactionSession,
@@ -529,6 +531,7 @@ import {
   registerRecordedIdentityMutationWitness,
   resetRevisionOrigin,
   resolveLineage,
+  runAdmittedTransactionSavepoint,
   runRecordedTransactionSavepoint,
   settleTransactionPreCommitHook,
   throwHistoryUnsafeSqlAccess,
@@ -6080,7 +6083,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   /** What `tx.assertUnchangedSince()` needs to know about this store. */
   #readSetFenceContext(
     readOnly: boolean,
-    schemaVersion: number | undefined = this.#schemaMetadata.schemaVersion,
+    resolveSchemaVersion?: (
+      target: OperationBackend,
+    ) => Promise<number | undefined>,
   ): ReadSetFenceContext<G> {
     return {
       graph: this.#graph,
@@ -6089,7 +6094,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         historyEnabled: this.#captureEnabled,
         revisionTrackingEnabled: this.#revisionTrackingEnabled,
       },
-      schemaVersion,
+      schemaVersion: this.#schemaMetadata.schemaVersion,
+      ...(resolveSchemaVersion === undefined ? {} : { resolveSchemaVersion }),
       readOnly,
     };
   }
@@ -6731,10 +6737,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         assertTransactionSessionAdmitting(session);
         assertTransactionSessionOpen(session);
         assertNativeTransactionLive(session.native);
-        const schemaVersion = await reconcileSchemaVersion(sessionHandle);
-        markNativeTransactionLowerOrderLock(session.native, this.graphId);
         return assertReadSetUnchangedSince(
-          this.#readSetFenceContext(readOnly(), schemaVersion),
+          this.#readSetFenceContext(readOnly(), reconcileSchemaVersion),
           session,
           anchor,
           scopes,
@@ -7136,32 +7140,54 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       operationLabel,
     );
 
-    // Resolve statement execution on the ACTUAL transaction target, not only
-    // the root backend: a custom backend may expose executeStatement on the
-    // root while omitting it on its transaction handle.
-    const targetStatementExecution =
-      (
-        this.#statementExecution.supported &&
-        controlTarget.executeStatement !== undefined
-      ) ?
-        this.#statementExecution
+    // Resolve rollback-unit support on the ACTUAL transaction target before
+    // taking locks, probing catalog/origins, or issuing SAVEPOINT: a backend
+    // may omit executeStatement on its transaction handle, or expose
+    // executeStatement on a savepointless session (such as Durable Objects
+    // SQLite). Inside an already-open transaction, clearing runs multi-step
+    // deletions whose earlier deletes would commit if the callback caught a
+    // later failure, so require a savepoint-capable rollback unit up front.
+    const unitRefusal =
+      execution.mode === "existing" ?
+        resolveWriteUnitRefusal(
+          { statementExecution: this.#statementExecution },
+          controlTarget,
+        )
       : undefined;
-    if (
-      execution.mode === "existing" &&
-      targetStatementExecution === undefined
-    ) {
-      // Inside an already-open transaction, clearing runs multi-step deletions
-      // whose earlier deletes would commit if the callback caught a later
-      // failure. Require transaction-scoped statement execution up front so
-      // the clear body is always isolated behind a savepoint before any row is
-      // deleted.
+    if (unitRefusal !== undefined) {
+      if (unitRefusal === "transaction-without-savepoints") {
+        throw new UnsupportedBackendCapabilityError(
+          "tx.clear()",
+          "transaction rollback control",
+          {
+            graphId: this.graphId,
+            dialect: controlTarget.dialect,
+            state: unitRefusal,
+          },
+          "Run store.clear() outside store.transaction() on this backend: a clear that opens its own transaction needs no savepoint.",
+        );
+      }
       throw new UnsupportedBackendCapabilityError(
         "tx.clear()",
         "executeStatement",
-        { graphId: this.graphId, dialect: controlTarget.dialect },
+        {
+          graphId: this.graphId,
+          dialect: controlTarget.dialect,
+          state: unitRefusal,
+        },
         "Use a backend whose transaction handle supports executeStatement so tx.clear() can isolate its deletions behind a savepoint.",
       );
     }
+    const targetStatementExecution =
+      (
+        this.#statementExecution.supported &&
+        statementExecutionMembersReachable(
+          controlTarget,
+          this.#statementExecution,
+        )
+      ) ?
+        this.#statementExecution
+      : undefined;
     const catalog = resolveCatalog(controlTarget);
     const vectorTables = this.#vectorStorageTableNames();
     const canClearVectorsInTransaction =
@@ -7266,14 +7292,19 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         this.graphId,
         { externalSqlExposed: execution.externalSqlExposed },
       );
-      await schemaClearFence(
-        {
-          graphId: this.graphId,
-          expectedVersion: execution.schemaVersion,
-          mode: fenceMode,
-        },
-        controlTarget,
-      );
+      await schemaClearFence({
+        graphId: this.graphId,
+        expectedVersion: execution.schemaVersion,
+        mode: fenceMode,
+        runSavepoint: (savepoint, scope) =>
+          runAdmittedTransactionSavepoint(
+            entry,
+            rawTarget,
+            savepoint,
+            async () => ({ action: "release", value: await scope() }),
+            targetStatementExecution,
+          ),
+      });
     } else if (
       execution.mode === "existing" &&
       execution.schemaVersion !== undefined

@@ -25,6 +25,16 @@ import { backendDerivationChain } from "./derive-backend";
  */
 export type SchemaClearFenceMode = "acquire" | "upgrade";
 
+/**
+ * Runs a fence upgrade's savepoint through the Store's admitted transaction
+ * savepoint owner so sibling calls cannot interleave inside it and failed
+ * savepoint recovery dooms the native transaction.
+ */
+export type AdmittedFenceSavepointRunner = <T>(
+  savepoint: string,
+  scope: () => Promise<T>,
+) => Promise<T>;
+
 export type SchemaClearFenceParams = Readonly<{
   graphId: string;
   /**
@@ -36,11 +46,11 @@ export type SchemaClearFenceParams = Readonly<{
    */
   expectedVersion: number | undefined;
   mode: SchemaClearFenceMode;
+  runSavepoint: AdmittedFenceSavepointRunner;
 }>;
 
 export type SchemaClearFence = (
   params: SchemaClearFenceParams,
-  target: object,
 ) => Promise<void>;
 
 export type UnversionedWriteFenceParams = Readonly<{
@@ -54,6 +64,7 @@ export type UnversionedWriteFenceParams = Readonly<{
    * lock-order inversion deadlock against a concurrent clear.
    */
   mode: SchemaClearFenceMode;
+  runSavepoint: AdmittedFenceSavepointRunner;
 }>;
 
 /**
@@ -68,7 +79,6 @@ export type UnversionedWriteFenceParams = Readonly<{
  */
 export type UnversionedWriteFence = (
   params: UnversionedWriteFenceParams,
-  target: object,
 ) => Promise<void>;
 
 const SCHEMA_CLEAR_FENCES = new WeakMap<object, SchemaClearFence>();

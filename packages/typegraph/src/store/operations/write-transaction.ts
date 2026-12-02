@@ -123,6 +123,7 @@ import {
   lockRecordedGraphWrite,
   recordedGraphLockMemoOf,
   recordedTransactionControlTarget,
+  runAdmittedTransactionSavepoint,
   runRecordedTransactionSavepoint,
 } from "../recorded-capture";
 import {
@@ -667,7 +668,10 @@ export async function withWriteTransactionSession<T>(
  * without a live fence.
  */
 export async function lockSchemaVersionForStoreWrite(
-  ctx: Pick<WriteTransactionContext, "graphId" | "schemaVersion">,
+  ctx: Pick<
+    WriteTransactionContext,
+    "graphId" | "schemaVersion" | "statementExecution"
+  >,
   entry: OperationEntry,
 ): Promise<void> {
   const expectedVersion = ctx.schemaVersion;
@@ -695,13 +699,18 @@ export async function lockSchemaVersionForStoreWrite(
     );
     markNativeTransactionLowerOrderLock(nativeState, ctx.graphId);
 
-    const acquisition = unversionedFence(
-      {
-        graphId: ctx.graphId,
-        mode: fenceMode,
-      },
-      backend,
-    );
+    const acquisition = unversionedFence({
+      graphId: ctx.graphId,
+      mode: fenceMode,
+      runSavepoint: (savepoint, scope) =>
+        runAdmittedTransactionSavepoint(
+          entry,
+          backend,
+          savepoint,
+          async () => ({ action: "release", value: await scope() }),
+          ctx.statementExecution,
+        ),
+    });
     leases?.set(leaseKey, acquisition);
     try {
       await acquisition;

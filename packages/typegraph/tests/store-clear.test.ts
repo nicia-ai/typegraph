@@ -22,6 +22,7 @@ import {
   MigrationError,
   StaleVersionError,
 } from "../src";
+import { statementExecutionVerdict } from "../src/backend/capabilities/resolve";
 import {
   deriveBackend,
   projectBackendWithout,
@@ -31,7 +32,14 @@ import {
   createSqlBackend,
   deriveEngineProfile,
 } from "../src/backend/drizzle/engine";
-import { buildPostgresEngineProfile } from "../src/backend/drizzle/postgres";
+import {
+  buildPostgresEngineProfile,
+  createPostgresBackend,
+} from "../src/backend/drizzle/postgres";
+import {
+  registerSavepointlessSession,
+  SavepointRecoveryFailure,
+} from "../src/backend/session-savepoint";
 import { createSqliteBackend, generateSqliteDDL } from "../src/backend/sqlite";
 import type {
   EngineRevision,
@@ -39,6 +47,11 @@ import type {
   LineageMembers,
 } from "../src/backend/types";
 import type { RecordedInstant } from "../src/core/temporal";
+import {
+  TransactionCallRefusedError,
+  TransactionClosedError,
+  TransactionDoomedError,
+} from "../src/errors";
 import {
   ConfigurationError,
   UnsupportedBackendCapabilityError,
@@ -56,8 +69,11 @@ import {
   type CompiledStatementSql,
 } from "../src/query/sql-intent";
 import { createStore, createStoreWithSchema } from "../src/store";
+import { enterTransactionOperation } from "../src/store/operation-scope";
+import { runRecordedTransactionSavepoint } from "../src/store/recorded-capture";
 import { mintsOriginNamespacedAnchor } from "../src/store/recorded-capture/lineage";
 import { requireDefined } from "../src/utils/presence";
+import { createGate } from "./concurrency-utils";
 import { createTestBackend } from "./test-utils";
 
 function dropTableSql(tableName: string): string {
@@ -1572,5 +1588,757 @@ describe("row-mechanism clear fence profile portability", () => {
     } finally {
       await client.close();
     }
+  });
+});
+
+function captureRejection(promise: Promise<unknown>): Promise<unknown> {
+  return promise.then(
+    () => {
+      return;
+    },
+    (error: unknown) => error,
+  );
+}
+
+function ignoreAbort(): string {
+  return "aborted";
+}
+
+function instrumentPgliteTxQueries(
+  client: PGlite,
+  onQuery: (sqlText: string, run: () => Promise<unknown>) => Promise<unknown>,
+): void {
+  function wrapTx(tx: PgliteTransactionHandle): PgliteTransactionHandle {
+    return new Proxy(tx, {
+      get(target, property) {
+        const value: unknown = Reflect.get(target, property, target);
+        if (typeof value !== "function") return value;
+        const bound = (value as (...args: unknown[]) => unknown).bind(target);
+        if (property !== "query") return bound;
+        return (...args: unknown[]) => {
+          const sqlText = typeof args[0] === "string" ? args[0] : "";
+          return onQuery(sqlText, () => bound(...args) as Promise<unknown>);
+        };
+      },
+    });
+  }
+
+  const originalTransaction = client.transaction.bind(client);
+  vi.spyOn(client, "transaction").mockImplementation(
+    (
+      callback: (tx: PgliteTransactionHandle) => Promise<unknown>,
+    ): ReturnType<PGlite["transaction"]> =>
+      (
+        originalTransaction as (
+          fn: (tx: PgliteTransactionHandle) => Promise<unknown>,
+        ) => ReturnType<PGlite["transaction"]>
+      )((tx: PgliteTransactionHandle) => callback(wrapTx(tx))),
+  );
+}
+
+describe("PostgreSQL fence upgrade savepoint admission and doomed recovery (#1034 integration)", () => {
+  it("admits advisory FOR UPDATE NOWAIT clear upgrade savepoint so sibling calls cannot interleave inside it", async () => {
+    const client = await PGlite.create();
+    try {
+      await client.exec(generateVectorlessPostgresMigrationSQL());
+      const enteredUpgradeNowait = createGate();
+      const releaseUpgradeNowait = createGate();
+      const sqlInsideUpgradeSavepoint: string[] = [];
+      let inUpgradeSavepoint = false;
+
+      instrumentPgliteTxQueries(client, async (sqlText, run) => {
+        if (
+          /SELECT[\s\S]*typegraph_schema_versions[\s\S]*FOR UPDATE NOWAIT/i.test(
+            sqlText,
+          )
+        ) {
+          inUpgradeSavepoint = true;
+          enteredUpgradeNowait.open();
+          await releaseUpgradeNowait.opened;
+          try {
+            return await run();
+          } finally {
+            inUpgradeSavepoint = false;
+          }
+        }
+        if (inUpgradeSavepoint) {
+          sqlInsideUpgradeSavepoint.push(sqlText);
+        }
+        return run();
+      });
+
+      const db = drizzlePglite(client);
+      const backend = createPostgresBackend(db, { vector: false });
+      const advisoryGraph = defineGraph({
+        id: "pg_advisory_upgrade_savepoint_admission",
+        nodes: { Person: { type: Person } },
+        edges: {},
+      });
+      const [store] = await createStoreWithSchema(advisoryGraph, backend);
+      await store.nodes.Person.create({
+        email: "seed@example.com",
+        name: "Seed",
+      });
+
+      let siblingReadError: unknown;
+      let siblingWriteError: unknown;
+      await store.transaction(async (tx) => {
+        // Prior write makes tx.clear() use mode: "upgrade" (FOR UPDATE NOWAIT savepoint).
+        await tx.nodes.Person.create({
+          email: "first@example.com",
+          name: "First",
+        });
+
+        const clearPromise = tx.clear();
+        await enteredUpgradeNowait.opened;
+
+        siblingReadError = await captureRejection(tx.nodes.Person.find());
+        siblingWriteError = await captureRejection(
+          tx.nodes.Person.create({
+            email: "sibling@example.com",
+            name: "Sibling",
+          }),
+        );
+
+        releaseUpgradeNowait.open();
+        await clearPromise;
+      });
+
+      expect(siblingReadError).toBeInstanceOf(TransactionCallRefusedError);
+      expect(
+        (siblingReadError as TransactionCallRefusedError).details,
+      ).toMatchObject({ reason: "savepoint-open" });
+      expect(siblingWriteError).toBeInstanceOf(TransactionCallRefusedError);
+      expect(
+        (siblingWriteError as TransactionCallRefusedError).details,
+      ).toMatchObject({ reason: "savepoint-open" });
+      expect(sqlInsideUpgradeSavepoint).toEqual([]);
+      expect(await store.nodes.Person.count()).toBe(0);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("dooms the native transaction when savepoint recovery fails during advisory FOR UPDATE NOWAIT clear upgrade", async () => {
+    const client = await PGlite.create();
+    try {
+      await client.exec(generateVectorlessPostgresMigrationSQL());
+
+      instrumentPgliteTxQueries(client, async (sqlText, run) => {
+        if (
+          /SELECT[\s\S]*typegraph_schema_versions[\s\S]*FOR UPDATE NOWAIT/i.test(
+            sqlText,
+          )
+        ) {
+          throw Object.assign(
+            new Error("could not obtain lock on row in relation"),
+            { code: "55P03" },
+          );
+        }
+        if (
+          /ROLLBACK TO SAVEPOINT\s+typegraph_clear_schema_fence/i.test(sqlText)
+        ) {
+          throw new Error("injected advisory upgrade rollback failure");
+        }
+        return run();
+      });
+
+      const db = drizzlePglite(client);
+      const backend = createPostgresBackend(db, { vector: false });
+      const advisoryDoomGraph = defineGraph({
+        id: "pg_advisory_upgrade_recovery_dooms",
+        nodes: { Person: { type: Person } },
+        edges: {},
+      });
+      const [store] = await createStoreWithSchema(advisoryDoomGraph, backend);
+      await store.nodes.Person.create({
+        email: "seed@example.com",
+        name: "Seed",
+      });
+
+      let caughtClear: unknown;
+      let caughtSubsequent: unknown;
+      const txError = await captureRejection(
+        store.transaction(async (tx) => {
+          await tx.nodes.Person.create({
+            email: "pre-doom@example.com",
+            name: "Pre Doom",
+          });
+          try {
+            await tx.clear();
+          } catch (error) {
+            caughtClear = error;
+          }
+          try {
+            await tx.nodes.Person.find();
+          } catch (error) {
+            caughtSubsequent = error;
+          }
+          // Return normally: a doomed transaction must still refuse commit.
+        }),
+      );
+
+      expect(caughtClear).toBeInstanceOf(SavepointRecoveryFailure);
+      expect(caughtSubsequent).toBeInstanceOf(TransactionDoomedError);
+      expect(txError).toBeInstanceOf(TransactionDoomedError);
+      // Pre-doom write did not commit because the transaction was doomed.
+      const remaining = await store.nodes.Person.find();
+      expect(remaining.map((person) => person.name)).toEqual(["Seed"]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("admits wait-mode row fence upgrade savepoints on both tx.clear() and unversioned writes so sibling calls cannot interleave", async () => {
+    const client = await PGlite.create();
+    try {
+      await client.exec(generateVectorlessPostgresMigrationSQL());
+      let pauseNextFenceNowait = false;
+      let enteredUpgradeNowait = createGate();
+      let releaseUpgradeNowait = createGate();
+      const sqlInsideUpgradeSavepoint: string[] = [];
+      let inUpgradeSavepoint = false;
+
+      instrumentPgliteTxQueries(client, async (sqlText, run) => {
+        if (
+          pauseNextFenceNowait &&
+          /SELECT\s+generation[\s\S]*typegraph_fences[\s\S]*FOR UPDATE NOWAIT/i.test(
+            sqlText,
+          )
+        ) {
+          pauseNextFenceNowait = false;
+          inUpgradeSavepoint = true;
+          enteredUpgradeNowait.open();
+          await releaseUpgradeNowait.opened;
+          try {
+            return await run();
+          } finally {
+            inUpgradeSavepoint = false;
+          }
+        }
+        if (inUpgradeSavepoint) {
+          sqlInsideUpgradeSavepoint.push(sqlText);
+        }
+        return run();
+      });
+
+      const db = drizzlePglite(client);
+      const backend = createPostgresBackend(db, {
+        vector: false,
+        capabilities: {
+          writeFence: {
+            mechanism: "row",
+            drain: "table-lock",
+            conflict: "wait",
+          },
+        },
+      });
+      const rowGraph = defineGraph({
+        id: "pg_row_wait_upgrade_savepoint_admission",
+        nodes: { Person: { type: Person } },
+        edges: {},
+      });
+      const store = createAdapterStore(rowGraph, backend);
+      await store.nodes.Person.create({
+        email: "seed@example.com",
+        name: "Seed",
+      });
+
+      // Path A: tx.clear() wait-mode row upgrade after an earlier write.
+      let clearSiblingReadError: unknown;
+      let clearSiblingWriteError: unknown;
+      await store.transaction(async (tx) => {
+        await tx.nodes.Person.create({
+          email: "before-clear@example.com",
+          name: "Before Clear",
+        });
+
+        pauseNextFenceNowait = true;
+        const clearPromise = tx.clear();
+        await enteredUpgradeNowait.opened;
+
+        clearSiblingReadError = await captureRejection(tx.nodes.Person.find());
+        clearSiblingWriteError = await captureRejection(
+          tx.nodes.Person.create({
+            email: "sibling-clear@example.com",
+            name: "Sibling",
+          }),
+        );
+
+        releaseUpgradeNowait.open();
+        await clearPromise;
+      });
+
+      expect(clearSiblingReadError).toBeInstanceOf(TransactionCallRefusedError);
+      expect(
+        (clearSiblingReadError as TransactionCallRefusedError).details,
+      ).toMatchObject({ reason: "savepoint-open" });
+      expect(clearSiblingWriteError).toBeInstanceOf(
+        TransactionCallRefusedError,
+      );
+      expect(
+        (clearSiblingWriteError as TransactionCallRefusedError).details,
+      ).toMatchObject({ reason: "savepoint-open" });
+      expect(sqlInsideUpgradeSavepoint).toEqual([]);
+
+      // Path B: unversioned write wait-mode row upgrade after tx.sql exposure.
+      enteredUpgradeNowait = createGate();
+      releaseUpgradeNowait = createGate();
+      let writeSiblingReadError: unknown;
+      await store.transaction(async (tx) => {
+        if (tx.sqlAvailability !== "available") {
+          throw new Error("expected adapter tx.sql");
+        }
+        void tx.sql;
+        pauseNextFenceNowait = true;
+        const writePromise = tx.nodes.Person.create({
+          email: "after-sql@example.com",
+          name: "After SQL",
+        });
+        await enteredUpgradeNowait.opened;
+
+        writeSiblingReadError = await captureRejection(tx.nodes.Person.find());
+
+        releaseUpgradeNowait.open();
+        await writePromise;
+      });
+
+      expect(writeSiblingReadError).toBeInstanceOf(TransactionCallRefusedError);
+      expect(
+        (writeSiblingReadError as TransactionCallRefusedError).details,
+      ).toMatchObject({ reason: "savepoint-open" });
+      expect(sqlInsideUpgradeSavepoint).toEqual([]);
+      const remaining = await store.nodes.Person.find();
+      expect(remaining.map((person) => person.name)).toEqual(["After SQL"]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("dooms the native transaction when savepoint recovery fails during wait-mode row fence upgrades", async () => {
+    const client = await PGlite.create();
+    try {
+      await client.exec(generateVectorlessPostgresMigrationSQL());
+      let failRowUpgradeNowait = false;
+
+      instrumentPgliteTxQueries(client, async (sqlText, run) => {
+        if (
+          failRowUpgradeNowait &&
+          /SELECT\s+generation[\s\S]*typegraph_fences[\s\S]*FOR UPDATE NOWAIT/i.test(
+            sqlText,
+          )
+        ) {
+          throw Object.assign(new Error("could not obtain lock on fence row"), {
+            code: "55P03",
+          });
+        }
+        if (
+          failRowUpgradeNowait &&
+          /ROLLBACK TO SAVEPOINT\s+(typegraph_clear_schema_fence|typegraph_unversioned_write_fence)/i.test(
+            sqlText,
+          )
+        ) {
+          throw new Error("injected row upgrade rollback failure");
+        }
+        return run();
+      });
+
+      const db = drizzlePglite(client);
+      const backend = createPostgresBackend(db, {
+        vector: false,
+        capabilities: {
+          writeFence: {
+            mechanism: "row",
+            drain: "table-lock",
+            conflict: "wait",
+          },
+        },
+      });
+      const rowDoomGraph = defineGraph({
+        id: "pg_row_wait_upgrade_recovery_dooms",
+        nodes: { Person: { type: Person } },
+        edges: {},
+      });
+      const store = createAdapterStore(rowDoomGraph, backend);
+      await store.nodes.Person.create({
+        email: "seed@example.com",
+        name: "Seed",
+      });
+
+      // Path A: tx.clear() wait-mode row upgrade recovery failure dooms the tx.
+      let caughtClear: unknown;
+      let caughtClearSubsequent: unknown;
+      const clearTxError = await captureRejection(
+        store.transaction(async (tx) => {
+          await tx.nodes.Person.create({
+            email: "pre-clear-doom@example.com",
+            name: "Pre Clear Doom",
+          });
+          failRowUpgradeNowait = true;
+          try {
+            await tx.clear();
+          } catch (error) {
+            caughtClear = error;
+          } finally {
+            failRowUpgradeNowait = false;
+          }
+          try {
+            await tx.nodes.Person.find();
+          } catch (error) {
+            caughtClearSubsequent = error;
+          }
+        }),
+      );
+
+      expect(caughtClear).toBeInstanceOf(SavepointRecoveryFailure);
+      expect(caughtClearSubsequent).toBeInstanceOf(TransactionDoomedError);
+      expect(clearTxError).toBeInstanceOf(TransactionDoomedError);
+
+      // Path B: unversioned write wait-mode row upgrade recovery failure dooms the tx.
+      let caughtWrite: unknown;
+      let caughtWriteSubsequent: unknown;
+      const writeTxError = await captureRejection(
+        store.transaction(async (tx) => {
+          if (tx.sqlAvailability !== "available") {
+            throw new Error("expected adapter tx.sql");
+          }
+          void tx.sql;
+          failRowUpgradeNowait = true;
+          try {
+            await tx.nodes.Person.create({
+              email: "unversioned-doom@example.com",
+              name: "Unversioned Doom",
+            });
+          } catch (error) {
+            caughtWrite = error;
+          } finally {
+            failRowUpgradeNowait = false;
+          }
+          try {
+            await tx.nodes.Person.find();
+          } catch (error) {
+            caughtWriteSubsequent = error;
+          }
+        }),
+      );
+
+      expect(caughtWrite).toBeInstanceOf(SavepointRecoveryFailure);
+      expect(caughtWriteSubsequent).toBeInstanceOf(TransactionDoomedError);
+      expect(writeTxError).toBeInstanceOf(TransactionDoomedError);
+
+      const surviving = await store.nodes.Person.find();
+      expect(surviving.map((person) => person.name)).toEqual(["Seed"]);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+describe("tx.assertUnchangedSince() clear-state reconciliation admission (#1034 integration)", () => {
+  it("refuses closed callbacks and active sibling savepoints before issuing getActiveSchema, tracks callback draining, and still reconciles on live calls after a rolled-back clear", async () => {
+    const client = await PGlite.create();
+    try {
+      await client.exec(generateVectorlessPostgresMigrationSQL());
+      const db = drizzlePglite(client);
+      const rawBackend = createPostgresBackend(db, { vector: false });
+      let txGetActiveSchemaCalls = 0;
+      let pauseNextGetActiveSchema:
+        | Readonly<{
+            entered: ReturnType<typeof createGate>;
+            release: ReturnType<typeof createGate>;
+          }>
+        | undefined;
+
+      const baseAdopt = requireDefined(rawBackend.adoptTransaction);
+      const instrumentedBackend = deriveBackend(rawBackend, {
+        adoptTransaction: (handle) => {
+          const tx = baseAdopt(handle);
+          const baseGetActiveSchema = tx.getActiveSchema;
+          return deriveBackend(tx, {
+            async getActiveSchema(graphId: string) {
+              txGetActiveSchemaCalls += 1;
+              const pause = pauseNextGetActiveSchema;
+              if (pause !== undefined) {
+                pauseNextGetActiveSchema = undefined;
+                pause.entered.open();
+                await pause.release.opened;
+              }
+              return baseGetActiveSchema(graphId);
+            },
+          });
+        },
+      });
+      const statementExecution = statementExecutionVerdict(instrumentedBackend);
+      if (!statementExecution.supported) {
+        throw new Error(
+          "expected PostgreSQL backend to support executeStatement",
+        );
+      }
+
+      const readSetGraph = defineGraph({
+        id: "tx_clear_read_set_reconciliation_admission",
+        nodes: { Person: { type: Person } },
+        edges: {},
+      });
+      const [store] = await createAdapterStoreWithSchema(
+        readSetGraph,
+        instrumentedBackend,
+        { revisionTracking: true },
+      );
+      await store.nodes.Person.create({
+        email: "alice@example.com",
+        name: "Alice",
+      });
+      const anchor = requireDefined(await store.lineageRevisionNow());
+      const versionBefore = requireDefined(store.introspect().schemaVersion);
+
+      // 1. Adopted schema-managed transaction cleared, then callback closes:
+      //    escaped tx.assertUnchangedSince() MUST reject with
+      //    TransactionClosedError without issuing getActiveSchema.
+      let escapedTx:
+        Parameters<Parameters<typeof store.transaction>[0]>[0] | undefined;
+      await db
+        .transaction(async (nativeTx) => {
+          await store.withRecordedTransaction(nativeTx, async (tx) => {
+            await tx.clear();
+            escapedTx = tx;
+          });
+          throw new Error("abort outer test tx");
+        })
+        .catch(() => ignoreAbort());
+
+      txGetActiveSchemaCalls = 0;
+      const closedError = await captureRejection(
+        requireDefined(escapedTx).assertUnchangedSince(anchor, [
+          { graph: true },
+        ]),
+      );
+      expect(closedError).toBeInstanceOf(TransactionClosedError);
+      expect(txGetActiveSchemaCalls).toBe(0);
+
+      // 2. While a sibling call holds an admitted savepoint open on the
+      //    adopted transaction after tx.clear(), tx.assertUnchangedSince()
+      //    MUST reject with savepoint-open BEFORE issuing getActiveSchema.
+      const savepointEntered = createGate();
+      const releaseSavepoint = createGate();
+      let savepointOpenError: unknown;
+      let getActiveSchemaCallsDuringSavepoint = -1;
+      await db
+        .transaction(async (nativeTx) => {
+          await store.withRecordedTransaction(nativeTx, async (tx) => {
+            await tx.clear();
+            const siblingOp = enterTransactionOperation(tx);
+
+            const siblingUnit = runRecordedTransactionSavepoint(
+              siblingOp,
+              siblingOp.backend,
+              statementExecution,
+              "sibling_reconcile_guard",
+              async () => {
+                savepointEntered.open();
+                await releaseSavepoint.opened;
+                return { action: "release", value: undefined };
+              },
+            );
+            await savepointEntered.opened;
+
+            txGetActiveSchemaCalls = 0;
+            savepointOpenError = await captureRejection(
+              tx.assertUnchangedSince(anchor, [{ graph: true }]),
+            );
+            getActiveSchemaCallsDuringSavepoint = txGetActiveSchemaCalls;
+
+            releaseSavepoint.open();
+            await siblingUnit;
+          });
+          throw new Error("abort outer test tx");
+        })
+        .catch(() => ignoreAbort());
+
+      expect(savepointOpenError).toBeInstanceOf(TransactionCallRefusedError);
+      expect(
+        (savepointOpenError as TransactionCallRefusedError).details,
+      ).toMatchObject({ reason: "savepoint-open" });
+      expect(getActiveSchemaCallsDuringSavepoint).toBe(0);
+
+      // 3. Callback draining tracks the reconciliation query as part of the
+      //    counted call: returning from the callback while getActiveSchema is
+      //    still in flight must wait for it to settle before completing.
+      const reconcileEntered = createGate();
+      const releaseReconcile = createGate();
+      let callbackSettled = false;
+      let danglingFencePromise: Promise<unknown> | undefined;
+      await db
+        .transaction(async (nativeTx) => {
+          const adoptedDone = store
+            .withRecordedTransaction(nativeTx, async (tx) => {
+              await tx.clear();
+              pauseNextGetActiveSchema = {
+                entered: reconcileEntered,
+                release: releaseReconcile,
+              };
+              danglingFencePromise = tx
+                .assertUnchangedSince(anchor, [{ graph: true }])
+                .catch((error: unknown) => error);
+              await reconcileEntered.opened;
+              // Return without awaiting assertUnchangedSince: callback draining
+              // must hold the transaction open until reconciliation settles.
+            })
+            .then(() => {
+              callbackSettled = true;
+            });
+
+          await reconcileEntered.opened;
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(callbackSettled).toBe(false);
+
+          releaseReconcile.open();
+          await adoptedDone;
+          await danglingFencePromise;
+          expect(callbackSettled).toBe(true);
+          throw new Error("abort outer test tx");
+        })
+        .catch(() => ignoreAbort());
+
+      // 4. Live admitted call after a rolled-back native savepoint containing
+      //    tx.clear() STILL reconciles clear state and enforces the schema fence.
+      let reconciledStaleError: unknown;
+      let getActiveSchemaCallsOnLiveReconcile = 0;
+      const schema = createSqlSchema(requireDefined(rawBackend.tableNames));
+      await db
+        .transaction(async (nativeTx) => {
+          await store.withRecordedTransaction(nativeTx, async (tx) => {
+            await nativeTx.execute(
+              drizzleSql.raw("SAVEPOINT before_clear_read_set"),
+            );
+            await tx.clear();
+            await nativeTx.execute(
+              drizzleSql.raw("ROLLBACK TO SAVEPOINT before_clear_read_set"),
+            );
+            await nativeTx.execute(
+              drizzleSql.raw("RELEASE SAVEPOINT before_clear_read_set"),
+            );
+
+            // Advance the active schema version in-place to prove the schema
+            // fence runs after reconciliation restores schemaVersion.
+            await nativeTx.execute(
+              drizzleSql.raw(
+                `UPDATE "${schema.tables.schemaVersions}" SET version = ${String(versionBefore + 1)} WHERE graph_id = '${readSetGraph.id}' AND is_active = TRUE`,
+              ),
+            );
+
+            txGetActiveSchemaCalls = 0;
+            reconciledStaleError = await captureRejection(
+              tx.assertUnchangedSince(anchor, [{ graph: true }]),
+            );
+            getActiveSchemaCallsOnLiveReconcile = txGetActiveSchemaCalls;
+          });
+          throw new Error("abort outer test tx");
+        })
+        .catch(() => ignoreAbort());
+
+      expect(getActiveSchemaCallsOnLiveReconcile).toBeGreaterThan(0);
+      expect(reconciledStaleError).toBeInstanceOf(StaleVersionError);
+      expect(store.introspect().schemaVersion).toBe(versionBefore);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+describe("tx.clear() savepointless transaction refusal (Durable Objects SQLite)", () => {
+  it("refuses tx.clear() on a savepointless transaction handle before issuing SAVEPOINT or DELETE even when executeStatement is present", async () => {
+    const baseBackend = createTestBackend();
+    const [seedStore] = await createStoreWithSchema(graph, baseBackend);
+    const versionBefore = requireDefined(seedStore.introspect().schemaVersion);
+    const alice = await seedStore.nodes.Person.create({
+      email: "alice@example.com",
+      name: "Alice",
+    });
+    const bob = await seedStore.nodes.Person.create({
+      email: "bob@example.com",
+      name: "Bob",
+    });
+    const edge = await seedStore.edges.knows.create(alice, bob, {
+      since: "2024",
+    });
+
+    const recordedSql: string[] = [];
+    let clearGraphCalls = 0;
+
+    const savepointlessBackend = deriveBackend(baseBackend, {
+      transaction: (fn, options) =>
+        baseBackend.transaction((tx) => {
+          const baseExecuteStatement = requireDefined(tx.executeStatement);
+          const baseExecute = tx.execute;
+          const baseClearGraph = tx.clearGraph;
+          const wrappedTx = deriveBackend(tx, {
+            execute<T>(query: CompiledRowsSql): Promise<readonly T[]> {
+              recordedSql.push(renderSql(query, "sqlite").sql);
+              return baseExecute<T>(query);
+            },
+            executeStatement(query: CompiledStatementSql): Promise<void> {
+              recordedSql.push(renderSql(query, "sqlite").sql);
+              return baseExecuteStatement(query);
+            },
+            clearGraph(graphId: string): Promise<void> {
+              clearGraphCalls += 1;
+              return baseClearGraph(graphId);
+            },
+          });
+          // Mark the transaction handle savepointless identically to
+          // sqlite.ts's `transactionMode === "do-sqlite"` branch.
+          registerSavepointlessSession(wrappedTx);
+          return fn(wrappedTx);
+        }, options),
+    });
+
+    const [savepointlessStore] = await createStoreWithSchema(
+      graph,
+      savepointlessBackend,
+    );
+    recordedSql.length = 0;
+
+    let caught: unknown;
+    await savepointlessStore.transaction(async (tx) => {
+      try {
+        await tx.clear();
+      } catch (error) {
+        caught = error;
+      }
+    });
+
+    expect(caught).toBeInstanceOf(UnsupportedBackendCapabilityError);
+    expect((caught as UnsupportedBackendCapabilityError).details).toMatchObject(
+      {
+        capability: "transaction rollback control",
+        graphId: graph.id,
+        state: "transaction-without-savepoints",
+      },
+    );
+    expect(clearGraphCalls).toBe(0);
+    expect(
+      recordedSql.some((statement) =>
+        /\b(SAVEPOINT|DELETE)\b/i.test(statement),
+      ),
+    ).toBe(false);
+    expect(await baseBackend.getActiveSchema(graph.id)).toMatchObject({
+      version: versionBefore,
+    });
+    await expect(
+      seedStore.nodes.Person.getById(alice.id),
+    ).resolves.toMatchObject({ id: alice.id, name: "Alice" });
+    await expect(seedStore.nodes.Person.getById(bob.id)).resolves.toMatchObject(
+      { id: bob.id, name: "Bob" },
+    );
+    await expect(seedStore.edges.knows.getById(edge.id)).resolves.toMatchObject(
+      { id: edge.id, since: "2024" },
+    );
+
+    // store.clear() outside store.transaction() opens its own transaction and
+    // therefore needs no savepoint — it still succeeds cleanly.
+    await savepointlessStore.clear();
+    expect(await seedStore.nodes.Person.count()).toBe(0);
   });
 });

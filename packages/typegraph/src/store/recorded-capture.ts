@@ -42,7 +42,11 @@ import {
   type TransactionBackend,
 } from "../backend/types";
 import { type GraphDef } from "../core/define-graph";
-import { CompilerInvariantError, ConfigurationError } from "../errors";
+import {
+  CompilerInvariantError,
+  ConfigurationError,
+  UnsupportedBackendCapabilityError,
+} from "../errors";
 import { type IdentityTarget } from "../identity/sql-target";
 import { type IdentityAssertionStorageRow } from "../identity/storage-types";
 import {
@@ -52,7 +56,10 @@ import {
 } from "../identity/transition-log";
 import { type SqlSchema } from "../query/compiler/schema";
 import { sql as portableSql } from "../query/sql-fragment";
-import { asCompiledStatementSql } from "../query/sql-intent";
+import {
+  asCompiledStatementSql,
+  type CompiledStatementSql,
+} from "../query/sql-intent";
 import { groupBy } from "../utils/array";
 import { requireDefined } from "../utils/presence";
 import {
@@ -881,15 +888,14 @@ export function guardRecordedSessionLifetime(
  * before the unit's discarded operations are reported to their error hooks.
  * A unit on a doomed transaction is refused before its savepoint statement.
  */
-export async function runRecordedTransactionSavepoint<T>(
+async function runAdmittedSavepointCore<T>(
   entry: OperationEntry,
   target: TransactionControlTarget,
-  statementExecution: Extract<
-    BundleVerdictOf<typeof STATEMENT_EXECUTION>,
-    { supported: true }
-  >,
   savepoint: string,
   fn: () => Promise<SavepointDecision<T>>,
+  resolveExecuteStatement: (
+    control: StatementBackend | TransactionControlTarget,
+  ) => (query: CompiledStatementSql) => Promise<void>,
 ): Promise<T> {
   const session = operationEntrySession(entry);
   const native = session?.native;
@@ -901,10 +907,7 @@ export async function runRecordedTransactionSavepoint<T>(
   const binding = recordedSessionBinding(entry);
   binding?.assertOpen();
   const control = recordedControlStatementTarget(entry, binding, target);
-  const { executeStatement } = statementExecutionMembers(
-    control,
-    statementExecution,
-  );
+  const executeStatement = resolveExecuteStatement(control);
   // Refused before the savepoint statement: on a doomed native transaction,
   // beside another root call still running on the session, or inside another
   // root call's unit.
@@ -953,6 +956,60 @@ export async function runRecordedTransactionSavepoint<T>(
   } finally {
     closeOperationUnit(entry);
   }
+}
+
+export async function runRecordedTransactionSavepoint<T>(
+  entry: OperationEntry,
+  target: TransactionControlTarget,
+  statementExecution: Extract<
+    BundleVerdictOf<typeof STATEMENT_EXECUTION>,
+    { supported: true }
+  >,
+  savepoint: string,
+  fn: () => Promise<SavepointDecision<T>>,
+): Promise<T> {
+  return runAdmittedSavepointCore(entry, target, savepoint, fn, (control) => {
+    const { executeStatement } = statementExecutionMembers(
+      control,
+      statementExecution,
+    );
+    return executeStatement;
+  });
+}
+
+/**
+ * Runs an admitted transaction savepoint through the exact same admission,
+ * savepoint-state, owned-cleanup, rollback-recovery, and doomed-transaction
+ * owner as {@link runRecordedTransactionSavepoint}.
+ *
+ * Used by internal fence upgrades that run inside a Store operation where a
+ * pre-resolved `STATEMENT_EXECUTION` verdict may or may not have been threaded
+ * down the call stack: binds via `statementExecutionMembers` when a supported
+ * verdict is supplied, otherwise binds `control.executeStatement` directly and
+ * refuses with {@link UnsupportedBackendCapabilityError} if absent.
+ */
+export async function runAdmittedTransactionSavepoint<T>(
+  entry: OperationEntry,
+  target: TransactionControlTarget,
+  savepoint: string,
+  fn: () => Promise<SavepointDecision<T>>,
+  statementExecution?: BundleVerdictOf<typeof STATEMENT_EXECUTION>,
+): Promise<T> {
+  return runAdmittedSavepointCore(entry, target, savepoint, fn, (control) => {
+    if (statementExecution?.supported === true) {
+      return statementExecutionMembers(control, statementExecution)
+        .executeStatement;
+    }
+    if (control.executeStatement !== undefined) {
+      return control.executeStatement;
+    }
+    throw new UnsupportedBackendCapabilityError(
+      "transaction savepoint",
+      "executeStatement",
+      "dialect" in control ? { dialect: control.dialect } : {},
+      "Use a backend whose transaction handle supports executeStatement.",
+    );
+  });
 }
 
 /**
