@@ -28,7 +28,9 @@ type TypeGraphGlobalSymbolName =
   | "clear-table-drain-conflict-v1"
   | "transaction-callback-end-v1"
   | "transaction-runtime-v1"
-  | "transaction-view-lifetime-v1";
+  | "transaction-view-lifetime-v1"
+  | "statement-failure-evidence-v1"
+  | "refused-as-aborted-v1";
 
 /** Returns a process-wide symbol shared across ESM/CJS package instances. */
 export function typeGraphGlobalSymbol<TSymbol extends symbol>(

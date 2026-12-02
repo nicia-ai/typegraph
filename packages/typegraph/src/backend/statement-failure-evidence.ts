@@ -39,6 +39,7 @@
  * package copies: the reader sees an undetermined failure, the safe side.
  */
 import type { NativeTransactionState } from "../store/native-transaction-state";
+import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import { errorChain } from "../utils/sql-errors";
 
 /** The level of the transaction a PostgreSQL server error aborted. */
@@ -82,7 +83,39 @@ type EvidenceEntry = Readonly<{
   generation: NativeTransactionState;
 }>;
 
-const EVIDENCE = new WeakMap<object, EvidenceEntry>();
+/**
+ * The side tables of this module, shared across package copies (ESM and
+ * CJS), like the statement brands: a failure one copy's layer recorded is
+ * read by another copy's gateway, and a savepoint one copy established is
+ * counted by another copy's classification.
+ */
+type StatementFailureEvidenceTables = Readonly<{
+  evidence: WeakMap<object, EvidenceEntry>;
+  establishedDepths: WeakMap<EstablishedSavepoint, number>;
+}>;
+
+const STATEMENT_FAILURE_EVIDENCE: unique symbol = typeGraphGlobalSymbol(
+  "statement-failure-evidence-v1",
+);
+const globalWithEvidence = globalThis as typeof globalThis &
+  Readonly<{ [STATEMENT_FAILURE_EVIDENCE]?: StatementFailureEvidenceTables }>;
+const evidenceTables =
+  globalWithEvidence[STATEMENT_FAILURE_EVIDENCE] ??
+  (() => {
+    const tables: StatementFailureEvidenceTables = {
+      evidence: new WeakMap(),
+      establishedDepths: new WeakMap(),
+    };
+    Object.defineProperty(globalWithEvidence, STATEMENT_FAILURE_EVIDENCE, {
+      configurable: false,
+      enumerable: false,
+      value: tables,
+      writable: false,
+    });
+    return tables;
+  })();
+
+const EVIDENCE = evidenceTables.evidence;
 
 const SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
 
@@ -163,7 +196,7 @@ export function postgresAbortedLevel(
 }
 
 /** How many savepoints were established when each one was, it included. */
-const ESTABLISHED_DEPTHS = new WeakMap<EstablishedSavepoint, number>();
+const ESTABLISHED_DEPTHS = evidenceTables.establishedDepths;
 
 /** Ends the record {@link establishSavepoint} made; repeated calls do nothing. */
 export type SavepointClosure = () => void;
