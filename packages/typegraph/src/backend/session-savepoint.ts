@@ -118,7 +118,9 @@ export type SavepointDecision<T> =
 /**
  * Runs `scope` inside one of the driver's own savepoint scopes. A throw rolls
  * the driver scope back and propagates; a resolution leaves it to the
- * enclosing TypeGraph savepoint.
+ * enclosing TypeGraph savepoint, unless a statement inside the scope failed:
+ * the driver then rolls its scope back and rejects with that failure even
+ * though the scope caught it (postgres-js).
  */
 export type DriverSavepointScope = <T>(scope: () => Promise<T>) => Promise<T>;
 
@@ -178,22 +180,41 @@ class SavepointRollbackDecision<T> extends Error {
   }
 }
 
+type ReleaseDecision<T> = Extract<SavepointDecision<T>, { action: "release" }>;
+
+/**
+ * What a scope decided, run inside the driver scope when there is one. A
+ * release the driver overrode carries the caught failure it rejected with:
+ * the driver has already rolled the scope's work back.
+ */
+type DriverScopedDecision<T> =
+  | Readonly<{ decision: SavepointDecision<T> }>
+  | Readonly<{ decision: ReleaseDecision<T>; driverFailure: unknown }>;
+
 async function decideInsideDriverScope<T>(
   enterDriverScope: DriverSavepointScope | undefined,
   scope: () => Promise<SavepointDecision<T>>,
-): Promise<SavepointDecision<T>> {
-  if (enterDriverScope === undefined) return scope();
+): Promise<DriverScopedDecision<T>> {
+  if (enterDriverScope === undefined) return { decision: await scope() };
+  const decided: { release?: ReleaseDecision<T> } = {};
   try {
-    return await enterDriverScope(async () => {
-      const decision = await scope();
-      if (decision.action === "rollback") {
-        throw new SavepointRollbackDecision(decision);
-      }
-      return decision;
-    });
+    return {
+      decision: await enterDriverScope(async () => {
+        const decision = await scope();
+        if (decision.action === "rollback") {
+          throw new SavepointRollbackDecision(decision);
+        }
+        decided.release = decision;
+        return decision;
+      }),
+    };
   } catch (error) {
     if (error instanceof SavepointRollbackDecision) {
-      return error.decision;
+      return { decision: error.decision };
+    }
+    // The release stays the scope's request, decided as on any other driver.
+    if (decided.release !== undefined) {
+      return { decision: decided.release, driverFailure: error };
     }
     throw error;
   }
@@ -264,16 +285,15 @@ export async function runSessionSavepoint<T>(
     }
   }
 
-  let decision: SavepointDecision<T>;
+  let decided: DriverScopedDecision<T>;
   try {
-    decision = await decideInsideDriverScope(enterDriverScope, () =>
+    decided = await decideInsideDriverScope(enterDriverScope, () =>
       scope(established?.unit),
     );
-    if (decision.action === "release") {
+    if (decided.decision.action === "release") {
       closeEstablished?.();
       // Refused while the unit failed: the throw rolls it back instead.
       await executeCleanup(`RELEASE SAVEPOINT ${savepoint}`, "release");
-      return decision.value;
     }
   } catch (error) {
     await rollBack(error);
@@ -284,6 +304,11 @@ export async function runSessionSavepoint<T>(
       });
     throw error;
   }
+  // Released over work the driver had already rolled back: nothing of the
+  // scope remains, and its failure is the outcome.
+  if ("driverFailure" in decided) throw decided.driverFailure;
+  const { decision } = decided;
+  if (decision.action === "release") return decision.value;
   await rollBack(decision.cause);
   return decision.value;
 }
