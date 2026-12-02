@@ -1,6 +1,6 @@
 /**
  * The predicates the statement-brand soundness ratchet
- * (`gateway-shadow.setup.ts`) holds every read- and scratch-branded statement
+ * (`gateway-ratchet.setup.ts`) holds every read- and scratch-branded statement
  * to: each refuses the statements its brand must never be minted on.
  */
 import { describe, expect, it } from "vitest";

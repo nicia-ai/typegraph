@@ -5,6 +5,7 @@ import { createLibraryConfig } from "@typegraph/eslint-config/library";
 import {
   DECLARED_REFUSAL_CATCH_ALLOWLIST,
   declaredRefusalCatchPlugin,
+  DOOM_CALL_ALLOWLIST,
 } from "./eslint/declared-refusal-catch.mjs";
 import {
   profileCovers,
@@ -1330,21 +1331,27 @@ const LINT_BLOCKS = [
 
   // The write boundary has one owner (`failAtBoundary`,
   // `src/store/operation-scope.ts`). A declared refusal turned into a value
-  // outside `rowOutcome` is a second spelling of its decision; the allowlist
-  // names, file by file, the sites that are not, with the reason
-  // (`eslint/declared-refusal-catch.mjs`).
+  // outside `rowOutcome`, and a doom outside the boundary rule, are each a
+  // second spelling of its decision; the allowlists name, file by file, the
+  // sites that are not, with the reason (`eslint/declared-refusal-catch.mjs`).
   {
     name: "typegraph/write-boundary",
     files: ["src/**/*.ts"],
     plugins: { "typegraph-boundary": declaredRefusalCatchPlugin },
     rules: {
       "typegraph-boundary/no-declared-refusal-catch": "error",
+      "typegraph-boundary/no-unlisted-doom": "error",
     },
   },
   ...writeBoundaryAllowlistBlocks(
     "refusal-catch-allowlist",
     "typegraph-boundary/no-declared-refusal-catch",
     DECLARED_REFUSAL_CATCH_ALLOWLIST,
+  ),
+  ...writeBoundaryAllowlistBlocks(
+    "doom-allowlist",
+    "typegraph-boundary/no-unlisted-doom",
+    DOOM_CALL_ALLOWLIST,
   ),
 
   // The reference-backend tree (B5's `tests/reference/**`, not yet created):

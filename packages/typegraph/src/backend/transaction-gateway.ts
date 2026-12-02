@@ -51,6 +51,7 @@ import {
   nativeTransactionAccountsForSavepoints,
   type NativeTransactionState,
   recordNativeGenerationEnd,
+  recordUndeterminedNativeAbort,
 } from "../store/native-transaction-state";
 import { nativeStatementRefusal } from "../store/root-savepoint-units";
 import { createDataKeyedBag } from "../utils/object";
@@ -200,9 +201,11 @@ function observeDispatchFailure(session: GatewaySession, error: unknown): void {
     return;
   }
   // A caller's own savepoint, which TypeGraph does not count, may be the
-  // level the server aborted: the failure stays undetermined there.
+  // level the server aborted: the failure stays undetermined there, for the
+  // probe that ends the managed write session to decide.
   if (nativeTransactionAccountsForSavepoints(native, session.base))
     recordNativeGenerationEnd(native, "aborted", error);
+  else recordUndeterminedNativeAbort(native, error);
 }
 
 /**

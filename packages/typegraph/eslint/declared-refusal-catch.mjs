@@ -72,6 +72,38 @@ const noDeclaredRefusalCatch = {
 };
 
 /**
+ * A call of `doomNativeTransaction` outside the files
+ * `DOOM_CALL_ALLOWLIST` names: a doom the boundary rule did not decide.
+ */
+/** @type {import("eslint").Rule.RuleModule} */
+const noUnlistedDoom = {
+  meta: {
+    type: "problem",
+    docs: {
+      description:
+        "Disallow dooming a native transaction outside the boundary rule's owner and the allowlisted sites",
+    },
+    messages: {
+      unlistedDoom:
+        "A failure dooms its transaction through the boundary rule (failAtBoundary, src/store/operation-scope.ts). Route it there, or name this file in DOOM_CALL_ALLOWLIST with the reason it dooms on its own.",
+    },
+    schema: [],
+  },
+  create(context) {
+    return {
+      CallExpression(node) {
+        if (
+          node.callee.type === "Identifier" &&
+          node.callee.name === "doomNativeTransaction"
+        ) {
+          context.report({ node, messageId: "unlistedDoom" });
+        }
+      },
+    };
+  },
+};
+
+/**
  * Files that test a caught error against a declared refusal class, each with
  * the reason it is not a second spelling of `rowOutcome`'s decision.
  */
@@ -86,8 +118,27 @@ export const DECLARED_REFUSAL_CATCH_ALLOWLIST = {
     "getOrCreateByConstraint convergence retries: each attempt's write frame has already judged the failure by the boundary rule, so a retry after an effect inside a caller's transaction is refused as doomed; the bulk retry's own `wrote` guard covers a backend without transactions, where nothing dooms",
 };
 
+/**
+ * Files that doom a native transaction themselves, each with the reason the
+ * boundary rule cannot decide it.
+ */
+export const DOOM_CALL_ALLOWLIST = {
+  "src/store/operation-scope.ts":
+    "the boundary rule's owner (failAtBoundary), and settleCall's doom of an admitted call that fails after its callback settled",
+  "src/store/native-transaction-state.ts": "defines doomNativeTransaction",
+  "src/store/operations/node-row-locks.ts":
+    "losing the lock order ends the transaction: the one exception to the boundary rule, whatever the effects",
+  "src/store/recorded-capture.ts":
+    "a capture savepoint whose ROLLBACK TO failed (SavepointRecoveryFailure), and a capture left unflushed, cannot be restored by any unit",
+  "src/store/store.ts":
+    "an adopted transaction's callback threw: the store does not own the commit, so it dooms the session it was handed",
+  "src/backend/drizzle/postgres.ts":
+    "the engine's own savepoint recovery and atomic batch observe a failed ROLLBACK TO or a statement the engine aborted below any TypeGraph unit",
+};
+
 export const declaredRefusalCatchPlugin = {
   rules: {
     "no-declared-refusal-catch": noDeclaredRefusalCatch,
+    "no-unlisted-doom": noUnlistedDoom,
   },
 };

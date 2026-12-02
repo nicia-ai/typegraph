@@ -33,10 +33,9 @@ import {
   type ConstraintFenceReason,
   nodeWriteNeedsConstraintFence,
 } from "../constraints";
-import { type OperationEntry, type StatementBackend } from "../operation-scope";
+import { type StatementBackend } from "../operation-scope";
 import {
   constraintFenceRefusal,
-  refuseWriteTransactionCommit,
   resolveWriteTransactionMode,
 } from "./write-transaction";
 
@@ -197,15 +196,11 @@ export function nodeRowPrecondition(
  * Called AFTER the claim transition completes, never inside its gated write:
  * the row has been written, and a refusal from inside the gate would make the
  * transition give back the claims for the props the row now holds. Raised
- * here, the row and its claims agree with each other, and the error rolls the
- * write's transaction back even when the caller catches it. It cannot see a
+ * here, the row and its claims agree with each other, and the error dooms the
+ * write's transaction at the frame's boundary even when the caller catches it. It cannot see a
  * backend that ignored only `expectedProps`; the declaration is the contract.
  */
-export function assertRowVersionHonored(
-  operation: OperationEntry,
-  existing: NodeRow,
-  row: NodeRow,
-): void {
+export function assertRowVersionHonored(existing: NodeRow, row: NodeRow): void {
   if (row.version === existing.version + 1) return;
   const error = new ConfigurationError(
     `The backend's updateNode wrote ${existing.kind} "${existing.id}" at version ${String(row.version)}, but the store planned the write from version ${String(existing.version)}: it declares capabilities.nodeUpdatePrecondition but did not apply UpdateNodeParams.expectedVersion, so the write may have replaced a newer row.`,
@@ -221,6 +216,5 @@ export function assertRowVersionHonored(
         "A backend that declares capabilities.nodeUpdatePrecondition must add `version = expectedVersion AND props = expectedProps` to its UPDATE's WHERE clause whenever they are present.",
     },
   );
-  refuseWriteTransactionCommit(operation, error);
   throw error;
 }

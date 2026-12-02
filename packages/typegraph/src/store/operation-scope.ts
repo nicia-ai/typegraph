@@ -239,9 +239,6 @@ const SESSION_TRANSACTION: unique symbol = Symbol("typegraph.session");
 const OPERATION_SESSION: unique symbol = Symbol("typegraph.operation");
 const SESSION_CONTROL: unique symbol = Symbol("typegraph.sessionControl");
 const OPERATION_ROOT: unique symbol = Symbol("typegraph.operationRoot");
-const OPERATION_EFFECT_DISPATCH: unique symbol = Symbol(
-  "typegraph.operationEffectDispatch",
-);
 const OPERATION_UNITS: unique symbol = Symbol("typegraph.operationUnits");
 const OPERATION_SINCE: unique symbol = Symbol("typegraph.operationSince");
 const OPERATION_PARENT: unique symbol = Symbol("typegraph.operationParent");
@@ -365,7 +362,6 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
        * Read on the root only.
        */
       [OPERATION_UNITS]: OperationUnit[] | undefined;
-      [OPERATION_EFFECT_DISPATCH]?: (() => void) | undefined;
       /**
        * On a root call: how many effect-bearing statements its calls have
        * dispatched and seen settle, as the write gateway counted them
@@ -1764,81 +1760,6 @@ export function operationMarksCheckpoint(
     return () => {
       root[OPERATION_MARKS] = Math.min(root[OPERATION_MARKS], marksAtOpen);
     };
-  };
-}
-
-/** Records a rejected write whose effects the caller cannot rule out. */
-export function recordPossibleOperationEffects(
-  entry: OperationEntry,
-  cause: unknown,
-): void {
-  failAtBoundary(entry, -1, cause);
-}
-
-/** Marks the first write at its actual member-dispatch boundary. */
-export function observeOperationEffectDispatch(entry: OperationEntry): void {
-  if (OPERATION_SESSION in entry) entry[OPERATION_EFFECT_DISPATCH]?.();
-}
-
-/** Holds effect evidence through row work, sidecars, and revision advancement. */
-export async function withOperationEffectBoundary<T>(
-  entry: OperationEntry,
-  run: () => Promise<T>,
-): Promise<T> {
-  if (!(OPERATION_SESSION in entry)) return run();
-  const enclosing = entry[OPERATION_EFFECT_DISPATCH];
-  const effect = { possiblyApplied: false };
-  entry[OPERATION_EFFECT_DISPATCH] = () => {
-    effect.possiblyApplied = true;
-    enclosing?.();
-  };
-  const root = entry[OPERATION_ROOT];
-  const since = root[OPERATION_MARKS];
-  try {
-    return await run();
-  } catch (error) {
-    operationEffectShadow?.({
-      possiblyApplied: effect.possiblyApplied,
-      since,
-      marks: root[OPERATION_MARKS],
-      failure: error,
-    });
-    if (effect.possiblyApplied) recordPossibleOperationEffects(entry, error);
-    throw error;
-  } finally {
-    entry[OPERATION_EFFECT_DISPATCH] = enclosing;
-  }
-}
-
-/**
- * One failure {@link withOperationEffectBoundary} caught, as the hand-placed
- * effect observation and the write gateway's root counter each saw it:
- * whether an effect was observed (`possiblyApplied`), and the root's marks
- * when the boundary opened (`since`) and when it caught the failure.
- */
-export type OperationEffectShadowRecord = Readonly<{
-  possiblyApplied: boolean;
-  since: number;
-  marks: number;
-  failure: unknown;
-}>;
-
-let operationEffectShadow:
-  ((record: OperationEffectShadowRecord) => void) | undefined;
-
-/**
- * @internal Test seam while the gateway runs in shadow mode: `observer` sees
- * every failure the hand-placed effect boundary catches, until the returned
- * restore is called. Wherever that boundary records a possible effect, the
- * gateway's root counter must have advanced (`marks > since`).
- */
-export function observeOperationEffectShadow(
-  observer: (record: OperationEffectShadowRecord) => void,
-): () => void {
-  const enclosing = operationEffectShadow;
-  operationEffectShadow = observer;
-  return () => {
-    operationEffectShadow = enclosing;
   };
 }
 

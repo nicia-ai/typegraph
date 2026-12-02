@@ -102,14 +102,12 @@ import { getSearchableFields } from "../fulltext-sync";
 import {
   edgeInsertDispatch,
   nodeInsertDispatch,
-  observeNodeInsert,
   runInsertBatch,
   runInsertBatchReturning,
   runInsertIfAbsent,
   runInsertNoReturn,
 } from "../insert-dispatch";
 import {
-  observeOperationEffectDispatch,
   type OperationEntry,
   type OperationScoped,
   type StatementBackend,
@@ -455,14 +453,8 @@ export type NodeWriteSession = Readonly<{
     schemaFence: SchemaWriteFenceParams,
   ) => Promise<NodeRow | undefined>;
   createNodeNoReturn: (work: NodeCreateWork) => Promise<void>;
-  createNodes: (
-    work: readonly NodeCreateWork[],
-    hasFrameObligations?: boolean,
-  ) => Promise<readonly NodeRow[]>;
-  createNodesNoReturn: (
-    work: readonly NodeCreateWork[],
-    hasFrameObligations?: boolean,
-  ) => Promise<void>;
+  createNodes: (work: readonly NodeCreateWork[]) => Promise<readonly NodeRow[]>;
+  createNodesNoReturn: (work: readonly NodeCreateWork[]) => Promise<void>;
   reviseNode: (
     work: NodeUpdateWork,
     fences: NodeUpdateFences,
@@ -574,21 +566,7 @@ export function createWriteSession(
   revisionAdvance: FrameRevisionAdvance | undefined,
 ): WriteSession {
   const writeContext = createNodeWriteContext(ctx, lock, frame);
-  const dispatch = nodeInsertDispatch(target, frame);
-  function batchInsertDispatch(
-    work: readonly NodeCreateWork[],
-    hasFrameObligations: boolean,
-  ) {
-    return nodeInsertDispatch(
-      target,
-      frame,
-      hasFrameObligations ||
-        work.some(
-          (item) =>
-            item.claimPlan.entries.length > 0 || hasPortableProjection(item),
-        ),
-    );
-  }
+  const dispatch = nodeInsertDispatch(target);
 
   function assertPortableCreate(work: readonly NodeCreateWork[]): void {
     if (transactionMode !== "none") return;
@@ -677,7 +655,6 @@ export function createWriteSession(
               },
             );
           }
-          observeOperationEffectDispatch(frame);
           return { row: result.row, projectionsFused: true };
         } catch (error) {
           refuseNodeCreateClaimError(error, claimPlan);
@@ -711,13 +688,7 @@ export function createWriteSession(
       const insert = target.insertNodeIfAbsentWithSchemaFence;
       if (insert === undefined) return;
       assertPortableCreate([work]);
-      const row = await observeNodeInsert(
-        frame,
-        [work.params],
-        insert,
-        () => insert(work.params, schemaFence),
-        { didWrite: (row) => row !== undefined },
-      );
+      const row = await insert(work.params, schemaFence);
       if (row === undefined) return;
       await applyNodeInsertSyncFans(writeContext, work.sideEffects, target);
       return row;
@@ -735,13 +706,7 @@ export function createWriteSession(
           const insert = target.insertNodeWithSchemaFence;
           if (insert === undefined) return;
           assertPortableCreate([work]);
-          return observeNodeInsert(
-            frame,
-            [work.params],
-            insert,
-            () => insert(work.params, schemaFence),
-            { didWrite: (row) => row !== undefined },
-          );
+          return insert(work.params, schemaFence);
         };
         if (projectionFusionEligible) {
           const command: NodeCreateCommand = {
@@ -773,7 +738,6 @@ export function createWriteSession(
                   projectionsFused: false,
                 };
               }
-              observeOperationEffectDispatch(frame);
               return { row: result.row, projectionsFused: true };
             },
           );
@@ -801,7 +765,7 @@ export function createWriteSession(
       await applyNodeInsertSyncFans(writeContext, work.sideEffects, target);
     },
 
-    createNodes: async (work, hasFrameObligations = false) => {
+    createNodes: async (work) => {
       assertPortableCreate(work);
       const rows = await withNodeCreateClaimsBatch(
         writeContext,
@@ -809,7 +773,7 @@ export function createWriteSession(
         target,
         () =>
           runInsertBatchReturning(
-            batchInsertDispatch(work, hasFrameObligations),
+            dispatch,
             work.map((item) => item.params),
           ),
       );
@@ -821,7 +785,7 @@ export function createWriteSession(
       return rows;
     },
 
-    createNodesNoReturn: async (work, hasFrameObligations = false) => {
+    createNodesNoReturn: async (work) => {
       assertPortableCreate(work);
       await withNodeCreateClaimsBatch(
         writeContext,
@@ -829,7 +793,7 @@ export function createWriteSession(
         target,
         () =>
           runInsertBatch(
-            batchInsertDispatch(work, hasFrameObligations),
+            dispatch,
             work.map((item) => item.params),
           ),
       );
@@ -857,7 +821,6 @@ export function createWriteSession(
     reviveNode: (work) => applyNodeResurrect(writeContext, work, target),
 
     deleteCompositionEdges: (edgeIds, mode) => {
-      if (edgeIds.length > 0) observeOperationEffectDispatch(frame);
       return deleteEdgesById(writeContext, target, mode, edgeIds);
     },
 
@@ -1008,7 +971,6 @@ export function createWriteSession(
     retireEdges: (work) => applyEdgeSoftDeleteBatch(edgeContext, work, target),
 
     purgeEdge: (work) => {
-      observeOperationEffectDispatch(frame);
       return applyEdgeHardDelete(edgeContext, work, target);
     },
 

@@ -3,7 +3,7 @@
  * statement's SQL text. The write gateway never counts a read- or
  * scratch-branded dispatch as an effect, so a brand on the wrong statement
  * hides a write: a failure after it would commit a partial write. The
- * test-time ratchet (`gateway-shadow.setup.ts`) holds every statement the
+ * test-time ratchet (`gateway-ratchet.setup.ts`) holds every statement the
  * suite brands to these predicates; production never parses SQL.
  */
 import type { SqlFragment } from "../src/query/sql-fragment";
