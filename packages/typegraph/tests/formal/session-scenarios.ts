@@ -283,14 +283,7 @@ export type KnownNonconformance = Readonly<Record<string, string>>;
 export const KNOWN_NONCONFORMANCE: Readonly<
   Record<Engine, KnownNonconformance>
 > = {
-  sqlite: {
-    "a caught edge batch with a duplicate id leaves nothing behind":
-      "edge creates track no effects: the cardinality claim lands, the edge insert fails, and the orphan claim commits",
-    "tx.edges.worksAt.create survives a failure at write 2":
-      "edge creates track no effects: a failed edge insert after its claim commits the orphan claim",
-    "tx.edges.worksAt.bulkCreate survives a failure at write 2":
-      "edge creates track no effects: a failed edge batch insert after its claims commits the orphan claims",
-  },
+  sqlite: {},
   pg: {},
 };
 
