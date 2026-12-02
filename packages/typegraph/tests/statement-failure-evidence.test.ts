@@ -22,7 +22,9 @@ import {
   sqliteTransactionEndProbe,
 } from "../src/backend/drizzle/sqlite-transaction-end-probe";
 import {
+  executeOwnedSavepointCleanup,
   runSessionSavepoint,
+  type SavepointCleanup,
   SavepointRecoveryFailure,
 } from "../src/backend/session-savepoint";
 import {
@@ -33,11 +35,18 @@ import {
   readStatementFailureEvidence,
   recordPostgresStatementFailure,
   recordSavepointRestoration,
+  recordSavepointUnitFailure,
+  restoreSavepointUnit,
 } from "../src/backend/statement-failure-evidence";
+import { sql } from "../src/query/sql-fragment";
+import { asCompiledStatementSql } from "../src/query/sql-intent";
 import {
   type NativeTransactionState,
+  recordNativeGenerationEnd,
   resolveNativeTransactionState,
 } from "../src/store/native-transaction-state";
+import { nativeStatementRefusal } from "../src/store/root-savepoint-units";
+import { isPostgresFailedTransactionError } from "../src/utils/sql-errors";
 
 function freshNative(): NativeTransactionState {
   return resolveNativeTransactionState({});
@@ -481,6 +490,207 @@ describe("restoration evidence", () => {
       restoredBy: "session-savepoint",
       savepoint: "typegraph_atomic_program",
     });
+  });
+});
+
+/** The statement refusal of `native`, as the write gateway decides it. */
+function statementRefusalOf(
+  native: NativeTransactionState,
+  query: unknown,
+  target: object,
+) {
+  const refusal = nativeStatementRefusal(native, undefined, query, target);
+  return refusal === undefined ? undefined : (
+      {
+        name: refusal.name,
+        cause: refusal.cause,
+        failedTransaction: isPostgresFailedTransactionError(refusal),
+      }
+    );
+}
+
+/**
+ * The statement refusal of `native` for the owned `cleanup` statement of a
+ * TypeGraph unit, decided while its grant is live.
+ */
+async function ownedCleanupRefusalOf(
+  native: NativeTransactionState,
+  target: object,
+  cleanup: SavepointCleanup,
+) {
+  let refusal: ReturnType<typeof statementRefusalOf>;
+  await executeOwnedSavepointCleanup(
+    asCompiledStatementSql(sql.raw(`${cleanup} statement`)),
+    target,
+    native,
+    cleanup,
+    (query) => {
+      refusal = statementRefusalOf(native, query, target);
+      return Promise.resolve();
+    },
+  );
+  return refusal;
+}
+
+describe("savepoint unit failures", () => {
+  const cause = new Error("the unit's failure");
+  const target = {};
+
+  it("refuses every statement in a pending unit but its owned ROLLBACK TO, which clears it", async () => {
+    const native = freshNative();
+    const unit = { owner: "store", savepoint: "sp_pending" } as const;
+    establishSavepoint(native, unit);
+    recordSavepointUnitFailure(native, unit, "pending", cause);
+    const refused = {
+      name: "TransactionDoomedError",
+      cause,
+      failedTransaction: false,
+    };
+
+    expect(statementRefusalOf(native, {}, target)).toEqual(refused);
+    // A unit that must roll back can never release.
+    expect(await ownedCleanupRefusalOf(native, target, "release")).toEqual(
+      refused,
+    );
+    expect(await ownedCleanupRefusalOf(native, target, "rollback")).toBe(
+      undefined,
+    );
+    // The grant is bound to the binding that issued it.
+    let elsewhere: ReturnType<typeof statementRefusalOf>;
+    await executeOwnedSavepointCleanup(
+      asCompiledStatementSql(sql.raw("rollback statement")),
+      target,
+      native,
+      "rollback",
+      (query) => {
+        elsewhere = statementRefusalOf(native, query, {});
+        return Promise.resolve();
+      },
+    );
+    expect(elsewhere).toEqual(refused);
+
+    restoreSavepointUnit(native, unit);
+    expect(native.failedUnits).toEqual([]);
+    expect(statementRefusalOf(native, {}, target)).toBe(undefined);
+  });
+
+  it("upgrades a pending unit the engine then aborts, and never the reverse", () => {
+    const native = freshNative();
+    const unit = { owner: "store", savepoint: "sp_upgraded" } as const;
+    const abort = new Error("the engine's abort");
+    establishSavepoint(native, unit);
+    recordSavepointUnitFailure(native, unit, "pending", cause);
+    recordSavepointUnitFailure(native, unit, "aborted", abort);
+    recordSavepointUnitFailure(native, unit, "pending", cause);
+
+    expect(
+      native.failedUnits.map((failure) => [failure.state, failure.cause]),
+    ).toEqual([["aborted", abort]]);
+    expect(statementRefusalOf(native, {}, target)).toEqual({
+      name: "TransactionDoomedError",
+      cause: abort,
+      failedTransaction: true,
+    });
+  });
+
+  it("records nothing for a unit no longer established", () => {
+    const native = freshNative();
+    const unit = { owner: "member", savepoint: "sp_closed" } as const;
+    const close = establishSavepoint(native, unit);
+    close();
+    recordSavepointUnitFailure(native, unit, "aborted", cause);
+
+    expect(native.failedUnits).toEqual([]);
+    expect(statementRefusalOf(native, {}, target)).toBe(undefined);
+  });
+
+  it("clears the failures of nested units with the unit enclosing them, and only those", () => {
+    const native = freshNative();
+    const outer = { owner: "store", savepoint: "sp_outer" } as const;
+    const inner = { owner: "store", savepoint: "sp_inner" } as const;
+    establishSavepoint(native, outer);
+    establishSavepoint(native, inner);
+    recordSavepointUnitFailure(native, inner, "aborted", cause);
+    restoreSavepointUnit(native, outer);
+    expect(native.failedUnits).toEqual([]);
+
+    recordSavepointUnitFailure(native, outer, "pending", cause);
+    recordSavepointUnitFailure(native, inner, "aborted", cause);
+    restoreSavepointUnit(native, inner);
+    expect(
+      native.failedUnits.map((failure) => [failure.depth, failure.state]),
+    ).toEqual([[1, "pending"]]);
+  });
+
+  it("records an engine unit's failure on its own recovery", () => {
+    const native = freshNative();
+    const recovery: { failure: Readonly<{ cause: unknown }> | undefined } = {
+      failure: undefined,
+    };
+    const unit = { owner: "engine", recovery } as const;
+    establishSavepoint(native, unit);
+    native.engineSavepointRecoveries.push(recovery);
+    recordSavepointUnitFailure(native, unit, "aborted", cause);
+
+    expect(native.failedUnits).toEqual([]);
+    expect(recovery.failure).toEqual({ cause });
+    expect(statementRefusalOf(native, {}, target)).toEqual({
+      name: "TransactionDoomedError",
+      cause,
+      failedTransaction: false,
+    });
+  });
+});
+
+describe("a generation the engine ended or aborted", () => {
+  const cause = new Error("the engine's end");
+
+  it("refuses every statement, an owned rollback included, by how it ended", async () => {
+    const ended = freshNative();
+    recordNativeGenerationEnd(ended, "ended", cause);
+    recordNativeGenerationEnd(ended, "aborted", new Error("a later failure"));
+    const aborted = freshNative();
+    recordNativeGenerationEnd(aborted, "aborted", cause);
+    const target = {};
+
+    expect(statementRefusalOf(ended, {}, target)).toEqual({
+      name: "TransactionClosedError",
+      cause,
+      failedTransaction: false,
+    });
+    expect(statementRefusalOf(aborted, {}, target)).toEqual({
+      name: "TransactionDoomedError",
+      cause,
+      failedTransaction: true,
+    });
+    expect(await ownedCleanupRefusalOf(aborted, target, "rollback")).toEqual(
+      statementRefusalOf(aborted, {}, target),
+    );
+  });
+
+  it("stays with its own transaction: a key the connection shares gets a fresh state once nothing runs on it", () => {
+    const binding = {};
+    const ended = resolveNativeTransactionState(binding);
+    ended.calls.inFlight += 1;
+    recordNativeGenerationEnd(ended, "ended", cause);
+    expect(resolveNativeTransactionState(binding)).toBe(ended);
+
+    ended.calls.inFlight -= 1;
+    const next = resolveNativeTransactionState(binding);
+    expect(next).not.toBe(ended);
+    expect(statementRefusalOf(next, {}, {})).toBe(undefined);
+  });
+
+  it("does not hand a unit failure nothing rolled back to the connection's next transaction", () => {
+    const binding = {};
+    const failed = resolveNativeTransactionState(binding);
+    const unit = { owner: "store", savepoint: "sp_unrecovered" } as const;
+    establishSavepoint(failed, unit);
+    recordSavepointUnitFailure(failed, unit, "aborted", cause);
+
+    const next = resolveNativeTransactionState(binding);
+    expect(next).not.toBe(failed);
+    expect(statementRefusalOf(next, {}, {})).toBe(undefined);
   });
 });
 

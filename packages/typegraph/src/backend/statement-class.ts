@@ -71,6 +71,25 @@ const CONTROL_MEMBER_KEYS: ReadonlySet<PropertyKey> = new Set(
 );
 
 /**
+ * The dispatches that send no statement: synchronous members that compile
+ * or describe SQL and return it, by the name the gateway dispatches them as
+ * (`port.member` for a nested port's function). They are reads, and no
+ * liveness refusal applies to them: there is nothing to refuse, and a
+ * caller expects their value synchronously.
+ */
+const STATEMENT_FREE_DISPATCHES: ReadonlySet<string> = new Set([
+  "compileSql",
+  "identityTableDdl",
+  "recordedTableDdl",
+  "recordedTime.source",
+]);
+
+/** Whether a dispatch of `member` sends no statement. */
+export function dispatchesNoStatement(member: string): boolean {
+  return STATEMENT_FREE_DISPATCHES.has(member);
+}
+
+/**
  * The class of one dispatch of backend member `member` (a nested port's
  * function is classified by the port's key) with `args`: the `control`
  * member class and a raw statement carrying the control brand are control,

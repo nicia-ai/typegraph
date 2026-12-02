@@ -81,6 +81,7 @@ import type { SavepointDecision } from "../backend/session-savepoint";
 import {
   bindGatewayCharge,
   deriveTransactionGateway,
+  type GatewayLiveness,
   gatewaySessionBackend,
 } from "../backend/transaction-gateway";
 import type {
@@ -422,15 +423,19 @@ export type EntryScope = GraphBackend | TransactionSession;
 export function openTransactionSession<
   Engine extends TransactionBackend = TransactionBackend,
 >(transaction: StoreTransactionBackend<Engine>): TransactionSession<Engine> {
-  const gateway = sessionGateway(transaction);
+  const liveness: GatewayLiveness = {
+    native: resolveNativeTransactionState(transaction),
+    at: resolveBoundTransactionHandle(transaction),
+  };
+  const gateway = sessionGateway(transaction, liveness);
   /* eslint-disable no-restricted-syntax -- This module is the mint: a session over a transaction the Store opened or joined is built here and nowhere else. */
   return {
     [SESSION_TRANSACTION]: gateway,
     [SESSION_CONTROL]: gateway,
     heldGraphWriteLocks: new Map<string, Promise<GraphWriteLock>>(),
     managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
-    native: resolveNativeTransactionState(transaction),
-    boundHandle: resolveBoundTransactionHandle(transaction),
+    native: liveness.native,
+    boundHandle: liveness.at,
     recorded: { binding: undefined },
   } as TransactionSession<Engine>;
   /* eslint-enable no-restricted-syntax */
@@ -440,16 +445,25 @@ export function openTransactionSession<
  * The write gateway's session layer over `surface`, a session's statement
  * surface (`src/backend/transaction-gateway.ts`): what the session holds and
  * hands out in its place, so every statement an operation of the session
- * dispatches is classified at one wrapper.
+ * dispatches is classified, and refused once the session's native
+ * transaction (`liveness`, the session's own) can no longer take it, at one
+ * wrapper.
  */
 function sessionGateway<Engine extends TransactionBackend>(
   surface: StoreTransactionBackend<Engine> | OperationScoped<Engine>,
+  liveness: GatewayLiveness,
 ): OperationScoped<Engine> {
   /* eslint-disable no-restricted-syntax -- This module is the mint: the gateway over a session's own transaction is a handle of that session. */
   return deriveTransactionGateway(
     surface as unknown as Engine,
+    liveness,
   ) as OperationScoped<Engine>;
   /* eslint-enable no-restricted-syntax */
+}
+
+/** What a session's gateway decides liveness from: the session's own facts. */
+function sessionLiveness(session: TransactionSession): GatewayLiveness {
+  return { native: session.native, at: session.boundHandle };
 }
 
 /**
@@ -507,7 +521,9 @@ export async function openBoundTransactionSession<
   const held = session[SESSION_TRANSACTION];
   const bound = await bind(session, held);
   session[SESSION_TRANSACTION] =
-    bound.statements === held ? held : sessionGateway(bound.statements);
+    bound.statements === held ?
+      held
+    : sessionGateway(bound.statements, sessionLiveness(session));
   return { session, binding: bound.binding };
 }
 
@@ -573,7 +589,10 @@ export function narrowSessionSurface<Engine extends TransactionBackend>(
       "A session's statement surface can only be narrowed to a derivation of it.",
     );
   }
-  session[SESSION_TRANSACTION] = sessionGateway(surface);
+  session[SESSION_TRANSACTION] = sessionGateway(
+    surface,
+    sessionLiveness(session),
+  );
   return session;
 }
 

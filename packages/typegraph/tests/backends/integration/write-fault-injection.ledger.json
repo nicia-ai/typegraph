@@ -155,9 +155,7 @@
     "node getOrCreateByConstraint update | transaction | after #3 releaseUniquesByOwner": "committed-in-full-after-error: [R2] residue in nodes, uniques; stray effect landed by insertUnique#1, updateNode#2, releaseUniquesByOwner#3",
     "node getOrCreateByConstraint update | transaction | before #2 updateNode": "partial-commit: [S1] residue in uniques; stray effect landed by insertUnique#1",
     "node getOrCreateByConstraint update | transaction | before #3 releaseUniquesByOwner": "partial-commit: [R2] residue in nodes, uniques; stray effect landed by insertUnique#1, updateNode#2",
-    "node upsertById create | transaction | after #1 commands.execute": "committed-in-full-after-error: [C1] residue in nodes, uniques; stray effect landed by commands.execute#1",
-    "refusal: edge bulkCreate repeating an id | transaction | unfaulted": "probe-raw-error: [R1] no residue; stray effect landed by execute#1, claimEdgeCardinalityBatch#2, insertEdgesBatchReturning#3",
-    "refusal: edge bulkCreate with an existing id | transaction | unfaulted": "probe-raw-error: [R1] no residue; stray effect landed by execute#1, claimEdgeCardinalityBatch#2, insertEdgesBatchReturning#3"
+    "node upsertById create | transaction | after #1 commands.execute": "committed-in-full-after-error: [C1] residue in nodes, uniques; stray effect landed by commands.execute#1"
   },
   "node-postgres": {
     "edge bulkCreate | transaction | after #2 claimEdgeCardinalityBatch": "partial-commit: [R1] residue in edgeClaims; stray effect landed by execute#1, claimEdgeCardinalityBatch#2",
@@ -207,9 +205,7 @@
     "node getOrCreateByConstraint update | transaction | after #3 releaseUniquesByOwner": "committed-in-full-after-error: [R2] residue in nodes, uniques; stray effect landed by insertUnique#1, updateNode#2, releaseUniquesByOwner#3",
     "node getOrCreateByConstraint update | transaction | before #2 updateNode": "partial-commit: [S1] residue in uniques; stray effect landed by insertUnique#1",
     "node getOrCreateByConstraint update | transaction | before #3 releaseUniquesByOwner": "partial-commit: [R2] residue in nodes, uniques; stray effect landed by insertUnique#1, updateNode#2",
-    "node upsertById create | transaction | after #1 commands.execute": "committed-in-full-after-error: [C1] residue in nodes, uniques; stray effect landed by commands.execute#1",
-    "refusal: edge bulkCreate repeating an id | transaction | unfaulted": "probe-raw-error: [R1] no residue; stray effect landed by execute#1, claimEdgeCardinalityBatch#2, insertEdgesBatchReturning#3",
-    "refusal: edge bulkCreate with an existing id | transaction | unfaulted": "probe-raw-error: [R1] no residue; stray effect landed by execute#1, claimEdgeCardinalityBatch#2, insertEdgesBatchReturning#3"
+    "node upsertById create | transaction | after #1 commands.execute": "committed-in-full-after-error: [C1] residue in nodes, uniques; stray effect landed by commands.execute#1"
   },
   "postgres-js": {
     "edge bulkCreate | transaction | after #2 claimEdgeCardinalityBatch": "partial-commit: [R1] residue in edgeClaims; stray effect landed by execute#1, claimEdgeCardinalityBatch#2",
@@ -259,8 +255,6 @@
     "node getOrCreateByConstraint update | transaction | after #3 releaseUniquesByOwner": "committed-in-full-after-error: [R2] residue in nodes, uniques; stray effect landed by insertUnique#1, updateNode#2, releaseUniquesByOwner#3",
     "node getOrCreateByConstraint update | transaction | before #2 updateNode": "partial-commit: [S1] residue in uniques; stray effect landed by insertUnique#1",
     "node getOrCreateByConstraint update | transaction | before #3 releaseUniquesByOwner": "partial-commit: [R2] residue in nodes, uniques; stray effect landed by insertUnique#1, updateNode#2",
-    "node upsertById create | transaction | after #1 commands.execute": "committed-in-full-after-error: [C1] residue in nodes, uniques; stray effect landed by commands.execute#1",
-    "refusal: edge bulkCreate repeating an id | transaction | unfaulted": "probe-raw-error: [R1] no residue; stray effect landed by execute#1, claimEdgeCardinalityBatch#2, insertEdgesBatchReturning#3",
-    "refusal: edge bulkCreate with an existing id | transaction | unfaulted": "probe-raw-error: [R1] no residue; stray effect landed by execute#1, claimEdgeCardinalityBatch#2, insertEdgesBatchReturning#3"
+    "node upsertById create | transaction | after #1 commands.execute": "committed-in-full-after-error: [C1] residue in nodes, uniques; stray effect landed by commands.execute#1"
   }
 }

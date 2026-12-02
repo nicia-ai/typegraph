@@ -70,11 +70,32 @@ export const POSTGRES_UNIQUE_VIOLATION_CODE = "23505";
 const POSTGRES_NOT_NULL_VIOLATION_CODE = "23502";
 const POSTGRES_FAILED_TRANSACTION_CODE = "25P02";
 
-/** A later statement was refused because an earlier PostgreSQL statement failed. */
+// Refusals TypeGraph raised in place of a statement it did not send, because
+// the evidence of an earlier failure proved the engine had aborted the level
+// the statement would run in.
+const REFUSED_AS_ABORTED = new WeakSet<object>();
+
+/**
+ * Marks `refusal`, raised in place of a statement TypeGraph did not send to a
+ * PostgreSQL transaction (or savepoint unit) the engine had already aborted,
+ * as the refusal the engine would have answered that statement with: `25P02`
+ * ({@link isPostgresFailedTransactionError}). Returns it.
+ */
+export function refusedAsAbortedTransaction<E extends object>(refusal: E): E {
+  REFUSED_AS_ABORTED.add(refusal);
+  return refusal;
+}
+
+/**
+ * A later statement was refused because an earlier PostgreSQL statement
+ * failed: by the server (`25P02`), or by TypeGraph before sending it, on the
+ * evidence that the server had aborted ({@link refusedAsAbortedTransaction}).
+ */
 export function isPostgresFailedTransactionError(error: unknown): boolean {
   for (const link of errorChain(error)) {
+    if (!canReadProperty(link)) continue;
     if (
-      canReadProperty(link) &&
+      REFUSED_AS_ABORTED.has(link) ||
       Reflect.get(link, "code") === POSTGRES_FAILED_TRANSACTION_CODE
     )
       return true;

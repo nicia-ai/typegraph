@@ -17,7 +17,8 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { defineGraph, defineNode } from "../../../src";
+import { defineGraph, defineNode, TypeGraphError } from "../../../src";
+import { resolveAtomicMutationPrograms } from "../../../src/backend/capabilities/atomic-mutation-program";
 import { resolveRegisteredAtomicSqlBatchExecutor } from "../../../src/backend/capabilities/atomic-sql-program";
 import { statementExecutionVerdict } from "../../../src/backend/capabilities/resolve";
 import { createPostgresBackend } from "../../../src/backend/postgres";
@@ -32,10 +33,16 @@ import {
   asCompiledRowsSql,
   asCompiledStatementSql,
 } from "../../../src/query/sql-intent";
-import { resolveNativeTransactionState } from "../../../src/store/native-transaction-state";
+import {
+  type NativeTransactionState,
+  resolveNativeTransactionState,
+} from "../../../src/store/native-transaction-state";
 import { runOperationUnit } from "../../../src/store/operation-scope";
 import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
-import { errorChain } from "../../../src/utils/sql-errors";
+import {
+  errorChain,
+  isPostgresFailedTransactionError,
+} from "../../../src/utils/sql-errors";
 import { savepointUnitEntry } from "../../helpers/savepoint-unit";
 import { failureOf } from "./caller-transaction";
 import type {
@@ -152,6 +159,33 @@ function engineCodesOf(error: unknown): readonly unknown[] {
     if (isSqlite || isServer) codes.push(code);
   }
   return codes;
+}
+
+/**
+ * How the write gateway refused a statement (`transaction-gateway.ts`): the
+ * refusal's code, whether it reads as the server's failed-transaction answer,
+ * and the receipt its cause carries, read against `native`.
+ */
+function refusalOf(error: unknown, native: NativeTransactionState) {
+  return {
+    code: error instanceof TypeGraphError ? error.code : undefined,
+    failedTransaction: isPostgresFailedTransactionError(error),
+    cause: readStatementFailureEvidence(
+      error instanceof Error ? error.cause : undefined,
+      native,
+    ),
+  };
+}
+
+/**
+ * The rejection of calling `member` with an empty input: a refused member
+ * rejects before it reads the input, a member that ran fails on it or
+ * fulfils.
+ */
+function rejectionOf(member: unknown): Promise<unknown> {
+  return failureOf(
+    Promise.resolve().then(() => (member as (input: object) => unknown)({})),
+  );
 }
 
 function requireStatementExecution(context: IntegrationTestContext) {
@@ -391,7 +425,7 @@ export function registerStatementFailureEvidenceIntegrationTests(
               const next = await failureOf(execute(unitBackend, selectOne));
               observed = {
                 failure: readStatementFailureEvidence(failure, native),
-                next: readStatementFailureEvidence(next, native),
+                next: refusalOf(next, native),
               };
             });
           }),
@@ -403,11 +437,16 @@ export function registerStatementFailureEvidenceIntegrationTests(
             sqlState: UNDEFINED_TABLE_SQLSTATE,
             level: { scope: "transaction" },
           },
-          // The engine agrees: the whole transaction refuses what follows.
+          // The session refuses what follows before the engine would, the
+          // receipt that aborted the transaction as the refusal's cause.
           next: {
-            kind: "aborted",
-            sqlState: FAILED_TRANSACTION_SQLSTATE,
-            level: { scope: "transaction" },
+            code: "TRANSACTION_DOOMED",
+            failedTransaction: true,
+            cause: {
+              kind: "aborted",
+              sqlState: UNDEFINED_TABLE_SQLSTATE,
+              level: { scope: "transaction" },
+            },
           },
         });
         expect(await store.nodes.EvidenceNote.find()).toHaveLength(0);
@@ -444,7 +483,7 @@ export function registerStatementFailureEvidenceIntegrationTests(
             observed = {
               ranScope,
               failure: readStatementFailureEvidence(failure, native),
-              next: readStatementFailureEvidence(next, native),
+              next: refusalOf(next, native),
             };
           }),
         );
@@ -457,9 +496,13 @@ export function registerStatementFailureEvidenceIntegrationTests(
             level: { scope: "transaction" },
           },
           next: {
-            kind: "aborted",
-            sqlState: FAILED_TRANSACTION_SQLSTATE,
-            level: { scope: "transaction" },
+            code: "TRANSACTION_DOOMED",
+            failedTransaction: true,
+            cause: {
+              kind: "aborted",
+              sqlState: SYNTAX_ERROR_SQLSTATE,
+              level: { scope: "transaction" },
+            },
           },
         });
       },
@@ -656,6 +699,293 @@ export function registerStatementFailureEvidenceIntegrationTests(
           sql`SELECT count(*) AS tables FROM sqlite_master WHERE name = ${ENGINE_ENDED_TABLE}`,
         );
         expect(remaining).toEqual([{ tables: 0 }]);
+      },
+    );
+  });
+
+  describe("Statements after a recorded failure", () => {
+    it.runIf(isPostgres)(
+      "refuses a statement after the engine aborted a Store unit, and its owned rollback restores the transaction",
+      async () => {
+        const store = await context.createStore(evidenceGraph);
+        const statements = requireStatementExecution(context);
+        let observed: Readonly<Record<string, unknown>> = {};
+        await store.transaction(async (tx) => {
+          const [unit, unitBackend] = savepointUnitEntry(tx);
+          const native = resolveNativeTransactionState(unitBackend);
+          const escaped = await failureOf(
+            runRecordedTransactionSavepoint(
+              unit,
+              unitBackend,
+              statements,
+              OUTER_UNIT_SAVEPOINT,
+              async () => {
+                const inner = await failureOf(
+                  execute(unitBackend, selectMissing),
+                );
+                observed = {
+                  next: refusalOf(
+                    await failureOf(execute(unitBackend, selectOne)),
+                    native,
+                  ),
+                  failedUnits: native.failedUnits.map((failure) => ({
+                    depth: failure.depth,
+                    state: failure.state,
+                  })),
+                };
+                throw inner;
+              },
+            ),
+          );
+          observed = {
+            ...observed,
+            escaped: readStatementFailureEvidence(escaped, native),
+            failedUnitsAfter: native.failedUnits.length,
+            after: await execute(unitBackend, selectOne),
+          };
+          await tx.nodes.EvidenceNote.create({ body: "after the unit" });
+        });
+        const aborted = {
+          kind: "aborted",
+          sqlState: UNDEFINED_TABLE_SQLSTATE,
+          level: {
+            scope: "unit",
+            depth: 1,
+            owner: "store",
+            savepoint: OUTER_UNIT_SAVEPOINT,
+          },
+        };
+        expect(observed).toEqual({
+          // Refused by the session, not answered 25P02 by the server.
+          next: {
+            code: "TRANSACTION_DOOMED",
+            failedTransaction: true,
+            cause: aborted,
+          },
+          failedUnits: [{ depth: 1, state: "aborted" }],
+          // The owned ROLLBACK TO went through and cleared the failure.
+          escaped: {
+            kind: "restored",
+            restoredBy: "session-savepoint",
+            savepoint: OUTER_UNIT_SAVEPOINT,
+          },
+          failedUnitsAfter: 0,
+          after: [{ one: 1 }],
+        });
+        expect(await store.nodes.EvidenceNote.find()).toHaveLength(1);
+      },
+    );
+
+    it.runIf(isPostgres)(
+      "rolls an aborted Store unit back when its scope asks to release it",
+      async () => {
+        const store = await context.createStore(evidenceGraph);
+        const statements = requireStatementExecution(context);
+        let observed: Readonly<Record<string, unknown>> = {};
+        await store.transaction(async (tx) => {
+          const [unit, unitBackend] = savepointUnitEntry(tx);
+          const native = resolveNativeTransactionState(unitBackend);
+          const escaped = await failureOf(
+            runRecordedTransactionSavepoint(
+              unit,
+              unitBackend,
+              statements,
+              OUTER_UNIT_SAVEPOINT,
+              async () => {
+                // The scope swallows the abort and asks for a release.
+                await failureOf(execute(unitBackend, selectMissing));
+                return { action: "release", value: undefined };
+              },
+            ),
+          );
+          observed = {
+            escaped: refusalOf(escaped, native),
+            restored: readStatementFailureEvidence(escaped, native),
+            after: await execute(unitBackend, selectOne),
+          };
+        });
+        expect(observed).toEqual({
+          // The RELEASE was refused, so the unit rolled back instead.
+          escaped: {
+            code: "TRANSACTION_DOOMED",
+            failedTransaction: true,
+            cause: {
+              kind: "aborted",
+              sqlState: UNDEFINED_TABLE_SQLSTATE,
+              level: {
+                scope: "unit",
+                depth: 1,
+                owner: "store",
+                savepoint: OUTER_UNIT_SAVEPOINT,
+              },
+            },
+          },
+          restored: {
+            kind: "restored",
+            restoredBy: "session-savepoint",
+            savepoint: OUTER_UNIT_SAVEPOINT,
+          },
+          after: [{ one: 1 }],
+        });
+      },
+    );
+
+    it.runIf(isPostgres)(
+      "refuses every member, command port and atomic executor after the engine aborted the transaction",
+      async () => {
+        const store = await context.createStore(evidenceGraph);
+        let observed:
+          | Readonly<{
+              failure: unknown;
+              programs: number;
+              refusals: Readonly<Record<string, unknown>>;
+            }>
+          | undefined;
+        const outcome = await failureOf(
+          store.transaction(async (tx) => {
+            const [unit, unitBackend] = savepointUnitEntry(tx);
+            const native = resolveNativeTransactionState(unitBackend);
+            const failure = await failureOf(
+              execute(unitBackend, selectMissing),
+            );
+            const atomicBatch =
+              resolveRegisteredAtomicSqlBatchExecutor(unitBackend);
+            const programs = resolveAtomicMutationPrograms(unitBackend) ?? {};
+            const refusals: Record<string, unknown> = {
+              execute: refusalOf(
+                await failureOf(execute(unitBackend, selectOne)),
+                native,
+              ),
+              control: refusalOf(
+                await failureOf(execute(unit.control, selectOne)),
+                native,
+              ),
+              getNode: refusalOf(
+                await rejectionOf(unitBackend.getNode),
+                native,
+              ),
+              "commands.execute": refusalOf(
+                await rejectionOf(unitBackend.commands.execute),
+                native,
+              ),
+              "atomic.executeAtomicBatch": refusalOf(
+                await rejectionOf(atomicBatch),
+                native,
+              ),
+            };
+            for (const [family, executor] of Object.entries(programs)) {
+              refusals[`atomic.${family}`] = refusalOf(
+                await rejectionOf(executor),
+                native,
+              );
+            }
+            observed = {
+              failure: readStatementFailureEvidence(failure, native),
+              programs: Object.keys(programs).length,
+              refusals,
+            };
+          }),
+        );
+        expect(outcome).toBeInstanceOf(Error);
+        const aborted = {
+          kind: "aborted",
+          sqlState: UNDEFINED_TABLE_SQLSTATE,
+          level: { scope: "transaction" },
+        };
+        const refused = {
+          code: "TRANSACTION_DOOMED",
+          failedTransaction: true,
+          cause: aborted,
+        };
+        if (observed === undefined) throw outcome;
+        const { failure, programs, refusals } = observed;
+        expect(failure).toEqual(aborted);
+        expect(programs).toBeGreaterThan(0);
+        expect(Object.keys(refusals)).toHaveLength(5 + programs);
+        expect(refusals).toEqual(
+          Object.fromEntries(
+            Object.keys(refusals).map((member) => [member, refused]),
+          ),
+        );
+        // The aborted transaction's refusals stay with it.
+        await store.transaction(async (tx) => {
+          await tx.nodes.EvidenceNote.create({ body: "next transaction" });
+        });
+        expect(await store.nodes.EvidenceNote.find()).toHaveLength(1);
+      },
+    );
+
+    it.skipIf(isPostgres)(
+      "sends nothing after SQLite ended the transaction, where its driver reports the end",
+      async () => {
+        const store = await context.createStore(evidenceGraph);
+        const table = sql.identifier(ENGINE_ENDED_TABLE);
+        let observed: Readonly<Record<string, unknown>> | undefined;
+        const outcome = await failureOf(
+          store.transaction(async (tx) => {
+            const [unit, unitBackend] = savepointUnitEntry(tx);
+            // Every SQLite lane declares a probe that reports the end
+            // (EXPECTED_TRANSACTION_END_PROBES).
+            const probe = resolveTransactionEndProbe(unitBackend);
+            if (probe === undefined || probe.declaration === "none")
+              throw new Error("Fixture requires a transaction-end probe");
+            await executeStatement(
+              unitBackend,
+              sql`CREATE TABLE ${table} (id INTEGER PRIMARY KEY)`,
+            );
+            await executeStatement(
+              unitBackend,
+              sql`INSERT INTO ${table} (id) VALUES (1)`,
+            );
+            const conflict = await failureOf(
+              executeStatement(
+                unitBackend,
+                sql`INSERT OR ROLLBACK INTO ${table} (id) VALUES (1)`,
+              ),
+            );
+            const refusal = (error: unknown) => ({
+              code: error instanceof TypeGraphError ? error.code : undefined,
+              causeIsConflict:
+                error instanceof Error && error.cause === conflict,
+            });
+            observed = {
+              conflict: conflict instanceof Error,
+              // Outside any transaction, this would autocommit a table.
+              statement: refusal(
+                await failureOf(
+                  executeStatement(
+                    unitBackend,
+                    sql`CREATE TABLE ${table} (id INTEGER PRIMARY KEY)`,
+                  ),
+                ),
+              ),
+              control: refusal(
+                await failureOf(execute(unit.control, selectOne)),
+              ),
+              getNode: refusal(await rejectionOf(unitBackend.getNode)),
+            };
+          }),
+        );
+        if (observed === undefined) throw outcome;
+        expect(outcome).toBeInstanceOf(Error);
+        const refused = { code: "TRANSACTION_CLOSED", causeIsConflict: true };
+        expect(observed).toEqual({
+          conflict: true,
+          statement: refused,
+          control: refused,
+          getNode: refused,
+        });
+        const remaining = await execute(
+          context.getBackend(),
+          sql`SELECT count(*) AS tables FROM sqlite_master WHERE name = ${ENGINE_ENDED_TABLE}`,
+        );
+        expect(remaining).toEqual([{ tables: 0 }]);
+        // The ended transaction's refusals stay with it: the connection's
+        // next transaction is not refused for the last one's end.
+        await store.transaction(async (tx) => {
+          await tx.nodes.EvidenceNote.create({ body: "next transaction" });
+        });
+        expect(await store.nodes.EvidenceNote.find()).toHaveLength(1);
       },
     );
   });

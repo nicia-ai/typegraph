@@ -41,6 +41,7 @@ import {
   asCompiledRowsSql,
   asCompiledStatementSql,
 } from "../src/query/sql-intent";
+import { resolveNativeTransactionState } from "../src/store/native-transaction-state";
 import {
   enterOperation,
   observeOperationEffectMarks,
@@ -186,6 +187,17 @@ function createFakeSession(): FakeSession {
   };
 }
 
+/**
+ * The gateway's session layer over `session`, deciding liveness from the
+ * native transaction state `session` resolves, bound over no caller's handle.
+ */
+function sessionLayer<T extends TransactionBackend>(session: T): T {
+  return deriveTransactionGateway(session, {
+    native: resolveNativeTransactionState(session),
+    at: undefined,
+  });
+}
+
 function observeDispatches(): Readonly<{
   dispatches: GatewayDispatch[];
   restore: () => void;
@@ -236,7 +248,7 @@ describe("the write gateway classifies every dispatch", () => {
 
   it("wraps every classified member, nested port and extra member, forwarding arguments unchanged", async () => {
     const { session, invocations, results } = createFakeSession();
-    const gateway = deriveTransactionGateway(session);
+    const gateway = sessionLayer(session);
     const { dispatches, restore } = observeDispatches();
     restores.push(restore);
 
@@ -285,7 +297,7 @@ describe("the write gateway classifies every dispatch", () => {
 
   it("classifies raw SQL by its control brand, failing closed on an unbranded statement", async () => {
     const { session } = createFakeSession();
-    const gateway = deriveTransactionGateway(session);
+    const gateway = sessionLayer(session);
     const { dispatches, restore } = observeDispatches();
     restores.push(restore);
 
@@ -332,7 +344,7 @@ describe("the write gateway classifies every dispatch", () => {
       ]),
     ) as unknown as AtomicMutationProgramRegistration;
     registerAtomicMutationPrograms(session, profile);
-    const gateway = deriveTransactionGateway(session);
+    const gateway = sessionLayer(session);
     const { dispatches, restore } = observeDispatches();
     restores.push(restore);
 
@@ -363,7 +375,7 @@ describe("the write gateway classifies every dispatch", () => {
 
   it("keeps the base session's capabilities on both layers", () => {
     const { session } = createFakeSession();
-    const gateway = deriveTransactionGateway(session);
+    const gateway = sessionLayer(session);
     const binding = bindGatewayCharge(gateway, () => {
       // No counter: only the capabilities are under test.
     });
@@ -382,7 +394,7 @@ describe("the write gateway classifies every dispatch", () => {
 describe("the call layer charges a settled effect-bearing dispatch", () => {
   it("charges effects once each settles, and never a read or a control dispatch", async () => {
     const { session } = createFakeSession();
-    const gateway = deriveTransactionGateway(session);
+    const gateway = sessionLayer(session);
     let charges = 0;
     const binding = bindGatewayCharge(gateway, () => {
       charges += 1;
@@ -410,7 +422,7 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
     Reflect.set(session, "updateEdge", () =>
       Promise.reject(new Error("asynchronous failure")),
     );
-    const gateway = deriveTransactionGateway(session);
+    const gateway = sessionLayer(session);
     let charges = 0;
     const binding = bindGatewayCharge(gateway, () => {
       charges += 1;
@@ -427,7 +439,7 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
 
   it("charges the call layer's dispatches to the call alone, not the session layer's", async () => {
     const { session } = createFakeSession();
-    const gateway = deriveTransactionGateway(session);
+    const gateway = sessionLayer(session);
     let first = 0;
     let second = 0;
     const firstBinding = bindGatewayCharge(gateway, () => {
@@ -449,7 +461,7 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
 
   it("is derived from the session layer while reading each session member live", async () => {
     const { session, invocations } = createFakeSession();
-    const gateway = deriveTransactionGateway(session);
+    const gateway = sessionLayer(session);
     const binding = bindGatewayCharge(gateway, () => {
       // Charges are not under test here.
     });
@@ -481,12 +493,9 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
           handedOutForAbsentMember
         : (Reflect.get(target, property, receiver) as unknown),
     });
-    const binding = bindGatewayCharge(
-      deriveTransactionGateway(answering),
-      () => {
-        // Charges are not under test here.
-      },
-    );
+    const binding = bindGatewayCharge(sessionLayer(answering), () => {
+      // Charges are not under test here.
+    });
 
     expect(Reflect.get(binding, ABSENT_MEMBER)).toBe(handedOutForAbsentMember);
     expect(ABSENT_MEMBER in binding).toBe(false);
@@ -494,7 +503,7 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
 
   it("hands back a member written onto it directly, as any derivation does", () => {
     const { session } = createFakeSession();
-    const binding = bindGatewayCharge(deriveTransactionGateway(session), () => {
+    const binding = bindGatewayCharge(sessionLayer(session), () => {
       // Charges are not under test here.
     });
     expect(typeof binding.insertEdge).toBe("function");

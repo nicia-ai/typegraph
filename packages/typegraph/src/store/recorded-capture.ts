@@ -925,13 +925,14 @@ export async function runRecordedTransactionSavepoint<T>(
             ...(native === undefined ?
               {}
             : {
-                executeCleanup: (statement) =>
+                executeCleanup: (statement, cleanup) =>
                   executeOwnedSavepointCleanup(
                     asControlSql(
                       asCompiledStatementSql(portableSql.raw(statement)),
                     ),
                     control,
                     native,
+                    cleanup,
                     executeStatement,
                   ),
               }),
