@@ -38,9 +38,15 @@ function normalizeCell(value: unknown, timestamps: TimestampMode): unknown {
 /**
  * Columns whose value is a random surrogate by construction: the revision
  * journal's `entry_id` (`randomblob` on SQLite, `md5(random() ...)` on
- * PostgreSQL). Two runs that journal the same changes differ only there.
+ * PostgreSQL), a recorded history row's `history_id`, and the revision
+ * `origin` a history graph mints once. Two runs that journal or record the
+ * same changes differ only there.
  */
-const RANDOM_SURROGATE_COLUMNS: ReadonlySet<string> = new Set(["entry_id"]);
+const RANDOM_SURROGATE_COLUMNS: ReadonlySet<string> = new Set([
+  "entry_id",
+  "history_id",
+  "origin",
+]);
 
 function normalizeRow(
   row: Readonly<Record<string, unknown>>,
