@@ -84,7 +84,8 @@ import {
   type StatementBackend,
   type StoreTransactionBackend,
   type TransactionSession,
-  withOperationRollbackRecovery,
+  operationMarksCheckpoint,
+  runOperationSavepointScope,
   withSessionOpener,
 } from "./operation-scope";
 import {
@@ -907,6 +908,14 @@ export async function runRecordedTransactionSavepoint<T>(
   // beside another root call still running on the session, or inside another
   // root call's unit.
   openOperationUnit(entry);
+  // Registered before the unit's savepoint state is taken, so its rollback
+  // rewinds the root call's marks to what they were as it opened: what the
+  // rollback undid is no effect of the call any more (`failAtBoundary`).
+  const marksCheckpoint = operationMarksCheckpoint(entry);
+  const releaseMarksCheckpoint =
+    native === undefined || marksCheckpoint === undefined ?
+      undefined
+    : registerSavepointState(native, marksCheckpoint);
   try {
     return await withSavepointState(native, async (restoreState) => {
       try {
@@ -938,7 +947,7 @@ export async function runRecordedTransactionSavepoint<T>(
               native === undefined ? undefined : { native, owner: "store" },
           },
           savepoint,
-          () => withOperationRollbackRecovery(entry, fn),
+          (established) => runOperationSavepointScope(entry, established, fn),
           restoreState,
         );
       } catch (error) {
@@ -956,6 +965,7 @@ export async function runRecordedTransactionSavepoint<T>(
       }
     });
   } finally {
+    releaseMarksCheckpoint?.();
     closeOperationUnit(entry);
   }
 }

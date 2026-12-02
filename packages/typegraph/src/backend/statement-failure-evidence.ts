@@ -206,23 +206,26 @@ export type SavepointUnitFailureState =
  * An engine savepoint unit records its failure on its own recovery, which
  * already refuses every start on the transaction until Drizzle rolls the unit
  * back, and makes the unit roll back rather than release.
+ *
+ * Returns whether `unit` is established, and so now holds a failure its
+ * rollback must clear: `false` only when nothing could be recorded.
  */
 export function recordSavepointUnitFailure(
   native: NativeTransactionState,
   unit: EstablishedSavepoint,
   state: SavepointUnitFailureState,
   cause: unknown,
-): void {
-  if (!native.establishedSavepoints.includes(unit)) return;
+): boolean {
+  if (!native.establishedSavepoints.includes(unit)) return false;
   if (unit.owner === "engine") {
     unit.recovery.failure ??= { cause };
-    return;
+    return true;
   }
   const failures = native.failedUnits;
   const index = failures.findIndex((failure) => failure.unit === unit);
   const recorded = index === -1 ? undefined : failures[index];
-  if (recorded?.state === "aborted") return;
-  if (recorded !== undefined && state === "pending") return;
+  if (recorded?.state === "aborted") return true;
+  if (recorded !== undefined && state === "pending") return true;
   const failure = {
     unit,
     depth: ESTABLISHED_DEPTHS.get(unit) ?? native.establishedSavepoints.length,
@@ -231,6 +234,20 @@ export function recordSavepointUnitFailure(
   };
   if (index === -1) failures.push(failure);
   else failures.splice(index, 1, failure);
+  return true;
+}
+
+/**
+ * The failure a failure after an effect left `unit` pending with
+ * ({@link recordSavepointUnitFailure}), while its rollback has not cleared
+ * it; `undefined` for a unit that holds none, or one the engine aborted.
+ */
+export function pendingSavepointUnitFailure(
+  native: NativeTransactionState,
+  unit: EstablishedSavepoint,
+): Readonly<{ cause: unknown }> | undefined {
+  const recorded = native.failedUnits.find((failure) => failure.unit === unit);
+  return recorded?.state === "pending" ? { cause: recorded.cause } : undefined;
 }
 
 /**

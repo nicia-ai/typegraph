@@ -114,7 +114,8 @@ import {
   runOperationUnit,
   type StatementBackend,
   type TransactionSession,
-  withOperationEffectBoundary,
+  failAtBoundary,
+  operationEffectMarks,
 } from "../operation-scope";
 import {
   advanceRevisionClock,
@@ -769,7 +770,6 @@ export async function diagnoseFusedSchemaFenceNoRow(
  */
 export type WriteTransactionOptions<T> = Readonly<{
   didWrite?: (result: T) => boolean;
-  trackEffectDispatch?: true;
   fencesConstraintProbe?: ConstraintFenceReason | undefined;
   /**
    * The row-work callback's first statement carries the schema fence itself.
@@ -1389,196 +1389,223 @@ function runInWriteTransactionAttempt<T>(
   options: WriteTransactionOptions<T> | undefined,
   boundary: WriteTransactionBoundary,
 ): Promise<T> {
+  return runInWriteEntryTransaction(
+    entry,
+    (frame: OperationEntry): Promise<T> =>
+      runWriteFrame(frame, () =>
+        runWriteFrameBody(frame, ctx, fn, options, boundary),
+      ),
+    { boundary },
+  );
+}
+
+/**
+ * Runs `body`, the whole of one write frame under `frame`, and judges a
+ * failure of it by the boundary rule (`failAtBoundary`): every write frame,
+ * unconditionally, against the marks its root call had as the frame began.
+ */
+async function runWriteFrame<T>(
+  frame: OperationEntry,
+  body: () => Promise<T>,
+): Promise<T> {
+  const since = operationEffectMarks(frame);
+  try {
+    return await body();
+  } catch (error) {
+    failAtBoundary(frame, since, error);
+    throw error;
+  }
+}
+
+/** The body of one write frame of {@link runInWriteTransactionAttempt}. */
+async function runWriteFrameBody<T>(
+  frame: OperationEntry,
+  ctx: WriteTransactionContext,
+  fn: WriteFrame<T>,
+  options: WriteTransactionOptions<T> | undefined,
+  boundary: WriteTransactionBoundary,
+): Promise<T> {
   const transactionMode = boundary.mode;
   const ownsWriteLock = transactionMode === "opened";
   const fenceReason = options?.fencesConstraintProbe;
   const needsGraphWriteLock = writeNeedsGraphWriteFence(ctx, fenceReason);
   const decidesUnderLockOnly = writeDecidesUnderLockOnly(fenceReason);
-  return runInWriteEntryTransaction(
-    entry,
-    async (frame: OperationEntry): Promise<T> => {
-      const target = operationEntryBackend(frame);
-      options?.preflight?.(target, transactionMode);
-      await ensureAdoptedWriterSlot(
-        ctx,
-        frame,
-        transactionMode,
-        options?.adoptedWriterSlot ??
-          (fenceReason === undefined ? undefined : (
-            constraintWriterSlotRefusals(ctx, fenceReason)
-          )),
+  const target = operationEntryBackend(frame);
+  options?.preflight?.(target, transactionMode);
+  await ensureAdoptedWriterSlot(
+    ctx,
+    frame,
+    transactionMode,
+    options?.adoptedWriterSlot ??
+      (fenceReason === undefined ? undefined : (
+        constraintWriterSlotRefusals(ctx, fenceReason)
+      )),
+  );
+  // The write session of this frame's own transaction session: the
+  // `store.transaction` attempt's, when the frame runs in one.
+  const session = needsGraphWriteLock ? writeSessionOf(frame) : undefined;
+  // A frame that does not acquire works under the token of whichever frame
+  // did: the transaction session's, or the acquisition an enclosing or
+  // sibling frame on this frame's session registered. `uncapturedGraphWriteLock` is
+  // left for the one case with nothing to hold — this store needs no lock.
+  //
+  // The claim is registered SYNCHRONOUSLY, before any await: two frames on
+  // one target that both reached this point would otherwise each read an
+  // absent Set, each mint one, and the second `set` would orphan the first —
+  // leaving the first frame's `finally` clearing a Set the map no longer
+  // holds, and the graph marked held forever. Reading-and-registering with no
+  // suspension point in between makes that interleaving unrepresentable.
+  const held = operationEntrySession(frame)?.heldGraphWriteLocks;
+  const heldLock = needsGraphWriteLock ? held?.get(ctx.graphId) : undefined;
+  const acquiresLock =
+    needsGraphWriteLock &&
+    session?.lock === undefined &&
+    heldLock === undefined;
+  // Registered before the acquisition rather than after it, for the same
+  // reason: a sibling frame that starts while this one is still awaiting the
+  // lock must see the claim, not race it. Its statements queue behind ours on
+  // the one connection either way, and it awaits this acquisition for its
+  // token. A failed acquisition retracts the claim.
+  const acquisition =
+    acquiresLock ? pendingGraphWriteLockAcquisition() : undefined;
+  if (acquisition !== undefined) held?.set(ctx.graphId, acquisition.promise);
+  const expectedSchemaVersion = ctx.schemaVersion;
+  if (expectedSchemaVersion !== undefined) {
+    markNativeTransactionLowerOrderLock(
+      operationEntrySession(frame)?.native,
+      ctx.graphId,
+    );
+  }
+  const combinedSchemaGraphFence =
+    (
+      !options?.schemaFenceInFirstWrite &&
+      expectedSchemaVersion !== undefined &&
+      acquiresLock &&
+      !("transaction" in target) &&
+      !hasLeasedSchemaFence(ctx, frame)
+    ) ?
+      {
+        acquire: target.lockSchemaVersionAndGraphWrite,
+        params: {
+          graphId: ctx.graphId,
+          expectedVersion: expectedSchemaVersion,
+          fenceRow: decidesUnderLockOnly ? "advance" : "leave",
+        } as const,
+      }
+    : undefined;
+  let lock: GraphWriteLock;
+  try {
+    if (combinedSchemaGraphFence?.acquire === undefined) {
+      if (!options?.schemaFenceInFirstWrite) {
+        await lockSchemaVersionForStoreWrite(ctx, frame);
+      }
+      // Every write frame acquires row locks (and optionally the graph
+      // write lock) below Position 0, so a subsequent `tx.clear()` on this
+      // native transaction must upgrade nonblockingly.
+      markNativeTransactionLowerOrderLock(
+        operationEntrySession(frame)?.native,
+        ctx.graphId,
       );
-      // The write session of this frame's own transaction session: the
-      // `store.transaction` attempt's, when the frame runs in one.
-      const session = needsGraphWriteLock ? writeSessionOf(frame) : undefined;
-      // A frame that does not acquire works under the token of whichever frame
-      // did: the transaction session's, or the acquisition an enclosing or
-      // sibling frame on this frame's session registered. `uncapturedGraphWriteLock` is
-      // left for the one case with nothing to hold — this store needs no lock.
-      //
-      // The claim is registered SYNCHRONOUSLY, before any await: two frames on
-      // one target that both reached this point would otherwise each read an
-      // absent Set, each mint one, and the second `set` would orphan the first —
-      // leaving the first frame's `finally` clearing a Set the map no longer
-      // holds, and the graph marked held forever. Reading-and-registering with no
-      // suspension point in between makes that interleaving unrepresentable.
-      const held = operationEntrySession(frame)?.heldGraphWriteLocks;
-      const heldLock = needsGraphWriteLock ? held?.get(ctx.graphId) : undefined;
-      const acquiresLock =
-        needsGraphWriteLock &&
-        session?.lock === undefined &&
-        heldLock === undefined;
-      // Registered before the acquisition rather than after it, for the same
-      // reason: a sibling frame that starts while this one is still awaiting the
-      // lock must see the claim, not race it. Its statements queue behind ours on
-      // the one connection either way, and it awaits this acquisition for its
-      // token. A failed acquisition retracts the claim.
-      const acquisition =
-        acquiresLock ? pendingGraphWriteLockAcquisition() : undefined;
-      if (acquisition !== undefined)
-        held?.set(ctx.graphId, acquisition.promise);
-      const expectedSchemaVersion = ctx.schemaVersion;
-      if (expectedSchemaVersion !== undefined) {
-        markNativeTransactionLowerOrderLock(
-          operationEntrySession(frame)?.native,
+      if (!acquiresLock) {
+        const heldEvidence =
+          session?.lock ?? (await heldLock) ?? uncapturedGraphWriteLock();
+        // A frame that decides under evidence of the exclusion alone — a
+        // session or sibling that took the fence for a write that decided
+        // nothing — advances the fence row behind the lock it works under.
+        lock =
+          decidesUnderLockOnly ?
+            await lockRecordedGraphDecision(
+              target,
+              ctx.graphId,
+              heldEvidence,
+              recordedGraphLockMemoOf(frame),
+            )
+          : heldEvidence;
+      } else if (decidesUnderLockOnly) {
+        lock = await lockRecordedGraphDecision(
+          target,
           ctx.graphId,
+          undefined,
+          recordedGraphLockMemoOf(frame),
+        );
+      } else {
+        lock = await lockRecordedGraphWrite(
+          target,
+          ctx.graphId,
+          recordedGraphLockMemoOf(frame),
         );
       }
-      const combinedSchemaGraphFence =
-        (
-          !options?.schemaFenceInFirstWrite &&
-          expectedSchemaVersion !== undefined &&
-          acquiresLock &&
-          !("transaction" in target) &&
-          !hasLeasedSchemaFence(ctx, frame)
-        ) ?
-          {
-            acquire: target.lockSchemaVersionAndGraphWrite,
-            params: {
-              graphId: ctx.graphId,
-              expectedVersion: expectedSchemaVersion,
-              fenceRow: decidesUnderLockOnly ? "advance" : "leave",
-            } as const,
-          }
-        : undefined;
-      let lock: GraphWriteLock;
-      try {
-        if (combinedSchemaGraphFence?.acquire === undefined) {
-          if (!options?.schemaFenceInFirstWrite) {
-            await lockSchemaVersionForStoreWrite(ctx, frame);
-          }
-          // Every write frame acquires row locks (and optionally the graph
-          // write lock) below Position 0, so a subsequent `tx.clear()` on this
-          // native transaction must upgrade nonblockingly.
-          markNativeTransactionLowerOrderLock(
-            operationEntrySession(frame)?.native,
-            ctx.graphId,
-          );
-          if (!acquiresLock) {
-            const heldEvidence =
-              session?.lock ?? (await heldLock) ?? uncapturedGraphWriteLock();
-            // A frame that decides under evidence of the exclusion alone — a
-            // session or sibling that took the fence for a write that decided
-            // nothing — advances the fence row behind the lock it works under.
-            lock =
-              decidesUnderLockOnly ?
-                await lockRecordedGraphDecision(
-                  target,
-                  ctx.graphId,
-                  heldEvidence,
-                  recordedGraphLockMemoOf(frame),
-                )
-              : heldEvidence;
-          } else if (decidesUnderLockOnly) {
-            lock = await lockRecordedGraphDecision(
-              target,
-              ctx.graphId,
-              undefined,
-              recordedGraphLockMemoOf(frame),
-            );
-          } else {
-            lock = await lockRecordedGraphWrite(
-              target,
-              ctx.graphId,
-              recordedGraphLockMemoOf(frame),
-            );
-          }
-        } else {
-          // The optional strong member owns the same canonical order as the two
-          // portable calls: schema row first, graph advisory lock second. It is
-          // one statement only when THIS frame owes both acquisitions; a held
-          // graph lock must never suppress the per-write schema fence.
-          const acquireCombinedFence = combinedSchemaGraphFence.acquire;
-          const fenceParams = combinedSchemaGraphFence.params;
-          const fenceAcquisition = await acquiringGraphWriteFence(target, () =>
-            acquireCombinedFence(fenceParams),
-          );
-          memoizeAcquiredRecordedGraphWriteLock(
-            target,
-            recordedGraphLockMemoOf(frame),
-            ctx.graphId,
-            fenceAcquisition,
-          );
-          // The combined statement acquired the real advisory lock, so mint
-          // graph/port-bound command coordination only after it returns.
-          lock = acquiredGraphWriteLockFromCombinedFence(
-            target,
-            ctx.graphId,
-            fenceAcquisition,
-            recordedGraphLockMemoOf(frame),
-          );
-        }
-      } catch (error) {
-        if (acquisition !== undefined) {
-          held?.delete(ctx.graphId);
-          acquisition.reject(error);
-        }
-        throw error;
+    } else {
+      // The optional strong member owns the same canonical order as the two
+      // portable calls: schema row first, graph advisory lock second. It is
+      // one statement only when THIS frame owes both acquisitions; a held
+      // graph lock must never suppress the per-write schema fence.
+      const acquireCombinedFence = combinedSchemaGraphFence.acquire;
+      const fenceParams = combinedSchemaGraphFence.params;
+      const fenceAcquisition = await acquiringGraphWriteFence(target, () =>
+        acquireCombinedFence(fenceParams),
+      );
+      memoizeAcquiredRecordedGraphWriteLock(
+        target,
+        recordedGraphLockMemoOf(frame),
+        ctx.graphId,
+        fenceAcquisition,
+      );
+      // The combined statement acquired the real advisory lock, so mint
+      // graph/port-bound command coordination only after it returns.
+      lock = acquiredGraphWriteLockFromCombinedFence(
+        target,
+        ctx.graphId,
+        fenceAcquisition,
+        recordedGraphLockMemoOf(frame),
+      );
+    }
+  } catch (error) {
+    if (acquisition !== undefined) {
+      held?.delete(ctx.graphId);
+      acquisition.reject(error);
+    }
+    throw error;
+  }
+  acquisition?.resolve(lock);
+  if (session?.fenceEvidence === "reusable") session.lock = lock;
+  const revisionAdvance =
+    (
+      session === undefined &&
+      ctx.revisionTrackingEnabled &&
+      !ctx.historyEnabled
+    ) ?
+      async () => {
+        await advanceRevisionClock(
+          target,
+          ctx.revisionSchema,
+          ctx.graphId,
+          ownsWriteLock,
+        );
       }
-      acquisition?.resolve(lock);
-      if (session?.fenceEvidence === "reusable") session.lock = lock;
-      const revisionAdvance =
-        (
-          session === undefined &&
-          ctx.revisionTrackingEnabled &&
-          !ctx.historyEnabled
-        ) ?
-          async () => {
-            await advanceRevisionClock(
-              target,
-              ctx.revisionSchema,
-              ctx.graphId,
-              ownsWriteLock,
-            );
-          }
-        : undefined;
-      const insideUnit =
-        options?.advanceRevisionInsideUnit ? revisionAdvance : undefined;
-      async function apply(): Promise<T> {
-        const result = await (acquiresLock ?
-          fn(target, lock, transactionMode, frame, insideUnit).finally(() =>
-            held?.delete(ctx.graphId),
-          )
-        : fn(target, lock, transactionMode, frame, insideUnit));
-        if (session !== undefined) {
-          session.wrote ||= options?.didWrite?.(result) ?? true;
-          return result;
-        }
-        if (
-          revisionAdvance !== undefined &&
-          insideUnit === undefined &&
-          (options?.didWrite?.(result) ?? true)
-        ) {
-          await revisionAdvance();
-        }
-        return result;
-      }
-      return options?.trackEffectDispatch === true ?
-          withOperationEffectBoundary(frame, apply)
-        : apply();
-    },
-    { boundary },
-  );
+    : undefined;
+  const insideUnit =
+    options?.advanceRevisionInsideUnit ? revisionAdvance : undefined;
+  async function apply(): Promise<T> {
+    const result = await (acquiresLock ?
+      fn(target, lock, transactionMode, frame, insideUnit).finally(() =>
+        held?.delete(ctx.graphId),
+      )
+    : fn(target, lock, transactionMode, frame, insideUnit));
+    if (session !== undefined) {
+      session.wrote ||= options?.didWrite?.(result) ?? true;
+      return result;
+    }
+    if (
+      revisionAdvance !== undefined &&
+      insideUnit === undefined &&
+      (options?.didWrite?.(result) ?? true)
+    ) {
+      await revisionAdvance();
+    }
+    return result;
+  }
+  return apply();
 }
 
 /**

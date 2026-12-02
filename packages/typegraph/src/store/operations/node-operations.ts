@@ -6292,7 +6292,7 @@ async function executeNodeCreateInternal<G extends GraphDef>(
       plan,
       autocommitBackend,
       rowWork,
-      { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
+      { didWrite: writeResultAlwaysChanges },
     );
   }
   return runHookedWritePlan(
@@ -6303,7 +6303,6 @@ async function executeNodeCreateInternal<G extends GraphDef>(
     rowWork,
     {
       schemaFenceInFirstWrite,
-      trackEffectDispatch: true,
       didWrite: writeResultAlwaysChanges,
     },
   );
@@ -6498,7 +6497,7 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
         preparedCompositionEdges,
       );
     },
-    { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
+    { didWrite: writeResultAlwaysChanges },
   );
 }
 
@@ -6721,7 +6720,7 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
 
       return rows.map((row) => rowToNode(row));
     },
-    { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
+    { didWrite: writeResultAlwaysChanges },
   );
 }
 
@@ -6952,7 +6951,7 @@ export async function executeNodeUpdate<G extends GraphDef>(
       await foldRestored?.("restore");
       return node;
     },
-    { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
+    { didWrite: writeResultAlwaysChanges },
   );
 }
 
@@ -8087,7 +8086,6 @@ export async function executeNodeDelete<G extends GraphDef>(
       };
     },
     {
-      trackEffectDispatch: true,
       didWrite: nodeDeleteWrote,
       operationFacts: nodeDeleteOperationFacts,
     },
@@ -8265,7 +8263,7 @@ export async function executeNodeRevive<G extends GraphDef>(
         }
       }
     },
-    { trackEffectDispatch: true, didWrite: (revived) => revived },
+    { didWrite: (revived) => revived },
   );
 }
 
@@ -8461,7 +8459,6 @@ export async function executeNodeDeleteBatch<G extends GraphDef>(
       return { affectedCount, cascadedParts };
     },
     {
-      trackEffectDispatch: true,
       didWrite: (result) => result.affectedCount > 0,
     },
   );
@@ -8620,7 +8617,7 @@ export async function executeNodeHardDelete<G extends GraphDef>(
     // No `didWrite`: a hard delete reports no authoritative mutation verdict
     // (its statements are id-keyed and idempotent), so `onOperationEnd`'s
     // outcome stays `"unknown"` exactly as it always has.
-    { trackEffectDispatch: true, operationFacts: nodeDeleteOperationFacts },
+    { operationFacts: nodeDeleteOperationFacts },
   );
   ctx.recordCascadedParts?.(outcome.cascadedParts);
 }

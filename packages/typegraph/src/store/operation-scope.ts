@@ -76,6 +76,11 @@ import {
 } from "../backend/native-transaction-handle";
 import type { SavepointDecision } from "../backend/session-savepoint";
 import {
+  type EstablishedSavepoint,
+  pendingSavepointUnitFailure,
+  recordSavepointUnitFailure,
+} from "../backend/statement-failure-evidence";
+import {
   bindGatewayCharge,
   deriveTransactionGateway,
   type GatewayLiveness,
@@ -237,9 +242,8 @@ const OPERATION_ROOT: unique symbol = Symbol("typegraph.operationRoot");
 const OPERATION_EFFECT_DISPATCH: unique symbol = Symbol(
   "typegraph.operationEffectDispatch",
 );
-const OPERATION_ROLLBACK_RECOVERY: unique symbol = Symbol(
-  "typegraph.operationRollbackRecovery",
-);
+const OPERATION_UNITS: unique symbol = Symbol("typegraph.operationUnits");
+const OPERATION_SINCE: unique symbol = Symbol("typegraph.operationSince");
 const OPERATION_PARENT: unique symbol = Symbol("typegraph.operationParent");
 const OPERATION_IN_FLIGHT: unique symbol = Symbol(
   "typegraph.operationInFlight",
@@ -355,9 +359,12 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
        * its session and {@link exitCall} has not yet released it.
        */
       [OPERATION_IN_FLIGHT]: boolean;
-      /** The acquired rollback callback currently owned by this call root. */
-      [OPERATION_ROLLBACK_RECOVERY]:
-        { failure: Readonly<{ cause: unknown }> | undefined } | undefined;
+      /**
+       * On a root call: the savepoint units it holds open whose savepoint is
+       * established, outermost first ({@link runOperationSavepointScope}).
+       * Read on the root only.
+       */
+      [OPERATION_UNITS]: OperationUnit[] | undefined;
       [OPERATION_EFFECT_DISPATCH]?: (() => void) | undefined;
       /**
        * On a root call: how many effect-bearing statements its calls have
@@ -372,6 +379,12 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
        */
       [OPERATION_BINDINGS]: OperationGatewayBinding[] | undefined;
     } & Readonly<{
+      /**
+       * Its root call's {@link OPERATION_MARKS} when this operation was
+       * entered: what the boundary rule compares against when the call this
+       * operation serves fails ({@link settleCall}).
+       */
+      [OPERATION_SINCE]: number;
       [OPERATION_SESSION]: TransactionSession<Engine>;
       /**
        * The root call this operation belongs to: itself when it was entered
@@ -392,6 +405,17 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
       control: OperationScoped<Engine>;
     }>
   >;
+
+/**
+ * One savepoint unit of a root call, from the moment its savepoint is
+ * established until its scope settles: the root's
+ * {@link OPERATION_MARKS} as it opened, and the savepoint its rollback
+ * restores.
+ */
+type OperationUnit = Readonly<{
+  marksAtOpen: number;
+  savepoint: EstablishedSavepoint;
+}>;
 
 /** A session gateway and the call layer a root call bound over it. */
 type OperationGatewayBinding = readonly [
@@ -685,7 +709,8 @@ export function enterOperation(
     [OPERATION_ROOT]: undefined,
     [OPERATION_PARENT]: parent,
     [OPERATION_IN_FLIGHT]: false,
-    [OPERATION_ROLLBACK_RECOVERY]: undefined,
+    [OPERATION_UNITS]: undefined,
+    [OPERATION_SINCE]: parent?.[OPERATION_ROOT][OPERATION_MARKS] ?? 0,
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
     [OPERATION_SURFACE]: session[SESSION_TRANSACTION],
@@ -845,20 +870,6 @@ export async function settleStoreTransactionCallback<T>(
   return result;
 }
 
-/** Prevents a normally returned callback from committing a late failed write. */
-export function failWriteCall(entry: OperationEntry, failure: unknown): void {
-  if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
-    return;
-  }
-  const session: SessionCallbackView = entry[OPERATION_SESSION];
-  if (
-    session[SESSION_CALLBACK]?.refusal !== undefined ||
-    isNativeTransactionEnding(session.native)
-  ) {
-    doomNativeTransaction(session.native, failure);
-  }
-}
-
 /** Releases a call {@link enterCall} counted as running; idempotent. */
 export function exitCall(entry: OperationEntry): void {
   if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
@@ -868,6 +879,101 @@ export function exitCall(entry: OperationEntry): void {
   if (!root[OPERATION_IN_FLIGHT]) return;
   root[OPERATION_IN_FLIGHT] = false;
   releaseRootCall(entry[OPERATION_SESSION]);
+}
+
+/** How a call {@link settleCall} settles ended: its work succeeded, or failed. */
+export type CallOutcome =
+  Readonly<{ failed: false }> | Readonly<{ failed: true; failure: unknown }>;
+
+/** The outcome of a call whose work succeeded. */
+export const CALL_SUCCEEDED: CallOutcome = { failed: false };
+
+/** The outcome of a call whose work failed with `failure`. */
+export function callFailed(failure: unknown): CallOutcome {
+  return { failed: true, failure };
+}
+
+/**
+ * THE settlement of a public Store call `entry` entered ({@link enterCall}),
+ * once its work has settled with `outcome`: a failure is judged by the
+ * boundary rule ({@link failAtBoundary}) against the marks its root call had
+ * as `entry` was entered, and a root call is then released
+ * ({@link exitCall}). An admitted root call that fails once its callback has
+ * settled (the callback returned without awaiting it, or the native
+ * transaction's owner is closing it) dooms the transaction whatever it did:
+ * nobody is left to catch the failure, and the transaction must not commit
+ * past it. Call it in a `finally`, after everything the call itself does on
+ * failure ({@link runSettledCall}).
+ */
+export function settleCall(entry: OperationEntry, outcome: CallOutcome): void {
+  if (!(OPERATION_SESSION in entry)) return;
+  if (outcome.failed) {
+    failAtBoundary(entry, entry[OPERATION_SINCE], outcome.failure);
+    const session: SessionCallbackView = entry[OPERATION_SESSION];
+    if (
+      entry[OPERATION_PARENT] === undefined &&
+      (session[SESSION_CALLBACK]?.refusal !== undefined ||
+        isNativeTransactionEnding(session.native))
+    ) {
+      doomNativeTransaction(session.native, outcome.failure);
+    }
+  }
+  exitCall(entry);
+}
+
+/**
+ * Runs `run`, the whole work of the call `entry` entered, and settles the
+ * call with how it ended ({@link settleCall}).
+ */
+export async function runSettledCall<T>(
+  entry: OperationEntry,
+  run: () => Promise<T>,
+): Promise<T> {
+  let outcome = CALL_SUCCEEDED;
+  try {
+    return await run();
+  } catch (error) {
+    outcome = callFailed(error);
+    throw error;
+  } finally {
+    settleCall(entry, outcome);
+  }
+}
+
+/** What {@link rowOutcome} reports for one row of a composite call. */
+export type RowOutcome<T, Failure> =
+  Readonly<{ ok: true; value: T }> | Readonly<{ ok: false; failure: Failure }>;
+
+/**
+ * THE one place a composite call (an import's rows, a merge apply's) turns
+ * the failure of one row into a value it reports and carries on past:
+ * `run`, the row's work under `entry`, is run, and a failure `isRowFailure`
+ * accepts is returned as the row's outcome only when the row left no effect
+ * behind: when no effect-bearing statement of the root call settled since
+ * the row began, or the row ran in a savepoint unit of its own whose rollback
+ * rewound them (`operationMarksCheckpoint`). Otherwise the row's effects
+ * survive a failure the caller would report as a value, so it is judged by
+ * the boundary rule ({@link failAtBoundary}) and rethrown: the composite
+ * stops at that row. Where no savepoint can be taken, that is the first row
+ * that fails after an effect.
+ *
+ * Any failure `isRowFailure` does not accept is rethrown as it is.
+ */
+export async function rowOutcome<T, Failure>(
+  entry: OperationEntry,
+  run: () => Promise<T>,
+  isRowFailure: (error: unknown) => error is Failure,
+): Promise<RowOutcome<T, Failure>> {
+  const since = operationEffectMarks(entry);
+  try {
+    return { ok: true, value: await run() };
+  } catch (error) {
+    if (!isRowFailure(error)) throw error;
+    if (operationEffectMarks(entry) <= since)
+      return { ok: false, failure: error };
+    failAtBoundary(entry, since, error);
+    throw error;
+  }
 }
 
 /**
@@ -1036,10 +1142,9 @@ function callRefusal(
   root: Operation | undefined,
   kind: "call" | "read" | "unit" = "call",
 ): Error | undefined {
-  const recovery = root?.[OPERATION_ROLLBACK_RECOVERY];
-  const recoveryFailure = recovery?.failure;
-  if (recoveryFailure !== undefined) {
-    return new TransactionDoomedError({ cause: recoveryFailure.cause });
+  const pending = root === undefined ? undefined : pendingUnitFailure(root);
+  if (pending !== undefined) {
+    return new TransactionDoomedError({ cause: pending.cause });
   }
   return nativeTransactionStartRefusal(session.native, {
     layer: "store",
@@ -1383,7 +1488,8 @@ export function decorateOperation<Engine extends TransactionBackend>(
     [OPERATION_ROOT]: operation[OPERATION_ROOT],
     [OPERATION_PARENT]: operation[OPERATION_PARENT],
     [OPERATION_IN_FLIGHT]: false,
-    [OPERATION_ROLLBACK_RECOVERY]: undefined,
+    [OPERATION_UNITS]: undefined,
+    [OPERATION_SINCE]: operation[OPERATION_SINCE],
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
     backend: decorated,
@@ -1438,7 +1544,8 @@ export function portOperationEntry(entry: OperationEntry): OperationEntry {
     [OPERATION_ROOT]: undefined,
     [OPERATION_PARENT]: undefined,
     [OPERATION_IN_FLIGHT]: false,
-    [OPERATION_ROLLBACK_RECOVERY]: undefined,
+    [OPERATION_UNITS]: undefined,
+    [OPERATION_SINCE]: 0,
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
     get backend() {
@@ -1528,29 +1635,136 @@ export function operationEntrySession(
 }
 
 /**
- * Only an actual savepoint callback can accept a possible write failure.
- * Merely reserving an operation unit does not prove that it can roll back.
+ * THE boundary rule (contracts G1 and G2): what a failure of work that ran
+ * under `entry` does to its transaction, given `since`, its root call's
+ * {@link OPERATION_MARKS} when that work began. Applied at every write frame
+ * (`write-transaction.ts`), at every public call's settlement
+ * ({@link settleCall}) and at every row outcome a composite returns as a
+ * value ({@link rowOutcome}); nothing else decides it.
+ *
+ * 1. No effect-bearing statement of the root call settled since `since`
+ *    (its marks are not past it, a rollback below it included): nothing. The
+ *    failure was decided before the work's first effect, and the transaction
+ *    stays usable and unchanged.
+ * 2. Otherwise, when the root call holds open a savepoint unit established
+ *    at or before `since`, the innermost such unit records the failure as
+ *    pending (`recordSavepointUnitFailure`): no statement but its owned
+ *    `ROLLBACK TO` reaches the transaction until the unit rolls back, and it
+ *    cannot release ({@link runOperationSavepointScope}). Its rollback
+ *    restores the transaction and rewinds the root's marks
+ *    ({@link operationMarksCheckpoint}); a rollback that fails dooms.
+ * 3. Otherwise the native transaction is doomed with `failure`.
+ *
+ * The pooled root has no transaction to decide for. On the success path the
+ * caller makes no call at all, and the first test here is one integer
+ * compare.
  */
-export async function withOperationRollbackRecovery<T>(
+export function failAtBoundary(
   entry: OperationEntry,
+  since: number,
+  failure: unknown,
+): void {
+  if (!(OPERATION_SESSION in entry)) return;
+  const root = entry[OPERATION_ROOT];
+  if (root[OPERATION_MARKS] <= since) return;
+  const native = entry[OPERATION_SESSION].native;
+  const unit = innermostUnitOpenedBy(root, since);
+  if (
+    unit !== undefined &&
+    recordSavepointUnitFailure(native, unit.savepoint, "pending", failure)
+  ) {
+    return;
+  }
+  doomNativeTransaction(native, failure);
+}
+
+/**
+ * The innermost unit `root` holds open whose savepoint was established when
+ * its marks were at most `since`: the one whose rollback undoes everything
+ * the failing work did.
+ */
+function innermostUnitOpenedBy(
+  root: Operation,
+  since: number,
+): OperationUnit | undefined {
+  const units = root[OPERATION_UNITS];
+  if (units === undefined) return undefined;
+  for (let index = units.length - 1; index >= 0; index -= 1) {
+    const unit = units[index];
+    if (unit !== undefined && unit.marksAtOpen <= since) return unit;
+  }
+  return undefined;
+}
+
+/** The failure a unit `root` holds open was left pending with, if any. */
+function pendingUnitFailure(
+  root: Operation,
+): Readonly<{ cause: unknown }> | undefined {
+  const units = root[OPERATION_UNITS];
+  if (units === undefined) return undefined;
+  const native = root[OPERATION_SESSION].native;
+  for (const unit of units) {
+    const pending = pendingSavepointUnitFailure(native, unit.savepoint);
+    if (pending !== undefined) return pending;
+  }
+  return undefined;
+}
+
+/**
+ * Runs `run`, the scope of a savepoint unit `entry`'s root call holds, whose
+ * savepoint `savepoint` is established (`undefined` when no session records
+ * one): the unit the boundary rule ({@link failAtBoundary}) leaves a failure
+ * pending on while it runs. A scope that asks to release a unit a failure was
+ * left pending on rolls it back instead, with that failure as the cause: a
+ * pending unit never releases.
+ */
+export async function runOperationSavepointScope<T>(
+  entry: OperationEntry,
+  savepoint: EstablishedSavepoint | undefined,
   run: () => Promise<SavepointDecision<T>>,
 ): Promise<SavepointDecision<T>> {
-  if (!(OPERATION_SESSION in entry)) return run();
+  if (!(OPERATION_SESSION in entry) || savepoint === undefined) return run();
   const root = entry[OPERATION_ROOT];
-  const enclosing = root[OPERATION_ROLLBACK_RECOVERY];
-  const recovery: NonNullable<Operation[typeof OPERATION_ROLLBACK_RECOVERY]> = {
-    failure: undefined,
+  const units = (root[OPERATION_UNITS] ??= []);
+  const unit: OperationUnit = {
+    marksAtOpen: root[OPERATION_MARKS],
+    savepoint,
   };
-  root[OPERATION_ROLLBACK_RECOVERY] = recovery;
+  units.push(unit);
   try {
     const decision = await run();
-    if (decision.action === "release" && recovery.failure !== undefined) {
-      throw recovery.failure.cause;
+    if (decision.action === "release") {
+      const pending = pendingSavepointUnitFailure(
+        entry[OPERATION_SESSION].native,
+        savepoint,
+      );
+      if (pending !== undefined) throw pending.cause;
     }
     return decision;
   } finally {
-    root[OPERATION_ROLLBACK_RECOVERY] = enclosing;
+    units.splice(units.lastIndexOf(unit), 1);
   }
+}
+
+/**
+ * The savepoint checkpoint of `entry`'s root call's marks
+ * (`registerSavepointState`): a unit that rolls back restores them to what
+ * they were as it opened, since what its rollback undid can no longer be an
+ * effect of the call. A restore never raises them: an enclosing unit's
+ * rollback, which restores every checkpoint registered inside it too, lands
+ * on the lowest. `undefined` on the pooled root.
+ */
+export function operationMarksCheckpoint(
+  entry: OperationEntry,
+): (() => () => void) | undefined {
+  if (!(OPERATION_SESSION in entry)) return undefined;
+  const root = entry[OPERATION_ROOT];
+  return () => {
+    const marksAtOpen = root[OPERATION_MARKS];
+    return () => {
+      root[OPERATION_MARKS] = Math.min(root[OPERATION_MARKS], marksAtOpen);
+    };
+  };
 }
 
 /** Records a rejected write whose effects the caller cannot rule out. */
@@ -1558,11 +1772,7 @@ export function recordPossibleOperationEffects(
   entry: OperationEntry,
   cause: unknown,
 ): void {
-  if (!(OPERATION_SESSION in entry)) return;
-  const recovery = entry[OPERATION_ROOT][OPERATION_ROLLBACK_RECOVERY];
-  if (recovery === undefined)
-    doomNativeTransaction(entry[OPERATION_SESSION].native, cause);
-  else recovery.failure ??= { cause };
+  failAtBoundary(entry, -1, cause);
 }
 
 /** Marks the first write at its actual member-dispatch boundary. */
