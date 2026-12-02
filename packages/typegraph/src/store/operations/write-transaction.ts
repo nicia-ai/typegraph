@@ -101,6 +101,8 @@ import { type ConstraintFenceReason } from "../constraints";
 import {
   assertNativeTransactionLive,
   markNativeTransactionLowerOrderLock,
+  nativeGenerationEndRefusal,
+  recordNativeGenerationEnd,
   takeUndeterminedNativeAbort,
   transactionWriteAccessRefusal,
 } from "../native-transaction-state";
@@ -588,13 +590,16 @@ export async function withWriteTransactionSession<T>(
     if (undetermined !== undefined) {
       // Only a failure before any effect reaches here. A caller with tx.sql
       // may have rolled back its own savepoint after catching it: check the
-      // pinned session itself. 25P02 means the transaction is still aborted,
-      // while a successful read proves recovery.
+      // pinned session itself. 25P02 means the transaction is still aborted
+      // by that failure, and refuses as the end the gateway would have
+      // recorded; a successful read proves recovery.
       try {
         await opener.execute(asControlSql(asCompiledRowsSql(sql`SELECT 1`)));
       } catch (probeError) {
         if (!isPostgresFailedTransactionError(probeError)) throw probeError;
-        throw undetermined.cause;
+        const native = transactionSession.native;
+        recordNativeGenerationEnd(native, "aborted", undetermined.cause);
+        throw nativeGenerationEndRefusal(native) ?? probeError;
       }
     }
     if (session.wrote && ctx.revisionTrackingEnabled && !ctx.historyEnabled) {

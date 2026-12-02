@@ -391,9 +391,11 @@ export function doomNativeTransaction(
  * failed statement's error as `cause`: PostgreSQL aborted the transaction
  * (`"aborted"`), or SQLite ended it (`"ended"`). Every later statement on
  * the generation is then refused
- * ({@link nativeGenerationEndRefusal}). The first end is kept. Called only by
- * the write gateway, on the evidence of the statement that failed
- * (`src/backend/transaction-gateway.ts`).
+ * ({@link nativeGenerationEndRefusal}). The first end is kept. Called by the
+ * write gateway, on the evidence of the statement that failed
+ * (`src/backend/transaction-gateway.ts`), and by a write session's settle
+ * once its probe confirms an undetermined abort
+ * ({@link takeUndeterminedNativeAbort}) still holds.
  */
 export function recordNativeGenerationEnd(
   native: NativeTransactionState,

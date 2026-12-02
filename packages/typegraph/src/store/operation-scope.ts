@@ -71,11 +71,13 @@
  */
 import { isBackendDerivedFrom } from "../backend/derive-backend";
 import {
+  isEngineSavepointBinding,
   resolveBoundTransactionHandle,
   usesObservedAdoptionInterval,
 } from "../backend/native-transaction-handle";
 import type { SavepointDecision } from "../backend/session-savepoint";
 import {
+  enclosingEngineSavepoint,
   type EstablishedSavepoint,
   pendingSavepointUnitFailure,
   recordSavepointUnitFailure,
@@ -326,6 +328,14 @@ export type TransactionSession<
      */
     boundHandle: object | undefined;
     /**
+     * The engine savepoint unit the whole session runs inside, when it was
+     * opened over a driver's nested transaction
+     * (`enclosingEngineSavepoint`): established before any of the session's
+     * work, so its rollback undoes everything the session did
+     * ({@link failAtBoundary}).
+     */
+    enclosingUnit: EstablishedSavepoint | undefined;
+    /**
      * The recorded-capture scope or engine-native mutation witness bound to
      * this session, read through `recordedSessionBinding` from the operation
      * a reader holds: owned by `recorded-capture.ts`.
@@ -459,6 +469,10 @@ export function openTransactionSession<
     managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
     native: liveness.native,
     boundHandle: liveness.at,
+    enclosingUnit:
+      isEngineSavepointBinding(transaction) ?
+        enclosingEngineSavepoint(liveness.native)
+      : undefined,
     recorded: { binding: undefined },
   } as TransactionSession<Engine>;
   /* eslint-enable no-restricted-syntax */
@@ -1648,7 +1662,11 @@ export function operationEntrySession(
  *    `ROLLBACK TO` reaches the transaction until the unit rolls back, and it
  *    cannot release ({@link runOperationSavepointScope}). Its rollback
  *    restores the transaction and rewinds the root's marks
- *    ({@link operationMarksCheckpoint}); a rollback that fails dooms.
+ *    ({@link operationMarksCheckpoint}); a rollback that fails dooms. A
+ *    session opened inside an engine savepoint unit
+ *    ({@link TransactionSession.enclosingUnit}) has that unit as its
+ *    outermost one: the failure is recorded on it, every later statement is
+ *    refused until the engine rolls it back, and only a failed rollback dooms.
  * 3. Otherwise the native transaction is doomed with `failure`.
  *
  * The pooled root has no transaction to decide for. On the success path the
@@ -1668,6 +1686,13 @@ export function failAtBoundary(
   if (
     unit !== undefined &&
     recordSavepointUnitFailure(native, unit.savepoint, "pending", failure)
+  ) {
+    return;
+  }
+  const { enclosingUnit } = entry[OPERATION_SESSION];
+  if (
+    enclosingUnit !== undefined &&
+    recordSavepointUnitFailure(native, enclosingUnit, "pending", failure)
   ) {
     return;
   }

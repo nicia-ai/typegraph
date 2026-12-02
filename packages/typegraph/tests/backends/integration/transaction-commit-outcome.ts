@@ -924,6 +924,56 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       expect(isSerializationFailure(rejection)).toBe(false);
     });
 
+    it("commits once the caller's own savepoint rolled back a caught read failure that aborted the transaction", async () => {
+      const store = await context.createStore(outcomeGraph);
+      const marked = usesSessionMarker(store.backend);
+      const failingReadStore = createAdapterStore(
+        outcomeGraph,
+        adapterBackendWithReadRunning(
+          context.getBackend(),
+          MISSING_RELATION_SQL,
+        ),
+      );
+
+      const outcome = await outcomeOf(
+        failingReadStore.transaction(async (tx) => {
+          await tx.nodes.OutcomeNote.create(
+            { body: "written before the caller's savepoint" },
+            { id: "outcome-probe-before" },
+          );
+          const native = nativeHandleOf(tx);
+          await runNative(native, "SAVEPOINT caller_probe");
+          const failed = await tx.nodes.OutcomeNote.getById(
+            "missing" as never,
+          ).then(
+            () => "read",
+            (error: unknown) => engineCodeOf(error),
+          );
+          await runNative(native, "ROLLBACK TO SAVEPOINT caller_probe");
+          await runNative(native, "RELEASE SAVEPOINT caller_probe");
+          await tx.nodes.OutcomeNote.create(
+            { body: "written after the caller's rollback" },
+            { id: "outcome-probe-after" },
+          );
+          return failed;
+        }),
+      );
+
+      // TypeGraph cannot name the savepoint PostgreSQL aborted, so it probes
+      // the session before committing: the caller's rollback restored the
+      // transaction, and the work on both sides of it commits.
+      expect(outcome).toEqual({
+        kind: "committed",
+        value: marked ? "42P01" : undefined,
+      });
+      expect(await noteBody(store, "outcome-probe-before")).toBe(
+        "written before the caller's savepoint",
+      );
+      expect(await noteBody(store, "outcome-probe-after")).toBe(
+        "written after the caller's rollback",
+      );
+    });
+
     it("retries a conflict that follows a caught client-side parameter error, and never makes that error the cause", async () => {
       const store = await context.createStore(outcomeGraph);
       const marked = usesSessionMarker(store.backend);

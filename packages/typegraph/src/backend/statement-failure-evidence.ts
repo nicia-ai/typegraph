@@ -220,6 +220,19 @@ export function establishSavepoint(
   };
 }
 
+/**
+ * The engine savepoint unit a session bound over a driver's nested
+ * transaction runs entirely inside: the innermost savepoint established on
+ * `native`'s connection, when an engine established it. Read when the session
+ * opens, so the unit predates every effect of the session.
+ */
+export function enclosingEngineSavepoint(
+  native: NativeTransactionState,
+): EstablishedSavepoint | undefined {
+  const innermost = native.establishedSavepoints.at(-1);
+  return innermost?.owner === "engine" ? innermost : undefined;
+}
+
 /** How a savepoint unit failed, as {@link recordSavepointUnitFailure} records it. */
 export type SavepointUnitFailureState =
   NativeTransactionState["failedUnits"][number]["state"];
