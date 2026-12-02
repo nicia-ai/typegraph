@@ -4,7 +4,8 @@
  *
  * The trace is ground truth taken outside TypeGraph:
  *  - public calls, by wrapping the transaction context in a proxy;
- *  - SQL statements, by tapping better-sqlite3's `Statement` and `exec`;
+ *  - SQL statements, by a driver tap (`session-taps.ts`): better-sqlite3's
+ *    `Statement` and `exec`, or a PGlite transaction handle;
  *  - each call's net effect, by hashing every table before and after the call
  *    on the transaction's own connection, when no other call overlapped it.
  *
@@ -12,14 +13,17 @@
  * bookkeeping is what the trace checks.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
-import BetterSqlite3 from "better-sqlite3";
 import { conform, type ConformResult, type Observation } from "everystate";
 
 import { TypeGraphError } from "../../src";
+import {
+  type DriverTap,
+  type Engine,
+  INJECTED_FAILURE_MESSAGE,
+} from "./session-taps";
 
 const SPEC_DIR = path.resolve(import.meta.dirname, "../../specs");
 const SPEC_SOURCE = readFileSync(
@@ -30,7 +34,6 @@ const SPEC_SOURCE = readFileSync(
 const CONFORMANCE_CALL_SLOTS = ["c1", "c2", "c3", "c4"] as const;
 type CallSlot = (typeof CONFORMANCE_CALL_SLOTS)[number];
 
-type Engine = "sqlite" | "pg";
 type CallResult = "ok" | "refusal" | "failure" | "refused";
 type NetEffect = "yes" | "no" | "unknown";
 
@@ -80,104 +83,12 @@ function classifyStatement(sql: string): StatementClass {
 }
 
 interface SlotState {
-  before: string | undefined;
+  before: string | Promise<string | undefined> | undefined;
   overlapped: boolean;
+  statements: number;
 }
-
-type ActiveRecorder = Readonly<{
-  trace: SessionTrace;
-  database: BetterSqlite3.Database;
-}>;
 
 const callContext = new AsyncLocalStorage<CallSlot>();
-const recorders: ActiveRecorder[] = [];
-const installedTaps = { count: 0 };
-const originals: {
-  run?: (...args: unknown[]) => unknown;
-  get?: (...args: unknown[]) => unknown;
-  all?: (...args: unknown[]) => unknown;
-  iterate?: (...args: unknown[]) => unknown;
-  exec?: (sql: string) => unknown;
-} = {};
-
-function recorderFor(
-  database: BetterSqlite3.Database,
-): ActiveRecorder | undefined {
-  return recorders.find((recorder) => recorder.database === database);
-}
-
-function statementPrototype(): Record<string, unknown> {
-  const scratch = new BetterSqlite3(":memory:");
-  try {
-    return Object.getPrototypeOf(scratch.prepare("select 1")) as Record<
-      string,
-      unknown
-    >;
-  } finally {
-    scratch.close();
-  }
-}
-
-function tapStatementMethod(
-  prototype: Record<string, unknown>,
-  name: "run" | "get" | "all" | "iterate",
-): void {
-  const original = prototype[name] as (...args: unknown[]) => unknown;
-  originals[name] = original;
-  prototype[name] = function tapped(
-    this: BetterSqlite3.Statement,
-    ...args: unknown[]
-  ): unknown {
-    const recorder = recorderFor(this.database);
-    if (recorder === undefined || recorder.trace.paused) {
-      return original.apply(this, args);
-    }
-    return recorder.trace.observeStatement(this.source, () =>
-      original.apply(this, args),
-    );
-  };
-}
-
-function installTaps(): void {
-  installedTaps.count += 1;
-  if (installedTaps.count > 1) return;
-  const prototype = statementPrototype();
-  tapStatementMethod(prototype, "run");
-  tapStatementMethod(prototype, "get");
-  tapStatementMethod(prototype, "all");
-  tapStatementMethod(prototype, "iterate");
-  const databasePrototype = BetterSqlite3.prototype as unknown as Record<
-    string,
-    unknown
-  >;
-  const originalExec = databasePrototype["exec"] as (sql: string) => unknown;
-  originals.exec = originalExec;
-  databasePrototype["exec"] = function tappedExec(
-    this: BetterSqlite3.Database,
-    sql: string,
-  ): unknown {
-    const recorder = recorderFor(this);
-    if (recorder === undefined || recorder.trace.paused) {
-      return originalExec.call(this, sql);
-    }
-    return recorder.trace.observeStatement(sql, () =>
-      originalExec.call(this, sql),
-    );
-  };
-}
-
-function removeTaps(): void {
-  installedTaps.count -= 1;
-  if (installedTaps.count > 0) return;
-  const prototype = statementPrototype();
-  for (const name of ["run", "get", "all", "iterate"] as const) {
-    if (originals[name] !== undefined) prototype[name] = originals[name];
-  }
-  if (originals.exec !== undefined) {
-    (BetterSqlite3.prototype as unknown as Record<string, unknown>)["exec"] =
-      originals.exec;
-  }
-}
 
 // `instanceof`, not a `then` probe: TypeGraph's collection proxies refuse
 // unknown members, `then` among them.
@@ -186,19 +97,21 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
 }
 
 /**
- * Fails the `nth` write statement of the first call named `call`, at the
- * driver and before the statement runs, as a statement-level CHECK failure
- * would: the statement has no effect and the engine keeps the transaction.
+ * Fails the `nth` write statement of the first call named `call`, as a
+ * statement-level CHECK failure would: the statement has no effect.
+ *
+ * Where the failure is raised depends on the engine (`DriverTap.injection`).
+ * SQLite throws at the driver before the statement runs, and SQLite keeps the
+ * transaction through a statement error, so the trace records the failure as
+ * the statement error the spec models. On PostgreSQL a throw before sending
+ * would be a client-side failure the engine never saw: the spec's PostgreSQL
+ * abort rule would not apply and the trace would certify nothing about it.
+ * The tap instead replaces the write with a statement the server rejects, so
+ * PostgreSQL itself aborts the transaction (or the open savepoint), the
+ * failure is a real `StatementError`, and the check covers how TypeGraph
+ * reacts to a genuine abort.
  */
 export type InjectedWriteFailure = Readonly<{ call: string; nth: number }>;
-
-const INJECTED_FAILURE_MESSAGE = "injected statement failure";
-
-function injectedStatementFailure(): Error {
-  return Object.assign(new Error(INJECTED_FAILURE_MESSAGE), {
-    code: "SQLITE_CONSTRAINT_CHECK",
-  });
-}
 
 /**
  * One traced `store.transaction()`. Create it, run {@link SessionTrace.run},
@@ -207,12 +120,11 @@ function injectedStatementFailure(): Error {
 export class SessionTrace {
   readonly observations: Observation[] = [];
   readonly notes: string[] = [];
-  paused = false;
-  readonly #database: BetterSqlite3.Database;
-  readonly #engine: Engine;
+  readonly #tap: DriverTap;
   readonly #slots = new Map<CallSlot, SlotState>();
   #inTransaction = false;
   #ended = false;
+  #settled = false;
   #transactionHash: string | undefined;
   readonly #injection: InjectedWriteFailure | undefined;
   #injectionSlot: CallSlot | undefined;
@@ -220,12 +132,15 @@ export class SessionTrace {
   injected = false;
 
   constructor(
-    database: BetterSqlite3.Database,
-    options: Readonly<{ engine?: Engine; inject?: InjectedWriteFailure }> = {},
+    tap: DriverTap,
+    options: Readonly<{ inject?: InjectedWriteFailure }> = {},
   ) {
-    this.#database = database;
-    this.#engine = options.engine ?? "sqlite";
+    this.#tap = tap;
     this.#injection = options.inject;
+  }
+
+  get engine(): Engine {
+    return this.#tap.engine;
   }
 
   /** Runs `body` inside `store.transaction` and records the whole session. */
@@ -233,20 +148,22 @@ export class SessionTrace {
     transaction: <R>(fn: (tx: T) => Promise<R>) => Promise<R>,
     body: (tx: T) => Promise<unknown>,
   ): Promise<Readonly<{ committed: boolean; error: unknown }>> {
-    installTaps();
-    const recorder: ActiveRecorder = { trace: this, database: this.#database };
-    recorders.push(recorder);
-    this.#transactionHash = this.#hash();
+    this.#transactionHash = await this.#hash();
+    const detach = this.#tap.attach((sql, execute) =>
+      this.observeStatement(sql, execute),
+    );
     try {
       await transaction(async (tx) => {
         // better-sqlite3 may begin natively, without a statement the tap sees.
-        this.#inTransaction = this.#database.inTransaction;
+        this.#inTransaction = this.#tap.inTransaction?.() ?? false;
         const traced = this.#wrap(tx) as T;
         try {
           const value = await body(traced);
+          this.#settled = true;
           this.#log({ action: "Settle", params: ["returned"] });
           return value;
         } catch (error) {
+          this.#settled = true;
           this.#log({ action: "Settle", params: ["threw"] });
           throw error;
         }
@@ -256,13 +173,13 @@ export class SessionTrace {
     } catch (error) {
       this.#log({ action: "Reject" });
       // A rejected transaction must leave the database as it found it.
-      if (this.#hash() !== this.#transactionHash) {
+      const after = await this.#hash();
+      if (after !== undefined && after !== this.#transactionHash) {
         this.#log({ action: "RejectedButChanged" });
       }
       return { committed: false, error };
     } finally {
-      recorders.splice(recorders.indexOf(recorder), 1);
-      removeTaps();
+      detach();
     }
   }
 
@@ -271,13 +188,16 @@ export class SessionTrace {
     return conform({
       root: "TransactionSession",
       modules: { TransactionSession: SPEC_SOURCE },
-      config: conformanceConfig(this.#engine),
+      config: conformanceConfig(this.#tap.engine),
       trace: this.observations,
     });
   }
 
   /** Called by the driver tap for every statement on this connection. */
-  observeStatement(sql: string, execute: () => unknown): unknown {
+  observeStatement(
+    sql: string,
+    execute: (replacementSql?: string) => unknown,
+  ): unknown {
     const kind = classifyStatement(sql);
     if (kind === "begin") {
       const result = execute();
@@ -291,42 +211,77 @@ export class SessionTrace {
     }
     const slot = callContext.getStore();
     const caller = slot ?? "none";
-    if (
+    const held = slot === undefined ? undefined : this.#slots.get(slot);
+    if (held !== undefined) held.statements += 1;
+    const injectNow =
       kind === "write" &&
       slot !== undefined &&
-      slot === this.#injectionSlot
-    ) {
+      slot === this.#injectionSlot &&
+      this.#injectionWrites + 1 === this.#injection?.nth;
+    if (kind === "write" && slot !== undefined && slot === this.#injectionSlot)
       this.#injectionWrites += 1;
-      if (this.#injectionWrites === this.#injection?.nth) {
-        this.injected = true;
-        this.#log({
-          action: "StatementError",
-          params: [caller],
-          sql,
-          message: INJECTED_FAILURE_MESSAGE,
-        });
-        throw injectedStatementFailure();
-      }
-    }
-    try {
-      const result = execute();
-      this.#log({ action: actionFor(kind), params: [caller], sql });
-      this.#checkEngineEnded();
-      return result;
-    } catch (error) {
-      this.#log({
-        action: kind === "rollbackTo" ? "RollbackToFailed" : "StatementError",
-        params: [caller],
+    if (injectNow) this.injected = true;
+    const { injection } = this.#tap;
+    if (injectNow && "throws" in injection) {
+      this.#recordFailure(
+        kind,
+        caller,
         sql,
-        message: error instanceof Error ? error.message : String(error),
-      });
-      this.#checkEngineEnded();
+        new Error(INJECTED_FAILURE_MESSAGE),
+      );
+      throw injection.throws();
+    }
+    const run = () =>
+      injectNow && "rejectWith" in injection ?
+        execute(injection.rejectWith)
+      : execute();
+    let result: unknown;
+    try {
+      result = run();
+    } catch (error) {
+      this.#recordFailure(kind, caller, sql, error);
       throw error;
     }
+    if (isPromiseLike(result)) {
+      return Promise.resolve(result).then(
+        (value) => {
+          this.#recordSuccess(kind, caller, sql);
+          return value;
+        },
+        (error: unknown) => {
+          this.#recordFailure(kind, caller, sql, error);
+          throw error;
+        },
+      );
+    }
+    this.#recordSuccess(kind, caller, sql);
+    return result;
+  }
+
+  #recordSuccess(kind: StatementClass, caller: string, sql: string): void {
+    this.#log({ action: actionFor(kind), params: [caller], sql });
+    this.#checkEngineEnded();
+  }
+
+  #recordFailure(
+    kind: StatementClass,
+    caller: string,
+    sql: string,
+    error: unknown,
+  ): void {
+    this.#log({
+      action: kind === "rollbackTo" ? "RollbackToFailed" : "StatementError",
+      params: [caller],
+      sql,
+      message: error instanceof Error ? error.message : String(error),
+    });
+    this.#checkEngineEnded();
   }
 
   #checkEngineEnded(): void {
-    if (this.#inTransaction && !this.#ended && !this.#database.inTransaction) {
+    const stillOpen = this.#tap.inTransaction?.();
+    if (stillOpen === undefined) return;
+    if (this.#inTransaction && !this.#ended && !stillOpen) {
       this.#ended = true;
       this.#inTransaction = false;
       this.#log({ action: "EngineEnded" });
@@ -337,27 +292,8 @@ export class SessionTrace {
     this.observations.push(observation);
   }
 
-  #hash(): string {
-    this.paused = true;
-    try {
-      const tables = this.#database
-        .prepare(
-          "select name from sqlite_master where type = 'table' and name not like 'sqlite_%' order by name",
-        )
-        .all() as { name: string }[];
-      const hash = createHash("sha256");
-      for (const { name } of tables) {
-        const rows = this.#database
-          .prepare(`select * from "${name.replaceAll('"', '""')}"`)
-          .raw()
-          .all();
-        const lines = rows.map((row) => JSON.stringify(row)).toSorted();
-        hash.update(name).update("\n").update(lines.join("\n"));
-      }
-      return hash.digest("hex");
-    } finally {
-      this.paused = false;
-    }
+  #hash(): string | Promise<string | undefined> {
+    return this.#tap.hash();
   }
 
   #acquire(): CallSlot {
@@ -374,22 +310,54 @@ export class SessionTrace {
     this.#slots.set(slot, {
       before: alone ? this.#hash() : undefined,
       overlapped: !alone,
+      statements: 0,
     });
     return slot;
   }
 
-  #release(slot: CallSlot, error: unknown): void {
+  /**
+   * Ends a call. Settles synchronously when the engine's hash is synchronous,
+   * otherwise once the after-hash is read, so the caller sees the call end
+   * only after its `CallEnd` is logged.
+   */
+  #release(slot: CallSlot, error: unknown): Promise<void> | undefined {
     const state = this.#slots.get(slot);
     this.#slots.delete(slot);
     if (this.#injectionSlot === slot) this.#injectionSlot = undefined;
-    const net: NetEffect =
-      state?.before === undefined || state.overlapped ? "unknown"
-      : this.#hash() === state.before ? "no"
-      : "yes";
-    this.#log({
-      action: "CallEnd",
-      params: [slot, classifyCallResult(error), net],
-      ...(error === undefined ? {} : { error: describeError(error) }),
+    const end = (net: NetEffect): void => {
+      this.#log({
+        action: "CallEnd",
+        params: [slot, classifyCallResult(error), net],
+        ...(error === undefined ? {} : { error: describeError(error) }),
+      });
+    };
+    // An asynchronous hash cannot be read once the callback settled: the
+    // transaction may be closing under it, and an unawaited call would
+    // otherwise log its end after the transaction's own commit.
+    if (
+      state?.before === undefined ||
+      state.overlapped ||
+      (this.#tap.hashIsAsync && this.#settled)
+    ) {
+      end("unknown");
+      return undefined;
+    }
+    const after = this.#hash();
+    if (typeof state.before === "string" && typeof after === "string") {
+      end(after === state.before ? "no" : "yes");
+      return undefined;
+    }
+    return Promise.all([state.before, after]).then(([before, now]) => {
+      end(
+        before === undefined || now === undefined ?
+          // An aborted PostgreSQL transaction cannot be read, but a call that
+          // sent no statement changed nothing.
+          state.statements === 0 ?
+            "no"
+          : "unknown"
+        : before === now ? "no"
+        : "yes",
+      );
     });
   }
 
@@ -413,18 +381,21 @@ export class SessionTrace {
     try {
       result = callContext.run(slot, () => method.apply(target, args));
     } catch (error) {
-      this.#release(slot, error);
+      void this.#release(slot, error);
       throw error;
     }
     if (isPromiseLike(result)) {
       return Promise.resolve(result).then(
         (value) => {
-          this.#release(slot, undefined);
-          return value;
+          const ending = this.#release(slot, undefined);
+          return ending === undefined ? value : ending.then(() => value);
         },
         (error: unknown) => {
-          this.#release(slot, error);
-          throw error;
+          const ending = this.#release(slot, error);
+          if (ending === undefined) throw error;
+          return ending.then(() => {
+            throw error;
+          });
         },
       );
     }

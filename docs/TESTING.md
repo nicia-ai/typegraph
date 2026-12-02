@@ -217,9 +217,15 @@ database, and when the transaction may commit. It is checked two ways, both in
    is hidden state the checker infers from what TypeGraph later refuses. A
    fault sweep fails each write of each listed operation in turn and checks
    that the caller can catch the failure and keep going without committing a
-   partial write.
+   partial write. The same scenarios and sweep run on PostgreSQL, in-process
+   on PGlite, as `transaction-session-conformance-pglite.test.ts` (in the
+   `pglite` project) under `Engine = "pg"`. There the injected failure is a
+   statement the server itself rejects, so PostgreSQL really aborts the
+   transaction, or the open savepoint, and the check covers how TypeGraph
+   reacts. PGlite is one serial connection: this certifies single-session
+   abort and savepoint semantics, not contention.
 
-`KNOWN_NONCONFORMANCE` lists recorded defects by scenario. Its entries must
+`KNOWN_NONCONFORMANCE` lists recorded defects by engine and scenario. Its entries must
 fail conformance, so the fix for one fails the suite until its entry is
 deleted in the same diff.
 

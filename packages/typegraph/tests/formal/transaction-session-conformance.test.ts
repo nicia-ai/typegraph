@@ -2,68 +2,29 @@
  * Records real SQLite transactions and checks each against
  * specs/TransactionSession.tla. A scenario listed in KNOWN_NONCONFORMANCE is a
  * recorded defect: its check must fail, so fixing the defect fails this test
- * until the entry is removed.
+ * until the entry is removed. The PostgreSQL counterpart, over PGlite, is
+ * transaction-session-conformance-pglite.test.ts.
  */
 import type BetterSqlite3 from "better-sqlite3";
 import { describe, expect, it } from "vitest";
-import { z } from "zod";
 
-import {
-  asNodeId,
-  createStoreWithSchema,
-  defineEdge,
-  defineGraph,
-  defineNode,
-  disjointWith,
-  type TransactionContext,
-} from "../../src";
+import { createStoreWithSchema } from "../../src";
 import { createLocalSqliteBackend } from "../../src/backend/sqlite/local";
 import {
-  describeConformance,
-  type InjectedWriteFailure,
-  SessionTrace,
-} from "./session-trace";
-
-const Person = defineNode("Person", {
-  schema: z.object({ email: z.string() }),
-});
-const Company = defineNode("Company", {
-  schema: z.object({ name: z.string() }),
-});
-const worksAt = defineEdge("worksAt", { schema: z.object({}) });
-
-const graph = defineGraph({
-  id: "formal_session",
-  nodes: {
-    Person: {
-      type: Person,
-      unique: [
-        {
-          name: "email",
-          fields: ["email"],
-          scope: "kind",
-          collation: "binary",
-        },
-      ],
-    },
-    Company: { type: Company },
-  },
-  edges: {
-    worksAt: {
-      type: worksAt,
-      from: [Person],
-      to: [Company],
-      cardinality: "one",
-    },
-  },
-  ontology: [disjointWith(Person, Company)],
-});
-
-type Tx = TransactionContext<typeof graph>;
-type Store = Awaited<ReturnType<typeof createStoreWithSchema<typeof graph>>>[0];
-
-const PERSON = (id: string) => ({ kind: "Person", id }) as const;
-const COMPANY = (id: string) => ({ kind: "Company", id }) as const;
+  FAULT_SWEEP,
+  graph,
+  KNOWN_NONCONFORMANCE,
+  MAX_SWEPT_WRITE,
+  type Scenario,
+  SCENARIOS,
+  seed,
+  sweptScenario,
+  type Tx,
+  type Verdict,
+  verdicts,
+} from "./session-scenarios";
+import { sqliteTap } from "./session-taps";
+import { SessionTrace } from "./session-trace";
 
 async function openSession() {
   const { backend, db } = createLocalSqliteBackend();
@@ -73,214 +34,13 @@ async function openSession() {
   return { store, database };
 }
 
-/** Committed state every scenario starts from. */
-async function seed(store: Store): Promise<void> {
-  await store.nodes.Person.create({ email: "p1@x" }, { id: "p1" });
-  await store.nodes.Person.create({ email: "p2@x" }, { id: "p2" });
-  await store.nodes.Company.create({ name: "k1" }, { id: "k1" });
-  await store.nodes.Person.create({ email: "gone@x" }, { id: "gone" });
-  await store.nodes.Person.delete(asNodeId<typeof Person>("gone"));
-}
-
-async function ignoreRejection(promise: Promise<unknown>): Promise<void> {
-  try {
-    await promise;
-  } catch {
-    // The scenario's caller catches the failure and carries on.
-  }
-}
-
-type Scenario = Readonly<{
-  name: string;
-  body: (tx: Tx) => Promise<unknown>;
-  inject?: InjectedWriteFailure;
-  /** SQL run before the trace starts, e.g. a trigger that ends the transaction. */
-  setup?: string;
-}>;
-
-const SCENARIOS: readonly Scenario[] = [
-  {
-    name: "ordinary writes and a read commit",
-    body: async (tx) => {
-      await tx.nodes.Person.create({ email: "a@x" }, { id: "a" });
-      await tx.nodes.Person.update(asNodeId<typeof Person>("a"), {
-        email: "b@x",
-      });
-      await tx.nodes.Person.getById(asNodeId<typeof Person>("a"));
-    },
-  },
-  {
-    name: "a caught uniqueness refusal leaves the transaction usable",
-    body: async (tx) => {
-      await ignoreRejection(
-        tx.nodes.Person.create({ email: "p1@x" }, { id: "a" }),
-      );
-      await tx.nodes.Person.create({ email: "c@x" }, { id: "c" });
-    },
-  },
-  {
-    name: "a caught disjointness refusal on create leaves the transaction usable",
-    body: async (tx) => {
-      await ignoreRejection(
-        tx.nodes.Person.create({ email: "k@x" }, { id: "k1" }),
-      );
-      await tx.nodes.Person.create({ email: "c@x" }, { id: "c" });
-    },
-  },
-  {
-    name: "a caught disjointness refusal on resurrection leaves the transaction usable",
-    body: async (tx) => {
-      await tx.nodes.Company.create({ name: "gone" }, { id: "gone" });
-      await ignoreRejection(
-        tx.nodes.Person.upsertById("gone", { email: "z@x" }),
-      );
-      await tx.nodes.Person.create({ email: "c@x" }, { id: "c" });
-    },
-  },
-  {
-    name: "a caught edge batch with a duplicate id leaves nothing behind",
-    body: async (tx) => {
-      await ignoreRejection(
-        tx.edges.worksAt.bulkCreate([
-          { id: "dup", from: PERSON("p1"), to: COMPANY("k1"), props: {} },
-          { id: "dup", from: PERSON("p2"), to: COMPANY("k1"), props: {} },
-        ]),
-      );
-      await tx.nodes.Person.create({ email: "c@x" }, { id: "c" });
-    },
-  },
-  {
-    name: "a call refused after the callback returned rejects the transaction",
-    body: async (tx) => {
-      await tx.nodes.Person.create({ email: "a@x" }, { id: "a" });
-      void ignoreRejection(
-        tx.nodes.Person.create({ email: "a@x" }, { id: "b" }),
-      );
-    },
-  },
-  {
-    name: "no statement follows SQLite ending the transaction",
-    setup: `CREATE TRIGGER end_transaction BEFORE INSERT ON typegraph_nodes
-            WHEN NEW.id = 'poison'
-            BEGIN SELECT RAISE(ROLLBACK, 'ended by the engine'); END`,
-    body: async (tx) => {
-      await tx.nodes.Person.create({ email: "a@x" }, { id: "a" });
-      await ignoreRejection(
-        tx.nodes.Person.create({ email: "poison@x" }, { id: "poison" }),
-      );
-      await tx.nodes.Person.create({ email: "c@x" }, { id: "c" });
-    },
-  },
-  {
-    name: "overlapping calls commit",
-    body: async (tx) => {
-      await Promise.all([
-        tx.nodes.Person.create({ email: "a@x" }, { id: "a" }),
-        tx.nodes.Person.create({ email: "b@x" }, { id: "b" }),
-        tx.nodes.Company.create({ name: "k2" }, { id: "k2" }),
-      ]);
-    },
-  },
-];
-
-/**
- * Write calls swept with an injected statement failure at each of their
- * writes in turn. The caller catches the failure and keeps writing.
- */
-const FAULT_SWEEP: readonly Readonly<{
-  call: string;
-  run: (tx: Tx) => Promise<unknown>;
-}>[] = [
-  {
-    call: "tx.nodes.Person.create",
-    run: (tx) => tx.nodes.Person.create({ email: "a@x" }, { id: "a" }),
-  },
-  {
-    call: "tx.nodes.Person.update",
-    run: (tx) =>
-      tx.nodes.Person.update(asNodeId<typeof Person>("p1"), { email: "new@x" }),
-  },
-  {
-    call: "tx.nodes.Person.upsertById",
-    run: (tx) => tx.nodes.Person.upsertById("gone", { email: "back@x" }),
-  },
-  {
-    call: "tx.nodes.Person.delete",
-    run: (tx) => tx.nodes.Person.delete(asNodeId<typeof Person>("p1")),
-  },
-  {
-    call: "tx.nodes.Person.hardDelete",
-    run: (tx) => tx.nodes.Person.hardDelete(asNodeId<typeof Person>("p2")),
-  },
-  {
-    call: "tx.nodes.Person.bulkCreate",
-    run: (tx) =>
-      tx.nodes.Person.bulkCreate([
-        { id: "a", props: { email: "a@x" } },
-        { id: "b", props: { email: "b@x" } },
-      ]),
-  },
-  {
-    call: "tx.nodes.Person.bulkUpsertById",
-    run: (tx) =>
-      tx.nodes.Person.bulkUpsertById([
-        { id: "p1", props: { email: "p1b@x" } },
-        { id: "a", props: { email: "a@x" } },
-      ]),
-  },
-  {
-    call: "tx.nodes.Person.getOrCreateByConstraint",
-    run: (tx) =>
-      tx.nodes.Person.getOrCreateByConstraint("email", { email: "goc@x" }),
-  },
-  {
-    call: "tx.edges.worksAt.create",
-    run: (tx) => tx.edges.worksAt.create(PERSON("p1"), COMPANY("k1"), {}),
-  },
-  {
-    call: "tx.edges.worksAt.bulkCreate",
-    run: (tx) =>
-      tx.edges.worksAt.bulkCreate([
-        { from: PERSON("p1"), to: COMPANY("k1"), props: {} },
-        { from: PERSON("p2"), to: COMPANY("k1"), props: {} },
-      ]),
-  },
-];
-
-const MAX_SWEPT_WRITE = 8;
-
-function sweptScenario(
-  call: string,
-  run: (tx: Tx) => Promise<unknown>,
-  nth: number,
-): Scenario {
-  return {
-    name: `${call} survives a failure at write ${nth}`,
-    inject: { call, nth },
-    body: async (tx: Tx) => {
-      await ignoreRejection(run(tx));
-      await tx.nodes.Person.create({ email: "after@x" }, { id: "after" });
-    },
-  };
-}
-
-/** Recorded defects, by scenario name. Remove an entry when its fix lands. */
-const KNOWN_NONCONFORMANCE: Readonly<Record<string, string>> = {
-  "a caught edge batch with a duplicate id leaves nothing behind":
-    "edge creates track no effects: the cardinality claim lands, the edge insert fails, and the orphan claim commits",
-  "tx.edges.worksAt.create survives a failure at write 2":
-    "edge creates track no effects: a failed edge insert after its claim commits the orphan claim",
-  "tx.edges.worksAt.bulkCreate survives a failure at write 2":
-    "edge creates track no effects: a failed edge batch insert after its claims commits the orphan claims",
-  "no statement follows SQLite ending the transaction":
-    "claim compensation runs after SQLite ended the transaction, so it autocommits outside any transaction",
-};
-
 async function runScenario(scenario: Scenario) {
   const { store, database } = await openSession();
   await seed(store);
-  if (scenario.setup !== undefined) database.exec(scenario.setup);
-  const trace = new SessionTrace(database, {
+  if (scenario.sqliteOnly !== undefined) {
+    database.exec(scenario.sqliteOnly.setup);
+  }
+  const trace = new SessionTrace(sqliteTap(database), {
     ...(scenario.inject === undefined ? {} : { inject: scenario.inject }),
   });
   const outcome = await trace.run<Tx>(
@@ -290,41 +50,15 @@ async function runScenario(scenario: Scenario) {
   return { trace, outcome, result: trace.check() };
 }
 
-type Verdict = Readonly<{
-  scenario: string;
-  conforms: boolean;
-  report?: string;
-}>;
-
-/** The verdict the ledger expects, and the one the trace earned. */
-function verdicts(
-  scenario: Scenario,
-  trace: SessionTrace,
-  result: ReturnType<SessionTrace["check"]>,
-): Readonly<{ expected: Verdict; actual: Verdict }> {
-  const expected = {
-    scenario: scenario.name,
-    conforms: !(scenario.name in KNOWN_NONCONFORMANCE),
-  };
-  const conforms = result.status === "conforms";
-  const actual =
-    conforms === expected.conforms ?
-      { scenario: scenario.name, conforms }
-    : {
-        scenario: scenario.name,
-        conforms,
-        report: [
-          KNOWN_NONCONFORMANCE[scenario.name] ?? "not a recorded defect",
-          describeConformance(result, trace.observations),
-        ].join("\n"),
-      };
-  return { expected, actual };
-}
-
 describe("TransactionSession conformance (SQLite)", () => {
   it.each(SCENARIOS)("$name", async (scenario) => {
     const { trace, result } = await runScenario(scenario);
-    const { expected, actual } = verdicts(scenario, trace, result);
+    const { expected, actual } = verdicts(
+      KNOWN_NONCONFORMANCE.sqlite,
+      scenario,
+      trace,
+      result,
+    );
     expect(actual).toEqual(expected);
   });
 
@@ -336,7 +70,12 @@ describe("TransactionSession conformance (SQLite)", () => {
         const scenario = sweptScenario(call, run, nth);
         const { trace, result } = await runScenario(scenario);
         if (!trace.injected) break;
-        const verdict = verdicts(scenario, trace, result);
+        const verdict = verdicts(
+          KNOWN_NONCONFORMANCE.sqlite,
+          scenario,
+          trace,
+          result,
+        );
         expected.push(verdict.expected);
         actual.push(verdict.actual);
       }
