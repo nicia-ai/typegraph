@@ -60,7 +60,10 @@ import {
   backendDerivationChain,
   deriveTransactionSessionBackendByMember,
 } from "./derive-backend";
-import { registerAdmittedMember } from "./no-change-receipt";
+import {
+  registerAdmittedMember,
+  takeNoChangeReceipt,
+} from "./no-change-receipt";
 import {
   dispatchesNoStatement,
   dispatchStatementClass,
@@ -210,7 +213,9 @@ function observeDispatchFailure(session: GatewaySession, error: unknown): void {
  * the dispatch settles, fulfilled or rejected, when it is effect-bearing. A
  * synchronous member stays synchronous; a refused one rejects. `query` is
  * the dispatch's first argument, which the owned recovery of a TypeGraph
- * savepoint unit is identified by.
+ * savepoint unit is identified by. A dispatch of `attempt`, an admitted
+ * member, whose value or failure carries the adapter's receipt that its whole
+ * submission changed nothing ({@link leftNoChange}) is not charged.
  */
 function dispatchThroughGateway(
   session: GatewaySession,
@@ -219,6 +224,7 @@ function dispatchThroughGateway(
   query: unknown,
   invoke: () => unknown,
   charge: GatewayCharge | undefined,
+  attempt?: GatewayAttempt,
 ): unknown {
   dispatchObserver?.({ member, statementClass });
   const refusal = nativeStatementRefusal(
@@ -230,16 +236,19 @@ function dispatchThroughGateway(
   if (refusal !== undefined && !dispatchesNoStatement(member))
     return Promise.reject(refusal);
   const charged = statementClass === "effect" ? charge : undefined;
+  const settle = (settled: unknown): void => {
+    if (charged !== undefined && !leftNoChange(attempt, settled)) charged();
+  };
   let result: unknown;
   try {
     result = invoke();
   } catch (error) {
-    charged?.();
+    settle(error);
     observeDispatchFailure(session, error);
     throw error;
   }
   if (!isPromiseLike(result)) {
-    charged?.();
+    settle(result);
     return result;
   }
   if (charged === undefined) {
@@ -253,15 +262,52 @@ function dispatchThroughGateway(
   }
   return Promise.resolve(result).then(
     (value) => {
-      charged();
+      settle(value);
       return value;
     },
     (error: unknown) => {
-      charged();
+      settle(error);
       observeDispatchFailure(session, error);
       throw error;
     },
   );
+}
+
+/** The admitted member a dispatch called, and the arguments it was called with. */
+type GatewayAttempt = Readonly<{
+  member: object;
+  args: readonly unknown[];
+}>;
+
+/**
+ * Whether `settled`, what `attempt` settled with (its value or its failure),
+ * proves it left its whole submission unchanged: the adapter's one-shot
+ * no-change receipt (`takeNoChangeReceipt`), carried on `settled` or, for a
+ * member that returns no object, on its single argument, bound to the native
+ * member `attempt` admitted and to exactly the arguments it was handed. A
+ * receipt that covers only the failed chunk of a batch, earlier chunks
+ * having written, proves nothing for the submission; a custom or decorated
+ * member carries none.
+ */
+function leftNoChange(
+  attempt: GatewayAttempt | undefined,
+  settled: unknown,
+): boolean {
+  if (attempt === undefined) return false;
+  const [first] = attempt.args;
+  const submitted: readonly object[] =
+    Array.isArray(first) ? first.filter((entry) => isObject(entry))
+    : isObject(first) ? [first]
+    : [];
+  for (const subject of [settled, first]) {
+    const receipt = takeNoChangeReceipt(subject, submitted, attempt.member);
+    if (receipt !== undefined) return receipt.scope === "whole-submission";
+  }
+  return false;
+}
+
+function isObject(value: unknown): value is object {
+  return typeof value === "object" && value !== null;
 }
 
 type GatewayFunction = (...args: readonly unknown[]) => unknown;
@@ -297,6 +343,7 @@ function gatewayFunction(
         args[0],
         () => Reflect.apply(target, receiver, args),
         charge,
+        { member: wrapped, args },
       );
     },
   });
