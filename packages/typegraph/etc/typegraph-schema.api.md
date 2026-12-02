@@ -8446,7 +8446,7 @@ type TransactionReceipt = Readonly<{
         nodes: Readonly<Record<string, number>>;
         edges: Readonly<Record<string, number>>;
         identity: IdentityWriteSummary;
-        clears: number;
+        clears?: number;
         total: number;
     }>;
     cascadedParts: readonly CompositionCascadedPart[];

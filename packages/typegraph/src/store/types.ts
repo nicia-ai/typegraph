@@ -1079,8 +1079,13 @@ export type TransactionReceipt = Readonly<{
     /**
      * Completed `tx.clear()` calls. Each one counts as a single write intent,
      * however many rows it deleted.
+     *
+     * Every receipt TypeGraph returns carries it. It is optional only so a
+     * receipt authored outside TypeGraph (a hand-written `Store`, or evidence
+     * recorded before clears were counted) stays assignable; absent means no
+     * clear.
      */
-    clears: number;
+    clears?: number;
     /** Sum of all node, edge, identity, and clear write intents. */
     total: number;
   }>;

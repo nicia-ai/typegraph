@@ -24,6 +24,27 @@ import type {
   TransactionReceipt,
 } from "./types";
 
+/**
+ * A receipt as TypeGraph produces it, with `writes.clears` present.
+ * {@link TransactionReceipt} keeps the count optional at the public boundary,
+ * where a receipt may have been authored outside TypeGraph.
+ */
+export type ResolvedTransactionReceipt = TransactionReceipt &
+  Readonly<{ writes: Readonly<{ clears: number }> }>;
+
+/**
+ * The one reader of an absent `writes.clears`: a receipt that omits it
+ * recorded no clear.
+ */
+export function resolveTransactionReceipt(
+  receipt: TransactionReceipt,
+): ResolvedTransactionReceipt {
+  return {
+    ...receipt,
+    writes: { ...receipt.writes, clears: receipt.writes.clears ?? 0 },
+  };
+}
+
 export type NodeWriteMethodName = (typeof NODE_WRITE_NAMES)[number];
 export type EdgeWriteMethodName = (typeof EDGE_WRITE_NAMES)[number];
 
@@ -103,7 +124,9 @@ export type TransactionReceiptRecorder = Readonly<{
    * so the receipt never counts a write that does not commit.
    */
   checkpoint: () => () => void;
-  snapshot: (recorded?: TransactionReceipt["recorded"]) => TransactionReceipt;
+  snapshot: (
+    recorded?: TransactionReceipt["recorded"],
+  ) => ResolvedTransactionReceipt;
   /**
    * Seals the recorder: every subsequent write through a collection wrapped with
    * it (see {@link wrapTransactionCollections}) throws. Used to fail loud when a
@@ -312,7 +335,7 @@ export function createTransactionReceiptRecorder(
       };
     },
 
-    snapshot(recorded): TransactionReceipt {
+    snapshot(recorded): ResolvedTransactionReceipt {
       // Spread, not `Object.assign` onto a fresh null-prototype bucket. Both
       // keep a prototype-colliding kind name readable, but the receipt is
       // RETURNED to the caller, and a spread is the boundary copy that also

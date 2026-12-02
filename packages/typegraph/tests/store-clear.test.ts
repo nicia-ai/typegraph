@@ -683,10 +683,10 @@ describe("tx.clear() edge cases", () => {
       let refusal: unknown;
       try {
         const adopted = store.withTransaction(db);
-        sqlite.prepare = ((source: string) => {
+        sqlite.prepare = (source: string) => {
           preparedDuringRefusal.push(source);
           return originalPrepare(source);
-        });
+        };
         refusal = await adopted.clear().catch((error: unknown) => error);
         sqlite.prepare = originalPrepare;
         await adopted.nodes.Person.create({
