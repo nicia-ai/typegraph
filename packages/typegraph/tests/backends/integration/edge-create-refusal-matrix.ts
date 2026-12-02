@@ -263,6 +263,14 @@ type MatrixCase = Readonly<{
    * the one statement that would have claimed, so it changes nothing there.
    */
   claimsBeforeRefusalOnSqlite?: true;
+  /**
+   * The carrier's durable identity is held by a live edge, so the create
+   * converges onto that owner through the identity conflict arm: an update of
+   * the owner row in place, which fires its update triggers and so cannot be
+   * proven to change nothing. Inside `store.transaction` the identity refusal
+   * that follows dooms the transaction on every backend (contract G2).
+   */
+  refusedAfterIdentityConvergence?: true;
   /** Lanes and receivers where today's Store does something else. */
   defects?: readonly CreateDefect[];
   /** Rows this case needs beyond the shared seed, written before it runs. */
@@ -321,6 +329,7 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["identity"],
     carrier: "mxIdentity a->b label ab",
     wins: IDENTITY,
+    refusedAfterIdentityConvergence: true,
     run: (s) => s.edges.mxIdentity.create(ITEM.a, ITEM.b, { label: "ab" }),
   },
   // ---- single causes on a one-axis kind (the fused one-claim path) ----
@@ -443,6 +452,7 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dead", "identity"],
     carrier: "mxIdentity c->dead label cdead",
     wins: IDENTITY,
+    refusedAfterIdentityConvergence: true,
     prepare: seedIdentityEdgeOntoDeadNode,
     run: (s) =>
       s.edges.mxIdentity.create(ITEM.c, ITEM.dead, { label: "cdead" }),
@@ -568,6 +578,7 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dupId", "identity"],
     carrier: "mxIdentity a->b label ab id i-cd",
     wins: IDENTITY,
+    refusedAfterIdentityConvergence: true,
     run: (s) =>
       s.edges.mxIdentity.create(
         ITEM.a,
@@ -725,8 +736,8 @@ export function registerEdgeCreateRefusalMatrixIntegrationTests(
           const isPg = lane["dialect"] === "postgres";
           const dooms =
             receiver === "transaction" &&
-            !isPg &&
-            matrixCase.claimsBeforeRefusalOnSqlite === true;
+            ((!isPg && matrixCase.claimsBeforeRefusalOnSqlite === true) ||
+              matrixCase.refusedAfterIdentityConvergence === true);
           const expectedNext = isPg || dooms ? [doom, doom] : ["read", "wrote"];
           expect(next).toEqual(inspectDuplicate ? expectedNext : undefined);
           expectCreateOutcome({

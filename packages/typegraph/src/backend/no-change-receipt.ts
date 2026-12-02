@@ -22,9 +22,6 @@ const NO_CHANGE_RECEIPT = typeGraphGlobalSymbol("no-change-receipt-v1");
  * - `command.unsupported`: the port answered before running any statement.
  * - `command.rejected`: the create's insert selected no row (dead endpoint,
  *   stale fence, occupied axis or identity).
- * - `command.found`: a single convergent edge create matched an existing row:
- *   the durable conflict arm rewrote its identity key with its own value, and
- *   the dynamic one inserted nothing.
  * - `node-insert-if-absent.occupied`: `ON CONFLICT DO NOTHING` returned no row.
  * - `node-insert-schema-fence.refused`: the fence predicate selected no row.
  * - `node-insert.duplicate-key`: the engine refused the statement atomically.
@@ -40,7 +37,6 @@ export const NO_CHANGE_BRANCHES = [
   "node-claim-fused.conflict",
   "command.unsupported",
   "command.rejected",
-  "command.found",
   "node-insert-if-absent.occupied",
   "node-insert-schema-fence.refused",
   "node-insert.duplicate-key",

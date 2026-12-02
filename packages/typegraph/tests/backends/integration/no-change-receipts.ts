@@ -681,49 +681,6 @@ const PROOFS: Readonly<Record<NoChangeBranch, readonly Proof[]>> = {
     },
   ],
 
-  "command.found": [
-    {
-      name: "edge.converge-create on a live durable identity returns its owner",
-      async run(harness) {
-        const owner = requireDefined(
-          await harness.store.backend.getEdge(harness.graphId, "i-ab"),
-        );
-        const identity = {
-          name: requireDefined(owner.match_identity_name),
-          key: requireDefined(owner.match_identity_key),
-        };
-        const command: GraphCommand = {
-          kind: "edge.converge-create",
-          plan: {
-            entity: "edge",
-            params: {
-              ...edgeParams(
-                harness.graphId,
-                "converge-found",
-                ITEM.a,
-                ITEM.b,
-                "mxIdentity",
-              ),
-              matchIdentity: identity,
-            },
-          },
-          match: { kind: "durable", identity },
-        };
-        const observation = await harness.observe((tx) => {
-          const member = tx.commands.execute;
-          return callMember(member, [command], () =>
-            member(command, TRANSACTION_CONTEXT),
-          );
-        });
-        expect(valueOf(observation)).toMatchObject({
-          outcome: "found",
-          row: { id: "i-ab" },
-        });
-        expectIdentical(observation, "command.found");
-      },
-    },
-  ],
-
   "node-insert-if-absent.occupied": [
     {
       name: "insertNodeIfAbsent on an occupied id",

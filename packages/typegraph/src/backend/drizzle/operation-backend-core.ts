@@ -4808,15 +4808,13 @@ export function createCommonOperationBackend(
     operationStrategy.buildInsertNodeWithProjections;
 
   /**
-   * `result`, a command answer that left every table as it found it (it ran
-   * no statement, its insert selected no row, or its convergence matched an
-   * existing row), carrying a receipt bound to the command port's execute
-   * member.
+   * `result`, a command refusal which ran no statement or whose insert selected
+   * no row, carrying a receipt bound to the command port's execute member.
    */
   function noChangeCommandResult<Result extends GraphCommandResult>(
     result: Result,
     command: GraphCommand,
-    branch: "command.unsupported" | "command.rejected" | "command.found",
+    branch: "command.unsupported" | "command.rejected",
   ): Result {
     mintNoChangeReceipt({
       subject: result,
@@ -5258,11 +5256,11 @@ export function createCommonOperationBackend(
     switch (row["write_discriminator"]) {
       case 0:
       case "0": {
-        return noChangeCommandResult(
-          { outcome: "found", entity: "edge", row: rowMappers.toEdgeRow(row) },
-          command,
-          "command.found",
-        );
+        return {
+          outcome: "found",
+          entity: "edge",
+          row: rowMappers.toEdgeRow(row),
+        };
       }
       case 1:
       case "1": {
