@@ -46,10 +46,7 @@ function both(invariant: string): MutantExpectation["violates"] {
 const MUTANTS: readonly MutantExpectation[] = [
   { mutant: "admit-when-doomed", violates: both("NoMisadmission") },
   { mutant: "admit-after-settle", violates: both("NoMisadmission") },
-  {
-    mutant: "ignore-engine-abort",
-    violates: { sqlite: "NoMisadmission", pg: "NoStatementOnDeadGeneration" },
-  },
+  { mutant: "ignore-engine-abort", violates: both("NoMisadmission") },
   {
     mutant: "open-unit-beside-sibling",
     violates: both("NoUnitBesideSibling"),
@@ -62,6 +59,8 @@ const MUTANTS: readonly MutantExpectation[] = [
   { mutant: "ignore-late-failure", violates: both("NoCommitAfterLateFailure") },
   { mutant: "doom-refusals", violates: both("NoNeedlessDoom") },
   { mutant: "skip-drain", violates: both("DrainBeforeSettle") },
+  { mutant: "release-with-pending", violates: both("NoStrayCommit") },
+  { mutant: "swallow-row-failure", violates: both("NoStrayCommit") },
 ];
 
 describe("TransactionSession spec", () => {

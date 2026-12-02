@@ -44,7 +44,8 @@ VARIABLES
   cb,          \* "running" | "returned" | "threw"
   call,        \* call slot -> "idle" | "active" | "refusing"
   unit,        \* the call holding the savepoint unit, or NoCall
-  unitState,   \* "none" | "open" | "aborted" | "rolledback"
+  unitState,   \* "none" | "open" | "pending" | "aborted" | "rolledback"
+               \* pending: a failure after an effect inside the unit; it must roll back
   tx,          \* "open" | "committed" | "rejected"
   \* History, read only by the invariants:
   partial,     \* some call ended unsuccessfully after changing the database
@@ -54,11 +55,12 @@ VARIABLES
   deadStmt,    \* a statement went to a generation that cannot take one
   overlap,     \* a savepoint unit opened beside an active sibling
   undrained,   \* the transaction settled while a call was still in flight
-  lostRecovery \* a savepoint rollback failed
+  lostRecovery, \* a savepoint rollback failed
+  stray        \* an effect of a failed step survived without dooming the transaction
 
 vars == <<gen, doomed, cb, call, unit, unitState, tx,
-          partial, lateFail, misadmit, needless, deadStmt, overlap, undrained, lostRecovery>>
-history == <<partial, lateFail, misadmit, needless, deadStmt, overlap, undrained, lostRecovery>>
+          partial, lateFail, misadmit, needless, deadStmt, overlap, undrained, lostRecovery, stray>>
+history == <<partial, lateFail, misadmit, needless, deadStmt, overlap, undrained, lostRecovery, stray>>
 
 TypeOK ==
   /\ gen \in {"live", "aborted", "ended"}
@@ -66,9 +68,10 @@ TypeOK ==
   /\ cb \in {"running", "returned", "threw"}
   /\ call \in [Calls -> {"idle", "active", "refusing"}]
   /\ unit \in Calls \cup {NoCall}
-  /\ unitState \in {"none", "open", "aborted", "rolledback"}
+  /\ unitState \in {"none", "open", "pending", "aborted", "rolledback"}
   /\ tx \in {"open", "committed", "rejected"}
-  /\ {partial, lateFail, misadmit, needless, deadStmt, overlap, undrained, lostRecovery}
+  /\ {partial, lateFail, misadmit, needless, deadStmt, overlap, undrained, lostRecovery,
+      stray}
        \subseteq BOOLEAN
 
 Init ==
@@ -81,6 +84,7 @@ Init ==
   /\ tx = "open"
   /\ partial = FALSE /\ lateFail = FALSE /\ misadmit = FALSE /\ needless = FALSE
   /\ deadStmt = FALSE /\ overlap = FALSE /\ undrained = FALSE /\ lostRecovery = FALSE
+  /\ stray = FALSE
 
 Open == tx = "open"
 Drained == \A c \in Calls : call[c] = "idle"
@@ -109,7 +113,7 @@ CallStart(c) ==
   /\ call' = [call EXCEPT ![c] = IF Refuses(c) THEN "refusing" ELSE "active"]
   /\ misadmit' = (misadmit \/ (MustRefuse(c) /\ ~Refuses(c)))
   /\ UNCHANGED <<gen, doomed, cb, unit, unitState, tx,
-                 partial, lateFail, needless, deadStmt, overlap, undrained, lostRecovery>>
+                 partial, lateFail, needless, deadStmt, overlap, undrained, lostRecovery, stray>>
 
 -----------------------------------------------------------------------------
 (* Statements, as the driver saw them *)
@@ -117,7 +121,7 @@ CallStart(c) ==
 Sendable(c) ==
   /\ gen = "live"
   /\ ~doomed
-  /\ ~(unit = c /\ unitState = "aborted")
+  /\ ~(unit = c /\ unitState \in {"pending", "aborted"})
 
 \* A statement attributed to an active call. Under ignore-engine-abort the
 \* code keeps sending after PostgreSQL aborted; the contract does not.
@@ -129,7 +133,7 @@ CanSend(c) ==
 SendStatement(c) ==
   /\ deadStmt' = (deadStmt \/ ~Sendable(c))
   /\ UNCHANGED <<doomed, cb, call, tx, partial, lateFail, misadmit, needless, overlap, undrained,
-                 lostRecovery>>
+                 lostRecovery, stray>>
 
 Read(c) == CanSend(c) /\ SendStatement(c) /\ UNCHANGED <<gen, unit, unitState>>
 Write(c) == CanSend(c) /\ SendStatement(c) /\ UNCHANGED <<gen, unit, unitState>>
@@ -168,13 +172,13 @@ SavepointOpen(c) ==
   /\ unitState' = "open"
   /\ deadStmt' = (deadStmt \/ ~Sendable(c))
   /\ UNCHANGED <<gen, doomed, cb, call, tx, partial, lateFail, misadmit, needless, undrained,
-                 lostRecovery>>
+                 lostRecovery, stray>>
 
 RollbackTo(c) ==
   /\ Open
   /\ call[c] = "active"
   /\ unit = c
-  /\ unitState \in {"open", "aborted"}
+  /\ unitState \in {"open", "pending", "aborted"}
   /\ unitState' = "rolledback"
   /\ UNCHANGED <<gen, doomed, cb, call, unit, tx, history>>
 
@@ -183,21 +187,52 @@ RollbackToFailed(c) ==
   /\ Open
   /\ call[c] = "active"
   /\ unit = c
-  /\ unitState \in {"open", "aborted"}
+  /\ unitState \in {"open", "pending", "aborted"}
   /\ unitState' = "rolledback"
   /\ doomed' = (doomed \/ Mutant # "ignore-recovery-failure")
   /\ lostRecovery' = TRUE
   /\ UNCHANGED <<gen, cb, call, unit, tx,
-                 partial, lateFail, misadmit, needless, deadStmt, overlap, undrained>>
+                 partial, lateFail, misadmit, needless, deadStmt, overlap, undrained, stray>>
 
 Release(c) ==
   /\ Open
   /\ call[c] = "active"
   /\ unit = c
-  /\ unitState \in {"open", "rolledback"}
+  /\ \/ unitState \in {"open", "rolledback"}
+     \/ unitState = "pending" /\ Mutant = "release-with-pending"
+  /\ stray' = (stray \/ unitState = "pending")
   /\ unit' = NoCall
   /\ unitState' = "none"
-  /\ UNCHANGED <<gen, doomed, cb, call, tx, history>>
+  /\ UNCHANGED <<gen, doomed, cb, call, tx,
+                 partial, lateFail, misadmit, needless, deadStmt, overlap, undrained, lostRecovery>>
+
+\* A step inside an admitted call failed after one of its statements may have
+\* changed the database, and the call carries on: a write frame inside a
+\* composite, or a row a composite reports as a value. Inside the call's open
+\* unit the failure is pending and the unit must roll back; with no unit the
+\* transaction is doomed. Under swallow-row-failure the effect survives.
+StepFailedAfterEffect(c) ==
+  /\ Open
+  /\ call[c] = "active"
+  /\ gen = "live"
+  /\ ~doomed
+  /\ IF unit = c /\ unitState = "open"
+       THEN /\ unitState' = "pending"
+            /\ UNCHANGED <<doomed, stray>>
+       ELSE /\ unitState' = unitState
+            /\ IF Mutant = "swallow-row-failure"
+                 THEN stray' = TRUE /\ UNCHANGED doomed
+                 ELSE doomed' = TRUE /\ UNCHANGED stray
+  /\ UNCHANGED <<gen, cb, call, unit, tx,
+                 partial, lateFail, misadmit, needless, deadStmt, overlap, undrained, lostRecovery>>
+
+\* The transaction can no longer keep its lock order (a row-lock replay was
+\* refused): it ends, whatever the call that observed it was doing.
+LockOrderLost ==
+  /\ Open
+  /\ gen = "live"
+  /\ gen' = "ended"
+  /\ UNCHANGED <<doomed, cb, call, unit, unitState, tx, history>>
 
 -----------------------------------------------------------------------------
 (* A call ends *)
@@ -244,7 +279,7 @@ CallEnd(c, r, n) ==
                                 /\ r \in {"refusal", "failure"}))
   /\ call' = [call EXCEPT ![c] = "idle"]
   /\ UNCHANGED <<gen, cb, unit, unitState, tx, misadmit, deadStmt, overlap, undrained,
-                 lostRecovery>>
+                 lostRecovery, stray>>
 
 -----------------------------------------------------------------------------
 (* The callback and the transaction promise *)
@@ -269,7 +304,7 @@ Commit ==
   /\ tx' = "committed"
   /\ undrained' = (undrained \/ ~Drained)
   /\ UNCHANGED <<gen, doomed, cb, call, unit, unitState,
-                 partial, lateFail, misadmit, needless, deadStmt, overlap, lostRecovery>>
+                 partial, lateFail, misadmit, needless, deadStmt, overlap, lostRecovery, stray>>
 
 Reject ==
   /\ Open
@@ -279,7 +314,7 @@ Reject ==
   /\ tx' = "rejected"
   /\ undrained' = (undrained \/ ~Drained)
   /\ UNCHANGED <<gen, doomed, cb, call, unit, unitState,
-                 partial, lateFail, misadmit, needless, deadStmt, overlap, lostRecovery>>
+                 partial, lateFail, misadmit, needless, deadStmt, overlap, lostRecovery, stray>>
 
 -----------------------------------------------------------------------------
 
@@ -287,8 +322,10 @@ Next ==
   \/ \E c \in Calls :
        \/ CallStart(c) \/ Read(c) \/ Write(c) \/ StatementError(c)
        \/ SavepointOpen(c) \/ RollbackTo(c) \/ RollbackToFailed(c) \/ Release(c)
+       \/ StepFailedAfterEffect(c)
        \/ \E r \in Results, n \in Nets : CallEnd(c, r, n)
   \/ EngineEnded
+  \/ LockOrderLost
   \/ \E how \in {"returned", "threw"} : Settle(how)
   \/ Commit
   \/ Reject
@@ -302,6 +339,7 @@ NoPartialCommit == tx = "committed" => ~partial
 NoCommitAfterLateFailure == tx = "committed" => ~lateFail
 NoCommitOnLostGeneration == tx = "committed" => gen = "live"
 NoCommitAfterFailedRecovery == tx = "committed" => ~lostRecovery
+NoStrayCommit == tx = "committed" => ~stray
 NoMisadmission == ~misadmit
 NoNeedlessDoom == ~needless
 NoStatementOnDeadGeneration == ~deadStmt
