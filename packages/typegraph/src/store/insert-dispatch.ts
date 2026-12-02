@@ -21,24 +21,31 @@ type InsertBackend = StatementBackend;
 export function nodeInsertDispatch(
   backend: InsertBackend,
 ): InsertDispatch<InsertNodeParams, NodeRow> {
+  const {
+    insertNode,
+    insertNodeIfAbsent,
+    insertNodeNoReturn,
+    insertNodesBatch,
+    insertNodesBatchReturning,
+  } = backend;
   return {
-    one: (params) => backend.insertNode(params),
+    one: (params) => insertNode(params),
     ifAbsent:
-      backend.insertNodeIfAbsent === undefined ?
-        undefined
-      : (params) => requireDefined(backend.insertNodeIfAbsent)(params),
+      insertNodeIfAbsent === undefined ? undefined : (
+        (params) => insertNodeIfAbsent(params)
+      ),
     oneNoReturn:
-      backend.insertNodeNoReturn === undefined ?
-        undefined
-      : (params) => requireDefined(backend.insertNodeNoReturn)(params),
+      insertNodeNoReturn === undefined ? undefined : (
+        (params) => insertNodeNoReturn(params)
+      ),
     batch:
-      backend.insertNodesBatch === undefined ?
-        undefined
-      : (params) => requireDefined(backend.insertNodesBatch)(params),
+      insertNodesBatch === undefined ? undefined : (
+        (params) => insertNodesBatch(params)
+      ),
     batchReturning:
-      backend.insertNodesBatchReturning === undefined ?
-        undefined
-      : (params) => requireDefined(backend.insertNodesBatchReturning)(params),
+      insertNodesBatchReturning === undefined ? undefined : (
+        (params) => insertNodesBatchReturning(params)
+      ),
   };
 }
 
