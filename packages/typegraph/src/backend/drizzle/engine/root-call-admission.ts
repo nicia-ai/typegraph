@@ -118,9 +118,18 @@ export type RootCallAdmission = Readonly<{
  */
 const STATEMENT_MEMBER_KEYS = ["execute"] as const;
 
+/**
+ * The control member admitted as a read: `lockNodes` locks the rows it reads
+ * and writes no row, so it runs beside other reads as a read does.
+ */
+const LOCKING_READ_MEMBER_KEYS = [
+  "lockNodes",
+] as const satisfies readonly (typeof GRAPH_BACKEND_MEMBER_CLASSES.control)[number][];
+
 /** Members admitted as reads (see the module comment). */
 const ROOT_READ_MEMBER_KEYS: ReadonlySet<string> = new Set<string>([
   ...GRAPH_BACKEND_MEMBER_CLASSES.read,
+  ...LOCKING_READ_MEMBER_KEYS,
   ...STATEMENT_MEMBER_KEYS,
 ]);
 
