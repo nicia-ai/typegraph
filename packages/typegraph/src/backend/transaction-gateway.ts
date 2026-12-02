@@ -35,7 +35,10 @@ import { CompilerInvariantError } from "../errors";
 import { createDataKeyedBag } from "../utils/object";
 import { carryAtomicMutationSessionRegistration } from "./capabilities/atomic-mutation-program";
 import { hasAtomicSqlProgramRegistration } from "./capabilities/atomic-sql-program";
-import { deriveTransactionSessionBackendByMember } from "./derive-backend";
+import {
+  backendDerivationChain,
+  deriveTransactionSessionBackendByMember,
+} from "./derive-backend";
 import { registerAdmittedMember } from "./no-change-receipt";
 import { dispatchStatementClass, type StatementClass } from "./statement-class";
 import type { TransactionBackend } from "./types";
@@ -277,4 +280,20 @@ export function gatewaySessionBackend<Backend extends object>(
   backend: Backend,
 ): Backend {
   return (GATEWAY_BASES.get(backend) as Backend | undefined) ?? backend;
+}
+
+/**
+ * THE "same session backend" decision: whether `candidate` dispatches to the
+ * session backend `owner` dispatches to ({@link gatewaySessionBackend}), or to
+ * a derivation of it. Every comparison of two handles of one transaction
+ * session (sibling root calls each hold their own call layer) is this one.
+ */
+export function isSameSessionBackend(
+  candidate: object,
+  owner: object,
+): boolean {
+  const session = gatewaySessionBackend(owner);
+  return backendDerivationChain(gatewaySessionBackend(candidate)).includes(
+    session,
+  );
 }

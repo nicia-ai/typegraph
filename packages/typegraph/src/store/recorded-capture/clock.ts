@@ -15,11 +15,13 @@ import {
   normalizeGraphCommandIsolation,
   readGraphWriteFenceAcquisition,
 } from "../../backend/command-contract";
-import { isBackendDerivedFrom } from "../../backend/derive-backend";
 import { postgresFenceSql } from "../../backend/drizzle/postgres-fence-sql";
 import { resolveNativeTransactionHandle } from "../../backend/native-transaction-handle";
 import { asControlSql } from "../../backend/statement-class";
-import { gatewaySessionBackend } from "../../backend/transaction-gateway";
+import {
+  gatewaySessionBackend,
+  isSameSessionBackend,
+} from "../../backend/transaction-gateway";
 import type {
   GraphBackend,
   GraphCommandCoordination,
@@ -248,8 +250,7 @@ export function graphWriteLockAcquisitionFor(
   const evidence = lock.evidence;
   const owner =
     evidence?.nativeTransaction === undefined ?
-      target === evidence?.target ||
-      (evidence !== undefined && isBackendDerivedFrom(target, evidence.target))
+      evidence !== undefined && isSameSessionBackend(target, evidence.target)
     : resolveNativeTransactionHandle(target) === evidence.nativeTransaction;
   if (evidence?.graphId !== graphId || !owner) {
     throw new CompilerInvariantError(

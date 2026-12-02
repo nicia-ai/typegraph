@@ -69,10 +69,7 @@
  * mints below. ESLint's `OPERATION_BRAND_RESTRICTIONS` reports the
  * spellings a selector can see before the test runs.
  */
-import {
-  backendDerivationChain,
-  isBackendDerivedFrom,
-} from "../backend/derive-backend";
+import { isBackendDerivedFrom } from "../backend/derive-backend";
 import {
   resolveBoundTransactionHandle,
   usesObservedAdoptionInterval,
@@ -82,6 +79,7 @@ import {
   bindGatewayCharge,
   deriveTransactionGateway,
   gatewaySessionBackend,
+  isSameSessionBackend,
 } from "../backend/transaction-gateway";
 import type {
   AdapterBackend,
@@ -1462,12 +1460,9 @@ export function isSessionStatementSurface(
   target: Pick<OperationBackend, "dialect">,
 ): boolean {
   if (surfaceSession(target) === session) return true;
-  // Every gateway layer is derived from the session backend it dispatches
-  // to, so a chain that reaches a layer reaches that backend too.
-  const chain: readonly object[] = backendDerivationChain(target);
   return (
-    chain.includes(gatewaySessionBackend(session[SESSION_CONTROL])) ||
-    chain.includes(gatewaySessionBackend(session[SESSION_TRANSACTION]))
+    isSameSessionBackend(target, session[SESSION_CONTROL]) ||
+    isSameSessionBackend(target, session[SESSION_TRANSACTION])
   );
 }
 

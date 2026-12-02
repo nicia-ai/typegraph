@@ -47,6 +47,7 @@ export const PGLITE_TEST_FILES = [
   "tests/fence-row-scope.test.ts",
   "tests/formal/transaction-session-conformance-pglite.test.ts",
   "tests/fused-edge-endpoints.test.ts",
+  "tests/gateway-sibling-root-graph-lock-pglite.test.ts",
   "tests/graph-templates.test.ts",
   "tests/guarded-edge-cardinality-claim.test.ts",
   "tests/heterogeneous-node-upsert-batch-composition-pglite.test.ts",

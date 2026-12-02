@@ -12,11 +12,7 @@ import {
   executeAuthoritativeGraphCommand,
   type GraphCommandExecutionContext,
 } from "../backend/command-contract";
-import {
-  deriveBackend,
-  isBackendDerivedFrom,
-  projectGraphBackend,
-} from "../backend/derive-backend";
+import { deriveBackend, projectGraphBackend } from "../backend/derive-backend";
 import {
   executeOwnedSavepointCleanup,
   resolveDriverSavepointScope,
@@ -26,7 +22,7 @@ import {
   SavepointRecoveryFailure,
 } from "../backend/session-savepoint";
 import { asControlSql } from "../backend/statement-class";
-import { gatewaySessionBackend } from "../backend/transaction-gateway";
+import { isSameSessionBackend } from "../backend/transaction-gateway";
 import {
   type DeleteEdgesBatchParams,
   type EdgeRow,
@@ -1340,12 +1336,7 @@ export function createRecordedTransactionScope<
   const flushTarget: OperationBackend = operation.backend;
   // Compared beneath the write gateway's layers: each root call hands out its
   // own layer over the one session backend they all dispatch to.
-  const flushSurface = gatewaySessionBackend(flushTarget);
-  const capturedSurface = gatewaySessionBackend(target);
-  if (
-    flushSurface !== capturedSurface &&
-    !isBackendDerivedFrom(flushSurface, capturedSurface)
-  ) {
+  if (!isSameSessionBackend(flushTarget, target)) {
     throw new ConfigurationError(
       "A recorded-time capture scope's flush target is not of the transaction whose writes it captures.",
       { surface: "capture-flush" },
