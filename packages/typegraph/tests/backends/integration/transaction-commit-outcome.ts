@@ -78,16 +78,29 @@ const OutcomeNote = defineNode("OutcomeNote", {
   schema: z.object({ body: z.string() }),
 });
 const outcomeLink = defineEdge("outcomeLink", {
-  schema: z.object({}),
+  schema: z.object({ label: z.string() }),
 });
 
+/**
+ * `outcomeLink` carries a durable match identity so that a create naming a
+ * taken id reaches the engine: a create of a kind without one reads a
+ * caller-supplied id first and refuses it before any statement.
+ */
 const outcomeGraph = defineGraph({
   id: "transaction_commit_outcome",
   nodes: { OutcomeNote: { type: OutcomeNote } },
   edges: {
-    outcomeLink: { type: outcomeLink, from: [OutcomeNote], to: [OutcomeNote] },
+    outcomeLink: {
+      type: outcomeLink,
+      from: [OutcomeNote],
+      to: [OutcomeNote],
+      matchIdentity: { name: "outcome-label", fields: ["label"] },
+    },
   },
 });
+
+const SEEDED = { label: "seeded" } as const;
+const DUPLICATE = { label: "duplicate" } as const;
 
 /** A statement every engine refuses: the relation does not exist. */
 const MISSING_RELATION_SQL = "SELECT * FROM transaction_outcome_missing_table";
@@ -384,7 +397,7 @@ export function registerTransactionCommitOutcomeIntegrationTests(
         const from = await store.nodes.OutcomeNote.create({ body: "from" });
         const to = await store.nodes.OutcomeNote.create({ body: "to" });
         const id = asEdgeId<typeof outcomeLink>("outcome-duplicate");
-        await store.edges.outcomeLink.create(from, to, {}, { id });
+        await store.edges.outcomeLink.create(from, to, SEEDED, { id });
 
         const doom = expect.any(TransactionDoomedError) as unknown;
         let refusalCause: unknown;
@@ -400,7 +413,7 @@ export function registerTransactionCommitOutcomeIntegrationTests(
           ).rejects.toBeInstanceOf(ValidationError);
           expect(await noteBody(tx, "outcome-earlier")).toBe("earlier");
           const duplicate = await tx.edges.outcomeLink
-            .create(from, to, {}, { id })
+            .create(from, to, DUPLICATE, { id })
             .catch((error: unknown) => error);
           expect(duplicate).toBeInstanceOf(ValidationError);
           expect(engineCodeOf(duplicate)).toBe(postgres ? "23505" : undefined);
@@ -465,7 +478,9 @@ export function registerTransactionCommitOutcomeIntegrationTests(
               savepointStatements(backend),
               "outcome_duplicate_recovery",
               async () => {
-                await child.edges.outcomeLink.create(from, to, {}, { id });
+                await child.edges.outcomeLink.create(from, to, DUPLICATE, {
+                  id,
+                });
                 return { action: "release", value: undefined };
               },
             ),
@@ -499,7 +514,7 @@ export function registerTransactionCommitOutcomeIntegrationTests(
           const from = await store.nodes.OutcomeNote.create({ body: "from" });
           const to = await store.nodes.OutcomeNote.create({ body: "to" });
           const id = asEdgeId<typeof outcomeLink>("nested-duplicate");
-          await store.edges.outcomeLink.create(from, to, {}, { id });
+          await store.edges.outcomeLink.create(from, to, SEEDED, { id });
           await root.transactionWithNative(async (_target, native) => {
             const enclosing = store.withTransaction(native);
             await enclosing.nodes.OutcomeNote.create(
@@ -527,7 +542,7 @@ export function registerTransactionCommitOutcomeIntegrationTests(
               ).rejects.toBeInstanceOf(TransactionCallRefusedError);
               expect(connection.statements().slice(mark)).toEqual([]);
               const duplicate = await tx.edges.outcomeLink
-                .create(from, to, {}, { id })
+                .create(from, to, DUPLICATE, { id })
                 .catch((error: unknown) => error);
               expect(duplicate).toBeInstanceOf(ValidationError);
               expect(engineCodeOf(duplicate)).toBe("23505");
@@ -1629,12 +1644,9 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       const marked = usesSessionMarker(store.backend);
       const from = await store.nodes.OutcomeNote.create({ body: "from" });
       const to = await store.nodes.OutcomeNote.create({ body: "to" });
-      await store.edges.outcomeLink.create(
-        from,
-        to,
-        {},
-        { id: asEdgeId("outcome-history-duplicate") },
-      );
+      await store.edges.outcomeLink.create(from, to, SEEDED, {
+        id: asEdgeId("outcome-history-duplicate"),
+      });
 
       const outcome = await outcomeOf(
         store
@@ -1644,12 +1656,9 @@ export function registerTransactionCommitOutcomeIntegrationTests(
               { id: "outcome-history-earlier" },
             );
             await expect(
-              tx.edges.outcomeLink.create(
-                from,
-                to,
-                {},
-                { id: asEdgeId("outcome-history-duplicate") },
-              ),
+              tx.edges.outcomeLink.create(from, to, DUPLICATE, {
+                id: asEdgeId("outcome-history-duplicate"),
+              }),
             ).rejects.toThrow();
             return "history callback returned";
           })

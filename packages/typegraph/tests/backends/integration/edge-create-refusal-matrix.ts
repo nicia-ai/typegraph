@@ -81,7 +81,9 @@ function cardinality(
 const DOOMED = "TransactionDoomedError[TRANSACTION_DOOMED]";
 
 /**
- * D7 (not in the design note): on PostgreSQL a duplicate-id INSERT fails
+ * D7 (not in the design note): a create reads a caller-supplied id before it
+ * writes, except on a kind with a durable identity, whose converge command
+ * arbitrates the create. There, on PostgreSQL, a duplicate-id INSERT fails
  * inside the caller's transaction with no savepoint around it, so catching
  * the refusal cannot keep the transaction: the sentinel is lost. The
  * single-edge insert reports shared doom before subsequent Store work.
@@ -302,8 +304,6 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dupId"],
     carrier: "mxAxes c->d id e-ab",
     wins: DUPLICATE_ID,
-    claimsBeforeRefusalOnSqlite: true,
-    defects: D7_POISONED_TRANSACTION,
     run: (s) =>
       s.edges.mxAxes.create(ITEM.c, ITEM.d, { label: "x" }, { id: "e-ab" }),
   },
@@ -350,8 +350,6 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dupId"],
     carrier: "mxSource c->d id e-ab",
     wins: DUPLICATE_ID,
-    claimsBeforeRefusalOnSqlite: true,
-    defects: D7_POISONED_TRANSACTION,
     run: (s) =>
       s.edges.mxSource.create(ITEM.c, ITEM.d, { label: "x" }, { id: "e-ab" }),
   },
@@ -365,7 +363,6 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dupId"],
     carrier: "mxPlain c->d id e-ab",
     wins: DUPLICATE_ID,
-    defects: D7_POISONED_TRANSACTION,
     run: (s) =>
       s.edges.mxPlain.create(ITEM.c, ITEM.d, { label: "x" }, { id: "e-ab" }),
   },
@@ -464,10 +461,12 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     run: (s) => s.edges.mxAxes.create(ITEM.d, ITEM.b, { label: "x" }),
   },
   {
+    // The taken id is read before the write, and the endpoint the write
+    // would have checked is read before that refusal is raised, so nothing
+    // is claimed.
     causes: ["dead", "dupId"],
     carrier: "mxSource c->dead id e-ab",
     wins: ENDPOINT,
-    claimsBeforeRefusalOnSqlite: true,
     run: (s) =>
       s.edges.mxSource.create(
         ITEM.c,
@@ -738,7 +737,10 @@ export function registerEdgeCreateRefusalMatrixIntegrationTests(
             receiver === "transaction" &&
             ((!isPg && matrixCase.claimsBeforeRefusalOnSqlite === true) ||
               matrixCase.refusedAfterIdentityConvergence === true);
-          const expectedNext = isPg || dooms ? [doom, doom] : ["read", "wrote"];
+          const poisoned =
+            isPg && matrixCase.defects === D7_POISONED_TRANSACTION;
+          const expectedNext =
+            poisoned || dooms ? [doom, doom] : ["read", "wrote"];
           expect(next).toEqual(inspectDuplicate ? expectedNext : undefined);
           expectCreateOutcome({
             lane,
