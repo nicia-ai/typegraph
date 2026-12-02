@@ -20,7 +20,7 @@ export const INJECTED_FAILURE_MESSAGE = "injected statement failure";
  * replacement text it runs that text in its place (a tap whose injection is
  * `"server-rejects"` honors it).
  */
-export type StatementObserver = (
+type StatementObserver = (
   sql: string,
   execute: (replacementSql?: string) => unknown,
 ) => unknown;

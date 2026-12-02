@@ -76,7 +76,7 @@ export function asControlSql<Query extends SqlFragment>(query: Query): Query {
 }
 
 /** Whether `query` was minted by {@link asControlSql}. */
-export function hasControlIntent(query: unknown): boolean {
+function hasControlIntent(query: unknown): boolean {
   return (
     typeof query === "object" &&
     query !== null &&
