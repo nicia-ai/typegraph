@@ -7,11 +7,7 @@ import {
 } from "../backend/types";
 import type { GraphDef } from "../core/define-graph";
 import { ConfigurationError, NodeNotFoundError } from "../errors";
-import {
-  observeOperationEffectDispatch,
-  type Operation,
-  withOperationEffectBoundary,
-} from "../store/operation-scope";
+import { type Operation } from "../store/operation-scope";
 import { cascadeDeletionOrder } from "../store/operations/composition-cascade";
 import { type NodeDeletePolicy } from "../store/operations/node-write-pipeline";
 import {
@@ -175,7 +171,6 @@ async function closeFacts(
   child: TransactionChildSurface,
   dependencies: CompositionExistenceDependencies,
   closing: ReadonlyMap<string, LiveNodeRow>,
-  markWritten: () => void,
 ): Promise<void> {
   const partsFirst = cascadeDeletionOrder(
     compositionDepthRounds(dependencies, closing),
@@ -185,7 +180,6 @@ async function closeFacts(
       { kind: row.kind, id: row.id },
       FACT_CURRENCY_CLOSE_POLICY,
     );
-    markWritten();
   }
 }
 
@@ -237,7 +231,6 @@ async function reopenFacts(
   dependencies: CompositionExistenceDependencies,
   snapshot: SupportSnapshot,
   affected: ReadonlySet<string>,
-  markWritten: () => void,
 ): Promise<void> {
   const reopening = withoutPartsOfClosedWholes(
     snapshot,
@@ -254,7 +247,6 @@ async function reopenFacts(
   ).toReversed();
   for (const row of wholesFirst) {
     await child.reviveNode({ kind: row.kind, id: row.id });
-    markWritten();
   }
 }
 
@@ -500,23 +492,19 @@ async function transitionInExclusiveSection<
 
   const dependencies = supportGraph.compositionDependencies;
   // Every write of the transition is a child of its operation, so the
-  // statements belong to its root call.
+  // statements belong to its root call, and a later leg failing after an
+  // earlier one wrote is judged where the section settles that call
+  // (`settleCall`).
   const child = transactionChildSurface(tx, transitionOperation);
-  const markWritten = () => {
-    observeOperationEffectDispatch(transitionOperation);
-  };
-  return withOperationEffectBoundary(transitionOperation, async () => {
-    await closeFacts(child, dependencies, closing, markWritten);
-    for (const { source } of flipping) {
-      await setSourceRetractionState(child, config, source, retracted);
-      markWritten();
-    }
-    await reopenFacts(child, dependencies, after, affected, markWritten);
-    return buildReport<G, FactKind, JustificationKind>(
-      before,
-      after,
-      affected,
-      closing,
-    );
-  });
+  await closeFacts(child, dependencies, closing);
+  for (const { source } of flipping) {
+    await setSourceRetractionState(child, config, source, retracted);
+  }
+  await reopenFacts(child, dependencies, after, affected);
+  return buildReport<G, FactKind, JustificationKind>(
+    before,
+    after,
+    affected,
+    closing,
+  );
 }

@@ -39,6 +39,7 @@
  * package copies: the reader sees an undetermined failure, the safe side.
  */
 import type { NativeTransactionState } from "../store/native-transaction-state";
+import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import { errorChain } from "../utils/sql-errors";
 
 /** The level of the transaction a PostgreSQL server error aborted. */
@@ -82,7 +83,39 @@ type EvidenceEntry = Readonly<{
   generation: NativeTransactionState;
 }>;
 
-const EVIDENCE = new WeakMap<object, EvidenceEntry>();
+/**
+ * The side tables of this module, shared across package copies (ESM and
+ * CJS), like the statement brands: a failure one copy's layer recorded is
+ * read by another copy's gateway, and a savepoint one copy established is
+ * counted by another copy's classification.
+ */
+type StatementFailureEvidenceTables = Readonly<{
+  evidence: WeakMap<object, EvidenceEntry>;
+  establishedDepths: WeakMap<EstablishedSavepoint, number>;
+}>;
+
+const STATEMENT_FAILURE_EVIDENCE: unique symbol = typeGraphGlobalSymbol(
+  "statement-failure-evidence-v1",
+);
+const globalWithEvidence = globalThis as typeof globalThis &
+  Readonly<{ [STATEMENT_FAILURE_EVIDENCE]?: StatementFailureEvidenceTables }>;
+const evidenceTables =
+  globalWithEvidence[STATEMENT_FAILURE_EVIDENCE] ??
+  (() => {
+    const tables: StatementFailureEvidenceTables = {
+      evidence: new WeakMap(),
+      establishedDepths: new WeakMap(),
+    };
+    Object.defineProperty(globalWithEvidence, STATEMENT_FAILURE_EVIDENCE, {
+      configurable: false,
+      enumerable: false,
+      value: tables,
+      writable: false,
+    });
+    return tables;
+  })();
+
+const EVIDENCE = evidenceTables.evidence;
 
 const SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
 
@@ -163,7 +196,7 @@ export function postgresAbortedLevel(
 }
 
 /** How many savepoints were established when each one was, it included. */
-const ESTABLISHED_DEPTHS = new WeakMap<EstablishedSavepoint, number>();
+const ESTABLISHED_DEPTHS = evidenceTables.establishedDepths;
 
 /** Ends the record {@link establishSavepoint} made; repeated calls do nothing. */
 export type SavepointClosure = () => void;
@@ -187,6 +220,19 @@ export function establishSavepoint(
   };
 }
 
+/**
+ * The engine savepoint unit a session bound over a driver's nested
+ * transaction runs entirely inside: the innermost savepoint established on
+ * `native`'s connection, when an engine established it. Read when the session
+ * opens, so the unit predates every effect of the session.
+ */
+export function enclosingEngineSavepoint(
+  native: NativeTransactionState,
+): EstablishedSavepoint | undefined {
+  const innermost = native.establishedSavepoints.at(-1);
+  return innermost?.owner === "engine" ? innermost : undefined;
+}
+
 /** How a savepoint unit failed, as {@link recordSavepointUnitFailure} records it. */
 export type SavepointUnitFailureState =
   NativeTransactionState["failedUnits"][number]["state"];
@@ -206,23 +252,26 @@ export type SavepointUnitFailureState =
  * An engine savepoint unit records its failure on its own recovery, which
  * already refuses every start on the transaction until Drizzle rolls the unit
  * back, and makes the unit roll back rather than release.
+ *
+ * Returns whether `unit` is established, and so now holds a failure its
+ * rollback must clear: `false` only when nothing could be recorded.
  */
 export function recordSavepointUnitFailure(
   native: NativeTransactionState,
   unit: EstablishedSavepoint,
   state: SavepointUnitFailureState,
   cause: unknown,
-): void {
-  if (!native.establishedSavepoints.includes(unit)) return;
+): boolean {
+  if (!native.establishedSavepoints.includes(unit)) return false;
   if (unit.owner === "engine") {
     unit.recovery.failure ??= { cause };
-    return;
+    return true;
   }
   const failures = native.failedUnits;
   const index = failures.findIndex((failure) => failure.unit === unit);
   const recorded = index === -1 ? undefined : failures[index];
-  if (recorded?.state === "aborted") return;
-  if (recorded !== undefined && state === "pending") return;
+  if (recorded?.state === "aborted") return true;
+  if (recorded !== undefined && state === "pending") return true;
   const failure = {
     unit,
     depth: ESTABLISHED_DEPTHS.get(unit) ?? native.establishedSavepoints.length,
@@ -231,6 +280,20 @@ export function recordSavepointUnitFailure(
   };
   if (index === -1) failures.push(failure);
   else failures.splice(index, 1, failure);
+  return true;
+}
+
+/**
+ * The failure a failure after an effect left `unit` pending with
+ * ({@link recordSavepointUnitFailure}), while its rollback has not cleared
+ * it; `undefined` for a unit that holds none, or one the engine aborted.
+ */
+export function pendingSavepointUnitFailure(
+  native: NativeTransactionState,
+  unit: EstablishedSavepoint,
+): Readonly<{ cause: unknown }> | undefined {
+  const recorded = native.failedUnits.find((failure) => failure.unit === unit);
+  return recorded?.state === "pending" ? { cause: recorded.cause } : undefined;
 }
 
 /**

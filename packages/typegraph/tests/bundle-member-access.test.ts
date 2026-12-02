@@ -56,7 +56,9 @@ const STATICALLY_REQUIRED_COUNT = 2;
 // Lineage source selection reads the backend's own `lineage` once: 133 -> 132.
 // Node bulkHardDelete (#460) reads the optional `findEdgesConnectedToNodes`
 // once, in its connected-edge read: 132 -> 133.
-const REASONED_FLOOR = 133;
+// The recorded write overlay reads each schema-fenced node insert member once,
+// to register it as the delegate its wrapper admits: 133 -> 131.
+const REASONED_FLOOR = 131;
 // Cached projection/relation rows and scalar terminals use executeRaw through
 // the rawStatementReuse bundle; bulk import also adds one endpoint-set read.
 // Adopted vector evolution checks the root capability before fencing and
@@ -94,7 +96,9 @@ const REASONED_FLOOR = 133;
 // vector members, without widening their individual ceilings.
 // The insert dispatcher captures each optional node insert member once and
 // calls that exact member for refusal proof: 236 -> 232 live.
-const DEFERRED_LIVE_TOTAL = 232;
+// The recorded write overlay reads its optional delegate member once to
+// register the wrapper that admits it: 232 -> 231 live.
+const DEFERRED_LIVE_TOTAL = 231;
 const DEFERRED_DECLARED_TOTAL = 250;
 const EXCLUDED_COUNT = 5;
 // Lineage source selection reads the backend's own `lineage` once instead of
@@ -104,7 +108,8 @@ const EXCLUDED_COUNT = 5;
 // `hardDeleteNodesBatch` reads: 385 -> 391.
 // The shared set-update preflight removes eight duplicate reads: 391 -> 383.
 // Capturing the four optional node insert members removes four duplicate reads.
-const TOTAL_ROW_COUNT = 379;
+// The recorded write overlay reads three optional members once each: 379 -> 376.
+const TOTAL_ROW_COUNT = 376;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",

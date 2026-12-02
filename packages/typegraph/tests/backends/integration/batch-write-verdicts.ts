@@ -47,6 +47,8 @@ import {
   UniquenessError,
   ValidationError,
 } from "../../../src";
+import { type GraphBackend } from "../../../src/backend/types";
+import { TransactionDoomedError } from "../../../src/errors";
 import {
   IdentityContradictionError,
   IdentityEndpointValidityError,
@@ -54,6 +56,7 @@ import {
 import { FORMAT_VERSION, importGraph } from "../../../src/interchange";
 import { transactionReviveNode } from "../../../src/store/runtime-port";
 import { requireDefined } from "../../../src/utils/presence";
+import { replacesNodesThroughAtomicProgram } from "../../helpers/atomic-node-replacement";
 import { type IntegrationTestContext } from "./test-context";
 
 const BvShow = defineNode("BvShow", { schema: z.object({}) });
@@ -243,6 +246,22 @@ async function ghostIds(
   return ghosts.map((ghost) => ghost.id).toSorted();
 }
 
+/**
+ * How a transaction that caught `method`'s unique-key refusal commits: it
+ * commits unless the refusal followed the fused replacement program
+ * (`replacesNodesThroughAtomicProgram`), which dooms it.
+ */
+function commitAfterCaughtRefusal(
+  backend: GraphBackend,
+  method: "bulkUpsertById" | "bulkReplaceById",
+): unknown {
+  return (
+      method === "bulkReplaceById" && replacesNodesThroughAtomicProgram(backend)
+    ) ?
+      expect.any(TransactionDoomedError)
+    : "committed";
+}
+
 export function registerBatchWriteVerdictIntegrationTests(
   context: IntegrationTestContext,
 ): void {
@@ -260,18 +279,26 @@ export function registerBatchWriteVerdictIntegrationTests(
         // — the first stamp is then renamed before the second loses its key,
         // and keeps the new label after the caught refusal.
         let caught: unknown;
-        await store.transaction(async (tx) => {
-          try {
-            await tx.nodes.BvStamp[method]([
-              { id: first.id, props: { label: "renamed" } },
-              { id: second.id, props: { label: "taken" } },
-            ]);
-          } catch (error) {
-            caught = error;
-          }
-        });
+        const commit = await store
+          .transaction(async (tx) => {
+            try {
+              await tx.nodes.BvStamp[method]([
+                { id: first.id, props: { label: "renamed" } },
+                { id: second.id, props: { label: "taken" } },
+              ]);
+            } catch (error) {
+              caught = error;
+            }
+          })
+          .then(
+            () => "committed",
+            (error: unknown) => error,
+          );
 
         expect(caught).toBeInstanceOf(UniquenessError);
+        expect(commit).toEqual(
+          commitAfterCaughtRefusal(context.getBackend(), method),
+        );
         expect((caught as UniquenessError).details.existingId).toBe(holder.id);
         const after = requireDefined(
           await store.nodes.BvStamp.getById(first.id),
@@ -290,18 +317,26 @@ export function registerBatchWriteVerdictIntegrationTests(
         // the new stamp is then inserted before the update loses its key,
         // and survives the caught refusal.
         let caught: unknown;
-        await store.transaction(async (tx) => {
-          try {
-            await tx.nodes.BvStamp[method]([
-              { id: NEW_STAMP_ID, props: { label: "fresh" } },
-              { id: second.id, props: { label: "taken" } },
-            ]);
-          } catch (error) {
-            caught = error;
-          }
-        });
+        const commit = await store
+          .transaction(async (tx) => {
+            try {
+              await tx.nodes.BvStamp[method]([
+                { id: NEW_STAMP_ID, props: { label: "fresh" } },
+                { id: second.id, props: { label: "taken" } },
+              ]);
+            } catch (error) {
+              caught = error;
+            }
+          })
+          .then(
+            () => "committed",
+            (error: unknown) => error,
+          );
 
         expect(caught).toBeInstanceOf(UniquenessError);
+        expect(commit).toEqual(
+          commitAfterCaughtRefusal(context.getBackend(), method),
+        );
         expect(await store.nodes.BvStamp.getById(NEW_STAMP_ID)).toBeUndefined();
         expect(
           requireDefined(await store.nodes.BvStamp.getById(second.id)).label,

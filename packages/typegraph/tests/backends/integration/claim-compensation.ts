@@ -11,10 +11,11 @@
  * that does not exist. Nothing else would ever release it: the lifecycle
  * release is driven by a node, and there is no node.
  *
- * The injected INSERT failure carries no proof of what reached the database.
- * The Store refuses further calls even though it issued the compensation.
- * Observe the completed give-back directly so the rollback cannot hide it,
- * then prove a fresh transaction can claim the same key.
+ * Inside a transaction the reservation is not given back by a compensating
+ * write: the failure follows the claim, so it dooms the transaction, and the
+ * rollback removes the claim with everything else the transaction wrote. The
+ * injected INSERT failure carries no proof of what reached the database
+ * either. Only a backend with no transaction gives the claim back.
  */
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -183,7 +184,7 @@ export function registerClaimCompensationIntegrationTests(
       }
     });
 
-    it("rejects a managed PostgreSQL transaction after a caught generated-ID collision", async () => {
+    it("rejects a managed transaction after a caught generated-ID collision", async () => {
       const store = await context.createStore(compensationGraph);
       await store.nodes.CompEmployee.create(
         { email: "original@compensation.example" },
@@ -213,21 +214,21 @@ export function registerClaimCompensationIntegrationTests(
             () => ({ kind: "committed" as const }),
             (error: unknown) => ({ kind: "aborted" as const, error }),
           );
-        const transactionAbortsOnConstraintError =
-          store.backend.dialect === "postgres";
-        expect(outcome.kind).toBe(
-          transactionAbortsOnConstraintError ? "aborted" : "committed",
-        );
+        // The batch claimed its key before its insert collided, so the
+        // refusal follows an effect and dooms the transaction on every engine.
+        expect(outcome).toMatchObject({
+          kind: "aborted",
+          error: { code: "TRANSACTION_DOOMED" },
+        });
         expect(
-          (await store.nodes.CompEmployee.getById("earlier-write" as never)) ===
-            undefined,
-        ).toBe(transactionAbortsOnConstraintError);
+          await store.nodes.CompEmployee.getById("earlier-write" as never),
+        ).toBeUndefined();
       } finally {
         generatedId.mockRestore();
       }
     });
 
-    it("compensates the reservation and refuses continuation after an unproved insert rejection", async () => {
+    it("rolls the reservation back and refuses continuation after an unproved insert rejection", async () => {
       const store = await context.createStore(compensationGraph);
       let compensated = false;
       const doomedStore = createStore(
@@ -246,7 +247,7 @@ export function registerClaimCompensationIntegrationTests(
             ),
           ).rejects.toBe(INSERT_FAILURE);
 
-          expect(compensated).toBe(true);
+          expect(compensated).toBe(false);
           await expect(
             tx.nodes.CompContractor.create(
               { email: "shared@compensation.example" },

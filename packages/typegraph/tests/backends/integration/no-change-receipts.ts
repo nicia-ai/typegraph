@@ -43,6 +43,7 @@ import type {
   TransactionBackend,
 } from "../../../src/backend/types";
 import {
+  TransactionDoomedError,
   TransactionRolledBackError,
   UniquenessError,
 } from "../../../src/errors";
@@ -764,7 +765,118 @@ const PROOFS: Readonly<Record<NoChangeBranch, readonly Proof[]>> = {
   ],
 
   "node-insert.duplicate-key": duplicateKeyProofs(),
+
+  "edge-insert.duplicate-key": edgeDuplicateKeyProofs(),
+
+  "node-update.no-row": [
+    {
+      name: "updateNode on an id no live node holds",
+      async run(harness) {
+        const params = {
+          graphId: harness.graphId,
+          kind: "MxItem",
+          id: "absent",
+          props: {},
+        };
+        const observation = await harness.observe((tx) => {
+          const member = tx.updateNode;
+          return callMember(member, [params], () => member(params));
+        });
+        expect(failedWith(observation)).toMatchObject({
+          details: { reason: "no_row_returned" },
+        });
+        expectIdentical(observation, "node-update.no-row");
+      },
+    },
+  ],
+
+  "edge-update.no-row": [
+    {
+      name: "updateEdge on an id no live edge holds",
+      async run(harness) {
+        const params = {
+          graphId: harness.graphId,
+          id: "absent",
+          props: {},
+        };
+        const observation = await harness.observe((tx) => {
+          const member = tx.updateEdge;
+          return callMember(member, [params], () => member(params));
+        });
+        expect(failedWith(observation)).toMatchObject({
+          details: { reason: "no_row_returned" },
+        });
+        expectIdentical(observation, "edge-update.no-row");
+      },
+    },
+  ],
 };
+
+/**
+ * Proves the edge duplicate-key branch for one edge insert member: the
+ * seeded `e-ab` id, inserted again for another kind and endpoints, is a
+ * PRIMARY KEY refusal.
+ */
+async function proveEdgeDuplicateKey(
+  harness: ProofHarness,
+  call: (
+    tx: TransactionBackend,
+    params: InsertEdgeParams,
+  ) => Promise<Attempt<unknown>>,
+): Promise<void> {
+  const params = edgeParams(harness.graphId, "e-ab", ITEM.c, ITEM.d);
+  const aborts = duplicateKeyAbortsTransaction(harness);
+  const observation = await harness.observe((tx) => call(tx, params), {
+    readAfter: !aborts,
+  });
+  expect(failedWith(observation)).toMatchObject({
+    details: { reason: "duplicate_key" },
+  });
+  if (aborts) {
+    // PostgreSQL ends the transaction on the violation: not a no-change
+    // refusal, so no receipt exists to consume.
+    expectNoReceipt(observation);
+    return;
+  }
+  expectIdentical(observation, "edge-insert.duplicate-key");
+}
+
+function edgeDuplicateKeyProofs(): readonly Proof[] {
+  return [
+    {
+      name: "insertEdge on an occupied id",
+      run: (harness) =>
+        proveEdgeDuplicateKey(harness, (tx, params) => {
+          const member = tx.insertEdge;
+          return callMember(member, [params], () => member(params));
+        }),
+    },
+    {
+      name: "insertEdgeNoReturn on an occupied id",
+      run: (harness) =>
+        proveEdgeDuplicateKey(harness, (tx, params) => {
+          const member = requireDefined(tx.insertEdgeNoReturn);
+          return callMember(member, [params], () => member(params));
+        }),
+    },
+    {
+      name: "insertEdgesBatch on an occupied id",
+      run: (harness) =>
+        proveEdgeDuplicateKey(harness, (tx, params) => {
+          const member = requireDefined(tx.insertEdgesBatch);
+          return callMember(member, [params], () => member([params]));
+        }),
+    },
+    {
+      name: "insertEdgesBatchReturning on an occupied id",
+      run: (harness) =>
+        proveEdgeDuplicateKey(harness, (tx, params) => {
+          const member = requireDefined(tx.insertEdgesBatchReturning);
+          return callMember(member, [params], () => member([params]));
+        }),
+    },
+  ];
+}
 
 /** Dialects whose engine aborts the transaction on a duplicate key. */
 function duplicateKeyAbortsTransaction(harness: ProofHarness): boolean {
@@ -1130,8 +1242,15 @@ export function registerNoChangeReceiptIntegrationTests(
             };
           });
         } catch (error: unknown) {
-          // The engine ended the transaction itself; nothing is left to read.
-          if (!aborted || !(error instanceof TransactionRolledBackError))
+          // The engine ended the transaction itself, or TypeGraph observed the
+          // abort and refused the commit; nothing is left to read.
+          if (
+            !aborted ||
+            !(
+              error instanceof TransactionRolledBackError ||
+              error instanceof TransactionDoomedError
+            )
+          )
             throw error;
         }
         return requireDefined(observation);

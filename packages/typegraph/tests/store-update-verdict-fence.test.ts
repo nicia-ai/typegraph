@@ -482,8 +482,9 @@ describe("store update verdict fence", () => {
     // batch converges; the third row's verdict was also read off a bound
     // that is gone, and against the real one its window inverts. The retry
     // prepares both before writing either, so the refusal leaves the second
-    // row as it was — only the first row, written before anything moved,
-    // stays written inside the caller's transaction.
+    // row as it was. The first row was written before anything moved, so the
+    // refusal dooms the caller's transaction, and the write log is the only
+    // witness of what the batch wrote before it.
     //
     // MUTATION CHECK: write each entry of `executeEdgeUpsertUpdateBatch`
     // with the per-row `performEdgeUpdateConverging` in place of
@@ -501,10 +502,10 @@ describe("store update verdict fence", () => {
       { kind: "Person", id: NODE_ID },
       { note: "original" },
     );
-    spoofRowBounds(backend, [second.id, third.id], 2);
+    const written = spoofRowBounds(backend, [second.id, third.id], 2);
 
     let caught: unknown;
-    await store.transaction(async (tx) => {
+    const commit = store.transaction(async (tx) => {
       try {
         await tx.edges.knows.bulkUpsertById([
           {
@@ -533,7 +534,17 @@ describe("store update verdict fence", () => {
       }
     });
 
+    const outcome = await commit.then(
+      () => "committed",
+      (error: unknown) => error,
+    );
+    expect(outcome).toMatchObject({
+      code: "TRANSACTION_DOOMED",
+      cause: caught,
+    });
     expect(caught).toBeInstanceOf(ValidationError);
+    // The second row's attempt that matched nothing threw before it logged.
+    expect(written).toEqual([edgeId]);
     const secondAfter = await edgeRow(backend, second.id);
     expect(rowPropsToObject(secondAfter.props)["note"]).toBe("original");
     expect(secondAfter.valid_to).toBeUndefined();
@@ -555,10 +566,10 @@ describe("store update verdict fence", () => {
       name: "Carol",
       email: "carol@example.com",
     });
-    spoofRowBounds(backend, [OTHER_ID, third.id], 2);
+    const written = spoofRowBounds(backend, [OTHER_ID, third.id], 2);
 
     let caught: unknown;
-    await store.transaction(async (tx) => {
+    const commit = store.transaction(async (tx) => {
       try {
         await tx.nodes.Person.bulkUpsertById([
           {
@@ -581,7 +592,16 @@ describe("store update verdict fence", () => {
       }
     });
 
+    const outcome = await commit.then(
+      () => "committed",
+      (error: unknown) => error,
+    );
+    expect(outcome).toMatchObject({
+      code: "TRANSACTION_DOOMED",
+      cause: caught,
+    });
     expect(caught).toBeInstanceOf(ValidationError);
+    expect(written).toEqual([NODE_ID]);
     const second = await backend.getNode(graph.id, "Person", OTHER_ID);
     expect(rowPropsToObject(requireDefined(second).props)["name"]).toBe("Bob");
     expect(second?.valid_to).toBeUndefined();

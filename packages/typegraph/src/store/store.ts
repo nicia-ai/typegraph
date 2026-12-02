@@ -406,6 +406,8 @@ import {
   admitAdoptedSession,
   assertTransactionSessionAdmitting,
   assertTransactionSessionOpen,
+  CALL_SUCCEEDED,
+  callFailed,
   countReadCall,
   decorateOperation,
   enterCall,
@@ -414,7 +416,6 @@ import {
   type EntryScope,
   exitCall,
   exitReadCall,
-  failWriteCall,
   markOwnSchemaWriteAdoption,
   openBoundTransactionSession,
   openRootTransaction,
@@ -427,6 +428,8 @@ import {
   operationSession,
   portOperationEntry,
   resumeAdoptionForFlush,
+  runSettledCall,
+  settleCall,
   settleStoreTransactionCallback,
   type StatementBackend,
   storeAdoptSchemaWriteTransaction,
@@ -5843,7 +5846,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           },
         };
       } catch (error) {
-        exitCall(txOperation);
+        settleCall(txOperation, callFailed(error));
         releaseCapture?.();
         releaseGraphCapture?.();
         throw error;
@@ -5948,15 +5951,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           scope.abandon(error);
           throw error;
         }
-        let recordedByGraph: RecordedFlushInstants;
-        try {
-          recordedByGraph =
+        const recordedByGraph: RecordedFlushInstants = await runSettledCall(
+          flushCall,
+          () =>
             mutationWitness?.mutated === true ?
-              await this.#engineRecordedFlushInstants(txBackend)
-            : await scope.flush();
-        } finally {
-          exitCall(flushCall);
-        }
+              this.#engineRecordedFlushInstants(txBackend)
+            : scope.flush(),
+        );
         return transactionOutcome(
           result,
           receiptRecorder,
@@ -6191,6 +6192,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     ) => Promise<number | undefined>,
   ): Promise<HeterogeneousNodeUpsertResult<G, Entries>> {
     const call = enterCall(enterOperation(session, parent));
+    let outcome = CALL_SUCCEEDED;
     try {
       const schemaVersion =
         reconcileSchemaVersion === undefined ?
@@ -6203,11 +6205,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         schemaVersion,
       );
     } catch (error) {
-      failWriteCall(call, error);
+      outcome = callFailed(error);
       throw error;
     } finally {
       markNativeTransactionLowerOrderLock(session.native, this.graphId);
-      exitCall(call);
+      settleCall(call, outcome);
     }
   }
 
@@ -6564,7 +6566,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           deleteNodeWithPolicy: async (work, policy) => {
             assertWritable("tx.deleteNodeWithPolicy()");
             const call = enterCall(enterOperation(session, parent));
-            try {
+            await runSettledCall(call, async () => {
               await runBeforeWrite(transactionWriteHook, call, () =>
                 executeNodeDelete(
                   nodeOperationContext,
@@ -6575,17 +6577,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 ),
               );
               recordPortNodeWrite(receiptRecorders, work.kind);
-            } catch (error) {
-              failWriteCall(call, error);
-              throw error;
-            } finally {
-              exitCall(call);
-            }
+            });
           },
           reviveNode: async (work) => {
             assertWritable("tx.reviveNode()");
             const call = enterCall(enterOperation(session, parent));
-            try {
+            await runSettledCall(call, async () => {
               await runBeforeWrite(transactionWriteHook, call, () =>
                 executeNodeRevive(
                   nodeOperationContext,
@@ -6595,28 +6592,21 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 ),
               );
               recordPortNodeWrite(receiptRecorders, work.kind);
-            } catch (error) {
-              failWriteCall(call, error);
-              throw error;
-            } finally {
-              exitCall(call);
-            }
+            });
           },
           refuseReadOnlyWriteFences,
           acquireWriteFences: async (refusal) => {
             refuseReadOnlyWriteFences(refusal);
             const call = enterCall(enterOperation(session, parent));
-            try {
-              await runBeforeWrite(transactionWriteHook, call, () =>
+            await runSettledCall(call, () =>
+              runBeforeWrite(transactionWriteHook, call, () =>
                 this.#acquireFreshSnapshotWriteFences(
                   nodeOperationContext,
                   call,
                   refusal.operation,
                 ),
-              );
-            } finally {
-              exitCall(call);
-            }
+              ),
+            );
           },
           acquireReadFences: async (operation) => {
             if (readOnly()) {
@@ -6630,7 +6620,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               // A call of its own: admitted on the session, as the writable
               // branch below is.
               const call = enterCall(enterOperation(session, parent));
-              try {
+              await runSettledCall(call, async () => {
                 markNativeTransactionLowerOrderLock(
                   session.native,
                   this.graphId,
@@ -6640,23 +6630,19 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                   this.graphId,
                   recordedGraphLockMemoOf(call),
                 );
-              } finally {
-                exitCall(call);
-              }
+              });
               return;
             }
             const call = enterCall(enterOperation(session, parent));
-            try {
-              await runBeforeWrite(transactionWriteHook, call, () =>
+            await runSettledCall(call, () =>
+              runBeforeWrite(transactionWriteHook, call, () =>
                 this.#acquireFreshSnapshotWriteFences(
                   nodeOperationContext,
                   call,
                   operation,
                 ),
-              );
-            } finally {
-              exitCall(call);
-            }
+              ),
+            );
           },
           assertWritable,
           ...transactionChildSurfaceCarrier((child) => {
@@ -6788,7 +6774,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           );
         }
         const call = enterCall(enterOperation(session));
-        try {
+        await runSettledCall(call, async () => {
           const schemaVersion = await reconcileSchemaVersion(call.backend);
           const { graphLock } = await this.#executeClearGraph(call, options, {
             mode: "existing",
@@ -6800,12 +6786,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           resetWriteTransactionAfterClear(call, graphLock);
           registerSavepointState(session.native, activeClearState.checkpoint);
           activeClearState.cleared = true;
-        } catch (error) {
-          failWriteCall(call, error);
-          throw error;
-        } finally {
-          exitCall(call);
-        }
+        });
       },
       ...(receiptIdentity === undefined ? {} : { identity: receiptIdentity }),
       // Each read member is a read call of its own: one operation of the
@@ -7797,38 +7778,39 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         ),
       );
       const target = baselineOperation.backend;
-      let outcome: TransactionOutcome<T>;
       let releaseGraphCapture: (() => void) | undefined;
+      let outcome: TransactionOutcome<T>;
       try {
-        refuseNativeReadOnlyWrite(
-          operationSession(baselineOperation),
-          "store.withEvolvedTransaction()",
-        );
-        releaseGraphCapture = this.#holdRecordedGraphCapture(
-          operationSession(baselineOperation),
-        );
-        await lockSchemaVersionForStoreWrite(
-          {
-            graphId: this.graphId,
-            schemaVersion: plan.baseline.version,
-          },
-          baselineOperation,
-        );
-        await assertEvolutionPlanBaseline(
-          plan,
-          await target.getActiveSchema(this.graphId),
-        );
-        // The admission is handed over to the recorded transaction's own
-        // call, never released before it (`#runAdoptedRecordedTransaction`).
-        outcome = await candidate.#runAdoptedRecordedTransaction(
-          target,
-          externalTx,
-          fn,
-          this,
-          baselineOperation,
-        );
+        outcome = await runSettledCall(baselineOperation, async () => {
+          refuseNativeReadOnlyWrite(
+            operationSession(baselineOperation),
+            "store.withEvolvedTransaction()",
+          );
+          releaseGraphCapture = this.#holdRecordedGraphCapture(
+            operationSession(baselineOperation),
+          );
+          await lockSchemaVersionForStoreWrite(
+            {
+              graphId: this.graphId,
+              schemaVersion: plan.baseline.version,
+            },
+            baselineOperation,
+          );
+          await assertEvolutionPlanBaseline(
+            plan,
+            await target.getActiveSchema(this.graphId),
+          );
+          // The admission is handed over to the recorded transaction's own
+          // call, never released before it (`#runAdoptedRecordedTransaction`).
+          return candidate.#runAdoptedRecordedTransaction(
+            target,
+            externalTx,
+            fn,
+            this,
+            baselineOperation,
+          );
+        });
       } finally {
-        exitCall(baselineOperation);
         releaseGraphCapture?.();
       }
       return {
@@ -7907,6 +7889,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ),
     );
     let releaseGraphCapture: (() => void) | undefined;
+    // The schema writes run under an operation of the schema-write adoption's
+    // own session, so a failure is judged against its marks as well as the
+    // preflight call's.
+    let adoptedOperation: OperationEntry | undefined;
     const { adoptedBackend, committed } = await (async () => {
       try {
         refuseNativeReadOnlyWrite(
@@ -7939,10 +7925,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // statement, by the call `preflight` counts, which is running on this
         // native transaction, so no unit of another call can have opened on
         // it since (`openOperationUnit` refuses one beside a running call).
-        const adoptedOperation = enterOperation(
+        const schemaWriteOperation = enterOperation(
           openTransactionSession(adopted.backend),
         );
-        const adoptedBackend = adoptedOperation.backend;
+        adoptedOperation = schemaWriteOperation;
+        const adoptedBackend = schemaWriteOperation.backend;
         const active = adopted.activeSchema;
         await assertEvolutionPlanBaseline(plan, active);
         await this.#assertNoPendingRemovalFor(
@@ -7978,7 +7965,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                   storage.provisionInCommit,
                 );
               },
-        })(adoptedOperation);
+        })(schemaWriteOperation);
         if (requirements.vectorSlots.length > 0) {
           const provision = adoptedBackend.ensureVectorSlotContributions;
           if (provision === undefined) {
@@ -8001,7 +7988,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         });
         return { adoptedBackend, committed };
       } catch (error) {
-        exitCall(preflight);
+        if (adoptedOperation !== undefined) {
+          settleCall(adoptedOperation, callFailed(error));
+        }
+        settleCall(preflight, callFailed(error));
         releaseGraphCapture?.();
         throw error;
       }
@@ -8010,15 +8000,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     try {
       // The admission is handed over to the recorded transaction's own
       // call, never released before it (`#runAdoptedRecordedTransaction`).
-      outcome = await candidate.#runAdoptedRecordedTransaction(
-        adoptedBackend,
-        externalTx,
-        fn,
-        this,
-        preflight,
+      outcome = await runSettledCall(preflight, () =>
+        candidate.#runAdoptedRecordedTransaction(
+          adoptedBackend,
+          externalTx,
+          fn,
+          this,
+          preflight,
+        ),
       );
     } finally {
-      exitCall(preflight);
       releaseGraphCapture?.();
     }
     return {

@@ -107,6 +107,7 @@ export { registerMultiRecursiveTraversalIntegrationTests } from "./multi-recursi
 export { registerMultiRootSubgraphBatchIntegrationTests } from "./multi-root-subgraph-batch";
 export { registerMutationPlanningIntegrationTests } from "./mutation-planning";
 export { registerNativeTransactionHandleProbeTests } from "./native-transaction-handle-probes";
+export { registerNoChangeReceiptIntegrationTests } from "./no-change-receipts";
 export { registerNodeBulkHardDeleteIntegrationTests } from "./node-bulk-hard-delete";
 export { registerPortableNodeCreateIntegrityTests } from "./node-create-portable-integrity";
 export { registerNodeHardDeleteClaimReleaseIntegrationTests } from "./node-hard-delete-claim-release";
@@ -137,6 +138,7 @@ export { registerReadOperationRoutingIntegrationTests } from "./read-operation-r
 export { registerReadSetFenceIntegrationTests } from "./read-set-fence";
 export { registerReconciledSchemaIntegrationTests } from "./reconciled-schema";
 export { registerRecordedAdjacencyIntegrationTests } from "./recorded-adjacency";
+export { registerRecordedOverlayNoChangeIntegrationTests } from "./recorded-overlay-no-change";
 export { registerRecordedOwnershipStatementIntegrationTests } from "./recorded-ownership-statements";
 export { registerRecordedReadBindingIntegrationTests } from "./recorded-read-binding";
 export { registerRecordedTimeIntegrationTests } from "./recorded-time";
@@ -193,6 +195,5 @@ export { registerValidityLowerBoundIntegrationTests } from "./validity-lower-bou
 export { registerVectorSearchFreshSessionIntegrationTests } from "./vector-search-fresh-session";
 export { registerVersionComparisonRecipeTests } from "./version-comparison-recipe";
 export { registerWeightedShortestPathExtractionIntegrationTests } from "./weighted-shortest-path-extraction";
-export { registerNoChangeReceiptIntegrationTests } from "./no-change-receipts";
 export { registerWriteFaultInjectionIntegrationTests } from "./write-fault-injection";
 export { registerWriteFenceConformanceIntegrationTests } from "./write-fence-conformance";

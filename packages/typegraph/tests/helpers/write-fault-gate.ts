@@ -17,9 +17,17 @@
  * The gate counts only while it is armed. A fault is either `before` (the
  * member throws instead of running, as a refused statement does) or `after`
  * (the member runs, then throws, as a lost reply does).
+ *
+ * Each wrapper is registered as admitting its member's no-change receipts
+ * (`registerAdmittedMember`): unfaulted, it makes the one call with the
+ * arguments it was handed and writes nothing else, so a refusal the adapter
+ * proves changed nothing is judged as it is without the gate. A faulted call
+ * carries no receipt: `before` never runs the member, and `after` throws its
+ * own error in place of what the member settled with.
  */
 import { type GraphBackend } from "../../src";
 import { deriveBackend } from "../../src/backend/derive-backend";
+import { registerAdmittedMember } from "../../src/backend/no-change-receipt";
 import {
   type GraphCommandPort,
   type TransactionBackend,
@@ -105,10 +113,12 @@ export function faultGatedBackend(base: GraphBackend): FaultGatedBackend {
     for (const name of GATED_FUNCTION_MEMBERS) {
       const member = source[name];
       if (typeof member !== "function") continue;
-      members[name] = (...args: readonly unknown[]) =>
+      const gated = (...args: readonly unknown[]) =>
         pass(name, () =>
           Promise.resolve((member as MemberFunction).apply(target, [...args])),
         );
+      registerAdmittedMember(gated, member);
+      members[name] = gated;
     }
     // Restated, not inherited: replacing `updateNode` withdraws the
     // node-update precondition unless the overlay restates it, and every
@@ -116,10 +126,12 @@ export function faultGatedBackend(base: GraphBackend): FaultGatedBackend {
     // base declares still holds for each call that runs.
     members["capabilities"] = target.capabilities;
     const port = target.commands;
+    const execute: GraphCommandPort["execute"] = (command, context) =>
+      pass(COMMAND_PORT_MEMBER, () => port.execute(command, context));
+    registerAdmittedMember(execute, port.execute);
     members["commands"] = {
       session: port.session,
-      execute: (command, context) =>
-        pass(COMMAND_PORT_MEMBER, () => port.execute(command, context)),
+      execute,
     } satisfies GraphCommandPort;
     return members;
   }

@@ -2,8 +2,8 @@
  * The ratchet over the write fault-injection suite's known violations.
  *
  * `write-fault-injection.ledger.json` lists, per lane driver, every case whose
- * outcome is neither of the two the contract allows. A case is keyed
- * `<family> | <form> | <fault>`, and its entry starts with the verdict the
+ * outcome its contract does not allow. A case is keyed
+ * `<fixture> | <family> | <form> | <fault>`, and its entry starts with the verdict the
  * case produces today, then a one-line reason. A run fails when it observes a
  * violation the ledger does not list, when a listed case no longer produces its
  * listed verdict (a fix shrinks the ledger, a regression changes the verdict),

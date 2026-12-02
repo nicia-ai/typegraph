@@ -41,12 +41,11 @@ import {
   enterOperation,
   enterReadCall,
   type EntryScope,
-  exitCall,
   exitReadCall,
-  failWriteCall,
   type Operation,
   type OperationEntry,
   operationEntryBackend,
+  runSettledCall,
   type StatementBackend,
 } from "../operation-scope";
 import {
@@ -57,7 +56,6 @@ import { lockNodeRowsById } from "../operations/node-row-locks";
 import {
   runInWriteEntryTransaction,
   runOwnedMutationSetTransaction,
-  runRefusingCommitOnFailure,
 } from "../operations/write-transaction";
 import {
   type ResolvedMutationSetAttempt,
@@ -568,16 +566,11 @@ export function createNodeCollection<
   ): Promise<T> {
     const record = pinNodeWriteIntent(receiptRecorders, kind, method, args);
     const call = enterCall(enterOperation(writes, parent));
-    try {
+    return runSettledCall(call, async () => {
       const result = await run(call);
       record();
       return result;
-    } catch (error) {
-      failWriteCall(call, error);
-      throw error;
-    } finally {
-      exitCall(call);
-    }
+    });
   }
 
   return {
@@ -917,11 +910,7 @@ export function createNodeCollection<
 
     async planDelete(id: NodeId<N>): Promise<NodeDeletePlan | undefined> {
       const call = enterCall(enterOperation(writes, parent));
-      try {
-        return await executeNodeDeletePlan(kind, id, call);
-      } finally {
-        exitCall(call);
-      }
+      return runSettledCall(call, () => executeNodeDeletePlan(kind, id, call));
     },
 
     async find(
@@ -1245,11 +1234,10 @@ export function createNodeCollection<
                 }
                 if (updateEntries.length > 0) {
                   // See the same step of `bulkUpsertById`.
-                  const writeUpdates = () =>
-                    executeNodeUpsertUpdateBatch(updateEntries, frame);
-                  const updated = await (creates.length > 0 ?
-                    runRefusingCommitOnFailure(frame, writeUpdates)
-                  : writeUpdates());
+                  const updated = await executeNodeUpsertUpdateBatch(
+                    updateEntries,
+                    frame,
+                  );
                   for (const row of updated)
                     results.set(row.id, narrowNode<N>(row));
                 }
@@ -1527,13 +1515,13 @@ export function createNodeCollection<
             // before the create half wrote (its `pairedUpdates` preflight,
             // against the rows it holds). One that still follows it, a claim
             // another session takes between that preflight and this write,
-            // refuses the caller's commit instead of leaving the created rows
-            // committed without the updates (`runRefusingCommitOnFailure`).
-            const writeUpdates = () =>
-              executeNodeUpsertUpdateBatch(updateEntries, frame);
-            const updated = await (toCreate.length > 0 ?
-              runRefusingCommitOnFailure(frame, writeUpdates)
-            : writeUpdates());
+            // dooms the caller's transaction at the frame's boundary
+            // (`failAtBoundary`) instead of leaving the created rows
+            // committed without the updates.
+            const updated = await executeNodeUpsertUpdateBatch(
+              updateEntries,
+              frame,
+            );
             for (const [updateIndex, entry] of toUpdate.entries()) {
               const result = requireDefined(updated[updateIndex]);
               results[entry.index] = narrowNode<N>(result);

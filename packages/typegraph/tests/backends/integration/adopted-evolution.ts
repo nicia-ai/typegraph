@@ -444,6 +444,59 @@ export function registerAdoptedEvolutionIntegrationTests(
       expect(await history.recordedNow()).toBeDefined();
     });
 
+    it("dooms the caller's transaction when the schema commit fails after writing", async () => {
+      const backend = context.getBackend();
+      const originalAdopt = backend.adoptSchemaWriteTransaction;
+      if (originalAdopt === undefined) return;
+      const failure = new Error("schema commit failed after its write");
+      const failingCommitBackend = deriveBackend(backend, {
+        adoptSchemaWriteTransaction: async (nativeTx, graphId, options) => {
+          const adopted = await originalAdopt(nativeTx, graphId, options);
+          const commitSchemaVersion = adopted.backend.commitSchemaVersion;
+          return {
+            ...adopted,
+            backend: deriveBackend(adopted.backend, {
+              commitSchemaVersion: async (params) => {
+                await commitSchemaVersion(params);
+                throw failure;
+              },
+            }),
+          };
+        },
+      });
+      const [store] = await createAdapterStoreWithSchema(
+        graph,
+        failingCommitBackend,
+      );
+      const baseline = await backend.getActiveSchema(graph.id);
+      const plan = await store.planEvolution(extension);
+      let adoptionFailure: unknown;
+      let followUp: unknown;
+      const outcome = await store
+        .transaction(async (outer) => {
+          if (outer.sqlAvailability !== "available") {
+            throw new Error("Expected an exposed native transaction.");
+          }
+          adoptionFailure = await store
+            .withEvolvedTransaction(outer.sql, plan, () =>
+              Promise.reject(new Error("callback must not be invoked")),
+            )
+            .catch((error: unknown) => error);
+          followUp = await outer.nodes.AdoptedPerson.count().catch(
+            (error: unknown) => error,
+          );
+          return "caught";
+        })
+        .catch((error: unknown) => error);
+      // REVERT CHECK: with the preflight's failure path calling `exitCall`
+      // instead of settling the schema-write operation, the caught failure
+      // leaves the transaction to commit the schema version it wrote.
+      expect(adoptionFailure).toBe(failure);
+      expect(followUp).toBeInstanceOf(TransactionDoomedError);
+      expect(outcome).toBeInstanceOf(TransactionDoomedError);
+      expect(await backend.getActiveSchema(graph.id)).toEqual(baseline);
+    });
+
     it("applies a cached Store's plan through a compatible rebound Store", async () => {
       const backend = context.getBackend();
       const [cachedStore] = await createAdapterStoreWithSchema(graph, backend);

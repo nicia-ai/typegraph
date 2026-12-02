@@ -298,7 +298,6 @@ describe("managed write state on the transaction session", () => {
 function readerOf(stack: string): string {
   const named = [
     "ensureAdoptedWriterSlot",
-    "markWriteTransactionAborted",
     "hasPendingWriteTransactionRevision",
     "forceWriteTransactionRevision",
     "withWriteTransactionSession",

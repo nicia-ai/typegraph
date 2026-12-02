@@ -401,11 +401,17 @@ describe("deferred durable edge identity refusal atomicity", () => {
           },
           { onConflict: "error", refreshStatistics: false },
         ),
+        // The batch wrote its first row before the refusal, and no savepoint
+        // was promised to rewind it: the refusal is no row outcome, and it
+        // ends the import's transaction instead of a row-by-row retry.
       ).rejects.toMatchObject({
-        details: { code: "IMPORT_EDGE_BATCH_RETRY_REQUIRES_SAVEPOINT" },
+        details: { code: "EDGE_MATCH_IDENTITY_VALUE_NOT_SCALAR" },
       });
       expect(individualRetries).toBe(0);
       expect(savepointStatements).toEqual([]);
+      expect(
+        await setup.edges.knows.getById(asEdgeId("partial-first")),
+      ).toBeUndefined();
 
       const transactionPortWithoutStatements = deriveBackend(
         projectGraphBackend(backend),

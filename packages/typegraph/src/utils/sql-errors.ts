@@ -73,7 +73,25 @@ const POSTGRES_FAILED_TRANSACTION_CODE = "25P02";
 // Refusals TypeGraph raised in place of a statement it did not send, because
 // the evidence of an earlier failure proved the engine had aborted the level
 // the statement would run in.
-const REFUSED_AS_ABORTED = new WeakSet<object>();
+// Shared across package copies (ESM and CJS): the refusal one copy's gateway
+// raised is classified by another copy's caller.
+const REFUSED_AS_ABORTED_KEY: unique symbol = typeGraphGlobalSymbol(
+  "refused-as-aborted-v1",
+);
+const globalWithRefusedAsAborted = globalThis as typeof globalThis &
+  Readonly<{ [REFUSED_AS_ABORTED_KEY]?: WeakSet<object> }>;
+const REFUSED_AS_ABORTED =
+  globalWithRefusedAsAborted[REFUSED_AS_ABORTED_KEY] ??
+  (() => {
+    const refusals = new WeakSet<object>();
+    Object.defineProperty(globalWithRefusedAsAborted, REFUSED_AS_ABORTED_KEY, {
+      configurable: false,
+      enumerable: false,
+      value: refusals,
+      writable: false,
+    });
+    return refusals;
+  })();
 
 /**
  * Marks `refusal`, raised in place of a statement TypeGraph did not send to a

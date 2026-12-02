@@ -29,6 +29,7 @@
  */
 import { assertCommandResultMatchesCommand } from "../../backend/command-contract";
 import { deriveBackend } from "../../backend/derive-backend";
+import { registerAdmittedMember } from "../../backend/no-change-receipt";
 import {
   type DeleteEdgesBatchParams,
   type EdgeRow,
@@ -44,6 +45,8 @@ import {
   type InsertNodeParams,
   type NodeRow,
   type SchemaWriteFenceParams,
+  type UpdateEdgeParams,
+  type UpdateNodeParams,
 } from "../../backend/types";
 import { type IdentityAssertionStorageRow } from "../../identity/storage-types";
 import { requireDefined } from "../../utils/presence";
@@ -207,6 +210,22 @@ type _writeTouchOverlayMatchesChecklist = Assert<
 >;
 
 /**
+ * `wrapper`, admitted to carry the receipts `delegate` mints. Only for a
+ * wrapper that makes the one `delegate` call with the arguments it was given
+ * and, when that call changed nothing, touches nothing either: its lock hook
+ * changes no table, and its sink records only a call that wrote a row. A
+ * caught refusal through a recorded member then keeps the transaction exactly
+ * as the bundled member's own refusal would.
+ */
+function admitted<Wrapper extends object>(
+  wrapper: Wrapper,
+  delegate: object,
+): Wrapper {
+  registerAdmittedMember(wrapper, delegate);
+  return wrapper;
+}
+
+/**
  * Builds the graph-entity write member overlay both recorded-time capture and
  * the engine-native mutation witness install on a transaction backend. See
  * the module doc comment for the division of responsibility between this
@@ -220,80 +239,104 @@ export function buildRecordedWriteMembers(
   const nodeDispatch = nodeInsertDispatch(target);
   const edgeDispatch = edgeInsertDispatch(target);
 
+  const {
+    insertNode,
+    insertNodeIfAbsent,
+    insertNodeIfAbsentWithSchemaFence,
+    insertNodeWithSchemaFence,
+    insertNodeNoReturn,
+    insertNodesBatch,
+    insertNodesBatchReturning,
+    updateNode,
+    insertEdge,
+    insertEdgeNoReturn,
+    insertEdgesBatch,
+    insertEdgesBatchReturning,
+    updateEdge,
+  } = target;
+
   return {
-    async insertNode(params) {
+    insertNode: admitted(async function insertNodeMember(
+      params: InsertNodeParams,
+    ) {
       await hooks.beforeOne?.(params.graphId);
-      const row = await target.insertNode(params);
+      const row = await insertNode(params);
       sink.touchNode(params.graphId, params.kind, params.id, row);
       return row;
-    },
+    }, insertNode),
 
-    ...(target.insertNodeIfAbsent === undefined ?
+    ...(insertNodeIfAbsent === undefined ?
       {}
     : {
-        async insertNodeIfAbsent(
+        insertNodeIfAbsent: admitted(async function insertNodeIfAbsentMember(
           params: InsertNodeParams,
         ): Promise<NodeRow | undefined> {
           await hooks.beforeOne?.(params.graphId);
-          const row = await requireDefined(target.insertNodeIfAbsent)(params);
+          const row = await insertNodeIfAbsent(params);
           if (row !== undefined) {
             sink.touchNode(params.graphId, params.kind, params.id, row);
           }
           return row;
-        },
+        }, insertNodeIfAbsent),
       }),
 
-    ...(target.insertNodeIfAbsentWithSchemaFence === undefined ?
+    ...(insertNodeIfAbsentWithSchemaFence === undefined ?
       {}
     : {
-        async insertNodeIfAbsentWithSchemaFence(
+        insertNodeIfAbsentWithSchemaFence: admitted(
+          async function insertNodeIfAbsentWithSchemaFenceMember(
+            params: InsertNodeParams,
+            schemaFence: SchemaWriteFenceParams,
+          ): Promise<NodeRow | undefined> {
+            await hooks.beforeOne?.(params.graphId);
+            const row = await insertNodeIfAbsentWithSchemaFence(
+              params,
+              schemaFence,
+            );
+            if (row !== undefined) {
+              sink.touchNode(params.graphId, params.kind, params.id, row);
+            }
+            return row;
+          },
+          insertNodeIfAbsentWithSchemaFence,
+        ),
+      }),
+
+    ...(insertNodeWithSchemaFence === undefined ?
+      {}
+    : {
+        insertNodeWithSchemaFence: admitted(
+          async function insertNodeWithSchemaFenceMember(
+            params: InsertNodeParams,
+            schemaFence: SchemaWriteFenceParams,
+          ): Promise<NodeRow | undefined> {
+            await hooks.beforeOne?.(params.graphId);
+            const row = await insertNodeWithSchemaFence(params, schemaFence);
+            if (row !== undefined) {
+              sink.touchNode(params.graphId, params.kind, params.id, row);
+            }
+            return row;
+          },
+          insertNodeWithSchemaFence,
+        ),
+      }),
+
+    ...(insertNodeNoReturn === undefined ?
+      {}
+    : {
+        insertNodeNoReturn: admitted(async function insertNodeNoReturnMember(
           params: InsertNodeParams,
-          schemaFence: SchemaWriteFenceParams,
-        ): Promise<NodeRow | undefined> {
-          await hooks.beforeOne?.(params.graphId);
-          const row = await requireDefined(
-            target.insertNodeIfAbsentWithSchemaFence,
-          )(params, schemaFence);
-          if (row !== undefined) {
-            sink.touchNode(params.graphId, params.kind, params.id, row);
-          }
-          return row;
-        },
-      }),
-
-    ...(target.insertNodeWithSchemaFence === undefined ?
-      {}
-    : {
-        async insertNodeWithSchemaFence(
-          params: InsertNodeParams,
-          schemaFence: SchemaWriteFenceParams,
-        ): Promise<NodeRow | undefined> {
-          await hooks.beforeOne?.(params.graphId);
-          const row = await requireDefined(target.insertNodeWithSchemaFence)(
-            params,
-            schemaFence,
-          );
-          if (row !== undefined) {
-            sink.touchNode(params.graphId, params.kind, params.id, row);
-          }
-          return row;
-        },
-      }),
-
-    ...(target.insertNodeNoReturn === undefined ?
-      {}
-    : {
-        async insertNodeNoReturn(params: InsertNodeParams): Promise<void> {
+        ): Promise<void> {
           await hooks.beforeOne?.(params.graphId);
           await runInsertNoReturn(nodeDispatch, params);
           sink.touchNode(params.graphId, params.kind, params.id);
-        },
+        }, insertNodeNoReturn),
       }),
 
-    ...(target.insertNodesBatch === undefined ?
+    ...(insertNodesBatch === undefined ?
       {}
     : {
-        async insertNodesBatch(
+        insertNodesBatch: admitted(async function insertNodesBatchMember(
           params: readonly InsertNodeParams[],
         ): Promise<void> {
           await hooks.beforeMany?.(params);
@@ -301,38 +344,43 @@ export function buildRecordedWriteMembers(
           for (const node of params) {
             sink.touchNode(node.graphId, node.kind, node.id);
           }
-        },
+        }, insertNodesBatch),
       }),
 
-    ...(target.insertNodesBatchReturning === undefined ?
+    ...(insertNodesBatchReturning === undefined ?
       {}
     : {
-        async insertNodesBatchReturning(
-          params: readonly InsertNodeParams[],
-        ): Promise<readonly NodeRow[]> {
-          await hooks.beforeMany?.(params);
-          const rows = await runInsertBatchReturning(nodeDispatch, params);
-          const rowsByIdentity = new Map(
-            rows.map((row) => [nodeRowIdentityKey(row), row] as const),
-          );
-          for (const node of params) {
-            sink.touchNode(
-              node.graphId,
-              node.kind,
-              node.id,
-              rowsByIdentity.get(nodeParamsIdentityKey(node)),
+        insertNodesBatchReturning: admitted(
+          async function insertNodesBatchReturningMember(
+            params: readonly InsertNodeParams[],
+          ): Promise<readonly NodeRow[]> {
+            await hooks.beforeMany?.(params);
+            const rows = await runInsertBatchReturning(nodeDispatch, params);
+            const rowsByIdentity = new Map(
+              rows.map((row) => [nodeRowIdentityKey(row), row] as const),
             );
-          }
-          return rows;
-        },
+            for (const node of params) {
+              sink.touchNode(
+                node.graphId,
+                node.kind,
+                node.id,
+                rowsByIdentity.get(nodeParamsIdentityKey(node)),
+              );
+            }
+            return rows;
+          },
+          insertNodesBatchReturning,
+        ),
       }),
 
-    async updateNode(params) {
+    updateNode: admitted(async function updateNodeMember(
+      params: UpdateNodeParams,
+    ): Promise<NodeRow> {
       await hooks.beforeOne?.(params.graphId);
-      const row = await target.updateNode(params);
+      const row = await updateNode(params);
       sink.touchNode(params.graphId, params.kind, params.id, row);
       return row;
-    },
+    }, updateNode),
 
     ...(target.upsertHeterogeneousNodes === undefined ?
       {}
@@ -434,27 +482,31 @@ export function buildRecordedWriteMembers(
         },
       }),
 
-    async insertEdge(params) {
+    insertEdge: admitted(async function insertEdgeMember(
+      params: InsertEdgeParams,
+    ) {
       await hooks.beforeOne?.(params.graphId);
-      const row = await target.insertEdge(params);
+      const row = await insertEdge(params);
       sink.touchEdge(params.graphId, params.id, row);
       return row;
-    },
+    }, insertEdge),
 
-    ...(target.insertEdgeNoReturn === undefined ?
+    ...(insertEdgeNoReturn === undefined ?
       {}
     : {
-        async insertEdgeNoReturn(params: InsertEdgeParams): Promise<void> {
+        insertEdgeNoReturn: admitted(async function insertEdgeNoReturnMember(
+          params: InsertEdgeParams,
+        ): Promise<void> {
           await hooks.beforeOne?.(params.graphId);
           await runInsertNoReturn(edgeDispatch, params);
           sink.touchEdge(params.graphId, params.id);
-        },
+        }, insertEdgeNoReturn),
       }),
 
-    ...(target.insertEdgesBatch === undefined ?
+    ...(insertEdgesBatch === undefined ?
       {}
     : {
-        async insertEdgesBatch(
+        insertEdgesBatch: admitted(async function insertEdgesBatchMember(
           params: readonly InsertEdgeParams[],
         ): Promise<void> {
           await hooks.beforeMany?.(params);
@@ -462,29 +514,32 @@ export function buildRecordedWriteMembers(
           for (const edge of params) {
             sink.touchEdge(edge.graphId, edge.id);
           }
-        },
+        }, insertEdgesBatch),
       }),
 
-    ...(target.insertEdgesBatchReturning === undefined ?
+    ...(insertEdgesBatchReturning === undefined ?
       {}
     : {
-        async insertEdgesBatchReturning(
-          params: readonly InsertEdgeParams[],
-        ): Promise<readonly EdgeRow[]> {
-          await hooks.beforeMany?.(params);
-          const rows = await runInsertBatchReturning(edgeDispatch, params);
-          const rowsByIdentity = new Map(
-            rows.map((row) => [edgeRowIdentityKey(row), row] as const),
-          );
-          for (const edge of params) {
-            sink.touchEdge(
-              edge.graphId,
-              edge.id,
-              rowsByIdentity.get(edgeParamsIdentityKey(edge)),
+        insertEdgesBatchReturning: admitted(
+          async function insertEdgesBatchReturningMember(
+            params: readonly InsertEdgeParams[],
+          ): Promise<readonly EdgeRow[]> {
+            await hooks.beforeMany?.(params);
+            const rows = await runInsertBatchReturning(edgeDispatch, params);
+            const rowsByIdentity = new Map(
+              rows.map((row) => [edgeRowIdentityKey(row), row] as const),
             );
-          }
-          return rows;
-        },
+            for (const edge of params) {
+              sink.touchEdge(
+                edge.graphId,
+                edge.id,
+                rowsByIdentity.get(edgeParamsIdentityKey(edge)),
+              );
+            }
+            return rows;
+          },
+          insertEdgesBatchReturning,
+        ),
       }),
 
     ...(target.insertEdgesDurableBatchReturning === undefined ?
@@ -504,12 +559,14 @@ export function buildRecordedWriteMembers(
         },
       }),
 
-    async updateEdge(params) {
+    updateEdge: admitted(async function updateEdgeMember(
+      params: UpdateEdgeParams,
+    ): Promise<EdgeRow> {
       await hooks.beforeOne?.(params.graphId);
-      const row = await target.updateEdge(params);
+      const row = await updateEdge(params);
       sink.touchEdge(params.graphId, params.id, row);
       return row;
-    },
+    }, updateEdge),
 
     async deleteEdge(params) {
       await hooks.beforeOne?.(params.graphId);
@@ -565,14 +622,15 @@ export function buildRecordedCommandsPort(
   sink: WriteTouchSink,
   hooks: WriteMemberHooks = {},
 ): GraphCommandPort {
+  const { session, execute } = target.commands;
   return {
-    session: target.commands.session,
-    execute: async (
+    session,
+    execute: admitted(async function executeRecordedCommand(
       command: GraphCommand,
       context: GraphCommandExecutionContext,
-    ): Promise<GraphCommandResult> => {
+    ): Promise<GraphCommandResult> {
       await hooks.beforeOne?.(command.plan.params.graphId);
-      const result = await target.commands.execute(command, context);
+      const result = await execute(command, context);
       assertCommandResultMatchesCommand(command, result);
       if (result.outcome === "created") {
         if (result.entity === "node") {
@@ -591,7 +649,7 @@ export function buildRecordedCommandsPort(
         }
       }
       return result;
-    },
+    }, execute),
   };
 }
 

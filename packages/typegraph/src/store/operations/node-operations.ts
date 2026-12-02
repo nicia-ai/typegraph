@@ -396,7 +396,6 @@ import {
   runBulkHardDeleteWrites,
   runFrameWriteCall,
   runOwnedMutationSetTransaction,
-  runRefusingCommitOnFailure,
   type WriteTransactionMode,
 } from "./write-transaction";
 
@@ -6292,7 +6291,7 @@ async function executeNodeCreateInternal<G extends GraphDef>(
       plan,
       autocommitBackend,
       rowWork,
-      { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
+      { didWrite: writeResultAlwaysChanges },
     );
   }
   return runHookedWritePlan(
@@ -6303,7 +6302,6 @@ async function executeNodeCreateInternal<G extends GraphDef>(
     rowWork,
     {
       schemaFenceInFirstWrite,
-      trackEffectDispatch: true,
       didWrite: writeResultAlwaysChanges,
     },
   );
@@ -6481,10 +6479,6 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
       await withAlreadyExistsTranslation("node", () =>
         session.createNodesNoReturn(
           partition.inserts.map((prepared) => nodeCreateWork(prepared)),
-          ctx.identity !== undefined ||
-            ctx.revisionTrackingEnabled ||
-            partition.resurrections.length > 0 ||
-            preparedCompositionEdges.length > 0,
         ),
       );
       for (const prepared of partition.resurrections) {
@@ -6498,7 +6492,7 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
         preparedCompositionEdges,
       );
     },
-    { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
+    { didWrite: writeResultAlwaysChanges },
   );
 }
 
@@ -6686,11 +6680,6 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
       const inserted = await withAlreadyExistsTranslation("node", () =>
         session.createNodes(
           partition.inserts.map((prepared) => nodeCreateWork(prepared)),
-          ctx.identity !== undefined ||
-            ctx.revisionTrackingEnabled ||
-            partition.resurrections.length > 0 ||
-            preparedCompositionEdges.length > 0 ||
-            pairedUpdates.length > 0,
         ),
       );
       const resurrected: BackendNodeRow[] = [];
@@ -6721,7 +6710,7 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
 
       return rows.map((row) => rowToNode(row));
     },
-    { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
+    { didWrite: writeResultAlwaysChanges },
   );
 }
 
@@ -6952,7 +6941,7 @@ export async function executeNodeUpdate<G extends GraphDef>(
       await foldRestored?.("restore");
       return node;
     },
-    { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
+    { didWrite: writeResultAlwaysChanges },
   );
 }
 
@@ -8087,7 +8076,6 @@ export async function executeNodeDelete<G extends GraphDef>(
       };
     },
     {
-      trackEffectDispatch: true,
       didWrite: nodeDeleteWrote,
       operationFacts: nodeDeleteOperationFacts,
     },
@@ -8265,7 +8253,7 @@ export async function executeNodeRevive<G extends GraphDef>(
         }
       }
     },
-    { trackEffectDispatch: true, didWrite: (revived) => revived },
+    { didWrite: (revived) => revived },
   );
 }
 
@@ -8461,7 +8449,6 @@ export async function executeNodeDeleteBatch<G extends GraphDef>(
       return { affectedCount, cascadedParts };
     },
     {
-      trackEffectDispatch: true,
       didWrite: (result) => result.affectedCount > 0,
     },
   );
@@ -8620,7 +8607,7 @@ export async function executeNodeHardDelete<G extends GraphDef>(
     // No `didWrite`: a hard delete reports no authoritative mutation verdict
     // (its statements are id-keyed and idempotent), so `onOperationEnd`'s
     // outcome stays `"unknown"` exactly as it always has.
-    { trackEffectDispatch: true, operationFacts: nodeDeleteOperationFacts },
+    { operationFacts: nodeDeleteOperationFacts },
   );
   ctx.recordCascadedParts?.(outcome.cascadedParts);
 }
@@ -9788,15 +9775,14 @@ export async function executeNodeBulkGetOrCreateByConstraint<
       };
     }
     // A refusal that follows a write of this batch (a key or a row another
-    // writer the fence does not exclude took in between) refuses the
-    // caller's commit, so a caught refusal commits none of the batch
-    // (`runRefusingCommitOnFailure`); before the first write nothing needs
-    // taking back.
-    const afterWrites = <T>(write: () => Promise<T>): Promise<T> =>
-      progress.wrote ? runRefusingCommitOnFailure(frame, write) : write();
+    // writer the fence does not exclude took in between) dooms the caller's
+    // transaction at the frame's boundary (`failAtBoundary`), so a caught
+    // refusal commits none of the batch.
     for (const match of owed) {
-      results[match.index] = await afterWrites(() =>
-        writeOwedExistingGetOrCreateLeg(ctx, frame, match),
+      results[match.index] = await writeOwedExistingGetOrCreateLeg(
+        ctx,
+        frame,
+        match,
       );
       progress.wrote = true;
     }
@@ -9809,10 +9795,11 @@ export async function executeNodeBulkGetOrCreateByConstraint<
     // keys, their attachments), so none of them is raised here after the
     // matched items wrote.
     if (createInputs.length > 0) {
-      const createdNodes = await afterWrites(() =>
-        executeNodeCreateBatch(ctx, createInputs, frame, {
-          propsPreValidated: true,
-        }),
+      const createdNodes = await executeNodeCreateBatch(
+        ctx,
+        createInputs,
+        frame,
+        { propsPreValidated: true },
       );
       for (const [batchIndex, entry] of toCreate.entries()) {
         results[entry.index] = {

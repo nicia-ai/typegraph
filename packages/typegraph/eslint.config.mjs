@@ -3,6 +3,11 @@
 import { createLibraryConfig } from "@typegraph/eslint-config/library";
 
 import {
+  DECLARED_REFUSAL_CATCH_ALLOWLIST,
+  declaredRefusalCatchPlugin,
+  DOOM_CALL_ALLOWLIST,
+} from "./eslint/declared-refusal-catch.mjs";
+import {
   profileCovers,
   WRITE_PIPELINE_EXEMPTIONS,
   writePipelineBlocks,
@@ -961,6 +966,27 @@ const WRITE_PIPELINE_PROFILES = [
   },
 ];
 
+/**
+ * The block lifting `rule` for the files `allowlist` names, or none when it
+ * names none (flat config refuses an empty `files`).
+ *
+ * @param {string} name
+ * @param {string} rule
+ * @param {Readonly<Record<string, string>>} allowlist
+ */
+function writeBoundaryAllowlistBlocks(name, rule, allowlist) {
+  const files = Object.keys(allowlist);
+  return files.length === 0 ?
+      []
+    : [
+        {
+          name: `typegraph/write-boundary/${name}`,
+          files,
+          rules: { [rule]: "off" },
+        },
+      ];
+}
+
 const LINT_BLOCKS = [
   ...createLibraryConfig(import.meta.dirname, {
     ignores: [
@@ -1329,6 +1355,31 @@ const LINT_BLOCKS = [
       "no-restricted-syntax": ["error", ...BACKEND_CONSTRUCTION_RESTRICTIONS],
     },
   },
+
+  // The write boundary has one owner (`failAtBoundary`,
+  // `src/store/operation-scope.ts`). A declared refusal turned into a value
+  // outside `rowOutcome`, and a doom outside the boundary rule, are each a
+  // second spelling of its decision; the allowlists name, file by file, the
+  // sites that are not, with the reason (`eslint/declared-refusal-catch.mjs`).
+  {
+    name: "typegraph/write-boundary",
+    files: ["src/**/*.ts"],
+    plugins: { "typegraph-boundary": declaredRefusalCatchPlugin },
+    rules: {
+      "typegraph-boundary/no-declared-refusal-catch": "error",
+      "typegraph-boundary/no-unlisted-doom": "error",
+    },
+  },
+  ...writeBoundaryAllowlistBlocks(
+    "refusal-catch-allowlist",
+    "typegraph-boundary/no-declared-refusal-catch",
+    DECLARED_REFUSAL_CATCH_ALLOWLIST,
+  ),
+  ...writeBoundaryAllowlistBlocks(
+    "doom-allowlist",
+    "typegraph-boundary/no-unlisted-doom",
+    DOOM_CALL_ALLOWLIST,
+  ),
 
   // The reference-backend tree (B5's `tests/reference/**`, not yet created):
   // the zone ban plus the construction ratchet. B5 EXTENDS this block's

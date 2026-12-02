@@ -200,7 +200,9 @@ async function decideInsideDriverScope<T>(
 }
 
 /**
- * Runs `scope` inside savepoint `savepoint` on the session behind `port`.
+ * Runs `scope` inside savepoint `savepoint` on the session behind `port`,
+ * handing it the savepoint as it is recorded established on the native
+ * transaction of `port.establishment` (`undefined` when none is given).
  *
  * A `release` decision releases the savepoint and returns its value. A
  * `rollback` decision, or a throw, rolls back to the savepoint, calls
@@ -215,7 +217,9 @@ async function decideInsideDriverScope<T>(
 export async function runSessionSavepoint<T>(
   port: SessionSavepointPort,
   savepoint: string,
-  scope: () => Promise<SavepointDecision<T>>,
+  scope: (
+    established: EstablishedSavepoint | undefined,
+  ) => Promise<SavepointDecision<T>>,
   onRolledBack?: (cause: unknown) => void,
 ): Promise<T> {
   const {
@@ -262,7 +266,9 @@ export async function runSessionSavepoint<T>(
 
   let decision: SavepointDecision<T>;
   try {
-    decision = await decideInsideDriverScope(enterDriverScope, scope);
+    decision = await decideInsideDriverScope(enterDriverScope, () =>
+      scope(established?.unit),
+    );
     if (decision.action === "release") {
       closeEstablished?.();
       // Refused while the unit failed: the throw rolls it back instead.

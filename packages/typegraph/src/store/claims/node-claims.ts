@@ -42,17 +42,13 @@ import {
 } from "../../errors";
 import { type KindRegistry } from "../../registry/kind-registry";
 import { requireDefined } from "../../utils/presence";
-import { isPostgresFailedTransactionError } from "../../utils/sql-errors";
 import { encodeTupleKey } from "../../utils/tuple-key";
 import {
-  observeOperationEffectDispatch,
   type OperationEntry,
+  operationEntrySession,
   type StatementBackend,
 } from "../operation-scope";
-import {
-  constraintFenceRefusal,
-  markWriteTransactionAborted,
-} from "../operations/write-transaction";
+import { constraintFenceRefusal } from "../operations/write-transaction";
 import { type GraphWriteLock } from "../recorded-capture/clock";
 import {
   type ClaimOwner,
@@ -630,9 +626,9 @@ export type NodeClaimContext = Readonly<{
   registry: KindRegistry;
   lock: GraphWriteLock;
   /**
-   * The operation the claims run in: the write frame's. A compensation that
-   * finds the transaction failed marks the managed write session of that
-   * operation's session (`markWriteTransactionAborted`).
+   * The operation the claims run in: the write frame's. Its session decides
+   * whether a failed write's reservations are given back (no transaction)
+   * or left to the boundary rule (`giveBackClaims`).
    */
   operation: OperationEntry;
   claimsVerdict: ClaimsVerdictThunk;
@@ -879,16 +875,13 @@ async function claimGroupThenWrite<T>(
   gatedWrite: () => Promise<T>,
 ): Promise<T> {
   const issued: PlacedClaim[] = [];
-  let issuing = true;
   try {
     await issue(ctx, gating, (landed) => {
       issued.push(...landed);
     });
-    issuing = false;
     return await gatedWrite();
   } catch (error) {
-    if (issuing) observeFailedClaimIssuance(operation, error);
-    await giveBackClaims(operation, error, async () => {
+    await giveBackClaims(operation, async () => {
       for (const claim of issued.toReversed()) {
         await releaseClaimedUniqueKeys(ctx, claim.item.kind, claim.item.id, [
           {
@@ -904,39 +897,19 @@ async function claimGroupThenWrite<T>(
 }
 
 /**
- * The one owner of whether a claim statement that failed may have changed the
- * database. A classified refusal (the key or the id is held) changed nothing;
- * any other failure, a lost reply among them, may have left a reservation the
- * caller never saw land.
- */
-function observeFailedClaimIssuance(
-  operation: OperationEntry,
-  failure: unknown,
-): void {
-  if (!(failure instanceof UniquenessError || failure instanceof DisjointError))
-    observeOperationEffectDispatch(operation);
-}
-
-/**
- * Gives back the reservations a failed write took. A give-back that fails
- * leaves them in place, which is an effect the caller's transaction must not
- * commit.
+ * Gives back the reservations a failed write took, on a backend without
+ * transactions, where the give-back is the only restoration. Inside a
+ * transaction the boundary rule decides instead (`failAtBoundary`,
+ * `operation-scope.ts`): the reservations were effects, so the savepoint unit
+ * the write ran in rolls them back or the transaction is doomed, and a
+ * give-back would only send statements the session may refuse.
  */
 async function giveBackClaims(
   operation: OperationEntry,
-  failure: unknown,
   giveBack: () => Promise<void>,
 ): Promise<void> {
-  try {
-    await giveBack();
-  } catch (compensationError) {
-    observeOperationEffectDispatch(operation);
-    // PostgreSQL has already doomed the transaction. Rollback removes the
-    // reservations, and its 25P02 must not replace the insert's diagnosis.
-    if (!isPostgresFailedTransactionError(compensationError))
-      throw compensationError;
-    markWriteTransactionAborted(operation, failure);
-  }
+  if (operationEntrySession(operation) !== undefined) return;
+  await giveBack();
 }
 
 /**
@@ -1478,7 +1451,6 @@ async function claimUniqueKeysThen<T>(
   heldByRow: ClaimsTheRowHolds | undefined,
 ): Promise<T> {
   const claimed: ClaimedKey[] = [];
-  let issuing = true;
   try {
     for (const claim of plan.claims) {
       await issuingClaims([claim], () =>
@@ -1497,10 +1469,8 @@ async function claimUniqueKeysThen<T>(
         key: claim.key,
       });
     }
-    issuing = false;
     return await gatedWrite();
   } catch (error) {
-    if (issuing) observeFailedClaimIssuance(operation, error);
     // Compensate, not swallow: the reservations this transition took are given
     // back and the original failure is rethrown, so the caller sees the SAME
     // error it would have seen with no reservation attempted at all.
@@ -1527,7 +1497,7 @@ async function claimUniqueKeysThen<T>(
     // error that then surfaces is a raw backend failure no per-row consumer
     // catches — the enclosing transaction is doomed, which is the only honest
     // outcome left.
-    await giveBackClaims(operation, error, async () => {
+    await giveBackClaims(operation, async () => {
       await releaseClaimedUniqueKeys(
         ctx,
         kind,

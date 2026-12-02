@@ -664,7 +664,8 @@ describe("getOrCreateByEndpoints convergence", () => {
     // The edge analogue. The create batch lands, then the resurrection loses
     // a cardinality verdict at its write; re-running the batch on the
     // caller's transaction would find the edge it just created and report a
-    // batch that threw as one that succeeded.
+    // batch that threw as one that succeeded. The refusal follows the
+    // batch's writes, so it dooms the caller's transaction.
     //
     // MUTATION CHECK: drop the `progress.wrote` condition from the retry in
     // `executeEdgeBulkGetOrCreateByEndpoints`
@@ -712,19 +713,25 @@ describe("getOrCreateByEndpoints convergence", () => {
     );
 
     let caught: unknown;
-    await store.transaction(async (tx) => {
-      try {
-        await tx.edges.knows.bulkGetOrCreateByEndpoints([
-          { from: alice, to: bob, props: { since: "2024" } },
-          { from: alice, to: carol, props: { since: "2020" } },
-        ]);
-      } catch (error) {
-        caught = error;
-      }
-    });
+    const commit = await store
+      .transaction(async (tx) => {
+        try {
+          await tx.edges.knows.bulkGetOrCreateByEndpoints([
+            { from: alice, to: bob, props: { since: "2024" } },
+            { from: alice, to: carol, props: { since: "2020" } },
+          ]);
+        } catch (error) {
+          caught = error;
+        }
+      })
+      .then(
+        () => "committed",
+        (error: unknown) => error,
+      );
 
     expect(reported).toBe(true);
     expect(caught).toBeInstanceOf(CardinalityError);
+    expect(commit).toBeInstanceOf(TransactionDoomedError);
   });
 
   it("re-runs the bulk endpoint path in a transaction of its own after a leg wrote", async () => {

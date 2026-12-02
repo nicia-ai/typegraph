@@ -78,24 +78,12 @@ function cardinality(
   return `CardinalityError[CARDINALITY_ERROR] ${direction} incumbent=${incumbent}`;
 }
 
-/**
- * D2: on the SQLite drivers a refused one-axis create leaves the claim it
- * issued before its row was refused; with the error caught inside
- * `store.transaction` that claim commits.
- */
-function d2ClaimResidue(
-  error: string,
-  claims: readonly string[],
-): CreateDefect {
-  return {
-    label: "D2",
-    on: { dialect: ["sqlite"], receiver: ["transaction"] },
-    today: { error, added: { edges: [], claims } },
-  };
-}
+const DOOMED = "TransactionDoomedError[TRANSACTION_DOOMED]";
 
 /**
- * D7 (not in the design note): on PostgreSQL a duplicate-id INSERT fails
+ * D7 (not in the design note): a create reads a caller-supplied id before it
+ * writes, except on a kind with a durable identity, whose converge command
+ * arbitrates the create. There, on PostgreSQL, a duplicate-id INSERT fails
  * inside the caller's transaction with no savepoint around it, so catching
  * the refusal cannot keep the transaction: the sentinel is lost. The
  * single-edge insert reports shared doom before subsequent Store work.
@@ -109,7 +97,7 @@ const D7_POISONED_TRANSACTION: readonly CreateDefect[] = [
     },
     today: {
       error: DUPLICATE_ID,
-      commit: "TransactionDoomedError[TRANSACTION_DOOMED]",
+      commit: DOOMED,
       sentinel: "lost",
     },
   },
@@ -269,6 +257,22 @@ type MatrixCase = Readonly<{
   carrier: string;
   /** The refusal the Store should raise. */
   wins: string;
+  /**
+   * On the SQLite drivers the carrier issues its cardinality claim before its
+   * row is refused (the portable claim-then-insert path), so inside
+   * `store.transaction` the caught refusal follows an effect and dooms the
+   * transaction (contract G2). PostgreSQL's fused one-claim create refuses in
+   * the one statement that would have claimed, so it changes nothing there.
+   */
+  claimsBeforeRefusalOnSqlite?: true;
+  /**
+   * The carrier's durable identity is held by a live edge, so the create
+   * converges onto that owner through the identity conflict arm: an update of
+   * the owner row in place, which fires its update triggers and so cannot be
+   * proven to change nothing. Inside `store.transaction` the identity refusal
+   * that follows dooms the transaction on every backend (contract G2).
+   */
+  refusedAfterIdentityConvergence?: true;
   /** Lanes and receivers where today's Store does something else. */
   defects?: readonly CreateDefect[];
   /** Rows this case needs beyond the shared seed, written before it runs. */
@@ -300,13 +304,6 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dupId"],
     carrier: "mxAxes c->d id e-ab",
     wins: DUPLICATE_ID,
-    defects: [
-      d2ClaimResidue(DUPLICATE_ID, [
-        'one:mxAxes ["MxItem","c"] -> e-ab',
-        'to:one:mxAxes ["MxItem","d"] -> e-ab',
-      ]),
-      ...D7_POISONED_TRANSACTION,
-    ],
     run: (s) =>
       s.edges.mxAxes.create(ITEM.c, ITEM.d, { label: "x" }, { id: "e-ab" }),
   },
@@ -332,6 +329,7 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["identity"],
     carrier: "mxIdentity a->b label ab",
     wins: IDENTITY,
+    refusedAfterIdentityConvergence: true,
     run: (s) => s.edges.mxIdentity.create(ITEM.a, ITEM.b, { label: "ab" }),
   },
   // ---- single causes on a one-axis kind (the fused one-claim path) ----
@@ -339,9 +337,7 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dead"],
     carrier: "mxSource c->dead",
     wins: ENDPOINT,
-    defects: [
-      d2ClaimResidue(ENDPOINT, ['one:mxSource ["MxItem","c"] -> <generated>']),
-    ],
+    claimsBeforeRefusalOnSqlite: true,
     run: (s) => s.edges.mxSource.create(ITEM.c, ITEM.dead, { label: "x" }),
   },
   {
@@ -354,10 +350,6 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dupId"],
     carrier: "mxSource c->d id e-ab",
     wins: DUPLICATE_ID,
-    defects: [
-      d2ClaimResidue(DUPLICATE_ID, ['one:mxSource ["MxItem","c"] -> e-ab']),
-      ...D7_POISONED_TRANSACTION,
-    ],
     run: (s) =>
       s.edges.mxSource.create(ITEM.c, ITEM.d, { label: "x" }, { id: "e-ab" }),
   },
@@ -371,7 +363,6 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dupId"],
     carrier: "mxPlain c->d id e-ab",
     wins: DUPLICATE_ID,
-    defects: D7_POISONED_TRANSACTION,
     run: (s) =>
       s.edges.mxPlain.create(ITEM.c, ITEM.d, { label: "x" }, { id: "e-ab" }),
   },
@@ -392,11 +383,7 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dead"],
     carrier: "mxIdentitySource c->dead",
     wins: ENDPOINT,
-    defects: [
-      d2ClaimResidue(ENDPOINT, [
-        'one:mxIdentitySource ["MxItem","c"] -> <generated>',
-      ]),
-    ],
+    claimsBeforeRefusalOnSqlite: true,
     run: (s) =>
       s.edges.mxIdentitySource.create(ITEM.c, ITEM.dead, { label: "x" }),
   },
@@ -462,6 +449,7 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dead", "identity"],
     carrier: "mxIdentity c->dead label cdead",
     wins: IDENTITY,
+    refusedAfterIdentityConvergence: true,
     prepare: seedIdentityEdgeOntoDeadNode,
     run: (s) =>
       s.edges.mxIdentity.create(ITEM.c, ITEM.dead, { label: "cdead" }),
@@ -473,12 +461,12 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     run: (s) => s.edges.mxAxes.create(ITEM.d, ITEM.b, { label: "x" }),
   },
   {
+    // The taken id is read before the write, and the endpoint the write
+    // would have checked is read before that refusal is raised, so nothing
+    // is claimed.
     causes: ["dead", "dupId"],
     carrier: "mxSource c->dead id e-ab",
     wins: ENDPOINT,
-    defects: [
-      d2ClaimResidue(ENDPOINT, ['one:mxSource ["MxItem","c"] -> e-ab']),
-    ],
     run: (s) =>
       s.edges.mxSource.create(
         ITEM.c,
@@ -589,6 +577,7 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dupId", "identity"],
     carrier: "mxIdentity a->b label ab id i-cd",
     wins: IDENTITY,
+    refusedAfterIdentityConvergence: true,
     run: (s) =>
       s.edges.mxIdentity.create(
         ITEM.a,
@@ -744,13 +733,23 @@ export function registerEdgeCreateRefusalMatrixIntegrationTests(
           );
           const doom = expect.any(TransactionDoomedError) as unknown;
           const isPg = lane["dialect"] === "postgres";
-          const expectedNext = isPg ? [doom, doom] : ["read", "wrote"];
+          const dooms =
+            receiver === "transaction" &&
+            ((!isPg && matrixCase.claimsBeforeRefusalOnSqlite === true) ||
+              matrixCase.refusedAfterIdentityConvergence === true);
+          const poisoned =
+            isPg && matrixCase.defects === D7_POISONED_TRANSACTION;
+          const expectedNext =
+            poisoned || dooms ? [doom, doom] : ["read", "wrote"];
           expect(next).toEqual(inspectDuplicate ? expectedNext : undefined);
           expectCreateOutcome({
             lane,
             receiver,
             observation,
-            correct: { error: matrixCase.wins },
+            correct:
+              dooms ?
+                { error: matrixCase.wins, commit: DOOMED, sentinel: "lost" }
+              : { error: matrixCase.wins },
             ...(matrixCase.defects === undefined ?
               {}
             : { defects: matrixCase.defects }),

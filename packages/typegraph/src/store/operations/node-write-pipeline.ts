@@ -83,7 +83,6 @@ import {
   syncFulltextBatchForKind,
 } from "../fulltext-sync";
 import {
-  observeOperationEffectDispatch,
   type OperationEntry,
   operationEntryBackend,
   type StatementBackend,
@@ -309,7 +308,6 @@ async function enforceNodeDeleteBehavior(
 ): Promise<void> {
   const verdict = await judgeNodeDeleteBehavior(ctx, args, backend, policy);
   if (verdict.removedEdgeIds.length === 0) return;
-  observeOperationEffectDispatch(ctx.operation);
   await deleteEdgesById(ctx, backend, args.mode, verdict.removedEdgeIds);
 }
 
@@ -848,7 +846,6 @@ export async function applyNodeUpdate(
     () => {
       // A rejected reply can follow an applied UPDATE. Record the dispatch
       // after claim checks and immediately before the row member runs.
-      observeOperationEffectDispatch(ctx.operation);
       return backend.updateNode({
         ...updateParams,
         ...precondition,
@@ -859,7 +856,7 @@ export async function applyNodeUpdate(
     },
     claimsTheRowHolds(ctx, kind, id, args.uniqueConstraints),
   );
-  assertRowVersionHonored(ctx.operation, args.existing, row);
+  assertRowVersionHonored(args.existing, row);
 
   const syncContext = nodeSyncContext(ctx, kind, id, backend);
   await syncEmbeddings(syncContext, args.schema, args.validatedProps);
@@ -974,7 +971,6 @@ export async function applyNodeSoftDelete(
     backend,
     policy,
   );
-  observeOperationEffectDispatch(ctx.operation);
   await backend.deleteNode({
     graphId: ctx.graphId,
     kind,
@@ -1025,7 +1021,6 @@ export async function applyNodeHardDelete(
     backend,
     policy,
   );
-  observeOperationEffectDispatch(ctx.operation);
   await backend.hardDeleteNode({
     graphId: ctx.graphId,
     kind: args.kind,
@@ -1092,7 +1087,6 @@ export async function applyNodeResurrect(
     id,
     plan,
     () => {
-      observeOperationEffectDispatch(ctx.operation);
       return backend.updateNode({
         graphId: ctx.graphId,
         kind,
@@ -1116,7 +1110,7 @@ export async function applyNodeResurrect(
     },
     claimsTheRowHolds(ctx, kind, id, args.uniqueConstraints),
   );
-  assertRowVersionHonored(ctx.operation, args.existing, row);
+  assertRowVersionHonored(args.existing, row);
   const syncContext = nodeSyncContext(ctx, kind, id, backend);
   await syncEmbeddings(syncContext, args.schema, props);
   await syncFulltext(syncContext, args.schema, props);

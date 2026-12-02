@@ -27,6 +27,10 @@ import {
 } from "../src/backend/derive-backend";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../src/backend/member-classes";
 import {
+  mintNoChangeReceipt,
+  takeNoChangeReceipt,
+} from "../src/backend/no-change-receipt";
+import {
   asControlSql,
   type StatementClass,
 } from "../src/backend/statement-class";
@@ -811,6 +815,174 @@ async function chargedRoots(
   }
   return [...roots].map((root) => operationEffectMarks(root));
 }
+
+describe("the call layer consumes the adapter's no-change receipts", () => {
+  type Params = Readonly<{ id: string }>;
+
+  /** A native member that refuses with a receipt for `branch` on its params. */
+  function refusingWithReceipt(
+    branch: Parameters<typeof mintNoChangeReceipt>[0]["branch"],
+    coverage: (params: Params) => readonly object[] = (params) => [params],
+  ) {
+    return function nativeMember(params: Params): Promise<never> {
+      const refusal = new Error(`refused ${params.id}`);
+      mintNoChangeReceipt({
+        subject: refusal,
+        branch,
+        attempt: { member: nativeMember, params: coverage(params) },
+      });
+      return Promise.reject(refusal);
+    };
+  }
+
+  function chargedBinding(session: TransactionBackend): Readonly<{
+    binding: TransactionBackend;
+    charges: () => number;
+  }> {
+    let charges = 0;
+    const binding = bindGatewayCharge(sessionLayer(session), () => {
+      charges += 1;
+    });
+    return { binding, charges: () => charges };
+  }
+
+  it("does not charge a refusal whose receipt covers the whole submission", async () => {
+    const { session } = createFakeSession();
+    Reflect.set(
+      session,
+      "insertUnique",
+      refusingWithReceipt("insert-unique.foreign-holder"),
+    );
+    const { binding, charges } = chargedBinding(session);
+
+    await expect(
+      callMember(binding, "insertUnique", [{ id: "a" }]),
+    ).rejects.toThrow("refused a");
+    expect(charges()).toBe(0);
+  });
+
+  it("does not charge a member returning no object whose receipt rides on its argument", async () => {
+    const { session } = createFakeSession();
+    function insertNodeIfAbsent(params: Params): Promise<undefined> {
+      mintNoChangeReceipt({
+        subject: params,
+        branch: "node-insert-if-absent.occupied",
+        attempt: { member: insertNodeIfAbsent, params: [params] },
+      });
+      return Promise.resolve(undefined);
+    }
+    Reflect.set(session, "insertNodeIfAbsent", insertNodeIfAbsent);
+    const { binding, charges } = chargedBinding(session);
+
+    await callMember(binding, "insertNodeIfAbsent", [{ id: "a" }]);
+    expect(charges()).toBe(0);
+  });
+
+  it("charges a member returning a row, whatever receipt rides on its argument", async () => {
+    const { session } = createFakeSession();
+    function insertNodeIfAbsent(params: Params): Promise<object> {
+      mintNoChangeReceipt({
+        subject: params,
+        branch: "node-insert-if-absent.occupied",
+        attempt: { member: insertNodeIfAbsent, params: [params] },
+      });
+      return Promise.resolve({ id: params.id });
+    }
+    Reflect.set(session, "insertNodeIfAbsent", insertNodeIfAbsent);
+    const { binding, charges } = chargedBinding(session);
+
+    await callMember(binding, "insertNodeIfAbsent", [{ id: "a" }]);
+    expect(charges()).toBe(1);
+  });
+
+  it("does not charge a command the adapter reports unsupported", async () => {
+    const { session } = createFakeSession();
+    const unsupported = { outcome: "unsupported" };
+    const execute = function executeCommand(command: object): Promise<object> {
+      mintNoChangeReceipt({
+        subject: unsupported,
+        branch: "command.unsupported",
+        attempt: { member: executeCommand, params: [command] },
+      });
+      return Promise.resolve(unsupported);
+    };
+    Reflect.set(session, "commands", { session: "transaction", execute });
+    const { binding, charges } = chargedBinding(session);
+
+    const result = await requireDefined(binding.commands).execute({} as never, {
+      session: "transaction",
+      coordination: "none",
+    });
+    expect(result).toBe(unsupported);
+    expect(charges()).toBe(0);
+  });
+
+  it("charges a batch whose receipt covers only the failed chunk", async () => {
+    const { session } = createFakeSession();
+    function insertUniqueBatch(entries: readonly Params[]): Promise<never> {
+      const refusal = new Error("refused the second chunk");
+      mintNoChangeReceipt({
+        subject: refusal,
+        branch: "insert-unique-batch.foreign-holder",
+        attempt: { member: insertUniqueBatch, params: entries.slice(1) },
+      });
+      return Promise.reject(refusal);
+    }
+    Reflect.set(session, "insertUniqueBatch", insertUniqueBatch);
+    const { binding, charges } = chargedBinding(session);
+
+    await expect(
+      callMember(binding, "insertUniqueBatch", [[{ id: "a" }, { id: "b" }]]),
+    ).rejects.toThrow("refused the second chunk");
+    expect(charges()).toBe(1);
+  });
+
+  it("charges a refusal whose receipt is bound to other arguments", async () => {
+    const { session } = createFakeSession();
+    Reflect.set(
+      session,
+      "insertUnique",
+      refusingWithReceipt("insert-unique.foreign-holder", () => [{ id: "x" }]),
+    );
+    const { binding, charges } = chargedBinding(session);
+
+    await expect(
+      callMember(binding, "insertUnique", [{ id: "a" }]),
+    ).rejects.toThrow("refused a");
+    expect(charges()).toBe(1);
+  });
+
+  it("charges a custom member that forwards to a minting native member", async () => {
+    const { session } = createFakeSession();
+    const native = refusingWithReceipt("insert-unique.foreign-holder");
+    Reflect.set(session, "insertUnique", (params: Params) => native(params));
+    const { binding, charges } = chargedBinding(session);
+
+    await expect(
+      callMember(binding, "insertUnique", [{ id: "a" }]),
+    ).rejects.toThrow("refused a");
+    expect(charges()).toBe(1);
+  });
+
+  it("consumes the receipt it honours, so no later reader can take it", async () => {
+    const { session } = createFakeSession();
+    Reflect.set(
+      session,
+      "insertUnique",
+      refusingWithReceipt("insert-unique.foreign-holder"),
+    );
+    const { binding, charges } = chargedBinding(session);
+    const params = { id: "a" };
+    const failure = await (
+      callMember(binding, "insertUnique", [params]) as Promise<never>
+    ).catch((error: unknown) => error);
+
+    expect(charges()).toBe(0);
+    expect(
+      takeNoChangeReceipt(failure, [params], session.insertUnique),
+    ).toBeUndefined();
+  });
+});
 
 describe("a root call's counter", () => {
   it("advances for an edge create and an edge update, which the hand-placed boundary does not observe", async () => {

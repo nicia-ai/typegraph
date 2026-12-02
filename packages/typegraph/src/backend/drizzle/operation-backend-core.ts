@@ -1034,7 +1034,7 @@ async function withDuplicateKeyClassification<T>(
     relation: PrimaryKeyRelation;
     attempted: readonly AttemptedInsert[];
     observeAbort?: ((error: unknown) => void) | undefined;
-    nodeInsertAttempt?: NativeAttempt;
+    insertAttempt?: NativeAttempt;
     matchIdentities?: readonly AttemptedEdgeMatchIdentity[] | undefined;
   }>,
 ): Promise<T> {
@@ -1049,14 +1049,14 @@ async function withDuplicateKeyClassification<T>(
         context.attempted,
         error,
       );
-      if (
-        !duplicate.abortsTransaction &&
-        context.nodeInsertAttempt !== undefined
-      )
+      if (!duplicate.abortsTransaction && context.insertAttempt !== undefined)
         mintNoChangeReceipt({
           subject: classified,
-          branch: "node-insert.duplicate-key",
-          attempt: context.nodeInsertAttempt,
+          branch:
+            context.entity === "node" ?
+              "node-insert.duplicate-key"
+            : "edge-insert.duplicate-key",
+          attempt: context.insertAttempt,
         });
       throw classified;
     }
@@ -2248,26 +2248,29 @@ export function createCommonOperationBackend(
     : {
         insertNodeIfAbsentWithSchemaFence:
           async function insertNodeIfAbsentWithSchemaFence(
-          params: InsertNodeParams,
-          schemaFence: SchemaWriteFenceParams,
-        ): Promise<NodeRow | undefined> {
-          assertMatchingNodeSchemaFence(params, schemaFence);
-          const query =
-            operationStrategy.buildInsertNodeIfAbsentWithSchemaFence(
-              params,
-              nowIso(),
-              schemaFence,
-              schemaFenceLockClause,
-            );
-          const row = await execution.execGet<Record<string, unknown>>(query);
-          if (row !== undefined) return rowMappers.toNodeRow(row);
-          mintNoChangeReceipt({
-            subject: params,
-            branch: "node-insert-schema-fence.refused",
-            attempt: { member: insertNodeIfAbsentWithSchemaFence, params: [params] },
-          });
-          return undefined;
-        },
+            params: InsertNodeParams,
+            schemaFence: SchemaWriteFenceParams,
+          ): Promise<NodeRow | undefined> {
+            assertMatchingNodeSchemaFence(params, schemaFence);
+            const query =
+              operationStrategy.buildInsertNodeIfAbsentWithSchemaFence(
+                params,
+                nowIso(),
+                schemaFence,
+                schemaFenceLockClause,
+              );
+            const row = await execution.execGet<Record<string, unknown>>(query);
+            if (row !== undefined) return rowMappers.toNodeRow(row);
+            mintNoChangeReceipt({
+              subject: params,
+              branch: "node-insert-schema-fence.refused",
+              attempt: {
+                member: insertNodeIfAbsentWithSchemaFence,
+                params: [params],
+              },
+            });
+            return undefined;
+          },
 
         insertNodeWithSchemaFence: async function insertNodeWithSchemaFence(
           params: InsertNodeParams,
@@ -2286,7 +2289,7 @@ export function createCommonOperationBackend(
               entity: "node",
               relation: operationStrategy.primaryKeyConstraints.nodes,
               attempted: attemptedInserts([params]),
-              nodeInsertAttempt: {
+              insertAttempt: {
                 member: insertNodeWithSchemaFence,
                 params: [params],
               },
@@ -4757,6 +4760,7 @@ export function createCommonOperationBackend(
   function classifyDirectEdgeInsert<T>(
     params: InsertEdgeParams,
     run: () => Promise<T>,
+    insertAttempt?: NativeAttempt,
   ): Promise<T> {
     return withDuplicateKeyClassification(run, {
       entity: "edge",
@@ -4764,6 +4768,7 @@ export function createCommonOperationBackend(
       attempted: attemptedInserts([params]),
       matchIdentities: attemptedEdgeMatchIdentities([params]),
       observeAbort: options.observeEdgeInsertAbort,
+      ...(insertAttempt === undefined ? {} : { insertAttempt }),
     });
   }
 
@@ -4777,6 +4782,7 @@ export function createCommonOperationBackend(
       async function executeEdgeCardinalityInsert(
         params: InsertEdgeParams,
         claim: ClaimEdgeCardinalityParams,
+        attempt: NativeAttempt,
       ): Promise<EdgeRow | undefined> {
         assertMatchingFusedEdgeClaim(params, claim);
         const query = buildEdgeCardinalityInsert(
@@ -4787,8 +4793,10 @@ export function createCommonOperationBackend(
         );
         const row = await withEdgeInsertClassification(
           () =>
-            classifyDirectEdgeInsert(params, () =>
-              execEndpointGuardedGet(params, query),
+            classifyDirectEdgeInsert(
+              params,
+              () => execEndpointGuardedGet(params, query),
+              attempt,
             ),
           [params],
         );
@@ -5013,6 +5021,7 @@ export function createCommonOperationBackend(
 
   async function executeEdgeEndpointInsert(
     params: InsertEdgeParams,
+    attempt: NativeAttempt,
   ): Promise<EdgeRow | undefined> {
     const query = operationStrategy.buildInsertEdgeIfEndpointsLive(
       params,
@@ -5021,8 +5030,10 @@ export function createCommonOperationBackend(
     );
     const row = await withEdgeInsertClassification(
       () =>
-        classifyDirectEdgeInsert(params, () =>
-          execEndpointGuardedGet(params, query),
+        classifyDirectEdgeInsert(
+          params,
+          () => execEndpointGuardedGet(params, query),
+          attempt,
         ),
       [params],
     );
@@ -5032,6 +5043,7 @@ export function createCommonOperationBackend(
   async function executeEdgeSchemaFencedInsert(
     params: InsertEdgeParams,
     schemaFence: SchemaWriteFenceParams,
+    attempt: NativeAttempt,
   ): Promise<EdgeRow | undefined> {
     const schemaLockClause = options.schemaFenceLockClause;
     if (schemaLockClause === undefined) {
@@ -5054,8 +5066,10 @@ export function createCommonOperationBackend(
       );
     const row = await withEdgeInsertClassification(
       () =>
-        classifyDirectEdgeInsert(params, () =>
-          execEndpointGuardedGet(params, query),
+        classifyDirectEdgeInsert(
+          params,
+          () => execEndpointGuardedGet(params, query),
+          attempt,
         ),
       [params],
     );
@@ -5121,11 +5135,21 @@ export function createCommonOperationBackend(
       };
     }
 
+    // A duplicate id the engine refused atomically left nothing behind: its
+    // receipt is bound to the command port's execute member.
+    const attempt: NativeAttempt = {
+      member: executeCommand,
+      params: [command],
+    };
     let row: EdgeRow | undefined;
     if (plan.schemaFence !== undefined) {
-      row = await executeEdgeSchemaFencedInsert(params, plan.schemaFence);
+      row = await executeEdgeSchemaFencedInsert(
+        params,
+        plan.schemaFence,
+        attempt,
+      );
     } else if (claims.length === 0) {
-      row = await executeEdgeEndpointInsert(params);
+      row = await executeEdgeEndpointInsert(params, attempt);
     } else {
       // The unsupported case is returned above before any SQL executes.
       if (executeEdgeCardinalityInsert === undefined) {
@@ -5139,7 +5163,7 @@ export function createCommonOperationBackend(
         );
       }
       const claim = requireDefined(claims[0]);
-      row = await executeEdgeCardinalityInsert(params, claim);
+      row = await executeEdgeCardinalityInsert(params, claim, attempt);
     }
 
     return row === undefined ?
@@ -5212,8 +5236,10 @@ export function createCommonOperationBackend(
     );
     const row = await withEdgeInsertClassification(
       () =>
-        classifyDirectEdgeInsert(params, () =>
-          execEndpointGuardedGet(params, query),
+        classifyDirectEdgeInsert(
+          params,
+          () => execEndpointGuardedGet(params, query),
+          { member: executeCommand, params: [command] },
         ),
       [params],
       command.match.kind === "durable" ?
@@ -5473,7 +5499,7 @@ export function createCommonOperationBackend(
           entity: "node",
           relation: operationStrategy.primaryKeyConstraints.nodes,
           attempted: attemptedInserts([params]),
-          nodeInsertAttempt: { member: insertNode, params: [params] },
+          insertAttempt: { member: insertNode, params: [params] },
         },
       );
       if (!row)
@@ -5514,7 +5540,7 @@ export function createCommonOperationBackend(
         entity: "node",
         relation: operationStrategy.primaryKeyConstraints.nodes,
         attempted: attemptedInserts([params]),
-        nodeInsertAttempt: { member: insertNodeNoReturn, params: [params] },
+        insertAttempt: { member: insertNodeNoReturn, params: [params] },
       });
     },
 
@@ -5531,7 +5557,7 @@ export function createCommonOperationBackend(
           entity: "node",
           relation: operationStrategy.primaryKeyConstraints.nodes,
           attempted: attemptedInserts(chunk),
-          nodeInsertAttempt: { member: insertNodesBatch, params: chunk },
+          insertAttempt: { member: insertNodesBatch, params: chunk },
         });
       }
     },
@@ -5555,7 +5581,7 @@ export function createCommonOperationBackend(
             entity: "node",
             relation: operationStrategy.primaryKeyConstraints.nodes,
             attempted: attemptedInserts(chunk),
-            nodeInsertAttempt: {
+            insertAttempt: {
               member: insertNodesBatchReturning,
               params: chunk,
             },
@@ -5627,12 +5653,14 @@ export function createCommonOperationBackend(
       return allRows;
     },
 
-    async updateNode(params: UpdateNodeParams): Promise<NodeRow> {
+    updateNode: async function updateNode(
+      params: UpdateNodeParams,
+    ): Promise<NodeRow> {
       const timestamp = nowIso();
       const query = operationStrategy.buildUpdateNode(params, timestamp);
       const row = await execution.execGet<Record<string, unknown>>(query);
-      if (!row)
-        throw new DatabaseOperationError(
+      if (!row) {
+        const refusal = new DatabaseOperationError(
           "Update node failed: no row returned",
           {
             operation: "update",
@@ -5640,6 +5668,14 @@ export function createCommonOperationBackend(
             reason: "no_row_returned",
           },
         );
+        // One UPDATE that matched no row changed nothing.
+        mintNoChangeReceipt({
+          subject: refusal,
+          branch: "node-update.no-row",
+          attempt: { member: updateNode, params: [params] },
+        });
+        throw refusal;
+      }
       return rowMappers.toNodeRow(row);
     },
 
@@ -5851,13 +5887,17 @@ export function createCommonOperationBackend(
         },
       }),
 
-    async insertEdge(params: InsertEdgeParams): Promise<EdgeRow> {
+    insertEdge: async function insertEdge(
+      params: InsertEdgeParams,
+    ): Promise<EdgeRow> {
       const timestamp = nowIso();
       const query = operationStrategy.buildInsertEdge(params, timestamp);
       const row = await withEdgeInsertClassification(
         () =>
-          classifyDirectEdgeInsert(params, () =>
-            execution.execGet<Record<string, unknown>>(query),
+          classifyDirectEdgeInsert(
+            params,
+            () => execution.execGet<Record<string, unknown>>(query),
+            { member: insertEdge, params: [params] },
           ),
         [params],
       );
@@ -5873,19 +5913,27 @@ export function createCommonOperationBackend(
       return rowMappers.toEdgeRow(row);
     },
 
-    async insertEdgeNoReturn(params: InsertEdgeParams): Promise<void> {
+    insertEdgeNoReturn: async function insertEdgeNoReturn(
+      params: InsertEdgeParams,
+    ): Promise<void> {
       const timestamp = nowIso();
       const query = operationStrategy.buildInsertEdgeNoReturn(
         params,
         timestamp,
       );
       await withEdgeInsertClassification(
-        () => classifyDirectEdgeInsert(params, () => execution.execRun(query)),
+        () =>
+          classifyDirectEdgeInsert(params, () => execution.execRun(query), {
+            member: insertEdgeNoReturn,
+            params: [params],
+          }),
         [params],
       );
     },
 
-    async insertEdgesBatch(params: readonly InsertEdgeParams[]): Promise<void> {
+    insertEdgesBatch: async function insertEdgesBatch(
+      params: readonly InsertEdgeParams[],
+    ): Promise<void> {
       if (params.length === 0) {
         return;
       }
@@ -5899,13 +5947,14 @@ export function createCommonOperationBackend(
               relation: operationStrategy.primaryKeyConstraints.edges,
               attempted: attemptedInserts(chunk),
               matchIdentities: attemptedEdgeMatchIdentities(chunk),
+              insertAttempt: { member: insertEdgesBatch, params: chunk },
             }),
           chunk,
         );
       }
     },
 
-    async insertEdgesBatchReturning(
+    insertEdgesBatchReturning: async function insertEdgesBatchReturning(
       params: readonly InsertEdgeParams[],
     ): Promise<readonly EdgeRow[]> {
       if (params.length === 0) {
@@ -5927,6 +5976,10 @@ export function createCommonOperationBackend(
                 relation: operationStrategy.primaryKeyConstraints.edges,
                 attempted: attemptedInserts(chunk),
                 matchIdentities: attemptedEdgeMatchIdentities(chunk),
+                insertAttempt: {
+                  member: insertEdgesBatchReturning,
+                  params: chunk,
+                },
               },
             ),
           chunk,
@@ -5994,12 +6047,14 @@ export function createCommonOperationBackend(
       return allRows;
     },
 
-    async updateEdge(params: UpdateEdgeParams): Promise<EdgeRow> {
+    updateEdge: async function updateEdge(
+      params: UpdateEdgeParams,
+    ): Promise<EdgeRow> {
       const timestamp = nowIso();
       const query = operationStrategy.buildUpdateEdge(params, timestamp);
       const row = await execution.execGet<Record<string, unknown>>(query);
-      if (!row)
-        throw new DatabaseOperationError(
+      if (!row) {
+        const refusal = new DatabaseOperationError(
           "Update edge failed: no row returned",
           {
             operation: "update",
@@ -6007,6 +6062,14 @@ export function createCommonOperationBackend(
             reason: "no_row_returned",
           },
         );
+        // One UPDATE that matched no row changed nothing.
+        mintNoChangeReceipt({
+          subject: refusal,
+          branch: "edge-update.no-row",
+          attempt: { member: updateEdge, params: [params] },
+        });
+        throw refusal;
+      }
       return rowMappers.toEdgeRow(row);
     },
 

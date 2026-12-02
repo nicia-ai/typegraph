@@ -319,6 +319,14 @@ export type NativeTransactionState = Readonly<{
    */
   generation: {
     end: Readonly<{ state: "aborted" | "ended"; cause: unknown }> | undefined;
+    /**
+     * A statement PostgreSQL aborted at a level TypeGraph cannot name: a
+     * caller holding raw SQL may have its own savepoint open, so the server
+     * may have aborted only that savepoint, which the caller can roll back.
+     * Written by {@link recordUndeterminedNativeAbort}; read once, by the
+     * probe that ends a managed write session (`write-transaction.ts`).
+     */
+    undeterminedAbort: Readonly<{ cause: unknown }> | undefined;
   };
   /**
    * The savepoint units no statement but the owned `ROLLBACK TO` may reach
@@ -351,7 +359,7 @@ function createNativeTransactionState(): NativeTransactionState {
     schemaWriteAdoptingCalls: [],
     bindingStatementsInFlight: [],
     doom: { failure: undefined },
-    generation: { end: undefined },
+    generation: { end: undefined, undeterminedAbort: undefined },
     failedUnits: [],
   };
 }
@@ -383,9 +391,11 @@ export function doomNativeTransaction(
  * failed statement's error as `cause`: PostgreSQL aborted the transaction
  * (`"aborted"`), or SQLite ended it (`"ended"`). Every later statement on
  * the generation is then refused
- * ({@link nativeGenerationEndRefusal}). The first end is kept. Called only by
- * the write gateway, on the evidence of the statement that failed
- * (`src/backend/transaction-gateway.ts`).
+ * ({@link nativeGenerationEndRefusal}). The first end is kept. Called by the
+ * write gateway, on the evidence of the statement that failed
+ * (`src/backend/transaction-gateway.ts`), and by a write session's settle
+ * once its probe confirms an undetermined abort
+ * ({@link takeUndeterminedNativeAbort}) still holds.
  */
 export function recordNativeGenerationEnd(
   native: NativeTransactionState,
@@ -393,6 +403,32 @@ export function recordNativeGenerationEnd(
   cause: unknown,
 ): void {
   native.generation.end ??= { state, cause };
+}
+
+/**
+ * Records that PostgreSQL aborted a statement on `native`'s generation at a
+ * level TypeGraph cannot name ({@link NativeTransactionState}'s
+ * `generation.undeterminedAbort`), with the failed statement's error as
+ * `cause`. The first is kept. Called only by the write gateway.
+ */
+export function recordUndeterminedNativeAbort(
+  native: NativeTransactionState,
+  cause: unknown,
+): void {
+  native.generation.undeterminedAbort ??= { cause };
+}
+
+/**
+ * Takes the undetermined abort recorded on `native`
+ * ({@link recordUndeterminedNativeAbort}), clearing it: the reader probes the
+ * session to decide it.
+ */
+export function takeUndeterminedNativeAbort(
+  native: NativeTransactionState,
+): Readonly<{ cause: unknown }> | undefined {
+  const recorded = native.generation.undeterminedAbort;
+  native.generation.undeterminedAbort = undefined;
+  return recorded;
 }
 
 /**

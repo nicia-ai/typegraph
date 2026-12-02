@@ -7,8 +7,8 @@
  * the statement, `after` runs it and then throws, as a lost reply does.
  *
  * Inside `store.transaction()` the body writes a sentinel, makes the armed
- * call and catches its failure, then makes a probe write. Exactly two outcomes
- * meet the contract:
+ * call and catches its failure, then makes a probe write. A faulted call may
+ * have run statements before it failed, so two outcomes meet its contract:
  *
  *  - restored: the transaction stays usable and commits, and the database
  *    holds the pre-state, the sentinel and the probe, with no row, claim,
@@ -18,8 +18,13 @@
  *
  * Called on the Store itself, the failing call must reject and leave the
  * pre-state. Refusals TypeGraph can decide before its first mutating
- * statement (validation, probe conflicts, intra-batch duplicates) must be
- * restored with no fault at all.
+ * statement (validation, probe conflicts, intra-batch duplicates) run with no
+ * fault at all, and only `restored` meets their contract: a refusal before the
+ * first effect leaves the transaction usable and unchanged, so dooming it is a
+ * violation too.
+ *
+ * Every item family and refusal runs on a plain store and on a history store,
+ * whose recorded-capture overlay wraps each write member the families reach.
  *
  * Any other outcome is a violation. Where a violation leaves residue, a
  * duplicate probe also tries to create a second holder of every live unique
@@ -252,14 +257,10 @@ async function admitted(work: () => Promise<unknown>): Promise<boolean> {
   }
 }
 
-const ITEM_FIXTURE: Fixture<ItemStore, TransactionContext<ItemGraph>> = {
-  name: "items",
-  install: async (backend, graphId) => {
-    const [store] = await createStoreWithSchema(itemGraph(graphId), backend);
-    await seedItems(store);
-    return store;
-  },
-  reopen: (backend, graphId) => createStore(itemGraph(graphId), backend),
+type ItemFixture = Fixture<ItemStore, TransactionContext<ItemGraph>>;
+
+/** How a transaction on the item graph is opened, probed and checked. */
+const ITEM_FIXTURE_PROBES: Omit<ItemFixture, "name" | "install" | "reopen"> = {
   transaction: (store, body) => store.transaction(body),
   sentinel: (tx) =>
     tx.nodes.FaultItem.create({ name: SENTINEL_ID }, { id: SENTINEL_ID }),
@@ -309,6 +310,31 @@ const ITEM_FIXTURE: Fixture<ItemStore, TransactionContext<ItemGraph>> = {
     return found;
   },
 };
+
+/** The item graph's fixture, on a plain store or on a history store. */
+function itemFixture(history: boolean): ItemFixture {
+  const options = history ? { history: true as const } : undefined;
+  return {
+    ...ITEM_FIXTURE_PROBES,
+    name: history ? "items on a history store" : "items",
+    install: async (backend, graphId) => {
+      const [store] = await createStoreWithSchema(
+        itemGraph(graphId),
+        backend,
+        options,
+      );
+      await seedItems(store);
+      return store;
+    },
+    reopen: (backend, graphId) =>
+      createStore(itemGraph(graphId), backend, options),
+  };
+}
+
+const ITEM_FIXTURES: readonly ItemFixture[] = [
+  itemFixture(false),
+  itemFixture(true),
+];
 
 const PROVENANCE_FIXTURE: Fixture<
   ProvenanceStore,
@@ -749,6 +775,15 @@ type Sweep<S, Tx> = Readonly<{
   nextGraphId: () => string;
 }>;
 
+/**
+ * The outcomes that meet a case's contract. A faulted call may have run
+ * statements before it failed, so the transaction it ran in is restored or
+ * doomed; a refusal decided before any statement leaves it usable and
+ * unchanged.
+ */
+const FAULTED_CONTRACT: ReadonlySet<Verdict> = new Set(["restored", "doomed"]);
+const REFUSAL_CONTRACT: ReadonlySet<Verdict> = new Set(["restored"]);
+
 function describeError(error: unknown): string {
   if (error === undefined) return "none";
   if (error instanceof Error) {
@@ -860,8 +895,6 @@ function standaloneVerdict(run: CaseRun, fullState: TableRows): Verdict {
     : "partial-commit";
 }
 
-const MEETS_CONTRACT: ReadonlySet<Verdict> = new Set(["restored", "doomed"]);
-
 /** The state a violating case should have left, to diff its residue against. */
 function nearestLegalState(
   form: Form,
@@ -875,6 +908,7 @@ function nearestLegalState(
 
 async function judge<S, Tx>(
   sweep: Sweep<S, Tx>,
+  contract: ReadonlySet<Verdict>,
   form: Form,
   fault: Fault,
   run: CaseRun & Readonly<{ base: S }>,
@@ -886,7 +920,7 @@ async function judge<S, Tx>(
     fault === "unfaulted" ? "unfaulted" : (
       `${fault.mode} #${fault.at} ${expectedCalls[fault.at - 1] ?? "?"}`
     );
-  const key = `${sweep.family.name} | ${form} | ${faultLabel}`;
+  const key = `${sweep.fixture.name} | ${sweep.family.name} | ${form} | ${faultLabel}`;
   if (fault !== "unfaulted" && !run.fired) {
     throw new Error(
       `${key}: the fault was never raised. Dry run called [${expectedCalls.join(", ")}], armed run called [${run.calls.join(", ")}]: the family's mutating calls are not deterministic.`,
@@ -896,7 +930,7 @@ async function judge<S, Tx>(
     form === "transaction" ?
       transactionVerdict(run, restoredState, fullState)
     : standaloneVerdict(run, fullState);
-  if (MEETS_CONTRACT.has(verdict)) return undefined;
+  if (contract.has(verdict)) return undefined;
 
   const backend = sweep.context.getBackend();
   const legal = nearestLegalState(form, run, restoredState);
@@ -914,7 +948,7 @@ async function judge<S, Tx>(
     residue.size === 0 ? "no residue" : `residue in ${[...residue].join(", ")}`;
   const reason = `${residueText}; stray effect landed by ${writers.length === 0 ? "none" : writers.join(", ")}`;
   const details = [
-    `  family=${sweep.family.name} form=${form} fault=${faultLabel}`,
+    `  fixture=${sweep.fixture.name} family=${sweep.family.name} form=${form} fault=${faultLabel}`,
     `  calls: ${run.calls.join(", ") || "none"}`,
     `  call error: ${describeError(run.callError)}`,
     `  probe error: ${describeError(run.probeError)}`,
@@ -954,6 +988,7 @@ async function sweepFamily<S, Tx>(
         const run = await runCase(sweep, form, fault, true);
         const violation = await judge(
           sweep,
+          FAULTED_CONTRACT,
           form,
           fault,
           run,
@@ -977,6 +1012,7 @@ async function sweepRefusal<S, Tx>(
     const run = await runCase(sweep, form, "unfaulted", true);
     const violation = await judge(
       sweep,
+      REFUSAL_CONTRACT,
       form,
       "unfaulted",
       run,
@@ -1015,7 +1051,7 @@ export function registerWriteFaultInjectionIntegrationTests(
           });
           expectLedgeredViolations(
             context.driver,
-            `${family.name} | `,
+            `${fixture.name} | ${family.name} | `,
             observed,
           );
         },
@@ -1025,11 +1061,15 @@ export function registerWriteFaultInjectionIntegrationTests(
   }
 
   describe("a caught write failure restores or dooms (fault injection)", () => {
-    register(ITEM_FIXTURE, ITEM_FAMILIES, sweepFamily);
+    describe.each(ITEM_FIXTURES)("$name", (fixture) => {
+      register(fixture, ITEM_FAMILIES, sweepFamily);
+    });
     register(PROVENANCE_FIXTURE, PROVENANCE_FAMILIES, sweepFamily);
   });
 
   describe("a refusal decided before any write restores, unfaulted", () => {
-    register(ITEM_FIXTURE, ITEM_REFUSALS, sweepRefusal);
+    describe.each(ITEM_FIXTURES)("$name", (fixture) => {
+      register(fixture, ITEM_REFUSALS, sweepRefusal);
+    });
   });
 }

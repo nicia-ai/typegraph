@@ -946,10 +946,13 @@ export function registerHeldReadConsequencesIntegrationTests(
     // half's write: a key another writer claims between the preflight and the
     // update's own claim. Here the same session moves another node onto the
     // key the update takes once the fresh row is written. The batch's error
-    // reaches the callback, which catches it; the transaction then refuses to
-    // commit (`runRefusingCommitOnFailure`) and rolls back, so neither half
-    // survives. REVERT CHECK: without the refusal the transaction commits the
-    // fresh row and its claim.
+    // reaches the callback, which catches it; the update half's write frame
+    // failed after the create half wrote, so the write boundary dooms the
+    // caller's transaction (`failAtBoundary`, from `runWriteFrame` in
+    // `src/store/operations/write-transaction.ts`) and it rolls back, so
+    // neither half survives. REVERT CHECK: with `runWriteFrame` rethrowing
+    // without calling `failAtBoundary`, the transaction commits the fresh row
+    // and its claim.
     it("a mixed bulkUpsertById whose update half is refused after its create half wrote refuses the caller's commit (same session, injected)", async () => {
       const graphId = nextGraphId();
       const state = { armed: false };
@@ -1197,10 +1200,12 @@ export function registerHeldReadConsequencesIntegrationTests(
   });
 
   // A bulk get-or-create that writes several legs: a failure of a later leg,
-  // here injected into its row write after the first leg wrote, refuses the
-  // caller's commit (`runRefusingCommitOnFailure`), so a caught failure inside
-  // `store.transaction()` commits none of the batch. REVERT CHECK: without
-  // the refusal the transaction commits the first leg's write.
+  // here injected into its row write after the first leg wrote, dooms the
+  // caller's transaction at the write boundary (`failAtBoundary`, from
+  // `runWriteFrame` in `src/store/operations/write-transaction.ts`), so a
+  // caught failure inside `store.transaction()` commits none of the batch.
+  // REVERT CHECK: with `runWriteFrame` rethrowing without calling
+  // `failAtBoundary`, the transaction commits the first leg's write.
   describe("a bulk get-or-create refuses the caller's commit when a leg fails after another wrote", () => {
     it("a caught failure of the second leg commits neither leg (same session, injected)", async () => {
       const graphId = nextGraphId();

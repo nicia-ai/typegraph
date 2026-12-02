@@ -13,11 +13,10 @@ import {
   enterCall,
   enterOperation,
   type EntryScope,
-  exitCall,
-  failWriteCall,
   type OperationEntry,
   operationEntryBackend,
   operationEntrySession,
+  runSettledCall,
   type StatementBackend,
 } from "../store/operation-scope";
 import { runInWriteTransaction } from "../store/operations/write-transaction";
@@ -854,14 +853,9 @@ async function runIdentityRead<G extends GraphDef, T>(
   run: (call: IdentityCall<G>) => Promise<T>,
 ): Promise<T> {
   const entry = enterCall(enterOperation(source.scope));
-  try {
-    return await run({
-      entry,
-      ctx: source.callContext(operationEntryBackend(entry)),
-    });
-  } finally {
-    exitCall(entry);
-  }
+  return runSettledCall(entry, () =>
+    run({ entry, ctx: source.callContext(operationEntryBackend(entry)) }),
+  );
 }
 
 export function createIdentityReadFacade<G extends GraphDef>(
@@ -1481,7 +1475,7 @@ export function createIdentityFacade<G extends GraphDef>(
     fn: IdentityMutationBody<T>,
   ): Promise<T> {
     const entry = enterCall(enterOperation(source.scope));
-    try {
+    return runSettledCall(entry, async () => {
       await source.beforeMutation?.(operationEntryBackend(entry));
       const result = await runIdentityMutation(
         source.callContext(operationEntryBackend(entry)),
@@ -1490,12 +1484,7 @@ export function createIdentityFacade<G extends GraphDef>(
       );
       recordWrite?.(counter, count(result));
       return result;
-    } catch (error) {
-      failWriteCall(entry, error);
-      throw error;
-    } finally {
-      exitCall(entry);
-    }
+    });
   }
   return {
     ...createIdentityReadFacade(source),

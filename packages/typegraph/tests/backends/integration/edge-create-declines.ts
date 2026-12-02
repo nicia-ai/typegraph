@@ -29,13 +29,12 @@
  * derived root, so the bundled-root autocommit path is out of this harness's
  * reach: every root dispatch below runs on a store-opened transaction.
  *
- * The dispatch log is an ordinary assertion on every lane. Outcomes that
- * leave a refused create's rows behind, or that make the winning error
- * depend on which dimension a port declined, are known defects: the case
- * states the correct outcome and, with the design note's label (`D2`,
- * `D6`), the exact outcome main produces today on the lanes it affects
- * (`tests/helpers/known-defect.ts`). A dead endpoint outranks a taken axis
- * whichever dimension the port declines (#946).
+ * The dispatch log is an ordinary assertion on every lane. A refused create
+ * leaves no row behind: inside `store.transaction` a refusal that follows a
+ * declined dispatch or a written row dooms the transaction instead, so the
+ * commit fails and the sentinel written before the create is lost. A dead
+ * endpoint outranks a taken axis whichever dimension the port declines
+ * (#946).
  */
 import { describe, expect, it } from "vitest";
 
@@ -61,7 +60,6 @@ import {
   CASE_RECEIVERS,
   caseLane,
   type CaseReceiver,
-  type CreateDefect,
   type EdgeCreatePathDelta,
   type EdgeCreatePathSurface,
   expectCreateOutcome,
@@ -123,21 +121,6 @@ function fusedFence(receiver: CaseReceiver): string {
 }
 
 /**
- * D2: the session's claim-then-retry continuation issues the claim before
- * the retry finds the endpoint dead, so with the error caught inside
- * `store.transaction` the claim commits — on every lane once a port declines
- * the claim, not only on SQLite.
- */
-const D2_CLAIM_RESIDUE: CreateDefect = {
-  label: "D2",
-  on: { receiver: ["transaction"] },
-  today: {
-    error: ENDPOINT,
-    added: { edges: [], claims: ['one:mxSource ["MxItem","c"] -> new'] },
-  },
-};
-
-/**
  * Plants, on the dispatch's own session, a live `mxIdentitySource` edge
  * `intruder` c->a with its source claim: a writer that bypassed the graph
  * fence after the Store's cardinality probe passed, which is the one state
@@ -174,30 +157,6 @@ async function plantSourceClaimHolder(
   }
 }
 
-/** What the plant leaves when the transaction that ran it commits. */
-const INTRUDER: EdgeCreatePathDelta = {
-  edges: ["mxIdentitySource:intruder c->a live"],
-  claims: ['one:mxIdentitySource ["MxItem","c"] -> intruder'],
-};
-
-/**
- * D6: a durable create claims its cardinality only after the converge
- * command wrote its row. When that claim is refused and the caller catches
- * the error inside `store.transaction`, the row commits without its claim,
- * beside the plant.
- */
-const D6_ROW_BEFORE_CLAIM: CreateDefect = {
-  label: "D6",
-  on: { receiver: ["transaction"] },
-  today: {
-    error: cardinality("source", "intruder"),
-    added: {
-      edges: [...INTRUDER.edges, "mxIdentitySource:new c->d live"],
-      claims: INTRUDER.claims,
-    },
-  },
-};
-
 type PerDialect<T> = Readonly<{ sqlite: T; postgres: T }>;
 type PerReceiver<T> = Readonly<{ root: T; transaction: T }>;
 
@@ -224,8 +183,25 @@ type DeclineCase = Readonly<{
   unconsumed?: (
     receiver: CaseReceiver,
   ) => readonly string[] | PerDialect<readonly string[]>;
-  defects?: readonly CreateDefect[];
 }>;
+
+const DOOMED = "TransactionDoomedError[TRANSACTION_DOOMED]";
+
+/**
+ * `refused` at the root, and inside `store.transaction` the same refusal
+ * dooming the transaction. A declined dispatch is answered by this harness's
+ * decorator, not by the adapter, so nothing proves it ran no statement: the
+ * write gateway counts any decorated member's dispatch as an effect, and a
+ * refusal that follows one is a failure after an effect (contract G2).
+ */
+function refusedAfterDecline(
+  refused: ExpectedCreate,
+): PerReceiver<ExpectedCreate> {
+  return {
+    root: refused,
+    transaction: { ...refused, commit: DOOMED, sentinel: "lost" },
+  };
+}
 
 function createSource(
   from: (typeof ITEM)[keyof typeof ITEM],
@@ -286,18 +262,17 @@ const DECLINE_CASES: readonly DeclineCase[] = [
     name: "one axis, cardinalityClaim declined, dead target on a free axis",
     script: () => ({ "edge.create": [decline("cardinalityClaim")] }),
     run: createSource(ITEM.c, ITEM.dead),
-    correct: { error: ENDPOINT },
+    correct: refusedAfterDecline({ error: ENDPOINT }),
     dispatches: () => [
       create(1, "declined cardinalityClaim"),
       create(0, "rejected"),
     ],
-    defects: [D2_CLAIM_RESIDUE],
   },
   {
     name: "one axis, cardinalityClaim declined, dead target on a taken source axis",
     script: () => ({ "edge.create": [decline("cardinalityClaim")] }),
     run: createSource(ITEM.a, ITEM.dead),
-    correct: { error: ENDPOINT },
+    correct: refusedAfterDecline({ error: ENDPOINT }),
     dispatches: () => [create(1, "declined cardinalityClaim")],
   },
   {
@@ -311,7 +286,7 @@ const DECLINE_CASES: readonly DeclineCase[] = [
     name: "one axis, endpointPredicate declined, dead target on a taken source axis",
     script: () => ({ "edge.create": [decline("endpointPredicate")] }),
     run: createSource(ITEM.a, ITEM.dead),
-    correct: { error: ENDPOINT },
+    correct: refusedAfterDecline({ error: ENDPOINT }),
     dispatches: () => [create(1, "declined endpointPredicate")],
   },
   {
@@ -395,7 +370,7 @@ const DECLINE_CASES: readonly DeclineCase[] = [
         { label: "x" },
         { id: "new" },
       ),
-    correct: { error: ENDPOINT },
+    correct: refusedAfterDecline({ error: ENDPOINT }),
     dispatches: (fence) => [create(0, "declined endpointPredicate", fence)],
   },
   {
@@ -451,7 +426,7 @@ const DECLINE_CASES: readonly DeclineCase[] = [
       surface.edges.mxPlain.getOrCreateByEndpoints(ITEM.c, ITEM.dead, {
         label: "x",
       }),
-    correct: { error: ENDPOINT },
+    correct: refusedAfterDecline({ error: ENDPOINT }),
     dispatches: () => ({
       sqlite: [create(0, "rejected")],
       postgres: [
@@ -471,7 +446,7 @@ const DECLINE_CASES: readonly DeclineCase[] = [
         { label: "bc" },
         { id: "new" },
       ),
-    correct: { error: DURABLE_COMMAND_REFUSED },
+    correct: refusedAfterDecline({ error: DURABLE_COMMAND_REFUSED }),
     dispatches: (fence) => [converge("durable", "declined convergence", fence)],
   },
   {
@@ -484,7 +459,7 @@ const DECLINE_CASES: readonly DeclineCase[] = [
         { label: "bc" },
         { id: "new" },
       ),
-    correct: { error: DURABLE_COMMAND_REFUSED },
+    correct: refusedAfterDecline({ error: DURABLE_COMMAND_REFUSED }),
     dispatches: (fence) => [
       converge("durable", "declined endpointPredicate", fence),
     ],
@@ -496,7 +471,7 @@ const DECLINE_CASES: readonly DeclineCase[] = [
       surface.edges.mxIdentity.getOrCreateByEndpoints(ITEM.b, ITEM.c, {
         label: "bc",
       }),
-    correct: { error: DURABLE_COMMAND_REFUSED },
+    correct: refusedAfterDecline({ error: DURABLE_COMMAND_REFUSED }),
     dispatches: (fence) => [converge("durable", "declined convergence", fence)],
   },
   {
@@ -513,19 +488,20 @@ const DECLINE_CASES: readonly DeclineCase[] = [
         { label: "cd" },
         { id: "new" },
       ),
-    // The plant runs inside the attempt: a root attempt's rollback discards
-    // it, while a caught refusal inside `store.transaction` lets it commit —
-    // and only it.
+    // The plant runs inside the attempt, and the row is written before its
+    // claim is refused: a root attempt's rollback discards both, and inside
+    // `store.transaction` the refusal follows those writes and dooms the
+    // transaction.
     correct: {
       root: { error: cardinality("source", "intruder") },
       transaction: {
         error: cardinality("source", "intruder"),
-        added: INTRUDER,
+        commit: DOOMED,
+        sentinel: "lost",
       },
     },
     // A constrained kind takes the portable schema fence: no plan carries it.
     dispatches: () => [converge("durable", "planted, then created")],
-    defects: [D6_ROW_BEFORE_CLAIM],
   },
 ];
 
@@ -585,9 +561,6 @@ export function registerEdgeCreateDeclineIntegrationTests(
             receiver,
             observation,
             correct: forReceiver(declineCase.correct, receiver),
-            ...(declineCase.defects === undefined ?
-              {}
-            : { defects: declineCase.defects }),
           });
         });
       }
