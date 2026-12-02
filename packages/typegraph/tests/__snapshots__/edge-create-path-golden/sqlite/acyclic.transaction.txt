@@ -18,6 +18,8 @@ sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions".
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["link-new","Item","item-b","Item","item-c","<graph1>","link"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" IN (?)
+    ["<graph1>","link-new"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ? FROM "typegraph_nodes" AS "from_node" CROSS JOIN "typegraph_nodes" AS "to_node" WHERE "from_node"."graph_id" = ? AND "from_node"."kind" = ? AND "from_node"."id" = ? AND "from_node"."deleted_at" IS NULL AND "to_node"."graph_id" = ? AND "to_node"."kind" = ? AND "to_node"."id" = ? AND "to_node"."deleted_at" IS NULL RETURNING *
     ["<graph1>","link-new","link","Item","item-b","Item","item-c","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-b","<graph1>","Item","item-c"]
 sql COMMIT
@@ -31,6 +33,8 @@ sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions".
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["link-ended","Item","item-b","Item","item-c","<graph1>","link"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" IN (?)
+    ["<graph1>","link-ended"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ? FROM "typegraph_nodes" AS "from_node" CROSS JOIN "typegraph_nodes" AS "to_node" WHERE "from_node"."graph_id" = ? AND "from_node"."kind" = ? AND "from_node"."id" = ? AND "from_node"."deleted_at" IS NULL AND "to_node"."graph_id" = ? AND "to_node"."kind" = ? AND "to_node"."id" = ? AND "to_node"."deleted_at" IS NULL RETURNING *
     ["<graph1>","link-ended","link","Item","item-b","Item","item-c","{\"label\":\"ended\"}","<timestamp>","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-b","<graph1>","Item","item-c"]
 sql COMMIT
@@ -158,8 +162,10 @@ sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions".
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["link-live","Item","item-b","Item","item-c","<graph1>","link"]
-sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ? FROM "typegraph_nodes" AS "from_node" CROSS JOIN "typegraph_nodes" AS "to_node" WHERE "from_node"."graph_id" = ? AND "from_node"."kind" = ? AND "from_node"."id" = ? AND "from_node"."deleted_at" IS NULL AND "to_node"."graph_id" = ? AND "to_node"."kind" = ? AND "to_node"."id" = ? AND "to_node"."deleted_at" IS NULL RETURNING *
-    ["<graph1>","link-live","link","Item","item-b","Item","item-c","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-b","<graph1>","Item","item-c"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" IN (?)
+    ["<graph1>","link-live"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" IN (?, ?) ORDER BY "id"
+    ["<graph1>","Item","item-b","item-c"]
 hook error create edge ValidationError[VALIDATION_ERROR]
 sql ROLLBACK
 => ValidationError[VALIDATION_ERROR]
