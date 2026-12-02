@@ -24,12 +24,12 @@ import {
   UnsupportedBackendCapabilityError,
 } from "../errors";
 import {
-  enterCall,
-  enterOperation,
   CALL_SUCCEEDED,
   callFailed,
-  settleCall,
+  enterCall,
+  enterOperation,
   type OperationBackend,
+  settleCall,
   type TransactionSession,
 } from "./operation-scope";
 import { lockStoreWriteFence } from "./operations/write-fence-prelude";
