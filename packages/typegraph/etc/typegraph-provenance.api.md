@@ -1192,6 +1192,7 @@ abstract class CoordinatePinnedView<G extends GraphDef> {
     shortestPath(from: NodeIdentifier, to: NodeIdentifier, options: StoreViewShortestPathOptions<G>): Promise<ShortestPathResult | undefined>;
     // (undocumented)
     protected readonly store: Store<G>;
+    stronglyConnectedComponents(options: StoreViewStronglyConnectedComponentsOptions<G>): Promise<readonly StronglyConnectedComponentMembership[]>;
     subgraph<const EK extends EdgeKinds<G>, const NK extends NodeKinds<G> = NodeKinds<G>, const P extends SubgraphProjectFor<G, NK, EK, C> | undefined = undefined, const C extends SubgraphCompositionSelection | undefined = undefined>(root: GraphNodeReferenceInput<G>, options: StoreViewSubgraphOptions<G, EK, NK, P, C>): Promise<SubgraphResult<G, NK, SubgraphResultEdgeKinds<G, EK, C>, P>>;
     weaklyConnectedComponents(options: StoreViewWeaklyConnectedComponentsOptions<G>): Promise<readonly WeaklyConnectedComponentMembership[]>;
     weightedShortestPath(from: NodeIdentifier, to: NodeIdentifier, options: StoreViewWeightedShortestPathOptions<G>): Promise<WeightedShortestPathResult | undefined>;
@@ -3203,6 +3204,7 @@ type GraphAlgorithms<G extends GraphDef> = Readonly<{
     degree: (node: NodeIdentifier, options?: DegreeOptions<G>) => Promise<number>;
     labelPropagation: (options: LabelPropagationOptions<G>) => Promise<readonly LabelPropagationMembership[]>;
     weaklyConnectedComponents: (options: WeaklyConnectedComponentsOptions<G>) => Promise<readonly WeaklyConnectedComponentMembership[]>;
+    stronglyConnectedComponents?: (options: StronglyConnectedComponentsOptions<G>) => Promise<readonly StronglyConnectedComponentMembership[]>;
     pageRank: (options: PageRankOptions<G>) => Promise<readonly PageRankScore[]>;
     personalizedPageRank: (options: PersonalizedPageRankOptions<G>) => Promise<readonly PageRankScore[]>;
 }>;
@@ -4205,6 +4207,7 @@ type InternalGraphAlgorithms<G extends GraphDef> = Readonly<{
     degree: (node: NodeIdentifier, options?: InternalDegreeOptions<G>) => Promise<number>;
     labelPropagation: (options: InternalLabelPropagationOptions<G>) => Promise<readonly LabelPropagationMembership[]>;
     weaklyConnectedComponents: (options: InternalWeaklyConnectedComponentsOptions<G>) => Promise<readonly WeaklyConnectedComponentMembership[]>;
+    stronglyConnectedComponents?: (options: InternalStronglyConnectedComponentsOptions<G>) => Promise<readonly StronglyConnectedComponentMembership[]>;
     pageRank: (options: InternalPageRankOptions<G>) => Promise<readonly PageRankScore[]>;
     personalizedPageRank: (options: InternalPersonalizedPageRankOptions<G>) => Promise<readonly PageRankScore[]>;
 }>;
@@ -4226,6 +4229,9 @@ type InternalReachableOptions<G extends GraphDef> = InternalBaseTraversalOptions
 
 // @public (undocumented)
 type InternalShortestPathOptions<G extends GraphDef> = InternalBaseTraversalOptions<G>;
+
+// @public (undocumented)
+type InternalStronglyConnectedComponentsOptions<G extends GraphDef> = InternalTemporalAlgorithmOptions & Omit<StronglyConnectedComponentsOptions<G>, keyof TemporalAlgorithmOptions>;
 
 // @public
 type InternalSubgraphOptions<G extends GraphDef, EK extends EdgeKinds<G>, NK extends NodeKinds<G>, P extends SubgraphProjectFor<G, NK, EK, C> | undefined = undefined, C extends SubgraphCompositionSelection | undefined = undefined> = Omit<SubgraphOptions<G, EK, NK, P, C>, "recordedAsOf"> & Readonly<{
@@ -6475,6 +6481,9 @@ type RequiredRecursiveAliasValue<RA> = RA extends RecursiveAlias<"depth", "ids" 
 type ResolveDepthAlias<DC, A extends string> = DC extends string ? DC : DC extends true ? `${A}_depth` : never;
 
 // @public
+type ResolvedGraphAlgorithms<G extends GraphDef> = GraphAlgorithms<G> & Required<Pick<GraphAlgorithms<G>, "stronglyConnectedComponents">>;
+
+// @public
 type ResolvedNodeUpdateBatchEntry = Readonly<{
     graphId: string;
     kind: string;
@@ -6518,7 +6527,7 @@ type ResolvedSqlTableNames = Readonly<{
 }>;
 
 // @public
-type ResolvedStoreCore<G extends GraphDef> = StoreCore<G> & AddedStoreReads<G> & Required<Pick<StoreCore<GraphDef>, "pruneRecordedInstants">> & Readonly<{
+type ResolvedStoreCore<G extends GraphDef> = StoreCore<G, ResolvedGraphAlgorithms<G>> & AddedStoreReads<G> & Required<Pick<StoreCore<GraphDef>, "pruneRecordedInstants">> & Readonly<{
     rotateAllocationOwner: (expectedOwner: GraphAllocationOwner) => Promise<GraphAllocationOwner>;
 }>;
 
@@ -7126,7 +7135,7 @@ type StoreAnalysisSchemaCoordinate = Readonly<{
 }>;
 
 // @public (undocumented)
-type StoreCore<G extends GraphDef> = Readonly<{
+type StoreCore<G extends GraphDef, Algorithms extends GraphAlgorithms<G> = GraphAlgorithms<G>> = Readonly<{
     [STORE_RUNTIME]: StoreRuntime<G>;
     graph: G;
     graphId: string;
@@ -7141,7 +7150,7 @@ type StoreCore<G extends GraphDef> = Readonly<{
     workingCopyOptions: WorkingCopyOptions;
     nodes: GraphNodeCollections<G>;
     edges: GraphEdgeCollections<G>;
-    algorithms: GraphAlgorithms<G>;
+    algorithms: Algorithms;
     search: StoreSearch<G>;
     runtimeNodeKind: <const K extends string, const D extends ExtensionNodeDef>(kind: K, definition: D) => RuntimeNodeKind<K, ExtensionObjectSchema<D["properties"]>>;
     runtimeEdgeKind: <const K extends string, const D extends ExtensionEdgeDef>(kind: K, definition: D) => RuntimeEdgeKind<K, ExtensionObjectSchema<ExtensionEdgeProperties<D>>>;
@@ -7667,6 +7676,7 @@ type StoreViewGraphAlgorithms<G extends GraphDef> = Readonly<{
     degree: (node: NodeIdentifier, options?: StoreViewDegreeOptions<G>) => Promise<number>;
     labelPropagation: (options: StoreViewLabelPropagationOptions<G>) => Promise<readonly LabelPropagationMembership[]>;
     weaklyConnectedComponents: (options: StoreViewWeaklyConnectedComponentsOptions<G>) => Promise<readonly WeaklyConnectedComponentMembership[]>;
+    stronglyConnectedComponents: (options: StoreViewStronglyConnectedComponentsOptions<G>) => Promise<readonly StronglyConnectedComponentMembership[]>;
     pageRank: (options: StoreViewPageRankOptions<G>) => Promise<readonly PageRankScore[]>;
     personalizedPageRank: (options: StoreViewPersonalizedPageRankOptions<G>) => Promise<readonly PageRankScore[]>;
 }>;
@@ -7721,6 +7731,9 @@ type StoreViewReachableOptions<G extends GraphDef> = Omit<ReachableOptions<G>, k
 type StoreViewShortestPathOptions<G extends GraphDef> = Omit<ShortestPathOptions<G>, keyof TemporalAlgorithmOptions>;
 
 // @public
+type StoreViewStronglyConnectedComponentsOptions<G extends GraphDef> = Omit<StronglyConnectedComponentsOptions<G>, keyof TemporalAlgorithmOptions>;
+
+// @public
 type StoreViewSubgraphOptions<G extends GraphDef, EK extends EdgeKinds<G>, NK extends NodeKinds<G>, P extends SubgraphProjectFor<G, NK, EK, C> | undefined = undefined, C extends SubgraphCompositionSelection | undefined = undefined> = Omit<SubgraphOptions<G, EK, NK, P, C>, "temporalMode" | "asOf" | "recordedAsOf">;
 
 // @public
@@ -7759,6 +7772,24 @@ type StringPredicate = Readonly<{
     op: StringOp;
     field: FieldRef;
     pattern: string | ParameterRef;
+}>;
+
+// @public
+type StronglyConnectedComponentMembership = Readonly<{
+    id: string;
+    kind: string;
+    componentId: string;
+    componentKind: string;
+    componentSize: number;
+    hasCycle: boolean;
+}>;
+
+// @public
+type StronglyConnectedComponentsOptions<G extends GraphDef> = TemporalAlgorithmOptions & Readonly<{
+    edges: readonly EdgeKinds<G>[];
+    nodeKinds?: readonly NodeKinds<G>[];
+    cyclesOnly?: boolean;
+    maxWorkingSetSize?: number;
 }>;
 
 // @public (undocumented)

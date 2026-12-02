@@ -27,6 +27,31 @@ const result = await importGraph(targetStore, backup, {
 console.log(`Imported ${result.nodes.created} nodes, ${result.edges.created} edges`);
 ```
 
+### Open a snapshot in local SQLite
+
+`openLocalSqliteStoreFromInterchange` validates a decoded JSON snapshot before
+opening a fresh in-memory SQLite store. The helper defaults to `onConflict:
+"error"` and accepts import options such as `onUnknownProperty` and `batchSize`.
+
+```typescript
+import { readFile } from "node:fs/promises";
+
+import { openLocalSqliteStoreFromInterchange } from "@nicia-ai/typegraph/sqlite/local";
+
+const snapshot: unknown = JSON.parse(await readFile(backupPath, "utf8"));
+const store = await openLocalSqliteStoreFromInterchange(graph, snapshot);
+try {
+  console.log(await store.nodes.Person.find());
+} finally {
+  await store.close();
+}
+```
+
+The caller owns the returned store. If import fails, the helper closes the
+connection before rejecting. Errors reported for individual rows are available in
+`error.details.errors` on a `TypeGraphError` with code
+`LOCAL_SQLITE_INTERCHANGE_IMPORT_FAILED`.
+
 ## Interchange Format
 
 The interchange format is a JSON structure validated by Zod schemas. You can use

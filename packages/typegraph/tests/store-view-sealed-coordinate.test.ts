@@ -72,6 +72,10 @@ function readsStating(
     degree: () => view.degree(alice, options),
     labelPropagation: () => view.labelPropagation(options),
     weaklyConnectedComponents: () => view.weaklyConnectedComponents(options),
+    stronglyConnectedComponents: () =>
+      view.stronglyConnectedComponents(options),
+    "algorithms.stronglyConnectedComponents": () =>
+      view.algorithms.stronglyConnectedComponents(options),
     pageRank: () => view.pageRank(options),
     personalizedPageRank: () =>
       view.personalizedPageRank({

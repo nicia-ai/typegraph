@@ -1873,6 +1873,8 @@ The runtime authorizer forbids temporary tables, so the same profile reports
 `shortestPath`, `reachable`, and `weightedShortestPath` automatically use their
 inline fallback; temporary-table-only analytics such as
 `weaklyConnectedComponents` throw `UnsupportedBackendCapabilityError`.
+`stronglyConnectedComponents` reads a bounded selection in one SQL statement and
+works without temporary tables.
 The authorizer also rejects SQLite's `analysis_limit` tuning PRAGMA. Statistics
 refresh catches that specific authorization error and still runs scoped
 `ANALYZE`; this affects refresh cost only, not query results.

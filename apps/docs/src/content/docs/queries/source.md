@@ -280,7 +280,7 @@ aliases as `string`-kinded anyway, so state `expansion` on the call or use
 | [`store.search`](/fulltext-search) (`fulltext`, `vector`, `hybrid`) | The exact kind | `expansion: "exact" \| "subclasses"` | No | The literal; `"subclasses"` widens, as a stated `from(kind, alias, { expansion: "subclasses" })` does |
 | [`subgraph({ includeKinds })`](/schemas-stores#storesubgraphroot-options) | Exactly the listed kinds | List every kind to include | No | Not applicable |
 | [`store.getNodeByRef({ kind, id })`](/schemas-stores#storegetnodebyrefreference) | The exact kind | No option; name the row's own kind | No | The literal for a literal `kind`, else the graph's node union |
-| [Graph algorithms' `nodeKinds`](/graph-algorithms) (`pageRank`, `personalizedPageRank`, `labelPropagation`, `weaklyConnectedComponents`) | Exactly the listed kinds | List every kind to include | No | Not applicable |
+| [Graph algorithms' `nodeKinds`](/graph-algorithms) (`pageRank`, `personalizedPageRank`, `labelPropagation`, `weaklyConnectedComponents`, `stronglyConnectedComponents`) | Exactly the listed kinds | List every kind to include | No | Not applicable |
 
 An omitted `expansion` means the store default everywhere in the query
 builder, and nowhere else. A kind whose subclasses only a persisted extension

@@ -1,3 +1,9 @@
+export {
+  type MaterializedGraph,
+  materializeGraph,
+  type MaterializeGraphOptions,
+} from "./materialize-graph";
+
 // Types
 export type { EngineRevision, EntityKey, LineageDelta } from "../backend/types";
 export type {
@@ -129,6 +135,7 @@ export type {
   StoreViewPersonalizedPageRankOptions,
   StoreViewReachableOptions,
   StoreViewShortestPathOptions,
+  StoreViewStronglyConnectedComponentsOptions,
   StoreViewSubgraphOptions,
   StoreViewWeaklyConnectedComponentsOptions,
   StoreViewWeightedShortestPathOptions,

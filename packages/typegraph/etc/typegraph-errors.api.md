@@ -749,6 +749,11 @@ export class GraphAlgorithmConvergenceError extends TypeGraphError {
 }
 
 // @public
+export class GraphAlgorithmWorkingSetLimitError extends TypeGraphError {
+    constructor(algorithm: string, maxWorkingSetSize: number);
+}
+
+// @public
 export class GraphAllocationMismatchError extends ConfigurationError {
     constructor(details?: Readonly<Record<string, unknown>>);
     // (undocumented)

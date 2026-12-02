@@ -2986,6 +2986,23 @@ export class GraphAlgorithmConvergenceError extends TypeGraphError {
   }
 }
 
+/** Thrown when a graph algorithm's selected working set exceeds its bound. */
+export class GraphAlgorithmWorkingSetLimitError extends TypeGraphError {
+  constructor(algorithm: string, maxWorkingSetSize: number) {
+    super(
+      `${algorithm} exceeded its working set limit of ${maxWorkingSetSize} rows.`,
+      "GRAPH_ALGORITHM_WORKING_SET_LIMIT_EXCEEDED",
+      {
+        details: { algorithm, maxWorkingSetSize },
+        category: "user",
+        suggestion:
+          "Reduce the selected graph or increase maxWorkingSetSize before retrying.",
+      },
+    );
+    this.name = "GraphAlgorithmWorkingSetLimitError";
+  }
+}
+
 /** Stable reasons a weighted traversal can reject an edge's weight value. */
 export type InvalidEdgeWeightReason =
   "missing" | "negative" | "non_numeric" | "out_of_range";
