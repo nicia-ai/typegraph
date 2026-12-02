@@ -52,7 +52,7 @@ export type NoChangeBranch = (typeof NO_CHANGE_BRANCHES)[number];
  * have written earlier chunks before the refused one: `failed-chunk` proves
  * only the refused statement left nothing.
  */
-export type NoChangeScope = "whole-submission" | "failed-chunk";
+type NoChangeScope = "whole-submission" | "failed-chunk";
 
 export type NoChangeReceipt = Readonly<{
   branch: NoChangeBranch;
