@@ -9,6 +9,7 @@
  * exclusive schema row locks registers its clear fence here, and Store clear
  * resolves it along the derivation chain of the actual transaction target.
  */
+import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import { backendDerivationChain } from "./derive-backend";
 import type { GraphWriteFenceAcquisition } from "./types";
 
@@ -47,6 +48,7 @@ export type SchemaClearFenceParams = Readonly<{
    */
   expectedVersion: number | undefined;
   mode: SchemaClearFenceMode;
+  operation: "store.clear()" | "tx.clear()";
   runSavepoint: AdmittedFenceSavepointRunner;
 }>;
 
@@ -80,9 +82,61 @@ export type SchemaClearFenceSession = Readonly<{
    * Position 3: drains concurrent writers on content relations
    * (`nodes`, `edges`, `uniques`, `edgeClaims`) strictly AFTER Positions 0, 1,
    * and 2 have been acquired — for both unversioned and schema-managed clears.
+   *
+   * On bundled wait-mode PostgreSQL backends, both fresh (`"acquire"`) and
+   * upgrade (`"upgrade"`) drains use `EXCLUSIVE MODE NOWAIT` behind the
+   * admitted savepoint so contention releases any earlier table lock acquired
+   * in the multi-table statement and surfaces a retryable
+   * `TransactionConflictError` instead of deadlocking with writers that touch
+   * content tables in the opposite order (e.g. `edges` before `nodes`).
    */
   drainWriters: () => Promise<void>;
+  /**
+   * Optional zero-lock waiter for root `store.clear()` retry loops.
+   *
+   * Present only when the clear transaction was opened from a root database
+   * handle (never on a transaction-scoped backend over a caller's transaction)
+   * and Position 3's drain uses bundled wait-mode `NOWAIT` semantics. Must be
+   * called ONLY AFTER the failed clear transaction has completely rolled back
+   * and released every lock: it opens a fresh `read committed` transaction
+   * holding zero locks, probes each content table one at a time behind a
+   * rolled-back savepoint, and blocks on the first contended table until its
+   * holder finishes.
+   */
+  waitForContendedDrain?: (() => Promise<void>) | undefined;
 }>;
+
+const CLEAR_TABLE_DRAIN_CONFLICT_MARKER: unique symbol = typeGraphGlobalSymbol(
+  "clear-table-drain-conflict-v1",
+);
+
+/**
+ * Marks a retryable `TransactionConflictError` raised specifically by Position
+ * 3's `NOWAIT` content-relation drain so root `store.clear()` can wait
+ * zero-lock on the contended table and retry cleanly.
+ */
+export function markClearTableDrainConflictError<E extends object>(
+  error: E,
+): E {
+  Object.defineProperty(error, CLEAR_TABLE_DRAIN_CONFLICT_MARKER, {
+    value: true,
+    enumerable: false,
+    configurable: false,
+  });
+  return error;
+}
+
+/**
+ * Whether `error` is a Position 3 `NOWAIT` clear-table-drain conflict marked
+ * by {@link markClearTableDrainConflictError}.
+ */
+export function isClearTableDrainConflictError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    Reflect.get(error, CLEAR_TABLE_DRAIN_CONFLICT_MARKER) === true
+  );
+}
 
 export type SchemaClearFence = (
   params: SchemaClearFenceParams,

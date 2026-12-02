@@ -155,9 +155,11 @@ export function postgresTableLockSql(
  * Uses `EXCLUSIVE MODE`, which blocks concurrent row writers (`ROW EXCLUSIVE`)
  * and locking reads (`ROW SHARE`, e.g. `SELECT ... FOR UPDATE / FOR KEY SHARE`)
  * while leaving plain `SELECT` readers (`ACCESS SHARE`) unblocked. With
- * `nowait: true` (for lock-upgrade `tx.clear()` calls that may already hold a
- * lower-order lock), contention surfaces immediately as PostgreSQL `55P03`
- * instead of forming a deadlock cycle.
+ * `nowait: true` (used on bundled wait-mode PostgreSQL for both fresh and
+ * upgrade multi-table drains, as well as single-table probe steps), contention
+ * surfaces immediately as PostgreSQL `55P03` instead of holding an earlier
+ * table lock in the list and deadlocking with writers that touch tables in the
+ * opposite order.
  */
 export function postgresClearTableDrainSql(
   tables: readonly string[],

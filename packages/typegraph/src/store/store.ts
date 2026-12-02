@@ -80,6 +80,7 @@ import {
   SQLITE_ROW_MAPPER_CONFIG,
 } from "../backend/row-mappers";
 import {
+  isClearTableDrainConflictError,
   resolveSchemaClearFence,
   type SchemaClearFenceMode,
   type SchemaClearFenceSession,
@@ -149,6 +150,7 @@ import {
   KindNotFoundError,
   MigrationError,
   RuntimeKindTokenError,
+  TransactionConflictError,
   UnsupportedBackendCapabilityError,
   ValidationError,
 } from "../errors";
@@ -314,6 +316,7 @@ import { generateId } from "../utils/id";
 import { createDataKeyedBag, hasOwnKey } from "../utils/object";
 import { requireDefined } from "../utils/presence";
 import { settleAll } from "../utils/settle-all";
+import { markRetryableConflictError } from "../utils/sql-errors";
 import {
   createGraphAlgorithms,
   type GraphAlgorithms,
@@ -1601,6 +1604,7 @@ const IDENTITY_FACADES = new WeakMap<object, unknown>();
 
 const CLEAR_GRAPH_SAVEPOINT = "typegraph_clear_graph";
 const CLEAR_PREFLIGHT_SAVEPOINT = "typegraph_clear_preflight";
+const MAX_ROOT_CLEAR_DRAIN_ATTEMPTS = 16;
 
 interface TransactionClearState {
   cleared: boolean;
@@ -7069,32 +7073,78 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
 
     const ownsWriteLock =
       this.#baseBackend.capabilities.execution.interactiveTransactions;
-    const { clearedVectorsInTransaction } = await (ownsWriteLock ?
+    let clearedVectorsInTransaction: boolean;
+    if (ownsWriteLock) {
       // `clear` opened this transaction: its session opens here, and the
       // clear runs as one operation of it. Requesting `read_committed`
       // mirrors `runSchemaWriteTransaction` so deployments whose default
       // isolation is `repeatable read` or `serializable` still observe every
       // earlier writer once the clear fence is held.
-      this.#baseBackend.transaction(
-        async (tx: StoreTransactionBackend) =>
-          this.#executeClearGraph(
-            enterOperation(openTransactionSession(tx)),
-            options,
-            {
-              mode: "root",
-              ownsWriteLock: true,
-              schemaVersion: undefined,
-              externalSqlExposed: false,
-            },
-          ),
-        { isolationLevel: "read_committed" },
-      )
-    : this.#executeClearGraph(this.#baseBackend, options, {
-        mode: "root",
-        ownsWriteLock: false,
-        schemaVersion: undefined,
-        externalSqlExposed: false,
-      }));
+      //
+      // On bundled wait-mode PostgreSQL, Position 3's multi-table drain uses
+      // `NOWAIT` behind an admitted savepoint so contention releases any
+      // earlier table lock instead of deadlocking with writers that touch
+      // content tables in the opposite order (e.g. `edges` before `nodes`).
+      // When that drain contends, this transaction rolls back completely
+      // (releasing Positions 0, 1, 2, and 3), waits zero-lock on the first
+      // contended table, and retries cleanly.
+      for (let attempt = 1; ; attempt += 1) {
+        let waitForContendedDrain: (() => Promise<void>) | undefined;
+        try {
+          ({ clearedVectorsInTransaction } =
+            await this.#baseBackend.transaction(
+              async (tx: StoreTransactionBackend) =>
+                this.#executeClearGraph(
+                  enterOperation(openTransactionSession(tx)),
+                  options,
+                  {
+                    mode: "root",
+                    ownsWriteLock: true,
+                    schemaVersion: undefined,
+                    externalSqlExposed: false,
+                    onDrainWaiter: (waiter) => {
+                      waitForContendedDrain = waiter;
+                    },
+                  },
+                ),
+              { isolationLevel: "read_committed" },
+            ));
+          break;
+        } catch (error) {
+          if (
+            !isClearTableDrainConflictError(error) ||
+            waitForContendedDrain === undefined
+          ) {
+            throw error;
+          }
+          if (attempt >= MAX_ROOT_CLEAR_DRAIN_ATTEMPTS) {
+            throw markRetryableConflictError(
+              new TransactionConflictError(
+                { operation: "store.clear()", attempts: attempt },
+                {
+                  cause:
+                    error instanceof TransactionConflictError ?
+                      error.cause
+                    : error,
+                },
+              ),
+            );
+          }
+          await waitForContendedDrain();
+        }
+      }
+    } else {
+      ({ clearedVectorsInTransaction } = await this.#executeClearGraph(
+        this.#baseBackend,
+        options,
+        {
+          mode: "root",
+          ownsWriteLock: false,
+          schemaVersion: undefined,
+          externalSqlExposed: false,
+        },
+      ));
+    }
 
     // `allocationOwner()` and `computeBaseVersion` both read the origin
     // row fresh on every call (no per-Store memo survives this method), so
@@ -7128,6 +7178,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ownsWriteLock: boolean;
       schemaVersion: number | undefined;
       externalSqlExposed: boolean;
+      onDrainWaiter?: ((waiter: () => Promise<void>) => void) | undefined;
     }>,
   ): Promise<
     Readonly<{
@@ -7308,14 +7359,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         this.graphId,
         { externalSqlExposed: execution.externalSqlExposed },
       );
+      const clearOperation =
+        execution.mode === "existing" ? "tx.clear()" : "store.clear()";
       clearFenceSession = await schemaClearFence({
         graphId: this.graphId,
         expectedVersion: execution.schemaVersion,
         mode: clearFenceMode,
+        operation: clearOperation,
         runSavepoint: (savepoint, scope) => {
           if (targetStatementExecution === undefined) {
             throw new UnsupportedBackendCapabilityError(
-              "tx.clear()",
+              clearOperation,
               "executeStatement",
               { graphId: this.graphId, dialect: controlTarget.dialect },
               "Use a backend whose transaction handle supports executeStatement.",
@@ -7330,6 +7384,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           );
         },
       });
+      if (clearFenceSession.waitForContendedDrain !== undefined) {
+        execution.onDrainWaiter?.(clearFenceSession.waitForContendedDrain);
+      }
     } else if (
       execution.mode === "existing" &&
       execution.schemaVersion !== undefined

@@ -73,6 +73,51 @@ function ignoreAbort(): string {
   return "aborted";
 }
 
+function capturePgliteSql(client: PGlite, capturedSql: string[]): void {
+  function recordSql(sqlText: unknown): void {
+    if (typeof sqlText === "string") capturedSql.push(sqlText);
+  }
+
+  function wrapTx(tx: PgliteTransactionHandle): PgliteTransactionHandle {
+    return new Proxy(tx, {
+      get(target, property) {
+        const value: unknown = Reflect.get(target, property, target);
+        if (typeof value !== "function") return value;
+        const bound = (value as (...args: unknown[]) => unknown).bind(target);
+        if (property !== "query") return bound;
+        return (...args: unknown[]) => {
+          recordSql(args[0]);
+          return bound(...args);
+        };
+      },
+    });
+  }
+
+  const originalQuery = client.query.bind(client);
+  vi.spyOn(client, "query").mockImplementation(
+    (...args: unknown[]): ReturnType<PGlite["query"]> => {
+      recordSql(args[0]);
+      return (
+        originalQuery as (
+          ...queryArguments: unknown[]
+        ) => ReturnType<PGlite["query"]>
+      )(...args);
+    },
+  );
+
+  const originalTransaction = client.transaction.bind(client);
+  vi.spyOn(client, "transaction").mockImplementation(
+    (
+      callback: (tx: PgliteTransactionHandle) => Promise<unknown>,
+    ): ReturnType<PGlite["transaction"]> =>
+      (
+        originalTransaction as (
+          fn: (tx: PgliteTransactionHandle) => Promise<unknown>,
+        ) => ReturnType<PGlite["transaction"]>
+      )((tx: PgliteTransactionHandle) => callback(wrapTx(tx))),
+  );
+}
+
 function instrumentPgliteRejectingPostgresLockPrimitives(
   client: PGlite,
   capturedSql: string[],
@@ -571,7 +616,7 @@ describe("row-mechanism clear fence profile portability", () => {
     const capturedSql: string[] = [];
     try {
       await client.exec(generateVectorlessPostgresMigrationSQL());
-      instrumentPgliteRejectingPostgresLockPrimitives(client, capturedSql);
+      capturePgliteSql(client, capturedSql);
 
       const db = drizzlePglite(client);
       const rowBackend = createPostgresBackend(db, {
@@ -1221,6 +1266,156 @@ describe("PostgreSQL fence upgrade savepoint admission and doomed recovery (#103
       expect(surviving.map((person) => person.name)).toEqual(["Seed"]);
     } finally {
       await client.close();
+    }
+  });
+
+  it("admits fresh tx.clear() NOWAIT table-drain savepoint (mode: acquire) so sibling calls cannot interleave and failed recovery dooms the native transaction", async () => {
+    for (const mechanism of ["advisory", "row"] as const) {
+      const client = await PGlite.create();
+      try {
+        await client.exec(generateVectorlessPostgresMigrationSQL());
+        let pausePattern: RegExp | undefined;
+        let failPattern: RegExp | undefined;
+        let failRollbackPattern: RegExp | undefined;
+        let enteredDrainNowait = createGate();
+        let releaseDrainNowait = createGate();
+        const sqlInsideDrainSavepoint: string[] = [];
+        let inDrainSavepoint = false;
+
+        instrumentPgliteTxQueries(client, async (sqlText, run) => {
+          if (failPattern?.test(sqlText) === true) {
+            throw Object.assign(
+              new Error("could not obtain lock on relation"),
+              {
+                code: "55P03",
+              },
+            );
+          }
+          if (failRollbackPattern?.test(sqlText) === true) {
+            throw new Error("injected fresh drain rollback failure");
+          }
+          if (pausePattern?.test(sqlText) === true) {
+            pausePattern = undefined;
+            inDrainSavepoint = true;
+            enteredDrainNowait.open();
+            await releaseDrainNowait.opened;
+            try {
+              return await run();
+            } finally {
+              inDrainSavepoint = false;
+            }
+          }
+          if (inDrainSavepoint) {
+            sqlInsideDrainSavepoint.push(sqlText);
+          }
+          return run();
+        });
+
+        const db = drizzlePglite(client);
+        const backend = createPostgresBackend(db, {
+          vector: false,
+          ...(mechanism === "row" ?
+            {
+              capabilities: {
+                writeFence: {
+                  mechanism: "row",
+                  drain: "table-lock",
+                  conflict: "wait",
+                },
+              },
+            }
+          : {}),
+        });
+        const freshGraph = defineGraph({
+          id: `pg_fresh_drain_savepoint_admission_${mechanism}`,
+          nodes: { Person: { type: Person } },
+          edges: {},
+        });
+        const store = createAdapterStore(freshGraph, backend);
+        await store.nodes.Person.create({
+          email: "seed@example.com",
+          name: "Seed",
+        });
+
+        // 1. Fresh tx.clear() (first operation in tx -> mode: "acquire") runs
+        //    LOCK TABLE ... IN EXCLUSIVE MODE NOWAIT behind the admitted
+        //    savepoint, refusing sibling calls with savepoint-open.
+        let siblingReadError: unknown;
+        let siblingWriteError: unknown;
+        await store.transaction(async (tx) => {
+          pausePattern = /LOCK TABLE[\s\S]*EXCLUSIVE MODE NOWAIT/i;
+          const clearPromise = tx.clear();
+          await enteredDrainNowait.opened;
+
+          siblingReadError = await captureRejection(tx.nodes.Person.find());
+          siblingWriteError = await captureRejection(
+            tx.nodes.Person.create({
+              email: "sibling@example.com",
+              name: "Sibling",
+            }),
+          );
+
+          releaseDrainNowait.open();
+          await clearPromise;
+          await tx.nodes.Person.create({
+            email: "after-fresh-clear@example.com",
+            name: "After Fresh Clear",
+          });
+        });
+
+        expect(siblingReadError).toBeInstanceOf(TransactionCallRefusedError);
+        expect(
+          (siblingReadError as TransactionCallRefusedError).details,
+        ).toMatchObject({ reason: "savepoint-open" });
+        expect(siblingWriteError).toBeInstanceOf(TransactionCallRefusedError);
+        expect(
+          (siblingWriteError as TransactionCallRefusedError).details,
+        ).toMatchObject({ reason: "savepoint-open" });
+        expect(sqlInsideDrainSavepoint).toEqual([]);
+        const afterClear = await store.nodes.Person.find();
+        expect(afterClear.map((person) => person.name)).toEqual([
+          "After Fresh Clear",
+        ]);
+
+        // 2. Failed savepoint recovery during fresh tx.clear()'s NOWAIT table
+        //    drain propagates SavepointRecoveryFailure and dooms the native
+        //    transaction so subsequent calls and commit fail with
+        //    TransactionDoomedError.
+        enteredDrainNowait = createGate();
+        releaseDrainNowait = createGate();
+        let caughtFreshDrain: unknown;
+        let caughtSubsequent: unknown;
+        const txError = await captureRejection(
+          store.transaction(async (tx) => {
+            failPattern = /LOCK TABLE[\s\S]*EXCLUSIVE MODE NOWAIT/i;
+            failRollbackPattern =
+              /ROLLBACK TO SAVEPOINT\s+typegraph_clear_table_drain/i;
+            try {
+              await tx.clear();
+            } catch (error) {
+              caughtFreshDrain = error;
+            } finally {
+              failPattern = undefined;
+              failRollbackPattern = undefined;
+            }
+            try {
+              await tx.nodes.Person.find();
+            } catch (error) {
+              caughtSubsequent = error;
+            }
+          }),
+        );
+
+        expect(caughtFreshDrain).toBeInstanceOf(SavepointRecoveryFailure);
+        expect(caughtSubsequent).toBeInstanceOf(TransactionDoomedError);
+        expect(txError).toBeInstanceOf(TransactionDoomedError);
+        const surviving = await store.nodes.Person.find();
+        expect(surviving.map((person) => person.name)).toEqual([
+          "After Fresh Clear",
+        ]);
+      } finally {
+        await client.close();
+      }
     }
   });
 });

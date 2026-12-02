@@ -43,6 +43,7 @@ import { createPostgresBackend } from "../../../src/backend/drizzle/postgres";
 import { ConfigurationError } from "../../../src/errors-entry";
 import { defineGraphExtension } from "../../../src/graph-extension";
 import { requireDefined } from "../../../src/utils/presence";
+import { isRetryableConflictError } from "../../../src/utils/sql-errors";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
 
 const DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
@@ -1332,33 +1333,25 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
         "Row Upgrade Retried Winner",
       ]);
 
-      // Subcase 4: Adopted unversioned write under mechanism: "row" +
+      // Subcase 4a: Adopted unversioned write under mechanism: "row" +
       // conflict: "wait" + drain: "table-lock" holding a node row FOR UPDATE
-      // lock while a concurrent clear runs MUST NOT deadlock (40P01). Because
-      // clear's EXCLUSIVE table drain blocks behind Connection A's ROW SHARE
-      // lock and ordinary unversioned writes take no schema fence row,
-      // Connection A commits cleanly and Connection B then clears everything.
-      for (const testCase of [
-        { clearMode: "store.clear" as const, preseedFenceRow: false },
-        { clearMode: "tx.clear" as const, preseedFenceRow: true },
-      ]) {
-        const graph4 = graphNamed(
-          `pg_row_adopted_unversioned_write_${testCase.clearMode.replace(".", "_")}`,
+      // lock while a concurrent `store.clear()` runs MUST NOT deadlock (40P01).
+      // `store.clear()` hits 55P03 at Position 3, drops its fence rows, waits
+      // zero-lock on `typegraph_nodes`, and clears cleanly once Connection A
+      // commits.
+      {
+        const graph4Store = graphNamed(
+          "pg_row_adopted_unversioned_write_store_clear",
         );
-        const storeA4 = createAdapterStore(graph4, rowBackendA);
-        const storeB4 = createStore(graph4, rowBackendB);
-        if (testCase.preseedFenceRow) {
-          await storeB4.clear();
-        }
+        const storeA4 = createAdapterStore(graph4Store, rowBackendA);
+        const storeB4 = createStore(graph4Store, rowBackendB);
         const seeded = await storeB4.nodes.Person.create({
           name: "Locked Target",
         });
-        if (!testCase.preseedFenceRow) {
-          await dbA.execute(drizzleSql`
-            DELETE FROM "typegraph_fences"
-            WHERE key = ${`typegraph:schema-commit:${graph4.id}`}
-          `);
-        }
+        await dbA.execute(drizzleSql`
+          DELETE FROM "typegraph_fences"
+          WHERE key = ${`typegraph:schema-commit:${graph4Store.id}`}
+        `);
 
         const nodeLocked = createGate();
         const releaseAdoptedWrite = createGate();
@@ -1369,7 +1362,7 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
             await nativeTx.execute(drizzleSql`
               SELECT id
               FROM "typegraph_nodes"
-              WHERE graph_id = ${graph4.id} AND id = ${seeded.id}
+              WHERE graph_id = ${graph4Store.id} AND id = ${seeded.id}
               FOR UPDATE
             `);
             nodeLocked.release();
@@ -1388,16 +1381,10 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
 
         await nodeLocked.promise;
 
-        const clearPromise =
-          testCase.clearMode === "store.clear" ?
-            storeB4.clear()
-          : storeB4.transaction(async (tx) => {
-              await tx.clear();
-              await tx.nodes.Person.create({ name: "Row Clear Winner" });
-            });
+        const clearPromise = storeB4.clear();
 
-        // Give Connection B time to take the schema-commit fence row and block
-        // on the EXCLUSIVE table drain behind Connection A's FOR UPDATE lock.
+        // Give Connection B time to hit 55P03, release its fence rows, and
+        // park in its zero-lock waiter behind Connection A's FOR UPDATE lock.
         await new Promise((resolve) => setTimeout(resolve, 150));
         releaseAdoptedWrite.release();
 
@@ -1409,9 +1396,94 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
 
         await expect(clearPromise).resolves.toBeUndefined();
         const afterClear = await storeB4.nodes.Person.find();
-        expect(afterClear.map((person) => person.name)).toEqual(
-          testCase.clearMode === "store.clear" ? [] : ["Row Clear Winner"],
+        expect(afterClear.map((person) => person.name)).toEqual([]);
+      }
+
+      // Subcase 4b: Same scenario against fresh `tx.clear()` — without retry it
+      // fails fast with retryable TransactionConflictError (releasing any
+      // acquired table locks), and with `{ retry }` it retries cleanly once
+      // Connection A commits.
+      {
+        const graph4Tx = graphNamed(
+          "pg_row_adopted_unversioned_write_tx_clear",
         );
+        const storeA4 = createAdapterStore(graph4Tx, rowBackendA);
+        const storeB4 = createStore(graph4Tx, rowBackendB);
+        await storeB4.clear();
+        const seeded = await storeB4.nodes.Person.create({
+          name: "Locked Target",
+        });
+
+        const nodeLocked = createGate();
+        const releaseAdoptedWrite = createGate();
+        let caughtAdoptedRowWrite: unknown;
+
+        const adoptedOutcome = rowBackendA
+          .transactionWithNative(async (_txBackend, nativeTx) => {
+            await nativeTx.execute(drizzleSql`
+              SELECT id
+              FROM "typegraph_nodes"
+              WHERE graph_id = ${graph4Tx.id} AND id = ${seeded.id}
+              FOR UPDATE
+            `);
+            nodeLocked.release();
+            await releaseAdoptedWrite.promise;
+            const adopted = storeA4.withTransaction(nativeTx);
+            try {
+              await adopted.nodes.Person.create({
+                name: "Adopted Row Write Contender",
+              });
+            } catch (error) {
+              caughtAdoptedRowWrite = error;
+              throw error;
+            }
+          })
+          .catch((error: unknown) => error);
+
+        await nodeLocked.promise;
+
+        // Without retry, fresh tx.clear() fails fast with retryable conflict.
+        const noRetryClearError = await storeB4
+          .transaction(async (tx) => {
+            await tx.clear();
+          })
+          .catch((error: unknown) => error);
+        expect(noRetryClearError).toBeInstanceOf(TransactionConflictError);
+        expect(isRetryableConflictError(noRetryClearError)).toBe(true);
+        expect(hasPostgresDeadlockCode(noRetryClearError)).toBe(false);
+
+        // With retry, fresh tx.clear() retries once Connection A commits.
+        const clearAttempts: number[] = [];
+        const clearPromise = storeB4.transaction(
+          async (tx) => {
+            const attempt = clearAttempts.length + 1;
+            clearAttempts.push(attempt);
+            try {
+              await tx.clear();
+            } catch (error) {
+              if (attempt === 1) {
+                releaseAdoptedWrite.release();
+                await adoptedOutcome;
+              }
+              throw error;
+            }
+            await tx.nodes.Person.create({ name: "Row Clear Winner" });
+          },
+          { retry: { attempts: 3 } },
+        );
+
+        const adoptedError = await adoptedOutcome;
+        expect(hasPostgresDeadlockCode(adoptedError)).toBe(false);
+        expect(hasPostgresDeadlockCode(caughtAdoptedRowWrite)).toBe(false);
+        expect(adoptedError).toBeUndefined();
+        expect(caughtAdoptedRowWrite).toBeUndefined();
+
+        await expect(clearPromise).resolves.toBeUndefined();
+        expect(clearAttempts).toEqual([1, 2]);
+        const afterClear = await storeB4.nodes.Person.find();
+        expect(afterClear.map((person) => person.name)).toEqual([
+          "Row Clear Winner",
+        ]);
       }
 
       // Subcase 5: store.transaction() exposing tx.sql locks a node row FOR
@@ -1612,14 +1684,17 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
 
       const clearedFirst = createGate();
       const releasePostClearWrite = createGate();
-      const txWithPostClearWrite = postClearStoreA.transaction(async (tx) => {
-        await tx.clear();
-        clearedFirst.release();
-        await releasePostClearWrite.promise;
-        await tx.nodes.Person.create({ name: "After Clear Before Commit" });
-      });
+      const txWithPostClearWrite = postClearStoreA.transaction(
+        async (tx) => {
+          await tx.clear();
+          clearedFirst.release();
+          await releasePostClearWrite.promise;
+          await tx.nodes.Person.create({ name: "After Clear Before Commit" });
+        },
+        { retry: { attempts: 5 } },
+      );
 
-      await clearedFirst.promise;
+      await Promise.race([clearedFirst.promise, txWithPostClearWrite]);
       let queuedClearFinished = false;
       const queuedClear = postClearStoreB.clear().then(() => {
         queuedClearFinished = true;
@@ -1857,8 +1932,17 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       }
 
       // Reverse order: unversioned writer starts first and pauses between node
-      // and edge creation; schema-managed tx.clear() must block at Position 3's
-      // drain until the unversioned writer commits, then delete all three rows.
+      // and edge creation (holding ROW EXCLUSIVE on typegraph_nodes). Because
+      // fresh tx.clear() uses NOWAIT at Position 3's table drain to prevent
+      // multi-table lock-order deadlocks:
+      // 1. Fresh tx.clear() without retry fails fast with retryable
+      //    TransactionConflictError rather than blocking on multi-table LOCK
+      //    TABLE.
+      // 2. Fresh tx.clear() with `{ retry }` retries until the writer commits
+      //    and then deletes all three rows cleanly.
+      // 3. store.clear() rolls back all locks, waits zero-lock on the
+      //    contended table until the writer commits, and deletes all three
+      //    rows cleanly.
       const reverseGraph = socialGraphNamed(
         "pg_unversioned_first_then_managed_tx_clear",
       );
@@ -1882,23 +1966,278 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       });
 
       await nodesInserted.promise;
-      let managedClearCompleted = false;
-      const managedClearTx = managedStore
+
+      // 1. Without retry, fresh tx.clear() fails fast with retryable conflict.
+      const noRetryError = await managedStore
         .transaction(async (tx) => {
           await tx.clear();
         })
-        .then(() => {
-          managedClearCompleted = true;
-        });
+        .catch((error: unknown) => error);
+      expect(noRetryError).toBeInstanceOf(TransactionConflictError);
+      expect(isRetryableConflictError(noRetryError)).toBe(true);
+      expect(hasPostgresDeadlockCode(noRetryError)).toBe(false);
 
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      expect(managedClearCompleted).toBe(false);
-      releaseEdgeInsert.release();
+      // 2. With retry, fresh tx.clear() retries cleanly once the writer commits
+      //    and then removes all three rows.
+      const retryAttempts: number[] = [];
+      const managedClearTx = managedStore.transaction(
+        async (tx) => {
+          const attempt = retryAttempts.length + 1;
+          retryAttempts.push(attempt);
+          try {
+            await tx.clear();
+          } catch (error) {
+            if (attempt === 1) {
+              releaseEdgeInsert.release();
+              await writerTx;
+            }
+            throw error;
+          }
+        },
+        { retry: { attempts: 3 } },
+      );
 
       await expect(writerTx).resolves.toBeUndefined();
       await expect(managedClearTx).resolves.toBeUndefined();
+      expect(retryAttempts).toEqual([1, 2]);
       expect(await unversionedStore.nodes.Person.count()).toBe(0);
       expect(await unversionedStore.edges.knows.count()).toBe(0);
+
+      // 3. Root store.clear() waits zero-lock until the writer commits, then
+      //    retries and removes all three rows.
+      const rootNodesInserted = createGate();
+      const rootReleaseEdgeInsert = createGate();
+      const rootWriterTx = unversionedStore.transaction(async (tx) => {
+        const alice = await tx.nodes.Person.create({ name: "Root Alice" });
+        const bob = await tx.nodes.Person.create({ name: "Root Bob" });
+        rootNodesInserted.release();
+        await rootReleaseEdgeInsert.promise;
+        await tx.edges.knows.create(alice, bob);
+      });
+
+      await rootNodesInserted.promise;
+      let rootClearCompleted = false;
+      const rootClearPromise = managedStore.clear().then(() => {
+        rootClearCompleted = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(rootClearCompleted).toBe(false);
+      rootReleaseEdgeInsert.release();
+
+      await expect(rootWriterTx).resolves.toBeUndefined();
+      await expect(rootClearPromise).resolves.toBeUndefined();
+      expect(await unversionedStore.nodes.Person.count()).toBe(0);
+      expect(await unversionedStore.edges.knows.count()).toBe(0);
+    });
+
+    it("never deadlocks when an unversioned writer soft-deletes an edge before creating a node during a concurrent fresh tx.clear() or store.clear() across different or same graphs", async () => {
+      const { poolA: firstPool, poolB: secondPool } = requirePools();
+
+      for (const mechanism of ["advisory", "row"] as const) {
+        const backendOptions =
+          mechanism === "row" ? { capabilities: ROW_WAIT_CAPABILITIES } : {};
+        const backendA = createPostgresBackend(
+          drizzle(firstPool),
+          backendOptions,
+        );
+        const backendB = createPostgresBackend(
+          drizzle(secondPool),
+          backendOptions,
+        );
+
+        const graphA = socialGraphNamed(
+          `pg_edge_then_node_clear_target_${mechanism}`,
+        );
+        const graphB = socialGraphNamed(
+          `pg_edge_then_node_other_writer_${mechanism}`,
+        );
+        const storeA = createStore(graphA, backendA);
+        const storeB = createStore(graphB, backendB);
+
+        const bNode1 = await storeB.nodes.Person.create({ name: "B1" });
+        const bNode2 = await storeB.nodes.Person.create({ name: "B2" });
+        const bEdge1 = await storeB.edges.knows.create(bNode1, bNode2);
+        const bEdge2 = await storeB.edges.knows.create(bNode1, bNode2);
+        const bEdge3 = await storeB.edges.knows.create(bNode1, bNode2);
+
+        // 1. Cross-graph fresh tx.clear() WITHOUT retry:
+        //    Writer on graphB soft-deletes an edge (ROW EXCLUSIVE on edges
+        //    only, NOT nodes). Fresh tx.clear() on graphA runs NOWAIT inside
+        //    its savepoint, immediately releasing nodes on 55P03 and throwing
+        //    retryable TransactionConflictError — so writer's subsequent node
+        //    create succeeds with zero 40P01 deadlock.
+        await storeA.nodes.Person.create({ name: "A Seed 1" });
+        const edge1Deleted = createGate();
+        const releaseNode1Create = createGate();
+        const writer1Promise = storeB
+          .transaction(async (tx) => {
+            await tx.edges.knows.delete(bEdge1.id);
+            edge1Deleted.release();
+            await releaseNode1Create.promise;
+            await tx.nodes.Person.create({ name: "B Created After Edge 1" });
+          })
+          .catch((error: unknown) => error);
+
+        await edge1Deleted.promise;
+
+        const clear1Promise = storeA
+          .transaction(async (tx) => {
+            await tx.clear();
+          })
+          .catch((error: unknown) => error);
+
+        await Promise.race([
+          clear1Promise,
+          new Promise((resolve) => setTimeout(resolve, 150)),
+        ]);
+        releaseNode1Create.release();
+
+        const [writer1Outcome, clear1Outcome] = await Promise.all([
+          writer1Promise,
+          clear1Promise,
+        ]);
+        expect(hasPostgresDeadlockCode(writer1Outcome)).toBe(false);
+        expect(hasPostgresDeadlockCode(clear1Outcome)).toBe(false);
+        expect(writer1Outcome).toBeUndefined();
+        expect(clear1Outcome).toBeInstanceOf(TransactionConflictError);
+        expect(isRetryableConflictError(clear1Outcome)).toBe(true);
+
+        // 2. Cross-graph fresh tx.clear() WITH `{ retry }`:
+        //    Writer on graphB soft-deletes an edge, pauses while tx.clear() on
+        //    graphA hits NOWAIT contention on attempt 1 (releasing `nodes`),
+        //    then creates a node and commits with zero deadlock; tx.clear()
+        //    retries on attempt 2 and finishes cleanly.
+        const edge2Deleted = createGate();
+        const releaseNode2Create = createGate();
+        const writer2Promise = storeB
+          .transaction(async (tx) => {
+            await tx.edges.knows.delete(bEdge2.id);
+            edge2Deleted.release();
+            await releaseNode2Create.promise;
+            await tx.nodes.Person.create({ name: "B Created After Edge 2" });
+          })
+          .catch((error: unknown) => error);
+
+        await edge2Deleted.promise;
+
+        const clear2Attempts: number[] = [];
+        const clear2Promise = storeA
+          .transaction(
+            async (tx) => {
+              const attempt = clear2Attempts.length + 1;
+              clear2Attempts.push(attempt);
+              try {
+                await tx.clear();
+              } catch (error) {
+                if (attempt === 1) {
+                  releaseNode2Create.release();
+                  await writer2Promise;
+                }
+                throw error;
+              }
+            },
+            { retry: { attempts: 3 } },
+          )
+          .catch((error: unknown) => error);
+
+        await Promise.race([
+          clear2Promise,
+          new Promise((resolve) => setTimeout(resolve, 150)),
+        ]);
+        releaseNode2Create.release();
+
+        const [writer2Outcome, clear2Outcome] = await Promise.all([
+          writer2Promise,
+          clear2Promise,
+        ]);
+        expect(hasPostgresDeadlockCode(writer2Outcome)).toBe(false);
+        expect(hasPostgresDeadlockCode(clear2Outcome)).toBe(false);
+        expect(writer2Outcome).toBeUndefined();
+        expect(clear2Outcome).toBeUndefined();
+        expect(clear2Attempts).toEqual([1, 2]);
+        expect(await storeA.nodes.Person.count()).toBe(0);
+
+        // 3. Cross-graph root store.clear():
+        //    store.clear() hits 55P03 on edges, drops all locks, waits
+        //    zero-lock on edges while writer on graphB creates a node and
+        //    commits with zero deadlock, then retries and clears graphA while
+        //    leaving graphB's newly committed node intact.
+        await storeA.nodes.Person.create({ name: "A Seed 3" });
+        const edge3Deleted = createGate();
+        const releaseNode3Create = createGate();
+        const writer3Promise = storeB
+          .transaction(async (tx) => {
+            await tx.edges.knows.delete(bEdge3.id);
+            edge3Deleted.release();
+            await releaseNode3Create.promise;
+            await tx.nodes.Person.create({ name: "B Created After Edge 3" });
+          })
+          .catch((error: unknown) => error);
+
+        await edge3Deleted.promise;
+
+        const clear3Promise = storeA.clear().catch((error: unknown) => error);
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        releaseNode3Create.release();
+
+        const [writer3Outcome, clear3Outcome] = await Promise.all([
+          writer3Promise,
+          clear3Promise,
+        ]);
+        expect(hasPostgresDeadlockCode(writer3Outcome)).toBe(false);
+        expect(hasPostgresDeadlockCode(clear3Outcome)).toBe(false);
+        expect(writer3Outcome).toBeUndefined();
+        expect(clear3Outcome).toBeUndefined();
+        expect(await storeA.nodes.Person.count()).toBe(0);
+        const remainingB = await storeB.nodes.Person.find();
+        expect(remainingB.map((person) => person.name)).toEqual(
+          expect.arrayContaining([
+            "B Created After Edge 1",
+            "B Created After Edge 2",
+            "B Created After Edge 3",
+          ]),
+        );
+
+        // 4. Same-graph root store.clear():
+        //    Writer on graphA soft-deletes an edge, pauses while storeA.clear()
+        //    starts, then creates a node on graphA and commits with zero
+        //    deadlock; storeA.clear() retries after the zero-lock wait and
+        //    removes the newly committed node too.
+        const aNode1 = await storeA.nodes.Person.create({ name: "A Same 1" });
+        const aNode2 = await storeA.nodes.Person.create({ name: "A Same 2" });
+        const aEdge = await storeA.edges.knows.create(aNode1, aNode2);
+        const sameGraphWriterStore = createStore(graphA, backendB);
+
+        const sameEdgeDeleted = createGate();
+        const releaseSameNodeCreate = createGate();
+        const sameWriterPromise = sameGraphWriterStore
+          .transaction(async (tx) => {
+            await tx.edges.knows.delete(aEdge.id);
+            sameEdgeDeleted.release();
+            await releaseSameNodeCreate.promise;
+            await tx.nodes.Person.create({ name: "A Created After Edge" });
+          })
+          .catch((error: unknown) => error);
+
+        await sameEdgeDeleted.promise;
+
+        const sameClearPromise = storeA
+          .clear()
+          .catch((error: unknown) => error);
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        releaseSameNodeCreate.release();
+
+        const [sameWriterOutcome, sameClearOutcome] = await Promise.all([
+          sameWriterPromise,
+          sameClearPromise,
+        ]);
+        expect(hasPostgresDeadlockCode(sameWriterOutcome)).toBe(false);
+        expect(hasPostgresDeadlockCode(sameClearOutcome)).toBe(false);
+        expect(sameWriterOutcome).toBeUndefined();
+        expect(sameClearOutcome).toBeUndefined();
+        expect(await storeA.nodes.Person.count()).toBe(0);
+        expect(await storeA.edges.knows.count()).toBe(0);
+      }
     });
 
     it("refuses row-fence tx.clear() under REPEATABLE READ and SERIALIZABLE so unversioned writers cannot survive a stale-snapshot clear", async () => {
