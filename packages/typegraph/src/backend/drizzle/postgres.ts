@@ -742,8 +742,8 @@ const NOOP_SCHEMA_CLEAR_FENCE_SESSION: SchemaClearFenceSession = {
 const ROW_FENCE_UPGRADE_UNSUPPORTED_SUGGESTION =
   'A derived writeFence: { mechanism: "row", conflict: "wait" } profile does not guarantee PostgreSQL FOR UPDATE NOWAIT or lock_timeout primitives required to safely upgrade an in-progress wait-mode transaction without deadlocking. Run tx.clear() as the first operation in a TypeGraph-owned transaction, use store.clear(), or declare conflict: "commit-time" for an optimistic engine.';
 
-const CLEAR_TABLE_LOCK_UPGRADE_UNSUPPORTED_SUGGESTION =
-  'A derived PostgreSQL profile with drain: "table-lock" does not guarantee nonblocking table locks required to safely drain concurrent writers during an in-progress transaction. Run tx.clear() as the first operation in a TypeGraph-owned transaction or use store.clear().';
+const CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED_SUGGESTION =
+  'A derived wait-mode PostgreSQL profile with drain: "table-lock" does not guarantee nonblocking table locks (NOWAIT) required to drain concurrent writers across multiple content tables without deadlocking. Use the bundled PostgreSQL backend, declare drain: "quiescent" when concurrent writers are excluded out of band, or declare writeFence: { mechanism: "row", conflict: "commit-time" } for an optimistic engine.';
 
 /**
  * The keyed-exclusion namespace both halves of the schema fence acquire
@@ -4799,6 +4799,28 @@ function createPostgresOperationBackend(
     );
   }
 
+  function assertClearTableDrainSupported(
+    plan: Extract<WriteFencePlan, { kind: "lock" | "row" }>,
+    params: SchemaClearFenceParams,
+  ): void {
+    if (plan.drain !== "table-lock") return;
+    const isOptimisticCommitTime =
+      plan.kind === "row" && plan.conflict === "commit-time";
+    if (isOptimisticCommitTime || isFirstPartyFactory(fenceTarget)) return;
+    throw new UnsupportedBackendCapabilityError(
+      params.operation,
+      "nonblocking clear table-drain",
+      {
+        code: "CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED",
+        graphId: params.graphId,
+        mechanism: plan.kind === "lock" ? "advisory" : "row",
+        drain: plan.drain,
+        mode: params.mode,
+      },
+      CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED_SUGGESTION,
+    );
+  }
+
   /**
    * Position 3: drains concurrent writers on the content relations (`nodes`,
    * `edges`, `uniques`, and `edgeClaims` when provisioned) strictly AFTER
@@ -4813,9 +4835,15 @@ function createPostgresOperationBackend(
    * against concurrent unversioned writers with zero cost to ordinary writes:
    * - `drain: "quiescent"`: takes no table lock (`drain: "none"` is already
    *   refused upfront by `requireWriteFence(..., "drain")`).
-   * - Optimistic `conflict: "commit-time"` or derived-profile `mode: "acquire"`:
-   *   runs the blocking/portable table lock statement (`FenceSql.lockTables` has
-   *   no `NOWAIT` option, and commit-time engines have no blocking lock waits).
+   * - Optimistic `conflict: "commit-time"`: runs the portable table lock
+   *   statement (`FenceSql.lockTables` has no `NOWAIT` option, and commit-time
+   *   engines have no blocking lock waits).
+   * - Derived wait-mode profiles (`advisory` or `row` `conflict: "wait"`) with
+   *   `drain: "table-lock"`: refused upfront (for BOTH `mode: "acquire"` and
+   *   `mode: "upgrade"`) by {@link assertClearTableDrainSupported} before any
+   *   isolation or lock SQL is issued, because `FenceSql.lockTables` cannot
+   *   guarantee `NOWAIT` and a blocking multi-table lock can deadlock with a
+   *   writer that touches `edges` before `nodes`.
    * - Every bundled wait-mode PostgreSQL backend (both `advisory` and `row`
    *   `conflict: "wait"`), for BOTH `mode: "acquire"` AND `mode: "upgrade"`:
    *   runs `EXCLUSIVE MODE NOWAIT` behind the admitted savepoint. PostgreSQL
@@ -4834,25 +4862,9 @@ function createPostgresOperationBackend(
     onDrainTables: (tables: readonly string[]) => void,
   ): Promise<void> {
     if (plan.drain !== "table-lock") return;
+    assertClearTableDrainSupported(plan, params);
     const isOptimisticCommitTime =
       plan.kind === "row" && plan.conflict === "commit-time";
-    if (
-      params.mode === "upgrade" &&
-      !isOptimisticCommitTime &&
-      !isFirstPartyFactory(fenceTarget)
-    ) {
-      throw new UnsupportedBackendCapabilityError(
-        params.operation,
-        "nonblocking clear table-drain upgrade",
-        {
-          code: "CLEAR_TABLE_LOCK_UPGRADE_UNSUPPORTED",
-          graphId: params.graphId,
-          mechanism: plan.kind === "lock" ? "advisory" : "row",
-          drain: plan.drain,
-        },
-        CLEAR_TABLE_LOCK_UPGRADE_UNSUPPORTED_SUGGESTION,
-      );
-    }
     const edgeClaimsExists = await commonOperationMembers.tableExists(
       tableNames.edgeClaims,
     );
@@ -4862,10 +4874,7 @@ function createPostgresOperationBackend(
       tableNames.uniques,
       ...(edgeClaimsExists ? [tableNames.edgeClaims] : []),
     ];
-    if (
-      isOptimisticCommitTime ||
-      (!isFirstPartyFactory(fenceTarget) && params.mode === "acquire")
-    ) {
+    if (isOptimisticCommitTime) {
       const statement =
         isFirstPartyFactory(fenceTarget) ?
           postgresClearTableDrainSql(drainTables, { nowait: false })
@@ -4908,6 +4917,12 @@ function createPostgresOperationBackend(
    * staged {@link SchemaClearFenceSession} so Store clear follows the strict
    * global lock order `Position 0 -> Position 1 -> Position 2 -> Position 3`:
    *
+   * - **Upfront capability refusal:** before issuing any isolation or lock SQL,
+   *   refuses derived wait-mode `row` profiles on `mode: "upgrade"`
+   *   (`ROW_FENCE_UPGRADE_UNSUPPORTED`) and derived wait-mode profiles
+   *   (`advisory` or `row` `conflict: "wait"`) declaring `drain: "table-lock"`
+   *   on BOTH `mode: "acquire"` and `mode: "upgrade"`
+   *   (`CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED`).
    * - **Position 0 (acquired here):** schema-commit fence (`advisory` +
    *   `schema_versions FOR UPDATE [NOWAIT]`, or `row` fence on
    *   `typegraph:schema-commit`), plus the `expectedVersion` check when
@@ -4922,11 +4937,12 @@ function createPostgresOperationBackend(
    *   (`typegraph:identity`), blocking on `"acquire"` or nonblocking on
    *   `"upgrade"`.
    * - **Position 3 (`session.drainWriters`):** relation-level writer drain
-   *   (`LOCK TABLE ... IN EXCLUSIVE MODE [NOWAIT]`) for BOTH unversioned and
-   *   schema-managed clears under `drain: "table-lock"`, strictly after
-   *   Positions 0, 1, and 2 so revision-tracked and identity writers never
-   *   deadlock against the drain and unversioned commits never tear against a
-   *   managed clear.
+   *   (`LOCK TABLE ... IN EXCLUSIVE MODE NOWAIT` on bundled wait-mode
+   *   PostgreSQL, or portable `lockTables` on optimistic `commit-time` engines)
+   *   for BOTH unversioned and schema-managed clears under
+   *   `drain: "table-lock"`, strictly after Positions 0, 1, and 2 so
+   *   revision-tracked and identity writers never deadlock against the drain
+   *   and unversioned commits never tear against a managed clear.
    */
   async function lockSchemaVersionForClear(
     params: SchemaClearFenceParams,
@@ -4969,7 +4985,7 @@ function createPostgresOperationBackend(
       return NOOP_SCHEMA_CLEAR_FENCE_SESSION;
     }
 
-    // Refuse unsupported upgrade primitives statically BEFORE observing
+    // Refuse unsupported fence primitives statically BEFORE observing
     // isolation or acquiring any lock so a refused clear issues zero SQL.
     if (
       plan.kind === "row" &&
@@ -4989,24 +5005,7 @@ function createPostgresOperationBackend(
         ROW_FENCE_UPGRADE_UNSUPPORTED_SUGGESTION,
       );
     }
-    if (
-      plan.kind === "lock" &&
-      plan.drain === "table-lock" &&
-      params.mode === "upgrade" &&
-      !isFirstPartyFactory(fenceTarget)
-    ) {
-      throw new UnsupportedBackendCapabilityError(
-        params.operation,
-        "nonblocking clear table-drain upgrade",
-        {
-          code: "CLEAR_TABLE_LOCK_UPGRADE_UNSUPPORTED",
-          graphId: params.graphId,
-          mechanism: "advisory",
-          drain: plan.drain,
-        },
-        CLEAR_TABLE_LOCK_UPGRADE_UNSUPPORTED_SUGGESTION,
-      );
-    }
+    assertClearTableDrainSupported(plan, params);
 
     // Observe effective transaction isolation on the pinned session BEFORE
     // acquiring any lock or deleting rows — for BOTH `lock` AND `row` plans.

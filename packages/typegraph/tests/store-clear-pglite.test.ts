@@ -729,9 +729,11 @@ describe("row-mechanism clear fence profile portability", () => {
     }
   });
 
-  it('refuses clear() upfront on drain: "none" profiles and on derived advisory table-lock upgrades before issuing lock SQL', async () => {
+  it('refuses clear() upfront on drain: "none" profiles and on derived wait-mode table-lock profiles before issuing lock SQL, while allowing commit-time table-lock and wait-mode quiescent clears', async () => {
     const client = await PGlite.create();
     const capturedSql: string[] = [];
+    const clearFenceOrDeleteSql =
+      /current_setting|advisory|typegraph_fences|FOR UPDATE|LOCK TABLE|DELETE\s+FROM/i;
     try {
       await client.exec(generateVectorlessPostgresMigrationSQL());
       instrumentPgliteRejectingPostgresLockPrimitives(client, capturedSql);
@@ -789,9 +791,7 @@ describe("row-mechanism clear fence profile portability", () => {
         });
         expect(
           capturedSql.some((statement) =>
-            /current_setting|advisory|typegraph_fences|LOCK TABLE|DELETE\s+FROM/i.test(
-              statement,
-            ),
+            clearFenceOrDeleteSql.test(statement),
           ),
         ).toBe(false);
 
@@ -807,16 +807,16 @@ describe("row-mechanism clear fence profile portability", () => {
         });
         expect(
           capturedSql.some((statement) =>
-            /current_setting|advisory|typegraph_fences|LOCK TABLE|DELETE\s+FROM/i.test(
-              statement,
-            ),
+            clearFenceOrDeleteSql.test(statement),
           ),
         ).toBe(false);
       }
 
-      // 2. Derived advisory + drain: "table-lock" refuses mode: "upgrade"
-      //    upfront with CLEAR_TABLE_LOCK_UPGRADE_UNSUPPORTED before issuing any
-      //    lock or delete SQL (for both unversioned and schema-managed stores).
+      // 2. Derived advisory + drain: "table-lock" refuses upfront with
+      //    CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED on store.clear() (fresh
+      //    "acquire"), fresh tx.clear() ("acquire"), and write-then-tx.clear()
+      //    ("upgrade") for BOTH unversioned and schema-managed stores before
+      //    issuing any isolation, advisory, FOR UPDATE, LOCK TABLE, or DELETE SQL.
       const derivedAdvisoryBackend = createSqlBackend(
         deriveEngineProfile(baseProfile, {
           declaredCapabilities: {
@@ -829,19 +829,63 @@ describe("row-mechanism clear fence profile portability", () => {
           fenceSql: postgresFenceSql,
         }),
       );
-      const unversionedDerivedStore = createAdapterStore(
+      const unversionedDerivedAdvisoryStore = createAdapterStore(
         graph,
         derivedAdvisoryBackend,
       );
-      const [managedDerivedStore] = await createAdapterStoreWithSchema(
+      const [managedDerivedAdvisoryStore] = await createAdapterStoreWithSchema(
         graph,
         derivedAdvisoryBackend,
       );
 
       for (const targetStore of [
-        unversionedDerivedStore,
-        managedDerivedStore,
+        unversionedDerivedAdvisoryStore,
+        managedDerivedAdvisoryStore,
       ]) {
+        capturedSql.length = 0;
+        const caughtStoreClear = await captureRejection(targetStore.clear());
+        expect(caughtStoreClear).toBeInstanceOf(
+          UnsupportedBackendCapabilityError,
+        );
+        expect(
+          (caughtStoreClear as UnsupportedBackendCapabilityError).details,
+        ).toMatchObject({
+          code: "CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED",
+          graphId: graph.id,
+          mechanism: "advisory",
+          drain: "table-lock",
+          mode: "acquire",
+        });
+        expect(
+          capturedSql.some((statement) =>
+            clearFenceOrDeleteSql.test(statement),
+          ),
+        ).toBe(false);
+
+        capturedSql.length = 0;
+        const caughtFreshTxClear = await captureRejection(
+          targetStore.transaction(async (tx) => {
+            await tx.clear();
+          }),
+        );
+        expect(caughtFreshTxClear).toBeInstanceOf(
+          UnsupportedBackendCapabilityError,
+        );
+        expect(
+          (caughtFreshTxClear as UnsupportedBackendCapabilityError).details,
+        ).toMatchObject({
+          code: "CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED",
+          graphId: graph.id,
+          mechanism: "advisory",
+          drain: "table-lock",
+          mode: "acquire",
+        });
+        expect(
+          capturedSql.some((statement) =>
+            clearFenceOrDeleteSql.test(statement),
+          ),
+        ).toBe(false);
+
         let caughtUpgrade: unknown;
         await targetStore.transaction(async (tx) => {
           await tx.nodes.Person.create({
@@ -856,19 +900,215 @@ describe("row-mechanism clear fence profile portability", () => {
         expect(
           (caughtUpgrade as UnsupportedBackendCapabilityError).details,
         ).toMatchObject({
-          code: "CLEAR_TABLE_LOCK_UPGRADE_UNSUPPORTED",
+          code: "CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED",
           graphId: graph.id,
           mechanism: "advisory",
           drain: "table-lock",
+          mode: "upgrade",
         });
         expect(
           capturedSql.some((statement) =>
-            /advisory|FOR UPDATE|LOCK TABLE|DELETE\s+FROM/i.test(statement),
+            clearFenceOrDeleteSql.test(statement),
           ),
         ).toBe(false);
       }
 
+      // 3. Derived row + conflict: "wait" + drain: "table-lock" refuses upfront
+      //    with CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED on store.clear() and fresh
+      //    tx.clear() ("acquire") for BOTH unversioned and schema-managed stores
+      //    before issuing any isolation, row-fence, FOR UPDATE, LOCK TABLE, or
+      //    DELETE SQL.
+      const derivedWaitRowTableLockBackend = createSqlBackend(
+        deriveEngineProfile(baseProfile, {
+          declaredCapabilities: {
+            ...baseProfile.declaredCapabilities,
+            writeFence: {
+              mechanism: "row",
+              conflict: "wait",
+              drain: "table-lock",
+            },
+          },
+          fenceSql: {
+            isolationFactExpression: requireDefined(
+              postgresFenceSql.isolationFactExpression,
+            ),
+            lockTables: requireDefined(postgresFenceSql.lockTables),
+          },
+        }),
+      );
+      const unversionedDerivedWaitRowStore = createAdapterStore(
+        graph,
+        derivedWaitRowTableLockBackend,
+      );
+      const [managedDerivedWaitRowStore] = await createAdapterStoreWithSchema(
+        graph,
+        derivedWaitRowTableLockBackend,
+      );
+
+      for (const targetStore of [
+        unversionedDerivedWaitRowStore,
+        managedDerivedWaitRowStore,
+      ]) {
+        capturedSql.length = 0;
+        const caughtStoreClear = await captureRejection(targetStore.clear());
+        expect(caughtStoreClear).toBeInstanceOf(
+          UnsupportedBackendCapabilityError,
+        );
+        expect(
+          (caughtStoreClear as UnsupportedBackendCapabilityError).details,
+        ).toMatchObject({
+          code: "CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED",
+          graphId: graph.id,
+          mechanism: "row",
+          drain: "table-lock",
+          mode: "acquire",
+        });
+        expect(
+          capturedSql.some((statement) =>
+            clearFenceOrDeleteSql.test(statement),
+          ),
+        ).toBe(false);
+
+        capturedSql.length = 0;
+        const caughtFreshTxClear = await captureRejection(
+          targetStore.transaction(async (tx) => {
+            await tx.clear();
+          }),
+        );
+        expect(caughtFreshTxClear).toBeInstanceOf(
+          UnsupportedBackendCapabilityError,
+        );
+        expect(
+          (caughtFreshTxClear as UnsupportedBackendCapabilityError).details,
+        ).toMatchObject({
+          code: "CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED",
+          graphId: graph.id,
+          mechanism: "row",
+          drain: "table-lock",
+          mode: "acquire",
+        });
+        expect(
+          capturedSql.some((statement) =>
+            clearFenceOrDeleteSql.test(statement),
+          ),
+        ).toBe(false);
+      }
+
+      // All refused clears leave seeded rows completely intact.
       expect(await seedStore.nodes.Person.count()).toBe(3);
+
+      // 4. Derived row + conflict: "commit-time" + drain: "table-lock" still
+      //    succeeds using portable FenceSql.lockTables (no NOWAIT/lock_timeout).
+      const derivedCommitTimeTableLockBackend = createSqlBackend(
+        deriveEngineProfile(baseProfile, {
+          declaredCapabilities: {
+            ...baseProfile.declaredCapabilities,
+            writeFence: {
+              mechanism: "row",
+              conflict: "commit-time",
+              drain: "table-lock",
+            },
+          },
+          fenceSql: {
+            isolationFactExpression: requireDefined(
+              postgresFenceSql.isolationFactExpression,
+            ),
+            lockTables: requireDefined(postgresFenceSql.lockTables),
+          },
+        }),
+      );
+      const commitTimeStore = createAdapterStore(
+        graph,
+        derivedCommitTimeTableLockBackend,
+      );
+
+      capturedSql.length = 0;
+      await commitTimeStore.clear();
+      expect(
+        capturedSql.some((statement) => /LOCK TABLE/i.test(statement)),
+      ).toBe(true);
+      expect(
+        capturedSql.some((statement) =>
+          UNSUPPORTED_ROW_UPGRADE_PRIMITIVE.test(statement),
+        ),
+      ).toBe(false);
+      expect(await seedStore.nodes.Person.count()).toBe(0);
+
+      await seedStore.nodes.Person.create({
+        email: "commit-time-tx@example.com",
+        name: "Commit Time Tx",
+      });
+      capturedSql.length = 0;
+      await commitTimeStore.transaction(async (tx) => {
+        await tx.clear();
+      });
+      expect(
+        capturedSql.some((statement) => /LOCK TABLE/i.test(statement)),
+      ).toBe(true);
+      expect(
+        capturedSql.some((statement) =>
+          UNSUPPORTED_ROW_UPGRADE_PRIMITIVE.test(statement),
+        ),
+      ).toBe(false);
+      expect(await seedStore.nodes.Person.count()).toBe(0);
+
+      // 5. Derived row + conflict: "wait" + drain: "quiescent" still succeeds
+      //    for fresh store.clear() and fresh tx.clear().
+      const derivedWaitRowQuiescentBackend = createSqlBackend(
+        deriveEngineProfile(baseProfile, {
+          declaredCapabilities: {
+            ...baseProfile.declaredCapabilities,
+            writeFence: {
+              mechanism: "row",
+              conflict: "wait",
+              drain: "quiescent",
+            },
+          },
+          fenceSql: {
+            isolationFactExpression: requireDefined(
+              postgresFenceSql.isolationFactExpression,
+            ),
+          },
+        }),
+      );
+      const waitQuiescentStore = createAdapterStore(
+        graph,
+        derivedWaitRowQuiescentBackend,
+      );
+
+      await seedStore.nodes.Person.create({
+        email: "quiescent-store@example.com",
+        name: "Quiescent Store",
+      });
+      capturedSql.length = 0;
+      await waitQuiescentStore.clear();
+      expect(
+        capturedSql.some((statement) => /LOCK TABLE/i.test(statement)),
+      ).toBe(false);
+      expect(
+        capturedSql.some((statement) =>
+          UNSUPPORTED_ROW_UPGRADE_PRIMITIVE.test(statement),
+        ),
+      ).toBe(false);
+      expect(await seedStore.nodes.Person.count()).toBe(0);
+
+      await seedStore.nodes.Person.create({
+        email: "quiescent-tx@example.com",
+        name: "Quiescent Tx",
+      });
+      capturedSql.length = 0;
+      await waitQuiescentStore.transaction(async (tx) => {
+        await tx.clear();
+      });
+      expect(
+        capturedSql.some((statement) => /LOCK TABLE/i.test(statement)),
+      ).toBe(false);
+      expect(
+        capturedSql.some((statement) =>
+          UNSUPPORTED_ROW_UPGRADE_PRIMITIVE.test(statement),
+        ),
+      ).toBe(false);
+      expect(await seedStore.nodes.Person.count()).toBe(0);
     } finally {
       await client.close();
     }
