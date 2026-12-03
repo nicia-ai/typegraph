@@ -187,8 +187,10 @@ const SETTING_VALUE = String.raw`(?:\?|NULL|current_setting\(\?\)|quote_ident\(\
 const SET_CONFIG_CALL = String.raw`set_config\(\?, ${SETTING_VALUE}, true\)`;
 const LOCK_MODE =
   "(?:ACCESS SHARE|ROW SHARE|ROW EXCLUSIVE|SHARE UPDATE EXCLUSIVE|SHARE ROW EXCLUSIVE|SHARE|EXCLUSIVE|ACCESS EXCLUSIVE)";
+// Words only: a deliberately malformed name (a failing-savepoint test) is still a savepoint statement, never a second statement.
+const SAVEPOINT_NAME = String.raw`[\w$" ]+`;
 const TRANSACTION_CONTROL_STATEMENT = new RegExp(
-  `^(?:BEGIN(?: TRANSACTION)?(?: (?:DEFERRED|IMMEDIATE|EXCLUSIVE))?|COMMIT|ROLLBACK|SAVEPOINT ${NAME}|RELEASE(?: SAVEPOINT)? ${NAME}|ROLLBACK TO(?: SAVEPOINT)? ${NAME})$`,
+  `^(?:BEGIN(?: TRANSACTION)?(?: (?:DEFERRED|IMMEDIATE|EXCLUSIVE))?|COMMIT|ROLLBACK|SAVEPOINT ${SAVEPOINT_NAME}|RELEASE(?: SAVEPOINT)? ${SAVEPOINT_NAME}|ROLLBACK TO(?: SAVEPOINT)? ${SAVEPOINT_NAME})$`,
   "i",
 );
 const ADVISORY_LOCK_STATEMENT = new RegExp(

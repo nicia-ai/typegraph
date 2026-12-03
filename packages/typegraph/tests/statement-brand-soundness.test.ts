@@ -155,6 +155,10 @@ describe("the control brand's soundness predicate", () => {
     ["a transaction begin", "BEGIN IMMEDIATE"],
     ["a commit", "COMMIT"],
     ["a savepoint", "SAVEPOINT typegraph_frame_writes"],
+    [
+      "a savepoint with a deliberately malformed name",
+      "SAVEPOINT test_statement_failure_unit rejected",
+    ],
     ["a savepoint release", "RELEASE SAVEPOINT typegraph_frame_writes"],
     ["a rollback to a savepoint", "ROLLBACK TO SAVEPOINT typegraph_set_update"],
     ["an advisory lock", "SELECT pg_advisory_xact_lock(hashtext(?), 0)"],
