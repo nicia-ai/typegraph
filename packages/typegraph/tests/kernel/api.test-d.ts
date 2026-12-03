@@ -231,6 +231,16 @@ export type NoOperationCapture = [
   Assert<Equal<Extract<"withCaptureOverrides", keyof Kernel>, never>>,
 ];
 
+// There is no cross-copy entry. The port's only question is whether a value is this kernel's operation.
+export type NoCrossCopyEntry = [
+  Assert<
+    Equal<Extract<"enterForeign" | "withForeignCall", keyof Kernel>, never>
+  >,
+];
+export function portOperation(value: unknown): KernelOperation | undefined {
+  return kernel.isKernelOperation(value) ? value : undefined;
+}
+
 // The general table still takes control keys, with an explicit capability attestation.
 export const validation = kernel.withOverrides(
   operation,

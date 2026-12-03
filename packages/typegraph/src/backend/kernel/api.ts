@@ -7,10 +7,8 @@
  * kernel adds what that object cannot carry: call/unit admission per
  * `specs/TransactionSession.tla`, the override stacks (per operation and per
  * session), capability attenuation, epoch-path evidence bound to the fence's
- * observed acquisition, and the query bracket.
- *
- * The cross-copy entry protocol is not part of this freeze: it is added
- * beside these types, without changing them.
+ * observed acquisition, and the query bracket. An operation another copy of
+ * TypeGraph minted is not entered: the runtime port refuses it.
  */
 import type { CompiledRowsSql } from "../../query/sql-intent";
 import type { GRAPH_BACKEND_MEMBER_CLASSES } from "../member-classes";
@@ -370,8 +368,6 @@ export type KernelRefusalCode =
   | "CAPTURE_TABLE_KEY"
   /** A session backend narrowed to a value not derived from it through `derive-backend.ts`. */
   | "SESSION_BACKEND_NOT_DERIVED"
-  /** A cross-copy operation whose bridge protocol this copy does not speak. */
-  | "FOREIGN_OPERATION_PROTOCOL"
   /** The operation's unit is released or rolled back (N2). */
   | "UNIT_CLOSED"
   /** A unit on the operation's path was rolled back to since it was minted (N1/N2). */
@@ -637,6 +633,26 @@ export type Kernel = Readonly<{
     session: KernelSession<B>,
     projection: B,
   ) => void;
+  /**
+   * The session as a backend object for code that takes one and that the
+   * kernel does not run: a transaction callback a backend layer hands out
+   * (recorded capture's opener). Built ONCE
+   * per session through `deriveBackend` over the session's backend: each
+   * dispatchable member starts a call on the session (charged to a fresh
+   * root), dispatches with the session's tables, and ends the call with the
+   * member's settlement. Facts pass through, attenuated.
+   */
+  sessionSurface: <B extends TransactionBackend>(
+    session: KernelSession<B>,
+  ) => TransactionBackend;
+  /**
+   * Whether `value` is an operation THIS kernel minted (module-private
+   * brand; nothing another copy builds carries it). The runtime port admits
+   * a root backend or an operation this holds for, and refuses anything else
+   * before any statement (`OPERATION_FROM_ANOTHER_COPY`, store layer). There
+   * is no cross-copy entry: no bridge, no rejoin, no bare-handle join.
+   */
+  isKernelOperation: (value: unknown) => value is KernelOperation;
   /** Same scope, same charge, no overrides (session tables included): today's `operation.control`. */
   unoverlaid: <B extends TransactionBackend>(
     operation: KernelOperation<B>,
