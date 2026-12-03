@@ -697,9 +697,9 @@
       "b": 1
     },
     "src/store/insert-dispatch.ts": {
-      "s": 4,
-      "p": 3,
-      "d": 5,
+      "s": 0,
+      "p": 0,
+      "d": 0,
       "o": 0,
       "v": 0,
       "b": 2
@@ -889,7 +889,7 @@
       "b": 2
     },
     "src/store/operations/write-session.ts": {
-      "s": 7,
+      "s": 4,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -897,7 +897,7 @@
       "b": 5
     },
     "src/store/operations/write-transaction.ts": {
-      "s": 4,
+      "s": 0,
       "p": 0,
       "d": 1,
       "o": 0,

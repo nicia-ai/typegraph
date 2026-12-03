@@ -945,14 +945,14 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   insertNodeIfAbsentWithSchemaFence: {
     kind: "reasoned",
     reason:
-      "First-party schema-managed insert fast path selected only by the node create session; a missing member retains the ordinary fence then insert path.",
-    accesses: 5,
+      "First-party schema-managed insert fast path selected only by the node create session; a missing member retains the ordinary fence then insert path. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.",
+    accesses: 6,
   },
   insertNodeWithSchemaFence: {
     kind: "reasoned",
     reason:
-      "Same first-party schema-fenced node insert family; generated ids use it only when no earlier lock-bearing work is required.",
-    accesses: 6,
+      "Same first-party schema-fenced node insert family; generated ids use it only when no earlier lock-bearing work is required. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.",
+    accesses: 7,
   },
   bootstrapTables: {
     kind: "reasoned",
@@ -1001,14 +1001,14 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   lockSchemaVersionForWrite: {
     kind: "reasoned",
     reason:
-      "Same family; also the one schema member on TransactionBackend, so bundling it would re-open the accessor's B-1 port-typing question for no pilot consumer.",
-    accesses: 1,
+      "Same family; also the one schema member on TransactionBackend, so bundling it would re-open the accessor's B-1 port-typing question for no pilot consumer. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.",
+    accesses: 2,
   },
   lockSchemaVersionAndGraphWrite: {
     kind: "reasoned",
     reason:
-      "PostgreSQL/PGlite transaction-only latency seam which preserves the existing schema-then-graph lock order in one dependent-CTE statement; SQLite and custom backends retain the two portable lock operations.",
-    accesses: 1,
+      "PostgreSQL/PGlite transaction-only latency seam which preserves the existing schema-then-graph lock order in one dependent-CTE statement; SQLite and custom backends retain the two portable lock operations. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.",
+    accesses: 2,
   },
   schemaWriteTransaction: {
     kind: "reasoned",
@@ -1372,7 +1372,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "batchEntityWrite",
-    ceiling: 8,
+    // The write session probes it with hasStatement and dispatches it by key.
+    ceiling: 9,
   },
   insertNodeNoReturn: {
     kind: "deferred",

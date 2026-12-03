@@ -1,10 +1,10 @@
+import { dispatch, hasStatement } from "../backend/statements";
 import {
   type EdgeRow,
   type InsertEdgeParams,
   type InsertNodeParams,
   type NodeRow,
 } from "../backend/types";
-import { requireDefined } from "../utils/presence";
 import { type StatementBackend } from "./operation-scope";
 
 export type InsertDispatch<Params, Row> = Readonly<{
@@ -16,36 +16,27 @@ export type InsertDispatch<Params, Row> = Readonly<{
     ((params: readonly Params[]) => Promise<readonly Row[]>) | undefined;
 }>;
 
-type InsertBackend = StatementBackend;
-
 export function nodeInsertDispatch(
-  backend: InsertBackend,
+  source: StatementBackend,
 ): InsertDispatch<InsertNodeParams, NodeRow> {
-  const {
-    insertNode,
-    insertNodeIfAbsent,
-    insertNodeNoReturn,
-    insertNodesBatch,
-    insertNodesBatchReturning,
-  } = backend;
   return {
-    one: (params) => insertNode(params),
+    one: (params) => dispatch(source, "insertNode", params),
     ifAbsent:
-      insertNodeIfAbsent === undefined ? undefined : (
-        (params) => insertNodeIfAbsent(params)
-      ),
+      hasStatement(source, "insertNodeIfAbsent") ?
+        (params) => dispatch(source, "insertNodeIfAbsent", params)
+      : undefined,
     oneNoReturn:
-      insertNodeNoReturn === undefined ? undefined : (
-        (params) => insertNodeNoReturn(params)
-      ),
+      hasStatement(source, "insertNodeNoReturn") ?
+        (params) => dispatch(source, "insertNodeNoReturn", params)
+      : undefined,
     batch:
-      insertNodesBatch === undefined ? undefined : (
-        (params) => insertNodesBatch(params)
-      ),
+      hasStatement(source, "insertNodesBatch") ?
+        (params) => dispatch(source, "insertNodesBatch", params)
+      : undefined,
     batchReturning:
-      insertNodesBatchReturning === undefined ? undefined : (
-        (params) => insertNodesBatchReturning(params)
-      ),
+      hasStatement(source, "insertNodesBatchReturning") ?
+        (params) => dispatch(source, "insertNodesBatchReturning", params)
+      : undefined,
   };
 }
 
@@ -58,22 +49,22 @@ export async function runInsertIfAbsent<Params, Row>(
 }
 
 export function edgeInsertDispatch(
-  backend: InsertBackend,
+  source: StatementBackend,
 ): InsertDispatch<InsertEdgeParams, EdgeRow> {
   return {
-    one: (params) => backend.insertEdge(params),
+    one: (params) => dispatch(source, "insertEdge", params),
     oneNoReturn:
-      backend.insertEdgeNoReturn === undefined ?
-        undefined
-      : (params) => requireDefined(backend.insertEdgeNoReturn)(params),
+      hasStatement(source, "insertEdgeNoReturn") ?
+        (params) => dispatch(source, "insertEdgeNoReturn", params)
+      : undefined,
     batch:
-      backend.insertEdgesBatch === undefined ?
-        undefined
-      : (params) => requireDefined(backend.insertEdgesBatch)(params),
+      hasStatement(source, "insertEdgesBatch") ?
+        (params) => dispatch(source, "insertEdgesBatch", params)
+      : undefined,
     batchReturning:
-      backend.insertEdgesBatchReturning === undefined ?
-        undefined
-      : (params) => requireDefined(backend.insertEdgesBatchReturning)(params),
+      hasStatement(source, "insertEdgesBatchReturning") ?
+        (params) => dispatch(source, "insertEdgesBatchReturning", params)
+      : undefined,
   };
 }
 

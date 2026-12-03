@@ -82,6 +82,7 @@ import {
 import { isSavepointlessSession } from "../../backend/session-savepoint";
 import { engineSerializedWriterSlotStatement } from "../../backend/sqlite-writer-slot";
 import { asControlSql } from "../../backend/statement-class";
+import { dispatch, hasStatement } from "../../backend/statements";
 import { type GraphBackend } from "../../backend/types";
 import {
   CompilerInvariantError,
@@ -594,7 +595,11 @@ export async function withWriteTransactionSession<T>(
       // by that failure, and refuses as the end the gateway would have
       // recorded; a successful read proves recovery.
       try {
-        await opener.execute(asControlSql(asCompiledRowsSql(sql`SELECT 1`)));
+        await dispatch(
+          opener,
+          "execute",
+          asControlSql(asCompiledRowsSql(sql`SELECT 1`)),
+        );
       } catch (probeError) {
         if (!isPostgresFailedTransactionError(probeError)) throw probeError;
         const native = transactionSession.native;
@@ -673,8 +678,7 @@ async function lockSchemaVersionForStoreWriteUncached(
     );
   }
 
-  const lockSchemaVersionForWrite = backend.lockSchemaVersionForWrite;
-  if (lockSchemaVersionForWrite === undefined) {
+  if (!hasStatement(backend, "lockSchemaVersionForWrite")) {
     throw new ConfigurationError(
       "This backend cannot fence schema-managed Store writes against a " +
         "concurrent schema change.",
@@ -685,7 +689,7 @@ async function lockSchemaVersionForStoreWriteUncached(
     );
   }
 
-  await lockSchemaVersionForWrite({
+  await dispatch(backend, "lockSchemaVersionForWrite", {
     graphId: ctx.graphId,
     expectedVersion,
   });
@@ -704,12 +708,12 @@ async function lockSchemaVersionForStoreWriteUncached(
  */
 export async function diagnoseFusedSchemaFenceNoRow(
   ctx: Pick<WriteTransactionContext, "graphId" | "schemaVersion">,
-  backend: StatementBackend,
+  source: StatementBackend,
 ): Promise<void> {
   const expectedVersion = ctx.schemaVersion;
   if (expectedVersion === undefined) return;
 
-  const active = await backend.getActiveSchema(ctx.graphId);
+  const active = await dispatch(source, "getActiveSchema", ctx.graphId);
   const actualVersion = active?.version ?? 0;
   if (actualVersion !== expectedVersion) {
     throw new StaleVersionError({
@@ -1448,10 +1452,10 @@ async function runWriteFrameBody<T>(
       expectedSchemaVersion !== undefined &&
       acquiresLock &&
       !("transaction" in target) &&
-      !hasLeasedSchemaFence(ctx, frame)
+      !hasLeasedSchemaFence(ctx, frame) &&
+      hasStatement(target, "lockSchemaVersionAndGraphWrite")
     ) ?
       {
-        acquire: target.lockSchemaVersionAndGraphWrite,
         params: {
           graphId: ctx.graphId,
           expectedVersion: expectedSchemaVersion,
@@ -1461,7 +1465,7 @@ async function runWriteFrameBody<T>(
     : undefined;
   let lock: GraphWriteLock;
   try {
-    if (combinedSchemaGraphFence?.acquire === undefined) {
+    if (combinedSchemaGraphFence === undefined) {
       if (!options?.schemaFenceInFirstWrite) {
         await lockSchemaVersionForStoreWrite(ctx, frame);
       }
@@ -1506,10 +1510,9 @@ async function runWriteFrameBody<T>(
       // portable calls: schema row first, graph advisory lock second. It is
       // one statement only when THIS frame owes both acquisitions; a held
       // graph lock must never suppress the per-write schema fence.
-      const acquireCombinedFence = combinedSchemaGraphFence.acquire;
       const fenceParams = combinedSchemaGraphFence.params;
       const fenceAcquisition = await acquiringGraphWriteFence(target, () =>
-        acquireCombinedFence(fenceParams),
+        dispatch(target, "lockSchemaVersionAndGraphWrite", fenceParams),
       );
       memoizeAcquiredRecordedGraphWriteLock(
         target,

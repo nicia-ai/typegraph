@@ -4558,13 +4558,13 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     };
     readonly insertNodeIfAbsentWithSchemaFence: {
         readonly kind: "reasoned";
-        readonly reason: "First-party schema-managed insert fast path selected only by the node create session; a missing member retains the ordinary fence then insert path.";
-        readonly accesses: 5;
+        readonly reason: "First-party schema-managed insert fast path selected only by the node create session; a missing member retains the ordinary fence then insert path. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.";
+        readonly accesses: 6;
     };
     readonly insertNodeWithSchemaFence: {
         readonly kind: "reasoned";
-        readonly reason: "Same first-party schema-fenced node insert family; generated ids use it only when no earlier lock-bearing work is required.";
-        readonly accesses: 6;
+        readonly reason: "Same first-party schema-fenced node insert family; generated ids use it only when no earlier lock-bearing work is required. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.";
+        readonly accesses: 7;
     };
     readonly bootstrapTables: {
         readonly kind: "reasoned";
@@ -4598,13 +4598,13 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     };
     readonly lockSchemaVersionForWrite: {
         readonly kind: "reasoned";
-        readonly reason: "Same family; also the one schema member on TransactionBackend, so bundling it would re-open the accessor's B-1 port-typing question for no pilot consumer.";
-        readonly accesses: 1;
+        readonly reason: "Same family; also the one schema member on TransactionBackend, so bundling it would re-open the accessor's B-1 port-typing question for no pilot consumer. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.";
+        readonly accesses: 2;
     };
     readonly lockSchemaVersionAndGraphWrite: {
         readonly kind: "reasoned";
-        readonly reason: "PostgreSQL/PGlite transaction-only latency seam which preserves the existing schema-then-graph lock order in one dependent-CTE statement; SQLite and custom backends retain the two portable lock operations.";
-        readonly accesses: 1;
+        readonly reason: "PostgreSQL/PGlite transaction-only latency seam which preserves the existing schema-then-graph lock order in one dependent-CTE statement; SQLite and custom backends retain the two portable lock operations. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.";
+        readonly accesses: 2;
     };
     readonly schemaWriteTransaction: {
         readonly kind: "reasoned";
@@ -4924,7 +4924,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "batchEntityWrite";
-        readonly ceiling: 8;
+        readonly ceiling: 9;
     };
     readonly insertNodeNoReturn: {
         readonly kind: "deferred";

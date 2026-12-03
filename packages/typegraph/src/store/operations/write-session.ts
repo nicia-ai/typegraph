@@ -48,6 +48,7 @@ import {
   type ClaimsVerdictThunk,
 } from "../../backend/capabilities/resolve";
 import { executeAuthoritativeGraphCommand } from "../../backend/command-contract";
+import { dispatch, hasStatement } from "../../backend/statements";
 import type { UpdateNodeSetResult } from "../../backend/types";
 import {
   type BackendIdentity,
@@ -570,7 +571,7 @@ export function createWriteSession(
   revisionAdvance: FrameRevisionAdvance | undefined,
 ): WriteSession {
   const writeContext = createNodeWriteContext(ctx, lock, frame);
-  const dispatch = nodeInsertDispatch(target);
+  const nodeInserts = nodeInsertDispatch(target);
 
   function assertPortableCreate(work: readonly NodeCreateWork[]): void {
     if (transactionMode !== "none") return;
@@ -618,7 +619,7 @@ export function createWriteSession(
       const insertPortableNode = (): Promise<NodeRow> => {
         assertPortableCreate([work]);
         return withNodeCreateClaims(writeContext, work.claim, target, () =>
-          dispatch.one(work.params),
+          nodeInserts.one(work.params),
         );
       };
       const insertPlannedNode = async (): Promise<
@@ -681,7 +682,7 @@ export function createWriteSession(
     createNodeIfAbsent: async (work) => {
       assertClaimFreeInsertIfAbsentWork(ctx, work);
       assertPortableCreate([work]);
-      const row = await runInsertIfAbsent(dispatch, work.params);
+      const row = await runInsertIfAbsent(nodeInserts, work.params);
       if (row === undefined) return;
       await applyNodeInsertSyncFans(writeContext, work.sideEffects, target);
       return row;
@@ -689,10 +690,14 @@ export function createWriteSession(
 
     createNodeIfAbsentWithSchemaFence: async (work, schemaFence) => {
       assertClaimFreeInsertIfAbsentWork(ctx, work);
-      const insert = target.insertNodeIfAbsentWithSchemaFence;
-      if (insert === undefined) return;
+      if (!hasStatement(target, "insertNodeIfAbsentWithSchemaFence")) return;
       assertPortableCreate([work]);
-      const row = await insert(work.params, schemaFence);
+      const row = await dispatch(
+        target,
+        "insertNodeIfAbsentWithSchemaFence",
+        work.params,
+        schemaFence,
+      );
       if (row === undefined) return;
       await applyNodeInsertSyncFans(writeContext, work.sideEffects, target);
       return row;
@@ -707,10 +712,14 @@ export function createWriteSession(
         Readonly<{ row: NodeRow | undefined; projectionsFused: boolean }>
       > => {
         const insertPortableNode = async (): Promise<NodeRow | undefined> => {
-          const insert = target.insertNodeWithSchemaFence;
-          if (insert === undefined) return;
+          if (!hasStatement(target, "insertNodeWithSchemaFence")) return;
           assertPortableCreate([work]);
-          return insert(work.params, schemaFence);
+          return dispatch(
+            target,
+            "insertNodeWithSchemaFence",
+            work.params,
+            schemaFence,
+          );
         };
         if (projectionFusionEligible) {
           const command: NodeCreateCommand = {
@@ -764,7 +773,7 @@ export function createWriteSession(
     createNodeNoReturn: async (work) => {
       assertPortableCreate([work]);
       await withNodeCreateClaims(writeContext, work.claim, target, () =>
-        runInsertNoReturn(dispatch, work.params),
+        runInsertNoReturn(nodeInserts, work.params),
       );
       await applyNodeInsertSyncFans(writeContext, work.sideEffects, target);
     },
@@ -777,7 +786,7 @@ export function createWriteSession(
         target,
         () =>
           runInsertBatchReturning(
-            dispatch,
+            nodeInserts,
             work.map((item) => item.params),
           ),
       );
@@ -797,7 +806,7 @@ export function createWriteSession(
         target,
         () =>
           runInsertBatch(
-            dispatch,
+            nodeInserts,
             work.map((item) => item.params),
           ),
       );
@@ -935,8 +944,7 @@ export function createWriteSession(
     },
 
     createEdgesDurable: async (work) => {
-      const insert = target.insertEdgesDurableBatchReturning;
-      if (insert === undefined) {
+      if (!hasStatement(target, "insertEdgesDurableBatchReturning")) {
         throw new ConfigurationError(
           "This backend does not implement the durable edge identity batch command.",
           {
@@ -950,7 +958,11 @@ export function createWriteSession(
         ctx.claimsVerdict(),
         edgeBatchClaims(work),
       );
-      return insert(work.map((item) => item.params));
+      return dispatch(
+        target,
+        "insertEdgesDurableBatchReturning",
+        work.map((item) => item.params),
+      );
     },
 
     createEdgesNoReturn: async (work) => {

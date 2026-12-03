@@ -60,7 +60,10 @@ const STATICALLY_REQUIRED_COUNT = 2;
 // to register it as the delegate its wrapper admits: 133 -> 131.
 // The statement facade's facts forwarder reads `tableNames`, `fenceSql`,
 // `catalog` and `recordedTime` once each for its callers: 131 -> 135.
-const REASONED_FLOOR = 135;
+// The CORE statement-facade conversion probes and then dispatches four members
+// a hoisted local read once (the two schema-fenced node inserts and the two
+// schema write locks): 135 -> 139.
+const REASONED_FLOOR = 139;
 // Cached projection/relation rows and scalar terminals use executeRaw through
 // the rawStatementReuse bundle; bulk import also adds one endpoint-set read.
 // Adopted vector evolution checks the root capability before fencing and
@@ -103,8 +106,12 @@ const REASONED_FLOOR = 135;
 // The statement facade's facts forwarder reads `compileSql`,
 // `fulltextStrategy` and `vectorStrategy` once each for its callers, declared
 // at one each: 231 -> 234 live, 250 -> 253 declared.
-const DEFERRED_LIVE_TOTAL = 234;
-const DEFERRED_DECLARED_TOTAL = 253;
+// The insert dispatcher probes and then dispatches each optional node insert
+// member (four reads become eight), and the write session probes and then
+// dispatches the durable edge batch insert (ceiling 8 -> 9): 234 -> 239 live,
+// 253 -> 254 declared.
+const DEFERRED_LIVE_TOTAL = 239;
+const DEFERRED_DECLARED_TOTAL = 254;
 const EXCLUDED_COUNT = 5;
 // Lineage source selection reads the backend's own `lineage` once instead of
 // twice (the read-set fence binds it for its key-delta filter): 387 -> 386.
@@ -115,8 +122,9 @@ const EXCLUDED_COUNT = 5;
 // Capturing the four optional node insert members removes four duplicate reads.
 // The recorded write overlay reads three optional members once each: 379 -> 376.
 // The statement facade's facts forwarder reads seven members once each:
-// 376 -> 383.
-const TOTAL_ROW_COUNT = 383;
+// 376 -> 383. The CORE statement-facade conversion adds one probe read at
+// each of nine hoisted sites: 383 -> 392.
+const TOTAL_ROW_COUNT = 392;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",
@@ -238,17 +246,22 @@ describe("live bundle member access scan (I6, T21)", () => {
     expect(scan.byClass.reasoned).toBe(REASONED_FLOOR);
   });
 
-  it("counts each captured optional node insert member once", () => {
+  it("counts each optional node insert member's probe and dispatch through the facade", () => {
     const nodeInsertAccesses = scan.rows.filter(
       (row) =>
         row.file === "store/insert-dispatch.ts" &&
         row.class === "deferred" &&
         row.member.startsWith("insertNode"),
     );
+    expect(nodeInsertAccesses.every((row) => row.arm === "facade")).toBe(true);
     expect(nodeInsertAccesses.map((row) => row.member).toSorted()).toEqual([
       "insertNodeIfAbsent",
+      "insertNodeIfAbsent",
+      "insertNodeNoReturn",
       "insertNodeNoReturn",
       "insertNodesBatch",
+      "insertNodesBatch",
+      "insertNodesBatchReturning",
       "insertNodesBatchReturning",
     ]);
   });
