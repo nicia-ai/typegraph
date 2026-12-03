@@ -15,6 +15,7 @@ import { RECORDED_ANCHOR_RETENTION_COLUMN } from "../backend/recorded-storage";
 import { asControlSql } from "../backend/statement-class";
 import {
   dispatch,
+  hasStatement,
   operationFacts,
   type StatementSource,
 } from "../backend/statements";
@@ -855,8 +856,7 @@ export async function prepareNamespaceForkTarget<G extends GraphDef>(
   assertDefaultTables(targetBackend);
   assertMatchingVectorStorage(source.graph, sourceBackend, targetBackend);
   assertMatchingFulltextStorage(sourceBackend, targetBackend);
-  const executeDdl = targetBackend.executeDdl;
-  if (executeDdl === undefined)
+  if (!hasStatement(targetBackend, "executeDdl"))
     throw new BranchError(
       "Namespace fork target does not support owner-side provisioning.",
     );
@@ -874,9 +874,13 @@ export async function prepareNamespaceForkTarget<G extends GraphDef>(
     replayed.map(({ declaration }) => declaration),
     "prepareNamespaceForkTarget()",
   );
-  await executeDdl(`CREATE TABLE IF NOT EXISTS ${FORK_LEDGER} (
+  await dispatch(
+    targetBackend,
+    "executeDdl",
+    `CREATE TABLE IF NOT EXISTS ${FORK_LEDGER} (
     operation_key text PRIMARY KEY, graph_id text NOT NULL, source_base text NOT NULL,
-    content_digest text NOT NULL, copied_at timestamptz NOT NULL DEFAULT now())`);
+    content_digest text NOT NULL, copied_at timestamptz NOT NULL DEFAULT now())`,
+  );
 
   const slots =
     vectorStorageOf(targetBackend) === "pgvector" ?
@@ -885,7 +889,7 @@ export async function prepareNamespaceForkTarget<G extends GraphDef>(
   for (const slot of slots) {
     for (const contribution of pgvectorStrategy.ownedTables(slot)) {
       for (const statement of contribution.createDdl)
-        await executeDdl(statement);
+        await dispatch(targetBackend, "executeDdl", statement);
     }
   }
 
@@ -899,7 +903,9 @@ export async function prepareNamespaceForkTarget<G extends GraphDef>(
     }
     if (declaration.method === "trigram")
       await ensureTrigramExtension(targetBackend);
-    await executeDdl(
+    await dispatch(
+      targetBackend,
+      "executeDdl",
       compileIndexDDL(
         declaration,
         targetBackend.dialect,
