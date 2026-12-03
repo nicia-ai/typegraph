@@ -713,7 +713,7 @@
       "b": 1
     },
     "src/store/materialize-graph.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -721,20 +721,20 @@
       "b": 0
     },
     "src/store/materialize-indexes.ts": {
-      "s": 22,
-      "p": 10,
+      "s": 7,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 18
+      "b": 14
     },
     "src/store/materialize-removals.ts": {
-      "s": 19,
-      "p": 6,
+      "s": 5,
+      "p": 0,
       "d": 0,
       "o": 2,
       "v": 0,
-      "b": 7
+      "b": 6
     },
     "src/store/materialize-shared.ts": {
       "s": 1,

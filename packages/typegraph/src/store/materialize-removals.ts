@@ -12,6 +12,12 @@ import { type RawBackend } from "../backend/branded";
 import { resolveBackendFulltext } from "../backend/capabilities/fulltext";
 import { ownSchemaDdl } from "../backend/native-transaction-release";
 import {
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
+import {
   type GraphBackend,
   type KindRemovalRow,
   type RecordKindRemovalParams,
@@ -44,7 +50,6 @@ import {
   enterOperation,
   openTransactionSession,
   type OperationScoped,
-  type StatementBackend,
   storeSchemaWriteTransaction,
   type StoreTransactionBackend,
 } from "./operation-scope";
@@ -176,8 +181,8 @@ export async function materializeRemovals(
   const { backend, graphId } = context;
 
   if (
-    backend.recordKindRemoval === undefined ||
-    backend.getPendingKindRemovals === undefined
+    !hasStatement(backend, "recordKindRemoval") ||
+    !hasStatement(backend, "getPendingKindRemovals")
   ) {
     throw new ConfigurationError(
       "store.materializeRemovals() requires a backend with kind-removal " +
@@ -210,7 +215,7 @@ export async function materializeRemovals(
   // One read of the active schema, shared by the vector-reclaim candidate scan
   // and the live-kind candidate scan below. Both are optimizations only: each
   // destructive path repeats its liveness check under the schema-write lock.
-  const activeRow = await backend.getActiveSchema(graphId);
+  const activeRow = await dispatch(backend, "getActiveSchema", graphId);
   const activeSchema =
     activeRow === undefined ? undefined : (
       parseSerializedSchema(activeRow.schema_doc)
@@ -221,7 +226,7 @@ export async function materializeRemovals(
     activeRow,
   );
 
-  const pending = await backend.getPendingKindRemovals(graphId);
+  const pending = await dispatch(backend, "getPendingKindRemovals", graphId);
 
   // Never delete the rows of a kind the ACTIVE schema still declares.
   //
@@ -274,11 +279,12 @@ export async function materializeRemovals(
     return { results: skipped, reclaimedVectorFields };
   }
 
-  const tableNames = backend.tableNames;
+  const facts = operationFacts(backend);
+  const tableNames = facts.tableNames;
   const nodesTable = tableNames?.nodes ?? "typegraph_nodes";
   const edgesTable = tableNames?.edges ?? "typegraph_edges";
   const fulltextTable =
-    resolveBackendFulltext(backend) === false ? undefined : (
+    resolveBackendFulltext(facts) === false ? undefined : (
       (tableNames?.fulltext ?? "typegraph_node_fulltext")
     );
   const uniquesTable = tableNames?.uniques ?? "typegraph_node_uniques";
@@ -296,7 +302,7 @@ export async function materializeRemovals(
     captureRecordedRemovals,
     recordedSchema:
       captureRecordedRemovals ?
-        (context.recordedSchema ?? createSqlSchema(backend.tableNames))
+        (context.recordedSchema ?? createSqlSchema(facts.tableNames))
       : undefined,
   } as const;
 
@@ -341,7 +347,7 @@ async function reconcilePendingRemovals(
   const recordKindRemoval = backend.recordKindRemoval;
   if (recordKindRemoval === undefined) return;
 
-  const activeRow = await backend.getActiveSchema(graphId);
+  const activeRow = await dispatch(backend, "getActiveSchema", graphId);
   if (activeRow === undefined || activeRow.version <= 1) return;
 
   // Watermark short-circuit: when a previous reconciliation pass
@@ -356,21 +362,21 @@ async function reconcilePendingRemovals(
   // Bootstrap the marker table BEFORE the read — DBs that pre-date
   // this slice would otherwise SELECT from a missing table and throw
   // before they got the chance to create it.
-  if (backend.ensureReconciliationMarkersTable !== undefined) {
-    await backend.ensureReconciliationMarkersTable();
+  if (hasStatement(backend, "ensureReconciliationMarkersTable")) {
+    await dispatch(backend, "ensureReconciliationMarkersTable");
   }
   const marker =
-    backend.getReconciliationMarker === undefined ?
-      undefined
-    : await backend.getReconciliationMarker(graphId);
+    hasStatement(backend, "getReconciliationMarker") ?
+      await dispatch(backend, "getReconciliationMarker", graphId)
+    : undefined;
   if (marker !== undefined && marker >= activeRow.version) return;
 
   // Existence map: a (entity, kindName, schemaVersion) is recorded if
   // a row exists in any state (pending or completed). The rows we want
   // to reconcile are the ones missing from this set entirely.
-  const allRemovals = await (backend.getAllKindRemovals === undefined ?
-    requireDefined(backend.getPendingKindRemovals)(graphId)
-  : backend.getAllKindRemovals(graphId));
+  const allRemovals = await (hasStatement(backend, "getAllKindRemovals") ?
+    dispatch(backend, "getAllKindRemovals", graphId)
+  : dispatch(backend, "getPendingKindRemovals", graphId));
   const recorded = new Set(
     allRemovals.map((row) =>
       kindRemovalKey(row.entity, row.kindName, row.schemaVersion),
@@ -393,7 +399,9 @@ async function reconcilePendingRemovals(
   let currentRow = activeRow;
   let currentSchema = parseSerializedSchema(activeRow.schema_doc);
   while (currentRow.version > stopAtVersion) {
-    const priorRow = await backend.getSchemaVersion(
+    const priorRow = await dispatch(
+      backend,
+      "getSchemaVersion",
       graphId,
       currentRow.version - 1,
     );
@@ -446,8 +454,13 @@ async function reconcilePendingRemovals(
   // upserts succeed — a crash before this point leaves the marker
   // unchanged, so the next call re-walks (idempotent — recorded
   // rows skip via the existence-map check above).
-  if (backend.setReconciliationMarker !== undefined) {
-    await backend.setReconciliationMarker(graphId, activeRow.version);
+  if (hasStatement(backend, "setReconciliationMarker")) {
+    await dispatch(
+      backend,
+      "setReconciliationMarker",
+      graphId,
+      activeRow.version,
+    );
   }
 }
 
@@ -482,7 +495,8 @@ async function materializeOne(
   row: KindRemovalRow,
   ctx: MaterializeOneContext,
 ): Promise<MaterializeRemovalsEntry> {
-  const recordKindRemoval = requireDefined(ctx.backend.recordKindRemoval);
+  const recordRemoval = (params: RecordKindRemovalParams) =>
+    dispatch(ctx.backend, "recordKindRemoval", params);
   const schemaWriteTransaction = storeSchemaWriteTransaction(
     ctx.backend.schemaWriteTransaction,
   );
@@ -502,7 +516,11 @@ async function materializeOne(
         const target = enterOperation(
           openTransactionSession(transaction),
         ).backend;
-        const activeRow = await target.getActiveSchema(ctx.graphId);
+        const activeRow = await dispatch(
+          target,
+          "getActiveSchema",
+          ctx.graphId,
+        );
         const activeSchema =
           activeRow === undefined ? undefined : (
             parseSerializedSchema(activeRow.schema_doc)
@@ -528,7 +546,7 @@ async function materializeOne(
     }
 
     const removedAt = nowIso();
-    await recordKindRemoval({
+    await recordRemoval({
       graphId: ctx.graphId,
       kindName: row.kindName,
       entity: row.entity,
@@ -544,7 +562,7 @@ async function materializeOne(
     };
   } catch (error_) {
     const error = error_ instanceof Error ? error_ : new Error(String(error_));
-    await recordKindRemoval({
+    await recordRemoval({
       graphId: ctx.graphId,
       kindName: row.kindName,
       entity: row.entity,
@@ -726,7 +744,7 @@ async function dropEmbeddingTableStorage(
   row: KindRemovalRow,
   target: OperationScoped<SchemaWriteTransactionBackend>,
 ): Promise<void> {
-  const vectorStrategy = ctx.backend.vectorStrategy;
+  const vectorStrategy = operationFacts(ctx.backend).vectorStrategy;
   if (vectorStrategy === undefined) return;
 
   const executeDdl = target.executeSchemaDdl;
@@ -769,12 +787,17 @@ async function dropVectorSlotStorage(
  * kind.
  */
 async function resolveRemovedKindEmbeddingSlots(
-  backend: StatementBackend,
+  source: StatementSource,
   row: KindRemovalRow,
 ): Promise<readonly VectorSlot[]> {
   const priorVersion = row.schemaVersion - 1;
   if (priorVersion < 1) return [];
-  const priorRow = await backend.getSchemaVersion(row.graphId, priorVersion);
+  const priorRow = await dispatch(
+    source,
+    "getSchemaVersion",
+    row.graphId,
+    priorVersion,
+  );
   if (priorRow === undefined) return [];
 
   const priorSchema = parseSerializedSchema(priorRow.schema_doc);
@@ -851,7 +874,7 @@ async function reclaimRemovedVectorFieldTables(
   activeRow: SchemaVersionRow | undefined,
 ): Promise<readonly ReclaimedVectorFieldEntry[]> {
   const { backend, graphId } = context;
-  const vectorStrategy = backend.vectorStrategy;
+  const vectorStrategy = operationFacts(backend).vectorStrategy;
   if (vectorStrategy === undefined) return [];
   if (activeRow === undefined) return [];
 
@@ -876,7 +899,12 @@ async function reclaimRemovedVectorFieldTables(
   // `indexType`/`dimensions`.
   const historical = new Map<string, HistoricalVectorField>();
   for (let version = activeRow.version - 1; version >= 1; version -= 1) {
-    const priorRow = await backend.getSchemaVersion(graphId, version);
+    const priorRow = await dispatch(
+      backend,
+      "getSchemaVersion",
+      graphId,
+      version,
+    );
     if (priorRow === undefined) continue;
     const priorSchema = parseSerializedSchema(priorRow.schema_doc);
     for (const declaration of priorSchema.indexes ?? []) {
@@ -934,7 +962,11 @@ async function reclaimRemovedVectorFieldTables(
           const target = enterOperation(
             openTransactionSession(transaction),
           ).backend;
-          const lockedActiveRow = await target.getActiveSchema(graphId);
+          const lockedActiveRow = await dispatch(
+            target,
+            "getActiveSchema",
+            graphId,
+          );
           if (lockedActiveRow === undefined) return false;
           const lockedActiveSchema = parseSerializedSchema(
             lockedActiveRow.schema_doc,

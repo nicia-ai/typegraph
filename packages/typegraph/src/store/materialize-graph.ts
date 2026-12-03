@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { serializedStreamRefusal } from "../backend/serialized-stream-refusal";
+import { dispatch, operationFacts } from "../backend/statements";
 import { acquireSerializedStreamLease } from "../backend/transaction-resource";
 import {
   type FindNodesByKindParams,
@@ -168,11 +169,12 @@ export async function materializeGraph<G extends GraphDef>(
   );
   const maxRecords = parsed.data.maxRecords;
   const backend = storeBackend(store);
-  if (!backend.capabilities.execution.interactiveTransactions) {
+  const facts = operationFacts(backend);
+  if (!facts.capabilities.execution.interactiveTransactions) {
     throw new UnsupportedBackendCapabilityError(
       "materializeGraph()",
       "execution.interactiveTransactions",
-      { graphId, dialect: backend.dialect },
+      { graphId, dialect: facts.dialect },
     );
   }
 
@@ -215,7 +217,8 @@ export async function materializeGraph<G extends GraphDef>(
         const nodes = await materializeKinds(
           graph.nodes,
           nodeKinds,
-          (params) => target.findNodesByKind({ ...readParams, ...params }),
+          (params) =>
+            dispatch(target, "findNodesByKind", { ...readParams, ...params }),
           rowToNode,
           pageLimit,
           countRows,
@@ -223,7 +226,8 @@ export async function materializeGraph<G extends GraphDef>(
         const edges = await materializeKinds(
           graph.edges,
           edgeKinds,
-          (params) => target.findEdgesByKind({ ...readParams, ...params }),
+          (params) =>
+            dispatch(target, "findEdgesByKind", { ...readParams, ...params }),
           rowToEdge,
           pageLimit,
           countRows,
