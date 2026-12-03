@@ -13,6 +13,12 @@ import {
   populatedSchemaKinds,
 } from "../backend/schema-kind-emptiness";
 import {
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
+import {
   type CommitSchemaVersionIfKindsEmptyResult,
   type CommitSchemaVersionParams,
   type GraphBackend,
@@ -252,11 +258,14 @@ export async function loadActiveSchemaWithBootstrap(
   graphId: string,
 ): Promise<SchemaVersionRow | undefined> {
   try {
-    return await backend.getActiveSchema(graphId);
+    return await dispatch(backend, "getActiveSchema", graphId);
   } catch (error) {
-    if (backend.bootstrapTables && isMissingTableError(error)) {
-      await backend.bootstrapTables();
-      return await backend.getActiveSchema(graphId);
+    if (
+      hasStatement(backend, "bootstrapTables") &&
+      isMissingTableError(error)
+    ) {
+      await dispatch(backend, "bootstrapTables");
+      return await dispatch(backend, "getActiveSchema", graphId);
     }
     throw error;
   }
@@ -743,7 +752,7 @@ export async function ensureSchemaInternal<G extends GraphDef>(
  *   privileged migrator has not yet caught up.
  */
 export async function loadAndVerifyGraph<G extends GraphDef>(
-  backend: GraphBackend,
+  source: StatementSource,
   graph: G,
 ): Promise<
   Readonly<{
@@ -752,8 +761,9 @@ export async function loadAndVerifyGraph<G extends GraphDef>(
     result: SchemaValidationResult;
   }>
 > {
-  await backend.assertBaseSchemaCurrent?.();
-  const activeRow = await readActiveSchemaPure(backend, graph.id);
+  if (hasStatement(source, "assertBaseSchemaCurrent"))
+    await dispatch(source, "assertBaseSchemaCurrent");
+  const activeRow = await readActiveSchemaPure(source, graph.id);
   const { graph: merged, storedSchema } = mergeStoredGraphExtension(
     graph,
     activeRow,
@@ -775,8 +785,9 @@ export async function loadAndVerifyGraph<G extends GraphDef>(
     }
   }
 
-  await backend.assertRuntimeContributionsInitialized?.(merged.id);
-  await assertVectorContributionsInitialized(backend, merged);
+  if (hasStatement(source, "assertRuntimeContributionsInitialized"))
+    await dispatch(source, "assertRuntimeContributionsInitialized", merged.id);
+  await assertVectorContributionsInitialized(source, merged);
   return {
     graph: merged,
     activeRow,
@@ -795,20 +806,18 @@ export async function loadAndVerifyGraph<G extends GraphDef>(
  * a no-op on backends without vector support or graphs with no embeddings.
  */
 async function assertVectorContributionsInitialized(
-  backend: GraphBackend,
+  source: StatementSource,
   graph: GraphDef,
 ): Promise<void> {
-  if (backend.capabilities.vector?.supported !== true) return;
+  if (operationFacts(source).capabilities.vector?.supported !== true) return;
   const slots = resolveGraphVectorSlots(graph);
-  const assertVectorSlotsInitialized = backend.assertVectorSlotsInitialized;
-  if (assertVectorSlotsInitialized !== undefined) {
-    await assertVectorSlotsInitialized(slots);
+  if (hasStatement(source, "assertVectorSlotsInitialized")) {
+    await dispatch(source, "assertVectorSlotsInitialized", slots);
     return;
   }
-  const assertVectorSlotInitialized = backend.assertVectorSlotInitialized;
-  if (assertVectorSlotInitialized === undefined) return;
+  if (!hasStatement(source, "assertVectorSlotInitialized")) return;
   for (const slot of slots) {
-    await assertVectorSlotInitialized(slot);
+    await dispatch(source, "assertVectorSlotInitialized", slot);
   }
 }
 
@@ -873,12 +882,12 @@ export async function assertSchemaCurrent<G extends GraphDef>(
  * still propagate as themselves.
  */
 async function readActiveSchemaPure(
-  backend: GraphBackend,
+  source: StatementSource,
   graphId: string,
 ): Promise<SchemaVersionRow> {
   let activeRow: SchemaVersionRow | undefined;
   try {
-    activeRow = await backend.getActiveSchema(graphId);
+    activeRow = await dispatch(source, "getActiveSchema", graphId);
   } catch (error) {
     if (isMissingTableError(error)) {
       throw schemaNotInitializedError(graphId, error);
@@ -1107,13 +1116,12 @@ export function composeSchemaCommitPreflight(
 }
 
 async function commitInitialEdgeIdentityOnEmptyKinds(
-  backend: GraphBackend,
+  source: StatementSource,
   graph: GraphDef,
   commit: CommitSchemaVersionParams,
   edgeKinds: readonly string[],
 ): Promise<SchemaVersionRow> {
-  const commitIfKindsEmpty = backend.commitSchemaVersionIfKindsEmpty;
-  if (commitIfKindsEmpty === undefined) {
+  if (!hasStatement(source, "commitSchemaVersionIfKindsEmpty")) {
     throw new ConfigurationError(
       "This backend cannot atomically verify empty edge kinds while adopting durable edge match identity.",
       {
@@ -1123,7 +1131,9 @@ async function commitInitialEdgeIdentityOnEmptyKinds(
       },
     );
   }
-  const result = await commitIfKindsEmpty(
+  const result = await dispatch(
+    source,
+    "commitSchemaVersionIfKindsEmpty",
     commit,
     edgeKinds.map((kind) => ({
       entity: "edge" as const,
@@ -1230,7 +1240,7 @@ async function initializeSchemaImpl<G extends GraphDef>(
 
   if (graph.identity === undefined) {
     if (edgeMatchIdentityPreflight === undefined) {
-      return backend.commitSchemaVersion(commit);
+      return dispatch(backend, "commitSchemaVersion", commit);
     }
     const commitWithPreflight = storeCommitSchemaVersionWithPreflight(
       backend.commitSchemaVersionWithPreflight,
@@ -1517,12 +1527,13 @@ export async function migrateSchema<G extends GraphDef>(
  * adoption runs both through
  * {@link ensureIdentityStorageOnAdoptedBaseSchema}.
  */
-async function adoptBaseSchemaStorage(backend: GraphBackend): Promise<void> {
-  if (backend.adoptBaseSchema !== undefined) {
-    await backend.adoptBaseSchema();
+async function adoptBaseSchemaStorage(source: StatementSource): Promise<void> {
+  if (hasStatement(source, "adoptBaseSchema")) {
+    await dispatch(source, "adoptBaseSchema");
     return;
   }
-  await backend.ensureEdgeMatchIdentityStorage?.();
+  if (hasStatement(source, "ensureEdgeMatchIdentityStorage"))
+    await dispatch(source, "ensureEdgeMatchIdentityStorage");
 }
 
 /**
@@ -1548,13 +1559,14 @@ export async function ensureIdentityStorageOnAdoptedBaseSchema(
 }
 
 function assertGraphEdgeMatchIdentitySupport(
-  backend: GraphBackend,
+  source: StatementSource,
   graph: GraphDef,
 ): void {
+  const { capabilities } = operationFacts(source);
   for (const [kind, registration] of Object.entries(graph.edges)) {
     const identity = registration.matchIdentity;
     if (identity === undefined) continue;
-    assertEdgeMatchIdentityBackendSupport(identity, backend.capabilities, kind);
+    assertEdgeMatchIdentityBackendSupport(identity, capabilities, kind);
   }
 }
 
@@ -1672,7 +1684,7 @@ async function prepareIdentityKindCascade<G extends GraphDef>(
   if (options.droppedNodeKinds.length === 0) return undefined;
   const schema =
     options.schema === undefined ?
-      createSqlSchema(backend.tableNames)
+      createSqlSchema(operationFacts(backend).tableNames)
     : requireSqlSchema(options.schema, "The schema option");
   if (options.probeBeforeCascade) {
     const needed = await identityKindCascadeNeeded(
@@ -1719,7 +1731,7 @@ async function prepareIdentitySchemaCommit<G extends GraphDef>(
   // invalid schema leaves no active row behind.
   const schema =
     options.schema === undefined ?
-      createSqlSchema(backend.tableNames)
+      createSqlSchema(operationFacts(backend).tableNames)
     : requireSqlSchema(options.schema, "The schema option");
   // Built once and shared with the preflight below: the predicate that decides
   // whether a fill is owed must scope the ledger by exactly the kinds the
@@ -1819,14 +1831,14 @@ async function assertDroppedKindsEmpty(
  * backend writes remain outside this guarantee.
  */
 async function commitDroppedKindsOnlyWhenEmpty<G extends GraphDef>(
-  backend: GraphBackend,
+  source: StatementSource,
   graph: G,
   currentVersion: number,
   dropped: readonly DroppedKind[],
   storedSchema: SerializedSchema | undefined,
 ): Promise<SchemaVersionRow> {
   const result = await commitNewSchemaVersionIfKindsEmpty(
-    backend,
+    source,
     graph,
     currentVersion,
     dropped.map((entry) => ({ ...entry, rows: "nonDeleted" as const })),
@@ -1898,7 +1910,7 @@ function droppedKinds(
  * post-commit `getActiveSchema` round-trip.
  */
 export async function commitNewSchemaVersion<G extends GraphDef>(
-  backend: GraphBackend,
+  source: StatementSource,
   graph: G,
   currentVersion: number,
   previous: SerializedSchema | undefined,
@@ -1908,7 +1920,7 @@ export async function commitNewSchemaVersion<G extends GraphDef>(
     currentVersion,
     previous,
   );
-  return backend.commitSchemaVersion(params);
+  return dispatch(source, "commitSchemaVersion", params);
 }
 
 /**
@@ -1916,7 +1928,7 @@ export async function commitNewSchemaVersion<G extends GraphDef>(
  * remain empty through the schema CAS.
  */
 export async function commitNewSchemaVersionIfKindsEmpty<G extends GraphDef>(
-  backend: GraphBackend,
+  source: StatementSource,
   graph: G,
   currentVersion: number,
   probes: readonly SchemaKindEmptinessProbe[],
@@ -1927,8 +1939,7 @@ export async function commitNewSchemaVersionIfKindsEmpty<G extends GraphDef>(
     currentVersion,
     previous,
   );
-  const commitIfKindsEmpty = backend.commitSchemaVersionIfKindsEmpty;
-  if (commitIfKindsEmpty === undefined) {
+  if (!hasStatement(source, "commitSchemaVersionIfKindsEmpty")) {
     throw new ConfigurationError(
       "This backend cannot atomically fence entity writes while checking " +
         "schema kind emptiness.",
@@ -1938,7 +1949,7 @@ export async function commitNewSchemaVersionIfKindsEmpty<G extends GraphDef>(
       },
     );
   }
-  return commitIfKindsEmpty(params, probes);
+  return dispatch(source, "commitSchemaVersionIfKindsEmpty", params, probes);
 }
 
 async function buildNewSchemaVersionCommit<G extends GraphDef>(
@@ -1971,7 +1982,7 @@ export async function commitNewSchemaVersionWithPreflight<G extends GraphDef>(
   plan: SchemaCommitPreflightPlan,
   previous: SerializedSchema | undefined,
 ): Promise<SchemaVersionRow> {
-  if (backend.commitSchemaVersionWithPreflight === undefined) {
+  if (!hasStatement(backend, "commitSchemaVersionWithPreflight")) {
     // Match the graph-validation ordering of the plain path: reject a
     // structurally invalid graph before probing backend capability.
     buildKindRegistry(graph);
@@ -2034,7 +2045,7 @@ export async function rollbackSchema(
   graphId: string,
   targetVersion: number,
 ): Promise<void> {
-  const activeRow = await backend.getActiveSchema(graphId);
+  const activeRow = await dispatch(backend, "getActiveSchema", graphId);
   if (activeRow === undefined) {
     throw new MigrationError(
       `Cannot rollback graph "${graphId}": no active schema version exists.`,
@@ -2052,7 +2063,12 @@ export async function rollbackSchema(
     version: targetVersion,
   };
   // An absent target row owes no preflight: `setActiveVersion` refuses it.
-  const targetRow = await backend.getSchemaVersion(graphId, targetVersion);
+  const targetRow = await dispatch(
+    backend,
+    "getSchemaVersion",
+    graphId,
+    targetVersion,
+  );
   const preflight =
     targetRow === undefined ? undefined : (
       prepareRollbackPreflight(
@@ -2062,7 +2078,7 @@ export async function rollbackSchema(
       )
     );
   if (preflight === undefined) {
-    await backend.setActiveVersion(params);
+    await dispatch(backend, "setActiveVersion", params);
     return;
   }
   const setActiveWithPreflight = storeSetActiveVersionWithPreflight(
@@ -2225,7 +2241,7 @@ export async function getActiveSchema(
   backend: GraphBackend,
   graphId: string,
 ): Promise<SerializedSchema | undefined> {
-  const row = await backend.getActiveSchema(graphId);
+  const row = await dispatch(backend, "getActiveSchema", graphId);
   if (row === undefined) return undefined;
   return parseSerializedSchema(row.schema_doc);
 }
@@ -2241,7 +2257,7 @@ export async function isSchemaInitialized(
   backend: GraphBackend,
   graphId: string,
 ): Promise<boolean> {
-  const row = await backend.getActiveSchema(graphId);
+  const row = await dispatch(backend, "getActiveSchema", graphId);
   return row !== undefined;
 }
 
@@ -2269,7 +2285,7 @@ export async function getSchemaChanges<G extends GraphDef>(
   backend: GraphBackend,
   graph: G,
 ): Promise<SchemaDiff | undefined> {
-  const activeRow = await backend.getActiveSchema(graph.id);
+  const activeRow = await dispatch(backend, "getActiveSchema", graph.id);
   if (activeRow === undefined) return undefined;
 
   // Fold in the persisted graph-extension first — the same merge the commit
@@ -2370,6 +2386,6 @@ export async function getCommittedSchemaVersion(
   backend: GraphBackend,
   graphId: string,
 ): Promise<number | undefined> {
-  const row = await backend.getActiveSchema(graphId);
+  const row = await dispatch(backend, "getActiveSchema", graphId);
   return row?.version;
 }

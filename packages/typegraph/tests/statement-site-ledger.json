@@ -417,20 +417,20 @@
       "b": 0
     },
     "src/schema/graph-templates.ts": {
-      "s": 5,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 5
+      "b": 3
     },
     "src/schema/manager.ts": {
-      "s": 24,
-      "p": 3,
+      "s": 3,
+      "p": 0,
       "d": 0,
       "o": 3,
       "v": 0,
-      "b": 30
+      "b": 21
     },
     "src/schema/tightening-preflight.ts": {
       "s": 0,
