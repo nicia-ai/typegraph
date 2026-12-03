@@ -27,14 +27,18 @@ import {
   param as parameter,
   partOf,
 } from "../src";
-import { projectBackendWithout } from "../src/backend/derive-backend";
-import type { GraphBackend } from "../src/backend/types";
+import {
+  deriveBackend,
+  projectBackendWithout,
+} from "../src/backend/derive-backend";
+import type { GraphBackend, TransactionBackend } from "../src/backend/types";
 import * as preparedQueryModule from "../src/query/builder/prepared-query";
 import type * as OperationScopeModule from "../src/store/operation-scope";
 import {
   enterOperation,
   enterTargetOperation,
   type EntryScope,
+  exitReadCall,
   openTransactionSession,
   type OperationEntry,
   operationEntrySession,
@@ -948,5 +952,76 @@ describe("a read enters its operation at execution", () => {
       );
       expectEnteredFrom("composition subgraph", session, 1);
     });
+  });
+
+  it("a query that throws ends its read call", async () => {
+    let failNext = true;
+    const failingBackend = deriveBackend(backend, {
+      transaction: (callback, options) =>
+        backend.transaction((raw) => {
+          const wrapped: TransactionBackend = deriveBackend(raw, {
+            execute: (query) => {
+              if (failNext) {
+                failNext = false;
+                return Promise.reject(new Error("simulated SQL error"));
+              }
+              return raw.execute(query);
+            },
+            ...(raw.executeRaw === undefined ?
+              {}
+            : {
+                executeRaw: (sqlText, parameters) => {
+                  if (failNext) {
+                    failNext = false;
+                    return Promise.reject(new Error("simulated SQL error"));
+                  }
+                  const executeRaw = raw.executeRaw;
+                  if (executeRaw === undefined) {
+                    throw new Error("expected executeRaw");
+                  }
+                  return executeRaw(sqlText, parameters);
+                },
+              }),
+          });
+          return callback(wrapped);
+        }, options),
+    });
+    const failingStore = createStore(graph, failingBackend);
+
+    let inFlightAfterThrow = -1;
+    let inFlightAfterSecond = -1;
+    let secondRows: readonly Readonly<{ name: string }>[] = [];
+    await failingStore.transaction(async (tx) => {
+      const session = await sessionOf(() =>
+        tx.nodes.Person.create({ name: "Carol", age: 50 }),
+      );
+      const query = tx
+        .query()
+        .from("Person", "p")
+        .orderBy("p", "name")
+        .select((ctx) => ({ name: ctx.p.name }));
+
+      try {
+        clearMints();
+        await expect(query.execute()).rejects.toThrow("simulated SQL error");
+        expectEnteredFrom("throwing query", session, 1);
+        inFlightAfterThrow = session.native.calls.inFlight;
+
+        clearMints();
+        secondRows = await query.execute();
+        expectEnteredFrom("second query after throw", session, 1);
+        inFlightAfterSecond = session.native.calls.inFlight;
+      } finally {
+        while (session.native.calls.inFlight > 0) exitReadCall(session);
+      }
+    });
+
+    expect(inFlightAfterThrow).toBe(0);
+    expect(inFlightAfterSecond).toBe(0);
+    expect(secondRows).toEqual([
+      { name: "Alice" },
+      { name: "Bob" },
+      { name: "Carol" },
+    ]);
   });
 });
