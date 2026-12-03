@@ -1,9 +1,6 @@
-/**
- * The kernel dispatch surface, generated once from `GraphBackend` and then
- * FROZEN: a key moves only by editing these lists in a reviewed commit.
- * `api.test-d.ts` pins the kernel types to them, and `frozen-keys.test.ts`
- * re-derives the generic keys from the checker.
- */
+// Generated once at C0 and then FROZEN: a key moves only by editing this list in a reviewed commit.
+// Lands as tests/kernel/frozen-keys.ts.
+// §18.4 (C0-F): + tableExists, executeSchemaDdl, deleteSchemaVectorSlotContribution (schema-write scope, optional).
 export const FROZEN_DISPATCH_KEYS = [
   "adoptBaseSchema",
   "assertBaseSchemaCurrent",
@@ -40,6 +37,7 @@ export const FROZEN_DISPATCH_KEYS = [
   "deleteFulltext",
   "deleteFulltextBatch",
   "deleteNode",
+  "deleteSchemaVectorSlotContribution",
   "deleteUnique",
   "deleteVectorSlotContribution",
   "dropVectorIndex",
@@ -61,6 +59,7 @@ export const FROZEN_DISPATCH_KEYS = [
   "execute",
   "executeDdl",
   "executeRaw",
+  "executeSchemaDdl",
   "executeStatement",
   "executeTemporaryStatement",
   "findActiveEdgesBySourceV1",
@@ -132,6 +131,7 @@ export const FROZEN_DISPATCH_KEYS = [
   "setActiveVersion",
   "setActiveVersionWithPreflight",
   "setReconciliationMarker",
+  "tableExists",
   "trustedImport",
   "updateEdge",
   "updateNode",
@@ -172,6 +172,7 @@ export const FROZEN_OPTIONAL_KEYS = [
   "deleteEmbeddingBatch",
   "deleteFulltext",
   "deleteFulltextBatch",
+  "deleteSchemaVectorSlotContribution",
   "deleteVectorSlotContribution",
   "dropVectorIndex",
   "ensureContributionMaterializationsTable",
@@ -190,6 +191,7 @@ export const FROZEN_OPTIONAL_KEYS = [
   "ensureVectorSlotContributions",
   "executeDdl",
   "executeRaw",
+  "executeSchemaDdl",
   "executeStatement",
   "executeTemporaryStatement",
   "findActiveEdgesBySourceV1",
@@ -245,6 +247,7 @@ export const FROZEN_OPTIONAL_KEYS = [
   "revisionChangesJournalReady",
   "setActiveVersionWithPreflight",
   "setReconciliationMarker",
+  "tableExists",
   "trustedImport",
   "updateNodeSet",
   "updateResolvedNodesBatch",

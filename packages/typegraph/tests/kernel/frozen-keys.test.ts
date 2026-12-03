@@ -19,13 +19,12 @@ import {
 
 const PACKAGE_ROOT = path.resolve(import.meta.dirname, "../..");
 const KERNEL_API = path.join(PACKAGE_ROOT, "src/backend/kernel/api.ts");
-const BACKEND_TYPES = path.join(PACKAGE_ROOT, "src/backend/types.ts");
 const BAG_SEPARATOR = ".";
 const SCAN_TIMEOUT_MS = 120_000;
 
 type KernelApiScan = Readonly<{
   checker: ts.TypeChecker;
-  graphBackend: ts.Type;
+  statementMembers: ts.Type;
   aliases: ReadonlyMap<string, ts.Type>;
 }>;
 
@@ -64,13 +63,15 @@ function typeAliasesOf(
 function scanKernelApi(): KernelApiScan {
   const program = createKernelApiProgram();
   const checker = program.getTypeChecker();
-  const graphBackend = typeAliasesOf(program, checker, BACKEND_TYPES).get(
-    "GraphBackend",
+  const statementMembers = typeAliasesOf(program, checker, KERNEL_API).get(
+    "StatementMembers",
   );
-  if (graphBackend === undefined) throw new Error("GraphBackend not found");
+  if (statementMembers === undefined) {
+    throw new Error("StatementMembers not found");
+  }
   return {
     checker,
-    graphBackend,
+    statementMembers,
     aliases: typeAliasesOf(program, checker, KERNEL_API),
   };
 }
@@ -88,7 +89,7 @@ function literalMembers(scan: KernelApiScan, alias: string): string[] {
 /** The member a dispatch key names: top-level, or `bag.member`. */
 function memberType(scan: KernelApiScan, key: string): ts.Type | undefined {
   const [head = "", tail] = key.split(BAG_SEPARATOR);
-  const top = scan.graphBackend.getProperty(head);
+  const top = scan.statementMembers.getProperty(head);
   if (top === undefined) return undefined;
   const type = scan.checker.getNonNullableType(
     scan.checker.getTypeOfSymbol(top),
@@ -103,7 +104,7 @@ function memberType(scan: KernelApiScan, key: string): ts.Type | undefined {
 function isGenericMember(scan: KernelApiScan, key: string): boolean {
   const type = memberType(scan, key);
   if (type === undefined) {
-    throw new Error(`Dispatch key ${key} names no GraphBackend member`);
+    throw new Error(`Dispatch key ${key} names no statement member`);
   }
   return type
     .getCallSignatures()
@@ -131,7 +132,7 @@ describe("frozen kernel dispatch keys", () => {
   );
 
   it(
-    "the generic members of GraphBackend are exactly FROZEN_GENERIC_KEYS",
+    "the generic statement members are exactly FROZEN_GENERIC_KEYS",
     { timeout: SCAN_TIMEOUT_MS },
     () => {
       const generic = FROZEN_DISPATCH_KEYS.filter((key) =>
