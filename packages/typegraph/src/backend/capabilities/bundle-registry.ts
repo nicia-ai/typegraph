@@ -1143,9 +1143,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   catalog: {
     kind: "reasoned",
     reason:
-      "Physical-schema introspection (table/index presence, PostgreSQL's invalid-index leftover state, normalized column types) a store path consults directly rather than through a bundle disposition; its own absence has one typed refusal naming it, not a per-operation fallback. That refusal lives in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory), so that refusal is not counted. The one counted access is the statement facade's facts forwarder (`operationFacts` in backend/statements.ts), which reads `catalog.indexBehavior` on behalf of its callers.",
-    // Beyond the facts forwarder, the Store's clear decisions and index
-    // materialization dispatch `catalog.*` ports by key, three reads each.
+      "Physical-schema introspection (table/index presence, PostgreSQL's invalid-index leftover state, normalized column types) a store path consults directly rather than through a bundle disposition; its own absence has one typed refusal naming it, not a per-operation fallback. That refusal lives in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory), so that refusal is not counted. The seven counted accesses are the statement facade's facts forwarder (`operationFacts` in backend/statements.ts), which reads `catalog.indexBehavior` on behalf of its callers; the Store's graph clear, which probes `catalog.tablesExist` before deciding whether it can clear vector tables inside its transaction and dispatches it for the revision-origin relation and for those vector tables; and index materialization (store/materialize-indexes.ts), which dispatches `catalog.indexStates` twice and `catalog.tablesExist` once.",
     accesses: 7,
   },
   lineage: {

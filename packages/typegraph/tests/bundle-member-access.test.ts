@@ -25,6 +25,7 @@ import {
   GUARDED_FACADE_SITES,
   isGuardedFacadeSite,
   NOT_AN_ACCESS_SITES,
+  rewiringKey,
   scanBundleMemberAccesses,
   STATICALLY_REQUIRED_SITES,
 } from "../scripts/bundle-member-access-scan";
@@ -262,16 +263,6 @@ describe("live bundle member access scan (I6, T21)", () => {
         new Set(),
       ),
     ).toBe("pilot");
-    expect(
-      classifyAccess(
-        "store/materialize-removals.ts",
-        "executeStatement",
-        "facade",
-        guarded,
-        bundled,
-        new Set(),
-      ),
-    ).toBe("pilot");
 
     const guardedRows = scan.rows.filter(
       (row) => row.class === "guarded-facade",
@@ -287,6 +278,37 @@ describe("live bundle member access scan (I6, T21)", () => {
           ),
       ),
     ).toBe(true);
+  });
+
+  it("a listed pair keeps its class through the facade; an unlisted file does not inherit it", () => {
+    const facadeDispatch = dispatchNode(
+      'function run(source: object) { dispatch(source, "executeStatement"); }',
+    );
+    const bundled = new Set(["executeStatement"]);
+    const rewired = new Set([
+      rewiringKey("identity/sql-target.ts", "executeStatement"),
+    ]);
+    function facadeClass(file: string): string {
+      return classifyAccess(
+        file,
+        "executeStatement",
+        "facade",
+        facadeDispatch,
+        bundled,
+        rewired,
+      );
+    }
+    expect({
+      listedStaticallyRequiredPair: facadeClass(
+        "store/materialize-removals.ts",
+      ),
+      listedAnnotatedResiduePair: facadeClass("identity/sql-target.ts"),
+      sameMemberInAnUnlistedFile: facadeClass("store/unlisted.ts"),
+    }).toEqual({
+      listedStaticallyRequiredPair: "statically-required",
+      listedAnnotatedResiduePair: "annotated-residue",
+      sameMemberInAnUnlistedFile: "pilot",
+    });
   });
 
   it("reports zero pilot-class accesses (I6 target, T22(d))", () => {

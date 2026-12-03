@@ -58,7 +58,10 @@
  * order) as `statically-required` (the `(file, member)` pair is named in
  * {@link STATICALLY_REQUIRED_SITES}), `annotated-residue` (SOME registry
  * operation `sites[]` entry with the same `(file, member)` — lines are never
- * read — carries a `rewiring` annotation) or `pilot` (neither). A member
+ * read — carries a `rewiring` annotation), `guarded-facade` (a statement
+ * facade access at a {@link GUARDED_FACADE_SITES} pair whose enclosing
+ * function calls the declared guard) or `pilot` (none of these). A listed
+ * pair's class holds for every access arm, the facade included. A member
  * that is instead in `UNBUNDLED_OPTIONAL_MEMBERS` classifies by its own
  * `kind` (`reasoned`/`deferred`). A member in neither partition is a hard
  * error naming it — the registry's totality proof is compile-time; this is
@@ -529,7 +532,7 @@ function collectBundledMembers(): ReadonlySet<string> {
   return members;
 }
 
-function rewiringKey(file: string, member: string): string {
+export function rewiringKey(file: string, member: string): string {
   return `${file} ${member}`;
 }
 
@@ -581,11 +584,10 @@ export function classifyAccess(
     return "excluded";
   }
   if (bundledMembers.has(member)) {
-    if (arm === "facade") {
-      return isGuardedFacadeSite(file, member, node) ? "guarded-facade" : (
-          "pilot"
-        );
-    }
+    // A listed (file, member) pair keeps its class whatever the access arm:
+    // converting a listed site to the statement facade does not make it a
+    // new bundle bypass. Only an unlisted facade access can be excused, and
+    // only by its declared guard.
     if (
       STATICALLY_REQUIRED_SITES.some(
         (site) => site.file === file && site.member === member,
@@ -595,6 +597,9 @@ export function classifyAccess(
     }
     if (rewiredMemberKeys.has(rewiringKey(file, member))) {
       return "annotated-residue";
+    }
+    if (arm === "facade" && isGuardedFacadeSite(file, member, node)) {
+      return "guarded-facade";
     }
     return "pilot";
   }
