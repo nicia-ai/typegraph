@@ -86,6 +86,7 @@ import {
   type SchemaClearFenceSession,
 } from "../backend/schema-clear-fence";
 import { schemaKindHasRows } from "../backend/schema-kind-emptiness";
+import { dispatch, hasStatement } from "../backend/statements";
 import { gatewaySessionBackend } from "../backend/transaction-gateway";
 import {
   type AdapterBackend,
@@ -585,6 +586,7 @@ import {
   releaseSavepointState,
 } from "./savepoint-state";
 import { StoreSearch } from "./search-facade";
+import { withRootRead, withRootWrite } from "./statements";
 import {
   describeStore,
   type StoreDescription,
@@ -7639,7 +7641,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * ```
    */
   async refreshStatistics(): Promise<void> {
-    await this.#backend.refreshStatistics();
+    await withRootWrite(this, (operation) =>
+      dispatch(operation, "refreshStatistics"),
+    );
   }
 
   #evolutionPlanningTarget(
@@ -7844,7 +7848,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     if (
       requirements.vectorSlots.length > 0 &&
       (this.#backend.capabilities.vector?.supported !== true ||
-        this.#backend.ensureVectorSlotContributions === undefined)
+        !hasStatement(this.#backend, "ensureVectorSlotContributions"))
     ) {
       throw new UnsupportedBackendCapabilityError(
         "store.withEvolvedTransaction()",
@@ -8045,7 +8049,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       });
     }
     if (options?.source !== "cached") {
-      const activeRow = await this.#backend.getActiveSchema(this.graphId);
+      const activeRow = await withRootRead(this, (operation) =>
+        dispatch(operation, "getActiveSchema", this.graphId),
+      );
       if (activeRow === undefined) {
         throw new ConfigurationError(
           "Planning requires an initialized schema.",
@@ -8108,7 +8114,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       return this;
     }
     // Reconciliation is read-only: missing bootstrap storage must never cause DDL.
-    const active = await this.#backend.getActiveSchema(this.graphId);
+    const active = await withRootRead(this, (operation) =>
+      dispatch(operation, "getActiveSchema", this.graphId),
+    );
     if (
       active === undefined ||
       (minVersion !== undefined && active.version < minVersion)

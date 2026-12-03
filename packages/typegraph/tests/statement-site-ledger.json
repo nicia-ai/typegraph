@@ -617,7 +617,7 @@
       "b": 7
     },
     "src/store/collections/edge-collection.ts": {
-      "s": 6,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -625,7 +625,7 @@
       "b": 4
     },
     "src/store/collections/node-collection.ts": {
-      "s": 7,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -1041,7 +1041,7 @@
       "b": 9
     },
     "src/store/snapshot-isolation.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -1057,8 +1057,8 @@
       "b": 1
     },
     "src/store/store.ts": {
-      "s": 38,
-      "p": 10,
+      "s": 35,
+      "p": 9,
       "d": 5,
       "o": 18,
       "v": 4,
