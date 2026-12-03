@@ -1,4 +1,10 @@
 import { backendDerivationRoot } from "../../backend/derive-backend";
+import {
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../../backend/statements";
 /**
  * UnionableQuery - A query formed by combining multiple queries with set operations.
  */
@@ -11,7 +17,6 @@ import { ConfigurationError } from "../../errors";
 import {
   enterTargetOperation,
   runTargetRead,
-  type StatementBackend,
   type StoreTransactionBackend,
 } from "../../store/operation-scope";
 import { requireDefined } from "../../utils/presence";
@@ -33,7 +38,7 @@ import { buildCompileOptions } from "./compile-options";
 import { getQueryBuilderInternalContext } from "./internal-context";
 import { assertCompatibleSetOperationProvenance } from "./one-statement-provenance";
 import { composableQueryHasParameterReferences } from "./prepared-query";
-import { enterQueryExecution, exitQueryExecution } from "./query-operation";
+import { runQueryExecution } from "./query-operation";
 import {
   buildReadInstantTemplate,
   type CompiledTemplate,
@@ -50,14 +55,14 @@ import {
 import { validateQueryRange } from "./validation";
 
 function executeOnBackend<T>(
-  backend: StatementBackend,
+  source: StatementSource,
   recordedAsOf: string | undefined,
   promise: Promise<T>,
   surface: string,
 ): Promise<T> {
   if (recordedAsOf === undefined) return promise;
   return withRecordedRelationsPrecondition(promise, {
-    dialect: backend.dialect,
+    dialect: operationFacts(source).dialect,
     surface,
   });
 }
@@ -270,13 +275,17 @@ export class UnionableQuery<G extends GraphDef, R> {
    * Use this for debugging, logging, or running the query with a custom executor.
    */
   toSQL(): Readonly<{ sql: string; params: readonly unknown[] }> {
-    if (!this.#config.backend?.compileSql) {
+    const compileSql =
+      this.#config.backend === undefined ?
+        undefined
+      : operationFacts(this.#config.backend).compileSql;
+    if (!compileSql) {
       throw new Error(
         "Cannot convert to SQL: no backend configured or backend does not support compileSql. " +
           "Use store.query() to get a backend-aware query builder.",
       );
     }
-    return this.#config.backend.compileSql(this.compile());
+    return compileSql(this.compile());
   }
 
   /**
@@ -316,13 +325,17 @@ export class UnionableQuery<G extends GraphDef, R> {
    */
   #resolveTemplate(ast: SetOperation): CompiledTemplate | undefined {
     if (this.#template !== NOT_COMPUTED) return this.#template;
+    const compileSql =
+      this.#config.backend === undefined ?
+        undefined
+      : operationFacts(this.#config.backend).compileSql;
     this.#template = buildReadInstantTemplate({
       compile: () =>
         compileSetOperation(ast, this.#config.graphId, {
           ...this.#compileOptions(),
           readInstant: "placeholder",
         }),
-      backend: this.#config.backend,
+      backend: compileSql === undefined ? undefined : { compileSql },
       needsReadInstant: composableNeedsCurrentReadInstant(ast),
     });
     return this.#template;
@@ -333,31 +346,35 @@ export class UnionableQuery<G extends GraphDef, R> {
    * when available, else a fresh literal compile via `backend.execute`.
    */
   async #fetchRows(
-    backend: StatementBackend,
+    source: StatementSource,
     ast: SetOperation,
     surface: string,
   ): Promise<readonly Record<string, unknown>[]> {
-    const executeRaw = backend.executeRaw;
     const template =
-      executeRaw === undefined ? undefined : this.#resolveTemplate(ast);
+      hasStatement(source, "executeRaw") ?
+        this.#resolveTemplate(ast)
+      : undefined;
     return executeOnBackend(
-      backend,
+      source,
       recordedAsOfForComposableQuery(ast),
-      template !== undefined && executeRaw !== undefined ?
-        executeTemplate(
-          executeRaw,
+      template === undefined ?
+        dispatch<Record<string, unknown>>(
+          source,
+          "execute",
+          compileSetOperation(
+            ast,
+            this.#config.graphId,
+            this.#compileOptions(),
+          ),
+        )
+      : executeTemplate(
+          <Row>(sqlText: string, templateParams: readonly unknown[]) =>
+            dispatch<Row>(source, "executeRaw", sqlText, templateParams),
           template,
           fillTemplateParams(
             template.params,
             {},
             this.#config.dialect ?? "sqlite",
-          ),
-        )
-      : backend.execute<Record<string, unknown>>(
-          compileSetOperation(
-            ast,
-            this.#config.graphId,
-            this.#compileOptions(),
           ),
         ),
       surface,
@@ -397,14 +414,12 @@ export class UnionableQuery<G extends GraphDef, R> {
       );
     }
 
-    const target = enterQueryExecution(this.#config) ?? backend;
-    try {
-      return this.#mapRows(
-        await this.#fetchRows(target, ast, "recorded-query"),
-      );
-    } finally {
-      exitQueryExecution(this.#config);
-    }
+    return runQueryExecution(
+      this.#config,
+      async (source) =>
+        this.#mapRows(await this.#fetchRows(source, ast, "recorded-query")),
+      backend,
+    );
   }
 
   /**
