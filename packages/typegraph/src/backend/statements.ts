@@ -30,7 +30,6 @@ import type {
   GraphBackend,
   GraphCommandSession,
   SqlCompilationBackend,
-  TransactionBackend,
   TrustedImportSession,
 } from "./types";
 
@@ -55,8 +54,7 @@ export type LegacyStatementSource = Readonly<
 export type StatementSource = Operation | LegacyStatementSource;
 
 /** What facts are read from. */
-export type BackendFactsSource =
-  StatementSource | GraphBackend | TransactionBackend;
+export type BackendFactsSource = StatementSource | GraphBackend;
 
 /** A backend's facts, as the backend a source's statements go through holds them. */
 export type BackendFacts = Readonly<{
