@@ -480,8 +480,7 @@ export async function readEdgesConnectedToNodes(
 ): Promise<ReadonlyMap<string, readonly EdgeRow[]>> {
   const connected = new Map<string, EdgeRow[]>(ids.map((id) => [id, []]));
   if (ids.length === 0) return connected;
-  const setRead = backend.findEdgesConnectedToNodes;
-  if (setRead === undefined) {
+  if (!hasStatement(backend, "findEdgesConnectedToNodes")) {
     for (const id of ids) {
       connected.set(id, [
         ...(await dispatch(backend, "findEdgesConnectedTo", {
@@ -493,7 +492,11 @@ export async function readEdgesConnectedToNodes(
     }
     return connected;
   }
-  const rows = await setRead({ graphId, nodeKind: kind, nodeIds: ids });
+  const rows = await dispatch(backend, "findEdgesConnectedToNodes", {
+    graphId,
+    nodeKind: kind,
+    nodeIds: ids,
+  });
   for (const row of rows) {
     if (row.from_kind === kind) connected.get(row.from_id)?.push(row);
   }
@@ -569,9 +572,8 @@ async function hardDeleteNodeRows(
 ): Promise<readonly string[]> {
   const graphId = ctx.graphId;
   const releaseEdgeClaims = cascadeReleasesEdgeClaims(ctx, backend);
-  const hardDeleteNodesBatch = backend.hardDeleteNodesBatch;
-  if (hardDeleteNodesBatch !== undefined) {
-    const removed = await hardDeleteNodesBatch({
+  if (hasStatement(backend, "hardDeleteNodesBatch")) {
+    const removed = await dispatch(backend, "hardDeleteNodesBatch", {
       graphId,
       kind,
       ids,
@@ -903,9 +905,10 @@ export async function applyResolvedNodeUpdateBatch(
       { code: "RESOLVED_NODE_UNIQUENESS_UNSUPPORTED" },
     );
   }
-  const updateResolvedNodesBatch = backend.updateResolvedNodesBatch;
-  if (updateResolvedNodesBatch === undefined) return;
-  const rows = await updateResolvedNodesBatch({ entries: args.entries });
+  if (!hasStatement(backend, "updateResolvedNodesBatch")) return;
+  const rows = await dispatch(backend, "updateResolvedNodesBatch", {
+    entries: args.entries,
+  });
   if (rows.length === 0) return;
   if (rows.length !== args.entries.length) {
     throw new ConfigurationError(
