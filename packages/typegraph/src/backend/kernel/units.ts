@@ -51,30 +51,24 @@ function nonRootUnit(operation: OperationRecord, entry: string): UnitRecord {
 }
 
 /**
- * The refusals `releaseUnit` and `rollbackUnit` share, through path
- * currency. `failedMayClose`: the operation's own unit being `failed` is not
- * stale here, since `releaseUnit` closes it.
+ * The refusals `releaseUnit` and `rollbackUnit` share, in their precedence:
+ * `GENERATION_ENDED` → `CALL_ENDED` → path currency (whose own-unit pair is
+ * not tested for `failed`) → a closed own unit (`UNIT_CLOSED`).
  */
-function refuseClosedUnit(
-  operation: OperationRecord,
-  failedMayClose: boolean,
-): void {
+function refuseClosedUnit(operation: OperationRecord): void {
   const { generationRecord: generation, callRecord: call } = operation;
   if (generation.outcome !== "open") refuse(REFUSAL.GENERATION_ENDED);
   if (call.ended) refuse(REFUSAL.CALL_ENDED);
   if (call.admission !== undefined) refuse(call.admission);
   const stale = pathCurrency(generation, operation.scope.path);
-  if (stale === undefined) return;
-  const ownFailed =
-    failedMayClose &&
-    stale.unit === operation.unitRecord.id &&
-    operation.unitRecord.state === "failed";
-  if (ownFailed) return;
-  refuse(
-    stale.stale === "closed" ?
-      REFUSAL.UNIT_CLOSED
-    : REFUSAL.UNIT_EPOCH_ADVANCED,
-  );
+  if (stale !== undefined) {
+    refuse(
+      stale.stale === "closed" ?
+        REFUSAL.UNIT_CLOSED
+      : REFUSAL.UNIT_EPOCH_ADVANCED,
+    );
+  }
+  if (operation.unitRecord.closed) refuse(REFUSAL.UNIT_CLOSED);
 }
 
 /** An operation on `unit` for `operation`'s call, charge and whole override stack. */
@@ -144,8 +138,9 @@ export async function openUnit(
 
 /**
  * [Release] (N10) `open` → `RELEASE`; `pending` / `aborted` →
- * `RELEASE_WITH_PENDING`; `failed` → closes with no statement; released /
- * rolled back → `UNIT_CLOSED`. When `gen !== "live"` the unit closes with no
+ * `RELEASE_WITH_PENDING`; `failed` → closes, with every descendant not yet
+ * closed, all `failed`, with no statement; released / rolled back / closed
+ * `failed` → `UNIT_CLOSED`. When `gen !== "live"` the unit closes with no
  * `RELEASE`.
  */
 export async function releaseUnit(
@@ -156,8 +151,7 @@ export async function releaseUnit(
   const unit = nonRootUnit(owned, "release");
   const generation = owned.generationRecord;
   const statements = transactionStatements(generation, "releaseUnit");
-  refuseClosedUnit(owned, true);
-  if (unit.state === "released") refuse(REFUSAL.UNIT_CLOSED);
+  refuseClosedUnit(owned);
   if (unit.state !== "failed") {
     const pending = kernel.predicates.releaseRefusal(generation, unit.id);
     if (pending !== undefined) refuse(pending);
@@ -176,10 +170,11 @@ export async function releaseUnit(
 /**
  * [RollbackTo / RollbackToFailed] (§15 ruling 9, N1/N3) `"ok"`: U open at
  * `epoch + 1`, same holder, every descendant rolled back, and the call's
- * effect mark rewound to U's opening (what the rollback undid is no longer
- * an effect of the call). `"failed"`: U and its descendants not yet closed
- * are `failed`, and `recoveryFailureDooms` decides the generation. Issues
- * `ROLLBACK TO` whatever `gen` is; the reply alone decides.
+ * effect mark `min(mark, mark when U opened)` (S10). `"failed"`: U and its
+ * descendants not yet closed are `failed`, the mark is unchanged, and
+ * `recoveryFailureDooms` decides the generation. Issues `ROLLBACK TO`
+ * whatever `gen` is; the reply alone decides. A `failed` U refuses
+ * `UNIT_RECOVERED`: its failed `ROLLBACK TO` was its recovery.
  */
 export async function rollbackUnit(
   kernel: KernelState,
@@ -192,9 +187,11 @@ export async function rollbackUnit(
   const unit = nonRootUnit(owned, "rollback");
   const { generationRecord: generation, callRecord: call } = owned;
   const statements = transactionStatements(generation, "rollbackUnit");
-  refuseClosedUnit(owned, false);
-  if (unit.state === "released") refuse(REFUSAL.UNIT_CLOSED);
-  if (unit.epoch > 0) refuse(REFUSAL.UNIT_RECOVERED);
+  refuseClosedUnit(owned);
+  // A failed unit's one recovery was its failed `ROLLBACK TO`.
+  if (unit.epoch > 0 || unit.state === "failed") {
+    refuse(REFUSAL.UNIT_RECOVERED);
+  }
   try {
     await statements.rollbackTo(unit.name);
   } catch {
@@ -206,6 +203,6 @@ export async function rollbackUnit(
     return { result: "failed" };
   }
   rollBackTree(generation, unit);
-  call.effects = unit.openedAt;
+  call.effects = Math.min(call.effects, unit.openedAt);
   return { result: "ok", operation: operationOnUnit(kernel, owned, unit) };
 }

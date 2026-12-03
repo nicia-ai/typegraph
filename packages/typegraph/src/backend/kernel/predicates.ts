@@ -29,28 +29,64 @@ function mustRollBack(state: UnitState): boolean {
   return state === "pending" || state === "aborted";
 }
 
+/** What a unit on a path was when it was last seen. */
+type UnitFinal = Readonly<{ state: UnitState; epoch: number }>;
+
+/** A unit found in neither map closed by a clean `RELEASE` at epoch 0 (N16). */
+const RELEASED_AT_EPOCH_ZERO: UnitFinal = Object.freeze({
+  state: "released",
+  epoch: 0,
+});
+
+/** Each unit read from `units`, else `retiredUnits` (N16): one lookup, never a scan. */
+function unitFinal(generation: GenerationView, unit: UnitId): UnitFinal {
+  return (
+    generation.units.get(unit) ??
+    generation.retiredUnits.get(unit) ??
+    RELEASED_AT_EPOCH_ZERO
+  );
+}
+
+/**
+ * The walk both path checks share: root first, within a pair `rolledBack` /
+ * `failed` before the epoch, the first stale pair deciding. `ownPath`: the
+ * last pair is the operation's own unit, not tested for `failed`.
+ */
+function pathStaleness(
+  generation: GenerationView,
+  path: EpochPath,
+  ownPath: boolean,
+): Readonly<{ stale: "closed" | "epoch"; unit: UnitId }> | undefined {
+  const last = path.length - 1;
+  for (const [index, { unit, epoch }] of path.entries()) {
+    const final = unitFinal(generation, unit);
+    const failedCounts = !ownPath || index !== last;
+    if (
+      final.state === "rolledBack" ||
+      (final.state === "failed" && failedCounts)
+    ) {
+      return { stale: "closed", unit };
+    }
+    if (final.epoch !== epoch) return { stale: "epoch", unit };
+  }
+  return undefined;
+}
+
 /**
  * THE path-currency decision (N2), shared by `statementRefusal` and
  * `evidenceRefusal`: walking `path` root first, and within a pair testing
- * `rolledBack` / `failed` before the epoch, the first stale pair decides. A
- * unit the view no longer retains has closed: it is stale as `"closed"`.
+ * `rolledBack` / `failed` before the epoch, the first stale pair decides.
+ * Each unit is read from `units`, else `retiredUnits` (N16), else it is a
+ * unit released at epoch 0. For an operation's own path, the last pair (its
+ * own unit) is not tested for `failed`: that is the entry's own unit-state
+ * case (`releaseUnit` closes it). A `failed` proper ancestor is stale
+ * (`UNIT_CLOSED`); on an evidence path any `failed` unit is.
  */
 export function pathCurrency(
   generation: GenerationView,
   path: EpochPath,
 ): Readonly<{ stale: "closed" | "epoch"; unit: UnitId }> | undefined {
-  for (const { unit, epoch } of path) {
-    const record = generation.units.get(unit);
-    if (
-      record === undefined ||
-      record.state === "rolledBack" ||
-      record.state === "failed"
-    ) {
-      return { stale: "closed", unit };
-    }
-    if (record.epoch !== epoch) return { stale: "epoch", unit };
-  }
-  return undefined;
+  return pathStaleness(generation, path, true);
 }
 
 /** TLA `gen # "live"` or the generation is over: no statement may be sent. */
@@ -104,10 +140,16 @@ function statementRefusal(
         REFUSAL.UNIT_CLOSED
       : REFUSAL.UNIT_EPOCH_ADVANCED;
   }
+  // The operation's own unit: a statement runs only in a unit still open in
+  // SQL, which `units` holds; released, rolled back or failed ones refuse.
   const own = path.at(-1);
+  const ownState =
+    own === undefined ? undefined : generation.units.get(own.unit)?.state;
   if (
-    own !== undefined &&
-    generation.units.get(own.unit)?.state === "released"
+    ownState === undefined ||
+    ownState === "released" ||
+    ownState === "rolledBack" ||
+    ownState === "failed"
   ) {
     return REFUSAL.UNIT_CLOSED;
   }
@@ -232,8 +274,9 @@ function drainBeforeSettle(generation: GenerationView): boolean {
 function pathEvidenceRefusal(
   generation: GenerationView,
   path: EpochPath,
+  ownPath: boolean,
 ): EvidenceRefusal | undefined {
-  const stale = pathCurrency(generation, path);
+  const stale = pathStaleness(generation, path, ownPath);
   if (stale === undefined) return undefined;
   return evidenceRefusal(
     stale.stale === "closed" ?
@@ -244,22 +287,25 @@ function pathEvidenceRefusal(
 }
 
 /**
- * The minting unit, followed up through units released into their parents,
- * reaches an open unit that is ancestor-or-self of the presenting unit.
+ * The minting unit, followed up through units released into their parents
+ * (the evidence path names each parent), reaches an open unit that is
+ * ancestor-or-self of the presenting unit.
  */
 function evidenceReaches(
   generation: GenerationView,
   minted: EpochPath,
   presenting: EpochPath,
 ): boolean {
-  let unit = minted.at(-1)?.unit;
-  let record = unit === undefined ? undefined : generation.units.get(unit);
-  while (record?.state === "released") {
-    unit = record.parent;
-    record = unit === undefined ? undefined : generation.units.get(unit);
+  for (let index = minted.length - 1; index >= 0; index -= 1) {
+    const unit = minted[index]?.unit;
+    if (unit === undefined) return false;
+    const { state } = unitFinal(generation, unit);
+    if (state === "open") {
+      return presenting.some((pair) => pair.unit === unit);
+    }
+    if (state !== "released") return false;
   }
-  if (record?.state !== "open") return false;
-  return presenting.some((pair) => pair.unit === unit);
+  return false;
 }
 
 /**
@@ -278,9 +324,9 @@ function evidenceRefusalOf(
   if (generation.outcome !== "open" || generation.gen !== "live") {
     return evidenceRefusal("EVIDENCE_GENERATION_ENDED", undefined);
   }
-  const own = pathEvidenceRefusal(generation, presenting);
+  const own = pathEvidenceRefusal(generation, presenting, true);
   if (own !== undefined) return own;
-  const minted = pathEvidenceRefusal(generation, evidence.path);
+  const minted = pathEvidenceRefusal(generation, evidence.path, false);
   if (minted !== undefined) return minted;
   return evidenceReaches(generation, evidence.path, presenting) ? undefined : (
       evidenceRefusal("EVIDENCE_NOT_ON_PATH", evidence.path.at(-1)?.unit)

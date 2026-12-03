@@ -82,6 +82,11 @@ export interface UnitRecord {
   /** The unit's epoch path at its current epoch, root first. */
   path: EpochPath;
   /**
+   * The unit no longer exists in SQL: released, rolled back, or a `failed`
+   * unit `releaseUnit` closed. Closure, not state, decides retention.
+   */
+  closed: boolean;
+  /**
    * The unit closed while a base invocation on it was still in flight: it
    * leaves `units` once that invocation settles (`pending` counts it, N9).
    */
@@ -110,6 +115,7 @@ export function createUnit(
       ...(parent?.path ?? []),
       Object.freeze({ unit: id, epoch: 0 }),
     ]),
+    closed: false,
     detached: false,
     openedAt,
     children: undefined,

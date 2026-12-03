@@ -168,6 +168,12 @@ const INVENTORY: readonly InventoryEntry[] = [
       "Gates the fulltext members of a transaction-scoped backend until the graph's contributions are materialized while preserving the already-open session declaration; the PostgreSQL factory immediately binds fresh exact transport and semantic registrations to the wrapper.",
   },
   {
+    file: "backend/kernel/surface.ts",
+    line: "generation.surface = deriveTransactionSessionBackend<TransactionBackend>(",
+    reason:
+      "the kernel's session surface, built once per session; §15 ruling 2 / N15",
+  },
+  {
     file: "backend/drizzle/postgres.ts",
     line: "deriveBackend(txBackend, {",
     reason:
