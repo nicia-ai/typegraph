@@ -18,6 +18,7 @@ import {
   type RecordedTimeOwnership,
   requireTypeGraphRecordedRevision,
 } from "../backend/capabilities/recorded-time-ownership";
+import { dispatch, operationFacts } from "../backend/statements";
 import { type GraphAllocationOwner } from "../core/allocation-owner";
 import { type GraphDef } from "../core/define-graph";
 import {
@@ -524,7 +525,7 @@ export async function insertIdentityTransitionValues(
   for (const valueChunk of chunk(values, chunkSize)) {
     await withIdentityTransitionLogRelations(
       schema,
-      target.dialect,
+      operationFacts(target).dialect,
       "transition-restore",
       executeIdentityStatement(
         target,
@@ -690,7 +691,7 @@ function identityTransitionCursorSeam(
   target: IdentityTarget,
   after: IdentityTransitionCursor | undefined,
 ): Readonly<{ transitionIdKey: SqlFragment; cursorFilter: SqlFragment }> {
-  const transitionIdKey = getDialect(target.dialect).binaryText(
+  const transitionIdKey = getDialect(operationFacts(target).dialect).binaryText(
     sql`transition_id`,
   );
   const cursorFilter =
@@ -812,9 +813,11 @@ export async function readIdentityTransitions(
   );
   const rows = await withIdentityTransitionLogRelations(
     schema,
-    target.dialect,
+    operationFacts(target).dialect,
     "transition-read",
-    target.execute<RawIdentityTransitionRow>(
+    dispatch<RawIdentityTransitionRow>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT ${IDENTITY_TRANSITION_COLUMNS}
         FROM ${schema.identityTransitionsTable}
@@ -866,9 +869,11 @@ export async function readIdentityTransitionPageForInterchange(
   );
   const rows = await withIdentityTransitionLogRelations(
     schema,
-    target.dialect,
+    operationFacts(target).dialect,
     "transition-read",
-    target.execute<RawIdentityTransitionRow>(
+    dispatch<RawIdentityTransitionRow>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT ${IDENTITY_TRANSITION_COLUMNS}
         FROM ${schema.identityTransitionsTable}
@@ -905,9 +910,11 @@ export async function countRestoredIdentityTransitions(
 ): Promise<number> {
   const rows = await withIdentityTransitionLogRelations(
     schema,
-    target.dialect,
+    operationFacts(target).dialect,
     "transition-read",
-    target.execute<RawRestoredTransitionCountRow>(
+    dispatch<RawRestoredTransitionCountRow>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT COUNT(*) AS restored
         FROM ${schema.identityTransitionsTable}
@@ -1012,9 +1019,11 @@ export async function readIdentityTransitionRetention(
 ): Promise<IdentityTransitionRetention> {
   const rows = await withIdentityTransitionLogRelations(
     schema,
-    target.dialect,
+    operationFacts(target).dialect,
     surface,
-    target.execute<RawRetentionRow>(
+    dispatch<RawRetentionRow>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT pruned_before_revision, pruned_before_recorded_at,
                restored_pruned_before_revision, restored_pruned_before_recorded_at
@@ -1089,7 +1098,7 @@ export async function advanceIdentityTransitionCut(
       };
   await withIdentityTransitionLogRelations(
     schema,
-    target.dialect,
+    operationFacts(target).dialect,
     surface,
     executeIdentityStatement(
       target,
@@ -1161,9 +1170,11 @@ async function readHighestRetainedTransitionRevision(
 ): Promise<number | undefined> {
   const rows = await withIdentityTransitionLogRelations(
     schema,
-    target.dialect,
+    operationFacts(target).dialect,
     "transition-prune",
-    target.execute<Readonly<{ highest: unknown }>>(
+    dispatch<Readonly<{ highest: unknown }>>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT MAX(recorded_revision) AS highest
         FROM ${schema.identityTransitionsTable}
@@ -1275,11 +1286,13 @@ export async function pruneIdentityTransitionsForContext<G extends GraphDef>(
       );
       const deleted = await withIdentityTransitionLogRelations(
         ctx.schema,
-        rawTarget.dialect,
+        operationFacts(rawTarget).dialect,
         "transition-prune",
-        rawTarget.execute<
+        dispatch<
           Readonly<{ recorded_revision: unknown; restored_at: unknown }>
         >(
+          rawTarget,
+          "execute",
           asCompiledWriteRowsSql(sql`
             DELETE FROM ${ctx.schema.identityTransitionsTable}
             WHERE graph_id = ${ctx.graphId}

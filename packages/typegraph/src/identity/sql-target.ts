@@ -6,6 +6,7 @@
  * Extracted so the derived-relation writers (`separation.ts`) and the identity
  * service can both use them without importing each other.
  */
+import { dispatch, hasStatement } from "../backend/statements";
 import {
   type BackendIdentity,
   type GraphBackend,
@@ -93,12 +94,8 @@ export function identityChunkSize(
   return Math.min(input.maxItems, chunkSize);
 }
 
-function requireStatementTarget(
-  target: IdentityTarget,
-): asserts target is IdentityTarget & {
-  executeStatement: NonNullable<GraphBackend["executeStatement"]>;
-} {
-  if (target.executeStatement === undefined) {
+function requireStatementTarget(target: IdentityTarget): void {
+  if (!hasStatement(target, "executeStatement")) {
     throw new ConfigurationError(
       "Operational Identity requires statement execution support.",
       { code: "IDENTITY_REQUIRES_STATEMENT_EXECUTION" },
@@ -152,7 +149,11 @@ export async function executeIdentityStatement(
 ): Promise<void> {
   requireStatementTarget(target);
   try {
-    await target.executeStatement(asCompiledWriteStatementSql(statement));
+    await dispatch(
+      target,
+      "executeStatement",
+      asCompiledWriteStatementSql(statement),
+    );
   } catch (error) {
     // Every identity relation writer runs through here, so translating at this
     // one seam covers the whole surface — the fold, the derived-relation

@@ -1,3 +1,4 @@
+import { dispatch, operationFacts } from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import {
   ConfigurationError,
@@ -375,7 +376,9 @@ async function findCurrentAssertionById(
   graphId: string,
   id: string,
 ): Promise<IdentityAssertionStorageRow | undefined> {
-  const rows = await target.execute<RawIdentityAssertionRow>(
+  const rows = await dispatch<RawIdentityAssertionRow>(
+    target,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM ${schema.identityAssertionsTable}
@@ -449,7 +452,9 @@ async function retractCurrentAssertions(
       idChunk.map((id) => sql`${id}`),
       sql`, `,
     );
-    const rows = await target.execute<RawIdentityAssertionRow>(
+    const rows = await dispatch<RawIdentityAssertionRow>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT ${IDENTITY_ASSERTION_COLUMNS}
         FROM ${ctx.schema.identityAssertionsTable}
@@ -659,7 +664,7 @@ async function loadCurrentIdentityClassPage<G extends GraphDef>(
   after: PlainNodeRef | undefined,
 ): Promise<IdentityClassPage<G>> {
   const coordinate = identitySqlCoordinate(ctx.coordinate, nowIso());
-  const dialect = getDialect(ctx.backend.dialect);
+  const dialect = getDialect(operationFacts(ctx.backend).dialect);
   const kindValues = sql.join(
     kinds.map((kind) => sql`${kind}`),
     sql`, `,
@@ -689,7 +694,9 @@ async function loadCurrentIdentityClassPage<G extends GraphDef>(
   // Ranking, kind eligibility, and page expansion all consume class_members.
   // Without MATERIALIZED, SQLite may inline its node scan into the correlated
   // eligibility check for every representative.
-  const rows = await ctx.backend.execute<CurrentIdentityClassPageRow>(
+  const rows = await dispatch<CurrentIdentityClassPageRow>(
+    ctx.backend,
+    "execute",
     asCompiledSelectSql(sql`
       WITH node_snapshot AS (${nodeSource}), visible_nodes AS (
         SELECT n.kind, n.id
@@ -931,7 +938,9 @@ export function createIdentityReadFacade<G extends GraphDef>(
           ctx.graphId,
           coordinate,
         );
-        const rows = await call.backend.execute<PlainNodeRef>(
+        const rows = await dispatch<PlainNodeRef>(
+          call.backend,
+          "execute",
           asCompiledSelectSql(sql`
             WITH node_snapshot AS (${nodeSource})
             SELECT n.kind, n.id

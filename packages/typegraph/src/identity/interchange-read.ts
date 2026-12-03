@@ -1,3 +1,4 @@
+import { dispatch, operationFacts } from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import { ConfigurationError } from "../errors";
 import { getDialect } from "../query/dialect";
@@ -62,7 +63,9 @@ export async function readIdentityAssertionsTouchingAtTarget<
       sql`identity_assertions.b_id`,
       referenceChunk,
     );
-    const rows = await target.execute<RawIdentityAssertionRow>(
+    const rows = await dispatch<RawIdentityAssertionRow>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT ${interchangeIdentityAssertionProjection()}
         FROM ${ctx.schema.identityAssertionsTable} identity_assertions
@@ -103,7 +106,9 @@ export async function readIdentityAssertionsByIdsAtTarget<G extends GraphDef>(
       idChunk.map((id) => sql`${id}`),
       sql`, `,
     );
-    const rows = await target.execute<RawIdentityAssertionRow>(
+    const rows = await dispatch<RawIdentityAssertionRow>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT ${interchangeIdentityAssertionProjection()}
         FROM ${ctx.schema.identityAssertionsTable} identity_assertions
@@ -200,7 +205,9 @@ function interchangeIdentityAssertionProjection(): SqlFragment {
  * emitted SQL is unchanged.
  */
 function codePointOrderedAssertionId(target: IdentityTarget): SqlFragment {
-  return getDialect(target.dialect).binaryText(sql`identity_assertions.id`);
+  return getDialect(operationFacts(target).dialect).binaryText(
+    sql`identity_assertions.id`,
+  );
 }
 
 export async function readIdentityAssertionPageAtTarget<G extends GraphDef>(
@@ -244,7 +251,9 @@ export async function readIdentityAssertionPageAtTarget<G extends GraphDef>(
       )})
     `;
   const assertionIdKey = codePointOrderedAssertionId(target);
-  const rows = await target.execute<RawIdentityAssertionRow>(
+  const rows = await dispatch<RawIdentityAssertionRow>(
+    target,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT ${interchangeIdentityAssertionProjection()}
       FROM ${ctx.schema.identityAssertionsTable} identity_assertions
