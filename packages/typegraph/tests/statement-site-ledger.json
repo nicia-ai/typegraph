@@ -9,7 +9,7 @@
       "b": 0
     },
     "src/graph-merge/base-version.ts": {
-      "s": 2,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 2,
@@ -65,12 +65,12 @@
       "b": 0
     },
     "src/graph-merge/namespace-fork.ts": {
-      "s": 8,
+      "s": 7,
       "p": 0,
       "d": 0,
-      "o": 6,
+      "o": 2,
       "v": 0,
-      "b": 28
+      "b": 5
     },
     "src/graph-merge/plan-structure.ts": {
       "s": 0,
@@ -97,8 +97,8 @@
       "b": 0
     },
     "src/graph-merge/sparse-candidate-branch.ts": {
-      "s": 4,
-      "p": 2,
+      "s": 3,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
@@ -113,12 +113,12 @@
       "b": 0
     },
     "src/graph-merge/state-diff.ts": {
-      "s": 4,
-      "p": 2,
+      "s": 2,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 8
+      "b": 6
     },
     "src/graph-merge/store-operation.ts": {
       "s": 2,

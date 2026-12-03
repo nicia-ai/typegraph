@@ -1,3 +1,4 @@
+import { dispatch, hasStatement } from "../backend/statements";
 import type { EdgeRow } from "../backend/types";
 import type { GraphData } from "../interchange";
 import { validateImportProperties } from "../interchange/import";
@@ -8,6 +9,7 @@ import {
   edgeCardinalitySpec,
 } from "../store/claims/edge-claims";
 import { resolveEdgeMatchIdentityStorage } from "../store/edge-match-key";
+import { withRootRead } from "../store/statements";
 import {
   type CandidateIdentityScope,
   readCandidateIdentityClosure,
@@ -112,12 +114,12 @@ export function candidatePlanningScope<G extends GraphDef>(
     return fullPlanningScope("target-side-cardinality");
   const backend = storeBackend(target);
   if (
-    backend.findActiveEdgesBySourceV1 === undefined &&
+    !hasStatement(backend, "findActiveEdgesBySourceV1") &&
     edges.some((edge) => edge.cardinality === "oneActive")
   )
     return fullPlanningScope("missing-active-source-read");
   if (
-    backend.findEdgesByMatchIdentity === undefined &&
+    !hasStatement(backend, "findEdgesByMatchIdentity") &&
     edges.some((edge) => edge.matchIdentity !== undefined)
   )
     return fullPlanningScope("missing-match-identity-read");
@@ -382,7 +384,9 @@ async function sparseBaseDocument<G extends GraphDef>(
     relevantEdgesById.set(edge.id, edge);
   }
   for (const read of cardinalityReads.values()) {
-    for (const edge of await backend.findEdgesByKind(read))
+    for (const edge of await withRootRead(target, (operation) =>
+      dispatch(operation, "findEdgesByKind", read),
+    ))
       relevantEdgesById.set(edge.id, edge);
   }
   const readActive = backend.findActiveEdgesBySourceV1;
