@@ -18,11 +18,7 @@
  * Nested set operations are wrapped the same way, which preserves the AST's
  * grouping regardless of the dialect's native compound-operator associativity.
  */
-import {
-  CompilerInvariantError,
-  ConfigurationError,
-  UnsupportedPredicateError,
-} from "../../errors";
+import { ConfigurationError, UnsupportedPredicateError } from "../../errors";
 import type { SetOperationType } from "../ast";
 import {
   type ComposableQuery,
@@ -34,14 +30,11 @@ import {
   type SetOperation,
 } from "../ast";
 import { type DialectAdapter } from "../dialect/types";
-import { type VectorStrategy } from "../dialect/vector-strategy";
 import { type JsonPointer, jsonPointer } from "../json-pointer";
 import { compileOrderTerm, resolveNullOrdering } from "../order";
 import { sql, type SqlFragment } from "../sql-fragment";
-import { emitSetOperationQuerySql } from "./emitter";
 import { compileLimitOffsetClauses } from "./limit-offset";
-import { runCompilerPass } from "./passes";
-import { type LogicalPlan, lowerSetOperationToLogicalPlan } from "./plan";
+import { hasMultiTraversalVariableLength } from "./passes";
 
 /**
  * Which result columns of one leaf of a compound statement SQL refers to by
@@ -83,13 +76,6 @@ export function setOperationKeyword(operator: SetOperationType): string {
   return OPERATOR_MAP[operator];
 }
 
-type SetOperationPassState = Readonly<{
-  dialect: DialectAdapter;
-  graphId: string;
-  logicalPlan: LogicalPlan | undefined;
-  op: SetOperation;
-}>;
-
 type RecordedCoordinateKey = string;
 
 function queryRecordedCoordinateKey(ast: QueryAst): RecordedCoordinateKey {
@@ -125,41 +111,6 @@ function assertUniformSetOperationRecordedCoordinates(op: SetOperation): void {
   );
 }
 
-function runSetOperationPassPipeline(
-  op: SetOperation,
-  graphId: string,
-  dialect: DialectAdapter,
-  vectorStrategy: VectorStrategy | undefined,
-): SetOperationPassState {
-  let state: SetOperationPassState = {
-    dialect,
-    graphId,
-    logicalPlan: undefined,
-    op,
-  };
-
-  const logicalPlanPass = runCompilerPass(state, {
-    name: "logical_plan",
-    execute(currentState): LogicalPlan {
-      return lowerSetOperationToLogicalPlan({
-        dialect: currentState.dialect.name,
-        graphId: currentState.graphId,
-        op: currentState.op,
-        ...(vectorStrategy === undefined ? {} : { vectorStrategy }),
-      });
-    },
-    update(currentState, logicalPlan): SetOperationPassState {
-      return {
-        ...currentState,
-        logicalPlan,
-      };
-    },
-  });
-  state = logicalPlanPass.state;
-
-  return state;
-}
-
 // ============================================================
 // Main Entry Point
 // ============================================================
@@ -167,17 +118,15 @@ function runSetOperationPassPipeline(
 /**
  * Compiles a set operation to SQL.
  *
- * Each leaf is compiled by the full query compiler, so set operations support
- * exactly the same query features as standalone queries (traversals, EXISTS/IN
- * subqueries, vector/fulltext predicates, GROUP BY/HAVING, and per-leaf
- * ORDER BY/LIMIT/OFFSET) on every dialect.
+ * Each leaf is compiled by the full query compiler with the caller's options,
+ * including the configured vector and fulltext strategies. A leaf combining
+ * a variable-length traversal with another traversal is refused below.
+ * Operands must produce the same number of columns for the compound query.
  *
  * @param op - The set operation AST
  * @param graphId - The graph ID
  * @param dialect - The dialect adapter
  * @param compileQuery - Function to compile regular (leaf) queries
- * @param vectorStrategy - The backend-configured vector strategy, if any, used
- *   to validate leaf vector predicates against the strategy's metric set
  * @returns `SqlFragment` for the set operation
  */
 export function compileSetOperation(
@@ -185,37 +134,11 @@ export function compileSetOperation(
   graphId: string,
   dialect: DialectAdapter,
   compileQuery: QueryCompilerFunction,
-  vectorStrategy?: VectorStrategy,
 ): SqlFragment {
   assertUniformSetOperationRecordedCoordinates(op);
-  const passState = runSetOperationPassPipeline(
-    op,
-    graphId,
-    dialect,
-    vectorStrategy,
-  );
-  const { logicalPlan } = passState;
-  if (logicalPlan === undefined) {
-    throw new CompilerInvariantError(
-      "Logical plan pass did not initialize plan state",
-    );
-  }
 
   // The outermost compound's columns are read back by name by its callers.
-  const coreSql = compileSetOperationCore(
-    op,
-    graphId,
-    compileQuery,
-    dialect,
-    "all",
-  );
-
-  const suffixClauses = buildSetOperationSuffixClauses(op, dialect);
-  return emitSetOperationQuerySql({
-    baseQuery: coreSql,
-    logicalPlan,
-    ...(suffixClauses.length === 0 ? {} : { suffixClauses }),
-  });
+  return compileSetOperationCompound(op, graphId, compileQuery, dialect, "all");
 }
 
 /**
@@ -272,15 +195,37 @@ function compileComposableQuery(
       namesRead,
     );
   }
+  assertLeafSupportedInSetOperation(query);
   return compileQuery(query, graphId, namesRead);
 }
 
 /**
+ * Refuses a leaf combining a variable-length traversal with another
+ * traversal. Standalone, such a query compiles through the multi-stage
+ * recursive chain; as a set-operation operand it is refused with a typed
+ * error rather than reaching the database.
+ *
+ * A leaf with a single variable-length traversal passes this guard. Traversal
+ * leaves, including one-hop traversals, may have a different SQL row shape
+ * from flat leaves. Pairing operands with different column counts fails at
+ * execution.
+ */
+function assertLeafSupportedInSetOperation(ast: QueryAst): void {
+  if (!hasMultiTraversalVariableLength(ast)) return;
+  throw new UnsupportedPredicateError(
+    "Variable-length traversals with multiple traversals are not yet " +
+      "supported inside a set operation. Use a single variable-length " +
+      "traversal in each leaf, or compile the multi-traversal query as a " +
+      "standalone query outside the set operation.",
+  );
+}
+
+/**
  * Compiles a set operation into a complete compound SELECT, including its own
- * ORDER BY/LIMIT/OFFSET suffix clauses. Used for nested operands: a nested
+ * ORDER BY/LIMIT/OFFSET suffix clauses. Serves both the top-level entry
+ * (`compileSetOperation` calls it directly) and nested operands: a nested
  * compound carries suffix clauses that belong inside the operand, not on the
- * outer statement. The top-level entry (compileSetOperation) layers the
- * logical-plan emitter invariant on top of these same core + suffix clauses.
+ * outer statement, so the same core + suffix assembly is correct either way.
  */
 function compileSetOperationCompound(
   op: SetOperation,

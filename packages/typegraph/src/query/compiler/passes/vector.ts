@@ -18,11 +18,10 @@ export type VectorPredicatePassResult = Readonly<{
  * - The requested metric must be supported by the active vector strategy.
  *
  * `vectorStrategy` is the backend-declared strategy that will generate the
- * relevance SQL (passed by the standard compile path). When present it is the
- * authoritative source for supported metrics — a custom strategy override may
- * advertise a different metric set than the dialect's built-in default. It is
- * omitted only by the plan-lowering path (recursive / set-operation queries),
- * which has no strategy plumbed and falls back to the dialect's metric list.
+ * relevance SQL. When present it is the authoritative source for supported
+ * metrics — a custom strategy override may advertise a different metric set
+ * than the dialect's built-in default. When the caller supplies no strategy,
+ * the dialect's metric list is the fallback.
  */
 export function runVectorPredicatePass(
   ast: QueryAst,

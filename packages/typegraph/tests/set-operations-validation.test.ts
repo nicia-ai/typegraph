@@ -1,22 +1,30 @@
 /**
- * Tests that SQLite set operations support the same leaf features as
- * standalone queries.
+ * Tests SQLite set-operation leaf compilation and operand wrapping.
  *
  * SQLite forbids parenthesized compound operands, so each leaf is wrapped as
  * `SELECT * FROM (<leaf>)`. Because a FROM-subquery may carry its own WITH
- * clause, every feature that works in a standalone query (traversals,
- * EXISTS/IN subqueries, GROUP BY/HAVING, and per-leaf ORDER BY/LIMIT/OFFSET)
- * also works inside a UNION/INTERSECT/EXCEPT leaf. These tests assert the
- * leaves compile (rather than throw) and are wrapped as subquery operands.
+ * clause, the tested traversal, EXISTS/IN, GROUP BY/HAVING, and per-leaf
+ * ORDER BY/LIMIT/OFFSET queries compile as wrapped operands.
+ * Vector and fulltext cases also check that leaf predicates are validated
+ * against the caller's configured strategy on both dialects.
  */
 import { describe, expect, it } from "vitest";
 
+import { UnsupportedPredicateError } from "../src/errors";
 import {
   type PredicateExpression,
   type QueryAst,
   type SetOperation,
+  type VectorSimilarityPredicate,
 } from "../src/query/ast";
 import { compileSetOperation } from "../src/query/compiler/index";
+import {
+  vectorSlotKey,
+  type VectorSlotMap,
+} from "../src/query/compiler/schema";
+import { fts5Strategy } from "../src/query/dialect/fulltext-strategy";
+import { pgvectorStrategy } from "../src/query/dialect/vector/pgvector-strategy";
+import { jsonPointer } from "../src/query/json-pointer";
 import { toSqlString } from "./sql-test-utils";
 
 // ============================================================
@@ -250,5 +258,141 @@ describe("SQLite set operation leaf features", () => {
     const op = createSetOperation(astWithMultiple);
 
     expect(() => compileSqlite(op)).not.toThrow();
+  });
+});
+
+// ============================================================
+// Leaf vector metric validation
+// ============================================================
+
+// Each leaf compiles through the full query compiler, so a leaf's vector
+// predicate is validated against the active vector strategy the same way a
+// standalone query's is — the set-operation wrapper adds no validation of
+// its own and needs no strategy plumbed through it.
+const VECTOR_LEAF_SLOTS: VectorSlotMap = new Map([
+  [
+    vectorSlotKey("TestKind", "embedding"),
+    { dimensions: 3, metric: "cosine", indexType: "hnsw" },
+  ],
+]);
+
+function createOpWithVectorLeaf(): SetOperation {
+  const vectorPredicate: VectorSimilarityPredicate = {
+    __type: "vector_similarity",
+    field: {
+      __type: "field_ref",
+      alias: "a",
+      jsonPointer: jsonPointer(["embedding"]),
+      path: ["props", "embedding"],
+      valueType: "embedding",
+    },
+    limit: 8,
+    metric: "inner_product",
+    queryEmbedding: [0.1, 0.2, 0.3],
+  };
+  return createSetOperation(
+    createMinimalAst("a", {
+      predicates: [{ targetAlias: "a", expression: vectorPredicate }],
+    }),
+  );
+}
+
+describe("set operation leaf vector metric validation", () => {
+  it("rejects a leaf's vector metric unsupported by the dialect fallback", () => {
+    // SQLite's dialect fallback metric list is cosine/l2, so without a
+    // configured strategy the inner_product leaf is rejected.
+    expect(() =>
+      compileSetOperation(createOpWithVectorLeaf(), "test", {
+        dialect: "sqlite",
+        vectorSlots: VECTOR_LEAF_SLOTS,
+      }),
+    ).toThrow(/inner_product.*not supported for dialect "sqlite"/);
+  });
+
+  it("honors a configured strategy that advertises the leaf's metric", () => {
+    // pgvectorStrategy advertises inner_product, so the same leaf compiles
+    // clean on a dialect/strategy pair that supports it.
+    expect(() =>
+      compileSetOperation(createOpWithVectorLeaf(), "test", {
+        dialect: "postgres",
+        vectorSlots: VECTOR_LEAF_SLOTS,
+        vectorStrategy: pgvectorStrategy,
+      }),
+    ).not.toThrow();
+  });
+});
+
+describe("set operation leaf fulltext strategy validation", () => {
+  it("accepts a leaf refused by the default when the configured strategy supports it", () => {
+    const fulltextLeaf = createMinimalAst("a", {
+      predicates: [
+        {
+          targetAlias: "a",
+          expression: {
+            __type: "fulltext_match",
+            field: {
+              __type: "field_ref",
+              alias: "a",
+              path: ["$fulltext"],
+            },
+            query: "example",
+            mode: "websearch",
+            language: "english",
+            limit: 5,
+          },
+        },
+      ],
+    });
+    const operation = createSetOperation(fulltextLeaf);
+
+    expect(() =>
+      compileSetOperation(operation, "test", { dialect: "sqlite" }),
+    ).toThrow(UnsupportedPredicateError);
+    expect(() =>
+      compileSetOperation(operation, "test", { dialect: "sqlite" }),
+    ).toThrow(/does not honor a per-query `language` override/);
+    expect(() =>
+      compileSetOperation(operation, "test", {
+        dialect: "sqlite",
+        fulltextStrategy: {
+          ...fts5Strategy,
+          name: "lang_fts5",
+          supportsLanguageOverride: true,
+        },
+      }),
+    ).not.toThrow();
+  });
+
+  it("uses the configured fulltext strategy for a leaf", () => {
+    const fulltextLeaf = createMinimalAst("a", {
+      predicates: [
+        {
+          targetAlias: "a",
+          expression: {
+            __type: "fulltext_match",
+            field: {
+              __type: "field_ref",
+              alias: "a",
+              path: ["$fulltext"],
+            },
+            query: "example",
+            mode: "websearch",
+            language: "english",
+            limit: 5,
+          },
+        },
+      ],
+    });
+    const operation = createSetOperation(fulltextLeaf);
+
+    expect(() =>
+      compileSetOperation(operation, "test", { dialect: "postgres" }),
+    ).not.toThrow();
+    expect(() =>
+      compileSetOperation(operation, "test", {
+        dialect: "postgres",
+        fulltextStrategy: fts5Strategy,
+      }),
+    ).toThrow(/does not honor a per-query `language` override/);
   });
 });

@@ -174,7 +174,7 @@ describe("column pruning pass", () => {
   it("disables column pruning for simple non-selective queries", () => {
     const ast = makeMinimalAst();
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.requiredColumnsByAlias).toBeUndefined();
   });
 
@@ -183,7 +183,7 @@ describe("column pruning pass", () => {
       selectiveFields: [makeSelectiveField("p", "name", false, "string")],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.requiredColumnsByAlias).toBeDefined();
     expect(state.requiredColumnsByAlias?.get("p")?.has("props")).toBe(false);
     expect(state.requiredColumnsByAlias?.get("p")?.has("id")).toBe(true);
@@ -194,7 +194,7 @@ describe("column pruning pass", () => {
       groupBy: { fields: [makeFieldRef("p", ["props", "name"])] },
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.requiredColumnsByAlias).toBeDefined();
   });
 
@@ -212,7 +212,7 @@ describe("column pruning pass", () => {
       },
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.requiredColumnsByAlias).toBeDefined();
   });
 
@@ -243,11 +243,7 @@ describe("column pruning pass", () => {
         right: makeFieldRef("e_worksAt", ["from_id"], "string"),
       },
     });
-    const state = runStandardQueryPassPipeline(
-      ast,
-      "test_graph",
-      makePipelineContext(),
-    );
+    const state = runStandardQueryPassPipeline(ast, makePipelineContext());
     expect([...(state.requiredColumnsByAlias?.get("e_worksAt") ?? [])]).toEqual(
       expect.arrayContaining(["from_id"]),
     );
@@ -274,7 +270,7 @@ describe("column pruning pass", () => {
       },
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.requiredColumnsByAlias).toBeDefined();
   });
 
@@ -286,7 +282,7 @@ describe("column pruning pass", () => {
       ],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.requiredColumnsByAlias?.get("p")?.has("props")).toBe(false);
   });
 
@@ -298,7 +294,7 @@ describe("column pruning pass", () => {
       ],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.requiredColumnsByAlias?.get("p")?.has("props")).toBe(true);
   });
 
@@ -313,7 +309,7 @@ describe("column pruning pass", () => {
       ],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.requiredColumnsByAlias?.get("p")?.has("props")).toBe(false);
   });
 });
@@ -335,7 +331,7 @@ describe("traversal limit pushdown", () => {
       ],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.traversalCteLimit).toBeUndefined();
   });
 
@@ -356,7 +352,7 @@ describe("traversal limit pushdown", () => {
       ],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.traversalCteLimit).toBeUndefined();
   });
 
@@ -369,7 +365,7 @@ describe("traversal limit pushdown", () => {
       ],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.traversalCteLimit).toBeUndefined();
   });
 
@@ -392,7 +388,7 @@ describe("traversal limit pushdown", () => {
       ],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.traversalCteLimit).toBeUndefined();
   });
 
@@ -413,7 +409,7 @@ describe("traversal limit pushdown", () => {
       ],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.traversalCteLimit).toBeUndefined();
   });
 
@@ -434,7 +430,7 @@ describe("traversal limit pushdown", () => {
       ],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.traversalCteLimit).toBeUndefined();
   });
 
@@ -454,7 +450,7 @@ describe("traversal limit pushdown", () => {
       ],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.traversalCteLimit).toBe(80); // 10 * 8
   });
 
@@ -474,7 +470,7 @@ describe("traversal limit pushdown", () => {
       ],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.traversalCteLimit).toBe(10_000);
   });
 
@@ -494,7 +490,7 @@ describe("traversal limit pushdown", () => {
       ],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.traversalCteLimit).toBe(0);
   });
 
@@ -515,7 +511,7 @@ describe("traversal limit pushdown", () => {
       ],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.traversalCteLimit).toBeUndefined();
   });
 });
@@ -530,7 +526,7 @@ describe("linear traversal rowset collapsing", () => {
       selectiveFields: [makeSelectiveField("p", "name")],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.shouldCollapseLinearTraversalRowset).toBe(false);
     expect(state.collapsedTraversalCteAlias).toBeUndefined();
   });
@@ -540,7 +536,7 @@ describe("linear traversal rowset collapsing", () => {
       traversals: [makeTraversal()],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.shouldCollapseLinearTraversalRowset).toBe(true);
     expect(state.collapsedTraversalCteAlias).toBe("cte_c");
   });
@@ -551,7 +547,7 @@ describe("linear traversal rowset collapsing", () => {
       selectiveFields: [makeSelectiveField("p", "name")],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.shouldCollapseLinearTraversalRowset).toBe(false);
   });
 
@@ -562,7 +558,7 @@ describe("linear traversal rowset collapsing", () => {
       groupBy: { fields: [makeFieldRef("p", ["kind"])] },
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.shouldCollapseLinearTraversalRowset).toBe(false);
   });
 
@@ -572,7 +568,7 @@ describe("linear traversal rowset collapsing", () => {
       selectiveFields: [makeSelectiveField("p", "name")],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.shouldCollapseLinearTraversalRowset).toBe(true);
     expect(state.collapsedTraversalCteAlias).toBe("cte_c");
   });
@@ -591,7 +587,7 @@ describe("linear traversal rowset collapsing", () => {
       selectiveFields: [makeSelectiveField("p", "name")],
     });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.shouldCollapseLinearTraversalRowset).toBe(false);
   });
 
@@ -636,7 +632,7 @@ describe("vector predicate pass", () => {
   it("sets vectorPredicate to undefined when no vector predicates", () => {
     const ast = makeMinimalAst();
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.vectorPredicate).toBeUndefined();
   });
 });
@@ -649,37 +645,15 @@ describe("effective limit resolution", () => {
   it("passes through undefined limit when no vector predicate", () => {
     const ast = makeMinimalAst();
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.effectiveLimit).toBeUndefined();
   });
 
   it("passes through explicit limit when no vector predicate", () => {
     const ast = makeMinimalAst({ limit: 25 });
     const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
+    const state = runStandardQueryPassPipeline(ast, ctx);
     expect(state.effectiveLimit).toBe(25);
-  });
-});
-
-// ============================================================
-// runStandardQueryPassPipeline — logical plan generation
-// ============================================================
-
-describe("logical plan generation", () => {
-  it("produces a logical plan for a basic query", () => {
-    const ast = makeMinimalAst();
-    const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
-    expect(state.logicalPlan).toBeDefined();
-  });
-
-  it("produces a logical plan for a query with traversals", () => {
-    const ast = makeMinimalAst({
-      traversals: [makeTraversal()],
-    });
-    const ctx = makePipelineContext();
-    const state = runStandardQueryPassPipeline(ast, "test_graph", ctx);
-    expect(state.logicalPlan).toBeDefined();
   });
 });
 
@@ -708,11 +682,8 @@ describe("traversal limit pushdown precondition: the final limit commutes with t
   }
 
   function pushedLimit(ast: QueryAst): number | undefined {
-    return runStandardQueryPassPipeline(
-      ast,
-      "test_graph",
-      makePipelineContext(),
-    ).traversalCteLimit;
+    return runStandardQueryPassPipeline(ast, makePipelineContext())
+      .traversalCteLimit;
   }
 
   const pinned = makeNodePredicate("p", makeComparison("p", ["id"], "abc123"));
