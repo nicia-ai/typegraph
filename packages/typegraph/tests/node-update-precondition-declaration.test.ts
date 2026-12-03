@@ -4,8 +4,8 @@
  * inherit it: the overlay restates it, by overriding `capabilities` too, or
  * loses it, and the store then refuses its node updates before any statement.
  *
- * REVERT CHECK: with `withdrawUnrestatedNodeUpdatePrecondition`
- * (`src/backend/derive-backend.ts`) returning its input unchanged, the
+ * REVERT CHECK: with `capabilitiesUnderOverrides`
+ * (`src/backend/capability-attenuation.ts`) returning its input unchanged, the
  * "loses it" cases fail: the replacement inherits the declaration and the
  * update is written. The bundled factory declares `"held-read"` on a backend
  * with interactive transactions and `"version-and-props"` on one without.
@@ -149,7 +149,7 @@ describe("capabilities.nodeUpdatePrecondition through a derived backend", () => 
   // The `"held-read"` level is a promise about `lockNodes` too: an overlay
   // that replaces it keeps only the predicate's level, which the store still
   // accepts. REVERT CHECK: without the `lockNodes` arm of
-  // `withdrawUnrestatedNodeUpdatePrecondition` the derived backend still
+  // `capabilitiesUnderOverrides` the derived backend still
   // declares `"held-read"`.
   it('is lowered to "version-and-props" by an overlay that replaces lockNodes without restating capabilities', async () => {
     const base = bundled();
