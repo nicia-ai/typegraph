@@ -11,6 +11,7 @@ import type {
   NonDispatchedKey,
   PortBagKey,
   PortKey,
+  SchemaWriteStatementKey,
   StatementKey,
 } from "./api";
 
@@ -60,13 +61,24 @@ type _portKeysAreTheKernels = Assert<
   Equal<(typeof PORT_KEYS)[number], PortKey>
 >;
 
+/** Statement members a schema-write transaction object adds to `GraphBackend`'s. */
+const SCHEMA_WRITE_STATEMENT_KEYS = [
+  "tableExists",
+  "executeSchemaDdl",
+  "deleteSchemaVectorSlotContribution",
+] as const;
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- compile-time assertion
+type _schemaWriteKeysAreTheKernels = Assert<
+  Equal<(typeof SCHEMA_WRITE_STATEMENT_KEYS)[number], SchemaWriteStatementKey>
+>;
+
 type MemberDispatchKey = Exclude<
   ClassifiedMember,
   NonDispatchedKey | PortBagKey
 >;
 // eslint-disable-next-line @typescript-eslint/no-unused-vars -- compile-time assertion
 type _memberKeysAreTheKernels = Assert<
-  Equal<MemberDispatchKey, StatementKey | ControlKey>
+  Equal<MemberDispatchKey | SchemaWriteStatementKey, StatementKey | ControlKey>
 >;
 
 const NOT_MEMBER_DISPATCHED: ReadonlySet<string> = new Set<string>([
@@ -84,6 +96,7 @@ export const DISPATCH_KEYS: readonly DispatchKey[] = Object.freeze([
   ...Object.values(GRAPH_BACKEND_MEMBER_CLASSES)
     .flat()
     .filter((key) => isMemberDispatchKey(key)),
+  ...SCHEMA_WRITE_STATEMENT_KEYS,
   ...PORT_KEYS,
 ]);
 
