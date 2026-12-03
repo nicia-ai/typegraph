@@ -517,6 +517,11 @@ function substituteParameters(
 // PreparedQuery
 // ============================================================
 
+/**
+ * What `ExecutableQuery.prepare()` hands a {@link PreparedQuery}: the
+ * validated and unoptimized ASTs, the backend and dialect to run on, the
+ * compile options, and the projection that shapes each result row.
+ */
 export type PreparedQueryConfig<R> = Readonly<{
   ast: QueryAst;
   unoptimizedAst: QueryAst;
