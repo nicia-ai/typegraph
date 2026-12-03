@@ -4,13 +4,12 @@
  * - fresh tx.identity mutations and tx.assertUnchangedSince() on derived
  *   wait-mode row profiles (and subsequent tx.clear() upgrade refusal)
  * - PostgreSQL fence upgrade savepoint admission and doomed recovery
- * - tx.assertUnchangedSince() clear-state reconciliation admission
+ * - adopted tx.clear() refusal on a schema-managed Store
  */
 import {
   PGlite,
   type Transaction as PgliteTransactionHandle,
 } from "@electric-sql/pglite";
-import { sql as drizzleSql } from "drizzle-orm";
 import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -21,10 +20,7 @@ import {
   createStoreWithSchema,
   defineGraph,
   defineNode,
-  StaleVersionError,
 } from "../src";
-import { statementExecutionVerdict } from "../src/backend/capabilities/resolve";
-import { deriveBackend } from "../src/backend/derive-backend";
 import { generateVectorlessPostgresMigrationSQL } from "../src/backend/drizzle/ddl";
 import {
   createSqlBackend,
@@ -38,16 +34,12 @@ import { postgresFenceSql } from "../src/backend/drizzle/postgres-fence-sql";
 import { SavepointRecoveryFailure } from "../src/backend/session-savepoint";
 import {
   TransactionCallRefusedError,
-  TransactionClosedError,
   TransactionDoomedError,
 } from "../src/errors";
 import {
   ConfigurationError,
   UnsupportedBackendCapabilityError,
 } from "../src/errors-entry";
-import { createSqlSchema } from "../src/query/compiler/schema";
-import { enterTransactionOperation } from "../src/store/operation-scope";
-import { runRecordedTransactionSavepoint } from "../src/store/recorded-capture";
 import { requireDefined } from "../src/utils/presence";
 import { createGate } from "./concurrency-utils";
 
@@ -67,10 +59,6 @@ function captureRejection(promise: Promise<unknown>): Promise<unknown> {
     },
     (error: unknown) => error,
   );
-}
-
-function ignoreAbort(): string {
-  return "aborted";
 }
 
 function capturePgliteSql(client: PGlite, capturedSql: string[]): void {
@@ -1660,213 +1648,80 @@ describe("PostgreSQL fence upgrade savepoint admission and doomed recovery (#103
   });
 });
 
-describe("tx.assertUnchangedSince() clear-state reconciliation admission (#1034 integration)", () => {
-  it("refuses closed callbacks and active sibling savepoints before issuing getActiveSchema, tracks callback draining, and still reconciles on live calls after a rolled-back clear", async () => {
+describe("adopted tx.clear() on a schema-managed Store", () => {
+  it("refuses before issuing any statement, so no isolation probe or clear lock is taken, and the adopted transaction still commits", async () => {
     const client = await PGlite.create();
+    const capturedSql: string[] = [];
     try {
       await client.exec(generateVectorlessPostgresMigrationSQL());
+      capturePgliteSql(client, capturedSql);
       const db = drizzlePglite(client);
-      const rawBackend = createPostgresBackend(db, { vector: false });
-      let txGetActiveSchemaCalls = 0;
-      let pauseNextGetActiveSchema:
-        | Readonly<{
-            entered: ReturnType<typeof createGate>;
-            release: ReturnType<typeof createGate>;
-          }>
-        | undefined;
-
-      const baseAdopt = requireDefined(rawBackend.adoptTransaction);
-      const instrumentedBackend = deriveBackend(rawBackend, {
-        adoptTransaction: (handle) => {
-          const tx = baseAdopt(handle);
-          const baseGetActiveSchema = tx.getActiveSchema;
-          return deriveBackend(tx, {
-            async getActiveSchema(graphId: string) {
-              txGetActiveSchemaCalls += 1;
-              const pause = pauseNextGetActiveSchema;
-              if (pause !== undefined) {
-                pauseNextGetActiveSchema = undefined;
-                pause.entered.open();
-                await pause.release.opened;
-              }
-              return baseGetActiveSchema(graphId);
-            },
-          });
-        },
-      });
-      const statementExecution = statementExecutionVerdict(instrumentedBackend);
-      if (!statementExecution.supported) {
-        throw new Error(
-          "expected PostgreSQL backend to support executeStatement",
-        );
-      }
-
-      const readSetGraph = defineGraph({
-        id: "tx_clear_read_set_reconciliation_admission",
+      const backend = createPostgresBackend(db, { vector: false });
+      const adoptedGraph = defineGraph({
+        id: "adopted_clear_refusal_pglite",
         nodes: { Person: { type: Person } },
         edges: {},
       });
       const [store] = await createAdapterStoreWithSchema(
-        readSetGraph,
-        instrumentedBackend,
+        adoptedGraph,
+        backend,
         { revisionTracking: true },
       );
       await store.nodes.Person.create({
-        email: "alice@example.com",
-        name: "Alice",
+        email: "seed@example.com",
+        name: "Seed",
       });
-      const anchor = requireDefined(await store.lineageRevisionNow());
       const versionBefore = requireDefined(store.introspect().schemaVersion);
 
-      // 1. Adopted schema-managed transaction cleared, then callback closes:
-      //    escaped tx.assertUnchangedSince() MUST reject with
-      //    TransactionClosedError without issuing getActiveSchema.
-      let escapedTx:
-        Parameters<Parameters<typeof store.transaction>[0]>[0] | undefined;
-      await db
-        .transaction(async (nativeTx) => {
-          await store.withRecordedTransaction(nativeTx, async (tx) => {
-            await tx.clear();
-            escapedTx = tx;
+      const refusals: unknown[] = [];
+      const statementsDuringRefusals: string[] = [];
+      await db.transaction(async (nativeTx) => {
+        const adopted = store.withTransaction(nativeTx);
+        capturedSql.length = 0;
+        refusals.push(await captureRejection(adopted.clear()));
+        statementsDuringRefusals.push(...capturedSql);
+        await adopted.nodes.Person.create({
+          email: "adopted@example.com",
+          name: "Adopted",
+        });
+
+        await store.withRecordedTransaction(nativeTx, async (tx) => {
+          capturedSql.length = 0;
+          refusals.push(await captureRejection(tx.clear()));
+          statementsDuringRefusals.push(...capturedSql);
+          await tx.nodes.Person.create({
+            email: "recorded@example.com",
+            name: "Recorded",
           });
-          throw new Error("abort outer test tx");
-        })
-        .catch(() => ignoreAbort());
+        });
+      });
 
-      txGetActiveSchemaCalls = 0;
-      const closedError = await captureRejection(
-        requireDefined(escapedTx).assertUnchangedSince(anchor, [
-          { graph: true },
-        ]),
-      );
-      expect(closedError).toBeInstanceOf(TransactionClosedError);
-      expect(txGetActiveSchemaCalls).toBe(0);
+      expect(refusals).toHaveLength(2);
+      for (const refusal of refusals) {
+        expect(refusal).toBeInstanceOf(ConfigurationError);
+        expect((refusal as ConfigurationError).details).toMatchObject({
+          code: "ADOPTED_TRANSACTION_CLEAR_UNSUPPORTED",
+          graphId: adoptedGraph.id,
+          schemaVersion: versionBefore,
+        });
+      }
+      expect(statementsDuringRefusals).toEqual([]);
 
-      // 2. While a sibling call holds an admitted savepoint open on the
-      //    adopted transaction after tx.clear(), tx.assertUnchangedSince()
-      //    MUST reject with savepoint-open BEFORE issuing getActiveSchema.
-      const savepointEntered = createGate();
-      const releaseSavepoint = createGate();
-      let savepointOpenError: unknown;
-      let getActiveSchemaCallsDuringSavepoint = -1;
-      await db
-        .transaction(async (nativeTx) => {
-          await store.withRecordedTransaction(nativeTx, async (tx) => {
-            await tx.clear();
-            const siblingOp = enterTransactionOperation(tx);
-
-            const siblingUnit = runRecordedTransactionSavepoint(
-              siblingOp,
-              siblingOp.backend,
-              statementExecution,
-              "sibling_reconcile_guard",
-              async () => {
-                savepointEntered.open();
-                await releaseSavepoint.opened;
-                return { action: "release", value: undefined };
-              },
-            );
-            await savepointEntered.opened;
-
-            txGetActiveSchemaCalls = 0;
-            savepointOpenError = await captureRejection(
-              tx.assertUnchangedSince(anchor, [{ graph: true }]),
-            );
-            getActiveSchemaCallsDuringSavepoint = txGetActiveSchemaCalls;
-
-            releaseSavepoint.open();
-            await siblingUnit;
-          });
-          throw new Error("abort outer test tx");
-        })
-        .catch(() => ignoreAbort());
-
-      expect(savepointOpenError).toBeInstanceOf(TransactionCallRefusedError);
-      expect(
-        (savepointOpenError as TransactionCallRefusedError).details,
-      ).toMatchObject({ reason: "savepoint-open" });
-      expect(getActiveSchemaCallsDuringSavepoint).toBe(0);
-
-      // 3. Callback draining tracks the reconciliation query as part of the
-      //    counted call: returning from the callback while getActiveSchema is
-      //    still in flight must wait for it to settle before completing.
-      const reconcileEntered = createGate();
-      const releaseReconcile = createGate();
-      let callbackSettled = false;
-      let danglingFencePromise: Promise<unknown> | undefined;
-      await db
-        .transaction(async (nativeTx) => {
-          const adoptedDone = store
-            .withRecordedTransaction(nativeTx, async (tx) => {
-              await tx.clear();
-              pauseNextGetActiveSchema = {
-                entered: reconcileEntered,
-                release: releaseReconcile,
-              };
-              danglingFencePromise = tx
-                .assertUnchangedSince(anchor, [{ graph: true }])
-                .catch((error: unknown) => error);
-              await reconcileEntered.opened;
-              // Return without awaiting assertUnchangedSince: callback draining
-              // must hold the transaction open until reconciliation settles.
-            })
-            .then(() => {
-              callbackSettled = true;
-            });
-
-          await reconcileEntered.opened;
-          await Promise.resolve();
-          await Promise.resolve();
-          expect(callbackSettled).toBe(false);
-
-          releaseReconcile.open();
-          await adoptedDone;
-          await danglingFencePromise;
-          expect(callbackSettled).toBe(true);
-          throw new Error("abort outer test tx");
-        })
-        .catch(() => ignoreAbort());
-
-      // 4. Live admitted call after a rolled-back native savepoint containing
-      //    tx.clear() STILL reconciles clear state and enforces the schema fence.
-      let reconciledStaleError: unknown;
-      let getActiveSchemaCallsOnLiveReconcile = 0;
-      const schema = createSqlSchema(requireDefined(rawBackend.tableNames));
-      await db
-        .transaction(async (nativeTx) => {
-          await store.withRecordedTransaction(nativeTx, async (tx) => {
-            await nativeTx.execute(
-              drizzleSql.raw("SAVEPOINT before_clear_read_set"),
-            );
-            await tx.clear();
-            await nativeTx.execute(
-              drizzleSql.raw("ROLLBACK TO SAVEPOINT before_clear_read_set"),
-            );
-            await nativeTx.execute(
-              drizzleSql.raw("RELEASE SAVEPOINT before_clear_read_set"),
-            );
-
-            // Advance the active schema version in-place to prove the schema
-            // fence runs after reconciliation restores schemaVersion.
-            await nativeTx.execute(
-              drizzleSql.raw(
-                `UPDATE "${schema.tables.schemaVersions}" SET version = ${String(versionBefore + 1)} WHERE graph_id = '${readSetGraph.id}' AND is_active = TRUE`,
-              ),
-            );
-
-            txGetActiveSchemaCalls = 0;
-            reconciledStaleError = await captureRejection(
-              tx.assertUnchangedSince(anchor, [{ graph: true }]),
-            );
-            getActiveSchemaCallsOnLiveReconcile = txGetActiveSchemaCalls;
-          });
-          throw new Error("abort outer test tx");
-        })
-        .catch(() => ignoreAbort());
-
-      expect(getActiveSchemaCallsOnLiveReconcile).toBeGreaterThan(0);
-      expect(reconciledStaleError).toBeInstanceOf(StaleVersionError);
-      expect(store.introspect().schemaVersion).toBe(versionBefore);
+      const people = await store.nodes.Person.find();
+      expect(people.map((person) => person.name).toSorted()).toEqual([
+        "Adopted",
+        "Recorded",
+        "Seed",
+      ]);
+      expect(await backend.getActiveSchema(adoptedGraph.id)).toMatchObject({
+        version: versionBefore,
+      });
+      await expect(
+        store.nodes.Person.create({
+          email: "after@example.com",
+          name: "After",
+        }),
+      ).resolves.toMatchObject({ name: "After" });
     } finally {
       await client.close();
     }

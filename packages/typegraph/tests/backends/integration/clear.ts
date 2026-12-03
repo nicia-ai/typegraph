@@ -23,7 +23,14 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { createStore, defineGraph, defineNode, searchable } from "../../../src";
+import {
+  createAdapterStore,
+  createAdapterStoreWithSchema,
+  createStore,
+  defineGraph,
+  defineNode,
+  searchable,
+} from "../../../src";
 import { DEPLOYMENT_CONTRIBUTION_GRAPH_ID } from "../../../src/backend";
 import {
   deriveBackend,
@@ -36,6 +43,7 @@ import type {
 } from "../../../src/backend/types";
 import { resolveGraphVectorSlots } from "../../../src/core";
 import {
+  ConfigurationError,
   ReadSetUnverifiableError,
   TransactionClosedError,
   UnsupportedBackendCapabilityError,
@@ -652,6 +660,34 @@ export function registerClearIntegrationTests(
       ]);
     });
 
+    it("counts each tx.clear() as a write intent on the receipt and on every enclosing tx.measure scope", async () => {
+      const store = context.getStore();
+      if (!store.backend.capabilities.execution.interactiveTransactions) return;
+      await store.nodes.Person.create({ name: "Before Clear" });
+
+      const clearOnly = await store.transactionWithReceipt(async (tx) => {
+        await tx.clear();
+      });
+      expect(clearOnly.receipt.writes).toMatchObject({ clears: 1, total: 1 });
+
+      const measured = await store.transactionWithReceipt(async (tx) => {
+        await tx.nodes.Person.create({ name: "Outer Write" });
+        const scope = await tx.measure(async (scoped) => {
+          await scoped.clear();
+        });
+        await tx.nodes.Person.create({ name: "After Clear" });
+        return scope.receipt.writes;
+      });
+      expect(measured.result).toMatchObject({ clears: 1, total: 1 });
+      expect(measured.receipt.writes).toMatchObject({
+        nodes: { Person: 2 },
+        clears: 1,
+        total: 3,
+      });
+      const people = await store.nodes.Person.find();
+      expect(people.map((person) => person.name)).toEqual(["After Clear"]);
+    });
+
     it("honors preserveContributionMaterializations: false and refuses stated preserve on backends without it", async () => {
       const store = context.getStore();
       const backend = store.backend;
@@ -786,6 +822,7 @@ export function registerClearIntegrationTests(
         },
       );
       expect(clearOnlyOutcome.receipt.recorded).toBeUndefined();
+      expect(clearOnlyOutcome.receipt.writes.clears).toBe(1);
       expect(await historyStore.recordedNow()).toBeUndefined();
       expect(await historyStore.nodes.Person.count()).toBe(0);
       const inspectionAfterEmptyClear = await inspectGraphStorage(historyStore);
@@ -909,5 +946,132 @@ export function registerClearIntegrationTests(
         ),
       ).rejects.toThrow(ReadSetUnverifiableError);
     });
+  });
+
+  describe("tx.clear() on an adopted transaction", () => {
+    const cleanupStores: { clear: () => Promise<void> }[] = [];
+
+    afterEach(async () => {
+      while (cleanupStores.length > 0) await cleanupStores.pop()?.clear();
+    });
+
+    it("refuses on a schema-managed Store and leaves the adopted transaction usable, so later Store writes keep working", async () => {
+      const backend = context.getBackend();
+      if (!backend.capabilities.execution.interactiveTransactions) return;
+      const [store] = await createAdapterStoreWithSchema(
+        adoptedClearGraph("adopted_clear_schema_managed"),
+        backend,
+      );
+      const [history] = await createAdapterStoreWithSchema(
+        adoptedClearGraph("adopted_clear_schema_managed_history"),
+        backend,
+        { history: true },
+      );
+      cleanupStores.push(store, history);
+      await store.nodes.AdoptedClearPerson.create({ name: "Seed" });
+      await history.nodes.AdoptedClearPerson.create({ name: "History Seed" });
+      const versionBefore = requireDefined(store.introspect().schemaVersion);
+
+      const refusals = await backend.transactionWithNative(
+        async (_target, native) => {
+          const adopted = store.withTransaction(native);
+          const adoptedRefusal = await adopted
+            .clear()
+            .catch((error: unknown) => error);
+          await adopted.nodes.AdoptedClearPerson.create({ name: "Adopted" });
+          let recordedRefusal: unknown;
+          await history.withRecordedTransaction(native, async (tx) => {
+            recordedRefusal = await tx.clear().catch((error: unknown) => error);
+            await tx.nodes.AdoptedClearPerson.create({ name: "Recorded" });
+          });
+          return [adoptedRefusal, recordedRefusal];
+        },
+      );
+
+      for (const refusal of refusals) {
+        expect(refusal).toBeInstanceOf(ConfigurationError);
+        expect((refusal as ConfigurationError).details).toMatchObject({
+          code: "ADOPTED_TRANSACTION_CLEAR_UNSUPPORTED",
+        });
+      }
+      expect(await backend.getActiveSchema(store.graphId)).toMatchObject({
+        version: versionBefore,
+      });
+
+      // The caller's commit kept every write, and the Store still writes
+      // through its own collections and through a Store-owned transaction.
+      await store.nodes.AdoptedClearPerson.create({ name: "Root" });
+      await store.transaction(async (tx) => {
+        await tx.nodes.AdoptedClearPerson.create({ name: "Owned" });
+      });
+      await history.nodes.AdoptedClearPerson.create({ name: "History Root" });
+      const people = await store.nodes.AdoptedClearPerson.find();
+      expect(people.map((person) => person.name).toSorted()).toEqual([
+        "Adopted",
+        "Owned",
+        "Root",
+        "Seed",
+      ]);
+      const historyPeople = await history.nodes.AdoptedClearPerson.find();
+      expect(historyPeople.map((person) => person.name).toSorted()).toEqual([
+        "History Root",
+        "History Seed",
+        "Recorded",
+      ]);
+    });
+
+    it("clears an unversioned Store on commit, keeps it on rollback, and later Store writes keep working", async () => {
+      const backend = context.getBackend();
+      if (!backend.capabilities.execution.interactiveTransactions) return;
+      const store = createAdapterStore(
+        adoptedClearGraph("adopted_clear_unversioned"),
+        backend,
+      );
+      cleanupStores.push(store);
+      await store.nodes.AdoptedClearPerson.create({ name: "Seed" });
+
+      const rollback = new Error("caller rolls back");
+      await expect(
+        backend.transactionWithNative(async (_target, native) => {
+          const adopted = store.withTransaction(native);
+          await adopted.clear();
+          await adopted.nodes.AdoptedClearPerson.create({ name: "Discarded" });
+          throw rollback;
+        }),
+      ).rejects.toBe(rollback);
+      const afterRollback = await store.nodes.AdoptedClearPerson.find();
+      expect(afterRollback.map((person) => person.name)).toEqual(["Seed"]);
+
+      await backend.transactionWithNative(async (_target, native) => {
+        await store.withTransaction(native).clear();
+        // A second adoption of the same open transaction writes after it.
+        await store
+          .withTransaction(native)
+          .nodes.AdoptedClearPerson.create({ name: "Fresh" });
+      });
+
+      await store.nodes.AdoptedClearPerson.create({ name: "Root" });
+      await store.transaction(async (tx) => {
+        await tx.nodes.AdoptedClearPerson.create({ name: "Owned" });
+      });
+      const people = await store.nodes.AdoptedClearPerson.find();
+      expect(people.map((person) => person.name).toSorted()).toEqual([
+        "Fresh",
+        "Owned",
+        "Root",
+      ]);
+    });
+  });
+}
+
+const AdoptedClearPerson = defineNode("AdoptedClearPerson", {
+  schema: z.object({ name: z.string() }),
+});
+
+function adoptedClearGraph(id: string) {
+  return defineGraph({
+    id,
+    nodes: { AdoptedClearPerson: { type: AdoptedClearPerson } },
+    edges: {},
   });
 }
