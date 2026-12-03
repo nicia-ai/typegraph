@@ -38,7 +38,6 @@ import {
   type TemporalFilterPass,
   type VariableLengthTraversal,
 } from "./passes";
-import { type LogicalPlan, lowerRecursiveQueryToLogicalPlan } from "./plan";
 import { compileKindFilter as sharedCompileKindFilter } from "./predicate-utils";
 import {
   assertRecursiveTraversalSupported,
@@ -206,8 +205,6 @@ export function compileKindQualifiedToken(
 type RecursiveQueryPassState = Readonly<{
   ast: QueryAst;
   ctx: PredicateCompilerContext;
-  graphId: string;
-  logicalPlan: LogicalPlan | undefined;
   requiredColumnsByAlias: RequiredColumnsByAlias | undefined;
   temporalFilterPass: TemporalFilterPass | undefined;
   traversal: VariableLengthTraversal | undefined;
@@ -215,14 +212,11 @@ type RecursiveQueryPassState = Readonly<{
 
 function runRecursiveQueryPassPipeline(
   ast: QueryAst,
-  graphId: string,
   ctx: PredicateCompilerContext,
 ): RecursiveQueryPassState {
   let state: RecursiveQueryPassState = {
     ast,
     ctx,
-    graphId,
-    logicalPlan: undefined,
     requiredColumnsByAlias: undefined,
     temporalFilterPass: undefined,
     traversal: undefined,
@@ -286,28 +280,6 @@ function runRecursiveQueryPassPipeline(
     },
   });
   state = columnPruningPass.state;
-
-  const logicalPlanPass = runCompilerPass(state, {
-    name: "logical_plan",
-    execute(currentState): LogicalPlan {
-      const loweringInput = {
-        ast: currentState.ast,
-        dialect: currentState.ctx.dialect.name,
-        graphId: currentState.graphId,
-        ...(currentState.traversal === undefined ?
-          {}
-        : { traversal: currentState.traversal }),
-      };
-      return lowerRecursiveQueryToLogicalPlan(loweringInput);
-    },
-    update(currentState, logicalPlan): RecursiveQueryPassState {
-      return {
-        ...currentState,
-        logicalPlan,
-      };
-    },
-  });
-  state = logicalPlanPass.state;
 
   return state;
 }
@@ -429,11 +401,10 @@ function compileVariableLengthQueryWithRecursiveCteStrategy(
   ctx: PredicateCompilerContext,
   seedQuery?: SqlFragment,
 ): SqlFragment {
-  const passState = runRecursiveQueryPassPipeline(ast, graphId, ctx);
+  const passState = runRecursiveQueryPassPipeline(ast, ctx);
 
   const { dialect } = ctx;
   const {
-    logicalPlan,
     requiredColumnsByAlias,
     temporalFilterPass,
     traversal: vlTraversal,
@@ -442,11 +413,6 @@ function compileVariableLengthQueryWithRecursiveCteStrategy(
   if (temporalFilterPass === undefined) {
     throw new CompilerInvariantError(
       "Temporal filter pass did not initialize temporal state",
-    );
-  }
-  if (logicalPlan === undefined) {
-    throw new CompilerInvariantError(
-      "Logical plan pass did not initialize plan state",
     );
   }
   if (vlTraversal === undefined) {
@@ -511,7 +477,6 @@ function compileVariableLengthQueryWithRecursiveCteStrategy(
   return emitRecursiveQuerySql({
     depthFilter,
     ...(limitOffset === undefined ? {} : { limitOffset }),
-    logicalPlan,
     ...(orderBy === undefined ? {} : { orderBy }),
     ...(precedingCtes.length === 0 ? {} : { precedingCtes }),
     projection,

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import {
   seedCompaniesForSetOperations,
+  seedKnowsChain,
   seedPeopleCompaniesForOptionalTraversals,
 } from "./seed-helpers";
 import { type IntegrationTestContext } from "./test-context";
@@ -351,4 +352,74 @@ export function registerSetOperationIntegrationTests(
       expect(results.toSorted()).toEqual(["Alice"]);
     });
   });
+
+  // A single variable-length leaf is not refused by the set-operation compiler.
+  // These cases pin only that such a union executes and returns the rows of
+  // both operands; the compound operator compares the leaf's full recursive
+  // row, not the selected fields, so they do not certify UNION deduplication.
+  describe("Set Operations with variable-length traversal leaves", () => {
+    beforeEach(async () => {
+      const store = context.getStore();
+      await seedKnowsChain(store);
+    });
+
+    it("executes a union of two leaves with a single required variable-length traversal", async () => {
+      const store = context.getStore();
+      function reachableFrom(startName: string) {
+        return store
+          .query()
+          .from("Person", "p")
+          .whereNode("p", (p) => p.name.eq(startName))
+          .traverse("knows", "e")
+          .recursive()
+          .to("Person", "friend")
+          .select((ctx) => ({ p: ctx.p.name, f: ctx.friend.name }));
+      }
+
+      const results = await reachableFrom("Bob")
+        .union(reachableFrom("Diana"))
+        .execute();
+
+      expect(sortStartFriendRows(results)).toEqual([
+        { p: "Bob", f: "Charlie" },
+        { p: "Bob", f: "Diana" },
+        { p: "Bob", f: "Eve" },
+        { p: "Diana", f: "Eve" },
+      ]);
+    });
+
+    it("executes a union of two leaves with a single optional variable-length traversal", async () => {
+      const store = context.getStore();
+      function optionallyReachableFrom(startName: string) {
+        return store
+          .query()
+          .from("Person", "p")
+          .whereNode("p", (p) => p.name.eq(startName))
+          .optionalTraverse("knows", "e")
+          .recursive()
+          .to("Person", "friend")
+          .select((ctx) => ({ p: ctx.p.name, f: ctx.friend?.name }));
+      }
+
+      const results = await optionallyReachableFrom("Diana")
+        .union(optionallyReachableFrom("Eve"))
+        .execute();
+
+      // Eve knows nobody, so her optional leaf keeps her with no friend.
+      expect(sortStartFriendRows(results)).toEqual([
+        { p: "Diana", f: "Eve" },
+        { p: "Eve", f: undefined },
+      ]);
+    });
+  });
+}
+
+type StartFriendRow = Readonly<{ p: string; f: string | undefined }>;
+
+function sortStartFriendRows(
+  rows: readonly StartFriendRow[],
+): readonly StartFriendRow[] {
+  return rows.toSorted((left, right) =>
+    `${left.p}:${left.f ?? ""}`.localeCompare(`${right.p}:${right.f ?? ""}`),
+  );
 }

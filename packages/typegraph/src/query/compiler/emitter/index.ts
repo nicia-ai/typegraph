@@ -1,23 +1,5 @@
-export {
-  inspectRecursiveProjectPlan,
-  inspectSetOperationPlan,
-  inspectStandardProjectPlan,
-  type ProjectPlanShape,
-  type SetOperationPlanShape,
-} from "./plan-inspector";
-export {
-  emitRecursiveQuerySql,
-  type RecursiveQueryEmitterInput,
-} from "./recursive";
-export {
-  emitSetOperationQuerySql,
-  type SetOperationQueryEmitterInput,
-} from "./set-operations";
-export {
-  emitStandardQuerySql,
-  type StandardFromClause,
-  type StandardQueryEmitterInput,
-} from "./standard";
+export { emitRecursiveQuerySql } from "./recursive";
+export { emitStandardQuerySql, type StandardFromClause } from "./standard";
 export {
   buildLateMaterializedOuterOrderBy,
   buildLateMaterializedOuterProjection,

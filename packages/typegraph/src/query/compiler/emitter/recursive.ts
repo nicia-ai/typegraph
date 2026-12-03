@@ -1,13 +1,9 @@
-import { CompilerInvariantError } from "../../../errors";
 import { sql, type SqlFragment } from "../../sql-fragment";
 import { markRecursivePlan } from "../../sql-intent";
-import { type LogicalPlan } from "../plan";
-import { inspectRecursiveProjectPlan } from "./plan-inspector";
 
 export type RecursiveQueryEmitterInput = Readonly<{
   depthFilter: SqlFragment;
   limitOffset?: SqlFragment;
-  logicalPlan: LogicalPlan;
   orderBy?: SqlFragment;
   /**
    * Non-recursive CTE definitions the recursive CTE reads, in dependency order.
@@ -19,42 +15,9 @@ export type RecursiveQueryEmitterInput = Readonly<{
   resultAlias?: string;
 }>;
 
-function assertRecursiveEmitterClauseAlignment(
-  logicalPlan: LogicalPlan,
-  input: RecursiveQueryEmitterInput,
-): void {
-  const planShape = inspectRecursiveProjectPlan(logicalPlan);
-  if (planShape.hasSort && input.orderBy === undefined) {
-    throw new CompilerInvariantError(
-      "Recursive SQL emitter expected ORDER BY clause for plan containing a sort node",
-      { component: "recursive-emitter" },
-    );
-  }
-  if (!planShape.hasSort && input.orderBy !== undefined) {
-    throw new CompilerInvariantError(
-      "Recursive SQL emitter received ORDER BY clause for a plan without sort nodes",
-      { component: "recursive-emitter" },
-    );
-  }
-  if (planShape.hasLimitOffset && input.limitOffset === undefined) {
-    throw new CompilerInvariantError(
-      "Recursive SQL emitter expected LIMIT/OFFSET clause for plan containing a limit_offset node",
-      { component: "recursive-emitter" },
-    );
-  }
-  if (!planShape.hasLimitOffset && input.limitOffset !== undefined) {
-    throw new CompilerInvariantError(
-      "Recursive SQL emitter received LIMIT/OFFSET clause for a plan without limit_offset nodes",
-      { component: "recursive-emitter" },
-    );
-  }
-}
-
 export function emitRecursiveQuerySql(
   input: RecursiveQueryEmitterInput,
 ): SqlFragment {
-  assertRecursiveEmitterClauseAlignment(input.logicalPlan, input);
-
   const cteList = sql.join(
     [...(input.precedingCtes ?? []), input.recursiveCte],
     sql`, `,

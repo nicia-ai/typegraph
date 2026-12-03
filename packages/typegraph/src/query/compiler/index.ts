@@ -8,13 +8,6 @@ import { requireDefined } from "../../utils/presence";
 
 // Re-export sub-modules
 export {
-  type LogicalPlan,
-  type LogicalPlanNode,
-  lowerRecursiveQueryToLogicalPlan,
-  lowerSetOperationToLogicalPlan,
-  lowerStandardQueryToLogicalPlan,
-} from "./plan";
-export {
   compileAggregateExpr,
   compileFieldColumn,
   compileFieldValue,
@@ -132,8 +125,10 @@ import {
   compileIdentityClassCte,
   IDENTITY_CLASS_CTE_ALIAS,
 } from "./identity-traversal";
-import { type TemporalFilterPass } from "./passes";
-import { type LogicalPlan, type LogicalPlanNode } from "./plan";
+import {
+  hasMultiTraversalVariableLength,
+  type TemporalFilterPass,
+} from "./passes";
 import {
   compileKindFilter,
   compilePredicateClauses,
@@ -596,7 +591,10 @@ function compileQueryInExpressionContext(
   // Check for variable-length traversals
   if (standardAst === undefined) {
     const recursive =
-      ast.traversals.length > 1 || ast.traversals[0]?.optional === true ?
+      (
+        hasMultiTraversalVariableLength(ast) ||
+        ast.traversals[0]?.optional === true
+      ) ?
         compileMultiStageRecursiveQuery(ast, graphId, ctx)
       : compileVariableLengthQuery(ast, graphId, ctx);
     // A recursive statement registers no names; its own reads are dropped
@@ -749,7 +747,7 @@ export function compileSetOperation(
   // clock samples microseconds apart and disagree about a row created between
   // them.
   const combined = withPinnedReadInstant(() =>
-    compileSetOp(op, graphId, adapter, compileOperand, options_.vectorStrategy),
+    compileSetOp(op, graphId, adapter, compileOperand),
   );
   if (annIndexTypes.size > 0) {
     markAnnIndexScan(combined, [...annIndexTypes]);
@@ -1009,7 +1007,6 @@ function compileCountAggregateFastPath(
   graphId: string,
   ctx: PredicateCompilerContext,
   names: SqlStatementNames,
-  logicalPlan: LogicalPlan,
   requiredColumnsByAlias: RequiredColumnsByAlias | undefined,
   predicateIndex: PredicateIndex,
   temporalFilterPass: TemporalFilterPass,
@@ -1316,14 +1313,7 @@ function compileCountAggregateFastPath(
   // When the LIMIT/OFFSET was pushed into the start CTE, the outer SELECT
   // must not re-apply it — the start CTE already produced exactly the
   // requested page, and the outer LEFT JOIN preserves its cardinality.
-  // Re-applying would double-offset and produce an empty page. Rewrite
-  // the logical plan to match: the emitter asserts plan shape aligns
-  // with emitted SQL, so dropping the clause and leaving the plan's
-  // `limit_offset` node behind would trip an invariant.
-  const emittedLogicalPlan =
-    startCteLimit === undefined ? logicalPlan : (
-      stripLimitOffsetFromPlan(logicalPlan)
-    );
+  // Re-applying would double-offset and produce an empty page.
   const limitOffset =
     startCteLimit === undefined ?
       buildLimitOffsetClause({ limit: ast.limit, offset: ast.offset, dialect })
@@ -1334,30 +1324,8 @@ function compileCountAggregateFastPath(
     fromClause: { sql: fromClause, relations: [startCteName, countCteAlias] },
     ...(orderBy === undefined ? {} : { orderBy }),
     ...(limitOffset === undefined ? {} : { limitOffset }),
-    logicalPlan: emittedLogicalPlan,
     projection,
   });
-}
-
-/**
- * Returns a copy of the logical plan with every `limit_offset` node
- * elided. Used when the count aggregate fast path pushes LIMIT/OFFSET
- * into the start CTE — the outer SELECT then carries no LIMIT/OFFSET,
- * so the logical plan must not either or the emitter invariant check
- * will disagree with the emitted SQL.
- */
-function stripLimitOffsetFromPlan(plan: LogicalPlan): LogicalPlan {
-  return { ...plan, root: stripLimitOffsetFromPlanNode(plan.root) };
-}
-
-function stripLimitOffsetFromPlanNode(node: LogicalPlanNode): LogicalPlanNode {
-  if (node.op === "limit_offset") {
-    return stripLimitOffsetFromPlanNode(node.input);
-  }
-  if ("input" in node) {
-    return { ...node, input: stripLimitOffsetFromPlanNode(node.input) };
-  }
-  return node;
 }
 
 /**
@@ -1590,7 +1558,6 @@ function compileLateMaterializedQuery(
   graphId: string,
   ctx: PredicateCompilerContext,
   names: SqlStatementNames,
-  logicalPlan: LogicalPlan,
   predicateIndex: PredicateIndex,
   temporalFilterPass: TemporalFilterPass,
   collapsedTraversalCteAlias: string | undefined,
@@ -1644,7 +1611,6 @@ function compileLateMaterializedQuery(
     ctes,
     fromClause: buildLateMaterializedOuterFromClause(ast, graphId, ctx),
     ...(orderBy === undefined ? {} : { orderBy }),
-    logicalPlan: stripLimitOffsetFromPlan(logicalPlan),
     projection: buildLateMaterializedOuterProjection(ast, dialect, names),
   });
 }
@@ -1761,24 +1727,17 @@ function compileStandardQueryWithCteStrategy(
     effectiveLimit,
     fulltextPredicate,
     fusion,
-    logicalPlan,
     predicateIndex,
     requiredColumnsByAlias,
     shouldCollapseLinearTraversalRowset,
     temporalFilterPass,
     traversalCteLimit,
     vectorPredicate,
-  } = runStandardQueryPassPipeline(ast, graphId, callerContext);
+  } = runStandardQueryPassPipeline(ast, callerContext);
 
   if (temporalFilterPass === undefined) {
     throw new CompilerInvariantError(
       "Temporal filter pass did not initialize temporal state",
-      { phase: "standard-pass-pipeline" },
-    );
-  }
-  if (logicalPlan === undefined) {
-    throw new CompilerInvariantError(
-      "Logical plan pass did not initialize plan state",
       { phase: "standard-pass-pipeline" },
     );
   }
@@ -1796,7 +1755,6 @@ function compileStandardQueryWithCteStrategy(
       graphId,
       ctx,
       names,
-      logicalPlan,
       requiredColumnsByAlias,
       predicateIndex,
       temporalFilterPass,
@@ -1810,7 +1768,6 @@ function compileStandardQueryWithCteStrategy(
       graphId,
       ctx,
       names,
-      logicalPlan,
       predicateIndex,
       temporalFilterPass,
       collapsedTraversalCteAlias,
@@ -1949,7 +1906,6 @@ function compileStandardQueryWithCteStrategy(
     ...(having === undefined ? {} : { having }),
     ...(orderBy === undefined ? {} : { orderBy }),
     ...(limitOffset === undefined ? {} : { limitOffset }),
-    logicalPlan,
     projection: sql.join(
       [
         projection,
