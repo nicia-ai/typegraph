@@ -14,6 +14,9 @@ const config: KnipConfig = {
         // workerd entry for the do-sqlite test lane: its default export
         // is loaded by @cloudflare/vitest-pool-workers, not imported.
         "tests/do-sqlite/worker.ts",
+        // Run in a child process by lazy-backend-heap.test.ts, so its heap
+        // is measured apart from the test runner's; never imported.
+        "tests/fixtures/lazy-backend-heap-probe.ts",
       ],
       // `cloudflare:test` / `cloudflare:workers` are workerd virtual
       // modules provided by the pool at runtime, not npm packages.

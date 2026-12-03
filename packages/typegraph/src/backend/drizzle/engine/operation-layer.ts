@@ -30,10 +30,7 @@ import type {
   TransactionBackend,
 } from "../../types";
 import type { ContributionMaterializer } from "../contribution-materializations";
-import type {
-  CompiledSqlQuery,
-  ExecutableSql,
-} from "../execution/types";
+import type { CompiledSqlQuery, ExecutableSql } from "../execution/types";
 import {
   type createCommonOperationBackend,
   type InternalOperationBackend,
@@ -51,7 +48,9 @@ import type { EngineTableNames } from "./profile";
  * module-private in `../operation-backend-core`, and re-declaring its shape
  * by hand is exactly the kind of second copy that drifts.
  */
-type CommonOperationOptions = Parameters<typeof createCommonOperationBackend>[0];
+type CommonOperationOptions = Parameters<
+  typeof createCommonOperationBackend
+>[0];
 
 /**
  * The operation-layer fusion knobs `buildCommonOperationOptions` reads to
@@ -162,8 +161,10 @@ export function buildCommonOperationOptions(
     commandSession: deps.commandSession,
     observeEdgeInsertAbort: deps.observeEdgeInsertAbort,
     execution: deps.execution,
-    ...(atomicSqlProgramExecutorExcludedAtScope ||
-    deps.atomicSqlProgramExecutor === undefined ?
+    ...((
+      atomicSqlProgramExecutorExcludedAtScope ||
+      deps.atomicSqlProgramExecutor === undefined
+    ) ?
       {}
     : { atomicSqlProgramExecutor: deps.atomicSqlProgramExecutor }),
     nowIso: deps.nowIso,
@@ -327,18 +328,71 @@ export function createEngineOperationBackend(
     ...rawSqlMembers,
     ...vectorMembers,
     ...contributionOperationMembers,
+    ...createEngineInlineMembers({
+      lockSchemaVersionForWrite,
+      compile,
+      capabilities,
+      dialect,
+      tableNames,
+      fulltextStrategy,
+      ...(vectorStrategy === undefined ? {} : { vectorStrategy }),
+      ...(fenceSql === undefined ? {} : { fenceSql }),
+    }),
+    ...fulltextMembers,
+  };
+}
 
+/** What {@link createEngineInlineMembers} assembles: the dependencies that are members by value, plus the two closures. */
+export type EngineInlineMembersDeps = Pick<
+  CreateEngineOperationBackendDeps,
+  | "lockSchemaVersionForWrite"
+  | "compile"
+  | "capabilities"
+  | "dialect"
+  | "tableNames"
+  | "fulltextStrategy"
+  | "vectorStrategy"
+  | "fenceSql"
+>;
+
+/** The members every dialect's operation backend carries inline rather than from a member group. */
+export type EngineInlineMembers = Pick<
+  InternalOperationBackend,
+  | "capabilities"
+  | "dialect"
+  | "tableNames"
+  | "fulltextStrategy"
+  | "vectorStrategy"
+  | "fenceSql"
+  | "lockSchemaVersionForWrite"
+  | "compileSql"
+>;
+
+/**
+ * The single owner of the operation backend's inline members, for a root
+ * backend and a transaction-scoped one alike.
+ */
+export function createEngineInlineMembers(
+  deps: EngineInlineMembersDeps,
+): EngineInlineMembers {
+  const {
+    lockSchemaVersionForWrite,
+    compile,
+    capabilities,
+    dialect,
+    tableNames,
+    fulltextStrategy,
+    vectorStrategy,
+    fenceSql,
+  } = deps;
+  return {
     capabilities,
     dialect,
     tableNames,
     ...(fulltextStrategy === undefined ? {} : { fulltextStrategy }),
     ...(vectorStrategy === undefined ? {} : { vectorStrategy }),
     ...(fenceSql === undefined ? {} : { fenceSql }),
-
     lockSchemaVersionForWrite,
-
-    ...fulltextMembers,
-
     compileSql(
       query: SqlFragment,
     ): Readonly<{ sql: string; params: readonly unknown[] }> {

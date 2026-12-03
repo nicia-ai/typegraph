@@ -9,7 +9,8 @@
  *
  * The object keeps a plain object's observable shape: its prototype is
  * `Object.prototype`, and every member is an own, enumerable, configurable
- * key before and after it is built. A built member is memoized on the
+ * key before and after it is built, enumerated in the order its group is
+ * declared and the group returns it. A built member is memoized on the
  * object, so `tx.member === tx.member`.
  *
  * Mutation keeps a plain object's semantics by building first: assigning or
@@ -22,8 +23,25 @@ import { CompilerInvariantError } from "../errors";
 /** One group: today's construction call for a set of members, run with one transaction's context. */
 export type LazyMemberGroup<Context> = Readonly<{
   name: string;
+  /**
+   * Built for every object before it is returned. Only for a group whose key
+   * set depends on the object's context, which no recorded key map can hold.
+   */
+  eager?: true;
   build: (context: Context) => Readonly<Record<string, unknown>>;
 }>;
+
+type UnionToIntersection<U> =
+  (U extends unknown ? (union: U) => void : never) extends (
+    (intersection: infer I) => void
+  ) ?
+    I
+  : never;
+
+/** Every member a set of groups builds, as one object type. */
+export type LazyGroupMembers<
+  Groups extends readonly Readonly<{ build: (context: never) => object }>[],
+> = UnionToIntersection<ReturnType<Groups[number]["build"]>>;
 
 const LAZY_CONTEXT = Symbol("lazyBackendContext");
 const LAZY_BUILT_GROUPS = Symbol("lazyBackendBuiltGroups");
@@ -40,10 +58,12 @@ type LazyTarget<Context> = Record<PropertyKey, unknown> & {
 /** Key strings only, never a member: a recorded map pins no transaction. */
 type LazyKeyMap = Readonly<{
   groupOfKey: ReadonlyMap<string, number>;
-  keyCountOfGroup: readonly number[];
-  /** Every mapped key, in recording order. */
-  keys: readonly string[];
+  /** Each group's keys in build order; empty for an eager group, whose keys are recorded per object. */
+  keysOfGroup: readonly (readonly string[])[];
 }>;
+
+/** One object's eager-group keys, indexed by group; `undefined` for a lazy group. */
+type EagerKeysByGroup = readonly (readonly string[] | undefined)[];
 
 /** The group whose `build` is running, for the re-entrancy refusal; `undefined` when none is. */
 let buildingGroupName: string | undefined;
@@ -76,31 +96,36 @@ function runGroupBuild<Context>(
   }
 }
 
+function refuseSharedKey<Context>(
+  groups: readonly LazyMemberGroup<Context>[],
+  key: string,
+  indexes: readonly [number, number],
+): never {
+  const names = indexes
+    .toSorted((left, right) => left - right)
+    .map((index) => groupAt(groups, index).name);
+  throw new CompilerInvariantError(
+    `lazy backend key ${key} is returned by groups ${names.join(" and ")}`,
+    { key, groups: names },
+  );
+}
+
 function recordKeyMap<Context>(
   groups: readonly LazyMemberGroup<Context>[],
   builtGroups: readonly Readonly<Record<string, unknown>>[],
 ): LazyKeyMap {
   const groupOfKey = new Map<string, number>();
-  const keyCountOfGroup: number[] = [];
+  const keysOfGroup: string[][] = [];
   for (const [index, members] of builtGroups.entries()) {
     const keys = Object.keys(members);
-    keyCountOfGroup.push(keys.length);
+    keysOfGroup.push(keys);
     for (const key of keys) {
       const prior = groupOfKey.get(key);
-      if (prior !== undefined) {
-        const names = [
-          groupAt(groups, prior).name,
-          groupAt(groups, index).name,
-        ];
-        throw new CompilerInvariantError(
-          `lazy backend key ${key} is returned by groups ${names.join(" and ")}`,
-          { key, groups: names },
-        );
-      }
+      if (prior !== undefined) refuseSharedKey(groups, key, [prior, index]);
       groupOfKey.set(key, index);
     }
   }
-  return { groupOfKey, keyCountOfGroup, keys: [...groupOfKey.keys()] };
+  return { groupOfKey, keysOfGroup };
 }
 
 function defineMembers(
@@ -121,6 +146,7 @@ function defineMembers(
 function createLazyHandler<Context>(
   groups: readonly LazyMemberGroup<Context>[],
   keyMap: LazyKeyMap,
+  eagerKeysOfTarget: WeakMap<object, EagerKeysByGroup>,
 ): ProxyHandler<LazyTarget<Context>> {
   function pendingGroupOf(
     target: LazyTarget<Context>,
@@ -155,7 +181,7 @@ function createLazyHandler<Context>(
     const members = runGroupBuild(group, context as Context);
     const keys = Object.keys(members);
     if (
-      keys.length !== keyMap.keyCountOfGroup[index] ||
+      keys.length !== keyMap.keysOfGroup[index]?.length ||
       keys.some((member) => keyMap.groupOfKey.get(member) !== index)
     ) {
       throw new CompilerInvariantError(
@@ -176,7 +202,9 @@ function createLazyHandler<Context>(
   }
 
   function materializeAll(target: LazyTarget<Context>): void {
-    for (const key of keyMap.keys) readMember(target, key);
+    for (const keys of keyMap.keysOfGroup) {
+      for (const key of keys) readMember(target, key);
+    }
     Reflect.deleteProperty(target, LAZY_CONTEXT);
     Reflect.deleteProperty(target, LAZY_BUILT_GROUPS);
   }
@@ -195,19 +223,21 @@ function createLazyHandler<Context>(
       return pendingGroupOf(target, key) !== undefined || key in target;
     },
     ownKeys(target) {
+      const eagerKeys = eagerKeysOfTarget.get(target);
       const keys: (string | symbol)[] = [];
-      for (const key of keyMap.keys) {
-        if (
-          Object.hasOwn(target, key) ||
-          pendingGroupOf(target, key) !== undefined
-        ) {
-          keys.push(key);
+      for (const [index, recordedKeys] of keyMap.keysOfGroup.entries()) {
+        for (const key of eagerKeys?.[index] ?? recordedKeys) {
+          if (
+            Object.hasOwn(target, key) ||
+            pendingGroupOf(target, key) !== undefined
+          ) {
+            keys.push(key);
+          }
         }
       }
+      const declared = new Set(keys);
       for (const key of Reflect.ownKeys(target)) {
-        if (isPrivateKey(key)) continue;
-        if (typeof key === "string" && keyMap.groupOfKey.has(key)) continue;
-        keys.push(key);
+        if (!isPrivateKey(key) && !declared.has(key)) keys.push(key);
       }
       return keys;
     },
@@ -241,13 +271,61 @@ function createLazyHandler<Context>(
 }
 
 /**
+ * Builds every group into one plain object, refusing a key two groups return:
+ * the eager assembly of the same groups a lazy factory builds on demand.
+ */
+export function buildBackendMembers<
+  Context,
+  Groups extends readonly LazyMemberGroup<Context>[],
+>(groups: Groups, context: Context): LazyGroupMembers<Groups> {
+  const builtGroups = groups.map((group) => runGroupBuild(group, context));
+  recordKeyMap(groups, builtGroups);
+  const members: Record<PropertyKey, unknown> = {};
+  for (const built of builtGroups) defineMembers(members, built);
+  return members as LazyGroupMembers<Groups>;
+}
+
+/** The group that already put `key` on an object under construction, if any. */
+function priorGroupOf<Context>(
+  keyMap: LazyKeyMap,
+  eagerKeys: EagerKeysByGroup,
+  target: LazyTarget<Context>,
+  key: string,
+): number | undefined {
+  const lazy = keyMap.groupOfKey.get(key);
+  if (lazy !== undefined || !Object.hasOwn(target, key)) return lazy;
+  return eagerKeys.findIndex((keys) => keys?.includes(key) === true);
+}
+
+function defineEagerMembers<Context>(
+  groups: readonly LazyMemberGroup<Context>[],
+  keyMap: LazyKeyMap,
+  target: LazyTarget<Context>,
+  context: Context,
+): EagerKeysByGroup {
+  const eagerKeys: (readonly string[] | undefined)[] = [];
+  for (const [index, group] of groups.entries()) {
+    if (group.eager !== true) continue;
+    const members = runGroupBuild(group, context);
+    const keys = Object.keys(members);
+    for (const key of keys) {
+      const prior = priorGroupOf(keyMap, eagerKeys, target, key);
+      if (prior !== undefined) refuseSharedKey(groups, key, [prior, index]);
+    }
+    eagerKeys[index] = keys;
+    defineMembers(target, members);
+  }
+  return eagerKeys;
+}
+
+/**
  * Built once per connection. `groups` may close over connection constants only;
  * the context reaches a group only as `build`'s argument.
  *
  * The first object builds every group eagerly and records which group returns
  * each key; every later object builds a group on the first read of any of its
  * keys. A group never reads the object while it builds, and returns the same
- * key set for every context.
+ * key set for every context unless it is declared `eager`.
  */
 export function createLazyBackendFactory<Context, Backend extends object>(
   groups: readonly LazyMemberGroup<Context>[],
@@ -259,21 +337,44 @@ export function createLazyBackendFactory<Context, Backend extends object>(
     );
   }
   const allGroupsBuilt = 2 ** groups.length - 1;
-  let handler: ProxyHandler<LazyTarget<Context>> | undefined;
+  let eagerGroupsBuilt = 0;
+  const eagerKeysOfTarget = new WeakMap<object, EagerKeysByGroup>();
+  for (const [index, group] of groups.entries()) {
+    if (group.eager === true) eagerGroupsBuilt |= 1 << index;
+  }
+  let recorded:
+    | Readonly<{
+        keyMap: LazyKeyMap;
+        handler: ProxyHandler<LazyTarget<Context>>;
+      }>
+    | undefined;
 
   return (context) => {
     const target = {
       [LAZY_CONTEXT]: context,
-      [LAZY_BUILT_GROUPS]: 0,
+      [LAZY_BUILT_GROUPS]: eagerGroupsBuilt,
     } as LazyTarget<Context>;
-    if (handler === undefined) {
-      const builtGroups = groups.map((group) => runGroupBuild(group, context));
-      handler = createLazyHandler(groups, recordKeyMap(groups, builtGroups));
+    if (recorded === undefined) {
+      const builtGroups = groups.map((group) =>
+        group.eager === true ? {} : runGroupBuild(group, context),
+      );
+      const keyMap = recordKeyMap(groups, builtGroups);
+      recorded = {
+        keyMap,
+        handler: createLazyHandler(groups, keyMap, eagerKeysOfTarget),
+      };
       for (const members of builtGroups) defineMembers(target, members);
       target[LAZY_BUILT_GROUPS] = allGroupsBuilt;
     }
+    const eagerKeys = defineEagerMembers(
+      groups,
+      recorded.keyMap,
+      target,
+      context,
+    );
+    if (eagerGroupsBuilt !== 0) eagerKeysOfTarget.set(target, eagerKeys);
     // Every member is reached through the handler's traps, which keep a plain
     // object's own-key semantics, so the proxy has the backend's shape.
-    return new Proxy(target, handler) as unknown as Backend;
+    return new Proxy(target, recorded.handler) as unknown as Backend;
   };
 }

@@ -88,6 +88,9 @@ export function recordTransactionPortCalls(
     member: string,
     toCall: (args: readonly unknown[]) => PortCall,
   ): void {
+    // A lazy transaction backend reports a member it has not built yet as an
+    // accessor; reading it builds the member into a data property to spy on.
+    Reflect.get(owner, member);
     const descriptor = Object.getOwnPropertyDescriptor(owner, member);
     if (
       descriptor?.configurable !== true ||
@@ -302,9 +305,12 @@ const BUDGETS = {
     },
   },
   "owned capture on an adapter store": {
+    // `lockSchemaVersionForWrite` reads the active schema through the
+    // transaction backend it belongs to, which is the object measured here.
     sqlite: {
       execute: 3,
       executeStatement: 4,
+      getActiveSchema: 1,
       insertNode: 10,
       lockSchemaVersionForWrite: 1,
     },

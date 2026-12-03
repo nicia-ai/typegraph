@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
 import {
+  buildBackendMembers,
   createLazyBackendFactory,
   type LazyMemberGroup,
 } from "../src/backend/lazy-backend";
@@ -208,6 +209,127 @@ describe("lazy backend", () => {
         name: "CompilerInvariantError",
         message: "lazy backend key b is returned by groups first and second",
       }),
+    );
+  });
+
+  it("builds an eager group for every object, whose key set may vary by context", () => {
+    const { groups, builds } = countingGroups({ first: ["a"] });
+    const varying: LazyMemberGroup<TestContext> = {
+      name: "varying",
+      eager: true,
+      build: (context) =>
+        context.label === "with-extra" ? { extra: () => "extra" } : {},
+    };
+    const factory = createLazyBackendFactory<TestContext, Members>([
+      ...groups,
+      varying,
+    ]);
+    const recording = createObject(factory, "recording");
+    builds.clear();
+    const withExtra = createObject(factory, "with-extra");
+
+    console.log("keys:", Object.keys(recording), Object.keys(withExtra));
+    expect(Object.keys(recording)).toEqual(["a"]);
+    expect(Object.keys(withExtra)).toEqual(["a", "extra"]);
+    expect(builds.get("first")).toBeUndefined();
+  });
+
+  it("refuses a key returned by an eager group and a lazy one", () => {
+    const { groups } = countingGroups({ first: ["a"] });
+    const factory = createLazyBackendFactory<TestContext, Members>([
+      ...groups,
+      { name: "eagerA", eager: true, build: () => ({ a: () => "eager" }) },
+    ]);
+    expect(() => createObject(factory, "recording")).toThrow(
+      expect.objectContaining({
+        name: "CompilerInvariantError",
+        message: "lazy backend key a is returned by groups first and eagerA",
+      }),
+    );
+  });
+
+  it("refuses a key two eager groups return on any object", () => {
+    const factory = createLazyBackendFactory<TestContext, Members>([
+      { name: "eagerA", eager: true, build: () => ({ a: () => "eagerA" }) },
+      {
+        name: "eagerB",
+        eager: true,
+        build: (context) =>
+          context.label === "colliding" ? { a: () => "eagerB" } : {},
+      },
+    ]);
+    const recording = createObject(factory, "recording");
+
+    console.log("recording keys:", Object.keys(recording));
+    expect(() => createObject(factory, "colliding")).toThrow(
+      expect.objectContaining({
+        name: "CompilerInvariantError",
+        message: "lazy backend key a is returned by groups eagerA and eagerB",
+      }),
+    );
+  });
+
+  it.each([
+    { order: "eager before lazy", eagerFirst: true },
+    { order: "lazy before eager", eagerFirst: false },
+  ])(
+    "refuses a key an eager group shares with a lazy one on any object ($order)",
+    ({ eagerFirst }) => {
+      const lazyGroup: LazyMemberGroup<TestContext> = {
+        name: "lazyGroup",
+        build: () => ({ a: () => "lazy" }),
+      };
+      const eagerGroup: LazyMemberGroup<TestContext> = {
+        name: "eagerGroup",
+        eager: true,
+        build: (context) =>
+          context.label === "colliding" ? { a: () => "eager" } : {},
+      };
+      const groups =
+        eagerFirst ? [eagerGroup, lazyGroup] : [lazyGroup, eagerGroup];
+      const factory = createLazyBackendFactory<TestContext, Members>(groups);
+      createObject(factory, "recording");
+
+      expect(() => createObject(factory, "colliding")).toThrow(
+        expect.objectContaining({
+          name: "CompilerInvariantError",
+          message: `lazy backend key a is returned by groups ${groups.map((group) => group.name).join(" and ")}`,
+        }),
+      );
+    },
+  );
+
+  it("enumerates an eager group between lazy ones in declared order", () => {
+    const { groups } = countingGroups({ first: ["a", "b"], last: ["c"] });
+    const [first, last] = groups;
+    if (first === undefined || last === undefined) throw new Error("groups");
+    const ordered: readonly LazyMemberGroup<TestContext>[] = [
+      first,
+      { name: "middle", eager: true, build: () => ({ m: () => "middle" }) },
+      last,
+    ];
+    const holder: { assembled?: Members } = {};
+    holder.assembled = buildBackendMembers(ordered, {
+      label: "assembled",
+      self: () => holder.assembled,
+    });
+    const assembled = holder.assembled;
+    const factory = createLazyBackendFactory<TestContext, Members>(ordered);
+    const recording = createObject(factory, "recording");
+    const lazy = createObject(factory, "lazy");
+    const lazyReadLast = createObject(factory, "read-last");
+    void lazyReadLast["c"];
+
+    console.log("assembled keys:", Reflect.ownKeys(assembled));
+    console.log("recording keys:", Reflect.ownKeys(recording));
+    console.log("lazy keys:", Reflect.ownKeys(lazy));
+    console.log("read-last keys:", Reflect.ownKeys(lazyReadLast));
+    expect(Reflect.ownKeys(assembled)).toEqual(["a", "b", "m", "c"]);
+    expect(Reflect.ownKeys(recording)).toEqual(Reflect.ownKeys(assembled));
+    expect(Reflect.ownKeys(lazy)).toEqual(Reflect.ownKeys(assembled));
+    expect(Reflect.ownKeys(lazyReadLast)).toEqual(Reflect.ownKeys(assembled));
+    expect(Reflect.ownKeys(Object.freeze(lazy))).toEqual(
+      Reflect.ownKeys(assembled),
     );
   });
 

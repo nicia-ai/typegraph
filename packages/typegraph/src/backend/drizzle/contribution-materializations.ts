@@ -583,6 +583,31 @@ export function gateFulltextMethods(
   return gated;
 }
 
+/** The fulltext point-of-use gate one transaction binding applies. */
+export type FulltextGate = Readonly<{
+  assert: (graphId: string) => Promise<void>;
+  refuseUnavailable: RefuseUnavailableFulltext;
+}>;
+
+/**
+ * Tx-scoped variant: `members` with their fulltext methods gated, or
+ * unchanged on a binding path that applies no gate. The tx-scoped backend
+ * exposes RAW fulltext methods (no self-ensure); a transaction that never
+ * touches fulltext never asserts, so non-fulltext transactions stay free of
+ * any fulltext-init requirement.
+ */
+export function applyFulltextGate<Members extends GatableFulltextBackend>(
+  members: Members,
+  gate: FulltextGate | undefined,
+): Members {
+  return gate === undefined ? members : (
+      {
+        ...members,
+        ...gateFulltextMethods(members, gate.assert, gate.refuseUnavailable),
+      }
+    );
+}
+
 /**
  * Tx-scoped variant: a {@link TransactionBackend} with its fulltext
  * methods gated. The tx-scoped backend exposes RAW fulltext methods (no
