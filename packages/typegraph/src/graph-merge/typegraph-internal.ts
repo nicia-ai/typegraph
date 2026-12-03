@@ -26,7 +26,6 @@ export type {
   EngineRevision,
   EntityKey,
   GraphBackend,
-  GraphReadBackend,
   InsertEdgeParams,
   LineageDelta,
   NodeRow,
