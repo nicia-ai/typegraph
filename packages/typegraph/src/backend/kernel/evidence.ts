@@ -4,10 +4,7 @@
  * to the generation and the minting unit's epoch path, and presented through
  * one decision.
  */
-import {
-  observesEveryEarlierFenceHolder,
-  observesPostFenceCommits,
-} from "../command-contract";
+import { answersFenceQuestion } from "../command-contract";
 import type { GraphWriteFenceAcquisition } from "../types";
 import type {
   Evidence,
@@ -70,17 +67,7 @@ export function checkEvidence(
   return decided;
 }
 
-/** `question`, answered by its one owner in `command-contract.ts`. */
-function answersFenceQuestion(
-  acquisition: GraphWriteFenceAcquisition,
-  question: FenceQuestion,
-): boolean {
-  return question === "post-fence-commits" ?
-      observesPostFenceCommits(acquisition)
-    : observesEveryEarlierFenceHolder(acquisition);
-}
-
-/** `checkEvidence`, then `question` over what the acquisition observed. */
+/** `checkEvidence`, then `question`, answered by its one owner in `command-contract.ts`. */
 export function presentFenceEvidence(
   kernel: KernelState,
   operation: KernelOperation,

@@ -46,7 +46,7 @@ const REFUSAL_SUGGESTION =
   "A kernel refusal is raised before any statement. Map it to the caller's typed error at the Store boundary.";
 
 /** The error a kernel entry throws for a refusal. */
-export class KernelRefusalError extends ConfigurationError {
+class KernelRefusalError extends ConfigurationError {
   readonly refusal: KernelRefusal;
 
   constructor(refusal: KernelRefusal, options?: Readonly<{ cause?: unknown }>) {

@@ -9,7 +9,7 @@
  */
 import type { GenerationRecord, UnitRecord } from "./records";
 
-export function isClosed(unit: UnitRecord): boolean {
+function isClosed(unit: UnitRecord): boolean {
   return unit.state === "released" || unit.state === "rolledBack";
 }
 

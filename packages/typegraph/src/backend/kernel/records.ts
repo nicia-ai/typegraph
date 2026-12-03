@@ -53,7 +53,7 @@ function nextGenerationId(): GenerationId {
   return IDENTIFIERS.generation as GenerationId;
 }
 
-export function nextUnitId(): UnitId {
+function nextUnitId(): UnitId {
   IDENTIFIERS.unit += 1;
   return IDENTIFIERS.unit as UnitId;
 }

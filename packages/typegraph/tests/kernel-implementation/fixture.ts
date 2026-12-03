@@ -15,14 +15,14 @@ import {
 import type { TransactionBackend } from "../../src/backend/types";
 import { SQLITE_CAPABILITIES } from "../../src/backend/types";
 
-export const NO_FAILURE_EFFECT: FailureClass = Object.freeze({
+const NO_FAILURE_EFFECT: FailureClass = Object.freeze({
   abort: "none",
   effect: "none",
   engineEnded: false,
 });
 
 /** A failure the fake transport throws, carrying how the engine classified it. */
-export class FakeStatementFailure extends Error {
+class FakeStatementFailure extends Error {
   readonly failure: FailureClass;
 
   constructor(failure: FailureClass) {

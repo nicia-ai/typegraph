@@ -223,6 +223,41 @@ describe("epoch-path evidence (§15.8)", () => {
   });
 });
 
+describe("fence decisions (S5)", () => {
+  // Mutant: answersFenceQuestion selects the other owner for each question.
+  it("answers each question through its own owner over the acquisition", () => {
+    const { kernel, start } = openFixture();
+    const operation = start();
+    const acquisition = {
+      isolation: "serializable",
+      fenceRow: "advanced",
+    } as unknown as GraphWriteFenceAcquisition;
+    const evidence = kernel.mintEvidence(
+      operation,
+      "graph",
+      "fence",
+      acquisition,
+    );
+
+    expect(
+      kernel.presentFenceEvidence(
+        operation,
+        evidence,
+        "graph",
+        "post-fence-commits",
+      ).decision,
+    ).toBe("admitted");
+    expect(
+      kernel.presentFenceEvidence(
+        operation,
+        evidence,
+        "graph",
+        "every-earlier-holder",
+      ).decision,
+    ).toBe("stale-snapshot");
+  });
+});
+
 describe("the query bracket (§15 ruling 10)", () => {
   // Mutant: runQuery ends a thrown call "refused" on a live generation.
   it("a read that throws on a live generation ends as a failure and rethrows the original error", async () => {
