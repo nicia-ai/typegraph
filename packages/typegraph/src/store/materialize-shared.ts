@@ -4,6 +4,7 @@
  * this module centralizes focused bootstrap dispatch plus the bucketed
  * orchestration used by index materialization.
  */
+import { dispatch, hasStatement } from "../backend/statements";
 import { type GraphBackend } from "../backend/types";
 import { settleAll } from "../utils/settle-all";
 import { rootAdmitsConcurrentCalls } from "./root-savepoint-units";
@@ -29,7 +30,9 @@ export async function ensureFocusedStatusTable(
     await ensureFocused();
     return;
   }
-  await backend.bootstrapTables?.();
+  if (hasStatement(backend, "bootstrapTables")) {
+    await dispatch(backend, "bootstrapTables");
+  }
 }
 
 /**
