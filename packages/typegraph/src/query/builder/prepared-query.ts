@@ -24,6 +24,12 @@
  * on PostgreSQL with `executeRaw` available; `isRawExecutable` in
  * `sql-intent.ts` is the predicate that decides it.
  */
+import {
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../../backend/statements";
 import { type GraphBackend } from "../../backend/types";
 import { ConfigurationError, UnsupportedPredicateError } from "../../errors";
 import { readOwnProperty } from "../../utils/object";
@@ -72,9 +78,8 @@ import {
 import { type SchemaIntrospector } from "../schema-introspector";
 import { assertComparedOperand } from "./order-by-field";
 import {
-  enterQueryExecution,
-  exitQueryExecution,
   queryOperationSourceOf,
+  runQueryExecution,
   withQueryOperationSource,
 } from "./query-operation";
 import {
@@ -546,16 +551,16 @@ export type PreparedQueryConfig<R> = Readonly<{
 export class PreparedQuery<R> {
   readonly #ast: QueryAst;
   readonly #unoptimizedAst: QueryAst;
-  readonly #backend: GraphBackend;
+  readonly #backend: StatementSource;
   /**
-   * What {@link enterQueryExecution} reads at each `execute()`: the backend
+   * What {@link runQueryExecution} reads at each `execute()`: the backend
    * and the operation source (a query prepared inside a transaction enters one
    * operation of that transaction's session per execution), both copied out
    * of the configuration at construction. A prepared query is fixed when it is
    * built; the caller's configuration object is not retained, so changing it
    * afterwards changes nothing.
    */
-  readonly #execution: Readonly<{ backend: GraphBackend }>;
+  readonly #execution: Readonly<{ backend: StatementSource }>;
   readonly #dialect: SqlDialect;
   readonly #graphId: string;
   readonly #compileOptions: CompileQueryOptions;
@@ -607,11 +612,12 @@ export class PreparedQuery<R> {
   }
 
   #buildTemplate(ast: QueryAst): CompiledTemplate | undefined {
+    const { compileSql } = operationFacts(this.#backend);
     return buildQueryTemplate(
       ast,
       this.#graphId,
       this.#compileOptions,
-      this.#backend,
+      compileSql === undefined ? undefined : { compileSql },
     );
   }
 
@@ -630,17 +636,14 @@ export class PreparedQuery<R> {
     bindings: Readonly<Record<string, unknown>> = {},
   ): Promise<readonly R[]> {
     validateBindings(bindings, this.#parameterMetadata);
-    const backend = enterQueryExecution(this.#execution);
-    try {
-      return await this.#executeAdmitted(backend, bindings);
-    } finally {
-      exitQueryExecution(this.#execution);
-    }
+    return runQueryExecution(this.#execution, (source) =>
+      this.#executeAdmitted(source, bindings),
+    );
   }
 
   /** One {@link execute}, on the execution's admitted target. */
   async #executeAdmitted(
-    backend: GraphBackend,
+    source: StatementSource,
     bindings: Readonly<Record<string, unknown>>,
   ): Promise<readonly R[]> {
     if (
@@ -648,7 +651,7 @@ export class PreparedQuery<R> {
       !this.#selectiveExecutionDisabled
     ) {
       try {
-        const rows = await this.#executeRows(backend, this.#ast, bindings);
+        const rows = await this.#executeRows(source, this.#ast, bindings);
         return mapSelectiveResults<AliasMap, EdgeAliasMap, R>(
           rows,
           this.#state,
@@ -663,26 +666,26 @@ export class PreparedQuery<R> {
           // call's bindings, so retrying the same projection on every execute
           // would permanently double the statement count.
           this.#selectiveExecutionDisabled = true;
-          return this.#executeUnoptimized(backend, bindings);
+          return this.#executeUnoptimized(source, bindings);
         }
         if (error instanceof UnsupportedPredicateError) {
           // This failure can depend on the bound values. Keep the optimized
           // path available for a later execution with different bindings.
-          return this.#executeUnoptimized(backend, bindings);
+          return this.#executeUnoptimized(source, bindings);
         }
         throw error;
       }
     }
 
-    return this.#executeUnoptimized(backend, bindings);
+    return this.#executeUnoptimized(source, bindings);
   }
 
   async #executeUnoptimized(
-    backend: GraphBackend,
+    source: StatementSource,
     bindings: Readonly<Record<string, unknown>>,
   ): Promise<readonly R[]> {
     const rows = await this.#executeRows(
-      backend,
+      source,
       this.#unoptimizedAst,
       bindings,
     );
@@ -700,20 +703,25 @@ export class PreparedQuery<R> {
    * and compiling fresh when the backend cannot execute raw SQL text.
    */
   async #executeRows(
-    backend: GraphBackend,
+    source: StatementSource,
     ast: QueryAst,
     bindings: Readonly<Record<string, unknown>>,
   ): Promise<readonly Record<string, unknown>[]> {
-    const executeRaw = backend.executeRaw;
-    const template = executeRaw === undefined ? undefined : this.#template(ast);
-    if (template !== undefined && executeRaw !== undefined) {
+    const template =
+      hasStatement(source, "executeRaw") ? this.#template(ast) : undefined;
+    if (template !== undefined) {
       const params = fillTemplateParams(
         template.params,
         bindings,
         this.#dialect,
         this.#parameterMetadata.listParameters,
       );
-      const rawRows = await executeTemplate(executeRaw, template, params);
+      const rawRows = await executeTemplate(
+        <Row>(sqlText: string, templateParams: readonly unknown[]) =>
+          dispatch<Row>(source, "executeRaw", sqlText, templateParams),
+        template,
+        params,
+      );
       return transformPathColumns(rawRows, this.#state, this.#dialect);
     }
 
@@ -724,7 +732,11 @@ export class PreparedQuery<R> {
       this.#compileOptions,
       "decoded",
     );
-    const rawRows = await backend.execute<Record<string, unknown>>(compiled);
+    const rawRows = await dispatch<Record<string, unknown>>(
+      source,
+      "execute",
+      compiled,
+    );
     return transformPathColumns(rawRows, this.#state, this.#dialect);
   }
 }

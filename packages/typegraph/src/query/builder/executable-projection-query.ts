@@ -1,11 +1,15 @@
 import { backendDerivationRoot } from "../../backend/derive-backend";
+import {
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../../backend/statements";
 import type { GraphBackend, TransactionBackend } from "../../backend/types";
 import { ConfigurationError } from "../../errors";
 import {
-  type EnteredRead,
   enterTargetOperation,
-  enterTargetRead,
-  type StatementBackend,
+  runTargetRead,
   type StoreTransactionBackend,
 } from "../../store/operation-scope";
 import { withRecordedRelationsPrecondition } from "../../utils/sql-errors";
@@ -28,7 +32,7 @@ import {
   hasParameterReferences,
   validateQueryBindings,
 } from "./prepared-query";
-import { enterQueryExecution, exitQueryExecution } from "./query-operation";
+import { runQueryExecution } from "./query-operation";
 import {
   buildQueryTemplate,
   buildReadInstantTemplate,
@@ -189,12 +193,9 @@ export class ExecutableProjectionQuery<
 
   execute(): Promise<readonly Result[]> {
     this.#requireBackend();
-    return this.#executeOnStatementBackend(() => ({
-      backend: this.#enterExecution(),
-      release: () => {
-        exitQueryExecution(this.#config);
-      },
-    }));
+    return this.#executeWithBracket((run) =>
+      runQueryExecution(this.#config, run),
+    );
   }
   /** Runs on an explicitly supplied target, including store.batch() transactions. */
   executeOn(
@@ -203,28 +204,25 @@ export class ExecutableProjectionQuery<
   executeOn(
     backend: GraphBackend | StoreTransactionBackend,
   ): Promise<readonly Result[]> {
-    return this.#executeOnStatementBackend(() =>
-      enterTargetRead(enterTargetOperation(backend)),
+    return this.#executeWithBracket((run) =>
+      runTargetRead(enterTargetOperation(backend), run),
     );
   }
   /**
-   * One row read: refuses an unbound query, then `enter` admits the read and
-   * supplies its statement target, once; a read that refuses enters no
+   * One row read: refuses an unbound query, then `bracket` admits the read and
+   * supplies its statement source, once; a read that refuses enters no
    * operation. The read is released once it and its row decoding have
    * settled.
    */
-  async #executeOnStatementBackend(
-    enter: () => EnteredRead,
+  async #executeWithBracket(
+    bracket: <T>(run: (source: StatementSource) => Promise<T>) => Promise<T>,
   ): Promise<readonly Result[]> {
     const ast = this.toAst();
     this.#assertBound(ast);
-    const entered = enter();
-    try {
-      const rows = await this.#fetchRows(entered.backend, ast);
+    return bracket(async (source) => {
+      const rows = await this.#fetchRows(source, ast);
       return rows.map((row) => this.#decodeRow(row));
-    } finally {
-      entered.release();
-    }
+    });
   }
   async first(): Promise<Result | undefined> {
     const rows = await this.limit(
@@ -252,13 +250,10 @@ export class ExecutableProjectionQuery<
     return {
       execute: async (bindings) => {
         validateQueryBindings([ast], bindings);
-        const backend = this.#enterExecution();
-        try {
-          const rows = await this.#fetchRows(backend, ast, bindings);
+        return runQueryExecution(this.#config, async (source) => {
+          const rows = await this.#fetchRows(source, ast, bindings);
           return rows.map((row) => this.#decodeRow(row));
-        } finally {
-          exitQueryExecution(this.#config);
-        }
+        });
       },
     };
   }
@@ -313,18 +308,6 @@ export class ExecutableProjectionQuery<
       );
     return this.#config.backend;
   }
-  /**
-   * The statement target of one execution (`enterQueryExecution`): call it
-   * once per public terminal call, after the call's refusals.
-   */
-  #enterExecution(): GraphBackend {
-    const backend = enterQueryExecution(this.#config);
-    if (backend === undefined)
-      throw new ConfigurationError(
-        "Projection execution requires a backend; use store.query().",
-      );
-    return backend;
-  }
   #assertBound(ast: QueryAst): void {
     if (hasParameterReferences(ast))
       throw new ConfigurationError(
@@ -333,18 +316,18 @@ export class ExecutableProjectionQuery<
   }
   #recorded<T>(
     operation: Promise<T>,
-    backend: StatementBackend = this.#requireBackend(),
+    source: StatementSource = this.#requireBackend(),
   ): Promise<T> {
     return this.#state.recordedAsOf === undefined ?
         operation
       : withRecordedRelationsPrecondition(operation, {
-          dialect: backend.dialect,
+          dialect: operationFacts(source).dialect,
           surface: "recorded-projection",
         });
   }
   /** Sends the row statement; the caller has already refused an unbound read. */
   #fetchRows(
-    backend: StatementBackend,
+    source: StatementSource,
     ast: QueryAst,
     bindings?: Readonly<Record<string, unknown>>,
   ): Promise<readonly Record<string, unknown>[]> {
@@ -352,13 +335,22 @@ export class ExecutableProjectionQuery<
       this.#config,
     ).expectedSchemaVersion;
     if (checked === undefined) {
-      const executeRaw = backend.executeRaw;
       const template =
-        executeRaw === undefined ? undefined : this.#resolveRowsTemplate(ast);
+        hasStatement(source, "executeRaw") ?
+          this.#resolveRowsTemplate(ast)
+        : undefined;
       return this.#recorded(
-        template !== undefined && executeRaw !== undefined ?
-          executeTemplate(
-            executeRaw,
+        template === undefined ?
+          dispatch<Record<string, unknown>>(
+            source,
+            "execute",
+            this.#compileRowsStatement(
+              bindings === undefined ? ast : bindQueryParameters(ast, bindings),
+            ).query,
+          )
+        : executeTemplate(
+            <Row>(sqlText: string, templateParams: readonly unknown[]) =>
+              dispatch<Row>(source, "executeRaw", sqlText, templateParams),
             template,
             fillTemplateParams(
               template.params,
@@ -366,13 +358,8 @@ export class ExecutableProjectionQuery<
               this.#config.dialect ?? "sqlite",
               collectParameterMetadata(ast).listParameters,
             ),
-          )
-        : backend.execute<Record<string, unknown>>(
-            this.#compileRowsStatement(
-              bindings === undefined ? ast : bindQueryParameters(ast, bindings),
-            ).query,
           ),
-        backend,
+        source,
       );
     }
     const concreteAst =
@@ -393,7 +380,7 @@ export class ExecutableProjectionQuery<
         )}`;
     return this.#recorded(
       executeSchemaCheckedRead({
-        backend,
+        source,
         ast: concreteAst,
         graphId: this.#config.graphId,
         expectedVersion: checked.value,
@@ -404,7 +391,7 @@ export class ExecutableProjectionQuery<
             sql`SELECT projected.*, 1 AS __tg_projection_row FROM (${ordered}) AS projected`,
           ),
       }),
-      backend,
+      source,
     );
   }
   /**
@@ -459,11 +446,15 @@ export class ExecutableProjectionQuery<
    */
   #resolveRowsTemplate(ast: QueryAst): CompiledTemplate | undefined {
     if (this.#rowsTemplate !== NOT_COMPUTED) return this.#rowsTemplate;
+    const compileSql =
+      this.#config.backend === undefined ?
+        undefined
+      : operationFacts(this.#config.backend).compileSql;
     this.#rowsTemplate = buildQueryTemplate(
       ast,
       this.#config.graphId,
       buildCompileOptions(this.#config),
-      this.#config.backend,
+      compileSql === undefined ? undefined : { compileSql },
     );
     return this.#rowsTemplate;
   }
@@ -471,16 +462,13 @@ export class ExecutableProjectionQuery<
     const ast = this.toAst();
     this.#assertBound(ast);
     this.#requireBackend();
-    const backend = this.#enterExecution();
-    try {
-      return await this.#scalarTerminalOn(backend, ast, operation);
-    } finally {
-      exitQueryExecution(this.#config);
-    }
+    return runQueryExecution(this.#config, (source) =>
+      this.#scalarTerminalOn(source, ast, operation),
+    );
   }
   /** {@link #scalarTerminal} on the execution's admitted target. */
   async #scalarTerminalOn(
-    backend: GraphBackend,
+    source: StatementSource,
     ast: QueryAst,
     operation: "count" | "exists",
   ): Promise<number> {
@@ -488,16 +476,21 @@ export class ExecutableProjectionQuery<
       this.#config,
     ).expectedSchemaVersion;
     const { orderBy: _orderBy, ...unordered } = ast;
-    const executeRaw = checked === undefined ? backend.executeRaw : undefined;
     const template =
-      executeRaw === undefined ? undefined : (
+      checked === undefined && hasStatement(source, "executeRaw") ?
         this.#resolveScalarTemplate(ast, operation)
-      );
+      : undefined;
     const rows = await this.#recorded(
       checked === undefined ?
-        template !== undefined && executeRaw !== undefined ?
-          executeTemplate(
-            executeRaw,
+        template === undefined ?
+          dispatch<Record<string, unknown>>(
+            source,
+            "execute",
+            this.#compileScalar(ast, operation),
+          )
+        : executeTemplate(
+            <Row>(sqlText: string, templateParams: readonly unknown[]) =>
+              dispatch<Row>(source, "executeRaw", sqlText, templateParams),
             template,
             fillTemplateParams(
               template.params,
@@ -505,17 +498,15 @@ export class ExecutableProjectionQuery<
               this.#config.dialect ?? "sqlite",
             ),
           )
-        : backend.execute<Record<string, unknown>>(
-            this.#compileScalar(ast, operation),
-          )
       : executeSchemaCheckedRead({
-          backend,
+          source,
           ast: unordered,
           graphId: this.#config.graphId,
           expectedVersion: checked.value,
           rowIdentityColumn: "__tg_scalar",
           compile: () => this.#compileScalar(ast, operation),
         }),
+      source,
     );
     return Number(rows[0]?.["__tg_scalar"] ?? 0);
   }
@@ -543,9 +534,13 @@ export class ExecutableProjectionQuery<
   ): CompiledTemplate | undefined {
     if (this.#scalarTemplates.has(operation))
       return this.#scalarTemplates.get(operation);
+    const compileSql =
+      this.#config.backend === undefined ?
+        undefined
+      : operationFacts(this.#config.backend).compileSql;
     const template = buildReadInstantTemplate({
       compile: () => this.#compileScalar(ast, operation, "placeholder"),
-      backend: this.#config.backend,
+      backend: compileSql === undefined ? undefined : { compileSql },
       needsReadInstant:
         ast.temporalMode.mode === "current" && ast.recordedAsOf === undefined,
     });

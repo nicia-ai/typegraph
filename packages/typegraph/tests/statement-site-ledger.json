@@ -321,54 +321,6 @@
       "b": 0
     },
     "src/query/builder/executable-aggregate-query.ts": {
-      "s": 2,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
-    },
-    "src/query/builder/executable-projection-query.ts": {
-      "s": 3,
-      "p": 1,
-      "d": 0,
-      "o": 1,
-      "v": 0,
-      "b": 4
-    },
-    "src/query/builder/executable-query.ts": {
-      "s": 3,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 8
-    },
-    "src/query/builder/one-statement-batch.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
-    },
-    "src/query/builder/prepared-query.ts": {
-      "s": 2,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 6
-    },
-    "src/query/builder/relation.ts": {
-      "s": 4,
-      "p": 0,
-      "d": 0,
-      "o": 1,
-      "v": 0,
-      "b": 4
-    },
-    "src/query/builder/render-query-sql.ts": {
       "s": 0,
       "p": 0,
       "d": 0,
@@ -376,8 +328,56 @@
       "v": 0,
       "b": 1
     },
+    "src/query/builder/executable-projection-query.ts": {
+      "s": 0,
+      "p": 0,
+      "d": 0,
+      "o": 0,
+      "v": 0,
+      "b": 1
+    },
+    "src/query/builder/executable-query.ts": {
+      "s": 0,
+      "p": 0,
+      "d": 0,
+      "o": 0,
+      "v": 0,
+      "b": 1
+    },
+    "src/query/builder/one-statement-batch.ts": {
+      "s": 0,
+      "p": 0,
+      "d": 0,
+      "o": 0,
+      "v": 0,
+      "b": 1
+    },
+    "src/query/builder/prepared-query.ts": {
+      "s": 0,
+      "p": 0,
+      "d": 0,
+      "o": 0,
+      "v": 0,
+      "b": 1
+    },
+    "src/query/builder/relation.ts": {
+      "s": 0,
+      "p": 0,
+      "d": 0,
+      "o": 0,
+      "v": 0,
+      "b": 1
+    },
+    "src/query/builder/render-query-sql.ts": {
+      "s": 0,
+      "p": 0,
+      "d": 0,
+      "o": 0,
+      "v": 0,
+      "b": 0
+    },
     "src/query/builder/terminal-query.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -393,12 +393,12 @@
       "b": 3
     },
     "src/query/builder/unionable-query.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 3
+      "b": 1
     },
     "src/query/compiler/schema.ts": {
       "s": 1,
@@ -409,28 +409,28 @@
       "b": 2
     },
     "src/query/execution/schema-checked-read.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/schema/graph-templates.ts": {
-      "s": 5,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 5
+      "b": 3
     },
     "src/schema/manager.ts": {
-      "s": 24,
-      "p": 3,
+      "s": 3,
+      "p": 0,
       "d": 0,
       "o": 3,
       "v": 0,
-      "b": 30
+      "b": 21
     },
     "src/schema/tightening-preflight.ts": {
       "s": 0,

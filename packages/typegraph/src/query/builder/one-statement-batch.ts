@@ -1,5 +1,6 @@
 import { resolveBackendFulltext } from "../../backend/capabilities/fulltext";
 import { backendDerivationRoot } from "../../backend/derive-backend";
+import { dispatch, operationFacts } from "../../backend/statements";
 import { CompilerInvariantError, ConfigurationError } from "../../errors";
 import type { StatementBackend } from "../../store/operation-scope";
 import { typeGraphGlobalSymbol } from "../../utils/global-symbol";
@@ -24,7 +25,7 @@ import {
   groupOneStatementBatchItems,
   type OneStatementBatchGroup,
 } from "./one-statement-sharing";
-import { enterQueryExecution, exitQueryExecution } from "./query-operation";
+import { runQueryExecution } from "./query-operation";
 import type {
   EmbeddableOneStatementRead,
   OneStatementBatchableQuery,
@@ -162,6 +163,7 @@ export async function executeOneStatementBatch<
   options: BatchOnceOptions = {},
 ): Promise<OneStatementBatchResults<Queries>> {
   const { backend } = execution;
+  const facts = operationFacts(backend);
   if (
     options.shareSubgraphs !== undefined &&
     typeof options.shareSubgraphs !== "boolean"
@@ -178,17 +180,17 @@ export async function executeOneStatementBatch<
       },
     );
   }
-  if (!backend.capabilities.windowFunctions) {
+  if (!facts.capabilities.windowFunctions) {
     throw new ConfigurationError(
       "store.batchOnce() requires backend window-function support.",
       {
         operation: "batchOnce",
         capability: "windowFunctions",
-        backend: backend.dialect,
+        backend: facts.dialect,
       },
     );
   }
-  const dialect = getDialect(backend.dialect);
+  const dialect = getDialect(facts.dialect);
   const executionTarget = backendDerivationRoot(backend);
   const items = queries.map((query) => {
     const compile = query.compileOneStatementBatchItem;
@@ -229,15 +231,15 @@ export async function executeOneStatementBatch<
       switch (requirement.kind) {
         case "approximate-vector": {
           assertRepeatableApproximateSearch(
-            pagedStatement(backend.capabilities.vector),
+            pagedStatement(facts.capabilities.vector),
             requirement.site,
           );
           break;
         }
         case "fulltext": {
           assertFulltextSearchAvailable(
-            resolveBackendFulltext(backend) !== false,
-            backend.dialect,
+            resolveBackendFulltext(facts) !== false,
+            facts.dialect,
           );
           break;
         }
@@ -287,7 +289,7 @@ export async function executeOneStatementBatch<
         subgraphPlans,
         queryPlans,
         maxRecursivePlans,
-        backend: backend.dialect,
+        backend: facts.dialect,
       },
       {
         suggestion:
@@ -331,7 +333,7 @@ export async function executeOneStatementBatch<
   const bindCount = statement.chunks.filter(
     (chunk) => chunk.kind === "parameter",
   ).length;
-  const bindBudget = backend.capabilities.maxBindParameters;
+  const bindBudget = facts.capabilities.maxBindParameters;
   if (bindBudget !== undefined && bindCount > bindBudget) {
     throw new ConfigurationError(
       "store.batchOnce() cannot fit the requested reads in one statement's bind-parameter budget.",
@@ -342,19 +344,16 @@ export async function executeOneStatementBatch<
       },
     );
   }
-  const target = enterQueryExecution(execution);
-  try {
+  return runQueryExecution(execution, async (source) =>
     // Decoding runs the reads' result mappers, application selectors
     // included, so it stays inside the call: a unit a selector tries to open
     // is refused as it would be during the statement.
-    return decodeBatch<Queries>(
+    decodeBatch<Queries>(
       items.length,
       groups,
-      await target.execute<BatchEnvelopeRow>(statement),
-    );
-  } finally {
-    exitQueryExecution(execution);
-  }
+      await dispatch<BatchEnvelopeRow>(source, "execute", statement),
+    ),
+  );
 }
 
 /** The batch's results, decoded from its envelope rows in request order. */
