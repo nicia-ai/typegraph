@@ -861,6 +861,10 @@ export function assertAdoptedDialect<T>(
 type OperationBackendExecution = Readonly<{
   compile: (query: ExecutableSql) => CompiledSqlQuery;
   execAll: <TRow>(query: ExecutableSql) => Promise<readonly TRow[]>;
+  tryGuardedNodeUpdate?: (
+    params: UpdateNodeParams,
+    timestamp: string,
+  ) => Promise<Record<string, unknown> | undefined> | undefined;
   execGet: <TRow>(query: ExecutableSql) => Promise<TRow | undefined>;
   execRun: (query: ExecutableSql) => Promise<void>;
 }>;
@@ -5502,8 +5506,10 @@ export function createCommonOperationBackend(
 
     async updateNode(params: UpdateNodeParams): Promise<NodeRow> {
       const timestamp = nowIso();
-      const query = operationStrategy.buildUpdateNode(params, timestamp);
-      const row = await execution.execGet<Record<string, unknown>>(query);
+      const row = await (execution.tryGuardedNodeUpdate?.(params, timestamp) ??
+        execution.execGet<Record<string, unknown>>(
+          operationStrategy.buildUpdateNode(params, timestamp),
+        ));
       if (!row)
         throw new DatabaseOperationError(
           "Update node failed: no row returned",

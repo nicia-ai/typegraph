@@ -681,6 +681,18 @@ function nodeIdLockOrder(dialect: SqlDialect): SQL {
   return codePointOrderKey(portableSql.identifier("id"), dialect);
 }
 
+// The SQLite execution adapter can compile this one shape before it has
+// this execution's values. Drizzle keeps these typed names in parameter order.
+export const NODE_UPDATE_PLACEHOLDERS = {
+  props: sql.placeholder("props"),
+  timestamp: sql.placeholder("timestamp"),
+  graphId: sql.placeholder("graphId"),
+  kind: sql.placeholder("kind"),
+  id: sql.placeholder("id"),
+  expectedVersion: sql.placeholder("expectedVersion"),
+  expectedProps: sql.placeholder("expectedProps"),
+} as const;
+
 /**
  * Builds an UPDATE query for a node.
  * Uses raw column names in SET clause (required by SQL syntax).
@@ -689,13 +701,14 @@ export function buildUpdateNode(
   tables: Tables,
   params: UpdateNodeParams,
   timestamp: string,
+  placeholders?: typeof NODE_UPDATE_PLACEHOLDERS,
 ): SQL {
   const { nodes } = tables;
-  const propsJson = JSON.stringify(params.props);
+  const propsJson = placeholders?.props ?? JSON.stringify(params.props);
 
   const setParts: SQL[] = [
     sql`${quotedColumn(nodes.props)} = ${propsJson}`,
-    sql`${quotedColumn(nodes.updatedAt)} = ${timestamp}`,
+    sql`${quotedColumn(nodes.updatedAt)} = ${placeholders?.timestamp ?? timestamp}`,
   ];
 
   if (params.incrementVersion) {
@@ -748,11 +761,14 @@ export function buildUpdateNode(
       version:
         params.expectedVersion === undefined ?
           undefined
-        : sql`${params.expectedVersion}`,
+        : sql`${placeholders?.expectedVersion ?? params.expectedVersion}`,
       props:
         params.expectedProps === undefined ?
           undefined
-        : castBoundValueForColumn(nodes.props, params.expectedProps),
+        : castBoundValueForColumn(
+            nodes.props,
+            placeholders?.expectedProps ?? params.expectedProps,
+          ),
     }).map((comparison) => sql` AND ${comparison}`),
   );
 
@@ -760,9 +776,9 @@ export function buildUpdateNode(
     return sql`
       UPDATE ${nodes}
       SET ${setClause}
-      WHERE ${nodes.graphId} = ${params.graphId}
-        AND ${nodes.kind} = ${params.kind}
-        AND ${nodes.id} = ${params.id}${expectedValidFrom}${expectedRow}
+      WHERE ${nodes.graphId} = ${placeholders?.graphId ?? params.graphId}
+        AND ${nodes.kind} = ${placeholders?.kind ?? params.kind}
+        AND ${nodes.id} = ${placeholders?.id ?? params.id}${expectedValidFrom}${expectedRow}
         AND ${nodes.deletedAt} IS NOT NULL
       RETURNING *
     `;
@@ -771,9 +787,9 @@ export function buildUpdateNode(
   return sql`
     UPDATE ${nodes}
     SET ${setClause}
-    WHERE ${nodes.graphId} = ${params.graphId}
-      AND ${nodes.kind} = ${params.kind}
-      AND ${nodes.id} = ${params.id}${expectedValidFrom}${expectedRow}
+    WHERE ${nodes.graphId} = ${placeholders?.graphId ?? params.graphId}
+      AND ${nodes.kind} = ${placeholders?.kind ?? params.kind}
+      AND ${nodes.id} = ${placeholders?.id ?? params.id}${expectedValidFrom}${expectedRow}
       AND ${nodes.deletedAt} IS NULL
     RETURNING *
   `;
