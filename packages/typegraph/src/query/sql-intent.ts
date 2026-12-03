@@ -289,7 +289,7 @@ export function isReadTemplateText(text: unknown): boolean {
 
 /** One statement as a brand constructor minted it, for {@link observeStatementBrands}. */
 export type StatementBrandMint = Readonly<{
-  brand: "read" | "scratch";
+  brand: "read" | "scratch" | "control";
   /** The branded fragment, or a read template's SQL text. */
   statement: SqlFragment | string;
 }>;
@@ -297,8 +297,16 @@ export type StatementBrandMint = Readonly<{
 let statementBrandObserver: ((mint: StatementBrandMint) => void) | undefined;
 
 /**
- * @internal Test seam: `observer` sees every statement the read and scratch
- * brands are minted on, until the returned restore is called, so a test-time
+ * @internal Reports a statement a brand constructor outside this module
+ * (`asControlSql`) minted to {@link observeStatementBrands}.
+ */
+export function announceStatementBrand(mint: StatementBrandMint): void {
+  statementBrandObserver?.(mint);
+}
+
+/**
+ * @internal Test seam: `observer` sees every statement the read, scratch and
+ * control brands are minted on, until the returned restore is called, so a test-time
  * ratchet can prove each brand sound for every statement the suite builds.
  */
 export function observeStatementBrands(
