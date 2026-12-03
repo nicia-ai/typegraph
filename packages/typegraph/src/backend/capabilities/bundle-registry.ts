@@ -881,19 +881,19 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "Versioned active-only source read for bounded oneActive candidate planning. Custom backends without it keep the complete-clone path.",
-    accesses: 2,
+    accesses: 3,
   },
   findNodesAcrossKinds: {
     kind: "reasoned",
     reason:
       "Optional graph-wide merge enumeration. Custom backends retain the per-kind keyset path with identical row semantics.",
-    accesses: 2,
+    accesses: 3,
   },
   findEdgesAcrossKinds: {
     kind: "reasoned",
     reason:
       "Optional graph-wide merge enumeration. Custom backends retain the per-kind keyset path with identical row semantics.",
-    accesses: 2,
+    accesses: 3,
   },
   findEdgesConnectedToNodes: {
     kind: "reasoned",
@@ -905,18 +905,18 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "Optional exact lookup for durable edge identity owners, including tombstones. Candidate planning uses it to seed active owners and falls back to full clone when the capability is absent or the owner is tombstoned.",
-    accesses: 2,
+    accesses: 3,
   },
   clearGraphPreservingContributionMaterializations: {
     kind: "reasoned",
     reason:
       "First-party Store.clear lifecycle path that preserves contribution attestations while clearing graph data; custom backends without it retain their clearGraph behavior.",
-    accesses: 1,
+    accesses: 2,
   },
   upsertHeterogeneousNodes: {
     kind: "reasoned",
     reason: "Exact-session PostgreSQL heterogeneous node upsert program.",
-    accesses: 6,
+    accesses: 7,
   },
   adoptBaseSchema: {
     kind: "reasoned",
@@ -958,7 +958,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "One-shot provisioning hook consulted by createStore and the managed libSQL legacy fallback before any capability question exists; it has no operation that could refuse or degrade.",
-    accesses: 4,
+    accesses: 5,
   },
   tableNames: {
     kind: "reasoned",
@@ -1067,7 +1067,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   recordKindRemoval: {
     kind: "reasoned",
     reason: "Same kind-removal family as ensureKindRemovalsTable.",
-    accesses: 4,
+    accesses: 5,
   },
   ensureReconciliationMarkersTable: {
     kind: "reasoned",
@@ -1144,7 +1144,9 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "Physical-schema introspection (table/index presence, PostgreSQL's invalid-index leftover state, normalized column types) a store path consults directly rather than through a bundle disposition; its own absence has one typed refusal naming it, not a per-operation fallback. That refusal lives in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory), so that refusal is not counted. The one counted access is the statement facade's facts forwarder (`operationFacts` in backend/statements.ts), which reads `catalog.indexBehavior` on behalf of its callers.",
-    accesses: 1,
+    // Beyond the facts forwarder, the Store's clear decisions and index
+    // materialization dispatch `catalog.*` ports by key, three reads each.
+    accesses: 7,
   },
   lineage: {
     kind: "reasoned",
@@ -1217,7 +1219,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "vectorOperations",
-    ceiling: 1,
+    ceiling: 2,
   },
   ensureExtension: {
     kind: "deferred",
@@ -1229,7 +1231,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "fulltextProvisioning",
-    ceiling: 1,
+    ceiling: 2,
   },
   ensureIndexMaterializationsTable: {
     kind: "deferred",
@@ -1253,7 +1255,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "vectorSlotContributions",
-    ceiling: 4,
+    ceiling: 5,
   },
   ensureVectorSlotContributions: {
     kind: "deferred",
@@ -1261,7 +1263,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     bundle: "vectorSlotContributions",
     // Adopted evolution adds a pre-fence capability refusal and a same-session
     // provision invocation. The existing boot consumer remains the third read.
-    ceiling: 3,
+    ceiling: 4,
   },
   executeDdl: {
     kind: "deferred",
@@ -1297,7 +1299,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     // `composition-create.ts`'s `readCompositionUnattachedParts` reads one
     // page's attachment candidates per orientation instead of one connected-edges
     // read per row.
-    ceiling: 9,
+    ceiling: 10,
   },
   fulltextSearch: {
     kind: "deferred",

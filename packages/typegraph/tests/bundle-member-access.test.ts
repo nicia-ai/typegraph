@@ -34,7 +34,10 @@ import {
 } from "../src/backend/capabilities/bundle-registry";
 
 const PILOT_COUNT = 0;
-const GUARDED_FACADE_COUNT = 0;
+const GUARDED_FACADE_COUNT = 1;
+const GUARDED_FACADE_KEYS = [
+  "graph-merge/store-operation.ts:553#executeStatement",
+] as const;
 const ANNOTATED_RESIDUE_COUNT = 7;
 const ANNOTATED_RESIDUE_PAIR_COUNT = 3;
 const STATICALLY_REQUIRED_COUNT = 2;
@@ -71,7 +74,10 @@ const STATICALLY_REQUIRED_COUNT = 2;
 // The schema, graph-template, recorded-anchor and identity-provisioning
 // statement-facade conversions probe each optional member with hasStatement
 // and then dispatch it by key, two reads where one was: 139 -> 152.
-const REASONED_FLOOR = 152;
+// The Store, materialization and graph-merge statement-facade conversions
+// probe and then dispatch the same way, and the Store's clear decisions and
+// index materialization dispatch `catalog.*` ports by key: 152 -> 166.
+const REASONED_FLOOR = 166;
 // Cached projection/relation rows and scalar terminals use executeRaw through
 // the rawStatementReuse bundle; bulk import also adds one endpoint-set read.
 // Adopted vector evolution checks the root capability before fencing and
@@ -123,8 +129,11 @@ const REASONED_FLOOR = 152;
 // read `compileSql` through `operationFacts` on each template path; import
 // probes and dispatches the heterogeneous endpoint-set read and trusted
 // import: 239 -> 257 live, 254 -> 272 declared.
-const DEFERRED_LIVE_TOTAL = 257;
-const DEFERRED_DECLARED_TOTAL = 272;
+// The Store boot and provisioning, embedding-sync, index-materialization and
+// namespace-fork conversions probe and then dispatch their optional members:
+// 257 -> 266 live, 272 -> 277 declared.
+const DEFERRED_LIVE_TOTAL = 266;
+const DEFERRED_DECLARED_TOTAL = 277;
 const EXCLUDED_COUNT = 5;
 // Lineage source selection reads the backend's own `lineage` once instead of
 // twice (the read-set fence binds it for its key-delta filter): 387 -> 386.
@@ -138,8 +147,10 @@ const EXCLUDED_COUNT = 5;
 // 376 -> 383. The CORE statement-facade conversion adds one probe read at
 // each of nine hoisted sites: 383 -> 392. The query-builder, schema,
 // recorded-anchor and identity/interchange statement-facade conversions add
-// thirteen reasoned and eighteen deferred reads: 392 -> 423.
-const TOTAL_ROW_COUNT = 423;
+// thirteen reasoned and eighteen deferred reads: 392 -> 423. The Store,
+// materialization and graph-merge conversions add fourteen reasoned, nine
+// deferred and one guarded-facade read: 423 -> 447.
+const TOTAL_ROW_COUNT = 447;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",
@@ -266,6 +277,7 @@ describe("live bundle member access scan (I6, T21)", () => {
       (row) => row.class === "guarded-facade",
     );
     expect(guardedRows).toHaveLength(GUARDED_FACADE_COUNT);
+    expect(guardedRows.map((row) => rowKey(row))).toEqual(GUARDED_FACADE_KEYS);
     expect(
       guardedRows.every(
         (row) =>

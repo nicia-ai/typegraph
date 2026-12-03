@@ -110,7 +110,7 @@ describe("capability bundle totality (T9)", () => {
     }
   });
 
-  it("43 reasoned entries sum to 152 accesses; 51 deferred entries sum to 272", () => {
+  it("43 reasoned entries sum to 166 accesses; 51 deferred entries sum to 277", () => {
     const entries = Object.values(UNBUNDLED_OPTIONAL_MEMBERS);
     const reasoned = entries.filter((entry) => entry.kind === "reasoned");
     const deferred = entries.filter((entry) => entry.kind === "deferred");
@@ -188,7 +188,8 @@ describe("capability bundle totality (T9)", () => {
     // schema-fenced node inserts and the two schema write locks: 135 -> 139.
     // The schema, graph-template, recorded-anchor and identity-provisioning
     // statement-facade conversions probe and then dispatch: 139 -> 152.
-    expect(reasoned.reduce((sum, entry) => sum + entry.accesses, 0)).toBe(152);
+    // The Store, materialization and graph-merge conversions: 152 -> 166.
+    expect(reasoned.reduce((sum, entry) => sum + entry.accesses, 0)).toBe(166);
     // Compiled projection/relation templates add four raw-statement reuse
     // sites (row and scalar terminals), while import adds one heterogeneous
     // endpoint-set prefetch: 218 -> 223.
@@ -209,6 +210,7 @@ describe("capability bundle totality (T9)", () => {
     // durable edge batch insert: 253 -> 254. The query-builder, schema and
     // import statement-facade conversions probe and then dispatch, and read
     // `compileSql` through `operationFacts` on each template path: 254 -> 272.
-    expect(deferred.reduce((sum, entry) => sum + entry.ceiling, 0)).toBe(272);
+    // The Store, materialization and namespace-fork conversions: 272 -> 277.
+    expect(deferred.reduce((sum, entry) => sum + entry.ceiling, 0)).toBe(277);
   });
 });
