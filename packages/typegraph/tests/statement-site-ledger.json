@@ -649,8 +649,8 @@
       "b": 0
     },
     "src/store/embedding-sync.ts": {
-      "s": 7,
-      "p": 7,
+      "s": 1,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
@@ -673,7 +673,7 @@
       "b": 2
     },
     "src/store/fulltext-rebuild.ts": {
-      "s": 13,
+      "s": 2,
       "p": 0,
       "d": 0,
       "o": 1,
@@ -681,8 +681,8 @@
       "b": 5
     },
     "src/store/fulltext-sync.ts": {
-      "s": 12,
-      "p": 2,
+      "s": 0,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
@@ -1033,12 +1033,12 @@
       "b": 1
     },
     "src/store/search.ts": {
-      "s": 7,
-      "p": 5,
+      "s": 1,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 9
+      "b": 3
     },
     "src/store/snapshot-isolation.ts": {
       "s": 1,
