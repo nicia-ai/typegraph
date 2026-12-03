@@ -73,6 +73,11 @@ type Routing = Readonly<{
   handles: object[];
   /** The session of every operation entered, in order. */
   entered: operationScope.TransactionSession[];
+  /**
+   * For every operation entered, in order: the entry number of the operation
+   * it was entered as a child of, or `undefined` for a root call.
+   */
+  parents: (number | undefined)[];
   calls: RoutedCall[];
   /** Labels the calls recorded from now on. */
   enter: (phase: string) => void;
@@ -87,6 +92,8 @@ function routeOperations(): Routing {
   const sessions: operationScope.TransactionSession[] = [];
   const handles: object[] = [];
   const entered: operationScope.TransactionSession[] = [];
+  const parents: (number | undefined)[] = [];
+  const minted: object[] = [];
   const calls: RoutedCall[] = [];
   let phase = "setup";
   const enterOperation = operationScope.enterOperation;
@@ -98,6 +105,7 @@ function routeOperations(): Routing {
     const session = operationScope.operationEntrySession(entry);
     if (session === undefined) return entry;
     entered.push(session);
+    parents.push(parent === undefined ? undefined : minted.indexOf(parent));
     if (!sessions.includes(session)) sessions.push(session);
     const transaction = operationScope.operationEntryBackend(
       entry,
@@ -122,6 +130,7 @@ function routeOperations(): Routing {
     );
     handles.push(handle);
     const routed: object = { ...entry, backend: handle };
+    minted.push(routed);
     return routed as operationScope.OperationEntry;
   }
   const spy = vi
@@ -131,6 +140,7 @@ function routeOperations(): Routing {
     sessions,
     handles,
     entered,
+    parents,
     calls,
     enter: (next) => {
       phase = next;
@@ -407,7 +417,7 @@ export function registerCaptureFlushOperationRoutingIntegrationTests(
       }
     });
 
-    it("a captured backend write runs its write and its flush as one operation of the session it opens", async () => {
+    it("a captured backend write runs its write and its flush as one root call of the session it opens", async () => {
       const graph = routedGraph("capture_routing_autocommit");
       const store = await context.createHistoryStore(graph);
       const routing = routeOperations();
@@ -423,7 +433,9 @@ export function registerCaptureFlushOperationRoutingIntegrationTests(
         });
         expect({
           sessions: routing.sessions.length,
-          operations: routing.entered.length,
+          // The flush's root call, and the write's child of it entered after
+          // the session's capture table was installed: one root call.
+          parents: routing.parents,
           write: sessionsRouted(routing, "write"),
           isolation: sessionsRouted(routing, "write", isIsolationCheck),
           // The flush's own statements, not only the write's.
@@ -433,7 +445,7 @@ export function registerCaptureFlushOperationRoutingIntegrationTests(
           ].includes("insertNode"),
         }).toEqual({
           sessions: 1,
-          operations: 1,
+          parents: [undefined, 0],
           write: [0],
           isolation: store.backend.dialect === "postgres" ? [0] : [],
           flushWrites: [0],
