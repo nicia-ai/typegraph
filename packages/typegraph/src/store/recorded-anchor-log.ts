@@ -7,6 +7,7 @@ import {
 import { RECORDED_ANCHOR_RETENTION_COLUMN } from "../backend/recorded-storage";
 import {
   dispatch,
+  hasStatement,
   operationFacts,
   type StatementSource,
 } from "../backend/statements";
@@ -270,8 +271,7 @@ export async function pruneRecordedAnchors(
       { graphId: context.graphId, dialect: context.backend.dialect },
     );
   const { backend, schema, graphId } = context;
-  const assertStorage = backend.assertBaseSchemaCurrent;
-  if (assertStorage === undefined)
+  if (!hasStatement(backend, "assertBaseSchemaCurrent"))
     throw new ConfigurationError(
       "recordedAnchorPruning requires backend.assertBaseSchemaCurrent.",
       {
@@ -283,7 +283,7 @@ export async function pruneRecordedAnchors(
     );
   validateCanonicalIsoDate(before, "before");
   const limit = pruneLimit(options);
-  await assertStorage();
+  await dispatch(backend, "assertBaseSchemaCurrent");
   return runRetriedUnit(
     {
       target: backend,
