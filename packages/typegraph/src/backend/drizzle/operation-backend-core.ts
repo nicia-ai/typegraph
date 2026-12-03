@@ -43,6 +43,7 @@ import {
   type PrimaryKeyRelation,
 } from "../../utils/sql-errors";
 import { encodeTupleKey } from "../../utils/tuple-key";
+import { type Assert, type Equal } from "../../utils/type-assert";
 import {
   type AtomicDeleteBatchResult,
   AtomicEdgeBatchCardinalityRefusalError,
@@ -716,8 +717,8 @@ function axisRefFromDeclaration(
 }
 
 /**
- * The internal operation backend — what `createCommonOperationBackend`
- * returns. Includes `commitSchemaVersion` and `setActiveVersion` so the
+ * The internal operation backend — what `createCommonOperationFamilies`
+ * builds, across its families. Includes `commitSchemaVersion` and `setActiveVersion` so the
  * top-level backend wrappers can call them on a fresh tx-scoped
  * operation backend (created inside the dialect-specific
  * write-locking transaction). These methods are deliberately NOT on
@@ -814,6 +815,117 @@ export type CommonOperationBackend = Pick<
     tableExists: (tableName: string) => Promise<boolean>;
   }> &
   DurableEdgeBatchMembers;
+
+/**
+ * The members {@link createCommonOperationFamilies} builds, by family. A family
+ * is built on its own, so a transaction backend builds only the families its
+ * statements read; every family shares one prelude of helpers per backend.
+ */
+type CommonOperationFamilyKeys = Readonly<{
+  statements:
+    | "tableExists"
+    | "commands"
+    | "executeSchemaDdl"
+    | "executeStatement"
+    | "executeTemporaryStatement";
+  atomic:
+    | "executeAtomicNodeBatch"
+    | "executeAtomicNodeReplacementBatch"
+    | "executeAtomicNodeDeleteBatch"
+    | "executeAtomicNodeResolvedUpdateBatch"
+    | "executeAtomicNodeResolvedMutationSet"
+    | "executeAtomicEdgeBatch"
+    | "executeAtomicEdgeDeleteBatch"
+    | "executeAtomicEdgeResolvedUpdateBatch"
+    | "executeAtomicEdgeMutationProgram"
+    | "insertNodeIfAbsentWithSchemaFence"
+    | "insertNodeWithSchemaFence"
+    | "lockSchemaVersionAndGraphWrite";
+  insert:
+    | "insertNode"
+    | "insertNodeIfAbsent"
+    | "insertNodeNoReturn"
+    | "insertNodesBatch"
+    | "insertNodesBatchReturning"
+    | "insertEdge"
+    | "insertEdgeNoReturn"
+    | "insertEdgesBatch"
+    | "insertEdgesBatchReturning"
+    | "insertEdgesDurableBatchReturning";
+  nodeMutation:
+    | "getNode"
+    | "getNodes"
+    | "lockNodes"
+    | "updateNode"
+    | "updateResolvedNodesBatch"
+    | "updateNodeSet"
+    | "compareAndSetNode"
+    | "deleteNode"
+    | "findEdgesConnectedTo"
+    | "findEdgesConnectedToNodes";
+  hardDelete: "hardDeleteNode" | "hardDeleteNodesBatch";
+  edgeMutation:
+    | "getEdge"
+    | "getEdges"
+    | "updateEdge"
+    | "deleteEdge"
+    | "hardDeleteEdge"
+    | "deleteEdgesBatch"
+    | "hardDeleteEdgesBatch"
+    | "countEdgesAtEndpoint"
+    | "edgeExistsBetween";
+  read:
+    | "findNodesByKind"
+    | "findNodesAcrossKinds"
+    | "countNodesByKind"
+    | "findEdgesByKind"
+    | "findActiveEdgesBySourceV1"
+    | "findEdgesByMatchIdentity"
+    | "findEdgesAcrossKinds"
+    | "findEdgesByEndpointSet"
+    | "findEdgesByHeterogeneousEndpointSet"
+    | "countEdgesByKind";
+  uniques:
+    | "insertUnique"
+    | "insertUniqueBatch"
+    | "deleteUnique"
+    | "releaseUniquesByOwner"
+    | "hardDeleteUniquesByNodeIds"
+    | "hardDeleteUniquesByConcreteKind"
+    | "claimEdgeCardinality"
+    | "claimEdgeCardinalityGuarded"
+    | "claimEdgeCardinalityBatch"
+    | "purgeEdgeClaims"
+    | "readConstraintFenceViolations"
+    | "checkUnique"
+    | "checkUniqueBatch";
+  schema:
+    | "getActiveSchema"
+    | "getSchemaVersion"
+    | "commitSchemaVersion"
+    | "setActiveVersion"
+    | "clearGraph"
+    | "clearGraphPreservingContributionMaterializations";
+}>;
+
+export type CommonOperationFamilyName = keyof CommonOperationFamilyKeys;
+
+export type CommonOperationFamily<Name extends CommonOperationFamilyName> =
+  Pick<CommonOperationBackend, CommonOperationFamilyKeys[Name]>;
+
+export type CommonOperationFamilies = Readonly<{
+  [Name in CommonOperationFamilyName]: () => CommonOperationFamily<Name>;
+}>;
+
+// Every member is built by a family: a member missing from every family, or a
+// family naming a member the backend lacks, fails to compile.
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- compile-time assertion
+type _familiesCoverCommonOperationBackend = Assert<
+  Equal<
+    CommonOperationFamilyKeys[CommonOperationFamilyName],
+    keyof CommonOperationBackend
+  >
+>;
 
 /**
  * The full internal shape the dialect operation-backend factories
@@ -1915,9 +2027,9 @@ function hasAcrossKindsPage(params: FindRowsAcrossKindsParams): boolean {
   return params.kinds.length > 0;
 }
 
-export function createCommonOperationBackend(
+export function createCommonOperationFamilies(
   options: CreateCommonOperationBackendOptions,
-): CommonOperationBackend {
+): CommonOperationFamilies {
   const {
     batchConfig,
     commandSession,
@@ -5312,1311 +5424,1368 @@ export function createCommonOperationBackend(
   const buildFindActiveEdgesBySourceV1 =
     operationStrategy.buildFindActiveEdgesBySourceV1;
 
-  const members = {
-    tableExists,
+  return {
+    statements: (): CommonOperationFamily<"statements"> => ({
+      tableExists,
+      commands: commandsPort,
 
-    ...schemaFenceMembers,
-    ...atomicNodeBatchMembers,
-    ...atomicEdgeBatchMembers,
-    ...atomicNodeDeleteBatchMembers,
-    ...atomicNodeResolvedUpdateBatchMembers,
-    ...atomicNodeResolvedMutationSetMembers,
-    ...atomicEdgeDeleteBatchMembers,
-    ...atomicEdgeResolvedUpdateBatchMembers,
-    ...atomicEdgeMutationProgramMembers,
-    ...schemaGraphWriteFenceMembers,
-    commands: commandsPort,
+      async executeSchemaDdl(ddl: string): Promise<void> {
+        await execution.execRun(asCompiledStatementSql(sql.raw(ddl)));
+      },
 
-    async executeSchemaDdl(ddl: string): Promise<void> {
-      await execution.execRun(asCompiledStatementSql(sql.raw(ddl)));
-    },
+      async executeStatement(query: CompiledStatementSql): Promise<void> {
+        await execution.execRun(query);
+      },
 
-    async executeStatement(query: CompiledStatementSql): Promise<void> {
-      await execution.execRun(query);
-    },
-
-    async executeTemporaryStatement(
-      query: CompiledTemporaryStatementSql,
-    ): Promise<void> {
-      await execution.execRun(query);
-    },
-
-    insertNode: async function insertNode(
-      params: InsertNodeParams,
-    ): Promise<NodeRow> {
-      const timestamp = nowIso();
-      const query = operationStrategy.buildInsertNode(params, timestamp);
-      const row = await withDuplicateKeyClassification(
-        () => execution.execGet<Record<string, unknown>>(query),
-        {
-          entity: "node",
-          relation: operationStrategy.primaryKeyConstraints.nodes,
-          attempted: attemptedInserts([params]),
-          nodeInsertAttempt: { member: insertNode, params: [params] },
-        },
-      );
-      if (!row)
-        throw new DatabaseOperationError(
-          "Insert node failed: no row returned",
-          {
-            operation: "insert",
-            entity: "node",
-            reason: "no_row_returned",
-          },
-        );
-      return rowMappers.toNodeRow(row);
-    },
-
-    async insertNodeIfAbsent(
-      params: InsertNodeParams,
-    ): Promise<NodeRow | undefined> {
-      const query = operationStrategy.buildInsertNodeIfAbsent(params, nowIso());
-      const row = await execution.execGet<Record<string, unknown>>(query);
-      return row === undefined ? undefined : rowMappers.toNodeRow(row);
-    },
-
-    insertNodeNoReturn: async function insertNodeNoReturn(
-      params: InsertNodeParams,
-    ): Promise<void> {
-      const timestamp = nowIso();
-      const query = operationStrategy.buildInsertNodeNoReturn(
-        params,
-        timestamp,
-      );
-      await withDuplicateKeyClassification(() => execution.execRun(query), {
-        entity: "node",
-        relation: operationStrategy.primaryKeyConstraints.nodes,
-        attempted: attemptedInserts([params]),
-        nodeInsertAttempt: { member: insertNodeNoReturn, params: [params] },
-      });
-    },
-
-    insertNodesBatch: async function insertNodesBatch(
-      params: readonly InsertNodeParams[],
-    ): Promise<void> {
-      if (params.length === 0) {
-        return;
-      }
-      const timestamp = nowIso();
-      for (const chunk of chunkArray(params, batchConfig.nodeInsertBatchSize)) {
-        const query = operationStrategy.buildInsertNodesBatch(chunk, timestamp);
-        await withDuplicateKeyClassification(() => execution.execRun(query), {
-          entity: "node",
-          relation: operationStrategy.primaryKeyConstraints.nodes,
-          attempted: attemptedInserts(chunk),
-          nodeInsertAttempt: { member: insertNodesBatch, params: chunk },
-        });
-      }
-    },
-
-    insertNodesBatchReturning: async function insertNodesBatchReturning(
-      params: readonly InsertNodeParams[],
-    ): Promise<readonly NodeRow[]> {
-      if (params.length === 0) {
-        return [];
-      }
-      const timestamp = nowIso();
-      const allRows: NodeRow[] = [];
-      for (const chunk of chunkArray(params, batchConfig.nodeInsertBatchSize)) {
-        const query = operationStrategy.buildInsertNodesBatchReturning(
-          chunk,
-          timestamp,
-        );
-        const rows = await withDuplicateKeyClassification(
-          () => execution.execAll<Record<string, unknown>>(query),
+      async executeTemporaryStatement(
+        query: CompiledTemporaryStatementSql,
+      ): Promise<void> {
+        await execution.execRun(query);
+      },
+    }),
+    atomic: (): CommonOperationFamily<"atomic"> => ({
+      ...schemaFenceMembers,
+      ...atomicNodeBatchMembers,
+      ...atomicEdgeBatchMembers,
+      ...atomicNodeDeleteBatchMembers,
+      ...atomicNodeResolvedUpdateBatchMembers,
+      ...atomicNodeResolvedMutationSetMembers,
+      ...atomicEdgeDeleteBatchMembers,
+      ...atomicEdgeResolvedUpdateBatchMembers,
+      ...atomicEdgeMutationProgramMembers,
+      ...schemaGraphWriteFenceMembers,
+    }),
+    insert: (): CommonOperationFamily<"insert"> => ({
+      insertNode: async function insertNode(
+        params: InsertNodeParams,
+      ): Promise<NodeRow> {
+        const timestamp = nowIso();
+        const query = operationStrategy.buildInsertNode(params, timestamp);
+        const row = await withDuplicateKeyClassification(
+          () => execution.execGet<Record<string, unknown>>(query),
           {
             entity: "node",
             relation: operationStrategy.primaryKeyConstraints.nodes,
-            attempted: attemptedInserts(chunk),
-            nodeInsertAttempt: {
-              member: insertNodesBatchReturning,
-              params: chunk,
+            attempted: attemptedInserts([params]),
+            nodeInsertAttempt: { member: insertNode, params: [params] },
+          },
+        );
+        if (!row)
+          throw new DatabaseOperationError(
+            "Insert node failed: no row returned",
+            {
+              operation: "insert",
+              entity: "node",
+              reason: "no_row_returned",
             },
-          },
+          );
+        return rowMappers.toNodeRow(row);
+      },
+
+      async insertNodeIfAbsent(
+        params: InsertNodeParams,
+      ): Promise<NodeRow | undefined> {
+        const query = operationStrategy.buildInsertNodeIfAbsent(
+          params,
+          nowIso(),
         );
-        allRows.push(...rows.map((row) => rowMappers.toNodeRow(row)));
-      }
-      return allRows;
-    },
+        const row = await execution.execGet<Record<string, unknown>>(query);
+        return row === undefined ? undefined : rowMappers.toNodeRow(row);
+      },
 
-    async getNode(
-      graphId: string,
-      kind: string,
-      id: string,
-    ): Promise<NodeRow | undefined> {
-      const query = operationStrategy.buildGetNode(graphId, kind, id);
-      const row = await execution.execGet<Record<string, unknown>>(query);
-      return row ? rowMappers.toNodeRow(row) : undefined;
-    },
-
-    async getNodes(
-      graphId: string,
-      kind: string,
-      ids: readonly string[],
-    ): Promise<readonly NodeRow[]> {
-      if (ids.length === 0) return [];
-      const allRows: NodeRow[] = [];
-      for (const chunk of chunkArray(ids, batchConfig.getNodesChunkSize)) {
-        const query = operationStrategy.buildGetNodes(graphId, kind, chunk);
-        const rows = await execution.execAll<Record<string, unknown>>(query);
-        allRows.push(...rows.map((row) => rowMappers.toNodeRow(row)));
-      }
-      return allRows;
-    },
-
-    async lockNodes(
-      graphId: string,
-      kind: string,
-      ids: readonly string[],
-      lock: NodeRowLock,
-    ): Promise<readonly NodeRow[]> {
-      if (ids.length === 0) return [];
-      // Code-point order before chunking, the order each statement's
-      // `ORDER BY` also uses, so every chunk and every row inside it locks in
-      // one order across concurrent lockers of overlapping sets.
-      const orderedIds = [...new Set(ids)].toSorted((left, right) =>
-        compareCodePoints(left, right),
-      );
-      for (const fence of nodeRowFences(
-        graphId,
-        orderedIds.map((id) => ({ kind, id })),
-      )) {
-        await execution.execRun(fence);
-      }
-      const allRows: NodeRow[] = [];
-      for (const chunk of chunkArray(
-        orderedIds,
-        batchConfig.getNodesChunkSize,
-      )) {
-        const query = operationStrategy.buildLockNodes(
-          graphId,
-          kind,
-          chunk,
-          nodeRowLockClauses[lock],
+      insertNodeNoReturn: async function insertNodeNoReturn(
+        params: InsertNodeParams,
+      ): Promise<void> {
+        const timestamp = nowIso();
+        const query = operationStrategy.buildInsertNodeNoReturn(
+          params,
+          timestamp,
         );
-        const rows = await execution.execAll<Record<string, unknown>>(query);
-        allRows.push(...rows.map((row) => rowMappers.toNodeRow(row)));
-      }
-      return allRows;
-    },
+        await withDuplicateKeyClassification(() => execution.execRun(query), {
+          entity: "node",
+          relation: operationStrategy.primaryKeyConstraints.nodes,
+          attempted: attemptedInserts([params]),
+          nodeInsertAttempt: { member: insertNodeNoReturn, params: [params] },
+        });
+      },
 
-    async updateNode(params: UpdateNodeParams): Promise<NodeRow> {
-      const timestamp = nowIso();
-      const query = operationStrategy.buildUpdateNode(params, timestamp);
-      const row = await execution.execGet<Record<string, unknown>>(query);
-      if (!row)
-        throw new DatabaseOperationError(
-          "Update node failed: no row returned",
-          {
-            operation: "update",
+      insertNodesBatch: async function insertNodesBatch(
+        params: readonly InsertNodeParams[],
+      ): Promise<void> {
+        if (params.length === 0) {
+          return;
+        }
+        const timestamp = nowIso();
+        for (const chunk of chunkArray(
+          params,
+          batchConfig.nodeInsertBatchSize,
+        )) {
+          const query = operationStrategy.buildInsertNodesBatch(
+            chunk,
+            timestamp,
+          );
+          await withDuplicateKeyClassification(() => execution.execRun(query), {
             entity: "node",
-            reason: "no_row_returned",
-          },
+            relation: operationStrategy.primaryKeyConstraints.nodes,
+            attempted: attemptedInserts(chunk),
+            nodeInsertAttempt: { member: insertNodesBatch, params: chunk },
+          });
+        }
+      },
+
+      insertNodesBatchReturning: async function insertNodesBatchReturning(
+        params: readonly InsertNodeParams[],
+      ): Promise<readonly NodeRow[]> {
+        if (params.length === 0) {
+          return [];
+        }
+        const timestamp = nowIso();
+        const allRows: NodeRow[] = [];
+        for (const chunk of chunkArray(
+          params,
+          batchConfig.nodeInsertBatchSize,
+        )) {
+          const query = operationStrategy.buildInsertNodesBatchReturning(
+            chunk,
+            timestamp,
+          );
+          const rows = await withDuplicateKeyClassification(
+            () => execution.execAll<Record<string, unknown>>(query),
+            {
+              entity: "node",
+              relation: operationStrategy.primaryKeyConstraints.nodes,
+              attempted: attemptedInserts(chunk),
+              nodeInsertAttempt: {
+                member: insertNodesBatchReturning,
+                params: chunk,
+              },
+            },
+          );
+          allRows.push(...rows.map((row) => rowMappers.toNodeRow(row)));
+        }
+        return allRows;
+      },
+
+      async insertEdge(params: InsertEdgeParams): Promise<EdgeRow> {
+        const timestamp = nowIso();
+        const query = operationStrategy.buildInsertEdge(params, timestamp);
+        const row = await withEdgeInsertClassification(
+          () =>
+            classifyDirectEdgeInsert(params, () =>
+              execution.execGet<Record<string, unknown>>(query),
+            ),
+          [params],
         );
-      return rowMappers.toNodeRow(row);
+        if (!row)
+          throw new DatabaseOperationError(
+            "Insert edge failed: no row returned",
+            {
+              operation: "insert",
+              entity: "edge",
+              reason: "no_row_returned",
+            },
+          );
+        return rowMappers.toEdgeRow(row);
+      },
+
+      async insertEdgeNoReturn(params: InsertEdgeParams): Promise<void> {
+        const timestamp = nowIso();
+        const query = operationStrategy.buildInsertEdgeNoReturn(
+          params,
+          timestamp,
+        );
+        await withEdgeInsertClassification(
+          () =>
+            classifyDirectEdgeInsert(params, () => execution.execRun(query)),
+          [params],
+        );
+      },
+
+      async insertEdgesBatch(
+        params: readonly InsertEdgeParams[],
+      ): Promise<void> {
+        if (params.length === 0) {
+          return;
+        }
+        const timestamp = nowIso();
+        for (const chunk of chunkArray(
+          params,
+          batchConfig.edgeInsertBatchSize,
+        )) {
+          const query = operationStrategy.buildInsertEdgesBatch(
+            chunk,
+            timestamp,
+          );
+          await withEdgeInsertClassification(
+            () =>
+              withDuplicateKeyClassification(() => execution.execRun(query), {
+                entity: "edge",
+                relation: operationStrategy.primaryKeyConstraints.edges,
+                attempted: attemptedInserts(chunk),
+                matchIdentities: attemptedEdgeMatchIdentities(chunk),
+              }),
+            chunk,
+          );
+        }
+      },
+
+      async insertEdgesBatchReturning(
+        params: readonly InsertEdgeParams[],
+      ): Promise<readonly EdgeRow[]> {
+        if (params.length === 0) {
+          return [];
+        }
+        const timestamp = nowIso();
+        const allRows: EdgeRow[] = [];
+        for (const chunk of chunkArray(
+          params,
+          batchConfig.edgeInsertBatchSize,
+        )) {
+          const query = operationStrategy.buildInsertEdgesBatchReturning(
+            chunk,
+            timestamp,
+          );
+          const rows = await withEdgeInsertClassification(
+            () =>
+              withDuplicateKeyClassification(
+                () => execution.execAll<Record<string, unknown>>(query),
+                {
+                  entity: "edge",
+                  relation: operationStrategy.primaryKeyConstraints.edges,
+                  attempted: attemptedInserts(chunk),
+                  matchIdentities: attemptedEdgeMatchIdentities(chunk),
+                },
+              ),
+            chunk,
+          );
+          allRows.push(...rows.map((row) => rowMappers.toEdgeRow(row)));
+        }
+        return allRows;
+      },
+
+      async insertEdgesDurableBatchReturning(
+        params: readonly InsertEdgeParams[],
+      ): Promise<readonly EdgeRow[]> {
+        if (params.length === 0) return [];
+        const missingIdentityIds = params
+          .filter((item) => item.matchIdentity === undefined)
+          .map((item) => item.id);
+        if (missingIdentityIds.length > 0) {
+          throw new CompilerInvariantError(
+            "A durable edge batch requires match identity storage on every row.",
+            { missingIds: missingIdentityIds },
+          );
+        }
+        const timestamp = nowIso();
+        const allRows: EdgeRow[] = [];
+        for (const chunk of chunkArray(
+          params,
+          batchConfig.edgeInsertBatchSize,
+        )) {
+          const query = operationStrategy.buildInsertEdgesDurableBatchReturning(
+            chunk,
+            timestamp,
+          );
+          const rows = await withEdgeInsertClassification(
+            () =>
+              withDuplicateKeyClassification(
+                () => execution.execAll<Record<string, unknown>>(query),
+                {
+                  entity: "edge",
+                  relation: operationStrategy.primaryKeyConstraints.edges,
+                  attempted: attemptedInserts(chunk),
+                  matchIdentities: attemptedEdgeMatchIdentities(chunk),
+                },
+              ),
+            chunk,
+          );
+          allRows.push(...rows.map((row) => rowMappers.toEdgeRow(row)));
+        }
+        return allRows;
+      },
+    }),
+    nodeMutation: () => {
+      const members = {
+        async getNode(
+          graphId: string,
+          kind: string,
+          id: string,
+        ): Promise<NodeRow | undefined> {
+          const query = operationStrategy.buildGetNode(graphId, kind, id);
+          const row = await execution.execGet<Record<string, unknown>>(query);
+          return row ? rowMappers.toNodeRow(row) : undefined;
+        },
+
+        async getNodes(
+          graphId: string,
+          kind: string,
+          ids: readonly string[],
+        ): Promise<readonly NodeRow[]> {
+          if (ids.length === 0) return [];
+          const allRows: NodeRow[] = [];
+          for (const chunk of chunkArray(ids, batchConfig.getNodesChunkSize)) {
+            const query = operationStrategy.buildGetNodes(graphId, kind, chunk);
+            const rows =
+              await execution.execAll<Record<string, unknown>>(query);
+            allRows.push(...rows.map((row) => rowMappers.toNodeRow(row)));
+          }
+          return allRows;
+        },
+
+        async lockNodes(
+          graphId: string,
+          kind: string,
+          ids: readonly string[],
+          lock: NodeRowLock,
+        ): Promise<readonly NodeRow[]> {
+          if (ids.length === 0) return [];
+          // Code-point order before chunking, the order each statement's
+          // `ORDER BY` also uses, so every chunk and every row inside it locks in
+          // one order across concurrent lockers of overlapping sets.
+          const orderedIds = [...new Set(ids)].toSorted((left, right) =>
+            compareCodePoints(left, right),
+          );
+          for (const fence of nodeRowFences(
+            graphId,
+            orderedIds.map((id) => ({ kind, id })),
+          )) {
+            await execution.execRun(fence);
+          }
+          const allRows: NodeRow[] = [];
+          for (const chunk of chunkArray(
+            orderedIds,
+            batchConfig.getNodesChunkSize,
+          )) {
+            const query = operationStrategy.buildLockNodes(
+              graphId,
+              kind,
+              chunk,
+              nodeRowLockClauses[lock],
+            );
+            const rows =
+              await execution.execAll<Record<string, unknown>>(query);
+            allRows.push(...rows.map((row) => rowMappers.toNodeRow(row)));
+          }
+          return allRows;
+        },
+
+        async updateNode(params: UpdateNodeParams): Promise<NodeRow> {
+          const timestamp = nowIso();
+          const query = operationStrategy.buildUpdateNode(params, timestamp);
+          const row = await execution.execGet<Record<string, unknown>>(query);
+          if (!row)
+            throw new DatabaseOperationError(
+              "Update node failed: no row returned",
+              {
+                operation: "update",
+                entity: "node",
+                reason: "no_row_returned",
+              },
+            );
+          return rowMappers.toNodeRow(row);
+        },
+
+        async updateResolvedNodesBatch(
+          params: ResolvedNodeUpdateBatchParams,
+        ): Promise<readonly NodeRow[]> {
+          if (params.entries.length === 0) return [];
+          const first = requireDefined(params.entries[0]);
+          if (
+            !resolvedNodeUpdateBatchFitsBindBudget(
+              params.entries.length,
+              maxBindParameters,
+            )
+          ) {
+            throw new ConfigurationError(
+              "Resolved node update batch exceeds the backend bind-parameter budget",
+              {
+                operation: "updateResolvedNodesBatch",
+                capability: "maxBindParameters",
+                maxBindParameters,
+              },
+            );
+          }
+          if (
+            params.entries.some(
+              (entry) =>
+                entry.graphId !== first.graphId || entry.kind !== first.kind,
+            ) ||
+            new Set(params.entries.map((entry) => entry.id)).size !==
+              params.entries.length
+          ) {
+            throw new ConfigurationError(
+              "Resolved node update batches require distinct ids from one graph and kind",
+              { operation: "updateResolvedNodesBatch", kind: first.kind },
+            );
+          }
+          const query = operationStrategy.buildResolvedNodeUpdateBatch(
+            params,
+            nowIso(),
+          );
+          const rows = await execution.execAll<Record<string, unknown>>(query);
+          return rows.map((row) => rowMappers.toNodeRow(row));
+        },
+
+        updateNodeSet: async (
+          params: UpdateNodeSetParams,
+        ): Promise<UpdateNodeSetResult> => {
+          if (
+            Object.keys(params.patch).length === 0 &&
+            (params.unsetProperties?.length ?? 0) === 0
+          ) {
+            throw new ConfigurationError(
+              "Set-based node update requires at least one property",
+              { operation: "updateNodeSet", kind: params.kind },
+            );
+          }
+          if (params.candidateIdColumn.length === 0) {
+            throw new ConfigurationError(
+              "Set-based node update requires a candidate id column",
+              { operation: "updateNodeSet", kind: params.kind },
+            );
+          }
+          return executeNodeSetUpdate(params);
+        },
+
+        compareAndSetNode: async (
+          params: CompareAndSetNodeParams,
+        ): Promise<UpdateNodeSetResult> => {
+          if (
+            Object.keys(params.patch).length === 0 &&
+            (params.unsetProperties?.length ?? 0) === 0
+          ) {
+            throw new ConfigurationError(
+              "Node compare-and-set requires at least one property patch",
+              { operation: "compareAndSetNode", kind: params.kind },
+            );
+          }
+          if (Object.keys(params.expected).length === 0) {
+            throw new ConfigurationError(
+              "Node compare-and-set requires at least one expected property",
+              { operation: "compareAndSetNode", kind: params.kind },
+            );
+          }
+          return executeNodeSetUpdate(params);
+        },
+
+        async deleteNode(params: DeleteNodeParams): Promise<void> {
+          const timestamp = nowIso();
+          const query = operationStrategy.buildDeleteNode(params, timestamp);
+          await execution.execRun(query);
+        },
+
+        async findEdgesConnectedTo(
+          params: FindEdgesConnectedToParams,
+        ): Promise<readonly EdgeRow[]> {
+          const query = operationStrategy.buildFindEdgesConnectedTo(params);
+          const rows = await execution.execAll<Record<string, unknown>>(query);
+          return rows.map((row) => rowMappers.toEdgeRow(row));
+        },
+
+        ...(buildFindEdgesConnectedToNodes === undefined ?
+          {}
+        : {
+            async findEdgesConnectedToNodes(
+              params: FindEdgesConnectedToNodesParams,
+            ): Promise<readonly EdgeRow[]> {
+              // An edge between two nodes in different chunks is read by both
+              // chunks; keyed by id, it is reported once.
+              const edgesById = new Map<string, EdgeRow>();
+              for (const chunk of chunkArray(
+                [...new Set(params.nodeIds)],
+                nodeSetEdgeChunkSize(maxBindParameters),
+              )) {
+                const rows = await execution.execAll<Record<string, unknown>>(
+                  buildFindEdgesConnectedToNodes(params, chunk),
+                );
+                for (const row of rows) {
+                  const edge = rowMappers.toEdgeRow(row);
+                  if (!edgesById.has(edge.id)) edgesById.set(edge.id, edge);
+                }
+              }
+              return [...edgesById.values()];
+            },
+          }),
+      } satisfies CommonOperationFamily<"nodeMutation">;
+      markBundledNodeSetUpdateMember(members.updateNodeSet);
+      markBundledNodeSetUpdateMember(members.compareAndSetNode);
+      return members;
     },
+    hardDelete: (): CommonOperationFamily<"hardDelete"> => ({
+      // IMPORTANT: This cascade is not atomic. Callers must ensure this runs
+      // within a transaction to prevent partial deletion on intermediate failure.
+      //
+      // The incident-edge DELETE returns the rows it removed, live or
+      // tombstoned, and — when the store asks (`releaseEdgeClaims`, set exactly
+      // when the target holds claims) — exactly those edges' claim rows are
+      // released before the node row goes. The store already released the claims of the live edges
+      // its delete-behavior verdict removed first; the rows left for this DELETE
+      // (tombstoned edges, and a composition edge the store left to the part's
+      // own delete) had none released anywhere else. Keyed by what the statement
+      // returned, never by a prior read or the current graph's cardinalities.
+      //
+      // Embeddings are NOT cleaned up here: they live in per-`(nodeKind,
+      // fieldPath)` strategy-owned tables addressable only with the slot
+      // context the graph-agnostic backend lacks. The store's hard-delete
+      // path (`executeNodeHardDelete`) drives `deleteNodeEmbeddings`, which
+      // resolves each embedding field and routes a per-field
+      // `backend.deleteEmbedding` through the active vector strategy.
+      async hardDeleteNode(params: HardDeleteNodeParams): Promise<void> {
+        const deleteUniquesQuery =
+          operationStrategy.buildHardDeleteUniquesByNode(
+            params.graphId,
+            params.kind,
+            params.id,
+          );
+        await execution.execRun(deleteUniquesQuery);
 
-    async updateResolvedNodesBatch(
-      params: ResolvedNodeUpdateBatchParams,
-    ): Promise<readonly NodeRow[]> {
-      if (params.entries.length === 0) return [];
-      const first = requireDefined(params.entries[0]);
-      if (
-        !resolvedNodeUpdateBatchFitsBindBudget(
-          params.entries.length,
-          maxBindParameters,
-        )
-      ) {
-        throw new ConfigurationError(
-          "Resolved node update batch exceeds the backend bind-parameter budget",
-          {
-            operation: "updateResolvedNodesBatch",
-            capability: "maxBindParameters",
-            maxBindParameters,
-          },
-        );
-      }
-      if (
-        params.entries.some(
-          (entry) =>
-            entry.graphId !== first.graphId || entry.kind !== first.kind,
-        ) ||
-        new Set(params.entries.map((entry) => entry.id)).size !==
-          params.entries.length
-      ) {
-        throw new ConfigurationError(
-          "Resolved node update batches require distinct ids from one graph and kind",
-          { operation: "updateResolvedNodesBatch", kind: first.kind },
-        );
-      }
-      const query = operationStrategy.buildResolvedNodeUpdateBatch(
-        params,
-        nowIso(),
-      );
-      const rows = await execution.execAll<Record<string, unknown>>(query);
-      return rows.map((row) => rowMappers.toNodeRow(row));
-    },
+        const deleteFulltextStatements =
+          operationStrategy.buildDeleteFulltextByNode(
+            params.graphId,
+            params.kind,
+            params.id,
+          );
+        for (const stmt of deleteFulltextStatements) {
+          await execution.execRun(stmt);
+        }
 
-    updateNodeSet: async (
-      params: UpdateNodeSetParams,
-    ): Promise<UpdateNodeSetResult> => {
-      if (
-        Object.keys(params.patch).length === 0 &&
-        (params.unsetProperties?.length ?? 0) === 0
-      ) {
-        throw new ConfigurationError(
-          "Set-based node update requires at least one property",
-          { operation: "updateNodeSet", kind: params.kind },
-        );
-      }
-      if (params.candidateIdColumn.length === 0) {
-        throw new ConfigurationError(
-          "Set-based node update requires a candidate id column",
-          { operation: "updateNodeSet", kind: params.kind },
-        );
-      }
-      return executeNodeSetUpdate(params);
-    },
-
-    compareAndSetNode: async (
-      params: CompareAndSetNodeParams,
-    ): Promise<UpdateNodeSetResult> => {
-      if (
-        Object.keys(params.patch).length === 0 &&
-        (params.unsetProperties?.length ?? 0) === 0
-      ) {
-        throw new ConfigurationError(
-          "Node compare-and-set requires at least one property patch",
-          { operation: "compareAndSetNode", kind: params.kind },
-        );
-      }
-      if (Object.keys(params.expected).length === 0) {
-        throw new ConfigurationError(
-          "Node compare-and-set requires at least one expected property",
-          { operation: "compareAndSetNode", kind: params.kind },
-        );
-      }
-      return executeNodeSetUpdate(params);
-    },
-
-    async deleteNode(params: DeleteNodeParams): Promise<void> {
-      const timestamp = nowIso();
-      const query = operationStrategy.buildDeleteNode(params, timestamp);
-      await execution.execRun(query);
-    },
-
-    // IMPORTANT: This cascade is not atomic. Callers must ensure this runs
-    // within a transaction to prevent partial deletion on intermediate failure.
-    //
-    // The incident-edge DELETE returns the rows it removed, live or
-    // tombstoned, and — when the store asks (`releaseEdgeClaims`, set exactly
-    // when the target holds claims) — exactly those edges' claim rows are
-    // released before the node row goes. The store already released the claims of the live edges
-    // its delete-behavior verdict removed first; the rows left for this DELETE
-    // (tombstoned edges, and a composition edge the store left to the part's
-    // own delete) had none released anywhere else. Keyed by what the statement
-    // returned, never by a prior read or the current graph's cardinalities.
-    //
-    // Embeddings are NOT cleaned up here: they live in per-`(nodeKind,
-    // fieldPath)` strategy-owned tables addressable only with the slot
-    // context the graph-agnostic backend lacks. The store's hard-delete
-    // path (`executeNodeHardDelete`) drives `deleteNodeEmbeddings`, which
-    // resolves each embedding field and routes a per-field
-    // `backend.deleteEmbedding` through the active vector strategy.
-    async hardDeleteNode(params: HardDeleteNodeParams): Promise<void> {
-      const deleteUniquesQuery = operationStrategy.buildHardDeleteUniquesByNode(
-        params.graphId,
-        params.kind,
-        params.id,
-      );
-      await execution.execRun(deleteUniquesQuery);
-
-      const deleteFulltextStatements =
-        operationStrategy.buildDeleteFulltextByNode(
+        const deleteEdgesQuery = operationStrategy.buildHardDeleteEdgesByNode(
           params.graphId,
           params.kind,
           params.id,
         );
-      for (const stmt of deleteFulltextStatements) {
-        await execution.execRun(stmt);
-      }
-
-      const deleteEdgesQuery = operationStrategy.buildHardDeleteEdgesByNode(
-        params.graphId,
-        params.kind,
-        params.id,
-      );
-      const removedEdges = await execution.execAll<{ id: string }>(
-        deleteEdgesQuery,
-      );
-      if (params.releaseEdgeClaims === true) {
-        await purgeClaimsOfEdges(
-          params.graphId,
-          removedEdges.map((row) => row.id),
+        const removedEdges = await execution.execAll<{ id: string }>(
+          deleteEdgesQuery,
         );
-      }
+        if (params.releaseEdgeClaims === true) {
+          await purgeClaimsOfEdges(
+            params.graphId,
+            removedEdges.map((row) => row.id),
+          );
+        }
 
-      const query = operationStrategy.buildHardDeleteNode(params);
-      await execution.execRun(query);
-    },
+        const query = operationStrategy.buildHardDeleteNode(params);
+        await execution.execRun(query);
+      },
 
-    // Not atomic either: the store runs it inside its write frame. Each chunk
-    // deletes in `hardDeleteNode`'s order — uniqueness, fulltext, incident
-    // edges, then the node row last — all scoped to the requested ids, so a
-    // failure part-way (on a backend without interactive transactions, say)
-    // leaves the node row in place and a retry clears whatever it owns, never
-    // a claim behind an already-removed row. The edge and node DELETEs RETURN
-    // what they removed, which is all the call reports; each chunk releases
-    // the claims of the edges its DELETE returned before its node DELETE, as
-    // `hardDeleteNode` does. Without a transaction, a failure between an edge
-    // DELETE and its release leaves those claim rows behind: storage only,
-    // since a claim whose holder is gone is taken over in place.
-    // Present only when the strategy supplies both of its builders.
-    ...((
-      buildHardDeleteNodesBatch === undefined ||
-      buildHardDeleteEdgesByNodes === undefined
-    ) ?
-      {}
-    : {
-        async hardDeleteNodesBatch(
-          params: HardDeleteNodesBatchParams,
-        ): Promise<HardDeleteNodesBatchResult> {
-          const removedNodeIds: string[] = [];
-          const removedEdgeIds: string[] = [];
-          for (const chunk of chunkArray(
-            [...new Set(params.ids)],
-            nodeSetEdgeChunkSize(maxBindParameters),
-          )) {
-            await execution.execRun(
-              operationStrategy.buildHardDeleteUniquesByNodeIds({
-                graphId: params.graphId,
-                concreteKind: params.kind,
-                nodeIds: chunk,
-              }),
-            );
-            for (const statement of operationStrategy.buildDeleteFulltextBatch({
-              graphId: params.graphId,
-              nodeKind: params.kind,
-              nodeIds: chunk,
-            })) {
-              await execution.execRun(statement);
+      // Not atomic either: the store runs it inside its write frame. Each chunk
+      // deletes in `hardDeleteNode`'s order — uniqueness, fulltext, incident
+      // edges, then the node row last — all scoped to the requested ids, so a
+      // failure part-way (on a backend without interactive transactions, say)
+      // leaves the node row in place and a retry clears whatever it owns, never
+      // a claim behind an already-removed row. The edge and node DELETEs RETURN
+      // what they removed, which is all the call reports; each chunk releases
+      // the claims of the edges its DELETE returned before its node DELETE, as
+      // `hardDeleteNode` does. Without a transaction, a failure between an edge
+      // DELETE and its release leaves those claim rows behind: storage only,
+      // since a claim whose holder is gone is taken over in place.
+      // Present only when the strategy supplies both of its builders.
+      ...((
+        buildHardDeleteNodesBatch === undefined ||
+        buildHardDeleteEdgesByNodes === undefined
+      ) ?
+        {}
+      : {
+          async hardDeleteNodesBatch(
+            params: HardDeleteNodesBatchParams,
+          ): Promise<HardDeleteNodesBatchResult> {
+            const removedNodeIds: string[] = [];
+            const removedEdgeIds: string[] = [];
+            for (const chunk of chunkArray(
+              [...new Set(params.ids)],
+              nodeSetEdgeChunkSize(maxBindParameters),
+            )) {
+              await execution.execRun(
+                operationStrategy.buildHardDeleteUniquesByNodeIds({
+                  graphId: params.graphId,
+                  concreteKind: params.kind,
+                  nodeIds: chunk,
+                }),
+              );
+              for (const statement of operationStrategy.buildDeleteFulltextBatch(
+                {
+                  graphId: params.graphId,
+                  nodeKind: params.kind,
+                  nodeIds: chunk,
+                },
+              )) {
+                await execution.execRun(statement);
+              }
+              const removedEdges = await execution.execAll<{ id: string }>(
+                buildHardDeleteEdgesByNodes(params.graphId, params.kind, chunk),
+              );
+              const chunkEdgeIds = removedEdges.map((row) => row.id);
+              if (params.releaseEdgeClaims === true) {
+                await purgeClaimsOfEdges(params.graphId, chunkEdgeIds);
+              }
+              // One push per row: a high-degree node can return more ids than a
+              // spread call can pass as arguments.
+              for (const id of chunkEdgeIds) removedEdgeIds.push(id);
+              const removedNodes = await execution.execAll<{ id: string }>(
+                buildHardDeleteNodesBatch({
+                  graphId: params.graphId,
+                  kind: params.kind,
+                  ids: chunk,
+                }),
+              );
+              for (const row of removedNodes) removedNodeIds.push(row.id);
             }
-            const removedEdges = await execution.execAll<{ id: string }>(
-              buildHardDeleteEdgesByNodes(params.graphId, params.kind, chunk),
-            );
-            const chunkEdgeIds = removedEdges.map((row) => row.id);
-            if (params.releaseEdgeClaims === true) {
-              await purgeClaimsOfEdges(params.graphId, chunkEdgeIds);
-            }
-            // One push per row: a high-degree node can return more ids than a
-            // spread call can pass as arguments.
-            for (const id of chunkEdgeIds) removedEdgeIds.push(id);
-            const removedNodes = await execution.execAll<{ id: string }>(
-              buildHardDeleteNodesBatch({
-                graphId: params.graphId,
-                kind: params.kind,
-                ids: chunk,
-              }),
-            );
-            for (const row of removedNodes) removedNodeIds.push(row.id);
-          }
-          return { removedNodeIds, removedEdgeIds };
-        },
-      }),
-
-    async insertEdge(params: InsertEdgeParams): Promise<EdgeRow> {
-      const timestamp = nowIso();
-      const query = operationStrategy.buildInsertEdge(params, timestamp);
-      const row = await withEdgeInsertClassification(
-        () =>
-          classifyDirectEdgeInsert(params, () =>
-            execution.execGet<Record<string, unknown>>(query),
-          ),
-        [params],
-      );
-      if (!row)
-        throw new DatabaseOperationError(
-          "Insert edge failed: no row returned",
-          {
-            operation: "insert",
-            entity: "edge",
-            reason: "no_row_returned",
+            return { removedNodeIds, removedEdgeIds };
           },
-        );
-      return rowMappers.toEdgeRow(row);
-    },
+        }),
+    }),
+    edgeMutation: (): CommonOperationFamily<"edgeMutation"> => ({
+      async getEdge(graphId: string, id: string): Promise<EdgeRow | undefined> {
+        const query = operationStrategy.buildGetEdge(graphId, id);
+        const row = await execution.execGet<Record<string, unknown>>(query);
+        return row ? rowMappers.toEdgeRow(row) : undefined;
+      },
 
-    async insertEdgeNoReturn(params: InsertEdgeParams): Promise<void> {
-      const timestamp = nowIso();
-      const query = operationStrategy.buildInsertEdgeNoReturn(
-        params,
-        timestamp,
-      );
-      await withEdgeInsertClassification(
-        () => classifyDirectEdgeInsert(params, () => execution.execRun(query)),
-        [params],
-      );
-    },
+      async getEdges(
+        graphId: string,
+        ids: readonly string[],
+      ): Promise<readonly EdgeRow[]> {
+        if (ids.length === 0) return [];
+        const allRows: EdgeRow[] = [];
+        for (const chunk of chunkArray(ids, batchConfig.getEdgesChunkSize)) {
+          const query = operationStrategy.buildGetEdges(graphId, chunk);
+          const rows = await execution.execAll<Record<string, unknown>>(query);
+          allRows.push(...rows.map((row) => rowMappers.toEdgeRow(row)));
+        }
+        return allRows;
+      },
 
-    async insertEdgesBatch(params: readonly InsertEdgeParams[]): Promise<void> {
-      if (params.length === 0) {
-        return;
-      }
-      const timestamp = nowIso();
-      for (const chunk of chunkArray(params, batchConfig.edgeInsertBatchSize)) {
-        const query = operationStrategy.buildInsertEdgesBatch(chunk, timestamp);
-        await withEdgeInsertClassification(
-          () =>
-            withDuplicateKeyClassification(() => execution.execRun(query), {
+      async updateEdge(params: UpdateEdgeParams): Promise<EdgeRow> {
+        const timestamp = nowIso();
+        const query = operationStrategy.buildUpdateEdge(params, timestamp);
+        const row = await execution.execGet<Record<string, unknown>>(query);
+        if (!row)
+          throw new DatabaseOperationError(
+            "Update edge failed: no row returned",
+            {
+              operation: "update",
               entity: "edge",
-              relation: operationStrategy.primaryKeyConstraints.edges,
-              attempted: attemptedInserts(chunk),
-              matchIdentities: attemptedEdgeMatchIdentities(chunk),
-            }),
-          chunk,
+              reason: "no_row_returned",
+            },
+          );
+        return rowMappers.toEdgeRow(row);
+      },
+
+      async deleteEdge(params: DeleteEdgeParams): Promise<void> {
+        const timestamp = nowIso();
+        const query = operationStrategy.buildDeleteEdge(params, timestamp);
+        await execution.execRun(query);
+      },
+
+      async hardDeleteEdge(params: HardDeleteEdgeParams): Promise<boolean> {
+        const query = operationStrategy.buildHardDeleteEdge(params);
+        const removed = await execution.execAll<{ id: string }>(query);
+        return removed.length > 0;
+      },
+
+      async deleteEdgesBatch(params: DeleteEdgesBatchParams): Promise<void> {
+        if (params.ids.length === 0) return;
+        const timestamp = nowIso();
+        // `getEdgesChunkSize` budgets graphId + ids. Soft delete additionally
+        // binds the tombstone timestamp and, when stated, the asserted kind.
+        const softDeleteChunkSize = Math.max(
+          1,
+          batchConfig.getEdgesChunkSize -
+            1 -
+            (params.kind === undefined ? 0 : 1),
         );
-      }
-    },
+        for (const chunk of chunkArray(params.ids, softDeleteChunkSize)) {
+          const query = operationStrategy.buildDeleteEdgesBatch(
+            {
+              graphId: params.graphId,
+              ids: chunk,
+              ...(params.kind === undefined ? {} : { kind: params.kind }),
+            },
+            timestamp,
+          );
+          await execution.execRun(query);
+        }
+      },
 
-    async insertEdgesBatchReturning(
-      params: readonly InsertEdgeParams[],
-    ): Promise<readonly EdgeRow[]> {
-      if (params.length === 0) {
-        return [];
-      }
-      const timestamp = nowIso();
-      const allRows: EdgeRow[] = [];
-      for (const chunk of chunkArray(params, batchConfig.edgeInsertBatchSize)) {
-        const query = operationStrategy.buildInsertEdgesBatchReturning(
-          chunk,
-          timestamp,
+      async hardDeleteEdgesBatch(
+        params: DeleteEdgesBatchParams,
+      ): Promise<readonly string[]> {
+        if (params.ids.length === 0) return [];
+        const removedIds: string[] = [];
+        const hardDeleteChunkSize = Math.max(
+          1,
+          batchConfig.getEdgesChunkSize - (params.kind === undefined ? 0 : 1),
         );
-        const rows = await withEdgeInsertClassification(
-          () =>
-            withDuplicateKeyClassification(
-              () => execution.execAll<Record<string, unknown>>(query),
-              {
-                entity: "edge",
-                relation: operationStrategy.primaryKeyConstraints.edges,
-                attempted: attemptedInserts(chunk),
-                matchIdentities: attemptedEdgeMatchIdentities(chunk),
-              },
-            ),
-          chunk,
-        );
-        allRows.push(...rows.map((row) => rowMappers.toEdgeRow(row)));
-      }
-      return allRows;
-    },
-
-    async insertEdgesDurableBatchReturning(
-      params: readonly InsertEdgeParams[],
-    ): Promise<readonly EdgeRow[]> {
-      if (params.length === 0) return [];
-      const missingIdentityIds = params
-        .filter((item) => item.matchIdentity === undefined)
-        .map((item) => item.id);
-      if (missingIdentityIds.length > 0) {
-        throw new CompilerInvariantError(
-          "A durable edge batch requires match identity storage on every row.",
-          { missingIds: missingIdentityIds },
-        );
-      }
-      const timestamp = nowIso();
-      const allRows: EdgeRow[] = [];
-      for (const chunk of chunkArray(params, batchConfig.edgeInsertBatchSize)) {
-        const query = operationStrategy.buildInsertEdgesDurableBatchReturning(
-          chunk,
-          timestamp,
-        );
-        const rows = await withEdgeInsertClassification(
-          () =>
-            withDuplicateKeyClassification(
-              () => execution.execAll<Record<string, unknown>>(query),
-              {
-                entity: "edge",
-                relation: operationStrategy.primaryKeyConstraints.edges,
-                attempted: attemptedInserts(chunk),
-                matchIdentities: attemptedEdgeMatchIdentities(chunk),
-              },
-            ),
-          chunk,
-        );
-        allRows.push(...rows.map((row) => rowMappers.toEdgeRow(row)));
-      }
-      return allRows;
-    },
-
-    async getEdge(graphId: string, id: string): Promise<EdgeRow | undefined> {
-      const query = operationStrategy.buildGetEdge(graphId, id);
-      const row = await execution.execGet<Record<string, unknown>>(query);
-      return row ? rowMappers.toEdgeRow(row) : undefined;
-    },
-
-    async getEdges(
-      graphId: string,
-      ids: readonly string[],
-    ): Promise<readonly EdgeRow[]> {
-      if (ids.length === 0) return [];
-      const allRows: EdgeRow[] = [];
-      for (const chunk of chunkArray(ids, batchConfig.getEdgesChunkSize)) {
-        const query = operationStrategy.buildGetEdges(graphId, chunk);
-        const rows = await execution.execAll<Record<string, unknown>>(query);
-        allRows.push(...rows.map((row) => rowMappers.toEdgeRow(row)));
-      }
-      return allRows;
-    },
-
-    async updateEdge(params: UpdateEdgeParams): Promise<EdgeRow> {
-      const timestamp = nowIso();
-      const query = operationStrategy.buildUpdateEdge(params, timestamp);
-      const row = await execution.execGet<Record<string, unknown>>(query);
-      if (!row)
-        throw new DatabaseOperationError(
-          "Update edge failed: no row returned",
-          {
-            operation: "update",
-            entity: "edge",
-            reason: "no_row_returned",
-          },
-        );
-      return rowMappers.toEdgeRow(row);
-    },
-
-    async deleteEdge(params: DeleteEdgeParams): Promise<void> {
-      const timestamp = nowIso();
-      const query = operationStrategy.buildDeleteEdge(params, timestamp);
-      await execution.execRun(query);
-    },
-
-    async hardDeleteEdge(params: HardDeleteEdgeParams): Promise<boolean> {
-      const query = operationStrategy.buildHardDeleteEdge(params);
-      const removed = await execution.execAll<{ id: string }>(query);
-      return removed.length > 0;
-    },
-
-    async deleteEdgesBatch(params: DeleteEdgesBatchParams): Promise<void> {
-      if (params.ids.length === 0) return;
-      const timestamp = nowIso();
-      // `getEdgesChunkSize` budgets graphId + ids. Soft delete additionally
-      // binds the tombstone timestamp and, when stated, the asserted kind.
-      const softDeleteChunkSize = Math.max(
-        1,
-        batchConfig.getEdgesChunkSize - 1 - (params.kind === undefined ? 0 : 1),
-      );
-      for (const chunk of chunkArray(params.ids, softDeleteChunkSize)) {
-        const query = operationStrategy.buildDeleteEdgesBatch(
-          {
+        for (const chunk of chunkArray(params.ids, hardDeleteChunkSize)) {
+          const query = operationStrategy.buildHardDeleteEdgesBatch({
             graphId: params.graphId,
             ids: chunk,
             ...(params.kind === undefined ? {} : { kind: params.kind }),
-          },
-          timestamp,
-        );
-        await execution.execRun(query);
-      }
-    },
+          });
+          const removed = await execution.execAll<{ id: string }>(query);
+          for (const row of removed) removedIds.push(row.id);
+        }
+        return removedIds;
+      },
 
-    async hardDeleteEdgesBatch(
-      params: DeleteEdgesBatchParams,
-    ): Promise<readonly string[]> {
-      if (params.ids.length === 0) return [];
-      const removedIds: string[] = [];
-      const hardDeleteChunkSize = Math.max(
-        1,
-        batchConfig.getEdgesChunkSize - (params.kind === undefined ? 0 : 1),
-      );
-      for (const chunk of chunkArray(params.ids, hardDeleteChunkSize)) {
-        const query = operationStrategy.buildHardDeleteEdgesBatch({
-          graphId: params.graphId,
-          ids: chunk,
-          ...(params.kind === undefined ? {} : { kind: params.kind }),
-        });
-        const removed = await execution.execAll<{ id: string }>(query);
-        for (const row of removed) removedIds.push(row.id);
-      }
-      return removedIds;
-    },
+      async countEdgesAtEndpoint(
+        params: CountEdgesAtEndpointParams,
+      ): Promise<number> {
+        const query = operationStrategy.buildCountEdgesAtEndpoint(params);
+        const row = await execution.execGet<{ count: string | number }>(query);
+        return Number(row?.count ?? 0);
+      },
 
-    async countEdgesAtEndpoint(
-      params: CountEdgesAtEndpointParams,
-    ): Promise<number> {
-      const query = operationStrategy.buildCountEdgesAtEndpoint(params);
-      const row = await execution.execGet<{ count: string | number }>(query);
-      return Number(row?.count ?? 0);
-    },
+      async edgeExistsBetween(
+        params: EdgeExistsBetweenParams,
+      ): Promise<boolean> {
+        const query = operationStrategy.buildEdgeExistsBetween(params);
+        const row = await execution.execGet<Record<string, unknown>>(query);
+        return row !== undefined;
+      },
+    }),
+    read: (): CommonOperationFamily<"read"> => ({
+      async findNodesByKind(
+        params: FindNodesByKindParams,
+      ): Promise<readonly NodeRow[]> {
+        const query = operationStrategy.buildFindNodesByKind(params);
+        const rows = await execution.execAll<Record<string, unknown>>(query);
+        return rows.map((row) => rowMappers.toNodeRow(row));
+      },
 
-    async edgeExistsBetween(params: EdgeExistsBetweenParams): Promise<boolean> {
-      const query = operationStrategy.buildEdgeExistsBetween(params);
-      const row = await execution.execGet<Record<string, unknown>>(query);
-      return row !== undefined;
-    },
-
-    async findEdgesConnectedTo(
-      params: FindEdgesConnectedToParams,
-    ): Promise<readonly EdgeRow[]> {
-      const query = operationStrategy.buildFindEdgesConnectedTo(params);
-      const rows = await execution.execAll<Record<string, unknown>>(query);
-      return rows.map((row) => rowMappers.toEdgeRow(row));
-    },
-
-    ...(buildFindEdgesConnectedToNodes === undefined ?
-      {}
-    : {
-        async findEdgesConnectedToNodes(
-          params: FindEdgesConnectedToNodesParams,
-        ): Promise<readonly EdgeRow[]> {
-          // An edge between two nodes in different chunks is read by both
-          // chunks; keyed by id, it is reported once.
-          const edgesById = new Map<string, EdgeRow>();
-          for (const chunk of chunkArray(
-            [...new Set(params.nodeIds)],
-            nodeSetEdgeChunkSize(maxBindParameters),
-          )) {
-            const rows = await execution.execAll<Record<string, unknown>>(
-              buildFindEdgesConnectedToNodes(params, chunk),
-            );
-            for (const row of rows) {
-              const edge = rowMappers.toEdgeRow(row);
-              if (!edgesById.has(edge.id)) edgesById.set(edge.id, edge);
-            }
-          }
-          return [...edgesById.values()];
-        },
-      }),
-
-    async findNodesByKind(
-      params: FindNodesByKindParams,
-    ): Promise<readonly NodeRow[]> {
-      const query = operationStrategy.buildFindNodesByKind(params);
-      const rows = await execution.execAll<Record<string, unknown>>(query);
-      return rows.map((row) => rowMappers.toNodeRow(row));
-    },
-
-    ...(buildFindNodesAcrossKinds === undefined ?
-      {}
-    : {
-        async findNodesAcrossKinds(
-          params: FindRowsAcrossKindsParams,
-        ): Promise<readonly NodeRow[]> {
-          if (!hasAcrossKindsPage(params)) return [];
-          const query = buildFindNodesAcrossKinds(params);
-          const rows = await execution.execAll<Record<string, unknown>>(query);
-          return rows.map((row) => rowMappers.toNodeRow(row));
-        },
-      }),
-
-    async countNodesByKind(params: CountNodesByKindParams): Promise<number> {
-      const query = operationStrategy.buildCountNodesByKind(params);
-      const row = await execution.execGet<{ count: string | number }>(query);
-      return Number(row?.count ?? 0);
-    },
-
-    async findEdgesByKind(
-      params: FindEdgesByKindParams,
-    ): Promise<readonly EdgeRow[]> {
-      const query = operationStrategy.buildFindEdgesByKind(params);
-      const rows = await execution.execAll<Record<string, unknown>>(query);
-      return rows.map((row) => rowMappers.toEdgeRow(row));
-    },
-
-    ...(buildFindActiveEdgesBySourceV1 === undefined ?
-      {}
-    : {
-        async findActiveEdgesBySourceV1(
-          params: FindActiveEdgesBySourceV1Params,
-        ): Promise<readonly EdgeRow[]> {
-          const query = buildFindActiveEdgesBySourceV1(params);
-          const rows = await execution.execAll<Record<string, unknown>>(query);
-          return rows.map((row) => rowMappers.toEdgeRow(row));
-        },
-      }),
-    ...(operationStrategy.buildFindEdgesByMatchIdentity === undefined ?
-      {}
-    : {
-        async findEdgesByMatchIdentity(
-          params: FindEdgesByMatchIdentityParams,
-        ): Promise<readonly EdgeRow[]> {
-          const edgeRows: EdgeRow[] = [];
-          for (const identityChunk of chunkArray(
-            params.identities,
-            Math.max(1, Math.floor((maxBindParameters - 1) / 3)),
-          )) {
-            const query = operationStrategy.buildFindEdgesByMatchIdentity?.({
-              ...params,
-              identities: identityChunk,
-            });
-            if (query === undefined) {
-              throw new CompilerInvariantError(
-                "The backend operation strategy omitted its durable edge identity owner query.",
-              );
-            }
+      ...(buildFindNodesAcrossKinds === undefined ?
+        {}
+      : {
+          async findNodesAcrossKinds(
+            params: FindRowsAcrossKindsParams,
+          ): Promise<readonly NodeRow[]> {
+            if (!hasAcrossKindsPage(params)) return [];
+            const query = buildFindNodesAcrossKinds(params);
             const rows =
               await execution.execAll<Record<string, unknown>>(query);
-            edgeRows.push(...rows.map((row) => rowMappers.toEdgeRow(row)));
-          }
-          return edgeRows;
-        },
-      }),
+            return rows.map((row) => rowMappers.toNodeRow(row));
+          },
+        }),
 
-    ...(buildFindEdgesAcrossKinds === undefined ?
-      {}
-    : {
-        async findEdgesAcrossKinds(
-          params: FindRowsAcrossKindsParams,
-        ): Promise<readonly EdgeRow[]> {
-          if (!hasAcrossKindsPage(params)) return [];
-          const query = buildFindEdgesAcrossKinds(params);
-          const rows = await execution.execAll<Record<string, unknown>>(query);
-          return rows.map((row) => rowMappers.toEdgeRow(row));
-        },
-      }),
+      async countNodesByKind(params: CountNodesByKindParams): Promise<number> {
+        const query = operationStrategy.buildCountNodesByKind(params);
+        const row = await execution.execGet<{ count: string | number }>(query);
+        return Number(row?.count ?? 0);
+      },
 
-    async findEdgesByEndpointSet(
-      params: FindEdgesByEndpointSetParams,
-    ): Promise<readonly EdgeRow[]> {
-      const ids = resolveEdgeEndpointIds(params);
-      // Each endpoint id lands in exactly one chunk (the set is deduped), so
-      // every endpoint's rows come back from a single statement in that
-      // statement's order — the per-endpoint ordering and `limitPerEndpoint`
-      // cap therefore hold across the whole read even though the concatenated
-      // result is only globally ordered when one chunk covers the set.
-      const edgeRows: EdgeRow[] = [];
-      for (const idChunk of chunkArray(
-        ids,
-        batchConfig.findEdgesEndpointChunkSize,
-      )) {
-        const query = operationStrategy.buildFindEdgesByEndpointSet(
-          params,
-          idChunk,
-        );
+      async findEdgesByKind(
+        params: FindEdgesByKindParams,
+      ): Promise<readonly EdgeRow[]> {
+        const query = operationStrategy.buildFindEdgesByKind(params);
         const rows = await execution.execAll<Record<string, unknown>>(query);
-        for (const row of rows) edgeRows.push(rowMappers.toEdgeRow(row));
-      }
-      return edgeRows;
-    },
+        return rows.map((row) => rowMappers.toEdgeRow(row));
+      },
 
-    async findEdgesByHeterogeneousEndpointSet(
-      params: FindEdgesByHeterogeneousEndpointSetParams,
-    ): Promise<readonly EdgeRow[]> {
-      const { edgeKinds, endpoints, endpointChunkSize } =
-        resolveHeterogeneousEdgeRead(params, maxBindParameters);
-      if (edgeKinds.length === 0 || endpoints.length === 0) return [];
+      ...(buildFindActiveEdgesBySourceV1 === undefined ?
+        {}
+      : {
+          async findActiveEdgesBySourceV1(
+            params: FindActiveEdgesBySourceV1Params,
+          ): Promise<readonly EdgeRow[]> {
+            const query = buildFindActiveEdgesBySourceV1(params);
+            const rows =
+              await execution.execAll<Record<string, unknown>>(query);
+            return rows.map((row) => rowMappers.toEdgeRow(row));
+          },
+        }),
 
-      const edgeRows: EdgeRow[] = [];
-      for (const endpointChunk of chunkArray(endpoints, endpointChunkSize)) {
-        const query =
-          operationStrategy.buildFindEdgesByHeterogeneousEndpointSet(
+      ...(operationStrategy.buildFindEdgesByMatchIdentity === undefined ?
+        {}
+      : {
+          async findEdgesByMatchIdentity(
+            params: FindEdgesByMatchIdentityParams,
+          ): Promise<readonly EdgeRow[]> {
+            const edgeRows: EdgeRow[] = [];
+            for (const identityChunk of chunkArray(
+              params.identities,
+              Math.max(1, Math.floor((maxBindParameters - 1) / 3)),
+            )) {
+              const query = operationStrategy.buildFindEdgesByMatchIdentity?.({
+                ...params,
+                identities: identityChunk,
+              });
+              if (query === undefined) {
+                throw new CompilerInvariantError(
+                  "The backend operation strategy omitted its durable edge identity owner query.",
+                );
+              }
+              const rows =
+                await execution.execAll<Record<string, unknown>>(query);
+              edgeRows.push(...rows.map((row) => rowMappers.toEdgeRow(row)));
+            }
+            return edgeRows;
+          },
+        }),
+
+      ...(buildFindEdgesAcrossKinds === undefined ?
+        {}
+      : {
+          async findEdgesAcrossKinds(
+            params: FindRowsAcrossKindsParams,
+          ): Promise<readonly EdgeRow[]> {
+            if (!hasAcrossKindsPage(params)) return [];
+            const query = buildFindEdgesAcrossKinds(params);
+            const rows =
+              await execution.execAll<Record<string, unknown>>(query);
+            return rows.map((row) => rowMappers.toEdgeRow(row));
+          },
+        }),
+
+      async findEdgesByEndpointSet(
+        params: FindEdgesByEndpointSetParams,
+      ): Promise<readonly EdgeRow[]> {
+        const ids = resolveEdgeEndpointIds(params);
+        // Each endpoint id lands in exactly one chunk (the set is deduped), so
+        // every endpoint's rows come back from a single statement in that
+        // statement's order — the per-endpoint ordering and `limitPerEndpoint`
+        // cap therefore hold across the whole read even though the concatenated
+        // result is only globally ordered when one chunk covers the set.
+        const edgeRows: EdgeRow[] = [];
+        for (const idChunk of chunkArray(
+          ids,
+          batchConfig.findEdgesEndpointChunkSize,
+        )) {
+          const query = operationStrategy.buildFindEdgesByEndpointSet(
             params,
-            endpointChunk,
-            edgeKinds,
+            idChunk,
           );
-        const rows = await execution.execAll<Record<string, unknown>>(query);
-        for (const row of rows) edgeRows.push(rowMappers.toEdgeRow(row));
-      }
-      return edgeRows;
-    },
-
-    async countEdgesByKind(params: CountEdgesByKindParams): Promise<number> {
-      const query = operationStrategy.buildCountEdgesByKind(params);
-      const row = await execution.execGet<{ count: string | number }>(query);
-      return Number(row?.count ?? 0);
-    },
-
-    async insertUnique(params: InsertUniqueParams): Promise<void> {
-      const query = operationStrategy.buildInsertUnique(params);
-      const result = await execution.execGet<{
-        node_id: string;
-        concrete_kind: string;
-      }>(query);
-
-      if (
-        result &&
-        !isSameClaimOwner(
-          { concreteKind: result.concrete_kind, nodeId: result.node_id },
-          claimOwnerOf(params),
-        )
-      ) {
-        throw new UniquenessError({
-          constraintName: params.constraintName,
-          // The holder's own kind, never `nodeKind`: that column carries the
-          // claim AXIS, which a shared scope folds across kinds, so it need not
-          // be the holder's kind and usually is not.
-          kind: result.concrete_kind,
-          existingId: result.node_id,
-          newId: params.nodeId,
-          fields: [],
-          // The axis THIS statement attempted — `mapClaimRefusal`'s only way to
-          // tell two disjoint pairs (or two scoped constraints) sharing a key
-          // apart, since `constraintName` alone does not.
-          axis: params.nodeKind,
-        });
-      }
-    },
-
-    async insertUniqueBatch(
-      entries: readonly InsertUniqueParams[],
-    ): Promise<void> {
-      if (entries.length === 0) return;
-
-      // A multi-row upsert cannot affect one row twice, so collapse exact
-      // duplicates and reject two entries claiming the same conflict target
-      // for different OWNERS up front. Comparing ids alone would dedupe a
-      // namesake under another kind into the first entry's claim and accept
-      // both — the in-statement twin of the conflict the row-level arms refuse.
-      // Batch validation pre-rejects real conflicts, so this is a defensive
-      // invariant, not a semantic path.
-      const targetKey = (entry: InsertUniqueParams): string =>
-        `${entry.nodeKind}\u0000${entry.constraintName}\u0000${entry.key}`;
-      const byTarget = new Map<string, InsertUniqueParams>();
-      for (const entry of entries) {
-        const existing = byTarget.get(targetKey(entry));
-        if (existing === undefined) {
-          byTarget.set(targetKey(entry), entry);
-          continue;
+          const rows = await execution.execAll<Record<string, unknown>>(query);
+          for (const row of rows) edgeRows.push(rowMappers.toEdgeRow(row));
         }
-        if (!isSameClaimOwner(claimOwnerOf(existing), claimOwnerOf(entry))) {
-          throw new UniquenessError({
-            constraintName: entry.constraintName,
-            kind: existing.concreteKind,
-            existingId: existing.nodeId,
-            newId: entry.nodeId,
-            fields: [],
-            axis: entry.nodeKind,
-          });
-        }
-      }
-      const deduped = [...byTarget.values()];
+        return edgeRows;
+      },
 
-      for (const chunk of chunkArray(
-        deduped,
-        batchConfig.uniqueInsertBatchSize,
-      )) {
-        const query = operationStrategy.buildInsertUniqueBatch(chunk);
-        const rows = await execution.execAll<{
-          node_kind: string;
-          constraint_name: string;
-          key: string;
+      async findEdgesByHeterogeneousEndpointSet(
+        params: FindEdgesByHeterogeneousEndpointSetParams,
+      ): Promise<readonly EdgeRow[]> {
+        const { edgeKinds, endpoints, endpointChunkSize } =
+          resolveHeterogeneousEdgeRead(params, maxBindParameters);
+        if (edgeKinds.length === 0 || endpoints.length === 0) return [];
+
+        const edgeRows: EdgeRow[] = [];
+        for (const endpointChunk of chunkArray(endpoints, endpointChunkSize)) {
+          const query =
+            operationStrategy.buildFindEdgesByHeterogeneousEndpointSet(
+              params,
+              endpointChunk,
+              edgeKinds,
+            );
+          const rows = await execution.execAll<Record<string, unknown>>(query);
+          for (const row of rows) edgeRows.push(rowMappers.toEdgeRow(row));
+        }
+        return edgeRows;
+      },
+
+      async countEdgesByKind(params: CountEdgesByKindParams): Promise<number> {
+        const query = operationStrategy.buildCountEdgesByKind(params);
+        const row = await execution.execGet<{ count: string | number }>(query);
+        return Number(row?.count ?? 0);
+      },
+    }),
+    uniques: (): CommonOperationFamily<"uniques"> => ({
+      async insertUnique(params: InsertUniqueParams): Promise<void> {
+        const query = operationStrategy.buildInsertUnique(params);
+        const result = await execution.execGet<{
           node_id: string;
           concrete_kind: string;
         }>(query);
-        const ownerByTarget = new Map<string, ClaimOwner>(
-          rows.map((row) => [
-            `${row.node_kind}\u0000${row.constraint_name}\u0000${row.key}`,
-            { concreteKind: row.concrete_kind, nodeId: row.node_id },
-          ]),
-        );
-        for (const entry of chunk) {
-          const owner = ownerByTarget.get(targetKey(entry));
-          if (
-            owner !== undefined &&
-            !isSameClaimOwner(owner, claimOwnerOf(entry))
-          ) {
+
+        if (
+          result &&
+          !isSameClaimOwner(
+            { concreteKind: result.concrete_kind, nodeId: result.node_id },
+            claimOwnerOf(params),
+          )
+        ) {
+          throw new UniquenessError({
+            constraintName: params.constraintName,
+            // The holder's own kind, never `nodeKind`: that column carries the
+            // claim AXIS, which a shared scope folds across kinds, so it need not
+            // be the holder's kind and usually is not.
+            kind: result.concrete_kind,
+            existingId: result.node_id,
+            newId: params.nodeId,
+            fields: [],
+            // The axis THIS statement attempted — `mapClaimRefusal`'s only way to
+            // tell two disjoint pairs (or two scoped constraints) sharing a key
+            // apart, since `constraintName` alone does not.
+            axis: params.nodeKind,
+          });
+        }
+      },
+
+      async insertUniqueBatch(
+        entries: readonly InsertUniqueParams[],
+      ): Promise<void> {
+        if (entries.length === 0) return;
+
+        // A multi-row upsert cannot affect one row twice, so collapse exact
+        // duplicates and reject two entries claiming the same conflict target
+        // for different OWNERS up front. Comparing ids alone would dedupe a
+        // namesake under another kind into the first entry's claim and accept
+        // both — the in-statement twin of the conflict the row-level arms refuse.
+        // Batch validation pre-rejects real conflicts, so this is a defensive
+        // invariant, not a semantic path.
+        const targetKey = (entry: InsertUniqueParams): string =>
+          `${entry.nodeKind}\u0000${entry.constraintName}\u0000${entry.key}`;
+        const byTarget = new Map<string, InsertUniqueParams>();
+        for (const entry of entries) {
+          const existing = byTarget.get(targetKey(entry));
+          if (existing === undefined) {
+            byTarget.set(targetKey(entry), entry);
+            continue;
+          }
+          if (!isSameClaimOwner(claimOwnerOf(existing), claimOwnerOf(entry))) {
             throw new UniquenessError({
               constraintName: entry.constraintName,
-              kind: owner.concreteKind,
-              existingId: owner.nodeId,
+              kind: existing.concreteKind,
+              existingId: existing.nodeId,
               newId: entry.nodeId,
               fields: [],
               axis: entry.nodeKind,
             });
           }
         }
-      }
-    },
+        const deduped = [...byTarget.values()];
 
-    async deleteUnique(params: DeleteUniqueParams): Promise<void> {
-      const timestamp = nowIso();
-      const query = operationStrategy.buildDeleteUnique(params, timestamp);
-      await execution.execRun(query);
-    },
-
-    async releaseUniquesByOwner(
-      params: ReleaseUniquesByOwnerParams,
-    ): Promise<void> {
-      const timestamp = nowIso();
-      const plan = planOwnerClaimRelease(params, maxBindParameters);
-      for (const statement of plan.statements) {
-        await execution.execRun(
-          operationStrategy.buildReleaseUniquesByOwner(statement, timestamp),
-        );
-      }
-      // Read on the release's own target, inside the write's transaction: the
-      // owner's claims under a constraint are written only by writes to that
-      // node, and this write holds it.
-      for (const constraint of plan.readFirst) {
-        const owner = {
-          graphId: params.graphId,
-          concreteKind: params.concreteKind,
-          nodeId: params.nodeId,
-        };
-        const held = await execution.execAll<Readonly<{ key: string }>>(
-          operationStrategy.buildOwnerClaimKeys({
-            ...owner,
-            constraintName: constraint.name,
-          }),
-        );
-        const kept = new Set(constraint.keep.map((claim) => claim.key));
-        const released = new Set(
-          held.map((row) => row.key).filter((key) => !kept.has(key)),
-        );
-        for (const key of released) {
-          await execution.execRun(
-            operationStrategy.buildDeleteUnique(
-              { ...owner, constraintName: constraint.name, key },
-              timestamp,
-            ),
-          );
-        }
-      }
-    },
-
-    async hardDeleteUniquesByNodeIds(
-      params: HardDeleteUniquesByNodeIdsParams,
-    ): Promise<void> {
-      const nodeIds = [...new Set(params.nodeIds)];
-      for (const chunk of chunkArray(
-        nodeIds,
-        batchConfig.uniqueDeleteChunkSize,
-      )) {
-        const query = operationStrategy.buildHardDeleteUniquesByNodeIds({
-          ...params,
-          nodeIds: chunk,
-        });
-        await execution.execRun(query);
-      }
-    },
-
-    async hardDeleteUniquesByConcreteKind(
-      params: HardDeleteUniquesByConcreteKindParams,
-    ): Promise<void> {
-      const query =
-        operationStrategy.buildHardDeleteUniquesByConcreteKind(params);
-      await execution.execRun(query);
-    },
-
-    async claimEdgeCardinality(
-      params: ClaimEdgeCardinalityParams,
-    ): Promise<EdgeClaimOutcome> {
-      const [outcome] = await claimEdgeCardinalityEntries([params]);
-      return outcome ?? { status: "claimed" };
-    },
-
-    claimEdgeCardinalityGuarded,
-
-    claimEdgeCardinalityBatch(
-      entries: readonly ClaimEdgeCardinalityParams[],
-    ): Promise<readonly EdgeClaimOutcome[]> {
-      return claimEdgeCardinalityEntries(entries);
-    },
-
-    async purgeEdgeClaims(params: PurgeEdgeClaimsParams): Promise<void> {
-      await purgeClaimsOfEdges(params.graphId, params.edgeIds);
-    },
-
-    async readConstraintFenceViolations(
-      params: ReadConstraintFenceViolationsParams,
-    ): Promise<ConstraintFenceViolationRows> {
-      const uniqueRows =
-        params.uniqueConstraintNames.length === 0 ?
-          []
-        : await execution.execAll<{
+        for (const chunk of chunkArray(
+          deduped,
+          batchConfig.uniqueInsertBatchSize,
+        )) {
+          const query = operationStrategy.buildInsertUniqueBatch(chunk);
+          const rows = await execution.execAll<{
             node_kind: string;
             constraint_name: string;
             key: string;
-            concrete_kind: string;
             node_id: string;
-          }>(
-            operationStrategy.buildContendedUniqueRowAudit(
-              params.graphId,
-              params.uniqueConstraintNames,
-            ),
+            concrete_kind: string;
+          }>(query);
+          const ownerByTarget = new Map<string, ClaimOwner>(
+            rows.map((row) => [
+              `${row.node_kind}\u0000${row.constraint_name}\u0000${row.key}`,
+              { concreteKind: row.concrete_kind, nodeId: row.node_id },
+            ]),
           );
-      const contendedUniqueRows = uniqueRows.map((row) => ({
-        nodeKind: row.node_kind,
-        constraintName: row.constraint_name,
-        key: row.key,
-        concreteKind: row.concrete_kind,
-        nodeId: row.node_id,
-      }));
-
-      // One statement per declared axis, because that is the granularity at
-      // which the population's key and liveness differ — and a composition
-      // declaration (`declaration.scope !== undefined`) is its own axis even
-      // under the same axis name, because its population is relation-wide:
-      // the peer test is the oriented two-arm union, not exact-kind equality
-      // (see `buildContendedCompositionEdgeRowAudit`).
-      const edgeAxes = new Map<
-        string,
-        Readonly<{
-          ref: EdgeCardinalityAxisRef;
-          edgeKinds: string[];
-          scope: CompositionClaimScope | undefined;
-        }>
-      >();
-      for (const declaration of params.edgeCardinalities) {
-        const axisKey = claimPredicateShapeKey(declaration);
-        const entry = edgeAxes.get(axisKey) ?? {
-          // Narrowed to the axis ref alone: `declaration` also carries
-          // `edgeKind`, and keeping that field on `ref` would let a later
-          // `{...ref, edgeKind: row.edge_kind}` merge silently depend on
-          // spread ORDER to discard it instead of the type excluding it.
-          ref: axisRefFromDeclaration(declaration),
-          edgeKinds: [],
-          scope: declaration.scope,
-        };
-        entry.edgeKinds.push(declaration.edgeKind);
-        edgeAxes.set(axisKey, entry);
-      }
-      const contendedEdgeRows: ContendedEdgeRow[] = [];
-      for (const { ref, edgeKinds, scope } of edgeAxes.values()) {
-        const rows = await execution.execAll<EdgeAuditRow>(
-          scope === undefined ?
-            operationStrategy.buildContendedEdgeRowAudit(
-              params.graphId,
-              ref,
-              edgeKinds,
-            )
-          : operationStrategy.buildContendedCompositionEdgeRowAudit(
-              params.graphId,
-              ref,
-              scope.holders,
-              edgeKinds,
-            ),
-        );
-        for (const row of rows) {
-          contendedEdgeRows.push({
-            ...ref,
-            ...edgeAuditRowFields(row),
-            scope,
-          });
-        }
-      }
-
-      const disjointOverlaps: DisjointOverlapRow[] = [];
-      for (const kinds of params.disjointKindPairs) {
-        const rows = await execution.execAll<{ node_id: string }>(
-          operationStrategy.buildDisjointOverlapAudit(params.graphId, kinds),
-        );
-        for (const row of rows)
-          disjointOverlaps.push({ kinds, nodeId: row.node_id });
-      }
-
-      // Present whenever the caller asked for the family (the key is
-      // defined, even if empty) — never present otherwise, so
-      // `auditConstraintFences`'s "asked and got nothing" refusal stays
-      // meaningful.
-      const misassignedEdgeEndpointRows: MisassignedEdgeEndpointRow[] = [];
-      if (params.edgeEndpointAllowances !== undefined) {
-        const pairChunkSize =
-          misassignedEdgeEndpointPairChunkSize(maxBindParameters);
-        for (const allowance of params.edgeEndpointAllowances) {
-          for (const row of await readMisassignedEdgeEndpointRows(
-            execution,
-            operationStrategy,
-            params.graphId,
-            allowance,
-            pairChunkSize,
-          )) {
-            misassignedEdgeEndpointRows.push(row);
+          for (const entry of chunk) {
+            const owner = ownerByTarget.get(targetKey(entry));
+            if (
+              owner !== undefined &&
+              !isSameClaimOwner(owner, claimOwnerOf(entry))
+            ) {
+              throw new UniquenessError({
+                constraintName: entry.constraintName,
+                kind: owner.concreteKind,
+                existingId: owner.nodeId,
+                newId: entry.nodeId,
+                fields: [],
+                axis: entry.nodeKind,
+              });
+            }
           }
         }
-      }
+      },
 
-      return {
-        contendedUniqueRows,
-        contendedEdgeRows,
-        disjointOverlaps,
-        ...(params.edgeEndpointAllowances === undefined ?
-          {}
-        : { misassignedEdgeEndpointRows }),
-      };
-    },
+      async deleteUnique(params: DeleteUniqueParams): Promise<void> {
+        const timestamp = nowIso();
+        const query = operationStrategy.buildDeleteUnique(params, timestamp);
+        await execution.execRun(query);
+      },
 
-    async checkUnique(
-      params: CheckUniqueParams,
-    ): Promise<UniqueRow | undefined> {
-      const query = operationStrategy.buildCheckUnique(params);
-      const row = await execution.execGet<Record<string, unknown>>(query);
-      return row ? rowMappers.toUniqueRow(row) : undefined;
-    },
-
-    async checkUniqueBatch(
-      params: CheckUniqueBatchParams,
-    ): Promise<readonly UniqueRow[]> {
-      if (params.keys.length === 0) return [];
-      const allRows: UniqueRow[] = [];
-      for (const chunk of chunkArray(
-        params.keys,
-        batchConfig.checkUniqueBatchChunkSize,
-      )) {
-        const query = operationStrategy.buildCheckUniqueBatch({
-          ...params,
-          keys: chunk,
-        });
-        const rows = await execution.execAll<Record<string, unknown>>(query);
-        allRows.push(...rows.map((row) => rowMappers.toUniqueRow(row)));
-      }
-      return allRows;
-    },
-
-    async getActiveSchema(
-      graphId: string,
-    ): Promise<SchemaVersionRow | undefined> {
-      const query = operationStrategy.buildGetActiveSchema(graphId);
-      const row = await execution.execGet<Record<string, unknown>>(query);
-      return row ? rowMappers.toSchemaVersionRow(row) : undefined;
-    },
-
-    async getSchemaVersion(
-      graphId: string,
-      version: number,
-    ): Promise<SchemaVersionRow | undefined> {
-      const query = operationStrategy.buildGetSchemaVersion(graphId, version);
-      const row = await execution.execGet<Record<string, unknown>>(query);
-      return row ? rowMappers.toSchemaVersionRow(row) : undefined;
-    },
-
-    async commitSchemaVersion(
-      params: CommitSchemaVersionParams,
-    ): Promise<SchemaVersionRow> {
-      // The top-level backend wraps this method in a transaction with
-      // appropriate write-locking (BEGIN IMMEDIATE on SQLite,
-      // pg_advisory_xact_lock on Postgres) so the read-then-write
-      // sequence below is serialized against concurrent commits.
-
-      const existingRaw = await execution.execGet<Record<string, unknown>>(
-        operationStrategy.buildGetSchemaVersion(params.graphId, params.version),
-      );
-      const actualActiveVersion = await readActiveVersion(params.graphId);
-
-      // Same-version-different-hash → content conflict. Always wins
-      // over CAS: a hash disagreement is operator-intervention
-      // territory regardless of which writer "got there first."
-      if (existingRaw !== undefined) {
-        const existing = rowMappers.toSchemaVersionRow(existingRaw);
-        if (existing.schema_hash !== params.schemaHash) {
-          throw new SchemaContentConflictError({
+      async releaseUniquesByOwner(
+        params: ReleaseUniquesByOwnerParams,
+      ): Promise<void> {
+        const timestamp = nowIso();
+        const plan = planOwnerClaimRelease(params, maxBindParameters);
+        for (const statement of plan.statements) {
+          await execution.execRun(
+            operationStrategy.buildReleaseUniquesByOwner(statement, timestamp),
+          );
+        }
+        // Read on the release's own target, inside the write's transaction: the
+        // owner's claims under a constraint are written only by writes to that
+        // node, and this write holds it.
+        for (const constraint of plan.readFirst) {
+          const owner = {
             graphId: params.graphId,
-            version: params.version,
-            existingHash: existing.schema_hash,
-            incomingHash: params.schemaHash,
+            concreteKind: params.concreteKind,
+            nodeId: params.nodeId,
+          };
+          const held = await execution.execAll<Readonly<{ key: string }>>(
+            operationStrategy.buildOwnerClaimKeys({
+              ...owner,
+              constraintName: constraint.name,
+            }),
+          );
+          const kept = new Set(constraint.keep.map((claim) => claim.key));
+          const released = new Set(
+            held.map((row) => row.key).filter((key) => !kept.has(key)),
+          );
+          for (const key of released) {
+            await execution.execRun(
+              operationStrategy.buildDeleteUnique(
+                { ...owner, constraintName: constraint.name, key },
+                timestamp,
+              ),
+            );
+          }
+        }
+      },
+
+      async hardDeleteUniquesByNodeIds(
+        params: HardDeleteUniquesByNodeIdsParams,
+      ): Promise<void> {
+        const nodeIds = [...new Set(params.nodeIds)];
+        for (const chunk of chunkArray(
+          nodeIds,
+          batchConfig.uniqueDeleteChunkSize,
+        )) {
+          const query = operationStrategy.buildHardDeleteUniquesByNodeIds({
+            ...params,
+            nodeIds: chunk,
           });
+          await execution.execRun(query);
         }
-        // Same-version-same-hash already active → idempotent success.
-        // Skips the CAS intentionally: same hash means identical
-        // content, so there's no disagreement for the caller to refetch.
-        if (existing.is_active) {
-          return existing;
+      },
+
+      async hardDeleteUniquesByConcreteKind(
+        params: HardDeleteUniquesByConcreteKindParams,
+      ): Promise<void> {
+        const query =
+          operationStrategy.buildHardDeleteUniquesByConcreteKind(params);
+        await execution.execRun(query);
+      },
+
+      async claimEdgeCardinality(
+        params: ClaimEdgeCardinalityParams,
+      ): Promise<EdgeClaimOutcome> {
+        const [outcome] = await claimEdgeCardinalityEntries([params]);
+        return outcome ?? { status: "claimed" };
+      },
+      claimEdgeCardinalityGuarded,
+
+      claimEdgeCardinalityBatch(
+        entries: readonly ClaimEdgeCardinalityParams[],
+      ): Promise<readonly EdgeClaimOutcome[]> {
+        return claimEdgeCardinalityEntries(entries);
+      },
+
+      async purgeEdgeClaims(params: PurgeEdgeClaimsParams): Promise<void> {
+        await purgeClaimsOfEdges(params.graphId, params.edgeIds);
+      },
+
+      async readConstraintFenceViolations(
+        params: ReadConstraintFenceViolationsParams,
+      ): Promise<ConstraintFenceViolationRows> {
+        const uniqueRows =
+          params.uniqueConstraintNames.length === 0 ?
+            []
+          : await execution.execAll<{
+              node_kind: string;
+              constraint_name: string;
+              key: string;
+              concrete_kind: string;
+              node_id: string;
+            }>(
+              operationStrategy.buildContendedUniqueRowAudit(
+                params.graphId,
+                params.uniqueConstraintNames,
+              ),
+            );
+        const contendedUniqueRows = uniqueRows.map((row) => ({
+          nodeKind: row.node_kind,
+          constraintName: row.constraint_name,
+          key: row.key,
+          concreteKind: row.concrete_kind,
+          nodeId: row.node_id,
+        }));
+
+        // One statement per declared axis, because that is the granularity at
+        // which the population's key and liveness differ — and a composition
+        // declaration (`declaration.scope !== undefined`) is its own axis even
+        // under the same axis name, because its population is relation-wide:
+        // the peer test is the oriented two-arm union, not exact-kind equality
+        // (see `buildContendedCompositionEdgeRowAudit`).
+        const edgeAxes = new Map<
+          string,
+          Readonly<{
+            ref: EdgeCardinalityAxisRef;
+            edgeKinds: string[];
+            scope: CompositionClaimScope | undefined;
+          }>
+        >();
+        for (const declaration of params.edgeCardinalities) {
+          const axisKey = claimPredicateShapeKey(declaration);
+          const entry = edgeAxes.get(axisKey) ?? {
+            // Narrowed to the axis ref alone: `declaration` also carries
+            // `edgeKind`, and keeping that field on `ref` would let a later
+            // `{...ref, edgeKind: row.edge_kind}` merge silently depend on
+            // spread ORDER to discard it instead of the type excluding it.
+            ref: axisRefFromDeclaration(declaration),
+            edgeKinds: [],
+            scope: declaration.scope,
+          };
+          entry.edgeKinds.push(declaration.edgeKind);
+          edgeAxes.set(axisKey, entry);
         }
-        // Same-version-same-hash but inactive: orphan row left by a
-        // crashed earlier commit. Reactivation requires CAS because
-        // we're about to flip the active pointer — fall through.
+        const contendedEdgeRows: ContendedEdgeRow[] = [];
+        for (const { ref, edgeKinds, scope } of edgeAxes.values()) {
+          const rows = await execution.execAll<EdgeAuditRow>(
+            scope === undefined ?
+              operationStrategy.buildContendedEdgeRowAudit(
+                params.graphId,
+                ref,
+                edgeKinds,
+              )
+            : operationStrategy.buildContendedCompositionEdgeRowAudit(
+                params.graphId,
+                ref,
+                scope.holders,
+                edgeKinds,
+              ),
+          );
+          for (const row of rows) {
+            contendedEdgeRows.push({
+              ...ref,
+              ...edgeAuditRowFields(row),
+              scope,
+            });
+          }
+        }
+
+        const disjointOverlaps: DisjointOverlapRow[] = [];
+        for (const kinds of params.disjointKindPairs) {
+          const rows = await execution.execAll<{ node_id: string }>(
+            operationStrategy.buildDisjointOverlapAudit(params.graphId, kinds),
+          );
+          for (const row of rows)
+            disjointOverlaps.push({ kinds, nodeId: row.node_id });
+        }
+
+        // Present whenever the caller asked for the family (the key is
+        // defined, even if empty) — never present otherwise, so
+        // `auditConstraintFences`'s "asked and got nothing" refusal stays
+        // meaningful.
+        const misassignedEdgeEndpointRows: MisassignedEdgeEndpointRow[] = [];
+        if (params.edgeEndpointAllowances !== undefined) {
+          const pairChunkSize =
+            misassignedEdgeEndpointPairChunkSize(maxBindParameters);
+          for (const allowance of params.edgeEndpointAllowances) {
+            for (const row of await readMisassignedEdgeEndpointRows(
+              execution,
+              operationStrategy,
+              params.graphId,
+              allowance,
+              pairChunkSize,
+            )) {
+              misassignedEdgeEndpointRows.push(row);
+            }
+          }
+        }
+
+        return {
+          contendedUniqueRows,
+          contendedEdgeRows,
+          disjointOverlaps,
+          ...(params.edgeEndpointAllowances === undefined ?
+            {}
+          : { misassignedEdgeEndpointRows }),
+        };
+      },
+
+      async checkUnique(
+        params: CheckUniqueParams,
+      ): Promise<UniqueRow | undefined> {
+        const query = operationStrategy.buildCheckUnique(params);
+        const row = await execution.execGet<Record<string, unknown>>(query);
+        return row ? rowMappers.toUniqueRow(row) : undefined;
+      },
+
+      async checkUniqueBatch(
+        params: CheckUniqueBatchParams,
+      ): Promise<readonly UniqueRow[]> {
+        if (params.keys.length === 0) return [];
+        const allRows: UniqueRow[] = [];
+        for (const chunk of chunkArray(
+          params.keys,
+          batchConfig.checkUniqueBatchChunkSize,
+        )) {
+          const query = operationStrategy.buildCheckUniqueBatch({
+            ...params,
+            keys: chunk,
+          });
+          const rows = await execution.execAll<Record<string, unknown>>(query);
+          allRows.push(...rows.map((row) => rowMappers.toUniqueRow(row)));
+        }
+        return allRows;
+      },
+    }),
+    schema: (): CommonOperationFamily<"schema"> => ({
+      async getActiveSchema(
+        graphId: string,
+      ): Promise<SchemaVersionRow | undefined> {
+        const query = operationStrategy.buildGetActiveSchema(graphId);
+        const row = await execution.execGet<Record<string, unknown>>(query);
+        return row ? rowMappers.toSchemaVersionRow(row) : undefined;
+      },
+
+      async getSchemaVersion(
+        graphId: string,
+        version: number,
+      ): Promise<SchemaVersionRow | undefined> {
+        const query = operationStrategy.buildGetSchemaVersion(graphId, version);
+        const row = await execution.execGet<Record<string, unknown>>(query);
+        return row ? rowMappers.toSchemaVersionRow(row) : undefined;
+      },
+
+      async commitSchemaVersion(
+        params: CommitSchemaVersionParams,
+      ): Promise<SchemaVersionRow> {
+        // The top-level backend wraps this method in a transaction with
+        // appropriate write-locking (BEGIN IMMEDIATE on SQLite,
+        // pg_advisory_xact_lock on Postgres) so the read-then-write
+        // sequence below is serialized against concurrent commits.
+
+        const existingRaw = await execution.execGet<Record<string, unknown>>(
+          operationStrategy.buildGetSchemaVersion(
+            params.graphId,
+            params.version,
+          ),
+        );
+        const actualActiveVersion = await readActiveVersion(params.graphId);
+
+        // Same-version-different-hash → content conflict. Always wins
+        // over CAS: a hash disagreement is operator-intervention
+        // territory regardless of which writer "got there first."
+        if (existingRaw !== undefined) {
+          const existing = rowMappers.toSchemaVersionRow(existingRaw);
+          if (existing.schema_hash !== params.schemaHash) {
+            throw new SchemaContentConflictError({
+              graphId: params.graphId,
+              version: params.version,
+              existingHash: existing.schema_hash,
+              incomingHash: params.schemaHash,
+            });
+          }
+          // Same-version-same-hash already active → idempotent success.
+          // Skips the CAS intentionally: same hash means identical
+          // content, so there's no disagreement for the caller to refetch.
+          if (existing.is_active) {
+            return existing;
+          }
+          // Same-version-same-hash but inactive: orphan row left by a
+          // crashed earlier commit. Reactivation requires CAS because
+          // we're about to flip the active pointer — fall through.
+          verifyExpectedActiveVersion(
+            params.graphId,
+            params.expected,
+            actualActiveVersion,
+          );
+          const reactivate = operationStrategy.buildSetActiveSchema(
+            params.graphId,
+            params.version,
+          );
+          await execution.execRun(reactivate.deactivateAll);
+          await execution.execRun(reactivate.activateVersion);
+          // Project the result instead of re-SELECTing: the partial
+          // unique index guarantees this is the only active row for the
+          // graph after the UPDATEs above.
+          return { ...existing, is_active: true };
+        }
+
         verifyExpectedActiveVersion(
           params.graphId,
           params.expected,
           actualActiveVersion,
         );
-        const reactivate = operationStrategy.buildSetActiveSchema(
-          params.graphId,
-          params.version,
-        );
-        await execution.execRun(reactivate.deactivateAll);
-        await execution.execRun(reactivate.activateVersion);
-        // Project the result instead of re-SELECTing: the partial
-        // unique index guarantees this is the only active row for the
-        // graph after the UPDATEs above.
-        return { ...existing, is_active: true };
-      }
 
-      verifyExpectedActiveVersion(
-        params.graphId,
-        params.expected,
-        actualActiveVersion,
-      );
+        // Fresh insert path. For the "active" expected case, deactivate
+        // the prior active row first so the partial unique index (one
+        // active per graph) is satisfied at every statement boundary.
+        // The "initial" case has no prior active, so skip.
+        //
+        // `tests/backends/postgres/schema-write-fence-race.test.ts` reproduces
+        // this ordering by hand to hold a flip uncommitted; changing it there
+        // too keeps the Postgres write fence's race coverage honest.
+        if (params.expected.kind === "active") {
+          const flip = operationStrategy.buildSetActiveSchema(
+            params.graphId,
+            params.version,
+          );
+          await execution.execRun(flip.deactivateAll);
+        }
 
-      // Fresh insert path. For the "active" expected case, deactivate
-      // the prior active row first so the partial unique index (one
-      // active per graph) is satisfied at every statement boundary.
-      // The "initial" case has no prior active, so skip.
-      //
-      // `tests/backends/postgres/schema-write-fence-race.test.ts` reproduces
-      // this ordering by hand to hold a flip uncommitted; changing it there
-      // too keeps the Postgres write fence's race coverage honest.
-      if (params.expected.kind === "active") {
-        const flip = operationStrategy.buildSetActiveSchema(
-          params.graphId,
-          params.version,
-        );
-        await execution.execRun(flip.deactivateAll);
-      }
-
-      const timestamp = nowIso();
-      const insertQuery = operationStrategy.buildInsertSchema(
-        {
-          graphId: params.graphId,
-          version: params.version,
-          schemaHash: params.schemaHash,
-          schemaDoc: params.schemaDoc,
-          isActive: true,
-        },
-        timestamp,
-      );
-      const insertedRaw =
-        await execution.execGet<Record<string, unknown>>(insertQuery);
-      if (!insertedRaw) {
-        throw new DatabaseOperationError(
-          "Insert schema failed: no row returned",
-          { operation: "insert", entity: "schema" },
-        );
-      }
-      return rowMappers.toSchemaVersionRow(insertedRaw);
-    },
-
-    async setActiveVersion(params: SetActiveVersionParams): Promise<void> {
-      const actualActiveVersion = await readActiveVersion(params.graphId);
-      verifyExpectedActiveVersion(
-        params.graphId,
-        params.expected,
-        actualActiveVersion,
-      );
-
-      const targetRaw = await execution.execGet<Record<string, unknown>>(
-        operationStrategy.buildGetSchemaVersion(params.graphId, params.version),
-      );
-      if (!targetRaw) {
-        throw new MigrationError(
-          `Cannot activate version ${params.version}: version does not exist for graph "${params.graphId}".`,
+        const timestamp = nowIso();
+        const insertQuery = operationStrategy.buildInsertSchema(
           {
             graphId: params.graphId,
-            fromVersion: actualActiveVersion,
-            toVersion: params.version,
-            reason: "version-not-found",
+            version: params.version,
+            schemaHash: params.schemaHash,
+            schemaDoc: params.schemaDoc,
+            isActive: true,
           },
+          timestamp,
         );
-      }
+        const insertedRaw =
+          await execution.execGet<Record<string, unknown>>(insertQuery);
+        if (!insertedRaw) {
+          throw new DatabaseOperationError(
+            "Insert schema failed: no row returned",
+            { operation: "insert", entity: "schema" },
+          );
+        }
+        return rowMappers.toSchemaVersionRow(insertedRaw);
+      },
 
-      const queries = operationStrategy.buildSetActiveSchema(
-        params.graphId,
-        params.version,
-      );
-      await execution.execRun(queries.deactivateAll);
-      await execution.execRun(queries.activateVersion);
-    },
+      async setActiveVersion(params: SetActiveVersionParams): Promise<void> {
+        const actualActiveVersion = await readActiveVersion(params.graphId);
+        verifyExpectedActiveVersion(
+          params.graphId,
+          params.expected,
+          actualActiveVersion,
+        );
 
-    async clearGraph(graphId: string): Promise<void> {
-      await clearGraphWithOptions(graphId);
-    },
+        const targetRaw = await execution.execGet<Record<string, unknown>>(
+          operationStrategy.buildGetSchemaVersion(
+            params.graphId,
+            params.version,
+          ),
+        );
+        if (!targetRaw) {
+          throw new MigrationError(
+            `Cannot activate version ${params.version}: version does not exist for graph "${params.graphId}".`,
+            {
+              graphId: params.graphId,
+              fromVersion: actualActiveVersion,
+              toVersion: params.version,
+              reason: "version-not-found",
+            },
+          );
+        }
 
-    async clearGraphPreservingContributionMaterializations(
-      graphId: string,
-    ): Promise<void> {
-      await clearGraphWithOptions(graphId, {
-        preserveContributionMaterializations: true,
-      });
-    },
-  } satisfies CommonOperationBackend;
-  markBundledNodeSetUpdateMember(members.updateNodeSet);
-  markBundledNodeSetUpdateMember(members.compareAndSetNode);
-  return members;
+        const queries = operationStrategy.buildSetActiveSchema(
+          params.graphId,
+          params.version,
+        );
+        await execution.execRun(queries.deactivateAll);
+        await execution.execRun(queries.activateVersion);
+      },
+
+      async clearGraph(graphId: string): Promise<void> {
+        await clearGraphWithOptions(graphId);
+      },
+
+      async clearGraphPreservingContributionMaterializations(
+        graphId: string,
+      ): Promise<void> {
+        await clearGraphWithOptions(graphId, {
+          preserveContributionMaterializations: true,
+        });
+      },
+    }),
+  };
 }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  createCommonOperationBackend,
+  createCommonOperationFamilies,
   type OperationBackendBatchConfig,
 } from "../src/backend/drizzle/operation-backend-core";
 import {
@@ -23,8 +23,8 @@ const BATCH_CONFIG: OperationBackendBatchConfig = {
   uniqueInsertBatchSize: 10,
 };
 
-function operationBackend(strategy: CommonOperationStrategy) {
-  return createCommonOperationBackend({
+function readMembers(strategy: CommonOperationStrategy) {
+  return createCommonOperationFamilies({
     batchConfig: BATCH_CONFIG,
     commandSession: "root",
     nodeRowLocks: { kind: "row-lock" },
@@ -52,7 +52,7 @@ function operationBackend(strategy: CommonOperationStrategy) {
         throw new Error("No unique rows expected");
       },
     },
-  });
+  }).read();
 }
 
 describe("optional operation read compatibility", () => {
@@ -74,13 +74,13 @@ describe("optional operation read compatibility", () => {
     expect(buildFindEdgesByMatchIdentity).toBeTypeOf("function");
     const legacyStrategy: CommonOperationStrategy = legacy;
 
-    const legacyBackend = operationBackend(legacyStrategy);
+    const legacyBackend = readMembers(legacyStrategy);
     expect(legacyBackend.findNodesAcrossKinds).toBeUndefined();
     expect(legacyBackend.findEdgesAcrossKinds).toBeUndefined();
     expect(legacyBackend.findActiveEdgesBySourceV1).toBeUndefined();
     expect(legacyBackend.findEdgesByMatchIdentity).toBeUndefined();
 
-    const bundledBackend = operationBackend(bundled);
+    const bundledBackend = readMembers(bundled);
     expect(bundledBackend.findNodesAcrossKinds).toBeTypeOf("function");
     expect(bundledBackend.findEdgesAcrossKinds).toBeTypeOf("function");
     expect(bundledBackend.findActiveEdgesBySourceV1).toBeTypeOf("function");

@@ -118,7 +118,11 @@ import {
   type WriteFenceTarget,
 } from "../capabilities/write-fence";
 import { FIND_EDGES_ENDPOINT_FIXED_PARAM_COUNT } from "../edge-endpoint-sets";
-import { buildBackendMembers, createLazyBackendFactory } from "../lazy-backend";
+import {
+  buildBackendMembers,
+  createLazyBackendFactory,
+  memoizeForContext,
+} from "../lazy-backend";
 import { buildLiveNodeCandidates } from "../live-node-candidates";
 import {
   assertNativeAdoptionLive,
@@ -257,6 +261,7 @@ import {
 } from "./engine/members/vector-members";
 import {
   buildCommonOperationOptions,
+  createCoreFamilyGroups,
   createEngineInlineMembers,
   type EngineInlineMembers,
 } from "./engine/operation-layer";
@@ -280,7 +285,7 @@ import {
 import {
   assertActiveSchemaVersion,
   assertAdoptedDialect,
-  createCommonOperationBackend,
+  createCommonOperationFamilies,
   type InternalOperationBackend,
 } from "./operation-backend-core";
 import { mapHybridSearchRow } from "./operations/hybrid";
@@ -995,42 +1000,50 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
     capabilities.maxBindParameters ?? SQLITE_MAX_BIND_PARAMETERS,
   );
 
-  return [
-    {
-      name: "core",
-      build: (context: SqliteOperationContext) => {
-        const { executionAdapter } = context;
-        const { execAll, execGet, execRun } = context.helpers();
-        const commonOperationMembers = createCommonOperationBackend(
-          buildCommonOperationOptions({
-            batchConfig,
-            commandSession: transactionScoped ? "transaction" : "root",
-            execution: {
-              compile: executionAdapter.compile,
-              execAll,
-              execGet,
-              execRun,
-            },
-            atomicSqlProgramExecutor,
-            nowIso,
-            maxBindParameters:
-              capabilities.maxBindParameters ?? SQLITE_MAX_BIND_PARAMETERS,
-            operationStrategy,
-            rowMappers: {
-              toEdgeRow,
-              toNodeRow,
-              toSchemaVersionRow,
-              toUniqueRow,
-            },
-            schemaFenceLockClause: sql.raw(""),
-            nodeRowLocks: resolveNodeRowLockPlan(
-              resolveWriteFencePlan(fenceTarget),
-            ),
-            contributionMaterializer,
-            fusion: { atomicProgramsAtTransactionScope: false },
-          }),
-        );
+  const coreFamiliesOf = memoizeForContext(
+    (context: SqliteOperationContext) => {
+      const { executionAdapter } = context;
+      const { execAll, execGet, execRun } = context.helpers();
+      return createCommonOperationFamilies(
+        buildCommonOperationOptions({
+          batchConfig,
+          commandSession: transactionScoped ? "transaction" : "root",
+          execution: {
+            compile: executionAdapter.compile,
+            execAll,
+            execGet,
+            execRun,
+          },
+          atomicSqlProgramExecutor,
+          nowIso,
+          maxBindParameters:
+            capabilities.maxBindParameters ?? SQLITE_MAX_BIND_PARAMETERS,
+          operationStrategy,
+          rowMappers: {
+            toEdgeRow,
+            toNodeRow,
+            toSchemaVersionRow,
+            toUniqueRow,
+          },
+          schemaFenceLockClause: sql.raw(""),
+          nodeRowLocks: resolveNodeRowLockPlan(
+            resolveWriteFencePlan(fenceTarget),
+          ),
+          contributionMaterializer,
+          fusion: { atomicProgramsAtTransactionScope: false },
+        }),
+      );
+    },
+  );
 
+  return [
+    ...createCoreFamilyGroups(coreFamiliesOf, new Set()),
+    {
+      // The fulltext gate wraps the fulltext members and the two hard deletes
+      // that clear a node's fulltext rows: exactly the members it replaces.
+      name: "fulltext",
+      build: (context: SqliteOperationContext) => {
+        const { execAll, execRun } = context.helpers();
         const fulltextMembers: FulltextMembers =
           fulltextStrategy === undefined ?
             createFulltextMembers({ fulltextStrategy: undefined })
@@ -1042,7 +1055,7 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
             });
 
         return applyFulltextGate(
-          { ...commonOperationMembers, ...fulltextMembers },
+          { ...coreFamiliesOf(context).hardDelete(), ...fulltextMembers },
           context.fulltextGate,
         );
       },

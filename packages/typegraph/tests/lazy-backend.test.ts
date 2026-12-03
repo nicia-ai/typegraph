@@ -5,6 +5,7 @@ import {
   buildBackendMembers,
   createLazyBackendFactory,
   type LazyMemberGroup,
+  memoizeForContext,
 } from "../src/backend/lazy-backend";
 import { CompilerInvariantError } from "../src/errors";
 
@@ -331,6 +332,26 @@ describe("lazy backend", () => {
     expect(Reflect.ownKeys(Object.freeze(lazy))).toEqual(
       Reflect.ownKeys(assembled),
     );
+  });
+
+  it("shares one memoized prelude among an object's groups, and builds one per object", () => {
+    const preludeLabels: string[] = [];
+    const preludeOf = memoizeForContext((context: TestContext) => {
+      preludeLabels.push(context.label);
+      return { label: context.label };
+    });
+    const factory = createLazyBackendFactory<TestContext, Members>([
+      { name: "first", build: (context) => ({ a: preludeOf(context) }) },
+      { name: "second", build: (context) => ({ b: preludeOf(context) }) },
+    ]);
+    createObject(factory, "recording");
+    const lazy = createObject(factory, "lazy");
+    const firstPrelude = lazy["a"];
+    const secondPrelude = lazy["b"];
+
+    console.log("prelude builds:", preludeLabels);
+    expect(secondPrelude).toBe(firstPrelude);
+    expect(preludeLabels).toEqual(["recording", "lazy"]);
   });
 
   describe("keeps a plain object's reflection and mutation semantics", () => {

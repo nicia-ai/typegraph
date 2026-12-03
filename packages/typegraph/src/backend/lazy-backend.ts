@@ -271,6 +271,24 @@ function createLazyHandler<Context>(
 }
 
 /**
+ * Runs `build` once per context and returns that result for the context from
+ * then on: a prelude several groups of one object share, built by whichever of
+ * them is built first. Held weakly, so it never outlives its context.
+ */
+export function memoizeForContext<Context extends object, Value extends object>(
+  build: (context: Context) => Value,
+): (context: Context) => Value {
+  const values = new WeakMap<Context, Value>();
+  return (context) => {
+    const memoized = values.get(context);
+    if (memoized !== undefined) return memoized;
+    const value = build(context);
+    values.set(context, value);
+    return value;
+  };
+}
+
+/**
  * Builds every group into one plain object, refusing a key two groups return:
  * the eager assembly of the same groups a lazy factory builds on demand.
  */

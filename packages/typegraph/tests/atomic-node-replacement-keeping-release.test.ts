@@ -20,7 +20,7 @@ import { describe, expect, it } from "vitest";
 
 import { type AtomicSqlProgramExecutor } from "../src/backend/capabilities/atomic-sql-program";
 import {
-  createCommonOperationBackend,
+  createCommonOperationFamilies,
   type OperationBackendBatchConfig,
 } from "../src/backend/drizzle/operation-backend-core";
 import {
@@ -50,7 +50,7 @@ const NO_PROGRAM: AtomicSqlProgramExecutor = {
 };
 
 function replacementExecutor(strategy: CommonOperationStrategy) {
-  const backend = createCommonOperationBackend({
+  const backend = createCommonOperationFamilies({
     batchConfig: BATCH_CONFIG,
     commandSession: "root",
     nodeRowLocks: { kind: "row-lock" },
@@ -80,7 +80,7 @@ function replacementExecutor(strategy: CommonOperationStrategy) {
         throw new Error("No unique rows expected");
       },
     },
-  });
+  }).atomic();
   return requireDefined(backend.executeAtomicNodeReplacementBatch);
 }
 

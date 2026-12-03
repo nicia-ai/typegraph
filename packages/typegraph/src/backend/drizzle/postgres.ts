@@ -176,7 +176,11 @@ import {
 } from "../command-contract";
 import { deriveBackend } from "../derive-backend";
 import { FIND_EDGES_ENDPOINT_FIXED_PARAM_COUNT } from "../edge-endpoint-sets";
-import { buildBackendMembers, createLazyBackendFactory } from "../lazy-backend";
+import {
+  buildBackendMembers,
+  createLazyBackendFactory,
+  memoizeForContext,
+} from "../lazy-backend";
 import { buildLiveNodeCandidates } from "../live-node-candidates";
 import {
   assertNativeAdoptionLive,
@@ -318,6 +322,7 @@ import {
 } from "./engine/members/vector-members";
 import {
   buildCommonOperationOptions,
+  createCoreFamilyGroups,
   createEngineInlineMembers,
   type EngineInlineMembers,
 } from "./engine/operation-layer";
@@ -362,7 +367,7 @@ import {
 import {
   assertActiveSchemaVersion,
   assertAdoptedDialect,
-  createCommonOperationBackend,
+  createCommonOperationFamilies,
   type InternalOperationBackend,
 } from "./operation-backend-core";
 import { mapHybridSearchRow } from "./operations/hybrid";
@@ -4988,22 +4993,129 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
   const schemaFenceInsertLockClause: SQL =
     schemaFenceFusionPlan.kind === "lock" ? sql.raw("FOR SHARE") : sql.raw("");
 
-  return [
-    {
-      // The atomic batch members exist only when this session's pinned client
-      // exposes a compiled path, which each binding resolves for itself: the
-      // key set varies by binding, so the group is built for every object.
-      name: "core",
-      eager: true,
-      build: (context: PostgresOperationContext) => {
-        const {
-          executionAdapter,
-          atomicSqlProgramExecutor,
-          capabilities,
-          contributionMaterializer,
-        } = context;
-        const { batchConfig, execAll, execGet, execRun } = context.helpers();
+  const coreFamiliesOf = memoizeForContext(
+    (context: PostgresOperationContext) => {
+      const {
+        executionAdapter,
+        atomicSqlProgramExecutor,
+        capabilities,
+        contributionMaterializer,
+      } = context;
+      const { batchConfig, execAll, execGet, execRun } = context.helpers();
 
+      return createCommonOperationFamilies(
+        buildCommonOperationOptions({
+          batchConfig,
+          commandSession: transactionScoped ? "transaction" : "root",
+          observeEdgeInsertAbort: context.observeEdgeInsertAbort,
+          execution: {
+            compile: executionAdapter.compile,
+            execAll,
+            execGet,
+            execRun,
+          },
+          atomicSqlProgramExecutor,
+          nowIso,
+          maxBindParameters:
+            capabilities.maxBindParameters ?? POSTGRES_MAX_BIND_PARAMETERS,
+          operationStrategy,
+          rowMappers: {
+            toEdgeRow,
+            toNodeRow,
+            toSchemaVersionRow,
+            toUniqueRow,
+          },
+          schemaFenceLockClause: schemaFenceInsertLockClause,
+          nodeRowLocks: resolveNodeRowLockPlan(schemaFenceFusionPlan),
+          contributionMaterializer,
+          fusion: {
+            atomicProgramsAtTransactionScope: true,
+            nodeProjectionInsertFusion: true,
+            dynamicEdgeConvergence: true,
+            ...((
+              schemaFenceFusionPlan.kind === "lock" &&
+              fenceTarget.fenceSql !== undefined
+            ) ?
+              { fenceSql: fenceTarget.fenceSql }
+            : {}),
+            async beforeNodeProjectionInsert(params, plan): Promise<void> {
+              const vectorSlots = vectorSlotsFromManagedNodeCreatePlan(
+                params,
+                plan,
+              );
+              await contributionMaterializer.assertNodeInsertProjections(
+                params.graphId,
+                {
+                  fulltext: plan.projections.some(
+                    (projection) => projection.kind === "fulltext",
+                  ),
+                  vectorSlots,
+                },
+              );
+            },
+            async refuseNodeProjectionError(
+              params,
+              plan,
+              error,
+            ): Promise<never> {
+              const embeddingProjections = plan.projections.filter(
+                (projection) => projection.kind === "embedding",
+              );
+              const dimensionProjection =
+                embeddingProjections.find(
+                  (projection) =>
+                    projection.embedding.length !== projection.dimensions,
+                ) ??
+                (embeddingProjections.length === 1 ?
+                  embeddingProjections[0]
+                : undefined);
+              if (dimensionProjection !== undefined) {
+                const mapped = mapVectorWriteError(error, {
+                  nodeKind: params.kind,
+                  fieldPath: dimensionProjection.fieldPath,
+                });
+                if (mapped !== error) throw mapped;
+              }
+              return contributionMaterializer.refuseUnavailableNodeInsertProjections(
+                params.graphId,
+                {
+                  fulltext: plan.projections.some(
+                    (projection) => projection.kind === "fulltext",
+                  ),
+                  vectorSlots: vectorSlotsFromManagedNodeCreatePlan(
+                    params,
+                    plan,
+                  ),
+                },
+                error,
+              );
+            },
+            ...(transactionScoped ?
+              {
+                schemaGraphWriteLockNamespace:
+                  RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
+                edgeCardinalityInsertFusion: true,
+                nodeClaimInsertFusion: true,
+              }
+            : {}),
+            tableExistenceCache: { cacheExisting: false },
+          },
+        }),
+      );
+    },
+  );
+
+  return [
+    // The atomic batch members exist only when this session's pinned client
+    // exposes a compiled path, which each binding resolves for itself: the
+    // family's key set varies by binding, so it is built for every object.
+    ...createCoreFamilyGroups(coreFamiliesOf, new Set(["atomic"])),
+    {
+      // The fulltext gate wraps the fulltext members and the two hard deletes
+      // that clear a node's fulltext rows: exactly the members it replaces.
+      name: "fulltext",
+      build: (context: PostgresOperationContext) => {
+        const { batchConfig, execAll, execRun } = context.helpers();
         const fulltextMembers =
           fulltextStrategy === undefined ?
             createFulltextMembers({ fulltextStrategy: undefined })
@@ -5013,109 +5125,8 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
               execution: { execAll, execRun },
               batchConfig,
             });
-
-        const commonOperationMembers = createCommonOperationBackend(
-          buildCommonOperationOptions({
-            batchConfig,
-            commandSession: transactionScoped ? "transaction" : "root",
-            observeEdgeInsertAbort: context.observeEdgeInsertAbort,
-            execution: {
-              compile: executionAdapter.compile,
-              execAll,
-              execGet,
-              execRun,
-            },
-            atomicSqlProgramExecutor,
-            nowIso,
-            maxBindParameters:
-              capabilities.maxBindParameters ?? POSTGRES_MAX_BIND_PARAMETERS,
-            operationStrategy,
-            rowMappers: {
-              toEdgeRow,
-              toNodeRow,
-              toSchemaVersionRow,
-              toUniqueRow,
-            },
-            schemaFenceLockClause: schemaFenceInsertLockClause,
-            nodeRowLocks: resolveNodeRowLockPlan(schemaFenceFusionPlan),
-            contributionMaterializer,
-            fusion: {
-              atomicProgramsAtTransactionScope: true,
-              nodeProjectionInsertFusion: true,
-              dynamicEdgeConvergence: true,
-              ...((
-                schemaFenceFusionPlan.kind === "lock" &&
-                fenceTarget.fenceSql !== undefined
-              ) ?
-                { fenceSql: fenceTarget.fenceSql }
-              : {}),
-              async beforeNodeProjectionInsert(params, plan): Promise<void> {
-                const vectorSlots = vectorSlotsFromManagedNodeCreatePlan(
-                  params,
-                  plan,
-                );
-                await contributionMaterializer.assertNodeInsertProjections(
-                  params.graphId,
-                  {
-                    fulltext: plan.projections.some(
-                      (projection) => projection.kind === "fulltext",
-                    ),
-                    vectorSlots,
-                  },
-                );
-              },
-              async refuseNodeProjectionError(
-                params,
-                plan,
-                error,
-              ): Promise<never> {
-                const embeddingProjections = plan.projections.filter(
-                  (projection) => projection.kind === "embedding",
-                );
-                const dimensionProjection =
-                  embeddingProjections.find(
-                    (projection) =>
-                      projection.embedding.length !== projection.dimensions,
-                  ) ??
-                  (embeddingProjections.length === 1 ?
-                    embeddingProjections[0]
-                  : undefined);
-                if (dimensionProjection !== undefined) {
-                  const mapped = mapVectorWriteError(error, {
-                    nodeKind: params.kind,
-                    fieldPath: dimensionProjection.fieldPath,
-                  });
-                  if (mapped !== error) throw mapped;
-                }
-                return contributionMaterializer.refuseUnavailableNodeInsertProjections(
-                  params.graphId,
-                  {
-                    fulltext: plan.projections.some(
-                      (projection) => projection.kind === "fulltext",
-                    ),
-                    vectorSlots: vectorSlotsFromManagedNodeCreatePlan(
-                      params,
-                      plan,
-                    ),
-                  },
-                  error,
-                );
-              },
-              ...(transactionScoped ?
-                {
-                  schemaGraphWriteLockNamespace:
-                    RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
-                  edgeCardinalityInsertFusion: true,
-                  nodeClaimInsertFusion: true,
-                }
-              : {}),
-              tableExistenceCache: { cacheExisting: false },
-            },
-          }),
-        );
-
         return applyFulltextGate(
-          { ...commonOperationMembers, ...fulltextMembers },
+          { ...coreFamiliesOf(context).hardDelete(), ...fulltextMembers },
           context.fulltextGate,
         );
       },
