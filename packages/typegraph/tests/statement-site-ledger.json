@@ -121,12 +121,12 @@
       "b": 6
     },
     "src/graph-merge/store-operation.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
-      "d": 1,
+      "d": 0,
       "o": 2,
       "v": 0,
-      "b": 2
+      "b": 1
     },
     "src/graph-merge/working-copy.ts": {
       "s": 3,
