@@ -86,11 +86,13 @@ export function sessionSurface(
 ): TransactionBackend {
   const generation = ownedSession(kernel, session);
   if (generation.surface !== undefined) return generation.surface;
-  const table: Record<string, unknown> = {};
-  for (const key of DISPATCH_KEYS) {
-    table[key] = (_next: unknown, ...args: unknown[]) =>
-      surfaceCall(kernel, generation, key, args);
-  }
+  const table = Object.fromEntries(
+    DISPATCH_KEYS.map((key) => [
+      key,
+      (_next: unknown, ...args: unknown[]) =>
+        surfaceCall(kernel, generation, key, args),
+    ]),
+  );
   const { overlay } = generation;
   const restates = overlay.layers.length > 0;
   const members: Partial<TransactionBackend> = {
