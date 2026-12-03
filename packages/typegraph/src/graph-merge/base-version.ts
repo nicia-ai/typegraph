@@ -45,12 +45,14 @@
  * the real store surface.
  */
 
+import { dispatch, type StatementSource } from "../backend/statements";
 import {
   type Operation,
   type OperationEntry,
   operationEntryBackend,
   type StatementBackend,
 } from "../store/operation-scope";
+import { withRootRead } from "../store/statements";
 import { canonicalizeProps, parseRowProps } from "./canonical-props";
 import { compareStrings } from "./node-key";
 import {
@@ -59,7 +61,6 @@ import {
 } from "./state-diff";
 import type {
   EngineRevision,
-  GraphBackend,
   GraphDef,
   IdentityTransferAssertion,
   LineageDelta,
@@ -137,10 +138,10 @@ function versionedSchemaComponent(schemaHash: string, version: number): string {
  * `GraphBackend` and a `TransactionBackend` satisfy.
  */
 export async function readActiveSchemaVersion(
-  backend: Pick<GraphBackend, "getActiveSchema">,
+  source: StatementSource,
   graphId: string,
 ): Promise<number> {
-  const active = await backend.getActiveSchema(graphId);
+  const active = await dispatch(source, "getActiveSchema", graphId);
   return active?.version ?? FALLBACK_SCHEMA_VERSION;
 }
 
@@ -165,9 +166,8 @@ export async function optionalActiveSchemaHash(
 export async function computeSchemaComponent<G extends GraphDef>(
   store: Store<G>,
 ): Promise<string> {
-  const version = await readActiveSchemaVersion(
-    storeBackend(store),
-    store.graphId,
+  const version = await withRootRead(store, (operation) =>
+    readActiveSchemaVersion(operation, store.graphId),
   );
   return computeSchemaHash(serializeSchema(store.graph, version));
 }
@@ -400,9 +400,9 @@ function targetAnchorReads<G extends GraphDef>(
  */
 async function readLiveSchemaHalf<G extends GraphDef>(
   store: Store<G>,
-  target: Pick<GraphBackend, "getActiveSchema">,
+  source: StatementSource,
 ): Promise<Readonly<{ activeVersion: number; schemaComponent: string }>> {
-  const activeVersion = await readActiveSchemaVersion(target, store.graphId);
+  const activeVersion = await readActiveSchemaVersion(source, store.graphId);
   const schemaComponent = await computeSchemaHash(
     serializeSchema(store.graph, activeVersion),
   );
@@ -438,7 +438,6 @@ async function computeBaseVersionOn<G extends GraphDef>(
   entry: OperationEntry,
   reads: RevisionAnchorReads,
 ): Promise<BaseVersion> {
-  const target = operationEntryBackend(entry);
   // The document hash is deliberately version-blind, and the revision
   // clock does not advance on schema commits — so a schema ROUND-TRIP
   // (migrate away and back) would otherwise restore the exact token while
@@ -448,7 +447,7 @@ async function computeBaseVersionOn<G extends GraphDef>(
   // otherwise identical schema round-trip still changes the committed cut.
   const { activeVersion, schemaComponent } = await readLiveSchemaHalf(
     store,
-    target,
+    entry,
   );
   if (store.revisionTrackingEnabled) {
     const origin = await reads.mintOrigin();
@@ -533,10 +532,9 @@ export async function compareBaseVersionAtTarget<G extends GraphDef>(
   operation: Operation,
   expected: BaseVersion,
 ): Promise<BaseVersionTargetComparison> {
-  const target = operation.backend;
   const { activeVersion, schemaComponent } = await readLiveSchemaHalf(
     store,
-    target,
+    operation,
   );
   const liveSchema = versionedSchemaComponent(schemaComponent, activeVersion);
   const expectedSchema = schemaComponentOf(expected);
@@ -551,7 +549,7 @@ export async function compareBaseVersionAtTarget<G extends GraphDef>(
     };
   }
 
-  const reads = targetAnchorReads(store, target);
+  const reads = targetAnchorReads(store, operation.backend);
   if (hasRevisionAnchor(expected)) {
     const originMatch = await revisionOriginMatch(reads.readOrigin, expected);
     if (!originMatch.matches) {

@@ -1,3 +1,4 @@
+import { dispatch, hasStatement } from "../backend/statements";
 import type { EdgeRow } from "../backend/types";
 import type { GraphData } from "../interchange";
 import { validateImportProperties } from "../interchange/import";
@@ -8,6 +9,7 @@ import {
   edgeCardinalitySpec,
 } from "../store/claims/edge-claims";
 import { resolveEdgeMatchIdentityStorage } from "../store/edge-match-key";
+import { withRootRead } from "../store/statements";
 import {
   type CandidateIdentityScope,
   readCandidateIdentityClosure,
@@ -112,12 +114,12 @@ export function candidatePlanningScope<G extends GraphDef>(
     return fullPlanningScope("target-side-cardinality");
   const backend = storeBackend(target);
   if (
-    backend.findActiveEdgesBySourceV1 === undefined &&
+    !hasStatement(backend, "findActiveEdgesBySourceV1") &&
     edges.some((edge) => edge.cardinality === "oneActive")
   )
     return fullPlanningScope("missing-active-source-read");
   if (
-    backend.findEdgesByMatchIdentity === undefined &&
+    !hasStatement(backend, "findEdgesByMatchIdentity") &&
     edges.some((edge) => edge.matchIdentity !== undefined)
   )
     return fullPlanningScope("missing-match-identity-read");
@@ -273,10 +275,14 @@ export function matchIdentityOwnerReader<G extends GraphDef>(
       }>[],
     ) => Promise<readonly EdgeRow[]>)
   | undefined {
-  const readOwners = storeBackend(target).findEdgesByMatchIdentity;
-  return readOwners === undefined ? undefined : (
-      (identities) => readOwners({ graphId: target.graphId, identities })
-    );
+  const backend = storeBackend(target);
+  return hasStatement(backend, "findEdgesByMatchIdentity") ?
+      (identities) =>
+        dispatch(backend, "findEdgesByMatchIdentity", {
+          graphId: target.graphId,
+          identities,
+        })
+    : undefined;
 }
 
 /** Whether every returned owner is included in the default clone projection. */
@@ -382,20 +388,24 @@ async function sparseBaseDocument<G extends GraphDef>(
     relevantEdgesById.set(edge.id, edge);
   }
   for (const read of cardinalityReads.values()) {
-    for (const edge of await backend.findEdgesByKind(read))
+    for (const edge of await withRootRead(target, (operation) =>
+      dispatch(operation, "findEdgesByKind", read),
+    ))
       relevantEdgesById.set(edge.id, edge);
   }
-  const readActive = backend.findActiveEdgesBySourceV1;
-  if (readActive === undefined) {
-    if (activeReads.size > 0)
-      throw new CandidateWriteSetError(
-        "Bounded oneActive planning requires an active-only source read.",
-      );
-  } else {
+  if (hasStatement(backend, "findActiveEdgesBySourceV1")) {
     for (const read of activeReads.values()) {
-      for (const edge of await readActive(read))
+      for (const edge of await dispatch(
+        backend,
+        "findActiveEdgesBySourceV1",
+        read,
+      ))
         relevantEdgesById.set(edge.id, edge);
     }
+  } else if (activeReads.size > 0) {
+    throw new CandidateWriteSetError(
+      "Bounded oneActive planning requires an active-only source read.",
+    );
   }
   const references = new Map<string, EntityReference>();
   function add(reference: EntityReference): void {

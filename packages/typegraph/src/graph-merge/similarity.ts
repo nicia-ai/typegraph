@@ -1,3 +1,4 @@
+import { operationFacts, type StatementSource } from "../backend/statements";
 import { readOwnProperty } from "../utils/object";
 import { requireDefined } from "../utils/presence";
 /**
@@ -43,12 +44,7 @@ import {
 import type { MergeKey } from "./node-key";
 import type { Result } from "./result";
 import { err, ok } from "./result";
-import type {
-  AnyNodeType,
-  GraphBackend,
-  JsonValue,
-  Node,
-} from "./typegraph-internal";
+import type { AnyNodeType, JsonValue, Node } from "./typegraph-internal";
 import type { SimilarityStrategy } from "./types";
 
 /**
@@ -62,7 +58,7 @@ import type { SimilarityStrategy } from "./types";
  *   {@link SimilarityUnavailableError}. `fulltext`/`custom` never read it.
  */
 export type SimilarityContext = Readonly<{
-  backend: GraphBackend;
+  backend: StatementSource;
   embeddings?: ReadonlyMap<string, Float32Array>;
 }>;
 
@@ -378,7 +374,9 @@ function embedderUnavailable(
 ): SimilarityUnavailableError {
   return new SimilarityUnavailableError(
     `Similarity strategy "${kind}" requires a configured embedder (MergeOptions.embedder); none was provided.`,
-    { details: { strategy: kind, dialect: ctx.backend.dialect } },
+    {
+      details: { strategy: kind, dialect: operationFacts(ctx.backend).dialect },
+    },
   );
 }
 
