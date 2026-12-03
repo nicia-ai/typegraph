@@ -66,6 +66,7 @@ const SEAM_CONSTRUCTORS = [
 const SEAM_QUERIES = [
   "backendDerivationChain",
   "backendDerivationRoot",
+  "backendKeys",
   "isBackendDerivedFrom",
 ] as const;
 

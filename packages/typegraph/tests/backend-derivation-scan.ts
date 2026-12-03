@@ -76,7 +76,8 @@ function toRelativePosixPath(fileName: string): string {
   return path.relative(packageRoot, fileName).split(path.sep).join("/");
 }
 
-function createPackageProgram(): ts.Program {
+/** The package's real `tsconfig.json` program, shared by the type-aware ratchets. */
+export function createPackageProgram(): ts.Program {
   const configPath = path.join(packageRoot, "tsconfig.json");
   const read = ts.readConfigFile(configPath, (file) => ts.sys.readFile(file));
   if (read.error !== undefined) {

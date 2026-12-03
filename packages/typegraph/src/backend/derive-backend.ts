@@ -430,7 +430,7 @@ export function projectBackend<
  * A class-implemented GraphBackend is a supported shape and keeps its methods
  * on the prototype, so `Reflect.ownKeys` alone would silently drop them.
  */
-function backendKeys<TBackend extends object>(
+export function backendKeys<TBackend extends object>(
   base: TBackend,
 ): readonly (keyof TBackend)[] {
   const keys = new Set<PropertyKey>();

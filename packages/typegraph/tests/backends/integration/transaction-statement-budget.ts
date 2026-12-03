@@ -30,6 +30,7 @@ import {
 } from "../../../src";
 import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../../../src/backend/advisory-lock-namespaces";
 import type { EngineRecordedTimeMembers } from "../../../src/backend/capabilities/recorded-time";
+import { backendKeys } from "../../../src/backend/derive-backend";
 import { generateVectorlessPostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createSqlBackend } from "../../../src/backend/drizzle/engine";
 import { buildPostgresEngineProfile } from "../../../src/backend/drizzle/postgres";
@@ -110,7 +111,8 @@ export function recordTransactionPortCalls(
   function instrument<T extends TransactionBackend>(tx: T): T {
     if (instrumented.has(tx)) return tx;
     instrumented.add(tx);
-    for (const member of Object.keys(tx)) {
+    for (const member of backendKeys(tx)) {
+      if (typeof member !== "string") continue;
       spyOnMember(tx, member, ([query]) =>
         member === "execute" && compile !== undefined && isSqlFragment(query) ?
           { member, statement: compile(query) }
