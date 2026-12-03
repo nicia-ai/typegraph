@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { dispatch } from "../backend/statements";
 import {
   FORMAT_VERSION,
   type GraphData,
@@ -7,6 +8,7 @@ import {
   InterchangeIdentitySchema,
 } from "../interchange";
 import type { EvolutionPlan } from "../schema/evolution-plan";
+import { withRootRead } from "../store/statements";
 import { isPortableTimestamp } from "../utils/date";
 import { readOwnProperty } from "../utils/object";
 import { computeSchemaComponent } from "./base-version";
@@ -43,7 +45,6 @@ import {
   sparseCandidateWorkingCopyStrategy,
 } from "./sparse-candidate-branch";
 import type { GraphDef, Store } from "./typegraph-internal";
-import { storeBackend } from "./typegraph-internal";
 import type { MergeOptions } from "./types";
 import { asBranchId } from "./types";
 import type { MakeBackend } from "./working-copy";
@@ -156,8 +157,8 @@ export type PlanCandidateWriteSetForEvolutionArgs<G extends GraphDef> = Omit<
 export async function captureCandidateWriteSetTarget<G extends GraphDef>(
   target: Store<G>,
 ): Promise<CandidateWriteSetTarget> {
-  const activeSchema = await storeBackend(target).getActiveSchema(
-    target.graphId,
+  const activeSchema = await withRootRead(target, (operation) =>
+    dispatch(operation, "getActiveSchema", target.graphId),
   );
   return {
     graphId: target.graphId,

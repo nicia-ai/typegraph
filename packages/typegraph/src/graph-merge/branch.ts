@@ -16,6 +16,8 @@
  * `makeBackend` factory, and `branch()` never names a concrete backend.
  */
 
+import { dispatch } from "../backend/statements";
+import { withRootRead } from "../store/statements";
 import { computeBaseVersion } from "./base-version";
 import { BranchError } from "./errors";
 import type { Result } from "./result";
@@ -24,7 +26,6 @@ import type { EngineRevision, GraphDef } from "./typegraph-internal";
 import {
   activeSchemaHash,
   generateId,
-  resolveLineage,
   storeBackend,
 } from "./typegraph-internal";
 import type { BranchOptions, GraphBranch } from "./types";
@@ -157,18 +158,14 @@ export async function readBranchForkState<G extends GraphDef>(
   store: GraphBranch<G>["store"],
   captureRevision = true,
 ): Promise<BranchForkState> {
-  const schemaRow = await storeBackend(store).getActiveSchema(store.graphId);
+  const schemaRow = await withRootRead(store, (operation) =>
+    dispatch(operation, "getActiveSchema", store.graphId),
+  );
   const schemaAnchor =
     schemaRow === undefined ? undefined : (
       { version: schemaRow.version, hash: await activeSchemaHash(schemaRow) }
     );
-  const lineage = captureRevision ? resolveLineage(store) : undefined;
-  // The session is the working copy's own root backend — the same object
-  // `resolveLineage(store)` just resolved `lineage` off of, and the only
-  // session available this far outside any transaction.
   const forkRevision =
-    lineage === undefined ? undefined : (
-      await lineage.revision(storeBackend(store))
-    );
+    captureRevision ? await store.lineageRevisionNow() : undefined;
   return { schemaAnchor, forkRevision };
 }

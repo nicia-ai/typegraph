@@ -4,7 +4,7 @@
       "s": 0,
       "p": 0,
       "d": 0,
-      "o": 2,
+      "o": 1,
       "v": 0,
       "b": 0
     },
@@ -17,14 +17,6 @@
       "b": 2
     },
     "src/graph-merge/branch.ts": {
-      "s": 3,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
-    },
-    "src/graph-merge/candidate-write-set.ts": {
       "s": 1,
       "p": 0,
       "d": 0,
@@ -32,8 +24,16 @@
       "v": 0,
       "b": 0
     },
+    "src/graph-merge/candidate-write-set.ts": {
+      "s": 0,
+      "p": 0,
+      "d": 0,
+      "o": 0,
+      "v": 0,
+      "b": 0
+    },
     "src/graph-merge/historical-base.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -57,7 +57,7 @@
       "b": 8
     },
     "src/graph-merge/mutation-plan.ts": {
-      "s": 9,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -73,7 +73,7 @@
       "b": 28
     },
     "src/graph-merge/plan-structure.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -94,7 +94,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/graph-merge/sparse-candidate-branch.ts": {
       "s": 4,
