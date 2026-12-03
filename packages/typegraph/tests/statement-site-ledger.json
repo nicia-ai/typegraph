@@ -457,7 +457,7 @@
       "b": 1
     },
     "src/store/algorithms/breadth-first.ts": {
-      "s": 4,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -473,7 +473,7 @@
       "b": 1
     },
     "src/store/algorithms/degree.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -481,7 +481,7 @@
       "b": 0
     },
     "src/store/algorithms/directed-working-graph.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -489,7 +489,7 @@
       "b": 0
     },
     "src/store/algorithms/edge-weight-audit.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -505,15 +505,15 @@
       "b": 1
     },
     "src/store/algorithms/iterative-graph-operation.ts": {
-      "s": 5,
-      "p": 2,
+      "s": 0,
+      "p": 0,
       "d": 0,
       "o": 2,
       "v": 0,
-      "b": 5
+      "b": 4
     },
     "src/store/algorithms/label-propagation.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -521,7 +521,7 @@
       "b": 0
     },
     "src/store/algorithms/page-rank.ts": {
-      "s": 3,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -529,7 +529,7 @@
       "b": 0
     },
     "src/store/algorithms/weakly-connected-components.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -537,7 +537,7 @@
       "b": 0
     },
     "src/store/algorithms/weighted-shortest-path.ts": {
-      "s": 6,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -545,7 +545,7 @@
       "b": 0
     },
     "src/store/algorithms/widest-path-scores.ts": {
-      "s": 4,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -649,8 +649,8 @@
       "b": 0
     },
     "src/store/embedding-sync.ts": {
-      "s": 7,
-      "p": 7,
+      "s": 0,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
@@ -673,7 +673,7 @@
       "b": 2
     },
     "src/store/fulltext-rebuild.ts": {
-      "s": 13,
+      "s": 2,
       "p": 0,
       "d": 0,
       "o": 1,
@@ -681,8 +681,8 @@
       "b": 5
     },
     "src/store/fulltext-sync.ts": {
-      "s": 12,
-      "p": 2,
+      "s": 0,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
@@ -714,7 +714,7 @@
       "b": 1
     },
     "src/store/materialize-graph.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -722,23 +722,23 @@
       "b": 0
     },
     "src/store/materialize-indexes.ts": {
-      "s": 22,
-      "p": 10,
+      "s": 3,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 18
+      "b": 14
     },
     "src/store/materialize-removals.ts": {
-      "s": 19,
-      "p": 6,
+      "s": 3,
+      "p": 0,
       "d": 0,
       "o": 2,
       "v": 0,
-      "b": 7
+      "b": 6
     },
     "src/store/materialize-shared.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -746,7 +746,7 @@
       "b": 2
     },
     "src/store/neighbors.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -1039,12 +1039,12 @@
       "b": 1
     },
     "src/store/search.ts": {
-      "s": 7,
-      "p": 5,
+      "s": 1,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 9
+      "b": 3
     },
     "src/store/snapshot-isolation.ts": {
       "s": 0,
@@ -1071,12 +1071,12 @@
       "b": 89
     },
     "src/store/subgraph.ts": {
-      "s": 4,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 1
     },
     "src/store/types.ts": {
       "s": 0,

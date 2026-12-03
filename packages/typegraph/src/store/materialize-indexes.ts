@@ -43,6 +43,12 @@ import {
   runRetriedUnit,
 } from "../backend/capabilities/retried-unit";
 import {
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
+import {
   type CreateVectorIndexParams,
   type GraphBackend,
   type IndexMaterializationRow,
@@ -106,10 +112,10 @@ const TRIGRAM_EXTENSION_DDL = "CREATE EXTENSION IF NOT EXISTS pg_trgm;";
  * implementing only half the surface can never refresh without
  * serializing (the combination that reopens the same-index CIC deadlock).
  */
-function hasIndexBuildClaimProtocol(backend: GraphBackend): boolean {
+function hasIndexBuildClaimProtocol(source: StatementSource): boolean {
   return (
-    backend.claimIndexMaterialization !== undefined &&
-    backend.releaseIndexMaterializationClaim !== undefined
+    hasStatement(source, "claimIndexMaterialization") &&
+    hasStatement(source, "releaseIndexMaterializationClaim")
   );
 }
 
@@ -131,26 +137,24 @@ function hasIndexBuildClaimProtocol(backend: GraphBackend): boolean {
 export async function ensureTrigramExtension(
   backend: GraphBackend,
 ): Promise<void> {
-  if (backend.ensureExtension !== undefined) {
-    await backend.ensureExtension("pg_trgm");
+  if (hasStatement(backend, "ensureExtension")) {
+    await dispatch(backend, "ensureExtension", "pg_trgm");
     return;
   }
   // Consulting the deprecated seam IS this branch's purpose: a backend written
   // against 0.47 implements only this one, and skipping it would drop such a
   // backend to the bare statement below and lose the fence it does have.
-  /* eslint-disable @typescript-eslint/no-deprecated */
-  if (backend.ensureTrigramExtension !== undefined) {
-    await backend.ensureTrigramExtension();
+  if (hasStatement(backend, "ensureTrigramExtension")) {
+    await dispatch(backend, "ensureTrigramExtension");
     return;
   }
-  /* eslint-enable @typescript-eslint/no-deprecated */
 
-  const executeDdl = requireDefined(backend.executeDdl);
+  const runDdl = () => dispatch(backend, "executeDdl", TRIGRAM_EXTENSION_DDL);
   try {
-    await executeDdl(TRIGRAM_EXTENSION_DDL);
+    await runDdl();
   } catch (error) {
     if (!isPostgresConcurrentDdlRaceError(error)) throw error;
-    await executeDdl(TRIGRAM_EXTENSION_DDL);
+    await runDdl();
   }
 }
 
@@ -269,7 +273,7 @@ export function preflightIndexMaterialization(
   // Refused before any I/O, so no status table, status row or sibling index
   // is created for a call that cannot honor every candidate it was given.
   assertDateIndexExpressionsSupported(
-    backend.capabilities,
+    operationFacts(backend).capabilities,
     candidates,
     "store.materializeIndexes()",
   );
@@ -305,7 +309,8 @@ export async function materializeIndexes(
   );
 
   const catalog = requireCatalog(backend, "store.materializeIndexes()");
-  const dialect = backend.dialect;
+  const facts = operationFacts(backend);
+  const dialect = facts.dialect;
   const ddlOptions = relationalIndexDdlOptions(
     backend,
     catalog.indexBehavior.concurrentBuilds,
@@ -337,7 +342,7 @@ export async function materializeIndexes(
     .filter((declaration) => declaration.entity !== "vector")
     .map((declaration) => relationalIndexPhysicalName(backend, declaration));
   const unusableIndexes = await preloadUnusableRelationalIndexes(
-    catalog,
+    backend,
     relationalPhysicalNames,
   );
 
@@ -346,7 +351,7 @@ export async function materializeIndexes(
   // (differently shaped) system index while recording a false success.
   // The schema factories reject the same collision at table-definition
   // time; this covers declarations that never pass through them.
-  const reservedSystemNames = resolveSystemIndexNames(backend.tableNames);
+  const reservedSystemNames = resolveSystemIndexNames(facts.tableNames);
 
   const materializeEntry = (
     declaration: IndexDeclaration,
@@ -434,7 +439,7 @@ export async function materializeIndexes(
  * into a failure — it degrades to a warning.
  */
 async function refreshStatisticsAfterCreation(
-  backend: RawBackend,
+  source: StatementSource,
   results: readonly MaterializeIndexesEntry[],
   options: MaterializeIndexesOptions,
   usesConcurrentBuilds: boolean,
@@ -446,10 +451,10 @@ async function refreshStatisticsAfterCreation(
   // claim protocol serializing same-index builds, backends that expose
   // the claim primitive refresh automatically again; a custom concurrent
   // backend without the primitive keeps the conservative skip.
-  if (usesConcurrentBuilds && !hasIndexBuildClaimProtocol(backend)) return;
+  if (usesConcurrentBuilds && !hasIndexBuildClaimProtocol(source)) return;
   if (!results.some((entry) => entry.status === "created")) return;
   try {
-    await backend.refreshStatistics();
+    await dispatch(source, "refreshStatistics");
   } catch (error) {
     if (typeof console === "undefined" || typeof console.warn !== "function") {
       return;
@@ -544,7 +549,7 @@ async function materializeRelationalIndex(
         // the backend's serialization.
         await ensureTrigramExtension(backend);
       }
-      await requireDefined(backend.executeDdl)(ddl);
+      await dispatch(backend, "executeDdl", ddl);
     },
     existingByStatusKey,
     physicalRebuildPreload: unusableIndexes,
@@ -576,15 +581,16 @@ async function materializeVectorIndex(
   // absent the backend can't act on the declaration — surface as
   // skipped. The `vectorStrategy` check also narrows it to defined for
   // the per-field table-name resolution below.
-  const vectorCapability = backend.capabilities.vector;
+  const facts = operationFacts(backend);
+  const vectorCapability = facts.capabilities.vector;
   if (
     vectorCapability?.supported !== true ||
-    backend.createVectorIndex === undefined ||
-    backend.vectorStrategy === undefined
+    !hasStatement(backend, "createVectorIndex") ||
+    facts.vectorStrategy === undefined
   ) {
     return skippedEntry(
       declaration,
-      `Backend (${backend.dialect}) does not support vector indexes in its current configuration`,
+      `Backend (${facts.dialect}) does not support vector indexes in its current configuration`,
     );
   }
   // Capability check (per index type): backends advertise the specific
@@ -596,7 +602,7 @@ async function materializeVectorIndex(
   if (!vectorCapability.indexTypes.includes(declaration.indexType)) {
     return skippedEntry(
       declaration,
-      `Backend (${backend.dialect}) does not support index type "${declaration.indexType}" for vector indexes; supported: ${vectorCapability.indexTypes.join(", ") || "(none)"}`,
+      `Backend (${facts.dialect}) does not support index type "${declaration.indexType}" for vector indexes; supported: ${vectorCapability.indexTypes.join(", ") || "(none)"}`,
     );
   }
 
@@ -605,13 +611,13 @@ async function materializeVectorIndex(
   // resolved table name into the signature keeps drift detection honest:
   // if the strategy (and thus the physical table) changes, the recorded
   // signature mismatches and re-materialization is forced.
-  const embeddingsTable = backend.vectorStrategy.tableName(
+  const embeddingsTable = requireDefined(facts.vectorStrategy).tableName(
     graphId,
     declaration.kind,
     declaration.fieldPath,
   );
   const signature = await computeIndexSignature(
-    backend.dialect,
+    facts.dialect,
     embeddingsTable,
     declaration,
   );
@@ -636,14 +642,17 @@ async function materializeVectorIndex(
       // clustered for other rows, and `IF NOT EXISTS` would keep it with poor
       // recall. Rebuild it over the rows present now.
       // A backend without `dropVectorIndex` keeps its prior behavior.
-      if (declaration.indexType === "ivfflat") {
-        await backend.dropVectorIndex?.({
+      if (
+        declaration.indexType === "ivfflat" &&
+        hasStatement(backend, "dropVectorIndex")
+      ) {
+        await dispatch(backend, "dropVectorIndex", {
           graphId,
           nodeKind: declaration.kind,
           fieldPath: declaration.fieldPath,
         });
       }
-      await requireDefined(backend.createVectorIndex)(params);
+      await dispatch(backend, "createVectorIndex", params);
     },
     existingByStatusKey,
     physicalRebuildPreload: unusableIndexes,
@@ -705,11 +714,8 @@ async function materializeOne(
     rebuildWithoutClaim?: boolean;
   }>,
 ): Promise<MaterializeIndexesEntry> {
-  // Narrowed by callsite — guaranteed defined when this is reached
-  // (validated in `materializeIndexes`).
-  const recordIndexMaterialization = requireDefined(
-    backend.recordIndexMaterialization,
-  );
+  const recordAttempt = (params: RecordIndexMaterializationParams) =>
+    dispatch(backend, "recordIndexMaterialization", params);
 
   const { statusKey, signature, driftLabel, run, existingByStatusKey } = action;
   const statusOverride =
@@ -764,7 +770,7 @@ async function materializeOne(
   try {
     await run();
     const attemptedAt = nowIso();
-    await recordIndexMaterialization(
+    await recordAttempt(
       buildAttempt({
         declaration,
         graphId,
@@ -779,7 +785,7 @@ async function materializeOne(
     return entry(declaration, "created");
   } catch (error_) {
     const error = error_ instanceof Error ? error_ : new Error(String(error_));
-    await recordIndexMaterialization(
+    await recordAttempt(
       buildAttempt({
         declaration,
         graphId,
@@ -804,7 +810,7 @@ async function materializeOne(
 async function settleAgainstExisting(
   existing: IndexMaterializationRow | undefined,
   declaration: MaterializableIndexIdentity,
-  backend: GraphBackend,
+  source: StatementSource,
   graphId: string,
   schemaVersion: number,
   action: Readonly<{
@@ -838,7 +844,7 @@ async function settleAgainstExisting(
     // `rebuildWithoutClaim` callers re-run their plain idempotent CREATE.
     if (
       declaration.entity !== "vector" &&
-      (hasIndexBuildClaimProtocol(backend) ||
+      (hasIndexBuildClaimProtocol(source) ||
         action.rebuildWithoutClaim === true) &&
       (await needsPhysicalRebuild(statusKey))
     ) {
@@ -849,7 +855,9 @@ async function settleAgainstExisting(
   const error = new Error(
     `${driftLabel} "${declaration.name}" already materialized with a different signature (recorded by graph "${existing.graphId}" at version ${existing.schemaVersion}). Drop the index manually and retry, or rename the new declaration.`,
   );
-  await requireDefined(backend.recordIndexMaterialization)(
+  await dispatch(
+    source,
+    "recordIndexMaterialization",
     buildAttempt({
       declaration,
       graphId,
@@ -887,7 +895,7 @@ export async function dropInvalidIndexLeftover(
   catalog: BackendCatalogProbes,
   physicalIndexName: string,
 ): Promise<void> {
-  if (backend.executeDdl === undefined) return;
+  if (!hasStatement(backend, "executeDdl")) return;
   await catalog.dropInvalidIndex(physicalIndexName);
 }
 
@@ -951,9 +959,8 @@ async function materializeWithClaim(
   const { statusKey, signature, driftLabel, run } = action;
   const statusOverride =
     statusKey === declaration.name ? undefined : { statusName: statusKey };
-  const recordIndexMaterialization = requireDefined(
-    backend.recordIndexMaterialization,
-  );
+  const recordAttempt = (params: RecordIndexMaterializationParams) =>
+    dispatch(backend, "recordIndexMaterialization", params);
   const token = `${statusKey}:${nowIso()}:${Math.floor(performance.now() * 1000)}`;
   const deadline = Date.now() + CLAIM_WAIT_TIMEOUT_MS;
 
@@ -962,7 +969,7 @@ async function materializeWithClaim(
       backend,
       "claimIndexMaterialization",
       () =>
-        requireDefined(backend.claimIndexMaterialization)({
+        dispatch(backend, "claimIndexMaterialization", {
           indexName: statusKey,
           graphId,
           entity: declaration.entity,
@@ -991,7 +998,9 @@ async function materializeWithClaim(
     try {
       // Fresh re-check: the bulk preload happened before (possibly) waiting
       // on another caller's build.
-      const fresh = await requireDefined(backend.getIndexMaterialization)(
+      const fresh = await dispatch(
+        backend,
+        "getIndexMaterialization",
         statusKey,
       );
       const settled = await settleAgainstExisting(
@@ -1009,7 +1018,7 @@ async function materializeWithClaim(
           needsPhysicalRebuild:
             action.freshNeedsPhysicalRebuild ??
             ((physicalIndexName) =>
-              hasUnusableRelationalIndex(catalog, physicalIndexName)),
+              hasUnusableRelationalIndex(backend, physicalIndexName)),
           ...(action.rebuildWithoutClaim === undefined ?
             {}
           : { rebuildWithoutClaim: action.rebuildWithoutClaim }),
@@ -1028,7 +1037,7 @@ async function materializeWithClaim(
           backend,
           "recordIndexMaterialization",
           () =>
-            recordIndexMaterialization(
+            recordAttempt(
               buildAttempt({
                 declaration,
                 graphId,
@@ -1049,7 +1058,7 @@ async function materializeWithClaim(
           backend,
           "recordIndexMaterialization",
           () =>
-            recordIndexMaterialization(
+            recordAttempt(
               buildAttempt({
                 declaration,
                 graphId,
@@ -1074,7 +1083,7 @@ async function materializeWithClaim(
           backend,
           "releaseIndexMaterializationClaim",
           () =>
-            requireDefined(backend.releaseIndexMaterializationClaim)({
+            dispatch(backend, "releaseIndexMaterializationClaim", {
               indexName: statusKey,
               token,
             }),
@@ -1097,11 +1106,17 @@ async function materializeWithClaim(
  * on engines whose `indexBehavior.hasInvalidIndexState` is `false`.
  */
 async function hasUnusableRelationalIndex(
-  catalog: BackendCatalogProbes,
+  source: StatementSource,
   physicalIndexName: string,
 ): Promise<boolean> {
-  if (!catalog.indexBehavior.hasInvalidIndexState) return false;
-  const [state] = await catalog.indexStates([physicalIndexName]);
+  if (
+    operationFacts(source).catalogIndexBehavior?.hasInvalidIndexState !== true
+  ) {
+    return false;
+  }
+  const [state] = await dispatch(source, "catalog.indexStates", [
+    physicalIndexName,
+  ]);
   return state?.exists !== true || state.invalid;
 }
 
@@ -1118,17 +1133,18 @@ async function hasUnusableRelationalIndex(
  * `preloadMaterializations` batches the status reads it sits beside.
  */
 async function preloadUnusableRelationalIndexes(
-  catalog: BackendCatalogProbes,
+  source: StatementSource,
   physicalIndexNames: readonly string[],
 ): Promise<ReadonlySet<string>> {
   if (
-    !catalog.indexBehavior.hasInvalidIndexState ||
+    operationFacts(source).catalogIndexBehavior?.hasInvalidIndexState !==
+      true ||
     physicalIndexNames.length === 0
   ) {
     return new Set();
   }
   const { valid } = await preloadPhysicalIndexStates(
-    catalog,
+    source,
     physicalIndexNames,
   );
   return new Set(physicalIndexNames.filter((name) => !valid.has(name)));
@@ -1140,11 +1156,11 @@ async function preloadUnusableRelationalIndexes(
  * `BackendCatalogProbes.tablesExist`.
  */
 async function preloadExistingTables(
-  catalog: BackendCatalogProbes,
+  source: StatementSource,
   tableNames: readonly string[],
 ): Promise<ReadonlySet<string>> {
   if (tableNames.length === 0) return new Set();
-  const states = await catalog.tablesExist(tableNames);
+  const states = await dispatch(source, "catalog.tablesExist", tableNames);
   return new Set(
     states.filter((state) => state.exists).map((state) => state.name),
   );
@@ -1167,13 +1183,17 @@ type PhysicalIndexStates = Readonly<{
  * name-presence fast path.
  */
 async function preloadPhysicalIndexStates(
-  catalog: BackendCatalogProbes,
+  source: StatementSource,
   physicalIndexNames: readonly string[],
 ): Promise<PhysicalIndexStates> {
   const valid = new Set<string>();
   const invalid = new Set<string>();
   if (physicalIndexNames.length === 0) return { valid, invalid };
-  const states = await catalog.indexStates(physicalIndexNames);
+  const states = await dispatch(
+    source,
+    "catalog.indexStates",
+    physicalIndexNames,
+  );
   for (const state of states) {
     if (!state.exists) continue;
     (state.invalid ? invalid : valid).add(state.name);
@@ -1235,7 +1255,7 @@ export function relationalIndexDdlOptions(
   nodesTableName?: string;
   edgesTableName?: string;
 }> {
-  const tableNames = backend.tableNames;
+  const tableNames = operationFacts(backend).tableNames;
   return {
     ifNotExists: true,
     concurrent,
@@ -1296,18 +1316,21 @@ export function indexMaterializationStatusKey(
  * calls. Missing rows are simply absent from the map.
  */
 async function preloadMaterializations(
-  backend: GraphBackend,
+  source: StatementSource,
   statusKeys: readonly string[],
 ): Promise<ReadonlyMap<string, IndexMaterializationRow>> {
   const map = new Map<string, IndexMaterializationRow>();
   if (statusKeys.length === 0) return map;
-  if (backend.getIndexMaterializations !== undefined) {
-    const rows = await backend.getIndexMaterializations(statusKeys);
+  if (hasStatement(source, "getIndexMaterializations")) {
+    const rows = await dispatch(source, "getIndexMaterializations", statusKeys);
     for (const row of rows) map.set(row.indexName, row);
     return map;
   }
-  const getOne = requireDefined(backend.getIndexMaterialization);
-  const rows = await settleAll(statusKeys.map((key) => () => getOne(key)));
+  const rows = await settleAll(
+    statusKeys.map(
+      (key) => () => dispatch(source, "getIndexMaterialization", key),
+    ),
+  );
   for (const [index, row] of rows.entries()) {
     if (row !== undefined) map.set(requireDefined(statusKeys[index]), row);
   }
@@ -1401,9 +1424,9 @@ export function backendSupportsIndexMaterialization(
   backend: GraphBackend,
 ): boolean {
   return (
-    backend.executeDdl !== undefined &&
-    backend.getIndexMaterialization !== undefined &&
-    backend.recordIndexMaterialization !== undefined
+    hasStatement(backend, "executeDdl") &&
+    hasStatement(backend, "getIndexMaterialization") &&
+    hasStatement(backend, "recordIndexMaterialization")
   );
 }
 
@@ -1447,12 +1470,13 @@ export async function materializeSystemIndexes(
   );
 
   const catalog = requireCatalog(backend, "store.materializeSystemIndexes()");
+  const facts = operationFacts(backend);
   const concurrent = catalog.indexBehavior.concurrentBuilds;
   const candidates: readonly SystemIndexCandidate[] =
-    systemIndexDeclarationsFor(backend.dialect).map((declaration) => {
+    systemIndexDeclarationsFor(facts.dialect).map((declaration) => {
       const physicalTable = resolveSystemIndexTableName(
         declaration.table,
-        backend.tableNames,
+        facts.tableNames,
       );
       return {
         declaration,
@@ -1471,8 +1495,8 @@ export async function materializeSystemIndexes(
   const [existingByStatusKey, physicalStates, existingTables] = await settleAll(
     [
       () => preloadMaterializations(backend, statusKeys),
-      () => preloadPhysicalIndexStates(catalog, statusKeys),
-      () => preloadExistingTables(catalog, targetTables),
+      () => preloadPhysicalIndexStates(backend, statusKeys),
+      () => preloadExistingTables(backend, targetTables),
     ],
   );
   const { valid: physicallyPresent } = physicalStates;
@@ -1542,24 +1566,24 @@ export async function materializeSystemIndexes(
       return entry(identity, "alreadyMaterialized");
     }
     const signature = await computeSystemIndexSignature(
-      backend.dialect,
+      facts.dialect,
       candidate.physicalTable,
       candidate.declaration,
     );
     const ddl = generateSystemIndexDDL(
       candidate.declaration,
       candidate.physicalTable,
-      { concurrent, dialect: backend.dialect },
+      { concurrent, dialect: facts.dialect },
     );
     return materializeOne(identity, backend, catalog, graphId, schemaVersion, {
       statusKey: candidate.name,
       signature,
       driftLabel: "System index",
-      run: () => requireDefined(backend.executeDdl)(ddl),
+      run: () => dispatch(backend, "executeDdl", ddl),
       existingByStatusKey,
       physicalRebuildPreload,
       freshNeedsPhysicalRebuild: async (physicalIndexName) => {
-        const fresh = await preloadPhysicalIndexStates(catalog, [
+        const fresh = await preloadPhysicalIndexStates(backend, [
           physicalIndexName,
         ]);
         return !fresh.valid.has(physicalIndexName);

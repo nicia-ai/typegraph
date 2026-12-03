@@ -1,3 +1,4 @@
+import { dispatch } from "../../backend/statements";
 import { sql } from "../../query/sql-fragment";
 import {
   asCompiledScratchRowsSql,
@@ -257,7 +258,9 @@ async function seedWorkingSide(
   side: WorkingSide,
 ): Promise<readonly SeededRow[]> {
   const { operation, workingTable, graphId, runId } = context;
-  return context.backend.execute<SeededRow>(
+  return dispatch<SeededRow>(
+    context.backend,
+    "execute",
     asCompiledScratchRowsSql(sql`
       INSERT INTO ${workingTable}
         (graph_id, run_id, side, node_id, node_kind, depth,
@@ -339,7 +342,9 @@ async function expandWorkingTableRound(
       direction,
       edgeKinds,
     );
-    const rows = await context.backend.execute<InsertedFrontierRow>(
+    const rows = await dispatch<InsertedFrontierRow>(
+      context.backend,
+      "execute",
       asCompiledScratchRowsSql(sql`
         INSERT INTO ${context.workingTable}
           (graph_id, run_id, side, node_id, node_kind, depth,
@@ -454,7 +459,9 @@ async function expandReachableWorkingTableRound(
       direction,
       edgeKinds,
     );
-    const rows = await context.backend.execute<InsertedRow>(
+    const rows = await dispatch<InsertedRow>(
+      context.backend,
+      "execute",
       asCompiledScratchRowsSql(sql`
         INSERT INTO ${context.workingTable}
           (graph_id, run_id, side, node_id, node_kind, depth,
@@ -495,7 +502,9 @@ async function readWorkingRows(
   side?: WorkingSide,
 ): Promise<readonly WorkingRow[]> {
   const sideFilter = side === undefined ? sql`TRUE` : sql`side = ${side}`;
-  return context.backend.execute<WorkingRow>(
+  return dispatch<WorkingRow>(
+    context.backend,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT side, node_id, node_kind, depth,
         predecessor_id, predecessor_kind

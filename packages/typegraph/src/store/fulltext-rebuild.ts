@@ -12,6 +12,7 @@
 import { type z } from "zod";
 
 import { resolveBackendFulltext } from "../backend/capabilities/fulltext";
+import { dispatch, hasStatement, operationFacts } from "../backend/statements";
 import {
   type GraphBackend,
   type NodeRow,
@@ -170,7 +171,7 @@ export async function rebuildFulltextIndex(
       // surface that transaction hands out. Without interactive transactions
       // the page runs on the pooled root, which enters nothing.
       runPage: (write) =>
-        backend.capabilities.execution.interactiveTransactions ?
+        operationFacts(backend).capabilities.execution.interactiveTransactions ?
           openRootTransaction(backend, (session) =>
             write(enterOperation(session).backend),
           )
@@ -219,17 +220,22 @@ async function runFulltextRebuild(
   // available on this backend" — the same one the write path consults.
   // A member missing past that point is a contract violation, asserted
   // separately below rather than folded into this availability check.
-  if (resolveBackendFulltext(backend) === false) {
+  const facts = operationFacts(backend);
+  if (resolveBackendFulltext(facts) === false) {
     throw new UnsupportedBackendCapabilityError(
       "rebuildFulltext()",
       "fulltext",
-      { backend: backend.dialect, reason: "fulltext_unsupported" },
+      { backend: facts.dialect, reason: "fulltext_unsupported" },
       "This backend declares no fulltext capability, so there is no " +
         "fulltext index to rebuild. Use a backend with fulltext support.",
     );
   }
-  assertFulltextMember(backend.upsertFulltext, "upsertFulltext", backend);
-  assertFulltextMember(backend.deleteFulltext, "deleteFulltext", backend);
+  if (!hasStatement(backend, "upsertFulltext")) {
+    assertFulltextMember(undefined, "upsertFulltext", backend);
+  }
+  if (!hasStatement(backend, "deleteFulltext")) {
+    assertFulltextMember(undefined, "deleteFulltext", backend);
+  }
 
   const pageSize = validatePageSize(options.pageSize);
   const maxSkippedIds = validateMaxSkippedIds(options.maxSkippedIds);
@@ -258,7 +264,7 @@ async function runFulltextRebuild(
     for (;;) {
       // Keyset pagination on id. Include soft-deleted nodes so their
       // stale fulltext rows get cleaned up by this rebuild.
-      const rows = await backend.findNodesByKind({
+      const rows = await dispatch(backend, "findNodesByKind", {
         graphId: ctx.graphId,
         kind,
         limit: pageSize,
@@ -279,15 +285,15 @@ async function runFulltextRebuild(
         target: FulltextRebuildTarget,
       ): Promise<void> => {
         if (pageResult.toUpsert.length > 0) {
-          if (target.upsertFulltextBatch) {
-            await target.upsertFulltextBatch({
+          if (hasStatement(target, "upsertFulltextBatch")) {
+            await dispatch(target, "upsertFulltextBatch", {
               graphId: ctx.graphId,
               nodeKind: kind,
               rows: pageResult.toUpsert,
             });
-          } else if (target.upsertFulltext) {
+          } else if (hasStatement(target, "upsertFulltext")) {
             for (const item of pageResult.toUpsert) {
-              await target.upsertFulltext({
+              await dispatch(target, "upsertFulltext", {
                 graphId: ctx.graphId,
                 nodeKind: kind,
                 nodeId: item.nodeId,
@@ -304,15 +310,15 @@ async function runFulltextRebuild(
           }
         }
         if (pageResult.toDelete.length > 0) {
-          if (target.deleteFulltextBatch) {
-            await target.deleteFulltextBatch({
+          if (hasStatement(target, "deleteFulltextBatch")) {
+            await dispatch(target, "deleteFulltextBatch", {
               graphId: ctx.graphId,
               nodeKind: kind,
               nodeIds: pageResult.toDelete,
             });
-          } else if (target.deleteFulltext) {
+          } else if (hasStatement(target, "deleteFulltext")) {
             for (const nodeId of pageResult.toDelete) {
-              await target.deleteFulltext({
+              await dispatch(target, "deleteFulltext", {
                 graphId: ctx.graphId,
                 nodeKind: kind,
                 nodeId,

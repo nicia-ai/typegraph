@@ -12,6 +12,12 @@ import { BATCH_POINT_READ } from "../backend/capabilities/bundle-registry";
 import { resolveBackendFulltext } from "../backend/capabilities/fulltext";
 import { type BundleVerdictOf } from "../backend/capabilities/resolve";
 import {
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
+import {
   type FulltextCapabilities,
   type FulltextQueryMode,
   type GraphBackend,
@@ -537,9 +543,9 @@ export async function executeFulltextSearch<N = Node>(
 ): Promise<readonly FulltextSearchHit<N>[]> {
   const { backend, graphId } = ctx;
   refuseUnlessFulltextAvailable(backend, "fulltextSearch");
-  if (!backend.fulltextSearch) {
+  if (!hasStatement(backend, "fulltextSearch")) {
     throw new ConfigurationError("Backend does not support fulltext search", {
-      backend: backend.dialect,
+      backend: operationFacts(backend).dialect,
       capability: "fulltext",
     });
   }
@@ -563,7 +569,7 @@ export async function executeFulltextSearch<N = Node>(
     kinds.map((kind) => async (): Promise<readonly RankedSourceRow[]> => {
       const candidates = buildKindCandidates(ctx, kind, options.where);
       const language = effectiveFulltextLanguage(ctx, kind, options.language);
-      const rows = await requireDefined(backend.fulltextSearch)({
+      const rows = await dispatch(backend, "fulltextSearch", {
         graphId,
         nodeKind: kind,
         query: options.query,
@@ -633,9 +639,9 @@ export async function executeVectorSearch<N = Node>(
   options: VectorSearchOptions,
 ): Promise<readonly VectorSearchHit<N>[]> {
   const { backend, graphId } = ctx;
-  if (!backend.vectorSearch) {
+  if (!hasStatement(backend, "vectorSearch")) {
     throw new ConfigurationError("Backend does not support vector search", {
-      backend: backend.dialect,
+      backend: operationFacts(backend).dialect,
       capability: "vector",
     });
   }
@@ -676,7 +682,7 @@ export async function executeVectorSearch<N = Node>(
       ({ kind, slot }) =>
         async (): Promise<readonly RankedSourceRow[]> => {
           const candidates = buildKindCandidates(ctx, kind, options.where);
-          const rows = await requireDefined(backend.vectorSearch)({
+          const rows = await dispatch(backend, "vectorSearch", {
             graphId,
             nodeKind: kind,
             fieldPath: options.fieldPath,
@@ -865,15 +871,15 @@ export async function executeHybridSearch<N = Node>(
   // Checked ahead of the vector gate so a fulltext-off backend refuses on
   // the fulltext leg regardless of what the vector leg supports.
   refuseUnlessFulltextAvailable(backend, "hybridSearch");
-  if (!backend.vectorSearch) {
+  if (!hasStatement(backend, "vectorSearch")) {
     throw new ConfigurationError("Backend does not support vector search", {
-      backend: backend.dialect,
+      backend: operationFacts(backend).dialect,
       capability: "vector",
     });
   }
-  if (!backend.fulltextSearch) {
+  if (!hasStatement(backend, "fulltextSearch")) {
     throw new ConfigurationError("Backend does not support fulltext search", {
-      backend: backend.dialect,
+      backend: operationFacts(backend).dialect,
       capability: "fulltext",
     });
   }
@@ -953,7 +959,7 @@ export async function executeHybridSearch<N = Node>(
   // `buildHybridSearchStatement`) — the multi-statement path below remains
   // for kind expansions and backends without the member.
   if (
-    backend.hybridSearch !== undefined &&
+    hasStatement(backend, "hybridSearch") &&
     fulltextKinds.length === 1 &&
     vectorKinds.length === 1 &&
     fulltextKinds[0] === requireDefined(vectorKinds[0]).kind
@@ -966,7 +972,7 @@ export async function executeHybridSearch<N = Node>(
       kind,
       options.fulltext.language,
     );
-    const rows = await backend.hybridSearch({
+    const rows = await dispatch(backend, "hybridSearch", {
       graphId,
       nodeKind: kind,
       vector: {
@@ -1039,7 +1045,7 @@ export async function executeHybridSearch<N = Node>(
         ({ kind, slot }) =>
           async (): Promise<readonly RankedSourceRow[]> => {
             const candidates = candidatesByKind.get(kind);
-            const rows = await requireDefined(backend.vectorSearch)({
+            const rows = await dispatch(backend, "vectorSearch", {
               graphId,
               nodeKind: kind,
               fieldPath: options.vector.fieldPath,
@@ -1078,7 +1084,7 @@ export async function executeHybridSearch<N = Node>(
             kind,
             options.fulltext.language,
           );
-          const rows = await requireDefined(backend.fulltextSearch)({
+          const rows = await dispatch(backend, "fulltextSearch", {
             graphId,
             nodeKind: kind,
             query: options.fulltext.query,
@@ -1261,7 +1267,7 @@ function assertMinScore(
  * opaque engine error from deep in `buildSearch`.
  */
 function assertVectorQueryCompatible(
-  backend: GraphBackend,
+  source: StatementSource,
   slot: ResolvedSearchSlot,
   options: {
     metric: VectorMetric | undefined;
@@ -1269,17 +1275,18 @@ function assertVectorQueryCompatible(
   },
   label: string,
 ): void {
+  const { dialect, capabilities } = operationFacts(source);
   if (options.metric !== undefined && options.metric !== slot.metric) {
     throw new ConfigurationError(
       `${label}: metric "${options.metric}" does not match the field's declared metric "${slot.metric}". Vector storage is built for the declared metric — omit metric or pass "${slot.metric}".`,
-      { backend: backend.dialect, capability: "vector" },
+      { backend: dialect, capability: "vector" },
     );
   }
-  const supported = backend.capabilities.vector?.metrics;
+  const supported = capabilities.vector?.metrics;
   if (supported !== undefined && !supported.includes(slot.metric)) {
     throw new ConfigurationError(
-      `${label}: backend "${backend.dialect}" does not support the "${slot.metric}" metric (supported: ${supported.join(", ")}).`,
-      { backend: backend.dialect, capability: "vector" },
+      `${label}: backend "${dialect}" does not support the "${slot.metric}" metric (supported: ${supported.join(", ")}).`,
+      { backend: dialect, capability: "vector" },
     );
   }
   if (options.queryEmbedding.length !== slot.dimensions) {
@@ -1297,14 +1304,15 @@ function assertVectorQueryCompatible(
  * presence.
  */
 function refuseUnlessFulltextAvailable(
-  backend: GraphBackend,
+  source: StatementSource,
   operation: string,
 ): void {
-  if (resolveBackendFulltext(backend) !== false) return;
+  const resolved = operationFacts(source);
+  if (resolveBackendFulltext(resolved) !== false) return;
   throw new UnsupportedBackendCapabilityError(
     operation,
     "fulltext",
-    { backend: backend.dialect, reason: "fulltext_unsupported" },
+    { backend: resolved.dialect, reason: "fulltext_unsupported" },
     "This backend declares no fulltext capability: it was created with `fulltext: false`, or it omits `capabilities.fulltext`.",
   );
 }
@@ -1328,21 +1336,22 @@ type FulltextCallOptions = Readonly<{
  * `ConfigurationError` at the API boundary.
  */
 function validateFulltextCallOptions(
-  backend: GraphBackend,
+  source: StatementSource,
   options: FulltextCallOptions,
 ): void {
-  const strategy = backend.fulltextStrategy;
-  const capabilities = backend.capabilities.fulltext;
+  const resolved = operationFacts(source);
+  const strategy = resolved.fulltextStrategy;
+  const capabilities = resolved.capabilities.fulltext;
 
   if (options.mode !== undefined) {
-    validateFulltextMode(backend, strategy, capabilities, options.mode);
+    validateFulltextMode(source, strategy, capabilities, options.mode);
   }
   if (options.includeSnippets === true) {
-    validateFulltextSnippets(backend, strategy, capabilities);
+    validateFulltextSnippets(source, strategy, capabilities);
   }
   if (options.language !== undefined) {
     validateFulltextLanguageOption(
-      backend,
+      source,
       strategy,
       capabilities,
       options.language,
@@ -1351,18 +1360,19 @@ function validateFulltextCallOptions(
 }
 
 function validateFulltextMode(
-  backend: GraphBackend,
+  source: StatementSource,
   strategy: FulltextStrategy | undefined,
   capabilities: FulltextCapabilities | undefined,
   mode: FulltextQueryMode,
 ): void {
+  const dialect = operationFacts(source).dialect;
   if (strategy !== undefined) {
     if (strategy.supportedModes.includes(mode)) return;
     throw new ConfigurationError(
-      `Backend "${backend.dialect}" fulltext strategy "${strategy.name}" ` +
+      `Backend "${dialect}" fulltext strategy "${strategy.name}" ` +
         `does not support mode "${mode}". Supported modes: ${strategy.supportedModes.join(", ")}`,
       {
-        backend: backend.dialect,
+        backend: dialect,
         strategy: strategy.name,
         capability: `fulltext.modes.${mode}`,
       },
@@ -1370,14 +1380,14 @@ function validateFulltextMode(
   }
   if (mode === "phrase" && capabilities && !capabilities.phraseQueries) {
     throw new ConfigurationError(
-      `Backend "${backend.dialect}" does not support phrase queries`,
-      { backend: backend.dialect, capability: "fulltext.phraseQueries" },
+      `Backend "${dialect}" does not support phrase queries`,
+      { backend: dialect, capability: "fulltext.phraseQueries" },
     );
   }
 }
 
 function validateFulltextSnippets(
-  backend: GraphBackend,
+  source: StatementSource,
   strategy: FulltextStrategy | undefined,
   capabilities: FulltextCapabilities | undefined,
 ): void {
@@ -1387,33 +1397,37 @@ function validateFulltextSnippets(
     : strategy.supportsSnippets;
   if (supportsSnippets) return;
   throw new ConfigurationError(
-    `Backend "${backend.dialect}" does not support snippet highlighting; ` +
+    `Backend "${operationFacts(source).dialect}" does not support snippet highlighting; ` +
       `drop includeSnippets or switch to a backend where highlighting is supported`,
-    { backend: backend.dialect, capability: "fulltext.highlighting" },
+    {
+      backend: operationFacts(source).dialect,
+      capability: "fulltext.highlighting",
+    },
   );
 }
 
 function validateFulltextLanguageOption(
-  backend: GraphBackend,
+  source: StatementSource,
   strategy: FulltextStrategy | undefined,
   capabilities: FulltextCapabilities | undefined,
   language: string,
 ): void {
+  const dialect = operationFacts(source).dialect;
   if (strategy !== undefined && !strategy.supportsLanguageOverride) {
     throw new ConfigurationError(
-      `Backend "${backend.dialect}" fulltext strategy "${strategy.name}" ` +
+      `Backend "${dialect}" fulltext strategy "${strategy.name}" ` +
         `does not honor a per-query \`language\` override ` +
         `(its tokenizer is fixed at table-create time). ` +
         `Drop the option, or pick a strategy that advertises \`supportsLanguageOverride: true\`.`,
       {
-        backend: backend.dialect,
+        backend: dialect,
         strategy: strategy.name,
         capability: "fulltext.languageOverride",
       },
     );
   }
   if (capabilities !== undefined) {
-    warnIfLanguageNotAdvertised(backend.dialect, capabilities, language);
+    warnIfLanguageNotAdvertised(dialect, capabilities, language);
   }
 }
 
@@ -1469,7 +1483,7 @@ async function fetchNodesByIds(
   // Fallback: fetch one at a time. Slow, but only triggers on backends
   // that haven't implemented the batched accessor.
   for (const id of ids) {
-    const row = await backend.getNode(graphId, nodeKind, id);
+    const row = await dispatch(backend, "getNode", graphId, nodeKind, id);
     if (row && row.deleted_at === undefined) map.set(row.id, rowToNode(row));
   }
   return map;
