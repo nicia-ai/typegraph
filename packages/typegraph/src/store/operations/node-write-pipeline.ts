@@ -23,6 +23,12 @@ import {
   nodeSetUpdateBindParameterCount,
 } from "../../backend/node-set-update-bindings";
 import {
+  dispatch,
+  hasStatement,
+  type LegacyStatementSource,
+  operationFacts,
+} from "../../backend/statements";
+import {
   type EdgeRow,
   type LiveNodeRow,
   type NodePropertyExpectation,
@@ -468,7 +474,7 @@ export async function deleteEdgesById(
  */
 export async function readEdgesConnectedToNodes(
   graphId: string,
-  backend: Pick<Backend, "findEdgesConnectedTo" | "findEdgesConnectedToNodes">,
+  backend: LegacyStatementSource & Pick<Backend, "findEdgesConnectedToNodes">,
   kind: string,
   ids: readonly string[],
 ): Promise<ReadonlyMap<string, readonly EdgeRow[]>> {
@@ -478,7 +484,7 @@ export async function readEdgesConnectedToNodes(
   if (setRead === undefined) {
     for (const id of ids) {
       connected.set(id, [
-        ...(await backend.findEdgesConnectedTo({
+        ...(await dispatch(backend, "findEdgesConnectedTo", {
           graphId,
           nodeKind: kind,
           nodeId: id,
@@ -574,7 +580,12 @@ async function hardDeleteNodeRows(
     return removed.removedNodeIds;
   }
   for (const id of ids) {
-    await backend.hardDeleteNode({ graphId, kind, id, releaseEdgeClaims });
+    await dispatch(backend, "hardDeleteNode", {
+      graphId,
+      kind,
+      id,
+      releaseEdgeClaims,
+    });
   }
   return ids;
 }
@@ -673,7 +684,9 @@ function claimsTheRowHolds(
   uniqueConstraints: readonly UniqueConstraint[],
 ): ClaimsTheRowHolds {
   return async () => {
-    const current = await operationEntryBackend(ctx.operation).getNode(
+    const current = await dispatch(
+      operationEntryBackend(ctx.operation),
+      "getNode",
       ctx.graphId,
       kind,
       id,
@@ -846,7 +859,7 @@ export async function applyNodeUpdate(
     () => {
       // A rejected reply can follow an applied UPDATE. Record the dispatch
       // after claim checks and immediately before the row member runs.
-      return backend.updateNode({
+      return dispatch(backend, "updateNode", {
         ...updateParams,
         ...precondition,
         ...(args.clearValidTo === true ? { clearValidTo: true as const }
@@ -971,7 +984,7 @@ export async function applyNodeSoftDelete(
     backend,
     policy,
   );
-  await backend.deleteNode({
+  await dispatch(backend, "deleteNode", {
     graphId: ctx.graphId,
     kind,
     id,
@@ -1021,7 +1034,7 @@ export async function applyNodeHardDelete(
     backend,
     policy,
   );
-  await backend.hardDeleteNode({
+  await dispatch(backend, "hardDeleteNode", {
     graphId: ctx.graphId,
     kind: args.kind,
     id: args.id,
@@ -1087,7 +1100,7 @@ export async function applyNodeResurrect(
     id,
     plan,
     () => {
-      return backend.updateNode({
+      return dispatch(backend, "updateNode", {
         graphId: ctx.graphId,
         kind,
         id,
@@ -1228,10 +1241,10 @@ export function assertNodeSetUpdateSidecars(
   }
   if (
     getEmbeddingFields(schema).length > 0 &&
-    (backend.upsertEmbedding === undefined ||
-      backend.deleteEmbedding === undefined ||
-      backend.upsertEmbeddingBatch === undefined ||
-      backend.deleteEmbeddingBatch === undefined)
+    (!hasStatement(backend, "upsertEmbedding") ||
+      !hasStatement(backend, "deleteEmbedding") ||
+      !hasStatement(backend, "upsertEmbeddingBatch") ||
+      !hasStatement(backend, "deleteEmbeddingBatch"))
   ) {
     throw new ConfigurationError(
       "The transaction backend lacks batched vector operations",
@@ -1337,7 +1350,8 @@ export function refuseNodeSetUpdateTarget(
     }
   }
   assertNodeSetUpdateSidecars(kind, schema, backend);
-  const bindBudget = backend.capabilities.maxBindParameters;
+  const facts = operationFacts(backend);
+  const bindBudget = facts.capabilities.maxBindParameters;
   // The count describes TypeGraph's own statement, so it is held only on a
   // target a bundled adapter bound, an adopted caller transaction included; a
   // custom port compiles a statement of its own.
@@ -1347,7 +1361,7 @@ export function refuseNodeSetUpdateTarget(
   ) {
     return executeStatement;
   }
-  const bindCount = nodeSetUpdateBindParameterCount(backend.dialect, {
+  const bindCount = nodeSetUpdateBindParameterCount(facts.dialect, {
     candidateIds: args.candidateIds,
     patch: args.patch,
     unsetProperties: args.unsetProperties,

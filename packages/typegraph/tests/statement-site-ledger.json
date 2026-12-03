@@ -825,7 +825,7 @@
       "b": 0
     },
     "src/store/operations/edge-write-pipeline.ts": {
-      "s": 7,
+      "s": 2,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -865,8 +865,8 @@
       "b": 3
     },
     "src/store/operations/node-write-pipeline.ts": {
-      "s": 17,
-      "p": 4,
+      "s": 10,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
