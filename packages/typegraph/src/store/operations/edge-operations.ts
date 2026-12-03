@@ -1266,7 +1266,8 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
         const directInteractiveAutocommit =
           autocommitSingleStatement &&
           transactionMode === "none" &&
-          targetBackend.capabilities.execution.interactiveTransactions;
+          operationFacts(targetBackend).capabilities.execution
+            .interactiveTransactions;
         if (directInteractiveAutocommit) {
           throw new AutocommitWriteRequiresTransaction();
         }

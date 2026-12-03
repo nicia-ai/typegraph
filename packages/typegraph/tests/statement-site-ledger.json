@@ -841,12 +841,12 @@
       "b": 1
     },
     "src/store/operations/node-operations.ts": {
-      "s": 30,
-      "p": 3,
+      "s": 7,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 1,
-      "b": 62
+      "b": 58
     },
     "src/store/operations/node-row-locks.ts": {
       "s": 0,
