@@ -49,12 +49,12 @@
       "b": 0
     },
     "src/graph-merge/merge.ts": {
-      "s": 10,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 9,
       "v": 0,
-      "b": 8
+      "b": 5
     },
     "src/graph-merge/mutation-plan.ts": {
       "s": 0,
@@ -81,12 +81,12 @@
       "b": 0
     },
     "src/graph-merge/provenance-store.ts": {
-      "s": 5,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 1,
       "v": 0,
-      "b": 11
+      "b": 3
     },
     "src/graph-merge/similarity.ts": {
       "s": 0,
