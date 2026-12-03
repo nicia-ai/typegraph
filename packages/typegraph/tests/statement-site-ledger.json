@@ -745,7 +745,7 @@
       "b": 2
     },
     "src/store/neighbors.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -1065,12 +1065,12 @@
       "b": 89
     },
     "src/store/subgraph.ts": {
-      "s": 4,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 1
     },
     "src/store/types.ts": {
       "s": 0,
