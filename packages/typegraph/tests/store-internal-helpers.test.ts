@@ -7,7 +7,6 @@ import {
 } from "../src/backend/derive-backend";
 import {
   type GatableFulltextBackend,
-  gateFulltext,
   gateFulltextMethods,
 } from "../src/backend/drizzle/contribution-materializations";
 import {
@@ -18,7 +17,6 @@ import {
   type InsertEdgeParams,
   type InsertNodeParams,
   type NodeRow,
-  type TransactionBackend,
 } from "../src/backend/types";
 import { asRecordedInstant } from "../src/core/temporal";
 import { ConfigurationError } from "../src/errors";
@@ -646,32 +644,6 @@ describe("backend overlay wrappers", () => {
       "execute:prototype",
       "compileSql:prototype",
       "close:prototype",
-    ]);
-  });
-
-  it("preserves prototype backend methods on fulltext transaction gates", async () => {
-    const backend = new ClosureGraphBackend();
-    const assertedGraphIds: string[] = [];
-    const gated = gateFulltext(
-      backend as unknown as TransactionBackend,
-      (graphId) => {
-        assertedGraphIds.push(graphId);
-        return Promise.resolve();
-      },
-      () => Promise.reject(new Error("Unexpected unavailable fulltext")),
-    );
-
-    await gated.execute(asCompiledRowsSql(sql`SELECT 1`));
-    await gated.hardDeleteNode({
-      graphId: "graph",
-      kind: "Person",
-      id: "person-1",
-    });
-
-    expect(assertedGraphIds).toEqual(["graph"]);
-    expect(backend.calls).toEqual([
-      "execute:prototype",
-      "hardDeleteNode:prototype:person-1",
     ]);
   });
 

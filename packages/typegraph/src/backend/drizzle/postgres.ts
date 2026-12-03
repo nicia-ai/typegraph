@@ -176,6 +176,7 @@ import {
 } from "../command-contract";
 import { deriveBackend } from "../derive-backend";
 import { FIND_EDGES_ENDPOINT_FIXED_PARAM_COUNT } from "../edge-endpoint-sets";
+import { buildBackendMembers, createLazyBackendFactory } from "../lazy-backend";
 import { buildLiveNodeCandidates } from "../live-node-candidates";
 import {
   assertNativeAdoptionLive,
@@ -213,6 +214,7 @@ import {
   type AdmittedFenceSavepointRunner,
   markClearTableDrainConflictError,
   registerSchemaClearFence,
+  type SchemaClearFence,
   type SchemaClearFenceMode,
   type SchemaClearFenceParams,
   type SchemaClearFenceSession,
@@ -275,11 +277,12 @@ import {
 } from "../types";
 import { assertBaseSchemaVersionCurrent } from "./base-schema";
 import {
+  applyFulltextGate,
   buildContributionInsertValues,
   buildContributionOnConflictSet,
   type ContributionMaterializer,
   ensureAdoptedVectorSlots,
-  gateFulltext,
+  type FulltextGate,
   mapContributionMaterializationRow,
   POSTGRES_CONTRIBUTION_MAT_TIMESTAMPS,
   type RawContributionMaterializationRow,
@@ -309,10 +312,14 @@ import {
 import { assembleEngine } from "./engine/assembly";
 import { createContributionOperationMembers } from "./engine/members/contribution-members";
 import { createFulltextMembers } from "./engine/members/fulltext-members";
-import { createVectorMembers } from "./engine/members/vector-members";
+import {
+  createVectorMembers,
+  type VectorMembers,
+} from "./engine/members/vector-members";
 import {
   buildCommonOperationOptions,
-  createEngineOperationBackend,
+  createEngineInlineMembers,
+  type EngineInlineMembers,
 } from "./engine/operation-layer";
 import {
   type EngineAssemblyContext,
@@ -1261,7 +1268,8 @@ async function assertPostgresSavepointOptions(
     `),
   );
   if (
-    (isolationLevel === undefined || observed?.isolation_level === isolationLevel) &&
+    (isolationLevel === undefined ||
+      observed?.isolation_level === isolationLevel) &&
     (accessMode === undefined || observed?.access_mode === accessMode)
   ) {
     return;
@@ -1316,7 +1324,9 @@ function openPostgresEngineTransaction<T>(
     const recovery: (typeof state.engineSavepointRecoveries)[number] = {
       failure: undefined,
     };
-    const rollbackSignal = new Error("Roll back the failed PostgreSQL savepoint");
+    const rollbackSignal = new Error(
+      "Roll back the failed PostgreSQL savepoint",
+    );
     let escaped: Readonly<{ cause: unknown }> | undefined;
     try {
       return await db.transaction(async (tx) => {
@@ -2500,6 +2510,21 @@ function buildPostgresEngineProfileInternal(
     const nestedTransactionConnection =
       transactionScoped ? queueOwner : undefined;
 
+    const transactionBackendFactory = createPostgresTransactionBackendFactory({
+      adapterOptions,
+      operationStrategy,
+      tableNames,
+      fulltextStrategy,
+      vectorStrategy,
+      iterativeScanProbe,
+      schemaVersionsTable: tables.schemaVersions,
+      fenceTarget,
+      transactionScoped: true,
+      allocationSchema,
+      lineage: provisioning.lineage,
+      recordedTime: provisioning.recordedTime,
+    });
+
     /**
      * Opens one transaction this backend will commit, and runs `body` in it.
      *
@@ -2791,25 +2816,17 @@ function buildPostgresEngineProfileInternal(
           // InternalOperationBackend is used intentionally (see its type).
           const { backend: txBackend, drainAndClose } =
             createTransactionBackend({
+              factory: transactionBackendFactory,
               db: tx,
               serializedResource,
               connection: nestedTransactionConnection,
               adapterOptions,
-              operationStrategy,
-              tableNames,
               capabilities,
-              fulltextStrategy,
-              vectorStrategy,
               contributionMaterializer: ctx.contributionMaterializer,
-              iterativeScanProbe,
-              schemaVersionsTable: tables.schemaVersions,
               contributionMaterializationsTable:
                 tables.contributionMaterializations,
-              fenceTarget,
-              allocationSchema,
-              lineage: provisioning.lineage,
-              recordedTime: provisioning.recordedTime,
               isFirstParty,
+              gateFulltext: false,
             });
           // `executeSchemaDdl` forwards any SQL text, transaction control
           // included: the view handed to code TypeGraph does not own (a
@@ -2825,7 +2842,11 @@ function buildPostgresEngineProfileInternal(
               },
             }),
           );
-          return refuseDoomedCommit(txBackend, () => fn(txBackend), drainAndClose);
+          return refuseDoomedCommit(
+            txBackend,
+            () => fn(txBackend),
+            drainAndClose,
+          );
         });
 
       if (!isOptimisticRetryTier(fenceTarget)) return attempt();
@@ -2839,60 +2860,61 @@ function buildPostgresEngineProfileInternal(
       );
     }
 
-    // Shared by `transaction()` (TypeGraph opens the tx) and
-    // `adoptTransaction()` (#134 — the caller already opened it): bind a
-    // tx-scoped backend to the *literal* `tx` client and gate fulltext on
-    // the durable marker (a cached SELECT, never DDL). `txIsFirstParty` is
-    // threaded explicitly rather than closing over the outer `isFirstParty`
-    // alias: `adoptTransaction` passes `false` regardless of this profile's
-    // own standing, since an adopted transaction's lifetime is the
-    // caller's, not one TypeGraph has audited.
+    // Shared by `transaction()` (TypeGraph opens the tx), `adoptTransaction()`
+    // (#134 — the caller already opened it) and schema adoption: bind a
+    // tx-scoped backend to the *literal* `tx` client. `isFirstParty` is
+    // threaded explicitly rather than closing over the outer alias: an
+    // adopted transaction passes `false` regardless of this profile's own
+    // standing, since its lifetime is the caller's, not one TypeGraph has
+    // audited.
+    function bindTransaction(
+      tx: AnyPgTransaction,
+      binding: Readonly<{
+        isFirstParty: boolean;
+        gateFulltext: boolean;
+        connection?: object | undefined;
+      }>,
+    ): BoundTransactionBackend {
+      return createTransactionBackend({
+        factory: transactionBackendFactory,
+        db: tx,
+        rootDb:
+          binding.isFirstParty && !isPostgresTransactionHandle(db) ?
+            db
+          : undefined,
+        serializedResource,
+        connection: binding.connection,
+        adapterOptions,
+        capabilities,
+        contributionMaterializer: ctx.contributionMaterializer,
+        contributionMaterializationsTable: tables.contributionMaterializations,
+        isFirstParty: binding.isFirstParty,
+        gateFulltext: binding.gateFulltext,
+      });
+    }
+
+    /** A business transaction's backend: fulltext gated on the durable marker (a cached SELECT, never DDL). */
     function bindTransactionBackend(
       tx: AnyPgTransaction,
       txIsFirstParty: boolean,
       connection?: object,
     ): Readonly<{
       backend: TransactionBackend;
-      privilegedBackend: InternalOperationBackend;
       drainAndClose: () => Promise<void>;
     }> {
-      const { backend, contributionReadGate, drainAndClose } =
-        createTransactionBackend({
-          db: tx,
-          rootDb:
-            txIsFirstParty && !isPostgresTransactionHandle(db) ? db : undefined,
-          serializedResource,
-          connection,
-          adapterOptions,
-          operationStrategy,
-          tableNames,
-          capabilities,
-          fulltextStrategy,
-          vectorStrategy,
-          contributionMaterializer: ctx.contributionMaterializer,
-          iterativeScanProbe,
-          schemaVersionsTable: tables.schemaVersions,
-          contributionMaterializationsTable:
-            tables.contributionMaterializations,
-          fenceTarget,
-          allocationSchema,
-          lineage: provisioning.lineage,
-          recordedTime: provisioning.recordedTime,
-          isFirstParty: txIsFirstParty,
-        });
-      const gatedBackend = carryAtomicMutationSessionRegistration(
-        backend,
-        gateFulltext(
-          backend,
-          contributionReadGate.assertInitialized,
-          contributionReadGate.refuseUnavailableFulltext,
-        ),
-      );
-      return {
-        backend: gatedBackend,
-        privilegedBackend: backend,
-        drainAndClose,
-      };
+      return bindTransaction(tx, {
+        isFirstParty: txIsFirstParty,
+        gateFulltext: true,
+        connection,
+      });
+    }
+
+    /** Schema adoption's ungated backend over the caller's transaction. */
+    function bindPrivilegedTransactionBackend(
+      tx: AnyPgTransaction,
+    ): InternalOperationBackend {
+      return bindTransaction(tx, { isFirstParty: false, gateFulltext: false })
+        .backend;
     }
 
     return {
@@ -2973,7 +2995,10 @@ function buildPostgresEngineProfileInternal(
             }
             const target =
               options?.accessMode === "read_only" ?
-                carryAtomicMutationSessionRegistration(txBackend, holdBindingMembers(txBackend))
+                carryAtomicMutationSessionRegistration(
+                  txBackend,
+                  holdBindingMembers(txBackend),
+                )
               : txBackend;
             const invoke = () =>
               fn(
@@ -3132,10 +3157,8 @@ function buildPostgresEngineProfileInternal(
                     );
                   }
 
-                  const { privilegedBackend } = bindTransactionBackend(
-                    externalTx,
-                    false,
-                  );
+                  const privilegedBackend =
+                    bindPrivilegedTransactionBackend(externalTx);
                   const schemaVersionsTableName = getTableName(
                     tables.schemaVersions,
                   );
@@ -3234,7 +3257,8 @@ function buildPostgresEngineProfileInternal(
                           schemaFencePlan,
                           {
                             kind: "observed",
-                            acquisition: readGraphWriteFenceAcquisition(setting),
+                            acquisition:
+                              readGraphWriteFenceAcquisition(setting),
                           },
                           async (acquisitionPhase) => {
                             phase = acquisitionPhase;
@@ -3815,7 +3839,6 @@ export function createIterativeScanProbe(): IterativeScanProbe {
 }
 
 type CreatePostgresOperationBackendOptions = Readonly<{
-  observeEdgeInsertAbort?: ((error: unknown) => void) | undefined;
   db: AnyPgDatabase;
   executionAdapter: PostgresExecutionAdapter;
   atomicSqlProgramExecutor?: AtomicSqlProgramExecutor;
@@ -3862,14 +3885,6 @@ type CreatePostgresOperationBackendOptions = Readonly<{
   /** Whether this operation backend is bound to an explicit transaction. */
   transactionScoped: boolean;
   /**
-   * The root Drizzle database that opened this transaction, when opened by a
-   * first-party root PostgreSQL backend (never on a transaction-scoped backend
-   * over a caller's transaction or an adopted transaction). Used only by root
-   * `store.clear()`'s zero-lock waiter after a failed clear transaction has
-   * rolled back and released all locks.
-   */
-  rootDb?: AnyPgDatabase | undefined;
-  /**
    * The root backend's own `catalog` bag, threaded through so this call
    * exposes the SAME object rather than building a second one from `db` /
    * `executionAdapter` — see `EngineProvisioning.catalog`. Omitted on the
@@ -3902,8 +3917,10 @@ type CreatePostgresOperationBackendOptions = Readonly<{
 }>;
 
 type CreatePostgresTransactionBackendOptions = Readonly<{
+  /** The connection's transaction backend factory (`createPostgresTransactionBackendFactory`). */
+  factory: PostgresTransactionBackendFactory;
   db: AnyPgDatabase;
-  /** See {@link CreatePostgresOperationBackendOptions.rootDb}. */
+  /** See {@link PostgresOperationContext.rootDb}. */
   rootDb?: AnyPgDatabase | undefined;
   /**
    * The physical connection `db` runs on, the identity of its statement
@@ -3921,21 +3938,10 @@ type CreatePostgresTransactionBackendOptions = Readonly<{
    */
   serializedResource: SerializedResourceDeclaration | undefined;
   adapterOptions?: PostgresExecutionAdapterOptions;
-  operationStrategy: ReturnType<typeof createPostgresOperationStrategy>;
-  tableNames: ResolvedSqlTableNames;
   capabilities: BackendCapabilities;
-  /** Active fulltext strategy. See {@link CreatePostgresOperationBackendOptions}. */
-  fulltextStrategy: FulltextStrategy | undefined;
-  /** Active vector strategy. See {@link CreatePostgresOperationBackendOptions}. */
-  vectorStrategy: VectorStrategy | undefined;
   /** Root materializer, rebound to this transaction's marker reads below. */
   contributionMaterializer: ContributionMaterializer;
-  /** Shared iterative-scan probe. See {@link CreatePostgresOperationBackendOptions}. */
-  iterativeScanProbe: IterativeScanProbe;
-  schemaVersionsTable: PostgresTables["schemaVersions"];
   contributionMaterializationsTable: PostgresTables["contributionMaterializations"];
-  /** Shared write-fence target. See {@link CreatePostgresOperationBackendOptions}. */
-  fenceTarget: WriteFenceTarget;
   /**
    * Whether the transaction handle this call builds should carry
    * `markFirstPartyFactory` — the caller's own resolved standing, never
@@ -3944,38 +3950,110 @@ type CreatePostgresTransactionBackendOptions = Readonly<{
    * caller's, not one TypeGraph has audited.
    */
   isFirstParty: boolean;
-  /** The allocation schema the backend's tables are bound to. See {@link CreatePostgresOperationBackendOptions}. */
-  allocationSchema?: string | undefined;
-  /** The root backend's own `lineage` bag. See {@link CreatePostgresOperationBackendOptions}. */
-  lineage?: LineageMembers | undefined;
-  /** The root backend's own `recordedTime` bag. See {@link CreatePostgresOperationBackendOptions}. */
-  recordedTime?: EngineRecordedTimeMembers | undefined;
+  /**
+   * Whether fulltext members assert the durable marker on this
+   * transaction's session before running. Schema writes and adoption
+   * provisioning run ungated.
+   */
+  gateFulltext: boolean;
 }>;
 
-function createPostgresOperationBackend(
-  options: CreatePostgresOperationBackendOptions,
-): InternalOperationBackend {
+/** One transaction-local GUC override applied around a vector SELECT. */
+type SearchGucOverride = Readonly<{ name: string; value: string }>;
+
+type VectorSearchRow = Readonly<{ node_id: string; score: number }>;
+
+/** The members of {@link CreatePostgresOperationBackendOptions} one connection's operation backends share. */
+type PostgresOperationConstants = Omit<
+  CreatePostgresOperationBackendOptions,
+  | "db"
+  | "executionAdapter"
+  | "atomicSqlProgramExecutor"
+  | "capabilities"
+  | "contributionMaterializer"
+>;
+
+/**
+ * What one operation backend object's members execute on: the root
+ * connection's, or one pinned transaction session's. Never read while a
+ * group builds, only when a member runs.
+ */
+type PostgresOperationContext = Readonly<{
+  db: AnyPgDatabase;
+  executionAdapter: PostgresExecutionAdapter;
+  /** Absent on a session whose pinned client exposes no compiled path. */
+  atomicSqlProgramExecutor: AtomicSqlProgramExecutor | undefined;
+  /** The connection's capabilities, scoped to this session's atomic batch. */
+  capabilities: BackendCapabilities;
+  /**
+   * Durable-marker materializer. Root operations use the root instance;
+   * transaction operations receive a read gate bound to their pinned session
+   * and its own cache, so an earlier transaction snapshot cannot reuse a
+   * marker witnessed by another session.
+   */
+  contributionMaterializer: ContributionMaterializer;
+  observeEdgeInsertAbort: ((error: unknown) => void) | undefined;
+  /**
+   * The root Drizzle database that opened this transaction, when opened by a
+   * first-party root PostgreSQL backend (never on a transaction-scoped backend
+   * over a caller's transaction or an adopted transaction). Used only by root
+   * `store.clear()`'s zero-lock waiter after a failed clear transaction has
+   * rolled back and released all locks.
+   */
+  rootDb: AnyPgDatabase | undefined;
+  /** The fulltext point-of-use gate this binding applies; absent on an ungated path. */
+  fulltextGate: FulltextGate | undefined;
+  /** The object these members are built for. */
+  self: () => InternalOperationBackend;
+  /** Built once per object, by the first group or registration that needs it. */
+  helpers: () => PostgresOperationHelpers;
+}>;
+
+type PostgresOperationBinding = Omit<PostgresOperationContext, "helpers">;
+
+/** The statement primitives and fences one operation backend's members execute through. */
+type PostgresOperationHelpers = Readonly<{
+  batchConfig: ReturnType<typeof computePostgresBatchChunkSizes>;
+  execAll: <T>(query: ExecutableSql) => Promise<readonly T[]>;
+  execGet: <T>(query: ExecutableSql) => Promise<T | undefined>;
+  execRun: (query: ExecutableSql) => Promise<void>;
+  vectorSearchGucOverrides: (
+    params: Pick<VectorSearchParams, "efSearch" | "indexType">,
+  ) => Promise<readonly SearchGucOverride[]>;
+  runVectorSearch: <Row = VectorSearchRow>(
+    overrides: readonly SearchGucOverride[],
+    query: ExecutableSql,
+  ) => Promise<readonly Row[]>;
+  lockActiveSchemaVersion: (graphId: string) => Promise<number | undefined>;
+  lockSchemaVersionForClear: SchemaClearFence;
+}>;
+
+function createPostgresOperationContext(
+  constants: PostgresOperationConstants,
+  binding: PostgresOperationBinding,
+): PostgresOperationContext {
+  let helpers: PostgresOperationHelpers | undefined;
+  return {
+    ...binding,
+    helpers: () =>
+      (helpers ??= createPostgresOperationHelpers(constants, binding)),
+  };
+}
+
+function createPostgresOperationHelpers(
+  constants: PostgresOperationConstants,
+  binding: PostgresOperationBinding,
+): PostgresOperationHelpers {
   const {
-    db,
-    executionAdapter,
-    atomicSqlProgramExecutor,
     adapterOptions,
-    operationStrategy,
     tableNames,
-    capabilities,
-    fulltextStrategy,
     vectorStrategy,
-    contributionMaterializer,
     iterativeScanProbe,
     schemaVersionsTable,
     fenceTarget,
     transactionScoped,
-    rootDb,
-    catalog,
-    allocationSchema,
-    lineage,
-    recordedTime,
-  } = options;
+  } = constants;
+  const { db, executionAdapter, capabilities, rootDb, self } = binding;
   // Route through the execution adapter so driver-specific result shapes
   // (`{rows}` for node-postgres / neon-serverless; bare array for
   // postgres-js) are normalized in one place.
@@ -3991,11 +4069,6 @@ function createPostgresOperationBackend(
   async function execRun(query: ExecutableSql): Promise<void> {
     await executionAdapter.execute(query);
   }
-
-  type VectorSearchRow = Readonly<{ node_id: string; score: number }>;
-
-  /** One transaction-local GUC override applied around a vector SELECT. */
-  type SearchGucOverride = Readonly<{ name: string; value: string }>;
 
   // `hnsw.iterative_scan` exists on pgvector >= 0.8. The probe + "warn once"
   // state lives on the top-level backend and is SHARED with every
@@ -4167,327 +4240,6 @@ function createPostgresOperationBackend(
     });
   }
 
-  const batchConfig = computePostgresBatchChunkSizes(
-    capabilities.maxBindParameters ?? POSTGRES_MAX_BIND_PARAMETERS,
-  );
-
-  const fulltextMembers =
-    fulltextStrategy === undefined ?
-      createFulltextMembers({ fulltextStrategy: undefined })
-    : createFulltextMembers({
-        fulltextStrategy,
-        strategy: operationStrategy,
-        execution: { execAll, execRun },
-        batchConfig,
-      });
-
-  const contributionOperationMembers = createContributionOperationMembers({
-    execRun,
-    operationStrategy,
-  });
-
-  /**
-   * The third consumer of the schema fence's `FOR SHARE`, and the
-   * writer-side half that managed entity inserts carry INSIDE their own
-   * statement rather than taking beforehand.
-   *
-   * `buildInsertNodeWithSchemaFence` (and its edge and projection siblings)
-   * fold the fence into the INSERT as a subquery that both ASSERTS the
-   * expected active version and locks the row it matched. Only the lock
-   * needs the engine's cooperation: with an empty clause the subquery still
-   * yields no row when the expected version is no longer active, so the
-   * INSERT still writes nothing — which is exactly the posture SQLite has
-   * always run in, where this clause is `sql.raw("")`.
-   *
-   * So it resolves the SAME {@link resolveWriteFencePlan} the two fences
-   * above do — one `FOR UPDATE`/`FOR SHARE` contract, one decision, three
-   * consumers — but it is the ONE that may degrade, and the reason is
-   * structural: those two fence sequences that span statements, where
-   * dropping the lock opens a check-then-write window, while this predicate
-   * is evaluated INSIDE the INSERT that depends on it. One statement cannot
-   * race itself. With an
-   * empty clause the subquery still yields no row when the expected version
-   * is no longer active, so the INSERT still writes nothing — which is why
-   * SQLite has always run this path with `sql.raw("")`.
-   *
-   * It reads the plan directly rather than calling `requireWriteFence`
-   * because it is a construction-time constant on a backend that may never
-   * open a schema-managed store at all; the refusal an `unfenced` backend
-   * earns is owed by the two fences above, at the moment such a store is
-   * actually built.
-   *
-   * `sql.raw("")` and not `undefined`: `undefined` means "this backend has
-   * no schema-fenced insert program at all", which sends the Store down the
-   * unfused fallback path. The fused program is still correct here; it is
-   * the lock inside it that is not available.
-   *
-   * The resolved plan is also what gates whether `fenceTarget.fenceSql` is
-   * threaded into `fusion` below (which is what lets the fused
-   * `lockSchemaVersionAndGraphWrite` command build at all): this factory
-   * keeps carrying `fenceSql` regardless of what the declared write fence
-   * resolves to, so gating fusion on `fenceSql`'s mere presence rather than
-   * on this SAME plan would let a resolved `caller-serialized`/`unfenced`
-   * backend still take the advisory lock the declaration says it does not
-   * need — the one decision this module makes, read twice, must read the
-   * same answer both times.
-   */
-  const schemaFenceFusionPlan = resolveWriteFencePlan(fenceTarget);
-  const schemaFenceInsertLockClause: SQL =
-    schemaFenceFusionPlan.kind === "lock" ? sql.raw("FOR SHARE") : sql.raw("");
-
-  const commonOperationMembers = createCommonOperationBackend(
-    buildCommonOperationOptions({
-      batchConfig,
-      commandSession: transactionScoped ? "transaction" : "root",
-      observeEdgeInsertAbort: options.observeEdgeInsertAbort,
-      execution: {
-        compile: executionAdapter.compile,
-        execAll,
-        execGet,
-        execRun,
-      },
-      atomicSqlProgramExecutor,
-      nowIso,
-      maxBindParameters:
-        capabilities.maxBindParameters ?? POSTGRES_MAX_BIND_PARAMETERS,
-      operationStrategy,
-      rowMappers: {
-        toEdgeRow,
-        toNodeRow,
-        toSchemaVersionRow,
-        toUniqueRow,
-      },
-      schemaFenceLockClause: schemaFenceInsertLockClause,
-      nodeRowLocks: resolveNodeRowLockPlan(schemaFenceFusionPlan),
-      contributionMaterializer,
-      fusion: {
-        atomicProgramsAtTransactionScope: true,
-        nodeProjectionInsertFusion: true,
-        dynamicEdgeConvergence: true,
-        ...((
-          schemaFenceFusionPlan.kind === "lock" &&
-          fenceTarget.fenceSql !== undefined
-        ) ?
-          { fenceSql: fenceTarget.fenceSql }
-        : {}),
-        async beforeNodeProjectionInsert(params, plan): Promise<void> {
-          const vectorSlots = vectorSlotsFromManagedNodeCreatePlan(
-            params,
-            plan,
-          );
-          await contributionMaterializer.assertNodeInsertProjections(
-            params.graphId,
-            {
-              fulltext: plan.projections.some(
-                (projection) => projection.kind === "fulltext",
-              ),
-              vectorSlots,
-            },
-          );
-        },
-        async refuseNodeProjectionError(params, plan, error): Promise<never> {
-          const embeddingProjections = plan.projections.filter(
-            (projection) => projection.kind === "embedding",
-          );
-          const dimensionProjection =
-            embeddingProjections.find(
-              (projection) =>
-                projection.embedding.length !== projection.dimensions,
-            ) ??
-            (embeddingProjections.length === 1 ?
-              embeddingProjections[0]
-            : undefined);
-          if (dimensionProjection !== undefined) {
-            const mapped = mapVectorWriteError(error, {
-              nodeKind: params.kind,
-              fieldPath: dimensionProjection.fieldPath,
-            });
-            if (mapped !== error) throw mapped;
-          }
-          return contributionMaterializer.refuseUnavailableNodeInsertProjections(
-            params.graphId,
-            {
-              fulltext: plan.projections.some(
-                (projection) => projection.kind === "fulltext",
-              ),
-              vectorSlots: vectorSlotsFromManagedNodeCreatePlan(params, plan),
-            },
-            error,
-          );
-        },
-        ...(transactionScoped ?
-          {
-            schemaGraphWriteLockNamespace:
-              RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
-            edgeCardinalityInsertFusion: true,
-            nodeClaimInsertFusion: true,
-          }
-        : {}),
-        tableExistenceCache: { cacheExisting: false },
-      },
-    }),
-  );
-
-  const executeCompiled = executionAdapter.executeCompiled;
-  const executeRawMethod: Pick<TransactionBackend, "executeRaw"> =
-    executeCompiled === undefined ?
-      {}
-    : {
-        async executeRaw<T>(
-          sqlText: string,
-          params: readonly unknown[],
-        ): Promise<readonly T[]> {
-          return executeCompiled<T>({ params, sql: sqlText });
-        },
-      };
-
-  // Embedding write/search/index methods are present only when a vector
-  // strategy is wired. With `vector: false` (e.g. PGlite without pgvector)
-  // they are omitted, so `capabilities.vector` is absent and the store never
-  // routes embedding work here — mirroring a SQLite connection without
-  // sqlite-vec. Shared verbatim with the SQLite backend via
-  // `createVectorMembers`; the two genuine per-engine differences (the
-  // GUC-wrapped, ceiling-validated search override and the serial-fallback
-  // index build) are threaded through as `applySearchOverrides` and
-  // `runIndexBuild`.
-  const vectorMembers =
-    vectorStrategy === undefined ?
-      createVectorMembers({ vectorStrategy: undefined })
-    : createVectorMembers({
-        vectorStrategy,
-        execution: { execRun },
-        batchConfig,
-        tableNames,
-        contributionMaterializer,
-        operationStrategy,
-        async applySearchOverrides(query, params) {
-          // Validate `efSearch` against pgvector's `hnsw.ef_search` ceiling
-          // before `runVectorSearch` applies it via `set_config`.
-          assertPgvectorEfSearch(params.efSearch);
-          const gucOverrides = await vectorSearchGucOverrides(params);
-          return runVectorSearch(gucOverrides, query);
-        },
-        async runIndexBuild({ slot, indexStatement }) {
-          // Honor the `concurrent` flag materializeIndexes passes on Postgres
-          // so the ANN build doesn't take a write-blocking lock on a live
-          // table. execRun is autocommit, which CONCURRENTLY requires.
-          // Built-in pgvector HNSW/IVFFlat builds stage the build graph in
-          // dynamic shared memory, and resource-constrained hosts reject the
-          // allocation (SQLSTATE class 53 — e.g. containers with the 64MB
-          // /dev/shm default fail a 50k x 384-dim HNSW build with 53100
-          // from dsm_impl_posix). Retry serially: drop the INVALID
-          // leftover the failed CONCURRENTLY build leaves behind (its
-          // IF NOT EXISTS would otherwise mask the retry), pin the
-          // strategy table to parallel_workers = 0 (maintenance builds
-          // take min(storage parameter, max_parallel_maintenance_workers)),
-          // rebuild in local memory, and restore the setting.
-          const strategyTableName = vectorStrategy.tableName(
-            slot.graphId,
-            slot.nodeKind,
-            slot.fieldPath,
-          );
-          await runPostgresVectorIndexBuild(
-            vectorStrategy,
-            execRun,
-            strategyTableName,
-            indexStatement,
-            vectorStrategy.buildDropIndex?.(slot),
-          );
-        },
-      });
-
-  // `hybridSearch` is the one embedding-adjacent member NOT shared with
-  // SQLite (it composes the vector leg with `operationStrategy`'s
-  // single-statement hybrid SQL, which is dialect-owned) — kept inline,
-  // gated the same way `vectorEmbeddingMethods` always has been. It also
-  // needs an active fulltext strategy for its fulltext leg, so it is
-  // additionally gated on `fulltextStrategy` — a fulltext-off backend
-  // falls back to the store's multi-statement RRF path just like a
-  // vector-off one already does.
-  const vectorEmbeddingMethods =
-    vectorStrategy === undefined || fulltextStrategy === undefined ?
-      {}
-    : {
-        // Single-statement hybrid needs ROW_NUMBER(); a capability
-        // profile that disables window functions keeps the store's
-        // multi-statement fallback by simply not exposing the member.
-        ...(capabilities.windowFunctions ?
-          {
-            async hybridSearch(
-              params: HybridSearchParams,
-            ): Promise<readonly HybridSearchRow[]> {
-              assertVectorSearchLimit(params.limit);
-              // Source depths get the same boundary validation the fallback
-              // path applies (vectorSearch validates its limit; the fulltext
-              // depth is validated inside buildFulltextSearch).
-              assertVectorSearchLimit(params.vector.k);
-              assertPgvectorEfSearch(params.vector.efSearch);
-              const slot = vectorSlotFromParams({
-                graphId: params.graphId,
-                nodeKind: params.nodeKind,
-                fieldPath: params.vector.fieldPath,
-                dimensions: params.vector.dimensions,
-                metric: params.vector.metric,
-                indexType: params.vector.indexType,
-              });
-              // Read-only, not marker-gated — see
-              // `createVectorMembers`'s vectorSearch
-              // (engine/members/vector-members.ts) for why.
-              const candidates =
-                params.candidates ??
-                buildLiveNodeCandidates(
-                  tableNames.nodes,
-                  params.graphId,
-                  params.nodeKind,
-                  nowIso(),
-                );
-              const vectorParams: VectorSearchParams = {
-                graphId: params.graphId,
-                nodeKind: params.nodeKind,
-                fieldPath: params.vector.fieldPath,
-                queryEmbedding: params.vector.queryEmbedding,
-                metric: params.vector.metric,
-                dimensions: params.vector.dimensions,
-                indexType: params.vector.indexType,
-                limit: params.vector.k,
-                ...(params.vector.minScore === undefined ?
-                  {}
-                : { minScore: params.vector.minScore }),
-              };
-              // The vector leg references the statement's shared
-              // tg_hybrid_cand CTE; the actual candidates SQL is emitted
-              // once by buildHybridSearch.
-              const vectorSql = vectorStrategy.buildSearch(
-                slot,
-                vectorParams,
-                portableSql.raw("SELECT node_id FROM tg_hybrid_cand"),
-              );
-              const statement = operationStrategy.buildHybridSearch(
-                { ...params, candidates },
-                toDrizzleSql(vectorSql, "postgres"),
-                params.vector.metric === "cosine",
-              );
-              const gucOverrides = await vectorSearchGucOverrides({
-                indexType: params.vector.indexType,
-                ...(params.vector.efSearch === undefined ?
-                  {}
-                : { efSearch: params.vector.efSearch }),
-              });
-              let raw: readonly Record<string, unknown>[];
-              try {
-                raw = await runVectorSearch<Record<string, unknown>>(
-                  gucOverrides,
-                  statement,
-                );
-              } catch (error) {
-                throw mapVectorWriteError(error, vectorParams);
-              }
-              return raw.map((row) => mapHybridSearchRow(row, toNodeRow));
-            },
-          }
-        : {}),
-      };
-
   /**
    * The managed writer's side of the schema fence: takes the
    * transaction-scoped share lock on the graph's active schema row,
@@ -4546,66 +4298,6 @@ function createPostgresOperationBackend(
       ${shareLock}
     `);
     return active?.version;
-  }
-
-  /**
-   * The write-fence half of a managed write on PostgreSQL: locks the active
-   * schema row (or refuses, per the resolved fence plan) and asserts the
-   * version it holds. An empty locked read is not evidence of an absent
-   * active version — see `lockActiveSchemaVersion`'s own comment — so the
-   * settled-version read below is a fresh, unlocked read naming the version
-   * honestly rather than a retry of the locked one.
-   */
-  async function lockSchemaVersionForWrite(
-    params: LockSchemaVersionForWriteParams,
-  ): Promise<void> {
-    if (!transactionScoped) {
-      throw new ConfigurationError(
-        "The schema write fence requires an explicit PostgreSQL transaction.",
-        {
-          code: "SCHEMA_WRITE_FENCE_TRANSACTION_REQUIRED",
-          graphId: params.graphId,
-        },
-      );
-    }
-    const locked = await lockActiveSchemaVersion(params.graphId);
-    if (locked !== undefined) {
-      assertActiveSchemaVersion(params.graphId, params.expectedVersion, locked);
-      return;
-    }
-
-    // An empty locked read is not evidence of an absent active version. At
-    // `read committed`, a `FOR SHARE` read that blocks behind an in-flight
-    // schema commit rechecks only the row versions its own statement snapshot
-    // saw: once that commit lands, the row this statement waited on no longer
-    // satisfies `is_active = TRUE`, and the winner's freshly inserted active
-    // row was never in the snapshot to be substituted in.
-    //
-    // Either way this transaction holds no share lock on an active row, so the
-    // write is rejected. That is why the version reported below needs no lock
-    // of its own — and why the fence must NOT retry the locked read: the
-    // dropped row keeps the share lock the first read took on it, so a second
-    // `FOR SHARE` waits on the row the *next* schema commit has already taken
-    // `FOR UPDATE` while that commit waits on the dropped row in its
-    // deactivate-all. PostgreSQL breaks the cycle by killing one of the two,
-    // and the schema commit — waiting first, so timing out first — is the one
-    // that dies.
-    //
-    // A non-locking read names the version honestly: a schema commit's
-    // deactivate-then-insert pair is atomic, so no committed state has zero
-    // active rows for a graph that has one, and an ordinary read never waits
-    // and so has no recheck to be fooled by. It yields `0` only for a graph
-    // that genuinely has no active version. A rollback landing back on
-    // `expectedVersion` reports `expected === actual`; the rejection stands,
-    // because nothing is holding the fence.
-    const settled = await commonOperationMembers.getActiveSchema(
-      params.graphId,
-    );
-    throw new StaleVersionError({
-      graphId: params.graphId,
-      expected: params.expectedVersion,
-      actual: settled?.version ?? 0,
-    });
   }
 
   function resolveClearFencePlan(): WriteFencePlan {
@@ -4674,9 +4366,7 @@ function createPostgresOperationBackend(
       return await params.runSavepoint(params.savepointName, async () => {
         // Nonblocking lock on an already-committed fence row: fails
         // immediately with 55P03 if another transaction holds it.
-        const fencesTable = sql.identifier(
-          requireDefined(tableNames.fences),
-        );
+        const fencesTable = sql.identifier(requireDefined(tableNames.fences));
         const locked = await execGet<{ generation: number }>(sql`
           SELECT generation
           FROM ${fencesTable}
@@ -4865,9 +4555,7 @@ function createPostgresOperationBackend(
     assertClearTableDrainSupported(plan, params);
     const isOptimisticCommitTime =
       plan.kind === "row" && plan.conflict === "commit-time";
-    const edgeClaimsExists = await commonOperationMembers.tableExists(
-      tableNames.edgeClaims,
-    );
+    const edgeClaimsExists = await self().tableExists(tableNames.edgeClaims);
     const drainTables = [
       tableNames.nodes,
       tableNames.edges,
@@ -4973,9 +4661,7 @@ function createPostgresOperationBackend(
       plan.kind === "caller-serialized"
     ) {
       if (params.expectedVersion !== undefined) {
-        const active = await commonOperationMembers.getActiveSchema(
-          params.graphId,
-        );
+        const active = await self().getActiveSchema(params.graphId);
         assertActiveSchemaVersion(
           params.graphId,
           params.expectedVersion,
@@ -5101,9 +4787,7 @@ function createPostgresOperationBackend(
         if (params.expectedVersion !== undefined) {
           const activeRow = lockedRows.find((row) => row.is_active);
           if (activeRow === undefined) {
-            const settled = await commonOperationMembers.getActiveSchema(
-              params.graphId,
-            );
+            const settled = await self().getActiveSchema(params.graphId);
             throw new StaleVersionError({
               graphId: params.graphId,
               expected: params.expectedVersion,
@@ -5129,9 +4813,7 @@ function createPostgresOperationBackend(
           runSavepoint: params.runSavepoint,
         });
         if (params.expectedVersion !== undefined) {
-          const active = await commonOperationMembers.getActiveSchema(
-            params.graphId,
-          );
+          const active = await self().getActiveSchema(params.graphId);
           assertActiveSchemaVersion(
             params.graphId,
             params.expectedVersion,
@@ -5224,140 +4906,699 @@ function createPostgresOperationBackend(
     };
   }
 
-  const operations = createEngineOperationBackend({
-    commonOperationMembers,
-    contributionOperationMembers,
-    vectorMembers,
-    fulltextMembers,
-    rawSqlMembers: {
-      ...executeRawMethod,
-      async execute<T>(query: CompiledRowsSql): Promise<readonly T[]> {
-        // Statements the compiler branded as containing an ANN index scan
-        // (inline `approximate: true`) get the same pgvector GUC wrapping
-        // the search facade applies — most importantly
-        // `hnsw.iterative_scan = strict_order`, without which a filtered
-        // approximate query starves at the default ef_search frontier.
-        // On pgvector < 0.8 the override list is empty and this falls
-        // through to the plain fast path.
-        const annTypes =
-          isSqlFragment(query) ? annIndexScanTypes(query) : undefined;
-        if (annTypes !== undefined && vectorStrategy !== undefined) {
-          const overrides: SearchGucOverride[] = [];
-          for (const indexType of annTypes) {
-            if (indexType !== "hnsw" && indexType !== "ivfflat") continue;
-            overrides.push(...(await vectorSearchGucOverrides({ indexType })));
-          }
-          return runVectorSearch<T>(overrides, query);
-        }
-        return executionAdapter.execute<T>(query);
+  return {
+    batchConfig: computePostgresBatchChunkSizes(
+      capabilities.maxBindParameters ?? POSTGRES_MAX_BIND_PARAMETERS,
+    ),
+    execAll,
+    execGet,
+    execRun,
+    vectorSearchGucOverrides,
+    runVectorSearch,
+    lockActiveSchemaVersion,
+    lockSchemaVersionForClear,
+  };
+}
+
+/**
+ * The operation backend's member groups over one connection's constants:
+ * built eagerly into the root backend, and on first read into each
+ * transaction backend (`createLazyBackendFactory`).
+ */
+function createPostgresOperationGroups(constants: PostgresOperationConstants) {
+  const {
+    operationStrategy,
+    tableNames,
+    fulltextStrategy,
+    vectorStrategy,
+    fenceTarget,
+    transactionScoped,
+    catalog,
+    allocationSchema,
+    lineage,
+    recordedTime,
+  } = constants;
+
+  /**
+   * The third consumer of the schema fence's `FOR SHARE`, and the
+   * writer-side half that managed entity inserts carry INSIDE their own
+   * statement rather than taking beforehand.
+   *
+   * `buildInsertNodeWithSchemaFence` (and its edge and projection siblings)
+   * fold the fence into the INSERT as a subquery that both ASSERTS the
+   * expected active version and locks the row it matched. Only the lock
+   * needs the engine's cooperation: with an empty clause the subquery still
+   * yields no row when the expected version is no longer active, so the
+   * INSERT still writes nothing — which is exactly the posture SQLite has
+   * always run in, where this clause is `sql.raw("")`.
+   *
+   * So it resolves the SAME {@link resolveWriteFencePlan} the two fences
+   * above do — one `FOR UPDATE`/`FOR SHARE` contract, one decision, three
+   * consumers — but it is the ONE that may degrade, and the reason is
+   * structural: those two fence sequences that span statements, where
+   * dropping the lock opens a check-then-write window, while this predicate
+   * is evaluated INSIDE the INSERT that depends on it. One statement cannot
+   * race itself. With an
+   * empty clause the subquery still yields no row when the expected version
+   * is no longer active, so the INSERT still writes nothing — which is why
+   * SQLite has always run this path with `sql.raw("")`.
+   *
+   * It reads the plan directly rather than calling `requireWriteFence`
+   * because it is a construction-time constant on a backend that may never
+   * open a schema-managed store at all; the refusal an `unfenced` backend
+   * earns is owed by the two fences above, at the moment such a store is
+   * actually built.
+   *
+   * `sql.raw("")` and not `undefined`: `undefined` means "this backend has
+   * no schema-fenced insert program at all", which sends the Store down the
+   * unfused fallback path. The fused program is still correct here; it is
+   * the lock inside it that is not available.
+   *
+   * The resolved plan is also what gates whether `fenceTarget.fenceSql` is
+   * threaded into `fusion` below (which is what lets the fused
+   * `lockSchemaVersionAndGraphWrite` command build at all): this factory
+   * keeps carrying `fenceSql` regardless of what the declared write fence
+   * resolves to, so gating fusion on `fenceSql`'s mere presence rather than
+   * on this SAME plan would let a resolved `caller-serialized`/`unfenced`
+   * backend still take the advisory lock the declaration says it does not
+   * need — the one decision this module makes, read twice, must read the
+   * same answer both times.
+   */
+  const schemaFenceFusionPlan = resolveWriteFencePlan(fenceTarget);
+  const schemaFenceInsertLockClause: SQL =
+    schemaFenceFusionPlan.kind === "lock" ? sql.raw("FOR SHARE") : sql.raw("");
+
+  return [
+    {
+      // The atomic batch members exist only when this session's pinned client
+      // exposes a compiled path, which each binding resolves for itself: the
+      // key set varies by binding, so the group is built for every object.
+      name: "core",
+      eager: true,
+      build: (context: PostgresOperationContext) => {
+        const {
+          executionAdapter,
+          atomicSqlProgramExecutor,
+          capabilities,
+          contributionMaterializer,
+        } = context;
+        const { batchConfig, execAll, execGet, execRun } = context.helpers();
+
+        const fulltextMembers =
+          fulltextStrategy === undefined ?
+            createFulltextMembers({ fulltextStrategy: undefined })
+          : createFulltextMembers({
+              fulltextStrategy,
+              strategy: operationStrategy,
+              execution: { execAll, execRun },
+              batchConfig,
+            });
+
+        const commonOperationMembers = createCommonOperationBackend(
+          buildCommonOperationOptions({
+            batchConfig,
+            commandSession: transactionScoped ? "transaction" : "root",
+            observeEdgeInsertAbort: context.observeEdgeInsertAbort,
+            execution: {
+              compile: executionAdapter.compile,
+              execAll,
+              execGet,
+              execRun,
+            },
+            atomicSqlProgramExecutor,
+            nowIso,
+            maxBindParameters:
+              capabilities.maxBindParameters ?? POSTGRES_MAX_BIND_PARAMETERS,
+            operationStrategy,
+            rowMappers: {
+              toEdgeRow,
+              toNodeRow,
+              toSchemaVersionRow,
+              toUniqueRow,
+            },
+            schemaFenceLockClause: schemaFenceInsertLockClause,
+            nodeRowLocks: resolveNodeRowLockPlan(schemaFenceFusionPlan),
+            contributionMaterializer,
+            fusion: {
+              atomicProgramsAtTransactionScope: true,
+              nodeProjectionInsertFusion: true,
+              dynamicEdgeConvergence: true,
+              ...((
+                schemaFenceFusionPlan.kind === "lock" &&
+                fenceTarget.fenceSql !== undefined
+              ) ?
+                { fenceSql: fenceTarget.fenceSql }
+              : {}),
+              async beforeNodeProjectionInsert(params, plan): Promise<void> {
+                const vectorSlots = vectorSlotsFromManagedNodeCreatePlan(
+                  params,
+                  plan,
+                );
+                await contributionMaterializer.assertNodeInsertProjections(
+                  params.graphId,
+                  {
+                    fulltext: plan.projections.some(
+                      (projection) => projection.kind === "fulltext",
+                    ),
+                    vectorSlots,
+                  },
+                );
+              },
+              async refuseNodeProjectionError(
+                params,
+                plan,
+                error,
+              ): Promise<never> {
+                const embeddingProjections = plan.projections.filter(
+                  (projection) => projection.kind === "embedding",
+                );
+                const dimensionProjection =
+                  embeddingProjections.find(
+                    (projection) =>
+                      projection.embedding.length !== projection.dimensions,
+                  ) ??
+                  (embeddingProjections.length === 1 ?
+                    embeddingProjections[0]
+                  : undefined);
+                if (dimensionProjection !== undefined) {
+                  const mapped = mapVectorWriteError(error, {
+                    nodeKind: params.kind,
+                    fieldPath: dimensionProjection.fieldPath,
+                  });
+                  if (mapped !== error) throw mapped;
+                }
+                return contributionMaterializer.refuseUnavailableNodeInsertProjections(
+                  params.graphId,
+                  {
+                    fulltext: plan.projections.some(
+                      (projection) => projection.kind === "fulltext",
+                    ),
+                    vectorSlots: vectorSlotsFromManagedNodeCreatePlan(
+                      params,
+                      plan,
+                    ),
+                  },
+                  error,
+                );
+              },
+              ...(transactionScoped ?
+                {
+                  schemaGraphWriteLockNamespace:
+                    RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
+                  edgeCardinalityInsertFusion: true,
+                  nodeClaimInsertFusion: true,
+                }
+              : {}),
+              tableExistenceCache: { cacheExisting: false },
+            },
+          }),
+        );
+
+        return applyFulltextGate(
+          { ...commonOperationMembers, ...fulltextMembers },
+          context.fulltextGate,
+        );
       },
     },
-    lockSchemaVersionForWrite,
-    compile: executionAdapter.compile,
-    capabilities,
-    fulltextStrategy,
-    ...(vectorStrategy === undefined ? {} : { vectorStrategy }),
-    dialect: "postgres",
-    tableNames,
-    ...(fenceTarget.fenceSql === undefined ?
-      {}
-    : { fenceSql: fenceTarget.fenceSql }),
-  });
+    {
+      name: "dialect",
+      build: (
+        context: PostgresOperationContext,
+      ): EngineInlineMembers &
+        Pick<TransactionBackend, "execute"> &
+        Pick<GraphBackend, "hybridSearch"> &
+        Pick<InternalOperationBackend, "upsertHeterogeneousNodes"> => {
+        const { executionAdapter, capabilities } = context;
+        const {
+          execAll,
+          vectorSearchGucOverrides,
+          runVectorSearch,
+          lockActiveSchemaVersion,
+        } = context.helpers();
 
-  // `hybridSearch` is not part of the shared assembly — see
-  // `vectorEmbeddingMethods`'s own comment above. `catalog` is the root's
-  // own bag when the caller supplied one (`options.catalog`, threaded
-  // through from `EngineProvisioning.catalog` — the SAME object exposed as
-  // `backend.catalog`, built once); when absent — the transaction-scoped
-  // call, which shares no bag of its own — this builds a fresh one bound to
-  // THIS call's own `db`/`executionAdapter` (the pinned transaction client),
-  // so every catalog probe on a transaction-scoped backend runs on the
-  // transaction's own session. `lineage` and `recordedTime`, unlike
-  // `catalog`, have no transaction-scoped fallback to build: each is simply
-  // carried through (`options.lineage`/`options.recordedTime`, the SAME
-  // objects exposed as `backend.lineage`/`backend.recordedTime`) so a
-  // profile-supplied capability reaches a `transaction()` handle exactly as
-  // `catalog` does, and stays absent when the profile declares none.
-  const result: InternalOperationBackend = {
-    ...operations,
-    ...(transactionScoped ?
-      {
-        async upsertHeterogeneousNodes(params: HeterogeneousNodeUpsertParams) {
-          if (params.entries.length === 0) return [];
-          const timestamp = nowIso();
-          const storedLowerBound = resolveStampedValidityLowerBound(
-            undefined,
-            undefined,
-            timestamp,
-          );
-          const inputRows = sql.join(
-            params.entries.map(
-              (entry, index) =>
-                sql`(${params.schemaFence.graphId}, ${entry.kind}, ${entry.id}, ${JSON.stringify(entry.props)}, ${JSON.stringify(entry.updateProps)}, ${index})`,
-            ),
-            sql`, `,
-          );
-          const nodes = sql.identifier(tableNames.nodes);
-          const schemaVersions = sql.identifier(
-            requireDefined(tableNames.schemaVersions),
-          );
-          const query = sql`
-            WITH "schema_fence" AS (
-              SELECT 1 FROM ${schemaVersions}
-              WHERE graph_id = ${params.schemaFence.graphId}
-                AND version = ${params.schemaFence.expectedVersion}
-                AND is_active = TRUE
-              FOR SHARE
-            ), "input_rows" (graph_id, kind, id, create_props, update_props, ord) AS (
-              VALUES ${inputRows}
-            ), "upserted" AS (
-              INSERT INTO ${nodes} AS "target"
-                (graph_id, kind, id, props, version, valid_from, valid_to, created_at, updated_at)
-              SELECT graph_id, kind, id, create_props::jsonb, 1, ${storedLowerBound}, NULL, ${timestamp}, ${timestamp}
-              FROM "input_rows" CROSS JOIN "schema_fence"
-              ON CONFLICT (graph_id, kind, id) DO UPDATE SET
-                props = CASE
-                  WHEN "target".deleted_at IS NULL THEN "target".props || (
-                    SELECT update_props::jsonb FROM "input_rows"
-                    WHERE graph_id = "target".graph_id
-                      AND kind = "target".kind
-                      AND id = "target".id
+        /**
+         * The write-fence half of a managed write on PostgreSQL: locks the active
+         * schema row (or refuses, per the resolved fence plan) and asserts the
+         * version it holds. An empty locked read is not evidence of an absent
+         * active version — see `lockActiveSchemaVersion`'s own comment — so the
+         * settled-version read below is a fresh, unlocked read naming the version
+         * honestly rather than a retry of the locked one.
+         */
+        async function lockSchemaVersionForWrite(
+          params: LockSchemaVersionForWriteParams,
+        ): Promise<void> {
+          if (!transactionScoped) {
+            throw new ConfigurationError(
+              "The schema write fence requires an explicit PostgreSQL transaction.",
+              {
+                code: "SCHEMA_WRITE_FENCE_TRANSACTION_REQUIRED",
+                graphId: params.graphId,
+              },
+            );
+          }
+          const locked = await lockActiveSchemaVersion(params.graphId);
+          if (locked !== undefined) {
+            assertActiveSchemaVersion(
+              params.graphId,
+              params.expectedVersion,
+              locked,
+            );
+            return;
+          }
+
+          // An empty locked read is not evidence of an absent active version. At
+          // `read committed`, a `FOR SHARE` read that blocks behind an in-flight
+          // schema commit rechecks only the row versions its own statement snapshot
+          // saw: once that commit lands, the row this statement waited on no longer
+          // satisfies `is_active = TRUE`, and the winner's freshly inserted active
+          // row was never in the snapshot to be substituted in.
+          //
+          // Either way this transaction holds no share lock on an active row, so the
+          // write is rejected. That is why the version reported below needs no lock
+          // of its own — and why the fence must NOT retry the locked read: the
+          // dropped row keeps the share lock the first read took on it, so a second
+          // `FOR SHARE` waits on the row the *next* schema commit has already taken
+          // `FOR UPDATE` while that commit waits on the dropped row in its
+          // deactivate-all. PostgreSQL breaks the cycle by killing one of the two,
+          // and the schema commit — waiting first, so timing out first — is the one
+          // that dies.
+          //
+          // A non-locking read names the version honestly: a schema commit's
+          // deactivate-then-insert pair is atomic, so no committed state has zero
+          // active rows for a graph that has one, and an ordinary read never waits
+          // and so has no recheck to be fooled by. It yields `0` only for a graph
+          // that genuinely has no active version. A rollback landing back on
+          // `expectedVersion` reports `expected === actual`; the rejection stands,
+          // because nothing is holding the fence.
+          const settled = await context.self().getActiveSchema(params.graphId);
+          throw new StaleVersionError({
+            graphId: params.graphId,
+            expected: params.expectedVersion,
+            actual: settled?.version ?? 0,
+          });
+        }
+
+        // `hybridSearch` is the one embedding-adjacent member NOT shared with
+        // SQLite (it composes the vector leg with `operationStrategy`'s
+        // single-statement hybrid SQL, which is dialect-owned) — kept inline,
+        // gated the same way `vectorEmbeddingMethods` always has been. It also
+        // needs an active fulltext strategy for its fulltext leg, so it is
+        // additionally gated on `fulltextStrategy` — a fulltext-off backend
+        // falls back to the store's multi-statement RRF path just like a
+        // vector-off one already does.
+        const vectorEmbeddingMethods =
+          vectorStrategy === undefined || fulltextStrategy === undefined ?
+            {}
+          : {
+              // Single-statement hybrid needs ROW_NUMBER(); a capability
+              // profile that disables window functions keeps the store's
+              // multi-statement fallback by simply not exposing the member.
+              ...(capabilities.windowFunctions ?
+                {
+                  async hybridSearch(
+                    params: HybridSearchParams,
+                  ): Promise<readonly HybridSearchRow[]> {
+                    assertVectorSearchLimit(params.limit);
+                    // Source depths get the same boundary validation the fallback
+                    // path applies (vectorSearch validates its limit; the fulltext
+                    // depth is validated inside buildFulltextSearch).
+                    assertVectorSearchLimit(params.vector.k);
+                    assertPgvectorEfSearch(params.vector.efSearch);
+                    const slot = vectorSlotFromParams({
+                      graphId: params.graphId,
+                      nodeKind: params.nodeKind,
+                      fieldPath: params.vector.fieldPath,
+                      dimensions: params.vector.dimensions,
+                      metric: params.vector.metric,
+                      indexType: params.vector.indexType,
+                    });
+                    // Read-only, not marker-gated — see
+                    // `createVectorMembers`'s vectorSearch
+                    // (engine/members/vector-members.ts) for why.
+                    const candidates =
+                      params.candidates ??
+                      buildLiveNodeCandidates(
+                        tableNames.nodes,
+                        params.graphId,
+                        params.nodeKind,
+                        nowIso(),
+                      );
+                    const vectorParams: VectorSearchParams = {
+                      graphId: params.graphId,
+                      nodeKind: params.nodeKind,
+                      fieldPath: params.vector.fieldPath,
+                      queryEmbedding: params.vector.queryEmbedding,
+                      metric: params.vector.metric,
+                      dimensions: params.vector.dimensions,
+                      indexType: params.vector.indexType,
+                      limit: params.vector.k,
+                      ...(params.vector.minScore === undefined ?
+                        {}
+                      : { minScore: params.vector.minScore }),
+                    };
+                    // The vector leg references the statement's shared
+                    // tg_hybrid_cand CTE; the actual candidates SQL is emitted
+                    // once by buildHybridSearch.
+                    const vectorSql = vectorStrategy.buildSearch(
+                      slot,
+                      vectorParams,
+                      portableSql.raw("SELECT node_id FROM tg_hybrid_cand"),
+                    );
+                    const statement = operationStrategy.buildHybridSearch(
+                      { ...params, candidates },
+                      toDrizzleSql(vectorSql, "postgres"),
+                      params.vector.metric === "cosine",
+                    );
+                    const gucOverrides = await vectorSearchGucOverrides({
+                      indexType: params.vector.indexType,
+                      ...(params.vector.efSearch === undefined ?
+                        {}
+                      : { efSearch: params.vector.efSearch }),
+                    });
+                    let raw: readonly Record<string, unknown>[];
+                    try {
+                      raw = await runVectorSearch<Record<string, unknown>>(
+                        gucOverrides,
+                        statement,
+                      );
+                    } catch (error) {
+                      throw mapVectorWriteError(error, vectorParams);
+                    }
+                    return raw.map((row) => mapHybridSearchRow(row, toNodeRow));
+                  },
+                }
+              : {}),
+            };
+
+        return {
+          ...createEngineInlineMembers({
+            lockSchemaVersionForWrite,
+            compile: executionAdapter.compile,
+            capabilities,
+            dialect: "postgres",
+            tableNames,
+            fulltextStrategy,
+            ...(vectorStrategy === undefined ? {} : { vectorStrategy }),
+            ...(fenceTarget.fenceSql === undefined ?
+              {}
+            : { fenceSql: fenceTarget.fenceSql }),
+          }),
+          async execute<T>(query: CompiledRowsSql): Promise<readonly T[]> {
+            // Statements the compiler branded as containing an ANN index scan
+            // (inline `approximate: true`) get the same pgvector GUC wrapping
+            // the search facade applies — most importantly
+            // `hnsw.iterative_scan = strict_order`, without which a filtered
+            // approximate query starves at the default ef_search frontier.
+            // On pgvector < 0.8 the override list is empty and this falls
+            // through to the plain fast path.
+            const annTypes =
+              isSqlFragment(query) ? annIndexScanTypes(query) : undefined;
+            if (annTypes !== undefined && vectorStrategy !== undefined) {
+              const overrides: SearchGucOverride[] = [];
+              for (const indexType of annTypes) {
+                if (indexType !== "hnsw" && indexType !== "ivfflat") continue;
+                overrides.push(
+                  ...(await vectorSearchGucOverrides({ indexType })),
+                );
+              }
+              return runVectorSearch<T>(overrides, query);
+            }
+            return executionAdapter.execute<T>(query);
+          },
+          ...(transactionScoped ?
+            {
+              async upsertHeterogeneousNodes(
+                params: HeterogeneousNodeUpsertParams,
+              ) {
+                if (params.entries.length === 0) return [];
+                const timestamp = nowIso();
+                const storedLowerBound = resolveStampedValidityLowerBound(
+                  undefined,
+                  undefined,
+                  timestamp,
+                );
+                const inputRows = sql.join(
+                  params.entries.map(
+                    (entry, index) =>
+                      sql`(${params.schemaFence.graphId}, ${entry.kind}, ${entry.id}, ${JSON.stringify(entry.props)}, ${JSON.stringify(entry.updateProps)}, ${index})`,
+                  ),
+                  sql`, `,
+                );
+                const nodes = sql.identifier(tableNames.nodes);
+                const schemaVersions = sql.identifier(
+                  requireDefined(tableNames.schemaVersions),
+                );
+                const query = sql`
+                  WITH "schema_fence" AS (
+                    SELECT 1 FROM ${schemaVersions}
+                    WHERE graph_id = ${params.schemaFence.graphId}
+                      AND version = ${params.schemaFence.expectedVersion}
+                      AND is_active = TRUE
+                    FOR SHARE
+                  ), "input_rows" (graph_id, kind, id, create_props, update_props, ord) AS (
+                    VALUES ${inputRows}
+                  ), "upserted" AS (
+                    INSERT INTO ${nodes} AS "target"
+                      (graph_id, kind, id, props, version, valid_from, valid_to, created_at, updated_at)
+                    SELECT graph_id, kind, id, create_props::jsonb, 1, ${storedLowerBound}, NULL, ${timestamp}, ${timestamp}
+                    FROM "input_rows" CROSS JOIN "schema_fence"
+                    ON CONFLICT (graph_id, kind, id) DO UPDATE SET
+                      props = CASE
+                        WHEN "target".deleted_at IS NULL THEN "target".props || (
+                          SELECT update_props::jsonb FROM "input_rows"
+                          WHERE graph_id = "target".graph_id
+                            AND kind = "target".kind
+                            AND id = "target".id
+                        )
+                        ELSE EXCLUDED.props
+                      END,
+                      version = "target".version + 1,
+                      valid_from = CASE WHEN "target".deleted_at IS NULL THEN "target".valid_from ELSE EXCLUDED.valid_from END,
+                      valid_to = CASE WHEN "target".deleted_at IS NULL THEN "target".valid_to ELSE EXCLUDED.valid_to END,
+                      deleted_at = NULL,
+                      updated_at = EXCLUDED.updated_at
+                    RETURNING *
                   )
-                  ELSE EXCLUDED.props
-                END,
-                version = "target".version + 1,
-                valid_from = CASE WHEN "target".deleted_at IS NULL THEN "target".valid_from ELSE EXCLUDED.valid_from END,
-                valid_to = CASE WHEN "target".deleted_at IS NULL THEN "target".valid_to ELSE EXCLUDED.valid_to END,
-                deleted_at = NULL,
-                updated_at = EXCLUDED.updated_at
-              RETURNING *
-            )
-            SELECT "upserted".* FROM "upserted"
-            JOIN "input_rows" USING (graph_id, kind, id)
-            ORDER BY "input_rows".ord
-          `;
-          const rows = await execAll<Record<string, unknown>>(query);
-          return rows.map((row) => toNodeRow(row));
-        },
-      }
-    : {}),
-    ...vectorEmbeddingMethods,
-    catalog:
-      catalog ??
-      createPostgresCatalogProbes(
-        db,
+                  SELECT "upserted".* FROM "upserted"
+                  JOIN "input_rows" USING (graph_id, kind, id)
+                  ORDER BY "input_rows".ord
+                `;
+                const rows = await execAll<Record<string, unknown>>(query);
+                return rows.map((row) => toNodeRow(row));
+              },
+            }
+          : {}),
+          ...vectorEmbeddingMethods,
+        };
+      },
+    },
+    {
+      // Present only on an execution adapter with a compiled path, which a
+      // binding over a Drizzle transaction object does not have: its key set
+      // varies by binding path, so it is built for every object.
+      name: "executeRaw",
+      eager: true,
+      build: ({
         executionAdapter,
-        operationStrategy,
-        transactionScoped,
-        allocationSchema,
-      ),
-    ...(lineage === undefined ? {} : { lineage }),
-    ...(recordedTime === undefined ? {} : { recordedTime }),
+      }: PostgresOperationContext): Pick<TransactionBackend, "executeRaw"> => {
+        const executeCompiled = executionAdapter.executeCompiled;
+        const executeRawMethod: Pick<TransactionBackend, "executeRaw"> =
+          executeCompiled === undefined ?
+            {}
+          : {
+              async executeRaw<T>(
+                sqlText: string,
+                params: readonly unknown[],
+              ): Promise<readonly T[]> {
+                return executeCompiled<T>({ params, sql: sqlText });
+              },
+            };
+        return executeRawMethod;
+      },
+    },
+    {
+      name: "vector",
+      build: (context: PostgresOperationContext): VectorMembers => {
+        const { contributionMaterializer } = context;
+        const {
+          batchConfig,
+          execRun,
+          vectorSearchGucOverrides,
+          runVectorSearch,
+        } = context.helpers();
+        // Embedding write/search/index methods are present only when a vector
+        // strategy is wired. With `vector: false` (e.g. PGlite without pgvector)
+        // they are omitted, so `capabilities.vector` is absent and the store never
+        // routes embedding work here — mirroring a SQLite connection without
+        // sqlite-vec. Shared verbatim with the SQLite backend via
+        // `createVectorMembers`; the two genuine per-engine differences (the
+        // GUC-wrapped, ceiling-validated search override and the serial-fallback
+        // index build) are threaded through as `applySearchOverrides` and
+        // `runIndexBuild`.
+        const vectorMembers =
+          vectorStrategy === undefined ?
+            createVectorMembers({ vectorStrategy: undefined })
+          : createVectorMembers({
+              vectorStrategy,
+              execution: { execRun },
+              batchConfig,
+              tableNames,
+              contributionMaterializer,
+              operationStrategy,
+              async applySearchOverrides(query, params) {
+                // Validate `efSearch` against pgvector's `hnsw.ef_search` ceiling
+                // before `runVectorSearch` applies it via `set_config`.
+                assertPgvectorEfSearch(params.efSearch);
+                const gucOverrides = await vectorSearchGucOverrides(params);
+                return runVectorSearch(gucOverrides, query);
+              },
+              async runIndexBuild({ slot, indexStatement }) {
+                // Honor the `concurrent` flag materializeIndexes passes on Postgres
+                // so the ANN build doesn't take a write-blocking lock on a live
+                // table. execRun is autocommit, which CONCURRENTLY requires.
+                // Built-in pgvector HNSW/IVFFlat builds stage the build graph in
+                // dynamic shared memory, and resource-constrained hosts reject the
+                // allocation (SQLSTATE class 53 — e.g. containers with the 64MB
+                // /dev/shm default fail a 50k x 384-dim HNSW build with 53100
+                // from dsm_impl_posix). Retry serially: drop the INVALID
+                // leftover the failed CONCURRENTLY build leaves behind (its
+                // IF NOT EXISTS would otherwise mask the retry), pin the
+                // strategy table to parallel_workers = 0 (maintenance builds
+                // take min(storage parameter, max_parallel_maintenance_workers)),
+                // rebuild in local memory, and restore the setting.
+                const strategyTableName = vectorStrategy.tableName(
+                  slot.graphId,
+                  slot.nodeKind,
+                  slot.fieldPath,
+                );
+                await runPostgresVectorIndexBuild(
+                  vectorStrategy,
+                  execRun,
+                  strategyTableName,
+                  indexStatement,
+                  vectorStrategy.buildDropIndex?.(slot),
+                );
+              },
+            });
+        return vectorMembers;
+      },
+    },
+    {
+      name: "contribution",
+      build: (context: PostgresOperationContext) => {
+        const { execRun } = context.helpers();
+        const contributionOperationMembers = createContributionOperationMembers(
+          {
+            execRun,
+            operationStrategy,
+          },
+        );
+        return contributionOperationMembers;
+      },
+    },
+    // `hybridSearch` is not part of the shared assembly — see
+    // `vectorEmbeddingMethods`'s own comment above. `catalog` is the root's
+    // own bag when the caller supplied one (`options.catalog`, threaded
+    // through from `EngineProvisioning.catalog` — the SAME object exposed as
+    // `backend.catalog`, built once); when absent — the transaction-scoped
+    // call, which shares no bag of its own — this builds a fresh one bound to
+    // THIS call's own `db`/`executionAdapter` (the pinned transaction client),
+    // so every catalog probe on a transaction-scoped backend runs on the
+    // transaction's own session. `lineage` and `recordedTime`, unlike
+    // `catalog`, have no transaction-scoped fallback to build: each is simply
+    // carried through (`options.lineage`/`options.recordedTime`, the SAME
+    // objects exposed as `backend.lineage`/`backend.recordedTime`) so a
+    // profile-supplied capability reaches a `transaction()` handle exactly as
+    // `catalog` does, and stays absent when the profile declares none.
+    {
+      name: "catalog",
+      build: (context: PostgresOperationContext) => ({
+        catalog:
+          catalog ??
+          createPostgresCatalogProbes(
+            context.db,
+            context.executionAdapter,
+            operationStrategy,
+            transactionScoped,
+            allocationSchema,
+          ),
+      }),
+    },
+    {
+      name: "lineage",
+      build: (): Pick<InternalOperationBackend, "lineage"> =>
+        lineage === undefined ? {} : { lineage },
+    },
+    {
+      name: "recordedTime",
+      build: (): Pick<InternalOperationBackend, "recordedTime"> =>
+        recordedTime === undefined ? {} : { recordedTime },
+    },
+  ] as const;
+}
+
+/** A transaction-scoped backend's clear fence, run on that backend's own session. */
+function registerTransactionScopedClearFence(
+  backend: InternalOperationBackend,
+  context: PostgresOperationContext,
+): void {
+  registerSchemaClearFence(backend, (params) =>
+    context.helpers().lockSchemaVersionForClear(params),
+  );
+}
+
+/** One connection's transaction backends, each built on first read of its members. */
+type PostgresTransactionBackendFactory = (
+  binding: PostgresOperationBinding,
+) => InternalOperationBackend;
+
+function createPostgresTransactionBackendFactory(
+  constants: PostgresOperationConstants,
+): PostgresTransactionBackendFactory {
+  const build = createLazyBackendFactory<
+    PostgresOperationContext,
+    InternalOperationBackend
+  >(createPostgresOperationGroups(constants));
+  return (binding) => {
+    const context = createPostgresOperationContext(constants, binding);
+    const backend = build(context);
+    if (constants.transactionScoped) {
+      registerTransactionScopedClearFence(backend, context);
+    }
+    return backend;
   };
-  if (transactionScoped) {
-    registerSchemaClearFence(result, lockSchemaVersionForClear);
+}
+
+function createPostgresOperationBackend(
+  options: CreatePostgresOperationBackendOptions,
+): InternalOperationBackend {
+  const {
+    db,
+    executionAdapter,
+    atomicSqlProgramExecutor,
+    capabilities,
+    contributionMaterializer,
+    ...constants
+  } = options;
+  const context = createPostgresOperationContext(constants, {
+    db,
+    executionAdapter,
+    atomicSqlProgramExecutor,
+    capabilities,
+    contributionMaterializer,
+    observeEdgeInsertAbort: undefined,
+    rootDb: undefined,
+    fulltextGate: undefined,
+    self: () => backend,
+  });
+  const backend: InternalOperationBackend = buildBackendMembers(
+    createPostgresOperationGroups(constants),
+    context,
+  );
+  if (constants.transactionScoped) {
+    registerTransactionScopedClearFence(backend, context);
   }
-  return result;
+  return backend;
 }
 
 /**
@@ -5366,7 +5607,6 @@ function createPostgresOperationBackend(
  */
 type BoundTransactionBackend = Readonly<{
   backend: InternalOperationBackend;
-  contributionReadGate: ContributionMaterializer;
   drainAndClose: () => Promise<void>;
 }>;
 
@@ -5496,7 +5736,7 @@ function createTransactionBackend(
         ),
       );
     });
-  const txOperationBackend = createPostgresOperationBackend({
+  const txOperationBackend: InternalOperationBackend = options.factory({
     observeEdgeInsertAbort(error) {
       const native = resolveNativeTransactionState(backend);
       // The Store savepoint owns its inner rollback. Otherwise quarantine a
@@ -5508,26 +5748,19 @@ function createTransactionBackend(
     },
     db: options.db,
     executionAdapter: txExecutionAdapter,
-    ...(sessionAtomicSqlProgramExecutor === undefined ?
-      {}
-    : { atomicSqlProgramExecutor: sessionAtomicSqlProgramExecutor }),
-    adapterOptions: options.adapterOptions,
-    operationStrategy: options.operationStrategy,
-    tableNames: options.tableNames,
+    atomicSqlProgramExecutor: sessionAtomicSqlProgramExecutor,
     capabilities: sessionCapabilities,
-    fulltextStrategy: options.fulltextStrategy,
-    vectorStrategy: options.vectorStrategy,
     contributionMaterializer: txContributionMaterializer,
-    // The probe is process-wide truth, so the outer instance's is reused
-    // rather than a fresh one per transaction.
-    iterativeScanProbe: options.iterativeScanProbe,
-    schemaVersionsTable: options.schemaVersionsTable,
-    fenceTarget: options.fenceTarget,
-    transactionScoped: true,
     rootDb: options.rootDb,
-    allocationSchema: options.allocationSchema,
-    lineage: options.lineage,
-    recordedTime: options.recordedTime,
+    fulltextGate:
+      options.gateFulltext ?
+        {
+          assert: txContributionMaterializer.assertInitialized,
+          refuseUnavailable:
+            txContributionMaterializer.refuseUnavailableFulltext,
+        }
+      : undefined,
+    self: () => txOperationBackend,
   });
   const backend =
     options.isFirstParty ?
@@ -5556,7 +5789,6 @@ function createTransactionBackend(
 
   return {
     backend,
-    contributionReadGate: txContributionMaterializer,
     drainAndClose: txExecutionAdapter.drainAndClose,
   };
 }

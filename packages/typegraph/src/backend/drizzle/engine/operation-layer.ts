@@ -12,10 +12,8 @@
  * `contributionMaterializer` is threaded through as a dependency instead of
  * a closed-over binding.
  *
- * `createEngineOperationBackend` is the literal-assembly half: the object
- * every dialect's `create{Postgres,Sqlite}OperationBackend` returns, minus
- * the two members that genuinely cannot be shared (see its own doc
- * comment).
+ * `createEngineInlineMembers` is the other half: the members every dialect's
+ * operation backend carries by value rather than from a member group.
  */
 import type { FulltextStrategy } from "../../../query/dialect/fulltext-strategy";
 import type { SqlDialect } from "../../../query/dialect/types";
@@ -27,7 +25,6 @@ import type {
   BackendCapabilities,
   InsertNodeParams,
   ManagedNodeCreatePlan,
-  TransactionBackend,
 } from "../../types";
 import type { ContributionMaterializer } from "../contribution-materializations";
 import type { CompiledSqlQuery, ExecutableSql } from "../execution/types";
@@ -37,9 +34,6 @@ import {
 } from "../operation-backend-core";
 import { resolveAtomicNodeProjectionRequirements } from "../operations/node-projections";
 import type { TableExistenceCacheOptions } from "../operations/strategy";
-import type { ContributionOperationMembers } from "./members/contribution-members";
-import type { FulltextMembers } from "./members/fulltext-members";
-import type { VectorMembers } from "./members/vector-members";
 import type { EngineTableNames } from "./profile";
 
 /**
@@ -244,39 +238,13 @@ export function buildCommonOperationOptions(
   };
 }
 
-/**
- * What `createEngineOperationBackend` assembles into one
- * {@link InternalOperationBackend} literal, identically for either dialect.
- *
- * Every dependency here is already a finished member group or a single
- * dialect-owned closure — this function does no SQL of its own. The two
- * members it deliberately does NOT assemble are `execute` and `executeRaw`:
- * PostgreSQL's `execute` inspects the statement for an ANN index-scan brand
- * and re-wraps a filtered vector search in transaction-local GUC overrides,
- * and SQLite's `execute` / `executeRaw` both serialize through its queue —
- * neither is a body a shared assembly may pick between, so both stay
- * dialect-owned and arrive here pre-built as `rawSqlMembers`. `hybridSearch`
- * is the other member left out for the same reason (see each dialect
- * factory's own comment on `vectorEmbeddingMethods`): its dialect factory
- * spreads it onto this function's result afterward.
- */
-export type CreateEngineOperationBackendDeps = Readonly<{
-  /** `createCommonOperationBackend(buildCommonOperationOptions(...))` — built by the dialect factory's own `buildOperations` closure, which owns the execution primitives that options object closes over. */
-  commonOperationMembers: ReturnType<typeof createCommonOperationBackend>;
-  /** The transaction-scoped contribution stamp; see `./members/contribution-members`. */
-  contributionOperationMembers: ContributionOperationMembers;
-  /** The embedding CRUD/search/index group; see `./members/vector-members`. */
-  vectorMembers: VectorMembers;
-  /** The fulltext CRUD/search group; see `./members/fulltext-members`. */
-  fulltextMembers: FulltextMembers;
-  /** The dialect's raw-SQL escape hatch, built and bound to its own serialization story by the caller. */
-  rawSqlMembers: Pick<TransactionBackend, "execute" | "executeRaw">;
+/** What {@link createEngineInlineMembers} assembles: the dependencies that are members by value, plus the two closures. */
+export type EngineInlineMembersDeps = Readonly<{
   /**
    * The write-fence-holding half of a managed write: PostgreSQL's asserts
    * and holds a `FOR SHARE` row lock (or refuses, per the resolved fence
    * plan); SQLite's re-reads the active version under the writer slot its
-   * own transaction framing already holds. Genuinely different bodies, so
-   * threaded through as a finished closure rather than assembled here.
+   * own transaction framing already holds.
    */
   lockSchemaVersionForWrite: NonNullable<
     InternalOperationBackend["lockSchemaVersionForWrite"]
@@ -297,63 +265,6 @@ export type CreateEngineOperationBackendDeps = Readonly<{
    */
   fenceSql?: FenceSql | undefined;
 }>;
-
-/**
- * Assembles one dialect's {@link InternalOperationBackend} from its already-
- * built member groups and closures — the shared half of what
- * `create{Postgres,Sqlite}OperationBackend` return. See
- * {@link CreateEngineOperationBackendDeps} for what stays out and why.
- */
-export function createEngineOperationBackend(
-  deps: CreateEngineOperationBackendDeps,
-): InternalOperationBackend {
-  const {
-    commonOperationMembers,
-    contributionOperationMembers,
-    vectorMembers,
-    fulltextMembers,
-    rawSqlMembers,
-    lockSchemaVersionForWrite,
-    compile,
-    capabilities,
-    dialect,
-    tableNames,
-    fulltextStrategy,
-    vectorStrategy,
-    fenceSql,
-  } = deps;
-
-  return {
-    ...commonOperationMembers,
-    ...rawSqlMembers,
-    ...vectorMembers,
-    ...contributionOperationMembers,
-    ...createEngineInlineMembers({
-      lockSchemaVersionForWrite,
-      compile,
-      capabilities,
-      dialect,
-      tableNames,
-      fulltextStrategy,
-      ...(vectorStrategy === undefined ? {} : { vectorStrategy }),
-      ...(fenceSql === undefined ? {} : { fenceSql }),
-    }),
-    ...fulltextMembers,
-  };
-}
-
-/** What {@link createEngineInlineMembers} assembles: the dependencies that are members by value, plus the two closures. */
-export type EngineInlineMembersDeps = Pick<
-  CreateEngineOperationBackendDeps,
-  | "lockSchemaVersionForWrite"
-  | "compile"
-  | "capabilities"
-  | "dialect"
-  | "tableNames"
-  | "fulltextStrategy"
-  | "vectorStrategy"
-  | "fenceSql"
->;
 
 /** The members every dialect's operation backend carries inline rather than from a member group. */
 export type EngineInlineMembers = Pick<

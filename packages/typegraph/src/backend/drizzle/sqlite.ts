@@ -2322,7 +2322,7 @@ export function buildSqliteEngineProfile(
         // No interactive lock-mode control on the DO storage runner; the
         // serialized queue (always present — DO is sync) provides the
         // single-writer ordering that "immediate" gives the other paths.
-        // Raw txBackend (no `gateFulltext`, unlike the business
+        // Raw txBackend (no fulltext gate, unlike the business
         // `transaction()` do-sqlite branch). Schema-version commits remain
         // data-only; administrative removal cleanup may use the target's
         // transaction-scoped DDL primitive.
