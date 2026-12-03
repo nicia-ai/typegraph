@@ -1,4 +1,5 @@
 import { deriveBackend, projectGraphBackend } from "../backend/derive-backend";
+import { dispatch } from "../backend/statements";
 import {
   type EdgeRow,
   type GraphBackend,
@@ -506,7 +507,9 @@ export function createRecordedReadService(
       settleAll(
         chunk(uniqueIds, recordedPointReadIdChunk(backend)).map(
           (idChunk) => () =>
-            backend.execute<Record<string, unknown>>(
+            dispatch<Record<string, unknown>>(
+              backend,
+              "execute",
               asCompiledSelectSql(sql`
                 SELECT * FROM ${table} ${aliasSql}
                 WHERE ${aliasSql}.graph_id = ${graphId}
@@ -561,7 +564,9 @@ export function createRecordedReadService(
     const orderBy = recordedScanOrderBy(binding, aliasSql);
     const rows = await withRelationsPrecondition(
       backend,
-      backend.execute<Record<string, unknown>>(
+      dispatch<Record<string, unknown>>(
+        backend,
+        "execute",
         asCompiledSelectSql(sql`
           SELECT * FROM ${table} ${aliasSql}
           WHERE ${aliasSql}.graph_id = ${graphId}
