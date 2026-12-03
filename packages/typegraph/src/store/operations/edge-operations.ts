@@ -5642,8 +5642,7 @@ export async function executeEdgeBulkGetOrCreateByEndpoints<G extends GraphDef>(
       Pick<GraphReadBackend, "findEdgesByHeterogeneousEndpointSet">,
   ): Promise<ReadonlyMap<string, readonly BackendEdgeRow[]>> {
     const rowsByEndpoint = new Map<string, readonly BackendEdgeRow[]>();
-    const setRead = reader.findEdgesByHeterogeneousEndpointSet;
-    if (setRead !== undefined) {
+    if (hasStatement(reader, "findEdgesByHeterogeneousEndpointSet")) {
       for (const endpointKey of uniqueEndpoints.keys()) {
         rowsByEndpoint.set(endpointKey, []);
       }
@@ -5670,14 +5669,18 @@ export async function executeEdgeBulkGetOrCreateByEndpoints<G extends GraphDef>(
           },
         );
       }
-      const rows = await setRead({
-        graphId: ctx.graphId,
-        side: "from",
-        endpoints: [...sourceEndpoints.values()],
-        edgeKinds: [kind],
-        excludeDeleted: false,
-        temporalMode: "includeTombstones",
-      });
+      const rows = await dispatch(
+        reader,
+        "findEdgesByHeterogeneousEndpointSet",
+        {
+          graphId: ctx.graphId,
+          side: "from",
+          endpoints: [...sourceEndpoints.values()],
+          edgeKinds: [kind],
+          excludeDeleted: false,
+          temporalMode: "includeTombstones",
+        },
+      );
       const mutableRows = new Map<string, BackendEdgeRow[]>();
       for (const row of rows) {
         const endpointKey = buildEndpointPairKey(
