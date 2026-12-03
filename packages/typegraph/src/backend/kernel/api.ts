@@ -1,0 +1,764 @@
+/**
+ * The frozen kernel API (s8-design §14.2, amended by §15): types and
+ * signatures only. The runtime entries live in `./index.ts`.
+ *
+ * The scope of every statement is the per-transaction backend object itself,
+ * or an audited projection derived from it through `derive-backend.ts`. The
+ * kernel adds what that object cannot carry: call/unit admission per
+ * `specs/TransactionSession.tla`, the override stacks (per operation and per
+ * session), capability attenuation, epoch-path evidence bound to the fence's
+ * observed acquisition, and the query bracket.
+ *
+ * The cross-copy entry protocol is not part of this freeze: it is added
+ * beside these types, without changing them.
+ */
+import type { CompiledRowsSql } from "../../query/sql-intent";
+import type { GRAPH_BACKEND_MEMBER_CLASSES } from "../member-classes";
+import type {
+  BackendCapabilities,
+  GraphBackend,
+  GraphCommandSession,
+  GraphWriteFenceAcquisition,
+  TransactionBackend,
+  TrustedImportSession,
+} from "../types";
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+type Callable = (this: void, ...args: never[]) => unknown;
+
+type FunctionKeysOf<T> = {
+  [K in keyof T]-?: NonNullable<T[K]> extends Callable ? K : never;
+}[keyof T] &
+  string;
+
+type ClassMember<C extends keyof typeof GRAPH_BACKEND_MEMBER_CLASSES> =
+  (typeof GRAPH_BACKEND_MEMBER_CLASSES)[C][number];
+
+/** Facts (identity class) and the entries the kernel itself owns. Never dispatched. */
+export type NonDispatchedKey =
+  | ClassMember<"identity">
+  | "compileSql"
+  | "transaction"
+  | "schemaWriteTransaction"
+  | "close";
+
+/** Locks and fences a write takes before it decides anything (`member-classes.ts`). */
+export type ControlKey = ClassMember<"control">;
+
+/** The bag members of `GraphBackend` that hold executable members. */
+export type PortBagKey = "commands" | "catalog" | "lineage" | "recordedTime";
+
+type PortBag<B extends PortBagKey> = NonNullable<GraphBackend[B]>;
+
+/** Bag members that are data or pure functions: read as facts, never dispatched. */
+type PortFactMember<B extends PortBagKey> =
+  B extends "commands" ? "session"
+  : B extends "catalog" ? "indexBehavior"
+  : B extends "recordedTime" ? "source"
+  : never;
+
+/** Executable bag members, as dotted keys: `commands.execute`, `catalog.dropInvalidIndex`, … */
+export type PortKey = {
+  [
+    B in PortBagKey
+  ]: `${B}.${Exclude<FunctionKeysOf<PortBag<B>>, PortFactMember<B>>}`;
+}[PortBagKey];
+
+/** Statement members: every function member that is neither control, fact nor kernel entry. */
+export type StatementKey = Exclude<
+  FunctionKeysOf<GraphBackend>,
+  ControlKey | NonDispatchedKey
+>;
+
+/** Everything `dispatch` accepts. */
+export type DispatchKey = StatementKey | ControlKey | PortKey;
+
+/** Keys whose member a backend may omit. Presence is per backend object, read with `hasStatement`. */
+export type OptionalDispatchKey = {
+  [K in DispatchKey]: K extends `${infer B extends PortBagKey}.${string}` ?
+    undefined extends GraphBackend[B] ?
+      K
+    : never
+  : K extends keyof GraphBackend ?
+    undefined extends GraphBackend[K] ?
+      K
+    : never
+  : never;
+}[DispatchKey];
+
+/**
+ * Keys whose member is generic in its result (round-3 finding 4). Inference
+ * over a generic member erases its type parameter, so these three have
+ * explicit overloads on `dispatch` and explicit override types. Frozen in
+ * `C0-frozen-keys.ts` (`FROZEN_GENERIC_KEYS`), re-derived from the checker by
+ * `tests/kernel/frozen-keys.test.ts` (signature.typeParameters), so a new
+ * generic member fails there instead of silently returning `unknown` rows.
+ */
+export type GenericDispatchKey = "execute" | "executeRaw" | "trustedImport";
+
+/** Every key whose signature `DispatchArgs` / `DispatchResult` derive exactly. */
+export type PlainDispatchKey = Exclude<DispatchKey, GenericDispatchKey>;
+
+/**
+ * Port members that take the session they run on as their first argument
+ * (`LineageSession` / `RecordedTimeSession`). `dispatch` supplies the
+ * operation's own backend; callers never pass a session.
+ */
+type SessionParameterKey =
+  "lineage.revision" | "lineage.changesSince" | "recordedTime.revisionNow";
+
+type MemberOf<K extends DispatchKey> =
+  K extends `${infer B extends PortBagKey}.${infer M}` ?
+    M extends keyof PortBag<B> ?
+      NonNullable<PortBag<B>[M]>
+    : never
+  : K extends keyof GraphBackend ? NonNullable<GraphBackend[K]>
+  : never;
+
+type Tail<T extends readonly unknown[]> =
+  T extends readonly [unknown, ...infer Rest] ? Rest : never;
+
+// eslint-disable-next-line unicorn/name-replacements -- the frozen kernel API's name, spelled by the call-site recipe
+export type DispatchArgs<K extends PlainDispatchKey> =
+  MemberOf<K> extends (...args: infer A) => unknown ?
+    K extends SessionParameterKey ?
+      Tail<A>
+    : A
+  : never;
+
+export type DispatchResult<K extends PlainDispatchKey> =
+  MemberOf<K> extends (...args: never[]) => infer R ? R : never;
+
+type TrustedImportOptions = Parameters<
+  NonNullable<GraphBackend["trustedImport"]>
+>[1];
+
+/**
+ * Keys recorded capture may override: entity, sidecar and bulk writes, the
+ * raw-write guards (`rawWriteGuards` refuses these two under capture), and
+ * the command port. No control key, so a lock never reaches capture.
+ */
+export type CaptureKey =
+  | Extract<
+      | ClassMember<"entityWrite">
+      | ClassMember<"sidecarWrite">
+      | ClassMember<"bulkWrite">
+      | "executeStatement"
+      | "executeDdl",
+      StatementKey
+    >
+  | "commands.execute";
+
+// ---------------------------------------------------------------------------
+// Generations, units, calls, scope
+// ---------------------------------------------------------------------------
+
+declare const GENERATION: unique symbol;
+declare const UNIT: unique symbol;
+declare const CALL: unique symbol;
+export type GenerationId = number & Readonly<{ [GENERATION]: true }>;
+export type UnitId = number & Readonly<{ [UNIT]: true }>;
+export type CallId = number & Readonly<{ [CALL]: true }>;
+
+/** `(unit, epoch)` from the generation's root unit down to a unit, root first. */
+export type EpochPath = readonly Readonly<{ unit: UnitId; epoch: number }>[];
+
+/**
+ * SQL savepoint semantics (§15 ruling 9, refined by KT N3/N4). `open` units
+ * are established. A successful `ROLLBACK TO U` keeps U `open` at
+ * `epoch + 1` for its single retry and turns every descendant (released ones
+ * included) `rolledBack`, which is terminal. U cannot be recovered again
+ * (`UNIT_RECOVERED`); KT-1 projects "open at epoch ≥ 1" onto the spec's
+ * `"rolledback"`. `pending`: an effect may have landed after a failure.
+ * `aborted`: a PG statement error in the unit, after which only
+ * `ROLLBACK TO` is accepted.
+ */
+export type UnitState =
+  "open" | "pending" | "aborted" | "released" | "rolledBack" | "failed";
+
+/** A root read (queries, `withRootRead`) or anything else. */
+export type CallKind = "read" | "write";
+
+/**
+ * Where a statement runs: the session's backend object (the lazy
+ * per-transaction backend on first-party engines, the caller's object on
+ * custom ones, or a projection narrowed onto the session) plus the kernel
+ * position it occupies. Minted only by the kernel, which never copies,
+ * spreads or re-derives `backend`.
+ */
+export type KernelScope<B extends TransactionBackend = TransactionBackend> =
+  Readonly<{
+    backend: B;
+    session: GraphCommandSession;
+    generation: GenerationId;
+    unit: UnitId;
+    call: CallId;
+    kind: CallKind;
+    /**
+     * The epoch path of `unit` when this operation was minted (KT N1). An
+     * operation whose path is no longer current is stale: every entry on it
+     * refuses per `pathCurrency` before any statement.
+     */
+    path: EpochPath;
+  }>;
+
+/** Receipt attribution for one root call: effect-bearing statements that settled. */
+export type ChargeSink = Readonly<{ effect: (key: DispatchKey) => void }>;
+
+// ---------------------------------------------------------------------------
+// Overrides (round-2 P0-1; round-3 findings 1, 3, 4, 7)
+// ---------------------------------------------------------------------------
+
+export type OverrideFor<K extends PlainDispatchKey> = (
+  this: void,
+  next: (...args: DispatchArgs<K>) => DispatchResult<K>,
+  ...args: DispatchArgs<K>
+) => DispatchResult<K>;
+
+/** The generic keys' overrides stay generic: an override sees and returns the caller's row type. */
+export type GenericOverrides = Readonly<{
+  execute?: <Row>(
+    this: void,
+    next: (query: CompiledRowsSql) => Promise<readonly Row[]>,
+    query: CompiledRowsSql,
+  ) => Promise<readonly Row[]>;
+  executeRaw?: <Row>(
+    this: void,
+    next: (
+      sqlText: string,
+      params: readonly unknown[],
+    ) => Promise<readonly Row[]>,
+    sqlText: string,
+    params: readonly unknown[],
+  ) => Promise<readonly Row[]>;
+  trustedImport?: <T>(
+    this: void,
+    next: (
+      fn: (session: TrustedImportSession) => Promise<T>,
+      options?: TrustedImportOptions,
+    ) => Promise<T>,
+    fn: (session: TrustedImportSession) => Promise<T>,
+    options?: TrustedImportOptions,
+  ) => Promise<T>;
+}>;
+
+/**
+ * One table over statement, control and port keys. An overlay registers only
+ * the keys it overrides; `dispatch` resolves every key through the stack.
+ */
+export type OverrideTable = Readonly<{
+  [K in PlainDispatchKey]?: OverrideFor<K>;
+}> &
+  GenericOverrides;
+
+/**
+ * What recorded capture may register. Every non-capture key is present as
+ * `?: never`, so a value typed `OverrideTable` (or any table holding a
+ * control key) is not assignable to it, by annotation or by inference
+ * (round-3 finding 7). The installers also take it through an exact-key
+ * generic and re-check its own keys at run time (`CAPTURE_TABLE_KEY`).
+ */
+export type CaptureOverrideTable = Readonly<
+  {
+    [K in Extract<CaptureKey, PlainDispatchKey>]?: OverrideFor<K>;
+  } & Partial<Record<Exclude<DispatchKey, CaptureKey>, never>>
+>;
+
+/**
+ * `T` with every key outside `Allowed` forced to be absent (the exact-key
+ * constraint): a `T` inferred from, or annotated as, a wider table fails.
+ */
+export type ExactKeys<T, Allowed extends PropertyKey> = T &
+  Readonly<Partial<Record<Exclude<keyof T, Allowed>, never>>>;
+
+/**
+ * How an override stack affects `capabilities` (finding 3). `"attenuate"`
+ * applies `capabilitiesUnderOverrides` (THE decision, extracted from
+ * `deriveBackend`'s `withdrawUnrestatedNodeUpdatePrecondition` into
+ * `src/backend/capability-attenuation.ts` and called by both): replacing a
+ * node-row write withdraws `nodeUpdatePrecondition`, replacing `lockNodes`
+ * lowers `"held-read"` to `"version-and-props"`. `"restate"` is today's
+ * overlay that passes `capabilities: base.capabilities`: the overrider
+ * upholds them. Required, so no caller inherits a guarantee by omission.
+ */
+export type CapabilityAttestation = "attenuate" | "restate";
+
+/** The Store's operation as the kernel sees it. Opaque outside the kernel; minted only by kernel entries. */
+export type KernelOperation<B extends TransactionBackend = TransactionBackend> =
+  Readonly<{
+    scope: KernelScope<B>;
+    /** Session-installed tables first (outermost), then this operation's own. */
+    overrides: readonly OverrideTable[];
+    /** `scope.backend.capabilities` after every table's attestation, computed once per table push. */
+    capabilities: BackendCapabilities;
+    charge: ChargeSink;
+  }>;
+
+// ---------------------------------------------------------------------------
+// Evidence (round-2 P0-2; round-3 findings 9, 10)
+// ---------------------------------------------------------------------------
+
+export type EvidenceKind = "lock" | "isolation" | "fence";
+
+/**
+ * Minted only after the fence statement succeeded, from what THAT statement
+ * reported (`readGraphWriteFenceAcquisition`, the one reader): the session's
+ * effective isolation and whether the fence row advanced. Never from a
+ * requested option or a server default.
+ */
+export type Evidence = Readonly<{
+  kind: EvidenceKind;
+  graphId: string;
+  generation: GenerationId;
+  /** The minting unit's epoch path at mint time. */
+  path: EpochPath;
+  acquisition: GraphWriteFenceAcquisition;
+}>;
+
+export type EvidenceRefusalCode =
+  | "EVIDENCE_OTHER_GENERATION"
+  | "EVIDENCE_GENERATION_ENDED"
+  | "EVIDENCE_OTHER_GRAPH"
+  | "EVIDENCE_UNIT_ROLLED_BACK"
+  | "EVIDENCE_EPOCH_ADVANCED"
+  | "EVIDENCE_NOT_ON_PATH";
+
+export type EvidenceRefusal = Readonly<{
+  code: EvidenceRefusalCode;
+  unit: UnitId | undefined;
+}>;
+
+/**
+ * The fence questions, each answered by its one owner in
+ * `command-contract.ts`: `observesPostFenceCommits` and
+ * `observesEveryEarlierFenceHolder`.
+ */
+export type FenceQuestion = "post-fence-commits" | "every-earlier-holder";
+
+/**
+ * THE decision a consumer acts on ("return the decision, not a flag"). The
+ * consumer maps each refusal to the typed error it throws today; it never
+ * re-reads isolation or the fence row.
+ */
+export type FenceDecision =
+  | Readonly<{ decision: "admitted"; acquisition: GraphWriteFenceAcquisition }>
+  | Readonly<{ decision: "evidence-refused"; refusal: EvidenceRefusal }>
+  | Readonly<{
+      decision: "stale-snapshot";
+      acquisition: GraphWriteFenceAcquisition;
+    }>;
+
+// ---------------------------------------------------------------------------
+// Observable state, refusals and predicates (the KT-3 injection seam)
+// ---------------------------------------------------------------------------
+
+export type KernelRefusalCode =
+  | "GENERATION_ENDED"
+  | "GENERATION_DOOMED"
+  | "ENGINE_ENDED"
+  | "SETTLING"
+  | "CALL_ENDED"
+  | "UNIT_FAILED"
+  | "UNIT_BESIDE_SIBLING"
+  | "RELEASE_WITH_PENDING"
+  /** `hasStatement` would answer false: the member read is not a function. Refused before any statement. */
+  | "MEMBER_ABSENT"
+  /** A capture table carries a non-capture key at run time. */
+  | "CAPTURE_TABLE_KEY"
+  /** A session backend narrowed to a value not derived from it through `derive-backend.ts`. */
+  | "SESSION_BACKEND_NOT_DERIVED"
+  /** A cross-copy operation whose bridge protocol this copy does not speak. */
+  | "FOREIGN_OPERATION_PROTOCOL"
+  /** The operation's unit is released or rolled back (N2). */
+  | "UNIT_CLOSED"
+  /** A unit on the operation's path was rolled back to since it was minted (N1/N2). */
+  | "UNIT_EPOCH_ADVANCED"
+  /** A second `rollbackUnit` on a unit that already used its one recovery (N3). */
+  | "UNIT_RECOVERED"
+  /** `endCall` reports a result the kernel's own state contradicts (N7). */
+  | "CALL_RESULT_CONTRADICTED";
+
+export type KernelRefusal = Readonly<{
+  code: KernelRefusalCode;
+  key: DispatchKey | undefined;
+}>;
+
+export type CallResult = "ok" | "refusal" | "failure" | "refused";
+export type NetEffect = "yes" | "no" | "unknown";
+
+/**
+ * Kernel state, shaped so KT-1 projects it onto the spec's variables
+ * `gen, doomed, cb, call, unit, unitState, tx` without interpretation. The
+ * spec has one unit level; `units` carries the full tree.
+ */
+export type GenerationView = Readonly<{
+  gen: "live" | "aborted" | "ended";
+  doomed: boolean;
+  settle: "running" | "returned" | "threw";
+  calls: ReadonlyMap<CallId, "active" | "refusing">;
+  unitHolder: CallId | undefined;
+  units: ReadonlyMap<
+    UnitId,
+    Readonly<{
+      parent: UnitId | undefined;
+      holder: CallId | undefined;
+      state: UnitState;
+      epoch: number;
+      pending: number;
+    }>
+  >;
+  outcome: "open" | "committed" | "rejected";
+}>;
+
+/**
+ * Every decision the TLA model names, one owner each. Production uses
+ * `DEFAULT_KERNEL_PREDICATES`; KT-3 passes a table with one predicate
+ * replaced by its mutant. No `vi.spyOn`.
+ */
+export type KernelPredicates = Readonly<{
+  admissionRefusal: (generation: GenerationView) => KernelRefusal | undefined;
+  /** Consumes `pathCurrency` for the operation's own path (N2), then the unit's state. */
+  statementRefusal: (
+    generation: GenerationView,
+    path: EpochPath,
+  ) => KernelRefusal | undefined;
+  unitOpenRefusal: (
+    generation: GenerationView,
+    call: CallId,
+    parent: UnitId,
+  ) => KernelRefusal | undefined;
+  releaseRefusal: (
+    generation: GenerationView,
+    unit: UnitId,
+  ) => KernelRefusal | undefined;
+  recoveryFailureDooms: (generation: GenerationView, unit: UnitId) => boolean;
+  observeStatementFailure: (
+    generation: GenerationView,
+    unit: UnitId,
+    afterEffect: boolean,
+  ) => "doom" | "unit-pending" | "none";
+  doomOnCallEnd: (
+    generation: GenerationView,
+    result: CallResult,
+    net: NetEffect,
+  ) => boolean;
+  drainBeforeSettle: (generation: GenerationView) => boolean;
+  /**
+   * Precedence (N11): generation (`OTHER_GENERATION`, then
+   * `GENERATION_ENDED` when `outcome !== "open"` or `gen !== "live"`) →
+   * graph → the presenter's own path (`pathCurrency`, mapped to the
+   * `EVIDENCE_*` codes) → `evidence.path` (`pathCurrency`) → reachability
+   * (`NOT_ON_PATH`).
+   */
+  evidenceRefusal: (
+    generation: GenerationView,
+    evidence: Evidence,
+    presenting: EpochPath,
+  ) => EvidenceRefusal | undefined;
+}>;
+
+// ---------------------------------------------------------------------------
+// Statements the kernel itself issues (savepoints, end of generation)
+// ---------------------------------------------------------------------------
+
+/**
+ * What a failed statement did, as the engine's receipts show it (N5). The
+ * transaction entry supplies it from today's evidence
+ * (`statement-failure-evidence.ts`, `no-change-receipt.ts`, the SQLite end
+ * probe); the kernel holds no dialect. `dispatch` decides from it among
+ * StatementError (`abort`), failure after effect (`effect: "possible"`) and
+ * engine end.
+ */
+export type FailureClass = Readonly<{
+  abort: "none" | "unit" | "transaction";
+  effect: "none" | "possible";
+  engineEnded: boolean;
+}>;
+
+declare const EFFECT_MARK: unique symbol;
+/** A call's effect-bearing statement count at a point, for `failStep` (N6). */
+export type EffectMark = number & Readonly<{ [EFFECT_MARK]: true }>;
+
+/** Supplied by the transaction entry that owns the native transaction (today's dialect code, unchanged). */
+export type GenerationStatements = Readonly<{
+  savepoint: (name: string) => Promise<void>;
+  release: (name: string) => Promise<void>;
+  rollbackTo: (name: string) => Promise<void>;
+  /** Resolves or rejects with COMMIT's reply: the only commit-outcome source (G4). */
+  commit: () => Promise<void>;
+  rollback: () => Promise<void>;
+  classifyFailure: (error: unknown) => FailureClass;
+}>;
+
+export type GenerationOwner = "typegraph" | "caller";
+export type GenerationKind = "autocommit" | "begin" | "adopted";
+
+export type KernelSession<B extends TransactionBackend = TransactionBackend> =
+  Readonly<{
+    generation: GenerationId;
+    backend: B;
+    owner: GenerationOwner;
+    kind: GenerationKind;
+  }>;
+
+export type KernelOptions = Readonly<{ predicates?: KernelPredicates }>;
+
+// ---------------------------------------------------------------------------
+// Query execution bracket (round-3 finding 11)
+// ---------------------------------------------------------------------------
+
+/** How a query execution settled. The bracket derives it; callers never pass one. */
+export type QueryOutcome =
+  | Readonly<{ settled: "returned" }>
+  | Readonly<{ settled: "threw"; refusal: boolean }>;
+
+// ---------------------------------------------------------------------------
+// Functions (TLA action in brackets)
+// ---------------------------------------------------------------------------
+
+/** `dispatch`: explicit overloads for the generic keys, derived signatures for the rest. */
+export interface Dispatch {
+  <Row>(
+    operation: KernelOperation,
+    key: "execute",
+    query: CompiledRowsSql,
+  ): Promise<readonly Row[]>;
+  <Row>(
+    operation: KernelOperation,
+    key: "executeRaw",
+    sqlText: string,
+    params: readonly unknown[],
+  ): Promise<readonly Row[]>;
+  <T>(
+    operation: KernelOperation,
+    key: "trustedImport",
+    fn: (session: TrustedImportSession) => Promise<T>,
+    options?: TrustedImportOptions,
+  ): Promise<T>;
+  <K extends PlainDispatchKey>(
+    operation: KernelOperation,
+    key: K,
+    ...args: DispatchArgs<K>
+  ): DispatchResult<K>;
+}
+
+/** Installs `table` with an exact-key generic; the runtime check refuses `CAPTURE_TABLE_KEY`. */
+export type CaptureInstaller<Target, Result> = <T extends CaptureOverrideTable>(
+  target: Target,
+  table: ExactKeys<T, CaptureKey>,
+) => Result;
+
+export type Kernel = Readonly<{
+  /** (Init / adoption) */
+  openGeneration: <B extends TransactionBackend>(
+    backend: B,
+    session: GraphCommandSession,
+    owner: GenerationOwner,
+    kind: GenerationKind,
+    statements: GenerationStatements | undefined,
+  ) => KernelSession<B>;
+  /**
+   * The autocommit session of a root backend, one per backend object
+   * (WeakMap), allocated on first use: what root reads and writes, and a
+   * query built without a transaction, start calls on.
+   */
+  rootSession: <B extends TransactionBackend>(backend: B) => KernelSession<B>;
+  /**
+   * [CallStart] Always returns an operation (N7). When `admissionRefusal`
+   * refuses, the call is registered `"refusing"`: every entry on it refuses
+   * with the admission code, and only `endCall(op, "refused", "no")` ends
+   * it. Otherwise `"active"`; the operation inherits the session's installed
+   * tables as they stand now (outermost), and the session's current backend
+   * (`narrowSessionBackend`).
+   */
+  startCall: <B extends TransactionBackend>(
+    session: KernelSession<B>,
+    charge: ChargeSink,
+    kind: CallKind,
+  ) => KernelOperation<B>;
+  /**
+   * [Read / Write / StatementError / StepFailedAfterEffect] Overrides
+   * resolve for every key, control and port keys included. The refusal
+   * decision is re-evaluated immediately before every base invocation, so a
+   * `next` captured earlier is checked when it reaches the base (N9);
+   * `units[u].pending` counts base invocations in flight only. Refusal
+   * precedence (N11): `GENERATION_ENDED` → `ENGINE_ENDED` → `CALL_ENDED` →
+   * `GENERATION_DOOMED` → path currency (`UNIT_CLOSED` /
+   * `UNIT_EPOCH_ADVANCED`) → `UNIT_FAILED` / `UNIT_RECOVERED` →
+   * `MEMBER_ABSENT`. A base failure is classified by
+   * `GenerationStatements.classifyFailure` (N5).
+   */
+  dispatch: Dispatch;
+  /**
+   * `typeof <member> === "function"` on the operation's own backend object,
+   * read once (§15 ruling 5). Bag keys read the bag, then the member. Any
+   * key, so a presence test on a member the types call required keeps its
+   * runtime meaning; for such a key it is `true` on every well-typed backend.
+   * Overrides never make a key present: `dispatch` refuses `MEMBER_ABSENT`
+   * for an absent base member before any override runs.
+   */
+  hasStatement: (operation: KernelOperation, key: DispatchKey) => boolean;
+  /** Same scope, same charge, `table` innermost; capabilities per `attestation`. */
+  withOverrides: <B extends TransactionBackend>(
+    operation: KernelOperation<B>,
+    table: OverrideTable,
+    attestation: CapabilityAttestation,
+  ) => KernelOperation<B>;
+  /**
+   * (§15 ruling 1) Installs `table` on the session: every `startCall` after
+   * this returns, and every unit those calls open, inherits it, outermost in
+   * installation order. Operations already started keep their stack. Removed
+   * when the generation ends (`commit`, `reject`, `engineEnded`); there is no
+   * other removal.
+   */
+  installSessionOverrides: (
+    session: KernelSession,
+    table: OverrideTable,
+    attestation: CapabilityAttestation,
+  ) => void;
+  /**
+   * `installSessionOverrides` for recorded capture and the mutation witness:
+   * capture keys only, always `"restate"` (today's two capture overlays pass
+   * `capabilities: target.capabilities`). The only capture installer: there
+   * is no operation-level capture (§15.1).
+   */
+  installSessionCaptureOverrides: CaptureInstaller<KernelSession, void>;
+  /**
+   * (§15 ruling 7) Replaces the session's backend with `projection`, which
+   * must be derived from it through `derive-backend.ts`
+   * (`isBackendDerivedFrom`), else `SESSION_BACKEND_NOT_DERIVED`. Later
+   * `startCall`s scope to it; earlier operations keep theirs. Today's
+   * `narrowSessionSurface` (recorded reads' origin guard).
+   */
+  narrowSessionBackend: <B extends TransactionBackend>(
+    session: KernelSession<B>,
+    projection: B,
+  ) => void;
+  /** Same scope, same charge, no overrides (session tables included): today's `operation.control`. */
+  unoverlaid: <B extends TransactionBackend>(
+    operation: KernelOperation<B>,
+  ) => KernelOperation<B>;
+  /**
+   * [SavepointOpen] Returns the child operation, bound to the new unit at
+   * epoch 0. `UNIT_BESIDE_SIBLING` when the operation's unit already has an
+   * open child (SQL nests a second `SAVEPOINT`; N10).
+   */
+  openUnit: <B extends TransactionBackend>(
+    operation: KernelOperation<B>,
+  ) => Promise<KernelOperation<B>>;
+  /**
+   * [Release] (N10) `open` → `RELEASE`; `pending` / `aborted` →
+   * `RELEASE_WITH_PENDING`; `failed` → closes with no statement (the spec's
+   * `Release` after `RollbackToFailed`); released / rolled back →
+   * `UNIT_CLOSED`.
+   */
+  releaseUnit: (child: KernelOperation) => Promise<void>;
+  /**
+   * [RollbackTo / RollbackToFailed] (§15 ruling 9 with N1/N3). `"ok"`: U
+   * stays `open`, held by the same call, at `epoch + 1`, and the result
+   * carries U's operation at that epoch, the only one usable for the single
+   * retry; `child` (the pre-rollback operation) is stale and refuses
+   * `UNIT_EPOCH_ADVANCED` from every entry; every descendant of U (released
+   * ones included) is `rolledBack` and closed. A unit already recovered
+   * refuses `UNIT_RECOVERED` with no statement. `"failed"`: U is `failed`
+   * and `recoveryFailureDooms` decides the generation.
+   */
+  rollbackUnit: <B extends TransactionBackend>(
+    child: KernelOperation<B>,
+  ) => Promise<
+    | Readonly<{ result: "ok"; operation: KernelOperation<B> }>
+    | Readonly<{ result: "failed" }>
+  >;
+  /** The operation's call's effect mark now (N6). */
+  effectMark: (operation: KernelOperation) => EffectMark;
+  /**
+   * [StepFailedAfterEffect] (N6) The kernel owner of a step's failure
+   * boundary: marks unchanged since `since` → nothing; else `pending` on the
+   * innermost unit opened before `since`; else doom. `"unknown"` is the
+   * fused-command reply lost. Enabled from `pending` / `aborted` units,
+   * where `dispatch` is refused.
+   */
+  failStep: (operation: KernelOperation, since: EffectMark | "unknown") => void;
+  /**
+   * [CallEnd] At most once per call; a second `endCall` or a dispatch after
+   * it refuses `CALL_ENDED`. Refuses `CALL_RESULT_CONTRADICTED`, leaving the
+   * call registered, for a `"refusing"` call reporting anything but
+   * `("refused", "no")`, or an active call reporting `"refused"` while the
+   * generation is live and not doomed (N7). A call that still holds an
+   * open / pending / aborted unit ends anyway: the generation is doomed and
+   * that unit and its descendants become `failed`, with no statement
+   * (refusing would deadlock the drain).
+   */
+  endCall: (
+    operation: KernelOperation,
+    result: CallResult,
+    net: NetEffect,
+  ) => void;
+  /**
+   * The query bracket (§15 ruling 10). Starts a `"read"` call on `session`,
+   * runs `run`, and ends the call exactly once with the result it derives,
+   * net always `"no"` (a read call dispatches no effect key): a `"refusing"`
+   * call → `"refused"` (`run` is not called; the admission refusal is
+   * thrown); returned → `"ok"`; threw while the generation is doomed or not
+   * live → `"refused"`; threw anything else, a `KernelRefusal` included
+   * (`MEMBER_ABSENT` on a live generation) → `"failure"`, so it never
+   * reports a result N7 contradicts. Rethrows the original error. Each
+   * stream page is one bracket; no operation outlives its page.
+   */
+  runQuery: <B extends TransactionBackend, T>(
+    session: KernelSession<B>,
+    charge: ChargeSink,
+    run: (operation: KernelOperation<B>) => Promise<T>,
+  ) => Promise<T>;
+  /** [Settle] */
+  settle: (session: KernelSession, how: "returned" | "threw") => Promise<void>;
+  /** [Commit] Outcome from COMMIT's reply. */
+  commit: (session: KernelSession) => Promise<void>;
+  /** [Reject] */
+  reject: (session: KernelSession) => Promise<void>;
+  /** [EngineEnded / LockOrderLost] */
+  engineEnded: (session: KernelSession, how: "ended" | "aborted") => void;
+  /**
+   * [Acquire] Called only after the fence statement resolved, with what that
+   * statement reported (`readGraphWriteFenceAcquisition` of its row, or of
+   * the fused fence's row). Binds generation, epoch path and acquisition.
+   */
+  mintEvidence: (
+    operation: KernelOperation,
+    graphId: string,
+    kind: EvidenceKind,
+    acquisition: GraphWriteFenceAcquisition,
+  ) => Evidence;
+  /**
+   * [Present] Liveness of `evidence` for `operation`. Accepts only if: same
+   * generation and it is live; same graph; walking `evidence.path` root
+   * first, every unit is neither `rolledBack` nor `failed` (else
+   * `EVIDENCE_UNIT_ROLLED_BACK`) and is still at its recorded epoch (else
+   * `EVIDENCE_EPOCH_ADVANCED`), the first failing pair deciding the code and
+   * `unit`; and the minting unit, followed up through units released into
+   * their parents, reaches an open unit that is ancestor-or-self of the
+   * presenting operation's unit (else `EVIDENCE_NOT_ON_PATH`).
+   */
+  checkEvidence: (
+    operation: KernelOperation,
+    evidence: Evidence,
+    graphId: string,
+  ) => EvidenceRefusal | undefined;
+  /**
+   * `checkEvidence`, then `question` answered by its one owner in
+   * `command-contract.ts` over `evidence.acquisition`. Every consumer of a
+   * fence acquisition calls this; none reads `acquisition.isolation` or
+   * `fenceRow` itself.
+   */
+  presentFenceEvidence: (
+    operation: KernelOperation,
+    evidence: Evidence,
+    graphId: string,
+    question: FenceQuestion,
+  ) => FenceDecision;
+  /** Read-only state for predicates and KT; never for production branching. */
+  view: (session: KernelSession) => GenerationView;
+}>;

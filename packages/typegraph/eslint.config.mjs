@@ -1161,10 +1161,12 @@ const LINT_BLOCKS = [
       "src/backend/capabilities/catalog.ts",
       "src/backend/capabilities/lineage.ts",
       "src/backend/capabilities/recorded-time.ts",
+      "src/backend/kernel/api.ts",
       "src/backend/types.ts",
       "src/query/dialect/fulltext-strategy.ts",
       "src/query/dialect/types.ts",
       "src/query/dialect/vector-strategy.ts",
+      "tests/kernel/api.test-d.ts",
     ],
     rules: {
       "@typescript-eslint/no-invalid-void-type": [
