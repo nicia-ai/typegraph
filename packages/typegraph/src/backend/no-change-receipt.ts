@@ -72,6 +72,16 @@ export type NativeAttempt = Readonly<{
 // registers its wrapper lazily, at the first call, after a wrapper above it
 // may already have registered over it.
 const admittedMembers = new WeakMap<object, object>();
+const admittedOverrides = new WeakSet<object>();
+
+/** An override that makes exactly one `next` call with the arguments it was given and touches nothing when that call changed nothing. */
+export function markAdmittedOverride(override: object): void {
+  admittedOverrides.add(override);
+}
+
+export function isAdmittedOverride(override: object): boolean {
+  return admittedOverrides.has(override);
+}
 
 /**
  * Records the single call a first-party wrapper makes to `delegate`, with the

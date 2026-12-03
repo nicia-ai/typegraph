@@ -409,13 +409,13 @@ import {
   CALL_SUCCEEDED,
   callFailed,
   countReadCall,
-  decorateOperation,
   enterCall,
   enterOperation,
   enterTargetOperation,
   type EntryScope,
   exitCall,
   exitReadCall,
+  installSessionCaptureOverrides,
   markOwnSchemaWriteAdoption,
   openBoundTransactionSession,
   openRootTransaction,
@@ -429,6 +429,7 @@ import {
   portOperationEntry,
   resumeAdoptionForFlush,
   runSettledCall,
+  sessionSurface,
   settleCall,
   settleStoreTransactionCallback,
   type StatementBackend,
@@ -736,21 +737,12 @@ function rowMapperConfigFor(backend: StatementBackend) {
   return ROW_MAPPER_CONFIGS[backend.dialect];
 }
 
-/**
- * What a Store runtime port member's statements go through for the entry its
- * caller handed it: the root itself, or the handle of the caller's own
- * operation, so the member runs in that operation's session and opens none.
- * Called once per call, after the member's refusals.
- */
-function portEntryBackend(entry: OperationEntry): StatementBackend {
-  return operationEntryBackend(portOperationEntry(entry));
-}
-
-/** {@link portEntryBackend}, or `undefined` for the member's own default. */
-function portStatementTarget(
-  entry: OperationEntry | undefined,
-): StatementBackend | undefined {
-  return entry === undefined ? undefined : portEntryBackend(entry);
+/** Runs a runtime port member in the entry its caller handed it: refused before any statement when another copy minted it (`portOperationEntry`). */
+function withPortEntry<T>(
+  entry: OperationEntry,
+  run: (admitted: OperationEntry) => T,
+): T {
+  return run(portOperationEntry(entry));
 }
 
 // ============================================================
@@ -2009,10 +2001,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // The query path's own construction, not a second spelling of it: a
       // caller that could only rebuild this object could not observe the one
       // the queries actually run on.
-      queryBackend: (target?: OperationEntry) =>
-        this.#createHookedQueryBackend(
-          portStatementTarget(target) ?? this[STORE_RUNTIME].backend,
-        ),
+      queryBackend: () =>
+        this.#createHookedQueryBackend(this[STORE_RUNTIME].backend),
       sealedQuery: (coordinate) => this.sealedQuery(coordinate),
       recordedNodeGetById: (kind, id, coordinate) =>
         this.recordedNodeGetById(kind, id, coordinate),
@@ -2040,13 +2030,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       },
       rebuildIdentityClosure: () => this.rebuildIdentityClosure(),
       validateIdentity: () => this.validateIdentity(),
-      deleteNodeWithPolicy: (target: OperationEntry, work, policy) =>
-        executeNodeDelete(
-          this.#createNodeOperationContext(),
-          work.kind,
-          work.id,
-          portOperationEntry(target),
-          { policy },
+      deleteNodeWithPolicy: async (target: OperationEntry, work, policy) =>
+        withPortEntry(target, (admitted) =>
+          executeNodeDelete(
+            this.#createNodeOperationContext(),
+            work.kind,
+            work.id,
+            admitted,
+            { policy },
+          ),
         ),
       applyResolvedNodeUniqueness: async (
         operation: Operation,
@@ -2065,61 +2057,78 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           // they are outside a merge — this branch is what keeps that true.
           return apply();
         }
-        // The caller's own operation: the claim work runs in its session.
-        const claimOperation = portOperationEntry(operation);
-        const target = operationEntryBackend(claimOperation);
-        // The per-graph write lock, before any claim or sidecar work: the
-        // rebuild below writes claim rows, and the lock is what the claim
-        // discipline requires ahead of them. It is reentrant and memoized per
-        // transaction, so a merge that already took it pays no round trip.
-        const lock = await lockRecordedGraphWrite(
-          target,
-          this.graphId,
-          recordedGraphLockMemoOf(claimOperation),
-        );
-        return applyResolvedNodeClaims(
-          {
-            graph: this.#graph,
-            graphId: this.graphId,
-            registry: this.#registry,
-            lock,
-            operation: claimOperation,
-            claimsVerdict: this.#claimsVerdict,
-            uniqueSidecarBatch: this.#uniqueSidecarBatch,
-          },
-          target,
-          upserts,
-          releases,
-          apply,
-        );
+        return withPortEntry(operation, async (claimOperation) => {
+          // The caller's own operation: the claim work runs in its session.
+          const target = operationEntryBackend(claimOperation);
+          // The per-graph write lock, before any claim or sidecar work: the
+          // rebuild below writes claim rows, and the lock is what the claim
+          // discipline requires ahead of them. It is reentrant and memoized per
+          // transaction, so a merge that already took it pays no round trip.
+          const lock = await lockRecordedGraphWrite(
+            target,
+            this.graphId,
+            recordedGraphLockMemoOf(claimOperation),
+          );
+          return applyResolvedNodeClaims(
+            {
+              graph: this.#graph,
+              graphId: this.graphId,
+              registry: this.#registry,
+              lock,
+              operation: claimOperation,
+              claimsVerdict: this.#claimsVerdict,
+              uniqueSidecarBatch: this.#uniqueSidecarBatch,
+            },
+            target,
+            upserts,
+            releases,
+            apply,
+          );
+        });
       },
       liveNodesSharingIds: async (ids, target?: OperationEntry) => {
-        const backend = portStatementTarget(target) ?? this.#baseBackend;
-        const liveKindsById = await liveNodeKindsSharingIds(
-          this.#identityContext(backend),
-          backend,
-          ids,
-        );
-        const peers: Readonly<{ kind: string; id: string }>[] = [];
-        for (const [id, kinds] of liveKindsById) {
-          for (const kind of kinds) peers.push({ kind, id });
-        }
-        return peers;
+        const read = async (admitted?: OperationEntry) => {
+          const backend =
+            admitted === undefined ?
+              this.#baseBackend
+            : operationEntryBackend(admitted);
+          const liveKindsById = await liveNodeKindsSharingIds(
+            this.#identityContext(backend),
+            backend,
+            ids,
+          );
+          const peers: Readonly<{ kind: string; id: string }>[] = [];
+          for (const [id, kinds] of liveKindsById) {
+            for (const kind of kinds) peers.push({ kind, id });
+          }
+          return peers;
+        };
+        return target === undefined ? read() : (
+            withPortEntry(target, (admitted) => read(admitted))
+          );
       },
       identityAssertionRowsByIds: async (ids, target?: OperationEntry) => {
         // An identity-disabled graph has no assertions table to read from.
         if (this.#graph.identity === undefined) return new Map();
-        const backend = portStatementTarget(target) ?? this.#baseBackend;
-        const ctx = this.#identityContext(backend);
-        const rows = await loadAssertionsByIds(
-          backend,
-          ctx.schema,
-          this.graphId,
-          ids,
-        );
-        return new Map(
-          [...rows].map(([id, row]) => [id, toTransferAssertion(row)]),
-        );
+        const read = async (admitted?: OperationEntry) => {
+          const backend =
+            admitted === undefined ?
+              this.#baseBackend
+            : operationEntryBackend(admitted);
+          const ctx = this.#identityContext(backend);
+          const rows = await loadAssertionsByIds(
+            backend,
+            ctx.schema,
+            this.graphId,
+            ids,
+          );
+          return new Map(
+            [...rows].map(([id, row]) => [id, toTransferAssertion(row)]),
+          );
+        };
+        return target === undefined ? read() : (
+            withPortEntry(target, (admitted) => read(admitted))
+          );
       },
       structuralIdentityClasses: async (
         references,
@@ -2127,30 +2136,42 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ) => {
         // An identity-disabled graph has no closure table to read from.
         if (this.#graph.identity === undefined) return new Map();
-        const backend = portStatementTarget(target) ?? this.#baseBackend;
-        const ctx = this.#identityContext(backend);
-        return loadCurrentStructuralClasses(
-          backend,
-          ctx.schema,
-          this.graphId,
-          references,
-        );
+        const read = (admitted?: OperationEntry) => {
+          const backend =
+            admitted === undefined ?
+              this.#baseBackend
+            : operationEntryBackend(admitted);
+          const ctx = this.#identityContext(backend);
+          return loadCurrentStructuralClasses(
+            backend,
+            ctx.schema,
+            this.graphId,
+            references,
+          );
+        };
+        return target === undefined ? read() : (
+            withPortEntry(target, (admitted) => read(admitted))
+          );
       },
       readCurrentIdentityAssertions: (mode, options) =>
         this.readCurrentIdentityAssertions(mode, options),
-      identityAssertionsAtTarget: (target: OperationEntry, mode) =>
-        this.identityAssertionsAtTarget(target, mode),
-      identityAssertionsTouchingAtTarget: (
+      identityAssertionsAtTarget: async (target: OperationEntry, mode) =>
+        withPortEntry(target, (admitted) =>
+          this.identityAssertionsAtTarget(admitted, mode),
+        ),
+      identityAssertionsTouchingAtTarget: async (
         target: OperationEntry,
         references,
         mode,
         options,
       ) =>
-        this.identityAssertionsTouchingAtTarget(
-          target,
-          references,
-          mode,
-          options,
+        withPortEntry(target, (admitted) =>
+          this.identityAssertionsTouchingAtTarget(
+            admitted,
+            references,
+            mode,
+            options,
+          ),
         ),
       interchangeIdentityAssertionsByIdsAtTarget: async (
         transaction: OperationEntry,
@@ -2158,64 +2179,93 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         mode,
         options,
       ) => {
-        // Returns before entry: an empty read enters nothing.
         if (this.#graph.identity === undefined || ids.length === 0) return [];
-        const target = portEntryBackend(transaction);
-        return readIdentityAssertionsByIdsAtTarget(
-          this.#identityContext(target),
-          target,
-          ids,
-          mode,
-          options,
-        );
+        return withPortEntry(transaction, (admitted) => {
+          const target = operationEntryBackend(admitted);
+          return readIdentityAssertionsByIdsAtTarget(
+            this.#identityContext(target),
+            target,
+            ids,
+            mode,
+            options,
+          );
+        });
       },
-      readIdentityAssertionPageAtTarget: (
+      readIdentityAssertionPageAtTarget: async (
         target: OperationEntry,
         mode,
         options,
-      ) => this.readIdentityAssertionPageAtTarget(target, mode, options),
+      ) =>
+        withPortEntry(target, (admitted) =>
+          this.readIdentityAssertionPageAtTarget(admitted, mode, options),
+        ),
       lockIdentityImportTarget: (target) =>
         this.lockIdentityImportTarget(target),
-      foldImportedIdentityNodes: (entry, references) =>
-        this.foldImportedIdentityNodes(portOperationEntry(entry), references),
-      applyImportedNodeWindowEnd: (entry, input) => {
-        const operation = portOperationEntry(entry);
-        return applyIdentityWindowEnd(
-          this.#identityWindowEndContext(),
-          operation,
-          operationEntryBackend(operation),
-          input,
-        );
-      },
-      detachDeletedImportedIdentityNode: (entry, reference) =>
-        this.detachDeletedImportedIdentityNode(
-          portOperationEntry(entry),
-          reference,
+      foldImportedIdentityNodes: async (entry, references) =>
+        withPortEntry(entry, (admitted) =>
+          this.foldImportedIdentityNodes(admitted, references),
         ),
-      importIdentityAssertionsAtTarget: (target, assertions, mode) =>
-        this.importIdentityAssertionsAtTarget(target, assertions, mode),
-      readIdentityTransitionPageAtTarget: (target: OperationEntry, options) =>
-        this.readIdentityTransitionPageAtTarget(target, options),
-      identityTransitionRetentionAtTarget: (target: OperationEntry) =>
-        this.identityTransitionRetentionAtTarget(target),
-      importIdentityTransitionsAtTarget: (target, transitions, carriedCut) =>
-        this.importIdentityTransitionsAtTarget(target, transitions, carriedCut),
-      applyIdentityMergeAtTarget: (
+      applyImportedNodeWindowEnd: async (entry, input) =>
+        withPortEntry(entry, (operation) =>
+          applyIdentityWindowEnd(
+            this.#identityWindowEndContext(),
+            operation,
+            operationEntryBackend(operation),
+            input,
+          ),
+        ),
+      detachDeletedImportedIdentityNode: async (entry, reference) =>
+        withPortEntry(entry, (admitted) =>
+          this.detachDeletedImportedIdentityNode(admitted, reference),
+        ),
+      importIdentityAssertionsAtTarget: async (target, assertions, mode) =>
+        withPortEntry(target, (admitted) =>
+          this.importIdentityAssertionsAtTarget(admitted, assertions, mode),
+        ),
+      readIdentityTransitionPageAtTarget: async (
+        target: OperationEntry,
+        options,
+      ) =>
+        withPortEntry(target, (admitted) =>
+          this.readIdentityTransitionPageAtTarget(admitted, options),
+        ),
+      identityTransitionRetentionAtTarget: async (target: OperationEntry) =>
+        withPortEntry(target, (admitted) =>
+          this.identityTransitionRetentionAtTarget(admitted),
+        ),
+      importIdentityTransitionsAtTarget: async (
+        target,
+        transitions,
+        carriedCut,
+      ) =>
+        withPortEntry(target, (admitted) =>
+          this.importIdentityTransitionsAtTarget(
+            admitted,
+            transitions,
+            carriedCut,
+          ),
+        ),
+      applyIdentityMergeAtTarget: async (
         target: OperationEntry,
         retractions,
         assertions,
         decision,
       ) =>
-        this.applyIdentityMergeAtTarget(
-          target,
-          retractions,
-          assertions,
-          decision,
+        withPortEntry(target, (admitted) =>
+          this.applyIdentityMergeAtTarget(
+            admitted,
+            retractions,
+            assertions,
+            decision,
+          ),
         ),
-      assertIdentityClassesConsistentAtTarget: (
+      assertIdentityClassesConsistentAtTarget: async (
         target: OperationEntry,
         seeds,
-      ) => this.assertIdentityClassesConsistentAtTarget(target, seeds),
+      ) =>
+        withPortEntry(target, (admitted) =>
+          this.assertIdentityClassesConsistentAtTarget(admitted, seeds),
+        ),
     };
     Object.defineProperty(this, STORE_RUNTIME, {
       configurable: false,
@@ -2441,19 +2491,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           transactionOwnsSqliteWriteLock(target),
         )
       : undefined;
-    // The cascade's write frames join the preflight's operation, through the
-    // capture overlay when this Store records.
-    const entry =
-      scope === undefined ? operation : (
-        decorateOperation(operation, scope.backend)
-      );
     // A cascade or flush that fails leaves the scope unflushed: its
     // checkpoint is withdrawn here, since the native transaction's state can
     // outlive this transaction (`native-transaction-state.ts`).
     try {
       await removeIdentityKindsForContext(
-        this.#identityContext(entry.backend),
-        entry,
+        this.#identityContext(operation.backend),
+        operation,
         kinds,
         options,
       );
@@ -2490,7 +2534,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     mode: "state" | "archival" = "state",
   ): Promise<readonly IdentityTransferAssertion[]> {
     if (this.#graph.identity === undefined) return Promise.resolve([]);
-    const target = portEntryBackend(transaction);
+    const target = operationEntryBackend(transaction);
     return readIdentityAssertionsForInterchange(
       this.#identityContext(target),
       target,
@@ -2508,7 +2552,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     if (this.#graph.identity === undefined || references.length === 0) {
       return Promise.resolve([]);
     }
-    const target = portEntryBackend(transaction);
+    const target = operationEntryBackend(transaction);
     return readIdentityAssertionsTouchingAtTarget(
       this.#identityContext(target),
       target,
@@ -2532,7 +2576,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     if (this.#graph.identity === undefined) {
       return Promise.resolve({ assertions: [], done: true });
     }
-    const target = portEntryBackend(transaction);
+    const target = operationEntryBackend(transaction);
     return readIdentityAssertionPageAtTarget(
       this.#identityContext(target),
       target,
@@ -2613,7 +2657,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     if (assertions.length === 0) {
       return Promise.resolve({ created: 0, skipped: 0 });
     }
-    const operation = portOperationEntry(transaction);
+    const operation = transaction;
     if (this.#graph.identity === undefined) {
       throw new ConfigurationError(
         "Cannot import identity assertions into an identity-disabled graph.",
@@ -2648,7 +2692,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       return { transitions: [], done: true };
     }
     const page = await readIdentityTransitionPageForInterchange(
-      portEntryBackend(transaction),
+      operationEntryBackend(transaction),
       this.#sqlSchema(),
       this.graphId,
       options,
@@ -2666,7 +2710,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   ): Promise<IdentityTransitionRetention> {
     if (this.#graph.identity === undefined) return Promise.resolve({});
     return readIdentityTransitionRetention(
-      portEntryBackend(transaction),
+      operationEntryBackend(transaction),
       this.#sqlSchema(),
       this.graphId,
     );
@@ -2712,7 +2756,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       return Promise.resolve({ created: 0 });
     }
     this.#requireIdentityTransitionRestore();
-    const operation = portOperationEntry(transaction);
+    const operation = transaction;
     return importIdentityTransitionsIntoTarget(
       { graphId: this.graphId, schema: this.#sqlSchema() },
       operation,
@@ -2734,7 +2778,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     if (this.#graph.identity === undefined || seeds.length === 0) {
       return Promise.resolve();
     }
-    const operation = portOperationEntry(transaction);
+    const operation = transaction;
     const target = operationEntryBackend(operation);
     return assertAffectedIdentityClassesConsistent(
       this.#identityContext(target),
@@ -2761,7 +2805,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       );
     }
     // The caller's own operation: the identity writes run in its session.
-    const entry = portOperationEntry(transaction);
+    const entry = transaction;
     return applyIdentityChangesForContext(
       this.#identityContext(operationEntryBackend(entry)),
       entry,
@@ -5244,7 +5288,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         //
         // Under TypeGraph-owned capture the capture overlay opens the
         // transaction AND its session (`openRootTransaction`): the session
-        // is bound over the capture surface, which is `writeTarget`, and the
+        // has its capture table installed before `writeTarget` is handed out, and the
         // attempt opens no second session over it. No mutation witness is
         // built there: an engine-native store captures nothing itself.
         const openAttemptSession = (
@@ -5256,13 +5300,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               this.#engineNativeHistory && receiptRequested ?
                 createMutationWitness()
               : undefined;
-            const writeTarget =
-              mutationWitness === undefined ? held : (
-                mutationWitness.wrap(held, opened)
-              );
+            mutationWitness?.install(opened);
+            const writeTarget = sessionSurface(opened);
             if (mutationWitness !== undefined) {
               // Identity assertions run through a wholly separate seam
-              // (`withRecordedIdentityMutationTarget`) that `wrap`'s overlay
+              // (`withRecordedIdentityMutationTarget`) that the witness table
               // does not cover — bind the witness's sink to this session, the
               // same binding capture uses for its own session-backed sink.
               registerRecordedIdentityMutationWitness(
@@ -5271,7 +5313,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               );
             }
             return {
-              statements: writeTarget,
+              statements: held,
               binding: { txOperation, mutationWitness, writeTarget },
             };
           }).then(({ session, binding }) => ({ session, ...binding }));
@@ -5844,14 +5886,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               this.#sqlSchema(),
               false,
             )
-          : {
-              backend: held,
-              flush: (): Promise<RecordedFlushInstants> =>
-                Promise.resolve(EMPTY_RECORDED_FLUSH_INSTANTS),
-              release: (): void => undefined,
-              abandon: (): void => undefined,
-            };
-        releaseCapture = scope.release;
+          : undefined;
+        if (scope !== undefined) {
+          installSessionCaptureOverrides(opened, scope.captureOverrides);
+        }
+        releaseCapture = scope?.release;
         if (this.#captureEnabled) {
           // Through this operation, into the capture scope's lock memo, so
           // the surface's writes find the graph lock already held.
@@ -5869,13 +5908,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // `receipt.recorded` undefined.
         const mutationWitness =
           this.#engineNativeHistory ? createMutationWitness() : undefined;
-        const writeTarget =
-          mutationWitness === undefined ?
-            scope.backend
-          : mutationWitness.wrap(scope.backend, opened);
+        mutationWitness?.install(opened);
+        const writeTarget = sessionSurface(opened);
         if (mutationWitness !== undefined) {
           // Same registration as the other engine-native receipt site: identity
-          // assertions bypass `wrap`'s overlay entirely, so the witness's sink
+          // assertions bypass the witness table entirely, so its sink
           // needs its own binding to see one.
           registerRecordedIdentityMutationWitness(opened, mutationWitness.sink);
         }
@@ -5883,9 +5920,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           originalStore === undefined ? undefined : (
             scopeBackendExecution(writeTarget, opened)
           );
-        const contextBackend = executionScope?.backend ?? writeTarget;
         return {
-          statements: contextBackend,
+          statements: executionScope?.backend ?? held,
           binding: {
             txOperation,
             txBackend,
@@ -5996,7 +6032,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         try {
           flushCall = resumeAdoptionForFlush(txOperation);
         } catch (error) {
-          scope.abandon(error);
+          scope?.abandon(error);
           throw error;
         }
         const recordedByGraph: RecordedFlushInstants = await runSettledCall(
@@ -6004,7 +6040,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           () =>
             mutationWitness?.mutated === true ?
               this.#engineRecordedFlushInstants(txBackend)
-            : scope.flush(),
+            : (scope?.flush() ??
+              Promise.resolve(EMPTY_RECORDED_FLUSH_INSTANTS)),
         );
         return transactionOutcome(
           result,
@@ -6036,7 +6073,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       : finish());
     } finally {
       exitCall(txOperation);
-      scope.release();
+      scope?.release();
       releaseSavepointState(session.native, receiptRecorder.checkpoint);
       mutationWitness?.release(session);
       releaseGraphCapture?.();

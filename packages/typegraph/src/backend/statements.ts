@@ -7,7 +7,10 @@
  * backend-typed values that call sites have not converted yet.
  */
 import type { CompiledRowsSql } from "../query/sql-intent";
+import type * as SessionScope from "../store/operation-scope";
 import {
+  isRootBackend,
+  overlayOperation,
   overlayStatementOperation,
   statementHandle,
   type StatementOperation,
@@ -167,11 +170,24 @@ export function operationFacts(source: BackendFactsSource): BackendFacts {
  * (`capability-attenuation.ts`).
  */
 export function withOverrides(
+  operation: SessionScope.Operation,
+  table: OverrideTable,
+  attestation: CapabilityAttestation,
+): SessionScope.Operation;
+export function withOverrides(
+  operation: Operation,
+  table: OverrideTable,
+  attestation: CapabilityAttestation,
+): Operation;
+export function withOverrides(
   operation: Operation,
   table: OverrideTable,
   attestation: CapabilityAttestation,
 ): Operation {
-  return overlayStatementOperation(operation, table, attestation === "restate");
+  const restates = attestation === "restate";
+  return isRootBackend(operation) ?
+      overlayStatementOperation(operation, table, restates)
+    : overlayOperation(operation, table, restates);
 }
 
 /** The same call's operation with no overrides, session tables included. */

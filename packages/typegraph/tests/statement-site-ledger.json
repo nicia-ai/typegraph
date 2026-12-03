@@ -765,9 +765,9 @@
       "s": 2,
       "p": 0,
       "d": 0,
-      "o": 13,
-      "v": 4,
-      "b": 16
+      "o": 9,
+      "v": 3,
+      "b": 15
     },
     "src/store/operations/atomic-mutation-program.ts": {
       "s": 0,
@@ -933,9 +933,9 @@
       "s": 1,
       "p": 0,
       "d": 1,
-      "o": 5,
-      "v": 1,
-      "b": 14,
+      "o": 6,
+      "v": 0,
+      "b": 12,
       "projectionMembers": ["createRecordedBackend"]
     },
     "src/store/recorded-capture/clock.ts": {
@@ -956,7 +956,7 @@
     },
     "src/store/recorded-capture/guards.ts": {
       "s": 2,
-      "p": 3,
+      "p": 1,
       "d": 0,
       "o": 0,
       "v": 0,
@@ -987,12 +987,12 @@
       "b": 0
     },
     "src/store/recorded-capture/write-touch.ts": {
-      "s": 13,
-      "p": 8,
-      "d": 14,
+      "s": 0,
+      "p": 0,
+      "d": 0,
       "o": 0,
-      "v": 1,
-      "b": 4
+      "v": 0,
+      "b": 0
     },
     "src/store/recorded-read-service.ts": {
       "s": 0,
@@ -1067,7 +1067,7 @@
       "p": 0,
       "d": 5,
       "o": 18,
-      "v": 4,
+      "v": 3,
       "b": 89
     },
     "src/store/subgraph.ts": {

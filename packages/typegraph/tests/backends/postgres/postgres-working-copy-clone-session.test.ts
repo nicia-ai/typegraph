@@ -30,6 +30,7 @@ import { provisionPostgresTestDatabase } from "../../postgres-test-database";
 
 const sessionOpens = vi.hoisted(() => ({
   overHeldSurface: 0,
+  installedSessions: [] as OperationScopeModule.TransactionSession[],
   // Every session `openRootTransaction` handed a caller, with the root it
   // opened the transaction on.
   rootSessions: [] as {
@@ -38,11 +39,13 @@ const sessionOpens = vi.hoisted(() => ({
   }[],
 }));
 
-/** Whether `surface` carries the session it was built for. */
-function carriesSession(surface: object): boolean {
-  return Reflect.ownKeys(surface).some(
-    (key) =>
-      typeof key === "symbol" && key.description === "typegraph.surfaceSession",
+/** Whether `surface` belongs to a session with capture installed. */
+function carriesSession(
+  surface: Parameters<typeof OperationScopeModule.isSessionStatementSurface>[1],
+  isSurface: typeof OperationScopeModule.isSessionStatementSurface,
+): boolean {
+  return sessionOpens.installedSessions.some((session) =>
+    isSurface(session, surface),
   );
 }
 
@@ -50,10 +53,18 @@ vi.mock("../../../src/store/operation-scope", async (importOriginal) => {
   const actual = await importOriginal<typeof OperationScopeModule>();
   return {
     ...actual,
+    installSessionCaptureOverrides: (
+      ...args: Parameters<typeof actual.installSessionCaptureOverrides>
+    ) => {
+      sessionOpens.installedSessions.push(args[0]);
+      actual.installSessionCaptureOverrides(...args);
+    },
     openTransactionSession: (
       ...args: Parameters<typeof actual.openTransactionSession>
     ) => {
-      if (carriesSession(args[0])) sessionOpens.overHeldSurface += 1;
+      if (carriesSession(args[0], actual.isSessionStatementSurface)) {
+        sessionOpens.overHeldSurface += 1;
+      }
       return actual.openTransactionSession(...args);
     },
     openRootTransaction: <T>(
@@ -109,6 +120,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
         const base = await computeBaseVersion(source);
 
         sessionOpens.overHeldSurface = 0;
+        sessionOpens.installedSessions = [];
         sessionOpens.rootSessions = [];
         const copy = await manager.ephemeral.create(source, base);
         try {

@@ -52,6 +52,7 @@ import {
   enterOperation,
   installSessionCaptureOverrides,
   openTransactionSession,
+  sessionSurface,
 } from "../src/store/operation-scope";
 import { withRootRead, withRootWrite } from "../src/store/statements";
 import { createInitializedStore } from "./test-utils";
@@ -337,6 +338,36 @@ describe("withOverrides and unoverlaid", () => {
 });
 
 describe("installSessionCaptureOverrides", () => {
+  it("refuses installation after handing out the session surface", async () => {
+    const backend = sqliteBackend();
+    await createInitializedStore(graph, backend);
+    const captured: string[] = [];
+    await backend.transaction(async (transaction) => {
+      const session = openTransactionSession(transaction);
+      sessionSurface(session);
+      expect(() => {
+        installSessionCaptureOverrides(session, {
+          insertNode: async (next, params) => {
+            captured.push(params.id);
+            return next(params);
+          },
+        });
+      }).toThrow(
+        expect.objectContaining({
+          details: { code: "SESSION_SURFACE_HANDED_OUT" },
+        }),
+      );
+      const operation = enterOperation(session);
+      await dispatch(operation, "insertNode", {
+        graphId: graph.id,
+        kind: "Tag",
+        id: "after-handout",
+        props: { name: "after" },
+      });
+    });
+    expect(captured).toEqual([]);
+  });
+
   it("reaches operations entered after it, not those entered before", async () => {
     const backend = sqliteBackend();
     await createInitializedStore(graph, backend);

@@ -709,7 +709,7 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
     const sibling = bindGatewayCharge(gateway, () => {
       // Charges are not under test here.
     });
-    // A decorated operation's handle (`decorateOperation`).
+    // A derivation of an operation's handle (`withOverrides`).
     const decorated = deriveBackend(binding, {});
     const { dispatches, restore } = observeDispatches();
     restores.push(restore);
