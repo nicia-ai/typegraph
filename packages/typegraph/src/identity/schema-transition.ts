@@ -143,7 +143,8 @@ export async function inspectAdoptedIdentityStorage(
   const tableNames = identityTableNames(schema);
   const missingTables: string[] = [];
   for (const [logicalName, tableName] of Object.entries(tableNames)) {
-    if (!(await target.tableExists(tableName))) missingTables.push(logicalName);
+    if (!(await dispatch(target, "tableExists", tableName)))
+      missingTables.push(logicalName);
   }
   if (!identityDerivedStorageMissing(options.graphId, missingTables))
     return NOTHING_OWED;
@@ -361,7 +362,7 @@ async function provisionDerivedRelations(
         const target = operation.backend;
         await lockIdentityDdl(target);
         await executeIdentityDdl(
-          (ddl) => target.executeSchemaDdl(ddl),
+          (ddl) => dispatch(target, "executeSchemaDdl", ddl),
           dispatch(backend, "identityTableDdl", tableNames),
         );
         await ports.recompute(operation);
@@ -858,12 +859,14 @@ async function provisionDerivedRelationsInCommit(
   ddl: readonly string[],
 ): Promise<void> {
   if (ddl.length === 0) return;
-  const executeSchemaDdl = target.executeSchemaDdl;
-  if (executeSchemaDdl === undefined) {
+  if (!hasStatement(target, "executeSchemaDdl")) {
     throw identityDerivedUpgradeUnsupportedError(graphId, ["executeSchemaDdl"]);
   }
   await lockIdentityDdl(target);
-  await executeIdentityDdl((statement) => executeSchemaDdl(statement), ddl);
+  await executeIdentityDdl(
+    (statement) => dispatch(target, "executeSchemaDdl", statement),
+    ddl,
+  );
 }
 
 /**
