@@ -775,7 +775,7 @@ export async function verifyConstraintFences(
         {
           graphId: context.graphId,
           registry: context.registry,
-          schema: createSqlSchema(context.backend.tableNames),
+          schema: createSqlSchema(operationFacts(context.backend).tableNames),
           dialect: getDialect(operationFacts(context.backend).dialect),
           target: context.backend,
           operation: "verifyConstraintFences",

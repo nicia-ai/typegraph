@@ -8306,8 +8306,7 @@ async function findConnectedEdgesForNodeBatch<G extends GraphDef>(
   ids: readonly string[],
   backend: StatementBackend,
 ): Promise<ReadonlyMap<string, readonly BackendEdgeRow[]> | undefined> {
-  const setRead = backend.findEdgesByHeterogeneousEndpointSet;
-  if (setRead === undefined) return;
+  if (!hasStatement(backend, "findEdgesByHeterogeneousEndpointSet")) return;
 
   const uniqueIds = [...new Set(ids)];
   const edgeKinds = Object.keys(ctx.graph.edges);
@@ -8318,7 +8317,7 @@ async function findConnectedEdgesForNodeBatch<G extends GraphDef>(
   const endpoints = uniqueIds.map((id) => ({ kind, id }));
   const [fromRows, toRows] = await settleAll([
     () =>
-      setRead({
+      dispatch(backend, "findEdgesByHeterogeneousEndpointSet", {
         graphId: ctx.graphId,
         side: "from",
         endpoints,
@@ -8326,7 +8325,7 @@ async function findConnectedEdgesForNodeBatch<G extends GraphDef>(
         excludeDeleted: true,
       }),
     () =>
-      setRead({
+      dispatch(backend, "findEdgesByHeterogeneousEndpointSet", {
         graphId: ctx.graphId,
         side: "to",
         endpoints,
@@ -9480,8 +9479,8 @@ export async function executeNodeBulkFindByIndex<G extends GraphDef>(
 
   // 3. Build probe predicates shared by the CASE selector and WHERE filter.
   const schema =
-    backend.tableNames ?
-      createSqlSchema(backend.tableNames)
+    backendFacts.tableNames ?
+      createSqlSchema(backendFacts.tableNames)
     : DEFAULT_SQL_SCHEMA;
   const compileContext: IndexCompilationContext = {
     dialect: backendFacts.dialect,
