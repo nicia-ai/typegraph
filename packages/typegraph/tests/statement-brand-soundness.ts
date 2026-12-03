@@ -1,8 +1,8 @@
 /**
- * The soundness of the read and scratch statement brands, decided over a
- * statement's SQL text. The write gateway never counts a read- or
- * scratch-branded dispatch as an effect, so a brand on the wrong statement
- * hides a write: a failure after it would commit a partial write. The
+ * The soundness of the read, scratch and control statement brands, decided
+ * over a statement's SQL text. The write gateway never counts a read-,
+ * scratch- or control-branded dispatch as an effect, so a brand on the wrong
+ * statement hides a write: a failure after it would commit a partial write. The
  * test-time ratchet (`gateway-ratchet.setup.ts`) holds every statement the
  * suite brands to these predicates; production never parses SQL.
  */
@@ -178,4 +178,130 @@ export function scratchBrandViolation(text: string): string | undefined {
   const writing = WRITING_OR_LOCKING_FUNCTION.exec(syntax);
   if (writing !== null) return `it calls ${writing[1]}()`;
   return undefined;
+}
+
+const ADVISORY_LOCK_ARGUMENT = String.raw`(?:hashtext\(\?\)|\?|\d+)`;
+const ADVISORY_LOCK_CALL = String.raw`pg_(?:try_)?advisory_xact_lock\(${ADVISORY_LOCK_ARGUMENT}(?:, ${ADVISORY_LOCK_ARGUMENT})?\)`;
+const ISOLATION_FACT = String.raw`current_setting\('transaction_isolation'\) AS transaction_isolation`;
+const SETTING_VALUE = String.raw`(?:\?|NULL|current_setting\(\?\)|quote_ident\(\?\) \|\| ', ' \|\| (?:prior\.previous|current_setting\(\?\)))`;
+const SET_CONFIG_CALL = String.raw`set_config\(\?, ${SETTING_VALUE}, true\)`;
+const LOCK_MODE =
+  "(?:ACCESS SHARE|ROW SHARE|ROW EXCLUSIVE|SHARE UPDATE EXCLUSIVE|SHARE ROW EXCLUSIVE|SHARE|EXCLUSIVE|ACCESS EXCLUSIVE)";
+// Words only: a deliberately malformed name (a failing-savepoint test) is still a savepoint statement, never a second statement.
+const SAVEPOINT_NAME = String.raw`[\w$" ]+`;
+const TRANSACTION_CONTROL_STATEMENT = new RegExp(
+  `^(?:BEGIN(?: TRANSACTION)?(?: (?:DEFERRED|IMMEDIATE|EXCLUSIVE))?|COMMIT|ROLLBACK|SAVEPOINT ${SAVEPOINT_NAME}|RELEASE(?: SAVEPOINT)? ${SAVEPOINT_NAME}|ROLLBACK TO(?: SAVEPOINT)? ${SAVEPOINT_NAME})$`,
+  "i",
+);
+const ADVISORY_LOCK_STATEMENT = new RegExp(
+  `^SELECT ${ADVISORY_LOCK_CALL}(?: AS ${NAME}|, ${ISOLATION_FACT})?$`,
+  "i",
+);
+const ROW_LOCK_STATEMENT = new RegExp(
+  String.raw`^SELECT (?:1|[\w, ]+ FROM ${RELATION}(?: WHERE [\w ?=<>.,"()]+?)?(?: ORDER BY [\w, ]+)? FOR UPDATE(?: NOWAIT)?)$`,
+  "i",
+);
+const TABLE_LOCK_STATEMENT = new RegExp(
+  `^LOCK TABLE ${NAME}(?:, ${NAME})* IN ${LOCK_MODE} MODE(?: NOWAIT)?$`,
+  "i",
+);
+const SET_CONFIG_STATEMENT = new RegExp(
+  `^SELECT ${SET_CONFIG_CALL}(?:, ${SET_CONFIG_CALL})*$`,
+  "i",
+);
+const SET_CONFIG_READING_PRIOR_STATEMENT = new RegExp(
+  String.raw`^WITH prior AS MATERIALIZED \(SELECT current_setting\(\?, true\) AS previous\) SELECT prior\.previous, set_config\(\?, ${SETTING_VALUE}, true\) AS applied FROM prior$`,
+  "i",
+);
+const SET_LOCAL_STATEMENT = /^SET LOCAL [\w.]+ (?:=|TO) [\w.,'? -]+$/i;
+const WRITER_SLOT_STATEMENT = new RegExp(
+  `^UPDATE ${RELATION} SET graph_id = graph_id WHERE 0$`,
+  "i",
+);
+const FENCE_ROW_UPSERT_STATEMENT = new RegExp(
+  String.raw`^(?:WITH "fence_lock" AS MATERIALIZED \( ?SELECT pg_advisory_xact_lock\(hashtext\(\?\), hashtext\(\?\)\) AS "lock_token" ?\) )?INSERT INTO ${RELATION} \(key, generation\) (?:VALUES \(\?, 1\)|SELECT \?, 1 FROM "fence_lock" WHERE TRUE) ON CONFLICT \(key\) DO UPDATE SET generation = (${NAME})\.generation \+ 1 RETURNING generation(?:, ${ISOLATION_FACT})?$`,
+  "i",
+);
+
+/** The last component of a (possibly schema-qualified) relation name, unquoted. */
+function relationName(relation: string): string {
+  const parts = [...relation.matchAll(NAME_PART)].map((part) =>
+    unquotedName(part[0]),
+  );
+  return parts.at(-1) ?? "";
+}
+
+/**
+ * Whether `relation` is the table of the role `suffix` names: the bundled
+ * name (`typegraph_fences`) or a custom one (`<prefix>_fences`).
+ */
+function isTableOfRole(relation: string, suffix: string): boolean {
+  const name = relationName(relation);
+  return name === suffix || name.endsWith(`_${suffix}`);
+}
+
+function isFenceRowUpsert(text: string): boolean {
+  const [, target, conflictTarget] =
+    FENCE_ROW_UPSERT_STATEMENT.exec(text) ?? [];
+  if (target === undefined || conflictTarget === undefined) return false;
+  return (
+    isTableOfRole(target, "fences") &&
+    relationName(conflictTarget) === relationName(target)
+  );
+}
+
+function isWriterSlot(text: string): boolean {
+  const target = WRITER_SLOT_STATEMENT.exec(text)?.[1];
+  return target !== undefined && isTableOfRole(target, "nodes");
+}
+
+/**
+ * The control statement shapes, named. A control statement changes no graph,
+ * sidecar or history row, so each shape is an anchored match of the whole
+ * statement: a lock, a fence-row advance (only on the fences table), a
+ * savepoint statement, a session setting, or the writer slot's no-op write.
+ * Anything else branded control hides an effect from the failure boundary.
+ */
+export const CONTROL_STATEMENT_SHAPES: readonly Readonly<{
+  name: string;
+  matches: (text: string) => boolean;
+}>[] = [
+  {
+    name: "transaction control",
+    matches: (text) => TRANSACTION_CONTROL_STATEMENT.test(text),
+  },
+  {
+    name: "advisory lock",
+    matches: (text) => ADVISORY_LOCK_STATEMENT.test(text),
+  },
+  {
+    name: "row lock or health probe",
+    matches: (text) => ROW_LOCK_STATEMENT.test(text),
+  },
+  { name: "table lock", matches: (text) => TABLE_LOCK_STATEMENT.test(text) },
+  {
+    name: "session setting",
+    matches: (text) =>
+      SET_CONFIG_STATEMENT.test(text) ||
+      SET_CONFIG_READING_PRIOR_STATEMENT.test(text) ||
+      SET_LOCAL_STATEMENT.test(text),
+  },
+  { name: "fence-row upsert", matches: isFenceRowUpsert },
+  { name: "writer slot", matches: isWriterSlot },
+];
+
+/** `text` as the control shapes read it: whitespace collapsed, no trailing `;`. */
+function normalizedControlText(text: string): string {
+  return text.replaceAll(/\s+/g, " ").trim().replace(/\s*;$/, "");
+}
+
+/**
+ * Why `text` may not carry the control brand, or `undefined` when it is
+ * exactly one of {@link CONTROL_STATEMENT_SHAPES}.
+ */
+export function controlBrandViolation(text: string): string | undefined {
+  const normalized = normalizedControlText(text);
+  if (CONTROL_STATEMENT_SHAPES.some((shape) => shape.matches(normalized)))
+    return undefined;
+  return `it is none of the allowed control shapes (${CONTROL_STATEMENT_SHAPES.map((shape) => shape.name).join(", ")})`;
 }

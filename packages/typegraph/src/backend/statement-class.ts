@@ -32,6 +32,7 @@
  */
 import type { SqlFragment } from "../query/sql-fragment";
 import {
+  announceStatementBrand,
   hasReadIntent,
   hasScratchIntent,
   hasWriteIntent,
@@ -72,6 +73,7 @@ const controlIntentQueries =
  */
 export function asControlSql<Query extends SqlFragment>(query: Query): Query {
   controlIntentQueries.add(query);
+  announceStatementBrand({ brand: "control", statement: query });
   return query;
 }
 
