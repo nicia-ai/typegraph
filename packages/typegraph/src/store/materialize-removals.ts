@@ -344,8 +344,7 @@ async function reconcilePendingRemovals(
   context: MaterializeRemovalsContext,
 ): Promise<void> {
   const { backend, graphId } = context;
-  const recordKindRemoval = backend.recordKindRemoval;
-  if (recordKindRemoval === undefined) return;
+  if (!hasStatement(backend, "recordKindRemoval")) return;
 
   const activeRow = await dispatch(backend, "getActiveSchema", graphId);
   if (activeRow === undefined || activeRow.version <= 1) return;
@@ -437,7 +436,9 @@ async function reconcilePendingRemovals(
     // second member started beside a running one is refused
     // (`root-savepoint-units.ts`).
     for (const entry of reconciliations) {
-      await recordKindRemoval(
+      await dispatch(
+        backend,
+        "recordKindRemoval",
         buildPendingKindRemoval({
           graphId,
           kindName: entry.kindName,
@@ -717,7 +718,11 @@ async function executeDeleteStatements(
   statements: readonly SqlFragment[],
 ): Promise<void> {
   for (const statement of statements) {
-    await target.executeStatement(asCompiledWriteStatementSql(statement));
+    await dispatch(
+      target,
+      "executeStatement",
+      asCompiledWriteStatementSql(statement),
+    );
   }
 }
 
