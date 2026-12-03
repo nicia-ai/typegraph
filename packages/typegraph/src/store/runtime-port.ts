@@ -177,7 +177,7 @@ export type StoreRuntime<G extends GraphDef> = Readonly<{
    * returns its argument unchanged, so a hookless Store answers with the very
    * object it was handed and a comparison against that object is a tautology.
    */
-  queryBackend: () => GraphBackend;
+  queryBackend: (target?: OperationEntry) => GraphBackend;
   sealedQuery: (coordinate: ReadCoordinate) => InitialQueryBuilder<G, "sealed">;
   recordedNodeGetById: <N extends AnyNodeType>(
     kind: string,
@@ -756,8 +756,9 @@ export function storeCaptureEnabled<G extends GraphDef>(
  */
 export function storeQueryBackend<G extends GraphDef>(
   store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
+  target?: OperationEntry,
 ): GraphBackend {
-  return storeRuntime(store).queryBackend();
+  return storeRuntime(store).queryBackend(target);
 }
 
 type TransactionRuntimePort = Readonly<{

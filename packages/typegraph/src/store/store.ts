@@ -1970,8 +1970,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // The query path's own construction, not a second spelling of it: a
       // caller that could only rebuild this object could not observe the one
       // the queries actually run on.
-      queryBackend: () =>
-        this.#createHookedQueryBackend(this[STORE_RUNTIME].backend),
+      queryBackend: (target?: OperationEntry) =>
+        this.#createHookedQueryBackend(
+          target === undefined ?
+            this[STORE_RUNTIME].backend
+          : withPortEntry(target, (admitted) =>
+              operationEntryBackend(admitted),
+            ),
+        ),
       sealedQuery: (coordinate) => this.sealedQuery(coordinate),
       recordedNodeGetById: (kind, id, coordinate) =>
         this.recordedNodeGetById(kind, id, coordinate),
