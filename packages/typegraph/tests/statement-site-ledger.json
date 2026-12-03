@@ -449,7 +449,7 @@
       "b": 1
     },
     "src/store/acyclicity.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -777,8 +777,8 @@
       "b": 2
     },
     "src/store/operations/autocommit-single-statement.ts": {
-      "s": 1,
-      "p": 3,
+      "s": 0,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
@@ -817,7 +817,7 @@
       "b": 33
     },
     "src/store/operations/edge-write-fences.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -833,7 +833,7 @@
       "b": 7
     },
     "src/store/operations/identity-participation.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,

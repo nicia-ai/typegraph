@@ -21,6 +21,7 @@
  * for every decision the write made, the row that was read, and the write is
  * correct on it.
  */
+import { operationFacts } from "../../backend/statements";
 import {
   type BackendCapabilities,
   type NodeRow,
@@ -117,7 +118,7 @@ export function assertNodeUpdatePreconditionSupported(
   backend: StatementBackend,
   claimReads?: NodeUpdateClaimReads,
 ): void {
-  const declared = backend.capabilities.nodeUpdatePrecondition;
+  const declared = operationFacts(backend).capabilities.nodeUpdatePrecondition;
   if (declared === "version-and-props" || declared === "held-read") {
     if (claimReads !== undefined) {
       assertClaimReadsHeld(backend, declared, claimReads);
