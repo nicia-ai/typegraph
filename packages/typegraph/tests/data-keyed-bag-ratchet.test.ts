@@ -100,6 +100,12 @@ const ALLOWLIST: readonly AllowedSite[] = [
     reason:
       "`compactUndefined` rebuilds an OPTION/STRUCT literal whose keys the caller writes out by name (every call site passes a literal). Its result is a public struct compared with `toStrictEqual`, so it must keep `Object.prototype`.",
   },
+  {
+    file: "backend/lazy-backend.ts",
+    line: "const members: Record<PropertyKey, unknown> = {};",
+    reason:
+      "`buildBackendMembers` assembles a backend from its groups; every key is a backend member name a group returns, written by name in the backend files, not data. The backend keeps `Object.prototype`, as a lazily built one does.",
+  },
 ];
 
 /**

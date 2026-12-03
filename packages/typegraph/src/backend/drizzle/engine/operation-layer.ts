@@ -2,60 +2,60 @@
  * The shared operation-layer assembly both dialects build their
  * {@link InternalOperationBackend} through.
  *
- * `buildCommonOperationOptions` is the options-object half:
- * `createPostgresOperationBackend` and `createSqliteOperationBackend` (each
- * still dialect-owned) call it to produce the value they pass to
- * `createCommonOperationBackend` (`../operation-backend-core`), rather than
+ * `buildCommonOperationOptions` is the options-object half: each dialect's
+ * operation groups call it to produce the value they pass to
+ * `createCommonOperationFamilies` (`../operation-backend-core`), rather than
  * each building that object literal inline. Every field either comes
  * straight from a named dependency or is one of the three projection-
  * evidence callbacks below — byte-identical between dialects once
  * `contributionMaterializer` is threaded through as a dependency instead of
  * a closed-over binding.
  *
- * `createEngineOperationBackend` is the literal-assembly half: the object
- * every dialect's `create{Postgres,Sqlite}OperationBackend` returns, minus
- * the two members that genuinely cannot be shared (see its own doc
- * comment).
+ * `createEngineInlineMembers` is the other half: the members every dialect's
+ * operation backend carries by value rather than from a member group.
+ *
+ * `createCoreFamilyGroups` turns those families into lazy member groups, one
+ * per family, so a transaction backend builds only the families it reads.
  */
 import type { FulltextStrategy } from "../../../query/dialect/fulltext-strategy";
 import type { SqlDialect } from "../../../query/dialect/types";
 import type { VectorStrategy } from "../../../query/dialect/vector-strategy";
 import type { SqlFragment } from "../../../query/sql-fragment";
+import type { Assert, Equal } from "../../../utils/type-assert";
 import type { AtomicSqlProgramExecutor } from "../../capabilities/atomic-sql-program";
 import type { FenceSql } from "../../capabilities/write-fence";
+import type { LazyMemberGroup } from "../../lazy-backend";
 import type {
   BackendCapabilities,
   InsertNodeParams,
   ManagedNodeCreatePlan,
-  TransactionBackend,
 } from "../../types";
 import type { ContributionMaterializer } from "../contribution-materializations";
-import type {
-  CompiledSqlQuery,
-  ExecutableSql,
-} from "../execution/types";
+import type { CompiledSqlQuery, ExecutableSql } from "../execution/types";
 import {
-  type createCommonOperationBackend,
+  type CommonOperationFamilies,
+  type CommonOperationFamily,
+  type CommonOperationFamilyName,
+  type createCommonOperationFamilies,
   type InternalOperationBackend,
 } from "../operation-backend-core";
 import { resolveAtomicNodeProjectionRequirements } from "../operations/node-projections";
 import type { TableExistenceCacheOptions } from "../operations/strategy";
-import type { ContributionOperationMembers } from "./members/contribution-members";
-import type { FulltextMembers } from "./members/fulltext-members";
-import type { VectorMembers } from "./members/vector-members";
 import type { EngineTableNames } from "./profile";
 
 /**
- * The options `createCommonOperationBackend` accepts, recovered through its
+ * The options `createCommonOperationFamilies` accepts, recovered through its
  * own signature rather than re-declared here: that type is intentionally
  * module-private in `../operation-backend-core`, and re-declaring its shape
  * by hand is exactly the kind of second copy that drifts.
  */
-type CommonOperationOptions = Parameters<typeof createCommonOperationBackend>[0];
+type CommonOperationOptions = Parameters<
+  typeof createCommonOperationFamilies
+>[0];
 
 /**
  * The operation-layer fusion knobs `buildCommonOperationOptions` reads to
- * assemble one `createCommonOperationBackend` options object for either
+ * assemble one `createCommonOperationFamilies` options object for either
  * dialect. `atomicProgramsAtTransactionScope` is the one fact both dialects
  * report: whether the atomic SQL program executor is threaded into a
  * transaction-scoped operation backend at all (PostgreSQL always does;
@@ -106,7 +106,7 @@ type OperationFusionHooks = Readonly<{
 }>;
 
 /**
- * What a dialect factory supplies to build its `createCommonOperationBackend`
+ * What a dialect factory supplies to build its `createCommonOperationFamilies`
  * options: every shared argument by name, plus `fusion` for the PostgreSQL-
  * only knobs (see {@link OperationFusionHooks}) and `contributionMaterializer`
  * for the three projection-evidence callbacks this assembly builds itself.
@@ -129,7 +129,7 @@ export type CommonOperationOptionsDeps = Readonly<{
 }>;
 
 /**
- * Assembles one `createCommonOperationBackend` options object from named
+ * Assembles one `createCommonOperationFamilies` options object from named
  * dependencies, identically for either dialect.
  *
  * The `atomicSqlProgramExecutor` spread is the one genuinely load-bearing
@@ -144,7 +144,7 @@ export type CommonOperationOptionsDeps = Readonly<{
  * `refuseNodeProjectionError`, `schemaGraphWriteLockNamespace`,
  * `edgeCardinalityInsertFusion`, `nodeClaimInsertFusion`,
  * `tableExistenceCache`) is spread the same way — present only when
- * `fusion` supplies it — even though `createCommonOperationBackend`
+ * `fusion` supplies it — even though `createCommonOperationFamilies`
  * happens to type those as `| undefined`: a dialect factory that never sets
  * one of these fields on `fusion` should never plant an explicit-`undefined`
  * key where today there is no key at all.
@@ -162,8 +162,10 @@ export function buildCommonOperationOptions(
     commandSession: deps.commandSession,
     observeEdgeInsertAbort: deps.observeEdgeInsertAbort,
     execution: deps.execution,
-    ...(atomicSqlProgramExecutorExcludedAtScope ||
-    deps.atomicSqlProgramExecutor === undefined ?
+    ...((
+      atomicSqlProgramExecutorExcludedAtScope ||
+      deps.atomicSqlProgramExecutor === undefined
+    ) ?
       {}
     : { atomicSqlProgramExecutor: deps.atomicSqlProgramExecutor }),
     nowIso: deps.nowIso,
@@ -243,39 +245,13 @@ export function buildCommonOperationOptions(
   };
 }
 
-/**
- * What `createEngineOperationBackend` assembles into one
- * {@link InternalOperationBackend} literal, identically for either dialect.
- *
- * Every dependency here is already a finished member group or a single
- * dialect-owned closure — this function does no SQL of its own. The two
- * members it deliberately does NOT assemble are `execute` and `executeRaw`:
- * PostgreSQL's `execute` inspects the statement for an ANN index-scan brand
- * and re-wraps a filtered vector search in transaction-local GUC overrides,
- * and SQLite's `execute` / `executeRaw` both serialize through its queue —
- * neither is a body a shared assembly may pick between, so both stay
- * dialect-owned and arrive here pre-built as `rawSqlMembers`. `hybridSearch`
- * is the other member left out for the same reason (see each dialect
- * factory's own comment on `vectorEmbeddingMethods`): its dialect factory
- * spreads it onto this function's result afterward.
- */
-export type CreateEngineOperationBackendDeps = Readonly<{
-  /** `createCommonOperationBackend(buildCommonOperationOptions(...))` — built by the dialect factory's own `buildOperations` closure, which owns the execution primitives that options object closes over. */
-  commonOperationMembers: ReturnType<typeof createCommonOperationBackend>;
-  /** The transaction-scoped contribution stamp; see `./members/contribution-members`. */
-  contributionOperationMembers: ContributionOperationMembers;
-  /** The embedding CRUD/search/index group; see `./members/vector-members`. */
-  vectorMembers: VectorMembers;
-  /** The fulltext CRUD/search group; see `./members/fulltext-members`. */
-  fulltextMembers: FulltextMembers;
-  /** The dialect's raw-SQL escape hatch, built and bound to its own serialization story by the caller. */
-  rawSqlMembers: Pick<TransactionBackend, "execute" | "executeRaw">;
+/** What {@link createEngineInlineMembers} assembles: the dependencies that are members by value, plus the two closures. */
+export type EngineInlineMembersDeps = Readonly<{
   /**
    * The write-fence-holding half of a managed write: PostgreSQL's asserts
    * and holds a `FOR SHARE` row lock (or refuses, per the resolved fence
    * plan); SQLite's re-reads the active version under the writer slot its
-   * own transaction framing already holds. Genuinely different bodies, so
-   * threaded through as a finished closure rather than assembled here.
+   * own transaction framing already holds.
    */
   lockSchemaVersionForWrite: NonNullable<
     InternalOperationBackend["lockSchemaVersionForWrite"]
@@ -297,21 +273,27 @@ export type CreateEngineOperationBackendDeps = Readonly<{
   fenceSql?: FenceSql | undefined;
 }>;
 
+/** The members every dialect's operation backend carries inline rather than from a member group. */
+export type EngineInlineMembers = Pick<
+  InternalOperationBackend,
+  | "capabilities"
+  | "dialect"
+  | "tableNames"
+  | "fulltextStrategy"
+  | "vectorStrategy"
+  | "fenceSql"
+  | "lockSchemaVersionForWrite"
+  | "compileSql"
+>;
+
 /**
- * Assembles one dialect's {@link InternalOperationBackend} from its already-
- * built member groups and closures — the shared half of what
- * `create{Postgres,Sqlite}OperationBackend` return. See
- * {@link CreateEngineOperationBackendDeps} for what stays out and why.
+ * The single owner of the operation backend's inline members, for a root
+ * backend and a transaction-scoped one alike.
  */
-export function createEngineOperationBackend(
-  deps: CreateEngineOperationBackendDeps,
-): InternalOperationBackend {
+export function createEngineInlineMembers(
+  deps: EngineInlineMembersDeps,
+): EngineInlineMembers {
   const {
-    commonOperationMembers,
-    contributionOperationMembers,
-    vectorMembers,
-    fulltextMembers,
-    rawSqlMembers,
     lockSchemaVersionForWrite,
     compile,
     capabilities,
@@ -321,28 +303,61 @@ export function createEngineOperationBackend(
     vectorStrategy,
     fenceSql,
   } = deps;
-
   return {
-    ...commonOperationMembers,
-    ...rawSqlMembers,
-    ...vectorMembers,
-    ...contributionOperationMembers,
-
     capabilities,
     dialect,
     tableNames,
     ...(fulltextStrategy === undefined ? {} : { fulltextStrategy }),
     ...(vectorStrategy === undefined ? {} : { vectorStrategy }),
     ...(fenceSql === undefined ? {} : { fenceSql }),
-
     lockSchemaVersionForWrite,
-
-    ...fulltextMembers,
-
     compileSql(
       query: SqlFragment,
     ): Readonly<{ sql: string; params: readonly unknown[] }> {
       return compile(query);
     },
   };
+}
+
+/** Every family but `hardDelete`, which each dialect builds with the fulltext members its gate wraps. */
+type CoreFamilyGroupName = Exclude<CommonOperationFamilyName, "hardDelete">;
+
+const CORE_FAMILY_GROUP_NAMES = [
+  "statements",
+  "atomic",
+  "insert",
+  "nodeMutation",
+  "edgeMutation",
+  "read",
+  "uniques",
+  "schema",
+] as const satisfies readonly CoreFamilyGroupName[];
+
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- compile-time assertion
+type _coreFamilyGroupsCoverFamilies = Assert<
+  Equal<(typeof CORE_FAMILY_GROUP_NAMES)[number], CoreFamilyGroupName>
+>;
+
+/** One family's members; a union, so a backend's member type is every family's members together. */
+type CoreFamilyMembers = {
+  [Name in CoreFamilyGroupName]: CommonOperationFamily<Name>;
+}[CoreFamilyGroupName];
+
+type CoreFamilyGroup<Context> = LazyMemberGroup<Context> &
+  Readonly<{ build: (context: Context) => CoreFamilyMembers }>;
+
+/**
+ * One lazy member group per core family, each building its family from the
+ * one set of families `familiesOf` keeps per object. `eagerFamilies` names the
+ * families whose key set varies by context.
+ */
+export function createCoreFamilyGroups<Context>(
+  familiesOf: (context: Context) => CommonOperationFamilies,
+  eagerFamilies: ReadonlySet<CoreFamilyGroupName>,
+): readonly CoreFamilyGroup<Context>[] {
+  return CORE_FAMILY_GROUP_NAMES.map((name) => ({
+    name,
+    ...(eagerFamilies.has(name) ? { eager: true as const } : {}),
+    build: (context: Context) => familiesOf(context)[name](),
+  }));
 }

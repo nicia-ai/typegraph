@@ -118,6 +118,11 @@ import {
   type WriteFenceTarget,
 } from "../capabilities/write-fence";
 import { FIND_EDGES_ENDPOINT_FIXED_PARAM_COUNT } from "../edge-endpoint-sets";
+import {
+  buildBackendMembers,
+  createLazyBackendFactory,
+  memoizeForContext,
+} from "../lazy-backend";
 import { buildLiveNodeCandidates } from "../live-node-candidates";
 import {
   assertNativeAdoptionLive,
@@ -217,11 +222,12 @@ import {
 } from "../transaction-resource";
 import { assertBaseSchemaVersionCurrent } from "./base-schema";
 import {
+  applyFulltextGate,
   buildContributionInsertValues,
   buildContributionOnConflictSet,
   type ContributionMaterializer,
   ensureAdoptedVectorSlots,
-  gateFulltext,
+  type FulltextGate,
   SQLITE_CONTRIBUTION_MAT_TIMESTAMPS,
 } from "./contribution-materializations";
 import {
@@ -245,11 +251,19 @@ import {
 } from "./engine";
 import { assembleEngine } from "./engine/assembly";
 import { createContributionOperationMembers } from "./engine/members/contribution-members";
-import { createFulltextMembers } from "./engine/members/fulltext-members";
-import { createVectorMembers } from "./engine/members/vector-members";
+import {
+  createFulltextMembers,
+  type FulltextMembers,
+} from "./engine/members/fulltext-members";
+import {
+  createVectorMembers,
+  type VectorMembers,
+} from "./engine/members/vector-members";
 import {
   buildCommonOperationOptions,
-  createEngineOperationBackend,
+  createCoreFamilyGroups,
+  createEngineInlineMembers,
+  type EngineInlineMembers,
 } from "./engine/operation-layer";
 import {
   type EngineAssemblyContext,
@@ -271,7 +285,7 @@ import {
 import {
   assertActiveSchemaVersion,
   assertAdoptedDialect,
-  createCommonOperationBackend,
+  createCommonOperationFamilies,
   type InternalOperationBackend,
 } from "./operation-backend-core";
 import { mapHybridSearchRow } from "./operations/hybrid";
@@ -759,13 +773,11 @@ function createSqliteCatalogProbes(
 // Backend Factory
 // ============================================================
 
-type CreateSqliteOperationBackendOptions = Readonly<{
+/** The connection constants every member group of its operation backends closes over. */
+type SqliteOperationConstants = Readonly<{
   capabilities: GraphBackend["capabilities"];
-  db: AnySqliteDatabase;
-  executionAdapter: SqliteExecutionAdapter;
   atomicSqlProgramExecutor?: AtomicSqlProgramExecutor;
   operationStrategy: ReturnType<typeof createSqliteOperationStrategy>;
-  serializedQueue?: SerializedExecutionQueue;
   tableNames: ResolvedSqlTableNames;
   /** Absent when this backend has no fulltext support (`fulltext: false`). */
   fulltextStrategy: FulltextStrategy | undefined;
@@ -824,21 +836,27 @@ type CreateSqliteOperationBackendOptions = Readonly<{
   recordedTime?: EngineRecordedTimeMembers | undefined;
 }>;
 
+type CreateSqliteOperationBackendOptions = SqliteOperationConstants &
+  Readonly<{
+    db: AnySqliteDatabase;
+    executionAdapter: SqliteExecutionAdapter;
+    serializedQueue?: SerializedExecutionQueue;
+  }>;
+
 type CreateSqliteTransactionBackendOptions = Readonly<{
-  capabilities: GraphBackend["capabilities"];
+  /** The connection's transaction backend factory (`createSqliteTransactionBackendFactory`). */
+  factory: SqliteTransactionBackendFactory;
   db: AnySqliteDatabase;
   executionAdapter?: SqliteExecutionAdapter;
-  operationStrategy: ReturnType<typeof createSqliteOperationStrategy>;
   profileHints: SqliteExecutionProfileHints;
-  tableNames: ResolvedSqlTableNames;
-  /** Absent when this backend has no fulltext support (`fulltext: false`). */
-  fulltextStrategy: FulltextStrategy | undefined;
-  /** Active vector strategy. See {@link CreateSqliteOperationBackendOptions}. */
-  vectorStrategy?: VectorStrategy | undefined;
-  /** Shared durable-marker materializer. See {@link CreateSqliteOperationBackendOptions}. */
+  /** Shared durable-marker materializer, which the fulltext gate asserts. */
   contributionMaterializer: ContributionMaterializer;
-  /** Shared write-fence target. See {@link CreateSqliteOperationBackendOptions}. */
-  fenceTarget: WriteFenceTarget;
+  /**
+   * Whether fulltext members assert the durable contribution marker before
+   * they run: a business transaction's binding, not a schema-write or
+   * privileged one.
+   */
+  gateFulltext: boolean;
   /**
    * Whether the transaction handle this call builds should carry
    * `markFirstPartyFactory` — the caller's own resolved standing, never
@@ -847,10 +865,6 @@ type CreateSqliteTransactionBackendOptions = Readonly<{
    * caller's, not one TypeGraph has audited.
    */
   isFirstParty: boolean;
-  /** The root backend's own `lineage` bag. See {@link CreateSqliteOperationBackendOptions}. */
-  lineage?: LineageMembers | undefined;
-  /** The root backend's own `recordedTime` bag. See {@link CreateSqliteOperationBackendOptions}. */
-  recordedTime?: EngineRecordedTimeMembers | undefined;
   /**
    * The identity of the transaction this call's caller is opening on the
    * connection-level `db` (`createNativeTransactionToken`), recorded as the
@@ -866,27 +880,48 @@ type CreateSqliteTransactionBackendOptions = Readonly<{
   serializedResource: SerializedResourceDeclaration | undefined;
 }>;
 
-function createSqliteOperationBackend(
-  options: CreateSqliteOperationBackendOptions,
-): InternalOperationBackend {
-  const {
-    capabilities,
-    db,
-    executionAdapter,
-    atomicSqlProgramExecutor,
-    operationStrategy,
-    serializedQueue,
-    tableNames,
-    fulltextStrategy,
-    vectorStrategy,
-    contributionMaterializer,
-    transactionScoped,
-    fenceTarget,
-    catalog,
-    lineage,
-    recordedTime,
-  } = options;
+/** The statement primitives one operation backend's members execute through. */
+type SqliteExecutionHelpers = Readonly<{
+  execGet: <T>(query: ExecutableSql) => Promise<T | undefined>;
+  execAll: <T>(query: ExecutableSql) => Promise<T[]>;
+  execRun: (query: ExecutableSql) => Promise<void>;
+}>;
 
+/**
+ * What one operation backend object's members execute on: the root
+ * connection's, or one transaction binding's. Never read while a group
+ * builds, only when a member runs.
+ */
+type SqliteOperationContext = Readonly<{
+  db: AnySqliteDatabase;
+  executionAdapter: SqliteExecutionAdapter;
+  serializedQueue: SerializedExecutionQueue | undefined;
+  /** The fulltext point-of-use gate this binding applies; absent on an ungated path. */
+  fulltextGate: FulltextGate | undefined;
+  /** The object these members are built for. */
+  self: () => InternalOperationBackend;
+  /** Built once per object, by the first group that needs it. */
+  helpers: () => SqliteExecutionHelpers;
+}>;
+
+function createSqliteOperationContext(
+  binding: Omit<SqliteOperationContext, "helpers">,
+): SqliteOperationContext {
+  let helpers: SqliteExecutionHelpers | undefined;
+  return {
+    ...binding,
+    helpers: () => (helpers ??= createSqliteExecutionHelpers(binding)),
+  };
+}
+
+function createSqliteExecutionHelpers({
+  db,
+  executionAdapter,
+  serializedQueue,
+}: Pick<
+  SqliteOperationContext,
+  "db" | "executionAdapter" | "serializedQueue"
+>): SqliteExecutionHelpers {
   // CRUD statements route through the execution adapter's compiled path on
   // synchronous drivers so a repeated operation shape re-binds parameters
   // against a cached prepared statement instead of re-preparing through
@@ -923,322 +958,441 @@ function createSqliteOperationBackend(
   }
 
   function execRun(query: ExecutableSql): Promise<void> {
-    return runWithSerializedQueue(serializedQueue, async () => {
-      if (compiledRun === undefined) {
-        await db.run(
-          isSqlFragment(query) ? toDrizzleSql(query, "sqlite") : query,
-        );
-        return;
-      }
-      await compiledRun(executionAdapter.compile(query));
-    }, query);
+    return runWithSerializedQueue(
+      serializedQueue,
+      async () => {
+        if (compiledRun === undefined) {
+          await db.run(
+            isSqlFragment(query) ? toDrizzleSql(query, "sqlite") : query,
+          );
+          return;
+        }
+        await compiledRun(executionAdapter.compile(query));
+      },
+      query,
+    );
   }
 
+  return { execGet, execAll, execRun };
+}
+
+/**
+ * The operation backend's member groups over one connection's constants:
+ * built eagerly into the root backend, and on first read into each
+ * transaction backend (`createLazyBackendFactory`).
+ */
+function createSqliteOperationGroups(constants: SqliteOperationConstants) {
+  const {
+    capabilities,
+    atomicSqlProgramExecutor,
+    operationStrategy,
+    tableNames,
+    fulltextStrategy,
+    vectorStrategy,
+    contributionMaterializer,
+    transactionScoped,
+    fenceTarget,
+    catalog,
+    lineage,
+    recordedTime,
+  } = constants;
   const batchConfig = computeSqliteBatchChunkSizes(
     capabilities.maxBindParameters ?? SQLITE_MAX_BIND_PARAMETERS,
   );
 
-  const fulltextMembers =
-    fulltextStrategy === undefined ?
-      createFulltextMembers({ fulltextStrategy: undefined })
-    : createFulltextMembers({
-        fulltextStrategy,
-        strategy: operationStrategy,
-        execution: { execAll, execRun },
-        batchConfig,
-      });
-
-  const contributionOperationMembers = createContributionOperationMembers({
-    execRun,
-    operationStrategy,
-  });
-
-  const commonOperationMembers = createCommonOperationBackend(
-    buildCommonOperationOptions({
-      batchConfig,
-      commandSession: transactionScoped ? "transaction" : "root",
-      execution: {
-        compile: executionAdapter.compile,
-        execAll,
-        execGet,
-        execRun,
-      },
-      atomicSqlProgramExecutor,
-      nowIso,
-      maxBindParameters:
-        capabilities.maxBindParameters ?? SQLITE_MAX_BIND_PARAMETERS,
-      operationStrategy,
-      rowMappers: {
-        toEdgeRow,
-        toNodeRow,
-        toSchemaVersionRow,
-        toUniqueRow,
-      },
-      schemaFenceLockClause: sql.raw(""),
-      nodeRowLocks: resolveNodeRowLockPlan(resolveWriteFencePlan(fenceTarget)),
-      contributionMaterializer,
-      fusion: { atomicProgramsAtTransactionScope: false },
-    }),
+  const coreFamiliesOf = memoizeForContext(
+    (context: SqliteOperationContext) => {
+      const { executionAdapter } = context;
+      const { execAll, execGet, execRun } = context.helpers();
+      return createCommonOperationFamilies(
+        buildCommonOperationOptions({
+          batchConfig,
+          commandSession: transactionScoped ? "transaction" : "root",
+          execution: {
+            compile: executionAdapter.compile,
+            execAll,
+            execGet,
+            execRun,
+          },
+          atomicSqlProgramExecutor,
+          nowIso,
+          maxBindParameters:
+            capabilities.maxBindParameters ?? SQLITE_MAX_BIND_PARAMETERS,
+          operationStrategy,
+          rowMappers: {
+            toEdgeRow,
+            toNodeRow,
+            toSchemaVersionRow,
+            toUniqueRow,
+          },
+          schemaFenceLockClause: sql.raw(""),
+          nodeRowLocks: resolveNodeRowLockPlan(
+            resolveWriteFencePlan(fenceTarget),
+          ),
+          contributionMaterializer,
+          fusion: { atomicProgramsAtTransactionScope: false },
+        }),
+      );
+    },
   );
 
-  const executeCompiled = executionAdapter.executeCompiled;
-  const executeRawMethod: Pick<TransactionBackend, "executeRaw"> =
-    executeCompiled === undefined ?
-      {}
-    : {
-        executeRaw<T>(
-          sqlText: string,
-          params: readonly unknown[],
-        ): Promise<readonly T[]> {
-          return runWithSerializedQueue(serializedQueue, async () =>
-            executeCompiled<T>({ params, sql: sqlText }),
-          );
-        },
-      };
+  return [
+    ...createCoreFamilyGroups(coreFamiliesOf, new Set()),
+    {
+      // The fulltext gate wraps the fulltext members and the two hard deletes
+      // that clear a node's fulltext rows: exactly the members it replaces.
+      name: "fulltext",
+      build: (context: SqliteOperationContext) => {
+        const { execAll, execRun } = context.helpers();
+        const fulltextMembers: FulltextMembers =
+          fulltextStrategy === undefined ?
+            createFulltextMembers({ fulltextStrategy: undefined })
+          : createFulltextMembers({
+              fulltextStrategy,
+              strategy: operationStrategy,
+              execution: { execAll, execRun },
+              batchConfig,
+            });
 
-  // Embedding write/search/index methods are present only when a vector
-  // strategy is wired — mirroring a fulltext-less backend. Shared verbatim
-  // with the PostgreSQL backend via `createVectorMembers`; the two genuine
-  // per-engine differences (the GUC-wrapped, ceiling-validated search
-  // override and the serial-fallback index build) are threaded through as
-  // `applySearchOverrides` and `runIndexBuild`.
-  const vectorMembers =
-    vectorStrategy === undefined ?
-      createVectorMembers({ vectorStrategy: undefined })
-    : createVectorMembers({
-        vectorStrategy,
-        execution: { execRun },
-        batchConfig,
-        tableNames,
-        contributionMaterializer,
-        operationStrategy,
-        async applySearchOverrides(query, params) {
-          // Apply-or-refuse for the per-search ANN frontier. No SQLite
-          // engine TypeGraph bundles has one (sqlite-vec's vec0 takes only
-          // `k`; libSQL's `vector_top_k` takes only (index, query, k)), so
-          // the shared predicate refuses `efSearch` here with the engine's
-          // own reason instead of accepting it and searching as if it were
-          // never passed. `undefined` — the overwhelmingly common case —
-          // returns without touching anything.
-          resolveEfSearchOverride({
-            efSearch: params.efSearch,
-            indexType: params.indexType,
-            tuning: vectorSearchFrontierTuning(vectorStrategy),
-            interactiveTransactions:
-              capabilities.execution.interactiveTransactions,
-            dialect: "SQLite",
-            engine: vectorStrategy.name,
-          });
-          return execAll<{ node_id: string; score: number }>(query);
-        },
-        async runIndexBuild({ indexStatement }) {
-          await execRun(indexStatement);
-        },
-      });
-
-  // `hybridSearch` is the one embedding-adjacent member NOT shared with
-  // PostgreSQL (it composes the vector leg with `operationStrategy`'s
-  // single-statement hybrid SQL, which is dialect-owned) — kept inline,
-  // gated the same way `vectorEmbeddingMethods` always has been. It also
-  // needs an active fulltext strategy for its fulltext leg, so it is
-  // additionally gated on `fulltextStrategy` — a fulltext-off backend
-  // falls back to the store's multi-statement RRF path just like a
-  // vector-off one already does.
-  const vectorEmbeddingMethods =
-    vectorStrategy === undefined || fulltextStrategy === undefined ?
-      {}
-    : {
-        // Single-statement hybrid needs ROW_NUMBER(); a capability profile
-        // that disables window functions keeps the store's multi-statement
-        // fallback by simply not exposing the member.
-        ...(capabilities.windowFunctions ?
-          {
-            async hybridSearch(
-              params: HybridSearchParams,
-            ): Promise<readonly HybridSearchRow[]> {
-              assertVectorSearchLimit(params.limit);
-              // Source depths get the same boundary validation the
-              // fallback path applies (vectorSearch validates its limit;
-              // the fulltext depth is validated inside
-              // buildFulltextSearch).
-              assertVectorSearchLimit(params.vector.k);
-              // The hybrid statement's vector leg carries the same option on
-              // the same engine, so it takes the same refusal. This path built
-              // its own `VectorSearchParams` and dropped
-              // `params.vector.efSearch` while doing so — the silent ignore in
-              // its second location.
-              resolveEfSearchOverride({
-                efSearch: params.vector.efSearch,
-                indexType: params.vector.indexType,
-                tuning: vectorSearchFrontierTuning(vectorStrategy),
-                interactiveTransactions:
-                  capabilities.execution.interactiveTransactions,
-                dialect: "SQLite",
-                engine: vectorStrategy.name,
-              });
-              const slot = vectorSlotFromParams({
-                graphId: params.graphId,
-                nodeKind: params.nodeKind,
-                fieldPath: params.vector.fieldPath,
-                dimensions: params.vector.dimensions,
-                metric: params.vector.metric,
-                indexType: params.vector.indexType,
-              });
-              // Read-only, not marker-gated — see
-              // `createVectorMembers`'s vectorSearch
-              // (engine/members/vector-members.ts) for why.
-              const candidates =
-                params.candidates ??
-                buildLiveNodeCandidates(
-                  tableNames.nodes,
-                  params.graphId,
-                  params.nodeKind,
-                  nowIso(),
-                );
-              const vectorParams: VectorSearchParams = {
-                graphId: params.graphId,
-                nodeKind: params.nodeKind,
-                fieldPath: params.vector.fieldPath,
-                queryEmbedding: params.vector.queryEmbedding,
-                metric: params.vector.metric,
-                dimensions: params.vector.dimensions,
-                indexType: params.vector.indexType,
-                limit: params.vector.k,
-                ...(params.vector.minScore === undefined ?
-                  {}
-                : { minScore: params.vector.minScore }),
-              };
-              // The vector leg references the statement's shared
-              // tg_hybrid_cand CTE; the actual candidates SQL is emitted
-              // once by buildHybridSearch.
-              const vectorSql = vectorStrategy.buildSearch(
-                slot,
-                vectorParams,
-                portableSql.raw("SELECT node_id FROM tg_hybrid_cand"),
-              );
-              const statement = operationStrategy.buildHybridSearch(
-                { ...params, candidates },
-                toDrizzleSql(vectorSql, "sqlite"),
-                params.vector.metric === "cosine",
-              );
-              let raw: readonly Record<string, unknown>[];
-              try {
-                raw = await execAll<Record<string, unknown>>(statement);
-              } catch (error) {
-                throw mapVectorWriteError(error, vectorParams);
-              }
-              return raw.map((row) => mapHybridSearchRow(row, toNodeRow));
-            },
-          }
-        : {}),
-      };
-
-  /**
-   * The write-fence half of a managed write on SQLite.
-   *
-   * Under this engine's default `mechanism: "engine-serialized"` (and under
-   * `"caller-serialized"`), an ordinary read suffices — unlike Postgres'
-   * `FOR SHARE` fence — because SQLite serializes writers through BEGIN
-   * IMMEDIATE (or the deployment's own promise): no schema commit can be
-   * mid-flight while this transaction holds the writer slot, and a SQLite
-   * read has no post-wait row recheck that could drop the active row from
-   * its own snapshot. An absent row here therefore always means the graph
-   * genuinely has no active schema.
-   *
-   * Under a declared `mechanism: "row"` that guarantee does not hold — a row
-   * target has no serialized-writer slot of its own — so this instead takes
-   * the SAME portable fence row `postgres.ts`'s `acquireSchemaWriteFence`/
-   * `lockActiveSchemaVersion` pair takes on both the commit and write sides,
-   * as a preceding statement in this transaction, before the plain read
-   * below. That gives a concurrent schema commit and this write the row to
-   * contend on, exactly as PostgreSQL's `FOR UPDATE`/`FOR SHARE` pair does
-   * under `mechanism: "lock"`. Resolving the plan here — rather than trusting
-   * the engine-serialized comment unconditionally — is what makes a declared
-   * `"row"` mechanism actually apply instead of silently being dropped at
-   * this site.
-   */
-  async function lockSchemaVersionForWrite(
-    params: LockSchemaVersionForWriteParams,
-  ): Promise<void> {
-    if (!transactionScoped) {
-      throw new ConfigurationError(
-        "The schema write fence requires an explicit SQLite transaction.",
-        {
-          code: "SCHEMA_WRITE_FENCE_TRANSACTION_REQUIRED",
-          graphId: params.graphId,
-        },
-      );
-    }
-    const plan = requireWriteFence(
-      resolveWriteFencePlan(fenceTarget),
-      "The SQLite schema write fence",
-      "keyed",
-    );
-    if (plan.kind === "row") {
-      await execRun(
-        toDrizzleSql(
-          plan.sql.acquireKeyed(SCHEMA_COMMIT_FENCE_NAMESPACE, params.graphId),
-          "sqlite",
-        ),
-      );
-    }
-    const active = await commonOperationMembers.getActiveSchema(params.graphId);
-    assertActiveSchemaVersion(
-      params.graphId,
-      params.expectedVersion,
-      active?.version ?? 0,
-    );
-  }
-
-  const operations = createEngineOperationBackend({
-    commonOperationMembers,
-    contributionOperationMembers,
-    vectorMembers,
-    fulltextMembers,
-    rawSqlMembers: {
-      ...executeRawMethod,
-      async execute<T>(query: CompiledRowsSql): Promise<readonly T[]> {
-        return runWithSerializedQueue(serializedQueue, async () =>
-          executionAdapter.execute<T>(query),
+        return applyFulltextGate(
+          { ...coreFamiliesOf(context).hardDelete(), ...fulltextMembers },
+          context.fulltextGate,
         );
       },
     },
-    lockSchemaVersionForWrite,
-    compile: executionAdapter.compile,
-    capabilities,
-    dialect: "sqlite",
-    tableNames,
-    fulltextStrategy,
-    ...(vectorStrategy === undefined ? {} : { vectorStrategy }),
-  });
+    {
+      name: "dialect",
+      build: (
+        context: SqliteOperationContext,
+      ): EngineInlineMembers &
+        Pick<TransactionBackend, "execute"> &
+        Pick<GraphBackend, "hybridSearch"> => {
+        const { executionAdapter, serializedQueue } = context;
+        const { execAll, execRun } = context.helpers();
 
-  // `hybridSearch` is not part of the shared assembly — see
-  // `vectorEmbeddingMethods`'s own comment above. `catalog` is the root's
-  // own bag when the caller supplied one (`options.catalog`, threaded
-  // through from `EngineProvisioning.catalog` — the SAME object exposed as
-  // `backend.catalog`, built once); when absent — the transaction-scoped
-  // call, which shares no bag of its own — this builds a fresh one bound to
-  // THIS call's own `executionAdapter` (the transaction's own adapter), so
-  // every catalog probe on a transaction-scoped backend runs on the
-  // transaction's own session. `lineage` and `recordedTime`, unlike
-  // `catalog`, have no transaction-scoped fallback to build: each is simply
-  // carried through (`options.lineage`/`options.recordedTime`, the SAME
-  // objects exposed as `backend.lineage`/`backend.recordedTime`) so a
-  // profile-supplied capability reaches a `transaction()` handle exactly as
-  // `catalog` does, and stays absent when the profile declares none.
-  return {
-    ...operations,
-    ...vectorEmbeddingMethods,
-    catalog:
-      catalog ??
-      createSqliteCatalogProbes(
+        /**
+         * The write-fence half of a managed write on SQLite.
+         *
+         * Under this engine's default `mechanism: "engine-serialized"` (and under
+         * `"caller-serialized"`), an ordinary read suffices — unlike Postgres'
+         * `FOR SHARE` fence — because SQLite serializes writers through BEGIN
+         * IMMEDIATE (or the deployment's own promise): no schema commit can be
+         * mid-flight while this transaction holds the writer slot, and a SQLite
+         * read has no post-wait row recheck that could drop the active row from
+         * its own snapshot. An absent row here therefore always means the graph
+         * genuinely has no active schema.
+         *
+         * Under a declared `mechanism: "row"` that guarantee does not hold — a row
+         * target has no serialized-writer slot of its own — so this instead takes
+         * the SAME portable fence row `postgres.ts`'s `acquireSchemaWriteFence`/
+         * `lockActiveSchemaVersion` pair takes on both the commit and write sides,
+         * as a preceding statement in this transaction, before the plain read
+         * below. That gives a concurrent schema commit and this write the row to
+         * contend on, exactly as PostgreSQL's `FOR UPDATE`/`FOR SHARE` pair does
+         * under `mechanism: "lock"`. Resolving the plan here — rather than trusting
+         * the engine-serialized comment unconditionally — is what makes a declared
+         * `"row"` mechanism actually apply instead of silently being dropped at
+         * this site.
+         */
+        async function lockSchemaVersionForWrite(
+          params: LockSchemaVersionForWriteParams,
+        ): Promise<void> {
+          if (!transactionScoped) {
+            throw new ConfigurationError(
+              "The schema write fence requires an explicit SQLite transaction.",
+              {
+                code: "SCHEMA_WRITE_FENCE_TRANSACTION_REQUIRED",
+                graphId: params.graphId,
+              },
+            );
+          }
+          const plan = requireWriteFence(
+            resolveWriteFencePlan(fenceTarget),
+            "The SQLite schema write fence",
+            "keyed",
+          );
+          if (plan.kind === "row") {
+            await execRun(
+              toDrizzleSql(
+                plan.sql.acquireKeyed(
+                  SCHEMA_COMMIT_FENCE_NAMESPACE,
+                  params.graphId,
+                ),
+                "sqlite",
+              ),
+            );
+          }
+          const active = await context.self().getActiveSchema(params.graphId);
+          assertActiveSchemaVersion(
+            params.graphId,
+            params.expectedVersion,
+            active?.version ?? 0,
+          );
+        }
+
+        // `hybridSearch` is the one embedding-adjacent member NOT shared with
+        // PostgreSQL (it composes the vector leg with `operationStrategy`'s
+        // single-statement hybrid SQL, which is dialect-owned) — kept inline,
+        // gated the same way `vectorEmbeddingMethods` always has been. It also
+        // needs an active fulltext strategy for its fulltext leg, so it is
+        // additionally gated on `fulltextStrategy` — a fulltext-off backend
+        // falls back to the store's multi-statement RRF path just like a
+        // vector-off one already does.
+        const vectorEmbeddingMethods =
+          vectorStrategy === undefined || fulltextStrategy === undefined ?
+            {}
+          : {
+              // Single-statement hybrid needs ROW_NUMBER(); a capability profile
+              // that disables window functions keeps the store's multi-statement
+              // fallback by simply not exposing the member.
+              ...(capabilities.windowFunctions ?
+                {
+                  async hybridSearch(
+                    params: HybridSearchParams,
+                  ): Promise<readonly HybridSearchRow[]> {
+                    assertVectorSearchLimit(params.limit);
+                    // Source depths get the same boundary validation the
+                    // fallback path applies (vectorSearch validates its limit;
+                    // the fulltext depth is validated inside
+                    // buildFulltextSearch).
+                    assertVectorSearchLimit(params.vector.k);
+                    // The hybrid statement's vector leg carries the same option on
+                    // the same engine, so it takes the same refusal. This path built
+                    // its own `VectorSearchParams` and dropped
+                    // `params.vector.efSearch` while doing so — the silent ignore in
+                    // its second location.
+                    resolveEfSearchOverride({
+                      efSearch: params.vector.efSearch,
+                      indexType: params.vector.indexType,
+                      tuning: vectorSearchFrontierTuning(vectorStrategy),
+                      interactiveTransactions:
+                        capabilities.execution.interactiveTransactions,
+                      dialect: "SQLite",
+                      engine: vectorStrategy.name,
+                    });
+                    const slot = vectorSlotFromParams({
+                      graphId: params.graphId,
+                      nodeKind: params.nodeKind,
+                      fieldPath: params.vector.fieldPath,
+                      dimensions: params.vector.dimensions,
+                      metric: params.vector.metric,
+                      indexType: params.vector.indexType,
+                    });
+                    // Read-only, not marker-gated — see
+                    // `createVectorMembers`'s vectorSearch
+                    // (engine/members/vector-members.ts) for why.
+                    const candidates =
+                      params.candidates ??
+                      buildLiveNodeCandidates(
+                        tableNames.nodes,
+                        params.graphId,
+                        params.nodeKind,
+                        nowIso(),
+                      );
+                    const vectorParams: VectorSearchParams = {
+                      graphId: params.graphId,
+                      nodeKind: params.nodeKind,
+                      fieldPath: params.vector.fieldPath,
+                      queryEmbedding: params.vector.queryEmbedding,
+                      metric: params.vector.metric,
+                      dimensions: params.vector.dimensions,
+                      indexType: params.vector.indexType,
+                      limit: params.vector.k,
+                      ...(params.vector.minScore === undefined ?
+                        {}
+                      : { minScore: params.vector.minScore }),
+                    };
+                    // The vector leg references the statement's shared
+                    // tg_hybrid_cand CTE; the actual candidates SQL is emitted
+                    // once by buildHybridSearch.
+                    const vectorSql = vectorStrategy.buildSearch(
+                      slot,
+                      vectorParams,
+                      portableSql.raw("SELECT node_id FROM tg_hybrid_cand"),
+                    );
+                    const statement = operationStrategy.buildHybridSearch(
+                      { ...params, candidates },
+                      toDrizzleSql(vectorSql, "sqlite"),
+                      params.vector.metric === "cosine",
+                    );
+                    let raw: readonly Record<string, unknown>[];
+                    try {
+                      raw = await execAll<Record<string, unknown>>(statement);
+                    } catch (error) {
+                      throw mapVectorWriteError(error, vectorParams);
+                    }
+                    return raw.map((row) => mapHybridSearchRow(row, toNodeRow));
+                  },
+                }
+              : {}),
+            };
+
+        return {
+          ...createEngineInlineMembers({
+            lockSchemaVersionForWrite,
+            compile: executionAdapter.compile,
+            capabilities,
+            dialect: "sqlite",
+            tableNames,
+            fulltextStrategy,
+            ...(vectorStrategy === undefined ? {} : { vectorStrategy }),
+          }),
+          async execute<T>(query: CompiledRowsSql): Promise<readonly T[]> {
+            return runWithSerializedQueue(serializedQueue, async () =>
+              executionAdapter.execute<T>(query),
+            );
+          },
+          ...vectorEmbeddingMethods,
+        };
+      },
+    },
+    {
+      // Present only on an execution adapter with a compiled path, which a
+      // binding over a Drizzle transaction object does not have: its key set
+      // varies by binding path, so it is built for every object.
+      name: "executeRaw",
+      eager: true,
+      build: ({
         executionAdapter,
-        operationStrategy,
         serializedQueue,
-      ),
-    ...(lineage === undefined ? {} : { lineage }),
-    ...(recordedTime === undefined ? {} : { recordedTime }),
-  };
+      }: SqliteOperationContext): Pick<TransactionBackend, "executeRaw"> => {
+        const executeCompiled = executionAdapter.executeCompiled;
+        return executeCompiled === undefined ?
+            {}
+          : {
+              executeRaw<T>(
+                sqlText: string,
+                params: readonly unknown[],
+              ): Promise<readonly T[]> {
+                return runWithSerializedQueue(serializedQueue, async () =>
+                  executeCompiled<T>({ params, sql: sqlText }),
+                );
+              },
+            };
+      },
+    },
+    {
+      name: "vector",
+      build: (context: SqliteOperationContext): VectorMembers => {
+        const { execAll, execRun } = context.helpers();
+        // Embedding write/search/index methods are present only when a vector
+        // strategy is wired — mirroring a fulltext-less backend. Shared verbatim
+        // with the PostgreSQL backend via `createVectorMembers`; the two genuine
+        // per-engine differences (the GUC-wrapped, ceiling-validated search
+        // override and the serial-fallback index build) are threaded through as
+        // `applySearchOverrides` and `runIndexBuild`.
+        const vectorMembers =
+          vectorStrategy === undefined ?
+            createVectorMembers({ vectorStrategy: undefined })
+          : createVectorMembers({
+              vectorStrategy,
+              execution: { execRun },
+              batchConfig,
+              tableNames,
+              contributionMaterializer,
+              operationStrategy,
+              async applySearchOverrides(query, params) {
+                // Apply-or-refuse for the per-search ANN frontier. No SQLite
+                // engine TypeGraph bundles has one (sqlite-vec's vec0 takes only
+                // `k`; libSQL's `vector_top_k` takes only (index, query, k)), so
+                // the shared predicate refuses `efSearch` here with the engine's
+                // own reason instead of accepting it and searching as if it were
+                // never passed. `undefined` — the overwhelmingly common case —
+                // returns without touching anything.
+                resolveEfSearchOverride({
+                  efSearch: params.efSearch,
+                  indexType: params.indexType,
+                  tuning: vectorSearchFrontierTuning(vectorStrategy),
+                  interactiveTransactions:
+                    capabilities.execution.interactiveTransactions,
+                  dialect: "SQLite",
+                  engine: vectorStrategy.name,
+                });
+                return execAll<{ node_id: string; score: number }>(query);
+              },
+              async runIndexBuild({ indexStatement }) {
+                await execRun(indexStatement);
+              },
+            });
+        return vectorMembers;
+      },
+    },
+    {
+      name: "contribution",
+      build: (context: SqliteOperationContext) =>
+        createContributionOperationMembers({
+          execRun: context.helpers().execRun,
+          operationStrategy,
+        }),
+    },
+    // `hybridSearch` is not part of the shared assembly — see
+    // `vectorEmbeddingMethods`'s own comment above. `catalog` is the root's
+    // own bag when the caller supplied one (`options.catalog`, threaded
+    // through from `EngineProvisioning.catalog` — the SAME object exposed as
+    // `backend.catalog`, built once); when absent — the transaction-scoped
+    // call, which shares no bag of its own — this builds a fresh one bound to
+    // THIS call's own `executionAdapter` (the transaction's own adapter), so
+    // every catalog probe on a transaction-scoped backend runs on the
+    // transaction's own session. `lineage` and `recordedTime`, unlike
+    // `catalog`, have no transaction-scoped fallback to build: each is simply
+    // carried through (`options.lineage`/`options.recordedTime`, the SAME
+    // objects exposed as `backend.lineage`/`backend.recordedTime`) so a
+    // profile-supplied capability reaches a `transaction()` handle exactly as
+    // `catalog` does, and stays absent when the profile declares none.
+    {
+      name: "catalog",
+      build: (context: SqliteOperationContext) => ({
+        catalog:
+          catalog ??
+          createSqliteCatalogProbes(
+            context.executionAdapter,
+            operationStrategy,
+            context.serializedQueue,
+          ),
+      }),
+    },
+    {
+      name: "lineage",
+      build: (): Pick<InternalOperationBackend, "lineage"> =>
+        lineage === undefined ? {} : { lineage },
+    },
+    {
+      name: "recordedTime",
+      build: (): Pick<InternalOperationBackend, "recordedTime"> =>
+        recordedTime === undefined ? {} : { recordedTime },
+    },
+  ] as const;
+}
+
+/** One connection's transaction backends, each built on first read of its members. */
+type SqliteTransactionBackendFactory = (
+  context: SqliteOperationContext,
+) => InternalOperationBackend;
+
+function createSqliteTransactionBackendFactory(
+  constants: SqliteOperationConstants,
+): SqliteTransactionBackendFactory {
+  return createLazyBackendFactory<
+    SqliteOperationContext,
+    InternalOperationBackend
+  >(createSqliteOperationGroups(constants));
+}
+
+function createSqliteOperationBackend(
+  options: CreateSqliteOperationBackendOptions,
+): InternalOperationBackend {
+  const { db, executionAdapter, serializedQueue, ...constants } = options;
+  const backend: InternalOperationBackend = buildBackendMembers(
+    createSqliteOperationGroups(constants),
+    createSqliteOperationContext({
+      db,
+      executionAdapter,
+      serializedQueue,
+      fulltextGate: undefined,
+      self: () => backend,
+    }),
+  );
+  return backend;
 }
 
 /**
@@ -1977,6 +2131,18 @@ export function buildSqliteEngineProfile(
     // capabilities-gated call below reads exactly as it did when this
     // dialect built its own (stale-prone) copy.
     const { capabilities, fencePlan, fenceTarget, isFirstParty } = ctx;
+    const transactionBackendFactory = createSqliteTransactionBackendFactory({
+      capabilities: downgradeAtomicBatch(capabilities),
+      operationStrategy,
+      tableNames,
+      fulltextStrategy,
+      vectorStrategy,
+      contributionMaterializer: ctx.contributionMaterializer,
+      transactionScoped: true,
+      fenceTarget,
+      lineage: provisioning.lineage,
+      recordedTime: provisioning.recordedTime,
+    });
     const nativeRootClient = (db as Readonly<{ $client?: unknown }>).$client;
     const supportsSchemaWriteAdoption =
       transactionMode !== "none" &&
@@ -2130,19 +2296,13 @@ export function buildSqliteEngineProfile(
           );
           const { backend: txBackend, closeStatements } =
             createTransactionBackend({
-              capabilities,
               serializedResource,
               db,
               executionAdapter,
-              operationStrategy,
               profileHints: { isSync },
-              tableNames,
-              fulltextStrategy,
-              vectorStrategy,
+              factory: transactionBackendFactory,
               contributionMaterializer: ctx.contributionMaterializer,
-              fenceTarget,
-              lineage: provisioning.lineage,
-              recordedTime: provisioning.recordedTime,
+              gateFulltext: false,
               isFirstParty,
               nativeTransaction,
             });
@@ -2175,25 +2335,19 @@ export function buildSqliteEngineProfile(
         // No interactive lock-mode control on the DO storage runner; the
         // serialized queue (always present — DO is sync) provides the
         // single-writer ordering that "immediate" gives the other paths.
-        // Raw txBackend (no `gateFulltext`, unlike the business
+        // Raw txBackend (no fulltext gate, unlike the business
         // `transaction()` do-sqlite branch). Schema-version commits remain
         // data-only; administrative removal cleanup may use the target's
         // transaction-scoped DDL primitive.
         return runDoSqliteStorageTransaction(async (nativeTransaction) => {
           const { backend: txBackend, closeStatements } =
             createTransactionBackend({
-              capabilities,
               serializedResource,
               db,
-              operationStrategy,
               profileHints: { isSync },
-              tableNames,
-              fulltextStrategy,
-              vectorStrategy,
+              factory: transactionBackendFactory,
               contributionMaterializer: ctx.contributionMaterializer,
-              fenceTarget,
-              lineage: provisioning.lineage,
-              recordedTime: provisioning.recordedTime,
+              gateFulltext: false,
               isFirstParty,
               nativeTransaction,
             });
@@ -2218,18 +2372,12 @@ export function buildSqliteEngineProfile(
                 recordSqliteEngineSavepoint(db, tx, serializedResource);
                 const { backend: txBackend, closeStatements } =
                   createTransactionBackend({
-                    capabilities,
                     serializedResource,
                     db: tx,
-                    operationStrategy,
                     profileHints: { isSync },
-                    tableNames,
-                    fulltextStrategy,
-                    vectorStrategy,
+                    factory: transactionBackendFactory,
                     contributionMaterializer: ctx.contributionMaterializer,
-                    fenceTarget,
-                    lineage: provisioning.lineage,
-                    recordedTime: provisioning.recordedTime,
+                    gateFulltext: false,
                     isFirstParty,
                   });
                 return refuseDoomedCommit(
@@ -2259,52 +2407,30 @@ export function buildSqliteEngineProfile(
       nativeTransaction?: object,
     ): SqliteTransactionBinding {
       const binding = createTransactionBackend({
-        capabilities,
         serializedResource,
         db: tx,
-        operationStrategy,
         profileHints: { isSync },
-        tableNames,
-        fulltextStrategy,
-        vectorStrategy,
+        factory: transactionBackendFactory,
         contributionMaterializer: ctx.contributionMaterializer,
-        fenceTarget,
-        lineage: provisioning.lineage,
-        recordedTime: provisioning.recordedTime,
+        gateFulltext: true,
         isFirstParty: txIsFirstParty,
         nativeTransaction,
       });
       if (transactionMode === "do-sqlite")
         registerSavepointlessSession(binding.backend);
-      return {
-        ...binding,
-        backend: gateFulltext(
-          binding.backend,
-          (graphId) =>
-            runWithSqliteStatementLifetime(binding.statementRefusal, () =>
-              ctx.contributionMaterializer.assertInitialized(graphId),
-            ),
-          ctx.contributionMaterializer.refuseUnavailableFulltext,
-        ),
-      };
+      return binding;
     }
 
     function bindPrivilegedTransactionBackend(
       tx: AnySqliteDatabase,
     ): InternalOperationBackend {
       return createTransactionBackend({
-        capabilities,
         serializedResource,
         db: tx,
-        operationStrategy,
         profileHints: { isSync },
-        tableNames,
-        fulltextStrategy,
-        vectorStrategy,
+        factory: transactionBackendFactory,
         contributionMaterializer: ctx.contributionMaterializer,
-        fenceTarget,
-        lineage: provisioning.lineage,
-        recordedTime: provisioning.recordedTime,
+        gateFulltext: false,
         isFirstParty: false,
       }).backend;
     }
@@ -2366,27 +2492,18 @@ export function buildSqliteEngineProfile(
               const nativeTransaction = createNativeTransactionToken(
                 sqliteConnectionProbe(db, serializedResource),
               );
-              const {
-                backend: txBackend,
-                closeStatements,
-                statementRefusal,
-              } = createTransactionBackend({
-                capabilities,
-                serializedResource,
-                db,
-                executionAdapter,
-                operationStrategy,
-                profileHints: { isSync },
-                tableNames,
-                fulltextStrategy,
-                vectorStrategy,
-                contributionMaterializer: ctx.contributionMaterializer,
-                fenceTarget,
-                lineage: provisioning.lineage,
-                recordedTime: provisioning.recordedTime,
-                isFirstParty,
-                nativeTransaction,
-              });
+              const { backend: txBackend, closeStatements } =
+                createTransactionBackend({
+                  serializedResource,
+                  db,
+                  executionAdapter,
+                  profileHints: { isSync },
+                  factory: transactionBackendFactory,
+                  contributionMaterializer: ctx.contributionMaterializer,
+                  gateFulltext: true,
+                  isFirstParty,
+                  nativeTransaction,
+                });
               // Read-only multi-statement operations need one snapshot but must not
               // reserve SQLite's single writer slot. Business transactions retain
               // BEGIN IMMEDIATE so read-then-write cannot lose a lock-upgrade race.
@@ -2405,16 +2522,7 @@ export function buildSqliteEngineProfile(
                     // commit: doomed by any session or adoption of it, it
                     // rolls back even when the callback caught the failure.
                     const target = markSchemaFencedInsertEligibleUnderFence(
-                      gateFulltext(
-                        txBackend,
-                        (graphId) =>
-                          runWithSqliteStatementLifetime(statementRefusal, () =>
-                            ctx.contributionMaterializer.assertInitialized(
-                              graphId,
-                            ),
-                          ),
-                        ctx.contributionMaterializer.refuseUnavailableFulltext,
-                      ),
+                      txBackend,
                       fencePlan,
                     );
                     const result = await refuseDoomedCommit(
@@ -2856,8 +2964,12 @@ export function buildSqliteEngineProfile(
       buildOperations,
       lateMembers,
       transactionRoot:
-        isSqliteTransactionHandle(db) ||
-        resolveNativeTransactionOfHandle(sqliteNativeHandle(db, serializedResource)) !== undefined ?
+        (
+          isSqliteTransactionHandle(db) ||
+          resolveNativeTransactionOfHandle(
+            sqliteNativeHandle(db, serializedResource),
+          ) !== undefined
+        ) ?
           {
             handle: sqliteNativeHandle(db, serializedResource),
             handleOf: (transaction: unknown) =>
@@ -2883,11 +2995,10 @@ type SqliteTransactionBinding<
 > = Readonly<{
   backend: T;
   closeStatements: () => Promise<void>;
-  statementRefusal: () => TransactionClosedError | undefined;
 }>;
 
 function runWithSqliteStatementLifetime<T>(
-  statementRefusal: SqliteTransactionBinding["statementRefusal"],
+  statementRefusal: () => TransactionClosedError | undefined,
   work: () => Promise<T>,
 ): Promise<T> {
   const refusal = statementRefusal();
@@ -2929,21 +3040,26 @@ function createTransactionBackend(
         : Promise.reject(refusal);
     },
   };
-  const txBackend: InternalOperationBackend = createSqliteOperationBackend({
-    capabilities: downgradeAtomicBatch(options.capabilities),
-    db: options.db,
-    executionAdapter: txExecutionAdapter,
-    serializedQueue: bindingStatements,
-    operationStrategy: options.operationStrategy,
-    tableNames: options.tableNames,
-    fulltextStrategy: options.fulltextStrategy,
-    vectorStrategy: options.vectorStrategy,
-    contributionMaterializer: options.contributionMaterializer,
-    transactionScoped: true,
-    fenceTarget: options.fenceTarget,
-    lineage: options.lineage,
-    recordedTime: options.recordedTime,
-  });
+  const { contributionMaterializer } = options;
+  const txBackend: InternalOperationBackend = options.factory(
+    createSqliteOperationContext({
+      db: options.db,
+      executionAdapter: txExecutionAdapter,
+      serializedQueue: bindingStatements,
+      fulltextGate:
+        options.gateFulltext ?
+          {
+            assert: (graphId) =>
+              runWithSqliteStatementLifetime(statementRefusal, () =>
+                contributionMaterializer.assertInitialized(graphId),
+              ),
+            refuseUnavailable:
+              contributionMaterializer.refuseUnavailableFulltext,
+          }
+        : undefined,
+      self: () => txBackend,
+    }),
+  );
   recordSqliteNativeTransaction(txBackend, options);
   return {
     backend:
@@ -2952,7 +3068,6 @@ function createTransactionBackend(
       closed = true;
       return Promise.resolve();
     },
-    statementRefusal,
   };
 }
 

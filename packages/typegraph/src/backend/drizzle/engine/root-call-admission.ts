@@ -59,6 +59,7 @@ import {
 } from "../../../store/root-savepoint-units";
 import { createDataKeyedBag } from "../../../utils/object";
 import {
+  backendKeys,
   deriveTransactionSessionBackend,
   type ExactBackendOverlay,
 } from "../../derive-backend";
@@ -74,8 +75,8 @@ import type {
 
 function backendWriteOperation(key: PropertyKey): string | undefined {
   return typeof key === "string" && backendMemberAccess(key) === "write" ?
-    `backend.${key}()`
-  : undefined;
+      `backend.${key}()`
+    : undefined;
 }
 
 function admittedWriteOperation(
@@ -179,7 +180,11 @@ function admittedCommandPort(
   return {
     session: port.session,
     execute: (command, context) =>
-      admitRootCall(handle, () => port.execute(command, context), "backend.commands.execute()"),
+      admitRootCall(
+        handle,
+        () => port.execute(command, context),
+        "backend.commands.execute()",
+      ),
   };
 }
 
@@ -242,7 +247,7 @@ export function buildRootCallAdmissionOverlay<TTx>(
   backend: AdapterBackend<TTx>,
   admission: RootCallAdmission,
 ): ExactBackendOverlay<AdapterBackend<TTx>, Partial<AdapterBackend<TTx>>> {
-  const entries = Reflect.ownKeys(backend).flatMap((key) => {
+  const entries = backendKeys(backend).flatMap((key) => {
     if (typeof key !== "string") return [];
     const value: unknown = Reflect.get(backend, key);
     const admitted = admittedMember(key, value, admission);
@@ -281,7 +286,11 @@ function holdBindingPort(
     members[key] =
       typeof value === "function" ?
         (...args: readonly unknown[]) =>
-          holdBindingCall(backend, () => Reflect.apply(value, port, args), writeOperation)
+          holdBindingCall(
+            backend,
+            () => Reflect.apply(value, port, args),
+            writeOperation,
+          )
       : value;
   }
   return members;
@@ -305,12 +314,16 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
   backend: Backend,
 ): Backend {
   const overlay = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
-  for (const key of Reflect.ownKeys(backend)) {
+  for (const key of backendKeys(backend)) {
     const value: unknown = Reflect.get(backend, key, backend);
     const writeOperation = backendWriteOperation(key);
     if (typeof value === "function") {
       const admitted = (...args: readonly unknown[]) =>
-        holdBindingCall(backend, () => Reflect.apply(value, backend, args), admittedWriteOperation(key, writeOperation, args));
+        holdBindingCall(
+          backend,
+          () => Reflect.apply(value, backend, args),
+          admittedWriteOperation(key, writeOperation, args),
+        );
       registerAdmittedNodeInsertMember(key, admitted, value);
       overlay[key] = admitted;
     } else if (
