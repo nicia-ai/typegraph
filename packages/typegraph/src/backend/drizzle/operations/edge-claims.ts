@@ -757,7 +757,10 @@ function incumbentOrder(tables: Tables, dialect: SqlDialect): SQL {
   const { edges } = tables;
   const relation = getTableName(edges).replaceAll('"', '""');
   const column = edges.id.name.replaceAll('"', '""');
-  return codePointOrderKey(fragmentSql.raw(`"${relation}"."${column}"`), dialect);
+  return codePointOrderKey(
+    fragmentSql.raw(`"${relation}"."${column}"`),
+    dialect,
+  );
 }
 
 /**
@@ -862,10 +865,13 @@ export function buildLockEdgeClaimGuarded(
  * Endpoint-dependent constrained edge write.
  *
  * The endpoint CTE is deliberately the dependency of the claim INSERT. An
- * unavailable endpoint therefore produces no claim row and no claim refresh.
- * A foreign claim is reported, not taken over: PostgreSQL data-modifying CTEs
- * share one snapshot, so stale-holder takeover remains a separate fresh
- * statement in the caller.
+ * unavailable endpoint, or an id a stored edge already holds (live or
+ * deleted), therefore produces no claim row and no claim refresh, and locks
+ * no endpoint: the statement selects no row, as for a dead endpoint, and the
+ * caller's diagnostics read the id after the endpoints. A foreign claim is
+ * reported, not taken over: PostgreSQL data-modifying CTEs share one
+ * snapshot, so stale-holder takeover remains a separate fresh statement in
+ * the caller.
  */
 export function buildInsertEdgeIfEndpointsLiveWithCardinalityClaim(
   tables: Tables,
@@ -887,6 +893,11 @@ export function buildInsertEdgeIfEndpointsLiveWithCardinalityClaim(
       FROM ${nodeTable} AS "from_node"
       CROSS JOIN ${nodeTable} AS "to_node"
       WHERE ${buildLiveEndpointPredicate(nodes, params)}
+        AND NOT EXISTS (
+          SELECT 1 FROM ${edges}
+          WHERE ${edges.graphId} = ${params.graphId}
+            AND ${edges.id} = ${params.id}
+        )
       ${endpointLock(liveEndpointLockOrder(params))}
     ),
     claimable_axis AS MATERIALIZED (

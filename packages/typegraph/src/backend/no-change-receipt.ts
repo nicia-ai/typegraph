@@ -21,7 +21,7 @@ const NO_CHANGE_RECEIPT = typeGraphGlobalSymbol("no-change-receipt-v1");
  *   refusal before any data-modifying CTE wrote.
  * - `command.unsupported`: the port answered before running any statement.
  * - `command.rejected`: the create's insert selected no row (dead endpoint,
- *   stale fence, occupied axis or identity).
+ *   stale fence, occupied axis or identity, taken edge id).
  * - `node-insert-if-absent.occupied`: `ON CONFLICT DO NOTHING` returned no row.
  * - `node-insert-schema-fence.refused`: the fence predicate selected no row.
  * - `node-insert.duplicate-key`: the engine refused the statement atomically.

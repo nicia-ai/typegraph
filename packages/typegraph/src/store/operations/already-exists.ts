@@ -20,11 +20,12 @@
  *    by the business-transaction write-lock cases in
  *    `tests/backends/sqlite/sqlite-backend.test.ts`), so the loser's probe runs
  *    after the winner committed and its verdict stands.
- *  - An EDGE create reads a caller-supplied id before its first write, as a
- *    node create does, and never reads a generated one. On EVERY backend, an
- *    id another writer took after that read is reported only by the engine.
- *    That is why the classification covers both dialects and not just
- *    PostgreSQL.
+ *  - An EDGE create refuses a caller-supplied id before its first write: its
+ *    fused insert selects no row for a taken id, and a create that writes
+ *    claims ahead of its row reads the id first. A generated id is never
+ *    read. On EVERY backend, an id another writer took after that read is
+ *    reported only by the engine. That is why the classification covers both
+ *    dialects and not just PostgreSQL.
  *
  * The backend does the classification (it owns the relation and constraint names
  * the engine reports); this module owns the store-level judgement of what that

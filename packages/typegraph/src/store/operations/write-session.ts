@@ -506,9 +506,13 @@ export type EdgeWriteSession = Readonly<{
   /**
    * Executes one prepared endpoint-checked create command. An unsupported
    * result is an explicit signal for the caller to run the portable fallback.
+   * When the port cannot fuse the plan's cardinality claims, they are written
+   * here, after `beforeClaims` (the caller's refusals that must precede any
+   * effect), and the claimless command is retried.
    */
   createEdgeWithPlan: (
     command: EdgeCreateCommand,
+    beforeClaims?: () => Promise<void>,
   ) => Promise<EdgeCreateCommandResult>;
   createEdgeNoReturn: (work: EdgeInsertWork) => Promise<void>;
   createEdges: (work: readonly EdgeInsertWork[]) => Promise<readonly EdgeRow[]>;
@@ -876,7 +880,7 @@ export function createWriteSession(
       return edgeDispatch.one(work.params);
     },
 
-    createEdgeWithPlan: async (command) => {
+    createEdgeWithPlan: async (command, beforeClaims) => {
       const result = await executeAuthoritativeGraphCommand(
         target.commands,
         command,
@@ -895,6 +899,7 @@ export function createWriteSession(
         command.plan.schemaFence === undefined &&
         claims.length > 0
       ) {
+        await beforeClaims?.();
         await claimEdgeCardinalities(target, ctx.claimsVerdict(), claims);
         const retryCommand: EdgeCreateCommand = {
           kind: "edge.create",
