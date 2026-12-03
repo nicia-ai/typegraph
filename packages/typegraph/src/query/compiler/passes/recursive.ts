@@ -16,6 +16,22 @@ export type VariableLengthTraversal = Traversal & {
 };
 
 /**
+ * True when a query combines a variable-length traversal with at least one
+ * other traversal. It is the input precondition of the single `WITH
+ * RECURSIVE` CTE compile (`runRecursiveTraversalSelectionPass` below) and the
+ * set-operation operand restriction (`set-operations.ts`). It is not a
+ * restriction on standalone queries: `compileQuery` routes a multi-traversal
+ * variable-length query to the multi-stage recursive chain, which compiles
+ * it one single-traversal stage at a time.
+ */
+export function hasMultiTraversalVariableLength(ast: QueryAst): boolean {
+  return (
+    ast.traversals.length > 1 &&
+    ast.traversals.some((traversal) => traversal.variableLength !== undefined)
+  );
+}
+
+/**
  * Selects and validates the variable-length traversal target for recursive compilation.
  *
  * Invariant: the AST compiled here holds exactly one traversal, and it is the
@@ -36,7 +52,7 @@ export function runRecursiveTraversalSelectionPass(
     throw new CompilerInvariantError("No variable-length traversal found");
   }
 
-  if (ast.traversals.length > 1) {
+  if (hasMultiTraversalVariableLength(ast)) {
     throw new UnsupportedPredicateError(
       "Variable-length traversals with multiple traversals are not yet supported. " +
         "Please use a single variable-length traversal.",

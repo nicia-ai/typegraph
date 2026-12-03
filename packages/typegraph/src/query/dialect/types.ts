@@ -105,14 +105,8 @@ export type DialectCapabilities = Readonly<{
   vectorPredicateStrategy: DialectVectorPredicateStrategy;
 
   /**
-   * Metrics supported by vector predicates for this dialect — a FALLBACK only.
-   * The active `VectorStrategy.capabilities.metrics` is the real authority and
-   * is what the vector pass validates against on the normal compile path; this
-   * dialect list is consulted ONLY by the strategy-less plan-lowering path
-   * (recursive / set-operation queries, which don't plumb a strategy). It must
-   * therefore stay a superset of every strategy that runs on this dialect, or a
-   * metric a strategy supports could be wrongly rejected when a query happens to
-   * lower through that path. (The bundled dialects mirror their strategies.)
+   * Fallback metrics for vector predicates when a compile has no configured
+   * `VectorStrategy`. With a strategy, its `capabilities.metrics` is authoritative.
    */
   vectorMetrics: readonly VectorMetric[];
 

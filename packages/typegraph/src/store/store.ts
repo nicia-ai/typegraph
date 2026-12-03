@@ -1610,26 +1610,30 @@ const CLEAR_GRAPH_SAVEPOINT = "typegraph_clear_graph";
 const CLEAR_PREFLIGHT_SAVEPOINT = "typegraph_clear_preflight";
 const MAX_ROOT_CLEAR_DRAIN_ATTEMPTS = 16;
 
+/**
+ * Whether `tx.clear()` ran in a transaction TypeGraph opened and commits
+ * itself: only such a transaction has one, and the Store resets its schema
+ * metadata from `cleared` once that commit succeeds. An adopted transaction
+ * (`withTransaction` / `withRecordedTransaction`) has none, because TypeGraph
+ * never observes the caller's commit or rollback.
+ */
 interface TransactionClearState {
   cleared: boolean;
   /**
    * True once raw SQL outside TypeGraph's savepoint tracker may run on this
-   * transaction (either because `tx.sql` was read or because the caller owns
-   * the adopted transaction). While false, only TypeGraph-owned savepoints can
-   * roll back `tx.clear()`, and `registerSavepointState` already restores
-   * `cleared` for those.
+   * transaction (`tx.sql` was read). While false, only TypeGraph-owned
+   * savepoints can roll back `tx.clear()`, and `registerSavepointState`
+   * already restores `cleared` for those.
    */
   externalSqlExposed: boolean;
   /** Savepoint checkpoint registered on `session.native` and released at scope end. */
   readonly checkpoint: () => () => void;
 }
 
-function createTransactionClearState(
-  externalSqlExposed = false,
-): TransactionClearState {
+function createTransactionClearState(): TransactionClearState {
   const state: TransactionClearState = {
     cleared: false,
-    externalSqlExposed,
+    externalSqlExposed: false,
     checkpoint: () => {
       const wasCleared = state.cleared;
       return () => {
@@ -1638,6 +1642,31 @@ function createTransactionClearState(
     },
   };
   return state;
+}
+
+/**
+ * The refusal of `tx.clear()` on an adopted transaction of a schema-managed
+ * Store. Clearing deletes the graph's committed schema version, and only a
+ * commit TypeGraph observes can move the Store to the unversioned lifecycle
+ * that leaves; after an unobserved commit, every later write would fail
+ * against a version that no longer exists.
+ */
+function adoptedTransactionClearUnsupportedError(
+  graphId: string,
+  schemaVersion: number,
+): ConfigurationError {
+  return new ConfigurationError(
+    "tx.clear() is not allowed on an adopted transaction (withTransaction() or withRecordedTransaction()) of a schema-managed Store: clearing deletes the graph's schema version, and TypeGraph cannot observe whether the caller commits it, so the Store could not follow the clear.",
+    {
+      code: "ADOPTED_TRANSACTION_CLEAR_UNSUPPORTED",
+      graphId,
+      schemaVersion,
+    },
+    {
+      suggestion:
+        "Clear and repopulate inside store.transaction(async (tx) => { await tx.clear(); ... }), which opens the transaction through the adapter (backend.transactionWithNative) and commits it itself, and write any relational rows in the same transaction through tx.sql.",
+    },
+  );
 }
 
 /**
@@ -5168,7 +5197,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       frame,
     ) => {
       const pending: PendingOperationOutcome[] = [];
-      const clearState = createTransactionClearState(false);
+      const clearState = createTransactionClearState();
       // Every attempt owns a recorder so the handle's write lifetime ends
       // when the callback settles, receipt requested or not; only a requested
       // receipt is reported, counted by the mutation witness, and measurable.
@@ -5488,6 +5517,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * queries on that connection — the overlap Postgres removes in `pg@9`. Await
    * each write before starting the next.
    *
+   * On a schema-managed store the returned context's `tx.clear()` is refused
+   * with `ConfigurationError` (`ADOPTED_TRANSACTION_CLEAR_UNSUPPORTED`) before
+   * it issues any statement. Clearing deletes the graph's schema version, and
+   * this store cannot observe your commit, so it could not follow the clear.
+   * Clear and repopulate inside {@link transaction} instead, writing
+   * relational rows through `tx.sql`. An unversioned store's adopted context
+   * clears normally.
+   *
    * Not available when the store was created with `{ history: true }`: a
    * caller-owned transaction context would let writes happen after capture has
    * lost its flush point. {@link AdapterHistoryStore} omits this method, while
@@ -5547,7 +5584,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       1,
       false,
       false,
-      createTransactionClearState(true),
+      undefined,
       false,
       false,
     );
@@ -5580,6 +5617,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * Operation hooks run as each write completes, not at the native commit:
    * `onOperationEnd` can report a write the native transaction then rolls
    * back, so treat it as provisional until that commit succeeds.
+   *
+   * On a schema-managed store `tx.clear()` is refused with
+   * `ConfigurationError` (`ADOPTED_TRANSACTION_CLEAR_UNSUPPORTED`) before it
+   * issues any statement: clearing deletes the graph's schema version, and
+   * this store cannot observe your commit, so it could not follow the clear.
+   * Clear and repopulate inside {@link transaction} instead. An unversioned
+   * store's adopted context clears normally.
    *
    * Returns a {@link TransactionOutcome} — the adopted path is the only way to
    * get exactly-once cursors and graph writes atomically on a history store, so
@@ -5860,7 +5904,6 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // `native-transaction-state.ts`), so nothing of an ended adoption stays
     // on it.
     const receiptRecorder = createTransactionReceiptRecorder();
-    const clearState = createTransactionClearState(true);
     const releaseNativeEnd = holdNativeTransactionEnd(session.native);
     try {
       const invoke = fn as (
@@ -5875,7 +5918,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         1,
         false,
         true,
-        clearState,
+        undefined,
         false,
         originalStore !== undefined,
       );
@@ -5990,7 +6033,6 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       exitCall(txOperation);
       scope.release();
       releaseSavepointState(session.native, receiptRecorder.checkpoint);
-      releaseSavepointState(session.native, clearState.checkpoint);
       mutationWitness?.release(session);
       releaseGraphCapture?.();
       releaseNativeEnd();
@@ -6074,6 +6116,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         ...(identity === undefined ? {} : { identity }),
         ...this.#edgeCollectionAccess(scopedEdges),
         ...this.#nodeCollectionAccess(scopedNodes),
+        // The enclosing context's clear counts it in every enclosing receipt.
+        clear: async (
+          options?: Parameters<TransactionContext<G>["clear"]>[0],
+        ): Promise<void> => {
+          await context.clear(options);
+          scopeRecorder.recordClear();
+        },
         [TRANSACTION_RUNTIME]: surface.runtime,
       });
       // Non-enumerable, matching the outer context's own definition, so the
@@ -6423,12 +6472,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // The transaction was opened with `accessMode: "read_only"`.
     openedReadOnly = false,
     measurable = receiptRecorder !== undefined,
+    // `undefined` for an adopted transaction, whose commit TypeGraph never
+    // observes (see `TransactionClearState`).
     clearState?: TransactionClearState,
     ownsWriteLock = false,
     evolvedTransaction = false,
   ): AdapterTransactionContext<G, TNativeTransaction> {
-    const activeClearState: TransactionClearState =
-      clearState ?? createTransactionClearState(false);
     // The session's statement handle, as an operation of the session holds
     // it: what the context's surfaces compile against and what an admitted
     // call's statements go through. It admits nothing: every public member
@@ -6453,16 +6502,20 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // same `tx` then run unversioned instead of failing against version 0,
     // while a rollback leaves `this.#schemaMetadata` untouched.
     const currentSchemaVersion = (): number | undefined =>
-      activeClearState.cleared ? undefined : this.#schemaMetadata.schemaVersion;
+      clearState?.cleared === true ?
+        undefined
+      : this.#schemaMetadata.schemaVersion;
     const reconcileSchemaVersion = async (
       target: Pick<StatementBackend, "getActiveSchema">,
     ): Promise<number | undefined> => {
-      const cleared = await reconcileTransactionClearState(
-        activeClearState,
-        target,
-        this.graphId,
-        this.#schemaMetadata.schemaVersion,
-      );
+      const cleared =
+        clearState !== undefined &&
+        (await reconcileTransactionClearState(
+          clearState,
+          target,
+          this.graphId,
+          this.#schemaMetadata.schemaVersion,
+        ));
       return cleared ? undefined : this.#schemaMetadata.schemaVersion;
     };
     const transactionWriteHook: TransactionWriteHook = {
@@ -6773,6 +6826,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             },
           );
         }
+        if (
+          clearState === undefined &&
+          this.#schemaMetadata.schemaVersion !== undefined
+        ) {
+          throw adoptedTransactionClearUnsupportedError(
+            this.graphId,
+            this.#schemaMetadata.schemaVersion,
+          );
+        }
         const call = enterCall(enterOperation(session));
         await runSettledCall(call, async () => {
           const schemaVersion = await reconcileSchemaVersion(call.backend);
@@ -6780,12 +6842,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             mode: "existing",
             ownsWriteLock,
             schemaVersion,
-            externalSqlExposed: activeClearState.externalSqlExposed,
+            // An adopted transaction is the caller's: raw SQL may already
+            // have run on it.
+            externalSqlExposed: clearState?.externalSqlExposed ?? true,
           });
           clearPendingRecordedGraphWrites(call, this.graphId);
           resetWriteTransactionAfterClear(call, graphLock);
-          registerSavepointState(session.native, activeClearState.checkpoint);
-          activeClearState.cleared = true;
+          receiptRecorder?.recordClear();
+          if (clearState !== undefined) {
+            registerSavepointState(session.native, clearState.checkpoint);
+            clearState.cleared = true;
+          }
         });
       },
       ...(receiptIdentity === undefined ? {} : { identity: receiptIdentity }),
@@ -6867,7 +6934,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             // opened the transaction is told so before the caller can send
             // anything through it.
             get sql(): TNativeTransaction {
-              activeClearState.externalSqlExposed = true;
+              if (clearState !== undefined) {
+                clearState.externalSqlExposed = true;
+              }
               markNativeTransactionExternalSqlExposed(session.native);
               return releaseNativeTransaction(exposedSql);
             },
@@ -7035,6 +7104,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * `UnsupportedBackendCapabilityError` before anything is deleted.
    *
    * The store is usable after clearing — new data can be created immediately.
+   *
+   * On PostgreSQL (bundled backends, `writeFence.drain: "table-lock"`), the
+   * clear drains concurrent writers with `LOCK TABLE ... IN EXCLUSIVE MODE
+   * NOWAIT` on the content tables every graph in the database shares, because
+   * ordinary unversioned writes take no per-graph lock. While another open
+   * transaction, on any graph, holds a write or row lock on one of them, the
+   * clear rolls its attempt back, waits for that transaction while holding no
+   * lock, and retries, up to 16 attempts before it throws a retryable
+   * `TransactionConflictError`. While the clear holds the locks, writers and
+   * locking readers of those tables on every graph wait for it to commit;
+   * plain `SELECT` reads do not.
    */
   async clear(
     options: Readonly<{ preserveContributionMaterializations?: boolean }> = {},

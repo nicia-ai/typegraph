@@ -2705,7 +2705,7 @@ const outcome = await store.transactionWithReceipt(async (tx) => {
 });
 
 outcome.result; // Alice's id
-outcome.receipt.writes; // { nodes: { Person: 2 }, edges: { knows: 1 }, total: 3 }
+outcome.receipt.writes; // { nodes: { Person: 2 }, edges: { knows: 1 }, clears: 0, total: 3, ... }
 outcome.receipt.recorded; // RecordedInstant | undefined
 ```
 
@@ -2730,6 +2730,10 @@ affected:
 - A node `delete` under `cascade` / `disconnect` removes connected edges through
   the backend, not the edge-collection surface; those removals do not appear in
   `edges`.
+- Each completed `tx.clear()` counts 1 in `writes.clears` and in `total`,
+  however many rows it deleted, so a transaction that only cleared the graph
+  is not mistaken for a no-op. A clear through a `tx.measure()` scope counts
+  in that scope and in every enclosing receipt.
 - Rows-affected fidelity is intentionally out of scope for this first version; a
   future extension could ask backends to return row counts.
 
@@ -3148,7 +3152,9 @@ immediately reusable.
 store.clear(options?: { preserveContributionMaterializations?: boolean }): Promise<void>;
 ```
 
-Wrapped in a transaction when the backend supports it. Does not affect other graphs sharing the same backend.
+Wrapped in a transaction when the backend supports it. Does not delete or change another graph's data
+in the same database. On PostgreSQL it does briefly block other graphs' writers; see
+[Clearing on PostgreSQL blocks writers on every graph](#clearing-on-postgresql-blocks-writers-on-every-graph).
 
 Every bundled backend can preserve the markers. A custom backend does so through its optional
 `clearGraphPreservingContributionMaterializations` member. When that member is missing:
@@ -3179,6 +3185,89 @@ Because `clear()` deletes the committed schema rows, it also resets a formerly
 managed Store to `introspect().schemaVersion === undefined`. Subsequent writes
 are raw and unfenced. Reopen the graph through a managed factory before writing
 when the schema-version guarantee is required.
+
+#### Clearing a graph inside a transaction
+
+`tx.clear(options?)` runs the same clear on the transaction's own session, so
+a graph can be wiped and repopulated atomically. It takes the same
+`preserveContributionMaterializations` option as `store.clear()`. If the
+transaction rolls back, the clear rolls back with it: rows, vector rows,
+recorded history and revision clock, and the schema version.
+
+```typescript
+await store.transaction(async (tx) => {
+  await tx.clear();
+  for (const person of snapshot) {
+    await tx.nodes.Person.create(person);
+  }
+});
+```
+
+Writes later in the same transaction already run unversioned. A schema-managed
+Store moves to the unversioned lifecycle (as after `store.clear()`) once
+`store.transaction` or `store.transactionWithReceipt` commits. A rollback keeps
+the prior schema version.
+
+An adopted transaction (`store.withTransaction(externalTx)` or
+`store.withRecordedTransaction(externalTx, fn)`) is committed by your code,
+where TypeGraph cannot observe the outcome. Since the Store can't follow the
+deleted schema version there, `tx.clear()` on an adopted transaction of a
+schema-managed Store is refused with `ConfigurationError`
+(`ADOPTED_TRANSACTION_CLEAR_UNSUPPORTED`) before any statement runs, and the
+adopted transaction stays usable. To clear a graph and write your own tables
+atomically, use `store.transaction` and write the relational rows through
+`tx.sql`:
+
+```typescript
+await store.transaction(async (tx) => {
+  await tx.clear();
+  await tx.nodes.Document.create(document);
+  if (tx.sqlAvailability === "available") {
+    await tx.sql.insert(importRuns).values(runRow); // your own table
+  }
+});
+```
+
+An unversioned Store (`createStore` / `createAdapterStore`) clears normally
+inside an adopted transaction.
+
+A receipt-enabled transaction counts each completed clear as one write intent
+in `receipt.writes.clears` and in `writes.total`. See
+[Transaction receipts](#transaction-receipts).
+
+`tx.clear()` throws `TransactionClosedError` on a context used after its
+callback returned, and `UnsupportedBackendCapabilityError` in a transaction
+opened with `accessMode: "read_only"`. The other refusals are listed under
+[Transactional clear codes](/errors#transactional-clear-codes).
+
+#### Clearing on PostgreSQL blocks writers on every graph
+
+Ordinary unversioned writes take no per-graph lock, so there is nothing
+graph-scoped a clear could wait on to keep a concurrent writer's rows out of a
+cleared graph. On bundled PostgreSQL backends (`writeFence.drain:
+"table-lock"`), a clear therefore takes `LOCK TABLE ... IN EXCLUSIVE MODE
+NOWAIT` on the content tables (`nodes`, `edges`, `uniques`, and `edge_claims`
+when provisioned). Those tables hold every graph in the database, so the
+locks are not limited to the graph being cleared:
+
+- **Acquiring.** The clear cannot take the locks while any open transaction,
+  on any graph, has written one of those tables, holds a `FOR UPDATE` or
+  `FOR SHARE` row lock on one, or is running `VACUUM` or `ANALYZE` on one.
+  `tx.clear()` then fails at once with a retryable `TransactionConflictError`.
+  Retry it with `store.transaction(fn, { retry: { attempts } })`.
+  `store.clear()` rolls its attempt back, waits for the conflicting
+  transaction while holding no lock, and retries on its own, up to 16
+  attempts, before throwing the same retryable error.
+- **Holding.** Once taken, the locks last until the clearing transaction
+  commits or rolls back. That includes everything a `store.transaction`
+  callback does after `tx.clear()`, such as repopulating the graph. During
+  that time, writers and locking readers of those tables on every graph wait.
+  They are not refused, and only fail if their own `lock_timeout` or
+  `statement_timeout` expires. Plain `SELECT` reads, such as ordinary graph
+  queries, are not blocked.
+
+Keep the work after `tx.clear()` short on a database shared by busy graphs,
+or schedule clears when writers on other graphs are quiet.
 
 ### Batch Query Execution
 
@@ -3892,8 +3981,8 @@ queries for one-off operations.
 #### `store.algorithms`
 
 Lazy-initialized facade exposing the graph algorithms —
-`shortestPath`, `weightedShortestPath`, `reachable`, `canReach`, `neighbors`,
-`degree`, `labelPropagation`, `weaklyConnectedComponents`,
+`shortestPath`, `weightedShortestPath`, `widestPathScores`, `reachable`, `canReach`,
+`neighbors`, `degree`, `labelPropagation`, `weaklyConnectedComponents`,
 `stronglyConnectedComponents`, `findCycles`, `pageRank`, and `personalizedPageRank`.
 See [Graph Algorithms](/graph-algorithms) for the full API.
 
@@ -4267,7 +4356,7 @@ coordinate:
 | `view.bulkFindEdgesTo(params, options?)` | pinned |
 | `view.query()` | a pinned query builder with a **sealed** temporal axis — `.temporal(...)` throws |
 | `view.subgraph(root, options)` | pinned |
-| `view.reachable` / `canReach` / `shortestPath` / `neighbors` / `degree`, and `view.algorithms.*` (also includes `weightedShortestPath`, `labelPropagation`, `weaklyConnectedComponents`, `stronglyConnectedComponents`, `findCycles`, `pageRank`, `personalizedPageRank`) | pinned |
+| `view.reachable` / `canReach` / `shortestPath` / `neighbors` / `degree`, and `view.algorithms.*` (also includes `weightedShortestPath`, `widestPathScores`, `labelPropagation`, `weaklyConnectedComponents`, `stronglyConnectedComponents`, `findCycles`, `pageRank`, `personalizedPageRank`) | pinned |
 | `view.nodes`: `findByConstraint` / `bulkFindByConstraint` / `bulkFindByIndex` / `planDelete` | current-only reads: delegate on a `"current"` view; reject on any temporal pin |
 | `view.search` reads (`fulltext` / `vector` / `hybrid`) | delegate to the live search on a `"current"` view; reject on any other pin |
 | `view.search.rebuildFulltext()` | rejected on every view (maintenance write) |

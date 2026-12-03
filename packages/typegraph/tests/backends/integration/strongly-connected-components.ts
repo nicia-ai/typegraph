@@ -38,15 +38,15 @@ const options = { edges: ["link"] } as const;
 function membership(
   node: PathNode,
   representative = node,
-  componentSize = 1,
-  hasCycle = componentSize > 1,
+  size = 1,
+  hasCycle = size > 1,
 ) {
   return {
     id: node.id,
     kind: node.kind,
     componentId: representative.id,
     componentKind: representative.kind,
-    componentSize,
+    size,
     hasCycle,
   };
 }
@@ -74,25 +74,25 @@ export function registerStronglyConnectedComponentsTests(
       await store.edges.alternate.create(sink, peer, {});
 
       const cycle = [
-        membership(leaf, leaf, 3),
-        membership(hub, leaf, 3),
-        membership(peer, leaf, 3),
+        membership(peer, peer, 3),
+        membership(leaf, peer, 3),
+        membership(hub, peer, 3),
       ];
       const selfLoop = membership(loop, loop, 1, true);
       await expect(
         store.algorithms.stronglyConnectedComponents(options),
       ).resolves.toEqual([
+        ...cycle,
         membership(sink),
         membership(isolated),
         selfLoop,
-        ...cycle,
       ]);
       await expect(
         store.algorithms.stronglyConnectedComponents({
           ...options,
           cyclesOnly: true,
         }),
-      ).resolves.toEqual([selfLoop, ...cycle]);
+      ).resolves.toEqual([...cycle, selfLoop]);
       await expect(
         store.algorithms.stronglyConnectedComponents({
           ...options,
@@ -117,11 +117,51 @@ export function registerStronglyConnectedComponentsTests(
           cyclesOnly: true,
         }),
       ).resolves.toEqual([
-        membership(sink, sink, 4),
-        membership(leaf, sink, 4),
-        membership(hub, sink, 4),
-        membership(peer, sink, 4),
+        membership(peer, peer, 4),
+        membership(sink, peer, 4),
+        membership(leaf, peer, 4),
+        membership(hub, peer, 4),
         selfLoop,
+      ]);
+    });
+
+    it("names components and sizes them like weaklyConnectedComponents so the results join", async () => {
+      const store = await context.createStore(graph);
+      const part = await store.nodes.Part.create({}, { id: "z-part" });
+      const resource = await store.nodes.Resource.create({}, { id: "a-res" });
+      const shared = await store.nodes.Part.create({}, { id: "shared" });
+      const sharedResource = await store.nodes.Resource.create(
+        {},
+        { id: "shared" },
+      );
+      const lone = await store.nodes.Part.create({}, { id: "lone" });
+      await store.edges.link.create(part, resource, {});
+      await store.edges.link.create(resource, part, {});
+      await store.edges.link.create(shared, sharedResource, {});
+      await store.edges.link.create(sharedResource, shared, {});
+      await store.edges.link.create(sharedResource, sharedResource, {});
+      await store.edges.link.create(lone, lone, {});
+
+      const strong =
+        await store.algorithms.stronglyConnectedComponents(options);
+      const weak = await store.algorithms.weaklyConnectedComponents(options);
+      expect(strong.map(({ hasCycle: _hasCycle, ...rest }) => rest)).toEqual(
+        weak,
+      );
+      expect(strong).toEqual([
+        membership(resource, resource, 2),
+        membership(part, resource, 2),
+        membership(lone, lone, 1, true),
+        membership(shared, shared, 2),
+        membership(sharedResource, shared, 2),
+      ]);
+      expect(Object.keys(requireDefined(strong[0])).toSorted()).toEqual([
+        "componentId",
+        "componentKind",
+        "hasCycle",
+        "id",
+        "kind",
+        "size",
       ]);
     });
 

@@ -32,6 +32,7 @@ import type {
   CompiledRowsSql,
   CompiledTemporaryStatementSql,
 } from "../../../src/query/sql-intent";
+import { compareCodePoints } from "../../../src/utils/compare";
 import { requireDefined } from "../../../src/utils/presence";
 import { TEMPORAL_ANCHORS } from "../../test-utils";
 import { registerFindCyclesTests } from "./find-cycles";
@@ -548,11 +549,13 @@ export function registerAlgorithmIntegrationTests(
           defaultWeight: 0,
           maxIterations: 3,
         }),
-      ).resolves.toEqual([
-        { kind: "Company", id: company.id, score: 0 },
-        { kind: "Person", id: early.id, score: 8 },
-        { kind: "Person", id: via.id, score: 9 },
-      ]);
+      ).resolves.toEqual(
+        [
+          { kind: "Company", id: company.id, score: 0 },
+          { kind: "Person", id: early.id, score: 8 },
+          { kind: "Person", id: via.id, score: 9 },
+        ].toSorted((left, right) => compareCodePoints(left.id, right.id)),
+      );
     });
 
     it("chunks every iterative node-kind initializer within the bind budget", async () => {

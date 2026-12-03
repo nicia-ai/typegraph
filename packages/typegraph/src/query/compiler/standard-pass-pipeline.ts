@@ -19,7 +19,6 @@ import {
   runVectorPredicatePass,
   type TemporalFilterPass,
 } from "./passes";
-import { type LogicalPlan, lowerStandardQueryToLogicalPlan } from "./plan";
 import {
   buildPredicateIndex,
   getPredicatesForAlias,
@@ -465,7 +464,6 @@ type StandardQueryPassState = Readonly<{
   effectiveLimit: number | undefined;
   fulltextPredicate: FulltextMatchPredicate | undefined;
   fusion: HybridFusionOptions | undefined;
-  logicalPlan: LogicalPlan | undefined;
   predicateIndex: PredicateIndex;
   requiredColumnsByAlias: RequiredColumnsByAlias | undefined;
   shouldCollapseLinearTraversalRowset: boolean;
@@ -476,7 +474,6 @@ type StandardQueryPassState = Readonly<{
 
 export function runStandardQueryPassPipeline(
   ast: QueryAst,
-  graphId: string,
   ctx: PredicateCompilerContext,
 ): StandardQueryPassState {
   let state: StandardQueryPassState = {
@@ -486,7 +483,6 @@ export function runStandardQueryPassPipeline(
     effectiveLimit: undefined,
     fulltextPredicate: undefined,
     fusion: undefined,
-    logicalPlan: undefined,
     predicateIndex: buildPredicateIndex(ast),
     requiredColumnsByAlias: undefined,
     shouldCollapseLinearTraversalRowset: false,
@@ -662,42 +658,6 @@ export function runStandardQueryPassPipeline(
     ...state,
     effectiveLimit: state.ast.limit,
   };
-
-  const logicalPlanPass = runCompilerPass(state, {
-    name: "logical_plan",
-    execute(currentState): LogicalPlan {
-      const loweringInput = {
-        ast: currentState.ast,
-        dialect: currentState.ctx.dialect.name,
-        graphId,
-      };
-
-      return lowerStandardQueryToLogicalPlan({
-        ...loweringInput,
-        ...(currentState.collapsedTraversalCteAlias === undefined ?
-          {}
-        : {
-            collapsedTraversalCteAlias: currentState.collapsedTraversalCteAlias,
-          }),
-        ...(currentState.effectiveLimit === undefined ?
-          {}
-        : { effectiveLimit: currentState.effectiveLimit }),
-        ...(currentState.vectorPredicate === undefined ?
-          {}
-        : { vectorPredicate: currentState.vectorPredicate }),
-        ...(currentState.fulltextPredicate === undefined ?
-          {}
-        : { fulltextPredicate: currentState.fulltextPredicate }),
-      });
-    },
-    update(currentState, logicalPlan): StandardQueryPassState {
-      return {
-        ...currentState,
-        logicalPlan,
-      };
-    },
-  });
-  state = logicalPlanPass.state;
 
   return state;
 }

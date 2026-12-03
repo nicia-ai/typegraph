@@ -7,7 +7,7 @@ import {
   assertPositiveSafeIntegerOption,
 } from "./context";
 import {
-  compareKindThenId,
+  compareIdThenKind,
   isCyclicComponent,
   loadDirectedWorkingGraph,
   partitionDirectedWorkingGraph,
@@ -69,7 +69,13 @@ export async function executeFindCycles<G extends GraphDef>(
   });
 }
 
-/** Searches only cyclic components in the already loaded graph. */
+/**
+ * Enumerates elementary cycles shortest-first. The depth-first search emits
+ * each length in canonical node-tuple order, so a full result set evicts the
+ * canonically last cycle of its longest length for every shorter cycle found,
+ * and `maxCycles` drops only the longest cycles. Searches only cyclic
+ * components in the already loaded graph.
+ */
 export function enumerateElementaryCycles(
   nodes: Iterable<WorkingNode>,
   { maxCycles, maxLength, maxSearchSteps }: CycleSearchLimits,
@@ -79,6 +85,7 @@ export function enumerateElementaryCycles(
   );
   const cyclesByLength = new Map<number, ElementaryCycle[]>();
   let cycleCount = 0;
+  let truncated = false;
   let remainingSteps = maxSearchSteps;
 
   function spendSteps(steps: number): void {
@@ -86,6 +93,36 @@ export function enumerateElementaryCycles(
       throw new GraphAlgorithmSearchLimitError(ALGORITHM, maxSearchSteps);
     }
     remainingSteps -= steps;
+  }
+
+  function longestKeptLength(): number {
+    return Math.max(...cyclesByLength.keys());
+  }
+
+  /**
+   * Longest cycle still worth finding. A full result set must keep looking
+   * at every length until some cycle is dropped, because any further cycle
+   * makes the result truncated. After that, only a strictly shorter cycle
+   * than the longest kept one can still change it.
+   */
+  function searchBound(): number {
+    if (cycleCount < maxCycles || !truncated) return maxLength;
+    return longestKeptLength() - 1;
+  }
+
+  function keep(cycle: ElementaryCycle): void {
+    const sameLength = cyclesByLength.get(cycle.length);
+    if (sameLength === undefined) cyclesByLength.set(cycle.length, [cycle]);
+    else sameLength.push(cycle);
+    cycleCount += 1;
+    if (cycleCount <= maxCycles) return;
+
+    const longest = longestKeptLength();
+    const longestCycles = requireDefined(cyclesByLength.get(longest));
+    longestCycles.pop();
+    if (longestCycles.length === 0) cyclesByLength.delete(longest);
+    cycleCount -= 1;
+    truncated = true;
   }
 
   for (const start of starts) {
@@ -118,29 +155,29 @@ export function enumerateElementaryCycles(
 
       spendSteps(1);
       const { identity, target } = edge.value;
+      const bound = searchBound();
       if (target === start) {
-        if (cycleCount === maxCycles) {
-          return cycleResult(cyclesByLength, true);
+        const length = stack.length;
+        if (length > bound) continue;
+        if (cycleCount === maxCycles && length >= longestKeptLength()) {
+          // Equal length found later is canonically later: it is the cut.
+          truncated = true;
+          continue;
         }
 
-        const length = stack.length;
         // The closing hop pays for one pair. Charge for the rest of the
         // copied path as well: many cycles can share a long DFS prefix.
         spendSteps(length - 1);
-        const cycle: ElementaryCycle = {
+        keep({
           nodes: stack.map(({ node }) => node.identity),
           edges: [...pathEdges, identity],
           length,
-        };
-        const sameLength = cyclesByLength.get(length);
-        if (sameLength === undefined) cyclesByLength.set(length, [cycle]);
-        else sameLength.push(cycle);
-        cycleCount += 1;
+        });
         continue;
       }
 
       if (
-        stack.length >= maxLength ||
+        stack.length >= bound ||
         target.activeIncoming === 0 ||
         pathNodes.has(target)
       ) {
@@ -151,21 +188,20 @@ export function enumerateElementaryCycles(
       const distance = returnDistances.get(target);
       // Shortest return distance is a lower bound, since it can use vertices
       // already on the path. Pruning here preserves the order of all cycles.
-      if (distance !== undefined && stack.length + distance <= maxLength) {
+      if (distance !== undefined && stack.length + distance <= bound) {
         enter(target);
         pathEdges.push(identity);
       }
     }
     if (maxLength > 1) retireCycleVertex(start);
   }
-  return cycleResult(cyclesByLength, false);
+  return cycleResult(cyclesByLength, truncated);
 }
 
 function cycleResult(
   cyclesByLength: ReadonlyMap<number, readonly ElementaryCycle[]>,
   truncated: boolean,
 ): FindCyclesResult {
-  // The ordered DFS already emits each length in canonical node-tuple order.
   const cycles = [...cyclesByLength]
     .toSorted(([left], [right]) => left - right)
     .flatMap(([, sameLength]) => sameLength);
@@ -261,5 +297,5 @@ function buildCycleVertices(nodes: Iterable<WorkingNode>): CycleVertex[] {
 }
 
 function compareNodes(left: PathNode, right: PathNode): number {
-  return compareKindThenId(left.kind, left.id, right.kind, right.id);
+  return compareIdThenKind(left.id, left.kind, right.id, right.kind);
 }

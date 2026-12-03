@@ -16,7 +16,7 @@ import {
   assertEdgeKinds,
   resolveMaxIterations,
 } from "./context";
-import { compareKindThenId } from "./directed-working-graph";
+import { compareIdThenKind } from "./directed-working-graph";
 import {
   assertValidEdgeWeights,
   assertWeightOptions,
@@ -93,7 +93,7 @@ export async function executeWidestPathScores<G extends GraphDef>(
     scoreWithWorkingTable(ctx, source, options, maxIterations)
   : scoreInline(ctx, source, options, maxIterations));
   return scores.toSorted((left, right) =>
-    compareKindThenId(left.kind, left.id, right.kind, right.id),
+    compareIdThenKind(left.id, left.kind, right.id, right.kind),
   );
 }
 

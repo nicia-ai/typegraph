@@ -135,7 +135,7 @@ export type GraphAlgorithms<G extends GraphDef> = Readonly<{
 
   /**
    * Returns the highest path bottleneck score for each reachable node. A path's
-   * bottleneck is its lowest edge weight. Results are ordered by `(kind, id)`
+   * bottleneck is its lowest edge weight. Results are ordered by `(id, kind)`
    * in binary order and exclude the exact source. Returns an empty array when
    * the source is outside the visible graph.
    * Every TypeGraph store supplies this method; hand-authored facades may omit it.
@@ -201,8 +201,9 @@ export type GraphAlgorithms<G extends GraphDef> = Readonly<{
 
   /**
    * Partitions the visible induced graph into groups of mutually reachable
-   * nodes. Returns memberships ordered by component (kind, id), then node
-   * (kind, id), in binary order. Every TypeGraph store supplies this method;
+   * nodes. Returns memberships ordered by component (id, kind), then node
+   * (id, kind), in binary order, with the same representative rule and
+   * `size` field as `weaklyConnectedComponents`. Every TypeGraph store supplies this method;
    * hand-authored facades may omit it.
    */
   stronglyConnectedComponents?: (
@@ -210,8 +211,9 @@ export type GraphAlgorithms<G extends GraphDef> = Readonly<{
   ) => Promise<readonly StronglyConnectedComponentMembership[]>;
 
   /**
-   * Finds a bounded sample of elementary directed cycles in the visible
-   * induced graph. Every TypeGraph store supplies this method; hand-authored
+   * Finds a bounded, deterministic, shortest-first set of elementary directed
+   * cycles in the visible induced graph. When `maxCycles` truncates, the
+   * longest cycles are the ones dropped. Every TypeGraph store supplies this method; hand-authored
    * facades may omit it.
    */
   findCycles?: (options: FindCyclesOptions<G>) => Promise<FindCyclesResult>;

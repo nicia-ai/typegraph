@@ -24,6 +24,27 @@ import type {
   TransactionReceipt,
 } from "./types";
 
+/**
+ * A receipt as TypeGraph produces it, with `writes.clears` present.
+ * {@link TransactionReceipt} keeps the count optional at the public boundary,
+ * where a receipt may have been authored outside TypeGraph.
+ */
+export type ResolvedTransactionReceipt = TransactionReceipt &
+  Readonly<{ writes: Readonly<{ clears: number }> }>;
+
+/**
+ * The one reader of an absent `writes.clears`: a receipt that omits it
+ * recorded no clear.
+ */
+export function resolveTransactionReceipt(
+  receipt: TransactionReceipt,
+): ResolvedTransactionReceipt {
+  return {
+    ...receipt,
+    writes: { ...receipt.writes, clears: receipt.writes.clears ?? 0 },
+  };
+}
+
 export type NodeWriteMethodName = (typeof NODE_WRITE_NAMES)[number];
 export type EdgeWriteMethodName = (typeof EDGE_WRITE_NAMES)[number];
 
@@ -79,6 +100,8 @@ export type TransactionReceiptRecorder = Readonly<{
   recordNode: (kind: string, count: number) => void;
   recordEdge: (kind: string, count: number) => void;
   recordIdentity: (kind: IdentityWriteCounterName, count: number) => void;
+  /** Records one completed `tx.clear()`, a write intent of its own. */
+  recordClear: () => void;
   /**
    * Records `count` identity transition-log notes flushed for this
    * transaction's graph — an annotation of the writes `recordIdentity`
@@ -101,7 +124,9 @@ export type TransactionReceiptRecorder = Readonly<{
    * so the receipt never counts a write that does not commit.
    */
   checkpoint: () => () => void;
-  snapshot: (recorded?: TransactionReceipt["recorded"]) => TransactionReceipt;
+  snapshot: (
+    recorded?: TransactionReceipt["recorded"],
+  ) => ResolvedTransactionReceipt;
   /**
    * Seals the recorder: every subsequent write through a collection wrapped with
    * it (see {@link wrapTransactionCollections}) throws. Used to fail loud when a
@@ -238,6 +263,7 @@ interface WriteCounters {
   readonly nodes: Record<string, number>;
   readonly edges: Record<string, number>;
   readonly identity: { -readonly [K in keyof IdentityWriteSummary]: number };
+  clears: number;
   total: number;
   /** Appended in delete order; each entry is one cascade's leaf-first closure. */
   readonly cascadedParts: CompositionCascadedPart[];
@@ -256,6 +282,7 @@ export function createTransactionReceiptRecorder(
       transitions: 0,
       total: 0,
     },
+    clears: 0,
     total: 0,
     cascadedParts: [],
   };
@@ -278,6 +305,11 @@ export function createTransactionReceiptRecorder(
       counters.total += count;
     },
 
+    recordClear(): void {
+      counters.clears += 1;
+      counters.total += 1;
+    },
+
     recordIdentityTransitions(count): void {
       if (count === 0) return;
       counters.identity.transitions += count;
@@ -291,18 +323,19 @@ export function createTransactionReceiptRecorder(
       const nodes = { ...counters.nodes };
       const edges = { ...counters.edges };
       const identity = { ...counters.identity };
-      const { total } = counters;
+      const { clears, total } = counters;
       const cascadedPartCount = counters.cascadedParts.length;
       return () => {
         restoreCounts(counters.nodes, nodes);
         restoreCounts(counters.edges, edges);
         Object.assign(counters.identity, identity);
+        counters.clears = clears;
         counters.total = total;
         counters.cascadedParts.length = cascadedPartCount;
       };
     },
 
-    snapshot(recorded): TransactionReceipt {
+    snapshot(recorded): ResolvedTransactionReceipt {
       // Spread, not `Object.assign` onto a fresh null-prototype bucket. Both
       // keep a prototype-colliding kind name readable, but the receipt is
       // RETURNED to the caller, and a spread is the boundary copy that also
@@ -316,6 +349,7 @@ export function createTransactionReceiptRecorder(
           nodes: Object.freeze({ ...counters.nodes }),
           edges: Object.freeze({ ...counters.edges }),
           identity: Object.freeze({ ...counters.identity }),
+          clears: counters.clears,
           total: counters.total,
         }),
         cascadedParts: Object.freeze([...counters.cascadedParts]),

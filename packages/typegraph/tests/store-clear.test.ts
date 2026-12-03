@@ -524,13 +524,13 @@ describe("tx.clear() edge cases", () => {
     expect(store.introspect().schemaVersion).toBeUndefined();
   });
 
-  it("supports tx.clear() inside adopted withTransaction and withRecordedTransaction boundaries", async () => {
+  it("supports tx.clear() inside adopted withTransaction and withRecordedTransaction boundaries of an unversioned Store", async () => {
     const sqlite = new Database(":memory:");
     for (const statement of generateSqliteDDL()) sqlite.exec(statement);
     const db = drizzle(sqlite);
     const backend = createSqliteBackend(db);
     try {
-      const [liveStore] = await createAdapterStoreWithSchema(graph, backend);
+      const liveStore = createAdapterStore(graph, backend);
       await liveStore.nodes.Person.create({
         email: "old@example.com",
         name: "Old",
@@ -555,7 +555,8 @@ describe("tx.clear() edge cases", () => {
         "old@example.com",
       ]);
 
-      // Adopted live transaction: commit applies clear + repopulate atomically.
+      // Adopted live transaction: commit applies clear + repopulate atomically,
+      // and a second adoption of the same open transaction writes after it.
       sqlite.exec("BEGIN IMMEDIATE");
       try {
         const adopted = liveStore.withTransaction(db);
@@ -564,15 +565,34 @@ describe("tx.clear() edge cases", () => {
           email: "fresh@example.com",
           name: "Fresh",
         });
+        await liveStore.withTransaction(db).nodes.Person.create({
+          email: "second-adoption@example.com",
+          name: "Second Adoption",
+        });
         sqlite.exec("COMMIT");
       } catch (error) {
         sqlite.exec("ROLLBACK");
         throw error;
       }
       const afterCommit = await liveStore.nodes.Person.find();
-      expect(afterCommit.map((person) => person.email)).toEqual([
+      expect(afterCommit.map((person) => person.email).toSorted()).toEqual([
         "fresh@example.com",
+        "second-adoption@example.com",
       ]);
+
+      // The Store keeps writing after the caller's commit, through both its
+      // own collections and a Store-owned transaction.
+      await liveStore.nodes.Person.create({
+        email: "root@example.com",
+        name: "Root",
+      });
+      await liveStore.transaction(async (tx) => {
+        await tx.nodes.Person.create({
+          email: "owned@example.com",
+          name: "Owned",
+        });
+      });
+      expect(await liveStore.nodes.Person.count()).toBe(4);
 
       // Adopted recorded transaction with history: true.
       const historyGraph = defineGraph({
@@ -581,11 +601,9 @@ describe("tx.clear() edge cases", () => {
         edges: graph.edges,
         ontology: [],
       });
-      const [historyStore] = await createAdapterStoreWithSchema(
-        historyGraph,
-        backend,
-        { history: true },
-      );
+      const historyStore = createAdapterStore(historyGraph, backend, {
+        history: true,
+      });
       await historyStore.nodes.Person.create({
         email: "hist-old@example.com",
         name: "Hist Old",
@@ -595,6 +613,7 @@ describe("tx.clear() edge cases", () => {
 
       sqlite.exec("BEGIN IMMEDIATE");
       let adoptedRecorded: RecordedInstant | undefined;
+      let adoptedClears: number | undefined;
       try {
         const { receipt } = await historyStore.withRecordedTransaction(
           db,
@@ -611,13 +630,21 @@ describe("tx.clear() edge cases", () => {
           },
         );
         adoptedRecorded = receipt.recorded;
+        adoptedClears = receipt.writes.clears;
         sqlite.exec("COMMIT");
       } catch (error) {
         sqlite.exec("ROLLBACK");
         throw error;
       }
 
+      expect(adoptedClears).toBe(1);
       expect(adoptedRecorded).toBeDefined();
+      await expect(
+        historyStore.nodes.Person.create({
+          email: "hist-after@example.com",
+          name: "Hist After",
+        }),
+      ).resolves.toMatchObject({ name: "Hist After" });
       const ownerAfter = await historyStore.allocationOwner();
       expect(ownerAfter.origin).not.toBe(originBefore);
       const atInstant = historyStore.asOfRecorded(
@@ -630,6 +657,66 @@ describe("tx.clear() edge cases", () => {
         .execute();
       expect(recordedPeople.map((person) => person.email)).toEqual([
         "hist-new@example.com",
+      ]);
+    } finally {
+      await backend.close();
+      sqlite.close();
+    }
+  });
+
+  it("refuses adopted tx.clear() on a schema-managed Store before issuing any statement", async () => {
+    const sqlite = new Database(":memory:");
+    for (const statement of generateSqliteDDL()) sqlite.exec(statement);
+    const db = drizzle(sqlite);
+    const backend = createSqliteBackend(db);
+    try {
+      const [store] = await createAdapterStoreWithSchema(graph, backend);
+      await store.nodes.Person.create({
+        email: "kept@example.com",
+        name: "Kept",
+      });
+      const versionBefore = requireDefined(store.introspect().schemaVersion);
+
+      const preparedDuringRefusal: string[] = [];
+      const originalPrepare = sqlite.prepare.bind(sqlite);
+      sqlite.exec("BEGIN IMMEDIATE");
+      let refusal: unknown;
+      try {
+        const adopted = store.withTransaction(db);
+        sqlite.prepare = (source: string) => {
+          preparedDuringRefusal.push(source);
+          return originalPrepare(source);
+        };
+        refusal = await adopted.clear().catch((error: unknown) => error);
+        sqlite.prepare = originalPrepare;
+        await adopted.nodes.Person.create({
+          email: "adopted@example.com",
+          name: "Adopted",
+        });
+        sqlite.exec("COMMIT");
+      } catch (error) {
+        sqlite.prepare = originalPrepare;
+        sqlite.exec("ROLLBACK");
+        throw error;
+      }
+
+      expect(refusal).toBeInstanceOf(ConfigurationError);
+      expect((refusal as ConfigurationError).details).toMatchObject({
+        code: "ADOPTED_TRANSACTION_CLEAR_UNSUPPORTED",
+        graphId: graph.id,
+        schemaVersion: versionBefore,
+      });
+      expect(preparedDuringRefusal).toEqual([]);
+      expect(store.introspect().schemaVersion).toBe(versionBefore);
+      await store.nodes.Person.create({
+        email: "after@example.com",
+        name: "After",
+      });
+      const people = await store.nodes.Person.find();
+      expect(people.map((person) => person.email).toSorted()).toEqual([
+        "adopted@example.com",
+        "after@example.com",
+        "kept@example.com",
       ]);
     } finally {
       await backend.close();

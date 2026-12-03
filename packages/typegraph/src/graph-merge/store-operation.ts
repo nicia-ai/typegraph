@@ -31,6 +31,7 @@ import {
   readRecordedClock,
   withTransactionPreCommitHook,
 } from "../store/recorded-capture";
+import { resolveTransactionReceipt } from "../store/transaction-receipt";
 import {
   type MeasurableTransactionContext,
   type TransactionReceipt,
@@ -161,6 +162,9 @@ const evidenceSchema = z
                 total: countSchema,
               })
               .strict(),
+            // Absent from evidence written before receipts counted
+            // `tx.clear()`; no clear could be recorded then.
+            clears: countSchema.optional(),
             total: countSchema,
           })
           .strict(),
@@ -382,19 +386,24 @@ async function decodeEvidence(
     }
     return {
       ...evidence,
-      receipt: {
+      receipt: resolveTransactionReceipt({
         writes: {
-          ...evidence.receipt.writes,
+          nodes: evidence.receipt.writes.nodes,
+          edges: evidence.receipt.writes.edges,
           identity: {
             ...evidence.receipt.writes.identity,
             transitions: evidence.receipt.writes.identity.transitions ?? 0,
           },
+          ...(evidence.receipt.writes.clears === undefined ?
+            {}
+          : { clears: evidence.receipt.writes.clears }),
+          total: evidence.receipt.writes.total,
         },
         cascadedParts: evidence.receipt.cascadedParts ?? [],
         ...(evidence.receipt.recorded === undefined ?
           {}
         : { recorded: evidence.receipt.recorded }),
-      },
+      }),
     };
   } catch (error) {
     throw new DurableOperationEvidenceError(

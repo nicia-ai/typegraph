@@ -9971,7 +9971,7 @@ type StronglyConnectedComponentMembership = Readonly<{
     kind: string;
     componentId: string;
     componentKind: string;
-    componentSize: number;
+    size: number;
     hasCycle: boolean;
 }>;
 
@@ -10248,6 +10248,7 @@ export type TransactionReceipt = Readonly<{
         nodes: Readonly<Record<string, number>>;
         edges: Readonly<Record<string, number>>;
         identity: IdentityWriteSummary;
+        clears?: number;
         total: number;
     }>;
     cascadedParts: readonly CompositionCascadedPart[];
@@ -11052,9 +11053,7 @@ type WidestPathScore = Readonly<{
 }>;
 
 // @public
-type WidestPathScoresOptions<G extends GraphDef> = TemporalAlgorithmOptions & Readonly<{
-    edges: readonly EdgeKinds<G>[];
-    direction?: TraversalDirection$1;
+type WidestPathScoresOptions<G extends GraphDef> = Omit<BaseTraversalOptions<G>, "maxHops" | "cyclePolicy"> & Readonly<{
     weightProperty: string;
     defaultWeight?: number;
     maxIterations?: number;

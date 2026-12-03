@@ -206,31 +206,36 @@ export type WeightedShortestPathResult = Readonly<{
   totalWeight: number;
 }>;
 
-/** Options for finding the highest bottleneck score from one source. */
-export type WidestPathScoresOptions<G extends GraphDef> =
-  TemporalAlgorithmOptions &
-    Readonly<{
-      /** Edge kinds to follow. At least one kind is required. */
-      edges: readonly EdgeKinds<G>[];
-      /** Direction of traversal (default: `"out"`). */
-      direction?: TraversalDirection;
-      /**
-       * Non-empty top-level edge property supplying a numeric weight. A
-       * missing weight without `defaultWeight` or an invalid weight on a
-       * visible selected edge throws `InvalidEdgeWeightError`.
-       */
-      weightProperty: string;
-      /**
-       * Weight for an absent or JSON-null `weightProperty`. Both stored and default
-       * weights may be negative and must have magnitude at most ~9.7e288.
-       */
-      defaultWeight?: number;
-      /**
-       * Maximum relaxation rounds before throwing. Must be a positive safe
-       * integer. Defaults to 1000.
-       */
-      maxIterations?: number;
-    }>;
+/**
+ * Options for `widestPathScores`. The option names, defaults and validation
+ * match `WeightedShortestPathOptions`: the same traversal options minus
+ * `maxHops` and `cyclePolicy`, plus `weightProperty`, `defaultWeight` and
+ * `maxIterations`. Unlike `weightedShortestPath`, weights may be negative,
+ * because a bottleneck is a minimum rather than a sum. NaN, infinite and
+ * non-numeric weights throw `InvalidEdgeWeightError` on both algorithms.
+ */
+export type WidestPathScoresOptions<G extends GraphDef> = Omit<
+  BaseTraversalOptions<G>,
+  "maxHops" | "cyclePolicy"
+> &
+  Readonly<{
+    /**
+     * Non-empty top-level edge property supplying a numeric weight. A
+     * missing weight without `defaultWeight` or an invalid weight on a
+     * visible selected edge throws `InvalidEdgeWeightError`.
+     */
+    weightProperty: string;
+    /**
+     * Weight for an absent or JSON-null `weightProperty`. Both stored and default
+     * weights may be negative and must have magnitude at most ~9.7e288.
+     */
+    defaultWeight?: number;
+    /**
+     * Maximum relaxation rounds before throwing. Must be a positive safe
+     * integer. Defaults to 1000.
+     */
+    maxIterations?: number;
+  }>;
 
 export type InternalWidestPathScoresOptions<G extends GraphDef> =
   InternalTemporalAlgorithmOptions &
@@ -376,12 +381,12 @@ export type InternalStronglyConnectedComponentsOptions<G extends GraphDef> =
 export type StronglyConnectedComponentMembership = Readonly<{
   id: string;
   kind: string;
-  /** Id of the smallest member by (kind, id) in binary order. */
+  /** Deterministic minimum node id in this component, as in `WeaklyConnectedComponentMembership`. */
   componentId: string;
-  /** Kind paired with componentId to identify the representative. */
+  /** Kind paired with `componentId`; node identity is `(kind, id)`. */
   componentKind: string;
-  /** Number of nodes in the component. */
-  componentSize: number;
+  /** Number of visible nodes in this component. */
+  size: number;
   /** True when the component has multiple members or a visible self-loop. */
   hasCycle: boolean;
 }>;
