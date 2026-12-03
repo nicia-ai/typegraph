@@ -618,25 +618,24 @@ export function withSessionOpener(
  * `src/backend/derive-backend.ts`: anything else would drop the layers
  * beneath it, a capture surface among them. Refuses, with a
  * `CompilerInvariantError`, a `surface` built over a root call's write-gateway
- * layer (an operation's `backend`): every later call's statements would be
- * charged to that one call. Build it over the session's own surface
- * ({@link enterReadCall}).
+ * layer (an operation's `backend`) above the current surface: every later
+ * call's statements would be charged to that one call. Build it over the
+ * session's own surface ({@link enterReadCall}). A call layer beneath the
+ * current surface is not the narrowing's: a session opened over one root
+ * call's handle (an evolved transaction adopts its schema-write call's) is
+ * charged to that call already, before and after.
  */
 export function narrowSessionSurface<Engine extends TransactionBackend>(
   session: TransactionSession<Engine>,
   surface: OperationScoped<Engine>,
 ): TransactionSession<Engine> {
-  if (
-    !isBackendDerivedFrom(
-      surface,
-      gatewaySessionBackend(session[SESSION_TRANSACTION]),
-    )
-  ) {
+  const current = gatewaySessionBackend(session[SESSION_TRANSACTION]);
+  if (!isBackendDerivedFrom(surface, current)) {
     throw new TypeError(
       "A session's statement surface can only be narrowed to a derivation of it.",
     );
   }
-  if (isDerivedFromGatewayCallLayer(surface)) {
+  if (isDerivedFromGatewayCallLayer(surface, current)) {
     throw new CompilerInvariantError(
       "A session's statement surface cannot be narrowed to a derivation of one root call's write-gateway layer.",
     );

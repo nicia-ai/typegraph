@@ -480,10 +480,20 @@ export function bindGatewayCharge<T extends TransactionBackend>(
 /**
  * Whether a call layer ({@link bindGatewayCharge}) is on `backend`'s
  * derivation chain, `backend` itself included: a backend whose every
- * effect-bearing statement is charged to that one root call.
+ * effect-bearing statement is charged to that one root call. With `above`,
+ * only the links derived on top of `above` count, `above` excluded: the call
+ * layers a derivation of `above` added, not those `above` already stands on.
  */
-export function isDerivedFromGatewayCallLayer(backend: object): boolean {
-  return backendDerivationChain(backend).some((link) => CALL_LAYERS.has(link));
+export function isDerivedFromGatewayCallLayer(
+  backend: object,
+  above?: object,
+): boolean {
+  const chain = backendDerivationChain(backend);
+  const added =
+    above === undefined || !chain.includes(above) ?
+      chain
+    : chain.slice(0, chain.indexOf(above));
+  return added.some((link) => CALL_LAYERS.has(link));
 }
 
 /**
