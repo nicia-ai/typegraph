@@ -414,6 +414,28 @@ export type NetEffect = "yes" | "no" | "unknown";
  * closed, leaves `units`, so a top-level unit's full cycle returns the view
  * to the state it started from. Units not yet closed form one chain (N10),
  * root first, which is the chain of savepoints SQL nests.
+ *
+ * Closure, not state, decides retention: `releaseUnit` closes a `failed`
+ * unit and its state stays `failed`. A unit that would leave `units` while
+ * a base invocation on it is in flight (`pending > 0`) leaves when the last
+ * one settles, so `drainBeforeSettle` still sees it (N9); it then retires
+ * per N16 if that applies.
+ *
+ * N16: `retiredUnits` keeps the final `{ state, epoch }` of every unit that
+ * left `units` after it was recovered (epoch ≥ 1) or after it became
+ * `failed`, until the generation ends. Leaving `units` must not make an old
+ * epoch current again: PostgreSQL's `ROLLBACK TO` releases the locks taken
+ * after the savepoint. A unit on a path found in neither map closed by a
+ * clean `RELEASE` at epoch 0: current on an evidence path, and `UNIT_CLOSED`
+ * as an operation's own unit. Being `rolledBack` earns no entry by itself,
+ * because the ancestor whose rollback marked it is recovered, so it is
+ * retained and decides first on any path through both. A unit retained for
+ * its own recovery keeps the state it left with, so `rolledBack` appears
+ * when a recovered unit is later marked by an ancestor's rollback. The map grows only with
+ * recoveries and failed units, never with units opened, so no decision
+ * scans it: `pathCurrency` looks up the path's units, and the `UNIT_FAILED`
+ * check reads `units` alone. KT-1's projection and hidden-state check do not
+ * read it.
  */
 export type GenerationView = Readonly<{
   gen: "live" | "aborted" | "ended";
@@ -430,6 +452,10 @@ export type GenerationView = Readonly<{
       epoch: number;
       pending: number;
     }>
+  >;
+  retiredUnits: ReadonlyMap<
+    UnitId,
+    Readonly<{ state: "released" | "rolledBack" | "failed"; epoch: number }>
   >;
   outcome: "open" | "committed" | "rejected";
 }>;
@@ -754,9 +780,13 @@ export type Kernel = Readonly<{
   ) => Promise<KernelOperation<B>>;
   /**
    * [Release] (N10) `open` → `RELEASE`; `pending` / `aborted` →
-   * `RELEASE_WITH_PENDING`; `failed` → closes with no statement (the spec's
-   * `Release` after `RollbackToFailed`); released / rolled back →
-   * `UNIT_CLOSED`.
+   * `RELEASE_WITH_PENDING`; `failed` → closes with no statement and stays
+   * `failed` (the spec's `Release` after `RollbackToFailed`); released /
+   * rolled back / closed `failed` → `UNIT_CLOSED`. Under a `failed` ancestor
+   * a unit refuses `UNIT_CLOSED` by path currency, before its own state is
+   * read; the failed chain closes from its top: `releaseUnit` on a `failed`
+   * unit closes it and every descendant not yet closed, all `failed`, with no
+   * statement.
    *
    * `releaseUnit` and `rollbackUnit` follow the spec's enabling: `Release`,
    * `RollbackTo` and `RollbackToFailed` need only `Open`, an active call and
@@ -775,8 +805,13 @@ export type Kernel = Readonly<{
    * retry; `child` (the pre-rollback operation) is stale and refuses
    * `UNIT_EPOCH_ADVANCED` from every entry; every descendant of U (released
    * ones included) is `rolledBack` and closed. A unit already recovered
-   * refuses `UNIT_RECOVERED` with no statement. `"failed"`: U is `failed`
-   * and `recoveryFailureDooms` decides the generation. Refusals as
+   * refuses `UNIT_RECOVERED` with no statement. On `"ok"` the call's effect
+   * mark becomes `min(mark, mark when U opened)` (what the rollback undid is
+   * no longer an effect of the call; a restore never raises it). `"failed"`:
+   * U and its descendants not yet closed are `failed` (as `endCall` with a
+   * held unit), closed descendants are unchanged (U decides first on their
+   * paths), the mark is unchanged, and `recoveryFailureDooms` decides the
+   * generation. Refusals as
    * `releaseUnit`'s. It issues `ROLLBACK TO` whatever `gen` is, and the
    * reply alone decides `"ok"` or `"failed"`.
    */
@@ -786,7 +821,10 @@ export type Kernel = Readonly<{
     | Readonly<{ result: "ok"; operation: KernelOperation<B> }>
     | Readonly<{ result: "failed" }>
   >;
-  /** The operation's call's effect mark now (N6). */
+  /**
+   * The operation's call's effect mark now (N6): effect-bearing base
+   * invocations that settled, lowered only by `rollbackUnit`'s `"ok"`.
+   */
   effectMark: (operation: KernelOperation) => EffectMark;
   /**
    * [StepFailedAfterEffect] (N6) The kernel owner of a step's failure

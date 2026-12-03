@@ -125,6 +125,7 @@ function endGeneration(
 ): void {
   generation.outcome = outcome;
   generation.units.clear();
+  generation.retiredUnits.clear();
   generation.unitHolder = undefined;
   generation.innermost = generation.root;
   generation.surface = undefined;
@@ -225,6 +226,7 @@ export function view(
     calls: new Map(generation.calls),
     unitHolder: generation.unitHolder,
     units,
+    retiredUnits: new Map(generation.retiredUnits),
     outcome: generation.outcome,
   });
 }

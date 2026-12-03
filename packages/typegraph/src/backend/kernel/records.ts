@@ -116,6 +116,12 @@ export function createUnit(
   };
 }
 
+/** N16: the final state and epoch of a unit that left `units` after a recovery or a failure. */
+export type RetiredUnit = Readonly<{
+  state: "released" | "rolledBack" | "failed";
+  epoch: number;
+}>;
+
 /** A call's state; the record is also the scope of the call's first operation. */
 export type CallRecord = KernelScope & {
   state: "active" | "refusing";
@@ -163,6 +169,7 @@ export class GenerationRecord<B extends TransactionBackend = TransactionBackend>
   readonly calls = new Map<CallId, "active" | "refusing">();
   unitHolder: CallId | undefined = undefined;
   readonly units = new Map<UnitId, UnitRecord>();
+  readonly retiredUnits = new Map<UnitId, RetiredUnit>();
   outcome: "open" | "committed" | "rejected" = "open";
   readonly root: UnitRecord;
   /** The deepest unit that exists in SQL: the savepoint a statement runs in. */
