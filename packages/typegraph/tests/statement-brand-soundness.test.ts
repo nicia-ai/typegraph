@@ -1,13 +1,15 @@
 /**
  * The predicates the statement-brand soundness ratchet
- * (`gateway-ratchet.setup.ts`) holds every read- and scratch-branded statement
- * to: each refuses the statements its brand must never be minted on.
+ * (`gateway-ratchet.setup.ts`) holds every read-, scratch- and control-branded
+ * statement to: each refuses the statements its brand must never be minted on.
  */
 import { describe, expect, it } from "vitest";
 
 import { sql } from "../src/query/sql-fragment";
 import {
   brandedStatementText,
+  CONTROL_STATEMENT_SHAPES,
+  controlBrandViolation,
   readBrandViolation,
   scratchBrandViolation,
 } from "./statement-brand-soundness";
@@ -145,5 +147,111 @@ describe("the scratch brand's soundness predicate", () => {
     ],
   ])("refuses %s", (_label, text, reason) => {
     expect(scratchBrandViolation(text)).toContain(reason);
+  });
+});
+
+describe("the control brand's soundness predicate", () => {
+  it.each([
+    ["a transaction begin", "BEGIN IMMEDIATE"],
+    ["a commit", "COMMIT"],
+    ["a savepoint", "SAVEPOINT typegraph_frame_writes"],
+    ["a savepoint release", "RELEASE SAVEPOINT typegraph_frame_writes"],
+    ["a rollback to a savepoint", "ROLLBACK TO SAVEPOINT typegraph_set_update"],
+    ["an advisory lock", "SELECT pg_advisory_xact_lock(hashtext(?), 0)"],
+    [
+      "a try-advisory lock",
+      "SELECT pg_try_advisory_xact_lock(hashtext(?), hashtext(?)) AS acquired",
+    ],
+    [
+      "an advisory lock reading the isolation level",
+      "SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?)), current_setting('transaction_isolation') AS transaction_isolation",
+    ],
+    [
+      "a row lock read",
+      'SELECT version, is_active FROM "typegraph_schema_versions" WHERE graph_id = ? ORDER BY version FOR UPDATE NOWAIT',
+    ],
+    ["the health probe", "SELECT 1"],
+    [
+      "a table lock",
+      'LOCK TABLE "typegraph_nodes", "typegraph_edges" IN ACCESS EXCLUSIVE MODE NOWAIT',
+    ],
+    ["a session setting", "SELECT set_config(?, ?, true)"],
+    [
+      "a session setting that restores several values",
+      "SELECT set_config(?, NULL, true), set_config(?, ?, true)",
+    ],
+    [
+      "a session setting that reads the prior value",
+      "WITH prior AS MATERIALIZED (SELECT current_setting(?, true) AS previous) SELECT prior.previous, set_config(?, ?, true) AS applied FROM prior",
+    ],
+    ["SET LOCAL", "SET LOCAL lock_timeout = '200ms'"],
+    [
+      "the fence-row upsert",
+      '\n  INSERT INTO "typegraph_fences" (key, generation)\n  VALUES (?, 1)\n  ON CONFLICT (key) DO UPDATE SET generation = "typegraph_fences".generation + 1\n  RETURNING generation\n',
+    ],
+    [
+      "the fence-row upsert behind its advisory lock",
+      'WITH "fence_lock" AS MATERIALIZED (SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?)) AS "lock_token") INSERT INTO "typegraph_fences" (key, generation) SELECT ?, 1 FROM "fence_lock" WHERE TRUE ON CONFLICT (key) DO UPDATE SET generation = "typegraph_fences".generation + 1 RETURNING generation, current_setting(\'transaction_isolation\') AS transaction_isolation',
+    ],
+    [
+      "the fence-row upsert on a prefixed fences table",
+      'INSERT INTO "tra_fences" (key, generation) VALUES (?, 1) ON CONFLICT (key) DO UPDATE SET generation = "tra_fences".generation + 1 RETURNING generation',
+    ],
+    [
+      "the writer slot's no-op write",
+      'UPDATE "typegraph_nodes" SET graph_id = graph_id WHERE 0',
+    ],
+  ])("accepts %s", (_label, text) => {
+    expect(controlBrandViolation(text)).toBeUndefined();
+  });
+
+  it.each([
+    [
+      "an INSERT into a graph table",
+      'INSERT INTO "typegraph_nodes" (id) VALUES (?)',
+    ],
+    [
+      "the fence-row upsert shape on a graph table",
+      'INSERT INTO "typegraph_nodes" (key, generation) VALUES (?, 1) ON CONFLICT (key) DO UPDATE SET generation = "typegraph_nodes".generation + 1 RETURNING generation',
+    ],
+    [
+      "a fence-row upsert whose conflict arm updates another table",
+      'INSERT INTO "typegraph_fences" (key, generation) VALUES (?, 1) ON CONFLICT (key) DO UPDATE SET generation = "typegraph_nodes".generation + 1 RETURNING generation',
+    ],
+    ["an UPDATE of a graph table", 'UPDATE "typegraph_nodes" SET id = ?'],
+    [
+      "a no-op write to the edges table",
+      'UPDATE "typegraph_edges" SET graph_id = graph_id WHERE 0',
+    ],
+    [
+      "a DELETE after a lock",
+      'SELECT pg_advisory_xact_lock(hashtext(?)); DELETE FROM "typegraph_nodes"',
+    ],
+    [
+      "a row lock read carrying a data-modifying CTE",
+      'WITH gone AS (DELETE FROM "typegraph_nodes" RETURNING id) SELECT id FROM gone FOR UPDATE',
+    ],
+    ["a plain read", 'SELECT id FROM "typegraph_nodes"'],
+    [
+      "a set_config beside a write",
+      "SELECT set_config(?, ?, true); DELETE FROM t",
+    ],
+    ["a savepoint with a trailing statement", "SAVEPOINT a; DELETE FROM t"],
+  ])("refuses %s", (_label, text) => {
+    expect(controlBrandViolation(text)).toContain(
+      "none of the allowed control shapes",
+    );
+  });
+
+  it("names every shape the allowlist holds", () => {
+    expect(CONTROL_STATEMENT_SHAPES.map((shape) => shape.name)).toEqual([
+      "transaction control",
+      "advisory lock",
+      "row lock or health probe",
+      "table lock",
+      "session setting",
+      "fence-row upsert",
+      "writer slot",
+    ]);
   });
 });
