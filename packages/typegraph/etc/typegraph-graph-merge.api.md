@@ -7564,7 +7564,7 @@ class PreparedQuery<R> {
     get parameterNames(): ReadonlySet<string>;
 }
 
-// @public
+// @public (undocumented)
 type PreparedQueryConfig<R> = Readonly<{
     ast: QueryAst;
     unoptimizedAst: QueryAst;

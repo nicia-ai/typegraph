@@ -401,7 +401,7 @@
       "b": 1
     },
     "src/query/compiler/schema.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -695,9 +695,7 @@
       "o": 0,
       "v": 0,
       "b": 0,
-      "projectionMembers": [
-        "createHistoryStoreBackendProjection"
-      ]
+      "projectionMembers": ["createHistoryStoreBackendProjection"]
     },
     "src/store/insert-dispatch.ts": {
       "s": 0,
@@ -938,9 +936,7 @@
       "o": 5,
       "v": 1,
       "b": 14,
-      "projectionMembers": [
-        "createRecordedBackend"
-      ]
+      "projectionMembers": ["createRecordedBackend"]
     },
     "src/store/recorded-capture/clock.ts": {
       "s": 6,

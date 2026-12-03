@@ -63,7 +63,10 @@ const STATICALLY_REQUIRED_COUNT = 2;
 // The CORE statement-facade conversion probes and then dispatches four members
 // a hoisted local read once (the two schema-fenced node inserts and the two
 // schema write locks): 135 -> 139.
-const REASONED_FLOOR = 139;
+// The schema, graph-template, recorded-anchor and identity-provisioning
+// statement-facade conversions probe each optional member with hasStatement
+// and then dispatch it by key, two reads where one was: 139 -> 152.
+const REASONED_FLOOR = 152;
 // Cached projection/relation rows and scalar terminals use executeRaw through
 // the rawStatementReuse bundle; bulk import also adds one endpoint-set read.
 // Adopted vector evolution checks the root capability before fencing and
@@ -110,8 +113,13 @@ const REASONED_FLOOR = 139;
 // member (four reads become eight), and the write session probes and then
 // dispatches the durable edge batch insert (ceiling 8 -> 9): 234 -> 239 live,
 // 253 -> 254 declared.
-const DEFERRED_LIVE_TOTAL = 239;
-const DEFERRED_DECLARED_TOTAL = 254;
+// The query-builder and schema statement-facade conversions probe and then
+// dispatch `executeRaw` and the three contribution/vector-slot assertions, and
+// read `compileSql` through `operationFacts` on each template path; import
+// probes and dispatches the heterogeneous endpoint-set read and trusted
+// import: 239 -> 257 live, 254 -> 272 declared.
+const DEFERRED_LIVE_TOTAL = 257;
+const DEFERRED_DECLARED_TOTAL = 272;
 const EXCLUDED_COUNT = 5;
 // Lineage source selection reads the backend's own `lineage` once instead of
 // twice (the read-set fence binds it for its key-delta filter): 387 -> 386.
@@ -123,13 +131,15 @@ const EXCLUDED_COUNT = 5;
 // The recorded write overlay reads three optional members once each: 379 -> 376.
 // The statement facade's facts forwarder reads seven members once each:
 // 376 -> 383. The CORE statement-facade conversion adds one probe read at
-// each of nine hoisted sites: 383 -> 392.
-const TOTAL_ROW_COUNT = 392;
+// each of nine hoisted sites: 383 -> 392. The query-builder, schema,
+// recorded-anchor and identity/interchange statement-facade conversions add
+// thirteen reasoned and eighteen deferred reads: 392 -> 423.
+const TOTAL_ROW_COUNT = 423;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",
-  "identity/sql-target.ts:101#executeStatement",
-  "identity/sql-target.ts:155#executeStatement",
+  "identity/sql-target.ts:98#executeStatement",
+  "identity/sql-target.ts:152#executeStatement",
   "store/recorded-capture/guards.ts:78#executeStatement",
   "store/recorded-capture/guards.ts:99#executeStatement",
   "store/recorded-capture/guards.ts:248#executeStatement",

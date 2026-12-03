@@ -110,7 +110,7 @@ describe("capability bundle totality (T9)", () => {
     }
   });
 
-  it("43 reasoned entries sum to 139 accesses; 51 deferred entries sum to 254", () => {
+  it("43 reasoned entries sum to 152 accesses; 51 deferred entries sum to 272", () => {
     const entries = Object.values(UNBUNDLED_OPTIONAL_MEMBERS);
     const reasoned = entries.filter((entry) => entry.kind === "reasoned");
     const deferred = entries.filter((entry) => entry.kind === "deferred");
@@ -186,7 +186,9 @@ describe("capability bundle totality (T9)", () => {
     // `catalog` and `recordedTime` once each for its callers: 131 -> 135.
     // The CORE statement-facade conversion probes and then dispatches the two
     // schema-fenced node inserts and the two schema write locks: 135 -> 139.
-    expect(reasoned.reduce((sum, entry) => sum + entry.accesses, 0)).toBe(139);
+    // The schema, graph-template, recorded-anchor and identity-provisioning
+    // statement-facade conversions probe and then dispatch: 139 -> 152.
+    expect(reasoned.reduce((sum, entry) => sum + entry.accesses, 0)).toBe(152);
     // Compiled projection/relation templates add four raw-statement reuse
     // sites (row and scalar terminals), while import adds one heterogeneous
     // endpoint-set prefetch: 218 -> 223.
@@ -204,7 +206,9 @@ describe("capability bundle totality (T9)", () => {
     // sites: 245 -> 250. The statement facade's facts forwarder reads
     // `compileSql`, `fulltextStrategy` and `vectorStrategy` once each for its
     // callers: 250 -> 253. The write session probes and then dispatches the
-    // durable edge batch insert: 253 -> 254.
-    expect(deferred.reduce((sum, entry) => sum + entry.ceiling, 0)).toBe(254);
+    // durable edge batch insert: 253 -> 254. The query-builder, schema and
+    // import statement-facade conversions probe and then dispatch, and read
+    // `compileSql` through `operationFacts` on each template path: 254 -> 272.
+    expect(deferred.reduce((sum, entry) => sum + entry.ceiling, 0)).toBe(272);
   });
 });
