@@ -4574,12 +4574,12 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     readonly tableNames: {
         readonly kind: "reasoned";
         readonly reason: "Physical names read by the compiler and schema-checked reads. The optional schema-version binding is required only by checked reads; its absence refuses that operation. Edge acyclicity adds three readers; the schema-commit tightening probe reads the proposed acyclic and composition relations through one of them.";
-        readonly accesses: 31;
+        readonly accesses: 32;
     };
     readonly fenceSql: {
         readonly kind: "reasoned";
-        readonly reason: "The write-fence lock spelling a backend's `writeFence: { mechanism: \"advisory\" }` declaration requires. Every lock site reads it exclusively through the resolved `WriteFencePlan`'s `sql` field (`resolveWriteFencePlan`/`requireWriteFence` in `backend/capabilities/write-fence.ts`). The exceptions are the two session-isolation reads, which take the bare `isolationFactExpression` and are gated on `dialect`, not on a resolved fence plan, so there is no plan to read it through: `assertRecordedCaptureTransactionIsolation` (`store/recorded-capture/guards.ts`) reads `target.fenceSql` directly, and the graph storage inventory (`backend/graph-storage.ts`) folds the expression into its first count statement to report whether its counts shared one snapshot.";
-        readonly accesses: 3;
+        readonly reason: "The write-fence lock spelling a backend's `writeFence: { mechanism: \"advisory\" }` declaration requires. Every lock site reads it exclusively through the resolved `WriteFencePlan`'s `sql` field (`resolveWriteFencePlan`/`requireWriteFence` in `backend/capabilities/write-fence.ts`). The exceptions are the two session-isolation reads, which take the bare `isolationFactExpression` and are gated on `dialect`, not on a resolved fence plan, so there is no plan to read it through: `assertRecordedCaptureTransactionIsolation` (`store/recorded-capture/guards.ts`) reads `target.fenceSql` directly, and the graph storage inventory (`backend/graph-storage.ts`) folds the expression into its first count statement to report whether its counts shared one snapshot. The fourth is the statement facade's facts forwarder (`operationFacts` in `backend/statements.ts`), which reads it on behalf of its callers.";
+        readonly accesses: 4;
     };
     readonly commitSchemaVersionIfKindsEmpty: {
         readonly kind: "reasoned";
@@ -4721,8 +4721,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     };
     readonly catalog: {
         readonly kind: "reasoned";
-        readonly reason: "Physical-schema introspection (table/index presence, PostgreSQL's invalid-index leftover state, normalized column types) a store path consults directly rather than through a bundle disposition; its own absence has one typed refusal naming it, not a per-operation fallback. That refusal lives in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory), so its access count is measured as zero even though the refusal reads the member.";
-        readonly accesses: 0;
+        readonly reason: "Physical-schema introspection (table/index presence, PostgreSQL's invalid-index leftover state, normalized column types) a store path consults directly rather than through a bundle disposition; its own absence has one typed refusal naming it, not a per-operation fallback. That refusal lives in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory), so that refusal is not counted. The one counted access is the statement facade's facts forwarder (`operationFacts` in backend/statements.ts), which reads `catalog.indexBehavior` on behalf of its callers.";
+        readonly accesses: 1;
     };
     readonly lineage: {
         readonly kind: "reasoned";
@@ -4731,8 +4731,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     };
     readonly recordedTime: {
         readonly kind: "reasoned";
-        readonly reason: "The engine's own recorded (system-time) read source and revision clock. Present only when a backend's engine declares it, and consulted only through resolveRecordedTimeOwnership/requireRecordedTime, both of which live in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory). createSqlBackend's co-requirement check against `lineage` and both dialects' transaction-scoped threading all read `.recordedTime` off `EngineProvisioning`, not off a `GraphBackend`/`TransactionBackend`-typed receiver, so none of them add to this count either.";
-        readonly accesses: 0;
+        readonly reason: "The engine's own recorded (system-time) read source and revision clock. Present only when a backend's engine declares it, and consulted only through resolveRecordedTimeOwnership/requireRecordedTime, both of which live in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory). createSqlBackend's co-requirement check against `lineage` and both dialects' transaction-scoped threading all read `.recordedTime` off `EngineProvisioning`, not off a `GraphBackend`/`TransactionBackend`-typed receiver, so none of them add to this count either. The one counted access is the statement facade's facts forwarder (`operationFacts` in backend/statements.ts), which reads `recordedTime.source` on behalf of its callers.";
+        readonly accesses: 1;
     };
     readonly claimIndexMaterialization: {
         readonly kind: "deferred";
@@ -4744,7 +4744,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "rawStatementReuse";
-        readonly ceiling: 9;
+        readonly ceiling: 10;
     };
     readonly createVectorIndex: {
         readonly kind: "deferred";
@@ -4870,7 +4870,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "fulltextOperations";
-        readonly ceiling: 4;
+        readonly ceiling: 5;
     };
     readonly getIndexMaterialization: {
         readonly kind: "deferred";
@@ -5020,7 +5020,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "vectorOperations";
-        readonly ceiling: 15;
+        readonly ceiling: 16;
     };
 };
 

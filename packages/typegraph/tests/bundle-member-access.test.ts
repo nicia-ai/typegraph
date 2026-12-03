@@ -58,7 +58,9 @@ const STATICALLY_REQUIRED_COUNT = 2;
 // once, in its connected-edge read: 132 -> 133.
 // The recorded write overlay reads each schema-fenced node insert member once,
 // to register it as the delegate its wrapper admits: 133 -> 131.
-const REASONED_FLOOR = 131;
+// The statement facade's facts forwarder reads `tableNames`, `fenceSql`,
+// `catalog` and `recordedTime` once each for its callers: 131 -> 135.
+const REASONED_FLOOR = 135;
 // Cached projection/relation rows and scalar terminals use executeRaw through
 // the rawStatementReuse bundle; bulk import also adds one endpoint-set read.
 // Adopted vector evolution checks the root capability before fencing and
@@ -98,8 +100,11 @@ const REASONED_FLOOR = 131;
 // calls that exact member for refusal proof: 236 -> 232 live.
 // The recorded write overlay reads its optional delegate member once to
 // register the wrapper that admits it: 232 -> 231 live.
-const DEFERRED_LIVE_TOTAL = 231;
-const DEFERRED_DECLARED_TOTAL = 250;
+// The statement facade's facts forwarder reads `compileSql`,
+// `fulltextStrategy` and `vectorStrategy` once each for its callers, declared
+// at one each: 231 -> 234 live, 250 -> 253 declared.
+const DEFERRED_LIVE_TOTAL = 234;
+const DEFERRED_DECLARED_TOTAL = 253;
 const EXCLUDED_COUNT = 5;
 // Lineage source selection reads the backend's own `lineage` once instead of
 // twice (the read-set fence binds it for its key-delta filter): 387 -> 386.
@@ -109,7 +114,9 @@ const EXCLUDED_COUNT = 5;
 // The shared set-update preflight removes eight duplicate reads: 391 -> 383.
 // Capturing the four optional node insert members removes four duplicate reads.
 // The recorded write overlay reads three optional members once each: 379 -> 376.
-const TOTAL_ROW_COUNT = 376;
+// The statement facade's facts forwarder reads seven members once each:
+// 376 -> 383.
+const TOTAL_ROW_COUNT = 383;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",

@@ -1,0 +1,182 @@
+/**
+ * The dispatch facade: how Store, query, schema, identity, graph-merge and
+ * interchange code sends a statement, tests a member's presence, and reads a
+ * backend's facts, by key, through one surface. Frozen with the kernel API
+ * (`src/backend/kernel/api.ts`); until the kernel lands, every entry runs
+ * over today's call layer, and `StatementSource` keeps a legacy arm for
+ * backend-typed values that call sites have not converted yet.
+ */
+import type { CompiledRowsSql } from "../query/sql-intent";
+import {
+  overlayStatementOperation,
+  statementHandle,
+  type StatementOperation,
+  unoverlaidStatementOperation,
+} from "../store/operation-scope";
+import type { CatalogIndexBehavior } from "./capabilities/catalog";
+import type { EngineRecordedTimeMembers } from "./capabilities/recorded-time";
+import type {
+  CapabilityAttestation,
+  // eslint-disable-next-line unicorn/name-replacements -- the frozen kernel API's name
+  DispatchArgs,
+  DispatchKey,
+  DispatchResult,
+  OverrideTable,
+  PlainDispatchKey,
+} from "./kernel/api";
+import { callStatementMember, hasStatementMember } from "./statement-members";
+import type {
+  BackendIdentity,
+  GraphBackend,
+  GraphCommandSession,
+  SqlCompilationBackend,
+  TransactionBackend,
+  TrustedImportSession,
+} from "./types";
+
+/** An operation a call holds: never inspected, stored, or constructed by its holder. */
+export type Operation = StatementOperation;
+
+/**
+ * A backend-typed value a call site has not converted to an operation yet:
+ * the backend's identity and compilation, and at least one statement member.
+ * Deleted with the legacy arm.
+ */
+export type LegacyStatementSource = Readonly<
+  BackendIdentity & SqlCompilationBackend
+> &
+  (
+    | Pick<GraphBackend, "getNode">
+    | Pick<GraphBackend, "insertNode">
+    | Pick<GraphBackend, "execute">
+  );
+
+/** What a statement is sent through. */
+export type StatementSource = Operation | LegacyStatementSource;
+
+/** What facts are read from. */
+export type BackendFactsSource =
+  StatementSource | GraphBackend | TransactionBackend;
+
+/** A backend's facts, as the backend a source's statements go through holds them. */
+export type BackendFacts = Readonly<{
+  dialect: GraphBackend["dialect"];
+  capabilities: GraphBackend["capabilities"];
+  tableNames: GraphBackend["tableNames"];
+  fulltextStrategy: GraphBackend["fulltextStrategy"];
+  vectorStrategy: GraphBackend["vectorStrategy"];
+  fenceSql: GraphBackend["fenceSql"];
+  compileSql: GraphBackend["compileSql"];
+  commandSession: GraphCommandSession | undefined;
+  catalogIndexBehavior: CatalogIndexBehavior | undefined;
+  recordedTimeSource: EngineRecordedTimeMembers["source"] | undefined;
+}>;
+
+type TrustedImportOptions = Parameters<
+  NonNullable<GraphBackend["trustedImport"]>
+>[1];
+
+type FactsTarget = Readonly<
+  BackendIdentity &
+    SqlCompilationBackend &
+    Partial<Pick<GraphBackend, "commands" | "catalog" | "recordedTime">>
+>;
+
+/** Sends `key`'s statement through `source`. */
+export function dispatch<Row>(
+  source: StatementSource,
+  key: "execute",
+  query: CompiledRowsSql,
+): Promise<readonly Row[]>;
+export function dispatch<Row>(
+  source: StatementSource,
+  key: "executeRaw",
+  sqlText: string,
+  params: readonly unknown[],
+): Promise<readonly Row[]>;
+export function dispatch<T>(
+  source: StatementSource,
+  key: "trustedImport",
+  fn: (session: TrustedImportSession) => Promise<T>,
+  options?: TrustedImportOptions,
+): Promise<T>;
+export function dispatch<K extends PlainDispatchKey>(
+  source: StatementSource,
+  key: K,
+  ...args: DispatchArgs<K>
+): DispatchResult<K>;
+export function dispatch(
+  source: StatementSource,
+  key: DispatchKey,
+  ...args: readonly unknown[]
+): unknown {
+  return callStatementMember(statementHandle(source), key, args);
+}
+
+/**
+ * Whether `key`'s member on the backend `source`'s statements go through is
+ * a function, read once. Bag keys read the bag, then the member. Overrides
+ * never make a key present.
+ */
+export function hasStatement(
+  source: StatementSource,
+  key: DispatchKey,
+): boolean {
+  return hasStatementMember(statementHandle(source), key);
+}
+
+/** The facts of the backend `source`'s statements go through, read when each is read. */
+export function operationFacts(source: BackendFactsSource): BackendFacts {
+  const target: FactsTarget = statementHandle(source);
+  return {
+    get dialect() {
+      return target.dialect;
+    },
+    get capabilities() {
+      return target.capabilities;
+    },
+    get tableNames() {
+      return target.tableNames;
+    },
+    get fulltextStrategy() {
+      return target.fulltextStrategy;
+    },
+    get vectorStrategy() {
+      return target.vectorStrategy;
+    },
+    get fenceSql() {
+      return target.fenceSql;
+    },
+    get compileSql() {
+      return target.compileSql;
+    },
+    get commandSession() {
+      return target.commands?.session;
+    },
+    get catalogIndexBehavior() {
+      return target.catalog?.indexBehavior;
+    },
+    get recordedTimeSource() {
+      return target.recordedTime?.source;
+    },
+  };
+}
+
+/**
+ * The same call's operation with `table` innermost. `"restate"`: the
+ * overrides uphold the base's capabilities. `"attenuate"`: capabilities are
+ * withdrawn or lowered as the overridden keys require
+ * (`capability-attenuation.ts`).
+ */
+export function withOverrides(
+  operation: Operation,
+  table: OverrideTable,
+  attestation: CapabilityAttestation,
+): Operation {
+  return overlayStatementOperation(operation, table, attestation === "restate");
+}
+
+/** The same call's operation with no overrides, session tables included. */
+export function unoverlaid(operation: Operation): Operation {
+  return unoverlaidStatementOperation(operation);
+}

@@ -1,5 +1,10 @@
 import { CompilerInvariantError, ConfigurationError } from "../errors";
 import type {
+  EvidenceRefusal,
+  FenceDecision,
+  FenceQuestion,
+} from "./kernel/api";
+import type {
   EdgeConvergeCreateCommand,
   EdgeConvergeCreateCommandResult,
   EdgeCreateCommand,
@@ -139,18 +144,64 @@ const UNOBSERVED_FENCE_ACQUISITION: GraphWriteFenceAcquisition = {
   fenceRow: "none",
 };
 
+/**
+ * THE liveness check of `coordination` for a statement on `port` against
+ * `graphId`: minted on `port`'s command session (else
+ * `EVIDENCE_OTHER_GENERATION`), for `graphId` (else `EVIDENCE_OTHER_GRAPH`).
+ */
+function graphCommandCoordinationRefusal(
+  port: GraphCommandPort,
+  coordination: GraphCommandCoordination,
+  graphId: string,
+): EvidenceRefusal | undefined {
+  const binding = graphCommandCoordinationBindings.get(coordination);
+  if (binding?.sessionIdentity !== graphCommandPortSessionIdentity(port)) {
+    return { code: "EVIDENCE_OTHER_GENERATION", unit: undefined };
+  }
+  return binding.graphId === graphId ?
+      undefined
+    : { code: "EVIDENCE_OTHER_GRAPH", unit: undefined };
+}
+
 function boundGraphCommandCoordination(
   port: GraphCommandPort,
   coordination: GraphCommandCoordination,
   graphId: string,
 ) {
-  const binding = graphCommandCoordinationBindings.get(coordination);
   return (
-      binding?.sessionIdentity === graphCommandPortSessionIdentity(port) &&
-        binding.graphId === graphId
+      graphCommandCoordinationRefusal(port, coordination, graphId) === undefined
     ) ?
-      binding
+      graphCommandCoordinationBindings.get(coordination)
     : undefined;
+}
+
+/**
+ * The decision a consumer of a fence acquisition acts on: `coordination`'s
+ * liveness for `port` and `graphId`, then `question` answered by its one
+ * owner ({@link observesPostFenceCommits},
+ * {@link observesEveryEarlierFenceHolder}) over what the acquisition
+ * observed.
+ */
+export function presentFenceEvidence(
+  port: GraphCommandPort,
+  coordination: GraphCommandCoordination,
+  graphId: string,
+  question: FenceQuestion,
+): FenceDecision {
+  const refusal = graphCommandCoordinationRefusal(port, coordination, graphId);
+  if (refusal !== undefined) return { decision: "evidence-refused", refusal };
+  const acquisition = graphCommandCoordinationAcquisition(
+    port,
+    coordination,
+    graphId,
+  );
+  const observes =
+    question === "post-fence-commits" ?
+      observesPostFenceCommits(acquisition)
+    : observesEveryEarlierFenceHolder(acquisition);
+  return observes ?
+      { decision: "admitted", acquisition }
+    : { decision: "stale-snapshot", acquisition };
 }
 
 /**

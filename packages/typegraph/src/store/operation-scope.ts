@@ -69,7 +69,14 @@
  * mints below. ESLint's `OPERATION_BRAND_RESTRICTIONS` reports the
  * spellings a selector can see before the test runs.
  */
-import { isBackendDerivedFrom } from "../backend/derive-backend";
+// eslint-disable-next-line no-restricted-syntax -- the statement facades' overlays and session capture tables derive the session's or operation's own backend
+import { deriveBackend, isBackendDerivedFrom } from "../backend/derive-backend";
+import type {
+  CaptureKey,
+  CaptureOverrideTable,
+  ExactKeys,
+  OverrideTable,
+} from "../backend/kernel/api";
 import {
   isEngineSavepointBinding,
   resolveBoundTransactionHandle,
@@ -82,6 +89,11 @@ import {
   pendingSavepointUnitFailure,
   recordSavepointUnitFailure,
 } from "../backend/statement-failure-evidence";
+import {
+  assertCaptureTable,
+  overrideTableMembers,
+} from "../backend/statement-members";
+import type { LegacyStatementSource } from "../backend/statements";
 import {
   bindGatewayCharge,
   deriveTransactionGateway,
@@ -1490,6 +1502,18 @@ export function decorateOperation<Engine extends TransactionBackend>(
       "An operation's handle can only be replaced by a derivation of it.",
     );
   }
+  return rebindOperation(operation, decorated);
+}
+
+/**
+ * The same call's operation, of the same session, whose statements go
+ * through `backend`: what {@link decorateOperation} and
+ * {@link unoverlaidStatementOperation} mint.
+ */
+function rebindOperation<Engine extends TransactionBackend>(
+  operation: Operation<Engine>,
+  backend: OperationBackend,
+): Operation {
   const session: TransactionSession = operation[OPERATION_SESSION];
   const control: OperationBackend = operation.control;
   /* eslint-disable no-restricted-syntax -- This module is the mint: an operation of a session is built here and nowhere else. */
@@ -1502,7 +1526,7 @@ export function decorateOperation<Engine extends TransactionBackend>(
     [OPERATION_SINCE]: operation[OPERATION_SINCE],
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
-    backend: decorated,
+    backend,
     control,
   } as Operation;
   /* eslint-enable no-restricted-syntax */
@@ -1990,4 +2014,101 @@ export function storeAdoptSchemaWriteTransaction<TNativeTransaction>(
   return adopt as
     StoreAdoptSchemaWriteTransaction<TNativeTransaction> | undefined;
   /* eslint-enable no-restricted-syntax */
+}
+
+// ---------------------------------------------------------------------------
+// The statement facades' operations (`src/backend/statements.ts`)
+// ---------------------------------------------------------------------------
+
+// Declared only and never exported: only `rootStatementOperation` hands a
+// root backend out as a root call's operation.
+declare const ROOT_OPERATION: unique symbol;
+
+/** The pooled root backend as the operation of one root read or write. */
+type RootOperation = GraphBackend & Readonly<{ [ROOT_OPERATION]: "root" }>;
+
+/**
+ * What the statement facades take as an operation: one of a transaction
+ * session, or the pooled root as a root call's. Opaque to its holders, who
+ * only hand it to the facades.
+ */
+export type StatementOperation = Operation | RootOperation;
+
+/**
+ * The mint where a root Store call (`withRootRead` / `withRootWrite`) runs:
+ * the root backend itself, as that call's operation.
+ */
+export function rootStatementOperation(root: GraphBackend): RootOperation {
+  return root as RootOperation;
+}
+
+/**
+ * The backend `source`'s statements go through: an operation's handle, or
+ * `source` itself when it is the root's operation or a backend value.
+ */
+export function statementHandle(
+  source: StatementOperation | LegacyStatementSource,
+): LegacyStatementSource {
+  return OPERATION_SESSION in source ? source.backend : source;
+}
+
+/**
+ * `operation` with `table` in front of the backend its statements go through
+ * now: the same call's operation, of the same session
+ * ({@link decorateOperation}), or the root's derivation as the root call's
+ * operation. `restates`: the overlay restates its base's capabilities;
+ * otherwise `deriveBackend` attenuates them for the overridden keys.
+ */
+export function overlayStatementOperation(
+  operation: StatementOperation,
+  table: OverrideTable,
+  restates: boolean,
+): StatementOperation {
+  if (!(OPERATION_SESSION in operation)) {
+    return deriveBackend(
+      operation,
+      overrideTableMembers(operation, table, restates),
+    );
+  }
+  const base = operation.backend;
+  return decorateOperation(
+    operation,
+    deriveBackend(base, overrideTableMembers(base, table, restates)),
+  );
+}
+
+/**
+ * `operation` with none of its overlays: the same call's operation over the
+ * session's undecorated holding ({@link Operation.control}), session capture
+ * included; the root's operation unchanged.
+ */
+export function unoverlaidStatementOperation(
+  operation: StatementOperation,
+): StatementOperation {
+  return OPERATION_SESSION in operation ?
+      rebindOperation(operation, operation.control)
+    : operation;
+}
+
+/**
+ * Installs `table`, capture keys only, on `session`'s statement surface:
+ * every operation entered from the session afterwards hands out a surface
+ * whose overridden members run the table's overrides, restating the
+ * surface's capabilities as recorded capture's overlay does. Operations
+ * already entered keep the surface they hold.
+ */
+export function installSessionCaptureOverrides<T extends CaptureOverrideTable>(
+  session: TransactionSession,
+  table: ExactKeys<T, CaptureKey>,
+): void {
+  assertCaptureTable(table);
+  const held = session[SESSION_TRANSACTION];
+  const surface = deriveBackend(
+    held,
+    sessionSurfaceMembers(session, overrideTableMembers(held, table, true)),
+  );
+  session[SESSION_TRANSACTION] = sessionGateway(
+    surface,
+    sessionLiveness(session),
+  );
 }

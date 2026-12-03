@@ -110,7 +110,7 @@ describe("capability bundle totality (T9)", () => {
     }
   });
 
-  it("43 reasoned entries sum to 131 accesses; 51 deferred entries sum to 250", () => {
+  it("43 reasoned entries sum to 135 accesses; 51 deferred entries sum to 253", () => {
     const entries = Object.values(UNBUNDLED_OPTIONAL_MEMBERS);
     const reasoned = entries.filter((entry) => entry.kind === "reasoned");
     const deferred = entries.filter((entry) => entry.kind === "deferred");
@@ -182,7 +182,9 @@ describe("capability bundle totality (T9)", () => {
     // Node bulkHardDelete reads `findEdgesConnectedToNodes` once: 132 -> 133.
     // The recorded write overlay reads each schema-fenced node insert member
     // once, to register it as the delegate its wrapper admits: 133 -> 131.
-    expect(reasoned.reduce((sum, entry) => sum + entry.accesses, 0)).toBe(131);
+    // The statement facade's facts forwarder reads `tableNames`, `fenceSql`,
+    // `catalog` and `recordedTime` once each for its callers: 131 -> 135.
+    expect(reasoned.reduce((sum, entry) => sum + entry.accesses, 0)).toBe(135);
     // Compiled projection/relation templates add four raw-statement reuse
     // sites (row and scalar terminals), while import adds one heterogeneous
     // endpoint-set prefetch: 218 -> 223.
@@ -197,7 +199,9 @@ describe("capability bundle totality (T9)", () => {
     // The composition cascade and the unattached-part read each add one
     // heterogeneous endpoint-set consumer: 243 -> 245.
     // Node bulkHardDelete's `hardDeleteNodesBatch` has five live access
-    // sites: 245 -> 250.
-    expect(deferred.reduce((sum, entry) => sum + entry.ceiling, 0)).toBe(250);
+    // sites: 245 -> 250. The statement facade's facts forwarder reads
+    // `compileSql`, `fulltextStrategy` and `vectorStrategy` once each for its
+    // callers: 250 -> 253.
+    expect(deferred.reduce((sum, entry) => sum + entry.ceiling, 0)).toBe(253);
   });
 });

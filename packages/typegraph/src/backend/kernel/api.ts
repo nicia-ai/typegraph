@@ -105,7 +105,7 @@ export type PlainDispatchKey = Exclude<DispatchKey, GenericDispatchKey>;
  * (`LineageSession` / `RecordedTimeSession`). `dispatch` supplies the
  * operation's own backend; callers never pass a session.
  */
-type SessionParameterKey =
+export type SessionParameterKey =
   "lineage.revision" | "lineage.changesSince" | "recordedTime.revisionNow";
 
 type MemberOf<K extends DispatchKey> =

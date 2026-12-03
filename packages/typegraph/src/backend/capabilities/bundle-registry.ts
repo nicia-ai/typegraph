@@ -968,16 +968,17 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     // accesses on one physical line, which a line-keyed grep counts once but
     // the type-aware scanner counts as two access nodes (§Baselines). The
     // forked working-copy strategy and managed PostgreSQL copy read the
-    // connected backend's names to fence physical target bindings.
-    accesses: 31,
+    // connected backend's names to fence physical target bindings. One more
+    // is the statement facade's facts forwarder (`operationFacts` in backend/statements.ts) reads it once on behalf of its callers.
+    accesses: 32,
   },
   // The session expression is shared by inventory counts and recorded owner
   // reads; both use the session snapshot predicate in backend/graph-storage.ts.
   fenceSql: {
     kind: "reasoned",
     reason:
-      "The write-fence lock spelling a backend's `writeFence: { mechanism: \"advisory\" }` declaration requires. Every lock site reads it exclusively through the resolved `WriteFencePlan`'s `sql` field (`resolveWriteFencePlan`/`requireWriteFence` in `backend/capabilities/write-fence.ts`). The exceptions are the two session-isolation reads, which take the bare `isolationFactExpression` and are gated on `dialect`, not on a resolved fence plan, so there is no plan to read it through: `assertRecordedCaptureTransactionIsolation` (`store/recorded-capture/guards.ts`) reads `target.fenceSql` directly, and the graph storage inventory (`backend/graph-storage.ts`) folds the expression into its first count statement to report whether its counts shared one snapshot.",
-    accesses: 3,
+      "The write-fence lock spelling a backend's `writeFence: { mechanism: \"advisory\" }` declaration requires. Every lock site reads it exclusively through the resolved `WriteFencePlan`'s `sql` field (`resolveWriteFencePlan`/`requireWriteFence` in `backend/capabilities/write-fence.ts`). The exceptions are the two session-isolation reads, which take the bare `isolationFactExpression` and are gated on `dialect`, not on a resolved fence plan, so there is no plan to read it through: `assertRecordedCaptureTransactionIsolation` (`store/recorded-capture/guards.ts`) reads `target.fenceSql` directly, and the graph storage inventory (`backend/graph-storage.ts`) folds the expression into its first count statement to report whether its counts shared one snapshot. The fourth is the statement facade's facts forwarder (`operationFacts` in `backend/statements.ts`), which reads it on behalf of its callers.",
+    accesses: 4,
   },
   commitSchemaVersionIfKindsEmpty: {
     kind: "reasoned",
@@ -1146,8 +1147,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   catalog: {
     kind: "reasoned",
     reason:
-      "Physical-schema introspection (table/index presence, PostgreSQL's invalid-index leftover state, normalized column types) a store path consults directly rather than through a bundle disposition; its own absence has one typed refusal naming it, not a per-operation fallback. That refusal lives in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory), so its access count is measured as zero even though the refusal reads the member.",
-    accesses: 0,
+      "Physical-schema introspection (table/index presence, PostgreSQL's invalid-index leftover state, normalized column types) a store path consults directly rather than through a bundle disposition; its own absence has one typed refusal naming it, not a per-operation fallback. That refusal lives in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory), so that refusal is not counted. The one counted access is the statement facade's facts forwarder (`operationFacts` in backend/statements.ts), which reads `catalog.indexBehavior` on behalf of its callers.",
+    accesses: 1,
   },
   lineage: {
     kind: "reasoned",
@@ -1158,8 +1159,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   recordedTime: {
     kind: "reasoned",
     reason:
-      "The engine's own recorded (system-time) read source and revision clock. Present only when a backend's engine declares it, and consulted only through resolveRecordedTimeOwnership/requireRecordedTime, both of which live in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory). createSqlBackend's co-requirement check against `lineage` and both dialects' transaction-scoped threading all read `.recordedTime` off `EngineProvisioning`, not off a `GraphBackend`/`TransactionBackend`-typed receiver, so none of them add to this count either.",
-    accesses: 0,
+      "The engine's own recorded (system-time) read source and revision clock. Present only when a backend's engine declares it, and consulted only through resolveRecordedTimeOwnership/requireRecordedTime, both of which live in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory). createSqlBackend's co-requirement check against `lineage` and both dialects' transaction-scoped threading all read `.recordedTime` off `EngineProvisioning`, not off a `GraphBackend`/`TransactionBackend`-typed receiver, so none of them add to this count either. The one counted access is the statement facade's facts forwarder (`operationFacts` in backend/statements.ts), which reads `recordedTime.source` on behalf of its callers.",
+    accesses: 1,
   },
   claimIndexMaterialization: {
     kind: "deferred",
@@ -1171,7 +1172,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "rawStatementReuse",
-    ceiling: 9,
+    // Includes the statement facade's facts forwarder (`operationFacts` in backend/statements.ts) reads it once on behalf of its callers.
+    ceiling: 10,
   },
   createVectorIndex: {
     kind: "deferred",
@@ -1313,8 +1315,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     bundle: "fulltextOperations",
     // The managed PostgreSQL copy refuses unsupported custom strategies, and
     // the namespace fork reads it once to know whether the fulltext relation
-    // is provisioned.
-    ceiling: 4,
+    // is provisioned. Also the statement facade's facts forwarder (`operationFacts` in backend/statements.ts) reads it once on behalf of its callers.
+    ceiling: 5,
   },
   getIndexMaterialization: {
     kind: "deferred",
@@ -1470,8 +1472,9 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     bundle: "vectorOperations",
     // Managed copies require the bundled strategy on the source and verify
     // the allocation-scoped strategy before cloning or reopening. The graph
-    // storage inventory reads it once to name a graph's vector tables.
-    ceiling: 15,
+    // storage inventory reads it once to name a graph's vector tables. Also
+    // the statement facade's facts forwarder (`operationFacts` in backend/statements.ts) reads it once on behalf of its callers.
+    ceiling: 16,
   },
 } as const satisfies Record<string, UnbundledOptionalMember>;
 

@@ -102,6 +102,24 @@ const INVENTORY: readonly InventoryEntry[] = [
       "The write gateway's call layer, minted lazily per root call over the session layer: the same session, each settled effect-bearing dispatch charged to the root call's own counter rather than to the session its sibling calls share.",
   },
   {
+    file: "store/operation-scope.ts",
+    line: "return deriveBackend(",
+    reason:
+      "A root call's operation with an override table in front of the root (the statement facade's withOverrides): deriving keeps the root's connection, resource and audit records, and attenuates capabilities for the overridden keys unless the table restates them.",
+  },
+  {
+    file: "store/operation-scope.ts",
+    line: "deriveBackend(base, overrideTableMembers(base, table, restates)),",
+    reason:
+      "A transaction operation with an override table in front of its handle (the statement facade's withOverrides): a derivation of the call's own handle, so decorateOperation accepts it and its statements stay charged to the call.",
+  },
+  {
+    file: "store/operation-scope.ts",
+    line: "const surface = deriveBackend(",
+    reason:
+      "A session capture table installed on the session's surface (recorded capture, the mutation witness): the same derivation openBoundTransactionSession takes over a capture overlay, restating capabilities and marked as the session's surface.",
+  },
+  {
     file: "store/execution-lifetime.ts",
     line: "const backend = deriveBackend(sourceBackend, guardedMembers as T);",
     reason:
