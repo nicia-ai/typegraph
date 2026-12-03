@@ -1,3 +1,4 @@
+import { dispatch, operationFacts } from "../../backend/statements";
 import type { GraphDef } from "../../core/define-graph";
 import {
   CompilerInvariantError,
@@ -80,11 +81,12 @@ export async function executeWidestPathScores<G extends GraphDef>(
       { direction },
     );
   }
-  if (!ctx.backend.capabilities.execution.interactiveTransactions) {
+  const facts = operationFacts(ctx.backend);
+  if (!facts.capabilities.execution.interactiveTransactions) {
     throw new UnsupportedBackendCapabilityError(
       ALGORITHM,
       "interactiveTransactions",
-      { dialect: ctx.backend.dialect, supported: false },
+      { dialect: facts.dialect, supported: false },
       "Use a backend that can pin a read transaction for all graph relaxation rounds.",
     );
   }
@@ -185,7 +187,9 @@ async function seedWorkingTable(
   source: PathNode,
 ): Promise<number> {
   const { operation, workingTable, graphId, runId } = context;
-  const seeded = await context.backend.execute<Readonly<{ node_id: string }>>(
+  const seeded = await dispatch<Readonly<{ node_id: string }>>(
+    context.backend,
+    "execute",
     asCompiledScratchRowsSql(sql`
       INSERT INTO ${workingTable}
         (graph_id, run_id, node_id, node_kind, improved_round)
@@ -215,7 +219,9 @@ async function relaxWorkingTableRound(
     await stageWorkingTableCandidates(context, iteration - 1, edgeKinds);
   }
 
-  const improved = await context.backend.execute<Readonly<{ node_id: string }>>(
+  const improved = await dispatch<Readonly<{ node_id: string }>>(
+    context.backend,
+    "execute",
     asCompiledScratchRowsSql(sql`
       UPDATE ${workingTable}
       SET score = pending_score, pending_score = NULL, improved_round = ${iteration}
@@ -281,7 +287,9 @@ async function readWorkingTableScores({
   graphId,
   runId,
 }: IterativeGraphRunContext): Promise<readonly WidestPathScore[]> {
-  const rows = await backend.execute<ScoreRow>(
+  const rows = await dispatch<ScoreRow>(
+    backend,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT node_id, node_kind, score
       FROM ${workingTable}
@@ -303,7 +311,9 @@ function scoreInline(
 ): Promise<readonly WidestPathScore[]> {
   return withInlineIterativeGraphOperation(ctx, options, async (operation) => {
     await auditWeightsInSnapshot(operation, options);
-    const sourceRows = await operation.backend.execute<PathNode>(
+    const sourceRows = await dispatch<PathNode>(
+      operation.backend,
+      "execute",
       asCompiledSelectSql(selectVisibleSource(operation, source)),
     );
     if (sourceRows.length === 0) return [];

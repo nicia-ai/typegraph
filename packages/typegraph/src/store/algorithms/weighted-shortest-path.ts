@@ -1,4 +1,5 @@
 import { resolveRecursiveTraversal } from "../../backend/capabilities/recursive-traversal";
+import { dispatch, operationFacts } from "../../backend/statements";
 import type { GraphDef } from "../../core/define-graph";
 import { GraphAlgorithmConvergenceError } from "../../errors";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
@@ -221,7 +222,7 @@ async function findWeightedShortestPathInWorkingTable(
       // recursive CTE still gets a working extraction instead of a refusal
       // that would take away an algorithm it can otherwise run in full.
       const recursiveTraversal = resolveRecursiveTraversal(
-        ctx.backend.capabilities,
+        operationFacts(ctx.backend).capabilities,
       );
       return recursiveTraversal.supported ?
           extractPathFromWorkingTable(context, targetId, maxIterations)
@@ -237,7 +238,9 @@ async function hasVisibleNode(
   operation: IterativeGraphOperation,
   nodeId: string,
 ): Promise<boolean> {
-  const rows = await operation.backend.execute<Readonly<{ id: string }>>(
+  const rows = await dispatch<Readonly<{ id: string }>>(
+    operation.backend,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT n.id FROM ${operation.schema.nodesTable} n
       WHERE n.graph_id = ${operation.ctx.graphId}
@@ -273,7 +276,9 @@ async function seedDistances(
   sourceId: string,
 ): Promise<readonly SeededRow[]> {
   const { operation, workingTable, graphId, runId } = context;
-  return context.backend.execute<SeededRow>(
+  return dispatch<SeededRow>(
+    context.backend,
+    "execute",
     asCompiledScratchRowsSql(sql`
       INSERT INTO ${workingTable}
         (graph_id, run_id, node_id, node_kind, distance, hops,
@@ -329,7 +334,9 @@ async function relaxFrontierRound(
       operation.direction,
       edgeKinds,
     );
-    const rows = await context.backend.execute<ImprovedRow>(
+    const rows = await dispatch<ImprovedRow>(
+      context.backend,
+      "execute",
       asCompiledScratchRowsSql(sql`
         INSERT INTO ${workingTable}
           (graph_id, run_id, node_id, node_kind, distance, hops,
@@ -403,7 +410,9 @@ async function extractPathFromWorkingTable(
   maxIterations: number,
 ): Promise<WeightedShortestPathResult | undefined> {
   const { workingTable, graphId, runId } = context;
-  const rows = await context.backend.execute<ChainRow>(
+  const rows = await dispatch<ChainRow>(
+    context.backend,
+    "execute",
     asCompiledSelectSql(sql`
       WITH RECURSIVE chain AS (
         SELECT best.node_id, best.node_kind, best.distance, best.hops,
@@ -529,7 +538,9 @@ async function extractPathByPredecessorWalk(
   targetId: string,
   maxIterations: number,
 ): Promise<WeightedShortestPathResult | undefined> {
-  const rows = await context.backend.execute<PredecessorChainRow>(
+  const rows = await dispatch<PredecessorChainRow>(
+    context.backend,
+    "execute",
     asCompiledSelectSql(selectCheapestTargetRowSql(context, targetId)),
   );
   const first = rows[0];
@@ -539,16 +550,17 @@ async function extractPathByPredecessorWalk(
   const chain = await collectPredecessorChain(
     first,
     async (predecessor) => {
-      const predecessorRows =
-        await context.backend.execute<PredecessorChainRow>(
-          asCompiledSelectSql(sql`
-            SELECT node_id, node_kind, distance, hops,
-              predecessor_id, predecessor_kind
-            FROM ${workingTable}
-            WHERE graph_id = ${graphId} AND run_id = ${runId}
-              AND node_kind = ${predecessor.kind} AND node_id = ${predecessor.id}
-          `),
-        );
+      const predecessorRows = await dispatch<PredecessorChainRow>(
+        context.backend,
+        "execute",
+        asCompiledSelectSql(sql`
+          SELECT node_id, node_kind, distance, hops,
+            predecessor_id, predecessor_kind
+          FROM ${workingTable}
+          WHERE graph_id = ${graphId} AND run_id = ${runId}
+            AND node_kind = ${predecessor.kind} AND node_id = ${predecessor.id}
+        `),
+      );
       return predecessorRows[0];
     },
     maxIterations,

@@ -1,3 +1,4 @@
+import { operationFacts } from "../../backend/statements";
 import { type GraphBackend } from "../../backend/types";
 import { type GraphDef, type NodeKinds } from "../../core/define-graph";
 import { type TemporalMode } from "../../core/types";
@@ -333,13 +334,14 @@ export function createGraphAlgorithms<G extends GraphDef>(
   params: CreateGraphAlgorithmsParams,
 ): ResolvedInternalGraphAlgorithms<G> {
   const allowRecordedAsOf = params.allowRecordedAsOf === true;
+  const facts = operationFacts(params.backend);
   const ctx: AlgorithmContext = {
     graphId: params.graphId,
     graph: params.graph,
     registry: params.registry,
     backend: params.backend,
-    dialect: getDialect(params.backend.dialect),
-    schema: params.schema ?? createSqlSchema(params.backend.tableNames),
+    dialect: getDialect(facts.dialect),
+    schema: params.schema ?? createSqlSchema(facts.tableNames),
     recordedReadBinding: params.recordedReadBinding,
     defaultTemporalMode: params.defaultTemporalMode,
   };

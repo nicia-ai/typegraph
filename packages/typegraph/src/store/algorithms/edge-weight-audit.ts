@@ -1,3 +1,4 @@
+import { dispatch } from "../../backend/statements";
 import {
   ConfigurationError,
   InvalidEdgeWeightError,
@@ -170,7 +171,9 @@ export async function assertValidEdgeWeights(
   let firstInvalidRow: WeightAuditRow | undefined;
   for (const edgeKinds of operation.edgeKindChunks) {
     const edgeKindFilter = compileKindFilter(sql.raw("e.kind"), edgeKinds);
-    const rows = await operation.backend.execute<WeightAuditRow>(
+    const rows = await dispatch<WeightAuditRow>(
+      operation.backend,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT audited.edge_id, audited.edge_kind, audited.weight_text,
           audited.is_number, audited.is_missing
