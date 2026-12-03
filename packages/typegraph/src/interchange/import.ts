@@ -4105,8 +4105,11 @@ async function readEdgeMatchIdentityOwnerKeys(
   const graphId = requireDefined(durableCandidates[0]).params.graphId;
 
   const rows: EdgeRow[] = [];
-  const setRead = target.findEdgesByHeterogeneousEndpointSet;
-  if (setRead === undefined) {
+  const setReadAbsent = !hasStatement(
+    target,
+    "findEdgesByHeterogeneousEndpointSet",
+  );
+  if (setReadAbsent) {
     const exactPairs = new Map<
       string,
       Readonly<{
@@ -4173,7 +4176,7 @@ async function readEdgeMatchIdentityOwnerKeys(
       edgeKinds.add(candidate.edge.kind);
     }
     rows.push(
-      ...(await setRead({
+      ...(await dispatch(target, "findEdgesByHeterogeneousEndpointSet", {
         graphId,
         side: "from",
         endpoints: [...endpointPairs.values()],
@@ -5837,17 +5840,24 @@ async function createEdgeSlice(
       );
     }
   }
-  const setRead = frame.target.findEdgesByHeterogeneousEndpointSet;
-  if (setRead !== undefined && sourceEndpoints.size > 0 && edgeKinds.size > 0) {
+  if (
+    hasStatement(frame.target, "findEdgesByHeterogeneousEndpointSet") &&
+    sourceEndpoints.size > 0 &&
+    edgeKinds.size > 0
+  ) {
     try {
-      const rows = await setRead({
-        graphId,
-        side: "from",
-        endpoints: [...sourceEndpoints.values()],
-        edgeKinds: [...edgeKinds],
-        excludeDeleted: false,
-        temporalMode: "includeTombstones",
-      });
+      const rows = await dispatch(
+        frame.target,
+        "findEdgesByHeterogeneousEndpointSet",
+        {
+          graphId,
+          side: "from",
+          endpoints: [...sourceEndpoints.values()],
+          edgeKinds: [...edgeKinds],
+          excludeDeleted: false,
+          temporalMode: "includeTombstones",
+        },
+      );
       seedCardinalityRows(
         [...cardinalityCounts.values()],
         [...uniquePairs.values()],
