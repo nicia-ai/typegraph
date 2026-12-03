@@ -412,7 +412,7 @@ describe("the write gateway classifies every dispatch", () => {
               sql`DROP TABLE IF EXISTS "typegraph_iterative_run"`,
             ),
           ),
-        () => gateway.execute(asControlSql(asCompiledRowsSql(sql`SELECT 2`))),
+        () => gateway.execute(asControlSql(asCompiledRowsSql(sql`SELECT 1`))),
         () => gateway.execute(asCompiledRowsSql(sql`DELETE FROM t`)),
       ].map(async (dispatch) => {
         try {

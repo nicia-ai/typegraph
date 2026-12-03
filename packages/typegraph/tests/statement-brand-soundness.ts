@@ -180,11 +180,12 @@ export function scratchBrandViolation(text: string): string | undefined {
   return undefined;
 }
 
-const ADVISORY_LOCK_ARGUMENT = String.raw`(?:hashtext\(\?\)|\?|\d+)`;
+const ADVISORY_LOCK_ARGUMENT = String.raw`(?:hashtext\(\?(?: \|\| ':' \|\| \?)?\)|\?|\d+)`;
 const ADVISORY_LOCK_CALL = String.raw`pg_(?:try_)?advisory_xact_lock\(${ADVISORY_LOCK_ARGUMENT}(?:, ${ADVISORY_LOCK_ARGUMENT})?\)`;
 const ISOLATION_FACT = String.raw`current_setting\('transaction_isolation'\) AS transaction_isolation`;
 const SETTING_VALUE = String.raw`(?:\?|NULL|current_setting\(\?\)|quote_ident\(\?\) \|\| ', ' \|\| (?:prior\.previous|current_setting\(\?\)))`;
-const SET_CONFIG_CALL = String.raw`set_config\(\?, ${SETTING_VALUE}, true\)`;
+const SETTING_NAME = String.raw`(?:\?|'[\w.]+')`;
+const SET_CONFIG_CALL = String.raw`set_config\(${SETTING_NAME}, (?:${SETTING_VALUE}|'\w+'), true\)`;
 const LOCK_MODE =
   "(?:ACCESS SHARE|ROW SHARE|ROW EXCLUSIVE|SHARE UPDATE EXCLUSIVE|SHARE ROW EXCLUSIVE|SHARE|EXCLUSIVE|ACCESS EXCLUSIVE)";
 // Words only: a deliberately malformed name (a failing-savepoint test) is still a savepoint statement, never a second statement.

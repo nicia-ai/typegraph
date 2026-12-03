@@ -65,6 +65,12 @@ type AllowedSite = Readonly<{
 
 const ALLOWLIST: readonly AllowedSite[] = [
   {
+    file: "backend/session-savepoint.ts",
+    line: "const decided: { release?: ReleaseDecision<T> } = {};",
+    reason:
+      "A one-slot holder with the single static key `release`, set from inside the driver scope; never keyed by data.",
+  },
+  {
     file: "backend/drizzle/contribution-materializations.ts",
     line: "} = {};",
     reason:
