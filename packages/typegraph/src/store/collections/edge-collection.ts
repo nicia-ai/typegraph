@@ -9,6 +9,7 @@ import {
   type ENDPOINT_SET_READ,
 } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
+import { dispatch } from "../../backend/statements";
 import {
   type EdgeEndpointSide,
   type EdgeRow as BackendEdgeRow,
@@ -544,7 +545,9 @@ export function createEdgeCollection<
     target: StatementBackend,
     options?: QueryOptions,
   ): Promise<Edge<E>[]> {
-    const rows = await target.findEdgesByKind(
+    const rows = await dispatch(
+      target,
+      "findEdgesByKind",
       buildEndpointFindParams(
         { fromKind: from.kind, fromId: from.id },
         resolveTemporalReadParams(options, defaultTemporalMode),
@@ -558,7 +561,9 @@ export function createEdgeCollection<
     target: StatementBackend,
     options?: QueryOptions,
   ): Promise<Edge<E>[]> {
-    const rows = await target.findEdgesByKind(
+    const rows = await dispatch(
+      target,
+      "findEdgesByKind",
       buildEndpointFindParams(
         { toKind: to.kind, toId: to.id },
         resolveTemporalReadParams(options, defaultTemporalMode),
@@ -731,7 +736,7 @@ export function createEdgeCollection<
       // settles.
       enterReadCall(writes, parent);
       try {
-        const row = await heldBackend.getEdge(graphId, id);
+        const row = await dispatch(heldBackend, "getEdge", graphId, id);
         if (!row) return undefined;
         if (row.kind !== kind) return undefined; // Edge is a different type
         if (!temporalRowMatcher(options)(row)) return undefined;
@@ -912,7 +917,7 @@ export function createEdgeCollection<
 
       enterReadCall(writes, parent);
       try {
-        const rows = await heldBackend.findEdgesByKind(params);
+        const rows = await dispatch(heldBackend, "findEdgesByKind", params);
         return mapRows(rows);
       } finally {
         exitReadCall(writes, parent);
@@ -945,7 +950,7 @@ export function createEdgeCollection<
 
       enterReadCall(writes, parent);
       try {
-        return await heldBackend.countEdgesByKind(params);
+        return await dispatch(heldBackend, "countEdgesByKind", params);
       } finally {
         exitReadCall(writes, parent);
       }

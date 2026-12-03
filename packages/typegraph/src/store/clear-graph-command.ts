@@ -1,9 +1,10 @@
 /** Which backend member one `Store.clear()` deletes its graph through. */
-import type { GraphBackend } from "../backend/types";
+import { hasStatement } from "../backend/statements";
 import { UnsupportedBackendCapabilityError } from "../errors";
 import type { StatementBackend } from "./operation-scope";
 
-type ClearGraphCommand = GraphBackend["clearGraph"];
+type ClearGraphCommand =
+  "clearGraph" | "clearGraphPreservingContributionMaterializations";
 
 const CLEAR_OPERATION =
   "store.clear({ preserveContributionMaterializations: true })";
@@ -23,11 +24,10 @@ export function resolveClearGraphCommand(
   preserve: boolean | undefined,
   operation = CLEAR_OPERATION,
 ): ClearGraphCommand {
-  if (preserve === false) return target.clearGraph;
-  const preservingClear =
-    target.clearGraphPreservingContributionMaterializations;
-  if (preservingClear !== undefined) return preservingClear;
-  if (preserve === undefined) return target.clearGraph;
+  if (preserve === false) return "clearGraph";
+  if (hasStatement(target, "clearGraphPreservingContributionMaterializations"))
+    return "clearGraphPreservingContributionMaterializations";
+  if (preserve === undefined) return "clearGraph";
   throw new UnsupportedBackendCapabilityError(
     operation,
     PRESERVING_CLEAR_MEMBER,

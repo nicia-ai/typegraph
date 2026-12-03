@@ -7,6 +7,7 @@ import { bindExtraIfReachable } from "../../backend/capabilities/bind";
 import { BATCH_POINT_READ } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
 import { backendDerivationRoot } from "../../backend/derive-backend";
+import { dispatch } from "../../backend/statements";
 import {
   type NodeRow as BackendNodeRow,
   rowPropsToObject,
@@ -602,7 +603,7 @@ export function createNodeCollection<
       // settles.
       enterReadCall(writes, parent);
       try {
-        const row = await heldBackend.getNode(graphId, kind, id);
+        const row = await dispatch(heldBackend, "getNode", graphId, kind, id);
         if (!row) return undefined;
         if (!temporalRowMatcher(options)(row)) return undefined;
         return narrowNode<N>(rowToNode(row));
@@ -971,7 +972,7 @@ export function createNodeCollection<
 
       enterReadCall(writes, parent);
       try {
-        const rows = await heldBackend.findNodesByKind(params);
+        const rows = await dispatch(heldBackend, "findNodesByKind", params);
         return rows.map((row) => narrowNode<N>(rowToNode(row)));
       } finally {
         exitReadCall(writes, parent);
@@ -989,7 +990,7 @@ export function createNodeCollection<
       };
       enterReadCall(writes, parent);
       try {
-        return await heldBackend.countNodesByKind(params);
+        return await dispatch(heldBackend, "countNodesByKind", params);
       } finally {
         exitReadCall(writes, parent);
       }
@@ -1020,11 +1021,7 @@ export function createNodeCollection<
       // that starts inside another call's savepoint unit is refused before it
       // reads, and a unit cannot open while this read is in flight.
       return runWrite("upsertByIdFromRecord", [], async (call) => {
-        const existing = await operationEntryBackend(call).getNode(
-          graphId,
-          kind,
-          id,
-        );
+        const existing = await dispatch(call, "getNode", graphId, kind, id);
 
         // Coalesce a value-identical replay: skip the write entirely (no
         // updateNode, no recorded capture, no revision advance, no hooks) and
@@ -1082,7 +1079,9 @@ export function createNodeCollection<
             await runInWriteEntryTransaction(
               call,
               async (frame): Promise<UpsertVerdict> => {
-                const confirmed = await operationEntryBackend(frame).getNode(
+                const confirmed = await dispatch(
+                  frame,
+                  "getNode",
                   graphId,
                   kind,
                   id,
@@ -1295,7 +1294,9 @@ export function createNodeCollection<
         );
         if (boundGetNodes === undefined) {
           const rows = await settleAll(
-            ids.map((id) => () => target.getNode(graphId, kind, id)),
+            ids.map(
+              (id) => () => dispatch(frame, "getNode", graphId, kind, id),
+            ),
           );
           for (const row of rows) {
             if (row !== undefined) existingMap.set(row.id, row);
