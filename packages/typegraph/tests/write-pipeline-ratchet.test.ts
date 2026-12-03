@@ -151,14 +151,22 @@ function relativeToPackage(file: string): string {
   return path.relative(PACKAGE_ROOT, file).replaceAll(path.sep, "/");
 }
 
-/** The write restrictions, as an AST walk. */
+/** The write restrictions, as an AST walk over `file` as it is on disk. */
 function scanFile(file: string, banned: ReadonlySet<string>): Violation[] {
-  const source = ts.createSourceFile(
-    file,
-    fs.readFileSync(file, "utf8"),
-    ts.ScriptTarget.ESNext,
-    true,
-  );
+  return scanSourceText(file, fs.readFileSync(file, "utf8"), banned);
+}
+
+/**
+ * The write restrictions, as an AST walk over `text` attributed to `file`.
+ * `file` need not exist: the probe below scans in-memory text under a `src`
+ * path, so no file ever appears in `src` for a parallel suite to list.
+ */
+function scanSourceText(
+  file: string,
+  text: string,
+  banned: ReadonlySet<string>,
+): Violation[] {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.ESNext, true);
   const found: Violation[] = [];
   const record = (node: ts.Node, member: string): void => {
     found.push({
@@ -491,16 +499,19 @@ describe("write-pipeline ratchet", () => {
 
   it("catches a violation the exemption list does not cover", () => {
     // The scanner is itself load-bearing: one that matched nothing would pass
-    // every assertion above. Each covered spelling is exercised
-    // against source text, in a file path no exemption covers.
+    // every assertion above. Each covered spelling is exercised against
+    // in-memory source text attributed to a path no exemption covers; nothing
+    // is written to `src`, where a parallel suite listing it would see it.
     const probe = path.join(SOURCE_ROOT, "store", "ratchet-probe.ts");
+    const exemptPaths = new Set(
+      WRITE_PIPELINE_EXEMPTIONS.map((entry) => entry.path),
+    );
     const write = (body: string): readonly Violation[] => {
-      fs.writeFileSync(probe, body);
-      try {
-        return scanFile(probe, bannedMembers);
-      } finally {
-        fs.rmSync(probe);
+      const violations = scanSourceText(probe, body, bannedMembers);
+      for (const violation of violations) {
+        expect(exemptPaths.has(violation.file)).toBe(false);
       }
+      return violations;
     };
 
     expect(
@@ -527,10 +538,25 @@ describe("write-pipeline ratchet", () => {
     expect(
       write('export const go = () => b.commands["other"](c);\n'),
     ).toHaveLength(1);
+    // A write converted to the statement facade is the same call.
+    expect(
+      write('export const go = () => dispatch(b, "insertNode", p);\n'),
+    ).toEqual([
+      { file: "src/store/ratchet-probe.ts", member: "insertNode", line: 1 },
+    ]);
+    expect(
+      write('export const go = () => dispatch(b, "commands.execute", c);\n'),
+    ).toHaveLength(1);
 
     // …and the shapes it must NOT flag: capability probes and unrelated names.
     expect(
       write("export const has = (b: B) => b.insertNode === undefined;\n"),
+    ).toEqual([]);
+    expect(
+      write('export const has = (b: B) => hasStatement(b, "insertNode");\n'),
+    ).toEqual([]);
+    expect(
+      write('export const go = (b: B) => dispatch(b, "getNode", g);\n'),
     ).toEqual([]);
     expect(write("export const go = (b: B) => b.getNode(g, k, i);\n")).toEqual(
       [],
