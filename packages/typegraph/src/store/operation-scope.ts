@@ -114,6 +114,7 @@ import type {
 } from "../backend/types";
 import {
   CompilerInvariantError,
+  ConfigurationError,
   TransactionClosedError,
   TransactionDoomedError,
 } from "../errors";
@@ -1532,65 +1533,17 @@ function rebindOperation<Engine extends TransactionBackend>(
   /* eslint-enable no-restricted-syntax */
 }
 
-/**
- * The entry a Store runtime port member runs in, for the entry its caller
- * handed it: the root itself, or the caller's {@link Operation}, unchanged.
- *
- * An operation another copy of TypeGraph minted (the same release loaded as
- * both an ES module and a CommonJS build) reaches this copy's Store through
- * the port's global symbol but carries that copy's private keys, so its own
- * session is invisible here. When it was opened over a surface this copy
- * built for one of its sessions ({@link sessionSurfaceMembers}: a Store's
- * recorded capture overlay its importer opened a transaction through), it
- * becomes an operation of that session, keeping its handle: the member runs
- * under the session's recorded binding and graph-lock memo, and its recorded
- * control statements go through the session's undecorated holding. Otherwise
- * its handle joins as a binding of its own ({@link enterTargetOperation}),
- * exactly as a bare transaction handed across the port did. Read off the
- * value handed in; nothing is looked up. Either way a doomed native
- * transaction refuses the entry before the member issues any statement.
- *
- * Only a copy of the same port version reaches this: a copy whose members
- * took the caller's transaction itself reads another port symbol and is
- * refused before it gets here (`storeRuntime`).
- */
+/** Admits the root or an operation this copy minted before a port member runs. */
 export function portOperationEntry(entry: OperationEntry): OperationEntry {
   if (isRootBackend(entry) || isOwnOperation(entry)) return entry;
-  const session = surfaceSession(entry.control);
-  if (session === undefined) return enterTargetOperation(entry.backend);
-  // The entry joins `session`, and is handed its undecorated holding: a
-  // doomed native transaction admits it no more than a call this copy
-  // entered (`enterOperation`), refused before the member issues any
-  // statement.
-  assertTransactionSessionOpen(session);
-  assertNativeTransactionLive(session.native);
-  // This module is the mint: an operation of a session is built here and
-  // nowhere else. A foreign operation is a root call of its own, and its
-  // statements are charged to that root: the other copy's gateway beneath
-  // charges only the other copy's root, which this copy's effect boundaries
-  // cannot read.
-  const foreignSurface = sessionGateway(
-    entry.backend,
-    sessionLiveness(session),
+  throw new ConfigurationError(
+    "A Store runtime port member cannot run in an operation another copy of TypeGraph minted: this copy cannot see that operation's session.",
+    { code: "OPERATION_FROM_ANOTHER_COPY" },
+    {
+      suggestion:
+        "Call this function from the copy of TypeGraph that built the Store.",
+    },
   );
-  const operation = {
-    [OPERATION_SESSION]: session,
-    [OPERATION_ROOT]: undefined,
-    [OPERATION_PARENT]: undefined,
-    [OPERATION_IN_FLIGHT]: false,
-    [OPERATION_UNITS]: undefined,
-    [OPERATION_SINCE]: 0,
-    [OPERATION_MARKS]: 0,
-    [OPERATION_BINDINGS]: undefined,
-    get backend() {
-      return callStatementBinding(operation, foreignSurface);
-    },
-    get control() {
-      return callStatementBinding(operation, session[SESSION_CONTROL]);
-    },
-  } as unknown as MintedOperation;
-  operation[OPERATION_ROOT] = operation;
-  return operation;
 }
 
 // Module-private: only `sessionSurfaceMembers` puts a session on a statement
