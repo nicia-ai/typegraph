@@ -195,13 +195,24 @@ export function presentFenceEvidence(
     coordination,
     graphId,
   );
-  const observes =
-    question === "post-fence-commits" ?
-      observesPostFenceCommits(acquisition)
-    : observesEveryEarlierFenceHolder(acquisition);
-  return observes ?
+  return answersFenceQuestion(acquisition, question) ?
       { decision: "admitted", acquisition }
     : { decision: "stale-snapshot", acquisition };
+}
+
+/**
+ * `question` answered by its one owner over what `acquisition` observed:
+ * {@link observesPostFenceCommits} or {@link observesEveryEarlierFenceHolder}.
+ * The one selection between them; every consumer of a fence acquisition
+ * (this port-level decision and the kernel's) calls it.
+ */
+export function answersFenceQuestion(
+  acquisition: GraphWriteFenceAcquisition,
+  question: FenceQuestion,
+): boolean {
+  return question === "post-fence-commits" ?
+      observesPostFenceCommits(acquisition)
+    : observesEveryEarlierFenceHolder(acquisition);
 }
 
 /**
