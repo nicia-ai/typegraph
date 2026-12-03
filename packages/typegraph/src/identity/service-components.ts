@@ -1,3 +1,4 @@
+import { dispatch } from "../backend/statements";
 import { type ReadCoordinate } from "../core/temporal";
 import {
   ConfigurationError,
@@ -434,7 +435,9 @@ export async function readClosureRowsForGraph(
   schema: SqlSchema,
   graphId: string,
 ): Promise<readonly RawClosureMemberClassRow[]> {
-  return target.execute<RawClosureMemberClassRow>(
+  return dispatch<RawClosureMemberClassRow>(
+    target,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT member_kind, member_id, class_kind, class_id
       FROM ${schema.identityClosureTable}
@@ -549,7 +552,7 @@ export async function requireLiveEndpoint(
   graphId: string,
   ref: PlainNodeRef,
 ): Promise<void> {
-  const row = await target.getNode(graphId, ref.kind, ref.id);
+  const row = await dispatch(target, "getNode", graphId, ref.kind, ref.id);
   if (row === undefined || row.deleted_at !== undefined) {
     throw new NodeNotFoundError(ref.kind, ref.id);
   }
@@ -576,7 +579,9 @@ export async function loadLiveReferences(
     return [...byKey.values()];
   }
   const matches = referenceCondition(sql`kind`, sql`id`, references);
-  const rows = await target.execute<Readonly<{ kind: string; id: string }>>(
+  const rows = await dispatch<Readonly<{ kind: string; id: string }>>(
+    target,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT kind, id
       FROM ${schema.nodesTable}
@@ -631,7 +636,9 @@ export async function requireStructuralEndpoints(
   const presentKeys = new Set<string>();
   for (const refChunk of chunk(unique, chunkSize)) {
     const matches = referenceCondition(sql`kind`, sql`id`, refChunk);
-    const rows = await target.execute<Readonly<{ kind: string; id: string }>>(
+    const rows = await dispatch<Readonly<{ kind: string; id: string }>>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT kind, id
         FROM ${schema.nodesTable}

@@ -137,7 +137,7 @@
       "b": 1
     },
     "src/identity/interchange-read.ts": {
-      "s": 3,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -145,7 +145,7 @@
       "b": 5
     },
     "src/identity/lineage-evidence.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -153,7 +153,7 @@
       "b": 4
     },
     "src/identity/schema-transition.ts": {
-      "s": 6,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 4,
@@ -161,7 +161,7 @@
       "b": 8
     },
     "src/identity/separation.ts": {
-      "s": 5,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -169,7 +169,7 @@
       "b": 15
     },
     "src/identity/service-components.ts": {
-      "s": 4,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -177,7 +177,7 @@
       "b": 7
     },
     "src/identity/service-facade.ts": {
-      "s": 4,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -193,7 +193,7 @@
       "b": 3
     },
     "src/identity/service-maintenance.ts": {
-      "s": 10,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 1,
@@ -201,7 +201,7 @@
       "b": 24
     },
     "src/identity/service-mutation.ts": {
-      "s": 6,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -209,7 +209,7 @@
       "b": 20
     },
     "src/identity/service-read.ts": {
-      "s": 8,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -225,15 +225,15 @@
       "b": 2
     },
     "src/identity/sql-target.ts": {
-      "s": 1,
-      "p": 1,
+      "s": 0,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
       "b": 3
     },
     "src/identity/transition-log.ts": {
-      "s": 6,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -249,7 +249,7 @@
       "b": 5
     },
     "src/interchange/export.ts": {
-      "s": 3,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -257,8 +257,8 @@
       "b": 4
     },
     "src/interchange/import.ts": {
-      "s": 11,
-      "p": 1,
+      "s": 2,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
@@ -273,7 +273,7 @@
       "b": 1
     },
     "src/interchange/trusted-import.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,

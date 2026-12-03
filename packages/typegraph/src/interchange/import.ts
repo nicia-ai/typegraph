@@ -65,6 +65,7 @@ import {
 } from "../backend/capabilities/write-fence";
 import { assertEdgeMatchIdentityBackendSupport } from "../backend/edge-match-identity";
 import { serializedStreamRefusal } from "../backend/serialized-stream-refusal";
+import { dispatch, hasStatement, operationFacts } from "../backend/statements";
 import {
   acquireSerializedStreamLease,
   type SnapshotExportContention,
@@ -767,7 +768,7 @@ async function importGraphData<G extends GraphDef>(
   for (const [kind, entry] of edgeSchemas) {
     assertEdgeMatchIdentityBackendSupport(
       entry.registration.matchIdentity,
-      backend.capabilities,
+      operationFacts(backend).capabilities,
       kind,
     );
   }
@@ -2187,7 +2188,9 @@ async function processNodeSlice(
   for (const candidate of candidates) {
     const { node, schemaEntry, props } = candidate;
     const uniqueConstraints = schemaEntry.registration.unique ?? [];
-    const existing = await validationBackend.getNode(
+    const existing = await dispatch(
+      validationBackend,
+      "getNode",
       graphId,
       node.kind,
       node.id,
@@ -3266,7 +3269,7 @@ async function processNode(
   const existing =
     options.onConflict === "update" ?
       await lockNodeRow(frame.target, graphId, node.kind, node.id, "update")
-    : await frame.target.getNode(graphId, node.kind, node.id);
+    : await dispatch(frame.target, "getNode", graphId, node.kind, node.id);
 
   if (existing) {
     switch (options.onConflict) {
@@ -3906,7 +3909,7 @@ async function purgeUnattachedRequiredPart<G extends GraphDef>(
   if (registration === undefined) return false;
   // Read BEFORE the purge, which removes them with the node: every edge
   // touching the part, whichever import wrote it.
-  const removedEdges = await frame.target.findEdgesConnectedTo({
+  const removedEdges = await dispatch(frame.target, "findEdgesConnectedTo", {
     graphId,
     nodeKind: part.kind,
     nodeId: part.id,
@@ -4102,8 +4105,11 @@ async function readEdgeMatchIdentityOwnerKeys(
   const graphId = requireDefined(durableCandidates[0]).params.graphId;
 
   const rows: EdgeRow[] = [];
-  const setRead = target.findEdgesByHeterogeneousEndpointSet;
-  if (setRead === undefined) {
+  const setReadAbsent = !hasStatement(
+    target,
+    "findEdgesByHeterogeneousEndpointSet",
+  );
+  if (setReadAbsent) {
     const exactPairs = new Map<
       string,
       Readonly<{
@@ -4135,7 +4141,7 @@ async function readEdgeMatchIdentityOwnerKeys(
     }
     for (const pair of exactPairs.values()) {
       rows.push(
-        ...(await target.findEdgesByKind({
+        ...(await dispatch(target, "findEdgesByKind", {
           graphId,
           ...pair,
           excludeDeleted: false,
@@ -4170,7 +4176,7 @@ async function readEdgeMatchIdentityOwnerKeys(
       edgeKinds.add(candidate.edge.kind);
     }
     rows.push(
-      ...(await setRead({
+      ...(await dispatch(target, "findEdgesByHeterogeneousEndpointSet", {
         graphId,
         side: "from",
         endpoints: [...endpointPairs.values()],
@@ -4450,7 +4456,7 @@ async function classifyEdges(
     const existingById = new Map<string, EdgeRow>();
     if (boundGetEdges === undefined) {
       for (const { edge } of candidates) {
-        const row = await frame.target.getEdge(graphId, edge.id);
+        const row = await dispatch(frame.target, "getEdge", graphId, edge.id);
         if (row !== undefined) existingById.set(edge.id, row);
       }
     } else {
@@ -5684,7 +5690,7 @@ async function readEdgesById(
   );
   if (boundGetEdges === undefined) {
     for (const id of ids) {
-      const row = await frame.target.getEdge(graphId, id);
+      const row = await dispatch(frame.target, "getEdge", graphId, id);
       if (row !== undefined) rows.set(id, row);
     }
     return rows;
@@ -5834,17 +5840,24 @@ async function createEdgeSlice(
       );
     }
   }
-  const setRead = frame.target.findEdgesByHeterogeneousEndpointSet;
-  if (setRead !== undefined && sourceEndpoints.size > 0 && edgeKinds.size > 0) {
+  if (
+    hasStatement(frame.target, "findEdgesByHeterogeneousEndpointSet") &&
+    sourceEndpoints.size > 0 &&
+    edgeKinds.size > 0
+  ) {
     try {
-      const rows = await setRead({
-        graphId,
-        side: "from",
-        endpoints: [...sourceEndpoints.values()],
-        edgeKinds: [...edgeKinds],
-        excludeDeleted: false,
-        temporalMode: "includeTombstones",
-      });
+      const rows = await dispatch(
+        frame.target,
+        "findEdgesByHeterogeneousEndpointSet",
+        {
+          graphId,
+          side: "from",
+          endpoints: [...sourceEndpoints.values()],
+          edgeKinds: [...edgeKinds],
+          excludeDeleted: false,
+          temporalMode: "includeTombstones",
+        },
+      );
       seedCardinalityRows(
         [...cardinalityCounts.values()],
         [...uniquePairs.values()],
@@ -5956,7 +5969,7 @@ async function createEdgeSlice(
       hasDurableIdentity &&
       durableIdentityCount === accepted.length &&
       !hasClaims &&
-      frame.target.insertEdgesDurableBatchReturning !== undefined
+      hasStatement(frame.target, "insertEdgesDurableBatchReturning")
     ) {
       const rows = await requireDefined(frame.session.createEdgesDurable)(
         acceptedWork,
@@ -6170,7 +6183,7 @@ async function processEdge(
     if (endpointError !== undefined) return refused(endpointError);
   }
 
-  const existing = await frame.target.getEdge(graphId, edge.id);
+  const existing = await dispatch(frame.target, "getEdge", graphId, edge.id);
   return {
     row: documentRow,
     outcome:

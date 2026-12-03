@@ -1,3 +1,4 @@
+import { dispatch, operationFacts } from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import {
   ConfigurationError,
@@ -101,7 +102,7 @@ export type IdentityRebuildContext<G extends GraphDef> = Pick<
  * preflights that do not go through `Store`'s constructor.
  */
 function requireAtomicIdentityBackend(backend: Backend, graphId: string): void {
-  if (!backend.capabilities.execution.interactiveTransactions) {
+  if (!operationFacts(backend).capabilities.execution.interactiveTransactions) {
     const verdict = resolveBatchWriteVerdict(backend, { needs: "identity" });
     throw new ConfigurationError(
       "Operational Identity requires atomic transaction support." +
@@ -522,7 +523,9 @@ export async function deleteAssertionsTouchingKinds(
       kindChunk.map((kind) => sql`${kind}`),
       sql`, `,
     );
-    const rows = await target.execute<RawIdentityAssertionRow>(
+    const rows = await dispatch<RawIdentityAssertionRow>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT ${IDENTITY_ASSERTION_COLUMNS}
         FROM ${schema.identityAssertionsTable}
@@ -585,7 +588,9 @@ export async function hasAssertionsTouchingKinds(
       kindChunk.map((kind) => sql`${kind}`),
       sql`, `,
     );
-    const rows = await target.execute<Readonly<{ id: string }>>(
+    const rows = await dispatch<Readonly<{ id: string }>>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT id
         FROM ${schema.identityAssertionsTable}
@@ -616,9 +621,9 @@ export async function purgeAssertionsWithUnregisteredKinds(
   registeredKinds: ReadonlySet<string>,
   touch: (graphId: string, id: string) => void,
 ): Promise<void> {
-  const pairs = await target.execute<
-    Readonly<{ a_kind: string; b_kind: string }>
-  >(
+  const pairs = await dispatch<Readonly<{ a_kind: string; b_kind: string }>>(
+    target,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT DISTINCT a_kind, b_kind
       FROM ${schema.identityAssertionsTable}
@@ -854,7 +859,9 @@ export async function liveNodeKindsSharingIds(
       idChunk.map((id) => sql`${id}`),
       sql`, `,
     );
-    const rows = await target.execute<Readonly<{ kind: string; id: string }>>(
+    const rows = await dispatch<Readonly<{ kind: string; id: string }>>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT kind, id
         FROM ${ctx.schema.nodesTable}
@@ -1053,7 +1060,9 @@ async function hasMaterializedIdentityClass(
   graphId: string,
   ref: PlainNodeRef,
 ): Promise<boolean> {
-  const rows = await target.execute<RawClosureClassRow>(
+  const rows = await dispatch<RawClosureClassRow>(
+    target,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT member_kind, member_id
       FROM ${schema.identityClosureTable}
@@ -1085,7 +1094,9 @@ async function readNodeDeletionInstant(
   graphId: string,
   ref: PlainNodeRef,
 ): Promise<string | undefined> {
-  const rows = await target.execute<Readonly<{ deleted_at: unknown }>>(
+  const rows = await dispatch<Readonly<{ deleted_at: unknown }>>(
+    target,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT deleted_at
       FROM ${schema.nodesTable}
@@ -1108,7 +1119,9 @@ async function readNodeValidTo(
   graphId: string,
   ref: PlainNodeRef,
 ): Promise<string | undefined> {
-  const rows = await target.execute<Readonly<{ valid_to: unknown }>>(
+  const rows = await dispatch<Readonly<{ valid_to: unknown }>>(
+    target,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT valid_to
       FROM ${schema.nodesTable}
@@ -1131,7 +1144,9 @@ async function refuseStrandedAssertionHistory(
   ref: PlainNodeRef,
   validTo: string,
 ): Promise<void> {
-  const rows = await rawTarget.execute<RawIdentityAssertionRow>(
+  const rows = await dispatch<RawIdentityAssertionRow>(
+    rawTarget,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM ${ctx.schema.identityAssertionsTable}
@@ -1272,7 +1287,9 @@ export async function detachIdentityForNode(
         mode === "hard" ?
           sql``
         : sql`AND valid_to IS NULL AND deleted_at IS NULL`;
-      const rows = await rawTarget.execute<RawIdentityAssertionRow>(
+      const rows = await dispatch<RawIdentityAssertionRow>(
+        rawTarget,
+        "execute",
         asCompiledSelectSql(sql`
           SELECT ${IDENTITY_ASSERTION_COLUMNS}
           FROM ${ctx.schema.identityAssertionsTable}

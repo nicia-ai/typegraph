@@ -1,5 +1,6 @@
 import { assertEdgeMatchIdentityBackendSupport } from "../backend/edge-match-identity";
 import { serializedStreamRefusal } from "../backend/serialized-stream-refusal";
+import { dispatch, hasStatement, operationFacts } from "../backend/statements";
 import { snapshotExportContention } from "../backend/transaction-resource";
 import type {
   InsertEdgeParams,
@@ -681,12 +682,11 @@ export async function trustedImportGraphStream<G extends GraphDef>(
   }
   rejectUnsupportedStoreFeatures(store);
   const backend = storeBackend(store);
-  const trustedImport = backend.trustedImport;
-  if (trustedImport === undefined) {
+  if (!hasStatement(backend, "trustedImport")) {
     throw new TrustedImportError(
-      `The ${backend.dialect} backend does not support trusted import.`,
+      `The ${operationFacts(backend).dialect} backend does not support trusted import.`,
       "backend_unsupported",
-      { dialect: backend.dialect },
+      { dialect: operationFacts(backend).dialect },
     );
   }
   // The same pre-flight `importGraphStream` runs, through the same owner of
@@ -718,7 +718,9 @@ export async function trustedImportGraphStream<G extends GraphDef>(
       }
     );
   return withImportStreamLease(store, () =>
-    trustedImport(
+    dispatch(
+      backend,
+      "trustedImport",
       (session) => consumeTrustedChunks(store, session, chunks),
       options,
     ),

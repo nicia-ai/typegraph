@@ -6,6 +6,7 @@ import {
   resolveWriteFencePlan,
 } from "../backend/capabilities/write-fence";
 import { asControlSql } from "../backend/statement-class";
+import { dispatch, operationFacts } from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import { type ReadCoordinate } from "../core/temporal";
 import { KindNotFoundError } from "../errors";
@@ -266,7 +267,9 @@ export async function lockIdentityGraph(
   switch (fence.kind) {
     case "lock":
     case "row": {
-      await target.execute(
+      await dispatch(
+        target,
+        "execute",
         asControlSql(
           asCompiledRowsSql(
             fence.sql.acquireKeyed(IDENTITY_ADVISORY_LOCK_NAMESPACE, graphId),
@@ -348,7 +351,9 @@ export async function loadNodeSnapshot(
   coordinate: ReadCoordinate | undefined,
 ): Promise<readonly NodeSnapshot[]> {
   const sqlCoordinate = identitySqlCoordinate(coordinate, nowIso());
-  const rows = await target.execute<RawNodeSnapshotRow>(
+  const rows = await dispatch<RawNodeSnapshotRow>(
+    target,
+    "execute",
     asCompiledSelectSql(
       identityNodeSnapshotSource(schema, graphId, sqlCoordinate),
     ),
@@ -403,7 +408,9 @@ export async function loadCurrentStructuralClasses(
     uniqueReferences.map((ref) => sql`(${ref.kind}, ${ref.id})`),
     sql`, `,
   );
-  const rows = await target.execute<RawSeedClassMemberRow>(
+  const rows = await dispatch<RawSeedClassMemberRow>(
+    target,
+    "execute",
     asCompiledSelectSql(sql`
       WITH seeds(seed_kind, seed_id) AS (
         VALUES ${seedRows}
@@ -471,7 +478,9 @@ export async function loadCurrentStructuralClassComponents(
       refChunk.map((ref) => sql`(${ref.kind}, ${ref.id})`),
       sql`, `,
     );
-    const rows = await target.execute<RawDistinctClassMemberRow>(
+    const rows = await dispatch<RawDistinctClassMemberRow>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         WITH seeds(seed_kind, seed_id) AS (
           VALUES ${seedRows}
@@ -534,7 +543,9 @@ export async function loadCurrentVisibleMembers(
   // Only the endpoint identity is projected: the visibility predicate below
   // already consumed this row's timestamps in SQL, so hydrating them into JS
   // would validate columns nothing downstream reads.
-  const rows = await target.execute<PlainNodeRef>(
+  const rows = await dispatch<PlainNodeRef>(
+    target,
+    "execute",
     asCompiledSelectSql(sql`
       WITH anchor AS (
         SELECT class_kind, class_id
@@ -652,9 +663,13 @@ export async function loadHistoricalClasses(
     seedSource: sql`VALUES ${seeds}`,
     sameIdAcrossKinds,
     allowedKinds: [...allowedKinds],
-    recursiveTraversal: resolveRecursiveTraversal(target.capabilities),
+    recursiveTraversal: resolveRecursiveTraversal(
+      operationFacts(target).capabilities,
+    ),
   });
-  const rows = await target.execute<RawHistoricalClassMemberRow>(
+  const rows = await dispatch<RawHistoricalClassMemberRow>(
+    target,
+    "execute",
     asCompiledSelectSql(sql`
       WITH RECURSIVE
       ${reconstruction}
@@ -741,7 +756,9 @@ export async function loadAssertions(
     identitySqlCoordinate(coordinate, currentInstant),
     undefined,
   );
-  const rows = await target.execute<RawIdentityAssertionRow>(
+  const rows = await dispatch<RawIdentityAssertionRow>(
+    target,
+    "execute",
     asCompiledSelectSql(source),
   );
   return rows.map((row) => normalizeIdentityAssertionRow(row));
@@ -806,7 +823,9 @@ export async function loadAssertionsTouching(
     sql`identity_assertions.b_id`,
     references,
   );
-  const rows = await target.execute<RawIdentityAssertionRow>(
+  const rows = await dispatch<RawIdentityAssertionRow>(
+    target,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM (${source}) identity_assertions

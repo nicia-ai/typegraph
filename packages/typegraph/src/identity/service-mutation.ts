@@ -3,6 +3,7 @@ import {
   type RecursiveTraversalVerdict,
   resolveRecursiveTraversal,
 } from "../backend/capabilities/recursive-traversal";
+import { dispatch, operationFacts } from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import {
   IdentityContradictionError,
@@ -212,7 +213,9 @@ export async function currentAssertionForPair(
   a: PlainNodeRef,
   b: PlainNodeRef,
 ): Promise<IdentityAssertionStorageRow | undefined> {
-  const rows = await target.execute<RawIdentityAssertionRow>(
+  const rows = await dispatch<RawIdentityAssertionRow>(
+    target,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM ${schema.identityAssertionsTable}
@@ -245,7 +248,9 @@ export async function assertionForExactWindow(
     window.validTo === undefined ?
       sql`valid_to IS NULL`
     : sql`valid_to = ${window.validTo}`;
-  const rows = await target.execute<RawIdentityAssertionRow>(
+  const rows = await dispatch<RawIdentityAssertionRow>(
+    target,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM ${schema.identityAssertionsTable}
@@ -336,7 +341,7 @@ export async function requireEndpointsCoverIdentityWindow(
   window: ResolvedIdentityValidityWindow,
 ): Promise<void> {
   for (const ref of references) {
-    const row = await target.getNode(graphId, ref.kind, ref.id);
+    const row = await dispatch(target, "getNode", graphId, ref.kind, ref.id);
     if (row === undefined) throw new NodeNotFoundError(ref.kind, ref.id);
     if (window.effective === "empty") continue;
     const validFrom = canonicalEndpointTimestamp(row.valid_from);
@@ -546,7 +551,9 @@ async function loadIdentityWindowLedger(
         )
       `;
     rows.push(
-      ...(await target.execute<RawIdentityWindowLedgerRow>(
+      ...(await dispatch<RawIdentityWindowLedgerRow>(
+        target,
+        "execute",
         asCompiledSelectSql(sql`
           WITH RECURSIVE
           seeds(seed_kind, seed_id) AS (VALUES ${seedRows}),
@@ -753,7 +760,9 @@ export async function readIdentityWindowLedger(
     requests,
     operationInstant,
     sameIdAcrossKinds: ctx.sameIdAcrossKinds,
-    recursiveTraversal: resolveRecursiveTraversal(target.capabilities),
+    recursiveTraversal: resolveRecursiveTraversal(
+      operationFacts(target).capabilities,
+    ),
   });
 }
 
@@ -885,7 +894,9 @@ export async function loadAssertionsByIds(
       idChunk.map((id) => sql`${id}`),
       sql`, `,
     );
-    const rows = await target.execute<RawIdentityAssertionRow>(
+    const rows = await dispatch<RawIdentityAssertionRow>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT ${IDENTITY_ASSERTION_COLUMNS}
         FROM ${schema.identityAssertionsTable}
@@ -928,7 +939,9 @@ async function loadCurrentClassAnchors(
       refChunk.map((ref) => sql`(${ref.kind}, ${ref.id})`),
       sql`, `,
     );
-    const rows = await target.execute<RawSeedClassAnchorRow>(
+    const rows = await dispatch<RawSeedClassAnchorRow>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         WITH seeds(seed_kind, seed_id) AS (
           VALUES ${seedRows}
