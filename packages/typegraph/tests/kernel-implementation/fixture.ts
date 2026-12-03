@@ -9,6 +9,7 @@ import {
   type GenerationStatements,
   type Kernel,
   type KernelOperation,
+  type KernelOptions,
   kernelRefusalOf,
   type KernelSession,
 } from "../../src/backend/kernel";
@@ -152,13 +153,14 @@ export const NO_CHARGE = Object.freeze({
 /** A kernel and one `"begin"` generation over a fresh fake transport. */
 export function openFixture(
   atomicBatch: "none" | "root" | "session" = "session",
+  options?: KernelOptions,
 ): Readonly<{
   kernel: Kernel;
   transport: FakeTransport;
   session: KernelSession;
   start: () => KernelOperation;
 }> {
-  const kernel = createKernel();
+  const kernel = createKernel(options);
   const transport = createFakeTransport(atomicBatch);
   const session = kernel.openGeneration(
     transport.backend,

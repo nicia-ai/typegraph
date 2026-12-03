@@ -5,7 +5,10 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { createKernel } from "../../src/backend/kernel";
+import {
+  createKernel,
+  DEFAULT_KERNEL_PREDICATES,
+} from "../../src/backend/kernel";
 import type { GraphWriteFenceAcquisition } from "../../src/backend/types";
 import {
   asyncRefusalCode,
@@ -161,6 +164,68 @@ describe("S13: a failed chain closes from its top", () => {
     });
     expect(kernel.checkEvidence(start(), evidence, "graph")?.code).toBe(
       "EVIDENCE_UNIT_ROLLED_BACK",
+    );
+  });
+});
+
+/** A kernel whose failed recoveries do not doom, so unit-level refusals decide. */
+function openUndoomedFixture() {
+  return openFixture("session", {
+    predicates: {
+      ...DEFAULT_KERNEL_PREDICATES,
+      recoveryFailureDooms: () => false,
+    },
+  });
+}
+
+describe("S15: a failed recovery", () => {
+  // Mutant: rollbackUnit admits a unit whose own ROLLBACK TO failed.
+  it("a second rollback after a failed one refuses UNIT_RECOVERED with no statement", async () => {
+    const { kernel, start, transport } = openUndoomedFixture();
+    const child = await kernel.openUnit(start());
+    transport.failNextRollback();
+    const recovery = await kernel.rollbackUnit(child);
+    expect(recovery.result).toBe("failed");
+    const issued = transport.statementsIssued.length;
+
+    expect(await asyncRefusalCode(() => kernel.rollbackUnit(child))).toBe(
+      "UNIT_RECOVERED",
+    );
+    expect(transport.statementsIssued).toHaveLength(issued);
+  });
+
+  // Mutant: statementRefusal admits a statement on the operation's own failed unit.
+  it("dispatch on the operation's own failed unit refuses UNIT_CLOSED", async () => {
+    const { kernel, session, start, transport } = openUndoomedFixture();
+    const child = await kernel.openUnit(start());
+    transport.failNextRollback();
+    await kernel.rollbackUnit(child);
+    expect(kernel.view(session).doomed).toBe(false);
+
+    expect(refusalCode(() => fakeDispatch(kernel)(child, "getNode", "x"))).toBe(
+      "UNIT_CLOSED",
+    );
+    expect(transport.calls).toEqual([]);
+  });
+
+  // Mutant: a closed failed unit stays in units under a still-open non-root parent.
+  it("a closed failed child leaves units at once and does not block a sibling", async () => {
+    const { kernel, session, start, transport } = openUndoomedFixture();
+    const outer = await kernel.openUnit(start());
+    const failedChild = await kernel.openUnit(outer);
+    transport.failNextRollback();
+    await kernel.rollbackUnit(failedChild);
+    await kernel.releaseUnit(failedChild);
+
+    const view = kernel.view(session);
+    expect(view.units.has(failedChild.scope.unit)).toBe(false);
+    expect(view.retiredUnits.get(failedChild.scope.unit)).toEqual({
+      state: "failed",
+      epoch: 0,
+    });
+    const sibling = await kernel.openUnit(outer);
+    expect(kernel.view(session).units.get(sibling.scope.unit)?.state).toBe(
+      "open",
     );
   });
 });

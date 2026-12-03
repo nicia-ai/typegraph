@@ -95,7 +95,8 @@ function returnToParent(generation: GenerationRecord, unit: UnitRecord): void {
 /**
  * [Release] `unit` and every descendant not yet closed close: `released`,
  * or `failed` when `unit` is `failed` (N10, S13). The descendants leave
- * `units`, and so does `unit` when it closed into the root.
+ * `units`, and so does `unit` when it closed into the root or closed
+ * `failed`.
  */
 export function releaseTree(
   generation: GenerationRecord,
@@ -105,7 +106,9 @@ export function releaseTree(
   close(unit, state);
   closeDescendants(generation, unit, state, "releasing", false);
   returnToParent(generation, unit);
-  if (unit.parentRecord?.parentRecord === undefined) {
+  // A closed `failed` unit leaves at once, whatever its parent (S15), so
+  // `failed` in `units` always means not yet closed.
+  if (state === "failed" || unit.parentRecord?.parentRecord === undefined) {
     leaveView(generation, unit);
   }
 }

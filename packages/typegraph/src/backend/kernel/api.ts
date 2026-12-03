@@ -386,7 +386,7 @@ export type KernelRefusalCode =
   | "SESSION_BACKEND_NOT_DERIVED"
   /** A session-level install after the session's surface was built (N15). Refused before installing anything. */
   | "SESSION_SURFACE_HANDED_OUT"
-  /** The operation's unit is released or rolled back (N2). */
+  /** The operation's unit is released, rolled back, or `failed` (N2; S15), or a proper ancestor on its path is `rolledBack` or `failed`. */
   | "UNIT_CLOSED"
   /** A unit on the operation's path was rolled back to since it was minted (N1/N2). */
   | "UNIT_EPOCH_ADVANCED"
@@ -416,7 +416,10 @@ export type NetEffect = "yes" | "no" | "unknown";
  * root first, which is the chain of savepoints SQL nests.
  *
  * Closure, not state, decides retention: `releaseUnit` closes a `failed`
- * unit and its state stays `failed`. A unit that would leave `units` while
+ * unit and its state stays `failed`. A closed `failed` unit leaves `units`
+ * at once, whatever its parent, and retires per N16 (S15): its parent's
+ * rollback could not make it more stale, and so `failed` in `units` always
+ * means not yet closed. A unit that would leave `units` while
  * a base invocation on it is in flight (`pending > 0`) leaves when the last
  * one settles, so `drainBeforeSettle` still sees it (N9); it then retires
  * per N16 if that applies.
@@ -805,7 +808,9 @@ export type Kernel = Readonly<{
    * retry; `child` (the pre-rollback operation) is stale and refuses
    * `UNIT_EPOCH_ADVANCED` from every entry; every descendant of U (released
    * ones included) is `rolledBack` and closed. A unit already recovered
-   * refuses `UNIT_RECOVERED` with no statement. On `"ok"` the call's effect
+   * refuses `UNIT_RECOVERED` with no statement, and so does a unit whose own
+   * `ROLLBACK TO` failed (`failed`: that was its one recovery; the spec's
+   * `RollbackTo` is not enabled from `"rolledback"`). On `"ok"` the call's effect
    * mark becomes `min(mark, mark when U opened)` (what the rollback undid is
    * no longer an effect of the call; a restore never raises it). `"failed"`:
    * U and its descendants not yet closed are `failed` (as `endCall` with a
