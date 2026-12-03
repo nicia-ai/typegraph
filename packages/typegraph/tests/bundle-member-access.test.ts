@@ -16,10 +16,14 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 import {
+  classifyAccess,
   EXCLUDED_ACCESS_SITES,
+  GUARDED_FACADE_SITES,
+  isGuardedFacadeSite,
   NOT_AN_ACCESS_SITES,
   scanBundleMemberAccesses,
   STATICALLY_REQUIRED_SITES,
@@ -30,6 +34,7 @@ import {
 } from "../src/backend/capabilities/bundle-registry";
 
 const PILOT_COUNT = 0;
+const GUARDED_FACADE_COUNT = 0;
 const ANNOTATED_RESIDUE_COUNT = 7;
 const ANNOTATED_RESIDUE_PAIR_COUNT = 3;
 const STATICALLY_REQUIRED_COUNT = 2;
@@ -162,6 +167,29 @@ function readSourceFile(sourceRelativePath: string): string {
   );
 }
 
+function dispatchNode(sourceText: string): ts.CallExpression {
+  const source = ts.createSourceFile(
+    "guarded-facade-fixture.ts",
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  let found: ts.CallExpression | undefined;
+  function visit(node: ts.Node): void {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "dispatch"
+    ) {
+      found = node;
+    }
+    ts.forEachChild(node, visit);
+  }
+  ts.forEachChild(source, visit);
+  if (found === undefined) throw new Error("No dispatch in fixture");
+  return found;
+}
+
 describe("live bundle member access scan (I6, T21)", () => {
   // Resolved once, at collection time — the same pattern
   // `tests/backend-derivation-population.test.ts` uses for its own
@@ -170,6 +198,84 @@ describe("live bundle member access scan (I6, T21)", () => {
   // budget under file-parallel load, even though `scanBundleMemberAccesses`
   // itself memoizes.
   const scan = scanBundleMemberAccesses();
+
+  it("guards only declared facade sites whose enclosing function calls the guard", () => {
+    expect(GUARDED_FACADE_SITES).toEqual([
+      expect.objectContaining({
+        file: "graph-merge/store-operation.ts",
+        member: "executeStatement",
+        guard: "requireOperationStatementMembers",
+      }),
+    ]);
+
+    const guarded = dispatchNode(
+      'function run(source: object) { requireOperationStatementMembers(source); dispatch(source, "executeStatement"); }',
+    );
+    const unguarded = dispatchNode(
+      'function run(source: object) { dispatch(source, "executeStatement"); }',
+    );
+    const guardInAnotherFunction = dispatchNode(
+      'function run(source: object) { function elsewhere() { requireOperationStatementMembers(source); } dispatch(source, "executeStatement"); }',
+    );
+    const file = "graph-merge/store-operation.ts";
+    expect(isGuardedFacadeSite(file, "executeStatement", guarded)).toBe(true);
+    expect(isGuardedFacadeSite(file, "executeStatement", unguarded)).toBe(
+      false,
+    );
+    expect(
+      isGuardedFacadeSite(file, "executeStatement", guardInAnotherFunction),
+    ).toBe(false);
+    expect(
+      isGuardedFacadeSite("store/other.ts", "executeStatement", guarded),
+    ).toBe(false);
+    expect(isGuardedFacadeSite(file, "executeRaw", guarded)).toBe(false);
+
+    const bundled = new Set(["executeStatement"]);
+    expect(
+      classifyAccess(
+        file,
+        "executeStatement",
+        "facade",
+        guarded,
+        bundled,
+        new Set(),
+      ),
+    ).toBe("guarded-facade");
+    expect(
+      classifyAccess(
+        file,
+        "executeStatement",
+        "facade",
+        unguarded,
+        bundled,
+        new Set(),
+      ),
+    ).toBe("pilot");
+    expect(
+      classifyAccess(
+        "store/materialize-removals.ts",
+        "executeStatement",
+        "facade",
+        guarded,
+        bundled,
+        new Set(),
+      ),
+    ).toBe("pilot");
+
+    const guardedRows = scan.rows.filter(
+      (row) => row.class === "guarded-facade",
+    );
+    expect(guardedRows).toHaveLength(GUARDED_FACADE_COUNT);
+    expect(
+      guardedRows.every(
+        (row) =>
+          row.arm === "facade" &&
+          GUARDED_FACADE_SITES.some(
+            (site) => site.file === row.file && site.member === row.member,
+          ),
+      ),
+    ).toBe(true);
+  });
 
   it("reports zero pilot-class accesses (I6 target, T22(d))", () => {
     const pilotRows = scan.rows.filter((row) => row.class === "pilot");
@@ -321,6 +427,7 @@ describe("live bundle member access scan (I6, T21)", () => {
 
     const sum =
       scan.byClass.pilot +
+      scan.byClass["guarded-facade"] +
       scan.byClass["annotated-residue"] +
       scan.byClass["statically-required"] +
       scan.byClass.reasoned +
@@ -331,6 +438,7 @@ describe("live bundle member access scan (I6, T21)", () => {
 
     const knownClasses = new Set<string>([
       "pilot",
+      "guarded-facade",
       "annotated-residue",
       "statically-required",
       "reasoned",
@@ -342,7 +450,7 @@ describe("live bundle member access scan (I6, T21)", () => {
     );
     expect(
       unclassified.map((row) => rowKey(row)),
-      "every scanned row must fall into exactly one of the six classes",
+      "every scanned row must fall into exactly one declared class",
     ).toEqual([]);
   });
 

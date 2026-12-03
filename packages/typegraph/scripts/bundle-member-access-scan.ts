@@ -108,6 +108,7 @@ import {
 /** How one live access classifies, per §Classification above. */
 export type BundleMemberAccessClass =
   | "pilot"
+  | "guarded-facade"
   | "annotated-residue"
   | "reasoned"
   | "deferred"
@@ -168,6 +169,70 @@ export const STATICALLY_REQUIRED_SITES: readonly Readonly<{
       "SidecarClaimPort's own executeStatement field is typed NonNullable<GraphBackend[\"executeStatement\"]> (arm b) — the claim's fenced transaction is required to run the drain statement.",
   },
 ];
+
+/** Facade accesses admitted by a guard in the same enclosing function. */
+export const GUARDED_FACADE_SITES: readonly Readonly<{
+  file: string;
+  member: string;
+  guard: string;
+  reason: string;
+}>[] = [
+  {
+    file: "graph-merge/store-operation.ts",
+    member: "executeStatement",
+    guard: "requireOperationStatementMembers",
+    reason:
+      "The durable-operation transaction requires its statement bundle before dispatching the evidence insert.",
+  },
+];
+
+function isEnclosingFunction(
+  node: ts.Node,
+): node is ts.FunctionLikeDeclaration {
+  return (
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isConstructorDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node)
+  );
+}
+
+/** Only a call in the nearest enclosing function earns a declared facade guard. */
+export function isGuardedFacadeSite(
+  file: string,
+  member: string,
+  node: ts.Node,
+): boolean {
+  const site = GUARDED_FACADE_SITES.find(
+    (entry) => entry.file === file && entry.member === member,
+  );
+  if (site === undefined) return false;
+
+  const enclosingFunction = ts.findAncestor(node.parent, isEnclosingFunction);
+  if (enclosingFunction?.body === undefined) {
+    return false;
+  }
+  const guard = site.guard;
+
+  function callsGuard(current: ts.Node): boolean {
+    if (isEnclosingFunction(current) && current !== enclosingFunction) {
+      return false;
+    }
+    if (
+      ts.isCallExpression(current) &&
+      ts.isIdentifier(current.expression) &&
+      current.expression.text === guard
+    ) {
+      return true;
+    }
+    return ts.forEachChild(current, callsGuard) === true;
+  }
+
+  return callsGuard(enclosingFunction.body);
+}
 
 /**
  * Candidates a naive (grep- or name-shaped) scanner would count that the
@@ -499,9 +564,11 @@ const EXCLUDED_ACCESS_KEYS: ReadonlySet<string> = new Set(
   ),
 );
 
-function classifyAccess(
+export function classifyAccess(
   file: string,
   member: string,
+  arm: BundleMemberAccessRow["arm"],
+  node: ts.Node,
   bundledMembers: ReadonlySet<string>,
   rewiredMemberKeys: ReadonlySet<string>,
 ): BundleMemberAccessClass {
@@ -514,6 +581,11 @@ function classifyAccess(
     return "excluded";
   }
   if (bundledMembers.has(member)) {
+    if (arm === "facade") {
+      return isGuardedFacadeSite(file, member, node) ? "guarded-facade" : (
+          "pilot"
+        );
+    }
     if (
       STATICALLY_REQUIRED_SITES.some(
         (site) => site.file === file && site.member === member,
@@ -703,6 +775,7 @@ function candidateFromNode(
 
 const EMPTY_BY_CLASS: Readonly<Record<BundleMemberAccessClass, number>> = {
   pilot: 0,
+  "guarded-facade": 0,
   "annotated-residue": 0,
   reasoned: 0,
   deferred: 0,
@@ -772,6 +845,8 @@ export function scanBundleMemberAccesses(): BundleMemberAccessScan {
               class: classifyAccess(
                 file,
                 candidate.member,
+                arm,
+                node,
                 bundledMembers,
                 rewiredMemberKeys,
               ),

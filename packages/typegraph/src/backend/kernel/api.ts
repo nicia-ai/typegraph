@@ -17,6 +17,7 @@ import type {
   GraphBackend,
   GraphCommandSession,
   GraphWriteFenceAcquisition,
+  SchemaWriteTransactionBackend,
   TransactionBackend,
   TrustedImportSession,
 } from "../types";
@@ -58,6 +59,22 @@ type PortFactMember<B extends PortBagKey> =
   : B extends "recordedTime" ? "source"
   : never;
 
+/**
+ * §18.4 (C0-F): the schema-write transaction's own statement members. A
+ * schema-write transaction object is a scope like any other (§14), so its
+ * members are statements; they are optional keys, present wherever the
+ * scope's backend object has them (`hasStatement`; a first-party plain
+ * transaction object may carry them too). Presence is not a test for a
+ * schema-write scope. Top-level `tableExists` is not `catalog.tableExists`:
+ * a custom backend may implement either without the other.
+ */
+export type SchemaWriteStatementKey =
+  "tableExists" | "executeSchemaDdl" | "deleteSchemaVectorSlotContribution";
+
+/** The members whose signatures and presence define dispatch keys. */
+export type StatementMembers = GraphBackend &
+  Partial<Pick<SchemaWriteTransactionBackend, SchemaWriteStatementKey>>;
+
 /** Executable bag members, as dotted keys: `commands.execute`, `catalog.dropInvalidIndex`, … */
 export type PortKey = {
   [
@@ -67,7 +84,7 @@ export type PortKey = {
 
 /** Statement members: every function member that is neither control, fact nor kernel entry. */
 export type StatementKey = Exclude<
-  FunctionKeysOf<GraphBackend>,
+  FunctionKeysOf<StatementMembers>,
   ControlKey | NonDispatchedKey
 >;
 
@@ -80,8 +97,8 @@ export type OptionalDispatchKey = {
     undefined extends GraphBackend[B] ?
       K
     : never
-  : K extends keyof GraphBackend ?
-    undefined extends GraphBackend[K] ?
+  : K extends keyof StatementMembers ?
+    undefined extends StatementMembers[K] ?
       K
     : never
   : never;
@@ -113,7 +130,7 @@ type MemberOf<K extends DispatchKey> =
     M extends keyof PortBag<B> ?
       NonNullable<PortBag<B>[M]>
     : never
-  : K extends keyof GraphBackend ? NonNullable<GraphBackend[K]>
+  : K extends keyof StatementMembers ? NonNullable<StatementMembers[K]>
   : never;
 
 type Tail<T extends readonly unknown[]> =
