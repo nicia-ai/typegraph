@@ -342,7 +342,7 @@ export async function materializeIndexes(
     .filter((declaration) => declaration.entity !== "vector")
     .map((declaration) => relationalIndexPhysicalName(backend, declaration));
   const unusableIndexes = await preloadUnusableRelationalIndexes(
-    catalog,
+    backend,
     relationalPhysicalNames,
   );
 
@@ -642,8 +642,11 @@ async function materializeVectorIndex(
       // clustered for other rows, and `IF NOT EXISTS` would keep it with poor
       // recall. Rebuild it over the rows present now.
       // A backend without `dropVectorIndex` keeps its prior behavior.
-      if (declaration.indexType === "ivfflat") {
-        await backend.dropVectorIndex?.({
+      if (
+        declaration.indexType === "ivfflat" &&
+        hasStatement(backend, "dropVectorIndex")
+      ) {
+        await dispatch(backend, "dropVectorIndex", {
           graphId,
           nodeKind: declaration.kind,
           fieldPath: declaration.fieldPath,
@@ -1015,7 +1018,7 @@ async function materializeWithClaim(
           needsPhysicalRebuild:
             action.freshNeedsPhysicalRebuild ??
             ((physicalIndexName) =>
-              hasUnusableRelationalIndex(catalog, physicalIndexName)),
+              hasUnusableRelationalIndex(backend, physicalIndexName)),
           ...(action.rebuildWithoutClaim === undefined ?
             {}
           : { rebuildWithoutClaim: action.rebuildWithoutClaim }),
@@ -1103,11 +1106,17 @@ async function materializeWithClaim(
  * on engines whose `indexBehavior.hasInvalidIndexState` is `false`.
  */
 async function hasUnusableRelationalIndex(
-  catalog: BackendCatalogProbes,
+  source: StatementSource,
   physicalIndexName: string,
 ): Promise<boolean> {
-  if (!catalog.indexBehavior.hasInvalidIndexState) return false;
-  const [state] = await catalog.indexStates([physicalIndexName]);
+  if (
+    operationFacts(source).catalogIndexBehavior?.hasInvalidIndexState !== true
+  ) {
+    return false;
+  }
+  const [state] = await dispatch(source, "catalog.indexStates", [
+    physicalIndexName,
+  ]);
   return state?.exists !== true || state.invalid;
 }
 
@@ -1124,17 +1133,18 @@ async function hasUnusableRelationalIndex(
  * `preloadMaterializations` batches the status reads it sits beside.
  */
 async function preloadUnusableRelationalIndexes(
-  catalog: BackendCatalogProbes,
+  source: StatementSource,
   physicalIndexNames: readonly string[],
 ): Promise<ReadonlySet<string>> {
   if (
-    !catalog.indexBehavior.hasInvalidIndexState ||
+    operationFacts(source).catalogIndexBehavior?.hasInvalidIndexState !==
+      true ||
     physicalIndexNames.length === 0
   ) {
     return new Set();
   }
   const { valid } = await preloadPhysicalIndexStates(
-    catalog,
+    source,
     physicalIndexNames,
   );
   return new Set(physicalIndexNames.filter((name) => !valid.has(name)));
@@ -1146,11 +1156,11 @@ async function preloadUnusableRelationalIndexes(
  * `BackendCatalogProbes.tablesExist`.
  */
 async function preloadExistingTables(
-  catalog: BackendCatalogProbes,
+  source: StatementSource,
   tableNames: readonly string[],
 ): Promise<ReadonlySet<string>> {
   if (tableNames.length === 0) return new Set();
-  const states = await catalog.tablesExist(tableNames);
+  const states = await dispatch(source, "catalog.tablesExist", tableNames);
   return new Set(
     states.filter((state) => state.exists).map((state) => state.name),
   );
@@ -1173,13 +1183,17 @@ type PhysicalIndexStates = Readonly<{
  * name-presence fast path.
  */
 async function preloadPhysicalIndexStates(
-  catalog: BackendCatalogProbes,
+  source: StatementSource,
   physicalIndexNames: readonly string[],
 ): Promise<PhysicalIndexStates> {
   const valid = new Set<string>();
   const invalid = new Set<string>();
   if (physicalIndexNames.length === 0) return { valid, invalid };
-  const states = await catalog.indexStates(physicalIndexNames);
+  const states = await dispatch(
+    source,
+    "catalog.indexStates",
+    physicalIndexNames,
+  );
   for (const state of states) {
     if (!state.exists) continue;
     (state.invalid ? invalid : valid).add(state.name);
@@ -1481,8 +1495,8 @@ export async function materializeSystemIndexes(
   const [existingByStatusKey, physicalStates, existingTables] = await settleAll(
     [
       () => preloadMaterializations(backend, statusKeys),
-      () => preloadPhysicalIndexStates(catalog, statusKeys),
-      () => preloadExistingTables(catalog, targetTables),
+      () => preloadPhysicalIndexStates(backend, statusKeys),
+      () => preloadExistingTables(backend, targetTables),
     ],
   );
   const { valid: physicallyPresent } = physicalStates;
@@ -1569,7 +1583,7 @@ export async function materializeSystemIndexes(
       existingByStatusKey,
       physicalRebuildPreload,
       freshNeedsPhysicalRebuild: async (physicalIndexName) => {
-        const fresh = await preloadPhysicalIndexStates(catalog, [
+        const fresh = await preloadPhysicalIndexStates(backend, [
           physicalIndexName,
         ]);
         return !fresh.valid.has(physicalIndexName);
