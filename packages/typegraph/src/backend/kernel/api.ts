@@ -59,7 +59,15 @@ type PortFactMember<B extends PortBagKey> =
   : B extends "recordedTime" ? "source"
   : never;
 
-/** Schema-write transaction statements, present only on that scope. */
+/**
+ * §18.4 (C0-F): the schema-write transaction's own statement members. A
+ * schema-write transaction object is a scope like any other (§14), so its
+ * members are statements; they are optional keys, present wherever the
+ * scope's backend object has them (`hasStatement`; a first-party plain
+ * transaction object may carry them too). Presence is not a test for a
+ * schema-write scope. Top-level `tableExists` is not `catalog.tableExists`:
+ * a custom backend may implement either without the other.
+ */
 export type SchemaWriteStatementKey =
   "tableExists" | "executeSchemaDdl" | "deleteSchemaVectorSlotContribution";
 

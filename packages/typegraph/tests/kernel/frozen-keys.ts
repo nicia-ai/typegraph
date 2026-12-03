@@ -1,6 +1,6 @@
 // Generated once at C0 and then FROZEN: a key moves only by editing this list in a reviewed commit.
 // Lands as tests/kernel/frozen-keys.ts.
-// §18.4 (C0-F): + tableExists, executeSchemaDdl, deleteSchemaVectorSlotContribution (schema-write scope, optional).
+// §18.4 (C0-F): + tableExists, executeSchemaDdl, deleteSchemaVectorSlotContribution (optional where the backend object lacks them).
 export const FROZEN_DISPATCH_KEYS = [
   "adoptBaseSchema",
   "assertBaseSchemaCurrent",

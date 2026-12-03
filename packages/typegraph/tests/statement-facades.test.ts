@@ -174,7 +174,7 @@ describe("dispatch and hasStatement", () => {
     });
   });
 
-  it("schema-write statements are present only on a schema-write scope", async () => {
+  it("schema-write statement presence follows the backend object's members", async () => {
     const backend = sqliteBackend();
     await backend.transaction((transaction) => {
       const plainScope = projectBackend(transaction, PLAIN_SCOPE_KEYS);
