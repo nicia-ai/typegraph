@@ -341,6 +341,16 @@ function usesSessionMarker(
   return backend.capabilities.execution.commitOutcome === "commit-reply";
 }
 
+/**
+ * Whether the driver itself refuses to commit a transaction in which a
+ * statement failed outside one of its own savepoint scopes: postgres-js rolls
+ * back and rejects with that failure, whatever the caller rolled back to
+ * through raw `SAVEPOINT` statements it never saw.
+ */
+function driverRefusesCommitAfterFailedStatement(driver: string): boolean {
+  return driver === "postgres-js";
+}
+
 async function noteBody(
   store: Readonly<{
     nodes: Readonly<{
@@ -974,18 +984,30 @@ export function registerTransactionCommitOutcomeIntegrationTests(
         }),
       );
 
-      // TypeGraph cannot name the savepoint PostgreSQL aborted, so it probes
-      // the session before committing: the caller's rollback restored the
-      // transaction, and the work on both sides of it commits.
-      expect(outcome).toEqual({
-        kind: "committed",
-        value: marked ? "42P01" : undefined,
-      });
-      expect(await noteBody(store, "outcome-probe-before")).toBe(
-        "written before the caller's savepoint",
-      );
-      expect(await noteBody(store, "outcome-probe-after")).toBe(
-        "written after the caller's rollback",
+      const observed = {
+        outcome,
+        before: await noteBody(store, "outcome-probe-before"),
+        after: await noteBody(store, "outcome-probe-after"),
+      };
+      expect(observed).toEqual(
+        driverRefusesCommitAfterFailedStatement(context.driver) ?
+          // The driver rolls back instead of committing, and a failure after
+          // the native handle was handed out is an unknown outcome: nothing
+          // of either side is saved.
+          {
+            outcome: outcomeUnknown("native-handle-released", "42P01"),
+            before: undefined,
+            after: undefined,
+          }
+          // TypeGraph cannot name the savepoint PostgreSQL aborted, so it
+          // probes the session before committing: the caller's rollback
+          // restored the transaction, and the work on both sides of it
+          // commits.
+        : {
+            outcome: { kind: "committed", value: marked ? "42P01" : undefined },
+            before: "written before the caller's savepoint",
+            after: "written after the caller's rollback",
+          },
       );
     });
 
