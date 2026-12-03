@@ -10,7 +10,7 @@ import {
 } from "../backend/capabilities/write-fence";
 import { ownSchemaDdl } from "../backend/native-transaction-release";
 import { asControlSql } from "../backend/statement-class";
-import { dispatch } from "../backend/statements";
+import { dispatch, hasStatement } from "../backend/statements";
 import {
   type GraphBackend,
   type IdentityTableNames,
@@ -226,12 +226,16 @@ export async function ensureIdentitySchemaStorage(
     recomputeDerivedRelations?: RecomputeDerivedRelations;
   }>,
 ): Promise<IdentityStorageProvisioning> {
-  const ensureIdentityTables = backend.ensureIdentityTables;
-  if (ensureIdentityTables === undefined) return NOTHING_OWED;
+  if (!hasStatement(backend, "ensureIdentityTables")) return NOTHING_OWED;
   const tableNames = identityTableNames(schema);
-  const missingTables = await ensureIdentityTables(tableNames, {
-    provisionMissing: options.enablement,
-  });
+  const missingTables = await dispatch(
+    backend,
+    "ensureIdentityTables",
+    tableNames,
+    {
+      provisionMissing: options.enablement,
+    },
+  );
   // Enablement provisions every relation up front: the commit preflight it is
   // always paired with reads the ledger before it can fill anything, and a
   // graph whose identity profile is not committed yet has no reader that could
@@ -251,13 +255,11 @@ export async function ensureIdentitySchemaStorage(
   const recompute = options.recomputeDerivedRelations;
   if (recompute === undefined) {
     return provisioningForCommit(backend, tableNames, options.graphId, {
-      ensureIdentityTables,
       separationMissing,
       rebuildRequired,
     });
   }
   await provisionDerivedRelations(backend, tableNames, options.graphId, {
-    ensureIdentityTables,
     recompute,
     separationMissing,
     rebuildRequired,
@@ -283,20 +285,22 @@ async function provisioningForCommit(
   tableNames: IdentityTableNames,
   graphId: string,
   input: Readonly<{
-    ensureIdentityTables: NonNullable<GraphBackend["ensureIdentityTables"]>;
     separationMissing: boolean;
     rebuildRequired: boolean;
   }>,
 ): Promise<IdentityStorageProvisioning> {
   if (!input.separationMissing) return NOTHING_OWED;
-  const identityTableDdl = backend.identityTableDdl;
-  if (identityTableDdl !== undefined) {
-    return { provisionInCommit: identityTableDdl(tableNames) };
+  if (hasStatement(backend, "identityTableDdl")) {
+    return {
+      provisionInCommit: dispatch(backend, "identityTableDdl", tableNames),
+    };
   }
   if (input.rebuildRequired) {
     throw identityDerivedUpgradeUnsupportedError(graphId, ["identityTableDdl"]);
   }
-  await input.ensureIdentityTables(tableNames, { provisionMissing: true });
+  await dispatch(backend, "ensureIdentityTables", tableNames, {
+    provisionMissing: true,
+  });
   return NOTHING_OWED;
 }
 
@@ -324,7 +328,6 @@ async function provisionDerivedRelations(
   tableNames: IdentityTableNames,
   graphId: string,
   ports: Readonly<{
-    ensureIdentityTables: NonNullable<GraphBackend["ensureIdentityTables"]>;
     recompute: RecomputeDerivedRelations;
     separationMissing: boolean;
     rebuildRequired: boolean;
@@ -335,15 +338,17 @@ async function provisionDerivedRelations(
     return;
   }
   if (!ports.rebuildRequired) {
-    await ports.ensureIdentityTables(tableNames, { provisionMissing: true });
+    await dispatch(backend, "ensureIdentityTables", tableNames, {
+      provisionMissing: true,
+    });
     return;
   }
   const fence = storeSchemaWriteTransaction(backend.schemaWriteTransaction);
-  const identityTableDdl = backend.identityTableDdl;
-  if (fence === undefined || identityTableDdl === undefined) {
+  const identityTableDdlAbsent = !hasStatement(backend, "identityTableDdl");
+  if (fence === undefined || identityTableDdlAbsent) {
     throw identityDerivedUpgradeUnsupportedError(graphId, [
       ...(fence === undefined ? ["schemaWriteTransaction"] : []),
-      ...(identityTableDdl === undefined ? ["identityTableDdl"] : []),
+      ...(identityTableDdlAbsent ? ["identityTableDdl"] : []),
     ]);
   }
   await withIdentityDdlRaceRetry(async () =>
@@ -357,7 +362,7 @@ async function provisionDerivedRelations(
         await lockIdentityDdl(target);
         await executeIdentityDdl(
           (ddl) => target.executeSchemaDdl(ddl),
-          identityTableDdl(tableNames),
+          dispatch(backend, "identityTableDdl", tableNames),
         );
         await ports.recompute(operation);
       },
@@ -581,11 +586,15 @@ export async function identityKindCascadeNeeded(
   droppedNodeKinds: readonly string[],
 ): Promise<boolean> {
   if (droppedNodeKinds.length === 0) return false;
-  const ensureIdentityTables = backend.ensureIdentityTables;
-  if (ensureIdentityTables === undefined) return false;
-  const missingTables = await ensureIdentityTables(identityTableNames(schema), {
-    provisionMissing: false,
-  });
+  if (!hasStatement(backend, "ensureIdentityTables")) return false;
+  const missingTables = await dispatch(
+    backend,
+    "ensureIdentityTables",
+    identityTableNames(schema),
+    {
+      provisionMissing: false,
+    },
+  );
   if (missingTables.length > 0) return false;
   return hasAssertionsTouchingKinds(backend, schema, graphId, droppedNodeKinds);
 }
