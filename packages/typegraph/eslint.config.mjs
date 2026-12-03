@@ -355,6 +355,29 @@ const SETTLE_BRANCH_RESTRICTIONS = [
   },
 ];
 
+// The statement facade's key is read by the write-pipeline and bundle-member
+// scanners to see which backend member a `dispatch` runs or a `hasStatement`
+// probes. A computed key, a renamed import or a namespace import would hide
+// the member from both, so the key is a string literal and the two facade
+// functions are called by their own names.
+const STATEMENT_KEY_MESSAGE =
+  'Call dispatch / hasStatement by name with a string-literal key (dispatch(source, "insertNode", params)): the write-pipeline and bundle-member scanners read the key to see which backend member runs.';
+const STATEMENT_FACADE_FUNCTIONS = "/^(dispatch|hasStatement)$/";
+export const STATEMENT_KEY_RESTRICTIONS = [
+  {
+    selector: `CallExpression[callee.name=${STATEMENT_FACADE_FUNCTIONS}]:not([arguments.1.type="Literal"][arguments.1.value=/./])`,
+    message: STATEMENT_KEY_MESSAGE,
+  },
+  {
+    selector: `ImportDeclaration[source.value=/(^|\\/)statements$/] ImportSpecifier[imported.name=${STATEMENT_FACADE_FUNCTIONS}]:not([local.name=${STATEMENT_FACADE_FUNCTIONS}])`,
+    message: STATEMENT_KEY_MESSAGE,
+  },
+  {
+    selector: `ImportDeclaration[source.value=/(^|\\/)statements$/] ImportNamespaceSpecifier`,
+    message: STATEMENT_KEY_MESSAGE,
+  },
+];
+
 // Every no-restricted-syntax block below starts from this list: these
 // guardrails apply to the whole library source, and a block that set only some
 // of them would silently switch the others off for its files.
@@ -363,6 +386,7 @@ export const SOURCE_WIDE_RESTRICTIONS = [
   ...INTEROP_PROBE_RESTRICTIONS,
   ...OPERATION_BRAND_RESTRICTIONS,
   ...SETTLE_BRANCH_RESTRICTIONS,
+  ...STATEMENT_KEY_RESTRICTIONS,
 ];
 
 // The dialect ban, named once so every block that also needs it can respell

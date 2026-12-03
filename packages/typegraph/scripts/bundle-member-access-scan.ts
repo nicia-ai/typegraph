@@ -124,8 +124,12 @@ export type BundleMemberAccessRow = Readonly<{
   class: BundleMemberAccessClass;
   /** `checker.typeToString` of the receiver expression's own type. */
   receiverType: string;
-  /** Which arm of the receiver test accepted this candidate. */
-  arm: "declared" | "derived";
+  /**
+   * Which arm of the receiver test accepted this candidate; `"facade"` is a
+   * statement-facade call (`dispatch` / `hasStatement`), whose key names the
+   * member.
+   */
+  arm: "declared" | "derived" | "facade";
 }>;
 
 export type BundleMemberAccessScan = Readonly<{
@@ -341,6 +345,13 @@ const BACKEND_TYPE_REFERENCE_PATTERN =
 
 const packageRoot = path.resolve(import.meta.dirname, "..");
 const sourceRoot = path.join(packageRoot, "src");
+
+/** The statement facade, and its two functions that name a member by key. */
+const STATEMENT_FACADE_FILE = path.join(sourceRoot, "backend/statements.ts");
+const STATEMENT_FACADE_FUNCTIONS: ReadonlySet<string> = new Set([
+  "dispatch",
+  "hasStatement",
+]);
 
 function toSourceRelativePosixPath(fileName: string): string {
   return path.relative(sourceRoot, fileName).split(path.sep).join("/");
@@ -571,7 +582,31 @@ type Candidate = Readonly<{
   member: string;
   receiverType: ts.Type;
   line: number;
+  /** A statement-facade call: its key names the member, no receiver test. */
+  facade?: true;
 }>;
+
+/**
+ * `node` calls the statement facade's `dispatch` or `hasStatement` (resolved
+ * through the checker, so a local function of the same name is not one).
+ */
+function isStatementFacadeCall(
+  checker: ts.TypeChecker,
+  node: ts.CallExpression,
+): boolean {
+  if (!ts.isIdentifier(node.expression)) return false;
+  if (!STATEMENT_FACADE_FUNCTIONS.has(node.expression.text)) return false;
+  const symbol = checker.getSymbolAtLocation(node.expression);
+  if (symbol === undefined) return false;
+  const resolved =
+    (symbol.flags & ts.SymbolFlags.Alias) === 0 ?
+      symbol
+    : checker.getAliasedSymbol(symbol);
+  return (resolved.declarations ?? []).some(
+    (declaration) =>
+      declaration.getSourceFile().fileName === STATEMENT_FACADE_FILE,
+  );
+}
 
 function lineOf(sourceFile: ts.SourceFile, node: ts.Node): number {
   return sourceFile.getLineAndCharacterOfPosition(node.getStart()).line + 1;
@@ -627,6 +662,24 @@ function candidateFromNode(
       member,
       receiverType: checker.getTypeAtLocation(node.expression),
       line: lineOf(sourceFile, node),
+    };
+  }
+  // `dispatch(source, "insertNodesBatch", ...)` reads the member as
+  // `source.insertNodesBatch(...)` does, and `hasStatement(source, "...")` as
+  // a presence probe does. The key is a string literal (enforced by
+  // STATEMENT_KEY_RESTRICTIONS in eslint.config.mjs); a bag key
+  // ("catalog.listIndexes") reads its bag.
+  if (ts.isCallExpression(node) && isStatementFacadeCall(checker, node)) {
+    const [receiver, key] = node.arguments;
+    if (receiver === undefined || key === undefined) return undefined;
+    if (!ts.isStringLiteralLike(key)) return undefined;
+    const member = key.text.split(".")[0] ?? key.text;
+    if (!optionalMemberNames.has(member)) return undefined;
+    return {
+      member,
+      receiverType: checker.getTypeAtLocation(receiver),
+      line: lineOf(sourceFile, node),
+      facade: true,
     };
   }
   if (ts.isBindingElement(node)) {
@@ -698,13 +751,19 @@ export function scanBundleMemberAccesses(): BundleMemberAccessScan {
         const nonNullableReceiver = checker.getNonNullableType(
           candidate.receiverType,
         );
-        if (!isBrandSkipped(checker, nonNullableReceiver)) {
-          const arm = receiverArm(
-            checker,
-            nonNullableReceiver,
-            candidate.member,
-            typesSourceFile,
-          );
+        if (
+          candidate.facade === true ||
+          !isBrandSkipped(checker, nonNullableReceiver)
+        ) {
+          const arm =
+            candidate.facade === true ?
+              "facade"
+            : receiverArm(
+                checker,
+                nonNullableReceiver,
+                candidate.member,
+                typesSourceFile,
+              );
           if (arm !== undefined) {
             rows.push({
               file,

@@ -20,8 +20,9 @@
  * instead of documenting them, and `typescript` is already a devDependency.
  *
  * The scan implements the rule's selectors exactly — a call through a
- * member expression, a hoist of a member into a local, and a
- * `requireDefined(...)` wrap — and, like the rule, deliberately does NOT match
+ * member expression, a hoist of a member into a local, a
+ * `requireDefined(...)` wrap, and a statement-facade
+ * `dispatch(source, "member", …)` — and, like the rule, deliberately does NOT match
  * capability probes (`x.member === undefined`), which are legitimate.
  *
  * Following `data-keyed-bag-ratchet.test.ts`'s rationale: no ESLint API, no
@@ -199,6 +200,21 @@ function scanFile(file: string, banned: ReadonlySet<string>): Violation[] {
       banned.has("commands")
     ) {
       record(node, "commands");
+    }
+    // 4. the statement facade: dispatch(source, "insertNode", params) is the
+    // call source.insertNode(params); a bag key ("commands.execute") calls
+    // through its bag.
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "dispatch"
+    ) {
+      const key = node.arguments[1];
+      const member =
+        key !== undefined && ts.isStringLiteralLike(key) ?
+          key.text.split(".")[0]
+        : undefined;
+      if (member !== undefined && banned.has(member)) record(node, member);
     }
     // 2. hoist to local: const updateNodeSet = target.updateNodeSet;
     if (
@@ -574,11 +590,14 @@ describe("write-pipeline lint blocks", () => {
     const exempt = blocks.filter((block) => block.name.includes("/exempt/"));
     expect(inScheme).toHaveLength(2);
     expect(exempt).toHaveLength(2);
+    // "error", the profile's one restriction, five direct-member and five
+    // command selectors (each set ends in its statement-facade `dispatch`
+    // spelling), and the internal-import ban.
     for (const block of inScheme) {
-      expect(block.rules["no-restricted-syntax"].length).toBe(1 + 1 + 8 + 1);
+      expect(block.rules["no-restricted-syntax"].length).toBe(1 + 1 + 10 + 1);
     }
     for (const block of exempt) {
-      expect(block.rules["no-restricted-syntax"].length).toBe(1 + 1 + 8 + 1);
+      expect(block.rules["no-restricted-syntax"].length).toBe(1 + 1 + 10 + 1);
     }
   });
 

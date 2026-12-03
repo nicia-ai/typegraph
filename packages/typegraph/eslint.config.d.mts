@@ -28,6 +28,8 @@ export declare const SOURCE_WIDE_RESTRICTIONS: readonly RestrictedSyntaxEntry[];
 
 /** The operation-brand forgery ban: part of SOURCE_WIDE_RESTRICTIONS. */
 export declare const OPERATION_BRAND_RESTRICTIONS: readonly RestrictedSyntaxEntry[];
+/** The statement facade's literal-key rule: part of SOURCE_WIDE_RESTRICTIONS. */
+export declare const STATEMENT_KEY_RESTRICTIONS: readonly RestrictedSyntaxEntry[];
 export declare const GLOBAL_SYMBOL_RESTRICTION: RestrictedSyntaxEntry;
 export declare const RUNTIME_PORT_RESTRICTIONS: readonly RestrictedSyntaxEntry[];
 export declare const BACKEND_SEAM_IMPORT_RESTRICTIONS: readonly RestrictedSyntaxEntry[];
