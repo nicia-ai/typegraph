@@ -425,8 +425,7 @@ export async function enumerateGraphNodes(
 ): Promise<ReadonlyMap<string, readonly NodeRow[]>> {
   const rowsByKind = new Map<string, NodeRow[]>();
   if (kinds.length === 0) return rowsByKind;
-  const readPage = backend.findNodesAcrossKinds;
-  if (readPage === undefined) {
+  if (!hasStatement(backend, "findNodesAcrossKinds")) {
     for (const kind of kinds) {
       rowsByKind.set(kind, [
         ...(await enumerateAllNodes(backend, graphId, kind)),
@@ -436,7 +435,7 @@ export async function enumerateGraphNodes(
   }
   let after: Readonly<{ kind: string; id: string }> | undefined;
   for (;;) {
-    const page = await readPage({
+    const page = await dispatch(backend, "findNodesAcrossKinds", {
       graphId,
       kinds,
       limit: ENUMERATION_PAGE_SIZE,
@@ -463,8 +462,7 @@ export async function enumerateGraphEdges(
 ): Promise<ReadonlyMap<string, readonly EdgeRow[]>> {
   const rowsByKind = new Map<string, EdgeRow[]>();
   if (kinds.length === 0) return rowsByKind;
-  const readPage = backend.findEdgesAcrossKinds;
-  if (readPage === undefined) {
+  if (!hasStatement(backend, "findEdgesAcrossKinds")) {
     for (const kind of kinds) {
       rowsByKind.set(kind, [
         ...(await enumerateAllEdges(backend, graphId, kind)),
@@ -474,7 +472,7 @@ export async function enumerateGraphEdges(
   }
   let after: Readonly<{ kind: string; id: string }> | undefined;
   for (;;) {
-    const page = await readPage({
+    const page = await dispatch(backend, "findEdgesAcrossKinds", {
       graphId,
       kinds,
       limit: ENUMERATION_PAGE_SIZE,
