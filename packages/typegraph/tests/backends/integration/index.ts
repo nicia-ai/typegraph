@@ -142,6 +142,7 @@ export { registerRecordedAdjacencyIntegrationTests } from "./recorded-adjacency"
 export { registerRecordedOverlayNoChangeIntegrationTests } from "./recorded-overlay-no-change";
 export { registerRecordedOwnershipStatementIntegrationTests } from "./recorded-ownership-statements";
 export { registerRecordedReadBindingIntegrationTests } from "./recorded-read-binding";
+export { registerRecordedSessionCaptureIntegrationTests } from "./recorded-session-capture";
 export { registerRecordedTimeIntegrationTests } from "./recorded-time";
 export { registerRecursiveIntegrationTests } from "./recursive";
 export { registerRecursiveDelimiterIdIntegrationTests } from "./recursive-delimiter-ids";

@@ -13,6 +13,7 @@ import {
   resolveFenceStatements,
 } from "../../backend/capabilities/write-fence";
 import { normalizeGraphCommandIsolation } from "../../backend/command-contract";
+import type { CaptureOverrideTable } from "../../backend/kernel/api";
 import {
   type GraphBackend,
   type TransactionOptions,
@@ -28,7 +29,6 @@ import { type SqlFragment } from "../../query/sql-fragment";
 import {
   asCompiledSelectSql,
   asCompiledWriteStatementSql,
-  type CompiledStatementSql,
 } from "../../query/sql-intent";
 import type { OperationBackend } from "../operation-scope";
 export { withRecordedRelationsPrecondition } from "../../utils/sql-errors";
@@ -240,29 +240,18 @@ export function throwRevisionTrackingUnsafeSqlAccess(): never {
  * identically, and must not be used to route writes (e.g. `DELETE ...
  * RETURNING`); that invariant is documented, not policed by inspecting SQL text.
  */
-export function rawWriteGuards(
-  target: Pick<GraphBackend, "executeStatement" | "executeDdl">,
+export function rawWriteGuardOverrides(
   prefix: string,
-): Pick<Partial<GraphBackend>, "executeStatement" | "executeDdl"> {
+): Required<Pick<CaptureOverrideTable, "executeStatement" | "executeDdl">> {
   return {
-    ...(target.executeStatement === undefined ?
-      {}
-    : {
-        executeStatement(_query: CompiledStatementSql): Promise<void> {
-          return Promise.reject(
-            historyUnsafeRawWriteError(`${prefix}.executeStatement`),
-          );
-        },
-      }),
-    ...(target.executeDdl === undefined ?
-      {}
-    : {
-        executeDdl(_ddl: string): Promise<void> {
-          return Promise.reject(
-            historyUnsafeRawWriteError(`${prefix}.executeDdl`),
-          );
-        },
-      }),
+    executeStatement(): Promise<void> {
+      return Promise.reject(
+        historyUnsafeRawWriteError(`${prefix}.executeStatement`),
+      );
+    },
+    executeDdl(): Promise<void> {
+      return Promise.reject(historyUnsafeRawWriteError(`${prefix}.executeDdl`));
+    },
   };
 }
 

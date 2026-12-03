@@ -1,5 +1,6 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 
+import { withOverrides } from "../src/backend/statements";
 import type {
   GraphBackend,
   SchemaCommitPreflightBackend,
@@ -79,6 +80,11 @@ function enteredFromSession(session: TransactionSession) {
   return enterOperation(session);
 }
 
+/** Never called: a session overlay must retain its session operation arm. */
+function overriddenSessionOperation(operation: Operation) {
+  return withOverrides(operation, {}, "restate");
+}
+
 /** Never called: the operation of a session opened over `transaction`. */
 function enteredFromOpenedSession<Engine extends TransactionBackend>(
   transaction: StoreTransactionBackend<Engine>,
@@ -126,6 +132,10 @@ describe("operation-scoped statement targets", () => {
     expectTypeOf(enteredFromSession).returns.toEqualTypeOf<Operation>();
     expectTypeOf<TransactionBackend>().not.toExtend<EntryScope>();
     expectTypeOf<StoreTransactionBackend>().not.toExtend<EntryScope>();
+  });
+
+  it("keeps a session operation's type when overriding statements", () => {
+    expectTypeOf(overriddenSessionOperation).returns.toEqualTypeOf<Operation>();
   });
 });
 

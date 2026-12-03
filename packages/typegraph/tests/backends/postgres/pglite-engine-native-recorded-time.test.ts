@@ -30,6 +30,7 @@ import {
   type LineageMembers,
   type TransactionBackend,
 } from "../../../src/backend/types";
+import { ConfigurationError } from "../../../src/errors";
 import { sql } from "../../../src/query/sql-fragment";
 import type * as OperationScopeModule from "../../../src/store/operation-scope";
 import {
@@ -41,6 +42,7 @@ import { createMutationWitness } from "../../../src/store/recorded-capture";
 import { storeRuntime } from "../../../src/store/runtime-port";
 import { requireDefined } from "../../../src/utils/presence";
 import { attachEngineNativeRecordedTime } from "../../engine-native-recorded-time-fixture";
+import { gatedBackend } from "../integration/transaction-session-hazards";
 import {
   buildEngineNativeSimulation,
   runEngineNativeSimulationScenario,
@@ -313,26 +315,20 @@ describe("engine-native recorded time: transaction receipts (PGlite)", () => {
     expect(observedSessions).toHaveLength(baselineSessions + 1);
   });
 
-  /**
-   * An identity write another copy of TypeGraph hands this copy's Store
-   * through the runtime port, inside the Store's receipted transaction: the
-   * operation it hands over was opened by that copy over the witness's
-   * surface, so the port re-enters the session the surface was built for and
-   * the write reaches the witness bound to it. MUTATION-PROOF: dropping the
-   * session the witness's `wrap` puts on its surface makes this test fail:
-   * the port joins the handle as a session of its own, the assertion commits
-   * unobserved, and `receipt.recorded` comes back `undefined`.
-   */
-  it("stamps a recorded instant for an identity write another copy hands the store's runtime port", async () => {
+  /** A foreign operation is refused before its identity write reaches a statement. */
+  it("refuses another copy's identity write without recording an instant", async () => {
     pglite = await PGlite.create();
     const observedSessions: TransactionBackend[] = [];
     const backend = await createEngineNativeReceiptBackend(
       pglite,
       observedSessions,
     );
-    const [store] = await createStoreWithSchema(identityReceiptGraph, backend, {
-      history: true,
-    });
+    const traced = gatedBackend(backend, {});
+    const [store] = await createStoreWithSchema(
+      identityReceiptGraph,
+      traced.backend,
+      { history: true },
+    );
     const person = await store.nodes.PersonRecord.create({ name: "Ada" });
     const author = await store.nodes.AuthorRecord.create({
       penName: "A. Lovelace",
@@ -343,38 +339,52 @@ describe("engine-native recorded time: transaction receipts (PGlite)", () => {
     expect(foreign.enterTransactionOperation).not.toBe(
       enterTransactionOperation,
     );
+    const baselineSessions = observedSessions.length;
 
     const outcome = await store.transactionWithReceipt(async (tx) => {
-      await storeRuntime(store).applyIdentityMergeAtTarget(
-        foreign.enterTransactionOperation(tx),
-        [],
-        [
-          {
-            id: "assertion-from-another-copy",
-            relation: "same",
-            a: { kind: "AuthorRecord", id: author.id },
-            b: { kind: "PersonRecord", id: person.id },
-            validFrom: requireDefined(author.meta.validFrom),
-          },
-        ],
-      );
+      const beforeWrite = traced.trace.length;
+      const error = await storeRuntime(store)
+        .applyIdentityMergeAtTarget(
+          foreign.enterTransactionOperation(tx),
+          [],
+          [
+            {
+              id: "assertion-from-another-copy",
+              relation: "same",
+              a: { kind: "AuthorRecord", id: author.id },
+              b: { kind: "PersonRecord", id: person.id },
+              validFrom: requireDefined(author.meta.validFrom),
+            },
+          ],
+        )
+        .then(
+          () => "succeeded",
+          (error_: unknown) => error_,
+        );
+      expect(error).toBeInstanceOf(ConfigurationError);
+      expect(error).toMatchObject({
+        details: { code: "OPERATION_FROM_ANOTHER_COPY" },
+      });
+      expect(traced.trace).toHaveLength(beforeWrite);
     });
 
-    expect(outcome.receipt.recorded).toBeDefined();
-    expect(await store.identity.membersOf(person)).toHaveLength(2);
+    expect(outcome.receipt.recorded).toBeUndefined();
+    expect(observedSessions).toHaveLength(baselineSessions);
+    expect(await store.identity.membersOf(person)).toHaveLength(1);
   });
 
   /**
-   * `createMutationWitness().wrap` uses `deriveBackend`, not
+   * `installSessionCaptureOverrides` uses `deriveBackend`, not
    * `deriveTransactionSessionBackend`, so wrapping a session that declared
    * `atomicBatch: "session"` (PostgreSQL-family backends inside an open
    * transaction) downgrades it to `"none"` on the wrapped object — a
    * deliberate choice documented on `createMutationWitness`'s doc comment:
    * an atomic batch program bypasses the overlay's individual write members,
    * so a write issued through it would commit unobserved by the witness.
-   * MUTATION-PROOF: swapping `wrap`'s `deriveBackend` call for
-   * `deriveTransactionSessionBackend` makes this test fail — the second
-   * entry becomes `"session"` instead of `"none"`.
+   * MUTATION-PROOF: making `installSessionCaptureOverrides` derive with
+   * `deriveTransactionSessionBackend(held, overrideTableMembers(held, table,
+   * false))` makes this test fail — the second entry becomes `"session"`
+   * instead of `"none"`.
    */
   it("wrapping the committing session for the mutation witness downgrades session atomic-batch authority", async () => {
     pglite = await PGlite.create();
@@ -385,7 +395,8 @@ describe("engine-native recorded time: transaction receipts (PGlite)", () => {
       capabilitiesSeen.push(txBackend.capabilities.execution.atomicBatch);
       const witness = createMutationWitness();
       const session = openTransactionSession(txBackend);
-      const wrapped = witness.wrap(enterOperation(session).backend, session);
+      witness.install(session);
+      const wrapped = enterOperation(session).backend;
       capabilitiesSeen.push(wrapped.capabilities.execution.atomicBatch);
       return Promise.resolve();
     });

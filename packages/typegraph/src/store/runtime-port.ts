@@ -164,7 +164,7 @@ export type StoreRuntime<G extends GraphDef> = Readonly<{
   endpointSetRead: BundleVerdictOf<typeof ENDPOINT_SET_READ>;
   /**
    * @internal The backend this Store's queries actually execute through for
-   * `target` — the Store's own backend when `target` is omitted.
+   * the Store's own backend.
    *
    * It is the SAME private construction the query path uses rather than a
    * reconstruction of it, because the object it returns is the one a lost
@@ -177,7 +177,7 @@ export type StoreRuntime<G extends GraphDef> = Readonly<{
    * returns its argument unchanged, so a hookless Store answers with the very
    * object it was handed and a comparison against that object is a tautology.
    */
-  queryBackend: (target?: OperationEntry) => GraphBackend;
+  queryBackend: () => GraphBackend;
   sealedQuery: (coordinate: ReadCoordinate) => InitialQueryBuilder<G, "sealed">;
   recordedNodeGetById: <N extends AnyNodeType>(
     kind: string,
@@ -756,9 +756,8 @@ export function storeCaptureEnabled<G extends GraphDef>(
  */
 export function storeQueryBackend<G extends GraphDef>(
   store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
-  target?: OperationEntry,
 ): GraphBackend {
-  return storeRuntime(store).queryBackend(target);
+  return storeRuntime(store).queryBackend();
 }
 
 type TransactionRuntimePort = Readonly<{

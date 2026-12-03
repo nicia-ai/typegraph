@@ -30,8 +30,7 @@
  *   its own). The operation carries the handle its statements go through;
  *   work the call composes runs under the same operation.
  *
- * The other mints are narrower: {@link decorateOperation} replaces an
- * operation's handle with a derivation of it, {@link scopeWriteFrameTarget}
+ * The other mints are narrower: {@link scopeWriteFrameTarget}
  * is the write executor's mint for the target it hands row work, and the
  * boundary mints ({@link storeSchemaWriteTransaction},
  * {@link storeCommitSchemaVersionWithPreflight},
@@ -518,8 +517,8 @@ function sessionLiveness(session: TransactionSession): GatewayLiveness {
 
 /**
  * What a binder hands {@link openBoundTransactionSession}: the statement
- * surface the session's later operations hand out, and whatever else the
- * binder built while binding, returned to its caller untouched.
+ * surface the binder used, either its original `held` surface or a derivation
+ * of `sessionSurface(session)`, and its binding returned to the caller.
  */
 export type TransactionSessionBinding<
   Binding,
@@ -531,22 +530,18 @@ export type TransactionSessionBinding<
 
 /**
  * Where a Store opens or joins a transaction whose writes go through a
- * statement surface it builds over that transaction (recorded capture's write
- * decorator, the engine-native mutation witness, an evolved transaction's
- * execution lifetime): the session, opened ONCE, for the transaction as this
- * binding holds it.
+ * capture table or a narrowed statement surface: the session, opened once
+ * for the transaction as this binding holds it.
  *
  * `bind` receives the new session and the transaction the session holds.
  * An operation it enters hands out the transaction itself, so the opener's
  * own statements (those that must precede the surface, such as an isolation
  * check or a lock, and those it issues later on the undecorated transaction,
  * such as a capture flush or a pre-commit hook) go through that operation of
- * THIS session. It builds the surface over `transaction` — the session's
- * own holding, not an operation's handle, so a later operation's
- * statements go through that operation alone — and returns it; from then on
- * every operation entered from the session hands out that surface. The
- * session reaches no one but `bind` before it is bound, and is rebound
- * only by narrowing ({@link narrowSessionSurface}).
+ * THIS session. A capture installer may update the session's current surface
+ * before `bind` returns `held`; the opener leaves those tables in place. A
+ * binder returning a derivation of the current surface narrows through
+ * {@link narrowSessionSurface}, which refuses a surface that drops a table.
  *
  * `Engine` is as for {@link openTransactionSession}: the session it opens is
  * that mint's, specialised only when `transaction` carries the evidence of
@@ -570,10 +565,8 @@ export async function openBoundTransactionSession<
   const session = openTransactionSession(transaction);
   const held = session[SESSION_TRANSACTION];
   const bound = await bind(session, held);
-  session[SESSION_TRANSACTION] =
-    bound.statements === held ?
-      held
-    : sessionGateway(bound.statements, sessionLiveness(session));
+  if (bound.statements !== held)
+    narrowSessionSurface(session, bound.statements);
   return { session, binding: bound.binding };
 }
 
@@ -1487,28 +1480,8 @@ export function transactionContextNativeState(
 }
 
 /**
- * The mint where an operation's own work decorates its handle (recorded
- * capture's overlay over a schema-commit preflight's transaction): the same
- * call's operation, of the same session, whose statements go through
- * `decorated`. Refuses a `decorated` that is not derived from the operation's
- * handle through `src/backend/derive-backend.ts`, since its statements would
- * be attributed to a session that does not hold their transaction.
- */
-export function decorateOperation<Engine extends TransactionBackend>(
-  operation: Operation<Engine>,
-  decorated: OperationBackend,
-): Operation {
-  if (!isBackendDerivedFrom(decorated, operation.backend)) {
-    throw new TypeError(
-      "An operation's handle can only be replaced by a derivation of it.",
-    );
-  }
-  return rebindOperation(operation, decorated);
-}
-
-/**
  * The same call's operation, of the same session, whose statements go
- * through `backend`: what {@link decorateOperation} and
+ * through `backend`: what {@link overlayStatementOperation} and
  * {@link unoverlaidStatementOperation} mint.
  */
 function rebindOperation<Engine extends TransactionBackend>(
@@ -1546,47 +1519,10 @@ export function portOperationEntry(entry: OperationEntry): OperationEntry {
   );
 }
 
-// Module-private: only `sessionSurfaceMembers` puts a session on a statement
-// surface's members, and only `portOperationEntry` reads one back.
-const SURFACE_SESSION: unique symbol = Symbol("typegraph.surfaceSession");
-
-/**
- * Marks `members`, the overlay members of a statement surface a backend layer
- * builds for `session` alone (recorded capture's overlay, an engine-native
- * mutation witness), as that session's, and returns them: the surface
- * `deriveBackend` builds from them, and every derivation of it, carries the
- * session. An operation another copy of TypeGraph opened over that surface
- * hands it back as its undecorated holding, and {@link portOperationEntry}
- * re-enters it as an operation of `session`, so a runtime port member it
- * calls runs under the session's recorded binding and graph-lock memo. The
- * key is non-enumerable and module-private: no backend member lists or copies
- * it, and nothing else reads it.
- */
-export function sessionSurfaceMembers<Members extends object>(
-  session: TransactionSession,
-  members: Members,
-): Members {
-  Object.defineProperty(members, SURFACE_SESSION, { value: session });
-  return members;
-}
-
-/** A statement surface as {@link surfaceSession} reads it. */
-type SessionCarryingSurface = Pick<OperationBackend, "dialect"> &
-  Readonly<{ [SURFACE_SESSION]?: TransactionSession }>;
-
-/** The session `surface` was built for ({@link sessionSurfaceMembers}), if any. */
-function surfaceSession(
-  surface: SessionCarryingSurface,
-): TransactionSession | undefined {
-  return surface[SURFACE_SESSION];
-}
-
 /**
  * THE test of whether `target` is a statement surface of `session`: what the
  * session holds or hands out, a backend derived from either through
- * `src/backend/derive-backend.ts`, or a surface a backend layer built for the
- * session ({@link sessionSurfaceMembers}), which carries the session through
- * every derivation of it, another copy of TypeGraph's included. Evidence the
+ * `src/backend/derive-backend.ts`. Evidence the
  * session's operations earned (a recorded graph-lock memo) serves a statement
  * on `target` only when this holds. It reads which backend `target` is and
  * was derived from, never a value off one of its members.
@@ -1595,7 +1531,6 @@ export function isSessionStatementSurface(
   session: TransactionSession,
   target: Pick<OperationBackend, "dialect">,
 ): boolean {
-  if (surfaceSession(target) === session) return true;
   return (
     isSameSessionBackend(target, session[SESSION_CONTROL]) ||
     isSameSessionBackend(target, session[SESSION_TRANSACTION])
@@ -2008,7 +1943,7 @@ export function statementHandle(
 /**
  * `operation` with `table` in front of the backend its statements go through
  * now: the same call's operation, of the same session
- * ({@link decorateOperation}), or the root's derivation as the root call's
+ * or the root's derivation as the root call's
  * operation. `restates`: the overlay restates its base's capabilities;
  * otherwise `deriveBackend` attenuates them for the overridden keys.
  */
@@ -2023,8 +1958,17 @@ export function overlayStatementOperation(
       overrideTableMembers(operation, table, restates),
     );
   }
+  return overlayOperation(operation, table, restates);
+}
+
+/** The same session operation with `table` over its statement backend. */
+export function overlayOperation(
+  operation: Operation,
+  table: OverrideTable,
+  restates: boolean,
+): Operation {
   const base = operation.backend;
-  return decorateOperation(
+  return rebindOperation(
     operation,
     deriveBackend(base, overrideTableMembers(base, table, restates)),
   );
@@ -2054,14 +1998,27 @@ export function installSessionCaptureOverrides<T extends CaptureOverrideTable>(
   session: TransactionSession,
   table: ExactKeys<T, CaptureKey>,
 ): void {
+  if (handedOutSessions.has(session)) {
+    throw new CompilerInvariantError(
+      "A session capture table cannot be installed after the session's surface was handed out.",
+      { code: "SESSION_SURFACE_HANDED_OUT" },
+    );
+  }
   assertCaptureTable(table);
   const held = session[SESSION_TRANSACTION];
-  const surface = deriveBackend(
-    held,
-    sessionSurfaceMembers(session, overrideTableMembers(held, table, true)),
-  );
+  const surface = deriveBackend(held, overrideTableMembers(held, table, true));
   session[SESSION_TRANSACTION] = sessionGateway(
     surface,
     sessionLiveness(session),
   );
+}
+
+const handedOutSessions = new WeakSet<TransactionSession>();
+
+/** The current statement surface for code the kernel does not run: a transaction callback a backend layer hands out, or a surface a binder derives from. */
+export function sessionSurface<Engine extends TransactionBackend>(
+  session: TransactionSession<Engine>,
+): OperationScoped<Engine> {
+  handedOutSessions.add(session);
+  return gatewaySessionBackend(session[SESSION_TRANSACTION]);
 }

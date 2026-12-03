@@ -409,13 +409,13 @@ import {
   CALL_SUCCEEDED,
   callFailed,
   countReadCall,
-  decorateOperation,
   enterCall,
   enterOperation,
   enterTargetOperation,
   type EntryScope,
   exitCall,
   exitReadCall,
+  installSessionCaptureOverrides,
   markOwnSchemaWriteAdoption,
   openBoundTransactionSession,
   openRootTransaction,
@@ -429,6 +429,7 @@ import {
   portOperationEntry,
   resumeAdoptionForFlush,
   runSettledCall,
+  sessionSurface,
   settleCall,
   settleStoreTransactionCallback,
   type StatementBackend,
@@ -1970,14 +1971,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // The query path's own construction, not a second spelling of it: a
       // caller that could only rebuild this object could not observe the one
       // the queries actually run on.
-      queryBackend: (target?: OperationEntry) =>
-        this.#createHookedQueryBackend(
-          target === undefined ?
-            this[STORE_RUNTIME].backend
-          : withPortEntry(target, (admitted) =>
-              operationEntryBackend(admitted),
-            ),
-        ),
+      queryBackend: () =>
+        this.#createHookedQueryBackend(this[STORE_RUNTIME].backend),
       sealedQuery: (coordinate) => this.sealedQuery(coordinate),
       recordedNodeGetById: (kind, id, coordinate) =>
         this.recordedNodeGetById(kind, id, coordinate),
@@ -2466,19 +2461,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           transactionOwnsSqliteWriteLock(target),
         )
       : undefined;
-    // The cascade's write frames join the preflight's operation, through the
-    // capture overlay when this Store records.
-    const entry =
-      scope === undefined ? operation : (
-        decorateOperation(operation, scope.backend)
-      );
     // A cascade or flush that fails leaves the scope unflushed: its
     // checkpoint is withdrawn here, since the native transaction's state can
     // outlive this transaction (`native-transaction-state.ts`).
     try {
       await removeIdentityKindsForContext(
-        this.#identityContext(entry.backend),
-        entry,
+        this.#identityContext(operation.backend),
+        operation,
         kinds,
         options,
       );
@@ -5265,7 +5254,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         //
         // Under TypeGraph-owned capture the capture overlay opens the
         // transaction AND its session (`openRootTransaction`): the session
-        // is bound over the capture surface, which is `writeTarget`, and the
+        // has its capture table installed before `writeTarget` is handed out, and the
         // attempt opens no second session over it. No mutation witness is
         // built there: an engine-native store captures nothing itself.
         const openAttemptSession = (
@@ -5277,13 +5266,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               this.#engineNativeHistory && receiptRequested ?
                 createMutationWitness()
               : undefined;
-            const writeTarget =
-              mutationWitness === undefined ? held : (
-                mutationWitness.wrap(held, opened)
-              );
+            mutationWitness?.install(opened);
+            const writeTarget = sessionSurface(opened);
             if (mutationWitness !== undefined) {
               // Identity assertions run through a wholly separate seam
-              // (`withRecordedIdentityMutationTarget`) that `wrap`'s overlay
+              // (`withRecordedIdentityMutationTarget`) that the witness table
               // does not cover — bind the witness's sink to this session, the
               // same binding capture uses for its own session-backed sink.
               registerRecordedIdentityMutationWitness(
@@ -5292,7 +5279,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               );
             }
             return {
-              statements: writeTarget,
+              statements: held,
               binding: { txOperation, mutationWitness, writeTarget },
             };
           }).then(({ session, binding }) => ({ session, ...binding }));
@@ -5850,14 +5837,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               this.#sqlSchema(),
               false,
             )
-          : {
-              backend: held,
-              flush: (): Promise<RecordedFlushInstants> =>
-                Promise.resolve(EMPTY_RECORDED_FLUSH_INSTANTS),
-              release: (): void => undefined,
-              abandon: (): void => undefined,
-            };
-        releaseCapture = scope.release;
+          : undefined;
+        if (scope !== undefined) {
+          installSessionCaptureOverrides(opened, scope.captureOverrides);
+        }
+        releaseCapture = scope?.release;
         if (this.#captureEnabled) {
           // Through this operation, into the capture scope's lock memo, so
           // the surface's writes find the graph lock already held.
@@ -5875,13 +5859,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // `receipt.recorded` undefined.
         const mutationWitness =
           this.#engineNativeHistory ? createMutationWitness() : undefined;
-        const writeTarget =
-          mutationWitness === undefined ?
-            scope.backend
-          : mutationWitness.wrap(scope.backend, opened);
+        mutationWitness?.install(opened);
+        const writeTarget = sessionSurface(opened);
         if (mutationWitness !== undefined) {
           // Same registration as the other engine-native receipt site: identity
-          // assertions bypass `wrap`'s overlay entirely, so the witness's sink
+          // assertions bypass the witness table entirely, so its sink
           // needs its own binding to see one.
           registerRecordedIdentityMutationWitness(opened, mutationWitness.sink);
         }
@@ -5889,9 +5871,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           originalStore === undefined ? undefined : (
             scopeBackendExecution(writeTarget, opened)
           );
-        const contextBackend = executionScope?.backend ?? writeTarget;
         return {
-          statements: contextBackend,
+          statements: executionScope?.backend ?? held,
           binding: {
             txOperation,
             txBackend,
@@ -6003,7 +5984,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         try {
           flushCall = resumeAdoptionForFlush(txOperation);
         } catch (error) {
-          scope.abandon(error);
+          scope?.abandon(error);
           throw error;
         }
         const recordedByGraph: RecordedFlushInstants = await runSettledCall(
@@ -6011,7 +5992,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           () =>
             mutationWitness?.mutated === true ?
               this.#engineRecordedFlushInstants(txBackend)
-            : scope.flush(),
+            : (scope?.flush() ??
+              Promise.resolve(EMPTY_RECORDED_FLUSH_INSTANTS)),
         );
         return transactionOutcome(
           result,
@@ -6043,7 +6025,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       : finish());
     } finally {
       exitCall(txOperation);
-      scope.release();
+      scope?.release();
       releaseSavepointState(session.native, receiptRecorder.checkpoint);
       releaseSavepointState(session.native, clearState.checkpoint);
       mutationWitness?.release(session);

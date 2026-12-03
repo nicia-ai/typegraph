@@ -52,7 +52,6 @@ const FACT_MEMBERS: ReadonlySet<string> = new Set([
 ]);
 const OPERATION_HANDLES: ReadonlySet<string> = new Set(["backend", "control"]);
 const OVERLAY_CALLEES: ReadonlySet<string> = new Set([
-  "decorateOperation",
   "deriveBackend",
   "projectBackend",
   "projectBackendWithout",

@@ -36,6 +36,7 @@ import { createSqliteTables } from "../../../src/backend/drizzle/schema/sqlite";
 import { createPostgresBackend } from "../../../src/backend/postgres";
 import { SavepointRecoveryFailure } from "../../../src/backend/session-savepoint";
 import { createSqliteBackend } from "../../../src/backend/sqlite";
+import { withOverrides } from "../../../src/backend/statements";
 import type {
   AdapterBackend,
   EngineRevision,
@@ -171,10 +172,15 @@ async function openFixture(
       batchPointReadVerdict(root),
       schema,
     );
+    const captured = withOverrides(
+      operation,
+      scope.captureOverrides,
+      "restate",
+    ).backend;
     // Captured before the unit opens: this live row survives a rollback to
     // the savepoint, while the history row the flush writes for it inside the
     // unit does not.
-    await scope.backend.insertNode(doomNote("captured-before"));
+    await captured.insertNode(doomNote("captured-before"));
     try {
       await runRecordedTransactionSavepoint(
         unitOperation,
@@ -182,7 +188,7 @@ async function openFixture(
         unitStatements,
         "test_doomed_unit",
         async () => {
-          await scope.backend.insertNode(doomNote("inside-unit"));
+          await captured.insertNode(doomNote("inside-unit"));
           await scope.flush();
           return {
             action: "rollback",
@@ -227,6 +233,11 @@ async function openFixture(
       batchPointReadVerdict(root),
       schema,
     );
+    const captured = withOverrides(
+      operation,
+      scope.captureOverrides,
+      "restate",
+    ).backend;
     try {
       await runRecordedTransactionSavepoint(
         operation,
@@ -234,7 +245,7 @@ async function openFixture(
         unitStatements,
         "test_first_capture_unit",
         async () => {
-          await scope.backend.insertNode(doomNote("inside-unit"));
+          await captured.insertNode(doomNote("inside-unit"));
           await scope.flush();
           return {
             action: "rollback",
