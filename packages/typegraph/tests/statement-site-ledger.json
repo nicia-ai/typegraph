@@ -809,12 +809,12 @@
       "b": 5
     },
     "src/store/operations/edge-operations.ts": {
-      "s": 18,
-      "p": 2,
+      "s": 4,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 33
+      "b": 28
     },
     "src/store/operations/edge-write-fences.ts": {
       "s": 0,
