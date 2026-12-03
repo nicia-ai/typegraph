@@ -1,4 +1,4 @@
-import { describe, expectTypeOf, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 
 import type {
   GraphBackend,
@@ -12,6 +12,7 @@ import {
   enterOperation,
   enterTargetOperation,
   type EntryScope,
+  isRootBackend,
   openTransactionSession,
   type Operation,
   type OperationBackend,
@@ -28,6 +29,7 @@ import {
   type TransactionSession,
 } from "../src/store/operation-scope";
 import type { executeEdgeCreate } from "../src/store/operations/edge-operations";
+import { createTestBackend } from "./test-utils";
 
 type EdgeCreateBackend = Parameters<typeof executeEdgeCreate>[2];
 
@@ -90,6 +92,19 @@ function enteredFromEngineTransaction(transaction: TransactionBackend) {
 }
 
 describe("operation-scoped statement targets", () => {
+  it("recognizes only a root backend", async () => {
+    expectTypeOf(isRootBackend).guards.toEqualTypeOf<GraphBackend>();
+    const backend = createTestBackend();
+    expect(isRootBackend(backend)).toBe(true);
+    await backend.transaction((tx) => {
+      expect(isRootBackend(tx)).toBe(false);
+      expect(isRootBackend(enterOperation(openTransactionSession(tx)))).toBe(
+        false,
+      );
+      return Promise.resolve();
+    });
+  });
+
   it("refuses a raw transaction backend on the edge-create path", () => {
     expectTypeOf<TransactionBackend>().not.toExtend<EdgeCreateBackend>();
     expectTypeOf<GraphBackend>().toExtend<EdgeCreateBackend>();

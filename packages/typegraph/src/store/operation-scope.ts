@@ -1388,7 +1388,7 @@ export async function runTargetRead<T>(
  * THE one owner of the root-or-transaction decision for a value held as a
  * backend or an entry: only the pooled root has a `transaction` member.
  */
-function isRootBackend(
+export function isRootBackend(
   target: GraphBackend | StoreTransactionBackend | OperationEntry,
 ): target is GraphBackend {
   return "transaction" in target;
