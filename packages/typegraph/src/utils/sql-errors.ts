@@ -131,7 +131,9 @@ export function isPostgresFailedTransactionError(error: unknown): boolean {
  * waits for the winner and is then handed the conflict the winner's commit
  * produced — `unique_violation` (23505) from `pg_type`/`pg_class` for a racing
  * CREATE, `duplicate_column` (42701) for a racing `ALTER TABLE ... ADD COLUMN
- * IF NOT EXISTS`, and `duplicate_object` (42710) for a racing named constraint.
+ * IF NOT EXISTS`, `duplicate_object` (42710) for a racing named constraint, and
+ * `duplicate_table` (42P07) when the racing CREATE TABLE's relation commits
+ * before the loser's catalog insert reaches `pg_type`.
  * Retrying once after that wait observes the committed object and succeeds; a
  * failure the retry cannot clear stays loud.
  */
@@ -139,6 +141,7 @@ const POSTGRES_CONCURRENT_DDL_RACE_SQL_STATES = [
   POSTGRES_UNIQUE_VIOLATION_CODE,
   "42701",
   "42710",
+  "42P07",
 ] as const;
 
 /**
