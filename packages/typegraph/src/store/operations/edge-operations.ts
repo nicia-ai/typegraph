@@ -1208,11 +1208,54 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
     if (schemaFenceInFirstWrite && !fuseSchemaFenceInFirstWrite) {
       await lockSchemaVersionForStoreWrite(ctx, frame);
     }
+    // A converging create's id may name the very edge it finds, so only a
+    // plain create refuses a taken id before it writes. The read is spent
+    // only where no statement of the create refuses the id itself: the fused
+    // insert selects no row for a taken id, so this create reads it only
+    // after that insert declined, or before claims it writes ahead of its
+    // row. Only a caller-supplied id is read, a generated one being fresh by
+    // construction, except where a fused insert that selected no row would
+    // otherwise escalate or fail closed at the schema fence: there the id it
+    // tried is read whichever it was, so a taken one is still refused as
+    // taken.
+    const refusesTakenId =
+      convergeOn === undefined && options?.idDecided !== true;
+    let takenIdRead = false;
+    const refuseTakenId = async (
+      outrankingChecks: "run" | "passed",
+      read: "supplied" | "attempted",
+    ): Promise<void> => {
+      if (!refusesTakenId || takenIdRead) return;
+      if (read === "supplied" && input.id === undefined) return;
+      takenIdRead = true;
+      const taken = await takenEdgeIdRefusal(ctx, target, [{ ...input, id }]);
+      if (taken === undefined) return;
+      // A taken id ranks below every other refusal, so a check this create
+      // defers to its write runs first, ordered, as the write's own refusal
+      // would be diagnosed.
+      if (outrankingChecks === "run") {
+        await validateAndPrepareEdgeCreate(ctx, input, id, target, {
+          endpoints: "read",
+          validateCardinality: true,
+          validateRelations: false,
+        });
+      }
+      throw taken;
+    };
     const diagnoseFusedCreateNoRow = async (
       validateCardinality: boolean,
+      outcome: "rejected" | "unsupported",
     ): Promise<EdgeCreatePrepared> => {
       if (fuseSchemaFenceInFirstWrite) {
         await diagnoseFusedSchemaFenceNoRow(ctx, targetBackend);
+        // Refused here, before this create escalates to a transaction or
+        // fails closed at the schema fence, as a create that read its id
+        // before writing refuses it. A port that answered `unsupported` ran
+        // no statement, so the id it was handed is no reason it declined.
+        await refuseTakenId(
+          "run",
+          outcome === "rejected" ? "attempted" : "supplied",
+        );
         const directInteractiveAutocommit =
           autocommitSingleStatement &&
           transactionMode === "none" &&
@@ -1247,11 +1290,19 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
         }
         return prepared;
       }
-      return validateAndPrepareEdgeCreate(ctx, input, id, target, {
-        endpoints: "read",
-        validateCardinality,
-        validateRelations: false,
-      });
+      const prepared = await validateAndPrepareEdgeCreate(
+        ctx,
+        input,
+        id,
+        target,
+        {
+          endpoints: "read",
+          validateCardinality,
+          validateRelations: false,
+        },
+      );
+      await refuseTakenId("passed", "supplied");
+      return prepared;
     };
 
     const constrainedAxisCount =
@@ -1304,24 +1355,7 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
       lock,
       decidedCompositionWindows: options?.decidedCompositionWindows,
     });
-    // A converging create's id may name the very edge it finds, so only a
-    // plain create refuses a taken id before it writes.
-    if (convergeOn === undefined && options?.idDecided !== true) {
-      const taken = await takenEdgeIdRefusal(ctx, target, [input]);
-      if (taken !== undefined) {
-        // A taken id ranks below every other refusal, so a check this create
-        // defers to its write runs first, ordered, as the write's own
-        // refusal would be diagnosed.
-        if (canFuseEndpointCheck) {
-          await validateAndPrepareEdgeCreate(ctx, input, id, target, {
-            endpoints: "read",
-            validateCardinality: true,
-            validateRelations: false,
-          });
-        }
-        throw taken;
-      }
-    }
+    if (!canFuseEndpointCheck) await refuseTakenId("passed", "supplied");
 
     // A converging create owns both the match-key read and the endpoint
     // predicate in one semantic backend command. A matched row becomes the
@@ -1582,7 +1616,9 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
         target,
         () =>
           withAlreadyExistsTranslation("edge", () =>
-            session.createEdgeWithPlan(fusedCommand),
+            session.createEdgeWithPlan(fusedCommand, () =>
+              refuseTakenId("run", "supplied"),
+            ),
           ),
       );
       if (fusedResult.outcome === "created") {
@@ -1593,17 +1629,18 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
       }
 
       // A fused refusal has no row, so the ordered fallback owns the full
-      // portable cardinality diagnostic regardless of claim mode.
-      prepared = await diagnoseFusedCreateNoRow(true);
+      // portable cardinality diagnostic regardless of claim mode, and then
+      // the id, which ranks below it.
+      prepared = await diagnoseFusedCreateNoRow(true, fusedResult.outcome);
     }
 
-    // A caller-supplied id was read above ({@link takenEdgeIdRefusal}) unless
-    // its kind has a durable identity; the engine's refusal still reports an
-    // id another writer took since, and a generated id is never read. Translated here, that report is the same
-    // already-exists error a node create raises. The translation spans the fused
-    // unit — the claim and the row — which is inert for the claim half: a
-    // contended claim raises a `CardinalityError`, never a duplicate-key insert
-    // report.
+    // A caller-supplied id was read before this write ({@link refuseTakenId})
+    // unless its kind has a durable identity; the engine's refusal still
+    // reports an id another writer took since, and a generated id is never
+    // read. Translated here, that report is the same already-exists error a
+    // node create raises. The translation spans the fused unit — the claim and
+    // the row — which is inert for the claim half: a contended claim raises a
+    // `CardinalityError`, never a duplicate-key insert report.
     //
     // The claim is DECIDED here (a pure function of the cardinality this
     // preparation resolved) and ISSUED by the session, before the row it gates:
@@ -2186,7 +2223,9 @@ function assertDurableBatchRows(
  *
  * Without it the create would learn the id was taken from the engine's
  * duplicate-key report, after the cardinality claim it owes was written, and
- * a refusal after a write dooms the caller's transaction.
+ * a refusal after a write dooms the caller's transaction. A single create
+ * whose fused insert ran needs it only once that insert declined: the insert
+ * selects no row for a taken id, before it writes anything.
  */
 async function takenEdgeIdRefusal<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,

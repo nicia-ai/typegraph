@@ -240,9 +240,10 @@ export function buildInsertEdge(
  * their normal ordered endpoint diagnostics to preserve which public
  * `EndpointNotFoundError` wins when both endpoints are unavailable.
  *
- * The edge primary key remains an ordinary INSERT constraint. Consequently a
- * duplicate identity still raises the database error that the common backend
- * classifies, rather than being confused with a failed endpoint predicate.
+ * A taken id selects no row either ({@link edgeIdConflictDoNothing}), so the
+ * statement refuses it without the engine's duplicate-key error, which on
+ * PostgreSQL would abort the transaction it runs in. The caller's
+ * diagnostics read the id after the endpoints.
  */
 export function buildInsertEdgeIfEndpointsLive(
   tables: Tables,
@@ -267,8 +268,19 @@ export function buildInsertEdgeIfEndpointsLive(
     CROSS JOIN ${nodeTable} AS "to_node"
     WHERE ${buildLiveEndpointPredicate(nodes, params)}
     ${endpointLock(liveEndpointLockOrder(params))}
+    ${edgeIdConflictDoNothing(edges)}
     RETURNING *
   `;
+}
+
+/**
+ * The conflict arm of an endpoint-guarded edge insert: a row already holding
+ * the id, live or deleted, leaves the insert selecting no row. A writer that
+ * holds the id uncommitted is waited for, and its outcome decides. Only the
+ * primary key is arbitrated: any other unique index still raises.
+ */
+function edgeIdConflictDoNothing(edges: Tables["edges"]): SQL {
+  return sql`ON CONFLICT (${sql.identifier(edges.graphId.name)}, ${sql.identifier(edges.id.name)}) DO NOTHING`;
 }
 
 /**
@@ -620,7 +632,8 @@ export function buildAtomicConvergeEdgesTombstoneRefusal(
  * Combines the schema-version shared fence, both live endpoint predicates and
  * the edge insert. PostgreSQL supplies `FOR SHARE` for the schema fence and
  * `FOR KEY SHARE` for the endpoints; SQLite supplies empty clauses because its
- * surrounding `BEGIN IMMEDIATE` is the fence.
+ * surrounding `BEGIN IMMEDIATE` is the fence. A taken id selects no row, as in
+ * {@link buildInsertEdgeIfEndpointsLive}.
  */
 export function buildInsertEdgeIfEndpointsLiveWithSchemaFence(
   tables: Tables,
@@ -655,6 +668,7 @@ export function buildInsertEdgeIfEndpointsLiveWithSchemaFence(
     ) AS "schema_fence"
     WHERE ${buildLiveEndpointPredicate(nodes, params)}
     ${endpointLock(liveEndpointLockOrder(params))}
+    ${edgeIdConflictDoNothing(edges)}
     RETURNING *
   `;
 }

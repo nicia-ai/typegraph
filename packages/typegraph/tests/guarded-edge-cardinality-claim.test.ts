@@ -18,10 +18,7 @@ import {
   type InsertEdgeParams,
   type TransactionBackend,
 } from "../src/backend/types";
-import {
-  CompilerInvariantError,
-  TransactionDoomedError,
-} from "../src/errors-entry";
+import { CompilerInvariantError } from "../src/errors-entry";
 import { createSqlSchema } from "../src/query/compiler/schema";
 import { sql } from "../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../src/query/sql-intent";
@@ -32,7 +29,6 @@ import {
   edgeCardinalityClaims,
 } from "../src/store/claims/edge-claims";
 import { requireDefined } from "../src/utils/presence";
-import { errorChain } from "../src/utils/sql-errors";
 import {
   type EdgeClaimRow,
   expectOnlyClaimsOf,
@@ -529,7 +525,7 @@ describe("guarded edge cardinality claim", () => {
     ).toBe(true);
   });
 
-  it("rolls back the fused claim statement when its edge id is duplicate", async () => {
+  it("refuses a taken edge id in the fused claim statement before it claims", async () => {
     const fixture = await createRecordedPostgresStore(graph);
     const firstFrom = await fixture.store.nodes.Person.create({
       name: "from-1",
@@ -547,44 +543,42 @@ describe("guarded edge cardinality claim", () => {
         id: "duplicate-edge-id",
       },
     );
-    const transaction = fixture.backend.transaction(async (transaction) => {
-      const fused = transaction.commands.execute;
-      await expect(
-        fused(
-          ordinaryEdgeCreatePlan(
-            {
-              graphId: graph.id,
-              id: "duplicate-edge-id",
-              kind: "one",
-              fromKind: "Person",
-              fromId: secondFrom.id,
-              toKind: "Person",
-              toId: to.id,
-              props: {},
-            },
-            {
-              graphId: graph.id,
-              direction: "source",
-              cardinality: "one",
-              edgeKind: "one",
-              edgeId: "duplicate-edge-id",
-              fromKind: "Person",
-              fromId: secondFrom.id,
-              toKind: "Person",
-              toId: to.id,
-            },
-          ),
-          graphCommandExecutionContext("transaction"),
+    // The statement selects no row for the taken id, so it writes no claim
+    // and raises no duplicate-key error that would abort the transaction:
+    // the transaction stays usable and commits.
+    const outcome = await fixture.backend.transaction((transaction) =>
+      transaction.commands.execute(
+        ordinaryEdgeCreatePlan(
+          {
+            graphId: graph.id,
+            id: "duplicate-edge-id",
+            kind: "one",
+            fromKind: "Person",
+            fromId: secondFrom.id,
+            toKind: "Person",
+            toId: to.id,
+            props: {},
+          },
+          {
+            graphId: graph.id,
+            direction: "source",
+            cardinality: "one",
+            edgeKind: "one",
+            edgeId: "duplicate-edge-id",
+            fromKind: "Person",
+            fromId: secondFrom.id,
+            toKind: "Person",
+            toId: to.id,
+          },
         ),
-      ).rejects.toBeDefined();
-      // The callback catches the statement failure. The owning transaction
-      // must preserve the original duplicate and roll back its new claim.
-    });
-    const outcome = await transaction.catch((error: unknown) => error);
-    expect(outcome).toBeInstanceOf(TransactionDoomedError);
-    expect([...errorChain(outcome)]).toContainEqual(
-      expect.objectContaining({ code: "23505" }),
+        graphCommandExecutionContext("transaction"),
+      ),
     );
+    expect(outcome).toEqual({
+      outcome: "rejected",
+      entity: "edge",
+      reason: "unknown",
+    });
 
     expect(await fixture.store.edges.one.find()).toHaveLength(1);
     expect(await readClaimRows(fixture.backend)).toEqual([
