@@ -110,7 +110,7 @@ describe("capability bundle totality (T9)", () => {
     }
   });
 
-  it("43 reasoned entries sum to 166 accesses; 51 deferred entries sum to 277", () => {
+  it("43 reasoned entries sum to 162 accesses; 51 deferred entries sum to 277", () => {
     const entries = Object.values(UNBUNDLED_OPTIONAL_MEMBERS);
     const reasoned = entries.filter((entry) => entry.kind === "reasoned");
     const deferred = entries.filter((entry) => entry.kind === "deferred");
@@ -189,7 +189,8 @@ describe("capability bundle totality (T9)", () => {
     // The schema, graph-template, recorded-anchor and identity-provisioning
     // statement-facade conversions probe and then dispatch: 139 -> 152.
     // The Store, materialization and graph-merge conversions: 152 -> 166.
-    expect(reasoned.reduce((sum, entry) => sum + entry.accesses, 0)).toBe(166);
+    // Session capture through override tables: 166 -> 162.
+    expect(reasoned.reduce((sum, entry) => sum + entry.accesses, 0)).toBe(162);
     // Compiled projection/relation templates add four raw-statement reuse
     // sites (row and scalar terminals), while import adds one heterogeneous
     // endpoint-set prefetch: 218 -> 223.

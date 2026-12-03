@@ -916,7 +916,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   upsertHeterogeneousNodes: {
     kind: "reasoned",
     reason: "Exact-session PostgreSQL heterogeneous node upsert program.",
-    accesses: 7,
+    accesses: 5,
   },
   adoptBaseSchema: {
     kind: "reasoned",
@@ -946,13 +946,13 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "First-party schema-managed insert fast path selected only by the node create session; a missing member retains the ordinary fence then insert path. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.",
-    accesses: 6,
+    accesses: 5,
   },
   insertNodeWithSchemaFence: {
     kind: "reasoned",
     reason:
       "Same first-party schema-fenced node insert family; generated ids use it only when no earlier lock-bearing work is required. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.",
-    accesses: 7,
+    accesses: 6,
   },
   bootstrapTables: {
     kind: "reasoned",

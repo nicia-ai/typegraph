@@ -39,7 +39,7 @@ const GUARDED_FACADE_COUNT = 1;
 const GUARDED_FACADE_KEYS = [
   "graph-merge/store-operation.ts:553#executeStatement",
 ] as const;
-const ANNOTATED_RESIDUE_COUNT = 7;
+const ANNOTATED_RESIDUE_COUNT = 6;
 const ANNOTATED_RESIDUE_PAIR_COUNT = 3;
 const STATICALLY_REQUIRED_COUNT = 2;
 // Adopted identity evolution adds a Store DDL-factory handoff and a same-session
@@ -78,7 +78,10 @@ const STATICALLY_REQUIRED_COUNT = 2;
 // The Store, materialization and graph-merge statement-facade conversions
 // probe and then dispatch the same way, and the Store's clear decisions and
 // index materialization dispatch `catalog.*` ports by key: 152 -> 166.
-const REASONED_FLOOR = 166;
+// Session capture through override tables deletes the recorded write
+// overlay's own reads of the schema-fenced node inserts and the
+// heterogeneous node upsert: 166 -> 162.
+const REASONED_FLOOR = 162;
 // Cached projection/relation rows and scalar terminals use executeRaw through
 // the rawStatementReuse bundle; bulk import also adds one endpoint-set read.
 // Adopted vector evolution checks the root capability before fencing and
@@ -133,7 +136,10 @@ const REASONED_FLOOR = 166;
 // The Store boot and provisioning, embedding-sync, index-materialization and
 // namespace-fork conversions probe and then dispatch their optional members:
 // 257 -> 266 live, 272 -> 277 declared.
-const DEFERRED_LIVE_TOTAL = 266;
+// Session capture through override tables deletes the recorded write
+// overlay's destructured and wrapped write members and the raw write guard's
+// executeDdl read, within the existing ceilings: 266 -> 244 live.
+const DEFERRED_LIVE_TOTAL = 244;
 const DEFERRED_DECLARED_TOTAL = 277;
 const EXCLUDED_COUNT = 5;
 // Lineage source selection reads the backend's own `lineage` once instead of
@@ -150,8 +156,10 @@ const EXCLUDED_COUNT = 5;
 // recorded-anchor and identity/interchange statement-facade conversions add
 // thirteen reasoned and eighteen deferred reads: 392 -> 423. The Store,
 // materialization and graph-merge conversions add fourteen reasoned, nine
-// deferred and one guarded-facade read: 423 -> 447.
-const TOTAL_ROW_COUNT = 447;
+// deferred and one guarded-facade read: 423 -> 447. Session capture through
+// override tables removes the recorded write overlay's 25 member reads and
+// the raw write guard's executeStatement and executeDdl reads: 447 -> 420.
+const TOTAL_ROW_COUNT = 420;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",
@@ -159,7 +167,6 @@ const ANNOTATED_RESIDUE_KEYS = [
   "identity/sql-target.ts:152#executeStatement",
   "store/recorded-capture/guards.ts:78#executeStatement",
   "store/recorded-capture/guards.ts:99#executeStatement",
-  "store/recorded-capture/guards.ts:248#executeStatement",
 ] as const;
 
 function rowKey(
@@ -320,7 +327,7 @@ describe("live bundle member access scan (I6, T21)", () => {
     expect(scan.byClass.pilot).toBe(PILOT_COUNT);
   });
 
-  it("the annotated pilot residue is exactly 7 rows over 3 (file, member) pairs", () => {
+  it("the annotated pilot residue is exactly 6 rows over 3 (file, member) pairs", () => {
     const annotatedRows = scan.rows.filter(
       (row) => row.class === "annotated-residue",
     );

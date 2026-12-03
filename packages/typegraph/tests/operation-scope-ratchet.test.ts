@@ -97,7 +97,7 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   "operations/node": 8,
   "operations/composition": 15,
   "operations/write": 2,
-  "recorded-capture": 26,
+  "recorded-capture": 25,
   claims: 16,
   "search-sync": 0,
   collections: 0,
