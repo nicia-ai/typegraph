@@ -23,7 +23,7 @@
  * their own.
  */
 import { type ClaimsVerdictThunk } from "../../backend/capabilities/resolve";
-import { dispatch } from "../../backend/statements";
+import { dispatch, hasStatement } from "../../backend/statements";
 import {
   type BackendValidityEndMutation,
   type ClaimEdgeCardinalityParams,
@@ -243,14 +243,17 @@ export async function softDeleteEdgeRows(
 ): Promise<void> {
   if (ids.length === 0) return;
   const asserted = kind === undefined ? {} : { kind };
-  const deleteEdgesBatch = backend.deleteEdgesBatch;
-  if (deleteEdgesBatch === undefined) {
+  if (!hasStatement(backend, "deleteEdgesBatch")) {
     for (const id of ids) {
       await dispatch(backend, "deleteEdge", { graphId, id, ...asserted });
     }
     return;
   }
-  await deleteEdgesBatch({ graphId, ids: [...ids], ...asserted });
+  await dispatch(backend, "deleteEdgesBatch", {
+    graphId,
+    ids: [...ids],
+    ...asserted,
+  });
 }
 
 /**
@@ -274,9 +277,12 @@ export async function hardDeleteEdgeRows(
 ): Promise<readonly string[]> {
   if (ids.length === 0) return [];
   const asserted = kind === undefined ? {} : { kind };
-  const hardDeleteEdgesBatch = backend.hardDeleteEdgesBatch;
-  if (hardDeleteEdgesBatch !== undefined) {
-    return hardDeleteEdgesBatch({ graphId, ids: [...ids], ...asserted });
+  if (hasStatement(backend, "hardDeleteEdgesBatch")) {
+    return dispatch(backend, "hardDeleteEdgesBatch", {
+      graphId,
+      ids: [...ids],
+      ...asserted,
+    });
   }
   const removedIds: string[] = [];
   for (const id of ids) {
