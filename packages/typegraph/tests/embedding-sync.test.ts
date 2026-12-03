@@ -358,6 +358,25 @@ describe("syncEmbeddings", () => {
     });
   });
 
+  it("does nothing when backend defines own undefined embedding members", async () => {
+    const backendWithUndefinedEmbeddings = {
+      upsertEmbedding: undefined,
+      deleteEmbedding: undefined,
+    };
+    const ctx: EmbeddingSyncContext = {
+      graphId: "test-graph",
+      nodeKind: "Document",
+      nodeId: "doc-123",
+      backend: backendWithUndefinedEmbeddings as never,
+    };
+
+    // Should not throw
+    await syncEmbeddings(ctx, schema, {
+      name: "Test",
+      embedding: [0.1, 0.2, 0.3],
+    });
+  });
+
   it("does nothing for schema without embedding fields", async () => {
     const nonEmbeddingSchema = z.object({
       name: z.string(),
