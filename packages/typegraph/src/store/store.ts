@@ -30,7 +30,6 @@ import {
   BATCH_POINT_READ,
   CONTRIBUTION_HEALTH,
 } from "../backend/capabilities/bundle-registry";
-import { resolveCatalog } from "../backend/capabilities/catalog";
 import {
   type RecordedTimeSession,
   requireRecordedTime,
@@ -6328,7 +6327,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         },
       );
     }
-    if (txBackend.upsertHeterogeneousNodes === undefined) {
+    if (!hasStatement(txBackend, "upsertHeterogeneousNodes")) {
       throw new UnsupportedBackendCapabilityError(
         "tx.writeNodeUpsertBatch()",
         "exact-session heterogeneous node upsert program",
@@ -6339,15 +6338,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       operation,
       this.graphId,
       (target) => {
-        const upsert = target.upsertHeterogeneousNodes;
-        if (upsert === undefined) {
+        if (!hasStatement(target, "upsertHeterogeneousNodes")) {
           throw new UnsupportedBackendCapabilityError(
             "tx.writeNodeUpsertBatch()",
             "exact-session heterogeneous node upsert program",
             { dialect: target.dialect },
           );
         }
-        return upsert({
+        return dispatch(target, "upsertHeterogeneousNodes", {
           entries: validated,
           schemaFence: {
             graphId: this.graphId,
@@ -7242,11 +7240,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ) ?
         this.#statementExecution
       : undefined;
-    const catalog = resolveCatalog(controlTarget);
+    const catalogTablesExist = hasStatement(
+      controlTarget,
+      "catalog.tablesExist",
+    );
     const vectorTables = this.#vectorStorageTableNames();
     const canClearVectorsInTransaction =
       vectorTables.length === 0 ||
-      (targetStatementExecution !== undefined && catalog !== undefined);
+      (targetStatementExecution !== undefined && catalogTablesExist);
     if (execution.mode === "existing" && !canClearVectorsInTransaction) {
       throw new UnsupportedBackendCapabilityError(
         "tx.clear()",
@@ -7275,7 +7276,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // provision `revision_origins`. Verify presence before acquiring locks
       // or deleting any rows so a missing relation refuses cleanly without
       // aborting a PostgreSQL transaction or leaving a partial clear.
-      if (catalog === undefined) {
+      const catalogAbsent = !catalogTablesExist;
+      if (catalogAbsent) {
         // Custom backends may support revision origins while omitting the
         // optional catalog. Probe the relation directly on the actual
         // transaction handle behind a savepoint before deleting anything so a
@@ -7305,9 +7307,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           },
         );
       } else {
-        const [originTableState] = await catalog.tablesExist([
-          schema.tables.revisionOrigins,
-        ]);
+        const [originTableState] = await dispatch(
+          controlTarget,
+          "catalog.tablesExist",
+          [schema.tables.revisionOrigins],
+        );
         if (originTableState?.exists !== true) {
           throw new ConfigurationError(
             `tx.clear() requires the revision-origins relation (${schema.tables.revisionOrigins}) to rotate the graph's revision origin, but it does not exist.`,
@@ -7452,7 +7456,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       : undefined;
 
     const executeMutations = async (): Promise<boolean> => {
-      await clearGraphData(this.graphId);
+      if (clearGraphData === "clearGraph") {
+        await dispatch(controlTarget, "clearGraph", this.graphId);
+      } else {
+        await dispatch(
+          controlTarget,
+          "clearGraphPreservingContributionMaterializations",
+          this.graphId,
+        );
+      }
 
       // `clearGraph` is graph-agnostic and can't reach the strategy-owned
       // per-`(kind, field)` vector tables, so delete this graph's rows from
@@ -7461,13 +7473,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       if (
         vectorTables.length > 0 &&
         targetStatementExecution !== undefined &&
-        catalog !== undefined
+        catalogTablesExist
       ) {
         const { executeStatement } = statementExecutionMembers(
           controlTarget,
           targetStatementExecution,
         );
-        const states = await catalog.tablesExist(vectorTables);
+        const states = await dispatch(
+          controlTarget,
+          "catalog.tablesExist",
+          vectorTables,
+        );
         for (const state of states) {
           if (!state.exists) continue;
           await executeStatement(
