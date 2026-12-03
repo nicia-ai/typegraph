@@ -314,15 +314,16 @@ async function deleteFieldEmbeddings(
     metric: field.metric,
     indexType: field.indexType,
   };
-  const deleteOne = backend.deleteEmbedding;
   // The same gate `deleteNodeEmbeddings` applies: no embedding support, no
   // embedding rows to delete.
-  if (deleteOne === undefined || nodeIds.length === 0) return;
+  if (!hasStatement(backend, "deleteEmbedding") || nodeIds.length === 0) return;
   if (hasStatement(backend, "deleteEmbeddingBatch")) {
     await dispatch(backend, "deleteEmbeddingBatch", { ...slot, nodeIds });
     return;
   }
-  for (const nodeId of nodeIds) await deleteOne({ ...slot, nodeId });
+  for (const nodeId of nodeIds) {
+    await dispatch(backend, "deleteEmbedding", { ...slot, nodeId });
+  }
 }
 
 /**
