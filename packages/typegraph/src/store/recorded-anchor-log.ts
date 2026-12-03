@@ -5,6 +5,12 @@ import {
   runRetriedUnit,
 } from "../backend/capabilities/retried-unit";
 import { RECORDED_ANCHOR_RETENTION_COLUMN } from "../backend/recorded-storage";
+import {
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import { type GraphBackend } from "../backend/types";
 import {
   createRecordedInstant,
@@ -90,7 +96,7 @@ type RecordedAnchorSnapshot = Readonly<{
 }>;
 
 async function readRecordedAnchorSnapshot(
-  target: Pick<GraphBackend, "execute" | "dialect">,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   wallTime: string,
@@ -117,8 +123,8 @@ async function readRecordedAnchorSnapshot(
   // rather than retaining a named statement with the old result descriptor.
   markForceCustomPlan(query);
   const rows = await withRecordedRelationsPrecondition(
-    target.execute<RecordedAnchorSnapshot>(query),
-    { dialect: target.dialect, surface },
+    dispatch<RecordedAnchorSnapshot>(target, "execute", query),
+    { dialect: operationFacts(target).dialect, surface },
   );
   return rows[0];
 }
@@ -265,8 +271,7 @@ export async function pruneRecordedAnchors(
       { graphId: context.graphId, dialect: context.backend.dialect },
     );
   const { backend, schema, graphId } = context;
-  const assertStorage = backend.assertBaseSchemaCurrent;
-  if (assertStorage === undefined)
+  if (!hasStatement(backend, "assertBaseSchemaCurrent"))
     throw new ConfigurationError(
       "recordedAnchorPruning requires backend.assertBaseSchemaCurrent.",
       {
@@ -278,7 +283,7 @@ export async function pruneRecordedAnchors(
     );
   validateCanonicalIsoDate(before, "before");
   const limit = pruneLimit(options);
-  await assertStorage();
+  await dispatch(backend, "assertBaseSchemaCurrent");
   return runRetriedUnit(
     {
       target: backend,
@@ -289,15 +294,14 @@ export async function pruneRecordedAnchors(
       backend.transaction(async (transaction: StoreTransactionBackend) => {
         // This unit opened the transaction: its session opens here, and
         // the unit runs as one operation of it.
-        const target = enterOperation(
-          openTransactionSession(transaction),
-        ).backend;
+        const operation = enterOperation(openTransactionSession(transaction));
+        const target = operation.backend;
         // The same transaction-scoped graph fence used by writers, clear, and owner rotation.
         // The session this unit opened itself: no capture scope is bound to
         // it, so it has no memo.
         await lockRecordedGraphWrite(target, graphId, undefined);
         const row = await readRecordedAnchorSnapshot(
-          target,
+          operation,
           schema,
           graphId,
           before,
@@ -345,7 +349,7 @@ export async function pruneRecordedAnchors(
             "Recorded pruning has no logged coverage start.",
             { graphId },
           );
-        const batches = await target.execute<
+        const batches = await dispatch<
           Readonly<{
             deleted_count: unknown;
             first_revision: unknown;
@@ -353,6 +357,8 @@ export async function pruneRecordedAnchors(
             has_more: unknown;
           }>
         >(
+          operation,
+          "execute",
           asCompiledSelectSql(sql`
             SELECT deletion_range.*, EXISTS (
               SELECT 1 FROM ${recordedAnchorsTable(schema)} anchors
@@ -380,7 +386,9 @@ export async function pruneRecordedAnchors(
             retainedRevision: revision,
           };
           // Publish the logical coverage floor in the SAME commit as this bounded deletion.
-          const written = await target.execute(
+          const written = await dispatch(
+            operation,
+            "execute",
             asCompiledWriteRowsSql(sql`
               UPDATE ${schema.recordedClockTable} SET ${sql.identifier(RECORDED_ANCHOR_RETENTION_COLUMN)}=${JSON.stringify(state)} WHERE graph_id=${graphId}
                 AND revision>=${revision}
@@ -397,7 +405,9 @@ export async function pruneRecordedAnchors(
         if (deletedCount > 0) {
           const firstRevision = Number(batch.first_revision);
           const lastRevision = Number(batch.last_revision);
-          const deleted = await target.execute(
+          const deleted = await dispatch(
+            operation,
+            "execute",
             asCompiledWriteRowsSql(sql`
               DELETE FROM ${recordedAnchorsTable(schema)} AS anchors
               WHERE ${recordedAnchorScope(schema, graphId, row.origin)}

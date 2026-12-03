@@ -1,3 +1,4 @@
+import { dispatch } from "../backend/statements";
 import {
   isLiveNodeRow,
   isTombstonedNodeRow,
@@ -443,7 +444,14 @@ async function transitionInExclusiveSection<
   const { backend } = transitionOperation;
   const rows = await settleAll(
     uniqueSources.map(
-      (source) => () => backend.getNode(scope.graphId, source.kind, source.id),
+      (source) => () =>
+        dispatch(
+          transitionOperation,
+          "getNode",
+          scope.graphId,
+          source.kind,
+          source.id,
+        ),
     ),
   );
   const sourceRows = uniqueSources.map((source, index): SourceRow => {

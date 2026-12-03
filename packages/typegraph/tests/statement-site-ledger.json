@@ -305,7 +305,7 @@
       "b": 10
     },
     "src/provenance/transition.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -693,8 +693,11 @@
       "p": 0,
       "d": 0,
       "o": 0,
-      "v": 1,
-      "b": 1
+      "v": 0,
+      "b": 0,
+      "projectionMembers": [
+        "createHistoryStoreBackendProjection"
+      ]
     },
     "src/store/insert-dispatch.ts": {
       "s": 0,
@@ -913,7 +916,7 @@
       "b": 1
     },
     "src/store/recorded-adjacency.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -921,20 +924,23 @@
       "b": 1
     },
     "src/store/recorded-anchor-log.ts": {
-      "s": 6,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 1,
       "v": 0,
-      "b": 2
+      "b": 1
     },
     "src/store/recorded-capture.ts": {
-      "s": 22,
-      "p": 17,
+      "s": 1,
+      "p": 0,
       "d": 1,
-      "o": 6,
-      "v": 3,
-      "b": 17
+      "o": 5,
+      "v": 1,
+      "b": 14,
+      "projectionMembers": [
+        "createRecordedBackend"
+      ]
     },
     "src/store/recorded-capture/clock.ts": {
       "s": 6,
@@ -945,7 +951,7 @@
       "b": 22
     },
     "src/store/recorded-capture/flush.ts": {
-      "s": 3,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -993,12 +999,16 @@
       "b": 4
     },
     "src/store/recorded-read-service.ts": {
-      "s": 4,
-      "p": 1,
+      "s": 0,
+      "p": 0,
       "d": 0,
       "o": 0,
-      "v": 3,
-      "b": 11
+      "v": 0,
+      "b": 5,
+      "projectionMembers": [
+        "recordedReadExecutionMembers",
+        "createRecordedReadBackend"
+      ]
     },
     "src/store/resolved-mutation-set.ts": {
       "s": 0,
