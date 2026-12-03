@@ -20,6 +20,7 @@ import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 import {
+  classifyAccess,
   EXCLUDED_ACCESS_SITES,
   GUARDED_FACADE_SITES,
   isGuardedFacadeSite,
@@ -218,6 +219,38 @@ describe("live bundle member access scan (I6, T21)", () => {
       isGuardedFacadeSite("store/other.ts", "executeStatement", guarded),
     ).toBe(false);
     expect(isGuardedFacadeSite(file, "executeRaw", guarded)).toBe(false);
+
+    const bundled = new Set(["executeStatement"]);
+    expect(
+      classifyAccess(
+        file,
+        "executeStatement",
+        "facade",
+        guarded,
+        bundled,
+        new Set(),
+      ),
+    ).toBe("guarded-facade");
+    expect(
+      classifyAccess(
+        file,
+        "executeStatement",
+        "facade",
+        unguarded,
+        bundled,
+        new Set(),
+      ),
+    ).toBe("pilot");
+    expect(
+      classifyAccess(
+        "store/materialize-removals.ts",
+        "executeStatement",
+        "facade",
+        guarded,
+        bundled,
+        new Set(),
+      ),
+    ).toBe("pilot");
 
     const guardedRows = scan.rows.filter(
       (row) => row.class === "guarded-facade",

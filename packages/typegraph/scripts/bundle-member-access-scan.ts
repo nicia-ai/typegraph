@@ -564,7 +564,7 @@ const EXCLUDED_ACCESS_KEYS: ReadonlySet<string> = new Set(
   ),
 );
 
-function classifyAccess(
+export function classifyAccess(
   file: string,
   member: string,
   arm: BundleMemberAccessRow["arm"],
@@ -581,8 +581,10 @@ function classifyAccess(
     return "excluded";
   }
   if (bundledMembers.has(member)) {
-    if (arm === "facade" && isGuardedFacadeSite(file, member, node)) {
-      return "guarded-facade";
+    if (arm === "facade") {
+      return isGuardedFacadeSite(file, member, node) ? "guarded-facade" : (
+          "pilot"
+        );
     }
     if (
       STATICALLY_REQUIRED_SITES.some(
