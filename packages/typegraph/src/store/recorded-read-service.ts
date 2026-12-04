@@ -1,5 +1,5 @@
 import { deriveBackend, projectGraphBackend } from "../backend/derive-backend";
-import { dispatch } from "../backend/statements";
+import { dispatch, operationFacts } from "../backend/statements";
 import {
   type EdgeRow,
   type GraphBackend,
@@ -44,6 +44,7 @@ import {
   narrowSessionSurface,
   openRootTransaction,
   type OperationBackend,
+  type OperationEntry,
   type StatementBackend,
   type TransactionSession,
   withSessionOpener,
@@ -152,8 +153,8 @@ export type RecordedReadService = Readonly<{
  * bound-parameter ceiling less the statement's fixed binds, so Postgres point
  * reads page thousands of ids per round-trip instead of a dialect-blind 900.
  */
-function recordedPointReadIdChunk(backend: GraphBackend): number {
-  const budget = recordedBindParamBudget(backend);
+function recordedPointReadIdChunk(backend: OperationEntry): number {
+  const budget = recordedBindParamBudget(operationFacts(backend));
   return Math.max(1, budget - RECORDED_POINT_READ_FIXED_BIND_PARAMS);
 }
 

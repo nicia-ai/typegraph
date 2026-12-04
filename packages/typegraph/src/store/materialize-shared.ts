@@ -7,6 +7,7 @@
 import { dispatch, hasStatement } from "../backend/statements";
 import { type GraphBackend } from "../backend/types";
 import { settleAll } from "../utils/settle-all";
+import type { OperationEntry } from "./operation-scope";
 import { rootAdmitsConcurrentCalls } from "./root-savepoint-units";
 
 /**
@@ -23,15 +24,27 @@ import { rootAdmitsConcurrentCalls } from "./root-savepoint-units";
  * PostgreSQL focused ensures retry their catalog uniqueness race.
  */
 export async function ensureFocusedStatusTable(
-  backend: GraphBackend,
-  ensureFocused: (() => Promise<void>) | undefined,
+  source: OperationEntry,
+  key: "ensureKindRemovalsTable" | "ensureIndexMaterializationsTable",
 ): Promise<void> {
-  if (ensureFocused !== undefined) {
-    await ensureFocused();
-    return;
+  switch (key) {
+    case "ensureKindRemovalsTable": {
+      if (hasStatement(source, "ensureKindRemovalsTable")) {
+        await dispatch(source, "ensureKindRemovalsTable");
+        return;
+      }
+      break;
+    }
+    case "ensureIndexMaterializationsTable": {
+      if (hasStatement(source, "ensureIndexMaterializationsTable")) {
+        await dispatch(source, "ensureIndexMaterializationsTable");
+        return;
+      }
+      break;
+    }
   }
-  if (hasStatement(backend, "bootstrapTables")) {
-    await dispatch(backend, "bootstrapTables");
+  if (hasStatement(source, "bootstrapTables")) {
+    await dispatch(source, "bootstrapTables");
   }
 }
 

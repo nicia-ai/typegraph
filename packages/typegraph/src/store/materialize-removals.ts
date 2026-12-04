@@ -190,7 +190,7 @@ export async function materializeRemovals(
     );
   }
 
-  await ensureFocusedStatusTable(backend, backend.ensureKindRemovalsTable);
+  await ensureFocusedStatusTable(backend, "ensureKindRemovalsTable");
 
   // Recovery path: `removeKinds()` commits the schema-version diff
   // (kind dropped from `nodes`/`edges`) BEFORE recording the cleanup

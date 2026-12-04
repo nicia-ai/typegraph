@@ -1,5 +1,6 @@
 import { backendDerivationRoot } from "../../backend/derive-backend";
 import {
+  type BackendFactsSource,
   dispatch,
   hasStatement,
   operationFacts,
@@ -1021,7 +1022,7 @@ export class ExecutableRelationQuery<
    * backend, then one execution entered from the configuration.
    */
   async #executeConfigured(
-    source: StatementSource,
+    source: BackendFactsSource,
   ): Promise<readonly Result[]> {
     this.#assertExecutable();
     return this.#fetchRows(

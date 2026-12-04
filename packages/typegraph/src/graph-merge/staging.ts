@@ -1,4 +1,3 @@
-import { requireDefined } from "../utils/presence";
 /**
  * Staging (design §6.4 rule 1, T7): run the state-diff (T3) for EVERY branch,
  * tag each diff item with its origin {@link BranchId}, and assemble the UNION
@@ -35,6 +34,8 @@ import { requireDefined } from "../utils/presence";
  *   guaranteed unchanged on both sides, so the staged `StagingSet` is
  *   identical to what a full enumeration would have produced.
  */
+import { lineageSessionOf } from "../store/recorded-capture/lineage";
+import { requireDefined } from "../utils/presence";
 import { lineageDeltaSinceAnchor } from "./base-version";
 import type { CandidateIdentityScope } from "./candidate-identity-closure";
 import { compareStrings, type MergeKey, mergeKey } from "./node-key";
@@ -299,7 +300,7 @@ export async function branchPruneTo<G extends GraphDef>(
   // only session available this far outside any transaction.
   const forkDelta = await safeLineageDelta(() =>
     forkLineage.changesSince(
-      storeBackend(branch.store),
+      lineageSessionOf(storeBackend(branch.store)),
       forkRevision,
       branch.store.graphId,
     ),
@@ -333,7 +334,7 @@ async function branchPruneFromRecordedAncestor<G extends GraphDef>(
   if (lineage === undefined) return undefined;
   const delta = await safeLineageDelta(() =>
     lineage.changesSince(
-      storeBackend(branch.store),
+      lineageSessionOf(storeBackend(branch.store)),
       forkRevision,
       branch.store.graphId,
     ),

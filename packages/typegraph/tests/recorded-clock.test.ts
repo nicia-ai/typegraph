@@ -34,6 +34,10 @@ import {
   recordedClockAdvisoryLockSql,
   recordedGraphWriteAdvisoryLockSql,
 } from "../src/store/recorded-capture";
+import {
+  readRevisionOriginState,
+  readRevisionOriginStateFrom,
+} from "../src/store/recorded-capture/clock";
 import { createTestBackend, recordedRevisionFromDriver } from "./test-utils";
 
 const Item = defineNode("Item", {
@@ -346,5 +350,34 @@ describe("recorded commit clock", () => {
         ),
       ),
     ).toBe(7);
+  });
+
+  it("refuses an empty persisted revision origin through the port and the source entry alike", async () => {
+    const backend = createTestBackend();
+    await createStoreWithSchema(clockGraph, backend, {
+      revisionTracking: true,
+    });
+    if (backend.executeStatement === undefined) {
+      throw new Error("test backend must execute statements");
+    }
+    const schema = createSqlSchema(backend.tableNames);
+    await backend.executeStatement(
+      asCompiledStatementSql(sql`
+        DELETE FROM ${schema.revisionOriginsTable} WHERE graph_id = ${clockGraph.id}
+      `),
+    );
+    await backend.executeStatement(
+      asCompiledStatementSql(sql`
+        INSERT INTO ${schema.revisionOriginsTable} (graph_id, origin)
+        VALUES (${clockGraph.id}, ${""})
+      `),
+    );
+
+    await expect(
+      readRevisionOriginStateFrom(backend, schema, clockGraph.id),
+    ).rejects.toThrow("Revision origin row contained an invalid origin");
+    await expect(
+      readRevisionOriginState(backend, schema, clockGraph.id),
+    ).rejects.toThrow("Revision origin row contained an invalid origin");
   });
 });

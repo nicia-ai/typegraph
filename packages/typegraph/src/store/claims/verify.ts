@@ -27,7 +27,11 @@
  */
 import type { BATCH_POINT_READ } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
-import { operationFacts } from "../../backend/statements";
+import {
+  type LegacyStatementSource,
+  operationFacts,
+  type StatementSource,
+} from "../../backend/statements";
 import type {
   ClaimEdgeCardinalityParams,
   ConstraintFenceViolationRows,
@@ -826,7 +830,7 @@ export async function verifyConstraintFences(
  */
 export async function compositionWindowOverlapViolations(
   registry: KindRegistry,
-  backend: GraphReadBackend,
+  backend: StatementSource,
   graphId: string,
   edgeKinds: readonly string[],
 ): Promise<readonly ConstraintFenceViolation[]> {
@@ -854,7 +858,7 @@ export async function compositionWindowOverlapViolations(
  * and the schema-commit preflight (`src/schema/tightening-preflight.ts`).
  */
 export async function compositionFutureWindowViolations(
-  backend: GraphReadBackend,
+  backend: StatementSource,
   graphId: string,
   edgeKinds: readonly string[],
 ): Promise<readonly ConstraintFenceViolation[]> {
@@ -885,7 +889,7 @@ export async function compositionFutureWindowViolations(
  */
 async function compositionExistenceViolations(
   registry: KindRegistry,
-  backend: GraphReadBackend,
+  backend: GraphReadBackend & LegacyStatementSource,
   graphId: string,
   partKinds: readonly string[],
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,

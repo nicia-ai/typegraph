@@ -3,6 +3,7 @@
  */
 import { backendDerivationRoot } from "../../backend/derive-backend";
 import {
+  type BackendFactsSource,
   dispatch,
   hasStatement,
   operationFacts,
@@ -594,7 +595,7 @@ export class ExecutableQuery<
   }
 
   #executeOnBackend<T>(
-    source: StatementSource,
+    source: BackendFactsSource,
     promise: Promise<T>,
     surface: string,
   ): Promise<T> {

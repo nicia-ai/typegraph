@@ -911,7 +911,7 @@ async function planCascadingNodeDelete<G extends GraphDef>(
         id: node.id,
         onDelete: getNodeRegistration(ctx.graph, node.kind).onDelete,
       },
-      target,
+      (params) => dispatch(target, "findEdgesConnectedTo", params),
       withCascadeConsumedEdges(nodePolicy, effects.removedEdgeIds),
     );
     for (const edgeId of verdict.removedEdgeIds) {

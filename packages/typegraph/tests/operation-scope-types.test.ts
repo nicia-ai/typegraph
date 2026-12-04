@@ -1,6 +1,9 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 
-import { withOverrides } from "../src/backend/statements";
+import {
+  type Operation as FacadeOperation,
+  withOverrides,
+} from "../src/backend/statements";
 import type {
   GraphBackend,
   SchemaCommitPreflightBackend,
@@ -30,6 +33,7 @@ import {
   type TransactionSession,
 } from "../src/store/operation-scope";
 import type { executeEdgeCreate } from "../src/store/operations/edge-operations";
+import { withEntryOperation } from "../src/store/statements";
 import { createTestBackend } from "./test-utils";
 
 type EdgeCreateBackend = Parameters<typeof executeEdgeCreate>[2];
@@ -136,6 +140,16 @@ describe("operation-scoped statement targets", () => {
 
   it("keeps a session operation's type when overriding statements", () => {
     expectTypeOf(overriddenSessionOperation).returns.toEqualTypeOf<Operation>();
+  });
+
+  it("hands an entry's callback the operation its call runs under", () => {
+    expectTypeOf(withEntryOperation)
+      .parameter(0)
+      .toEqualTypeOf<OperationEntry>();
+    expectTypeOf(withEntryOperation)
+      .parameter(1)
+      .parameter(0)
+      .toEqualTypeOf<FacadeOperation>();
   });
 });
 

@@ -95,7 +95,7 @@ import {
  */
 const RAW_STATEMENT_TARGET_BASELINE = {
   "operations/edge": 9,
-  "operations/node": 8,
+  "operations/node": 7,
   "operations/composition": 15,
   "operations/write": 2,
   "recorded-capture": 22,

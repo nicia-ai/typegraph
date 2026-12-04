@@ -13,6 +13,7 @@ import {
   populatedSchemaKinds,
 } from "../backend/schema-kind-emptiness";
 import {
+  type BackendFactsSource,
   dispatch,
   hasStatement,
   operationFacts,
@@ -1549,7 +1550,7 @@ export async function ensureIdentityStorageOnAdoptedBaseSchema(
 }
 
 function assertGraphEdgeMatchIdentitySupport(
-  source: StatementSource,
+  source: BackendFactsSource,
   graph: GraphDef,
 ): void {
   const { capabilities } = operationFacts(source);

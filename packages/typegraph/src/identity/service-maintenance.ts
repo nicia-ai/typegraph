@@ -1,4 +1,9 @@
-import { dispatch, operationFacts } from "../backend/statements";
+import {
+  type BackendFactsSource,
+  dispatch,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import {
   ConfigurationError,
@@ -101,9 +106,14 @@ export type IdentityRebuildContext<G extends GraphDef> = Pick<
  * {@link validateIdentityForContext} are also called by lower-level
  * preflights that do not go through `Store`'s constructor.
  */
-function requireAtomicIdentityBackend(backend: Backend, graphId: string): void {
+function requireAtomicIdentityBackend(
+  backend: BackendFactsSource,
+  graphId: string,
+): void {
   if (!operationFacts(backend).capabilities.execution.interactiveTransactions) {
-    const verdict = resolveBatchWriteVerdict(backend, { needs: "identity" });
+    const verdict = resolveBatchWriteVerdict(operationFacts(backend), {
+      needs: "identity",
+    });
     throw new ConfigurationError(
       "Operational Identity requires atomic transaction support." +
         batchRefusalSuffix(verdict),
@@ -253,7 +263,7 @@ type AffectedIdentityClasses = Readonly<{
  */
 async function loadAffectedIdentityClasses<G extends GraphDef>(
   ctx: IdentityConsistencyContext<G>,
-  target: Backend,
+  target: StatementSource,
   seeds: readonly PlainNodeRef[],
 ): Promise<AffectedIdentityClasses> {
   const classes = await loadCurrentStructuralClassComponents(
@@ -318,7 +328,7 @@ function firstMemberOfKind(
  */
 async function findAffectedClassInconsistency<G extends GraphDef>(
   ctx: IdentityConsistencyContext<G>,
-  target: Backend,
+  target: StatementSource,
   seeds: readonly PlainNodeRef[],
 ): Promise<AffectedClassInconsistency | undefined> {
   const classes = await loadAffectedIdentityClasses(ctx, target, seeds);
@@ -504,7 +514,7 @@ export async function assertAffectedIdentityClassesConsistent<
  * @internal
  */
 export async function deleteAssertionsTouchingKinds(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   kinds: readonly string[],
@@ -571,7 +581,7 @@ export async function deleteAssertionsTouchingKinds(
  * @internal
  */
 export async function hasAssertionsTouchingKinds(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   kinds: readonly string[],
@@ -615,7 +625,7 @@ export async function hasAssertionsTouchingKinds(
  * @internal
  */
 export async function purgeAssertionsWithUnregisteredKinds(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   registeredKinds: ReadonlySet<string>,
@@ -654,7 +664,7 @@ export async function purgeAssertionsWithUnregisteredKinds(
  * on a hot write path.
  */
 export async function snapshotIdentityClosureClasses(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<ReadonlyMap<string, readonly PlainNodeRef[]>> {
@@ -743,7 +753,7 @@ function fillLiveSingletons(
  * enablement folding two previously-untouched singletons.
  */
 export async function diffFullRebuildTransitions(
-  target: Backend,
+  target: StatementSource,
   ctx: Pick<
     IdentityServiceContext<GraphDef>,
     "graphId" | "registry" | "schema"
@@ -843,7 +853,7 @@ export async function liveNodeKindsSharingIds(
     IdentityServiceContext<GraphDef>,
     "graphId" | "registry" | "schema"
   >,
-  target: Backend,
+  target: StatementSource,
   ids: readonly string[],
 ): Promise<ReadonlyMap<string, ReadonlySet<string>>> {
   const uniqueIds = [...new Set(ids)];
@@ -898,7 +908,7 @@ type FoldContext = Pick<
  */
 async function validateFoldPeers(
   ctx: FoldContext,
-  rawTarget: Backend,
+  rawTarget: StatementSource,
   references: readonly PlainNodeRef[],
 ): Promise<readonly PlainNodeRef[]> {
   const liveKindsById = await liveNodeKindsSharingIds(
@@ -1055,7 +1065,7 @@ async function writeIdentityFold(
  * a created node's own fold materializes at create time.
  */
 async function hasMaterializedIdentityClass(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ref: PlainNodeRef,
@@ -1089,7 +1099,7 @@ async function hasMaterializedIdentityClass(
  * their own instant.
  */
 async function readNodeDeletionInstant(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ref: PlainNodeRef,
@@ -1114,7 +1124,7 @@ async function readNodeDeletionInstant(
 
 /** Reads a node's currently stored `valid_to`, as it stands BEFORE the write in progress applies it. */
 async function readNodeValidTo(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ref: PlainNodeRef,
@@ -1140,7 +1150,7 @@ async function readNodeValidTo(
 /** Refuses a finite node window end that an open or later-ending identity assertion touching `ref` would outlive. */
 async function refuseStrandedAssertionHistory(
   ctx: Pick<IdentityServiceContext<GraphDef>, "graphId" | "schema">,
-  rawTarget: Backend,
+  rawTarget: StatementSource,
   ref: PlainNodeRef,
   validTo: string,
 ): Promise<void> {
