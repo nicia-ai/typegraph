@@ -147,11 +147,6 @@ async function runRecordedClockState(
   };
 }
 
-type RecordedClockBackend = Pick<
-  GraphBackend,
-  "capabilities" | "dialect" | "execute" | "executeStatement"
->;
-
 type RevisionOriginBackend = Pick<
   GraphBackend,
   "dialect" | "ensureRevisionOriginsTable" | "execute" | "executeStatement"
@@ -1314,7 +1309,7 @@ export async function resetRevisionOrigin(
  * to resolve a bare `revision` against two candidate rows.
  */
 async function writeRecordedClock(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   parts: RecordedClockParts,
@@ -1354,7 +1349,7 @@ async function writeRecordedClock(
  * that arm would put an unfalsifiable extra SELECT on every captured write.
  */
 async function assertRecordedClockAdvanced(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   revision: number,
@@ -1376,7 +1371,7 @@ async function assertRecordedClockAdvanced(
 }
 
 async function lockRecordedClock(
-  target: RecordedClockBackend,
+  source: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,
@@ -1384,12 +1379,15 @@ async function lockRecordedClock(
   // Serialize the read/advance/write sequence per graph. Without this,
   // concurrent transactions can read the same previous clock value and
   // allocate the same recorded instant.
+  const target = fenceTargetOf(source);
   const plan = resolveWriteFencePlan(target);
   const fence = requireWriteFence(plan, "recorded clock allocation", "keyed");
   switch (fence.kind) {
     case "lock":
     case "row": {
-      await target.execute(
+      await dispatch(
+        source,
+        "execute",
         asControlSql(
           asCompiledRowsSql(
             fence.sql.acquireKeyed(
@@ -1407,7 +1405,7 @@ async function lockRecordedClock(
       // Bundled transactions open BEGIN IMMEDIATE, so the lock is already held.
       if (ownsWriteLock) return;
       await executeStatement(
-        target,
+        source,
         sql`
           INSERT INTO ${schema.recordedClockTable} (graph_id, revision, recorded_at)
           VALUES (${graphId}, ${RECORDED_MIN_REVISION}, ${RECORDED_MIN_TIME})
@@ -1453,7 +1451,7 @@ function requireTypeGraphClockParts(
 }
 
 async function allocateRecordedCommitInternal(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,
@@ -1494,7 +1492,10 @@ async function allocateRecordedCommitInternal(
     await recordedAnchorOwner(schema, origin),
   );
   await writeRecordedClock(target, schema, graphId, { revision, recordedAt });
-  if (retainAnchor && target.capabilities.recordedAnchorLookup === true) {
+  if (
+    retainAnchor &&
+    operationFacts(target).capabilities.recordedAnchorLookup === true
+  ) {
     await executeStatement(
       target,
       sql`
@@ -1522,7 +1523,7 @@ async function allocateRecordedCommitInternal(
  * remains one revision rather than being advanced twice.
  */
 export async function advanceRevisionClock(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,
@@ -1540,7 +1541,7 @@ export async function advanceRevisionClock(
 
 /** All allocator entry points translate missing upgraded relations consistently. */
 export function allocateRecordedCommit(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,
@@ -1556,6 +1557,6 @@ export function allocateRecordedCommit(
       previousRevision,
       retainAnchor,
     ),
-    { dialect: target.dialect, surface: "recorded-allocation" },
+    { dialect: operationFacts(target).dialect, surface: "recorded-allocation" },
   );
 }
