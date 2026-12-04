@@ -83,7 +83,10 @@ const STATICALLY_REQUIRED_COUNT = 2;
 // heterogeneous node upsert: 166 -> 162.
 // The node write pipeline's statement-facade conversion probes and then
 // dispatches `findEdgesConnectedToNodes`: 162 -> 163.
-const REASONED_FLOOR = 163;
+// Kind-removal provisioning moves behind the shared focused status-table
+// provisioner, and the recorded-capture isolation guard reads `fenceSql` from
+// its source's facts once: 163 -> 161.
+const REASONED_FLOOR = 161;
 // Cached projection/relation rows and scalar terminals use executeRaw through
 // the rawStatementReuse bundle; bulk import also adds one endpoint-set read.
 // Adopted vector evolution checks the root capability before fencing and
@@ -145,8 +148,11 @@ const REASONED_FLOOR = 163;
 // heterogeneous endpoint-set read (three sites, ceiling 10 -> 13) and the
 // optional batch delete, hard delete and resolved-node update members within
 // their ceilings: 244 -> 251 live, 277 -> 280 declared.
-const DEFERRED_LIVE_TOTAL = 251;
-const DEFERRED_DECLARED_TOTAL = 280;
+// The lineage session over a source dispatches `executeRaw` by key, and the
+// composition-cascade endpoint-set read probes and then dispatches its member:
+// 251 -> 253 live, 280 -> 282 declared.
+const DEFERRED_LIVE_TOTAL = 253;
+const DEFERRED_DECLARED_TOTAL = 282;
 const EXCLUDED_COUNT = 5;
 // Lineage source selection reads the backend's own `lineage` once instead of
 // twice (the read-set fence binds it for its key-delta filter): 387 -> 386.
@@ -171,8 +177,8 @@ const TOTAL_ROW_COUNT = 428;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",
-  "identity/sql-target.ts:98#executeStatement",
-  "identity/sql-target.ts:152#executeStatement",
+  "identity/sql-target.ts:104#executeStatement",
+  "identity/sql-target.ts:158#executeStatement",
   "store/recorded-capture/guards.ts:78#executeStatement",
   "store/recorded-capture/guards.ts:99#executeStatement",
 ] as const;

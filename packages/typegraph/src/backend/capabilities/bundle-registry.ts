@@ -977,8 +977,10 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   fenceSql: {
     kind: "reasoned",
     reason:
-      "The write-fence lock spelling a backend's `writeFence: { mechanism: \"advisory\" }` declaration requires. Every lock site reads it exclusively through the resolved `WriteFencePlan`'s `sql` field (`resolveWriteFencePlan`/`requireWriteFence` in `backend/capabilities/write-fence.ts`). The exceptions are the two session-isolation reads, which take the bare `isolationFactExpression` and are gated on `dialect`, not on a resolved fence plan, so there is no plan to read it through: `assertRecordedCaptureTransactionIsolation` (`store/recorded-capture/guards.ts`) reads `target.fenceSql` directly, and the graph storage inventory (`backend/graph-storage.ts`) folds the expression into its first count statement to report whether its counts shared one snapshot. The fourth is the statement facade's facts forwarder (`operationFacts` in `backend/statements.ts`), which reads it on behalf of its callers.",
-    accesses: 4,
+      "The write-fence lock spelling a backend's `writeFence: { mechanism: \"advisory\" }` declaration requires. Every lock site reads it exclusively through the resolved `WriteFencePlan`'s `sql` field (`resolveWriteFencePlan`/`requireWriteFence` in `backend/capabilities/write-fence.ts`). The exceptions are the two session-isolation reads, which take the bare `isolationFactExpression` and are gated on `dialect`, not on a resolved fence plan, so there is no plan to read it through: `assertRecordedCaptureTransactionIsolation` (`store/recorded-capture/guards.ts`) reads it once from its source's facts (`operationFacts`), and the graph storage inventory (`backend/graph-storage.ts`) folds the expression into its first count statement to report whether its counts shared one snapshot. The fourth is the statement facade's facts forwarder (`operationFacts` in `backend/statements.ts`), which reads it on behalf of its callers.",
+    // The recorded-capture isolation guard reads its source's facts once
+    // instead of the target's member twice: 4 -> 3.
+    accesses: 3,
   },
   commitSchemaVersionIfKindsEmpty: {
     kind: "reasoned",
@@ -1051,8 +1053,10 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   ensureKindRemovalsTable: {
     kind: "reasoned",
     reason:
-      "Kind-removal provisioning; the removal path's own gate is a schema-lifecycle decision with a single consumer (materialize-removals.ts) and no second theory to consolidate.",
-    accesses: 3,
+      "Kind-removal provisioning; the removal path's own gate is a schema-lifecycle decision with a single consumer (the focused status-table provisioner in materialize-shared.ts) and no second theory to consolidate.",
+    // Provisioning moved behind `ensureFocusedStatusTable`, which probes and
+    // dispatches it by key for both the Store and the removal path: 3 -> 2.
+    accesses: 2,
   },
   getAllKindRemovals: {
     kind: "reasoned",
@@ -1277,7 +1281,9 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     bundle: "rawStatementReuse",
     // Query projections and derived relations now share the compiled-SQL
     // template path for row and scalar terminals.
-    ceiling: 19,
+    // The lineage session over a source (`lineageSessionOf`,
+    // `store/recorded-capture/lineage.ts`) dispatches it by key: 19 -> 20.
+    ceiling: 20,
   },
   executeTemporaryStatement: {
     kind: "deferred",
@@ -1300,7 +1306,9 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     // The edge, node and composition-cascade statement-facade conversions
     // probe the member with hasStatement and then dispatch it by key, adding
     // one read at each of three hoisted sites.
-    ceiling: 13,
+    // `readCompositionEdgesAtRole` (composition-cascade.ts) takes a statement
+    // source, so it probes the member and dispatches it by key: 13 -> 14.
+    ceiling: 14,
   },
   fulltextSearch: {
     kind: "deferred",
