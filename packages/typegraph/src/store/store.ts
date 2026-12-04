@@ -561,6 +561,7 @@ import {
   memoizeAcquiredRecordedGraphWriteLock,
 } from "./recorded-capture/clock";
 import { requireCaptureStatements } from "./recorded-capture/guards";
+import { lineageSessionOf } from "./recorded-capture/lineage";
 import { assertNoRecordedCoordinate } from "./recorded-coordinate-guard";
 import {
   createRecordedReadService,
@@ -4233,7 +4234,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   async lineageRevisionNow(): Promise<EngineRevision | undefined> {
     const lineage = resolveLineage(this);
     if (lineage === undefined) return undefined;
-    return lineage.revision(this.#backend);
+    return lineage.revision(lineageSessionOf(this.#backend));
   }
 
   /**

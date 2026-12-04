@@ -52,6 +52,7 @@ import {
   operationEntryBackend,
   type StatementBackend,
 } from "../store/operation-scope";
+import { lineageSessionOf } from "../store/recorded-capture/lineage";
 import { withRootRead } from "../store/statements";
 import { canonicalizeProps, parseRowProps } from "./canonical-props";
 import { compareStrings } from "./node-key";
@@ -871,7 +872,7 @@ export async function lineageDeltaSinceAnchor<G extends GraphDef>(
       return undefined;
     }
     return recordedRelationsLineage(baseStore).changesSince(
-      storeBackend(baseStore),
+      lineageSessionOf(storeBackend(baseStore)),
       encodeRecordedLineageRevision(originMatch.liveOrigin, revisionAnchor),
       baseStore.graphId,
     );

@@ -168,6 +168,7 @@ import {
   assertRevisionChangesJournalReady,
   REVISION_JOURNAL_ENTITY,
 } from "../../backend/revision-journal";
+import { dispatch, operationFacts } from "../../backend/statements";
 import {
   type EngineRevision,
   type EntityKey,
@@ -201,11 +202,14 @@ import {
   sql,
   type SqlFragment,
 } from "../../query/sql-fragment";
-import { asCompiledSelectSql } from "../../query/sql-intent";
+import {
+  asCompiledSelectSql,
+  type CompiledRowsSql,
+} from "../../query/sql-intent";
 import { groupBy } from "../../utils/array";
 import { compareCodePoints } from "../../utils/compare";
 import { settleAll } from "../../utils/settle-all";
-import type { OperationBackend } from "../operation-scope";
+import type { OperationBackend, OperationEntry } from "../operation-scope";
 import { type ReadSetDelta } from "../read-set";
 import { settleRootCalls } from "../root-savepoint-units";
 import {
@@ -518,6 +522,30 @@ export type ReadSetRegion = Readonly<{ index: number }> &
  */
 export type ReadSetSession = LineageSession &
   Pick<OperationBackend, "capabilities" | "dialect">;
+
+/** The session a lineage port member reads on, sent through `source`. */
+export function lineageSessionOf(source: OperationEntry): LineageSession {
+  return {
+    execute: <Row>(query: CompiledRowsSql) =>
+      dispatch<Row>(source, "execute", query),
+    executeRaw: <Row>(sqlText: string, params: readonly unknown[]) =>
+      dispatch<Row>(source, "executeRaw", sqlText, params),
+  };
+}
+
+/** A read-set session over `source`: its statements and its facts. */
+export function readSetSessionOf(source: OperationEntry): ReadSetSession {
+  const facts = operationFacts(source);
+  return {
+    ...lineageSessionOf(source),
+    get dialect() {
+      return facts.dialect;
+    },
+    get capabilities() {
+      return facts.capabilities;
+    },
+  };
+}
 
 /**
  * The most keys a read-set refusal reports per changed scope, for its nodes
