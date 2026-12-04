@@ -15,10 +15,12 @@
  * both.
  */
 import { deriveBackend } from "../../backend/derive-backend";
+import { type Operation } from "../../backend/statements";
 import { type GraphBackend } from "../../backend/types";
 import { requireDefined } from "../../utils/presence";
 import {
   type OperationEntry,
+  operationEntryBackend,
   type OperationScoped,
   scopeWriteFrameTarget,
   type StatementBackend,
@@ -27,6 +29,7 @@ import {
   type GraphWriteLock,
   uncapturedGraphWriteLock,
 } from "../recorded-capture/clock";
+import { withEntryOperation } from "../statements";
 import {
   type OperationHookContext,
   type OperationOutcomeFacts,
@@ -187,12 +190,13 @@ function planFrame<K extends RowWorkKind, T>(
   rowWork: WriteRowWork<K, T>,
 ): WriteFrame<T> {
   return async (
-    target: StatementBackend,
+    _operation: Operation,
     lock: GraphWriteLock,
     transactionMode: WriteTransactionMode,
     frame: OperationEntry,
     revisionAdvance: FrameRevisionAdvance | undefined,
   ): Promise<T> => {
+    const target = operationEntryBackend(frame);
     if (plan.requiresIdentityLock) {
       const acquireIdentityLock = requireDefined(
         ctx.identityLock,
@@ -338,13 +342,15 @@ export function runAutocommitSingleStatementWritePlan<K extends RowWorkKind, T>(
     opContext,
     async () => {
       try {
-        return await planFrame(ctx, plan, rowWork)(
-          backend,
-          uncapturedGraphWriteLock(),
-          "none",
-          backend,
-          // Proven to owe no revision statement (see above).
-          undefined,
+        return await withEntryOperation(backend, (operation) =>
+          planFrame(ctx, plan, rowWork)(
+            operation,
+            uncapturedGraphWriteLock(),
+            "none",
+            backend,
+            // Proven to owe no revision statement (see above).
+            undefined,
+          ),
         );
       } catch (error) {
         if (!(error instanceof AutocommitWriteRequiresTransaction)) throw error;

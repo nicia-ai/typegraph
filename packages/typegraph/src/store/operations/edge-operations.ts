@@ -5040,7 +5040,7 @@ export async function executeEdgeGetOrCreateByEndpoints<G extends GraphDef>(
   > {
     return runInWriteEntryTransaction(
       entry,
-      (frame) => findCandidates(operationEntryBackend(frame)),
+      (frame) => findCandidates(frame),
       readOptionsForTransactionOpen(backend, { accessMode: "read_only" }),
     );
   }

@@ -879,7 +879,7 @@
       "d": 0,
       "o": 0,
       "v": 1,
-      "b": 6
+      "b": 5
     },
     "src/store/operations/write-fence-prelude.ts": {
       "s": 0,
@@ -903,7 +903,7 @@
       "d": 1,
       "o": 0,
       "v": 0,
-      "b": 17
+      "b": 15
     },
     "src/store/read-set-fence.ts": {
       "s": 0,
