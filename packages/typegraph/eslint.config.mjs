@@ -288,7 +288,7 @@ const OPERATION_BRAND_MESSAGE =
   "type, to the mints.";
 
 const OPERATION_BRAND_TYPE_NAMES =
-  "/^(OperationScoped|OperationBackend|StatementBackend|Operation|TransactionSession|OperationEntry|EntryScope|StoreTransactionBackend|StoreSchemaWriteTransaction|StoreSchemaPreflightMember|StoreCommitSchemaVersionWithPreflight|StoreSetActiveVersionWithPreflight|StoreAdoptSchemaWriteTransaction|StoreAdoptedSchemaWriteTransaction)$/";
+  "/^(OperationScoped|OperationBackend|StatementBackend|Operation|TransactionSession|OperationEntry|EntryScope|StoreTransactionBackend|StoreSchemaWriteTransaction|StoreSchemaPreflightMember|StoreCommitSchemaVersionWithPreflight|StoreSetActiveVersionWithPreflight|StoreAdoptSchemaWriteTransaction|StoreAdoptedSchemaWriteTransaction|GrantedSchemaWriteTransaction|GrantedCommitSchemaVersionWithPreflight|GrantedSetActiveVersionWithPreflight)$/";
 const OPERATION_MINT_NAMES =
   "/^(enterOperation|openTransactionSession|scopeWriteFrameTarget|storeSchemaWriteTransaction|storeCommitSchemaVersionWithPreflight|storeSetActiveVersionWithPreflight|storeAdoptSchemaWriteTransaction)$/";
 const OPERATION_BRAND_CONTEXT =

@@ -144,10 +144,8 @@ import {
 } from "../backend/statements";
 import type { SchemaWriteTransactionBackend } from "../backend/types";
 import {
-  enterOperation,
-  openTransactionSession,
+  type Operation,
   storeSchemaWriteTransaction,
-  type StoreTransactionBackend,
 } from "../store/operation-scope";
 import { settleAll } from "../utils/settle-all";
 import { encodeTupleKey } from "../utils/tuple-key";
@@ -385,14 +383,9 @@ async function claimSidecarOwnership(
   }
   return fence(
     graph.id,
-    async (
-      transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
-    ) => {
-      // The claim opened this transaction: its session opens here, and the
-      // claim is its one operation.
-      const operation = enterOperation(
-        openTransactionSession<SchemaWriteTransactionBackend>(transaction),
-      );
+    // The claim opened this transaction: its session opened with it, and the
+    // claim is its one operation.
+    async (operation: Operation<SchemaWriteTransactionBackend>) => {
       // Before the re-inspection, not after it: the drain is only worth anything
       // if no row can land between the read it authorizes and this transaction's
       // commit.
