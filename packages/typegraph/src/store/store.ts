@@ -558,7 +558,6 @@ import {
 import {
   acquiredGraphWriteLockFromCombinedFence,
   type GraphWriteLock,
-  memoizeAcquiredRecordedGraphWriteLock,
 } from "./recorded-capture/clock";
 import { requireCaptureStatements } from "./recorded-capture/guards";
 import { assertNoRecordedCoordinate } from "./recorded-coordinate-guard";
@@ -7540,12 +7539,6 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       } else {
         const acquisition = await clearFenceSession.acquireGraphWriteLock();
         if (this.#revisionTrackingEnabled && acquisition !== undefined) {
-          memoizeAcquiredRecordedGraphWriteLock(
-            controlTarget,
-            graphLockMemo,
-            this.graphId,
-            acquisition,
-          );
           graphLock = acquiredGraphWriteLockFromCombinedFence(
             controlTarget,
             this.graphId,

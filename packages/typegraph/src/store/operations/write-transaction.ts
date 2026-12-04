@@ -132,7 +132,6 @@ import {
   acquiredGraphWriteLockFromCombinedFence,
   acquiringGraphWriteFence,
   type GraphWriteLock,
-  memoizeAcquiredRecordedGraphWriteLock,
   uncapturedGraphWriteLock,
 } from "../recorded-capture/clock";
 import { registerSavepointState } from "../savepoint-state";
@@ -1513,12 +1512,6 @@ async function runWriteFrameBody<T>(
       const fenceParams = combinedSchemaGraphFence.params;
       const fenceAcquisition = await acquiringGraphWriteFence(target, () =>
         dispatch(target, "lockSchemaVersionAndGraphWrite", fenceParams),
-      );
-      memoizeAcquiredRecordedGraphWriteLock(
-        target,
-        recordedGraphLockMemoOf(frame),
-        ctx.graphId,
-        fenceAcquisition,
       );
       // The combined statement acquired the real advisory lock, so mint
       // graph/port-bound command coordination only after it returns.

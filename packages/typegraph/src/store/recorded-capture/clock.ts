@@ -287,19 +287,6 @@ function fenceAcquisitionOn(
 }
 
 /**
- * Transitional, until the command handoffs route through
- * {@link executeGraphCommand} and {@link assertGraphWriteLockConverges}.
- */
-export function graphWriteLockCoordinationFor(
-  source: ScopedStatementSource,
-  graphId: string,
-  lock: GraphWriteLock,
-  port: GraphCommandPort,
-): GraphCommandCoordination | undefined {
-  return coordinationOnPort(source, graphId, lock, port);
-}
-
-/**
  * Bind verified evidence to the exact port read by this command. A getter
  * may provide a different transparent wrapper for every dispatch.
  */
@@ -519,7 +506,7 @@ function ownGraphLockMemo(
  * in-flight acquisition whose rejection must retain the ordinary
  * eviction/error semantics.
  */
-export function memoizeAcquiredRecordedGraphWriteLock(
+function memoizeAcquiredRecordedGraphWriteLock(
   target: FenceTarget,
   graphLocks: RecordedGraphLockMemo | undefined,
   graphId: string,

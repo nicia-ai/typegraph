@@ -4166,7 +4166,7 @@ async function refuseFirstOrphan<G extends GraphDef>(
   ) => Promise<readonly MergePlanCompositionOrphan[]>,
 ): Promise<void> {
   const lock = await lockRecordedGraphWrite(
-    operation.backend,
+    operation,
     target.graphId,
     recordedGraphLockMemoOf(operation),
   );

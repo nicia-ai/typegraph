@@ -9,7 +9,6 @@ import {
 } from "../backend/capabilities/resolve";
 import {
   assertGraphCommandExecutionContext,
-  executeAuthoritativeGraphCommand,
   type GraphCommandExecutionContext,
 } from "../backend/command-contract";
 import { deriveBackend, projectGraphBackend } from "../backend/derive-backend";
@@ -93,6 +92,7 @@ import {
 import {
   allocateRecordedCommit,
   createRecordedGraphLockMemo,
+  executeGraphCommand,
   lockRecordedGraphWrite,
   type RecordedGraphLockMemo,
 } from "./recorded-capture/clock";
@@ -1670,7 +1670,7 @@ export function createRecordedBackend(
           );
         }
         const result = await capture((target) =>
-          executeAuthoritativeGraphCommand(target.commands, command),
+          executeGraphCommand(target, command),
         );
         return result;
       },

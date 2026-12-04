@@ -47,7 +47,6 @@ import {
   type BundleVerdictOf,
   type ClaimsVerdictThunk,
 } from "../../backend/capabilities/resolve";
-import { executeAuthoritativeGraphCommand } from "../../backend/command-contract";
 import { dispatch, hasStatement } from "../../backend/statements";
 import type { UpdateNodeSetResult } from "../../backend/types";
 import {
@@ -114,7 +113,10 @@ import {
   type StatementBackend,
   type StoreTransactionBackend,
 } from "../operation-scope";
-import { type GraphWriteLock } from "../recorded-capture/clock";
+import {
+  executeGraphCommand,
+  type GraphWriteLock,
+} from "../recorded-capture/clock";
 import { AutocommitWriteRequiresTransaction } from "./autocommit-single-statement";
 import {
   applyEdgeHardDelete,
@@ -640,10 +642,7 @@ export function createWriteSession(
               projections: work.projections,
             },
           };
-          const result = await executeAuthoritativeGraphCommand(
-            target.commands,
-            command,
-          );
+          const result = await executeGraphCommand(target, command);
           if (result.outcome === "unsupported") {
             return {
               row: await insertPortableNode(),
@@ -738,10 +737,7 @@ export function createWriteSession(
             work.claim,
             target,
             async () => {
-              const result = await executeAuthoritativeGraphCommand(
-                target.commands,
-                command,
-              );
+              const result = await executeGraphCommand(target, command);
               if (result.outcome === "rejected") {
                 return { row: undefined, projectionsFused: false };
               }
@@ -890,10 +886,7 @@ export function createWriteSession(
     },
 
     createEdgeWithPlan: async (command, beforeClaims) => {
-      const result = await executeAuthoritativeGraphCommand(
-        target.commands,
-        command,
-      );
+      const result = await executeGraphCommand(target, command);
       // Membership, not exact-arity identity: a two-axis declaration's
       // `unsupported` result still names only `"cardinalityClaim"` dimensions
       // (repeated per unmet claim), and `.every` over that non-empty tuple
@@ -917,10 +910,7 @@ export function createWriteSession(
             params: command.plan.params,
           },
         };
-        const retryResult = await executeAuthoritativeGraphCommand(
-          target.commands,
-          retryCommand,
-        );
+        const retryResult = await executeGraphCommand(target, retryCommand);
         return retryResult;
       }
       return result;
