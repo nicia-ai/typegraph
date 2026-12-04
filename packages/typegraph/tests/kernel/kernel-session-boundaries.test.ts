@@ -1,7 +1,7 @@
 /** KT-5(m/n/s): capture, evidence decision and backend derivation boundaries. */
 import { describe, expect, it } from "vitest";
 
-import { projectBackend } from "../../src/backend/derive-backend";
+import { backendKeys, projectBackend } from "../../src/backend/derive-backend";
 import { createKernel, kernelRefusalOf } from "../../src/backend/kernel";
 import type { CaptureOverrideTable } from "../../src/backend/kernel/api";
 import type { TransactionBackend } from "../../src/backend/types";
@@ -100,7 +100,7 @@ describe("KT-5 session boundaries", () => {
     const run = setup();
     const projection = projectBackend(
       run.fake.backend,
-      Object.keys(run.fake.backend) as (keyof TransactionBackend)[],
+      backendKeys(run.fake.backend) as (keyof TransactionBackend)[],
     );
     run.kernel.narrowSessionBackend(run.session, projection);
     const next = run.kernel.startCall(run.session, CHARGE, "read");

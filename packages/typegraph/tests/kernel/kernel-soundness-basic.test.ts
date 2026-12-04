@@ -89,6 +89,23 @@ describe("KT-5 generation lifetime", () => {
     ).toEqual([]);
     await expectEndedRefusal(kernel, operation, fake);
   });
+
+  it("(e) rejecting an adopted generation leaves rollback to the caller", async () => {
+    const fake = createFakeBackend();
+    const kernel = createKernel({});
+    const session = open(kernel, fake, "caller", "adopted");
+    const operation = kernel.startCall(session, CHARGE, "write");
+    kernel.endCall(operation, "ok", "no");
+    await kernel.settle(session, "threw");
+    await kernel.reject(session);
+    expect(kernel.view(session).outcome).toBe("rejected");
+    expect(
+      fake.wire.filter(
+        (entry) => entry.key === "COMMIT" || entry.key === "ROLLBACK",
+      ),
+    ).toEqual([]);
+    await expectEndedRefusal(kernel, operation, fake);
+  });
 });
 
 describe("KT-5 operation identity", () => {

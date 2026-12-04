@@ -15,7 +15,12 @@ import {
 } from "../../src/backend/types";
 
 type Outcome =
-  "resolve" | "statement-error" | "after-effect" | "engine-ended" | "hold";
+  | "resolve"
+  | "statement-error"
+  | "after-effect"
+  | "engine-ended"
+  | "no-transaction"
+  | "hold";
 export type FakeWireEntry = Readonly<{
   seq: number;
   key: string;
@@ -90,6 +95,8 @@ export function createFakeBackend(options: FakeBackendOptions = {}) {
       if (effect && (outcome === "resolve" || outcome === "after-effect"))
         effects.push({ key, args });
       if (outcome !== "resolve" && outcome !== "hold") {
+        if (outcome === "no-transaction")
+          throw new Error("cannot commit - no transaction is active");
         const abort =
           outcome !== "statement-error" || engine === "sqlite" ? "none"
           : savepoints.length > 0 ? "unit"
