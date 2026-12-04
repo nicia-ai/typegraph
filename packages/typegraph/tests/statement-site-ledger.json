@@ -919,7 +919,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/store/recorded-anchor-log.ts": {
       "s": 1,
@@ -1000,7 +1000,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 5,
+      "b": 4,
       "projectionMembers": [
         "recordedReadExecutionMembers",
         "createRecordedReadBackend"
