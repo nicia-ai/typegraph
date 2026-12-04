@@ -1108,7 +1108,7 @@ export function withKernelStep(
   const endStep = (): void => {
     STORE_KERNEL.endCall(call, "ok", "no");
   };
-  const stepSource = rebindOperation(source, source.backend, call);
+  const stepSource = withOwnCall(source, call);
   const result = runEndingOnThrow(() => step(stepSource, call), endStep);
   if (!isPromiseLike(result)) {
     endStep();
@@ -1750,7 +1750,6 @@ export function transactionContextNativeState(
 function rebindOperation<Engine extends TransactionBackend>(
   operation: Operation<Engine>,
   backend: OperationBackend,
-  ownCall?: SessionKernelOperation,
 ): Operation {
   const session: TransactionSession = operation[OPERATION_SESSION];
   const control: OperationBackend = operation.control;
@@ -1764,10 +1763,32 @@ function rebindOperation<Engine extends TransactionBackend>(
     [OPERATION_SINCE]: operation[OPERATION_SINCE],
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
-    [OPERATION_KERNEL]: ownCall,
+    [OPERATION_KERNEL]: undefined,
     backend,
     control,
   } as Operation;
+  /* eslint-enable no-restricted-syntax */
+}
+
+/**
+ * The same call's operation as `operation`, carrying `ownCall` as its own
+ * kernel call ({@link withKernelStep}): every handle `operation` holds, or
+ * binds through its root call, is inherited from it rather than read, so
+ * the step's statements go through exactly what `operation`'s go through.
+ */
+function withOwnCall(
+  operation: Operation,
+  ownCall: SessionKernelOperation,
+): Operation {
+  /* eslint-disable no-restricted-syntax -- This module is the mint: an operation of a session is built here and nowhere else. */
+  return {
+    __proto__: operation,
+    [OPERATION_IN_FLIGHT]: false,
+    [OPERATION_UNITS]: undefined,
+    [OPERATION_MARKS]: 0,
+    [OPERATION_BINDINGS]: undefined,
+    [OPERATION_KERNEL]: ownCall,
+  } as unknown as Operation;
   /* eslint-enable no-restricted-syntax */
 }
 
