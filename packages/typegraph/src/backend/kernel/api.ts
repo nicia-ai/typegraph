@@ -800,7 +800,9 @@ export type Kernel = Readonly<{
   ) => Promise<KernelOperation<B>>;
   /**
    * [Release] (N10) `open` → `RELEASE`; `pending` / `aborted` →
-   * `RELEASE_WITH_PENDING`; `failed` → closes with no statement and stays
+   * `RELEASE_WITH_PENDING` (the unit's state, never its in-flight count
+   * `pending`; an open unit with invocations in flight closes and stays in
+   * `units` until they settle); `failed` → closes with no statement and stays
    * `failed` (the spec's `Release` after `RollbackToFailed`); released /
    * rolled back / closed `failed` → `UNIT_CLOSED`. Under a `failed` ancestor
    * a unit refuses `UNIT_CLOSED` by path currency, before its own state is

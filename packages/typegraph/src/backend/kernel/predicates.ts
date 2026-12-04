@@ -198,14 +198,19 @@ function unitOpenRefusal(
   return undefined;
 }
 
-/** TLA `Release`: no release while `unit` or a unit inside it is pending, aborted, or has a statement in flight. */
+/**
+ * TLA `Release`: no release while `unit` or a unit inside it is `pending` or
+ * `aborted` (its `UnitState`). Base invocations in flight (the count
+ * `pending`, N9) never refuse: the closing unit stays in `units` until they
+ * settle (S14).
+ */
 function releaseRefusal(
   generation: GenerationView,
   unit: UnitId,
 ): KernelRefusal | undefined {
   for (const [id, candidate] of generation.units) {
     if (
-      (mustRollBack(candidate.state) || candidate.pending > 0) &&
+      mustRollBack(candidate.state) &&
       isDescendantOrSelf(generation, id, unit)
     ) {
       return REFUSAL.RELEASE_WITH_PENDING;
