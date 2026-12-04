@@ -1061,15 +1061,21 @@ export function kernelOperationOf(
 }
 
 /**
- * Runs `step` on a kernel operation whose call is live for exactly the step:
- * its root call's, when a bracket or an earlier lookup started it and it has
- * not ended; otherwise a step call started here and ended when `step`
- * settles, which never becomes the root's. `step` issues its statements on
- * `stepSource`: `source` itself, or, on a step call, the same call's
- * operation over `source`'s own handles, carrying the step call. A root
- * backend or any other legacy source runs `step` on itself with no kernel
- * operation. Throws a `CompilerInvariantError` rather than start a step call
- * once the session's end handshake has begun.
+ * Runs `step` on a kernel operation whose call is live for exactly the step,
+ * by the first of these that applies:
+ * - a root backend or any other legacy source: `step` runs on itself with no
+ *   kernel operation;
+ * - `source` carries its own call (a step's operation, so this step is nested
+ *   in that one): `step` runs on `source` and that call, and nothing starts or
+ *   ends here. Once that call ended, the kernel refuses its entries;
+ * - its root call is live (a bracket or an earlier lookup started it, and it
+ *   has not ended): `step` runs on `source` and that call;
+ * - otherwise a step call is started here and ended when `step` settles, and
+ *   never becomes the root's: `step` runs on the same call's operation over
+ *   `source`'s own handles, carrying the step call.
+ *
+ * Throws a `CompilerInvariantError` rather than start a step call once the
+ * session's end handshake has begun.
  */
 export function withKernelStep<T>(
   source: StatementSource,
@@ -1094,6 +1100,8 @@ export function withKernelStep(
 ): unknown {
   if (!(OPERATION_SESSION in source)) return step(source, undefined);
   const root = source[OPERATION_ROOT];
+  const own = source === root ? undefined : source[OPERATION_KERNEL];
+  if (own !== undefined) return step(source, own);
   const live = liveRootCall(root);
   if (live !== undefined) return step(source, live);
   const call = startSessionCall(root[OPERATION_SESSION]);
