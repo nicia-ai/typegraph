@@ -11,6 +11,7 @@ import {
   type FulltextSyncContext,
   syncFulltext,
 } from "../src/store/fulltext-sync";
+import { ensureFocusedStatusTable } from "../src/store/materialize-shared";
 import type { Operation } from "../src/store/operation-scope";
 
 declare const insertParams: InsertNodeParams;
@@ -42,10 +43,21 @@ function operationAdmissionPins(operation: Operation): Promise<void> {
   );
 }
 
+/** Never called: the status-table ensure takes its focused keys, not just the bootstrap. */
+function statusTablePins(
+  bootstrapOnly: KeyedSource<"bootstrapTables">,
+  operation: Operation,
+): void {
+  // @ts-expect-error a bootstrap-only source lacks the focused ensure members
+  void ensureFocusedStatusTable(bootstrapOnly, "ensureKindRemovalsTable");
+  void ensureFocusedStatusTable(operation, "ensureKindRemovalsTable");
+}
+
 describe("search-sync keyed sources", () => {
   it("name only the members their sync dispatches", () => {
     expectTypeOf(keyedMemberPins).toBeFunction();
     expectTypeOf(operationAdmissionPins).toBeFunction();
+    expectTypeOf(statusTablePins).toBeFunction();
     expectTypeOf<FulltextSyncContext["backend"]>().toExtend<
       KeyedSource<"upsertFulltext">
     >();
