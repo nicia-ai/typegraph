@@ -42,20 +42,16 @@ for (const engine of ["sqlite", "pg"] as const) {
     beforeAll(() => {
       graph = exploreSpecGraph(engine);
     });
-    it.fails(
-      `KT-F${engine === "sqlite" ? "1" : "2"}: matches every reachable key, history and distinct edge`,
-      async () => {
-        const result = await exploreKernelGraph(engine, graph);
-        const pins =
-          engine === "sqlite" ?
-            { states: 503, projections: 235, edges: 3588 }
-          : { states: 692, projections: 362, edges: 4543 };
-        expect(result).toMatchObject(pins);
-        expect(result.histories.size).toBe(8);
-        expect(result.maxDepth).toBe(9);
-        expect(result.replayMs).toBeLessThanOrEqual(15_000);
-      },
-      45_000,
-    );
+    it(`KT-F${engine === "sqlite" ? "1" : "2"}: matches every reachable key, history and distinct edge`, async () => {
+      const result = await exploreKernelGraph(engine, graph);
+      const pins =
+        engine === "sqlite" ?
+          { states: 503, projections: 235, edges: 3588 }
+        : { states: 692, projections: 362, edges: 4543 };
+      expect(result).toMatchObject(pins);
+      expect(result.histories.size).toBe(8);
+      expect(result.maxDepth).toBe(9);
+      expect(result.replayMs).toBeLessThanOrEqual(15_000);
+    }, 45_000);
   });
 }

@@ -215,7 +215,8 @@ function attempts(state: SpecState, engine: Engine): readonly SpecAttempt[] {
   result.push({ action: "LockOrderLost" });
   for (const how of ["returned", "threw"])
     result.push({ action: "Settle", params: [how] });
-  if (state.cb !== "running") result.push({ action: "End" });
+  if (state.cb === "returned") result.push({ action: "EndCommit" });
+  if (state.cb !== "running") result.push({ action: "EndReject" });
   return result;
 }
 
@@ -227,6 +228,7 @@ export async function apply(
   const call = slot === undefined ? undefined : run.slots[slot];
   const before = run.kernel.view(run.session);
   const wireStart = run.fake.wire.length;
+  let scriptedSequence: number | undefined;
   try {
     switch (attempt.action) {
       case "CallStart": {
@@ -247,6 +249,7 @@ export async function apply(
         if (attempt.action === "StatementError") {
           const next = (run.fake.wire.at(-1)?.seq ?? 0) + 1;
           run.fake.scripts.set(next, "statement-error");
+          scriptedSequence = next;
         }
         await run.kernel.dispatch(call.current, "insertNode", {
           graphId: "g",
@@ -275,6 +278,7 @@ export async function apply(
         if (attempt.action === "RollbackToFailed") {
           const next = (run.fake.wire.at(-1)?.seq ?? 0) + 1;
           run.fake.scripts.set(next, "statement-error");
+          scriptedSequence = next;
         }
         const result = await run.kernel.rollbackUnit(call.current);
         if (result.result === "ok") call.current = result.operation;
@@ -313,9 +317,10 @@ export async function apply(
             undefined
           : attempt;
       }
-      case "End": {
+      case "EndCommit":
+      case "EndReject": {
         const ending =
-          before.settle === "returned" ?
+          attempt.action === "EndCommit" ?
             run.kernel.commit(run.session)
           : run.kernel.reject(run.session);
         const settled = await Promise.race([
@@ -327,6 +332,7 @@ export async function apply(
         ]);
         if (!settled) return undefined;
         const outcome = run.kernel.view(run.session).outcome;
+        if (outcome === "open") return undefined;
         return { action: outcome === "committed" ? "Commit" : "Reject" };
       }
       default: {
@@ -339,6 +345,8 @@ export async function apply(
   const reached = run.fake.wire
     .slice(wireStart)
     .some((entry) => entry.phase === "start");
+  if (!reached && scriptedSequence !== undefined)
+    run.fake.scripts.delete(scriptedSequence);
   if (!reached) return undefined;
   return attempt;
 }

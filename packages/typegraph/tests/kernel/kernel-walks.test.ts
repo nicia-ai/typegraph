@@ -91,7 +91,7 @@ function attemptFor(choice: Choice): SpecAttempt {
       };
     }
     default: {
-      return { action: "End" };
+      return { action: choice.variant % 2 === 0 ? "EndCommit" : "EndReject" };
     }
   }
 }
@@ -148,8 +148,10 @@ async function walk(
       continue;
     if (attempt.action === "EngineEnded" && engine === "pg") continue;
     if (
-      attempt.action === "End" &&
-      (current.settle === "running" || current.calls.size > 0)
+      (attempt.action === "EndCommit" || attempt.action === "EndReject") &&
+      (current.settle === "running" ||
+        (attempt.action === "EndCommit" && current.settle !== "returned") ||
+        current.calls.size > 0)
     )
       continue;
     const taken = await apply(run, attempt);
@@ -172,43 +174,39 @@ async function walk(
 
 describe("KT-2 three-call random walks", () => {
   for (const engine of ["sqlite", "pg"] as const) {
-    it.fails(
-      `KT-F${engine === "sqlite" ? "3" : "2"}: every ${engine} walk conforms`,
-      async () => {
-        const config = configFor(engine);
-        expect(
-          check({ root: "KernelCoverage", modules: MODULES, config }).result
-            .status,
-        ).toBe("ok");
-        const choices = fc.array(
-          fc.record({
-            slot: fc.constantFrom(0, 1, 2),
-            action: fc.integer({ min: 0, max: 13 }),
-            variant: fc.integer({ min: 0, max: 11 }),
-          }),
-          { minLength: 40, maxLength: 40 },
-        );
-        const started = performance.now();
-        console.log(`KT-2 ${engine} seed=${SEED} runs=${RUNS}`);
-        await fc.assert(
-          fc.asyncProperty(choices, async (steps) => {
-            const trace = await walk(engine, steps);
-            const verdict = conform({
-              root: "KernelCoverage",
-              modules: MODULES,
-              config,
-              trace: [...trace],
-            });
-            if (verdict.status !== "conforms")
-              throw new Error(JSON.stringify({ verdict, trace }));
-          }),
-          { seed: SEED, numRuns: RUNS },
-        );
-        console.log(
-          `KT-2 ${engine} elapsed=${(performance.now() - started).toFixed(1)}ms`,
-        );
-      },
-      45_000,
-    );
+    it(`KT-F${engine === "sqlite" ? "3" : "2"}: every ${engine} walk conforms`, async () => {
+      const config = configFor(engine);
+      expect(
+        check({ root: "KernelCoverage", modules: MODULES, config }).result
+          .status,
+      ).toBe("ok");
+      const choices = fc.array(
+        fc.record({
+          slot: fc.constantFrom(0, 1, 2),
+          action: fc.integer({ min: 0, max: 13 }),
+          variant: fc.integer({ min: 0, max: 11 }),
+        }),
+        { minLength: 40, maxLength: 40 },
+      );
+      const started = performance.now();
+      console.log(`KT-2 ${engine} seed=${SEED} runs=${RUNS}`);
+      await fc.assert(
+        fc.asyncProperty(choices, async (steps) => {
+          const trace = await walk(engine, steps);
+          const verdict = conform({
+            root: "KernelCoverage",
+            modules: MODULES,
+            config,
+            trace: [...trace],
+          });
+          if (verdict.status !== "conforms")
+            throw new Error(JSON.stringify({ verdict, trace }));
+        }),
+        { seed: SEED, numRuns: RUNS },
+      );
+      console.log(
+        `KT-2 ${engine} elapsed=${(performance.now() - started).toFixed(1)}ms`,
+      );
+    }, 45_000);
   }
 });
