@@ -92,7 +92,7 @@ function declarationName(node: ts.Node): string | undefined {
 }
 
 /** The nearest named declaration enclosing `node`, as a ledger row names it. */
-export function enclosingDeclarationName(node: ts.Node): string | undefined {
+function enclosingDeclarationName(node: ts.Node): string | undefined {
   for (
     let current = node.parent;
     !ts.isSourceFile(current);
