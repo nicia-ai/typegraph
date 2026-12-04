@@ -82,6 +82,14 @@ function importersOf(names: readonly string[]): readonly string[] {
     .toSorted();
 }
 
+describe("the keyed source's way back", () => {
+  it("is imported by statements.ts alone", () => {
+    expect(importersOf(["unkeyedSource"])).toEqual([
+      "src/backend/statements.ts",
+    ]);
+  });
+});
+
 describe("the fence seam's resolvers", () => {
   it("are imported by clock.ts alone", () => {
     expect(importersOf(["fenceTargetOf", "graphCommandPortOf"])).toEqual([

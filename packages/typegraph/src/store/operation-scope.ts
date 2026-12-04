@@ -73,6 +73,7 @@ import { deriveBackend, isBackendDerivedFrom } from "../backend/derive-backend";
 import type {
   CaptureKey,
   CaptureOverrideTable,
+  DispatchKey,
   ExactKeys,
   OverrideTable,
 } from "../backend/kernel/api";
@@ -92,7 +93,10 @@ import {
   assertCaptureTable,
   overrideTableMembers,
 } from "../backend/statement-members";
-import type { LegacyStatementSource } from "../backend/statements";
+import type {
+  LegacyStatementSource,
+  StatementSource,
+} from "../backend/statements";
 import {
   bindGatewayCharge,
   deriveTransactionGateway,
@@ -1982,12 +1986,36 @@ declare const ROOT_OPERATION: unique symbol;
 /** The pooled root backend as the operation of one root read or write. */
 type RootOperation = GraphBackend & Readonly<{ [ROOT_OPERATION]: "root" }>;
 
+declare const STATEMENT_KEYS: unique symbol; // declared only: never exported, never present at run time
+
+/**
+ * The phantom arm of a keyed source: the keys its holder may dispatch or test,
+ * contravariant in `K`. No value ever has this type alone, and no operation
+ * type carries it.
+ */
+export type StatementKeys<K extends DispatchKey> = Readonly<{
+  [STATEMENT_KEYS]: (key: K) => void;
+}>;
+
 /**
  * What the statement facades take as an operation: one of a transaction
  * session, or the pooled root as a root call's. Opaque to its holders, who
  * only hand it to the facades.
  */
 export type StatementOperation = Operation | RootOperation;
+
+/**
+ * A keyed source as the statement it is: at run time every keyed source is an
+ * operation or a legacy backend value. The phantom arm has no run-time
+ * inhabitant, so this only erases it.
+ */
+export function unkeyedSource(
+  source: StatementSource | StatementKeys<never>,
+): StatementSource {
+  // This module is the mint: the keyed phantom arm has no run-time
+  // inhabitant, and it is erased here and nowhere else.
+  return source as StatementSource;
+}
 
 /**
  * The mint where a root Store call (`withRootRead` / `withRootWrite`) runs:
