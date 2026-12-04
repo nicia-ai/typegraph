@@ -57,7 +57,7 @@ export type SpecGraph = Readonly<{
   histories: ReadonlySet<string>;
 }>;
 
-const INITIAL_STATE: SpecState = {
+export const INITIAL_STATE: SpecState = {
   gen: "live",
   doomed: false,
   cb: "running",
@@ -66,7 +66,7 @@ const INITIAL_STATE: SpecState = {
   unitState: "none",
   tx: "open",
 };
-const EMPTY_HISTORY: SpecHistory = {
+export const EMPTY_HISTORY: SpecHistory = {
   partial: false,
   lateFail: false,
   misadmit: false,
