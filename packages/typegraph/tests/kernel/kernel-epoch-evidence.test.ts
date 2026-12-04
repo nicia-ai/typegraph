@@ -166,4 +166,196 @@ describe("KT-5(g) epoch evidence", () => {
     );
     expect(run.fake.wire).toHaveLength(wireBefore);
   });
+
+  // Mutant: a child opened in U's new epoch loses its reachable evidence.
+  it("(g4) accepts evidence from a descendant opened after recovery", async () => {
+    const run = setup();
+    const u = await run.kernel.openUnit(run.operation);
+    const recovery = await run.kernel.rollbackUnit(u);
+    expect(recovery.result).toBe("ok");
+    if (recovery.result !== "ok")
+      throw new Error("Recovery did not return operation");
+    const next = recovery.operation;
+    const w = await run.kernel.openUnit(next);
+    const evidence = run.kernel.mintEvidence(w, "g", "lock", ACQUISITION);
+    expect(evidence.path).toEqual([
+      { unit: run.operation.scope.unit, epoch: 0 },
+      { unit: u.scope.unit, epoch: 1 },
+      { unit: w.scope.unit, epoch: 0 },
+    ]);
+    await run.kernel.releaseUnit(w);
+    expect(run.kernel.checkEvidence(next, evidence, "g")).toBeUndefined();
+    await run.kernel.releaseUnit(next);
+    expect(
+      run.kernel.checkEvidence(run.operation, evidence, "g"),
+    ).toBeUndefined();
+  });
+
+  // Mutant: evidence from V's old epoch is accepted after V rollback.
+  it("(g5) refuses old evidence when V itself recovers", async () => {
+    const run = setup();
+    const u = await run.kernel.openUnit(run.operation);
+    const v = await run.kernel.openUnit(u);
+    const evidence = run.kernel.mintEvidence(v, "g", "lock", ACQUISITION);
+    const recovery = await run.kernel.rollbackUnit(v);
+    expect(recovery.result).toBe("ok");
+    if (recovery.result !== "ok")
+      throw new Error("Recovery did not return operation");
+    expectEpochRefusal(
+      run.kernel.checkEvidence(recovery.operation, evidence, "g"),
+      v.scope.unit,
+    );
+    expectEpochRefusal(
+      run.kernel.checkEvidence(u, evidence, "g"),
+      v.scope.unit,
+    );
+  });
+
+  // Mutant: a failed rollback leaves V's old evidence usable.
+  it("(g6) marks failed V evidence rolled back", async () => {
+    const run = setup();
+    const u = await run.kernel.openUnit(run.operation);
+    const v = await run.kernel.openUnit(u);
+    const evidence = run.kernel.mintEvidence(v, "g", "lock", ACQUISITION);
+    run.fake.scripts.set(
+      (run.fake.wire.at(-1)?.seq ?? 0) + 1,
+      "statement-error",
+    );
+    const recovery = await run.kernel.rollbackUnit(v);
+    expect(recovery.result).toBe("failed");
+    expect(run.kernel.view(run.session).units.get(v.scope.unit)?.state).toBe(
+      "failed",
+    );
+    expect(run.kernel.view(run.session).doomed).toBe(true);
+    expect(run.kernel.checkEvidence(u, evidence, "g")).toEqual({
+      code: "EVIDENCE_UNIT_ROLLED_BACK",
+      unit: v.scope.unit,
+    });
+  });
+
+  // Mutant: graph is checked before generation, or ended evidence is accepted.
+  it("(g7) checks generation before graph and rejects ended evidence", async () => {
+    const run = setup();
+    const evidence = run.kernel.mintEvidence(
+      run.operation,
+      "g",
+      "lock",
+      ACQUISITION,
+    );
+    expect(
+      run.kernel.checkEvidence(run.operation, evidence, "other")?.code,
+    ).toBe("EVIDENCE_OTHER_GRAPH");
+    run.kernel.endCall(run.operation, "ok", "no");
+    await run.kernel.settle(run.session, "returned");
+    await run.kernel.commit(run.session);
+    expect(run.kernel.checkEvidence(run.operation, evidence, "g")?.code).toBe(
+      "EVIDENCE_GENERATION_ENDED",
+    );
+    const nextSession = run.kernel.openGeneration(
+      run.fake.backend,
+      "transaction",
+      "typegraph",
+      "begin",
+      run.fake.statements,
+    );
+    const next = run.kernel.startCall(nextSession, CHARGE, "read");
+    expect(run.kernel.checkEvidence(next, evidence, "g")?.code).toBe(
+      "EVIDENCE_OTHER_GENERATION",
+    );
+    const otherGraph = run.kernel.mintEvidence(
+      next,
+      "other",
+      "lock",
+      ACQUISITION,
+    );
+    expect(run.kernel.checkEvidence(run.operation, otherGraph, "g")?.code).toBe(
+      "EVIDENCE_OTHER_GENERATION",
+    );
+  });
+
+  // Mutant: second recovery is permitted or a sibling unit opens beside V.
+  it("(g8) permits only one U recovery and no unit beside an open child", async () => {
+    const run = setup();
+    const u = await run.kernel.openUnit(run.operation);
+    await run.kernel.openUnit(u);
+    const beforeSibling = run.fake.wire.length;
+    expect(await refusalOf(() => run.kernel.openUnit(u))).toBe(
+      "UNIT_BESIDE_SIBLING",
+    );
+    expect(run.fake.wire).toHaveLength(beforeSibling);
+    const recovery = await run.kernel.rollbackUnit(u);
+    expect(recovery.result).toBe("ok");
+    if (recovery.result !== "ok")
+      throw new Error("Recovery did not return operation");
+    const before = run.kernel.view(run.session);
+    const wireBefore = run.fake.wire.length;
+    expect(
+      await refusalOf(() => run.kernel.rollbackUnit(recovery.operation)),
+    ).toBe("UNIT_RECOVERED");
+    expect(run.fake.wire).toHaveLength(wireBefore);
+    expect(run.kernel.view(run.session)).toEqual(before);
+  });
+
+  // Mutant: dispatch ignores the stale path on the pre-rollback child.
+  it("(g9) refuses a pre-rollback operation but dispatches its replacement", async () => {
+    const run = setup();
+    const u = await run.kernel.openUnit(run.operation);
+    const recovery = await run.kernel.rollbackUnit(u);
+    expect(recovery.result).toBe("ok");
+    if (recovery.result !== "ok")
+      throw new Error("Recovery did not return operation");
+    const wireBefore = run.fake.wire.length;
+    expect(
+      await refusalOf(() =>
+        run.kernel.dispatch(u, "getNode", "g", "Person", "p"),
+      ),
+    ).toBe("UNIT_EPOCH_ADVANCED");
+    expect(run.fake.wire).toHaveLength(wireBefore);
+    await run.kernel.dispatch(
+      recovery.operation,
+      "getNode",
+      "g",
+      "Person",
+      "p",
+    );
+    expect(run.fake.wire.slice(wireBefore).map((entry) => entry.key)).toEqual([
+      "getNode",
+      "getNode",
+    ]);
+  });
+
+  // Mutant: an absent cleanly released unit is treated as current.
+  it("(g10) refuses closed child operations after both units leave the view", async () => {
+    const run = setup();
+    const u = await run.kernel.openUnit(run.operation);
+    const v = await run.kernel.openUnit(u);
+    await run.kernel.releaseUnit(v);
+    const before = run.fake.wire.length;
+    expect(
+      await refusalOf(() =>
+        run.kernel.dispatch(v, "getNode", "g", "Person", "p"),
+      ),
+    ).toBe("UNIT_CLOSED");
+    expect(run.fake.wire).toHaveLength(before);
+    await run.kernel.releaseUnit(u);
+    expect(run.kernel.view(run.session).units.has(u.scope.unit)).toBe(false);
+    expect(run.kernel.view(run.session).units.has(v.scope.unit)).toBe(false);
+    expect(run.kernel.view(run.session).retiredUnits.size).toBe(0);
+    const afterRelease = run.fake.wire.length;
+    expect(
+      await refusalOf(() =>
+        run.kernel.dispatch(u, "getNode", "g", "Person", "p"),
+      ),
+    ).toBe("UNIT_CLOSED");
+    expect(
+      await refusalOf(() =>
+        run.kernel.dispatch(v, "getNode", "g", "Person", "p"),
+      ),
+    ).toBe("UNIT_CLOSED");
+    expect(run.fake.wire).toHaveLength(afterRelease);
+    await run.kernel.dispatch(run.operation, "getNode", "g", "Person", "p");
+    expect(run.fake.wire.slice(afterRelease).map((entry) => entry.key)).toEqual(
+      ["getNode", "getNode"],
+    );
+  });
 });
