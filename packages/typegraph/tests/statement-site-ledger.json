@@ -722,7 +722,7 @@
       "b": 0
     },
     "src/store/materialize-indexes.ts": {
-      "s": 3,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -730,7 +730,7 @@
       "b": 14
     },
     "src/store/materialize-removals.ts": {
-      "s": 3,
+      "s": 2,
       "p": 0,
       "d": 0,
       "o": 2,
@@ -743,7 +743,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 2
+      "b": 1
     },
     "src/store/neighbors.ts": {
       "s": 0,
@@ -1063,7 +1063,7 @@
       "b": 1
     },
     "src/store/store.ts": {
-      "s": 14,
+      "s": 12,
       "p": 0,
       "d": 5,
       "o": 18,

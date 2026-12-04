@@ -303,10 +303,7 @@ export async function materializeIndexes(
 
   await prepareRelationalIndexNames(backend, candidates);
 
-  await ensureFocusedStatusTable(
-    backend,
-    backend.ensureIndexMaterializationsTable,
-  );
+  await ensureFocusedStatusTable(backend, "ensureIndexMaterializationsTable");
 
   const catalog = requireCatalog(backend, "store.materializeIndexes()");
   const facts = operationFacts(backend);
@@ -1464,10 +1461,7 @@ export async function materializeSystemIndexes(
     "store.materializeSystemIndexes()",
   );
 
-  await ensureFocusedStatusTable(
-    backend,
-    backend.ensureIndexMaterializationsTable,
-  );
+  await ensureFocusedStatusTable(backend, "ensureIndexMaterializationsTable");
 
   const catalog = requireCatalog(backend, "store.materializeSystemIndexes()");
   const facts = operationFacts(backend);
