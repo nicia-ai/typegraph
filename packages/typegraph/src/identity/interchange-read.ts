@@ -1,4 +1,9 @@
-import { dispatch, operationFacts } from "../backend/statements";
+import {
+  type BackendFactsSource,
+  dispatch,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import { ConfigurationError } from "../errors";
 import { getDialect } from "../query/dialect";
@@ -23,7 +28,6 @@ import {
 } from "./service-types";
 import {
   identityChunkSize,
-  type IdentityTarget,
   MAX_REFERENCE_CHUNK_SIZE,
   type PlainNodeRef,
 } from "./sql-target";
@@ -33,7 +37,7 @@ export async function readIdentityAssertionsTouchingAtTarget<
   G extends GraphDef,
 >(
   ctx: IdentityServiceContext<G>,
-  target: IdentityTarget,
+  target: StatementSource,
   references: readonly PlainNodeRef[],
   mode: "state" | "archival",
   options?: Readonly<{ includeDeleted?: boolean }>,
@@ -88,7 +92,7 @@ export async function readIdentityAssertionsTouchingAtTarget<
 /** Reads the interchange-visible rows matching the supplied assertion IDs. */
 export async function readIdentityAssertionsByIdsAtTarget<G extends GraphDef>(
   ctx: IdentityServiceContext<G>,
-  target: IdentityTarget,
+  target: StatementSource,
   ids: readonly string[],
   mode: "state" | "archival",
   options?: Readonly<{ includeDeleted?: boolean }>,
@@ -204,7 +208,7 @@ function interchangeIdentityAssertionProjection(): SqlFragment {
  * for this (`COLLATE "C"` on PostgreSQL, identity on SQLite), so SQLite's
  * emitted SQL is unchanged.
  */
-function codePointOrderedAssertionId(target: IdentityTarget): SqlFragment {
+function codePointOrderedAssertionId(target: BackendFactsSource): SqlFragment {
   return getDialect(operationFacts(target).dialect).binaryText(
     sql`identity_assertions.id`,
   );
@@ -212,7 +216,7 @@ function codePointOrderedAssertionId(target: IdentityTarget): SqlFragment {
 
 export async function readIdentityAssertionPageAtTarget<G extends GraphDef>(
   ctx: IdentityServiceContext<G>,
-  target: IdentityTarget,
+  target: StatementSource,
   mode: "state" | "archival",
   options: IdentityAssertionPageOptions,
 ): Promise<IdentityAssertionPage> {

@@ -158,10 +158,10 @@ const CALL_SITES: readonly InventoryEntry[] = [
   },
   {
     file: "identity/schema-transition.ts",
-    line: "const plan = resolveWriteFencePlan(target);",
+    line: "const plan = operationFacts(source).writeFencePlan;",
     site: "J5",
     reason:
-      "lockIdentityDdl resolves the plan for the database-scoped identity DDL advisory lock.",
+      "lockIdentityDdl reads the identity-bound plan for the database-scoped identity DDL advisory lock.",
   },
   {
     file: "graph-merge/provenance-store.ts",

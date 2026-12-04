@@ -55,6 +55,7 @@
 import path from "node:path";
 
 import { ESLint } from "eslint";
+import ts from "typescript";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { OPERATION_BRAND_RESTRICTIONS } from "../eslint.config.mjs";
@@ -94,7 +95,7 @@ import {
  */
 const RAW_STATEMENT_TARGET_BASELINE = {
   "operations/edge": 9,
-  "operations/node": 8,
+  "operations/node": 7,
   "operations/composition": 15,
   "operations/write": 2,
   "recorded-capture": 22,
@@ -105,7 +106,10 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   store: 16,
 } as const satisfies Record<StoreFamily, number>;
 
-/** The forge sites `src` may contain: one assertion per mint. */
+/**
+ * The forge sites `src` may contain: one assertion per mint, and the keyed
+ * source's one way back to its unkeyed arm.
+ */
 const MINT_SITES = [
   { file: MINT_MODULE, function: "sessionGateway", route: "assertion" },
   // The opaque transaction handle is widened for the operation's session carrier.
@@ -121,6 +125,7 @@ const MINT_SITES = [
     route: "generic-instantiation",
   },
   { file: MINT_MODULE, function: "scopeWriteFrameTarget", route: "assertion" },
+  { file: MINT_MODULE, function: "unkeyedSource", route: "assertion" },
 ] as const;
 
 /**
@@ -336,6 +341,28 @@ export function forgeRenamedImport() { return executeEdgeCreate(ctx, input, raw 
     route: "as unknown as the brand",
     code: `export function forgeDoubleAssertion() { return executeEdgeCreate(ctx, input, raw as unknown as StatementBackend); }`,
     refusal: refusal([], ["brand-ban"], ["assertion"]),
+  },
+  {
+    route: "as, from a union every arm of which carries the brand",
+    code: `type SelectedHandle = OperationBackend;
+export function assertAmongBrands(either: OperationBackend | scope.OperationScoped<GraphBackend>) { return executeEdgeCreate(ctx, input, either as SelectedHandle); }`,
+    refusal: refusal([], [], []),
+    gap: "Not a forge: every arm of the operand already carries the brand, so the assertion only selects among branded values.",
+  },
+  {
+    route: "as, from a union one arm of which is unbranded",
+    code: `type MixedHandle = OperationBackend;
+export function forgeFromMixedUnion(mixed: OperationBackend | TransactionBackend) { return executeEdgeCreate(ctx, input, mixed as MixedHandle); }`,
+    refusal: refusal([], [], ["assertion"]),
+  },
+  {
+    route: "as, to a union one arm of which is the brand",
+    code: `type MaybeHandle = StatementBackend | undefined;
+export function forgeToMixedUnion() {
+  const handle: MaybeHandle = raw as MaybeHandle;
+  return handle === undefined ? undefined : executeEdgeCreate(ctx, input, handle);
+}`,
+    refusal: refusal([], [], ["assertion"]),
   },
   {
     route: "an any-typed value into a branded parameter",
@@ -969,7 +996,7 @@ const RAW_TRANSACTION_CASES: readonly RawTransactionCase[] = [
   },
   {
     route: "the schema-write transaction through its boundary mint",
-    code: `export function mintedSchemaWrite() { return storeSchemaWriteTransaction(root.schemaWriteTransaction)?.("graph", async (tx) => enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(tx)).backend.executeSchemaDdl("SELECT 1")); }`,
+    code: `export function mintedSchemaWrite() { return storeSchemaWriteTransaction(root.schemaWriteTransaction)?.("graph", async (operation) => operation.backend.executeSchemaDdl("SELECT 1")); }`,
     typeErrors: [],
     scan: [],
     allowed:
@@ -977,7 +1004,7 @@ const RAW_TRANSACTION_CASES: readonly RawTransactionCase[] = [
   },
   {
     route: "an ordinary opener asserted to the schema-write opener",
-    code: `export function forgedOpener() { return (root.transaction as unknown as StoreSchemaWriteTransaction)("graph", async (tx) => enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(tx)).backend.executeSchemaDdl("SELECT 1")); }`,
+    code: `export function forgedOpener() { return (root.transaction as unknown as StoreSchemaWriteTransaction)("graph", async (operation) => operation.backend.executeSchemaDdl("SELECT 1")); }`,
     typeErrors: [],
     scan: ["assertion"],
   },
@@ -1075,6 +1102,63 @@ const BOUNDARY_MINT_CALLS = {
   storeSetActiveVersionWithPreflight: 1,
   storeAdoptSchemaWriteTransaction: 1,
 } as const satisfies Record<keyof typeof BOUNDARY_MINT_MEMBERS, number>;
+
+/**
+ * The session-opening calls in each boundary mint that hands its callback an
+ * operation: one session opened over the transaction the engine passes, and
+ * one operation entered from it. The schema routing instrument observes the
+ * operation a mint's callback receives, not these calls (an intra-module call
+ * never reaches a spy on the module's exports), so a second session opened
+ * inside a mint is caught here.
+ */
+const BOUNDARY_MINT_SESSION_CALLS = {
+  storeSchemaWriteTransaction: [
+    "enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(transaction))",
+    "openTransactionSession<SchemaWriteTransactionBackend>(transaction)",
+  ],
+  storeCommitSchemaVersionWithPreflight: [
+    "enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(transaction))",
+    "openTransactionSession<SchemaCommitPreflightBackend>(transaction)",
+  ],
+  storeSetActiveVersionWithPreflight: [
+    "enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(transaction))",
+    "openTransactionSession<SchemaCommitPreflightBackend>(transaction)",
+  ],
+} as const;
+
+/**
+ * Every `openTransactionSession` / `enterOperation` call in the body of the
+ * mint module's function `name`, printed canonically without whitespace (so
+ * formatting cannot move the pin).
+ */
+function sessionCallsIn(mintModule: ts.SourceFile, name: string): string[] {
+  const declaration = mintModule.statements.find(
+    (statement): statement is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === name,
+  );
+  if (declaration?.body === undefined) {
+    throw new Error(`${name} has no body in ${MINT_MODULE}`);
+  }
+  const printer = ts.createPrinter();
+  const calls: string[] = [];
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      (node.expression.text === "openTransactionSession" ||
+        node.expression.text === "enterOperation")
+    ) {
+      calls.push(
+        printer
+          .printNode(ts.EmitHint.Expression, node, mintModule)
+          .replaceAll(/\s/g, ""),
+      );
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(declaration.body);
+  return calls;
+}
 
 /** A path inside `src/store`, so the fixture resolves imports like a store module. */
 const BOUNDARY_ARGUMENT_FIXTURE =
@@ -1326,6 +1410,22 @@ describe("operation-scope ratchet", () => {
       expect(counts).toEqual(BOUNDARY_MINT_CALLS);
     },
   );
+
+  it("each boundary mint opens one session per transaction and enters one operation of it", () => {
+    const mintModule = scan.program.getSourceFile(
+      path.join(PACKAGE_ROOT, MINT_MODULE),
+    );
+    if (mintModule === undefined) {
+      throw new Error(`${MINT_MODULE} is not in the program`);
+    }
+    const observed = Object.fromEntries(
+      Object.keys(BOUNDARY_MINT_SESSION_CALLS).map((name) => [
+        name,
+        sessionCallsIn(mintModule, name),
+      ]),
+    );
+    expect(observed).toEqual(BOUNDARY_MINT_SESSION_CALLS);
+  });
 
   it("refuses a boundary mint handed anything but its engine member", () => {
     // Every case compiles: the adapter is exactly the function no type refuses.

@@ -11,10 +11,9 @@
  * decides who may skip it. Answering "participates" for a node that does not
  * costs that node the single path, never correctness.
  */
-import { dispatch } from "../../backend/statements";
+import { dispatch, type StatementSource } from "../../backend/statements";
 import {
   identityChunkSize,
-  type IdentityTarget,
   MAX_REFERENCE_CHUNK_SIZE,
 } from "../../identity/sql-target";
 import { type SqlSchema } from "../../query/compiler/schema";
@@ -36,7 +35,7 @@ const ASSERTION_PROBE_FIXED_PARAMETERS = 3;
  */
 export async function readIdentityParticipants(
   ctx: Readonly<{ graphId: string; schema: SqlSchema }>,
-  target: IdentityTarget,
+  target: StatementSource,
   kind: string,
   ids: readonly string[],
 ): Promise<ReadonlySet<string>> {

@@ -401,7 +401,7 @@ function findCompositionWindowConflict(
  */
 async function readCompositionWindowRows(
   registry: KindRegistry,
-  backend: GraphReadBackend & LegacyStatementSource,
+  backend: StatementSource,
   graphId: string,
   parts: readonly CompositionNodeRef[],
 ): Promise<ReadonlyMap<string, readonly CompositionWindowEdge[]>> {
@@ -467,7 +467,7 @@ async function readConnectedRowsPerPart(
  */
 export async function readCompositionWindowConflict(
   registry: KindRegistry,
-  backend: GraphReadBackend & LegacyStatementSource,
+  backend: StatementSource,
   graphId: string,
   writes: CompositionWindowWrites,
   options: Readonly<{
@@ -915,7 +915,7 @@ function compositionWholeOf(
  */
 export async function readCompositionWindowOverlaps(
   registry: KindRegistry,
-  backend: Pick<GraphReadBackend, "findEdgesByKind">,
+  backend: StatementSource,
   graphId: string,
   edgeKinds: readonly string[],
 ): Promise<

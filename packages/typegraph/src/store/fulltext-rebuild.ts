@@ -12,7 +12,12 @@
 import { type z } from "zod";
 
 import { resolveBackendFulltext } from "../backend/capabilities/fulltext";
-import { dispatch, hasStatement, operationFacts } from "../backend/statements";
+import {
+  dispatch,
+  hasStatement,
+  type Operation,
+  operationFacts,
+} from "../backend/statements";
 import {
   type GraphBackend,
   type NodeRow,
@@ -32,8 +37,7 @@ import {
 import {
   enterOperation,
   openRootTransaction,
-  type OperationBackend,
-  type StatementBackend,
+  type OperationEntry,
 } from "./operation-scope";
 
 /**
@@ -95,9 +99,6 @@ type RebuildContext = Readonly<{
   registry: KindRegistry;
 }>;
 
-/** Anything the rebuild can read nodes from and write fulltext rows to. */
-type FulltextRebuildTarget = StatementBackend;
-
 /**
  * How the rebuild frames its writes. The paging, content computation, and
  * accounting are identical whichever way a caller drives it; only the
@@ -114,11 +115,9 @@ type FulltextRebuildTarget = StatementBackend;
  */
 type FulltextRebuildDriver = Readonly<{
   /** Backend the paged node reads go through. */
-  read: FulltextRebuildTarget;
+  read: OperationEntry;
   /** Runs one page's writes under whatever framing the caller wants. */
-  runPage: (
-    write: (target: FulltextRebuildTarget) => Promise<void>,
-  ) => Promise<void>;
+  runPage: (write: (target: OperationEntry) => Promise<void>) => Promise<void>;
 }>;
 
 function validatePageSize(value: number | undefined): number {
@@ -173,7 +172,7 @@ export async function rebuildFulltextIndex(
       runPage: (write) =>
         operationFacts(backend).capabilities.execution.interactiveTransactions ?
           openRootTransaction(backend, (session) =>
-            write(enterOperation(session).backend),
+            write(enterOperation(session)),
           )
         : write(backend),
     },
@@ -196,7 +195,7 @@ export async function rebuildFulltextIndex(
  */
 export async function repopulateFulltextInTransaction(
   ctx: Readonly<{ graphId: string; registry: KindRegistry }>,
-  target: OperationBackend,
+  target: Operation,
   options: RebuildFulltextOptions = {},
 ): Promise<RebuildFulltextResult> {
   return runFulltextRebuild(
@@ -231,10 +230,18 @@ async function runFulltextRebuild(
     );
   }
   if (!hasStatement(backend, "upsertFulltext")) {
-    assertFulltextMember(undefined, "upsertFulltext", backend);
+    assertFulltextMember(
+      false,
+      "upsertFulltext",
+      operationFacts(backend).dialect,
+    );
   }
   if (!hasStatement(backend, "deleteFulltext")) {
-    assertFulltextMember(undefined, "deleteFulltext", backend);
+    assertFulltextMember(
+      false,
+      "deleteFulltext",
+      operationFacts(backend).dialect,
+    );
   }
 
   const pageSize = validatePageSize(options.pageSize);
@@ -281,9 +288,7 @@ async function runFulltextRebuild(
         skippedIds.push(...pageResult.skippedIds.slice(0, remaining));
       }
 
-      const writePage = async (
-        target: FulltextRebuildTarget,
-      ): Promise<void> => {
+      const writePage = async (target: OperationEntry): Promise<void> => {
         if (pageResult.toUpsert.length > 0) {
           if (hasStatement(target, "upsertFulltextBatch")) {
             await dispatch(target, "upsertFulltextBatch", {
@@ -303,9 +308,9 @@ async function runFulltextRebuild(
             }
           } else {
             assertFulltextMember(
-              target.upsertFulltext,
+              hasStatement(target, "upsertFulltext"),
               "upsertFulltext",
-              target,
+              operationFacts(target).dialect,
             );
           }
         }
@@ -326,9 +331,9 @@ async function runFulltextRebuild(
             }
           } else {
             assertFulltextMember(
-              target.deleteFulltext,
+              hasStatement(target, "deleteFulltext"),
               "deleteFulltext",
-              target,
+              operationFacts(target).dialect,
             );
           }
         }

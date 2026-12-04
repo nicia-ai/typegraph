@@ -25,6 +25,8 @@ import {
   type FenceTarget,
   fenceTargetOf,
   graphCommandPortOf,
+  type LegacyStatementSource,
+  operationFacts,
   type StatementSource,
 } from "../../backend/statements";
 import {
@@ -63,7 +65,11 @@ import {
   type SqlSchema,
 } from "../../query/compiler/schema";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql, asCompiledSelectSql } from "../../query/sql-intent";
+import {
+  asCompiledRowsSql,
+  asCompiledSelectSql,
+  type CompiledRowsSql,
+} from "../../query/sql-intent";
 import { canonicalizeDatabaseTimestamp, nowIso } from "../../utils/date";
 import { generateId } from "../../utils/id";
 import { requireDefined } from "../../utils/presence";
@@ -78,6 +84,7 @@ import {
 } from "../native-transaction-state";
 import {
   isSessionStatementSurface,
+  type OperationEntry,
   type ScopedStatementSource,
   type TransactionSession,
 } from "../operation-scope";
@@ -98,13 +105,27 @@ type RecordedClockState = Readonly<{
   originRow: RevisionOriginRow | undefined;
 }>;
 
+/** How a clock or origin read sends its one `SELECT`. */
+type RowsExecutor = <Row>(query: CompiledRowsSql) => Promise<readonly Row[]>;
+
+/** The executor for a port-shaped reader: a `LineageSession` or a backend. */
+function portExecutor(target: Pick<GraphBackend, "execute">): RowsExecutor {
+  return <Row>(query: CompiledRowsSql) => target.execute<Row>(query);
+}
+
+/** The executor for a statement source. */
+function sourceExecutor(source: StatementSource): RowsExecutor {
+  return <Row>(query: CompiledRowsSql) =>
+    dispatch<Row>(source, "execute", query);
+}
+
 /** One clock/origin observation; presence is separate from persisted values. */
-async function readRecordedClockState(
-  target: Pick<GraphBackend, "execute">,
+async function runRecordedClockState(
+  execute: RowsExecutor,
   schema: SqlSchema,
   graphId: string,
 ): Promise<RecordedClockState> {
-  const [row] = await target.execute<
+  const [row] = await execute<
     ClockRow &
       RevisionOriginRow &
       Readonly<{
@@ -125,11 +146,6 @@ async function readRecordedClockState(
     originRow: typeof row?.origin_graph_id === "string" ? row : undefined,
   };
 }
-
-type RecordedClockBackend = Pick<
-  GraphBackend,
-  "capabilities" | "dialect" | "execute" | "executeStatement"
->;
 
 type RevisionOriginBackend = Pick<
   GraphBackend,
@@ -921,7 +937,11 @@ export async function readNextRecordedRevision(
   schema: SqlSchema,
   graphId: string,
 ): Promise<number> {
-  const clock = await readRecordedClockParts(target, schema, graphId);
+  const clock = await runRecordedClockParts(
+    portExecutor(target),
+    schema,
+    graphId,
+  );
   return revisionAfter(clock?.revision);
 }
 
@@ -957,7 +977,31 @@ export async function readRecordedClock(
   schema: SqlSchema,
   graphId: string,
 ): Promise<RecordedInstant | undefined> {
-  const state = await readRecordedClockState(target, schema, graphId);
+  return recordedClockFromState(
+    await runRecordedClockState(portExecutor(target), schema, graphId),
+    schema,
+    graphId,
+  );
+}
+
+/** {@link readRecordedClock}, sent through `source`. */
+export async function readRecordedClockFrom(
+  source: OperationEntry,
+  schema: SqlSchema,
+  graphId: string,
+): Promise<RecordedInstant | undefined> {
+  return recordedClockFromState(
+    await runRecordedClockState(sourceExecutor(source), schema, graphId),
+    schema,
+    graphId,
+  );
+}
+
+async function recordedClockFromState(
+  state: RecordedClockState,
+  schema: SqlSchema,
+  graphId: string,
+): Promise<RecordedInstant | undefined> {
   if (state.clock === undefined || state.originRow === undefined)
     return undefined;
   const parts = recordedClockParts(state.clock);
@@ -970,12 +1014,12 @@ export async function readRecordedClock(
   );
 }
 
-async function readRecordedClockParts(
-  target: Pick<GraphBackend, "execute">,
+async function runRecordedClockParts(
+  execute: RowsExecutor,
   schema: SqlSchema,
   graphId: string,
 ): Promise<RecordedClockParts | undefined> {
-  const rows = await target.execute<ClockRow>(
+  const rows = await execute<ClockRow>(
     asCompiledSelectSql(sql`
       SELECT revision, recorded_at
       FROM ${schema.recordedClockTable}
@@ -996,18 +1040,65 @@ export async function readRevisionOrigin(
   schema: SqlSchema,
   graphId: string,
 ): Promise<string | undefined> {
-  const state = await readRevisionOriginState(target, schema, graphId);
+  const state = await runRevisionOriginState(
+    portExecutor(target),
+    schema,
+    graphId,
+  );
+  return state.origin;
+}
+
+/** {@link readRevisionOrigin}, sent through `source`. */
+export async function readRevisionOriginFrom(
+  source: OperationEntry,
+  schema: SqlSchema,
+  graphId: string,
+): Promise<string | undefined> {
+  const state = await runRevisionOriginState(
+    sourceExecutor(source),
+    schema,
+    graphId,
+  );
   return state.origin;
 }
 
 /** Return the origin and any requested isolation evidence from the same session SELECT. */
-export async function readRevisionOriginState(
+export function readRevisionOriginState(
   target: Pick<GraphBackend, "execute">,
   schema: SqlSchema,
   graphId: string,
   isolationExpression?: SqlFragment,
 ): Promise<RevisionOriginState> {
-  const rows = await target.execute<
+  return runRevisionOriginState(
+    portExecutor(target),
+    schema,
+    graphId,
+    isolationExpression,
+  );
+}
+
+/** {@link readRevisionOriginState}, sent through `source`. */
+export function readRevisionOriginStateFrom(
+  source: OperationEntry,
+  schema: SqlSchema,
+  graphId: string,
+  isolationExpression?: SqlFragment,
+): Promise<RevisionOriginState> {
+  return runRevisionOriginState(
+    sourceExecutor(source),
+    schema,
+    graphId,
+    isolationExpression,
+  );
+}
+
+async function runRevisionOriginState(
+  execute: RowsExecutor,
+  schema: SqlSchema,
+  graphId: string,
+  isolationExpression?: SqlFragment,
+): Promise<RevisionOriginState> {
+  const rows = await execute<
     RevisionOriginRow & Readonly<{ transaction_isolation: unknown }>
   >(
     asCompiledSelectSql(sql`
@@ -1096,14 +1187,18 @@ const ENSURED_ORIGINS_RELATIONS = new WeakSet<object>();
  * winner's origin rather than manufacturing incompatible anchors.
  */
 export async function ensureRevisionOrigin(
-  target: RevisionOriginBackend,
+  target: RevisionOriginBackend & LegacyStatementSource,
   verdict: BundleVerdictOf<typeof RECORDED_REVISION_ORIGINS>,
   schema: SqlSchema,
   graphId: string,
 ): Promise<string> {
   const readOnlyGraph = nativeBackendReadOnlyGraph(target);
   if (readOnlyGraph !== undefined) {
-    const existing = await readRevisionOrigin(target, schema, graphId);
+    const { origin: existing } = await runRevisionOriginState(
+      sourceExecutor(target),
+      schema,
+      graphId,
+    );
     if (existing !== undefined) return existing;
     throw transactionWriteAccessRefusal(
       "store.allocationOwner()",
@@ -1122,18 +1217,22 @@ export async function ensureRevisionOrigin(
  * base schema). The unique graph-id row still makes concurrent minters converge.
  */
 export async function ensureRevisionOriginRow(
-  target: Pick<GraphBackend, "dialect" | "execute" | "executeStatement">,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<string> {
-  const existing = await readRevisionOrigin(target, schema, graphId);
+  const { origin: existing } = await runRevisionOriginState(
+    sourceExecutor(target),
+    schema,
+    graphId,
+  );
   if (existing !== undefined) return existing;
   return initializeRevisionOriginRow(target, schema, graphId);
 }
 
 /** Mint after an observed absence, then reread the winner of concurrent initialization. */
 async function initializeRevisionOriginRow(
-  target: Pick<GraphBackend, "dialect" | "execute" | "executeStatement">,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<string> {
@@ -1145,11 +1244,15 @@ async function initializeRevisionOriginRow(
       ON CONFLICT (graph_id) DO NOTHING
     `,
   );
-  const origin = await readRevisionOrigin(target, schema, graphId);
+  const { origin } = await runRevisionOriginState(
+    sourceExecutor(target),
+    schema,
+    graphId,
+  );
   if (origin !== undefined) return origin;
   throw new ConfigurationError(
     "Revision origin was not persisted after initialization.",
-    { graphId, dialect: target.dialect },
+    { graphId, dialect: operationFacts(target).dialect },
   );
 }
 
@@ -1176,7 +1279,7 @@ async function initializeRevisionOriginRow(
  * one minted before the clear.
  */
 export async function resetRevisionOrigin(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<void> {
@@ -1207,7 +1310,7 @@ export async function resetRevisionOrigin(
  * to resolve a bare `revision` against two candidate rows.
  */
 async function writeRecordedClock(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   parts: RecordedClockParts,
@@ -1236,7 +1339,7 @@ async function writeRecordedClock(
  *
  * WHY THE OTHER ARM NEEDS NO RE-READ, and why that is a property rather than an
  * assumption: when `previousRevision` is absent the value is read by
- * {@link readRecordedClockState} AFTER {@link lockRecordedClock}, inside the
+ * {@link runRecordedClockState} AFTER {@link lockRecordedClock}, inside the
  * same transaction that then writes — a real fence on both dialects
  * (`pg_advisory_xact_lock`; SQLite's seed-UPSERT or the enclosing
  * `BEGIN IMMEDIATE`). Those constructs are transaction-scoped, so the fence
@@ -1247,12 +1350,16 @@ async function writeRecordedClock(
  * that arm would put an unfalsifiable extra SELECT on every captured write.
  */
 async function assertRecordedClockAdvanced(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   revision: number,
 ): Promise<void> {
-  const stored = await readRecordedClockParts(target, schema, graphId);
+  const stored = await runRecordedClockParts(
+    sourceExecutor(target),
+    schema,
+    graphId,
+  );
   if (stored?.revision === revision) return;
   throw new ConfigurationError(
     "Recorded commit allocation was refused: the supplied previous revision was stale, so the write would have moved the graph's revision clock backward.",
@@ -1265,7 +1372,7 @@ async function assertRecordedClockAdvanced(
 }
 
 async function lockRecordedClock(
-  target: RecordedClockBackend,
+  source: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,
@@ -1273,12 +1380,15 @@ async function lockRecordedClock(
   // Serialize the read/advance/write sequence per graph. Without this,
   // concurrent transactions can read the same previous clock value and
   // allocate the same recorded instant.
+  const target = fenceTargetOf(source);
   const plan = resolveWriteFencePlan(target);
   const fence = requireWriteFence(plan, "recorded clock allocation", "keyed");
   switch (fence.kind) {
     case "lock":
     case "row": {
-      await target.execute(
+      await dispatch(
+        source,
+        "execute",
         asControlSql(
           asCompiledRowsSql(
             fence.sql.acquireKeyed(
@@ -1296,7 +1406,7 @@ async function lockRecordedClock(
       // Bundled transactions open BEGIN IMMEDIATE, so the lock is already held.
       if (ownsWriteLock) return;
       await executeStatement(
-        target,
+        source,
         sql`
           INSERT INTO ${schema.recordedClockTable} (graph_id, revision, recorded_at)
           VALUES (${graphId}, ${RECORDED_MIN_REVISION}, ${RECORDED_MIN_TIME})
@@ -1342,7 +1452,7 @@ function requireTypeGraphClockParts(
 }
 
 async function allocateRecordedCommitInternal(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,
@@ -1350,7 +1460,11 @@ async function allocateRecordedCommitInternal(
   retainAnchor = false,
 ): Promise<AllocatedRecordedCommit> {
   await lockRecordedClock(target, schema, graphId, ownsWriteLock);
-  const state = await readRecordedClockState(target, schema, graphId);
+  const state = await runRecordedClockState(
+    sourceExecutor(target),
+    schema,
+    graphId,
+  );
   const previous =
     previousRevision === undefined ?
       state.clock === undefined ?
@@ -1379,7 +1493,10 @@ async function allocateRecordedCommitInternal(
     await recordedAnchorOwner(schema, origin),
   );
   await writeRecordedClock(target, schema, graphId, { revision, recordedAt });
-  if (retainAnchor && target.capabilities.recordedAnchorLookup === true) {
+  if (
+    retainAnchor &&
+    operationFacts(target).capabilities.recordedAnchorLookup === true
+  ) {
     await executeStatement(
       target,
       sql`
@@ -1407,7 +1524,7 @@ async function allocateRecordedCommitInternal(
  * remains one revision rather than being advanced twice.
  */
 export async function advanceRevisionClock(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,
@@ -1425,7 +1542,7 @@ export async function advanceRevisionClock(
 
 /** All allocator entry points translate missing upgraded relations consistently. */
 export function allocateRecordedCommit(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,
@@ -1441,6 +1558,6 @@ export function allocateRecordedCommit(
       previousRevision,
       retainAnchor,
     ),
-    { dialect: target.dialect, surface: "recorded-allocation" },
+    { dialect: operationFacts(target).dialect, surface: "recorded-allocation" },
   );
 }

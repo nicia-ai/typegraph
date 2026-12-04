@@ -1,5 +1,6 @@
 import { backendDerivationRoot } from "../../backend/derive-backend";
 import {
+  type BackendFactsSource,
   dispatch,
   hasStatement,
   operationFacts,
@@ -316,7 +317,7 @@ export class ExecutableProjectionQuery<
   }
   #recorded<T>(
     operation: Promise<T>,
-    source: StatementSource = this.#requireBackend(),
+    source: BackendFactsSource = this.#requireBackend(),
   ): Promise<T> {
     return this.#state.recordedAsOf === undefined ?
         operation

@@ -1,4 +1,5 @@
 import {
+  type BackendFactsSource,
   dispatch,
   hasStatement,
   operationFacts,
@@ -233,7 +234,7 @@ export function instantiateGraph<G extends GraphDef>(
 }
 
 function graphTemplatesUnsupportedError(
-  source: StatementSource,
+  source: BackendFactsSource,
 ): ConfigurationError {
   const { dialect } = operationFacts(source);
   return new ConfigurationError(

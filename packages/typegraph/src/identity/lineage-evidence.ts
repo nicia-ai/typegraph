@@ -1,4 +1,4 @@
-import { dispatch } from "../backend/statements";
+import { dispatch, type StatementSource } from "../backend/statements";
 /**
  * The recorded evidence that ties a node reference to the identity classes it
  * has ever belonged to, read from the recorded relations rather than from the
@@ -22,7 +22,6 @@ import { chunk } from "../utils/array";
 import { referenceCondition, refKey } from "./service-read";
 import {
   identityChunkSize,
-  type IdentityTarget,
   MAX_REFERENCE_CHUNK_SIZE,
   type PlainNodeRef,
 } from "./sql-target";
@@ -44,7 +43,7 @@ type RawNodeReferenceRow = Readonly<{ kind: string; id: string }>;
  * or deleted — that ever named one of `references`.
  */
 async function readEverAssertedSameEndpoints(
-  target: IdentityTarget,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -82,7 +81,7 @@ async function readEverAssertedSameEndpoints(
 
 /** Every node version that ever shared an id with one of `references`, whatever its kind. */
 async function readEverRecordedSameIdReferences(
-  target: IdentityTarget,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -120,7 +119,7 @@ async function readEverRecordedSameIdReferences(
  * fixed point.
  */
 export async function readIdentityEvidenceNeighbours(
-  target: IdentityTarget,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -145,7 +144,7 @@ export async function readIdentityEvidenceNeighbours(
 
 /** The references among `references` that have at least one recorded node version. */
 export async function readEverRecordedReferences(
-  target: IdentityTarget,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],

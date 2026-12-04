@@ -8,7 +8,7 @@ import {
   type GraphStorageRelationTarget,
   inventoryRelationTargets,
 } from "../backend/graph-storage";
-import type { GraphBackend } from "../backend/types";
+import { type BackendFactsSource, operationFacts } from "../backend/statements";
 import type { GraphDef } from "../core/define-graph";
 import { resolveGraphVectorSlots } from "../core/embedding";
 import { storeBackend } from "./runtime-port";
@@ -22,10 +22,10 @@ const INSPECT_GRAPH_STORAGE_OPERATION = "inspectGraphStorage";
  * strategy, where embeddings live only in node properties.
  */
 function vectorRelationTargets<G extends GraphDef>(
-  backend: GraphBackend,
+  backend: BackendFactsSource,
   graph: G,
 ): readonly GraphStorageRelationTarget[] {
-  const strategy = backend.vectorStrategy;
+  const strategy = operationFacts(backend).vectorStrategy;
   if (strategy === undefined) return [];
   return resolveGraphVectorSlots(graph).flatMap((slot) =>
     strategy.ownedTables(slot).map((contribution) => ({

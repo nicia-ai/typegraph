@@ -1,3 +1,4 @@
+import type { StatementSource } from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import {
   ConfigurationError,
@@ -273,7 +274,7 @@ function rethrowTaggedWithAssertion(
  */
 export async function loadIdentityWindowHistory(
   ctx: IdentityAssertionImportContext,
-  target: Backend,
+  target: StatementSource,
   assertions: readonly IdentityTransferAssertion[],
   operationInstant: string,
 ): Promise<readonly IdentityTransferAssertion[]> {

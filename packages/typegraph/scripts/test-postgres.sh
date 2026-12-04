@@ -121,6 +121,7 @@ vitest_args+=(
   # resolves its URL through `provisionPostgresTestDatabase` is missing here.
   tests/atomic-program-savepoint-recovery.test.ts
   tests/backends/l2-score-scale-parity.test.ts
+  tests/edge-batch-validation.test.ts
   tests/hybrid-single-statement.test.ts
   tests/identity-frontier-bounded.test.ts
   tests/identity-maintenance-schema-race.test.ts
