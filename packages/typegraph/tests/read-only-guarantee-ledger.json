@@ -722,6 +722,15 @@
       "droppedType": "Pick<OperationBackend, \"execute\">",
       "members": ["execute"],
       "narrowedType": "StatementSource"
+    },
+    {
+      "file": "src/store/store-analysis.ts",
+      "declaration": "AnalysisContext",
+      "parameter": "backend",
+      "line": 163,
+      "droppedType": "Pick<GraphBackend, \"dialect\" | \"execute\" | \"getActiveSchema\">",
+      "members": ["dialect", "execute", "getActiveSchema"],
+      "narrowedType": "StatementSource"
     }
   ]
 }

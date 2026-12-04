@@ -2,10 +2,11 @@
 import { type z } from "zod";
 
 import {
-  type GraphBackend,
-  type RowProps,
-  rowPropsToObject,
-} from "../backend/types";
+  dispatch,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
+import { type RowProps, rowPropsToObject } from "../backend/types";
 import type { GraphDef } from "../core/define-graph";
 import type { KindEntity } from "../core/types";
 import {
@@ -156,7 +157,7 @@ export class StoreAnalysisCursorStaleError extends TypeGraphError {
 type AnalysisContext<G extends GraphDef> = Readonly<{
   graph: G;
   graphId: string;
-  backend: Pick<GraphBackend, "dialect" | "execute" | "getActiveSchema">;
+  backend: StatementSource;
   schema: SqlSchema;
   introspect: () => SchemaIntrospection;
 }>;
@@ -288,7 +289,7 @@ function encodeValidationCursor(cursor: ValidationCursor): string {
 async function schemaCoordinateFor<G extends GraphDef>(
   ctx: AnalysisContext<G>,
 ): Promise<SchemaCoordinate> {
-  const active = await ctx.backend.getActiveSchema(ctx.graphId);
+  const active = await dispatch(ctx.backend, "getActiveSchema", ctx.graphId);
   const activeHash =
     active === undefined ? undefined : await activeSchemaHash(active);
   const declaration = ctx.introspect();
@@ -403,7 +404,7 @@ function populationSelect<G extends GraphDef>(
 ): SqlFragment {
   const table =
     entity === "node" ? ctx.schema.nodesTable : ctx.schema.edgesTable;
-  const dialect = getDialect(ctx.backend.dialect);
+  const dialect = getDialect(operationFacts(ctx.backend).dialect);
   const temporal = compileTemporalFilter({
     mode: "current",
     currentTimestamp: sql`${currentTimestamp}`,
@@ -439,7 +440,9 @@ async function readEntityPopulation<G extends GraphDef>(
   >();
   const batches = pathBatches(paths);
   for (const [batchIndex, batch] of batches.entries()) {
-    const rows = await ctx.backend.execute<PopulationRow>(
+    const rows = await dispatch<PopulationRow>(
+      ctx.backend,
+      "execute",
       asCompiledSelectSql(
         populationSelect(ctx, entity, batch, currentTimestamp),
       ),
@@ -544,7 +547,11 @@ async function readValidationRows<G extends GraphDef>(
   });
   const keyset = afterId === undefined ? sql`` : sql` AND id > ${afterId}`;
   const query = sql`SELECT id, props FROM ${table} WHERE graph_id = ${ctx.graphId} AND kind = ${options.kind} AND ${temporal}${keyset} ORDER BY id LIMIT ${limit}`;
-  return ctx.backend.execute<ValidationRow>(asCompiledSelectSql(query));
+  return dispatch<ValidationRow>(
+    ctx.backend,
+    "execute",
+    asCompiledSelectSql(query),
+  );
 }
 
 export async function describeStore<G extends GraphDef>(
