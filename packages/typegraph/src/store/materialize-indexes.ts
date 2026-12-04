@@ -88,6 +88,7 @@ import {
   ensureFocusedStatusTable,
   runBucketedMaterialization,
 } from "./materialize-shared";
+import type { OperationEntry } from "./operation-scope";
 
 /**
  * Cross-caller build claim timing (Postgres).
@@ -135,7 +136,7 @@ function hasIndexBuildClaimProtocol(source: StatementSource): boolean {
  * A backend with none of them keeps failing loudly on `requireDefined`.
  */
 export async function ensureTrigramExtension(
-  backend: GraphBackend,
+  backend: OperationEntry,
 ): Promise<void> {
   if (hasStatement(backend, "ensureExtension")) {
     await dispatch(backend, "ensureExtension", "pg_trgm");
@@ -303,10 +304,7 @@ export async function materializeIndexes(
 
   await prepareRelationalIndexNames(backend, candidates);
 
-  await ensureFocusedStatusTable(
-    backend,
-    backend.ensureIndexMaterializationsTable,
-  );
+  await ensureFocusedStatusTable(backend, "ensureIndexMaterializationsTable");
 
   const catalog = requireCatalog(backend, "store.materializeIndexes()");
   const facts = operationFacts(backend);
@@ -891,7 +889,7 @@ async function settleAgainstExisting(
  * narrowing bypassed through the catalog's own back door.
  */
 export async function dropInvalidIndexLeftover(
-  backend: GraphBackend,
+  backend: OperationEntry,
   catalog: BackendCatalogProbes,
   physicalIndexName: string,
 ): Promise<void> {
@@ -1247,7 +1245,7 @@ export function vectorStatusKey(
  * `backend`: idempotent, on the backend's own node and edge tables.
  */
 export function relationalIndexDdlOptions(
-  backend: GraphBackend,
+  backend: OperationEntry,
   concurrent: boolean,
 ): Readonly<{
   ifNotExists: true;
@@ -1421,7 +1419,7 @@ type SystemIndexCandidate = Readonly<{
  * — one definition so the two contracts cannot drift apart.
  */
 export function backendSupportsIndexMaterialization(
-  backend: GraphBackend,
+  backend: OperationEntry,
 ): boolean {
   return (
     hasStatement(backend, "executeDdl") &&
@@ -1436,7 +1434,7 @@ export function backendSupportsIndexMaterialization(
  * path's skip-guard consults.
  */
 function assertBackendSupportsIndexMaterialization(
-  backend: GraphBackend,
+  backend: OperationEntry,
   surface: string,
 ): void {
   if (backendSupportsIndexMaterialization(backend)) return;
@@ -1464,10 +1462,7 @@ export async function materializeSystemIndexes(
     "store.materializeSystemIndexes()",
   );
 
-  await ensureFocusedStatusTable(
-    backend,
-    backend.ensureIndexMaterializationsTable,
-  );
+  await ensureFocusedStatusTable(backend, "ensureIndexMaterializationsTable");
 
   const catalog = requireCatalog(backend, "store.materializeSystemIndexes()");
   const facts = operationFacts(backend);

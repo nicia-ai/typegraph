@@ -1,3 +1,4 @@
+import { dispatch, type StatementSource } from "../../backend/statements";
 import {
   type EdgeRow,
   type NodeRow,
@@ -32,11 +33,13 @@ export type RecordedOperation = "create" | "update" | "delete";
  * the transition log's own refusal under that ownership.
  */
 export async function graphCapturesRecordedHistory(
-  session: Pick<OperationBackend, "execute">,
+  session: StatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<boolean> {
-  const rows = await session.execute<Readonly<{ captured: unknown }>>(
+  const rows = await dispatch<Readonly<{ captured: unknown }>>(
+    session,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT 1 AS captured
       FROM ${schema.recordedNodesTable}
@@ -297,7 +300,7 @@ function recordedValuesTuple<Row, Column extends string>(
 }
 
 async function insertRecordedRows<Row, Column extends string>(
-  target: OperationBackend,
+  target: StatementSource,
   table: SqlFragment,
   columnList: SqlFragment,
   columns: readonly Column[],

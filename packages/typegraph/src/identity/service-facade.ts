@@ -1,4 +1,8 @@
-import { dispatch, operationFacts } from "../backend/statements";
+import {
+  dispatch,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import {
   ConfigurationError,
@@ -132,7 +136,7 @@ function assertionSemanticKey(
 
 async function bulkAssertPairs<G extends GraphDef>(
   ctx: IdentityServiceContext<G>,
-  target: Backend,
+  target: StatementSource,
   relation: IdentityRelation,
   requests: readonly IdentityAssertionRequest[],
   touch: IdentityTouch,
@@ -335,7 +339,7 @@ async function bulkAssertPairs<G extends GraphDef>(
 
 async function bulkAssertWindowedPairs<G extends GraphDef>(
   ctx: IdentityServiceContext<G>,
-  target: Backend,
+  target: StatementSource,
   relation: IdentityRelation,
   requests: readonly IdentityAssertionRequest[],
   touch: IdentityTouch,
@@ -371,7 +375,7 @@ async function bulkAssertWindowedPairs<G extends GraphDef>(
 }
 
 async function findCurrentAssertionById(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   id: string,
@@ -401,7 +405,7 @@ async function findCurrentAssertionById(
  */
 async function retractById(
   ctx: IdentityServiceContext<GraphDef>,
-  target: Backend,
+  target: StatementSource,
   id: string,
   touch: IdentityTouch,
 ): Promise<IdentityAssertionStorageRow | undefined> {
@@ -431,7 +435,7 @@ async function retractById(
 
 async function retractCurrentAssertions(
   ctx: IdentityServiceContext<GraphDef>,
-  target: Backend,
+  target: StatementSource,
   ids: readonly string[],
   touch: IdentityTouch,
   resolveValidTo: (
@@ -523,7 +527,7 @@ async function retractCurrentAssertions(
 
 async function retractByIds(
   ctx: IdentityServiceContext<GraphDef>,
-  target: Backend,
+  target: StatementSource,
   ids: readonly string[],
   touch: IdentityTouch,
 ): Promise<readonly IdentityAssertionStorageRow[]> {
@@ -539,7 +543,7 @@ async function retractByIds(
 /** Ends merge assertions at the exact valid-time boundaries in the reviewed plan. */
 export async function retractPlannedAssertions(
   ctx: IdentityServiceContext<GraphDef>,
-  target: Backend,
+  target: StatementSource,
   retractions: readonly IdentityTransferAssertion[],
   touch: IdentityTouch,
 ): Promise<readonly IdentityAssertionStorageRow[]> {
@@ -1413,7 +1417,7 @@ type RetractionAftermathNote = Omit<ClassTransitionNoteContext, "assertions">;
  */
 export async function applyRetractionAftermath<G extends GraphDef>(
   ctx: IdentityServiceContext<G>,
-  target: Backend,
+  target: StatementSource,
   retracted: readonly IdentityAssertionStorageRow[],
   noteTransition: IdentityTransitionNoteFunction,
   common: RetractionAftermathNote,

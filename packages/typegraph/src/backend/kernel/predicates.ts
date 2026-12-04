@@ -89,8 +89,12 @@ export function pathCurrency(
   return pathStaleness(generation, path, true);
 }
 
-/** TLA `gen # "live"` or the generation is over: no statement may be sent. */
-function generationRefusal(
+/**
+ * The generation's own refusal, in N11 order: over (`GENERATION_ENDED`), TLA
+ * `gen # "live"` (`ENGINE_ENDED`), then `doomed` (`GENERATION_DOOMED`). No
+ * statement may be sent, and `StepFailedAfterEffect` is not enabled.
+ */
+export function generationRefusal(
   generation: GenerationView,
 ): KernelRefusal | undefined {
   if (generation.outcome !== "open") return REFUSAL.GENERATION_ENDED;
@@ -194,14 +198,19 @@ function unitOpenRefusal(
   return undefined;
 }
 
-/** TLA `Release`: no release while `unit` or a unit inside it is pending, aborted, or has a statement in flight. */
+/**
+ * TLA `Release`: no release while `unit` or a unit inside it is `pending` or
+ * `aborted` (its `UnitState`). Base invocations in flight (the count
+ * `pending`, N9) never refuse: the closing unit stays in `units` until they
+ * settle (S14).
+ */
 function releaseRefusal(
   generation: GenerationView,
   unit: UnitId,
 ): KernelRefusal | undefined {
   for (const [id, candidate] of generation.units) {
     if (
-      (mustRollBack(candidate.state) || candidate.pending > 0) &&
+      mustRollBack(candidate.state) &&
       isDescendantOrSelf(generation, id, unit)
     ) {
       return REFUSAL.RELEASE_WITH_PENDING;
@@ -356,9 +365,5 @@ export const DEFAULT_KERNEL_PREDICATES: KernelPredicates = Object.freeze({
  * the session surface end a thrown call `"refused"` exactly when this holds.
  */
 export function generationRefusesCalls(generation: GenerationView): boolean {
-  return (
-    generation.doomed ||
-    generation.gen !== "live" ||
-    generation.outcome !== "open"
-  );
+  return generationRefusal(generation) !== undefined;
 }

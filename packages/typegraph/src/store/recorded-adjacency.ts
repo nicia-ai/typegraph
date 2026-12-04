@@ -1,5 +1,4 @@
 import { dispatch, operationFacts } from "../backend/statements";
-import { type GraphBackend } from "../backend/types";
 import { parseRecordedInstant, type ReadCoordinate } from "../core/temporal";
 import { ConfigurationError, ValidationError } from "../errors";
 import {
@@ -15,6 +14,7 @@ import { compareCodePoints } from "../utils/compare";
 import { sha256Hex } from "../utils/hash";
 import { requireDefined } from "../utils/presence";
 import { withRecordedRelationsPrecondition } from "../utils/sql-errors";
+import { type OperationEntry } from "./operation-scope";
 import {
   assertRecordedAnchorOrigin,
   type RecordedAnchorOwner,
@@ -105,7 +105,7 @@ function adjacencyDirection(value: unknown): "out" | "in" | "both" {
 export async function readRecordedAdjacency(
   params: Readonly<{
     graphId: string;
-    backend: GraphBackend;
+    backend: OperationEntry;
     binding: RecordedReadBinding | undefined;
     origin: () => Promise<RecordedAnchorOwner | undefined>;
     root: Reference;

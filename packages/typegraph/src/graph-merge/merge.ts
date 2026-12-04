@@ -326,8 +326,8 @@ import {
   lockRecordedGraphWrite,
   orientCompositionEndpoints,
   planCompositionCascade,
-  readRecordedClock,
-  readRevisionOrigin,
+  readRecordedClockFrom,
+  readRevisionOriginFrom,
   recordedGraphLockMemoOf,
   runRetriedUnit,
   storeBackend,
@@ -5999,7 +5999,6 @@ async function assertMergePlanFenceInsideTransaction<G extends GraphDef>(
   artifact: MergePlanArtifactV3,
   requireFreshSnapshot: boolean,
 ): Promise<void> {
-  const txBackend = operation.backend;
   await lockStoreWriteFence(operation, {
     graphId: target.graphId,
     schemaVersion:
@@ -6042,8 +6041,8 @@ async function assertMergePlanFenceInsideTransaction<G extends GraphDef>(
       { details: { expected: artifact.target.schema, live: liveSchema } },
     );
   }
-  const liveOrigin = await readRevisionOrigin(
-    txBackend,
+  const liveOrigin = await readRevisionOriginFrom(
+    operation,
     target.revisionSchema,
     target.graphId,
   );
@@ -6066,8 +6065,8 @@ async function assertMergePlanFenceInsideTransaction<G extends GraphDef>(
     );
   }
   const liveRevision =
-    (await readRecordedClock(
-      txBackend,
+    (await readRecordedClockFrom(
+      operation,
       target.revisionSchema,
       target.graphId,
     )) ?? null;
@@ -6122,7 +6121,6 @@ async function applyWireMergeWrites<G extends GraphDef>(
   deleteNodeWithPolicy: TransactionDeleteNodeWithPolicy,
   decision: IdentityDecisionProvenance | undefined,
 ): Promise<MergedCounts> {
-  const txBackend = operation.backend;
   const identityAssertions = artifact.writes
     .identityAssertions as readonly IdentityTransferAssertion[];
   const identityRetractions = artifact.writes
@@ -6186,7 +6184,7 @@ async function applyWireMergeWrites<G extends GraphDef>(
     !forceWriteTransactionRevision(operation)
   ) {
     await advanceRevisionClock(
-      txBackend,
+      operation,
       target.revisionSchema,
       target.graphId,
       true,
@@ -7667,10 +7665,10 @@ async function assertInheritedEdgesUnchanged<G extends GraphDef>(
  */
 async function assertForkPointUnchanged<G extends GraphDef>(
   precondition: ForkPointPrecondition<G>,
-  session?: OperationBackend,
+  operation?: Operation,
 ): Promise<void> {
   if ("point" in precondition) {
-    if (session === undefined) {
+    if (operation === undefined) {
       await assertRecordedForkPointAvailable(
         precondition.target,
         precondition.point,
@@ -7679,9 +7677,18 @@ async function assertForkPointUnchanged<G extends GraphDef>(
       const { target, point } = precondition;
       const [origin, recorded, version] = await settleAll([
         () =>
-          readRevisionOrigin(session, target.revisionSchema, target.graphId),
-        () => readRecordedClock(session, target.revisionSchema, target.graphId),
-        () => readActiveSchemaVersion(session, target.graphId),
+          readRevisionOriginFrom(
+            operation,
+            target.revisionSchema,
+            target.graphId,
+          ),
+        () =>
+          readRecordedClockFrom(
+            operation,
+            target.revisionSchema,
+            target.graphId,
+          ),
+        () => readActiveSchemaVersion(operation, target.graphId),
       ]);
       const pointParts = parseRecordedInstant(point.recorded);
       const recordedParts =
@@ -7759,7 +7766,6 @@ async function commitIncrementalPlan<G extends GraphDef>(
           // The commit is one operation of the session of the transaction
           // it opened; the collection writes it drives enter their own.
           const operation = enterTransactionOperation(tx);
-          const txBackend = operation.backend;
           // The fork point carries no target base version to anchor on.
           await lockMergeCommitFence(operation, target, undefined);
           // Fork-point TOCTOU guard: the ancestor the whole plan was diffed
@@ -7768,7 +7774,7 @@ async function commitIncrementalPlan<G extends GraphDef>(
           // that has moved. Runs first: it is the premise every later guard's
           // baseline was derived under, and on a revision-anchored fork point it
           // is an O(1) read.
-          await assertForkPointUnchanged(guard.forkPoint, txBackend);
+          await assertForkPointUnchanged(guard.forkPoint, operation);
           const child = transactionChildSurface(tx, operation);
           const nodesApi = child.nodes as unknown as TxNodes;
           const edgesApi = child.edges as unknown as TxEdges;

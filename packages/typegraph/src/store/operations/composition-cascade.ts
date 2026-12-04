@@ -269,7 +269,7 @@ async function readWholeSideEdges(
   ctx: Readonly<{ graphId: string; registry: KindRegistry }>,
   frontier: readonly CascadeNode[],
   edgeKinds: readonly string[],
-  backend: GraphReadBackend & LegacyStatementSource,
+  backend: StatementSource,
   trustEmptyResult: boolean,
 ): Promise<WholeSideEdgesResult> {
   const combined = await readCompositionEdgesAtRole(
@@ -332,13 +332,14 @@ async function readWholeSideEdges(
  */
 export async function readCompositionEdgesAtRole(
   ctx: Readonly<{ graphId: string; registry: KindRegistry }>,
-  backend: GraphReadBackend,
+  backend: StatementSource,
   role: "part" | "whole",
   endpoints: readonly CascadeNode[],
   edgeKinds: readonly string[],
 ): Promise<readonly EdgeRow[] | undefined> {
-  const setRead = backend.findEdgesByHeterogeneousEndpointSet;
-  if (setRead === undefined) return undefined;
+  if (!hasStatement(backend, "findEdgesByHeterogeneousEndpointSet")) {
+    return undefined;
+  }
   const fromSideEdgeKinds: string[] = [];
   const toSideEdgeKinds: string[] = [];
   for (const edgeKind of edgeKinds) {
@@ -350,27 +351,22 @@ export async function readCompositionEdgesAtRole(
     kind: node.kind,
     id: node.id,
   }));
+  const readSide = (
+    side: "from" | "to",
+    sideEdgeKinds: readonly string[],
+  ): Promise<readonly EdgeRow[]> =>
+    sideEdgeKinds.length === 0 ?
+      Promise.resolve([])
+    : dispatch(backend, "findEdgesByHeterogeneousEndpointSet", {
+        graphId: ctx.graphId,
+        side,
+        endpoints: endpointReferences,
+        edgeKinds: sideEdgeKinds,
+        excludeDeleted: true,
+      });
   const [fromSideRows, toSideRows] = await settleAll([
-    () =>
-      fromSideEdgeKinds.length === 0 ?
-        Promise.resolve<readonly EdgeRow[]>([])
-      : setRead({
-          graphId: ctx.graphId,
-          side: "from",
-          endpoints: endpointReferences,
-          edgeKinds: fromSideEdgeKinds,
-          excludeDeleted: true,
-        }),
-    () =>
-      toSideEdgeKinds.length === 0 ?
-        Promise.resolve<readonly EdgeRow[]>([])
-      : setRead({
-          graphId: ctx.graphId,
-          side: "to",
-          endpoints: endpointReferences,
-          edgeKinds: toSideEdgeKinds,
-          excludeDeleted: true,
-        }),
+    () => readSide("from", fromSideEdgeKinds),
+    () => readSide("to", toSideEdgeKinds),
   ]);
   return [...fromSideRows, ...toSideRows];
 }

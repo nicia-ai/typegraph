@@ -31,10 +31,11 @@
  * value and cardinality slot. Today's violations are listed in
  * `write-fault-injection.ledger.json`; see `write-fault-injection-ledger.ts`.
  */
-import { describe, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
+  createAdapterStore,
   createStore,
   createStoreWithSchema,
   defineEdge,
@@ -44,6 +45,8 @@ import {
   type Store,
   type TransactionContext,
 } from "../../../src";
+import { deriveBackend } from "../../../src/backend/derive-backend";
+import type { AdapterBackend } from "../../../src/backend/types";
 import { TransactionDoomedError } from "../../../src/errors";
 import {
   FORMAT_VERSION,
@@ -216,6 +219,12 @@ type Fixture<S, Tx> = Readonly<{
   install: (backend: GraphBackend, graphId: string) => Promise<S>;
   /** The same graph's store over another backend, schema already installed. */
   reopen: (backend: GraphBackend, graphId: string) => S;
+  adopt: (
+    backend: AdapterBackend<unknown>,
+    graphId: string,
+    native: unknown,
+    body: (store: S, tx: Tx) => Promise<void>,
+  ) => Promise<void>;
   transaction: (store: S, body: (tx: Tx) => Promise<void>) => Promise<void>;
   sentinel: (tx: Tx) => Promise<unknown>;
   probe: (tx: Tx) => Promise<unknown>;
@@ -260,7 +269,10 @@ async function admitted(work: () => Promise<unknown>): Promise<boolean> {
 type ItemFixture = Fixture<ItemStore, TransactionContext<ItemGraph>>;
 
 /** How a transaction on the item graph is opened, probed and checked. */
-const ITEM_FIXTURE_PROBES: Omit<ItemFixture, "name" | "install" | "reopen"> = {
+const ITEM_FIXTURE_PROBES: Omit<
+  ItemFixture,
+  "name" | "install" | "reopen" | "adopt"
+> = {
   transaction: (store, body) => store.transaction(body),
   sentinel: (tx) =>
     tx.nodes.FaultItem.create({ name: SENTINEL_ID }, { id: SENTINEL_ID }),
@@ -328,6 +340,17 @@ function itemFixture(history: boolean): ItemFixture {
     },
     reopen: (backend, graphId) =>
       createStore(itemGraph(graphId), backend, options),
+    adopt: async (backend, graphId, native, body) => {
+      if (history) {
+        const store = createAdapterStore(itemGraph(graphId), backend, {
+          history: true,
+        });
+        await store.withRecordedTransaction(native, (tx) => body(store, tx));
+      } else {
+        const store = createAdapterStore(itemGraph(graphId), backend);
+        await body(store, store.withTransaction(native));
+      }
+    },
   };
 }
 
@@ -371,15 +394,49 @@ const PROVENANCE_FIXTURE: Fixture<
       { label: "dead-why" },
       { id: "dead-why" },
     );
-    await store.edges.faultPremiseOf.create(live, holdingWhy, {});
-    await store.edges.faultDerives.create(holdingWhy, holding, {});
-    await store.edges.faultPremiseOf.create(retracted, deadWhy, {});
-    await store.edges.faultDerives.create(deadWhy, dead, {});
+    await store.edges.faultPremiseOf.create(
+      live,
+      holdingWhy,
+      {},
+      {
+        id: "live-premise",
+      },
+    );
+    await store.edges.faultDerives.create(
+      holdingWhy,
+      holding,
+      {},
+      {
+        id: "holding-derives",
+      },
+    );
+    await store.edges.faultPremiseOf.create(
+      retracted,
+      deadWhy,
+      {},
+      {
+        id: "retracted-premise",
+      },
+    );
+    await store.edges.faultDerives.create(
+      deadWhy,
+      dead,
+      {},
+      {
+        id: "dead-derives",
+      },
+    );
     await retraction(store).retract(retracted);
     return store;
   },
   reopen: (backend, graphId) =>
     createStore(provenanceGraph(graphId), backend, { history: true }),
+  adopt: async (backend, graphId, native, body) => {
+    const store = createAdapterStore(provenanceGraph(graphId), backend, {
+      history: true,
+    });
+    await store.withRecordedTransaction(native, (tx) => body(store, tx));
+  },
   transaction: (store, body) => store.transaction(body),
   sentinel: (tx) =>
     tx.nodes.FaultSource.create({ label: SENTINEL_ID }, { id: SENTINEL_ID }),
@@ -559,18 +616,19 @@ const ITEM_FAMILIES: readonly ItemFamily[] = [
   itemFamily("edge getOrCreateByEndpoints", (w) =>
     w.edges.faultLink.getOrCreateByEndpoints(itemRef("b"), itemRef("c"), {}),
   ),
-  {
-    name: "importGraph update and create",
-    standalone: (store) =>
-      importGraph(store, importDocument(), {
-        onConflict: "update",
-        onUnknownProperty: "error",
-        validateReferences: true,
-        batchSize: 100,
-        refreshStatistics: false,
-      }),
-  },
 ];
+
+const IMPORT_GRAPH_FAMILY: ItemFamily = {
+  name: "importGraph update and create",
+  standalone: (store) =>
+    importGraph(store, importDocument(), {
+      onConflict: "update",
+      onUnknownProperty: "error",
+      validateReferences: true,
+      batchSize: 100,
+      refreshStatistics: false,
+    }),
+};
 
 function importDocument(): GraphData {
   return {
@@ -754,7 +812,42 @@ function landedBy(
 // One case
 // ---------------------------------------------------------------------------
 
-type Form = "transaction" | "standalone";
+type Form = "transaction" | "standalone" | "adopted" | "derived-root";
+const FORMS: readonly Form[] = [
+  "transaction",
+  "standalone",
+  "adopted",
+  "derived-root",
+];
+const KT8_EXCLUSIONS = [
+  {
+    family: "importGraph update and create",
+    form: "transaction",
+    reason: "importGraph has no transaction-context entry",
+  },
+  {
+    family: "importGraph update and create",
+    form: "adopted",
+    reason: "importGraph has no transaction-context entry",
+  },
+] as const;
+
+function formsFor(
+  family: Readonly<{ name: string; inTransaction?: unknown }>,
+): readonly Form[] {
+  return FORMS.filter((form) => {
+    const excluded = KT8_EXCLUSIONS.find(
+      (entry) => entry.family === family.name && entry.form === form,
+    );
+    if (excluded !== undefined) return false;
+    if (
+      (form === "transaction" || form === "adopted") &&
+      family.inTransaction === undefined
+    )
+      throw new Error(`${family.name}: unnamed KT-8 ${form} exclusion`);
+    return true;
+  });
+}
 
 type Fault = Readonly<{ mode: WriteFaultMode; at: number }> | "unfaulted";
 
@@ -803,7 +896,8 @@ async function runCase<S, Tx>(
   const graphId = sweep.nextGraphId();
   const base = await sweep.fixture.install(backend, graphId);
   const pre = await snapshotGraphTables(backend, graphId);
-  const gated = faultGatedBackend(backend);
+  const target = form === "derived-root" ? deriveBackend(backend, {}) : backend;
+  const gated = faultGatedBackend(target);
   const store = sweep.fixture.reopen(gated.backend, graphId);
   const plan = fault === "unfaulted" ? undefined : fault;
   let callError: unknown;
@@ -834,6 +928,29 @@ async function runCase<S, Tx>(
         } catch (error) {
           probeError = error;
         }
+      });
+    } catch (error) {
+      transactionError = error;
+    }
+  } else if (form === "adopted") {
+    try {
+      await backend.transactionWithNative(async (_transaction, native) => {
+        await sweep.fixture.adopt(
+          gated.backend as AdapterBackend<unknown>,
+          graphId,
+          native,
+          async (adopted, tx) => {
+            await sweep.fixture.sentinel(tx);
+            const inTransaction = sweep.family.inTransaction;
+            if (withCall && inTransaction !== undefined)
+              await armedCall(gated.gate, () => inTransaction(adopted, tx));
+            try {
+              await sweep.fixture.probe(tx);
+            } catch (error) {
+              probeError = error;
+            }
+          },
+        );
       });
     } catch (error) {
       transactionError = error;
@@ -901,7 +1018,10 @@ function nearestLegalState(
   run: CaseRun,
   restoredState: TableRows,
 ): TableRows {
-  return form === "transaction" && run.transactionError === undefined ?
+  return (
+      (form === "transaction" || form === "adopted") &&
+        run.transactionError === undefined
+    ) ?
       restoredState
     : run.pre;
 }
@@ -927,7 +1047,7 @@ async function judge<S, Tx>(
     );
   }
   let verdict =
-    form === "transaction" ?
+    form === "transaction" || form === "adopted" ?
       transactionVerdict(run, restoredState, fullState)
     : standaloneVerdict(run, fullState);
   if (contract.has(verdict)) return undefined;
@@ -971,10 +1091,7 @@ async function sweepFamily<S, Tx>(
 ): Promise<readonly ObservedViolation[]> {
   const violations: ObservedViolation[] = [];
   const restored = await runCase(sweep, "transaction", "unfaulted", false);
-  const forms: readonly Form[] =
-    sweep.family.inTransaction === undefined ?
-      ["standalone"]
-    : ["transaction", "standalone"];
+  const forms = formsFor(sweep.family);
   for (const form of forms) {
     const dry = await runCase(sweep, form, "unfaulted", true);
     if (dry.callError !== undefined || dry.transactionError !== undefined) {
@@ -1008,7 +1125,7 @@ async function sweepRefusal<S, Tx>(
 ): Promise<readonly ObservedViolation[]> {
   const violations: ObservedViolation[] = [];
   const restored = await runCase(sweep, "transaction", "unfaulted", false);
-  for (const form of ["transaction", "standalone"] as const) {
+  for (const form of formsFor(sweep.family)) {
     const run = await runCase(sweep, form, "unfaulted", true);
     const violation = await judge(
       sweep,
@@ -1028,6 +1145,34 @@ async function sweepRefusal<S, Tx>(
 export function registerWriteFaultInjectionIntegrationTests(
   context: IntegrationTestContext,
 ): void {
+  it("KT-8 pins shared failure-contract family counts", () => {
+    expect(ITEM_FAMILIES).toHaveLength(31);
+    expect(IMPORT_GRAPH_FAMILY.name).toBe("importGraph update and create");
+    expect(PROVENANCE_FAMILIES).toHaveLength(2);
+    expect(ITEM_REFUSALS).toHaveLength(15);
+    expect(KT8_EXCLUSIONS).toEqual([
+      {
+        family: IMPORT_GRAPH_FAMILY.name,
+        form: "transaction",
+        reason: "importGraph has no transaction-context entry",
+      },
+      {
+        family: IMPORT_GRAPH_FAMILY.name,
+        form: "adopted",
+        reason: "importGraph has no transaction-context entry",
+      },
+    ]);
+    for (const family of [
+      ...ITEM_FAMILIES,
+      ...PROVENANCE_FAMILIES,
+      ...ITEM_REFUSALS,
+    ])
+      expect(formsFor(family)).toEqual(FORMS);
+    expect(formsFor(IMPORT_GRAPH_FAMILY)).toEqual([
+      "standalone",
+      "derived-root",
+    ]);
+  });
   let graphCounter = 0;
   function nextGraphId(): string {
     graphCounter += 1;
@@ -1063,6 +1208,7 @@ export function registerWriteFaultInjectionIntegrationTests(
   describe("a caught write failure restores or dooms (fault injection)", () => {
     describe.each(ITEM_FIXTURES)("$name", (fixture) => {
       register(fixture, ITEM_FAMILIES, sweepFamily);
+      register(fixture, [IMPORT_GRAPH_FAMILY], sweepFamily);
     });
     register(PROVENANCE_FIXTURE, PROVENANCE_FAMILIES, sweepFamily);
   });

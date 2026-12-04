@@ -12,6 +12,7 @@ import { BATCH_POINT_READ } from "../backend/capabilities/bundle-registry";
 import { resolveBackendFulltext } from "../backend/capabilities/fulltext";
 import { type BundleVerdictOf } from "../backend/capabilities/resolve";
 import {
+  type BackendFactsSource,
   dispatch,
   hasStatement,
   operationFacts,
@@ -1267,7 +1268,7 @@ function assertMinScore(
  * opaque engine error from deep in `buildSearch`.
  */
 function assertVectorQueryCompatible(
-  source: StatementSource,
+  source: BackendFactsSource,
   slot: ResolvedSearchSlot,
   options: {
     metric: VectorMetric | undefined;
@@ -1304,7 +1305,7 @@ function assertVectorQueryCompatible(
  * presence.
  */
 function refuseUnlessFulltextAvailable(
-  source: StatementSource,
+  source: BackendFactsSource,
   operation: string,
 ): void {
   const resolved = operationFacts(source);
@@ -1360,7 +1361,7 @@ function validateFulltextCallOptions(
 }
 
 function validateFulltextMode(
-  source: StatementSource,
+  source: BackendFactsSource,
   strategy: FulltextStrategy | undefined,
   capabilities: FulltextCapabilities | undefined,
   mode: FulltextQueryMode,
@@ -1387,7 +1388,7 @@ function validateFulltextMode(
 }
 
 function validateFulltextSnippets(
-  source: StatementSource,
+  source: BackendFactsSource,
   strategy: FulltextStrategy | undefined,
   capabilities: FulltextCapabilities | undefined,
 ): void {
@@ -1407,7 +1408,7 @@ function validateFulltextSnippets(
 }
 
 function validateFulltextLanguageOption(
-  source: StatementSource,
+  source: BackendFactsSource,
   strategy: FulltextStrategy | undefined,
   capabilities: FulltextCapabilities | undefined,
   language: string,

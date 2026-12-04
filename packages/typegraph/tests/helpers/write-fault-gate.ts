@@ -29,6 +29,7 @@ import { type GraphBackend } from "../../src";
 import { deriveBackend } from "../../src/backend/derive-backend";
 import { registerAdmittedMember } from "../../src/backend/no-change-receipt";
 import {
+  type AdapterBackend,
   type GraphCommandPort,
   type TransactionBackend,
 } from "../../src/backend/types";
@@ -151,6 +152,16 @@ export function faultGatedBackend(base: GraphBackend): FaultGatedBackend {
         ),
       options,
     );
+  const adoptTransaction = (base as Partial<AdapterBackend<unknown>>)
+    .adoptTransaction;
+  if (adoptTransaction !== undefined)
+    overlay["adoptTransaction"] = (native: unknown) => {
+      const transaction = adoptTransaction(native);
+      return deriveBackend(
+        transaction,
+        gatedMembers(transaction) as Partial<TransactionBackend>,
+      );
+    };
   const backend = deriveBackend(base, overlay as Partial<GraphBackend>);
 
   return {

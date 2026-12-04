@@ -1,8 +1,8 @@
+import { dispatch, type StatementSource } from "../backend/statements";
 import {
   type EdgeRow,
   type FindEdgesByKindParams,
   type FindNodesByKindParams,
-  type GraphReadBackend,
   type NodeRow,
 } from "../backend/types";
 import { requireDefined } from "../utils/presence";
@@ -48,13 +48,13 @@ export async function getRowsByIds<Row extends RowWithId>(
  * by id) at a time. A short page is the last; no read follows it.
  */
 export async function* pageNodesByKind(
-  backend: Pick<GraphReadBackend, "findNodesByKind">,
+  backend: StatementSource,
   params: Omit<FindNodesByKindParams, "orderBy" | "limit" | "after" | "offset">,
   pageSize: number,
 ): AsyncGenerator<readonly NodeRow[]> {
   let after: string | undefined;
   for (;;) {
-    const rows = await backend.findNodesByKind({
+    const rows = await dispatch(backend, "findNodesByKind", {
       ...params,
       orderBy: "id",
       limit: pageSize,
@@ -74,13 +74,13 @@ export async function* pageNodesByKind(
  * by id) at a time. A short page is the last; no read follows it.
  */
 export async function* pageEdgesByKind(
-  backend: Pick<GraphReadBackend, "findEdgesByKind">,
+  backend: StatementSource,
   params: Omit<FindEdgesByKindParams, "orderBy" | "limit" | "after" | "offset">,
   pageSize: number,
 ): AsyncGenerator<readonly EdgeRow[]> {
   let after: string | undefined;
   for (;;) {
-    const rows = await backend.findEdgesByKind({
+    const rows = await dispatch(backend, "findEdgesByKind", {
       ...params,
       orderBy: "id",
       limit: pageSize,

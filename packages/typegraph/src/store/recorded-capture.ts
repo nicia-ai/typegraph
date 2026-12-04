@@ -22,6 +22,7 @@ import {
 } from "../backend/session-savepoint";
 import { asControlSql } from "../backend/statement-class";
 import { overrideTableMembers } from "../backend/statement-members";
+import { unoverlaid } from "../backend/statements";
 import { isSameSessionBackend } from "../backend/transaction-gateway";
 import {
   type DeleteEdgesBatchParams,
@@ -85,6 +86,7 @@ import {
   runOperationSavepointScope,
   sessionSurface,
   type StatementBackend,
+  type StatementOperation,
   type StoreTransactionBackend,
   type TransactionSession,
   withSessionOpener,
@@ -136,7 +138,9 @@ export {
   lockRecordedGraphWrite,
   readNextRecordedRevision,
   readRecordedClock,
+  readRecordedClockFrom,
   readRevisionOrigin,
+  readRevisionOriginFrom,
   recordedClockAdvisoryLockSql,
   recordedGraphWriteAdvisoryLockSql,
   recordedGraphWriteLockWrites,
@@ -1205,19 +1209,16 @@ export function registerRecordedIdentityMutationWitness(
 export async function withRecordedNodeMutationTarget(
   entry: Operation,
   graphId: string,
-  run: (target: OperationBackend) => Promise<readonly NodeRow[]>,
+  run: (operation: StatementOperation) => Promise<readonly NodeRow[]>,
 ): Promise<readonly NodeRow[]> {
   const binding = recordedSessionBinding(entry);
-  if (binding === undefined) return run(entry.backend);
+  if (binding === undefined) return run(entry);
   binding.assertOpen();
+  const control = unoverlaid(entry);
   if (binding.capture !== undefined) {
-    await lockRecordedGraphWrite(
-      entry.control,
-      graphId,
-      binding.capture.graphLocks,
-    );
+    await lockRecordedGraphWrite(control, graphId, binding.capture.graphLocks);
   }
-  const rows = await run(entry.control);
+  const rows = await run(control);
   for (const row of rows) {
     binding.sink.touchNode(row.graph_id, row.kind, row.id, row);
   }
@@ -1566,7 +1567,7 @@ export function createRecordedBackend(
               );
             }
             await assertRecordedCaptureTransactionIsolation(
-              operation.backend,
+              operation,
               backendOptions,
             );
             const scope = createRecordedTransactionScope(

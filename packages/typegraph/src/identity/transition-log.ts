@@ -18,7 +18,12 @@ import {
   type RecordedTimeOwnership,
   requireTypeGraphRecordedRevision,
 } from "../backend/capabilities/recorded-time-ownership";
-import { dispatch, operationFacts } from "../backend/statements";
+import {
+  type BackendFactsSource,
+  dispatch,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import { type GraphAllocationOwner } from "../core/allocation-owner";
 import { type GraphDef } from "../core/define-graph";
 import {
@@ -60,7 +65,6 @@ import { type IdentityServiceContext } from "./service-types";
 import {
   executeIdentityStatement,
   identityChunkSize,
-  type IdentityTarget,
   MAX_REFERENCE_CHUNK_SIZE,
   type PlainNodeRef,
 } from "./sql-target";
@@ -512,7 +516,7 @@ export function encodeIdentityTransitionRow(
  * so it never reaches this clause to be silently dropped.
  */
 export async function insertIdentityTransitionValues(
-  target: IdentityTarget,
+  target: StatementSource,
   schema: SqlSchema,
   values: readonly SqlFragment[],
 ): Promise<void> {
@@ -688,7 +692,7 @@ export type IdentityTransitionCursor = Readonly<{
  * `after` is `undefined`.
  */
 function identityTransitionCursorSeam(
-  target: IdentityTarget,
+  target: BackendFactsSource,
   after: IdentityTransitionCursor | undefined,
 ): Readonly<{ transitionIdKey: SqlFragment; cursorFilter: SqlFragment }> {
   const transitionIdKey = getDialect(operationFacts(target).dialect).binaryText(
@@ -764,7 +768,7 @@ export type IdentityTransitionReadScope = Readonly<{
  * {@link identityTransitionCursorSeam}.
  */
 export async function readIdentityTransitions(
-  target: IdentityTarget,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   scope: IdentityTransitionReadScope,
@@ -855,7 +859,7 @@ export type IdentityTransitionPage = Readonly<{
  * {@link identityTransitionCursorSeam}.
  */
 export async function readIdentityTransitionPageForInterchange(
-  target: IdentityTarget,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   options: Readonly<{
@@ -904,7 +908,7 @@ type RawRestoredTransitionCountRow = Readonly<{ restored: unknown }>;
 
 /** How many of `graphId`'s retained transition rows an archival restore inserted. */
 export async function countRestoredIdentityTransitions(
-  target: IdentityTarget,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<number> {
@@ -1012,7 +1016,7 @@ function decodeIdentityTransitionCut(
 
 /** Reads a graph's {@link IdentityTransitionRetention}; both cuts `undefined` when nothing has been cut. */
 export async function readIdentityTransitionRetention(
-  target: IdentityTarget,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   surface: IdentityTransitionLogSurface = "transition-read",
@@ -1074,7 +1078,7 @@ export function archivalRetentionCut(
  * and a write to one axis never touches the other.
  */
 export async function advanceIdentityTransitionCut(
-  target: IdentityTarget,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   axis: IdentityTransitionCutAxis,
@@ -1164,7 +1168,7 @@ export function requireIdentityTransitionLog(
 }
 
 async function readHighestRetainedTransitionRevision(
-  target: IdentityTarget,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<number | undefined> {

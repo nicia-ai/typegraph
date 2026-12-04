@@ -33,7 +33,7 @@ import {
 import { lockStoreWriteFence } from "../store/operations/write-fence-prelude";
 import { recordedAnchorOwner } from "../store/recorded-anchor-origin";
 import {
-  readRecordedClock,
+  readRecordedClockFrom,
   withTransactionPreCommitHook,
 } from "../store/recorded-capture";
 import { withRootRead } from "../store/statements";
@@ -529,8 +529,8 @@ export async function operateStore<G extends GraphDef>(
         const controlBackend = pending.operation.control;
         const recorded =
           store.historyEnabled ?
-            await readRecordedClock(
-              controlBackend,
+            await readRecordedClockFrom(
+              control,
               store.revisionSchema,
               store.graphId,
             )
@@ -599,7 +599,11 @@ export async function operateStore<G extends GraphDef>(
       }
       const before =
         store.historyEnabled ?
-          await readRecordedClock(backend, store.revisionSchema, store.graphId)
+          await readRecordedClockFrom(
+            operation,
+            store.revisionSchema,
+            store.graphId,
+          )
         : undefined;
       attemptState.phase = "callback";
       const measured = await tx.measure(async (scoped) =>
