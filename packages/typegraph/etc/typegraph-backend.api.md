@@ -4581,8 +4581,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     };
     readonly fenceSql: {
         readonly kind: "reasoned";
-        readonly reason: "The write-fence lock spelling a backend's `writeFence: { mechanism: \"advisory\" }` declaration requires. Every lock site reads it exclusively through the resolved `WriteFencePlan`'s `sql` field (`resolveWriteFencePlan`/`requireWriteFence` in `backend/capabilities/write-fence.ts`). The exceptions are the two session-isolation reads, which take the bare `isolationFactExpression` and are gated on `dialect`, not on a resolved fence plan, so there is no plan to read it through: `assertRecordedCaptureTransactionIsolation` (`store/recorded-capture/guards.ts`) reads `target.fenceSql` directly, and the graph storage inventory (`backend/graph-storage.ts`) folds the expression into its first count statement to report whether its counts shared one snapshot. The fourth is the statement facade's facts forwarder (`operationFacts` in `backend/statements.ts`), which reads it on behalf of its callers.";
-        readonly accesses: 4;
+        readonly reason: "The write-fence lock spelling a backend's `writeFence: { mechanism: \"advisory\" }` declaration requires. Every lock site reads it exclusively through the resolved `WriteFencePlan`'s `sql` field (`resolveWriteFencePlan`/`requireWriteFence` in `backend/capabilities/write-fence.ts`). The exceptions are the two session-isolation reads, which take the bare `isolationFactExpression` and are gated on `dialect`, not on a resolved fence plan, so there is no plan to read it through. Its three accesses are these two and the facade forwarder: `assertRecordedCaptureTransactionIsolation` (`store/recorded-capture/guards.ts`) reads it once from its source's facts (`operationFacts`), and the graph storage inventory (`backend/graph-storage.ts`) folds the expression into its first count statement to report whether its counts shared one snapshot. The third is the statement facade's facts forwarder (`operationFacts` in `backend/statements.ts`), which reads it on behalf of its callers.";
+        readonly accesses: 3;
     };
     readonly commitSchemaVersionIfKindsEmpty: {
         readonly kind: "reasoned";
@@ -4641,8 +4641,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     };
     readonly ensureKindRemovalsTable: {
         readonly kind: "reasoned";
-        readonly reason: "Kind-removal provisioning; the removal path's own gate is a schema-lifecycle decision with a single consumer (materialize-removals.ts) and no second theory to consolidate.";
-        readonly accesses: 3;
+        readonly reason: "Kind-removal provisioning; the removal path's own gate is a schema-lifecycle decision with a single consumer (the focused status-table provisioner in materialize-shared.ts) and no second theory to consolidate.";
+        readonly accesses: 2;
     };
     readonly getAllKindRemovals: {
         readonly kind: "reasoned";
@@ -4849,7 +4849,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "rawStatementReuse";
-        readonly ceiling: 19;
+        readonly ceiling: 20;
     };
     readonly executeTemporaryStatement: {
         readonly kind: "deferred";
@@ -4861,7 +4861,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "heterogeneousEndpointSetRead";
-        readonly ceiling: 13;
+        readonly ceiling: 14;
     };
     readonly fulltextSearch: {
         readonly kind: "deferred";
