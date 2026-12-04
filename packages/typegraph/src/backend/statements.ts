@@ -32,6 +32,7 @@ import type {
   DispatchResult,
   OverrideTable,
   PlainDispatchKey,
+  PortKey,
 } from "./kernel/api";
 import {
   type BundledNodeSetUpdateKey,
@@ -143,6 +144,32 @@ export function hasStatement(
   key: DispatchKey,
 ): boolean {
   return hasStatementMember(statementHandle(source), key);
+}
+
+/** A plain, top-level member whose call needs no implicit session argument. */
+type BindableStatementKey = Exclude<PlainDispatchKey, PortKey>;
+
+/** What a binding holds for `K`: the function `dispatch(source, K, …)` calls. */
+export type StatementCallable<K extends BindableStatementKey> = (
+  ...args: DispatchArgs<K>
+) => DispatchResult<K>;
+
+/**
+ * The function `dispatch(source, key, …)` calls, resolved once, or
+ * `undefined` when it is not a function. A holder that calls one member many
+ * times (a bundle binding) calls the member itself, with nothing in between.
+ * K1-3 re-points this with `dispatch`.
+ */
+export function statementMember<K extends BindableStatementKey>(
+  source: StatementSource,
+  key: K,
+): StatementCallable<K> | undefined {
+  const member = statementMemberValue(statementHandle(source), key);
+  // This module is the mint: a plain key's member is the function dispatch
+  // calls, and its type is the key's dispatch signature.
+  return typeof member === "function" ?
+      (member as StatementCallable<K>)
+    : undefined;
 }
 
 /**

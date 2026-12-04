@@ -10,6 +10,9 @@
  */
 import { ConfigurationError } from "../../errors";
 import { createDataKeyedBag } from "../../utils/object";
+import { type Assert, type Equal } from "../../utils/type-assert";
+import type { PlainDispatchKey } from "../kernel/api";
+import { statementMember, type StatementSource } from "../statements";
 import { type GraphBackend } from "../types";
 import {
   BATCH_POINT_READ,
@@ -30,6 +33,47 @@ import {
   type ExtrasOf,
   type ExtraVerdict,
 } from "./resolve";
+
+type CoreMember<D> = D extends { core: readonly (infer M)[] } ? M : never;
+type ExtraMembers<D> =
+  D extends { extras: readonly (infer E)[] } ?
+    E extends { members: readonly (infer M)[] } ?
+      M
+    : never
+  : never;
+type BundleMemberKey =
+  | CoreMember<(typeof CAPABILITY_BUNDLES)[number]>
+  | ExtraMembers<(typeof CAPABILITY_BUNDLES)[number]>;
+
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- compile-time assertion
+type _bundleMembersArePlainDispatchKeys = Assert<
+  Equal<Extract<BundleMemberKey, PlainDispatchKey>, BundleMemberKey>
+>;
+
+/**
+ * A port a caller has not narrowed to a statement source yet: at run time a
+ * backend object, whose members the facade's legacy arm reads one by one.
+ * Deleted with the legacy arm (C6b-L).
+ */
+export type LegacyBundlePort<M extends BundleMemberKey> = Readonly<
+  Partial<Pick<GraphBackend, M>>
+>;
+
+/** What a bundle binds off. */
+export type BundleSource<M extends BundleMemberKey> =
+  StatementSource | LegacyBundlePort<M>;
+
+/**
+ * The source a binding dispatches through. A legacy bundle port is a backend
+ * object at run time, and `dispatch` reads a backend object's member exactly
+ * as it reads a legacy source's, so the assertion changes no behavior.
+ * Deleted with `LegacyBundlePort` (C6b-L), when it becomes the identity.
+ */
+function bundleStatementSource<M extends BundleMemberKey>(
+  port: BundleSource<M>,
+): StatementSource {
+  return port as StatementSource;
+}
 
 /**
  * I21. The brand is what makes a BOUND member type-distinguishable from a
@@ -65,42 +109,41 @@ function portSurfaceCodeFor(bundle: CapabilityBundleId): string {
 }
 
 /**
- * The one owner of "does this port have every one of these names" — used both
- * by {@link bindNames}'s REFUSE arm (`bindCore`/`bindExtra`, which keep the
- * throw) and by {@link bindExtraIfReachable}'s FALLBACK arm (which turns the
- * same answer into `undefined`). Returns the first missing name, or
- * `undefined` when the port has them all.
+ * Each name's member, resolved once through the facade, or the first name
+ * whose member is not a function. The one owner of "does this source have
+ * every one of these names", for the REFUSE arm (`bindNames`) and the
+ * FALLBACK arm (`bindExtraIfReachable`, `statementExecutionMembersReachable`).
  */
-function findMissingPortMember<M extends OptionalGraphBackendMember>(
-  port: Readonly<Partial<Pick<GraphBackend, M>>>,
+function resolveMembers<M extends BundleMemberKey>(
+  source: StatementSource,
   names: readonly M[],
-): M | undefined {
-  const portRecord = port as Readonly<Record<string, unknown>>;
-  return names.find((name) => portRecord[name] === undefined);
+): Readonly<{ bound: Record<string, unknown> }> | Readonly<{ missing: M }> {
+  const bound = createDataKeyedBag<unknown>();
+  for (const name of names) {
+    const member = statementMember(source, name);
+    if (member === undefined) return { missing: name };
+    bound[name] = member;
+  }
+  return { bound };
 }
 
-function bindNames<const M extends OptionalGraphBackendMember>(
-  port: Readonly<Partial<Pick<GraphBackend, M>>>,
+function bindNames<const M extends BundleMemberKey>(
+  port: BundleSource<M>,
   names: readonly M[],
   bundle: CapabilityBundleId,
 ): Record<string, unknown> {
-  const missing = findMissingPortMember(port, names);
-  if (missing !== undefined) {
+  const resolved = resolveMembers(bundleStatementSource(port), names);
+  if ("missing" in resolved) {
     throw new ConfigurationError(
-      `The port passed to capability bundle "${bundle}" is missing "${missing}", which the resolved verdict says is present.`,
+      `The port passed to capability bundle "${bundle}" is missing "${resolved.missing}", which the resolved verdict says is present.`,
       {
         code: portSurfaceCodeFor(bundle),
         bundle,
-        member: missing,
+        member: resolved.missing,
       },
     );
   }
-  const bound = createDataKeyedBag<unknown>();
-  const portRecord = port as Readonly<Record<string, unknown>>;
-  for (const name of names) {
-    bound[name] = portRecord[name];
-  }
-  return bound;
+  return resolved.bound;
 }
 
 /**
@@ -121,14 +164,14 @@ export function bindCore<
     string,
     OptionalGraphBackendMember
   >,
-  M extends D["core"][number],
+  M extends D["core"][number] & BundleMemberKey,
 >(
-  port: Readonly<Partial<Pick<GraphBackend, M>>>,
+  source: BundleSource<M>,
   verdict: Extract<BundleVerdictOf<D>, { supported: true }>,
   definition: D,
 ): BundleBinding<M> {
   const bound = bindNames(
-    port,
+    source,
     verdict.members as readonly M[],
     definition.id as CapabilityBundleId,
   );
@@ -145,12 +188,12 @@ export function bindCore<
  * @throws {ConfigurationError} with the bundle's `portSurfaceCode` when the
  *   extra verdict says present and the port lacks the member (I20).
  */
-export function bindExtra<const M extends OptionalGraphBackendMember>(
-  port: Readonly<Partial<Pick<GraphBackend, M>>>,
+export function bindExtra<const M extends BundleMemberKey>(
+  source: BundleSource<M>,
   extraVerdict: Extract<ExtraVerdict<M>, { present: true }>,
   bundle: CapabilityBundleId,
 ): BundleBinding<M> {
-  const bound = bindNames(port, extraVerdict.members, bundle);
+  const bound = bindNames(source, extraVerdict.members, bundle);
   return bound as BundleBinding<M>;
 }
 
@@ -170,18 +213,17 @@ export function bindExtra<const M extends OptionalGraphBackendMember>(
  * two `refuse` rows), so only the call site — which knows which row it is —
  * can choose the arm.
  */
-export function bindExtraIfReachable<
-  const M extends OptionalGraphBackendMember,
->(
-  port: Readonly<Partial<Pick<GraphBackend, M>>>,
+export function bindExtraIfReachable<const M extends BundleMemberKey>(
+  source: BundleSource<M>,
   extraVerdict: ExtraVerdict<M>,
-  bundle: CapabilityBundleId,
+  _bundle: CapabilityBundleId,
 ): BundleBinding<M> | undefined {
   if (!extraVerdict.present) return undefined;
-  if (findMissingPortMember(port, extraVerdict.members) !== undefined) {
-    return undefined;
-  }
-  return bindExtra(port, extraVerdict, bundle);
+  const resolved = resolveMembers(
+    bundleStatementSource(source),
+    extraVerdict.members,
+  );
+  return "bound" in resolved ? (resolved.bound as BundleBinding<M>) : undefined;
 }
 
 /**
@@ -190,60 +232,56 @@ export function bindExtraIfReachable<
  * own bundle id rather than re-spelling the present/absent fold.
  */
 function bindPresentExtraVerdicts(
-  port: Readonly<Partial<Pick<GraphBackend, OptionalGraphBackendMember>>>,
-  extras: Readonly<Record<string, ExtraVerdict<OptionalGraphBackendMember>>>,
+  source: BundleSource<BundleMemberKey>,
+  extras: Readonly<Record<string, ExtraVerdict<BundleMemberKey>>>,
   bundle: CapabilityBundleId,
 ): Record<string, unknown> {
   const bound = createDataKeyedBag<unknown>();
   for (const extraVerdict of Object.values(extras)) {
     if (!extraVerdict.present) continue;
-    Object.assign(bound, bindExtra(port, extraVerdict, bundle));
+    Object.assign(bound, bindExtra(source, extraVerdict, bundle));
   }
   return bound;
 }
 
 export function claimsMembers(
-  port: Readonly<Partial<Pick<GraphBackend, (typeof CLAIMS)["core"][number]>>>,
+  source: BundleSource<(typeof CLAIMS)["core"][number]>,
   verdict: Extract<BundleVerdictOf<typeof CLAIMS>, { supported: true }>,
 ): BundleBinding<(typeof CLAIMS)["core"][number]> {
-  return bindCore(port, verdict, CLAIMS);
+  return bindCore(source, verdict, CLAIMS);
 }
 
 /** Whether a supported statement-execution verdict can bind to this port. */
 export function statementExecutionMembersReachable(
-  port: Readonly<Partial<Pick<GraphBackend, "executeStatement">>>,
+  source: BundleSource<"executeStatement">,
   verdict: Extract<
     BundleVerdictOf<typeof STATEMENT_EXECUTION>,
     { supported: true }
   >,
 ): boolean {
-  return findMissingPortMember(port, verdict.members) === undefined;
+  return (
+    "bound" in resolveMembers(bundleStatementSource(source), verdict.members)
+  );
 }
 
 export function statementExecutionMembers(
-  port: Readonly<
-    Partial<Pick<GraphBackend, (typeof STATEMENT_EXECUTION)["core"][number]>>
-  >,
+  source: BundleSource<(typeof STATEMENT_EXECUTION)["core"][number]>,
   verdict: Extract<
     BundleVerdictOf<typeof STATEMENT_EXECUTION>,
     { supported: true }
   >,
 ): BundleBinding<(typeof STATEMENT_EXECUTION)["core"][number]> {
-  return bindCore(port, verdict, STATEMENT_EXECUTION);
+  return bindCore(source, verdict, STATEMENT_EXECUTION);
 }
 
 export function recordedRevisionOriginsMembers(
-  port: Readonly<
-    Partial<
-      Pick<GraphBackend, (typeof RECORDED_REVISION_ORIGINS)["core"][number]>
-    >
-  >,
+  source: BundleSource<(typeof RECORDED_REVISION_ORIGINS)["core"][number]>,
   verdict: Extract<
     BundleVerdictOf<typeof RECORDED_REVISION_ORIGINS>,
     { supported: true }
   >,
 ): BundleBinding<(typeof RECORDED_REVISION_ORIGINS)["core"][number]> {
-  return bindCore(port, verdict, RECORDED_REVISION_ORIGINS);
+  return bindCore(source, verdict, RECORDED_REVISION_ORIGINS);
 }
 
 type UniqueSidecarBatchExtraMember = ExtraMember<
@@ -252,11 +290,11 @@ type UniqueSidecarBatchExtraMember = ExtraMember<
 >;
 
 export function uniqueSidecarBatchMembers(
-  port: Readonly<Partial<Pick<GraphBackend, UniqueSidecarBatchExtraMember>>>,
+  source: BundleSource<UniqueSidecarBatchExtraMember>,
   verdict: BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH>,
 ): PartialBundleBinding<UniqueSidecarBatchExtraMember> {
   const bound = bindPresentExtraVerdicts(
-    port,
+    source,
     verdict.extras,
     UNIQUE_SIDECAR_BATCH.id,
   );
@@ -269,11 +307,11 @@ type BatchPointReadExtraMember = ExtraMember<
 >;
 
 export function batchPointReadMembers(
-  port: Readonly<Partial<Pick<GraphBackend, BatchPointReadExtraMember>>>,
+  source: BundleSource<BatchPointReadExtraMember>,
   verdict: BundleVerdictOf<typeof BATCH_POINT_READ>,
 ): PartialBundleBinding<BatchPointReadExtraMember> {
   const bound = bindPresentExtraVerdicts(
-    port,
+    source,
     verdict.extras,
     BATCH_POINT_READ.id,
   );
@@ -286,11 +324,11 @@ type EndpointSetReadExtraMember = ExtraMember<
 >;
 
 export function endpointSetReadMembers(
-  port: Readonly<Partial<Pick<GraphBackend, EndpointSetReadExtraMember>>>,
+  source: BundleSource<EndpointSetReadExtraMember>,
   verdict: BundleVerdictOf<typeof ENDPOINT_SET_READ>,
 ): PartialBundleBinding<EndpointSetReadExtraMember> {
   const bound = bindPresentExtraVerdicts(
-    port,
+    source,
     verdict.extras,
     ENDPOINT_SET_READ.id,
   );
@@ -303,11 +341,11 @@ type ContributionHealthExtraMember = ExtraMember<
 >;
 
 export function contributionHealthMembers(
-  port: Readonly<Partial<Pick<GraphBackend, ContributionHealthExtraMember>>>,
+  source: BundleSource<ContributionHealthExtraMember>,
   verdict: BundleVerdictOf<typeof CONTRIBUTION_HEALTH>,
 ): PartialBundleBinding<ContributionHealthExtraMember> {
   const bound = bindPresentExtraVerdicts(
-    port,
+    source,
     verdict.extras,
     CONTRIBUTION_HEALTH.id,
   );
