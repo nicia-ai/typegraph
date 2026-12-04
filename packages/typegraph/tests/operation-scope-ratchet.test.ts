@@ -102,12 +102,24 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   "search-sync": 0,
   collections: 0,
   // Iterative algorithms hold a root or operation-scoped statement target.
-  store: 28,
+  store: 16,
 } as const satisfies Record<StoreFamily, number>;
 
 /** The forge sites `src` may contain: one assertion per mint. */
 const MINT_SITES = [
   { file: MINT_MODULE, function: "sessionGateway", route: "assertion" },
+  // The opaque transaction handle is widened for the operation's session carrier.
+  {
+    file: MINT_MODULE,
+    function: "enterTransactionOperation",
+    route: "generic-instantiation",
+  },
+  // The native-state read widens the same opaque session carrier.
+  {
+    file: MINT_MODULE,
+    function: "transactionContextNativeState",
+    route: "generic-instantiation",
+  },
   { file: MINT_MODULE, function: "scopeWriteFrameTarget", route: "assertion" },
 ] as const;
 

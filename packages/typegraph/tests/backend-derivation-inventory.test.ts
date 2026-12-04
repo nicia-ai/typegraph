@@ -302,7 +302,7 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "store/store.ts",
-    line: ": Object.freeze(projectGraphBackend(this[STORE_RUNTIME].backend));",
+    line: ": Object.freeze(projectGraphBackend(storeRuntime(this).backend));",
     reason:
       "`store.backend` is the portable port a caller may hold, frozen so a consumer cannot decorate the store's own backend in place.",
   },

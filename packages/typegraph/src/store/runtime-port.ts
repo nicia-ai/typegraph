@@ -54,6 +54,8 @@ import {
   type OperationEntry,
   requireTransactionRuntime,
   type StoreTransactionBackend,
+  transactionRuntime,
+  type TransactionRuntimeHandle,
 } from "./operation-scope";
 import { type NodeDeletePolicy } from "./operations/node-write-pipeline";
 import type { Store } from "./store";
@@ -64,6 +66,7 @@ import {
   type SubgraphResult,
   type SubgraphResultEdgeKinds,
 } from "./subgraph";
+import type { TRANSACTION_RUNTIME } from "./types";
 import {
   type DynamicNodeCollection,
   type Edge,
@@ -73,12 +76,18 @@ import {
   type RecordedAdjacencyPage,
   type RecordedScanOptions,
   type RecordedScanPage,
-  TRANSACTION_RUNTIME,
   type TransactionRuntime,
 } from "./types";
 
 export const STORE_RUNTIME: unique symbol =
   typeGraphGlobalSymbol("store-runtime-v2");
+
+declare const STORE_RUNTIME_HANDLE: unique symbol;
+
+/** @internal A Store's opaque runtime port. The graph phantom stays invariant. */
+export type StoreRuntimeHandle<G extends GraphDef> = Readonly<{
+  [STORE_RUNTIME_HANDLE]: (graph: G) => G;
+}>;
 
 /**
  * @internal Operations used by Store-owned views. The port is absent from the
@@ -586,6 +595,14 @@ export function hasScopedIdentityReads<G extends GraphDef>(
   );
 }
 
+/** Erases a Store runtime to its published handle. The Store constructor's one writer. */
+export function storeRuntimeHandle<G extends GraphDef>(
+  runtime: StoreRuntime<G>,
+): StoreRuntimeHandle<G> {
+  // STORE-RUNTIME-handle-spec.md §2: preserve the runtime object's shape behind the handle.
+  return runtime as unknown as StoreRuntimeHandle<G>;
+}
+
 /**
  * THE refusal of a Store whose runtime port this copy of TypeGraph cannot
  * read: a Store another port version built (see {@link StoreRuntime}), or an
@@ -593,15 +610,16 @@ export function hasScopedIdentityReads<G extends GraphDef>(
  * pair of copies fails here, before any statement.
  */
 export function storeRuntime<G extends GraphDef>(
-  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
+  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntimeHandle<G> }>,
 ): StoreRuntime<G> {
-  const runtime = store[STORE_RUNTIME];
-  if (runtime === undefined) {
+  const handle = store[STORE_RUNTIME];
+  if (handle === undefined) {
     throw new TypeError(
       "Cannot access this Store's runtime port. The Store may come from an incompatible TypeGraph version.",
     );
   }
-  return runtime;
+  // STORE-RUNTIME-handle-spec.md §2: widen only in this one owner.
+  return handle as unknown as StoreRuntime<G>;
 }
 
 /**
@@ -689,10 +707,10 @@ export function registerOwnStoreRuntime<G extends GraphDef>(
  * a Store this does not recognise, before any statement.
  */
 export function isOwnStore<G extends GraphDef>(
-  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
+  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntimeHandle<G> }>,
 ): boolean {
-  const runtime = store[STORE_RUNTIME];
-  return runtime !== undefined && ownStoreRuntimes.has(runtime);
+  if (store[STORE_RUNTIME] === undefined) return false;
+  return ownStoreRuntimes.has(storeRuntime(store));
 }
 
 /**
@@ -711,7 +729,7 @@ export function isOwnStore<G extends GraphDef>(
  * function's own, before any statement.
  */
 export function anotherCopyInterchange<G extends GraphDef>(
-  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
+  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntimeHandle<G> }>,
 ): StoreCopyInterchange | undefined {
   const runtime = storeRuntime(store);
   if (ownStoreRuntimes.has(runtime)) return undefined;
@@ -726,7 +744,7 @@ export function anotherCopyInterchange<G extends GraphDef>(
 }
 
 export function storeBackend<G extends GraphDef>(
-  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
+  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntimeHandle<G> }>,
 ): GraphBackend {
   return storeRuntime(store).backend;
 }
@@ -742,7 +760,7 @@ export function storeBackend<G extends GraphDef>(
  * those relations.
  */
 export function storeCaptureEnabled<G extends GraphDef>(
-  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
+  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntimeHandle<G> }>,
 ): boolean {
   return requireDefined(
     storeRuntime(store).captureEnabled,
@@ -755,13 +773,13 @@ export function storeCaptureEnabled<G extends GraphDef>(
  * {@link StoreRuntime.queryBackend}, including its note about hookless Stores.
  */
 export function storeQueryBackend<G extends GraphDef>(
-  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
+  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntimeHandle<G> }>,
 ): GraphBackend {
   return storeRuntime(store).queryBackend();
 }
 
 type TransactionRuntimePort = Readonly<{
-  [TRANSACTION_RUNTIME]?: TransactionRuntime;
+  [TRANSACTION_RUNTIME]?: TransactionRuntimeHandle;
 }>;
 
 // Module-private: only `transactionChildSurfaceCarrier` puts a child-surface
@@ -813,12 +831,15 @@ export function transactionChildSurfaceCarrier(
  * while a call started beside it through `transaction` itself still is.
  */
 export function transactionChildSurface(
-  transaction: Readonly<{ [TRANSACTION_RUNTIME]?: object }>,
+  transaction: TransactionRuntimePort,
   parent: Operation,
 ): TransactionChildSurface {
   const runtime: Readonly<{
     [TRANSACTION_CHILD_SURFACE]?: TransactionChildSurfaceBuilder;
-  }> = requireTransactionRuntime(transaction);
+  }> =
+    requireTransactionRuntime<
+      Readonly<{ [TRANSACTION_CHILD_SURFACE]?: TransactionChildSurfaceBuilder }>
+    >(transaction);
   const build = runtime[TRANSACTION_CHILD_SURFACE];
   if (build === undefined) {
     throw new TypeError(
@@ -873,8 +894,8 @@ export function bindScopedTransactionRuntime(
   scoped: TransactionRuntimePort,
 ): void {
   scopedTransactionRuntimes.set(
-    requireDefined(scope[TRANSACTION_RUNTIME]),
-    callbackRuntimeOf(requireDefined(scoped[TRANSACTION_RUNTIME])),
+    requireDefined(transactionRuntime(scope)),
+    callbackRuntimeOf(requireDefined(transactionRuntime(scoped))),
   );
 }
 
@@ -886,9 +907,9 @@ function callbackRuntimeOf(runtime: object): object {
 /** Binds the hidden context port to the Store that created its collections. */
 export function bindTransactionStore<G extends GraphDef>(
   transaction: TransactionRuntimePort,
-  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
+  store: Readonly<{ [STORE_RUNTIME]?: StoreRuntimeHandle<G> }>,
 ): void {
-  const runtime = requireDefined(transaction[TRANSACTION_RUNTIME]);
+  const runtime = requireDefined(transactionRuntime(transaction));
   transactionStoreOwners.set(runtime, storeRuntimeToken(storeRuntime(store)));
 }
 
@@ -898,7 +919,7 @@ export function bindEvolvedTransactionStore<TStore extends object>(
   originalStore: TStore,
   evolvedStore: TStore,
 ): void {
-  const runtime = requireDefined(transaction[TRANSACTION_RUNTIME]);
+  const runtime = requireDefined(transactionRuntime(transaction));
   transactionStoreOwners.set(
     runtime,
     storeRuntimeToken(storeRuntime(evolvedStore)),
@@ -922,7 +943,7 @@ export function isTransactionContext(
   value: unknown,
 ): value is TransactionRuntimePort {
   if (typeof value !== "object" || value === null) return false;
-  return (value as TransactionRuntimePort)[TRANSACTION_RUNTIME] !== undefined;
+  return transactionRuntime(value as TransactionRuntimePort) !== undefined;
 }
 
 /**
@@ -944,7 +965,7 @@ export function activeTransactionStore<TStore extends object>(
   transaction: TransactionRuntimePort,
   store: TStore,
 ): TStore | undefined {
-  const scopeRuntime = transaction[TRANSACTION_RUNTIME];
+  const scopeRuntime = transactionRuntime(transaction);
   if (scopeRuntime === undefined) return undefined;
   const runtime = callbackRuntimeOf(scopeRuntime);
   if (!activeTransactionContexts.has(runtime)) return undefined;
@@ -976,7 +997,7 @@ export async function runInTransactionContext<
   T,
   Context extends TransactionRuntimePort,
 >(context: Context, fn: (context: Context) => Promise<T>): Promise<T> {
-  const runtime = requireDefined(context[TRANSACTION_RUNTIME]);
+  const runtime = requireDefined(transactionRuntime(context));
   activeTransactionContexts.add(runtime);
   try {
     return await fn(context);

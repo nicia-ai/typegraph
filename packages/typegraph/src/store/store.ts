@@ -437,6 +437,7 @@ import {
   type StatementBackend,
   storeAdoptSchemaWriteTransaction,
   type StoreTransactionBackend,
+  transactionRuntimeHandle,
   transactionRuntimeSession,
   type TransactionSession,
 } from "./operation-scope";
@@ -579,6 +580,9 @@ import {
   runInTransactionContext,
   STORE_RUNTIME,
   type StoreRuntime,
+  storeRuntime,
+  type StoreRuntimeHandle,
+  storeRuntimeHandle,
   transactionChildSurfaceCarrier,
 } from "./runtime-port";
 import {
@@ -1069,7 +1073,7 @@ export type StoreCore<
   G extends GraphDef,
   Algorithms extends GraphAlgorithms<G> = GraphAlgorithms<G>,
 > = Readonly<{
-  [STORE_RUNTIME]: StoreRuntime<G>;
+  [STORE_RUNTIME]: StoreRuntimeHandle<G>;
   graph: G;
   graphId: string;
   capabilities: BackendCapabilities;
@@ -1729,7 +1733,8 @@ function callerSuppliedParsedNodeProps(
 }
 
 class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
-  readonly [STORE_RUNTIME]: StoreRuntime<G>;
+  readonly [STORE_RUNTIME]: StoreRuntimeHandle<G>;
+  readonly #runtime: StoreRuntime<G>;
   readonly #graph: G;
   #evolutionPlanningSnapshot:
     | Readonly<{
@@ -1991,7 +1996,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     );
     this.#options = options;
     this.#schemaMetadata = schemaMetadata ?? UNKNOWN_SCHEMA_METADATA;
-    this[STORE_RUNTIME] = {
+    this.#runtime = {
       backend: this.#backend,
       evolutionPlanningTarget: (plan) => this.#evolutionPlanningTarget(plan),
       captureEnabled: this.#captureEnabled,
@@ -2002,8 +2007,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // The query path's own construction, not a second spelling of it: a
       // caller that could only rebuild this object could not observe the one
       // the queries actually run on.
-      queryBackend: () =>
-        this.#createHookedQueryBackend(this[STORE_RUNTIME].backend),
+      queryBackend: () => this.#createHookedQueryBackend(this.#runtime.backend),
       sealedQuery: (coordinate) => this.sealedQuery(coordinate),
       recordedNodeGetById: (kind, id, coordinate) =>
         this.recordedNodeGetById(kind, id, coordinate),
@@ -2268,6 +2272,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           this.assertIdentityClassesConsistentAtTarget(admitted, seeds),
         ),
     };
+    this[STORE_RUNTIME] = storeRuntimeHandle(this.#runtime);
     Object.defineProperty(this, STORE_RUNTIME, {
       configurable: false,
       enumerable: false,
@@ -2276,7 +2281,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // This copy's own interchange functions on this Store: another copy of
     // TypeGraph hands an interchange call on this Store to them
     // (`anotherCopyInterchange`), so it runs where its state lives.
-    registerOwnStoreRuntime(this[STORE_RUNTIME], {
+    registerOwnStoreRuntime(this.#runtime, {
       exportGraphStream: (options) => exportGraphStream(this, options),
       importGraph: (data, options) => importGraph(this, data, options),
       importGraphStream: (chunks, options) =>
@@ -6165,7 +6170,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           await context.clear(options);
           scopeRecorder.recordClear();
         },
-        [TRANSACTION_RUNTIME]: surface.runtime,
+        [TRANSACTION_RUNTIME]: transactionRuntimeHandle(surface.runtime),
       });
       // Non-enumerable, matching the outer context's own definition, so the
       // symbol port never leaks into a caller's spread of `tx`.
@@ -6909,7 +6914,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           exitReadCall(session);
         },
       }),
-      [TRANSACTION_RUNTIME]: outerSurface.runtime,
+      [TRANSACTION_RUNTIME]: transactionRuntimeHandle(outerSurface.runtime),
       ...this.#nodeCollectionAccess(nodes),
       ...this.#edgeCollectionAccess(edges),
       ...(this.#captureEnabled || this.#engineNativeHistory ?
@@ -10430,8 +10435,8 @@ class AdapterStoreImplementation<
     // freeze only the final object exposed at this public boundary.
     this.backend =
       options?.history === true ?
-        createHistoryStoreBackendProjection(this[STORE_RUNTIME].backend)
-      : Object.freeze(projectGraphBackend(this[STORE_RUNTIME].backend));
+        createHistoryStoreBackendProjection(storeRuntime(this).backend)
+      : Object.freeze(projectGraphBackend(storeRuntime(this).backend));
   }
 
   /**
