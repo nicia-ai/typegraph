@@ -23,10 +23,12 @@ import {
 } from "../src";
 import { decorateBackend, deriveBackend } from "../src/backend/derive-backend";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
+import { operationFacts } from "../src/backend/statements";
 import {
   type ResolvedNodeUpdateBatchParams,
   type UpdateNodeParams,
 } from "../src/backend/types";
+import { createEdgeBatchValidationBackend } from "../src/store/operations/edge-batch-validation";
 import { requireDefined } from "../src/utils/presence";
 
 const Tag = defineNode("Tag", {
@@ -168,6 +170,18 @@ describe("capabilities.nodeUpdatePrecondition through a derived backend", () => 
       outcome: "written",
       name: "after",
     });
+  });
+
+  it('is lowered to "version-and-props" on the edge batch validation overlay', () => {
+    const base = bundled();
+    expect(operationFacts(base).capabilities.nodeUpdatePrecondition).toBe(
+      "held-read",
+    );
+    const { backend: validationBackend } =
+      createEdgeBatchValidationBackend(base);
+    expect(
+      operationFacts(validationBackend).capabilities.nodeUpdatePrecondition,
+    ).toBe("version-and-props");
   });
 });
 

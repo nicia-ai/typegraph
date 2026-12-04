@@ -449,7 +449,7 @@
       "b": 1
     },
     "src/store/acyclicity.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -561,12 +561,12 @@
       "b": 3
     },
     "src/store/claims/composition-windows.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 5
+      "b": 4
     },
     "src/store/claims/edge-claims.ts": {
       "s": 4,
@@ -577,7 +577,7 @@
       "b": 0
     },
     "src/store/claims/node-claims.ts": {
-      "s": 8,
+      "s": 2,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -633,12 +633,12 @@
       "b": 5
     },
     "src/store/constraints.ts": {
-      "s": 5,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/store/edge-fetch.ts": {
       "s": 4,
@@ -778,23 +778,23 @@
       "b": 2
     },
     "src/store/operations/autocommit-single-statement.ts": {
-      "s": 1,
-      "p": 3,
+      "s": 0,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
       "b": 3
     },
     "src/store/operations/composition-cascade.ts": {
-      "s": 3,
-      "p": 1,
+      "s": 1,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 5
+      "b": 4
     },
     "src/store/operations/composition-create.ts": {
-      "s": 6,
+      "s": 3,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -802,7 +802,7 @@
       "b": 13
     },
     "src/store/operations/edge-batch-validation.ts": {
-      "s": 5,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -810,15 +810,15 @@
       "b": 5
     },
     "src/store/operations/edge-operations.ts": {
-      "s": 18,
-      "p": 2,
+      "s": 3,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 33
+      "b": 28
     },
     "src/store/operations/edge-write-fences.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -826,7 +826,7 @@
       "b": 0
     },
     "src/store/operations/edge-write-pipeline.ts": {
-      "s": 7,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -834,7 +834,7 @@
       "b": 7
     },
     "src/store/operations/identity-participation.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -842,15 +842,15 @@
       "b": 1
     },
     "src/store/operations/node-operations.ts": {
-      "s": 30,
-      "p": 3,
+      "s": 6,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 1,
-      "b": 62
+      "b": 58
     },
     "src/store/operations/node-row-locks.ts": {
-      "s": 4,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -866,8 +866,8 @@
       "b": 3
     },
     "src/store/operations/node-write-pipeline.ts": {
-      "s": 17,
-      "p": 4,
+      "s": 7,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,

@@ -11,6 +11,7 @@ import { type z } from "zod";
 import { isBundledRootAutocommitEligible } from "../../backend/capabilities/autocommit-single-statement";
 import { supportsNodeInsertProjectionRequirements } from "../../backend/capabilities/node-insert-projections";
 import { isSchemaFencedInsertEligible } from "../../backend/capabilities/schema-fenced-insert";
+import { hasStatement, operationFacts } from "../../backend/statements";
 import { getEmbeddingFields } from "../embedding-sync";
 import { getSearchableFields } from "../fulltext-sync";
 import type { StatementBackend } from "../operation-scope";
@@ -74,8 +75,9 @@ function canUseSchemaFenceAtExecutionBoundary(
   backend: StatementBackend,
   rootAutocommitAllowed: boolean,
 ): boolean {
-  if (backend.commands.session === "transaction") return true;
-  if (backend.capabilities.execution.interactiveTransactions) return true;
+  const facts = operationFacts(backend);
+  if (facts.commandSession === "transaction") return true;
+  if (facts.capabilities.execution.interactiveTransactions) return true;
   return rootAutocommitAllowed && isBundledRootAutocommitEligible(backend);
 }
 
@@ -102,7 +104,8 @@ export function canFuseSchemaFenceInFirstWrite(
           // regardless of which id it carries, so a batch-tier target
           // clears this gate for a supplied id too.
           candidate.idGenerated ||
-            candidate.backend.capabilities.execution.unitOfWork === "batch",
+            operationFacts(candidate.backend).capabilities.execution
+              .unitOfWork === "batch",
         ) &&
         isSchemaFencedInsertEligible(candidate.backend) &&
         !candidate.historyEnabled &&
@@ -112,8 +115,8 @@ export function canFuseSchemaFenceInFirstWrite(
         candidate.uniqueConstraintCount === 0 &&
         candidate.disjointKindCount === 0 &&
         (candidate.idGenerated ?
-          candidate.backend.insertNodeWithSchemaFence !== undefined
-        : candidate.backend.insertNodeIfAbsentWithSchemaFence !== undefined)
+          hasStatement(candidate.backend, "insertNodeWithSchemaFence")
+        : hasStatement(candidate.backend, "insertNodeIfAbsentWithSchemaFence"))
       );
     }
 
@@ -187,7 +190,7 @@ export function isAutocommitSingleStatementWrite(
             embedding: getEmbeddingFields(candidate.schema).length > 0,
             fulltext: getSearchableFields(candidate.schema).length > 0,
           })
-        : candidate.backend.insertNodeWithSchemaFence !== undefined)
+        : hasStatement(candidate.backend, "insertNodeWithSchemaFence"))
       );
     }
 

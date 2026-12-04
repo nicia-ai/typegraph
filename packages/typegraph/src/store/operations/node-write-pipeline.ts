@@ -23,6 +23,12 @@ import {
   nodeSetUpdateBindParameterCount,
 } from "../../backend/node-set-update-bindings";
 import {
+  dispatch,
+  hasStatement,
+  type LegacyStatementSource,
+  operationFacts,
+} from "../../backend/statements";
+import {
   type EdgeRow,
   type LiveNodeRow,
   type NodePropertyExpectation,
@@ -468,17 +474,16 @@ export async function deleteEdgesById(
  */
 export async function readEdgesConnectedToNodes(
   graphId: string,
-  backend: Pick<Backend, "findEdgesConnectedTo" | "findEdgesConnectedToNodes">,
+  backend: LegacyStatementSource & Pick<Backend, "findEdgesConnectedToNodes">,
   kind: string,
   ids: readonly string[],
 ): Promise<ReadonlyMap<string, readonly EdgeRow[]>> {
   const connected = new Map<string, EdgeRow[]>(ids.map((id) => [id, []]));
   if (ids.length === 0) return connected;
-  const setRead = backend.findEdgesConnectedToNodes;
-  if (setRead === undefined) {
+  if (!hasStatement(backend, "findEdgesConnectedToNodes")) {
     for (const id of ids) {
       connected.set(id, [
-        ...(await backend.findEdgesConnectedTo({
+        ...(await dispatch(backend, "findEdgesConnectedTo", {
           graphId,
           nodeKind: kind,
           nodeId: id,
@@ -487,7 +492,11 @@ export async function readEdgesConnectedToNodes(
     }
     return connected;
   }
-  const rows = await setRead({ graphId, nodeKind: kind, nodeIds: ids });
+  const rows = await dispatch(backend, "findEdgesConnectedToNodes", {
+    graphId,
+    nodeKind: kind,
+    nodeIds: ids,
+  });
   for (const row of rows) {
     if (row.from_kind === kind) connected.get(row.from_id)?.push(row);
   }
@@ -563,9 +572,8 @@ async function hardDeleteNodeRows(
 ): Promise<readonly string[]> {
   const graphId = ctx.graphId;
   const releaseEdgeClaims = cascadeReleasesEdgeClaims(ctx, backend);
-  const hardDeleteNodesBatch = backend.hardDeleteNodesBatch;
-  if (hardDeleteNodesBatch !== undefined) {
-    const removed = await hardDeleteNodesBatch({
+  if (hasStatement(backend, "hardDeleteNodesBatch")) {
+    const removed = await dispatch(backend, "hardDeleteNodesBatch", {
       graphId,
       kind,
       ids,
@@ -574,7 +582,12 @@ async function hardDeleteNodeRows(
     return removed.removedNodeIds;
   }
   for (const id of ids) {
-    await backend.hardDeleteNode({ graphId, kind, id, releaseEdgeClaims });
+    await dispatch(backend, "hardDeleteNode", {
+      graphId,
+      kind,
+      id,
+      releaseEdgeClaims,
+    });
   }
   return ids;
 }
@@ -673,7 +686,9 @@ function claimsTheRowHolds(
   uniqueConstraints: readonly UniqueConstraint[],
 ): ClaimsTheRowHolds {
   return async () => {
-    const current = await operationEntryBackend(ctx.operation).getNode(
+    const current = await dispatch(
+      operationEntryBackend(ctx.operation),
+      "getNode",
       ctx.graphId,
       kind,
       id,
@@ -846,7 +861,7 @@ export async function applyNodeUpdate(
     () => {
       // A rejected reply can follow an applied UPDATE. Record the dispatch
       // after claim checks and immediately before the row member runs.
-      return backend.updateNode({
+      return dispatch(backend, "updateNode", {
         ...updateParams,
         ...precondition,
         ...(args.clearValidTo === true ? { clearValidTo: true as const }
@@ -890,9 +905,10 @@ export async function applyResolvedNodeUpdateBatch(
       { code: "RESOLVED_NODE_UNIQUENESS_UNSUPPORTED" },
     );
   }
-  const updateResolvedNodesBatch = backend.updateResolvedNodesBatch;
-  if (updateResolvedNodesBatch === undefined) return;
-  const rows = await updateResolvedNodesBatch({ entries: args.entries });
+  if (!hasStatement(backend, "updateResolvedNodesBatch")) return;
+  const rows = await dispatch(backend, "updateResolvedNodesBatch", {
+    entries: args.entries,
+  });
   if (rows.length === 0) return;
   if (rows.length !== args.entries.length) {
     throw new ConfigurationError(
@@ -971,7 +987,7 @@ export async function applyNodeSoftDelete(
     backend,
     policy,
   );
-  await backend.deleteNode({
+  await dispatch(backend, "deleteNode", {
     graphId: ctx.graphId,
     kind,
     id,
@@ -1021,7 +1037,7 @@ export async function applyNodeHardDelete(
     backend,
     policy,
   );
-  await backend.hardDeleteNode({
+  await dispatch(backend, "hardDeleteNode", {
     graphId: ctx.graphId,
     kind: args.kind,
     id: args.id,
@@ -1087,7 +1103,7 @@ export async function applyNodeResurrect(
     id,
     plan,
     () => {
-      return backend.updateNode({
+      return dispatch(backend, "updateNode", {
         graphId: ctx.graphId,
         kind,
         id,
@@ -1228,10 +1244,10 @@ export function assertNodeSetUpdateSidecars(
   }
   if (
     getEmbeddingFields(schema).length > 0 &&
-    (backend.upsertEmbedding === undefined ||
-      backend.deleteEmbedding === undefined ||
-      backend.upsertEmbeddingBatch === undefined ||
-      backend.deleteEmbeddingBatch === undefined)
+    (!hasStatement(backend, "upsertEmbedding") ||
+      !hasStatement(backend, "deleteEmbedding") ||
+      !hasStatement(backend, "upsertEmbeddingBatch") ||
+      !hasStatement(backend, "deleteEmbeddingBatch"))
   ) {
     throw new ConfigurationError(
       "The transaction backend lacks batched vector operations",
@@ -1337,7 +1353,8 @@ export function refuseNodeSetUpdateTarget(
     }
   }
   assertNodeSetUpdateSidecars(kind, schema, backend);
-  const bindBudget = backend.capabilities.maxBindParameters;
+  const facts = operationFacts(backend);
+  const bindBudget = facts.capabilities.maxBindParameters;
   // The count describes TypeGraph's own statement, so it is held only on a
   // target a bundled adapter bound, an adopted caller transaction included; a
   // custom port compiles a statement of its own.
@@ -1347,7 +1364,7 @@ export function refuseNodeSetUpdateTarget(
   ) {
     return executeStatement;
   }
-  const bindCount = nodeSetUpdateBindParameterCount(backend.dialect, {
+  const bindCount = nodeSetUpdateBindParameterCount(facts.dialect, {
     candidateIds: args.candidateIds,
     patch: args.patch,
     unsetProperties: args.unsetProperties,

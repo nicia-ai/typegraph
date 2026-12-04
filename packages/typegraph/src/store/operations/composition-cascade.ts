@@ -10,6 +10,12 @@
  * by re-walking composition edges itself.
  */
 import {
+  dispatch,
+  hasStatement,
+  type LegacyStatementSource,
+  type StatementSource,
+} from "../../backend/statements";
+import {
   type EdgeRow,
   type GraphBackend,
   type GraphReadBackend,
@@ -263,7 +269,7 @@ async function readWholeSideEdges(
   ctx: Readonly<{ graphId: string; registry: KindRegistry }>,
   frontier: readonly CascadeNode[],
   edgeKinds: readonly string[],
-  backend: GraphReadBackend,
+  backend: GraphReadBackend & LegacyStatementSource,
   trustEmptyResult: boolean,
 ): Promise<WholeSideEdgesResult> {
   const combined = await readCompositionEdgesAtRole(
@@ -281,7 +287,7 @@ async function readWholeSideEdges(
   const rowsPerNode = await settleAll(
     frontier.map(
       (node) => () =>
-        backend.findEdgesConnectedTo({
+        dispatch(backend, "findEdgesConnectedTo", {
           graphId: ctx.graphId,
           nodeKind: node.kind,
           nodeId: node.id,
@@ -305,7 +311,10 @@ async function readWholeSideEdges(
   // (or there was no port to confirm), so future rounds may trust it.
   return {
     rows: filtered,
-    setReadAnswered: backend.findEdgesByHeterogeneousEndpointSet !== undefined,
+    setReadAnswered: hasStatement(
+      backend,
+      "findEdgesByHeterogeneousEndpointSet",
+    ),
   };
 }
 
@@ -394,12 +403,13 @@ export type CascadeMemberRowReader = (
 /** The lock-free {@link CascadeMemberRowReader}: one `getNode` per member. */
 export function readCascadeMemberRows(
   ctx: Readonly<{ graphId: string }>,
-  backend: GraphReadBackend,
+  source: StatementSource,
 ): CascadeMemberRowReader {
   return (members) =>
     settleAll(
       members.map(
-        (member) => () => backend.getNode(ctx.graphId, member.kind, member.id),
+        (member) => () =>
+          dispatch(source, "getNode", ctx.graphId, member.kind, member.id),
       ),
     );
 }
@@ -594,6 +604,7 @@ export async function planCompositionCascade(
   wholeKind: string,
   wholeId: string,
   backend: GraphReadBackend &
+    LegacyStatementSource &
     Pick<GraphBackend, "capabilities" | "commands" | "execute">,
   readMemberRows: CascadeMemberRowReader = readCascadeMemberRows(ctx, backend),
 ): Promise<CompositionCascadePlan> {

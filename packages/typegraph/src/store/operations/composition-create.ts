@@ -41,6 +41,7 @@ import { bindExtraIfReachable } from "../../backend/capabilities/bind";
 import { BATCH_POINT_READ } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
 import { backendDerivationChain } from "../../backend/derive-backend";
+import { dispatch, type LegacyStatementSource } from "../../backend/statements";
 import { gatewaySessionBackend } from "../../backend/transaction-gateway";
 import {
   type EdgeRow,
@@ -909,6 +910,7 @@ export function compositionEdgeAttachesPart(
  * ({@link fenceCompositionExistenceDecision}).
  */
 type CompositionExistenceTarget = GraphReadBackend &
+  LegacyStatementSource &
   Pick<GraphBackend, "capabilities" | "commands" | "execute">;
 
 /**
@@ -1006,7 +1008,13 @@ export async function assertCompositionExistencePreserved(
   if (!compositionEdgeAttachesPart(ctx.registry, part.kind, edge)) return;
 
   await fenceCompositionExistenceDecision(backend, ctx.graphId, ctx.lock);
-  const partRow = await backend.getNode(ctx.graphId, part.kind, part.id);
+  const partRow = await dispatch(
+    backend,
+    "getNode",
+    ctx.graphId,
+    part.kind,
+    part.id,
+  );
   if (!isLiveNodeRowPresent(partRow)) return;
 
   throw new CompositionExistenceError({
@@ -1664,7 +1672,7 @@ export function assertCompositionWholeEndpointLive(
  */
 export async function decideCompositionAttachmentUnderFence(
   registry: KindRegistry,
-  target: GraphReadBackend,
+  target: GraphReadBackend & LegacyStatementSource,
   graphId: string,
   partId: string,
   request: CompositionAttachmentRequest,
@@ -1687,7 +1695,13 @@ export async function decideCompositionAttachmentUnderFence(
   );
   if (disposition !== "satisfied" || frame.partRowRestoredByUpdate) {
     const { whole } = request.work;
-    const wholeRow = await target.getNode(graphId, whole.kind, whole.id);
+    const wholeRow = await dispatch(
+      target,
+      "getNode",
+      graphId,
+      whole.kind,
+      whole.id,
+    );
     assertCompositionWholeEndpointLive(request.work, wholeRow);
   }
   return {
@@ -1760,7 +1774,13 @@ export async function assertRestoredRequiredPartsAttached(
     if (ctx.registry.compositionExistence(part.kind) !== "required") continue;
     if (compositionExistenceDeferred(target, part)) continue;
     await fenceCompositionExistenceDecision(target, ctx.graphId, ctx.lock);
-    const row = await target.getNode(ctx.graphId, part.kind, part.id);
+    const row = await dispatch(
+      target,
+      "getNode",
+      ctx.graphId,
+      part.kind,
+      part.id,
+    );
     if (isLiveNodeRowPresent(row)) continue;
     const attachment = await findLiveCompositionAttachment(
       ctx.registry,

@@ -21,11 +21,11 @@ import {
   type BundleVerdictOf,
   type ClaimsVerdictThunk,
 } from "../../backend/capabilities/resolve";
+import { dispatch, type StatementSource } from "../../backend/statements";
 import {
   type InsertUniqueParams,
   type KeptUniqueClaim,
   type NodeInsertClaim,
-  type UniqueConstraintBackend,
   type UniqueRow,
 } from "../../backend/types";
 import {
@@ -93,7 +93,7 @@ export type UniquenessProbeContext = Readonly<{
   graph: GraphDef;
   graphId: string;
   registry: KindRegistry;
-  backend: Pick<UniqueConstraintBackend, "checkUnique">;
+  backend: StatementSource;
 }>;
 
 /**
@@ -104,9 +104,7 @@ export type UniquenessProbeContext = Readonly<{
  * a read-only projection produces a {@link UniquenessProbeContext}, which is
  * all the probe needs and all row work can offer.
  */
-export function createUniquenessContext<
-  T extends Pick<UniqueConstraintBackend, "checkUnique">,
->(
+export function createUniquenessContext<T extends StatementSource>(
   {
     graph,
     graphId,
@@ -518,7 +516,7 @@ export async function probeUniqueKey(
     nodeKind,
     claimEntry,
   ) =>
-    ctx.backend.checkUnique({
+    dispatch(ctx.backend, "checkUnique", {
       graphId: ctx.graphId,
       nodeKind,
       constraintName: claimEntry.constraintName,
@@ -818,7 +816,11 @@ async function issueClaimsIndividually(
 ): Promise<void> {
   for (const claim of claims) {
     await issuingClaims([claim.entry], () =>
-      ctx.backend.insertUnique(claimInsertParams(ctx.graphId, claim)),
+      dispatch(
+        ctx.backend,
+        "insertUnique",
+        claimInsertParams(ctx.graphId, claim),
+      ),
     );
     onIssued?.([claim]);
   }
@@ -1057,7 +1059,7 @@ async function releaseOwnerClaims(
   release: OwnerClaimRelease,
 ): Promise<void> {
   if (release.constraintNames.length === 0) return;
-  await ctx.backend.releaseUniquesByOwner({
+  await dispatch(ctx.backend, "releaseUniquesByOwner", {
     graphId: ctx.graphId,
     concreteKind: kind,
     nodeId: id,
@@ -1227,6 +1229,10 @@ function transitionConstraints(
 export async function planNodeClaimTransition(
   ctx: UniquenessProbeContext,
   transition: NodeClaimTransition,
+  lookup?: (
+    nodeKind: string,
+    entry: UniquenessClaimEntry,
+  ) => UniqueRow | undefined | Promise<UniqueRow | undefined>,
 ): Promise<UniquenessUpdatePlan> {
   const { kind, id, props } = transition;
   const constraints = transitionConstraints(ctx.registry, transition);
@@ -1245,7 +1251,9 @@ export async function planNodeClaimTransition(
       continue;
     }
     keep.push({ constraintName: entry.constraintName, key: entry.key });
-    if (!(await probeUniqueKey(ctx, kind, id, entry))) claims.push(entry);
+    if (!(await probeUniqueKey(ctx, kind, id, entry, lookup))) {
+      claims.push(entry);
+    }
   }
   return {
     claims,
@@ -1290,24 +1298,27 @@ export async function assertNodeClaimTransitionsAvailable(
     const kept = released.get(ownerKey(row));
     return kept !== undefined && !kept.has(row.key);
   };
-  const pendingContext: UniquenessProbeContext = {
-    ...ctx,
-    backend: {
-      checkUnique: async (params) => {
-        const pending = claimed.get(
-          encodeTupleKey([params.nodeKind, params.constraintName, params.key]),
-        );
-        if (pending !== undefined) return pending;
-        const stored = await ctx.backend.checkUnique(params);
-        if (stored === undefined) return;
-        return releasedByOwner(stored) ? undefined : stored;
-      },
-    },
+  const pendingLookup = async (
+    nodeKind: string,
+    claimEntry: UniquenessClaimEntry,
+  ): Promise<UniqueRow | undefined> => {
+    const pending = claimed.get(
+      encodeTupleKey([nodeKind, claimEntry.constraintName, claimEntry.key]),
+    );
+    if (pending !== undefined) return pending;
+    const stored = await dispatch(ctx.backend, "checkUnique", {
+      graphId: ctx.graphId,
+      nodeKind,
+      constraintName: claimEntry.constraintName,
+      key: claimEntry.key,
+    });
+    if (stored === undefined) return;
+    return releasedByOwner(stored) ? undefined : stored;
   };
 
   for (const transition of transitions) {
     const { kind, id } = transition;
-    const plan = await planNodeClaimTransition(pendingContext, transition);
+    const plan = await planNodeClaimTransition(ctx, transition, pendingLookup);
     // A disjointness claim's key is this row's own id at its pair's axis:
     // registered like any other, it can only ever answer this row.
     for (const claim of plan.claims) {
@@ -1385,7 +1396,7 @@ async function releaseClaimedUniqueKeys(
   keys: readonly ClaimedKey[],
 ): Promise<void> {
   for (const entry of keys) {
-    await ctx.backend.deleteUnique({
+    await dispatch(ctx.backend, "deleteUnique", {
       graphId: ctx.graphId,
       nodeKind: entry.axis,
       constraintName: entry.constraintName,
@@ -1454,7 +1465,7 @@ async function claimUniqueKeysThen<T>(
   try {
     for (const claim of plan.claims) {
       await issuingClaims([claim], () =>
-        ctx.backend.insertUnique({
+        dispatch(ctx.backend, "insertUnique", {
           graphId: ctx.graphId,
           nodeKind: claim.axis,
           constraintName: claim.constraintName,

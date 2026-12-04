@@ -39,6 +39,7 @@
  * retiring row has already left.
  */
 import { deriveBackend } from "../../backend/derive-backend";
+import { dispatch } from "../../backend/statements";
 import {
   type CountEdgesAtEndpointParams,
   type EdgeRow,
@@ -200,7 +201,7 @@ export function createEdgeBatchValidationBackend(
     const cacheKey = buildCountEdgesAtEndpointCacheKey(params);
     let baseCount = countEdgesAtEndpointCache.get(cacheKey);
     if (baseCount === undefined) {
-      baseCount = await backend.countEdgesAtEndpoint(params);
+      baseCount = await dispatch(backend, "countEdgesAtEndpoint", params);
       countEdgesAtEndpointCache.set(cacheKey, baseCount);
     }
     const pendingCount = pendingByTarget.get(cacheKey) ?? 0;
@@ -224,7 +225,7 @@ export function createEdgeBatchValidationBackend(
     if (edgeExistsCache.has(cacheKey)) {
       return edgeExistsCache.get(cacheKey) ?? false;
     }
-    const exists = await backend.edgeExistsBetween(params);
+    const exists = await dispatch(backend, "edgeExistsBetween", params);
     edgeExistsCache.set(cacheKey, exists);
     return exists;
   }
@@ -466,7 +467,7 @@ export function createRetiringEdgeValidationBackend(
     countEdgesAtEndpoint: async (
       params: CountEdgesAtEndpointParams,
     ): Promise<number> => {
-      const count = await target.countEdgesAtEndpoint(params);
+      const count = await dispatch(target, "countEdgesAtEndpoint", params);
       const leaving = retiring.filter((edge) =>
         retireLeavesCount(params, edge),
       );
@@ -524,7 +525,11 @@ export function createEdgeTransitionValidationBackend(
     countEdgesAtEndpoint: async (
       params: CountEdgesAtEndpointParams,
     ): Promise<number> => {
-      const storedCount = await target.countEdgesAtEndpoint(params);
+      const storedCount = await dispatch(
+        target,
+        "countEdgesAtEndpoint",
+        params,
+      );
       const pendingDelta = [...transitions.values()].reduce(
         (delta, { stored, after }) =>
           delta -
@@ -552,7 +557,7 @@ export function createEdgeTransitionValidationBackend(
           return true;
         }
       }
-      return target.edgeExistsBetween(params);
+      return dispatch(target, "edgeExistsBetween", params);
     },
   } satisfies Partial<WriteTarget>);
 
