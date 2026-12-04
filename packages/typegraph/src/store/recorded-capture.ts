@@ -1577,7 +1577,7 @@ export function createRecordedBackend(
               !readOnly,
             );
             installSessionCaptureOverrides(opened, scope.captureOverrides);
-            return { statements: held, binding: { operation, scope } };
+            return { operation, scope };
           },
         );
         // A callback or flush that fails leaves the scope unflushed. Its

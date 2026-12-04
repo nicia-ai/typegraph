@@ -417,6 +417,7 @@ import {
   exitReadCall,
   installSessionCaptureOverrides,
   markOwnSchemaWriteAdoption,
+  narrowSessionSurface,
   openBoundTransactionSession,
   openRootTransaction,
   openTransactionSession,
@@ -5260,7 +5261,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         const openAttemptSession = (
           transaction: StoreTransactionBackend,
         ): Promise<AttemptSession> =>
-          openBoundTransactionSession(transaction, (opened, held) => {
+          openBoundTransactionSession(transaction, (opened) => {
             const txOperation = enterOperation(opened);
             const mutationWitness =
               this.#engineNativeHistory && receiptRequested ?
@@ -5278,10 +5279,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 mutationWitness.sink,
               );
             }
-            return {
-              statements: held,
-              binding: { txOperation, mutationWitness, writeTarget },
-            };
+            return { txOperation, mutationWitness, writeTarget };
           }).then(({ session, binding }) => ({ session, ...binding }));
         const run = async (
           {
@@ -5871,15 +5869,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           originalStore === undefined ? undefined : (
             scopeBackendExecution(writeTarget, opened)
           );
+        if (executionScope !== undefined) {
+          // Inside this `try`: a refused narrowing settles this binder's call
+          // and releases its capture, so the adoption rejects.
+          narrowSessionSurface(opened, executionScope.backend);
+        }
         return {
-          statements: executionScope?.backend ?? held,
-          binding: {
-            txOperation,
-            txBackend,
-            scope,
-            mutationWitness,
-            executionScope,
-          },
+          txOperation,
+          txBackend,
+          scope,
+          mutationWitness,
+          executionScope,
         };
       } catch (error) {
         settleCall(txOperation, callFailed(error));

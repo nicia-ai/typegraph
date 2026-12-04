@@ -117,7 +117,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     file: "store/operation-scope.ts",
     line: "const surface = deriveBackend(held, overrideTableMembers(held, table, true));",
     reason:
-      "A session capture table installed on the session's surface (recorded capture, the mutation witness): the derivation remains on the session when openBoundTransactionSession's binder returns its held surface, restating capabilities.",
+      "A session capture table installed on the session's surface (recorded capture, the mutation witness): the derivation remains on the session, which openBoundTransactionSession never reassigns, restating capabilities.",
   },
   {
     file: "store/execution-lifetime.ts",
