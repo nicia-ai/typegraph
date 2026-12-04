@@ -5789,7 +5789,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       supportReadWriterSlotRefusals(operation, this.graphId),
     );
     refuseWriterBetweenSnapshotAndGraphLock(
-      entry.backend,
+      entry,
       this.graphId,
       lock,
       (isolation) =>
@@ -6708,8 +6708,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             );
           },
           acquireReadFences: async (operation) => {
+            const entered = enterOperation(session, parent);
             if (readOnly()) {
-              if (recordedGraphWriteLockWrites(txBackend)) {
+              if (recordedGraphWriteLockWrites(entered)) {
                 refuseReadOnlyTransactionWrite(
                   operation,
                   this.graphId,
@@ -6718,7 +6719,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               }
               // A call of its own: admitted on the session, as the writable
               // branch below is.
-              const call = enterCall(enterOperation(session, parent));
+              const call = enterCall(entered);
               await runSettledCall(call, async () => {
                 markNativeTransactionLowerOrderLock(
                   session.native,
@@ -6732,7 +6733,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               });
               return;
             }
-            const call = enterCall(enterOperation(session, parent));
+            const call = enterCall(entered);
             await runSettledCall(call, () =>
               runBeforeWrite(transactionWriteHook, call, () =>
                 this.#acquireFreshSnapshotWriteFences(

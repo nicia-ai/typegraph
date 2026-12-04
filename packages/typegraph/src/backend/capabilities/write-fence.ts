@@ -6,7 +6,7 @@
  * lock site used to re-derive from `dialect` inline. A lock site never
  * spells the dialect itself; it resolves a plan and consumes it.
  */
-import { ConfigurationError } from "../../errors";
+import { CompilerInvariantError, ConfigurationError } from "../../errors";
 import { type SqlTableNames } from "../../query/compiler/schema";
 import { type SqlDialect } from "../../query/dialect/types";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
@@ -620,8 +620,30 @@ export function markFirstPartyFactory<T extends object>(target: T): T {
  *
  * @internal
  */
-export function isFirstPartyFactory(target: object): boolean {
+export function isFirstPartyFactory(
+  target: object &
+    Readonly<{ writeFencePlan?: never; firstPartyFactory?: never }>,
+): boolean {
+  assertNotFactsView(target, "isFirstPartyFactory");
   return FIRST_PARTY_FACTORY_BACKENDS.has(target);
+}
+
+/**
+ * Refuses a facts view handed to an identity test. Each identity-testing
+ * parameter also refuses one at compile time, spelled inline so the public
+ * report renders it rather than a forgotten export: a facts view
+ * (`BackendFacts`) has a required `writeFencePlan`, which a backend never
+ * has. This is the run-time half, for a value that got past the type: a facts
+ * view is a new object, so testing its identity would silently plan a marked
+ * backend `unfenced`.
+ */
+function assertNotFactsView(target: object, consumer: string): void {
+  if ("writeFencePlan" in target) {
+    throw new CompilerInvariantError(
+      `${consumer} tests backend identity and was handed a facts view.`,
+      { consumer },
+    );
+  }
 }
 
 /**
@@ -1237,8 +1259,10 @@ function planFromWriteFenceDeclaration(
  *    "postgres"` need not honor `pg_advisory_xact_lock`).
  */
 export function resolveWriteFencePlan(
-  target: WriteFenceTarget,
+  target: WriteFenceTarget &
+    Readonly<{ writeFencePlan?: never; firstPartyFactory?: never }>,
 ): WriteFencePlan {
+  assertNotFactsView(target, "resolveWriteFencePlan");
   const { writeFence } = target.capabilities;
   if (writeFence !== undefined) {
     return planFromWriteFenceDeclaration(target, writeFence, "writeFence");

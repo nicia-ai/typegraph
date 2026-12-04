@@ -12,19 +12,30 @@ import { fileURLToPath } from "node:url";
 
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 
+import {
+  createStore,
+  defineGraph,
+  defineNode,
+  type GraphBackend,
+} from "../src";
 import {
   isFirstPartyFactory,
   resolveWriteFencePlan,
+  type WriteFencePlan,
+  type WriteFenceTarget,
 } from "../src/backend/capabilities/write-fence";
 import {
   deriveBackend,
   projectBackendWithout,
 } from "../src/backend/derive-backend";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
+import { operationFacts } from "../src/backend/statements";
 import { CompilerInvariantError, ConfigurationError } from "../src/errors";
 import { lockStoreWriteFence } from "../src/store/operations/write-fence-prelude";
 import { lockRecordedGraphWrite } from "../src/store/recorded-capture/clock";
+import { withRootWrite } from "../src/store/statements";
 import { createLoggedPostgresBackend } from "./lock-fence-test-utils";
 import { enterTransactionOperation } from "./test-utils";
 
@@ -156,6 +167,128 @@ describe("the write-fence plan of a first-party factory backend with no declared
             staleSchemaError: (cause) => cause,
           },
         );
+      });
+    } finally {
+      await backend.close();
+    }
+  });
+});
+
+const Probe = defineNode("Probe", {
+  schema: z.object({ name: z.string() }),
+});
+
+const IDENTITY_BOUND_GRAPH = defineGraph({
+  id: "identity-bound-facts",
+  nodes: { Probe: { type: Probe } },
+  edges: {},
+});
+
+/**
+ * A backend the factory marked first-party, with its declared `writeFence`
+ * removed: only the factory mark on this very object plans it fenced.
+ */
+function withoutDeclaredWriteFence(backend: GraphBackend): GraphBackend {
+  const { writeFence: _declared, ...undeclared } = backend.capabilities;
+  return deriveBackend(backend, { capabilities: undeclared });
+}
+
+/**
+ * A plan as data: a keyed plan's statement builders are closures each
+ * resolution builds afresh, so they compare by the statement they render.
+ */
+function renderedPlan(plan: WriteFencePlan): unknown {
+  if (!("sql" in plan)) return plan;
+  return { ...plan, sql: plan.sql.acquireKeyed("graph", "identity-bound") };
+}
+
+type IdentityBoundBackendCase = Readonly<{
+  name: string;
+  fencedKind: string;
+  open: () => Promise<
+    Readonly<{ backend: GraphBackend; close: () => Promise<void> }>
+  >;
+}>;
+
+const IDENTITY_BOUND_BACKEND_CASES: readonly IdentityBoundBackendCase[] = [
+  {
+    name: "SQLite",
+    fencedKind: "engine-serialized",
+    open: () => {
+      const { backend } = createLocalSqliteBackend();
+      return Promise.resolve({ backend, close: () => backend.close() });
+    },
+  },
+  {
+    name: "PGlite",
+    fencedKind: "lock",
+    open: async () => {
+      const logged = await createLoggedPostgresBackend();
+      return { backend: logged.backend, close: () => logged.close() };
+    },
+  },
+];
+
+describe("an identity-bound write-fence decision read through the operation path", () => {
+  it.each(IDENTITY_BOUND_BACKEND_CASES)(
+    "is resolved on the backend the factory marked ($name)",
+    async ({ open, fencedKind }) => {
+      const { backend, close } = await open();
+      try {
+        const fixture = withoutDeclaredWriteFence(backend);
+        const store = createStore(IDENTITY_BOUND_GRAPH, fixture);
+
+        const observed = await withRootWrite(store, (operation) => {
+          const facts = operationFacts(operation);
+          return Promise.resolve({
+            writeFencePlan: facts.writeFencePlan,
+            firstPartyFactory: facts.firstPartyFactory,
+          });
+        });
+
+        expect({
+          writeFencePlan: renderedPlan(observed.writeFencePlan),
+          firstPartyFactory: observed.firstPartyFactory,
+        }).toEqual({
+          writeFencePlan: renderedPlan(resolveWriteFencePlan(fixture)),
+          firstPartyFactory: true,
+        });
+        expect({
+          declared: fixture.capabilities.writeFence,
+          kind: observed.writeFencePlan.kind,
+        }).toEqual({ declared: undefined, kind: fencedKind });
+      } finally {
+        await close();
+      }
+    },
+  );
+
+  it("refuses a facts view that reached an identity test past the type", async () => {
+    const { backend } = createLocalSqliteBackend();
+    try {
+      const store = createStore(
+        IDENTITY_BOUND_GRAPH,
+        withoutDeclaredWriteFence(backend),
+      );
+      await withRootWrite(store, (operation) => {
+        // A facts view typed as the plan's structural target: the shape a
+        // facts-only `Pick` parameter hands an identity test.
+        const facts: WriteFenceTarget = operationFacts(operation);
+        expect(() => resolveWriteFencePlan(facts)).toThrow(
+          expect.objectContaining({
+            name: CompilerInvariantError.name,
+            message:
+              "resolveWriteFencePlan tests backend identity and was handed a facts view.",
+          }),
+        );
+        expect(() => isFirstPartyFactory(facts)).toThrow(
+          expect.objectContaining({
+            name: CompilerInvariantError.name,
+            message:
+              "isFirstPartyFactory tests backend identity and was handed a facts view.",
+          }),
+        );
+        return Promise.resolve();
       });
     } finally {
       await backend.close();

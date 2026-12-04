@@ -175,7 +175,6 @@ import {
   requireFenceLockTables,
   requireWriteFence,
   resolveGraphRelationNames,
-  resolveWriteFencePlan,
   REVISION_JOURNAL_ENTITY,
   serializeSchema,
   sha256Hex,
@@ -490,13 +489,13 @@ type TableExistsProbe = (tableName: string) => Promise<boolean>;
  * always one TypeGraph opened itself, never one adopted from a caller's
  * `DEFERRED` transaction, so that premise holds unconditionally.
  *
- * Resolves a {@link resolveWriteFencePlan}: the `lock` arm takes the relation
+ * Reads the source's `writeFencePlan`: the `lock` arm takes the relation
  * lock below (needs `drain: "table-lock"`), and the `engine-serialized` arm
  * is the SQLite writer-slot case this doc already describes.
  */
 async function drainUnfencedRowWriters(source: StatementSource): Promise<void> {
   const tx = operationFacts(source);
-  const plan = resolveWriteFencePlan(tx);
+  const plan = tx.writeFencePlan;
   const fence = requireWriteFence(
     plan,
     "graph-merge provenance fence",

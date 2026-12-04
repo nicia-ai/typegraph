@@ -5,7 +5,15 @@
  */
 import { describe, expectTypeOf, it } from "vitest";
 
-import type { StatementSource } from "../src/backend/statements";
+import {
+  isFirstPartyFactory,
+  resolveWriteFencePlan,
+} from "../src/backend/capabilities/write-fence";
+import {
+  type Operation,
+  operationFacts,
+  type StatementSource,
+} from "../src/backend/statements";
 import type { TransactionBackend } from "../src/backend/types";
 import type {
   OperationEntry,
@@ -13,6 +21,23 @@ import type {
   StatementOperation,
 } from "../src/store/operation-scope";
 import { executeGraphCommand } from "../src/store/recorded-capture/clock";
+
+/**
+ * Never called: an identity-testing resolver refuses a facts view at compile
+ * time, because the view carries the decision the resolver computes.
+ */
+function identityResolverPins(operation: Operation): void {
+  // @ts-expect-error a facts view is not the backend the factory marked
+  resolveWriteFencePlan(operationFacts(operation));
+  // @ts-expect-error a facts view is not the backend the factory marked
+  isFirstPartyFactory(operationFacts(operation));
+}
+
+describe("an identity-testing resolver", () => {
+  it("refuses a facts view at compile time", () => {
+    expectTypeOf(identityResolverPins).toBeFunction();
+  });
+});
 
 describe("ScopedStatementSource", () => {
   it("admits what a mint produced and refuses a raw transaction", () => {
