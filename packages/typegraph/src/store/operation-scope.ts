@@ -2040,8 +2040,7 @@ export type StatementOperation = Operation | RootOperation;
 export function unkeyedSource(
   source: StatementSource | StatementKeys<never>,
 ): StatementSource {
-  // This module is the mint: the keyed phantom arm has no run-time
-  // inhabitant, and it is erased here and nowhere else.
+  // eslint-disable-next-line no-restricted-syntax -- This module is the mint: the keyed phantom arm has no run-time inhabitant, and it is erased here and nowhere else.
   return source as StatementSource;
 }
 

@@ -8100,7 +8100,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               undefined
             : async (operation: Operation<SchemaCommitPreflightBackend>) => {
                 const storage = await inspectAdoptedIdentityStorage(
-                  adoptedBackend,
+                  schemaWriteOperation,
                   this.#sqlSchema(),
                   {
                     graphId: this.graphId,
