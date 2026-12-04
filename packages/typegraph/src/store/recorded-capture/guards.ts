@@ -36,7 +36,6 @@ import {
   asCompiledSelectSql,
   asCompiledWriteStatementSql,
 } from "../../query/sql-intent";
-import type { OperationBackend } from "../operation-scope";
 export { withRecordedRelationsPrecondition } from "../../utils/sql-errors";
 
 type IsolationRow = Readonly<{ transaction_isolation: unknown }>;
@@ -140,10 +139,11 @@ export function assertRequestedRecordedIsolation(
 }
 
 export async function assertRecordedCaptureTransactionIsolation(
-  target: Pick<OperationBackend, "dialect" | "execute" | "fenceSql">,
+  source: StatementSource,
   options?: TransactionOptions,
 ): Promise<void> {
-  if (!RECORDED_ISOLATION_REQUIRES_POSTGRES_CHECK[target.dialect]) return;
+  const { dialect, fenceSql } = operationFacts(source);
+  if (!RECORDED_ISOLATION_REQUIRES_POSTGRES_CHECK[dialect]) return;
   if (options?.accessMode === "read_only") return;
 
   // This check is gated purely on `dialect`, not on a resolved write-fence
@@ -155,15 +155,15 @@ export async function assertRecordedCaptureTransactionIsolation(
   // naming the session-fact read it cannot spell, rather than having the
   // bundled spelling substituted under it or being told to fix a lock
   // declaration this path never consults.
-  if (target.fenceSql === undefined) {
-    refuseFenceSqlSessionFactUnavailable(target.dialect);
+  if (fenceSql === undefined) {
+    refuseFenceSqlSessionFactUnavailable(dialect);
   }
   // A read by the `isolationFactExpression` contract, so it is never charged
   // as an effect: a refusal after it is judged as one that wrote nothing.
-  const rows = await target.execute<IsolationRow>(
-    asCompiledSelectSql(
-      resolveFenceStatements(target.fenceSql).isolationFact(),
-    ),
+  const rows = await dispatch<IsolationRow>(
+    source,
+    "execute",
+    asCompiledSelectSql(resolveFenceStatements(fenceSql).isolationFact()),
   );
   const isolationLevel = normalizeGraphCommandIsolation(
     rows[0]?.transaction_isolation,

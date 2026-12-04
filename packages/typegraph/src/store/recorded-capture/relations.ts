@@ -300,7 +300,7 @@ function recordedValuesTuple<Row, Column extends string>(
 }
 
 async function insertRecordedRows<Row, Column extends string>(
-  target: OperationBackend,
+  target: StatementSource,
   table: SqlFragment,
   columnList: SqlFragment,
   columns: readonly Column[],

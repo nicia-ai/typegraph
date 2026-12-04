@@ -4557,6 +4557,15 @@
     },
     {
       "file": "src/store/recorded-capture/guards.ts",
+      "declaration": "assertRecordedCaptureTransactionIsolation",
+      "parameter": "source",
+      "line": 143,
+      "droppedType": "Pick<OperationBackend, \"dialect\" | \"execute\" | \"fenceSql\">",
+      "members": ["dialect", "execute", "fenceSql"],
+      "narrowedType": "StatementSource"
+    },
+    {
+      "file": "src/store/recorded-capture/guards.ts",
       "declaration": "executeStatement",
       "parameter": "source",
       "line": 96,

@@ -952,15 +952,15 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 10
+      "b": 6
     },
     "src/store/recorded-capture/guards.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 3
     },
     "src/store/recorded-capture/lineage.ts": {
       "s": 8,
@@ -976,7 +976,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 8
+      "b": 7
     },
     "src/store/recorded-capture/schema-version.ts": {
       "s": 1,

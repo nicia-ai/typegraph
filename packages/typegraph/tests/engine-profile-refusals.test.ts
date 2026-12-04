@@ -609,15 +609,17 @@ describe("bundled factories accept a declared writeFence", () => {
 
 describe("assertRecordedCaptureTransactionIsolation refusals", () => {
   it("refuses a postgres-dialect target with no fenceSql via the session-fact refusal, not the lock refusal", async () => {
-    // This target declares no `capabilities` at all — the extensibility
-    // case (a custom backend with an `engine-serialized` mechanism and no
-    // advisory locks) the lock-plan refusal's message would misdescribe by
-    // claiming `mechanism: "advisory"`.
-    const target = {
-      dialect: "postgres" as const,
-      fenceSql: undefined,
-      execute: () => Promise.reject(new Error("must not be called")),
-    };
+    // A real PostgreSQL backend with its `fenceSql` fact removed — the
+    // extensibility case (a custom backend with an `engine-serialized`
+    // mechanism and no advisory locks) the lock-plan refusal's message would
+    // misdescribe by claiming `mechanism: "advisory"`.
+    const target = deriveBackend(
+      createSqlBackend(await createRealPostgresProfile()),
+      {
+        fenceSql: undefined,
+        execute: () => Promise.reject(new Error("must not be called")),
+      },
+    );
 
     let thrown: unknown;
     try {

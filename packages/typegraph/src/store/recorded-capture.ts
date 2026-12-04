@@ -1568,7 +1568,7 @@ export function createRecordedBackend(
               );
             }
             await assertRecordedCaptureTransactionIsolation(
-              operation.backend,
+              operation,
               backendOptions,
             );
             const scope = createRecordedTransactionScope(

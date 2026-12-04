@@ -1,6 +1,6 @@
 import { type BATCH_POINT_READ } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
-import { dispatch } from "../../backend/statements";
+import { dispatch, type StatementSource } from "../../backend/statements";
 import {
   type EdgeRow,
   type HardDeleteNodeParams,
@@ -92,7 +92,7 @@ export function entityKey(entity: TouchedEntity): string {
  * returns, per id, whether the row it just closed was a soft-delete tombstone.
  */
 async function closeOpenReturning(
-  target: OperationBackend,
+  target: StatementSource,
   table: SqlFragment,
   graphId: string,
   ids: readonly string[],
@@ -233,7 +233,7 @@ export async function flushEdges(
 }
 
 async function getIdentityAssertionRowsByIds(
-  target: OperationBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ids: readonly string[],
@@ -329,7 +329,7 @@ export async function flushIdentityTransitions(
 }
 
 async function closeOpenByKind(
-  target: OperationBackend,
+  target: StatementSource,
   table: SqlFragment,
   graphId: string,
   kind: string,
@@ -348,7 +348,7 @@ async function closeOpenByKind(
 }
 
 async function closeOpenEdgesByNodeKind(
-  target: OperationBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   nodeKind: string,
