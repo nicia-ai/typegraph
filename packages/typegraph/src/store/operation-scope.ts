@@ -516,19 +516,6 @@ function sessionLiveness(session: TransactionSession): GatewayLiveness {
 }
 
 /**
- * What a binder hands {@link openBoundTransactionSession}: the statement
- * surface the binder used, either its original `held` surface or a derivation
- * of `sessionSurface(session)`, and its binding returned to the caller.
- */
-export type TransactionSessionBinding<
-  Binding,
-  Engine extends TransactionBackend = TransactionBackend,
-> = Readonly<{
-  statements: OperationScoped<Engine>;
-  binding: Binding;
-}>;
-
-/**
  * Where a Store opens or joins a transaction whose writes go through a
  * capture table or a narrowed statement surface: the session, opened once
  * for the transaction as this binding holds it.
@@ -538,15 +525,15 @@ export type TransactionSessionBinding<
  * own statements (those that must precede the surface, such as an isolation
  * check or a lock, and those it issues later on the undecorated transaction,
  * such as a capture flush or a pre-commit hook) go through that operation of
- * THIS session. A capture installer may update the session's current surface
- * before `bind` returns `held`; the opener leaves those tables in place. A
- * binder returning a derivation of the current surface narrows through
- * {@link narrowSessionSurface}, which refuses a surface that drops a table.
+ * THIS session. `bind` sets up the surface the session's later operations
+ * hand out itself, through the session's own mints
+ * ({@link installSessionCaptureOverrides}, {@link narrowSessionSurface}), so
+ * a refusal from either reaches the cleanup of whatever `bind` built before
+ * it, and rejects; nothing that can refuse runs after `bind` returns.
  *
  * `Engine` is as for {@link openTransactionSession}: the session it opens is
  * that mint's, specialised only when `transaction` carries the evidence of
- * its specialisation, and the surface `bind` returns is a handle to the same
- * engine type.
+ * its specialisation.
  */
 export async function openBoundTransactionSession<
   Binding,
@@ -556,18 +543,13 @@ export async function openBoundTransactionSession<
   bind: (
     session: TransactionSession<Engine>,
     transaction: OperationScoped<Engine>,
-  ) =>
-    | TransactionSessionBinding<Binding, Engine>
-    | Promise<TransactionSessionBinding<Binding, Engine>>,
+  ) => Binding | Promise<Binding>,
 ): Promise<
   Readonly<{ session: TransactionSession<Engine>; binding: Binding }>
 > {
   const session = openTransactionSession(transaction);
-  const held = session[SESSION_TRANSACTION];
-  const bound = await bind(session, held);
-  if (bound.statements !== held)
-    narrowSessionSurface(session, bound.statements);
-  return { session, binding: bound.binding };
+  const binding = await bind(session, session[SESSION_TRANSACTION]);
+  return { session, binding };
 }
 
 // Module-private: only `withSessionOpener` puts an opener on a backend's
@@ -618,25 +600,24 @@ export function withSessionOpener(
  * `src/backend/derive-backend.ts`: anything else would drop the layers
  * beneath it, a capture surface among them. Refuses, with a
  * `CompilerInvariantError`, a `surface` built over a root call's write-gateway
- * layer (an operation's `backend`): every later call's statements would be
- * charged to that one call. Build it over the session's own surface
- * ({@link enterReadCall}).
+ * layer (an operation's `backend`) above the current surface: every later
+ * call's statements would be charged to that one call. Build it over the
+ * session's own surface ({@link enterReadCall}). A call layer beneath the
+ * current surface is not the narrowing's: a session opened over one root
+ * call's handle (an evolved transaction adopts its schema-write call's) is
+ * charged to that call already, before and after.
  */
 export function narrowSessionSurface<Engine extends TransactionBackend>(
   session: TransactionSession<Engine>,
   surface: OperationScoped<Engine>,
 ): TransactionSession<Engine> {
-  if (
-    !isBackendDerivedFrom(
-      surface,
-      gatewaySessionBackend(session[SESSION_TRANSACTION]),
-    )
-  ) {
+  const current = gatewaySessionBackend(session[SESSION_TRANSACTION]);
+  if (!isBackendDerivedFrom(surface, current)) {
     throw new TypeError(
       "A session's statement surface can only be narrowed to a derivation of it.",
     );
   }
-  if (isDerivedFromGatewayCallLayer(surface)) {
+  if (isDerivedFromGatewayCallLayer(surface, current)) {
     throw new CompilerInvariantError(
       "A session's statement surface cannot be narrowed to a derivation of one root call's write-gateway layer.",
     );

@@ -87,4 +87,30 @@ describe("narrowSessionSurface", () => {
       return Promise.resolve();
     });
   });
+
+  it("narrows a session opened over another session's root call layer, refusing only a call layer the narrowing adds", async () => {
+    const backend = createTestBackend();
+    await backend.transaction((transaction: TransactionBackend) => {
+      // An evolved transaction's session holds its schema-write call's handle.
+      const adoptedCall = enterOperation(
+        openTransactionSession(transaction),
+      ).backend;
+      const session = openTransactionSession(adoptedCall);
+      const guarded = deriveBackend(sessionSurface(session), {});
+      expect(narrowSessionSurface(session, guarded)).toBe(session);
+      expect(gatewaySessionBackend(enterOperation(session).backend)).toBe(
+        guarded,
+      );
+      const overOwnCallLayer = deriveBackend(
+        enterOperation(session).backend,
+        {},
+      );
+      expect(() => narrowSessionSurface(session, overOwnCallLayer)).toThrow(
+        new CompilerInvariantError(
+          "A session's statement surface cannot be narrowed to a derivation of one root call's write-gateway layer.",
+        ),
+      );
+      return Promise.resolve();
+    });
+  });
 });
