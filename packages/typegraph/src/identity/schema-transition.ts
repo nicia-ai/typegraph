@@ -4,13 +4,15 @@ import {
   batchPointReadVerdict,
   type BundleVerdictOf,
 } from "../backend/capabilities/resolve";
-import {
-  requireWriteFence,
-  resolveWriteFencePlan,
-} from "../backend/capabilities/write-fence";
+import { requireWriteFence } from "../backend/capabilities/write-fence";
 import { ownSchemaDdl } from "../backend/native-transaction-release";
 import { asControlSql } from "../backend/statement-class";
-import { dispatch, hasStatement } from "../backend/statements";
+import {
+  dispatch,
+  hasStatement,
+  type KeyedSource,
+  operationFacts,
+} from "../backend/statements";
 import {
   type GraphBackend,
   type IdentityTableNames,
@@ -27,7 +29,6 @@ import {
   type Operation,
   type OperationBackend,
   type OperationEntry,
-  type OperationScoped,
   storeSchemaWriteTransaction,
 } from "../store/operation-scope";
 import {
@@ -56,7 +57,6 @@ import {
   snapshotIdentityClosureClasses,
 } from "./service";
 import { noteClassTransitions } from "./service-mutation";
-import { type IdentityTarget } from "./sql-target";
 import { type IdentityAssertionStorageRow } from "./storage-types";
 
 /** The identity relations a schema transition reads, writes, and locks. */
@@ -90,7 +90,7 @@ const UPGRADEABLE_DERIVED_RELATIONS: ReadonlySet<string> = new Set([
  * transaction when the CREATE has to be published with the fill, the top-level
  * backend when the relation already exists and only its rows are owed.
  *
- * A write entry rather than {@link IdentityTarget}: the rebuild opens its own
+ * A write entry rather than an `IdentityTarget`: the rebuild opens its own
  * write frame on whatever it is handed, so it needs the pooled root to tell
  * "open one" from "already inside one" apart, and the session of a
  * transaction it is handed.
@@ -130,7 +130,7 @@ function identityDerivedStorageMissing(
  * same session before the existing commit preflight rebuilds the closure.
  */
 export async function inspectAdoptedIdentityStorage(
-  target: OperationScoped<SchemaWriteTransactionBackend>,
+  operation: Operation<SchemaWriteTransactionBackend>,
   schema: SqlSchema,
   options: Readonly<{
     graphId: string;
@@ -140,7 +140,7 @@ export async function inspectAdoptedIdentityStorage(
   const tableNames = identityTableNames(schema);
   const missingTables: string[] = [];
   for (const [logicalName, tableName] of Object.entries(tableNames)) {
-    if (!(await dispatch(target, "tableExists", tableName)))
+    if (!(await dispatch(operation, "tableExists", tableName)))
       missingTables.push(logicalName);
   }
   if (!identityDerivedStorageMissing(options.graphId, missingTables))
@@ -353,10 +353,9 @@ async function provisionDerivedRelations(
     fence(
       graphId,
       async (operation: Operation<SchemaWriteTransactionBackend>) => {
-        const target = operation.backend;
-        await lockIdentityDdl(target);
+        await lockIdentityDdl(operation);
         await executeIdentityDdl(
-          (ddl) => dispatch(target, "executeSchemaDdl", ddl),
+          (ddl) => dispatch(operation, "executeSchemaDdl", ddl),
           dispatch(backend, "identityTableDdl", tableNames),
         );
         await ports.recompute(operation);
@@ -461,6 +460,9 @@ export async function withIdentityDdlRaceRetry<T>(
   }
 }
 
+/** What the identity DDL lock is taken through: the lock statement alone. */
+type IdentityDdlLockSource = KeyedSource<"execute">;
+
 /**
  * The DATABASE-scoped critical section for identity DDL.
  *
@@ -494,18 +496,18 @@ export async function withIdentityDdlRaceRetry<T>(
  * transitions run inside the backend's own schema-write transaction, so this
  * path is not reachable from an adopted frame today.
  *
- * Resolves a {@link resolveWriteFencePlan}: the `lock` arm takes the advisory
- * lock below, and the `engine-serialized` arm is the SQLite writer-slot case
- * this doc already describes.
+ * Reads the source's identity-bound `writeFencePlan`: the `lock` arm takes the
+ * advisory lock below, and the `engine-serialized` arm is the SQLite
+ * writer-slot case this doc already describes.
  */
-async function lockIdentityDdl(target: IdentityTarget): Promise<void> {
-  const plan = resolveWriteFencePlan(target);
+async function lockIdentityDdl(source: IdentityDdlLockSource): Promise<void> {
+  const plan = operationFacts(source).writeFencePlan;
   const fence = requireWriteFence(plan, "identity DDL", "keyed");
   switch (fence.kind) {
     case "lock":
     case "row": {
       await dispatch(
-        target,
+        source,
         "execute",
         asControlSql(
           asCompiledRowsSql(fence.sql.acquireKeyed(IDENTITY_DDL_LOCK_KEY, 0)),
@@ -721,7 +723,7 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
   return async (operation: Operation<SchemaCommitPreflightBackend>) => {
     const target = operation.backend;
     await provisionDerivedRelationsInCommit(
-      target,
+      operation,
       ctx.graphId,
       options.provisionDerivedRelations ?? [],
     );
@@ -848,17 +850,17 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
  * (#445).
  */
 async function provisionDerivedRelationsInCommit(
-  target: OperationScoped<SchemaCommitPreflightBackend>,
+  operation: Operation<SchemaCommitPreflightBackend>,
   graphId: string,
   ddl: readonly string[],
 ): Promise<void> {
   if (ddl.length === 0) return;
-  if (!hasStatement(target, "executeSchemaDdl")) {
+  if (!hasStatement(operation, "executeSchemaDdl")) {
     throw identityDerivedUpgradeUnsupportedError(graphId, ["executeSchemaDdl"]);
   }
-  await lockIdentityDdl(target);
+  await lockIdentityDdl(operation);
   await executeIdentityDdl(
-    (statement) => dispatch(target, "executeSchemaDdl", statement),
+    (statement) => dispatch(operation, "executeSchemaDdl", statement),
     ddl,
   );
 }

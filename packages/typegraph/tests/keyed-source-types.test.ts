@@ -22,8 +22,13 @@ import {
 } from "../src/backend/statements";
 import type {
   InsertNodeParams,
+  SchemaCommitPreflightBackend,
+  SchemaWriteTransactionBackend,
   TransactionBackend,
 } from "../src/backend/types";
+import type { identitySchemaCommitPreflight } from "../src/identity/schema-transition";
+import { inspectAdoptedIdentityStorage } from "../src/identity/schema-transition";
+import type { SqlSchema } from "../src/query/compiler/schema";
 import type { CompiledRowsSql } from "../src/query/sql-intent";
 import type {
   Operation,
@@ -33,6 +38,21 @@ import type {
   StatementOperation,
 } from "../src/store/operation-scope";
 import { executeGraphCommand } from "../src/store/recorded-capture/clock";
+
+/**
+ * Never called: a schema-write or preflight statement runs only on the
+ * operation its schema transaction entered, never on an ordinary one.
+ */
+function preflightPrivilegePins(
+  operation: Operation,
+  preflight: ReturnType<typeof identitySchemaCommitPreflight>,
+  schema: SqlSchema,
+): void {
+  // @ts-expect-error an ordinary operation carries no preflight privilege
+  void preflight(operation);
+  // @ts-expect-error an ordinary operation carries no schema-write privilege
+  void inspectAdoptedIdentityStorage(operation, schema, { graphId: "graph" });
+}
 
 /**
  * Never called: an identity-testing resolver refuses a facts view at compile
@@ -136,5 +156,18 @@ describe("KeyedSource", () => {
 
   it("reaches no operation-only facade entry", () => {
     expectTypeOf(keyedSourcePins).toBeFunction();
+  });
+
+  it("keeps the preflight privilege to the schema transaction's operation", () => {
+    expectTypeOf<Operation>().not.toExtend<
+      Operation<SchemaCommitPreflightBackend>
+    >();
+    expectTypeOf<Operation<SchemaWriteTransactionBackend>>().toExtend<
+      Operation<SchemaCommitPreflightBackend>
+    >();
+    expectTypeOf(inspectAdoptedIdentityStorage)
+      .parameter(0)
+      .toEqualTypeOf<Operation<SchemaWriteTransactionBackend>>();
+    expectTypeOf(preflightPrivilegePins).toBeFunction();
   });
 });

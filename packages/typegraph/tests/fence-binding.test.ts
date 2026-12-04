@@ -16,6 +16,7 @@ import { z } from "zod";
 
 import {
   createStore,
+  createStoreWithSchema,
   defineGraph,
   defineNode,
   type GraphBackend,
@@ -36,7 +37,11 @@ import { CompilerInvariantError, ConfigurationError } from "../src/errors";
 import { lockStoreWriteFence } from "../src/store/operations/write-fence-prelude";
 import { lockRecordedGraphWrite } from "../src/store/recorded-capture/clock";
 import { withRootWrite } from "../src/store/statements";
-import { createLoggedPostgresBackend } from "./lock-fence-test-utils";
+import {
+  createLoggedPostgresBackend,
+  createLoggedSqliteBackend,
+  type LoggedBackend,
+} from "./lock-fence-test-utils";
 import { enterTransactionOperation } from "./test-utils";
 
 const SOURCE_ROOT = path.resolve(
@@ -302,4 +307,81 @@ describe("an identity-bound write-fence decision read through the operation path
       await backend.close();
     }
   });
+});
+
+const IDENTITY_DDL_LOCK_KEY = "typegraph:identity-ddl";
+
+const IdentityMember = defineNode("IdentityMember", {
+  schema: z.object({ name: z.string() }),
+});
+
+const IDENTITY_DDL_GRAPH = defineGraph({
+  id: "identity-ddl-fence-binding",
+  nodes: { IdentityMember: { type: IdentityMember } },
+  edges: {},
+  identity: { sameIdAcrossKinds: "fold" },
+});
+
+function identityDdlLocks(logged: LoggedBackend): number {
+  return logged.statements.filter(
+    (statement) =>
+      statement.query.includes("pg_advisory_xact_lock") &&
+      (statement.query.includes(IDENTITY_DDL_LOCK_KEY) ||
+        statement.params.includes(IDENTITY_DDL_LOCK_KEY)),
+  ).length;
+}
+
+type IdentityDdlBackendCase = Readonly<{
+  name: string;
+  identityDdlLocks: number;
+  open: () => Promise<LoggedBackend>;
+}>;
+
+const IDENTITY_DDL_BACKEND_CASES: readonly IdentityDdlBackendCase[] = [
+  {
+    name: "SQLite",
+    identityDdlLocks: 0,
+    open: () => Promise.resolve(createLoggedSqliteBackend()),
+  },
+  {
+    name: "PGlite",
+    identityDdlLocks: 1,
+    open: () => createLoggedPostgresBackend(),
+  },
+];
+
+describe("the identity DDL lock of a schema transition", () => {
+  it.each(IDENTITY_DDL_BACKEND_CASES)(
+    "plans from the identity-bound decision ($name)",
+    async ({ open, identityDdlLocks: expectedLocks }) => {
+      const logged = await open();
+      try {
+        const fixture = withoutDeclaredWriteFence(logged.backend);
+        const [seeded] = await createStoreWithSchema(
+          IDENTITY_DDL_GRAPH,
+          fixture,
+        );
+        const alice = await seeded.nodes.IdentityMember.create(
+          { name: "Alice" },
+          { id: "alice" },
+        );
+        const bob = await seeded.nodes.IdentityMember.create(
+          { name: "Bob" },
+          { id: "bob" },
+        );
+        await seeded.identity.assertDifferent(alice, bob);
+        // A live separation the relation no longer holds: reopening owes the
+        // derived relation, which the transition creates under the lock.
+        await logged.execRaw("DROP TABLE typegraph_identity_separation");
+        logged.reset();
+
+        await expect(
+          createStoreWithSchema(IDENTITY_DDL_GRAPH, fixture),
+        ).resolves.toBeDefined();
+        expect(identityDdlLocks(logged)).toBe(expectedLocks);
+      } finally {
+        await logged.close();
+      }
+    },
+  );
 });
