@@ -791,7 +791,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 3
     },
     "src/store/operations/composition-create.ts": {
       "s": 3,
@@ -939,12 +939,12 @@
       "projectionMembers": ["createRecordedBackend"]
     },
     "src/store/recorded-capture/clock.ts": {
-      "s": 6,
+      "s": 4,
       "p": 0,
       "d": 1,
       "o": 0,
       "v": 0,
-      "b": 22
+      "b": 17
     },
     "src/store/recorded-capture/flush.ts": {
       "s": 0,
