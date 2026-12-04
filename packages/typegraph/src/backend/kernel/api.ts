@@ -903,6 +903,10 @@ export type Kernel = Readonly<{
   /**
    * [Commit] Waits while `drainBeforeSettle` is `true` (the spec's
    * `Settled`), then applies its own guards. Outcome from COMMIT's reply.
+   * A doomed or dead generation, or one whose callback threw, is refused
+   * (`GENERATION_DOOMED` / `ENGINE_ENDED` / …) with no statement and
+   * `outcome` still `"open"`; the owner then calls `reject`, which issues
+   * `ROLLBACK`.
    */
   commit: (session: KernelSession) => Promise<void>;
   /** [Reject] Waits as `commit` does, then applies its own guards. */
