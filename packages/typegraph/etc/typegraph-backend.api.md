@@ -3986,7 +3986,10 @@ export function resolveRepeatableApproximateSearch(capabilities: VectorCapabilit
 export function resolveStampedValidityLowerBound(statedValidFrom: string | null | undefined, validTo: string | undefined, writeInstant: string): string | undefined;
 
 // @public
-export function resolveWriteFencePlan(target: WriteFenceTarget): WriteFencePlan;
+export function resolveWriteFencePlan(target: WriteFenceTarget & Readonly<{
+    writeFencePlan?: never;
+    firstPartyFactory?: never;
+}>): WriteFencePlan;
 
 // @public
 export type RowProps = string | Readonly<Record<string, unknown>>;

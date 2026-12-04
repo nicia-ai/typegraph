@@ -19,6 +19,11 @@ import {
 } from "../store/operation-scope";
 import type { CatalogIndexBehavior } from "./capabilities/catalog";
 import type { EngineRecordedTimeMembers } from "./capabilities/recorded-time";
+import {
+  isFirstPartyFactory,
+  resolveWriteFencePlan,
+  type WriteFencePlan,
+} from "./capabilities/write-fence";
 import type {
   CapabilityAttestation,
   // eslint-disable-next-line unicorn/name-replacements -- the frozen kernel API's name
@@ -73,6 +78,10 @@ export type BackendFacts = Readonly<{
   commandSession: GraphCommandSession | undefined;
   catalogIndexBehavior: CatalogIndexBehavior | undefined;
   recordedTimeSource: EngineRecordedTimeMembers["source"] | undefined;
+  /** `resolveWriteFencePlan` on the backend the source's statements go through. */
+  writeFencePlan: WriteFencePlan;
+  /** `isFirstPartyFactory` on the same object. */
+  firstPartyFactory: boolean;
 }>;
 
 type TrustedImportOptions = Parameters<
@@ -161,6 +170,12 @@ export function operationFacts(source: BackendFactsSource): BackendFacts {
     },
     get recordedTimeSource() {
       return target.recordedTime?.source;
+    },
+    get writeFencePlan() {
+      return resolveWriteFencePlan(target);
+    },
+    get firstPartyFactory() {
+      return isFirstPartyFactory(target);
     },
   };
 }

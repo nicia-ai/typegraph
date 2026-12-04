@@ -5,11 +5,9 @@
  * the same schema-first order the write pipeline does, so none of them can
  * deadlock against an ordinary store write or against each other.
  */
-import {
-  resolveWriteFencePlan,
-  serializesWriters,
-} from "../../backend/capabilities/write-fence";
+import { serializesWriters } from "../../backend/capabilities/write-fence";
 import { observesEveryEarlierFenceHolder } from "../../backend/command-contract";
+import { operationFacts } from "../../backend/statements";
 import { type GraphCommandIsolation } from "../../backend/types";
 import {
   TransactionConflictError,
@@ -19,8 +17,8 @@ import {
 import { markNativeTransactionLowerOrderLock } from "../native-transaction-state";
 import {
   type Operation,
-  type OperationBackend,
   operationEntrySession,
+  type ScopedStatementSource,
 } from "../operation-scope";
 import {
   lockRecordedGraphWrite,
@@ -90,7 +88,6 @@ export async function lockStoreWriteFence(
   operation: Operation,
   input: StoreWriteFenceInput,
 ): Promise<void> {
-  const txBackend = operation.backend;
   try {
     await lockSchemaVersionForStoreWrite(
       { graphId: input.graphId, schemaVersion: input.schemaVersion },
@@ -118,7 +115,7 @@ export async function lockStoreWriteFence(
   );
   if (input.requireFreshSnapshot !== true) return;
   requireFreshSnapshotAfterGraphLock(
-    txBackend,
+    operation,
     input.graphId,
     lock,
     input.freshSnapshotError,
@@ -171,7 +168,7 @@ export type FreshSnapshotAdmission = "evidence" | "serialized-or-evidence";
  * `lock` is the evidence the graph-lock acquisition returned.
  */
 function requireFreshSnapshotAfterGraphLock(
-  txBackend: OperationBackend,
+  source: ScopedStatementSource,
   graphId: string,
   lock: GraphWriteLock,
   freshSnapshotError: (
@@ -179,10 +176,10 @@ function requireFreshSnapshotAfterGraphLock(
   ) => TypeGraphError,
   admits: FreshSnapshotAdmission,
 ): void {
-  const plan = resolveWriteFencePlan(txBackend);
+  const plan = operationFacts(source).writeFencePlan;
   if (plan.kind === "engine-serialized") return;
   if (admits === "serialized-or-evidence" && serializesWriters(plan)) return;
-  const acquisition = graphWriteLockAcquisitionFor(txBackend, graphId, lock);
+  const acquisition = graphWriteLockAcquisitionFor(source, graphId, lock);
   if (
     acquisition === undefined ||
     !observesEveryEarlierFenceHolder(acquisition)
@@ -199,7 +196,7 @@ function requireFreshSnapshotAfterGraphLock(
  * {@link requireFreshSnapshotAfterGraphLock} with `"serialized-or-evidence"`.
  */
 export function refuseWriterBetweenSnapshotAndGraphLock(
-  txBackend: OperationBackend,
+  source: ScopedStatementSource,
   graphId: string,
   lock: GraphWriteLock,
   freshSnapshotError: (
@@ -207,7 +204,7 @@ export function refuseWriterBetweenSnapshotAndGraphLock(
   ) => TypeGraphError,
 ): void {
   requireFreshSnapshotAfterGraphLock(
-    txBackend,
+    source,
     graphId,
     lock,
     freshSnapshotError,
