@@ -52,6 +52,10 @@ function rowOf(params: InsertNodeParams): NodeRow {
   };
 }
 
+async function fakeIdle(): Promise<void> {
+  for (let turn = 0; turn < 5; turn += 1) await setImmediate();
+}
+
 /** Every scripted call is counted at start, including calls held in flight. */
 export function createFakeBackend(options: FakeBackendOptions = {}) {
   const engine = options.engine ?? "sqlite";
@@ -63,7 +67,6 @@ export function createFakeBackend(options: FakeBackendOptions = {}) {
   const savepoints: { name: string; mark: number }[] = [];
   const decoys = { catalogTableExists: 0, executeDdl: 0, optionalGetter: 0 };
   let sequence = 0;
-  let inFlight = 0;
 
   async function invoke<T>(
     key: string,
@@ -73,7 +76,6 @@ export function createFakeBackend(options: FakeBackendOptions = {}) {
   ): Promise<T> {
     const seq = ++sequence;
     wire.push({ seq, key, args, phase: "start" });
-    inFlight += 1;
     const outcome = scripts.get(seq) ?? "resolve";
     try {
       if (outcome === "hold")
@@ -97,7 +99,6 @@ export function createFakeBackend(options: FakeBackendOptions = {}) {
       wire.push({ seq, key, args: [], phase: "settle", outcome: "reject" });
       throw error;
     } finally {
-      inFlight -= 1;
       held.delete(seq);
     }
   }
@@ -201,11 +202,6 @@ export function createFakeBackend(options: FakeBackendOptions = {}) {
     ) => invoke("deleteSchemaVectorSlotContribution", [slot], true, undefined);
   }
 
-  async function idle(): Promise<void> {
-    while (inFlight > 0) await setImmediate();
-    await setImmediate();
-  }
-
   return {
     backend: backendMembers as unknown as TransactionBackend,
     statements,
@@ -215,6 +211,6 @@ export function createFakeBackend(options: FakeBackendOptions = {}) {
     scripts,
     held,
     decoys,
-    idle,
+    idle: fakeIdle,
   };
 }
