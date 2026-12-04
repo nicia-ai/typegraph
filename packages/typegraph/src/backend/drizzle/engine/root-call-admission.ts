@@ -59,6 +59,7 @@ import {
 } from "../../../store/root-savepoint-units";
 import { createDataKeyedBag } from "../../../utils/object";
 import {
+  backendKeys,
   deriveTransactionSessionBackend,
   type ExactBackendOverlay,
 } from "../../derive-backend";
@@ -255,7 +256,7 @@ export function buildRootCallAdmissionOverlay<TTx>(
   backend: AdapterBackend<TTx>,
   admission: RootCallAdmission,
 ): ExactBackendOverlay<AdapterBackend<TTx>, Partial<AdapterBackend<TTx>>> {
-  const entries = Reflect.ownKeys(backend).flatMap((key) => {
+  const entries = backendKeys(backend).flatMap((key) => {
     if (typeof key !== "string") return [];
     const value: unknown = Reflect.get(backend, key);
     const admitted = admittedMember(key, value, admission);
@@ -325,7 +326,7 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
   backend: Backend,
 ): Backend {
   const overlay = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
-  for (const key of Reflect.ownKeys(backend)) {
+  for (const key of backendKeys(backend)) {
     const value: unknown = Reflect.get(backend, key, backend);
     const writeOperation = backendWriteOperation(key);
     if (typeof value === "function") {

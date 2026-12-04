@@ -1,6 +1,6 @@
 // This overlay only guards existing operation members; it does not narrow the port.
 // eslint-disable-next-line no-restricted-syntax -- preserves session/resource derivation for a callback-owned backend
-import { deriveBackend } from "../backend/derive-backend";
+import { backendKeys, deriveBackend } from "../backend/derive-backend";
 import { GRAPH_BACKEND_PROJECTION_KEYS } from "../backend/graph-backend-keys";
 import type { GraphBackend } from "../backend/types";
 import { TransactionClosedError } from "../errors";
@@ -70,7 +70,7 @@ export function scopeBackendExecution<
   >;
   for (const key of new Set<PropertyKey>([
     ...GRAPH_BACKEND_PROJECTION_KEYS,
-    ...Reflect.ownKeys(sourceBackend),
+    ...backendKeys(sourceBackend),
   ])) {
     if (!Reflect.has(sourceBackend, key)) continue;
     const value: unknown = Reflect.get(sourceBackend, key, sourceBackend);

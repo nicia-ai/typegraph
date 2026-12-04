@@ -67,6 +67,7 @@ const SEAM_CONSTRUCTORS = [
 const SEAM_QUERIES = [
   "backendDerivationChain",
   "backendDerivationRoot",
+  "backendKeys",
   "isBackendDerivedFrom",
 ] as const;
 
@@ -160,12 +161,6 @@ const INVENTORY: readonly InventoryEntry[] = [
     line: "return deriveBackend(backend, closeOverlay);",
     reason:
       "The seam composing itself: managed close is an overlay of one member, so the idempotent `close` decorates rather than copies.",
-  },
-  {
-    file: "backend/drizzle/contribution-materializations.ts",
-    line: "return deriveTransactionSessionBackend<TransactionBackend>(",
-    reason:
-      "Gates the fulltext members of a transaction-scoped backend until the graph's contributions are materialized while preserving the already-open session declaration; the PostgreSQL factory immediately binds fresh exact transport and semantic registrations to the wrapper.",
   },
   {
     file: "backend/kernel/surface.ts",

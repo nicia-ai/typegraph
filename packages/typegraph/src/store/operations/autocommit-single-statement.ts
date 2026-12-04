@@ -12,7 +12,7 @@ import { isBundledRootAutocommitEligible } from "../../backend/capabilities/auto
 import { supportsNodeInsertProjectionRequirements } from "../../backend/capabilities/node-insert-projections";
 import { isSchemaFencedInsertEligible } from "../../backend/capabilities/schema-fenced-insert";
 import { hasStatement, operationFacts } from "../../backend/statements";
-import { getEmbeddingFields } from "../embedding-sync";
+import { schemaHasEmbeddingFields } from "../embedding-sync";
 import { getSearchableFields } from "../fulltext-sync";
 import type { StatementBackend } from "../operation-scope";
 
@@ -183,11 +183,11 @@ export function isAutocommitSingleStatementWrite(
         candidate.uniqueConstraintCount === 0 &&
         candidate.disjointKindCount === 0 &&
         ((
-          getEmbeddingFields(candidate.schema).length > 0 ||
+          schemaHasEmbeddingFields(candidate.schema) ||
           getSearchableFields(candidate.schema).length > 0
         ) ?
           supportsNodeInsertProjectionRequirements(candidate.backend, {
-            embedding: getEmbeddingFields(candidate.schema).length > 0,
+            embedding: schemaHasEmbeddingFields(candidate.schema),
             fulltext: getSearchableFields(candidate.schema).length > 0,
           })
         : hasStatement(candidate.backend, "insertNodeWithSchemaFence"))

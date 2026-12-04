@@ -1,10 +1,10 @@
 /**
  * `buildCommonOperationOptions`
  * (`src/backend/drizzle/engine/operation-layer.ts`) assembles one
- * `createCommonOperationBackend` options object identically for either
+ * `createCommonOperationFamilies` options object identically for either
  * dialect. This exercises it directly against two `fusion` shapes modeled
  * on what `buildPostgresEngineProfile` / `buildSqliteEngineProfile` actually
- * construct at their `createCommonOperationBackend` call sites — SQLite
+ * construct at their `createCommonOperationFamilies` call sites — SQLite
  * supplies only `atomicProgramsAtTransactionScope`; PostgreSQL always adds
  * its projection-fusion hooks and `tableExistenceCache`, and adds its three
  * transaction-scope-only keys only when transaction-scoped — across both

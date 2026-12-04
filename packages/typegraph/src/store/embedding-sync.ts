@@ -87,6 +87,15 @@ export function getEmbeddingFields(
   return fields;
 }
 
+/**
+ * Whether a schema declares any embedding field. Callers decide this before
+ * probing a backend's embedding members: on a lazily built transaction
+ * backend the probe itself builds those members.
+ */
+export function schemaHasEmbeddingFields(schema: z.ZodType): boolean {
+  return getEmbeddingFields(schema).length > 0;
+}
+
 // ============================================================
 // Embedding Sync Operations
 // ============================================================
@@ -172,6 +181,10 @@ export async function syncEmbeddings(
 ): Promise<void> {
   const source = ctx.backend;
 
+  if (!schemaHasEmbeddingFields(schema)) {
+    return;
+  }
+
   // Check if backend supports embedding operations
   if (
     !hasStatement(source, "upsertEmbedding") ||
@@ -180,12 +193,7 @@ export async function syncEmbeddings(
     return;
   }
 
-  const embeddingFields = getEmbeddingFields(schema);
-  if (embeddingFields.length === 0) {
-    return;
-  }
-
-  for (const field of embeddingFields) {
+  for (const field of getEmbeddingFields(schema)) {
     const value = readOwnProperty(props, field.fieldPath);
 
     const decision = resolveEmbeddingProjectionDecision(value);
@@ -237,6 +245,10 @@ export async function syncEmbeddingsBatchForKind(
   }>[],
 ): Promise<void> {
   const { graphId, nodeKind, backend } = args;
+  if (!schemaHasEmbeddingFields(schema)) {
+    return;
+  }
+
   if (
     !hasStatement(backend, "upsertEmbedding") ||
     !hasStatement(backend, "deleteEmbedding")
@@ -244,12 +256,7 @@ export async function syncEmbeddingsBatchForKind(
     return;
   }
 
-  const embeddingFields = getEmbeddingFields(schema);
-  if (embeddingFields.length === 0) {
-    return;
-  }
-
-  for (const field of embeddingFields) {
+  for (const field of getEmbeddingFields(schema)) {
     const rows: { nodeId: string; embedding: readonly number[] }[] = [];
     const deletionIds: string[] = [];
     for (const item of items) {
@@ -341,17 +348,16 @@ export async function deleteNodeEmbeddings(
 ): Promise<void> {
   const source = ctx.backend;
 
+  if (!schemaHasEmbeddingFields(schema)) {
+    return;
+  }
+
   // Check if backend supports embedding operations
   if (!hasStatement(source, "deleteEmbedding")) {
     return;
   }
 
-  const embeddingFields = getEmbeddingFields(schema);
-  if (embeddingFields.length === 0) {
-    return;
-  }
-
-  for (const field of embeddingFields) {
+  for (const field of getEmbeddingFields(schema)) {
     await dispatch(source, "deleteEmbedding", {
       graphId: ctx.graphId,
       nodeKind: ctx.nodeKind,

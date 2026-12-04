@@ -30,6 +30,7 @@ import {
 } from "../../../src";
 import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../../../src/backend/advisory-lock-namespaces";
 import type { EngineRecordedTimeMembers } from "../../../src/backend/capabilities/recorded-time";
+import { backendKeys } from "../../../src/backend/derive-backend";
 import { generateVectorlessPostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createSqlBackend } from "../../../src/backend/drizzle/engine";
 import { buildPostgresEngineProfile } from "../../../src/backend/drizzle/postgres";
@@ -87,6 +88,9 @@ export function recordTransactionPortCalls(
     member: string,
     toCall: (args: readonly unknown[]) => PortCall,
   ): void {
+    // A lazy transaction backend reports a member it has not built yet as an
+    // accessor; reading it builds the member into a data property to spy on.
+    Reflect.get(owner, member);
     const descriptor = Object.getOwnPropertyDescriptor(owner, member);
     if (
       descriptor?.configurable !== true ||
@@ -110,7 +114,8 @@ export function recordTransactionPortCalls(
   function instrument<T extends TransactionBackend>(tx: T): T {
     if (instrumented.has(tx)) return tx;
     instrumented.add(tx);
-    for (const member of Object.keys(tx)) {
+    for (const member of backendKeys(tx)) {
+      if (typeof member !== "string") continue;
       spyOnMember(tx, member, ([query]) =>
         member === "execute" && compile !== undefined && isSqlFragment(query) ?
           { member, statement: compile(query) }
@@ -300,9 +305,12 @@ const BUDGETS = {
     },
   },
   "owned capture on an adapter store": {
+    // `lockSchemaVersionForWrite` reads the active schema through the
+    // transaction backend it belongs to, which is the object measured here.
     sqlite: {
       execute: 3,
       executeStatement: 4,
+      getActiveSchema: 1,
       insertNode: 10,
       lockSchemaVersionForWrite: 1,
     },

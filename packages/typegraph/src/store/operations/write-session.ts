@@ -98,7 +98,7 @@ import {
   withNodeCreateClaims,
   withNodeCreateClaimsBatch,
 } from "../claims/node-claims";
-import { getEmbeddingFields } from "../embedding-sync";
+import { schemaHasEmbeddingFields } from "../embedding-sync";
 import { getSearchableFields } from "../fulltext-sync";
 import {
   edgeInsertDispatch,
@@ -328,7 +328,7 @@ export type NodeCreateWork = Readonly<{
 function hasPortableProjection({ sideEffects }: NodeCreateWork): boolean {
   return (
     getSearchableFields(sideEffects.schema).length > 0 ||
-    getEmbeddingFields(sideEffects.schema).length > 0
+    schemaHasEmbeddingFields(sideEffects.schema)
   );
 }
 

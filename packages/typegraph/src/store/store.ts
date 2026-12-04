@@ -346,6 +346,7 @@ import {
   type NodeOperations,
 } from "./collection-factory";
 import { resolveTemporalReadParams } from "./collections/temporal-read-params";
+import { schemaHasEmbeddingFields } from "./embedding-sync";
 import {
   assertEvolutionOptions,
   assertEvolutionPlanBaseline,
@@ -6359,7 +6360,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         (registration.unique?.length ?? 0) > 0 ||
         this.#registry.getDisjointKinds(entry.kind).length > 0 ||
         nodeKindOwesCompositionEdge(this.#registry, entry.kind) ||
-        resolveEmbeddingFields(registration.type.schema).length > 0 ||
+        schemaHasEmbeddingFields(registration.type.schema) ||
         getSearchableFields(registration.type.schema).length > 0
       ) {
         throw new ConfigurationError(

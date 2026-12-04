@@ -54,7 +54,6 @@ import {
   resolveWriteFencePlan,
   type WriteFenceTarget,
 } from "../capabilities/write-fence";
-import { deriveTransactionSessionBackend } from "../derive-backend";
 import { formatPostgresTimestamp, nowIso } from "../row-mappers";
 import {
   DEPLOYMENT_CONTRIBUTION_GRAPH_ID,
@@ -491,7 +490,7 @@ async function executeGatedFulltext<T>(
  * optional method is wrapped only when present. `assert` performs only
  * a (cached) SELECT — never DDL — so it is safe inside an open
  * transaction. The single source of the gating contract: both the
- * non-tx backend and the tx-scoped {@link gateFulltext} consume it.
+ * non-tx backend and the tx-scoped {@link applyFulltextGate} consume it.
  */
 export function gateFulltextMethods(
   source: GatableFulltextBackend,
@@ -584,22 +583,29 @@ export function gateFulltextMethods(
   return gated;
 }
 
+/** The fulltext point-of-use gate one transaction binding applies. */
+export type FulltextGate = Readonly<{
+  assert: (graphId: string) => Promise<void>;
+  refuseUnavailable: RefuseUnavailableFulltext;
+}>;
+
 /**
- * Tx-scoped variant: a {@link TransactionBackend} with its fulltext
- * methods gated. The tx-scoped backend exposes RAW fulltext methods (no
- * self-ensure); a transaction that never touches fulltext never
- * asserts, so non-fulltext transactions stay free of any fulltext-init
- * requirement.
+ * Tx-scoped variant: `members` with their fulltext methods gated, or
+ * unchanged on a binding path that applies no gate. The tx-scoped backend
+ * exposes RAW fulltext methods (no self-ensure); a transaction that never
+ * touches fulltext never asserts, so non-fulltext transactions stay free of
+ * any fulltext-init requirement.
  */
-export function gateFulltext(
-  tx: TransactionBackend,
-  assert: (graphId: string) => Promise<void>,
-  refuseUnavailable: RefuseUnavailableFulltext,
-): TransactionBackend {
-  return deriveTransactionSessionBackend<TransactionBackend>(
-    tx,
-    gateFulltextMethods(tx, assert, refuseUnavailable),
-  );
+export function applyFulltextGate<Members extends GatableFulltextBackend>(
+  members: Members,
+  gate: FulltextGate | undefined,
+): Members {
+  return gate === undefined ? members : (
+      {
+        ...members,
+        ...gateFulltextMethods(members, gate.assert, gate.refuseUnavailable),
+      }
+    );
 }
 
 // ============================================================

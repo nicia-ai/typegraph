@@ -76,7 +76,7 @@ import {
 import {
   deleteNodeEmbeddings,
   deleteNodeEmbeddingsBatch,
-  getEmbeddingFields,
+  schemaHasEmbeddingFields,
   syncEmbeddings,
   syncEmbeddingsBatchForKind,
 } from "../embedding-sync";
@@ -1243,7 +1243,7 @@ export function assertNodeSetUpdateSidecars(
     );
   }
   if (
-    getEmbeddingFields(schema).length > 0 &&
+    schemaHasEmbeddingFields(schema) &&
     (!hasStatement(backend, "upsertEmbedding") ||
       !hasStatement(backend, "deleteEmbedding") ||
       !hasStatement(backend, "upsertEmbeddingBatch") ||

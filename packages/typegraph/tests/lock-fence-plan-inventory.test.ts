@@ -263,7 +263,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
   },
   {
     file: "backend/drizzle/sqlite.ts",
-    line: "nodeRowLocks: resolveNodeRowLockPlan(resolveWriteFencePlan(fenceTarget)),",
+    line: "resolveWriteFencePlan(fenceTarget),",
     site: "J24",
     reason:
       "The SQLite operation layer resolves the plan into its node-row lock plan (`resolveNodeRowLockPlan`); under engine-serialized (every bundled SQLite driver) it takes no node-row locks, so the closed node-delete program omits its leading lock slots, which would lock nothing. PostgreSQL resolves the same decision off J16's plan.",
