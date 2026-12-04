@@ -454,7 +454,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/store/algorithms/breadth-first.ts": {
       "s": 0,
