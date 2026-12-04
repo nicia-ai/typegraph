@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { createKernel, kernelRefusalOf } from "../../src/backend/kernel";
 import { createFakeBackend } from "./fake-backend";
+import coverage from "./late-resumption-coverage.json";
 
 const CHARGE = { effect: () => 0 };
 
@@ -100,8 +101,12 @@ async function runCase(
 
 describe("KT-6 K5 nested units", () => {
   for (const engine of ["sqlite", "pg"] as const) {
-    for (const gateIndex of [0, 1, 2, 3, 4] as const) {
-      for (const releasePoint of ["pre", "post"] as const) {
+    for (const gateIndex of coverage.K5.gates as readonly (
+      0 | 1 | 2 | 3 | 4
+    )[]) {
+      for (const releasePoint of coverage.K5.releases as readonly (
+        "pre" | "post"
+      )[]) {
         // Mutant: late unit entries ignore the ended call or generation.
         it(`${engine} gate ${gateIndex} ${releasePoint}`, async () => {
           await runCase(engine, gateIndex, releasePoint);

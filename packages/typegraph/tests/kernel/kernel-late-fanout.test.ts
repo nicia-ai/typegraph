@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { createKernel, kernelRefusalOf } from "../../src/backend/kernel";
 import { createFakeBackend } from "./fake-backend";
+import coverage from "./late-resumption-coverage.json";
 
 const CHARGE = { effect: () => 0 };
 const IDS = ["a", "b", "c"] as const;
@@ -110,8 +111,10 @@ async function runCase(
 
 describe("KT-6 K1 override fan-out", () => {
   for (const engine of ["sqlite", "pg"] as const) {
-    for (const gateIndex of [0, 1, 2] as const) {
-      for (const releasePoint of ["pre", "post"] as const) {
+    for (const gateIndex of coverage.K1.gates as readonly (0 | 1 | 2)[]) {
+      for (const releasePoint of coverage.K1.releases as readonly (
+        "pre" | "post"
+      )[]) {
         // Mutant: captured next checks only at initial dispatch entry.
         it(`${engine} gate ${gateIndex} ${releasePoint}`, async () => {
           await runCase(engine, gateIndex, releasePoint);

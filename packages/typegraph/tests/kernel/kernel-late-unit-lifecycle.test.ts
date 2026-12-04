@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { createKernel, kernelRefusalOf } from "../../src/backend/kernel";
 import { createFakeBackend } from "./fake-backend";
+import coverage from "./late-resumption-coverage.json";
 
 const CHARGE = { effect: () => 0 };
 
@@ -98,8 +99,10 @@ async function runCase(
 
 describe("KT-6 K3 unit lifecycle", () => {
   for (const engine of ["sqlite", "pg"] as const) {
-    for (const gateIndex of [0, 1, 2, 3] as const) {
-      for (const releasePoint of ["pre", "post"] as const) {
+    for (const gateIndex of coverage.K3.gates as readonly (0 | 1 | 2 | 3)[]) {
+      for (const releasePoint of coverage.K3.releases as readonly (
+        "pre" | "post"
+      )[]) {
         // Mutant: statementRefusal ignores the ended call or generation.
         it(`${engine} gate ${gateIndex} ${releasePoint}`, async () => {
           await runCase(engine, gateIndex, releasePoint);

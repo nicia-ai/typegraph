@@ -17,6 +17,7 @@ import {
   type SharedPgliteEngine,
 } from "../backends/postgres/pglite-correctness-harness";
 import { pgliteTap } from "../formal/session-taps";
+import coverage from "./late-resumption-coverage.json";
 
 const Document = defineNode("Doc", {
   schema: z.object({ title: z.string(), embedding: embedding(4) }),
@@ -237,7 +238,7 @@ describe("KT-6 real adapter groups", () => {
     const result = await runR1(undefined);
     expect(result.groupCount).toBe(4);
   }, 30_000);
-  for (const index of [1, 2, 3]) {
+  for (const index of coverage.R1.gates) {
     it(`R1 keeps the PG search group contiguous after ${index}`, async () => {
       expectContiguous(await runR1(index));
     }, 30_000);
@@ -246,7 +247,7 @@ describe("KT-6 real adapter groups", () => {
     const result = await runR2(undefined);
     expect(result.groupCount).toBe(4);
   }, 30_000);
-  for (const index of [1, 2, 3]) {
+  for (const index of coverage.R2.gates) {
     it(`R2 keeps the atomic program contiguous after ${index}`, async () => {
       expectContiguous(await runR2(index));
     }, 30_000);

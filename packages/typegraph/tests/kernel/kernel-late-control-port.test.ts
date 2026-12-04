@@ -6,6 +6,7 @@ import type { GraphCommand } from "../../src/backend/types";
 import { sql } from "../../src/query/sql-fragment";
 import { asCompiledStatementSql } from "../../src/query/sql-intent";
 import { createFakeBackend } from "./fake-backend";
+import coverage from "./late-resumption-coverage.json";
 
 const CHARGE = { effect: () => 0 };
 const COMMAND = { kind: "node.create", plan: {} } as GraphCommand;
@@ -107,8 +108,10 @@ async function runCase(
 
 describe("KT-6 K6 control, port and unoverlaid", () => {
   for (const engine of ["sqlite", "pg"] as const) {
-    for (const gateIndex of [0, 1, 2] as const) {
-      for (const releasePoint of ["pre", "post"] as const) {
+    for (const gateIndex of coverage.K6.gates as readonly (0 | 1 | 2)[]) {
+      for (const releasePoint of coverage.K6.releases as readonly (
+        "pre" | "post"
+      )[]) {
         // Mutant: a dispatch key or unoverlaid operation skips the final check.
         it(`${engine} gate ${gateIndex} ${releasePoint}`, async () => {
           await runCase(engine, gateIndex, releasePoint);

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { createKernel, kernelRefusalOf } from "../../src/backend/kernel";
 import { createFakeBackend } from "./fake-backend";
+import coverage from "./late-resumption-coverage.json";
 
 const CHARGE = { effect: () => 0 };
 
@@ -122,8 +123,10 @@ async function runCase(
 
 describe("KT-6 K5u nested orphan", () => {
   for (const engine of ["sqlite", "pg"] as const) {
-    for (const gateIndex of [0, 1, 2] as const) {
-      for (const releasePoint of ["mid", "rel", "post"] as const) {
+    for (const gateIndex of coverage.K5u.gates as readonly (0 | 1 | 2)[]) {
+      for (const releasePoint of coverage.K5u.releases as readonly (
+        "mid" | "rel" | "post"
+      )[]) {
         // Mutant: dispatch skips root-first epoch currency for nested units.
         it(`${engine} gate ${gateIndex} ${releasePoint}`, async () => {
           await runCase(engine, gateIndex, releasePoint);

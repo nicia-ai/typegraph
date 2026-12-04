@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { createKernel, kernelRefusalOf } from "../../src/backend/kernel";
 import { createFakeBackend } from "./fake-backend";
+import coverage from "./late-resumption-coverage.json";
 
 const CHARGE = { effect: () => 0 };
 
@@ -80,7 +81,7 @@ async function runCase(engine: "sqlite" | "pg", gateIndex: 1 | 2) {
 
 describe("KT-6 K3c caller continues after a held-unit failure", () => {
   for (const engine of ["sqlite", "pg"] as const) {
-    for (const gateIndex of [1, 2] as const) {
+    for (const gateIndex of coverage.K3c.gates as readonly (1 | 2)[]) {
       // Mutant: endCall with a held unit does not doom the generation.
       it.fails(`KT-F6 ${engine} gate ${gateIndex} post`, async () => {
         await runCase(engine, gateIndex);
