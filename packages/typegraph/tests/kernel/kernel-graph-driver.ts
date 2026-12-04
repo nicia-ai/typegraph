@@ -25,14 +25,14 @@ import {
   stateKey,
 } from "./spec-state-graph";
 
-type Engine = "sqlite" | "pg";
-type Slot = "c1" | "c2";
-interface CallSlot {
+export type Engine = "sqlite" | "pg";
+export type Slot = "c1" | "c2" | "c3";
+export interface CallSlot {
   call: KernelOperation | undefined;
   current: KernelOperation | undefined;
   parent: KernelOperation | undefined;
 }
-interface Run {
+export interface Run {
   kernel: Kernel;
   session: KernelSession;
   fake: ReturnType<typeof createFakeBackend>;
@@ -66,9 +66,9 @@ const MODULES = {
   ),
 };
 const CHARGE = { effect: () => 0 };
-const SLOTS: readonly Slot[] = ["c1", "c2"];
+const SLOTS: readonly Slot[] = ["c1", "c2", "c3"];
 
-function createRun(engine: Engine): Run {
+export function createRun(engine: Engine): Run {
   const fake = createFakeBackend({ engine });
   const kernel = createKernel({});
   const session = kernel.openGeneration(
@@ -83,6 +83,7 @@ function createRun(engine: Engine): Run {
     session,
     fake,
     slots: {
+      c3: { call: undefined, current: undefined, parent: undefined },
       c1: { call: undefined, current: undefined, parent: undefined },
       c2: { call: undefined, current: undefined, parent: undefined },
     },
@@ -97,6 +98,7 @@ function slotFor(run: Run, call: number | undefined): Slot | undefined {
 function project(run: Run): SpecState {
   const view = run.kernel.view(run.session);
   const unit = slotFor(run, view.unitHolder);
+  if (unit === "c3") throw new Error("KT-1 projection has no c3 slot");
   const root = [...view.units.entries()].find(
     ([, entry]) => entry.parent === undefined,
   )?.[0];
@@ -183,7 +185,7 @@ function normalizedView(run: Run): string {
 function attempts(state: SpecState, engine: Engine): readonly SpecAttempt[] {
   if (state.tx !== "open") return [];
   const result: SpecAttempt[] = [];
-  for (const slot of SLOTS) {
+  for (const slot of ["c1", "c2"] as const) {
     if (state.call[slot] === "idle")
       result.push({ action: "CallStart", params: [slot] });
     else {
@@ -217,7 +219,7 @@ function attempts(state: SpecState, engine: Engine): readonly SpecAttempt[] {
   return result;
 }
 
-async function apply(
+export async function apply(
   run: Run,
   attempt: SpecAttempt,
 ): Promise<SpecAttempt | undefined> {
