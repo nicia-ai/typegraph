@@ -903,10 +903,14 @@ export type Kernel = Readonly<{
   /**
    * [Commit] Waits while `drainBeforeSettle` is `true` (the spec's
    * `Settled`), then applies its own guards. Outcome from COMMIT's reply.
-   * A doomed or dead generation, or one whose callback threw, is refused
-   * (`GENERATION_DOOMED` / `ENGINE_ENDED` / …) with no statement and
-   * `outcome` still `"open"`; the owner then calls `reject`, which issues
-   * `ROLLBACK`.
+   * `commit` after `settle(session, "threw")` is owner misuse, not a
+   * refusal: the owner knows its callback threw and calls `reject`. It throws
+   * `CompilerInvariantError` after the drain and the `GENERATION_ENDED`
+   * check, before every other guard, with no statement and `outcome` still
+   * `"open"`. A doomed or dead generation is refused (`GENERATION_DOOMED` /
+   * `ENGINE_ENDED`) with no statement and `outcome` still `"open"`. The owner
+   * cannot know about an orphan's doom in advance, so it catches the refusal
+   * and then calls `reject`, which issues `ROLLBACK`.
    */
   commit: (session: KernelSession) => Promise<void>;
   /** [Reject] Waits as `commit` does, then applies its own guards. */
