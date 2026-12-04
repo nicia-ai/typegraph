@@ -1433,8 +1433,8 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
     sha256: "d2fc7586fff73581ec540b340c606c4a742bbe68622d3b7f7572986f36277787",
   },
   "./backend": {
-    count: 26,
-    sha256: "3d657aa71ed47e43904143825eb9a60e957194664a5e4d821f7256b822b350e9",
+    count: 22,
+    sha256: "b7522948c870b16cd59cc5aa8456136d93a6a0342fb0e6b1fbbf5af6cef4bc11",
   },
   "./core": {
     count: 76,
@@ -1582,7 +1582,26 @@ function stableApiReport(source: string): string {
   const appendixIndex = normalized.indexOf(DIAGNOSTIC_APPENDIX_MARKER);
   const report =
     appendixIndex === -1 ? normalized : normalized.slice(0, appendixIndex);
-  return `${report.trimEnd()}\n`;
+  // TypeScript can emit ZodEnum's object keys in a different order when
+  // unrelated source changes alter its type traversal. The keys and values
+  // are the API; their order is not, so compare simple lists canonically.
+  const stableEnums = report.replaceAll(
+    /z\.ZodEnum<\{((?:\n\s+[^{}\n]+;)+)\n(\s*)\}>/gu,
+    (match, members: string, indent: string) => {
+      const lines = members
+        .trim()
+        .split("\n")
+        .map((line) => line.trim());
+      if (!lines.every((line) => /^["\w-]+: "[^"]+";$/u.test(line))) {
+        return match;
+      }
+      return `z.ZodEnum<{\n${lines
+        .toSorted()
+        .map((line) => `${indent}    ${line}`)
+        .join("\n")}\n${indent}}>`;
+    },
+  );
+  return `${stableEnums.trimEnd()}\n`;
 }
 
 async function normalizeCheckedInReport(reportFileName: string): Promise<void> {

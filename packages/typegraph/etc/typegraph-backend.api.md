@@ -682,40 +682,13 @@ export const BATCH_POINT_READ: {
 };
 
 // @public (undocumented)
-type BatchPointReadExtraMember = ExtraMember<typeof BATCH_POINT_READ, keyof ExtrasOf<typeof BATCH_POINT_READ>>;
-
-// @public (undocumented)
-export function batchPointReadMembers(port: Readonly<Partial<Pick<GraphBackend, BatchPointReadExtraMember>>>, verdict: BundleVerdictOf<typeof BATCH_POINT_READ>): PartialBundleBinding<BatchPointReadExtraMember>;
-
-// @public (undocumented)
 export function batchPointReadVerdict(backend: GraphBackend): BundleVerdictOf<typeof BATCH_POINT_READ>;
-
-// @public
-export function bindCore<const D extends GatedBundleDefinition<OptionalGraphBackendMember, string, OptionalGraphBackendMember>, M extends D["core"][number]>(port: Readonly<Partial<Pick<GraphBackend, M>>>, verdict: Extract<BundleVerdictOf<D>, {
-    supported: true;
-}>, definition: D): BundleBinding<M>;
-
-// @public
-export function bindExtra<const M extends OptionalGraphBackendMember>(port: Readonly<Partial<Pick<GraphBackend, M>>>, extraVerdict: Extract<ExtraVerdict<M>, {
-    present: true;
-}>, bundle: CapabilityBundleId): BundleBinding<M>;
-
-// @public
-export function bindExtraIfReachable<const M extends OptionalGraphBackendMember>(port: Readonly<Partial<Pick<GraphBackend, M>>>, extraVerdict: ExtraVerdict<M>, bundle: CapabilityBundleId): BundleBinding<M> | undefined;
 
 // @public
 export function buildFulltextCapabilities(strategy: FulltextStrategy): FulltextCapabilities;
 
 // @public
 export function buildVectorCapabilities(strategy: VectorStrategy): VectorCapabilities;
-
-// @public
-const BUNDLE_BINDING: unique symbol;
-
-// @public
-export type BundleBinding<M extends OptionalGraphBackendMember> = Required<Pick<GraphBackend, M>> & Readonly<{
-    [BUNDLE_BINDING]: true;
-}>;
 
 // @public
 export type BundledBackendCapabilityOverrides = Readonly<Omit<Partial<BackendCapabilities>, "execution"> & {
@@ -1440,11 +1413,6 @@ export const CLAIMS: {
 };
 
 // @public (undocumented)
-export function claimsMembers(port: Readonly<Partial<Pick<GraphBackend, (typeof CLAIMS)["core"][number]>>>, verdict: Extract<BundleVerdictOf<typeof CLAIMS>, {
-    supported: true;
-}>): BundleBinding<(typeof CLAIMS)["core"][number]>;
-
-// @public (undocumented)
 export function claimsVerdict(backend: GraphBackend): BundleVerdictOf<typeof CLAIMS>;
 
 // @public
@@ -1683,12 +1651,6 @@ export type ContributionDiagnostic = Readonly<{
 
 // @public
 export type ContributionDiagnosticState = "orphaned-marker" | "missing-marker" | "failed-materialization" | "stale";
-
-// @public (undocumented)
-type ContributionHealthExtraMember = ExtraMember<typeof CONTRIBUTION_HEALTH, keyof ExtrasOf<typeof CONTRIBUTION_HEALTH>>;
-
-// @public (undocumented)
-export function contributionHealthMembers(port: Readonly<Partial<Pick<GraphBackend, ContributionHealthExtraMember>>>, verdict: BundleVerdictOf<typeof CONTRIBUTION_HEALTH>): PartialBundleBinding<ContributionHealthExtraMember>;
 
 // @public (undocumented)
 export function contributionHealthVerdict(backend: GraphBackend): BundleVerdictOf<typeof CONTRIBUTION_HEALTH>;
@@ -2272,12 +2234,6 @@ export type EndpointSetReadConformanceSuccess = Readonly<{
 
 // @public
 export type EndpointSetReadEquality = (actual: readonly EdgeRow[], expected: readonly EdgeRow[]) => boolean;
-
-// @public (undocumented)
-type EndpointSetReadExtraMember = ExtraMember<typeof ENDPOINT_SET_READ, keyof ExtrasOf<typeof ENDPOINT_SET_READ>>;
-
-// @public (undocumented)
-export function endpointSetReadMembers(port: Readonly<Partial<Pick<GraphBackend, EndpointSetReadExtraMember>>>, verdict: BundleVerdictOf<typeof ENDPOINT_SET_READ>): PartialBundleBinding<EndpointSetReadExtraMember>;
 
 // @public (undocumented)
 export function endpointSetReadVerdict(backend: GraphBackend): BundleVerdictOf<typeof ENDPOINT_SET_READ>;
@@ -3625,11 +3581,6 @@ export type OwnerClaimKeysParams = Readonly<{
 }>;
 
 // @public
-export type PartialBundleBinding<M extends OptionalGraphBackendMember> = Readonly<Partial<Pick<GraphBackend, M>>> & Readonly<{
-    [BUNDLE_BINDING]: true;
-}>;
-
-// @public
 export class Placeholder {
     // (undocumented)
     readonly [SQL_PLACEHOLDER_BRAND]: true;
@@ -3743,11 +3694,6 @@ export type RecordedRelationDdl = Readonly<{
     indexes: readonly string[];
     primaryKeyConstraintName?: string | undefined;
 }>;
-
-// @public (undocumented)
-export function recordedRevisionOriginsMembers(port: Readonly<Partial<Pick<GraphBackend, (typeof RECORDED_REVISION_ORIGINS)["core"][number]>>>, verdict: Extract<BundleVerdictOf<typeof RECORDED_REVISION_ORIGINS>, {
-    supported: true;
-}>): BundleBinding<(typeof RECORDED_REVISION_ORIGINS)["core"][number]>;
 
 // @public (undocumented)
 export function recordedRevisionOriginsVerdict(backend: GraphBackend): BundleVerdictOf<typeof RECORDED_REVISION_ORIGINS>;
@@ -4386,11 +4332,6 @@ export const STATEMENT_EXECUTION: {
         }];
     }];
 };
-
-// @public (undocumented)
-export function statementExecutionMembers(port: Readonly<Partial<Pick<GraphBackend, (typeof STATEMENT_EXECUTION)["core"][number]>>>, verdict: Extract<BundleVerdictOf<typeof STATEMENT_EXECUTION>, {
-    supported: true;
-}>): BundleBinding<(typeof STATEMENT_EXECUTION)["core"][number]>;
 
 // @public (undocumented)
 export function statementExecutionVerdict(backend: GraphBackend): BundleVerdictOf<typeof STATEMENT_EXECUTION>;
@@ -5164,12 +5105,6 @@ export type UniqueRow = Readonly<{
     concrete_kind: string;
     deleted_at: string | undefined;
 }>;
-
-// @public (undocumented)
-type UniqueSidecarBatchExtraMember = ExtraMember<typeof UNIQUE_SIDECAR_BATCH, keyof ExtrasOf<typeof UNIQUE_SIDECAR_BATCH>>;
-
-// @public (undocumented)
-export function uniqueSidecarBatchMembers(port: Readonly<Partial<Pick<GraphBackend, UniqueSidecarBatchExtraMember>>>, verdict: BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH>): PartialBundleBinding<UniqueSidecarBatchExtraMember>;
 
 // @public (undocumented)
 export function uniqueSidecarBatchVerdict(backend: GraphBackend): BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH>;
