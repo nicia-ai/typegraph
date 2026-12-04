@@ -34,12 +34,11 @@
  * are what the write paths ask so they take that same per-graph lock whenever
  * one of these probes is in play, and only then.
  */
-import { dispatch, type LegacyStatementSource } from "../backend/statements";
+import { dispatch, type StatementSource } from "../backend/statements";
 import {
   type ClaimEdgeCardinalityParams,
   type CompositionClaimScope,
   type EdgeRow,
-  type GraphReadBackend,
   isLiveNodeRowPresent,
 } from "../backend/types";
 import { checkDisjointness } from "../constraints";
@@ -87,8 +86,7 @@ export { type ConstraintFenceReason } from "./claims/backing";
 export type ConstraintContext = Readonly<{
   graphId: string;
   registry: KindRegistry;
-  backend: LegacyStatementSource &
-    Pick<GraphReadBackend, "findEdgesConnectedTo">;
+  backend: StatementSource;
 }>;
 
 /**
