@@ -1,0 +1,92 @@
+{
+  "K0": {
+    "scope": "G",
+    "statements": 2,
+    "gates": [1],
+    "releases": ["trigger"]
+  },
+  "K0u": {
+    "scope": "G",
+    "statements": 2,
+    "gates": [1],
+    "releases": ["trigger"]
+  },
+  "K1": {
+    "scope": "G",
+    "statements": 3,
+    "gates": [0, 1, 2],
+    "releases": ["pre", "post"]
+  },
+  "K2": {
+    "scope": "G",
+    "statements": 2,
+    "gates": [0, 1],
+    "releases": ["pre", "post"]
+  },
+  "K3": {
+    "scope": "G",
+    "statements": 4,
+    "gates": [0, 1, 2, 3],
+    "releases": ["pre", "post"]
+  },
+  "K3c": {
+    "scope": "G",
+    "statements": 4,
+    "gates": [1, 2],
+    "releases": ["post"]
+  },
+  "K4": {
+    "scope": "G",
+    "statements": 5,
+    "gates": [0, 1, 2, 3, 4],
+    "releases": ["pre", "post"]
+  },
+  "K4u": {
+    "scope": "U",
+    "statements": 2,
+    "gates": [0, 1],
+    "releases": ["mid", "rel", "post"]
+  },
+  "K5": {
+    "scope": "G",
+    "statements": 5,
+    "gates": [0, 1, 2, 3, 4],
+    "releases": ["pre", "post"]
+  },
+  "K5u": {
+    "scope": "U",
+    "statements": 3,
+    "gates": [0, 1, 2],
+    "releases": ["mid", "rel", "post"]
+  },
+  "K6": {
+    "scope": "G",
+    "statements": 3,
+    "gates": [0, 1, 2],
+    "releases": ["pre", "post"]
+  },
+  "R1": {
+    "scope": "real",
+    "statements": 4,
+    "gates": [1, 2, 3],
+    "releases": ["trigger"]
+  },
+  "R2": {
+    "scope": "real",
+    "statements": 4,
+    "gates": [1, 2, 3],
+    "releases": ["trigger"]
+  },
+  "existing": [
+    { "test": "statement-queue.test.ts:294", "existing": true },
+    { "test": "statement-queue.test.ts:315", "existing": true },
+    { "test": "statement-queue.test.ts:330", "existing": true },
+    { "test": "execution-lifetime.test.ts:13", "existing": true },
+    { "test": "execution-lifetime.test.ts:32", "existing": true },
+    { "test": "session-atomic-batch.test.ts:84", "existing": true },
+    {
+      "test": "backends/integration/transaction-session-hazards.ts",
+      "existing": true
+    }
+  ]
+}

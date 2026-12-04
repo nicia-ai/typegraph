@@ -10,14 +10,14 @@ import type {
   ChargeSink,
   EffectMark,
   KernelOperation,
-  KernelRefusal,
   KernelSession,
   NetEffect,
 } from "./api";
+import { callRefusal } from "./dispatch";
 import { stepFailedAfterEffect } from "./failures";
 import { notifyDrain } from "./generation";
 import { ownedOperation, ownedSession } from "./ownership";
-import { generationRefusesCalls } from "./predicates";
+import { generationRefusal, generationRefusesCalls } from "./predicates";
 import {
   type CallRecord,
   type GenerationRecord,
@@ -65,16 +65,6 @@ export function startCall<B extends TransactionBackend>(
     root,
     overlay.resolved,
   ) as unknown as KernelOperation<B>;
-}
-
-/**
- * The refusal of an entry on `call` that the call's own state decides: after
- * its `endCall`, `CALL_ENDED`; on a `"refusing"` call, its admission code
- * (N7). Each entry places it in its own precedence.
- */
-function callStateRefusal(call: CallRecord): KernelRefusal | undefined {
-  if (call.ended) return REFUSAL.CALL_ENDED;
-  return call.admission;
 }
 
 /** The top-level unit the generation's unit holder holds: the outermost of the chain not yet closed. */
@@ -154,21 +144,21 @@ function unitCovering(
 }
 
 /**
- * [StepFailedAfterEffect] (N6) Marks unchanged since `since`: nothing.
- * Otherwise the unit that covers the step decides, through
- * `observeStatementFailure`. Enabled from pending / aborted units.
+ * [StepFailedAfterEffect] (N6) Enabled exactly where the spec enables it: an
+ * active call of an open, live, undoomed generation. So it refuses first, in
+ * N11 order, the generation's own refusal under `callRefusal`, with no
+ * unit-state refusal: it is enabled from pending / aborted units. Then marks
+ * unchanged since `since`: nothing. Otherwise the unit that covers the step
+ * decides, through `observeStatementFailure`.
  */
 export function failStep(
   kernel: KernelState,
   operation: KernelOperation,
   since: EffectMark | "unknown",
 ): void {
-  const { callRecord: call, generationRecord: generation } = ownedOperation(
-    kernel,
-    operation,
-  );
-  if (generation.outcome !== "open") refuse(REFUSAL.GENERATION_ENDED);
-  const refusal = callStateRefusal(call);
+  const owned = ownedOperation(kernel, operation);
+  const { callRecord: call, generationRecord: generation } = owned;
+  const refusal = callRefusal(owned, generationRefusal);
   if (refusal !== undefined) refuse(refusal);
   if (generation.kind === "autocommit") return;
   if (since !== "unknown" && call.effects === since) return;
