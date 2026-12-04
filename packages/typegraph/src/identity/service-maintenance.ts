@@ -1,4 +1,5 @@
 import {
+  type BackendFactsSource,
   dispatch,
   operationFacts,
   type StatementSource,
@@ -106,7 +107,7 @@ export type IdentityRebuildContext<G extends GraphDef> = Pick<
  * preflights that do not go through `Store`'s constructor.
  */
 function requireAtomicIdentityBackend(
-  backend: StatementSource,
+  backend: BackendFactsSource,
   graphId: string,
 ): void {
   if (!operationFacts(backend).capabilities.execution.interactiveTransactions) {

@@ -19,6 +19,7 @@ import {
   requireTypeGraphRecordedRevision,
 } from "../backend/capabilities/recorded-time-ownership";
 import {
+  type BackendFactsSource,
   dispatch,
   operationFacts,
   type StatementSource,
@@ -691,7 +692,7 @@ export type IdentityTransitionCursor = Readonly<{
  * `after` is `undefined`.
  */
 function identityTransitionCursorSeam(
-  target: StatementSource,
+  target: BackendFactsSource,
   after: IdentityTransitionCursor | undefined,
 ): Readonly<{ transitionIdKey: SqlFragment; cursorFilter: SqlFragment }> {
   const transitionIdKey = getDialect(operationFacts(target).dialect).binaryText(

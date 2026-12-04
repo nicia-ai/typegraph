@@ -1,5 +1,6 @@
 import { backendDerivationRoot } from "../../backend/derive-backend";
 import {
+  type BackendFactsSource,
   dispatch,
   hasStatement,
   operationFacts,
@@ -55,7 +56,7 @@ import {
 import { validateQueryRange } from "./validation";
 
 function executeOnBackend<T>(
-  source: StatementSource,
+  source: BackendFactsSource,
   recordedAsOf: string | undefined,
   promise: Promise<T>,
   surface: string,

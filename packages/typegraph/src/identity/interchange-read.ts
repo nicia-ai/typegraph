@@ -1,4 +1,5 @@
 import {
+  type BackendFactsSource,
   dispatch,
   operationFacts,
   type StatementSource,
@@ -207,7 +208,7 @@ function interchangeIdentityAssertionProjection(): SqlFragment {
  * for this (`COLLATE "C"` on PostgreSQL, identity on SQLite), so SQLite's
  * emitted SQL is unchanged.
  */
-function codePointOrderedAssertionId(target: StatementSource): SqlFragment {
+function codePointOrderedAssertionId(target: BackendFactsSource): SqlFragment {
   return getDialect(operationFacts(target).dialect).binaryText(
     sql`identity_assertions.id`,
   );

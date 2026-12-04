@@ -7,6 +7,7 @@
  * service can both use them without importing each other.
  */
 import {
+  type BackendFactsSource,
   dispatch,
   hasStatement,
   operationFacts,
@@ -74,7 +75,7 @@ export const MAX_REFERENCE_CHUNK_SIZE = 200;
  * @throws {ConfigurationError} when even a single item cannot fit.
  */
 export function identityChunkSize(
-  target: StatementSource,
+  target: BackendFactsSource,
   input: Readonly<{
     fixedParameters: number;
     maxItems: number;

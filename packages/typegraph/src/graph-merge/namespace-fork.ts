@@ -14,6 +14,7 @@ import {
 import { RECORDED_ANCHOR_RETENTION_COLUMN } from "../backend/recorded-storage";
 import { asControlSql } from "../backend/statement-class";
 import {
+  type BackendFactsSource,
   dispatch,
   hasStatement,
   operationFacts,
@@ -83,7 +84,7 @@ const CONTRIBUTION_MATERIALIZATIONS_TABLE =
   FORK_RELATION_NAMES.contributionMaterializations;
 const FULLTEXT_TABLE = FORK_RELATION_NAMES.fulltext;
 
-function hasFulltextStorage(source: StatementSource): boolean {
+function hasFulltextStorage(source: BackendFactsSource): boolean {
   return operationFacts(source).fulltextStrategy !== undefined;
 }
 
@@ -208,7 +209,7 @@ function queryRows<T>(
 
 /** The only vector storage a fork can copy is bundled pgvector. */
 function vectorStorageOf(
-  source: StatementSource,
+  source: BackendFactsSource,
 ): "none" | "pgvector" | "custom" {
   const strategy = operationFacts(source).vectorStrategy;
   if (strategy === undefined) return "none";

@@ -38,7 +38,7 @@
         "tableNames",
         "vectorStrategy"
       ],
-      "narrowedType": "StatementSource"
+      "narrowedType": "BackendFactsSource"
     },
     {
       "file": "src/identity/interchange-read.ts",
@@ -2038,7 +2038,7 @@
         "tableNames",
         "vectorStrategy"
       ],
-      "narrowedType": "StatementSource"
+      "narrowedType": "BackendFactsSource"
     },
     {
       "file": "src/identity/service-maintenance.ts",
@@ -3358,7 +3358,7 @@
         "tableNames",
         "vectorStrategy"
       ],
-      "narrowedType": "StatementSource"
+      "narrowedType": "BackendFactsSource"
     },
     {
       "file": "src/identity/sql-target.ts",
@@ -3518,7 +3518,7 @@
         "tableNames",
         "vectorStrategy"
       ],
-      "narrowedType": "StatementSource"
+      "narrowedType": "BackendFactsSource"
     },
     {
       "file": "src/identity/transition-log.ts",
