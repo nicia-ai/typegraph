@@ -27,6 +27,7 @@ export type FakeEffect = Readonly<{ key: string; args: readonly unknown[] }>;
 export type FakeBackendOptions = Readonly<{
   engine?: "sqlite" | "pg";
   atomicBatch?: "session" | "none";
+  nodeUpdatePrecondition?: "held-read";
   schemaWrite?: boolean;
   optionalInsert?:
     | "present"
@@ -147,10 +148,15 @@ export function createFakeBackend(options: FakeBackendOptions = {}) {
 
   const backendMembers: Record<string, unknown> = {
     dialect: engine === "sqlite" ? "sqlite" : "postgres",
-    capabilities: scopeAtomicBatchToSession(
-      engine === "sqlite" ? SQLITE_CAPABILITIES : POSTGRES_CAPABILITIES,
-      (options.atomicBatch ?? "none") === "session",
-    ),
+    capabilities: {
+      ...scopeAtomicBatchToSession(
+        engine === "sqlite" ? SQLITE_CAPABILITIES : POSTGRES_CAPABILITIES,
+        (options.atomicBatch ?? "none") === "session",
+      ),
+      ...(options.nodeUpdatePrecondition === "held-read" ?
+        { nodeUpdatePrecondition: "held-read" as const }
+      : {}),
+    },
     getNode: async (...args: unknown[]) =>
       invoke("getNode", args, false, undefined),
     insertNode: async (params: InsertNodeParams) =>
