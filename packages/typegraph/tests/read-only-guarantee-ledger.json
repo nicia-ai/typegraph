@@ -4478,7 +4478,7 @@
       "file": "src/store/recorded-capture/clock.ts",
       "declaration": "advanceRevisionClock",
       "parameter": "target",
-      "line": 1525,
+      "line": 1526,
       "droppedType": "RecordedClockBackend",
       "members": ["capabilities", "dialect", "execute", "executeStatement"],
       "narrowedType": "StatementSource"
@@ -4487,7 +4487,7 @@
       "file": "src/store/recorded-capture/clock.ts",
       "declaration": "allocateRecordedCommit",
       "parameter": "target",
-      "line": 1543,
+      "line": 1544,
       "droppedType": "RecordedClockBackend",
       "members": ["capabilities", "dialect", "execute", "executeStatement"],
       "narrowedType": "StatementSource"
@@ -4496,7 +4496,7 @@
       "file": "src/store/recorded-capture/clock.ts",
       "declaration": "allocateRecordedCommitInternal",
       "parameter": "target",
-      "line": 1453,
+      "line": 1454,
       "droppedType": "RecordedClockBackend",
       "members": ["capabilities", "dialect", "execute", "executeStatement"],
       "narrowedType": "StatementSource"

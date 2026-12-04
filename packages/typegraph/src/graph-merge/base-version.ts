@@ -46,12 +46,7 @@
  */
 
 import { dispatch, type StatementSource } from "../backend/statements";
-import {
-  type Operation,
-  type OperationEntry,
-  operationEntryBackend,
-  type StatementBackend,
-} from "../store/operation-scope";
+import { type Operation, type OperationEntry } from "../store/operation-scope";
 import { lineageSessionOf } from "../store/recorded-capture/lineage";
 import { withRootRead } from "../store/statements";
 import { canonicalizeProps, parseRowProps } from "./canonical-props";
@@ -221,7 +216,7 @@ const CONTENT_FINGERPRINT_BYTES = 16;
  * the store genuinely holds no current assertions.
  */
 export async function computeContentComponent<G extends GraphDef>(
-  backend: StatementBackend,
+  backend: OperationEntry,
   graphId: string,
   graph: G,
   identityAssertions: readonly IdentityTransferAssertion[],
@@ -420,7 +415,7 @@ async function readLiveContentComponent<G extends GraphDef>(
   entry: OperationEntry,
 ): Promise<string> {
   return computeContentComponent(
-    operationEntryBackend(entry),
+    entry,
     store.graphId,
     store.graph,
     await storeRuntime(store).identityAssertionsAtTarget(entry, "state"),

@@ -30,7 +30,7 @@ import {
   type StatementSource,
 } from "../backend/statements";
 import { canonicalEqual } from "../schema/canonical";
-import type { StatementBackend } from "../store/operation-scope";
+import type { OperationEntry } from "../store/operation-scope";
 import { validityWindowsDiffer } from "../utils/date";
 import { requireDefined } from "../utils/presence";
 import { settleAll } from "../utils/settle-all";
@@ -419,7 +419,7 @@ export async function enumerateAllEdges(
 
 /** Enumerate declared kinds in graph-wide pages when the backend supports it. */
 export async function enumerateGraphNodes(
-  backend: StatementBackend,
+  backend: OperationEntry,
   graphId: string,
   kinds: readonly string[],
 ): Promise<ReadonlyMap<string, readonly NodeRow[]>> {
@@ -456,7 +456,7 @@ export async function enumerateGraphNodes(
 
 /** Edge counterpart of {@link enumerateGraphNodes}. */
 export async function enumerateGraphEdges(
-  backend: StatementBackend,
+  backend: OperationEntry,
   graphId: string,
   kinds: readonly string[],
 ): Promise<ReadonlyMap<string, readonly EdgeRow[]>> {
@@ -521,7 +521,7 @@ function createKindBatchReader<Row>(
 const ENUMERATION_KINDS_PER_BATCH = 8;
 
 export function createGraphNodeKindReader(
-  backend: StatementBackend,
+  backend: OperationEntry,
   graphId: string,
   kinds: readonly string[],
 ): (kind: string) => Promise<readonly NodeRow[]> {
@@ -535,7 +535,7 @@ export function createGraphNodeKindReader(
 }
 
 export function createGraphEdgeKindReader(
-  backend: StatementBackend,
+  backend: OperationEntry,
   graphId: string,
   kinds: readonly string[],
 ): (kind: string) => Promise<readonly EdgeRow[]> {

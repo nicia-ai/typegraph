@@ -14,7 +14,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/graph-merge/branch.ts": {
       "s": 1,
@@ -118,7 +118,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 6
+      "b": 2
     },
     "src/graph-merge/store-operation.ts": {
       "s": 0,
