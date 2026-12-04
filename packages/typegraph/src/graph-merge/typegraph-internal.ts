@@ -8,7 +8,6 @@ export { runRetriedUnit } from "../backend/capabilities/retried-unit";
 export {
   requireFenceLockTables,
   requireWriteFence,
-  resolveWriteFencePlan,
 } from "../backend/capabilities/write-fence";
 export {
   isBackendDerivedFrom,
