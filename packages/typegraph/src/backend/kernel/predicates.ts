@@ -89,8 +89,12 @@ export function pathCurrency(
   return pathStaleness(generation, path, true);
 }
 
-/** TLA `gen # "live"` or the generation is over: no statement may be sent. */
-function generationRefusal(
+/**
+ * The generation's own refusal, in N11 order: over (`GENERATION_ENDED`), TLA
+ * `gen # "live"` (`ENGINE_ENDED`), then `doomed` (`GENERATION_DOOMED`). No
+ * statement may be sent, and `StepFailedAfterEffect` is not enabled.
+ */
+export function generationRefusal(
   generation: GenerationView,
 ): KernelRefusal | undefined {
   if (generation.outcome !== "open") return REFUSAL.GENERATION_ENDED;
@@ -356,9 +360,5 @@ export const DEFAULT_KERNEL_PREDICATES: KernelPredicates = Object.freeze({
  * the session surface end a thrown call `"refused"` exactly when this holds.
  */
 export function generationRefusesCalls(generation: GenerationView): boolean {
-  return (
-    generation.doomed ||
-    generation.gen !== "live" ||
-    generation.outcome !== "open"
-  );
+  return generationRefusal(generation) !== undefined;
 }

@@ -8,7 +8,13 @@
 import { ConfigurationError } from "../../errors";
 import { dispatchStatementClass } from "../statement-class";
 import { callStatementMember, hasStatementMember } from "../statement-members";
-import type { DispatchKey, KernelOperation, KernelRefusal } from "./api";
+import type {
+  DispatchKey,
+  EpochPath,
+  GenerationView,
+  KernelOperation,
+  KernelRefusal,
+} from "./api";
 import { observeFailure } from "./failures";
 import { notifyDrain } from "./generation";
 import { ownedOperation } from "./ownership";
@@ -28,25 +34,34 @@ function precedesCallEnded(refusal: KernelRefusal): boolean {
 }
 
 /**
- * The refusal of a statement on `operation` now. A `"refusing"` call refuses
- * with its admission code, fixed when it started (N7). Otherwise
- * `statementRefusal` decides, in N11's precedence, except that an ended call
- * refuses `CALL_ENDED` unless the generation itself ended first.
+ * N11 for an entry on `operation`'s call, around the entry's own decision:
+ * a `"refusing"` call refuses with its admission code, fixed when it started
+ * (N7), and `decide` is not consulted. Otherwise `decide` rules, except that
+ * an ended call refuses `CALL_ENDED` unless the generation itself ended
+ * first.
  */
-export function operationRefusal(
-  kernel: KernelState,
+export function callRefusal(
   operation: OperationRecord,
+  decide: (
+    generation: GenerationView,
+    path: EpochPath,
+  ) => KernelRefusal | undefined,
 ): KernelRefusal | undefined {
   const call = operation.callRecord;
   if (!call.ended && call.admission !== undefined) return call.admission;
-  const decided = kernel.predicates.statementRefusal(
-    operation.generationRecord,
-    operation.scope.path,
-  );
+  const decided = decide(operation.generationRecord, operation.scope.path);
   if (!call.ended) return decided;
   return decided !== undefined && precedesCallEnded(decided) ?
       decided
     : REFUSAL.CALL_ENDED;
+}
+
+/** The refusal of a statement on `operation` now: `statementRefusal`, under `callRefusal`. */
+export function operationRefusal(
+  kernel: KernelState,
+  operation: OperationRecord,
+): KernelRefusal | undefined {
+  return callRefusal(operation, kernel.predicates.statementRefusal);
 }
 
 export function isPromiseLike(value: unknown): value is PromiseLike<unknown> {

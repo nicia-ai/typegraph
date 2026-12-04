@@ -853,7 +853,12 @@ export type Kernel = Readonly<{
    * boundary: marks unchanged since `since` → nothing; else `pending` on the
    * innermost unit opened before `since`; else doom. `"unknown"` is the
    * fused-command reply lost. Enabled from `pending` / `aborted` units,
-   * where `dispatch` is refused.
+   * where `dispatch` is refused. Refuses first, in N11 order,
+   * `GENERATION_ENDED` → `ENGINE_ENDED` → `CALL_ENDED` → `GENERATION_DOOMED`
+   * (a `"refusing"` call: its admission code), before any mark is read: the
+   * spec's `StepFailedAfterEffect` needs a live, undoomed generation. A
+   * refusal means the failure is already decided; the caller rethrows its
+   * own error.
    */
   failStep: (operation: KernelOperation, since: EffectMark | "unknown") => void;
   /**
