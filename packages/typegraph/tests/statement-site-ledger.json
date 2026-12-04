@@ -711,7 +711,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/store/materialize-graph.ts": {
       "s": 0,
