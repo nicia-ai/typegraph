@@ -841,11 +841,6 @@ export async function restrictedDeleteConflict<G extends GraphDef>(
   const consumedEdgeIds = new Set(
     structure.writes.edgeDeletes.map((deletion) => deletion.id),
   );
-  const connectedEdgesReader = {
-    findEdgesConnectedTo: (
-      params: Readonly<{ nodeKind: string; nodeId: string }>,
-    ) => structure.connectedEdges(params.nodeKind, params.nodeId),
-  };
   for (const deletion of mergeNodeDeleteSequence(
     structure.writes.nodeDeletes,
     structure.writes.nodeUpserts,
@@ -861,7 +856,7 @@ export async function restrictedDeleteConflict<G extends GraphDef>(
               target.graph.nodes[deletion.kind]?.onDelete
             : undefined,
         },
-        connectedEdgesReader,
+        (params) => structure.connectedEdges(params.nodeKind, params.nodeId),
         { ...MERGE_NODE_DELETE_POLICY, consumedEdgeIds },
       );
       for (const edgeId of verdict.removedEdgeIds) consumedEdgeIds.add(edgeId);
