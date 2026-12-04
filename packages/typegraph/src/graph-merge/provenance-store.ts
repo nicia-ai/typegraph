@@ -402,7 +402,7 @@ async function claimSidecarOwnership(
         operation,
         graph,
         targetGraphId,
-        operation.backend.tableExists,
+        (name) => dispatch(operation, "tableExists", name),
       );
       // `owned`: a concurrent opener claimed the id first. Nothing to write, and
       // its marker is the same durable claim this one would have made.
