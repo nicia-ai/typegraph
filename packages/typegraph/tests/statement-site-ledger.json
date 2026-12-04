@@ -12,9 +12,9 @@
       "s": 1,
       "p": 0,
       "d": 0,
-      "o": 2,
+      "o": 0,
       "v": 0,
-      "b": 2
+      "b": 1
     },
     "src/graph-merge/branch.ts": {
       "s": 1,
@@ -52,7 +52,7 @@
       "s": 1,
       "p": 0,
       "d": 0,
-      "o": 9,
+      "o": 8,
       "v": 0,
       "b": 5
     },
@@ -939,12 +939,12 @@
       "projectionMembers": ["createRecordedBackend"]
     },
     "src/store/recorded-capture/clock.ts": {
-      "s": 6,
+      "s": 4,
       "p": 0,
       "d": 1,
       "o": 0,
       "v": 0,
-      "b": 22
+      "b": 18
     },
     "src/store/recorded-capture/flush.ts": {
       "s": 0,
@@ -955,8 +955,8 @@
       "b": 10
     },
     "src/store/recorded-capture/guards.ts": {
-      "s": 2,
-      "p": 1,
+      "s": 1,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,

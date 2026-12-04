@@ -15,6 +15,12 @@ import {
 import { normalizeGraphCommandIsolation } from "../../backend/command-contract";
 import type { CaptureOverrideTable } from "../../backend/kernel/api";
 import {
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../../backend/statements";
+import {
   type GraphBackend,
   type TransactionOptions,
 } from "../../backend/types";
@@ -69,16 +75,11 @@ export function requireRecordedSchema(
  * `assertCapturableBackend` only validates the outer backend, and a custom
  * backend's transaction target can differ from it.
  */
-export function requireCaptureStatements(
-  target: Pick<GraphBackend, "dialect" | "executeStatement">,
-): asserts target is Pick<GraphBackend, "dialect" | "executeStatement"> &
-  Readonly<{
-    executeStatement: NonNullable<GraphBackend["executeStatement"]>;
-  }> {
-  if (target.executeStatement === undefined) {
+export function requireCaptureStatements(source: StatementSource): void {
+  if (!hasStatement(source, "executeStatement")) {
     throw new ConfigurationError(
       "Recorded-time capture requires backend.executeStatement support on the transaction backend.",
-      { dialect: target.dialect },
+      { dialect: operationFacts(source).dialect },
       {
         suggestion:
           "Use the built-in SQLite/PostgreSQL backends or provide executeStatement on the custom backend's transaction target.",
@@ -92,11 +93,15 @@ export function requireCaptureStatements(
  * anchor) on `target`, marked as a write for the read-only write gate.
  */
 export async function executeStatement(
-  target: Pick<GraphBackend, "dialect" | "executeStatement">,
+  source: StatementSource,
   query: SqlFragment,
 ): Promise<void> {
-  requireCaptureStatements(target);
-  await target.executeStatement(asCompiledWriteStatementSql(query));
+  requireCaptureStatements(source);
+  await dispatch(
+    source,
+    "executeStatement",
+    asCompiledWriteStatementSql(query),
+  );
 }
 
 function unsupportedPostgresIsolationError(

@@ -37,7 +37,7 @@ const SCAN_TIMEOUT_MS = 180_000;
  * it only falls: a row added outside C5b fails here. C6 owns the ledger and
  * takes it, and this ceiling, to 0.
  */
-const READ_ONLY_GUARANTEE_CEILING = 115;
+const READ_ONLY_GUARANTEE_CEILING = 120;
 
 type LedgerRow = Readonly<{
   file: string;

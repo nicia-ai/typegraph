@@ -327,7 +327,9 @@ import {
   orientCompositionEndpoints,
   planCompositionCascade,
   readRecordedClock,
+  readRecordedClockFrom,
   readRevisionOrigin,
+  readRevisionOriginFrom,
   recordedGraphLockMemoOf,
   runRetriedUnit,
   storeBackend,
@@ -5999,7 +6001,6 @@ async function assertMergePlanFenceInsideTransaction<G extends GraphDef>(
   artifact: MergePlanArtifactV3,
   requireFreshSnapshot: boolean,
 ): Promise<void> {
-  const txBackend = operation.backend;
   await lockStoreWriteFence(operation, {
     graphId: target.graphId,
     schemaVersion:
@@ -6042,8 +6043,8 @@ async function assertMergePlanFenceInsideTransaction<G extends GraphDef>(
       { details: { expected: artifact.target.schema, live: liveSchema } },
     );
   }
-  const liveOrigin = await readRevisionOrigin(
-    txBackend,
+  const liveOrigin = await readRevisionOriginFrom(
+    operation,
     target.revisionSchema,
     target.graphId,
   );
@@ -6066,8 +6067,8 @@ async function assertMergePlanFenceInsideTransaction<G extends GraphDef>(
     );
   }
   const liveRevision =
-    (await readRecordedClock(
-      txBackend,
+    (await readRecordedClockFrom(
+      operation,
       target.revisionSchema,
       target.graphId,
     )) ?? null;

@@ -23,7 +23,14 @@ import RealDatabase from "better-sqlite3";
 import { drizzle as drizzleSqlite } from "drizzle-orm/better-sqlite3";
 import { drizzle as drizzlePg } from "drizzle-orm/pglite";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 
+import {
+  createStore,
+  createStoreWithSchema,
+  defineGraph,
+  defineNode,
+} from "../src";
 import { isBundledRootAutocommitEligible } from "../src/backend/capabilities/autocommit-single-statement";
 import { requireCatalog } from "../src/backend/capabilities/catalog";
 import {
@@ -35,6 +42,10 @@ import {
   resolveWriteFencePlan,
   writeFenceDeclarationLine,
 } from "../src/backend/capabilities/write-fence";
+import {
+  deriveBackend,
+  projectBackendWithout,
+} from "../src/backend/derive-backend";
 import {
   createSqlBackend,
   deriveEngineProfile,
@@ -58,6 +69,17 @@ import { buildVectorCapabilities } from "../src/query/dialect/vector-strategy";
 import { sql } from "../src/query/sql-fragment";
 import { assertRecordedCaptureTransactionIsolation } from "../src/store/recorded-capture/guards";
 import { requireDefined } from "../src/utils/presence";
+import { createTestBackend } from "./test-utils";
+
+const Item = defineNode("Item", {
+  schema: z.object({ label: z.string() }),
+});
+
+const captureGraph = defineGraph({
+  id: "capture_statement_refusal",
+  nodes: { Item: { type: Item } },
+  edges: {},
+});
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -738,5 +760,34 @@ describe("registerFirstPartyProfile freezes the bundled profile", () => {
     expect(Object.isFrozen(derivedProfile)).toBe(false);
     expect(derivedProfile.autocommit.singleStatementDurable).toBe(false);
     expect(baseProfile.autocommit.singleStatementDurable).toBe(true);
+  });
+});
+
+describe("recorded capture refuses a transaction target without executeStatement", () => {
+  it("refuses the capture scope with ConfigurationError before any statement", async () => {
+    const backend = createTestBackend();
+    const [rootStore] = await createStoreWithSchema(captureGraph, backend, {
+      history: true,
+    });
+    const withoutTransactionStatements = deriveBackend(backend, {
+      transaction: (fn, options) =>
+        backend.transaction(
+          (transaction) =>
+            fn(projectBackendWithout(transaction, ["executeStatement"])),
+          options,
+        ),
+    });
+    const store = createStore(captureGraph, withoutTransactionStatements, {
+      history: true,
+    });
+
+    const attempt = store.nodes.Item.create({ label: "refused" });
+
+    await expect(attempt).rejects.toBeInstanceOf(ConfigurationError);
+    await expect(attempt).rejects.toThrow(
+      "Recorded-time capture requires backend.executeStatement support on the transaction backend.",
+    );
+    await expect(rootStore.nodes.Item.count()).resolves.toBe(0);
+    await expect(rootStore.recordedNow()).resolves.toBeUndefined();
   });
 });

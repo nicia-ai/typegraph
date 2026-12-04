@@ -74,8 +74,8 @@ import {
   ensureRevisionOrigin,
   ensureRevisionOriginRow,
   mintsOriginNamespacedAnchor,
-  readRecordedClock,
-  readRevisionOrigin,
+  readRecordedClockFrom,
+  readRevisionOriginFrom,
   recordedRelationsLineage,
   recordedRevisionOriginsVerdict,
   storeBackend,
@@ -357,7 +357,7 @@ export async function computeBaseVersionAtTarget<G extends GraphDef>(
   return computeBaseVersionOn(
     store,
     operation,
-    targetAnchorReads(store, operation.backend),
+    targetAnchorReads(store, operation),
   );
 }
 
@@ -382,15 +382,15 @@ type TargetAnchorReads = RevisionAnchorReads &
  */
 function targetAnchorReads<G extends GraphDef>(
   store: Store<G>,
-  target: Operation["backend"],
+  target: Operation,
 ): TargetAnchorReads {
   return {
     mintOrigin: () =>
       ensureRevisionOriginRow(target, store.revisionSchema, store.graphId),
     readOrigin: () =>
-      readRevisionOrigin(target, store.revisionSchema, store.graphId),
+      readRevisionOriginFrom(target, store.revisionSchema, store.graphId),
     readRevision: () =>
-      readRecordedClock(target, store.revisionSchema, store.graphId),
+      readRecordedClockFrom(target, store.revisionSchema, store.graphId),
   };
 }
 
@@ -550,7 +550,7 @@ export async function compareBaseVersionAtTarget<G extends GraphDef>(
     };
   }
 
-  const reads = targetAnchorReads(store, operation.backend);
+  const reads = targetAnchorReads(store, operation);
   if (hasRevisionAnchor(expected)) {
     const originMatch = await revisionOriginMatch(reads.readOrigin, expected);
     if (!originMatch.matches) {
@@ -861,7 +861,7 @@ export async function lineageDeltaSinceAnchor<G extends GraphDef>(
     if (!storeCaptureEnabled(baseStore)) return undefined;
     const originMatch = await revisionOriginMatch(
       () =>
-        readRevisionOrigin(
+        readRevisionOriginFrom(
           storeBackend(baseStore),
           baseStore.revisionSchema,
           baseStore.graphId,

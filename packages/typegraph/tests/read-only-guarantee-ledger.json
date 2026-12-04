@@ -4475,6 +4475,51 @@
       "narrowedType": "StatementSource"
     },
     {
+      "file": "src/store/recorded-capture/clock.ts",
+      "declaration": "ensureRevisionOriginRow",
+      "parameter": "target",
+      "line": 1085,
+      "droppedType": "Pick<GraphBackend, \"dialect\" | \"execute\" | \"executeStatement\">",
+      "members": ["dialect", "execute", "executeStatement"],
+      "narrowedType": "StatementSource"
+    },
+    {
+      "file": "src/store/recorded-capture/clock.ts",
+      "declaration": "initializeRevisionOriginRow",
+      "parameter": "target",
+      "line": 1096,
+      "droppedType": "Pick<GraphBackend, \"dialect\" | \"execute\" | \"executeStatement\">",
+      "members": ["dialect", "execute", "executeStatement"],
+      "narrowedType": "StatementSource"
+    },
+    {
+      "file": "src/store/recorded-capture/clock.ts",
+      "declaration": "resetRevisionOrigin",
+      "parameter": "target",
+      "line": 1139,
+      "droppedType": "RecordedClockBackend",
+      "members": ["capabilities", "dialect", "execute", "executeStatement"],
+      "narrowedType": "StatementSource"
+    },
+    {
+      "file": "src/store/recorded-capture/guards.ts",
+      "declaration": "executeStatement",
+      "parameter": "source",
+      "line": 96,
+      "droppedType": "Pick<GraphBackend, \"dialect\" | \"executeStatement\">",
+      "members": ["dialect", "executeStatement"],
+      "narrowedType": "StatementSource"
+    },
+    {
+      "file": "src/store/recorded-capture/guards.ts",
+      "declaration": "requireCaptureStatements",
+      "parameter": "source",
+      "line": 78,
+      "droppedType": "Pick<GraphBackend, \"dialect\" | \"executeStatement\">",
+      "members": ["dialect", "executeStatement"],
+      "narrowedType": "StatementSource"
+    },
+    {
       "file": "src/store/recorded-capture/relations.ts",
       "declaration": "graphCapturesRecordedHistory",
       "parameter": "session",
