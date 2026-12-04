@@ -57,7 +57,17 @@ async function runCase(engine: "sqlite" | "pg", gateIndex: 1 | 2) {
   kernel.endCall(operation, "failure", "yes");
   expect(kernel.view(session).doomed).toBe(true);
   await kernel.settle(session, "returned");
-  await expect(kernel.commit(session)).rejects.toThrow();
+  let commitError: unknown;
+  try {
+    await kernel.commit(session);
+  } catch (error) {
+    commitError = error;
+  }
+  expect(kernelRefusalOf(commitError)?.code).toBe("GENERATION_DOOMED");
+  expect(kernel.view(session).outcome).toBe("open");
+  expect(fake.wire.some((entry) => entry.key === "COMMIT")).toBe(false);
+  await kernel.reject(session);
+  expect(kernel.view(session).outcome).toBe("rejected");
   const boundary = fake.wire.length;
   released.resolve();
   let error: unknown;
@@ -83,7 +93,7 @@ describe("KT-6 K3c caller continues after a held-unit failure", () => {
   for (const engine of ["sqlite", "pg"] as const) {
     for (const gateIndex of coverage.K3c.gates as readonly (1 | 2)[]) {
       // Mutant: endCall with a held unit does not doom the generation.
-      it.fails(`KT-F6 ${engine} gate ${gateIndex} post`, async () => {
+      it(`${engine} gate ${gateIndex} post`, async () => {
         await runCase(engine, gateIndex);
       });
     }

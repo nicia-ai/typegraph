@@ -33,37 +33,62 @@ async function refusalOf(
 
 describe("KT-5 call end", () => {
   // Mutants: endCall refuses a held unit, or leaves it open so COMMIT lands.
-  it.fails(
-    "KT-F6: (o) dooms and fails a held unit without a statement",
-    async () => {
-      const run = setup();
-      const u = await run.kernel.openUnit(run.operation);
-      await run.kernel.dispatch(u, "insertNode", {
-        graphId: "g",
-        kind: "Person",
-        id: "p",
-        props: {},
-      });
-      const before = run.fake.wire.length;
-      run.kernel.endCall(run.operation, "failure", "yes");
-      expect(run.fake.wire).toHaveLength(before);
-      expect(run.kernel.view(run.session).doomed).toBe(true);
-      expect(run.kernel.view(run.session).units.get(u.scope.unit)?.state).toBe(
-        "failed",
-      );
-      expect(run.kernel.view(run.session).unitHolder).toBeUndefined();
-      await run.kernel.settle(run.session, "returned");
-      await expect(run.kernel.commit(run.session)).rejects.toThrow();
-      expect(
-        run.fake.wire
-          .filter((entry) => entry.phase === "start")
-          .map((entry) => entry.key),
-      ).toEqual(["SAVEPOINT", "insertNode", "ROLLBACK"]);
-      expect(await refusalOf(() => run.kernel.releaseUnit(u))).toBe(
-        "GENERATION_ENDED",
-      );
-    },
-  );
+  it("(o) dooms and fails a held unit without a statement", async () => {
+    const run = setup();
+    const u = await run.kernel.openUnit(run.operation);
+    await run.kernel.dispatch(u, "insertNode", {
+      graphId: "g",
+      kind: "Person",
+      id: "p",
+      props: {},
+    });
+    const before = run.fake.wire.length;
+    run.kernel.endCall(run.operation, "failure", "yes");
+    expect(run.fake.wire).toHaveLength(before);
+    expect(run.kernel.view(run.session).doomed).toBe(true);
+    expect(run.kernel.view(run.session).units.get(u.scope.unit)?.state).toBe(
+      "failed",
+    );
+    expect(run.kernel.view(run.session).unitHolder).toBeUndefined();
+    await run.kernel.settle(run.session, "returned");
+    expect(await refusalOf(() => run.kernel.commit(run.session))).toBe(
+      "GENERATION_DOOMED",
+    );
+    expect(run.kernel.view(run.session).outcome).toBe("open");
+    expect(
+      run.fake.wire
+        .filter((entry) => entry.phase === "start")
+        .map((entry) => entry.key),
+    ).toEqual(["SAVEPOINT", "insertNode"]);
+    expect(await refusalOf(() => run.kernel.releaseUnit(u))).toBe("CALL_ENDED");
+    await run.kernel.reject(run.session);
+    expect(run.kernel.view(run.session).outcome).toBe("rejected");
+    expect(run.fake.wire.at(-2)?.key).toBe("ROLLBACK");
+    expect(await refusalOf(() => run.kernel.releaseUnit(u))).toBe(
+      "GENERATION_ENDED",
+    );
+  });
+
+  it("(o2) commit after a thrown callback is owner misuse", async () => {
+    const run = setup();
+    await run.kernel.dispatch(run.operation, "getNode", "g", "Person", "p");
+    run.kernel.endCall(run.operation, "ok", "no");
+    await run.kernel.settle(run.session, "threw");
+    const before = run.fake.wire.length;
+    let error: unknown;
+    try {
+      await run.kernel.commit(run.session);
+    } catch (error_) {
+      error = error_;
+    }
+    expect(error?.constructor.name).toBe("CompilerInvariantError");
+    expect(kernelRefusalOf(error)).toBeUndefined();
+    expect(run.fake.wire).toHaveLength(before);
+    expect(run.kernel.view(run.session).outcome).toBe("open");
+    await run.kernel.reject(run.session);
+    expect(run.fake.wire.at(-2)?.key).toBe("ROLLBACK");
+    expect(run.kernel.view(run.session).outcome).toBe("rejected");
+  });
 
   // Mutant: endCall is idempotent or a closed call may dispatch.
   it("(p) refuses a second end, a post-end dispatch, and a contradicted result", async () => {

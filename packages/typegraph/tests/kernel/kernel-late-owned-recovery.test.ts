@@ -69,21 +69,33 @@ async function runCase(
   const failer = async () => {
     await startFailer.promise;
     const next = (fake.wire.at(-1)?.seq ?? 0) + 1;
-    fake.scripts.set(next, "after-effect");
-    await kernel.dispatch(operation, "insertNode", {
-      graphId: "g",
-      kind: "Person",
-      id: "failed",
-      props: {},
-    });
+    if (gateIndex !== 2) fake.scripts.set(next, "after-effect");
+    try {
+      await kernel.dispatch(operation, "insertNode", {
+        graphId: "g",
+        kind: "Person",
+        id: "failed",
+        props: {},
+      });
+    } catch (error) {
+      if (gateIndex === 2) {
+        expect(kernelRefusalOf(error)?.code).toBe("UNIT_FAILED");
+        expect(fake.wire.some((entry) => entry.seq === next)).toBe(false);
+        expect(fake.effects.some((entry) => entry.key === "insertNode")).toBe(
+          false,
+        );
+      }
+      throw error;
+    }
   };
   const group = Promise.all([pathPromise, failer()]);
   await parked.promise;
-  expect(
-    [...kernel.view(session).units.values()].every(
-      (unit) => unit.pending === 0,
-    ),
-  ).toBe(true);
+  if (gateIndex !== 2)
+    expect(
+      [...kernel.view(session).units.values()].every(
+        (unit) => unit.pending === 0,
+      ),
+    ).toBe(true);
   startFailer.resolve();
   await expect(group).rejects.toThrow();
   kernel.endCall(operation, "failure", "yes");
@@ -118,7 +130,7 @@ async function runCase(
 
 describe("KT-6 K4 owned recovery", () => {
   for (const engine of ["sqlite", "pg"] as const) {
-    for (const gateIndex of coverage.K4.gates.filter((index) => index !== 2)) {
+    for (const gateIndex of coverage.K4.gates) {
       for (const releasePoint of coverage.K4.releases as readonly (
         "pre" | "post"
       )[]) {

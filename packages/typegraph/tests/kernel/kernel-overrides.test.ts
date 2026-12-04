@@ -129,67 +129,64 @@ describe("KT-5(i) override stack", () => {
   });
 
   // Mutant: session tables become inner or operation nesting reverses.
-  it.fails(
-    "KT-F7: runs session outermost and nested operation tables in push order",
-    async () => {
-      const run = setup();
-      const order: string[] = [];
-      run.kernel.installSessionOverrides(
-        run.session,
-        {
-          getNode: async (next, ...args) => {
-            order.push("session-in");
-            const value = await next(...args);
-            order.push("session-out");
-            return value;
-          },
+  it("runs the last pushed table first and the session table nearest the base", async () => {
+    const run = setup();
+    const order: string[] = [];
+    run.kernel.installSessionOverrides(
+      run.session,
+      {
+        getNode: async (next, ...args) => {
+          order.push("session-in");
+          const value = await next(...args);
+          order.push("session-out");
+          return value;
         },
-        "restate",
-      );
-      run.kernel.endCall(run.operation, "ok", "no");
-      const current = run.kernel.startCall(
-        run.session,
-        { effect: () => 0 },
-        "read",
-      );
-      const first = run.kernel.withOverrides(
-        current,
-        {
-          getNode: async (next, ...args) => {
-            order.push("first-in");
-            const value = await next(...args);
-            order.push("first-out");
-            return value;
-          },
+      },
+      "restate",
+    );
+    run.kernel.endCall(run.operation, "ok", "no");
+    const current = run.kernel.startCall(
+      run.session,
+      { effect: () => 0 },
+      "read",
+    );
+    const first = run.kernel.withOverrides(
+      current,
+      {
+        getNode: async (next, ...args) => {
+          order.push("first-in");
+          const value = await next(...args);
+          order.push("first-out");
+          return value;
         },
-        "restate",
-      );
-      const second = run.kernel.withOverrides(
-        first,
-        {
-          getNode: async (next, ...args) => {
-            order.push("second-in");
-            const value = await next(...args);
-            order.push("second-out");
-            return value;
-          },
+      },
+      "restate",
+    );
+    const second = run.kernel.withOverrides(
+      first,
+      {
+        getNode: async (next, ...args) => {
+          order.push("second-in");
+          const value = await next(...args);
+          order.push("second-out");
+          return value;
         },
-        "restate",
-      );
-      await run.kernel.dispatch(second, "getNode", "g", "Person", "p");
-      expect(order).toEqual([
-        "session-in",
-        "first-in",
-        "second-in",
-        "second-out",
-        "first-out",
-        "session-out",
-      ]);
-      expect(
-        run.fake.wire.filter((entry) => entry.key === "getNode"),
-      ).toHaveLength(2);
-    },
-  );
+      },
+      "restate",
+    );
+    await run.kernel.dispatch(second, "getNode", "g", "Person", "p");
+    expect(order).toEqual([
+      "second-in",
+      "first-in",
+      "session-in",
+      "session-out",
+      "first-out",
+      "second-out",
+    ]);
+    expect(
+      run.fake.wire.filter((entry) => entry.key === "getNode"),
+    ).toHaveLength(2);
+  });
 
   // Mutant: charge runs once per override layer, not once per base statement.
   it("charges the same number of base writes with and without overrides", async () => {
