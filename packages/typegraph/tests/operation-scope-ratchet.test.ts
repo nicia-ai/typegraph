@@ -55,6 +55,7 @@
 import path from "node:path";
 
 import { ESLint } from "eslint";
+import ts from "typescript";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { OPERATION_BRAND_RESTRICTIONS } from "../eslint.config.mjs";
@@ -969,7 +970,7 @@ const RAW_TRANSACTION_CASES: readonly RawTransactionCase[] = [
   },
   {
     route: "the schema-write transaction through its boundary mint",
-    code: `export function mintedSchemaWrite() { return storeSchemaWriteTransaction(root.schemaWriteTransaction)?.("graph", async (tx) => enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(tx)).backend.executeSchemaDdl("SELECT 1")); }`,
+    code: `export function mintedSchemaWrite() { return storeSchemaWriteTransaction(root.schemaWriteTransaction)?.("graph", async (operation) => operation.backend.executeSchemaDdl("SELECT 1")); }`,
     typeErrors: [],
     scan: [],
     allowed:
@@ -977,7 +978,7 @@ const RAW_TRANSACTION_CASES: readonly RawTransactionCase[] = [
   },
   {
     route: "an ordinary opener asserted to the schema-write opener",
-    code: `export function forgedOpener() { return (root.transaction as unknown as StoreSchemaWriteTransaction)("graph", async (tx) => enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(tx)).backend.executeSchemaDdl("SELECT 1")); }`,
+    code: `export function forgedOpener() { return (root.transaction as unknown as StoreSchemaWriteTransaction)("graph", async (operation) => operation.backend.executeSchemaDdl("SELECT 1")); }`,
     typeErrors: [],
     scan: ["assertion"],
   },
@@ -1075,6 +1076,63 @@ const BOUNDARY_MINT_CALLS = {
   storeSetActiveVersionWithPreflight: 1,
   storeAdoptSchemaWriteTransaction: 1,
 } as const satisfies Record<keyof typeof BOUNDARY_MINT_MEMBERS, number>;
+
+/**
+ * The session-opening calls in each boundary mint that hands its callback an
+ * operation: one session opened over the transaction the engine passes, and
+ * one operation entered from it. The schema routing instrument observes the
+ * operation a mint's callback receives, not these calls (an intra-module call
+ * never reaches a spy on the module's exports), so a second session opened
+ * inside a mint is caught here.
+ */
+const BOUNDARY_MINT_SESSION_CALLS = {
+  storeSchemaWriteTransaction: [
+    "enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(transaction))",
+    "openTransactionSession<SchemaWriteTransactionBackend>(transaction)",
+  ],
+  storeCommitSchemaVersionWithPreflight: [
+    "enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(transaction))",
+    "openTransactionSession<SchemaCommitPreflightBackend>(transaction)",
+  ],
+  storeSetActiveVersionWithPreflight: [
+    "enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(transaction))",
+    "openTransactionSession<SchemaCommitPreflightBackend>(transaction)",
+  ],
+} as const;
+
+/**
+ * Every `openTransactionSession` / `enterOperation` call in the body of the
+ * mint module's function `name`, printed canonically without whitespace (so
+ * formatting cannot move the pin).
+ */
+function sessionCallsIn(mintModule: ts.SourceFile, name: string): string[] {
+  const declaration = mintModule.statements.find(
+    (statement): statement is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === name,
+  );
+  if (declaration?.body === undefined) {
+    throw new Error(`${name} has no body in ${MINT_MODULE}`);
+  }
+  const printer = ts.createPrinter();
+  const calls: string[] = [];
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      (node.expression.text === "openTransactionSession" ||
+        node.expression.text === "enterOperation")
+    ) {
+      calls.push(
+        printer
+          .printNode(ts.EmitHint.Expression, node, mintModule)
+          .replaceAll(/\s/g, ""),
+      );
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(declaration.body);
+  return calls;
+}
 
 /** A path inside `src/store`, so the fixture resolves imports like a store module. */
 const BOUNDARY_ARGUMENT_FIXTURE =
@@ -1326,6 +1384,22 @@ describe("operation-scope ratchet", () => {
       expect(counts).toEqual(BOUNDARY_MINT_CALLS);
     },
   );
+
+  it("each boundary mint opens one session per transaction and enters one operation of it", () => {
+    const mintModule = scan.program.getSourceFile(
+      path.join(PACKAGE_ROOT, MINT_MODULE),
+    );
+    if (mintModule === undefined) {
+      throw new Error(`${MINT_MODULE} is not in the program`);
+    }
+    const observed = Object.fromEntries(
+      Object.keys(BOUNDARY_MINT_SESSION_CALLS).map((name) => [
+        name,
+        sessionCallsIn(mintModule, name),
+      ]),
+    );
+    expect(observed).toEqual(BOUNDARY_MINT_SESSION_CALLS);
+  });
 
   it("refuses a boundary mint handed anything but its engine member", () => {
     // Every case compiles: the adapter is exactly the function no type refuses.

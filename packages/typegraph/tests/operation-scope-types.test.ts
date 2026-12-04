@@ -248,19 +248,19 @@ describe("a specialised Store transaction", () => {
     >();
     expectTypeOf<
       Parameters<Parameters<StoreSchemaWriteTransaction>[1]>[0]
-    >().toEqualTypeOf<StoreTransactionBackend<SchemaWriteTransactionBackend>>();
+    >().toEqualTypeOf<Operation<SchemaWriteTransactionBackend>>();
     expectTypeOf(storeCommitSchemaVersionWithPreflight).returns.toEqualTypeOf<
       StoreCommitSchemaVersionWithPreflight | undefined
     >();
     expectTypeOf<
       Parameters<Parameters<StoreCommitSchemaVersionWithPreflight>[1]>[0]
-    >().toEqualTypeOf<StoreTransactionBackend<SchemaCommitPreflightBackend>>();
+    >().toEqualTypeOf<Operation<SchemaCommitPreflightBackend>>();
     expectTypeOf(storeSetActiveVersionWithPreflight).returns.toEqualTypeOf<
       StoreSetActiveVersionWithPreflight | undefined
     >();
     expectTypeOf<
       Parameters<Parameters<StoreSetActiveVersionWithPreflight>[1]>[0]
-    >().toEqualTypeOf<StoreTransactionBackend<SchemaCommitPreflightBackend>>();
+    >().toEqualTypeOf<Operation<SchemaCommitPreflightBackend>>();
   });
 
   // The schema-write and preflight callbacks open their session over the

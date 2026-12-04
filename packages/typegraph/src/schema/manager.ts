@@ -63,15 +63,12 @@ import {
   assertUniquenessScopesCompatible,
 } from "../store/claims/uniqueness-scope-conflict";
 import {
-  enterOperation,
-  openTransactionSession,
   type Operation,
   type OperationBackend,
   type OperationScoped,
   type StoreCommitSchemaVersionWithPreflight,
   storeCommitSchemaVersionWithPreflight,
   storeSetActiveVersionWithPreflight,
-  type StoreTransactionBackend,
 } from "../store/operation-scope";
 import { freezeDeep } from "../utils/object";
 import { settleAll } from "../utils/settle-all";
@@ -1254,12 +1251,8 @@ async function initializeSchemaImpl<G extends GraphDef>(
         )
       : commitWithPreflight(
           commit,
-          (
-            transaction: StoreTransactionBackend<SchemaCommitPreflightBackend>,
-          ) =>
-            edgeMatchIdentityPreflight.run(
-              enterOperation(openTransactionSession(transaction)).backend,
-            ),
+          (operation: Operation<SchemaCommitPreflightBackend>) =>
+            edgeMatchIdentityPreflight.run(operation.backend),
         );
   }
 
@@ -1296,10 +1289,7 @@ async function initializeSchemaImpl<G extends GraphDef>(
   return withIdentityDdlRaceRetry(() =>
     commitWithPreflight(
       commit,
-      async (
-        transaction: StoreTransactionBackend<SchemaCommitPreflightBackend>,
-      ) => {
-        const operation = enterOperation(openTransactionSession(transaction));
+      async (operation: Operation<SchemaCommitPreflightBackend>) => {
         await edgeMatchIdentityPreflight?.run(operation.backend);
         await preflight(operation);
       },
@@ -2003,8 +1993,8 @@ export async function commitNewSchemaVersionWithPreflight<G extends GraphDef>(
   return withIdentityDdlRaceRetry(() =>
     commitWithPreflight(
       commit,
-      (transaction: StoreTransactionBackend<SchemaCommitPreflightBackend>) =>
-        plan.run(enterOperation(openTransactionSession(transaction))),
+      (operation: Operation<SchemaCommitPreflightBackend>) =>
+        plan.run(operation),
     ),
   );
 }
@@ -2087,8 +2077,8 @@ export async function rollbackSchema(
   if (setActiveWithPreflight === undefined) throw preflight.unsupportedError;
   await setActiveWithPreflight(
     params,
-    (transaction: StoreTransactionBackend<SchemaCommitPreflightBackend>) =>
-      preflight.run(enterOperation(openTransactionSession(transaction))),
+    (operation: Operation<SchemaCommitPreflightBackend>) =>
+      preflight.run(operation),
   );
 }
 

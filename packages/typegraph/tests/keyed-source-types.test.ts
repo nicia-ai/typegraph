@@ -9,15 +9,27 @@ import {
   isFirstPartyFactory,
   resolveWriteFencePlan,
 } from "../src/backend/capabilities/write-fence";
+import type { OverrideTable } from "../src/backend/kernel/api";
+import type { ReadDispatchKey } from "../src/backend/member-access";
 import {
-  type Operation,
+  dispatch,
+  type KeyedSource,
+  type LegacyStatementSource,
   operationFacts,
+  type ReadSource,
   type StatementSource,
+  withOverrides,
 } from "../src/backend/statements";
-import type { TransactionBackend } from "../src/backend/types";
 import type {
+  InsertNodeParams,
+  TransactionBackend,
+} from "../src/backend/types";
+import type { CompiledRowsSql } from "../src/query/sql-intent";
+import type {
+  Operation,
   OperationEntry,
   ScopedStatementSource,
+  StatementKeys,
   StatementOperation,
 } from "../src/store/operation-scope";
 import { executeGraphCommand } from "../src/store/recorded-capture/clock";
@@ -26,7 +38,7 @@ import { executeGraphCommand } from "../src/store/recorded-capture/clock";
  * Never called: an identity-testing resolver refuses a facts view at compile
  * time, because the view carries the decision the resolver computes.
  */
-function identityResolverPins(operation: Operation): void {
+function identityResolverPins(operation: StatementOperation): void {
   // @ts-expect-error a facts view is not the backend the factory marked
   resolveWriteFencePlan(operationFacts(operation));
   // @ts-expect-error a facts view is not the backend the factory marked
@@ -54,5 +66,75 @@ describe("ScopedStatementSource", () => {
     expectTypeOf(executeGraphCommand)
       .parameter(0)
       .toEqualTypeOf<ScopedStatementSource>();
+  });
+});
+
+/** Never called: a read source dispatches a read key and nothing else. */
+function readSourcePins(
+  readSource: ReadSource,
+  insert: InsertNodeParams,
+  query: CompiledRowsSql,
+): void {
+  void dispatch(readSource, "getNode", "graph", "Kind", "id");
+  // @ts-expect-error a read source cannot dispatch a write member
+  void dispatch(readSource, "insertNode", insert);
+  // @ts-expect-error a read source cannot dispatch a raw member
+  void dispatch(readSource, "execute", query);
+}
+
+/** Never called: a keyed source reaches no operation-only facade entry. */
+function keyedSourcePins(
+  source: KeyedSource<"execute">,
+  table: OverrideTable,
+): void {
+  // @ts-expect-error a keyed source's phantom arm is not an operation
+  void withOverrides(source, table, "restate");
+}
+
+/** Never called: the restriction rides on the union, not only on its arm. */
+function keyedUnionPins(
+  wide: KeyedSource<"getNode" | "getNodes">,
+  narrow: KeyedSource<"getNode">,
+): void {
+  const narrowed: KeyedSource<"getNode"> = wide;
+  // @ts-expect-error a source keyed to fewer keys cannot widen its keys
+  const widened: KeyedSource<"getNode" | "getNodes"> = narrow;
+  void narrowed;
+  void widened;
+}
+
+describe("KeyedSource", () => {
+  it("admits every operation and legacy value, as a read source and under no key at all", () => {
+    expectTypeOf<StatementOperation>().toExtend<ReadSource>();
+    expectTypeOf<StatementOperation>().toExtend<KeyedSource<never>>();
+    expectTypeOf<LegacyStatementSource>().toExtend<KeyedSource<never>>();
+  });
+
+  it("does not make read keys an operation or a statement source", () => {
+    expectTypeOf<StatementKeys<ReadDispatchKey>>().not.toExtend<Operation>();
+    expectTypeOf<
+      StatementKeys<ReadDispatchKey>
+    >().not.toExtend<StatementSource>();
+  });
+
+  it("narrows by its keys, contravariantly", () => {
+    expectTypeOf<StatementKeys<"getNode" | "getNodes">>().toExtend<
+      StatementKeys<"getNode">
+    >();
+    expectTypeOf<StatementKeys<"getNode">>().not.toExtend<
+      StatementKeys<"getNode" | "getNodes">
+    >();
+    expectTypeOf<KeyedSource<"getNode" | "getNodes">>().toExtend<
+      KeyedSource<"getNode">
+    >();
+    expectTypeOf(keyedUnionPins).toBeFunction();
+  });
+
+  it("dispatches a read key, and refuses a write or raw key", () => {
+    expectTypeOf(readSourcePins).toBeFunction();
+  });
+
+  it("reaches no operation-only facade entry", () => {
+    expectTypeOf(keyedSourcePins).toBeFunction();
   });
 });

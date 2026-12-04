@@ -24,14 +24,11 @@ import { type SqlSchema } from "../query/compiler/schema";
 import { asCompiledRowsSql } from "../query/sql-intent";
 import { type KindRegistry } from "../registry/kind-registry";
 import {
-  enterOperation,
-  openTransactionSession,
   type Operation,
   type OperationBackend,
   type OperationEntry,
   type OperationScoped,
   storeSchemaWriteTransaction,
-  type StoreTransactionBackend,
 } from "../store/operation-scope";
 import {
   createRecordedTransactionScope,
@@ -355,10 +352,7 @@ async function provisionDerivedRelations(
   await withIdentityDdlRaceRetry(async () =>
     fence(
       graphId,
-      async (
-        transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
-      ) => {
-        const operation = enterOperation(openTransactionSession(transaction));
+      async (operation: Operation<SchemaWriteTransactionBackend>) => {
         const target = operation.backend;
         await lockIdentityDdl(target);
         await executeIdentityDdl(

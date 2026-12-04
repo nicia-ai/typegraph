@@ -47,11 +47,9 @@ import {
 } from "./claims/removal-sql";
 import { ensureFocusedStatusTable } from "./materialize-shared";
 import {
-  enterOperation,
-  openTransactionSession,
+  type Operation,
   type OperationScoped,
   storeSchemaWriteTransaction,
-  type StoreTransactionBackend,
 } from "./operation-scope";
 import { closeRecordedHardDeletedKind } from "./recorded-capture";
 
@@ -512,11 +510,9 @@ async function materializeOne(
     const outcome = await schemaWriteTransaction(
       ctx.graphId,
       async (
-        transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
+        operation: Operation<SchemaWriteTransactionBackend>,
       ): Promise<"removed" | "skipped"> => {
-        const target = enterOperation(
-          openTransactionSession(transaction),
-        ).backend;
+        const target = operation.backend;
         const activeRow = await dispatch(
           target,
           "getActiveSchema",
@@ -968,11 +964,9 @@ async function reclaimRemovedVectorFieldTables(
       const reclaimed = await requireDefined(schemaWriteTransaction)(
         graphId,
         async (
-          transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
+          operation: Operation<SchemaWriteTransactionBackend>,
         ): Promise<boolean> => {
-          const target = enterOperation(
-            openTransactionSession(transaction),
-          ).backend;
+          const target = operation.backend;
           const lockedActiveRow = await dispatch(
             target,
             "getActiveSchema",

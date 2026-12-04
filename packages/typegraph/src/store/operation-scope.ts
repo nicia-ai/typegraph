@@ -73,6 +73,7 @@ import { deriveBackend, isBackendDerivedFrom } from "../backend/derive-backend";
 import type {
   CaptureKey,
   CaptureOverrideTable,
+  DispatchKey,
   ExactKeys,
   OverrideTable,
 } from "../backend/kernel/api";
@@ -92,7 +93,10 @@ import {
   assertCaptureTable,
   overrideTableMembers,
 } from "../backend/statement-members";
-import type { LegacyStatementSource } from "../backend/statements";
+import type {
+  LegacyStatementSource,
+  StatementSource,
+} from "../backend/statements";
 import {
   bindGatewayCharge,
   deriveTransactionGateway,
@@ -1774,29 +1778,66 @@ export function scopeWriteFrameTarget<T extends object>(
 // Boundary mints: the engine members that open a specialised transaction
 // ---------------------------------------------------------------------------
 
+type SchemaWriteOptions = Parameters<
+  NonNullable<GraphBackend["schemaWriteTransaction"]>
+>[2];
+
 /**
- * The engine's schema-write opener as Store code calls it: the same function,
- * whose callback receives the Store form of the schema-write transaction.
+ * The engine's schema-write opener as Store code calls it: the same opener,
+ * whose callback receives an operation of a session opened over the
+ * schema-write transaction the engine passes.
  */
 export type StoreSchemaWriteTransaction = <T>(
+  graphId: string,
+  fn: (operation: Operation<SchemaWriteTransactionBackend>) => Promise<T>,
+  options?: SchemaWriteOptions,
+) => Promise<T>;
+
+/** The engine's schema-write opener as the engine grants it. */
+type GrantedSchemaWriteTransaction = <T>(
   graphId: string,
   fn: (
     transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
   ) => Promise<T>,
-  options?: Parameters<NonNullable<GraphBackend["schemaWriteTransaction"]>>[2],
+  options?: SchemaWriteOptions,
 ) => Promise<T>;
 
 /**
  * An engine member that runs a preflight inside the schema-write transaction
- * it opens, as Store code calls it: the same function, whose preflight
- * receives the Store form of the preflight target.
+ * it opens, as Store code calls it: the same member, whose preflight receives
+ * an operation of a session opened over the preflight target the engine
+ * passes.
  */
 type StoreSchemaPreflightMember<Params, Result> = (
+  params: Params,
+  preflight: (
+    operation: Operation<SchemaCommitPreflightBackend>,
+  ) => Promise<void>,
+) => Promise<Result>;
+
+/** A preflight-running engine member as the engine grants it. */
+type GrantedSchemaPreflightMember<Params, Result> = (
   params: Params,
   preflight: (
     transaction: StoreTransactionBackend<SchemaCommitPreflightBackend>,
   ) => Promise<void>,
 ) => Promise<Result>;
+
+/** {@link storeCommitSchemaVersionWithPreflight}'s member, as the engine grants it. */
+type GrantedCommitSchemaVersionWithPreflight = GrantedSchemaPreflightMember<
+  Parameters<NonNullable<GraphBackend["commitSchemaVersionWithPreflight"]>>[0],
+  Awaited<
+    ReturnType<NonNullable<GraphBackend["commitSchemaVersionWithPreflight"]>>
+  >
+>;
+
+/** {@link storeSetActiveVersionWithPreflight}'s member, as the engine grants it. */
+type GrantedSetActiveVersionWithPreflight = GrantedSchemaPreflightMember<
+  Parameters<NonNullable<GraphBackend["setActiveVersionWithPreflight"]>>[0],
+  Awaited<
+    ReturnType<NonNullable<GraphBackend["setActiveVersionWithPreflight"]>>
+  >
+>;
 
 /** {@link storeCommitSchemaVersionWithPreflight}'s member, as Store code calls it. */
 export type StoreCommitSchemaVersionWithPreflight = StoreSchemaPreflightMember<
@@ -1816,8 +1857,10 @@ export type StoreSetActiveVersionWithPreflight = StoreSchemaPreflightMember<
 
 /**
  * The boundary mint for the schema-write transaction: the engine's own
- * `schemaWriteTransaction`, or `undefined` when the backend has none. Its
- * callback is the one place a {@link StoreTransactionBackend} specialised to
+ * `schemaWriteTransaction`, or `undefined` when the backend has none,
+ * wrapped so that its callback receives an operation of a session opened
+ * over the transaction the engine passes. That transaction is the one place
+ * a {@link StoreTransactionBackend} specialised to
  * {@link SchemaWriteTransactionBackend} exists.
  *
  * It takes the member as the call site reads it off the backend
@@ -1831,14 +1874,31 @@ export function storeSchemaWriteTransaction(
   open: GraphBackend["schemaWriteTransaction"],
 ): StoreSchemaWriteTransaction | undefined {
   /* eslint-disable no-restricted-syntax -- This module is the mint: the schema-write specialisation is granted here, at the engine member that opens that transaction, and nowhere else. */
-  return open as StoreSchemaWriteTransaction | undefined;
+  const granted = open as GrantedSchemaWriteTransaction | undefined;
   /* eslint-enable no-restricted-syntax */
+  return granted === undefined ? undefined : (
+      (graphId, fn, options) =>
+        granted(
+          graphId,
+          (transaction) =>
+            fn(
+              enterOperation(
+                openTransactionSession<SchemaWriteTransactionBackend>(
+                  transaction,
+                ),
+              ),
+            ),
+          options,
+        )
+    );
 }
 
 /**
  * The boundary mint for a schema commit's preflight: the engine's own
  * `commitSchemaVersionWithPreflight`, or `undefined` when the backend has
- * none. Its preflight is one of the two places a
+ * none, wrapped so that its preflight receives an operation of a session
+ * opened over the target the engine passes. That target is one of the two
+ * places a
  * {@link StoreTransactionBackend} specialised to
  * {@link SchemaCommitPreflightBackend} exists. Member for member that target
  * IS an ordinary transaction (each extra member is optional), so no type can
@@ -1856,15 +1916,26 @@ export function storeCommitSchemaVersionWithPreflight(
   commit: GraphBackend["commitSchemaVersionWithPreflight"],
 ): StoreCommitSchemaVersionWithPreflight | undefined {
   /* eslint-disable no-restricted-syntax -- This module is the mint: the preflight specialisation is granted here, at the engine member that runs the preflight, and nowhere else. */
-  return commit as StoreCommitSchemaVersionWithPreflight | undefined;
+  const granted = commit as GrantedCommitSchemaVersionWithPreflight | undefined;
   /* eslint-enable no-restricted-syntax */
+  return granted === undefined ? undefined : (
+      (params, preflight) =>
+        granted(params, (transaction) =>
+          preflight(
+            enterOperation(
+              openTransactionSession<SchemaCommitPreflightBackend>(transaction),
+            ),
+          ),
+        )
+    );
 }
 
 /**
  * The boundary mint for a reactivation's preflight: the engine's own
  * `setActiveVersionWithPreflight`, or `undefined` when the backend has
- * none. The other place a preflight-specialised
- * {@link StoreTransactionBackend} exists.
+ * none, wrapped so that its preflight receives an operation of a session
+ * opened over the target the engine passes. That target is the other place
+ * a preflight-specialised {@link StoreTransactionBackend} exists.
  *
  * It takes the member as the call site reads it off the backend
  * (`storeX(backend.member)`), so every engine member read stays where it is
@@ -1877,8 +1948,18 @@ export function storeSetActiveVersionWithPreflight(
   activate: GraphBackend["setActiveVersionWithPreflight"],
 ): StoreSetActiveVersionWithPreflight | undefined {
   /* eslint-disable no-restricted-syntax -- This module is the mint: the preflight specialisation is granted here, at the engine member that runs the preflight, and nowhere else. */
-  return activate as StoreSetActiveVersionWithPreflight | undefined;
+  const granted = activate as GrantedSetActiveVersionWithPreflight | undefined;
   /* eslint-enable no-restricted-syntax */
+  return granted === undefined ? undefined : (
+      (params, preflight) =>
+        granted(params, (transaction) =>
+          preflight(
+            enterOperation(
+              openTransactionSession<SchemaCommitPreflightBackend>(transaction),
+            ),
+          ),
+        )
+    );
 }
 
 /**
@@ -1933,12 +2014,36 @@ declare const ROOT_OPERATION: unique symbol;
 /** The pooled root backend as the operation of one root read or write. */
 type RootOperation = GraphBackend & Readonly<{ [ROOT_OPERATION]: "root" }>;
 
+declare const STATEMENT_KEYS: unique symbol; // declared only: never exported, never present at run time
+
+/**
+ * The phantom arm of a keyed source: the keys its holder may dispatch or test,
+ * contravariant in `K`. No value ever has this type alone, and no operation
+ * type carries it.
+ */
+export type StatementKeys<K extends DispatchKey> = Readonly<{
+  [STATEMENT_KEYS]: (key: K) => void;
+}>;
+
 /**
  * What the statement facades take as an operation: one of a transaction
  * session, or the pooled root as a root call's. Opaque to its holders, who
  * only hand it to the facades.
  */
 export type StatementOperation = Operation | RootOperation;
+
+/**
+ * A keyed source as the statement it is: at run time every keyed source is an
+ * operation or a legacy backend value. The phantom arm has no run-time
+ * inhabitant, so this only erases it.
+ */
+export function unkeyedSource(
+  source: StatementSource | StatementKeys<never>,
+): StatementSource {
+  // This module is the mint: the keyed phantom arm has no run-time
+  // inhabitant, and it is erased here and nowhere else.
+  return source as StatementSource;
+}
 
 /**
  * The mint where a root Store call (`withRootRead` / `withRootWrite`) runs:
