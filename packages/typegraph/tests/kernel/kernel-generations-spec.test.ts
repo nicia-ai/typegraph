@@ -43,7 +43,7 @@ function checkGenerations(config: string) {
 
 describe("KernelGenerations spec (KT-4)", () => {
   for (const engine of ["sqlite", "pg"] as const) {
-    it(`holds all six safety invariants on ${engine}`, () => {
+    it(`holds generation safety invariants on ${engine}`, () => {
       const result = checkGenerations(configFor(engine));
       expect(result.status).toBe("ok");
       expect(result.distinct).toBeGreaterThan(100);
@@ -62,6 +62,16 @@ describe("KernelGenerations spec (KT-4)", () => {
         });
       });
     }
+
+    it(`${engine} reaches EndCallHoldingUnit without a statement`, () => {
+      const result = checkGenerations(
+        `${configFor(engine)}\nINVARIANT HoldingUnitEndReachable\n`,
+      );
+      expect({ status: result.status, name: result.name }).toEqual({
+        status: "invariant",
+        name: "HoldingUnitEndReachable",
+      });
+    });
 
     it(`${engine} rollback-closes-unit removes the epoch-one retry witness`, () => {
       const witness = `${configFor(engine)}\nINVARIANT RetryReachable\n`;
