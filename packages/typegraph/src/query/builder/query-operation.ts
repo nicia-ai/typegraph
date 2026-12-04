@@ -112,13 +112,13 @@ export function queryOperationSourceOf<Backend>(
  * its refusal), and hand the result to everything the call runs. Pair it with
  * {@link exitQueryExecution} in a `finally` once the execution has settled.
  */
-export function enterQueryExecution<Backend>(
+function enterQueryExecution<Backend>(
   value: Readonly<{ backend: Backend }>,
 ): Backend;
-export function enterQueryExecution<Backend>(
+function enterQueryExecution<Backend>(
   value: Readonly<{ backend?: Backend | undefined }>,
 ): Backend | undefined;
-export function enterQueryExecution<Backend>(
+function enterQueryExecution<Backend>(
   value: Readonly<{ backend?: Backend | undefined }>,
 ): Backend | undefined {
   return carriesQueryOperationSource(value) ?
@@ -130,9 +130,7 @@ export function enterQueryExecution<Backend>(
  * Releases the execution {@link enterQueryExecution} admitted on `value`,
  * once that execution has settled; nothing for a read without a source.
  */
-export function exitQueryExecution(
-  value: Readonly<{ backend?: unknown }>,
-): void {
+function exitQueryExecution(value: Readonly<{ backend?: unknown }>): void {
   if (carriesQueryOperationSource(value)) value[QUERY_OPERATION_SOURCE].exit();
 }
 
