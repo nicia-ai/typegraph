@@ -69,6 +69,7 @@ function internalModulePaths(): string[] {
   return [
     ...[
       "store/operation-scope.ts",
+      "store/kernel-binding.ts",
       "store/runtime-port.ts",
       "backend/statements.ts",
       "store/operations/write-session.ts",

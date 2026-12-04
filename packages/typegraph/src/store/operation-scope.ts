@@ -75,6 +75,11 @@ import type {
   CaptureOverrideTable,
   DispatchKey,
   ExactKeys,
+  GenerationKind,
+  GenerationOwner,
+  GenerationView,
+  KernelOperation,
+  KernelSession,
   OverrideTable,
 } from "../backend/kernel/api";
 import {
@@ -93,9 +98,10 @@ import {
   assertCaptureTable,
   overrideTableMembers,
 } from "../backend/statement-members";
-import type {
-  LegacyStatementSource,
-  StatementSource,
+import {
+  type LegacyStatementSource,
+  operationFacts,
+  type StatementSource,
 } from "../backend/statements";
 import {
   bindGatewayCharge,
@@ -103,6 +109,7 @@ import {
   type GatewayLiveness,
   gatewaySessionBackend,
   isDerivedFromGatewayCallLayer,
+  isPromiseLike,
   isSameSessionBackend,
 } from "../backend/transaction-gateway";
 import type {
@@ -122,6 +129,11 @@ import {
   TransactionDoomedError,
 } from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
+import {
+  rootCallCharge,
+  STORE_KERNEL,
+  UNROUTED_GENERATION_STATEMENTS,
+} from "./kernel-binding";
 import {
   assertNativeTransactionLive,
   closeNativeTransactionCalls,
@@ -290,6 +302,12 @@ const OPERATION_IN_FLIGHT: unique symbol = Symbol(
 const OPERATION_MARKS: unique symbol = Symbol("typegraph.operationMarks");
 const OPERATION_BINDINGS: unique symbol = Symbol("typegraph.operationBindings");
 const OPERATION_SURFACE: unique symbol = Symbol("typegraph.operationSurface");
+const SESSION_KERNEL: unique symbol = Symbol("typegraph.sessionKernel");
+const SESSION_UNBRACKETED: unique symbol = Symbol(
+  "typegraph.sessionUnbracketed",
+);
+const SESSION_ENDING: unique symbol = Symbol("typegraph.sessionEnding");
+const OPERATION_KERNEL: unique symbol = Symbol("typegraph.operationKernel");
 
 /**
  * One native transaction as one Store binding opened or joined it: the value
@@ -333,6 +351,13 @@ export type TransactionSession<
      * its binder.
      */
     [SESSION_TRANSACTION]: OperationScoped<Engine>;
+    /**
+     * Whether the session's end handshake has begun: once it has, no kernel
+     * call may start on the session ({@link kernelOperationOf},
+     * {@link withKernelStep}), because nothing would end it. Never set yet:
+     * no handshake ends a generation.
+     */
+    [SESSION_ENDING]: boolean;
   } & Readonly<{
     /**
      * The gateway's session layer over the transaction as the session holds
@@ -341,6 +366,19 @@ export type TransactionSession<
      * over a statement surface.
      */
     [SESSION_CONTROL]: OperationScoped<Engine>;
+    /**
+     * The kernel generation this session is: opened with the session, over
+     * its own gateway session layer, and never looked up by anything but the
+     * session that carries it.
+     */
+    [SESSION_KERNEL]: KernelSession<OperationScoped<Engine>>;
+    /**
+     * The kernel calls of this session's root calls that no bracket
+     * ({@link enterCall}) started: each started on its root's first
+     * {@link kernelOperationOf}, and adopted out of this set by a bracket
+     * that enters the root later.
+     */
+    [SESSION_UNBRACKETED]: Set<SessionKernelOperation>;
     /**
      * Graph write locks a still-running write frame on this session holds or
      * is still acquiring, by graph id: owned by `write-transaction.ts`.
@@ -424,6 +462,14 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
        * ({@link callStatementBinding}).
        */
       [OPERATION_BINDINGS]: OperationGatewayBinding[] | undefined;
+      /**
+       * On a root call: the kernel call of its extent, started by its bracket
+       * ({@link enterCall}) or by the first {@link kernelOperationOf} that
+       * reaches it. On a step's operation ({@link withKernelStep}): its step
+       * call, which it was minted with. No other operation carries one, and
+       * none carries a copy of its root's.
+       */
+      [OPERATION_KERNEL]: SessionKernelOperation | undefined;
     } & Readonly<{
       /**
        * Its root call's {@link OPERATION_MARKS} when this operation was
@@ -451,6 +497,15 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
       control: OperationScoped<Engine>;
     }>
   >;
+
+/**
+ * A kernel call of a session's root call. Its scope's backend is the
+ * session's gateway layer, an operation-scoped handle, never the raw
+ * transaction beneath it.
+ */
+type SessionKernelOperation = KernelOperation<
+  OperationScoped<TransactionBackend>
+>;
 
 /**
  * One savepoint unit of a root call, from the moment its savepoint is
@@ -505,6 +560,18 @@ export type EntryScope = GraphBackend | TransactionSession;
 export function openTransactionSession<
   Engine extends TransactionBackend = TransactionBackend,
 >(transaction: StoreTransactionBackend<Engine>): TransactionSession<Engine> {
+  return openSession(transaction, "caller", "adopted");
+}
+
+/**
+ * {@link openTransactionSession}, opening its kernel generation as `owner`'s
+ * and `kind`.
+ */
+function openSession<Engine extends TransactionBackend>(
+  transaction: StoreTransactionBackend<Engine>,
+  owner: GenerationOwner,
+  kind: Exclude<GenerationKind, "autocommit">,
+): TransactionSession<Engine> {
   const liveness: GatewayLiveness = {
     native: resolveNativeTransactionState(transaction),
     at: resolveBoundTransactionHandle(transaction),
@@ -514,6 +581,16 @@ export function openTransactionSession<
   return {
     [SESSION_TRANSACTION]: gateway,
     [SESSION_CONTROL]: gateway,
+    [SESSION_KERNEL]: STORE_KERNEL.openGeneration(
+      gateway,
+      operationFacts(gatewaySessionBackend(gateway)).commandSession ??
+        "transaction",
+      owner,
+      kind,
+      UNROUTED_GENERATION_STATEMENTS,
+    ),
+    [SESSION_UNBRACKETED]: new Set<SessionKernelOperation>(),
+    [SESSION_ENDING]: false,
     heldGraphWriteLocks: new Map<string, Promise<GraphWriteLock>>(),
     managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
     native: liveness.native,
@@ -691,7 +768,7 @@ export function openRootTransaction<T>(
   if (opener !== undefined) return opener(run, options);
   return root.transaction(
     (transaction: StoreTransactionBackend) =>
-      run(openTransactionSession(transaction)),
+      run(openSession(transaction, "typegraph", "begin")),
     options,
   );
 }
@@ -747,6 +824,7 @@ export function enterOperation(
     [OPERATION_SINCE]: parent?.[OPERATION_ROOT][OPERATION_MARKS] ?? 0,
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
+    [OPERATION_KERNEL]: undefined,
     [OPERATION_SURFACE]: session[SESSION_TRANSACTION],
   } as unknown as EnteredOperation;
   operation[OPERATION_ROOT] = parent?.[OPERATION_ROOT] ?? operation;
@@ -837,9 +915,38 @@ export function enterCall<Entry extends OperationEntry>(entry: Entry): Entry {
   if (!root[OPERATION_IN_FLIGHT]) {
     root[OPERATION_IN_FLIGHT] = true;
     countRootCall(entry[OPERATION_SESSION]);
+    bracketKernelCall(root);
   }
   return entry;
 }
+
+/**
+ * The kernel call of the extent `root`'s bracket opens: the call a
+ * {@link kernelOperationOf} already started on it and no bracket has adopted,
+ * or a fresh one (a root's first bracket, or a bracket re-entered after its
+ * last one ended: {@link resumeAdoptionForFlush}).
+ */
+function bracketKernelCall(root: Operation): void {
+  const started = root[OPERATION_KERNEL];
+  const session = root[OPERATION_SESSION];
+  if (started !== undefined && session[SESSION_UNBRACKETED].delete(started)) {
+    return;
+  }
+  root[OPERATION_KERNEL] = STORE_KERNEL.startCall(
+    session[SESSION_KERNEL],
+    ROOT_CALL_CHARGE,
+    "write",
+  );
+}
+
+/**
+ * The charge sink of a root's kernel call. The gateway's call layer still
+ * counts the root's effect marks ({@link callStatementBinding}), so the
+ * kernel's count is not read.
+ */
+const ROOT_CALL_CHARGE = rootCallCharge(() => {
+  // Counted by the gateway's call layer.
+});
 
 /**
  * Marks the root call `entry` counts ({@link enterCall}) as running a
@@ -912,7 +1019,133 @@ export function exitCall(entry: OperationEntry): void {
   const root = entry[OPERATION_ROOT];
   if (!root[OPERATION_IN_FLIGHT]) return;
   root[OPERATION_IN_FLIGHT] = false;
-  releaseRootCall(entry[OPERATION_SESSION]);
+  try {
+    STORE_KERNEL.endCall(bracketedKernelCall(root), "ok", "no");
+  } finally {
+    releaseRootCall(entry[OPERATION_SESSION]);
+  }
+}
+
+/** The kernel call `root`'s running bracket started or adopted. */
+function bracketedKernelCall(root: Operation): SessionKernelOperation {
+  const call = root[OPERATION_KERNEL];
+  if (call === undefined) {
+    throw new CompilerInvariantError(
+      "A bracketed root call has no kernel call to end.",
+    );
+  }
+  return call;
+}
+
+/**
+ * The kernel operation `source`'s statements belong to: for an
+ * {@link Operation}, the step call it was minted with
+ * ({@link withKernelStep}), or else its root call's kernel call, started
+ * here (and recorded as unbracketed on its session) when neither the root's
+ * bracket nor an earlier lookup started one; `undefined` for a root backend
+ * or any other legacy source, an operation's handle among them. Throws a
+ * `CompilerInvariantError` rather than start a call once the session's end
+ * handshake has begun: nothing would end it.
+ */
+export function kernelOperationOf(
+  source: StatementSource,
+): KernelOperation | undefined {
+  if (!(OPERATION_SESSION in source)) return undefined;
+  const root = source[OPERATION_ROOT];
+  const started = source[OPERATION_KERNEL] ?? root[OPERATION_KERNEL];
+  if (started !== undefined) return started;
+  const call = startSessionCall(root[OPERATION_SESSION]);
+  root[OPERATION_KERNEL] = call;
+  root[OPERATION_SESSION][SESSION_UNBRACKETED].add(call);
+  return call;
+}
+
+/**
+ * Runs `step` on a kernel operation whose call is live for exactly the step:
+ * its root call's, when a bracket or an earlier lookup started it and it has
+ * not ended; otherwise a step call started here and ended when `step`
+ * settles, which never becomes the root's. `step` issues its statements on
+ * `stepSource`: `source` itself, or, on a step call, the same call's
+ * operation over `source`'s own handles, carrying the step call. A root
+ * backend or any other legacy source runs `step` on itself with no kernel
+ * operation. Throws a `CompilerInvariantError` rather than start a step call
+ * once the session's end handshake has begun.
+ */
+export function withKernelStep<T>(
+  source: StatementSource,
+  step: (
+    stepSource: StatementSource,
+    operation: KernelOperation | undefined,
+  ) => Promise<T>,
+): Promise<T>;
+export function withKernelStep<T>(
+  source: StatementSource,
+  step: (
+    stepSource: StatementSource,
+    operation: KernelOperation | undefined,
+  ) => T,
+): T;
+export function withKernelStep(
+  source: StatementSource,
+  step: (
+    stepSource: StatementSource,
+    operation: KernelOperation | undefined,
+  ) => unknown,
+): unknown {
+  if (!(OPERATION_SESSION in source)) return step(source, undefined);
+  const root = source[OPERATION_ROOT];
+  const live = liveRootCall(root);
+  if (live !== undefined) return step(source, live);
+  const call = startSessionCall(root[OPERATION_SESSION]);
+  const endStep = (): void => {
+    STORE_KERNEL.endCall(call, "ok", "no");
+  };
+  const stepSource = rebindOperation(source, source.backend, call);
+  const result = runEndingOnThrow(() => step(stepSource, call), endStep);
+  if (!isPromiseLike(result)) {
+    endStep();
+    return result;
+  }
+  return Promise.resolve(result).finally(endStep);
+}
+
+/** `run()`, running `end` before a synchronous throw leaves it. */
+function runEndingOnThrow(run: () => unknown, end: () => void): unknown {
+  try {
+    return run();
+  } catch (error) {
+    end();
+    throw error;
+  }
+}
+
+/**
+ * `root`'s kernel call while it is live: its bracket is running
+ * ({@link enterCall}), or a lookup started it and it is still unbracketed.
+ */
+function liveRootCall(root: Operation): SessionKernelOperation | undefined {
+  const call = root[OPERATION_KERNEL];
+  if (call === undefined) return undefined;
+  return (
+      root[OPERATION_IN_FLIGHT] ||
+        root[OPERATION_SESSION][SESSION_UNBRACKETED].has(call)
+    ) ?
+      call
+    : undefined;
+}
+
+/** A fresh kernel call on `session`, refused once its end handshake began. */
+function startSessionCall(session: TransactionSession): SessionKernelOperation {
+  if (session[SESSION_ENDING]) {
+    throw new CompilerInvariantError(
+      "A kernel call cannot start once its transaction session's end handshake has begun.",
+    );
+  }
+  return STORE_KERNEL.startCall(
+    session[SESSION_KERNEL],
+    ROOT_CALL_CHARGE,
+    "write",
+  );
 }
 
 /** How a call {@link settleCall} settles ended: its work succeeded, or failed. */
@@ -1509,6 +1742,7 @@ export function transactionContextNativeState(
 function rebindOperation<Engine extends TransactionBackend>(
   operation: Operation<Engine>,
   backend: OperationBackend,
+  ownCall?: SessionKernelOperation,
 ): Operation {
   const session: TransactionSession = operation[OPERATION_SESSION];
   const control: OperationBackend = operation.control;
@@ -1522,6 +1756,7 @@ function rebindOperation<Engine extends TransactionBackend>(
     [OPERATION_SINCE]: operation[OPERATION_SINCE],
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
+    [OPERATION_KERNEL]: ownCall,
     backend,
     control,
   } as Operation;
@@ -1747,6 +1982,18 @@ export function operationEffectMarks(entry: OperationEntry): number {
   return OPERATION_SESSION in entry ?
       entry[OPERATION_ROOT][OPERATION_MARKS]
     : 0;
+}
+
+/**
+ * @internal Test seam: the kernel's view of `entry`'s session (`Kernel.view`);
+ * `undefined` on the pooled root. Production code never branches on it.
+ */
+export function kernelViewOf(
+  entry: OperationEntry,
+): GenerationView | undefined {
+  return OPERATION_SESSION in entry ?
+      STORE_KERNEL.view(entry[OPERATION_SESSION][SESSION_KERNEL])
+    : undefined;
 }
 
 /** What `entry`'s statements go through: the root, or the operation's handle. */

@@ -1,0 +1,673 @@
+/**
+ * The Store's kernel registry: every transaction session is one kernel
+ * generation, and every root call on it that a bracket counts or that reaches
+ * the kernel is one kernel call, carried by the root and found through it.
+ * The kernel decides nothing yet, so these cases watch its bookkeeping
+ * through the `kernelViewOf` seam and the kernel operation each lookup
+ * returns: which generation an operation belongs to, which call, and which
+ * calls are still registered once a public call has settled.
+ */
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+
+import { UniquenessError } from "../src";
+import type { CallId } from "../src/backend/kernel/api";
+import {
+  createLocalPgliteBackend,
+  type LocalPgliteBackendResult,
+} from "../src/backend/postgres/pglite";
+import {
+  dispatch,
+  fenceTargetOf,
+  graphCommandPortOf,
+  type StatementSource,
+  unoverlaid,
+  withOverrides,
+} from "../src/backend/statements";
+import type { AdapterBackend, GraphBackend } from "../src/backend/types";
+import { defineGraph, defineNode } from "../src/core";
+import {
+  CompilerInvariantError,
+  UnsupportedBackendCapabilityError,
+  ValidationError,
+} from "../src/errors";
+import {
+  enterCall,
+  enterOperation,
+  enterTransactionOperation,
+  exitCall,
+  kernelOperationOf,
+  kernelViewOf,
+  observeOperationEffectMarks,
+  type Operation,
+  type OperationEntry,
+  operationSession,
+  resumeAdoptionForFlush,
+  rowOutcome,
+  type TransactionSession,
+  withKernelStep,
+} from "../src/store/operation-scope";
+import { requireDefined } from "../src/utils/presence";
+import { createInitializedStore, createTestBackend } from "./test-utils";
+
+const Person = defineNode("Person", {
+  schema: z.object({ name: z.string() }),
+});
+
+function personGraph(id: string) {
+  return defineGraph({
+    id,
+    nodes: {
+      Person: {
+        type: Person,
+        unique: [
+          {
+            name: "person_name",
+            fields: ["name"],
+            scope: "kind",
+            collation: "binary",
+          },
+        ],
+      },
+    },
+    edges: {},
+  });
+}
+
+/** What a case sees of two Stores' bindings of one native transaction. */
+type BindingCheck = (
+  first: Parameters<typeof enterTransactionOperation>[0],
+  second: Parameters<typeof enterTransactionOperation>[0],
+) => void;
+
+/**
+ * A backend per case on SQLite; one shared PGlite engine, closed at the end.
+ * `withTwoBindings` runs `check` inside one native transaction that two
+ * Stores, on two graphs, have each joined.
+ */
+type Engine = Readonly<{
+  name: string;
+  backend: () => Promise<GraphBackend>;
+  withTwoBindings: (check: BindingCheck) => Promise<void>;
+}>;
+
+function twoBindings<TNative>(
+  open: () => Promise<AdapterBackend<TNative>>,
+): Engine["withTwoBindings"] {
+  return async (check) => {
+    const backend = await open();
+    const first = await createInitializedStore(nextGraph(), backend);
+    const second = await createInitializedStore(nextGraph(), backend);
+    await backend.transactionWithNative((_target, native) => {
+      check(first.withTransaction(native), second.withTransaction(native));
+      return Promise.resolve();
+    });
+  };
+}
+
+let pglite: LocalPgliteBackendResult | undefined;
+
+async function sharedPglite(): Promise<LocalPgliteBackendResult["backend"]> {
+  pglite ??= await createLocalPgliteBackend({ vector: false });
+  return pglite.backend;
+}
+
+const ENGINES: readonly Engine[] = [
+  {
+    name: "SQLite",
+    backend: () => Promise.resolve(createTestBackend()),
+    withTwoBindings: twoBindings(() => Promise.resolve(createTestBackend())),
+  },
+  {
+    name: "PGlite",
+    backend: sharedPglite,
+    withTwoBindings: twoBindings(sharedPglite),
+  },
+];
+
+afterAll(async () => {
+  await pglite?.backend.close();
+});
+
+let graphSequence = 0;
+
+/** A fresh graph id per case, so cases sharing the PGlite engine never meet. */
+function nextGraph() {
+  graphSequence += 1;
+  return personGraph(`kernel_binding_${graphSequence}`);
+}
+
+/** The kernel calls registered on `entry`'s session, in start order. */
+function registeredCalls(entry: OperationEntry): readonly CallId[] {
+  return [...requireDefined(kernelViewOf(entry)).calls.keys()];
+}
+
+/** The kernel call `source`'s statements belong to. */
+function callOf(source: StatementSource): CallId {
+  return requireDefined(kernelOperationOf(source)).scope.call;
+}
+
+/**
+ * Records on `session` that its end handshake has begun, as the handshake
+ * will: the flag is module-private, and nothing sets it yet.
+ */
+function beginEndHandshake(session: TransactionSession): void {
+  const ending = Object.getOwnPropertySymbols(session).find(
+    (key) => key.description === "typegraph.sessionEnding",
+  );
+  expect(ending).toBeDefined();
+  expect(Reflect.get(session, requireDefined(ending))).toBe(false);
+  Reflect.set(session, requireDefined(ending), true);
+}
+
+/** What a step saw of its own kernel call while it ran. */
+type StepSeen = Readonly<{
+  stepSource: StatementSource;
+  call: CallId | undefined;
+  whileRunning: readonly CallId[];
+}>;
+
+function seeStep(
+  stepSource: StatementSource,
+  entry: OperationEntry,
+  operation: ReturnType<typeof kernelOperationOf>,
+): StepSeen {
+  return {
+    stepSource,
+    call: operation?.scope.call,
+    whileRunning: registeredCalls(entry),
+  };
+}
+
+class StepFailure extends Error {}
+
+class RowFailure extends Error {}
+
+function isRowFailure(error: unknown): error is RowFailure {
+  return error instanceof RowFailure;
+}
+
+describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
+  describe("generations (K-O1)", () => {
+    it("opens one generation per store.transaction session", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+      const generationOfTransaction = () =>
+        store.transaction((tx) =>
+          Promise.resolve(
+            requireDefined(kernelOperationOf(enterTransactionOperation(tx)))
+              .scope.generation,
+          ),
+        );
+      const generations = [
+        await generationOfTransaction(),
+        await generationOfTransaction(),
+      ];
+
+      expect(new Set(generations).size).toBe(2);
+    });
+
+    it("opens one generation per binding of a shared native transaction", async () => {
+      await engine.withTwoBindings((first, second) => {
+        const operationA = enterTransactionOperation(first);
+        const operationB = enterTransactionOperation(second);
+        // The two bindings share the native transaction's state: a
+        // generation keyed by it would be one generation for both.
+        expect(operationSession(operationA).native).toBe(
+          operationSession(operationB).native,
+        );
+
+        expect(
+          requireDefined(kernelOperationOf(operationA)).scope.generation,
+        ).not.toBe(
+          requireDefined(kernelOperationOf(operationB)).scope.generation,
+        );
+        expect(registeredCalls(operationA)).toEqual([callOf(operationA)]);
+        expect(registeredCalls(operationB)).toEqual([callOf(operationB)]);
+      });
+    });
+  });
+
+  describe("one call per root call (K-O1, K-O3)", () => {
+    it("resolves children, overlays and unoverlaid operations to their root's one call; handles start none", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+
+      await store.transaction((tx) => {
+        const root = enterTransactionOperation(tx);
+        const session = operationSession(root);
+        // The context's own operation and this root were both minted; an
+        // operation used for its handles alone starts no call.
+        expect(kernelOperationOf(root.backend)).toBeUndefined();
+        expect(kernelOperationOf(root.control)).toBeUndefined();
+        expect(registeredCalls(root)).toEqual([]);
+
+        const child = enterOperation(session, root);
+        const grandchild = enterOperation(session, child);
+        const overlay = withOverrides(
+          child,
+          { getNode: (next, ...args) => next(...args) },
+          "restate",
+        );
+        const derived = [
+          child,
+          grandchild,
+          overlay,
+          unoverlaid(overlay),
+          unoverlaid(root),
+        ];
+        const calls = derived.map((operation) => callOf(operation));
+
+        expect(calls).toEqual(derived.map(() => callOf(root)));
+        expect(registeredCalls(root)).toEqual([callOf(root)]);
+        return Promise.resolve();
+      });
+    });
+  });
+
+  describe("identity (K-O4)", () => {
+    it("attributes an overlaid operation's dispatch to its session's generation", async () => {
+      const graph = nextGraph();
+      const store = await createInitializedStore(graph, await engine.backend());
+
+      await store.transaction(async (tx) => {
+        const root = enterTransactionOperation(tx);
+        const generation = requireDefined(kernelOperationOf(root)).scope
+          .generation;
+        const overlay = withOverrides(
+          root,
+          { getNode: (next, ...args) => next(...args) },
+          "restate",
+        );
+
+        await expect(
+          dispatch(overlay, "getNode", graph.id, "Person", "absent"),
+        ).resolves.toBeUndefined();
+        expect(requireDefined(kernelOperationOf(overlay)).scope).toMatchObject({
+          generation,
+          call: callOf(root),
+        });
+        expect(kernelViewOf(overlay)).toEqual(kernelViewOf(root));
+      });
+    });
+  });
+
+  describe("bracketed calls end at their exit (K-O2)", () => {
+    it("ends a public write's call once the write settles, leaving the unbracketed call", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+
+      await store.transaction(async (tx) => {
+        const opener = enterTransactionOperation(tx);
+        const unbracketed = callOf(opener);
+        const whileCharged: (readonly CallId[])[] = [];
+        const restore = observeOperationEffectMarks((root) => {
+          whileCharged.push(registeredCalls(root));
+        });
+        try {
+          await tx.nodes.Person.create({ name: "Ada" });
+        } finally {
+          restore();
+        }
+
+        // While the write ran, its bracket's call was registered beside
+        // the unbracketed one.
+        const bracketed = whileCharged
+          .flat()
+          .filter((call) => call !== unbracketed);
+        expect(bracketed.length).toBeGreaterThan(0);
+        expect(registeredCalls(opener)).toEqual([unbracketed]);
+      });
+    });
+
+    it("ends a public write's call when the write throws", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+      await store.nodes.Person.create({ name: "Ada" });
+
+      await store.transaction(async (tx) => {
+        const opener = enterTransactionOperation(tx);
+        const unbracketed = callOf(opener);
+        await expect(
+          tx.nodes.Person.create({ name: "Ada" }),
+        ).rejects.toBeInstanceOf(UniquenessError);
+        expect(registeredCalls(opener)).toEqual([unbracketed]);
+      });
+    });
+
+    it("ends a public write's call when it is refused before its statements", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+
+      await store.transaction(async (tx) => {
+        const opener = enterTransactionOperation(tx);
+        const unbracketed = callOf(opener);
+        await expect(
+          tx.nodes.Person.createFromRecord({ name: 42 }),
+        ).rejects.toBeInstanceOf(ValidationError);
+        expect(registeredCalls(opener)).toEqual([unbracketed]);
+      });
+    });
+
+    it("starts no call for a write its transaction's access mode refuses", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+
+      await store.transaction(
+        async (tx) => {
+          const opener = enterTransactionOperation(tx);
+          const unbracketed = callOf(opener);
+          await expect(
+            tx.nodes.Person.create({ name: "Ada" }),
+          ).rejects.toBeInstanceOf(UnsupportedBackendCapabilityError);
+          expect(registeredCalls(opener)).toEqual([unbracketed]);
+        },
+        { accessMode: "read_only" },
+      );
+    });
+
+    // The bracket is exited in a `finally` and asserted on after the
+    // transaction: an assertion failing while a root call is counted as
+    // running would leave the transaction's callback draining forever.
+    it("ends a bracketed call whose row failure rowOutcome reported as a value", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+
+      const seen = await store.transaction(async (tx) => {
+        const session = operationSession(enterTransactionOperation(tx));
+        const call = enterCall(enterOperation(session));
+        try {
+          const outcome = await rowOutcome(
+            call,
+            () => Promise.reject(new RowFailure("row refused")),
+            isRowFailure,
+          );
+          return {
+            call,
+            ok: outcome.ok,
+            own: callOf(call),
+            whileBracketed: registeredCalls(call),
+          };
+        } finally {
+          exitCall(call);
+        }
+      });
+
+      expect(seen.ok).toBe(false);
+      expect(seen.whileBracketed).toEqual([seen.own]);
+      expect(registeredCalls(seen.call)).toEqual([]);
+    });
+
+    it("adopts a lazily started call into the bracket, and re-arms a resumed bracket with a fresh call", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+
+      const seen = await store.transaction((tx) => {
+        const session = operationSession(enterTransactionOperation(tx));
+        const root = enterOperation(session);
+        const lazy = callOf(root);
+
+        enterCall(root);
+        let adopted: CallId;
+        let whileAdopted: readonly CallId[];
+        try {
+          adopted = callOf(root);
+          whileAdopted = registeredCalls(root);
+        } finally {
+          exitCall(root);
+        }
+        const afterExit = registeredCalls(root);
+
+        resumeAdoptionForFlush(root);
+        let resumed: CallId;
+        let whileResumed: readonly CallId[];
+        try {
+          resumed = callOf(root);
+          whileResumed = registeredCalls(root);
+        } finally {
+          exitCall(root);
+        }
+        return Promise.resolve({
+          lazy,
+          adopted,
+          whileAdopted,
+          afterExit,
+          resumed,
+          whileResumed,
+          afterResumed: registeredCalls(root),
+        });
+      });
+
+      expect(seen.adopted).toBe(seen.lazy);
+      expect(seen.whileAdopted).toEqual([seen.lazy]);
+      expect(seen.afterExit).toEqual([]);
+      expect(seen.resumed).not.toBe(seen.lazy);
+      expect(seen.whileResumed).toEqual([seen.resumed]);
+      expect(seen.afterResumed).toEqual([]);
+    });
+  });
+
+  describe("once the end handshake begins (K-O16)", () => {
+    it("refuses to start a root's call, and still returns one already started", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+
+      await store.transaction((tx) => {
+        const started = enterTransactionOperation(tx);
+        const startedCall = callOf(started);
+        const fresh = enterTransactionOperation(tx);
+        beginEndHandshake(operationSession(fresh));
+
+        expect(() => kernelOperationOf(fresh)).toThrow(CompilerInvariantError);
+        expect(callOf(started)).toBe(startedCall);
+        expect(registeredCalls(started)).toEqual([startedCall]);
+        return Promise.resolve();
+      });
+    });
+
+    // The Store refuses the callback's late calls before the opener's own
+    // post-callback work (the recorded flush, the pre-commit hook, receipts),
+    // which is kernel work the handshake comes after.
+    it("still starts a root's call after the callback settled", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+      let fresh: Operation | undefined;
+      await store.transaction((tx) => {
+        fresh = enterTransactionOperation(tx);
+        return Promise.resolve();
+      });
+
+      const call = callOf(requireDefined(fresh));
+      expect(registeredCalls(requireDefined(fresh))).toEqual([call]);
+    });
+  });
+
+  describe("kernel steps (K-O18)", () => {
+    it("runs a step on an opener in a step call over the source's own handles, sync and async", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+
+      await store.transaction(async (tx) => {
+        const session = operationSession(enterTransactionOperation(tx));
+        const opener = enterOperation(session);
+        const sync = withKernelStep(opener, (stepSource, operation) =>
+          seeStep(stepSource, opener, operation),
+        );
+        const afterSync = registeredCalls(opener);
+        const async = await withKernelStep(
+          opener,
+          async (stepSource, operation) => {
+            await Promise.resolve();
+            return seeStep(stepSource, opener, operation);
+          },
+        );
+
+        for (const seen of [sync, async]) {
+          expect(seen.stepSource).not.toBe(opener);
+          expect(fenceTargetOf(seen.stepSource)).toBe(fenceTargetOf(opener));
+          expect(graphCommandPortOf(seen.stepSource)).toBe(
+            graphCommandPortOf(opener),
+          );
+          expect(seen.whileRunning).toEqual([requireDefined(seen.call)]);
+          expect(callOf(seen.stepSource)).toBe(seen.call);
+        }
+        expect(async.call).not.toBe(sync.call);
+        // Each step call ended with its step, and neither became the
+        // opener's: no call is left registered, unbracketed or otherwise.
+        expect(afterSync).toEqual([]);
+        expect(registeredCalls(opener)).toEqual([]);
+      });
+    });
+
+    it("ends a step call when the step throws or rejects", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+
+      await store.transaction(async (tx) => {
+        const session = operationSession(enterTransactionOperation(tx));
+        const opener = enterOperation(session);
+        const whileRunning: (readonly CallId[])[] = [];
+
+        expect(() =>
+          withKernelStep(opener, () => {
+            whileRunning.push(registeredCalls(opener));
+            throw new StepFailure("sync step failed");
+          }),
+        ).toThrow(StepFailure);
+        expect(registeredCalls(opener)).toEqual([]);
+
+        await expect(
+          withKernelStep(opener, async () => {
+            await Promise.resolve();
+            whileRunning.push(registeredCalls(opener));
+            throw new StepFailure("async step failed");
+          }),
+        ).rejects.toBeInstanceOf(StepFailure);
+        expect(registeredCalls(opener)).toEqual([]);
+        expect(whileRunning.map((calls) => calls.length)).toEqual([1, 1]);
+      });
+    });
+
+    it("runs a step on its root's live call, and on a fresh step call once that call ended", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+
+      const seen = await store.transaction((tx) => {
+        const session = operationSession(enterTransactionOperation(tx));
+        const extent = enterOperation(session);
+        const extentCall = callOf(extent);
+        const onExtent = withKernelStep(
+          enterOperation(session, extent),
+          (stepSource, operation) => seeStep(stepSource, extent, operation),
+        );
+
+        const bracketed = enterCall(enterOperation(session));
+        let onBracket: StepSeen;
+        try {
+          onBracket = withKernelStep(bracketed, (stepSource, operation) =>
+            seeStep(stepSource, bracketed, operation),
+          );
+        } finally {
+          exitCall(bracketed);
+        }
+        const bracketCall = callOf(bracketed);
+        const afterExit = withKernelStep(bracketed, (stepSource, operation) =>
+          seeStep(stepSource, bracketed, operation),
+        );
+        return Promise.resolve({
+          extent,
+          extentCall,
+          onExtent,
+          bracketed,
+          bracketCall,
+          onBracket,
+          afterExit,
+          remaining: registeredCalls(bracketed),
+        });
+      });
+
+      expect(seen.onExtent.call).toBe(seen.extentCall);
+      expect(seen.onBracket.stepSource).toBe(seen.bracketed);
+      expect(seen.onBracket.call).toBe(seen.bracketCall);
+      expect(seen.onBracket.whileRunning).toContain(seen.bracketCall);
+      expect(seen.afterExit.stepSource).not.toBe(seen.bracketed);
+      expect(seen.afterExit.call).not.toBe(seen.bracketCall);
+      expect(seen.afterExit.whileRunning).toContain(seen.afterExit.call);
+      // Only the extent's unbracketed call is still registered.
+      expect(seen.remaining).toEqual([seen.extentCall]);
+    });
+
+    it("runs a step on a legacy source itself, with no kernel operation", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+
+      await store.transaction((tx) => {
+        const opener = enterTransactionOperation(tx);
+        const handle = opener.backend;
+        const seen = withKernelStep(handle, (stepSource, operation) => ({
+          stepSource,
+          operation,
+        }));
+
+        expect(seen.stepSource).toBe(handle);
+        expect(seen.operation).toBeUndefined();
+        expect(registeredCalls(opener)).toEqual([]);
+        return Promise.resolve();
+      });
+    });
+
+    it("refuses to start a step call once the end handshake begins, and still runs on a live call", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+
+      await store.transaction((tx) => {
+        const session = operationSession(enterTransactionOperation(tx));
+        const extent = enterOperation(session);
+        const extentCall = callOf(extent);
+        const opener = enterOperation(session);
+        beginEndHandshake(session);
+
+        const unreached = vi.fn();
+        expect(() => withKernelStep(opener, unreached)).toThrow(
+          CompilerInvariantError,
+        );
+        expect(unreached).not.toHaveBeenCalled();
+        expect(
+          withKernelStep(extent, (_stepSource, operation) => operation),
+        ).toBe(kernelOperationOf(extent));
+        expect(registeredCalls(extent)).toEqual([extentCall]);
+        return Promise.resolve();
+      });
+    });
+  });
+});
