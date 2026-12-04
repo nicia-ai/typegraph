@@ -16,6 +16,10 @@ const TOTAL = 200_000;
 const SAMPLE_EVERY = 20_000;
 const PIN = 1024;
 
+function noOp(charge: typeof CHARGE): void {
+  void charge;
+}
+
 type Mode = "direct" | "query";
 type Sample = Readonly<{ calls: number; bytes: number }>;
 type Result = Readonly<{
@@ -85,8 +89,7 @@ async function samplePath(
   for (let count = 1; count <= WARMUP + TOTAL; count += 1) {
     if (mode === "direct") {
       if (control) {
-        // The no-op has the same loop and charge sink, without a kernel call.
-        void CHARGE;
+        noOp(CHARGE);
       } else {
         const operation = kernel.startCall(session, CHARGE, "read");
         if (count === WARMUP + 1) first = new WeakRef(operation);

@@ -6,7 +6,7 @@ import { setImmediate } from "node:timers/promises";
 
 import { conform } from "everystate";
 
-import { createKernel } from "../../src/backend/kernel";
+import { createKernel, kernelRefusalOf } from "../../src/backend/kernel";
 import type {
   Kernel,
   KernelOperation,
@@ -323,16 +323,31 @@ export async function apply(
           attempt.action === "EndCommit" ?
             run.kernel.commit(run.session)
           : run.kernel.reject(run.session);
+        let endError: unknown;
         const settled = await Promise.race([
           ending.then(
             () => true,
-            () => true,
+            (error: unknown) => {
+              endError = error;
+              return true;
+            },
           ),
           setImmediate().then(() => false),
         ]);
         if (!settled) return undefined;
         const outcome = run.kernel.view(run.session).outcome;
-        if (outcome === "open") return undefined;
+        if (outcome === "open") {
+          const refusal = kernelRefusalOf(endError)?.code;
+          if (
+            attempt.action === "EndCommit" &&
+            (refusal === "GENERATION_DOOMED" || refusal === "ENGINE_ENDED")
+          ) {
+            if (run.fake.wire.length !== wireStart)
+              throw new Error("Refused commit reached the transaction wire");
+            await run.kernel.reject(run.session);
+          }
+          return undefined;
+        }
         return { action: outcome === "committed" ? "Commit" : "Reject" };
       }
       default: {

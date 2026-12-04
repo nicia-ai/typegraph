@@ -25,14 +25,14 @@ beforeAll(async () => {
   const { stdout } = await run(
     process.execPath,
     ["--expose-gc", "--import", "tsx", script],
-    { cwd: path.resolve(import.meta.dirname, "../.."), timeout: 90_000 },
+    { cwd: path.resolve(import.meta.dirname, "../.."), timeout: 60_000 },
   );
   measured = JSON.parse(stdout) as Readonly<{
     direct: Result;
     query: Result;
   }>;
   console.log(`KT-7 ${JSON.stringify(measured)}`);
-}, 100_000);
+}, 60_000);
 
 // Mutant: the kernel retains an ended id or operation per call.
 it("both 200k-call excess slopes stay below 1 KB per 1k", () => {
