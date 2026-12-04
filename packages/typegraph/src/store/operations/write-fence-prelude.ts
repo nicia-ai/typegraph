@@ -112,7 +112,7 @@ export async function lockStoreWriteFence(
     input.graphId,
   );
   const lock = await lockRecordedGraphWrite(
-    txBackend,
+    operation,
     input.graphId,
     recordedGraphLockMemoOf(operation),
   );

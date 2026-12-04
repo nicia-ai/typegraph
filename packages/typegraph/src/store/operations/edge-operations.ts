@@ -92,10 +92,6 @@ import {
   type ClaimsVerdictThunk,
 } from "../../backend/capabilities/resolve";
 import { isSchemaFencedInsertEligible } from "../../backend/capabilities/schema-fenced-insert";
-import {
-  assertGraphCommandConvergenceIsolation,
-  executeAuthoritativeGraphCommand,
-} from "../../backend/command-contract";
 import { assertEdgeMatchIdentityBackendSupport } from "../../backend/edge-match-identity";
 import {
   dispatch,
@@ -230,8 +226,9 @@ import {
   type StatementBackend,
 } from "../operation-scope";
 import {
+  assertGraphWriteLockConverges,
+  executeGraphCommand,
   type GraphWriteLock,
-  graphWriteLockCoordinationFor,
 } from "../recorded-capture/clock";
 import {
   appliedResolvedMutationSet,
@@ -1441,20 +1438,12 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
               entity: "edge" as const,
               dimensions: ["convergence"] as const,
             }
-          : await withAlreadyExistsTranslation("edge", () => {
-              const commands = target.commands;
-              const coordination = graphWriteLockCoordinationFor(
-                target,
-                ctx.graphId,
+          : await withAlreadyExistsTranslation("edge", () =>
+              executeGraphCommand(target, command, {
+                graphId: ctx.graphId,
                 lock,
-                commands,
-              );
-              return executeAuthoritativeGraphCommand(
-                commands,
-                command,
-                coordination ?? "none",
-              );
-            });
+              }),
+            );
         if (result.outcome === "created") {
           // Durable identity and cardinality are separate authorities. The
           // converge command owns the former; retain the latter's claim row
@@ -5988,19 +5977,7 @@ export async function executeEdgeBulkGetOrCreateByEndpoints<G extends GraphDef>(
           // the same freshness contract as the single-item command before the
           // first create. Existing-only batches never reach this gate.
           if (lock.coordination !== undefined) {
-            const commands = target.commands;
-            assertGraphCommandConvergenceIsolation(
-              commands,
-              ctx.graphId,
-              requireDefined(
-                graphWriteLockCoordinationFor(
-                  target,
-                  ctx.graphId,
-                  lock,
-                  commands,
-                ),
-              ),
-            );
+            assertGraphWriteLockConverges(target, ctx.graphId, lock);
           }
           const createInputs = toCreate.map((entry) => entry.input);
           const createBatch = await executeDecidedEdgeCreateBatch(

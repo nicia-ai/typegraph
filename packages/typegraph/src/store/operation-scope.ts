@@ -450,6 +450,15 @@ type OperationGatewayBinding = readonly [
 export type OperationEntry = GraphBackend | Operation;
 
 /**
+ * What a mint produced: an operation, a transaction surface an operation mint
+ * branded, or a root backend. Every fence feeder holds one; a raw
+ * `TransactionBackend` is none of them, so a parameter of this type is not a
+ * raw statement target. C6b narrows it to `Operation` with the legacy arm.
+ */
+export type ScopedStatementSource =
+  OperationEntry | OperationScoped<LegacyStatementSource>;
+
+/**
  * Where a Store surface's calls enter from: the root backend, or the session
  * of the transaction the surface belongs to.
  */

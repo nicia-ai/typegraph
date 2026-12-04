@@ -39,6 +39,12 @@ import {
   IMMUTABLE_VALIDITY_LOWER_BOUND_CODE,
   INVERTED_VALIDITY_WINDOW_CODE,
 } from "../src/errors-entry";
+import {
+  enterOperation,
+  openTransactionSession,
+  type Operation,
+  type StoreTransactionBackend,
+} from "../src/store/operation-scope";
 import type { AdapterStore } from "../src/store-entry";
 import { requireDefined } from "../src/utils/presence";
 
@@ -639,4 +645,16 @@ export function matchingObject(shape: Record<string, unknown>): unknown {
 /** Array counterpart of {@link matchingObject}. */
 export function matchingArray(items: unknown[]): unknown {
   return expect.arrayContaining(items);
+}
+
+/**
+ * The operation the Store's write path runs `transaction`'s work under: a
+ * session opened over the transaction, and one operation entered in it. What
+ * a test hands a fence or command function in place of the raw transaction,
+ * so the evidence it mints is bound the way the Store's is.
+ */
+export function enterTransactionOperation(
+  transaction: StoreTransactionBackend,
+): Operation {
+  return enterOperation(openTransactionSession(transaction));
 }

@@ -104,6 +104,7 @@ import {
   openTransactionSession,
   type OperationEntry,
   operationEntryBackend,
+  operationSession,
 } from "../src/store/operation-scope";
 import {
   allocateRecordedCommit,
@@ -120,6 +121,7 @@ import {
   overlayCapabilities,
   unfencedLoggedBackend,
 } from "./lock-fence-test-utils";
+import { enterTransactionOperation } from "./test-utils";
 
 const IDENTITY_ADVISORY_LOCK = "typegraph:identity";
 const IDENTITY_DDL_ADVISORY_LOCK = "typegraph:identity-ddl";
@@ -431,15 +433,17 @@ describe("T15 — J1 a lock-only decision reads the memo of the session its lock
     try {
       await logged.backend.transaction(async (target) => {
         // Two sessions' single-flight memos over one transaction, as two
-        // capture scopes bind them.
+        // capture scopes bind them; the locks run in an operation of the
+        // first, as the Store's capture delegate runs them.
+        const operation = enterTransactionOperation(target);
         const sessionMemo = createRecordedGraphLockMemo(
-          openTransactionSession(target),
+          operationSession(operation),
         );
         const otherSessionMemo = createRecordedGraphLockMemo(
           openTransactionSession(target),
         );
         const held = await lockRecordedGraphWrite(
-          target,
+          operation,
           "graph-a",
           sessionMemo,
         );
@@ -449,7 +453,7 @@ describe("T15 — J1 a lock-only decision reads the memo of the session its lock
         // the held lock was taken into, and the other session's stays empty.
         const before = sessionMemo.get("graph-a");
         const decided = await lockRecordedGraphDecision(
-          target,
+          operation,
           "graph-a",
           held,
         );
@@ -459,7 +463,12 @@ describe("T15 — J1 a lock-only decision reads the memo of the session its lock
 
         logged.reset();
         await expect(
-          lockRecordedGraphDecision(target, "graph-a", held, otherSessionMemo),
+          lockRecordedGraphDecision(
+            operation,
+            "graph-a",
+            held,
+            otherSessionMemo,
+          ),
         ).rejects.toBeInstanceOf(CompilerInvariantError);
         expect(logged.statements).toHaveLength(0);
         expect(otherSessionMemo.size).toBe(0);
@@ -468,7 +477,7 @@ describe("T15 — J1 a lock-only decision reads the memo of the session its lock
         // which the decision would otherwise hand back at no statement.
         await expect(
           lockRecordedGraphDecision(
-            target,
+            operation,
             "graph-a",
             decided,
             otherSessionMemo,
@@ -490,11 +499,12 @@ describe("T15 — J1 a lock-only decision never takes a memo from another transa
     try {
       await first.backend.transaction(async (firstTarget) => {
         // An advanced fence in the first transaction's memo.
+        const firstOperation = enterTransactionOperation(firstTarget);
         const firstMemo = createRecordedGraphLockMemo(
-          openTransactionSession(firstTarget),
+          operationSession(firstOperation),
         );
         const firstLock = await lockRecordedGraphDecision(
-          firstTarget,
+          firstOperation,
           "graph-a",
           undefined,
           firstMemo,
@@ -503,7 +513,11 @@ describe("T15 — J1 a lock-only decision never takes a memo from another transa
         await second.backend.transaction(async (secondTarget) => {
           second.reset();
           await expect(
-            lockRecordedGraphDecision(secondTarget, "graph-a", firstLock),
+            lockRecordedGraphDecision(
+              enterTransactionOperation(secondTarget),
+              "graph-a",
+              firstLock,
+            ),
           ).rejects.toBeInstanceOf(CompilerInvariantError);
           expect(second.statements).toHaveLength(0);
         });
@@ -522,11 +536,12 @@ describe("T15 — J1 a lock-only decision under another transaction's advanced f
     try {
       await first.backend.transaction(async (firstTarget) => {
         // An advanced fence in the first transaction's memo.
+        const firstOperation = enterTransactionOperation(firstTarget);
         const firstMemo = createRecordedGraphLockMemo(
-          openTransactionSession(firstTarget),
+          operationSession(firstOperation),
         );
         const firstLock = await lockRecordedGraphDecision(
-          firstTarget,
+          firstOperation,
           "graph-a",
           undefined,
           firstMemo,
@@ -545,7 +560,7 @@ describe("T15 — J1 a lock-only decision under another transaction's advanced f
           first.reset();
           second.reset();
           const outcome = await lockRecordedGraphDecision(
-            sharedPortTarget,
+            enterTransactionOperation(sharedPortTarget),
             "graph-a",
             firstLock,
           ).then(
@@ -577,16 +592,17 @@ describe("T15 — J1 a lock-only decision under another transaction's advanced f
     try {
       await first.backend.transaction(async (firstTarget) => {
         // An advanced fence taken with no memo: a lock that names no session.
+        const firstOperation = enterTransactionOperation(firstTarget);
         const firstLock = await lockRecordedGraphDecision(
-          firstTarget,
+          firstOperation,
           "graph-a",
         );
         first.reset();
         await expect(
-          lockRecordedGraphDecision(firstTarget, "graph-b", firstLock),
+          lockRecordedGraphDecision(firstOperation, "graph-b", firstLock),
         ).rejects.toBeInstanceOf(CompilerInvariantError);
         await expect(
-          lockRecordedGraphDecision(firstTarget, "graph-a", firstLock),
+          lockRecordedGraphDecision(firstOperation, "graph-a", firstLock),
         ).resolves.toBe(firstLock);
         expect(first.statements).toHaveLength(0);
 
@@ -602,7 +618,7 @@ describe("T15 — J1 a lock-only decision under another transaction's advanced f
           first.reset();
           second.reset();
           const outcome = await lockRecordedGraphDecision(
-            sharedPortTarget,
+            enterTransactionOperation(sharedPortTarget),
             "graph-a",
             firstLock,
           ).then(
@@ -673,21 +689,23 @@ describe("T15 — J1 a graph-lock memo serves only the transaction that filled i
     try {
       await first.backend.transaction(async (firstTarget) => {
         // An advanced fence in the first transaction's memo.
+        const firstOperation = enterTransactionOperation(firstTarget);
         const firstMemo = createRecordedGraphLockMemo(
-          openTransactionSession(firstTarget),
+          operationSession(firstOperation),
         );
         const firstLock = await lockRecordedGraphDecision(
-          firstTarget,
+          firstOperation,
           "graph-a",
           undefined,
           firstMemo,
         );
         await second.backend.transaction(async (secondTarget) => {
+          const secondOperation = enterTransactionOperation(secondTarget);
           second.reset();
           // The memo named on its own, with no held lock.
           await expect(
             lockRecordedGraphDecision(
-              secondTarget,
+              secondOperation,
               "graph-a",
               undefined,
               firstMemo,
@@ -696,7 +714,7 @@ describe("T15 — J1 a graph-lock memo serves only the transaction that filled i
           // The memo and the lock it came with, together.
           await expect(
             lockRecordedGraphDecision(
-              secondTarget,
+              secondOperation,
               "graph-a",
               firstLock,
               firstMemo,
@@ -704,7 +722,7 @@ describe("T15 — J1 a graph-lock memo serves only the transaction that filled i
           ).rejects.toBeInstanceOf(CompilerInvariantError);
           // The plain write lock reads the same memo.
           await expect(
-            lockRecordedGraphWrite(secondTarget, "graph-a", firstMemo),
+            lockRecordedGraphWrite(secondOperation, "graph-a", firstMemo),
           ).rejects.toBeInstanceOf(CompilerInvariantError);
           expect(second.statements).toHaveLength(0);
         });

@@ -295,11 +295,10 @@ export async function pruneRecordedAnchors(
         // This unit opened the transaction: its session opens here, and
         // the unit runs as one operation of it.
         const operation = enterOperation(openTransactionSession(transaction));
-        const target = operation.backend;
         // The same transaction-scoped graph fence used by writers, clear, and owner rotation.
         // The session this unit opened itself: no capture scope is bound to
         // it, so it has no memo.
-        await lockRecordedGraphWrite(target, graphId, undefined);
+        await lockRecordedGraphWrite(operation, graphId, undefined);
         const row = await readRecordedAnchorSnapshot(
           operation,
           schema,

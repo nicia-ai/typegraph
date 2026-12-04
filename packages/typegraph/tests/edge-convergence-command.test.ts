@@ -31,8 +31,10 @@ import {
   createRecordedBackend,
   lockRecordedGraphWrite,
 } from "../src/store/recorded-capture";
+import { executeGraphCommand } from "../src/store/recorded-capture/clock";
 import { requireDefined } from "../src/utils/presence";
 import { advisoryOnlyBackend } from "./advisory-only-backend";
+import { enterTransactionOperation } from "./test-utils";
 
 function convergenceCommand(
   id: string,
@@ -76,7 +78,7 @@ async function executeConvergence(
 ): Promise<EdgeConvergeCreateCommandResult> {
   return backend.transaction(async (transaction) => {
     const coordination = await lockRecordedGraphWrite(
-      transaction,
+      enterTransactionOperation(transaction),
       command.plan.params.graphId,
       undefined,
     );
@@ -611,6 +613,93 @@ describe("PostgreSQL edge convergence command", () => {
         details: { code: "MATCH_KEY_CONVERGENCE_REQUIRES_FRESH_SNAPSHOT" },
       });
       expect(matchLookups).toBe(1);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("executes a fenced convergence on the one port read it was coordinated for", async () => {
+    const client = await PGlite.create();
+    try {
+      await client.exec(generatePostgresDDL().join("\n\n"));
+      const backend = createPostgresBackend(drizzlePglite(client), {
+        vector: false,
+      });
+      for (const id of ["alice", "bob"]) {
+        await backend.insertNode({
+          graphId: "convergence-command",
+          kind: "Person",
+          id,
+          props: {},
+        });
+      }
+
+      const result = await backend.transaction(async (transaction) => {
+        let portReads = 0;
+        // A third-party transaction wrapper whose `commands` getter hands out
+        // the transaction's own port on the first read after the fence, and a
+        // new, non-derived wrapper around it on every later read. A
+        // coordination is evidence for the port it was bound on, so a command
+        // must execute on the very read its coordination was bound to.
+        const freshPorts = new Proxy(transaction, {
+          get(target, property, receiver) {
+            if (property !== "commands") {
+              return Reflect.get(target, property, receiver) as unknown;
+            }
+            portReads += 1;
+            return portReads === 1 ?
+                target.commands
+              : ({ ...target.commands } satisfies GraphCommandPort);
+          },
+        });
+        const operation = enterTransactionOperation(freshPorts);
+        const graphId = "convergence-command";
+        const lock = await lockRecordedGraphWrite(
+          operation,
+          graphId,
+          undefined,
+        );
+        portReads = 0;
+        const command = convergenceCommand("edge-fresh", { label: "fresh" }, [
+          "label",
+        ]);
+        const executed = await executeGraphCommand(operation, command, {
+          graphId,
+          lock,
+        });
+        return { outcome: executed.outcome, portReads };
+      });
+
+      expect(result).toEqual({ outcome: "created", portReads: 1 });
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("refuses a repeatable-read batch convergence before its first create", async () => {
+    const client = await PGlite.create();
+    try {
+      await client.exec(generatePostgresDDL().join("\n\n"));
+      const backend = createPostgresBackend(drizzlePglite(client), {
+        vector: false,
+      });
+      const store = createStore(graph, advisoryOnlyBackend(backend));
+      const alice = await store.nodes.Person.create({ name: "Alice" });
+      const bob = await store.nodes.Person.create({ name: "Bob" });
+
+      await expect(
+        store.transaction(
+          (transaction) =>
+            transaction.edges.knows.bulkGetOrCreateByEndpoints(
+              [{ from: alice, to: bob, props: { label: "repeatable-batch" } }],
+              { matchOn: ["label"] },
+            ),
+          { isolationLevel: "repeatable_read" },
+        ),
+      ).rejects.toMatchObject({
+        details: { code: "MATCH_KEY_CONVERGENCE_REQUIRES_FRESH_SNAPSHOT" },
+      });
+      await expect(store.edges.knows.find()).resolves.toEqual([]);
     } finally {
       await client.close();
     }

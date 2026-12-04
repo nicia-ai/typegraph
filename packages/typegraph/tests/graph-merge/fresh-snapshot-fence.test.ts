@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { postgresFenceSql } from "../../src/backend/drizzle/postgres-fence-sql";
 import type {
   BackendCapabilities,
+  GraphCommandPort,
   TransactionBackend,
 } from "../../src/backend/types";
 import {
@@ -14,6 +15,17 @@ import {
   openTransactionSession,
 } from "../../src/store/operation-scope";
 import { lockStoreWriteFence } from "../../src/store/operations/write-fence-prelude";
+
+/**
+ * The transaction's command port. A graph-write fence mints its coordination
+ * against the port, so a transaction without one is refused before its fence
+ * statement; no command runs in these cases.
+ */
+const UNUSED_COMMAND_PORT: GraphCommandPort = {
+  session: "transaction",
+  execute: () =>
+    Promise.reject(new Error("fresh-snapshot fence cases run no command")),
+};
 
 const EXECUTION_CAPABILITIES = {
   interactiveTransactions: true,
@@ -37,6 +49,7 @@ function transactionBackend(
       writeFence,
     },
     fenceSql: postgresFenceSql,
+    commands: UNUSED_COMMAND_PORT,
     lockSchemaVersionForWrite: () => Promise.resolve(),
     execute: () =>
       Promise.resolve([
