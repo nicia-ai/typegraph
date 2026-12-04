@@ -9,7 +9,14 @@ import type {
   KernelOperation,
   KernelOptions,
 } from "./api";
-import { effectMark, endCall, failStep, runQuery, startCall } from "./calls";
+import {
+  effectMark,
+  endCall,
+  endCallSettled,
+  failStep,
+  runQuery,
+  startCall,
+} from "./calls";
 import { dispatchOperation, operationHasStatement } from "./dispatch";
 import { checkEvidence, mintEvidence, presentFenceEvidence } from "./evidence";
 import {
@@ -40,13 +47,16 @@ export function createKernel(options?: KernelOptions): Kernel {
     rootSessions: new WeakMap(),
   };
   return Object.freeze({
-    openGeneration: (backend, session, owner, kind, statements) =>
-      openGeneration(kernel, backend, session, owner, kind, statements),
+    openGeneration: (backend, owner, kind, statements) =>
+      openGeneration(kernel, backend, owner, kind, statements),
     rootSession: (backend) => rootSession(kernel, backend),
     startCall: (session, charge, kind) =>
       startCall(kernel, session, charge, kind),
     endCall: (operation, result, net) => {
       endCall(kernel, operation, result, net);
+    },
+    endCallSettled: (operation, settled, net) => {
+      endCallSettled(kernel, operation, settled, net);
     },
     dispatch: ((
       operation: KernelOperation,

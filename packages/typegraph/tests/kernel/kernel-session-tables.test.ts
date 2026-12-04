@@ -12,7 +12,6 @@ it("KT-5(r) captures later calls and units, then ends with the generation", asyn
   const kernel = createKernel({});
   const session = kernel.openGeneration(
     fake.backend,
-    "transaction",
     "typegraph",
     "begin",
     fake.statements,
@@ -53,7 +52,6 @@ it("KT-5(r) captures later calls and units, then ends with the generation", asyn
 
   const next = kernel.openGeneration(
     fake.backend,
-    "transaction",
     "typegraph",
     "begin",
     fake.statements,

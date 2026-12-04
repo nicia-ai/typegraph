@@ -56,7 +56,6 @@ describe("KT-4 kernel generation traces", () => {
       const kernel = createKernel({});
       const session = kernel.openGeneration(
         fake.backend,
-        "transaction",
         "typegraph",
         "begin",
         fake.statements,
@@ -91,7 +90,6 @@ describe("KT-4 kernel generation traces", () => {
       const kernel = createKernel({});
       const session = kernel.openGeneration(
         fake.backend,
-        "transaction",
         "typegraph",
         "begin",
         fake.statements,
@@ -120,7 +118,6 @@ describe("KT-4 kernel generation traces", () => {
       const kernel = createKernel({});
       const first = kernel.openGeneration(
         fake.backend,
-        "transaction",
         "typegraph",
         "begin",
         fake.statements,
@@ -131,7 +128,6 @@ describe("KT-4 kernel generation traces", () => {
       await kernel.reject(first);
       const second = kernel.openGeneration(
         fake.backend,
-        "transaction",
         "typegraph",
         "begin",
         fake.statements,

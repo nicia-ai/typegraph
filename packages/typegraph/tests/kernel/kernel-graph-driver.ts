@@ -73,7 +73,6 @@ export function createRun(engine: Engine): Run {
   const kernel = createKernel({});
   const session = kernel.openGeneration(
     fake.backend,
-    "transaction",
     "typegraph",
     "begin",
     fake.statements,

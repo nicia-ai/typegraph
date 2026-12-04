@@ -15,7 +15,6 @@ import type { GRAPH_BACKEND_MEMBER_CLASSES } from "../member-classes";
 import type {
   BackendCapabilities,
   GraphBackend,
-  GraphCommandSession,
   GraphWriteFenceAcquisition,
   SchemaWriteTransactionBackend,
   TransactionBackend,
@@ -207,7 +206,6 @@ export type CallKind = "read" | "write";
 export type KernelScope<B extends TransactionBackend = TransactionBackend> =
   Readonly<{
     backend: B;
-    session: GraphCommandSession;
     generation: GenerationId;
     unit: UnitId;
     call: CallId;
@@ -657,7 +655,6 @@ export type Kernel = Readonly<{
    */
   openGeneration: <B extends TransactionBackend>(
     backend: B,
-    session: GraphCommandSession,
     owner: GenerationOwner,
     kind: GenerationKind,
     statements: GenerationStatements | undefined,
@@ -876,6 +873,17 @@ export type Kernel = Readonly<{
   endCall: (
     operation: KernelOperation,
     result: CallResult,
+    net: NetEffect,
+  ) => void;
+  /**
+   * [CallEnd] `endCall` with the result derived from how the call settled, by
+   * the rule `runQuery` applies: a `"refusing"` call → `"refused"`; `"returned"`
+   * → `"ok"`; `"threw"` while the generation is doomed or not live →
+   * `"refused"`; any other `"threw"` → `"failure"`. `runQuery` calls it.
+   */
+  endCallSettled: (
+    operation: KernelOperation,
+    settled: "returned" | "threw",
     net: NetEffect,
   ) => void;
   /**
