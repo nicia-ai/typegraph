@@ -1,5 +1,6 @@
 import { type BATCH_POINT_READ } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
+import { dispatch } from "../../backend/statements";
 import {
   type EdgeRow,
   type HardDeleteNodeParams,
@@ -99,7 +100,9 @@ async function closeOpenReturning(
   kind?: string,
 ): Promise<ReadonlyMap<string, boolean>> {
   const kindFilter = kind === undefined ? sql`` : sql`AND kind = ${kind}`;
-  const rows = await target.execute<ClosedRow>(
+  const rows = await dispatch<ClosedRow>(
+    target,
+    "execute",
     asCompiledWriteRowsSql(sql`
       UPDATE ${table}
       SET recorded_to = ${recordedRevision}
@@ -236,7 +239,9 @@ async function getIdentityAssertionRowsByIds(
   ids: readonly string[],
 ): Promise<ReadonlyMap<string, IdentityAssertionStorageRow>> {
   if (ids.length === 0) return new Map();
-  const rows = await target.execute<IdentityAssertionStorageRow>(
+  const rows = await dispatch<IdentityAssertionStorageRow>(
+    target,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM ${schema.identityAssertionsTable}
@@ -418,7 +423,9 @@ export async function queryConnectedEdgeIds(
   schema: SqlSchema,
   params: HardDeleteNodeParams,
 ): Promise<readonly string[]> {
-  const rows = await target.execute<IdRow>(
+  const rows = await dispatch<IdRow>(
+    target,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT id
       FROM ${schema.edgesTable}

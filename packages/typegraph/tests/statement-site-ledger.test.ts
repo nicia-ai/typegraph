@@ -9,7 +9,8 @@
  * Categories:
  * - `s` a call, reference or receiver of a `GraphBackend` member or of a
  *   member of one of its bags (`catalog`, `lineage`, `recordedTime`,
- *   `commands`, …); facts (`dialect`, `capabilities`, …) are not counted;
+ *   `commands`, …); facts (`dialect`, `capabilities`, …) and bag facts
+ *   (`recordedTime.source`, …) are not counted;
  * - `p` a presence test of one (`=== undefined`, `!x`, `x ??`, `x ? :`, …);
  * - `d` a destructuring of one;
  * - `o` a read of an operation's `backend` / `control` handle;
@@ -49,6 +50,12 @@ const FACT_MEMBERS: ReadonlySet<string> = new Set([
   "vectorStrategy",
   "fenceSql",
   "compileSql",
+]);
+/** Bag members read as facts, never dispatched: `PortFactMember` in `src/backend/kernel/api.ts`. */
+const PORT_FACT_MEMBERS: ReadonlyMap<string, string> = new Map([
+  ["commands", "session"],
+  ["catalog", "indexBehavior"],
+  ["recordedTime", "source"],
 ]);
 const OPERATION_HANDLES: ReadonlySet<string> = new Set(["backend", "control"]);
 const OVERLAY_CALLEES: ReadonlySet<string> = new Set([
@@ -139,6 +146,7 @@ function backendMemberIndex(
     );
     if (type.getCallSignatures().length > 0) continue;
     for (const property of type.getProperties()) {
+      if (PORT_FACT_MEMBERS.get(member.name) === property.name) continue;
       const propertyDeclaration =
         property.valueDeclaration ?? property.declarations?.[0];
       if (propertyDeclaration === undefined) continue;

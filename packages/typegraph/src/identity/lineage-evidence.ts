@@ -1,3 +1,4 @@
+import { dispatch } from "../backend/statements";
 /**
  * The recorded evidence that ties a node reference to the identity classes it
  * has ever belonged to, read from the recorded relations rather than from the
@@ -55,7 +56,9 @@ async function readEverAssertedSameEndpoints(
   });
   const endpoints: PlainNodeRef[] = [];
   for (const referenceChunk of chunk(references, chunkSize)) {
-    const rows = await target.execute<RawAssertionEndpointsRow>(
+    const rows = await dispatch<RawAssertionEndpointsRow>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT DISTINCT a_kind, a_id, b_kind, b_id
         FROM ${schema.recordedIdentityAssertionsTable}
@@ -96,7 +99,9 @@ async function readEverRecordedSameIdReferences(
       idChunk.map((id) => sql`${id}`),
       sql`, `,
     );
-    const rows = await target.execute<RawNodeReferenceRow>(
+    const rows = await dispatch<RawNodeReferenceRow>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT DISTINCT kind, id
         FROM ${schema.recordedNodesTable}

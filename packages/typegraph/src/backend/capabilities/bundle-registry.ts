@@ -881,19 +881,19 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "Versioned active-only source read for bounded oneActive candidate planning. Custom backends without it keep the complete-clone path.",
-    accesses: 2,
+    accesses: 3,
   },
   findNodesAcrossKinds: {
     kind: "reasoned",
     reason:
       "Optional graph-wide merge enumeration. Custom backends retain the per-kind keyset path with identical row semantics.",
-    accesses: 2,
+    accesses: 3,
   },
   findEdgesAcrossKinds: {
     kind: "reasoned",
     reason:
       "Optional graph-wide merge enumeration. Custom backends retain the per-kind keyset path with identical row semantics.",
-    accesses: 2,
+    accesses: 3,
   },
   findEdgesConnectedToNodes: {
     kind: "reasoned",
@@ -905,18 +905,18 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "Optional exact lookup for durable edge identity owners, including tombstones. Candidate planning uses it to seed active owners and falls back to full clone when the capability is absent or the owner is tombstoned.",
-    accesses: 2,
+    accesses: 3,
   },
   clearGraphPreservingContributionMaterializations: {
     kind: "reasoned",
     reason:
       "First-party Store.clear lifecycle path that preserves contribution attestations while clearing graph data; custom backends without it retain their clearGraph behavior.",
-    accesses: 1,
+    accesses: 2,
   },
   upsertHeterogeneousNodes: {
     kind: "reasoned",
     reason: "Exact-session PostgreSQL heterogeneous node upsert program.",
-    accesses: 6,
+    accesses: 7,
   },
   adoptBaseSchema: {
     kind: "reasoned",
@@ -928,13 +928,13 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "SELECT-only sibling of base adoption, consulted by verified and graph-template entry points plus recorded pruning and the managed libSQL installation postcondition so incompatible storage fails before use. Custom backends may omit it only when they own base-schema compatibility themselves; lookup preserves the legacy no-gate contract, while pruning explicitly refuses a missing lifecycle assertion.",
-    accesses: 5,
+    accesses: 9,
   },
   ensureEdgeMatchIdentityStorage: {
     kind: "reasoned",
     reason:
       "Focused privileged base-schema adoption hook. The versioned base-schema lifecycle calls it only while adopting an unstamped release because all edge writes name the nullable columns; runtime stores never consult it. Custom backends may omit it only when their durableEdgeMatchIdentity declaration promises independently provisioned storage.",
-    accesses: 1,
+    accesses: 2,
   },
   claimEdgeCardinalityGuarded: {
     kind: "reasoned",
@@ -958,7 +958,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "One-shot provisioning hook consulted by createStore and the managed libSQL legacy fallback before any capability question exists; it has no operation that could refuse or degrade.",
-    accesses: 4,
+    accesses: 5,
   },
   tableNames: {
     kind: "reasoned",
@@ -984,7 +984,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "Schema-version write fence, a SchemaCommitBackend role member. Its absence is dispositioned by the schema manager's own gate, which is a write-pipeline decision, not a feature-family one.",
-    accesses: 3,
+    accesses: 5,
   },
   commitSchemaVersionWithPreflight: {
     kind: "reasoned",
@@ -1020,31 +1020,27 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "Administrative template registration is gated by the graph-template facade, which refuses absent backends rather than treating a missing registry as an empty template set.",
-    accesses: 2,
+    accesses: 3,
   },
   instantiateGraphTemplate: {
     kind: "reasoned",
     reason:
       "Administrative schema bootstrap operation, gated by the graph-template facade; it is not a runtime feature family because absence is a typed refusal before any graph write.",
-    accesses: 2,
+    accesses: 3,
   },
   ensureIdentityTables: {
     kind: "reasoned",
     reason:
       "Identity DDL, gated by the identity construction gate (store.ts:918-935), which is the write-fence design's decision and must stay one owner there.",
-    // 4, not the grep tier's 3: identity/schema-transition.ts:228 accesses
-    // `input.ensureIdentityTables` through a derived (arm-b) receiver whose
-    // property name never matches the grep receiver-name filter
-    // (backend|Backend|target|Target|tx|port|source). The type-aware scanner
-    // resolves it via the receiver's declared type node, which textually
-    // references `GraphBackend["ensureIdentityTables"]` (§Baselines).
-    accesses: 4,
+    // All statement-facade reads in identity/schema-transition.ts: two
+    // hasStatement probes and four dispatches by key.
+    accesses: 6,
   },
   identityTableDdl: {
     kind: "reasoned",
     reason:
       "Same identity-DDL family as ensureIdentityTables. Adopted evolution adds one Store handoff of the DDL factory and one same-session catalog inspection before the fenced schema commit; both refuse absent DDL rather than skipping required storage.",
-    accesses: 4,
+    accesses: 6,
   },
   recordedTableDdl: {
     kind: "reasoned",
@@ -1071,7 +1067,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   recordKindRemoval: {
     kind: "reasoned",
     reason: "Same kind-removal family as ensureKindRemovalsTable.",
-    accesses: 4,
+    accesses: 5,
   },
   ensureReconciliationMarkersTable: {
     kind: "reasoned",
@@ -1130,25 +1126,25 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "contributionProvisioning",
-    ceiling: 1,
+    ceiling: 2,
   },
   assertVectorSlotInitialized: {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "vectorSlotContributions",
-    ceiling: 1,
+    ceiling: 2,
   },
   assertVectorSlotsInitialized: {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "vectorSlotContributions",
-    ceiling: 1,
+    ceiling: 2,
   },
   catalog: {
     kind: "reasoned",
     reason:
-      "Physical-schema introspection (table/index presence, PostgreSQL's invalid-index leftover state, normalized column types) a store path consults directly rather than through a bundle disposition; its own absence has one typed refusal naming it, not a per-operation fallback. That refusal lives in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory), so that refusal is not counted. The one counted access is the statement facade's facts forwarder (`operationFacts` in backend/statements.ts), which reads `catalog.indexBehavior` on behalf of its callers.",
-    accesses: 1,
+      "Physical-schema introspection (table/index presence, PostgreSQL's invalid-index leftover state, normalized column types) a store path consults directly rather than through a bundle disposition; its own absence has one typed refusal naming it, not a per-operation fallback. That refusal lives in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory), so that refusal is not counted. The seven counted accesses are the statement facade's facts forwarder (`operationFacts` in backend/statements.ts), which reads `catalog.indexBehavior` on behalf of its callers; the Store's graph clear, which probes `catalog.tablesExist` before deciding whether it can clear vector tables inside its transaction and dispatches it for the revision-origin relation and for those vector tables; and index materialization (store/materialize-indexes.ts), which dispatches `catalog.indexStates` twice and `catalog.tablesExist` once.",
+    accesses: 7,
   },
   lineage: {
     kind: "reasoned",
@@ -1173,7 +1169,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     workstream: "WS5b",
     bundle: "rawStatementReuse",
     // Includes the statement facade's facts forwarder (`operationFacts` in backend/statements.ts) reads it once on behalf of its callers.
-    ceiling: 10,
+    ceiling: 14,
   },
   createVectorIndex: {
     kind: "deferred",
@@ -1221,7 +1217,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "vectorOperations",
-    ceiling: 1,
+    ceiling: 2,
   },
   ensureExtension: {
     kind: "deferred",
@@ -1233,7 +1229,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "fulltextProvisioning",
-    ceiling: 1,
+    ceiling: 2,
   },
   ensureIndexMaterializationsTable: {
     kind: "deferred",
@@ -1257,7 +1253,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "vectorSlotContributions",
-    ceiling: 4,
+    ceiling: 5,
   },
   ensureVectorSlotContributions: {
     kind: "deferred",
@@ -1265,7 +1261,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     bundle: "vectorSlotContributions",
     // Adopted evolution adds a pre-fence capability refusal and a same-session
     // provision invocation. The existing boot consumer remains the third read.
-    ceiling: 3,
+    ceiling: 4,
   },
   executeDdl: {
     kind: "deferred",
@@ -1281,7 +1277,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     bundle: "rawStatementReuse",
     // Query projections and derived relations now share the compiled-SQL
     // template path for row and scalar terminals.
-    ceiling: 11,
+    ceiling: 19,
   },
   executeTemporaryStatement: {
     kind: "deferred",
@@ -1301,7 +1297,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     // `composition-create.ts`'s `readCompositionUnattachedParts` reads one
     // page's attachment candidates per orientation instead of one connected-edges
     // read per row.
-    ceiling: 7,
+    ceiling: 10,
   },
   fulltextSearch: {
     kind: "deferred",
@@ -1415,7 +1411,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "trustedImport",
-    ceiling: 1,
+    ceiling: 2,
   },
   compareAndSetNode: {
     kind: "deferred",

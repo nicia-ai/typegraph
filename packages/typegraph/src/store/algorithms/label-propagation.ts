@@ -1,3 +1,4 @@
+import { dispatch } from "../../backend/statements";
 import type { GraphDef } from "../../core/define-graph";
 import { GraphAlgorithmConvergenceError } from "../../errors";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
@@ -448,7 +449,9 @@ function applyNextLabels(
   // Only rows selectWinningLabels staged this round can diverge, and it stages
   // active rows exclusively, so the active index bounds this scan by the
   // frontier instead of the whole working table.
-  return context.backend.execute<ChangedRow>(
+  return dispatch<ChangedRow>(
+    context.backend,
+    "execute",
     asCompiledScratchRowsSql(sql`
       UPDATE ${context.workingTable}
       SET label_id = next_label_id,
@@ -473,7 +476,9 @@ async function extractMemberships(
   const labelKind = operation.ctx.dialect.binaryText(sql`label_kind`);
   const nodeId = operation.ctx.dialect.binaryText(sql`node_id`);
   const nodeKind = operation.ctx.dialect.binaryText(sql`node_kind`);
-  const rows = await context.backend.execute<MembershipRow>(
+  const rows = await dispatch<MembershipRow>(
+    context.backend,
+    "execute",
     asCompiledSelectSql(sql`
       SELECT
         node_id,

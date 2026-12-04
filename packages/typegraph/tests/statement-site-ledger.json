@@ -4,12 +4,12 @@
       "s": 0,
       "p": 0,
       "d": 0,
-      "o": 2,
+      "o": 1,
       "v": 0,
       "b": 0
     },
     "src/graph-merge/base-version.ts": {
-      "s": 2,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 2,
@@ -17,14 +17,6 @@
       "b": 2
     },
     "src/graph-merge/branch.ts": {
-      "s": 3,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
-    },
-    "src/graph-merge/candidate-write-set.ts": {
       "s": 1,
       "p": 0,
       "d": 0,
@@ -32,8 +24,16 @@
       "v": 0,
       "b": 0
     },
+    "src/graph-merge/candidate-write-set.ts": {
+      "s": 0,
+      "p": 0,
+      "d": 0,
+      "o": 0,
+      "v": 0,
+      "b": 0
+    },
     "src/graph-merge/historical-base.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -49,15 +49,15 @@
       "b": 0
     },
     "src/graph-merge/merge.ts": {
-      "s": 10,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 9,
       "v": 0,
-      "b": 8
+      "b": 5
     },
     "src/graph-merge/mutation-plan.ts": {
-      "s": 9,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -65,15 +65,15 @@
       "b": 0
     },
     "src/graph-merge/namespace-fork.ts": {
-      "s": 8,
+      "s": 6,
       "p": 0,
       "d": 0,
-      "o": 6,
+      "o": 2,
       "v": 0,
-      "b": 28
+      "b": 5
     },
     "src/graph-merge/plan-structure.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -81,12 +81,12 @@
       "b": 0
     },
     "src/graph-merge/provenance-store.ts": {
-      "s": 5,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 1,
       "v": 0,
-      "b": 11
+      "b": 3
     },
     "src/graph-merge/similarity.ts": {
       "s": 0,
@@ -94,11 +94,11 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/graph-merge/sparse-candidate-branch.ts": {
-      "s": 4,
-      "p": 2,
+      "s": 1,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
@@ -113,20 +113,20 @@
       "b": 0
     },
     "src/graph-merge/state-diff.ts": {
-      "s": 4,
-      "p": 2,
+      "s": 0,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 8
+      "b": 6
     },
     "src/graph-merge/store-operation.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
-      "d": 1,
+      "d": 0,
       "o": 2,
       "v": 0,
-      "b": 2
+      "b": 1
     },
     "src/graph-merge/working-copy.ts": {
       "s": 3,
@@ -137,7 +137,7 @@
       "b": 1
     },
     "src/identity/interchange-read.ts": {
-      "s": 3,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -145,7 +145,7 @@
       "b": 5
     },
     "src/identity/lineage-evidence.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -153,7 +153,7 @@
       "b": 4
     },
     "src/identity/schema-transition.ts": {
-      "s": 6,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 4,
@@ -161,7 +161,7 @@
       "b": 8
     },
     "src/identity/separation.ts": {
-      "s": 5,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -169,7 +169,7 @@
       "b": 15
     },
     "src/identity/service-components.ts": {
-      "s": 4,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -177,7 +177,7 @@
       "b": 7
     },
     "src/identity/service-facade.ts": {
-      "s": 4,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -193,7 +193,7 @@
       "b": 3
     },
     "src/identity/service-maintenance.ts": {
-      "s": 10,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 1,
@@ -201,7 +201,7 @@
       "b": 24
     },
     "src/identity/service-mutation.ts": {
-      "s": 6,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -209,7 +209,7 @@
       "b": 20
     },
     "src/identity/service-read.ts": {
-      "s": 8,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -225,15 +225,15 @@
       "b": 2
     },
     "src/identity/sql-target.ts": {
-      "s": 1,
-      "p": 1,
+      "s": 0,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
       "b": 3
     },
     "src/identity/transition-log.ts": {
-      "s": 6,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -249,7 +249,7 @@
       "b": 5
     },
     "src/interchange/export.ts": {
-      "s": 3,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -257,8 +257,8 @@
       "b": 4
     },
     "src/interchange/import.ts": {
-      "s": 11,
-      "p": 1,
+      "s": 2,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
@@ -273,7 +273,7 @@
       "b": 1
     },
     "src/interchange/trusted-import.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -305,7 +305,7 @@
       "b": 10
     },
     "src/provenance/transition.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -321,54 +321,6 @@
       "b": 0
     },
     "src/query/builder/executable-aggregate-query.ts": {
-      "s": 2,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
-    },
-    "src/query/builder/executable-projection-query.ts": {
-      "s": 3,
-      "p": 1,
-      "d": 0,
-      "o": 1,
-      "v": 0,
-      "b": 4
-    },
-    "src/query/builder/executable-query.ts": {
-      "s": 3,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 8
-    },
-    "src/query/builder/one-statement-batch.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
-    },
-    "src/query/builder/prepared-query.ts": {
-      "s": 2,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 6
-    },
-    "src/query/builder/relation.ts": {
-      "s": 4,
-      "p": 0,
-      "d": 0,
-      "o": 1,
-      "v": 0,
-      "b": 4
-    },
-    "src/query/builder/render-query-sql.ts": {
       "s": 0,
       "p": 0,
       "d": 0,
@@ -376,8 +328,56 @@
       "v": 0,
       "b": 1
     },
+    "src/query/builder/executable-projection-query.ts": {
+      "s": 0,
+      "p": 0,
+      "d": 0,
+      "o": 0,
+      "v": 0,
+      "b": 1
+    },
+    "src/query/builder/executable-query.ts": {
+      "s": 0,
+      "p": 0,
+      "d": 0,
+      "o": 0,
+      "v": 0,
+      "b": 1
+    },
+    "src/query/builder/one-statement-batch.ts": {
+      "s": 0,
+      "p": 0,
+      "d": 0,
+      "o": 0,
+      "v": 0,
+      "b": 1
+    },
+    "src/query/builder/prepared-query.ts": {
+      "s": 0,
+      "p": 0,
+      "d": 0,
+      "o": 0,
+      "v": 0,
+      "b": 1
+    },
+    "src/query/builder/relation.ts": {
+      "s": 0,
+      "p": 0,
+      "d": 0,
+      "o": 0,
+      "v": 0,
+      "b": 1
+    },
+    "src/query/builder/render-query-sql.ts": {
+      "s": 0,
+      "p": 0,
+      "d": 0,
+      "o": 0,
+      "v": 0,
+      "b": 0
+    },
     "src/query/builder/terminal-query.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -393,15 +393,15 @@
       "b": 3
     },
     "src/query/builder/unionable-query.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 3
+      "b": 1
     },
     "src/query/compiler/schema.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -409,28 +409,28 @@
       "b": 2
     },
     "src/query/execution/schema-checked-read.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/schema/graph-templates.ts": {
-      "s": 5,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 5
+      "b": 3
     },
     "src/schema/manager.ts": {
-      "s": 24,
-      "p": 3,
+      "s": 3,
+      "p": 0,
       "d": 0,
       "o": 3,
       "v": 0,
-      "b": 30
+      "b": 21
     },
     "src/schema/tightening-preflight.ts": {
       "s": 0,
@@ -457,7 +457,7 @@
       "b": 1
     },
     "src/store/algorithms/breadth-first.ts": {
-      "s": 4,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -473,7 +473,7 @@
       "b": 1
     },
     "src/store/algorithms/degree.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -481,7 +481,7 @@
       "b": 0
     },
     "src/store/algorithms/directed-working-graph.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -489,7 +489,7 @@
       "b": 0
     },
     "src/store/algorithms/edge-weight-audit.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -505,15 +505,15 @@
       "b": 1
     },
     "src/store/algorithms/iterative-graph-operation.ts": {
-      "s": 5,
-      "p": 2,
+      "s": 0,
+      "p": 0,
       "d": 0,
       "o": 2,
       "v": 0,
-      "b": 5
+      "b": 4
     },
     "src/store/algorithms/label-propagation.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -521,7 +521,7 @@
       "b": 0
     },
     "src/store/algorithms/page-rank.ts": {
-      "s": 3,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -529,7 +529,7 @@
       "b": 0
     },
     "src/store/algorithms/weakly-connected-components.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -537,7 +537,7 @@
       "b": 0
     },
     "src/store/algorithms/weighted-shortest-path.ts": {
-      "s": 6,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -545,7 +545,7 @@
       "b": 0
     },
     "src/store/algorithms/widest-path-scores.ts": {
-      "s": 4,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -601,7 +601,7 @@
       "b": 4
     },
     "src/store/clear-graph-command.ts": {
-      "s": 3,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -617,7 +617,7 @@
       "b": 7
     },
     "src/store/collections/edge-collection.ts": {
-      "s": 6,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -625,7 +625,7 @@
       "b": 4
     },
     "src/store/collections/node-collection.ts": {
-      "s": 7,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -649,8 +649,8 @@
       "b": 0
     },
     "src/store/embedding-sync.ts": {
-      "s": 7,
-      "p": 7,
+      "s": 0,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
@@ -673,7 +673,7 @@
       "b": 2
     },
     "src/store/fulltext-rebuild.ts": {
-      "s": 13,
+      "s": 2,
       "p": 0,
       "d": 0,
       "o": 1,
@@ -681,8 +681,8 @@
       "b": 5
     },
     "src/store/fulltext-sync.ts": {
-      "s": 12,
-      "p": 2,
+      "s": 0,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
@@ -693,8 +693,9 @@
       "p": 0,
       "d": 0,
       "o": 0,
-      "v": 1,
-      "b": 1
+      "v": 0,
+      "b": 0,
+      "projectionMembers": ["createHistoryStoreBackendProjection"]
     },
     "src/store/insert-dispatch.ts": {
       "s": 0,
@@ -713,7 +714,7 @@
       "b": 1
     },
     "src/store/materialize-graph.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -721,23 +722,23 @@
       "b": 0
     },
     "src/store/materialize-indexes.ts": {
-      "s": 22,
-      "p": 10,
+      "s": 3,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 18
+      "b": 14
     },
     "src/store/materialize-removals.ts": {
-      "s": 19,
-      "p": 6,
+      "s": 3,
+      "p": 0,
       "d": 0,
       "o": 2,
       "v": 0,
-      "b": 7
+      "b": 6
     },
     "src/store/materialize-shared.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -745,7 +746,7 @@
       "b": 2
     },
     "src/store/neighbors.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -913,7 +914,7 @@
       "b": 1
     },
     "src/store/recorded-adjacency.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -921,20 +922,21 @@
       "b": 1
     },
     "src/store/recorded-anchor-log.ts": {
-      "s": 6,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 1,
       "v": 0,
-      "b": 2
+      "b": 1
     },
     "src/store/recorded-capture.ts": {
-      "s": 22,
-      "p": 17,
+      "s": 1,
+      "p": 0,
       "d": 1,
-      "o": 6,
-      "v": 3,
-      "b": 17
+      "o": 5,
+      "v": 1,
+      "b": 14,
+      "projectionMembers": ["createRecordedBackend"]
     },
     "src/store/recorded-capture/clock.ts": {
       "s": 6,
@@ -945,7 +947,7 @@
       "b": 22
     },
     "src/store/recorded-capture/flush.ts": {
-      "s": 3,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -993,12 +995,16 @@
       "b": 4
     },
     "src/store/recorded-read-service.ts": {
-      "s": 4,
-      "p": 1,
+      "s": 0,
+      "p": 0,
       "d": 0,
       "o": 0,
-      "v": 3,
-      "b": 11
+      "v": 0,
+      "b": 5,
+      "projectionMembers": [
+        "recordedReadExecutionMembers",
+        "createRecordedReadBackend"
+      ]
     },
     "src/store/resolved-mutation-set.ts": {
       "s": 0,
@@ -1033,15 +1039,15 @@
       "b": 1
     },
     "src/store/search.ts": {
-      "s": 7,
-      "p": 5,
+      "s": 1,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 9
+      "b": 3
     },
     "src/store/snapshot-isolation.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -1057,20 +1063,20 @@
       "b": 1
     },
     "src/store/store.ts": {
-      "s": 38,
-      "p": 10,
+      "s": 14,
+      "p": 0,
       "d": 5,
       "o": 18,
       "v": 4,
       "b": 89
     },
     "src/store/subgraph.ts": {
-      "s": 4,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 1
     },
     "src/store/types.ts": {
       "s": 0,

@@ -190,7 +190,7 @@ export type BackendCatalogProbes = Readonly<{
  * store paths that gracefully degrade or branch on catalog availability do not
  * scatter direct `.catalog` reads across `src/`.
  */
-export function resolveCatalog(
+function resolveCatalog(
   backend: Pick<GraphBackend, "catalog">,
 ): BackendCatalogProbes | undefined {
   return backend.catalog;

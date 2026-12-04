@@ -8,6 +8,7 @@
 import { type z } from "zod";
 
 import type { AtomicNodeProjection } from "../backend/capabilities/atomic-mutation-program";
+import { dispatch, hasStatement } from "../backend/statements";
 import { type NodeInsertProjection } from "../backend/types";
 import {
   type ResolvedEmbeddingField,
@@ -169,10 +170,13 @@ export async function syncEmbeddings(
   schema: z.ZodType,
   props: Record<string, unknown>,
 ): Promise<void> {
-  const { backend } = ctx;
+  const source = ctx.backend;
 
   // Check if backend supports embedding operations
-  if (!backend.upsertEmbedding || !backend.deleteEmbedding) {
+  if (
+    !hasStatement(source, "upsertEmbedding") ||
+    !hasStatement(source, "deleteEmbedding")
+  ) {
     return;
   }
 
@@ -187,7 +191,7 @@ export async function syncEmbeddings(
     const decision = resolveEmbeddingProjectionDecision(value);
     if (decision.kind === "upsert") {
       // Upsert the embedding
-      await backend.upsertEmbedding({
+      await dispatch(source, "upsertEmbedding", {
         graphId: ctx.graphId,
         nodeKind: ctx.nodeKind,
         nodeId: ctx.nodeId,
@@ -199,7 +203,7 @@ export async function syncEmbeddings(
       });
     } else if (decision.kind === "delete") {
       // Delete any existing embedding for this field
-      await backend.deleteEmbedding({
+      await dispatch(source, "deleteEmbedding", {
         graphId: ctx.graphId,
         nodeKind: ctx.nodeKind,
         nodeId: ctx.nodeId,
@@ -233,7 +237,10 @@ export async function syncEmbeddingsBatchForKind(
   }>[],
 ): Promise<void> {
   const { graphId, nodeKind, backend } = args;
-  if (!backend.upsertEmbedding || !backend.deleteEmbedding) {
+  if (
+    !hasStatement(backend, "upsertEmbedding") ||
+    !hasStatement(backend, "deleteEmbedding")
+  ) {
     return;
   }
 
@@ -256,9 +263,19 @@ export async function syncEmbeddingsBatchForKind(
     }
 
     if (rows.length > 0) {
-      if (backend.upsertEmbeddingBatch === undefined) {
+      if (hasStatement(backend, "upsertEmbeddingBatch")) {
+        await dispatch(backend, "upsertEmbeddingBatch", {
+          graphId,
+          nodeKind,
+          fieldPath: field.fieldPath,
+          dimensions: field.dimensions,
+          metric: field.metric,
+          indexType: field.indexType,
+          rows,
+        });
+      } else {
         for (const row of rows) {
-          await backend.upsertEmbedding({
+          await dispatch(backend, "upsertEmbedding", {
             graphId,
             nodeKind,
             nodeId: row.nodeId,
@@ -269,16 +286,6 @@ export async function syncEmbeddingsBatchForKind(
             indexType: field.indexType,
           });
         }
-      } else {
-        await backend.upsertEmbeddingBatch({
-          graphId,
-          nodeKind,
-          fieldPath: field.fieldPath,
-          dimensions: field.dimensions,
-          metric: field.metric,
-          indexType: field.indexType,
-          rows,
-        });
       }
     }
 
@@ -307,15 +314,16 @@ async function deleteFieldEmbeddings(
     metric: field.metric,
     indexType: field.indexType,
   };
-  const deleteOne = backend.deleteEmbedding;
   // The same gate `deleteNodeEmbeddings` applies: no embedding support, no
   // embedding rows to delete.
-  if (deleteOne === undefined || nodeIds.length === 0) return;
-  if (backend.deleteEmbeddingBatch !== undefined) {
-    await backend.deleteEmbeddingBatch({ ...slot, nodeIds });
+  if (!hasStatement(backend, "deleteEmbedding") || nodeIds.length === 0) return;
+  if (hasStatement(backend, "deleteEmbeddingBatch")) {
+    await dispatch(backend, "deleteEmbeddingBatch", { ...slot, nodeIds });
     return;
   }
-  for (const nodeId of nodeIds) await deleteOne({ ...slot, nodeId });
+  for (const nodeId of nodeIds) {
+    await dispatch(backend, "deleteEmbedding", { ...slot, nodeId });
+  }
 }
 
 /**
@@ -331,10 +339,10 @@ export async function deleteNodeEmbeddings(
   ctx: EmbeddingSyncContext,
   schema: z.ZodType,
 ): Promise<void> {
-  const { backend } = ctx;
+  const source = ctx.backend;
 
   // Check if backend supports embedding operations
-  if (!backend.deleteEmbedding) {
+  if (!hasStatement(source, "deleteEmbedding")) {
     return;
   }
 
@@ -344,7 +352,7 @@ export async function deleteNodeEmbeddings(
   }
 
   for (const field of embeddingFields) {
-    await backend.deleteEmbedding({
+    await dispatch(source, "deleteEmbedding", {
       graphId: ctx.graphId,
       nodeKind: ctx.nodeKind,
       nodeId: ctx.nodeId,

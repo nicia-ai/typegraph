@@ -30,7 +30,6 @@ import {
   BATCH_POINT_READ,
   CONTRIBUTION_HEALTH,
 } from "../backend/capabilities/bundle-registry";
-import { resolveCatalog } from "../backend/capabilities/catalog";
 import {
   type RecordedTimeSession,
   requireRecordedTime,
@@ -86,6 +85,7 @@ import {
   type SchemaClearFenceSession,
 } from "../backend/schema-clear-fence";
 import { schemaKindHasRows } from "../backend/schema-kind-emptiness";
+import { dispatch, hasStatement, operationFacts } from "../backend/statements";
 import { gatewaySessionBackend } from "../backend/transaction-gateway";
 import {
   type AdapterBackend,
@@ -585,6 +585,7 @@ import {
   releaseSavepointState,
 } from "./savepoint-state";
 import { StoreSearch } from "./search-facade";
+import { withRootRead, withRootWrite } from "./statements";
 import {
   describeStore,
   type StoreDescription,
@@ -4593,80 +4594,84 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       return sources.map((source) => ({ source, edges: [] }));
     }
 
-    const readEndpointSet =
-      this.#baseBackend.findEdgesByHeterogeneousEndpointSet;
-    if (readEndpointSet === undefined) {
-      throw new ConfigurationError(
-        `store.${operation}() requires a backend that can read heterogeneous endpoint and edge-kind sets in set-oriented statements.`,
+    return withRootRead(this, async (source) => {
+      if (!hasStatement(source, "findEdgesByHeterogeneousEndpointSet")) {
+        throw new ConfigurationError(
+          `store.${operation}() requires a backend that can read heterogeneous endpoint and edge-kind sets in set-oriented statements.`,
+          {
+            backend: operationFacts(source).dialect,
+            capability: "findEdgesByHeterogeneousEndpointSet",
+            operation,
+          },
+          {
+            suggestion: `Use per-edge-kind ${side === "from" ? "bulkFindFrom" : "bulkFindTo"} calls explicitly if that round-trip tradeoff is acceptable.`,
+          },
+        );
+      }
+
+      const limitPerInput = options?.limitPerInput;
+      if (
+        limitPerInput !== undefined &&
+        (!Number.isInteger(limitPerInput) || limitPerInput <= 0)
+      ) {
+        throw new ValidationError(
+          "bulk endpoint reads require limitPerInput to be a positive integer",
+          {
+            entityType: "edge",
+            kind: params.edgeKinds.join(","),
+            issues: [
+              {
+                path: "limitPerInput",
+                message: `Expected a positive integer, received ${String(limitPerInput)}`,
+                code: "invalid_value",
+              },
+            ],
+          },
+        );
+      }
+
+      const temporal = resolveTemporalReadParams(
+        options,
+        this.#graph.defaults.temporalMode,
+      );
+      const endpoints: FindEdgesByHeterogeneousEndpointSetParams["endpoints"] =
+        sources;
+      const rows = await dispatch(
+        source,
+        "findEdgesByHeterogeneousEndpointSet",
         {
-          backend: this.#baseBackend.dialect,
-          capability: "findEdgesByHeterogeneousEndpointSet",
-          operation,
-        },
-        {
-          suggestion: `Use per-edge-kind ${side === "from" ? "bulkFindFrom" : "bulkFindTo"} calls explicitly if that round-trip tradeoff is acceptable.`,
+          graphId: this.graphId,
+          side,
+          endpoints,
+          edgeKinds: params.edgeKinds,
+          ...(limitPerInput !== undefined &&
+            operationFacts(source).capabilities.windowFunctions && {
+              limitPerEndpoint: limitPerInput,
+            }),
+          ...temporal,
         },
       );
-    }
 
-    const limitPerInput = options?.limitPerInput;
-    if (
-      limitPerInput !== undefined &&
-      (!Number.isInteger(limitPerInput) || limitPerInput <= 0)
-    ) {
-      throw new ValidationError(
-        "bulk endpoint reads require limitPerInput to be a positive integer",
-        {
-          entityType: "edge",
-          kind: params.edgeKinds.join(","),
-          issues: [
-            {
-              path: "limitPerInput",
-              message: `Expected a positive integer, received ${String(limitPerInput)}`,
-              code: "invalid_value",
-            },
-          ],
-        },
-      );
-    }
+      const edgesBySource = new Map<string, GraphEdgeForKinds<G, K>[]>();
+      for (const row of rows) {
+        const edge = rowToEdge(row) as GraphEdgeForKinds<G, K>;
+        const key =
+          side === "from" ?
+            `${edge.fromKind}\0${edge.fromId}`
+          : `${edge.toKind}\0${edge.toId}`;
+        const bucket = edgesBySource.get(key);
+        if (bucket === undefined) edgesBySource.set(key, [edge]);
+        else bucket.push(edge);
+      }
 
-    const temporal = resolveTemporalReadParams(
-      options,
-      this.#graph.defaults.temporalMode,
-    );
-    const endpoints: FindEdgesByHeterogeneousEndpointSetParams["endpoints"] =
-      sources;
-    const rows = await readEndpointSet({
-      graphId: this.graphId,
-      side,
-      endpoints,
-      edgeKinds: params.edgeKinds,
-      ...(limitPerInput !== undefined &&
-        this.#baseBackend.capabilities.windowFunctions && {
-          limitPerEndpoint: limitPerInput,
-        }),
-      ...temporal,
-    });
-
-    const edgesBySource = new Map<string, GraphEdgeForKinds<G, K>[]>();
-    for (const row of rows) {
-      const edge = rowToEdge(row) as GraphEdgeForKinds<G, K>;
-      const key =
-        side === "from" ?
-          `${edge.fromKind}\0${edge.fromId}`
-        : `${edge.toKind}\0${edge.toId}`;
-      const bucket = edgesBySource.get(key);
-      if (bucket === undefined) edgesBySource.set(key, [edge]);
-      else bucket.push(edge);
-    }
-
-    return sources.map((source) => {
-      const bucket = edgesBySource.get(`${source.kind}\0${source.id}`) ?? [];
-      const edges =
-        limitPerInput === undefined ?
-          [...bucket]
-        : bucket.slice(0, limitPerInput);
-      return { source, edges };
+      return sources.map((source) => {
+        const bucket = edgesBySource.get(`${source.kind}\0${source.id}`) ?? [];
+        const edges =
+          limitPerInput === undefined ?
+            [...bucket]
+          : bucket.slice(0, limitPerInput);
+        return { source, edges };
+      });
     });
   }
 
@@ -6375,7 +6380,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         },
       );
     }
-    if (txBackend.upsertHeterogeneousNodes === undefined) {
+    if (!hasStatement(txBackend, "upsertHeterogeneousNodes")) {
       throw new UnsupportedBackendCapabilityError(
         "tx.writeNodeUpsertBatch()",
         "exact-session heterogeneous node upsert program",
@@ -6386,15 +6391,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       operation,
       this.graphId,
       (target) => {
-        const upsert = target.upsertHeterogeneousNodes;
-        if (upsert === undefined) {
+        if (!hasStatement(target, "upsertHeterogeneousNodes")) {
           throw new UnsupportedBackendCapabilityError(
             "tx.writeNodeUpsertBatch()",
             "exact-session heterogeneous node upsert program",
             { dialect: target.dialect },
           );
         }
-        return upsert({
+        return dispatch(target, "upsertHeterogeneousNodes", {
           entries: validated,
           schemaFence: {
             graphId: this.graphId,
@@ -7057,7 +7061,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               boundGetNodes === undefined ?
                 await settleAll(
                   ids.map(
-                    (id) => () => backend.getNode(this.graphId, kind, id),
+                    (id) => () =>
+                      dispatch(backend, "getNode", this.graphId, kind, id),
                   ),
                 )
               : await boundGetNodes.getNodes(this.graphId, kind, ids);
@@ -7320,11 +7325,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ) ?
         this.#statementExecution
       : undefined;
-    const catalog = resolveCatalog(controlTarget);
+    const catalogTablesExist = hasStatement(
+      controlTarget,
+      "catalog.tablesExist",
+    );
     const vectorTables = this.#vectorStorageTableNames();
     const canClearVectorsInTransaction =
       vectorTables.length === 0 ||
-      (targetStatementExecution !== undefined && catalog !== undefined);
+      (targetStatementExecution !== undefined && catalogTablesExist);
     if (execution.mode === "existing" && !canClearVectorsInTransaction) {
       throw new UnsupportedBackendCapabilityError(
         "tx.clear()",
@@ -7353,13 +7361,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // provision `revision_origins`. Verify presence before acquiring locks
       // or deleting any rows so a missing relation refuses cleanly without
       // aborting a PostgreSQL transaction or leaving a partial clear.
-      if (catalog === undefined) {
+      const catalogAbsent = !catalogTablesExist;
+      if (catalogAbsent) {
         // Custom backends may support revision origins while omitting the
         // optional catalog. Probe the relation directly on the actual
         // transaction handle behind a savepoint before deleting anything so a
         // missing table refuses cleanly and keeps PostgreSQL sessions usable.
         const probeOriginRelation = async (): Promise<void> => {
-          await controlTarget.execute(
+          await dispatch(
+            controlTarget,
+            "execute",
             asCompiledSelectSql(
               sql`SELECT 1 FROM ${schema.revisionOriginsTable} WHERE graph_id = ${this.graphId} LIMIT 0`,
             ),
@@ -7383,9 +7394,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           },
         );
       } else {
-        const [originTableState] = await catalog.tablesExist([
-          schema.tables.revisionOrigins,
-        ]);
+        const [originTableState] = await dispatch(
+          controlTarget,
+          "catalog.tablesExist",
+          [schema.tables.revisionOrigins],
+        );
         if (originTableState?.exists !== true) {
           throw new ConfigurationError(
             `tx.clear() requires the revision-origins relation (${schema.tables.revisionOrigins}) to rotate the graph's revision origin, but it does not exist.`,
@@ -7530,7 +7543,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       : undefined;
 
     const executeMutations = async (): Promise<boolean> => {
-      await clearGraphData(this.graphId);
+      if (clearGraphData === "clearGraph") {
+        await dispatch(controlTarget, "clearGraph", this.graphId);
+      } else {
+        await dispatch(
+          controlTarget,
+          "clearGraphPreservingContributionMaterializations",
+          this.graphId,
+        );
+      }
 
       // `clearGraph` is graph-agnostic and can't reach the strategy-owned
       // per-`(kind, field)` vector tables, so delete this graph's rows from
@@ -7539,13 +7560,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       if (
         vectorTables.length > 0 &&
         targetStatementExecution !== undefined &&
-        catalog !== undefined
+        catalogTablesExist
       ) {
         const { executeStatement } = statementExecutionMembers(
           controlTarget,
           targetStatementExecution,
         );
-        const states = await catalog.tablesExist(vectorTables);
+        const states = await dispatch(
+          controlTarget,
+          "catalog.tablesExist",
+          vectorTables,
+        );
         for (const state of states) {
           if (!state.exists) continue;
           await executeStatement(
@@ -7663,30 +7688,32 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * the in-memory registry (not the DB schema, which `clearGraph` just wiped).
    */
   async #clearVectorStorage(): Promise<void> {
-    const backend = this.#baseBackend;
     const strategy = this.#vectorStrategy();
-    if (strategy === undefined || backend.executeDdl === undefined) return;
+    if (strategy === undefined) return;
 
-    for (const [nodeKind, nodeType] of this.#registry.nodeKinds) {
-      for (const field of resolveEmbeddingFields(nodeType.schema)) {
-        const slot: VectorSlot = {
-          graphId: this.graphId,
-          nodeKind,
-          fieldPath: field.fieldPath,
-          dimensions: field.dimensions,
-          metric: field.metric,
-          indexType: field.indexType,
-        };
-        for (const ddl of strategy.buildDropStorage(slot)) {
-          await backend.executeDdl(ddl);
-        }
-        for (const contribution of strategy.ownedTables(slot)) {
-          for (const ddl of contribution.createDdl) {
-            await backend.executeDdl(ddl);
+    await withRootWrite(this, async (source) => {
+      if (!hasStatement(source, "executeDdl")) return;
+      for (const [nodeKind, nodeType] of this.#registry.nodeKinds) {
+        for (const field of resolveEmbeddingFields(nodeType.schema)) {
+          const slot: VectorSlot = {
+            graphId: this.graphId,
+            nodeKind,
+            fieldPath: field.fieldPath,
+            dimensions: field.dimensions,
+            metric: field.metric,
+            indexType: field.indexType,
+          };
+          for (const ddl of strategy.buildDropStorage(slot)) {
+            await dispatch(source, "executeDdl", ddl);
+          }
+          for (const contribution of strategy.ownedTables(slot)) {
+            for (const ddl of contribution.createDdl) {
+              await dispatch(source, "executeDdl", ddl);
+            }
           }
         }
       }
-    }
+    });
   }
 
   // === Lifecycle ===
@@ -7719,7 +7746,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * ```
    */
   async refreshStatistics(): Promise<void> {
-    await this.#backend.refreshStatistics();
+    await withRootWrite(this, (operation) =>
+      dispatch(operation, "refreshStatistics"),
+    );
   }
 
   #evolutionPlanningTarget(
@@ -7878,7 +7907,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           );
           await assertEvolutionPlanBaseline(
             plan,
-            await target.getActiveSchema(this.graphId),
+            await dispatch(baselineOperation, "getActiveSchema", this.graphId),
           );
           // The admission is handed over to the recorded transaction's own
           // call, never released before it (`#runAdoptedRecordedTransaction`).
@@ -7924,7 +7953,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     if (
       requirements.vectorSlots.length > 0 &&
       (this.#backend.capabilities.vector?.supported !== true ||
-        this.#backend.ensureVectorSlotContributions === undefined)
+        !hasStatement(this.#backend, "ensureVectorSlotContributions"))
     ) {
       throw new UnsupportedBackendCapabilityError(
         "store.withEvolvedTransaction()",
@@ -8125,7 +8154,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       });
     }
     if (options?.source !== "cached") {
-      const activeRow = await this.#backend.getActiveSchema(this.graphId);
+      const activeRow = await withRootRead(this, (operation) =>
+        dispatch(operation, "getActiveSchema", this.graphId),
+      );
       if (activeRow === undefined) {
         throw new ConfigurationError(
           "Planning requires an initialized schema.",
@@ -8188,7 +8219,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       return this;
     }
     // Reconciliation is read-only: missing bootstrap storage must never cause DDL.
-    const active = await this.#backend.getActiveSchema(this.graphId);
+    const active = await withRootRead(this, (operation) =>
+      dispatch(operation, "getActiveSchema", this.graphId),
+    );
     if (
       active === undefined ||
       (minVersion !== undefined && active.version < minVersion)
@@ -8700,7 +8733,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const { activeRow, baseline } = await this.#loadCaughtUp("reembed");
     const backend = this.#baseBackend;
     const strategy = backend.vectorStrategy;
-    if (strategy === undefined || backend.executeDdl === undefined) {
+    if (strategy === undefined) {
       throw new ConfigurationError(
         "reembedVectorField requires a backend with a vector strategy and executeDdl.",
         {
@@ -8710,112 +8743,137 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         },
       );
     }
-    const declaration = (baseline.indexes ?? []).find(
-      (candidate): candidate is VectorIndexDeclaration =>
-        candidate.entity === "vector" &&
-        candidate.kind === kind &&
-        candidate.fieldPath === fieldPath,
-    );
-    if (declaration === undefined) {
-      throw new ConfigurationError(
-        `No embedding field "${kind}.${fieldPath}" is declared in the active schema.`,
-        { kind, fieldPath, operation: "reembed" },
-      );
-    }
-
-    const slot: VectorSlot = {
-      graphId: this.graphId,
-      nodeKind: kind,
-      fieldPath,
-      dimensions: declaration.dimensions,
-      metric: declaration.metric,
-      indexType: declaration.indexType,
-    };
-
-    // Recreate storage at the new dimension: drop, then re-create the per-
-    // field table the strategy owns (libSQL/sqlite-vec also (re)create their
-    // index/vtable here; pgvector's index is built via createVectorIndex
-    // below). `ensureVectorSlotContribution({ force: true })` re-runs the
-    // table DDL AND re-stamps the durable contribution marker at the new
-    // signature, bypassing the drift-guard — this is the sanctioned shape
-    // change. Without the marker reset, the post-reembed runtime assert would
-    // see a stale marker and refuse every write. Backends without the marker
-    // method (custom, pre-#135) fall back to raw recreate DDL.
-    for (const ddl of strategy.buildDropStorage(slot)) {
-      await backend.executeDdl(ddl);
-    }
-    if (backend.ensureVectorSlotContribution === undefined) {
-      for (const contribution of strategy.ownedTables(slot)) {
-        for (const ddl of contribution.createDdl) {
-          await backend.executeDdl(ddl);
-        }
+    const declaration = await withRootWrite(this, async (source) => {
+      if (!hasStatement(source, "executeDdl")) {
+        throw new ConfigurationError(
+          "reembedVectorField requires a backend with a vector strategy and executeDdl.",
+          {
+            backend: operationFacts(source).dialect,
+            capability: "vector",
+            operation: "reembed",
+          },
+        );
       }
-    } else {
-      await backend.ensureVectorSlotContribution(slot, { force: true });
-    }
+      const declaration = (baseline.indexes ?? []).find(
+        (candidate): candidate is VectorIndexDeclaration =>
+          candidate.entity === "vector" &&
+          candidate.kind === kind &&
+          candidate.fieldPath === fieldPath,
+      );
+      if (declaration === undefined) {
+        throw new ConfigurationError(
+          `No embedding field "${kind}.${fieldPath}" is declared in the active schema.`,
+          { kind, fieldPath, operation: "reembed" },
+        );
+      }
 
-    // Whether this backend would actually materialize an ANN index for the
-    // declared slot — brute-force-only ("none") slots and index types the
-    // backend doesn't advertise are skipped. Gates both the index (re)build
-    // and the materialization-marker reset below so they stay in lockstep.
-    const declaredIndexMaterializes =
-      declaration.indexType !== "none" &&
-      backend.capabilities.vector?.indexTypes.includes(
-        declaration.indexType,
-      ) === true;
-
-    // (Re)build the ANN index with the field's DECLARED tuning. The table was
-    // just recreated above, so createVectorIndex's own ensure is a safe no-op
-    // even if the latch is stale.
-    if (declaredIndexMaterializes && backend.createVectorIndex !== undefined) {
-      await backend.createVectorIndex({
+      const slot: VectorSlot = {
         graphId: this.graphId,
         nodeKind: kind,
         fieldPath,
         dimensions: declaration.dimensions,
         metric: declaration.metric,
         indexType: declaration.indexType,
-        indexParams: {
-          m: declaration.indexParams.m,
-          efConstruction: declaration.indexParams.efConstruction,
-          ...(declaration.indexParams.lists === undefined ?
-            {}
-          : { lists: declaration.indexParams.lists }),
-        },
-      });
-    }
+      };
 
-    // Reset the index-materialization marker so a later materializeIndexes()
-    // sees the new-dimension signature as already materialized, not as drift.
-    if (
-      declaredIndexMaterializes &&
-      backend.recordIndexMaterialization !== undefined
-    ) {
-      const tableName = strategy.tableName(this.graphId, kind, fieldPath);
-      const signature = await computeIndexSignature(
-        backend.dialect,
-        tableName,
-        declaration,
+      // Recreate storage at the new dimension: drop, then re-create the per-
+      // field table the strategy owns (libSQL/sqlite-vec also (re)create their
+      // index/vtable here; pgvector's index is built via createVectorIndex
+      // below). `ensureVectorSlotContribution({ force: true })` re-runs the
+      // table DDL AND re-stamps the durable contribution marker at the new
+      // signature, bypassing the drift-guard — this is the sanctioned shape
+      // change. Without the marker reset, the post-reembed runtime assert would
+      // see a stale marker and refuse every write. Backends without the marker
+      // method (custom, pre-#135) fall back to raw recreate DDL.
+      for (const ddl of strategy.buildDropStorage(slot)) {
+        await dispatch(source, "executeDdl", ddl);
+      }
+      const requiresRawRecreate = !hasStatement(
+        source,
+        "ensureVectorSlotContribution",
       );
-      const now = nowIso();
-      await backend.recordIndexMaterialization({
-        indexName: vectorStatusKey(this.graphId, declaration.name),
-        graphId: this.graphId,
-        entity: "vector",
-        kind,
-        signature,
-        schemaVersion: activeRow.version,
-        attemptedAt: now,
-        materializedAt: now,
-        error: undefined,
-      });
-    }
+      if (requiresRawRecreate) {
+        for (const contribution of strategy.ownedTables(slot)) {
+          for (const ddl of contribution.createDdl) {
+            await dispatch(source, "executeDdl", ddl);
+          }
+        }
+      } else {
+        await dispatch(source, "ensureVectorSlotContribution", slot, {
+          force: true,
+        });
+      }
+
+      // Whether this backend would actually materialize an ANN index for the
+      // declared slot — brute-force-only ("none") slots and index types the
+      // backend doesn't advertise are skipped. Gates both the index (re)build
+      // and the materialization-marker reset below so they stay in lockstep.
+      const declaredIndexMaterializes =
+        declaration.indexType !== "none" &&
+        operationFacts(source).capabilities.vector?.indexTypes.includes(
+          declaration.indexType,
+        ) === true;
+
+      // (Re)build the ANN index with the field's DECLARED tuning. The table was
+      // just recreated above, so createVectorIndex's own ensure is a safe no-op
+      // even if the latch is stale.
+      if (
+        declaredIndexMaterializes &&
+        hasStatement(source, "createVectorIndex")
+      ) {
+        await dispatch(source, "createVectorIndex", {
+          graphId: this.graphId,
+          nodeKind: kind,
+          fieldPath,
+          dimensions: declaration.dimensions,
+          metric: declaration.metric,
+          indexType: declaration.indexType,
+          indexParams: {
+            m: declaration.indexParams.m,
+            efConstruction: declaration.indexParams.efConstruction,
+            ...(declaration.indexParams.lists === undefined ?
+              {}
+            : { lists: declaration.indexParams.lists }),
+          },
+        });
+      }
+
+      // Reset the index-materialization marker so a later materializeIndexes()
+      // sees the new-dimension signature as already materialized, not as drift.
+      if (
+        declaredIndexMaterializes &&
+        hasStatement(source, "recordIndexMaterialization")
+      ) {
+        const tableName = strategy.tableName(this.graphId, kind, fieldPath);
+        const signature = await computeIndexSignature(
+          operationFacts(source).dialect,
+          tableName,
+          declaration,
+        );
+        const now = nowIso();
+        await dispatch(source, "recordIndexMaterialization", {
+          indexName: vectorStatusKey(this.graphId, declaration.name),
+          graphId: this.graphId,
+          entity: "vector",
+          kind,
+          signature,
+          schemaVersion: activeRow.version,
+          attemptedAt: now,
+          materializedAt: now,
+          error: undefined,
+        });
+      }
+      return declaration;
+    });
 
     if (options?.embed === undefined) {
       return { recreated: true, reembedded: 0 };
     }
 
-    if (backend.upsertEmbedding === undefined) {
+    const canUpsertEmbedding = await withRootRead(this, (source) =>
+      Promise.resolve(hasStatement(source, "upsertEmbedding")),
+    );
+    if (!canUpsertEmbedding) {
       throw new ConfigurationError(
         "reembedVectorField with an `embed` callback requires a backend that supports upsertEmbedding.",
         {
@@ -8828,7 +8886,6 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
 
     // Re-embed: page the kind's nodes, compute vectors, upsert. Offset paging
     // is stable because upserts target the per-field table, not the nodes table.
-    const upsertEmbedding = backend.upsertEmbedding;
     const batchSize = options.batchSize ?? DEFAULT_REEMBED_BATCH_SIZE;
     const collection = this.getNodeCollectionOrThrow(kind);
     let reembedded = 0;
@@ -8840,21 +8897,23 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       })) as readonly Node[];
       if (batch.length === 0) break;
       const vectors = await options.embed(batch);
-      for (const node of batch) {
-        const embedding = vectors.get(node.id);
-        if (embedding === undefined) continue;
-        await upsertEmbedding({
-          graphId: this.graphId,
-          nodeKind: kind,
-          nodeId: node.id,
-          fieldPath,
-          embedding,
-          dimensions: declaration.dimensions,
-          metric: declaration.metric,
-          indexType: declaration.indexType,
-        });
-        reembedded += 1;
-      }
+      await withRootWrite(this, async (source) => {
+        for (const node of batch) {
+          const embedding = vectors.get(node.id);
+          if (embedding === undefined) continue;
+          await dispatch(source, "upsertEmbedding", {
+            graphId: this.graphId,
+            nodeKind: kind,
+            nodeId: node.id,
+            fieldPath,
+            embedding,
+            dimensions: declaration.dimensions,
+            metric: declaration.metric,
+            indexType: declaration.indexType,
+          });
+          reembedded += 1;
+        }
+      });
       offset += batch.length;
       if (batch.length < batchSize) break;
     }
@@ -8960,7 +9019,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    *   looked is indistinguishable from a clean database.
    */
   async verifyConstraintFences(): Promise<readonly ConstraintFenceViolation[]> {
-    const activeRow = await this.#baseBackend.getActiveSchema(this.graphId);
+    const activeRow = await withRootRead(this, (operation) =>
+      dispatch(operation, "getActiveSchema", this.graphId),
+    );
     const graph =
       activeRow === undefined ?
         this.#graph
@@ -10899,11 +10960,12 @@ async function materializeRuntimeContributions(
   backend: GraphBackend,
   graphId: string,
 ): Promise<void> {
-  if (backend.ensureRuntimeContributions) {
-    await backend.ensureRuntimeContributions(graphId);
+  if (hasStatement(backend, "ensureRuntimeContributions")) {
+    await dispatch(backend, "ensureRuntimeContributions", graphId);
     return;
   }
-  await backend.ensureFulltextTable?.(graphId);
+  if (hasStatement(backend, "ensureFulltextTable"))
+    await dispatch(backend, "ensureFulltextTable", graphId);
 }
 
 /**
@@ -10931,15 +10993,17 @@ async function materializeVectorContributions(
 ): Promise<void> {
   if (backend.capabilities.vector?.supported !== true) return;
   const slots = resolveGraphVectorSlots(graph);
-  const ensureVectorSlotContributions = backend.ensureVectorSlotContributions;
-  if (ensureVectorSlotContributions !== undefined) {
-    await ensureVectorSlotContributions(slots, { onDrift: "skip" });
+  if (hasStatement(backend, "ensureVectorSlotContributions")) {
+    await dispatch(backend, "ensureVectorSlotContributions", slots, {
+      onDrift: "skip",
+    });
     return;
   }
-  const ensureVectorSlotContribution = backend.ensureVectorSlotContribution;
-  if (ensureVectorSlotContribution === undefined) return;
+  if (!hasStatement(backend, "ensureVectorSlotContribution")) return;
   for (const slot of slots) {
-    await ensureVectorSlotContribution(slot, { onDrift: "skip" });
+    await dispatch(backend, "ensureVectorSlotContribution", slot, {
+      onDrift: "skip",
+    });
   }
 }
 
@@ -11375,8 +11439,8 @@ async function prepareStoreWithSchema<G extends GraphDef>(
     options?.revisionTracking === true &&
     options.history !== true &&
     options.revisionJournal !== false &&
-    backend.lineage === undefined &&
-    backend.ensureRevisionChangesJournal !== undefined
+    !hasStatement(backend, "lineage.revision") &&
+    hasStatement(backend, "ensureRevisionChangesJournal")
   ) {
     await installRevisionChangesJournal(backend);
   }

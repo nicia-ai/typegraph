@@ -4504,17 +4504,17 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     readonly findActiveEdgesBySourceV1: {
         readonly kind: "reasoned";
         readonly reason: "Versioned active-only source read for bounded oneActive candidate planning. Custom backends without it keep the complete-clone path.";
-        readonly accesses: 2;
+        readonly accesses: 3;
     };
     readonly findNodesAcrossKinds: {
         readonly kind: "reasoned";
         readonly reason: "Optional graph-wide merge enumeration. Custom backends retain the per-kind keyset path with identical row semantics.";
-        readonly accesses: 2;
+        readonly accesses: 3;
     };
     readonly findEdgesAcrossKinds: {
         readonly kind: "reasoned";
         readonly reason: "Optional graph-wide merge enumeration. Custom backends retain the per-kind keyset path with identical row semantics.";
-        readonly accesses: 2;
+        readonly accesses: 3;
     };
     readonly findEdgesConnectedToNodes: {
         readonly kind: "reasoned";
@@ -4524,17 +4524,17 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     readonly findEdgesByMatchIdentity: {
         readonly kind: "reasoned";
         readonly reason: "Optional exact lookup for durable edge identity owners, including tombstones. Candidate planning uses it to seed active owners and falls back to full clone when the capability is absent or the owner is tombstoned.";
-        readonly accesses: 2;
+        readonly accesses: 3;
     };
     readonly clearGraphPreservingContributionMaterializations: {
         readonly kind: "reasoned";
         readonly reason: "First-party Store.clear lifecycle path that preserves contribution attestations while clearing graph data; custom backends without it retain their clearGraph behavior.";
-        readonly accesses: 1;
+        readonly accesses: 2;
     };
     readonly upsertHeterogeneousNodes: {
         readonly kind: "reasoned";
         readonly reason: "Exact-session PostgreSQL heterogeneous node upsert program.";
-        readonly accesses: 6;
+        readonly accesses: 7;
     };
     readonly adoptBaseSchema: {
         readonly kind: "reasoned";
@@ -4544,12 +4544,12 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     readonly assertBaseSchemaCurrent: {
         readonly kind: "reasoned";
         readonly reason: "SELECT-only sibling of base adoption, consulted by verified and graph-template entry points plus recorded pruning and the managed libSQL installation postcondition so incompatible storage fails before use. Custom backends may omit it only when they own base-schema compatibility themselves; lookup preserves the legacy no-gate contract, while pruning explicitly refuses a missing lifecycle assertion.";
-        readonly accesses: 5;
+        readonly accesses: 9;
     };
     readonly ensureEdgeMatchIdentityStorage: {
         readonly kind: "reasoned";
         readonly reason: "Focused privileged base-schema adoption hook. The versioned base-schema lifecycle calls it only while adopting an unstamped release because all edge writes name the nullable columns; runtime stores never consult it. Custom backends may omit it only when their durableEdgeMatchIdentity declaration promises independently provisioned storage.";
-        readonly accesses: 1;
+        readonly accesses: 2;
     };
     readonly claimEdgeCardinalityGuarded: {
         readonly kind: "reasoned";
@@ -4569,7 +4569,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     readonly bootstrapTables: {
         readonly kind: "reasoned";
         readonly reason: "One-shot provisioning hook consulted by createStore and the managed libSQL legacy fallback before any capability question exists; it has no operation that could refuse or degrade.";
-        readonly accesses: 4;
+        readonly accesses: 5;
     };
     readonly tableNames: {
         readonly kind: "reasoned";
@@ -4584,7 +4584,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     readonly commitSchemaVersionIfKindsEmpty: {
         readonly kind: "reasoned";
         readonly reason: "Schema-version write fence, a SchemaCommitBackend role member. Its absence is dispositioned by the schema manager's own gate, which is a write-pipeline decision, not a feature-family one.";
-        readonly accesses: 3;
+        readonly accesses: 5;
     };
     readonly commitSchemaVersionWithPreflight: {
         readonly kind: "reasoned";
@@ -4614,22 +4614,22 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     readonly registerGraphTemplate: {
         readonly kind: "reasoned";
         readonly reason: "Administrative template registration is gated by the graph-template facade, which refuses absent backends rather than treating a missing registry as an empty template set.";
-        readonly accesses: 2;
+        readonly accesses: 3;
     };
     readonly instantiateGraphTemplate: {
         readonly kind: "reasoned";
         readonly reason: "Administrative schema bootstrap operation, gated by the graph-template facade; it is not a runtime feature family because absence is a typed refusal before any graph write.";
-        readonly accesses: 2;
+        readonly accesses: 3;
     };
     readonly ensureIdentityTables: {
         readonly kind: "reasoned";
         readonly reason: "Identity DDL, gated by the identity construction gate (store.ts:918-935), which is the write-fence design's decision and must stay one owner there.";
-        readonly accesses: 4;
+        readonly accesses: 6;
     };
     readonly identityTableDdl: {
         readonly kind: "reasoned";
         readonly reason: "Same identity-DDL family as ensureIdentityTables. Adopted evolution adds one Store handoff of the DDL factory and one same-session catalog inspection before the fenced schema commit; both refuse absent DDL rather than skipping required storage.";
-        readonly accesses: 4;
+        readonly accesses: 6;
     };
     readonly recordedTableDdl: {
         readonly kind: "reasoned";
@@ -4654,7 +4654,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     readonly recordKindRemoval: {
         readonly kind: "reasoned";
         readonly reason: "Same kind-removal family as ensureKindRemovalsTable.";
-        readonly accesses: 4;
+        readonly accesses: 5;
     };
     readonly ensureReconciliationMarkersTable: {
         readonly kind: "reasoned";
@@ -4705,24 +4705,24 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "contributionProvisioning";
-        readonly ceiling: 1;
+        readonly ceiling: 2;
     };
     readonly assertVectorSlotInitialized: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "vectorSlotContributions";
-        readonly ceiling: 1;
+        readonly ceiling: 2;
     };
     readonly assertVectorSlotsInitialized: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "vectorSlotContributions";
-        readonly ceiling: 1;
+        readonly ceiling: 2;
     };
     readonly catalog: {
         readonly kind: "reasoned";
-        readonly reason: "Physical-schema introspection (table/index presence, PostgreSQL's invalid-index leftover state, normalized column types) a store path consults directly rather than through a bundle disposition; its own absence has one typed refusal naming it, not a per-operation fallback. That refusal lives in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory), so that refusal is not counted. The one counted access is the statement facade's facts forwarder (`operationFacts` in backend/statements.ts), which reads `catalog.indexBehavior` on behalf of its callers.";
-        readonly accesses: 1;
+        readonly reason: "Physical-schema introspection (table/index presence, PostgreSQL's invalid-index leftover state, normalized column types) a store path consults directly rather than through a bundle disposition; its own absence has one typed refusal naming it, not a per-operation fallback. That refusal lives in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory), so that refusal is not counted. The seven counted accesses are the statement facade's facts forwarder (`operationFacts` in backend/statements.ts), which reads `catalog.indexBehavior` on behalf of its callers; the Store's graph clear, which probes `catalog.tablesExist` before deciding whether it can clear vector tables inside its transaction and dispatches it for the revision-origin relation and for those vector tables; and index materialization (store/materialize-indexes.ts), which dispatches `catalog.indexStates` twice and `catalog.tablesExist` once.";
+        readonly accesses: 7;
     };
     readonly lineage: {
         readonly kind: "reasoned";
@@ -4744,7 +4744,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "rawStatementReuse";
-        readonly ceiling: 10;
+        readonly ceiling: 14;
     };
     readonly createVectorIndex: {
         readonly kind: "deferred";
@@ -4792,7 +4792,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "vectorOperations";
-        readonly ceiling: 1;
+        readonly ceiling: 2;
     };
     readonly ensureExtension: {
         readonly kind: "deferred";
@@ -4804,7 +4804,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "fulltextProvisioning";
-        readonly ceiling: 1;
+        readonly ceiling: 2;
     };
     readonly ensureIndexMaterializationsTable: {
         readonly kind: "deferred";
@@ -4828,13 +4828,13 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "vectorSlotContributions";
-        readonly ceiling: 4;
+        readonly ceiling: 5;
     };
     readonly ensureVectorSlotContributions: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "vectorSlotContributions";
-        readonly ceiling: 3;
+        readonly ceiling: 4;
     };
     readonly executeDdl: {
         readonly kind: "deferred";
@@ -4846,7 +4846,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "rawStatementReuse";
-        readonly ceiling: 11;
+        readonly ceiling: 19;
     };
     readonly executeTemporaryStatement: {
         readonly kind: "deferred";
@@ -4858,7 +4858,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "heterogeneousEndpointSetRead";
-        readonly ceiling: 7;
+        readonly ceiling: 10;
     };
     readonly fulltextSearch: {
         readonly kind: "deferred";
@@ -4966,7 +4966,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "trustedImport";
-        readonly ceiling: 1;
+        readonly ceiling: 2;
     };
     readonly compareAndSetNode: {
         readonly kind: "deferred";

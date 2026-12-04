@@ -108,6 +108,19 @@ export type Frozen = [
       "insertNodeIfAbsent"
     >
   >,
+  Assert<
+    Equal<
+      Extract<
+        | "tableExists"
+        | "executeSchemaDdl"
+        | "deleteSchemaVectorSlotContribution",
+        OptionalDispatchKey
+      >,
+      "tableExists" | "executeSchemaDdl" | "deleteSchemaVectorSlotContribution"
+    >
+  >,
+  Assert<Equal<DispatchArgs<"executeSchemaDdl">, [ddl: string]>>,
+  Assert<Equal<DispatchResult<"tableExists">, Promise<boolean>>>,
   // Arguments and results come from the member; session-taking ports drop the session.
   Assert<Equal<DispatchArgs<"getNode">, Parameters<GraphBackend["getNode"]>>>,
   Assert<

@@ -1,3 +1,4 @@
+import { dispatch } from "../../backend/statements";
 import type { GraphDef } from "../../core/define-graph";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
 import {
@@ -226,7 +227,9 @@ function applyNextLabels(
   context: IterativeGraphRunContext,
   iteration: number,
 ): Promise<readonly ChangedRow[]> {
-  return context.backend.execute<ChangedRow>(
+  return dispatch<ChangedRow>(
+    context.backend,
+    "execute",
     asCompiledScratchRowsSql(sql`
       UPDATE ${context.workingTable}
       SET label_id = next_label_id,
@@ -257,7 +260,9 @@ async function extractMemberships(
     minComponentSize === undefined ?
       sql.empty()
     : sql`WHERE component_size >= ${minComponentSize}`;
-  const rows = await context.backend.execute<MembershipRow>(
+  const rows = await dispatch<MembershipRow>(
+    context.backend,
+    "execute",
     asCompiledSelectSql(sql`
       WITH memberships AS (
         SELECT

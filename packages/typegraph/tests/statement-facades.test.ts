@@ -22,6 +22,7 @@ import {
 } from "../src/backend/command-contract";
 import {
   deriveBackend,
+  projectBackend,
   projectBackendWithout,
 } from "../src/backend/derive-backend";
 import type {
@@ -74,6 +75,21 @@ function sqliteBackend(): GraphBackend {
 }
 
 const BASE_REVISION = "base" as EngineRevision;
+const SCHEMA_WRITE_KEYS = [
+  "tableExists",
+  "executeSchemaDdl",
+  "deleteSchemaVectorSlotContribution",
+] as const;
+const PLAIN_SCOPE_KEYS = [
+  "dialect",
+  "capabilities",
+  "tableNames",
+  "fulltextStrategy",
+  "vectorStrategy",
+  "fenceSql",
+  "compileSql",
+  "getNode",
+] as const;
 
 const RELEASE_NOTHING: ReleaseUniquesByOwnerParams = {
   graphId: graph.id,
@@ -155,6 +171,68 @@ describe("dispatch and hasStatement", () => {
     expect((refusal as ConfigurationError).details).toEqual({
       code: "MEMBER_ABSENT",
       key: "insertNodeIfAbsent",
+    });
+  });
+
+  it("schema-write statement presence follows the backend object's members", async () => {
+    const backend = sqliteBackend();
+    await backend.transaction((transaction) => {
+      const plainScope = projectBackend(transaction, PLAIN_SCOPE_KEYS);
+      for (const key of SCHEMA_WRITE_KEYS) {
+        expect(hasStatement(plainScope, key)).toBe(false);
+      }
+      return Promise.resolve();
+    });
+
+    const schemaWriteTransaction = backend.schemaWriteTransaction;
+    if (schemaWriteTransaction === undefined) {
+      throw new Error("SQLite backend has no schema-write transaction");
+    }
+    await schemaWriteTransaction(graph.id, (transaction) => {
+      for (const key of SCHEMA_WRITE_KEYS) {
+        expect(hasStatement(transaction, key)).toBe(true);
+      }
+      return Promise.resolve();
+    });
+  });
+
+  it("dispatch refuses absent schema-write statements with MEMBER_ABSENT", async () => {
+    const backend = sqliteBackend();
+    await backend.transaction(async (transaction) => {
+      const plainScope = projectBackend(transaction, PLAIN_SCOPE_KEYS);
+      const refusals = await Promise.all([
+        Promise.resolve()
+          .then(() => dispatch(plainScope, "tableExists", "missing"))
+          .catch((error: unknown) => error),
+        Promise.resolve()
+          .then(() =>
+            dispatch(
+              plainScope,
+              "executeSchemaDdl",
+              "CREATE TABLE missing (id TEXT)",
+            ),
+          )
+          .catch((error: unknown) => error),
+        Promise.resolve()
+          .then(() =>
+            dispatch(plainScope, "deleteSchemaVectorSlotContribution", {
+              graphId: graph.id,
+              nodeKind: "Tag",
+              fieldPath: "missing",
+              dimensions: 1,
+              metric: "cosine",
+              indexType: "none",
+            }),
+          )
+          .catch((error: unknown) => error),
+      ]);
+      for (const [index, refusal] of refusals.entries()) {
+        expect(refusal).toBeInstanceOf(ConfigurationError);
+        expect((refusal as ConfigurationError).details).toEqual({
+          code: "MEMBER_ABSENT",
+          key: SCHEMA_WRITE_KEYS[index],
+        });
+      }
     });
   });
 

@@ -17,6 +17,7 @@
  * to add the cardinality half.
  */
 import { populatedSchemaKinds } from "../backend/schema-kind-emptiness";
+import { operationFacts } from "../backend/statements";
 import { type SchemaCommitPreflightBackend } from "../backend/types";
 import { MigrationError } from "../errors";
 import { createSqlSchema } from "../query/compiler/schema";
@@ -658,8 +659,8 @@ export function prepareSchemaTighteningPreflight(
           {
             graphId: params.graphId,
             registry: proposedRegistry,
-            schema: createSqlSchema(target.tableNames),
-            dialect: getDialect(target.dialect),
+            schema: createSqlSchema(operationFacts(target).tableNames),
+            dialect: getDialect(operationFacts(target).dialect),
             target,
             operation: "schema-commit:acyclic-tightening",
           },

@@ -13,6 +13,12 @@ import {
 } from "../backend/graph-relations";
 import { RECORDED_ANCHOR_RETENTION_COLUMN } from "../backend/recorded-storage";
 import { asControlSql } from "../backend/statement-class";
+import {
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import type { GraphBackend } from "../backend/types";
 import type { GraphDef } from "../core/define-graph";
 import { resolveGraphVectorSlots } from "../core/embedding";
@@ -38,6 +44,7 @@ import {
 import {
   enterOperation,
   openTransactionSession,
+  type OperationBackend,
   type StoreTransactionBackend,
 } from "../store/operation-scope";
 import { createStore, type Store } from "../store/store";
@@ -76,8 +83,8 @@ const CONTRIBUTION_MATERIALIZATIONS_TABLE =
   FORK_RELATION_NAMES.contributionMaterializations;
 const FULLTEXT_TABLE = FORK_RELATION_NAMES.fulltext;
 
-function hasFulltextStorage(backend: GraphBackend): boolean {
-  return backend.fulltextStrategy !== undefined;
+function hasFulltextStorage(source: StatementSource): boolean {
+  return operationFacts(source).fulltextStrategy !== undefined;
 }
 
 /**
@@ -85,9 +92,9 @@ function hasFulltextStorage(backend: GraphBackend): boolean {
  * graph-scoped relation the backend provisions. A backend with the fulltext
  * stack disabled has no fulltext table to read, copy or digest.
  */
-function forkRelationTables(backend: GraphBackend): readonly string[] {
+function forkRelationTables(source: StatementSource): readonly string[] {
   return graphRelationsProvisionedBy({
-    fulltext: hasFulltextStorage(backend),
+    fulltext: hasFulltextStorage(source),
   }).map((relation) => FORK_RELATION_NAMES[relation.key]);
 }
 const FORK_LEDGER = "typegraph_namespace_fork_operations";
@@ -161,7 +168,6 @@ const DIGEST_COLUMNS_ADDED_AFTER_FIRST_FORK_RELEASE: Readonly<
 const REQUIRED_RELATION_TABLES = requireDefined(DIGEST_BASELINES[0]);
 const CURRENT_DIGEST_BASELINE = requireDefined(DIGEST_BASELINES.at(-1));
 
-type QuerySession = Pick<GraphBackend, "execute" | "getActiveSchema">;
 type JsonRow = Readonly<Record<string, unknown>>;
 type RowEnvelope = Readonly<{ row: JsonRow }>;
 type ColumnRow = Readonly<{ column_name: string }>;
@@ -194,33 +200,34 @@ export type NamespaceFork<G extends GraphDef> = Readonly<{
 }>;
 
 function queryRows<T>(
-  session: QuerySession,
+  source: StatementSource,
   query: SqlFragment,
 ): Promise<readonly T[]> {
-  return session.execute<T>(asCompiledRowsSql(query));
+  return dispatch<T>(source, "execute", asCompiledRowsSql(query));
 }
 
 /** The only vector storage a fork can copy is bundled pgvector. */
 function vectorStorageOf(
-  backend: GraphBackend,
+  source: StatementSource,
 ): "none" | "pgvector" | "custom" {
-  const strategy = backend.vectorStrategy;
+  const strategy = operationFacts(source).vectorStrategy;
   if (strategy === undefined) return "none";
   return strategy === pgvectorStrategy ? "pgvector" : "custom";
 }
 
-function assertDefaultTables(backend: GraphBackend): void {
-  const fulltextStrategy = backend.fulltextStrategy;
+function assertDefaultTables(source: StatementSource): void {
+  const facts = operationFacts(source);
+  const fulltextStrategy = facts.fulltextStrategy;
   if (
-    backend.dialect !== "postgres" ||
-    vectorStorageOf(backend) === "custom" ||
+    facts.dialect !== "postgres" ||
+    vectorStorageOf(source) === "custom" ||
     (fulltextStrategy !== undefined && fulltextStrategy !== tsvectorStrategy)
   ) {
     throw new BranchError(
       "Namespace fork supports bundled PostgreSQL tables with the bundled pgvector and tsvector storage only.",
     );
   }
-  assertDefaultNameMap(backend.tableNames);
+  assertDefaultNameMap(facts.tableNames);
 }
 
 /**
@@ -243,8 +250,8 @@ function vectorRelations(graph: GraphDef): readonly string[] {
  */
 function assertMatchingVectorStorage(
   graph: GraphDef,
-  sourceBackend: GraphBackend,
-  targetBackend: GraphBackend,
+  sourceBackend: StatementSource,
+  targetBackend: StatementSource,
 ): void {
   if (resolveGraphVectorSlots(graph).length === 0) return;
   const source = vectorStorageOf(sourceBackend);
@@ -264,8 +271,8 @@ function assertMatchingVectorStorage(
  * content for a target's index to hold.
  */
 function assertMatchingFulltextStorage(
-  sourceBackend: GraphBackend,
-  targetBackend: GraphBackend,
+  sourceBackend: StatementSource,
+  targetBackend: StatementSource,
 ): void {
   const source = hasFulltextStorage(sourceBackend);
   const target = hasFulltextStorage(targetBackend);
@@ -277,12 +284,12 @@ function assertMatchingFulltextStorage(
 }
 
 async function presentRelations(
-  session: QuerySession,
+  source: StatementSource,
   tables: readonly string[],
 ): Promise<ReadonlySet<string>> {
   if (tables.length === 0) return new Set();
   const rows = await queryRows<Readonly<{ name: string }>>(
-    session,
+    source,
     sql`SELECT name FROM unnest(${tables}::text[]) AS name WHERE to_regclass(quote_ident(name)) IS NOT NULL`,
   );
   return new Set(rows.map((row) => row.name));
@@ -295,11 +302,11 @@ async function presentRelations(
  * exists, since a target prepared before it did holds no rows in it.
  */
 async function provisionedRelationTables(
-  session: QuerySession,
+  source: StatementSource,
   relationTables: readonly string[],
 ): Promise<readonly string[]> {
   const present = await presentRelations(
-    session,
+    source,
     relationTables.filter((table) => !REQUIRED_RELATION_TABLES.has(table)),
   );
   return relationTables.filter(
@@ -309,16 +316,16 @@ async function provisionedRelationTables(
 
 /** A relation that does not exist yet holds no rows for any graph. */
 async function vectorGraphRows(
-  session: QuerySession,
+  source: StatementSource,
   tables: readonly string[],
   graphId: string,
 ): Promise<readonly (readonly [string, readonly JsonRow[]])[]> {
-  const present = await presentRelations(session, tables);
+  const present = await presentRelations(source, tables);
   const relations: (readonly [string, readonly JsonRow[]])[] = [];
   for (const table of tables) {
     relations.push([
       table,
-      present.has(table) ? await graphRows(session, table, graphId) : [],
+      present.has(table) ? await graphRows(source, table, graphId) : [],
     ]);
   }
   return relations;
@@ -337,11 +344,11 @@ function assertDefaultNameMap(names: object | undefined): void {
 }
 
 async function columns(
-  session: QuerySession,
+  source: StatementSource,
   table: string,
 ): Promise<readonly string[]> {
   const rows = await queryRows<ColumnRow>(
-    session,
+    source,
     sql`SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ${table} AND is_generated = 'NEVER' ORDER BY ordinal_position`,
   );
   if (rows.length === 0)
@@ -352,12 +359,12 @@ async function columns(
 }
 
 async function graphRows(
-  session: QuerySession,
+  source: StatementSource,
   table: string,
   graphId: string,
 ): Promise<readonly JsonRow[]> {
   const rows = await queryRows<RowEnvelope>(
-    session,
+    source,
     sql`SELECT to_jsonb(row) AS row FROM ${sql.identifier(table)} AS row WHERE graph_id = ${graphId}`,
   );
   return rows.map((entry) => entry.row);
@@ -421,19 +428,19 @@ async function forkContentDigest(
  * on a target prepared before it did; it then holds no rows.
  */
 async function forkedGraphRows(
-  session: QuerySession,
+  source: StatementSource,
   graph: GraphDef,
   relationTables: readonly string[],
 ): Promise<readonly DigestedRelation[]> {
   const provisioned = new Set(
-    await provisionedRelationTables(session, relationTables),
+    await provisionedRelationTables(source, relationTables),
   );
   const relations: DigestedRelation[] = [];
   for (const table of relationTables) {
     relations.push([
       table,
       provisioned.has(table) ?
-        forkedRows(graph, table, await graphRows(session, table, graph.id))
+        forkedRows(graph, table, await graphRows(source, table, graph.id))
       : [],
     ]);
   }
@@ -441,26 +448,26 @@ async function forkedGraphRows(
 }
 
 async function digestGraph(
-  session: QuerySession,
+  source: StatementSource,
   graph: GraphDef,
   relationTables: readonly string[],
 ): Promise<string> {
   return forkContentDigest(
-    await forkedGraphRows(session, graph, relationTables),
-    await vectorGraphRows(session, vectorRelations(graph), graph.id),
+    await forkedGraphRows(source, graph, relationTables),
+    await vectorGraphRows(source, vectorRelations(graph), graph.id),
   );
 }
 
 /** Whether the forked graph on `session` still hashes to a recorded proof, under any baseline. */
 async function matchesRecordedDigest(
-  session: QuerySession,
+  source: StatementSource,
   graph: GraphDef,
   relationTables: readonly string[],
   recorded: string,
 ): Promise<boolean> {
-  const relations = await forkedGraphRows(session, graph, relationTables);
+  const relations = await forkedGraphRows(source, graph, relationTables);
   const vectors = await vectorGraphRows(
-    session,
+    source,
     vectorRelations(graph),
     graph.id,
   );
@@ -561,12 +568,12 @@ function materializedIndexes(
 }
 
 async function assertPhysicalIndexes(
-  session: QuerySession,
+  source: StatementSource,
   graph: GraphDef,
   rows: readonly JsonRow[],
 ): Promise<void> {
   const physical = await queryRows<IndexRow>(
-    session,
+    source,
     sql`SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()`,
   );
   const present = new Set(physical.map((row) => row.indexname));
@@ -598,7 +605,7 @@ function isForkableContribution(
 }
 
 async function assertSupportedContributions(
-  targetSession: QuerySession,
+  targetSource: StatementSource,
   graph: GraphDef,
   rows: readonly JsonRow[],
 ): Promise<void> {
@@ -611,7 +618,7 @@ async function assertSupportedContributions(
     }
   }
   const required = rows.map((row) => String(row["table_name"]));
-  const present = await presentRelations(targetSession, required);
+  const present = await presentRelations(targetSource, required);
   for (const table of required) {
     if (!present.has(table))
       throw new BranchError(
@@ -621,20 +628,20 @@ async function assertSupportedContributions(
 }
 
 async function assertEmpty(
-  session: QuerySession,
+  source: StatementSource,
   graph: GraphDef,
   relationTables: readonly string[],
 ): Promise<void> {
   const presentVectorTables = await presentRelations(
-    session,
+    source,
     vectorRelations(graph),
   );
   for (const table of [
-    ...(await provisionedRelationTables(session, relationTables)),
+    ...(await provisionedRelationTables(source, relationTables)),
     ...presentVectorTables,
   ]) {
     const rows = await queryRows<ExistsRow>(
-      session,
+      source,
       sql`SELECT EXISTS(SELECT 1 FROM ${sql.identifier(table)} WHERE graph_id = ${graph.id}) AS present`,
     );
     if (rows[0]?.present !== false)
@@ -645,12 +652,12 @@ async function assertEmpty(
 }
 
 async function insertRows(
-  session: QuerySession,
+  source: StatementSource,
   table: string,
   rows: readonly JsonRow[],
 ): Promise<void> {
   if (rows.length === 0) return;
-  const names = await columns(session, table);
+  const names = await columns(source, table);
   if (!names.includes("graph_id"))
     throw new BranchError(
       `Namespace fork relation ${table} is not graph-scoped.`,
@@ -662,7 +669,7 @@ async function insertRows(
   for (let offset = 0; offset < rows.length; offset += 128) {
     const chunk = rows.slice(offset, offset + 128);
     await queryRows(
-      session,
+      source,
       sql`INSERT INTO ${sql.identifier(table)} (${selected}) SELECT ${selected} FROM jsonb_populate_recordset(NULL::${sql.identifier(table)}, ${JSON.stringify(chunk)}::jsonb)`,
     );
   }
@@ -704,7 +711,7 @@ function targetStoreOptions<G extends GraphDef>(
 }
 
 async function assertRecordedAnchor<G extends GraphDef>(
-  session: QuerySession,
+  session: OperationBackend,
   store: Store<G>,
   expectedBase: BaseVersion,
   message: string,
@@ -737,7 +744,7 @@ function namespaceForkResult<G extends GraphDef>(
         async (targetTransaction: StoreTransactionBackend) => {
           const targetTx = enterOperation(
             openTransactionSession(targetTransaction),
-          ).backend;
+          );
           const ledger = await queryRows<LedgerRow>(
             targetTx,
             sql`SELECT graph_id, source_base, content_digest, copied_at::text FROM ${sql.identifier(FORK_LEDGER)} WHERE operation_key = ${proof.operationKey} FOR UPDATE`,
@@ -797,7 +804,7 @@ function namespaceForkResult<G extends GraphDef>(
 }
 
 async function assertIndependentDatabase(
-  sourceTx: QuerySession,
+  sourceTx: StatementSource,
   targetBackend: GraphBackend,
   graphId: string,
 ): Promise<void> {
@@ -812,7 +819,7 @@ async function assertIndependentDatabase(
     async (targetTransaction: StoreTransactionBackend) => {
       const targetTx = enterOperation(
         openTransactionSession(targetTransaction),
-      ).backend;
+      );
       const aliasProbe = await queryRows<LockRow>(
         targetTx,
         asControlSql(
@@ -849,8 +856,7 @@ export async function prepareNamespaceForkTarget<G extends GraphDef>(
   assertDefaultTables(targetBackend);
   assertMatchingVectorStorage(source.graph, sourceBackend, targetBackend);
   assertMatchingFulltextStorage(sourceBackend, targetBackend);
-  const executeDdl = targetBackend.executeDdl;
-  if (executeDdl === undefined)
+  if (!hasStatement(targetBackend, "executeDdl"))
     throw new BranchError(
       "Namespace fork target does not support owner-side provisioning.",
     );
@@ -868,9 +874,13 @@ export async function prepareNamespaceForkTarget<G extends GraphDef>(
     replayed.map(({ declaration }) => declaration),
     "prepareNamespaceForkTarget()",
   );
-  await executeDdl(`CREATE TABLE IF NOT EXISTS ${FORK_LEDGER} (
+  await dispatch(
+    targetBackend,
+    "executeDdl",
+    `CREATE TABLE IF NOT EXISTS ${FORK_LEDGER} (
     operation_key text PRIMARY KEY, graph_id text NOT NULL, source_base text NOT NULL,
-    content_digest text NOT NULL, copied_at timestamptz NOT NULL DEFAULT now())`);
+    content_digest text NOT NULL, copied_at timestamptz NOT NULL DEFAULT now())`,
+  );
 
   const slots =
     vectorStorageOf(targetBackend) === "pgvector" ?
@@ -879,7 +889,7 @@ export async function prepareNamespaceForkTarget<G extends GraphDef>(
   for (const slot of slots) {
     for (const contribution of pgvectorStrategy.ownedTables(slot)) {
       for (const statement of contribution.createDdl)
-        await executeDdl(statement);
+        await dispatch(targetBackend, "executeDdl", statement);
     }
   }
 
@@ -893,7 +903,9 @@ export async function prepareNamespaceForkTarget<G extends GraphDef>(
     }
     if (declaration.method === "trigram")
       await ensureTrigramExtension(targetBackend);
-    await executeDdl(
+    await dispatch(
+      targetBackend,
+      "executeDdl",
       compileIndexDDL(
         declaration,
         targetBackend.dialect,
@@ -904,10 +916,10 @@ export async function prepareNamespaceForkTarget<G extends GraphDef>(
 }
 
 async function assertForkLedgerInstalled(
-  targetBackend: GraphBackend,
+  source: StatementSource,
 ): Promise<void> {
   const rows = await queryRows<Readonly<{ present: boolean }>>(
-    targetBackend,
+    source,
     sql`SELECT to_regclass(${FORK_LEDGER}) IS NOT NULL AS present`,
   );
   if (rows[0]?.present !== true)
@@ -972,7 +984,7 @@ export async function forkGraphNamespace<G extends GraphDef>(
   await sourceBackend.transaction(
     async (sourceTx: StoreTransactionBackend) =>
       assertIndependentDatabase(
-        enterOperation(openTransactionSession(sourceTx)).backend,
+        enterOperation(openTransactionSession(sourceTx)),
         targetBackend,
         source.graphId,
       ),
@@ -987,11 +999,11 @@ export async function forkGraphNamespace<G extends GraphDef>(
   if (existing[0] !== undefined) {
     const ledgerProof = await targetBackend.transaction(
       async (targetTransaction: StoreTransactionBackend) => {
-        const targetTx = enterOperation(
+        const targetOp = enterOperation(
           openTransactionSession(targetTransaction),
-        ).backend;
+        );
         const locked = await queryRows<LedgerRow>(
-          targetTx,
+          targetOp,
           sql`SELECT graph_id, source_base, content_digest, copied_at::text FROM ${sql.identifier(FORK_LEDGER)} WHERE operation_key = ${operationKey} FOR UPDATE`,
         );
         const row = locked[0];
@@ -1001,14 +1013,14 @@ export async function forkGraphNamespace<G extends GraphDef>(
           );
         const proof = proofFromLedger(row, operationKey);
         await assertRecordedAnchor(
-          targetTx,
+          targetOp.backend,
           targetStore,
           proof.sourceBase,
           "Namespace fork retry found an invalid source base token on target.",
         );
         if (
           !(await matchesRecordedDigest(
-            targetTx,
+            targetOp,
             source.graph,
             relationTables,
             proof.contentDigest,
@@ -1033,11 +1045,11 @@ export async function forkGraphNamespace<G extends GraphDef>(
       // Two native transactions are open at once below — this one on the
       // source and one on the target — so each opens its own session where
       // it opens, and the fork enters one operation of each.
-      const sourceTx = enterOperation(
+      const sourceOp = enterOperation(
         openTransactionSession(sourceTransaction),
-      ).backend;
+      );
       const isolation = await queryRows<IsolationRow>(
-        sourceTx,
+        sourceOp,
         sql`SHOW transaction_isolation`,
       );
       if (
@@ -1049,17 +1061,17 @@ export async function forkGraphNamespace<G extends GraphDef>(
         );
       }
       await assertRecordedAnchor(
-        sourceTx,
+        sourceOp.backend,
         source,
         stampedBase,
         "Source advanced before the namespace fork snapshot; retry with the same operation key.",
       );
-      await assertIndependentDatabase(sourceTx, targetBackend, source.graphId);
+      await assertIndependentDatabase(sourceOp, targetBackend, source.graphId);
       return targetBackend.transaction(
         async (targetTransaction: StoreTransactionBackend) => {
           const targetTx = enterOperation(
             openTransactionSession(targetTransaction),
-          ).backend;
+          );
           await assertEmpty(targetTx, source.graph, relationTables);
           const copiedRows = new Map<string, readonly JsonRow[]>();
           for (const table of relationTables) {
@@ -1067,7 +1079,7 @@ export async function forkGraphNamespace<G extends GraphDef>(
             const rows = forkedRows(
               source.graph,
               table,
-              await graphRows(sourceTx, table, source.graphId),
+              await graphRows(sourceOp, table, source.graphId),
             );
             if (table === CONTRIBUTION_MATERIALIZATIONS_TABLE)
               await assertSupportedContributions(targetTx, source.graph, rows);
@@ -1084,14 +1096,14 @@ export async function forkGraphNamespace<G extends GraphDef>(
             sql`DELETE FROM ${sql.identifier(REVISION_CHANGES_TABLE)} WHERE graph_id = ${source.graphId}`,
           );
           const sourceJournalRows = await graphRows(
-            sourceTx,
+            sourceOp,
             REVISION_CHANGES_TABLE,
             source.graphId,
           );
           copiedRows.set(REVISION_CHANGES_TABLE, sourceJournalRows);
           await insertRows(targetTx, REVISION_CHANGES_TABLE, sourceJournalRows);
           const copiedVectors = await vectorGraphRows(
-            sourceTx,
+            sourceOp,
             vectorRelations(source.graph),
             source.graphId,
           );

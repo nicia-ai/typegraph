@@ -1,3 +1,4 @@
+import { dispatch, operationFacts } from "../backend/statements";
 import { type GraphBackend } from "../backend/types";
 import { parseRecordedInstant, type ReadCoordinate } from "../core/temporal";
 import { ConfigurationError, ValidationError } from "../errors";
@@ -186,7 +187,7 @@ export async function readRecordedAdjacency(
       : ["out", "in"]
     : [direction];
   const candidates: Candidate[] = [];
-  const binaryText = getDialect(backend.dialect).binaryText;
+  const binaryText = getDialect(operationFacts(backend).dialect).binaryText;
   const temporal = (alias: string) =>
     compileTemporalFilter({
       mode: coordinate.valid.mode,
@@ -220,7 +221,9 @@ export async function readRecordedAdjacency(
     return empty;
   }
   const roots = await withRecordedRelationsPrecondition(
-    backend.execute(
+    dispatch(
+      backend,
+      "execute",
       asCompiledSelectSql(
         sql`SELECT 1 WHERE ${nodeVisible(sql`${root.kind}`, sql`${root.id}`)}`,
       ),
@@ -240,7 +243,9 @@ export async function readRecordedAdjacency(
         after?.phase === phase && after.kind === kind ? after : undefined;
       const remaining = candidateLimit + 1 - candidates.length;
       const rows = await withRecordedRelationsPrecondition(
-        backend.execute<Record<string, unknown>>(
+        dispatch<Record<string, unknown>>(
+          backend,
+          "execute",
           asCompiledSelectSql(sql`
             SELECT e.*,
               CASE WHEN ${temporal("e")}

@@ -16,11 +16,16 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 import {
+  classifyAccess,
   EXCLUDED_ACCESS_SITES,
+  GUARDED_FACADE_SITES,
+  isGuardedFacadeSite,
   NOT_AN_ACCESS_SITES,
+  rewiringKey,
   scanBundleMemberAccesses,
   STATICALLY_REQUIRED_SITES,
 } from "../scripts/bundle-member-access-scan";
@@ -30,6 +35,10 @@ import {
 } from "../src/backend/capabilities/bundle-registry";
 
 const PILOT_COUNT = 0;
+const GUARDED_FACADE_COUNT = 1;
+const GUARDED_FACADE_KEYS = [
+  "graph-merge/store-operation.ts:553#executeStatement",
+] as const;
 const ANNOTATED_RESIDUE_COUNT = 7;
 const ANNOTATED_RESIDUE_PAIR_COUNT = 3;
 const STATICALLY_REQUIRED_COUNT = 2;
@@ -63,7 +72,13 @@ const STATICALLY_REQUIRED_COUNT = 2;
 // The CORE statement-facade conversion probes and then dispatches four members
 // a hoisted local read once (the two schema-fenced node inserts and the two
 // schema write locks): 135 -> 139.
-const REASONED_FLOOR = 139;
+// The schema, graph-template, recorded-anchor and identity-provisioning
+// statement-facade conversions probe each optional member with hasStatement
+// and then dispatch it by key, two reads where one was: 139 -> 152.
+// The Store, materialization and graph-merge statement-facade conversions
+// probe and then dispatch the same way, and the Store's clear decisions and
+// index materialization dispatch `catalog.*` ports by key: 152 -> 166.
+const REASONED_FLOOR = 166;
 // Cached projection/relation rows and scalar terminals use executeRaw through
 // the rawStatementReuse bundle; bulk import also adds one endpoint-set read.
 // Adopted vector evolution checks the root capability before fencing and
@@ -110,8 +125,16 @@ const REASONED_FLOOR = 139;
 // member (four reads become eight), and the write session probes and then
 // dispatches the durable edge batch insert (ceiling 8 -> 9): 234 -> 239 live,
 // 253 -> 254 declared.
-const DEFERRED_LIVE_TOTAL = 239;
-const DEFERRED_DECLARED_TOTAL = 254;
+// The query-builder and schema statement-facade conversions probe and then
+// dispatch `executeRaw` and the three contribution/vector-slot assertions, and
+// read `compileSql` through `operationFacts` on each template path; import
+// probes and dispatches the heterogeneous endpoint-set read and trusted
+// import: 239 -> 257 live, 254 -> 272 declared.
+// The Store boot and provisioning, embedding-sync, index-materialization and
+// namespace-fork conversions probe and then dispatch their optional members:
+// 257 -> 266 live, 272 -> 277 declared.
+const DEFERRED_LIVE_TOTAL = 266;
+const DEFERRED_DECLARED_TOTAL = 277;
 const EXCLUDED_COUNT = 5;
 // Lineage source selection reads the backend's own `lineage` once instead of
 // twice (the read-set fence binds it for its key-delta filter): 387 -> 386.
@@ -123,13 +146,17 @@ const EXCLUDED_COUNT = 5;
 // The recorded write overlay reads three optional members once each: 379 -> 376.
 // The statement facade's facts forwarder reads seven members once each:
 // 376 -> 383. The CORE statement-facade conversion adds one probe read at
-// each of nine hoisted sites: 383 -> 392.
-const TOTAL_ROW_COUNT = 392;
+// each of nine hoisted sites: 383 -> 392. The query-builder, schema,
+// recorded-anchor and identity/interchange statement-facade conversions add
+// thirteen reasoned and eighteen deferred reads: 392 -> 423. The Store,
+// materialization and graph-merge conversions add fourteen reasoned, nine
+// deferred and one guarded-facade read: 423 -> 447.
+const TOTAL_ROW_COUNT = 447;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",
-  "identity/sql-target.ts:101#executeStatement",
-  "identity/sql-target.ts:155#executeStatement",
+  "identity/sql-target.ts:98#executeStatement",
+  "identity/sql-target.ts:152#executeStatement",
   "store/recorded-capture/guards.ts:78#executeStatement",
   "store/recorded-capture/guards.ts:99#executeStatement",
   "store/recorded-capture/guards.ts:248#executeStatement",
@@ -152,6 +179,29 @@ function readSourceFile(sourceRelativePath: string): string {
   );
 }
 
+function dispatchNode(sourceText: string): ts.CallExpression {
+  const source = ts.createSourceFile(
+    "guarded-facade-fixture.ts",
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  let found: ts.CallExpression | undefined;
+  function visit(node: ts.Node): void {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "dispatch"
+    ) {
+      found = node;
+    }
+    ts.forEachChild(node, visit);
+  }
+  ts.forEachChild(source, visit);
+  if (found === undefined) throw new Error("No dispatch in fixture");
+  return found;
+}
+
 describe("live bundle member access scan (I6, T21)", () => {
   // Resolved once, at collection time — the same pattern
   // `tests/backend-derivation-population.test.ts` uses for its own
@@ -160,6 +210,106 @@ describe("live bundle member access scan (I6, T21)", () => {
   // budget under file-parallel load, even though `scanBundleMemberAccesses`
   // itself memoizes.
   const scan = scanBundleMemberAccesses();
+
+  it("guards only declared facade sites whose enclosing function calls the guard", () => {
+    expect(GUARDED_FACADE_SITES).toEqual([
+      expect.objectContaining({
+        file: "graph-merge/store-operation.ts",
+        member: "executeStatement",
+        guard: "requireOperationStatementMembers",
+      }),
+    ]);
+
+    const guarded = dispatchNode(
+      'function run(source: object) { requireOperationStatementMembers(source); dispatch(source, "executeStatement"); }',
+    );
+    const unguarded = dispatchNode(
+      'function run(source: object) { dispatch(source, "executeStatement"); }',
+    );
+    const guardInAnotherFunction = dispatchNode(
+      'function run(source: object) { function elsewhere() { requireOperationStatementMembers(source); } dispatch(source, "executeStatement"); }',
+    );
+    const file = "graph-merge/store-operation.ts";
+    expect(isGuardedFacadeSite(file, "executeStatement", guarded)).toBe(true);
+    expect(isGuardedFacadeSite(file, "executeStatement", unguarded)).toBe(
+      false,
+    );
+    expect(
+      isGuardedFacadeSite(file, "executeStatement", guardInAnotherFunction),
+    ).toBe(false);
+    expect(
+      isGuardedFacadeSite("store/other.ts", "executeStatement", guarded),
+    ).toBe(false);
+    expect(isGuardedFacadeSite(file, "executeRaw", guarded)).toBe(false);
+
+    const bundled = new Set(["executeStatement"]);
+    expect(
+      classifyAccess(
+        file,
+        "executeStatement",
+        "facade",
+        guarded,
+        bundled,
+        new Set(),
+      ),
+    ).toBe("guarded-facade");
+    expect(
+      classifyAccess(
+        file,
+        "executeStatement",
+        "facade",
+        unguarded,
+        bundled,
+        new Set(),
+      ),
+    ).toBe("pilot");
+
+    const guardedRows = scan.rows.filter(
+      (row) => row.class === "guarded-facade",
+    );
+    expect(guardedRows).toHaveLength(GUARDED_FACADE_COUNT);
+    expect(guardedRows.map((row) => rowKey(row))).toEqual(GUARDED_FACADE_KEYS);
+    expect(
+      guardedRows.every(
+        (row) =>
+          row.arm === "facade" &&
+          GUARDED_FACADE_SITES.some(
+            (site) => site.file === row.file && site.member === row.member,
+          ),
+      ),
+    ).toBe(true);
+  });
+
+  it("a listed pair keeps its class through the facade; an unlisted file does not inherit it", () => {
+    const facadeDispatch = dispatchNode(
+      'function run(source: object) { dispatch(source, "executeStatement"); }',
+    );
+    const bundled = new Set(["executeStatement"]);
+    const rewired = new Set([
+      rewiringKey("identity/sql-target.ts", "executeStatement"),
+    ]);
+    function facadeClass(file: string): string {
+      return classifyAccess(
+        file,
+        "executeStatement",
+        "facade",
+        facadeDispatch,
+        bundled,
+        rewired,
+      );
+    }
+    expect({
+      listedStaticallyRequiredPair: facadeClass(
+        "store/materialize-removals.ts",
+      ),
+      listedAnnotatedResiduePair: facadeClass("identity/sql-target.ts"),
+      sameMemberInAnUnlistedFile: facadeClass("store/unlisted.ts"),
+    }).toEqual({
+      listedStaticallyRequiredPair: "statically-required",
+      listedAnnotatedResiduePair: "annotated-residue",
+      sameMemberInAnUnlistedFile: "pilot",
+    });
+  });
 
   it("reports zero pilot-class accesses (I6 target, T22(d))", () => {
     const pilotRows = scan.rows.filter((row) => row.class === "pilot");
@@ -311,6 +461,7 @@ describe("live bundle member access scan (I6, T21)", () => {
 
     const sum =
       scan.byClass.pilot +
+      scan.byClass["guarded-facade"] +
       scan.byClass["annotated-residue"] +
       scan.byClass["statically-required"] +
       scan.byClass.reasoned +
@@ -321,6 +472,7 @@ describe("live bundle member access scan (I6, T21)", () => {
 
     const knownClasses = new Set<string>([
       "pilot",
+      "guarded-facade",
       "annotated-residue",
       "statically-required",
       "reasoned",
@@ -332,7 +484,7 @@ describe("live bundle member access scan (I6, T21)", () => {
     );
     expect(
       unclassified.map((row) => rowKey(row)),
-      "every scanned row must fall into exactly one of the six classes",
+      "every scanned row must fall into exactly one declared class",
     ).toEqual([]);
   });
 

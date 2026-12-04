@@ -17,6 +17,7 @@ import type {
   GraphBackend,
   GraphCommandSession,
   GraphWriteFenceAcquisition,
+  SchemaWriteTransactionBackend,
   TransactionBackend,
   TrustedImportSession,
 } from "../types";
@@ -58,6 +59,22 @@ type PortFactMember<B extends PortBagKey> =
   : B extends "recordedTime" ? "source"
   : never;
 
+/**
+ * §18.4 (C0-F): the schema-write transaction's own statement members. A
+ * schema-write transaction object is a scope like any other (§14), so its
+ * members are statements; they are optional keys, present wherever the
+ * scope's backend object has them (`hasStatement`; a first-party plain
+ * transaction object may carry them too). Presence is not a test for a
+ * schema-write scope. Top-level `tableExists` is not `catalog.tableExists`:
+ * a custom backend may implement either without the other.
+ */
+export type SchemaWriteStatementKey =
+  "tableExists" | "executeSchemaDdl" | "deleteSchemaVectorSlotContribution";
+
+/** The members whose signatures and presence define dispatch keys. */
+export type StatementMembers = GraphBackend &
+  Partial<Pick<SchemaWriteTransactionBackend, SchemaWriteStatementKey>>;
+
 /** Executable bag members, as dotted keys: `commands.execute`, `catalog.dropInvalidIndex`, … */
 export type PortKey = {
   [
@@ -67,7 +84,7 @@ export type PortKey = {
 
 /** Statement members: every function member that is neither control, fact nor kernel entry. */
 export type StatementKey = Exclude<
-  FunctionKeysOf<GraphBackend>,
+  FunctionKeysOf<StatementMembers>,
   ControlKey | NonDispatchedKey
 >;
 
@@ -80,8 +97,8 @@ export type OptionalDispatchKey = {
     undefined extends GraphBackend[B] ?
       K
     : never
-  : K extends keyof GraphBackend ?
-    undefined extends GraphBackend[K] ?
+  : K extends keyof StatementMembers ?
+    undefined extends StatementMembers[K] ?
       K
     : never
   : never;
@@ -113,7 +130,7 @@ type MemberOf<K extends DispatchKey> =
     M extends keyof PortBag<B> ?
       NonNullable<PortBag<B>[M]>
     : never
-  : K extends keyof GraphBackend ? NonNullable<GraphBackend[K]>
+  : K extends keyof StatementMembers ? NonNullable<StatementMembers[K]>
   : never;
 
 type Tail<T extends readonly unknown[]> =
@@ -281,6 +298,20 @@ export type ExactKeys<T, Allowed extends PropertyKey> = T &
  * lowers `"held-read"` to `"version-and-props"`. `"restate"` is today's
  * overlay that passes `capabilities: base.capabilities`: the overrider
  * upholds them. Required, so no caller inherits a guarantee by omission.
+ *
+ * Under either attestation, every table push (operation-level or
+ * session-level) withdraws `execution.atomicBatch: "session"` through
+ * `downgradeAtomicBatch`: an atomic program bypasses per-key overrides, so a
+ * scope with any override table can never claim session atomic batches.
+ *
+ * N15: a session's surface snapshots its facts. `sessionSurface` computes the
+ * surface's `capabilities` once, when it is built, from the session's tables
+ * as they stand then; so every session-level install must come first. Once a
+ * session's surface is built, `installSessionOverrides` and
+ * `installSessionCaptureOverrides` refuse `SESSION_SURFACE_HANDED_OUT` before
+ * installing anything, so no holder of a surface can still see
+ * `atomicBatch: "session"` over a table it does not run. `withOverrides` never
+ * reaches the surface and is unaffected.
  */
 export type CapabilityAttestation = "attenuate" | "restate";
 
@@ -359,7 +390,9 @@ export type KernelRefusalCode =
   | "ENGINE_ENDED"
   | "SETTLING"
   | "CALL_ENDED"
+  /** A unit of the generation not yet closed is `pending` or `aborted` (TLA `Sendable`): every statement of the generation waits for its recovery. */
   | "UNIT_FAILED"
+  /** Work beside another call's unit: a call started while another call holds a unit (TLA `MustRefuse`), or a unit opened beside an active sibling call or beside a parent's child not yet closed (`SavepointOpen`, N10). */
   | "UNIT_BESIDE_SIBLING"
   | "RELEASE_WITH_PENDING"
   /** `hasStatement` would answer false: the member read is not a function. Refused before any statement. */
@@ -368,7 +401,9 @@ export type KernelRefusalCode =
   | "CAPTURE_TABLE_KEY"
   /** A session backend narrowed to a value not derived from it through `derive-backend.ts`. */
   | "SESSION_BACKEND_NOT_DERIVED"
-  /** The operation's unit is released or rolled back (N2). */
+  /** A session-level install after the session's surface was built (N15). Refused before installing anything. */
+  | "SESSION_SURFACE_HANDED_OUT"
+  /** The operation's unit is released, rolled back, or `failed` (N2; S15), or a proper ancestor on its path is `rolledBack` or `failed`. */
   | "UNIT_CLOSED"
   /** A unit on the operation's path was rolled back to since it was minted (N1/N2). */
   | "UNIT_EPOCH_ADVANCED"
@@ -388,7 +423,39 @@ export type NetEffect = "yes" | "no" | "unknown";
 /**
  * Kernel state, shaped so KT-1 projects it onto the spec's variables
  * `gen, doomed, cb, call, unit, unitState, tx` without interpretation. The
- * spec has one unit level; `units` carries the full tree.
+ * spec has one unit level; `units` carries the tree that can still change:
+ * the generation root, every unit not yet closed (`open`, `pending`,
+ * `aborted`, `failed`), and every closed unit (`released`, `rolledBack`)
+ * whose parent is a non-root unit not yet closed, since that parent's
+ * rollback still marks it. A unit closed into the root, or whose parent has
+ * closed, leaves `units`, so a top-level unit's full cycle returns the view
+ * to the state it started from. Units not yet closed form one chain (N10),
+ * root first, which is the chain of savepoints SQL nests.
+ *
+ * Closure, not state, decides retention: `releaseUnit` closes a `failed`
+ * unit and its state stays `failed`. A closed `failed` unit leaves `units`
+ * at once, whatever its parent, and retires per N16 (S15): its parent's
+ * rollback could not make it more stale, and so `failed` in `units` always
+ * means not yet closed. A unit that would leave `units` while
+ * a base invocation on it is in flight (`pending > 0`) leaves when the last
+ * one settles, so `drainBeforeSettle` still sees it (N9); it then retires
+ * per N16 if that applies.
+ *
+ * N16: `retiredUnits` keeps the final `{ state, epoch }` of every unit that
+ * left `units` after it was recovered (epoch ≥ 1) or after it became
+ * `failed`, until the generation ends. Leaving `units` must not make an old
+ * epoch current again: PostgreSQL's `ROLLBACK TO` releases the locks taken
+ * after the savepoint. A unit on a path found in neither map closed by a
+ * clean `RELEASE` at epoch 0: current on an evidence path, and `UNIT_CLOSED`
+ * as an operation's own unit. Being `rolledBack` earns no entry by itself,
+ * because the ancestor whose rollback marked it is recovered, so it is
+ * retained and decides first on any path through both. A unit retained for
+ * its own recovery keeps the state it left with, so `rolledBack` appears
+ * when a recovered unit is later marked by an ancestor's rollback. The map grows only with
+ * recoveries and failed units, never with units opened, so no decision
+ * scans it: `pathCurrency` looks up the path's units, and the `UNIT_FAILED`
+ * check reads `units` alone. KT-1's projection and hidden-state check do not
+ * read it.
  */
 export type GenerationView = Readonly<{
   gen: "live" | "aborted" | "ended";
@@ -406,6 +473,10 @@ export type GenerationView = Readonly<{
       pending: number;
     }>
   >;
+  retiredUnits: ReadonlyMap<
+    UnitId,
+    Readonly<{ state: "released" | "rolledBack" | "failed"; epoch: number }>
+  >;
   outcome: "open" | "committed" | "rejected";
 }>;
 
@@ -416,7 +487,14 @@ export type GenerationView = Readonly<{
  */
 export type KernelPredicates = Readonly<{
   admissionRefusal: (generation: GenerationView) => KernelRefusal | undefined;
-  /** Consumes `pathCurrency` for the operation's own path (N2), then the unit's state. */
+  /**
+   * Consumes `pathCurrency` for the operation's own path (N2), then
+   * `UNIT_FAILED` while any unit of the generation not yet closed is
+   * `pending` or `aborted`, whatever the dispatching operation's own unit
+   * (TLA `Sendable`: SQL runs every statement inside the innermost open
+   * savepoint, so the block is generation-wide, not per path). It reads the
+   * units `GenerationView` retains, never every unit the generation opened.
+   */
   statementRefusal: (
     generation: GenerationView,
     path: EpochPath,
@@ -431,6 +509,12 @@ export type KernelPredicates = Readonly<{
     unit: UnitId,
   ) => KernelRefusal | undefined;
   recoveryFailureDooms: (generation: GenerationView, unit: UnitId) => boolean;
+  /**
+   * `unit` is the innermost unit of the generation not yet closed, not the
+   * failing operation's own unit (TLA `StatementError` /
+   * `StepFailedAfterEffect` act on the held unit), or the root when none is
+   * open.
+   */
   observeStatementFailure: (
     generation: GenerationView,
     unit: UnitId,
@@ -441,6 +525,14 @@ export type KernelPredicates = Readonly<{
     result: CallResult,
     net: NetEffect,
   ) => boolean;
+  /**
+   * [Commit / Reject: `Settled`] `true` while the generation must still
+   * drain: a call is registered, `"refusing"` ones included (`view.calls`
+   * non-empty), or a base invocation is in flight (some `units[u].pending >
+   * 0`, N9). `commit` and `reject` wait while it is `true`, then evaluate
+   * their own guards; `settle` never consults it. The spec mutant
+   * `skip-drain` is `() => false`.
+   */
   drainBeforeSettle: (generation: GenerationView) => boolean;
   /**
    * Precedence (N11): generation (`OTHER_GENERATION`, then
@@ -548,7 +640,21 @@ export type CaptureInstaller<Target, Result> = <T extends CaptureOverrideTable>(
 ) => Result;
 
 export type Kernel = Readonly<{
-  /** (Init / adoption) */
+  /**
+   * (Init / adoption) `statements` is `undefined` exactly for kind
+   * `"autocommit"`; a `"begin"` or `"adopted"` generation opened without
+   * them, or an autocommit one opened with them, is a
+   * `CompilerInvariantError`.
+   *
+   * An autocommit generation is no transaction (§11.0: it ends only at
+   * `backend.close()`): nothing dooms it, aborts it or ends it. The kernel
+   * applies no doom from `doomOnCallEnd`, `failStep` or
+   * `observeStatementFailure` to it, and a base failure on it changes no
+   * kernel state (there is no `classifyFailure`; the error reaches the
+   * caller unchanged). `openUnit`, `settle`, `commit`, `reject` and
+   * `engineEnded` on it are a `CompilerInvariantError`. `endCall` still
+   * refuses `CALL_ENDED` and `CALL_RESULT_CONTRADICTED` (N7).
+   */
   openGeneration: <B extends TransactionBackend>(
     backend: B,
     session: GraphCommandSession,
@@ -569,6 +675,13 @@ export type Kernel = Readonly<{
    * it. Otherwise `"active"`; the operation inherits the session's installed
    * tables as they stand now (outermost), and the session's current backend
    * (`narrowSessionBackend`).
+   *
+   * Admission precedence (TLA `MustRefuse`): `GENERATION_ENDED` (outcome not
+   * `"open"`) → `ENGINE_ENDED` (`gen !== "live"`) → `GENERATION_DOOMED` →
+   * `SETTLING` (`settle !== "running"`) → `UNIT_BESIDE_SIBLING` (another call
+   * holds a unit). The admission code is fixed when the call starts: later
+   * events in the generation do not change it. After the call's own
+   * `endCall`, its entries refuse `CALL_ENDED` instead.
    */
   startCall: <B extends TransactionBackend>(
     session: KernelSession<B>,
@@ -586,6 +699,13 @@ export type Kernel = Readonly<{
    * `UNIT_EPOCH_ADVANCED`) → `UNIT_FAILED` / `UNIT_RECOVERED` →
    * `MEMBER_ABSENT`. A base failure is classified by
    * `GenerationStatements.classifyFailure` (N5).
+   *
+   * No dispatch key is exempt from the refusal. The two keys that issue no
+   * statement (`identityTableDdl`, `recordedTableDdl`: DDL as data) refuse
+   * like every other key; their value and a refusal of them are synchronous,
+   * as `DispatchResult` types them. The facts that issue no statement
+   * (`compileSql`, `recordedTime.source`) are not dispatch keys and are never
+   * refused.
    */
   dispatch: Dispatch;
   /**
@@ -608,7 +728,8 @@ export type Kernel = Readonly<{
    * this returns, and every unit those calls open, inherits it, outermost in
    * installation order. Operations already started keep their stack. Removed
    * when the generation ends (`commit`, `reject`, `engineEnded`); there is no
-   * other removal.
+   * other removal. Refuses `SESSION_SURFACE_HANDED_OUT` once
+   * `sessionSurface(session)` has been built (N15).
    */
   installSessionOverrides: (
     session: KernelSession,
@@ -640,7 +761,10 @@ export type Kernel = Readonly<{
    * per session through `deriveBackend` over the session's backend: each
    * dispatchable member starts a call on the session (charged to a fresh
    * root), dispatches with the session's tables, and ends the call with the
-   * member's settlement. Facts pass through, attenuated.
+   * member's settlement. Facts pass through, attenuated, computed once at
+   * build from the session's tables as they stand then (N15): building it
+   * closes the session to further session-level installs. Build it only where
+   * it is handed out.
    */
   sessionSurface: <B extends TransactionBackend>(
     session: KernelSession<B>,
@@ -659,17 +783,39 @@ export type Kernel = Readonly<{
   ) => KernelOperation<B>;
   /**
    * [SavepointOpen] Returns the child operation, bound to the new unit at
-   * epoch 0. `UNIT_BESIDE_SIBLING` when the operation's unit already has an
-   * open child (SQL nests a second `SAVEPOINT`; N10).
+   * epoch 0. `UNIT_BESIDE_SIBLING` when the operation's unit already has a
+   * child not yet closed (SQL nests a second `SAVEPOINT`; N10), or when
+   * another call of the generation is `"active"` (the spec's `beside`).
+   * Refusal precedence: `dispatch`'s in full (`SavepointOpen` needs
+   * `CanSend`), then `UNIT_BESIDE_SIBLING`.
+   *
+   * The child, and every operation `rollbackUnit` later yields for its unit,
+   * carries `operation`'s call, charge, whole override stack and
+   * capabilities: the session tables as its call inherited them at
+   * `startCall`, then its own. A session table installed after the call
+   * started does not reach it.
    */
   openUnit: <B extends TransactionBackend>(
     operation: KernelOperation<B>,
   ) => Promise<KernelOperation<B>>;
   /**
    * [Release] (N10) `open` → `RELEASE`; `pending` / `aborted` →
-   * `RELEASE_WITH_PENDING`; `failed` → closes with no statement (the spec's
-   * `Release` after `RollbackToFailed`); released / rolled back →
-   * `UNIT_CLOSED`.
+   * `RELEASE_WITH_PENDING`; `failed` → closes with no statement and stays
+   * `failed` (the spec's `Release` after `RollbackToFailed`); released /
+   * rolled back / closed `failed` → `UNIT_CLOSED`. Under a `failed` ancestor
+   * a unit refuses `UNIT_CLOSED` by path currency, before its own state is
+   * read; the failed chain closes from its top: `releaseUnit` on a `failed`
+   * unit closes it and every descendant not yet closed, all `failed`, with no
+   * statement.
+   *
+   * `releaseUnit` and `rollbackUnit` follow the spec's enabling: `Release`,
+   * `RollbackTo` and `RollbackToFailed` need only `Open`, an active call and
+   * the call's own unit, so neither refuses `ENGINE_ENDED` or
+   * `GENERATION_DOOMED`. Their precedence: `GENERATION_ENDED` → `CALL_ENDED`
+   * → path currency (`UNIT_CLOSED` / `UNIT_EPOCH_ADVANCED`) → their own
+   * unit-state codes. When `gen !== "live"`, `releaseUnit` closes the unit
+   * with no `RELEASE` (the engine has already discarded or aborted it, and
+   * the spec's `Release` cannot fail).
    */
   releaseUnit: (child: KernelOperation) => Promise<void>;
   /**
@@ -679,8 +825,17 @@ export type Kernel = Readonly<{
    * retry; `child` (the pre-rollback operation) is stale and refuses
    * `UNIT_EPOCH_ADVANCED` from every entry; every descendant of U (released
    * ones included) is `rolledBack` and closed. A unit already recovered
-   * refuses `UNIT_RECOVERED` with no statement. `"failed"`: U is `failed`
-   * and `recoveryFailureDooms` decides the generation.
+   * refuses `UNIT_RECOVERED` with no statement, and so does a unit whose own
+   * `ROLLBACK TO` failed (`failed`: that was its one recovery; the spec's
+   * `RollbackTo` is not enabled from `"rolledback"`). On `"ok"` the call's effect
+   * mark becomes `min(mark, mark when U opened)` (what the rollback undid is
+   * no longer an effect of the call; a restore never raises it). `"failed"`:
+   * U and its descendants not yet closed are `failed` (as `endCall` with a
+   * held unit), closed descendants are unchanged (U decides first on their
+   * paths), the mark is unchanged, and `recoveryFailureDooms` decides the
+   * generation. Refusals as
+   * `releaseUnit`'s. It issues `ROLLBACK TO` whatever `gen` is, and the
+   * reply alone decides `"ok"` or `"failed"`.
    */
   rollbackUnit: <B extends TransactionBackend>(
     child: KernelOperation<B>,
@@ -688,7 +843,10 @@ export type Kernel = Readonly<{
     | Readonly<{ result: "ok"; operation: KernelOperation<B> }>
     | Readonly<{ result: "failed" }>
   >;
-  /** The operation's call's effect mark now (N6). */
+  /**
+   * The operation's call's effect mark now (N6): effect-bearing base
+   * invocations that settled, lowered only by `rollbackUnit`'s `"ok"`.
+   */
   effectMark: (operation: KernelOperation) => EffectMark;
   /**
    * [StepFailedAfterEffect] (N6) The kernel owner of a step's failure
@@ -729,11 +887,18 @@ export type Kernel = Readonly<{
     charge: ChargeSink,
     run: (operation: KernelOperation<B>) => Promise<T>,
   ) => Promise<T>;
-  /** [Settle] */
+  /**
+   * [Settle] Records how the callback settled, at once: the spec's `Settle`
+   * has no drain guard, so `settle` never waits for calls or base
+   * invocations. Later `startCall`s refuse `SETTLING`.
+   */
   settle: (session: KernelSession, how: "returned" | "threw") => Promise<void>;
-  /** [Commit] Outcome from COMMIT's reply. */
+  /**
+   * [Commit] Waits while `drainBeforeSettle` is `true` (the spec's
+   * `Settled`), then applies its own guards. Outcome from COMMIT's reply.
+   */
   commit: (session: KernelSession) => Promise<void>;
-  /** [Reject] */
+  /** [Reject] Waits as `commit` does, then applies its own guards. */
   reject: (session: KernelSession) => Promise<void>;
   /** [EngineEnded / LockOrderLost] */
   engineEnded: (session: KernelSession, how: "ended" | "aborted") => void;
@@ -765,9 +930,12 @@ export type Kernel = Readonly<{
   ) => EvidenceRefusal | undefined;
   /**
    * `checkEvidence`, then `question` answered by its one owner in
-   * `command-contract.ts` over `evidence.acquisition`. Every consumer of a
-   * fence acquisition calls this; none reads `acquisition.isolation` or
-   * `fenceRow` itself.
+   * `command-contract.ts` over `evidence.acquisition`:
+   * `answersFenceQuestion(acquisition, question)`, the selection between
+   * `observesPostFenceCommits` and `observesEveryEarlierFenceHolder` that
+   * the port-level `presentFenceEvidence` there also calls. Every consumer of
+   * a fence acquisition calls this; none reads `acquisition.isolation` or
+   * `fenceRow`, or selects between the two owners, itself.
    */
   presentFenceEvidence: (
     operation: KernelOperation,

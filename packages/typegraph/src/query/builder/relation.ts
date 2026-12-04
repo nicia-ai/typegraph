@@ -1,14 +1,18 @@
 import { backendDerivationRoot } from "../../backend/derive-backend";
+import {
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../../backend/statements";
 import type { GraphBackend, TransactionBackend } from "../../backend/types";
 import {
   ConfigurationError,
   UnsupportedBackendCapabilityError,
 } from "../../errors";
 import {
-  type EnteredRead,
   enterTargetOperation,
-  enterTargetRead,
-  type StatementBackend,
+  runTargetRead,
   type StoreTransactionBackend,
 } from "../../store/operation-scope";
 import { requireDefined } from "../../utils/presence";
@@ -58,7 +62,7 @@ import {
   substituteDatabaseExpression,
   validateQueryBindings,
 } from "./prepared-query";
-import { enterQueryExecution, exitQueryExecution } from "./query-operation";
+import { runQueryExecution } from "./query-operation";
 import {
   buildReadInstantTemplate,
   type CompiledTemplate,
@@ -934,14 +938,16 @@ export class ExecutableRelationQuery<
 
   compile() {
     return this.#compileForBackend(
-      this.#definition.config.backend,
+      this.#definition.config.backend === undefined ?
+        undefined
+      : operationFacts(this.#definition.config.backend),
       this.#materialize(),
       "decoded",
     );
   }
 
   #compileForBackend(
-    backend: StatementBackend | undefined,
+    backend: Pick<GraphBackend, "capabilities"> | undefined,
     relation: RelationAst,
     usage: SqlNameUsage,
   ) {
@@ -996,8 +1002,8 @@ export class ExecutableRelationQuery<
       execute: async (bindings: Readonly<Record<string, unknown>>) => {
         validateQueryBindings(queries, bindings, expressions);
         return this.#fetchRows(
-          this.#requireBackend(),
-          () => this.#enterConfiguredRead(),
+          operationFacts(this.#requireBackend()),
+          (run) => runQueryExecution(this.#definition.config, run),
           definition.ast,
           (row) => definition.decodeRow(row),
           bindings,
@@ -1014,11 +1020,13 @@ export class ExecutableRelationQuery<
    * `execute()`'s work: `executeOn`'s refusals against the configured
    * backend, then one execution entered from the configuration.
    */
-  async #executeConfigured(backend: GraphBackend): Promise<readonly Result[]> {
+  async #executeConfigured(
+    source: StatementSource,
+  ): Promise<readonly Result[]> {
     this.#assertExecutable();
     return this.#fetchRows(
-      backend,
-      () => this.#enterConfiguredRead(),
+      operationFacts(source),
+      (run) => runQueryExecution(this.#definition.config, run),
       this.#materialize(),
       (row) => this.#definition.decodeRow(row),
     );
@@ -1050,7 +1058,7 @@ export class ExecutableRelationQuery<
     this.#assertExecutable();
     return this.#fetchRows(
       target,
-      () => enterTargetRead(enterTargetOperation(target)),
+      (run) => runTargetRead(enterTargetOperation(target), run),
       this.#materialize(),
       (row) => this.#definition.decodeRow(row),
     );
@@ -1182,42 +1190,44 @@ export class ExecutableRelationQuery<
         "Derived relation terminals are unavailable inside withCheckedReads().",
       );
     const relation = this.#materialize();
-    this.#assertWindowFunctionsSupported(this.#requireBackend(), relation);
+    this.#assertWindowFunctionsSupported(
+      operationFacts(this.#requireBackend()),
+      relation,
+    );
     this.#assertRelationBound(relation);
-    const backend = this.#enterExecution();
-    try {
-      return await this.#scalarOn(backend, relation, operation);
-    } finally {
-      exitQueryExecution(this.#definition.config);
-    }
+    return runQueryExecution(this.#definition.config, (source) =>
+      this.#scalarOn(source, relation, operation),
+    );
   }
 
   /** {@link #scalar} on the execution's admitted target. */
   async #scalarOn(
-    backend: GraphBackend,
+    source: StatementSource,
     relation: RelationAst,
     operation: "count" | "exists",
   ): Promise<number> {
-    const executeRaw = backend.executeRaw;
     const template =
-      executeRaw === undefined ? undefined : (
+      hasStatement(source, "executeRaw") ?
         this.#resolveScalarTemplate(relation, operation)
-      );
+      : undefined;
     const operationPromise =
-      template !== undefined && executeRaw !== undefined ?
-        executeTemplate(
-          executeRaw,
+      template === undefined ?
+        dispatch<Record<string, unknown>>(
+          source,
+          "execute",
+          this.#compileScalar(relation, operation),
+        )
+      : executeTemplate(
+          <Row>(sqlText: string, templateParams: readonly unknown[]) =>
+            dispatch<Row>(source, "executeRaw", sqlText, templateParams),
           template,
           fillTemplateParams(template.params, {}, this.#dialect()),
-        )
-      : backend.execute<Record<string, unknown>>(
-          this.#compileScalar(relation, operation),
         );
     const rows =
       this.#definition.provenance.recordedAsOf === undefined ?
         await operationPromise
       : await withRecordedRelationsPrecondition(operationPromise, {
-          dialect: backend.dialect,
+          dialect: operationFacts(source).dialect,
           surface: "recorded-relation-terminal",
         });
     return Number(rows[0]?.["__tg_scalar"] ?? 0);
@@ -1247,9 +1257,13 @@ export class ExecutableRelationQuery<
   ): CompiledTemplate | undefined {
     if (this.#scalarTemplates.has(operation))
       return this.#scalarTemplates.get(operation);
+    const compileSql =
+      this.#definition.config.backend === undefined ?
+        undefined
+      : operationFacts(this.#definition.config.backend).compileSql;
     const template = buildReadInstantTemplate({
       compile: () => this.#compileScalar(relation, operation, true),
-      backend: this.#definition.config.backend,
+      backend: compileSql === undefined ? undefined : { compileSql },
       needsReadInstant: relationNeedsCurrentReadInstant(relation),
     });
     this.#scalarTemplates.set(operation, template);
@@ -1269,7 +1283,7 @@ export class ExecutableRelationQuery<
     return {
       // batchOnce() embeds the statement as a CTE and reads its columns by name.
       query: this.#compileForBackend(
-        this.#definition.config.backend,
+        operationFacts(backend),
         this.#materialize(),
         "wrapped",
       ),
@@ -1296,32 +1310,6 @@ export class ExecutableRelationQuery<
     return this.#definition.config.backend;
   }
 
-  /**
-   * The statement target of one execution (`enterQueryExecution`): call it
-   * once per public terminal call, after the call's refusals.
-   */
-  /**
-   * The read {@link #enterExecution} admits on the configured backend, with
-   * its release (`exitQueryExecution`).
-   */
-  #enterConfiguredRead(): EnteredRead {
-    return {
-      backend: this.#enterExecution(),
-      release: () => {
-        exitQueryExecution(this.#definition.config);
-      },
-    };
-  }
-
-  #enterExecution(): GraphBackend {
-    const backend = enterQueryExecution(this.#definition.config);
-    if (backend === undefined)
-      throw new ConfigurationError(
-        "Relation execution requires a backend; use store.query().",
-      );
-    return backend;
-  }
-
   #dialect(): "sqlite" | "postgres" {
     return this.#definition.config.dialect ?? "sqlite";
   }
@@ -1329,13 +1317,17 @@ export class ExecutableRelationQuery<
   /** Resolves the per-instance placeholder template for this immutable relation. */
   #resolveTemplate(relation: RelationAst): CompiledTemplate | undefined {
     if (this.#template !== NOT_COMPUTED) return this.#template;
+    const compileSql =
+      this.#definition.config.backend === undefined ?
+        undefined
+      : operationFacts(this.#definition.config.backend).compileSql;
     this.#template = buildReadInstantTemplate({
       compile: () =>
         compileRelation(
           withPlaceholderReadInstants(relation),
           getDialect(this.#dialect()),
         ),
-      backend: this.#definition.config.backend,
+      backend: compileSql === undefined ? undefined : { compileSql },
       needsReadInstant: relationNeedsCurrentReadInstant(relation),
     });
     return this.#template;
@@ -1349,15 +1341,15 @@ export class ExecutableRelationQuery<
    */
   /**
    * One row read, decoded. Its refusals are checked against `target` (the
-   * configured backend or the `executeOn` target) before `enter` supplies the
-   * statement target, so a read that refuses enters no operation. `decode`
+   * configured backend or the `executeOn` target) before `bracket` supplies
+   * the statement source, so a read that refuses enters no operation. `decode`
    * (the relation's row decoder, with any `map()` mapper composed in) runs on
    * every row before an admitted read is released, so caller code it runs is
    * inside the read's call.
    */
   async #fetchRows<Decoded>(
     target: Pick<GraphBackend, "capabilities">,
-    enter: () => EnteredRead,
+    bracket: <T>(run: (source: StatementSource) => Promise<T>) => Promise<T>,
     relation: RelationAst,
     decode: (row: Record<string, unknown>) => Decoded,
     bindings?: Readonly<Record<string, unknown>>,
@@ -1368,36 +1360,43 @@ export class ExecutableRelationQuery<
       relationExpressions(relation),
     );
     if (bindings === undefined) this.#assertRelationBound(relation, metadata);
-    const entered = enter();
-    try {
+    return bracket(async (source) => {
       const rows = await this.#fetchRowsOn(
-        entered.backend,
+        source,
         relation,
         metadata,
         bindings,
       );
       return rows.map((row) => decode(row));
-    } finally {
-      // `enter` admitted the read: released once the read and its decoding
-      // have settled.
-      entered.release();
-    }
+    });
   }
 
   /** {@link #fetchRows} on the execution's target. */
   #fetchRowsOn(
-    backend: StatementBackend,
+    source: StatementSource,
     relation: RelationAst,
     metadata: ReturnType<typeof collectParameterMetadata>,
     bindings: Readonly<Record<string, unknown>> | undefined,
   ): Promise<readonly Record<string, unknown>[]> {
-    const executeRaw = backend.executeRaw;
     const template =
-      executeRaw === undefined ? undefined : this.#resolveTemplate(relation);
+      hasStatement(source, "executeRaw") ?
+        this.#resolveTemplate(relation)
+      : undefined;
     const operation =
-      template !== undefined && executeRaw !== undefined ?
-        executeTemplate(
-          executeRaw,
+      template === undefined ?
+        dispatch<Record<string, unknown>>(
+          source,
+          "execute",
+          compileRelation(
+            bindings === undefined ? relation : (
+              bindRelation(relation, bindings)
+            ),
+            getDialect(this.#dialect()),
+          ),
+        )
+      : executeTemplate(
+          <Row>(sqlText: string, templateParams: readonly unknown[]) =>
+            dispatch<Row>(source, "executeRaw", sqlText, templateParams),
           template,
           fillTemplateParams(
             template.params,
@@ -1405,19 +1404,11 @@ export class ExecutableRelationQuery<
             this.#dialect(),
             metadata.listParameters,
           ),
-        )
-      : backend.execute<Record<string, unknown>>(
-          compileRelation(
-            bindings === undefined ? relation : (
-              bindRelation(relation, bindings)
-            ),
-            getDialect(this.#dialect()),
-          ),
         );
     return this.#definition.provenance.recordedAsOf === undefined ?
         operation
       : withRecordedRelationsPrecondition(operation, {
-          dialect: backend.dialect,
+          dialect: operationFacts(source).dialect,
           surface: "recorded-relation",
         });
   }

@@ -3,6 +3,7 @@ import {
   sessionIsolationExpression,
   sessionReadsShareOneSnapshot,
 } from "../backend/graph-storage";
+import { dispatch } from "../backend/statements";
 import { UnsupportedBackendCapabilityError } from "../errors";
 import { sql } from "../query/sql-fragment";
 import { asCompiledSelectSql } from "../query/sql-intent";
@@ -19,7 +20,9 @@ export async function assertSnapshotIsolation(
   const isolationRows =
     expression === undefined ?
       []
-    : await target.execute<Readonly<{ transaction_isolation: unknown }>>(
+    : await dispatch<Readonly<{ transaction_isolation: unknown }>>(
+        target,
+        "execute",
         asCompiledSelectSql(
           sql`SELECT ${expression} AS "transaction_isolation"`,
         ),

@@ -3,6 +3,12 @@
  */
 import { backendDerivationRoot } from "../../backend/derive-backend";
 import {
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../../backend/statements";
+import {
   type GraphBackend,
   type TransactionBackend,
 } from "../../backend/types";
@@ -17,7 +23,6 @@ import {
 import {
   enterTargetOperation,
   runTargetRead,
-  type StatementBackend,
   type StoreTransactionBackend,
 } from "../../store/operation-scope";
 import { compareStrings } from "../../utils/compare";
@@ -113,9 +118,8 @@ import {
 } from "./order-by-field";
 import { hasParameterReferences, PreparedQuery } from "./prepared-query";
 import {
-  enterQueryExecution,
-  exitQueryExecution,
   queryOperationSourceOf,
+  runQueryExecution,
   withQueryOperationSource,
 } from "./query-operation";
 import {
@@ -414,13 +418,17 @@ export class ExecutableQuery<
    * Use this for debugging, logging, or running the query with a custom executor.
    */
   toSQL(): Readonly<{ sql: string; params: readonly unknown[] }> {
-    if (!this.#config.backend?.compileSql) {
+    const compileSql =
+      this.#config.backend === undefined ?
+        undefined
+      : operationFacts(this.#config.backend).compileSql;
+    if (!compileSql) {
       throw new Error(
         "Cannot convert to SQL: no backend configured or backend does not support compileSql. " +
           "Use store.query() to get a backend-aware query builder.",
       );
     }
-    return this.#config.backend.compileSql(this.compile());
+    return compileSql(this.compile());
   }
 
   /**
@@ -585,30 +593,14 @@ export class ExecutableQuery<
     return buildCompileOptions(this.#config);
   }
 
-  /**
-   * The statement target of one execution (`enterQueryExecution`): call it
-   * once per public terminal call, after the call's synchronous refusals, and
-   * hand the result to every statement the call runs.
-   */
-  #enterExecution(): GraphBackend {
-    const backend = enterQueryExecution(this.#config);
-    if (backend === undefined) {
-      throw new Error(
-        "Cannot execute query: no backend configured. " +
-          "Provide a backend when creating the QueryBuilder.",
-      );
-    }
-    return backend;
-  }
-
   #executeOnBackend<T>(
-    backend: StatementBackend,
+    source: StatementSource,
     promise: Promise<T>,
     surface: string,
   ): Promise<T> {
     if (this.#state.recordedAsOf === undefined) return promise;
     return withRecordedRelationsPrecondition(promise, {
-      dialect: backend.dialect,
+      dialect: operationFacts(source).dialect,
       surface,
     });
   }
@@ -623,7 +615,9 @@ export class ExecutableQuery<
     observeSearch?: (search: PagedSearchRequirement) => void,
   ): StatementPaging {
     return pagedStatement(
-      this.#config.backend?.capabilities.vector,
+      this.#config.backend === undefined ?
+        undefined
+      : operationFacts(this.#config.backend).capabilities.vector,
       observeSearch,
     );
   }
@@ -654,45 +648,53 @@ export class ExecutableQuery<
   }
 
   #buildTemplate(ast: QueryAst): CompiledTemplate | undefined {
+    const compileSql =
+      this.#config.backend === undefined ?
+        undefined
+      : operationFacts(this.#config.backend).compileSql;
     return buildQueryTemplate(
       ast,
       this.#config.graphId,
       this.#compileOptions(),
-      this.#config.backend,
+      compileSql === undefined ? undefined : { compileSql },
     );
   }
 
   /**
    * Fetches raw rows for one AST variant, path-column-normalized. Prefers the
    * cached template + `executeRaw` fast path; falls back to a fresh literal
-   * compile via `backend.execute` when the backend cannot run raw SQL text (in
-   * which case no template is built). Callers map the returned rows to typed
+   * compile via `execute` when the backend cannot run raw SQL text (in which
+   * case no template is built). Callers map the returned rows to typed
    * results.
    */
   async #fetchRows(
-    backend: StatementBackend,
+    source: StatementSource,
     ast: QueryAst,
     slot: "full" | "selective",
     surface: string,
   ): Promise<readonly Record<string, unknown>[]> {
-    const executeRaw = backend.executeRaw;
     const template =
-      executeRaw === undefined ? undefined : this.#templateFor(ast, slot);
+      hasStatement(source, "executeRaw") ?
+        this.#templateFor(ast, slot)
+      : undefined;
     const rawRows = await this.#executeOnBackend(
-      backend,
-      template !== undefined && executeRaw !== undefined ?
-        executeTemplate(
-          executeRaw,
-          template,
-          fillTemplateParams(template.params, {}, this.#dialect()),
-        )
-      : backend.execute<Record<string, unknown>>(
+      source,
+      template === undefined ?
+        dispatch<Record<string, unknown>>(
+          source,
+          "execute",
           compileNameCheckedQuery(
             ast,
             this.#config.graphId,
             this.#compileOptions(),
             "decoded",
           ),
+        )
+      : executeTemplate(
+          <Row>(sqlText: string, templateParams: readonly unknown[]) =>
+            dispatch<Row>(source, "executeRaw", sqlText, templateParams),
+          template,
+          fillTemplateParams(template.params, {}, this.#dialect()),
         ),
       surface,
     );
@@ -730,11 +732,10 @@ export class ExecutableQuery<
     ).expectedSchemaVersion;
     if (checked !== undefined) return this.executeChecked(checked.value);
 
-    const backend = this.#enterExecution();
-    try {
+    return runQueryExecution(this.#config, async (source) => {
       // Phase 1: Try optimized execution
       const optimizedResult = await this.#tryOptimizedExecutionOn(
-        backend,
+        source,
         "recorded-query",
       );
       if (optimizedResult !== undefined) {
@@ -743,12 +744,7 @@ export class ExecutableQuery<
 
       // Phase 2: Fall back to full fetch (cached template + executeRaw, or a
       // fresh literal compile on backends without raw execution).
-      const rows = await this.#fetchRows(
-        backend,
-        ast,
-        "full",
-        "recorded-query",
-      );
+      const rows = await this.#fetchRows(source, ast, "full", "recorded-query");
 
       // Cast: runtime context includes recursive aliases; type erasure in mapResults is safe
       return mapResults<Aliases, EdgeAliases, R, RecursiveAliases>(
@@ -757,9 +753,7 @@ export class ExecutableQuery<
         this.#state.traversals,
         this.#selectFn,
       );
-    } finally {
-      exitQueryExecution(this.#config);
-    }
+    });
   }
 
   /** Returns the first mapped row, preserving an existing zero limit. */
@@ -777,10 +771,15 @@ export class ExecutableQuery<
       const rows = await query.executeChecked(checked.value);
       return rows[0];
     }
-    const backend = query.#enterExecution();
-    try {
+    if (query.#config.backend === undefined) {
+      throw new Error(
+        "Cannot execute query: no backend configured. " +
+          "Provide a backend when creating the QueryBuilder.",
+      );
+    }
+    return runQueryExecution(query.#config, async (source) => {
       const rows = await query.#fetchRows(
-        backend,
+        source,
         query.toAst(),
         "full",
         "recorded-query-first",
@@ -791,9 +790,7 @@ export class ExecutableQuery<
         this.#state.traversals,
         this.#selectFn,
       )[0];
-    } finally {
-      exitQueryExecution(query.#config);
-    }
+    });
   }
 
   /** Counts SQL match rows after grouping, offset, and limit, without running the selector. */
@@ -823,13 +820,18 @@ export class ExecutableQuery<
         "Checked reads require bound values, not param() references.",
       );
     }
+    if (this.#config.backend === undefined) {
+      throw new Error(
+        "Cannot execute query: no backend configured. " +
+          "Provide a backend when creating the QueryBuilder.",
+      );
+    }
     const ast = this.toAst();
-    const backend = this.#enterExecution();
-    try {
+    return runQueryExecution(this.#config, async (source) => {
       const rows = await this.#executeOnBackend(
-        backend,
+        source,
         executeSchemaCheckedRead({
-          backend,
+          source,
           ast,
           graphId: this.#config.graphId,
           expectedVersion: expectedSchemaVersion,
@@ -843,9 +845,7 @@ export class ExecutableQuery<
         this.#state.traversals,
         this.#selectFn,
       );
-    } finally {
-      exitQueryExecution(this.#config);
-    }
+    });
   }
 
   /**
@@ -918,7 +918,7 @@ export class ExecutableQuery<
 
   /** `executeOn`'s work on the statement target its read call entered. */
   async #executeOnTarget(
-    target: StatementBackend,
+    source: StatementSource,
     ast: QueryAst,
   ): Promise<readonly R[]> {
     const checked = getQueryBuilderInternalContext(
@@ -926,7 +926,7 @@ export class ExecutableQuery<
     ).expectedSchemaVersion;
     if (checked !== undefined) {
       const rows = await executeSchemaCheckedRead({
-        backend: target,
+        source,
         ast,
         graphId: this.#config.graphId,
         expectedVersion: checked.value,
@@ -942,7 +942,7 @@ export class ExecutableQuery<
 
     // Try optimized execution with the provided backend
     const optimizedResult = await this.#tryOptimizedExecutionOn(
-      target,
+      source,
       "recorded-batch-query",
     );
     if (optimizedResult !== undefined) {
@@ -952,7 +952,7 @@ export class ExecutableQuery<
     // Fall back to full fetch (cached template + executeRaw on the provided
     // backend, or a fresh literal compile when it can't run raw SQL).
     const rows = await this.#fetchRows(
-      target,
+      source,
       ast,
       "full",
       "recorded-batch-query",
@@ -1228,7 +1228,7 @@ export class ExecutableQuery<
    * computations, or returns whole nodes).
    */
   async #tryOptimizedExecutionOn(
-    backend: StatementBackend,
+    source: StatementSource,
     surface: string,
   ): Promise<readonly R[] | undefined> {
     const selectiveFields = this.#getSelectiveFieldsForExecute();
@@ -1243,7 +1243,7 @@ export class ExecutableQuery<
     const selectiveAst = { ...baseAst, selectiveFields };
 
     const rows = await this.#fetchRows(
-      backend,
+      source,
       selectiveAst,
       "selective",
       surface,
@@ -1408,7 +1408,7 @@ export class ExecutableQuery<
   }
 
   async #tryOptimizedPaginate(
-    backend: StatementBackend,
+    source: StatementSource,
     cursorData: CursorData | undefined,
     direction: "forward" | "backward",
     pageLimit: number,
@@ -1424,7 +1424,7 @@ export class ExecutableQuery<
     let rows: readonly Record<string, unknown>[];
     try {
       rows = await this.#executeWithCursor(
-        backend,
+        source,
         cursorData,
         direction,
         fetchLimit,
@@ -1970,25 +1970,22 @@ export class ExecutableQuery<
     const fetchLimit = limit + 1;
 
     const direction = isBackward ? "backward" : "forward";
-    const backend = this.#enterExecution();
-    try {
-      return await this.#paginateOn(
-        backend,
+    return runQueryExecution(this.#config, (source) =>
+      this.#paginateOn(
+        source,
         cursorData,
         direction,
         limit,
         fetchLimit,
         cursor,
         isBackward,
-      );
-    } finally {
-      exitQueryExecution(this.#config);
-    }
+      ),
+    );
   }
 
   /** One page of {@link paginate}, run on the execution's admitted target. */
   async #paginateOn(
-    backend: StatementBackend,
+    source: StatementSource,
     cursorData: CursorData | undefined,
     direction: "forward" | "backward",
     limit: number,
@@ -1997,7 +1994,7 @@ export class ExecutableQuery<
     isBackward: boolean,
   ): Promise<PaginatedResult<R>> {
     const optimized = await this.#tryOptimizedPaginate(
-      backend,
+      source,
       cursorData,
       direction,
       limit,
@@ -2011,7 +2008,7 @@ export class ExecutableQuery<
 
     // Build and execute query with cursor condition
     const rows = await this.#executeWithCursor(
-      backend,
+      source,
       cursorData,
       direction,
       fetchLimit,
@@ -2269,7 +2266,7 @@ export class ExecutableQuery<
    * Executes a query with cursor conditions applied.
    */
   async #executeWithCursor(
-    backend: StatementBackend,
+    source: StatementSource,
     cursorData: CursorData | undefined,
     direction: "forward" | "backward",
     limit: number,
@@ -2300,7 +2297,11 @@ export class ExecutableQuery<
       this.#searchCursorBinding() === undefined ? "rows" : "cursor-keyed",
       this.#pagedStatement(),
     );
-    const rawRows = await backend.execute<Record<string, unknown>>(compiled);
+    const rawRows = await dispatch<Record<string, unknown>>(
+      source,
+      "execute",
+      compiled,
+    );
     const dialect = this.#config.dialect ?? "sqlite";
     return transformPathColumns(rawRows, this.#state, dialect);
   }
