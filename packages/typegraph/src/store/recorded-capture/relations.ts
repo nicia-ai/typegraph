@@ -1,4 +1,9 @@
-import { dispatch, type StatementSource } from "../../backend/statements";
+import {
+  dispatch,
+  type KeyedSource,
+  operationFacts,
+  type StatementSource,
+} from "../../backend/statements";
 import {
   type EdgeRow,
   type NodeRow,
@@ -33,7 +38,7 @@ export type RecordedOperation = "create" | "update" | "delete";
  * the transition log's own refusal under that ownership.
  */
 export async function graphCapturesRecordedHistory(
-  session: StatementSource,
+  session: KeyedSource<"execute">,
   schema: SqlSchema,
   graphId: string,
 ): Promise<boolean> {
@@ -170,10 +175,10 @@ export function recordedBindParamBudget(
  * divided by the per-row column count.
  */
 function recordedChunkSize(
-  target: Pick<OperationBackend, "capabilities">,
+  target: KeyedSource<never>,
   columnCount: number,
 ): number {
-  const budget = recordedBindParamBudget(target);
+  const budget = recordedBindParamBudget(operationFacts(target));
   return Math.max(1, Math.floor(budget / columnCount));
 }
 
@@ -327,28 +332,28 @@ async function insertRecordedRows<Row, Column extends string>(
   );
 }
 
-export function recordedNodeChunkSize(target: OperationBackend): number {
+export function recordedNodeChunkSize(target: KeyedSource<never>): number {
   return recordedChunkSize(target, RECORDED_NODE_COLUMNS.length);
 }
 
-export function recordedEdgeChunkSize(target: OperationBackend): number {
+export function recordedEdgeChunkSize(target: KeyedSource<never>): number {
   return recordedChunkSize(target, RECORDED_EDGE_COLUMNS.length);
 }
 
 export function recordedIdentityAssertionChunkSize(
-  target: OperationBackend,
+  target: KeyedSource<never>,
 ): number {
   return recordedChunkSize(target, RECORDED_IDENTITY_ASSERTION_COLUMNS.length);
 }
 
 export function recordedIdentityTransitionChunkSize(
-  target: OperationBackend,
+  target: KeyedSource<never>,
 ): number {
   return recordedChunkSize(target, IDENTITY_TRANSITION_COLUMN_NAMES.length);
 }
 
 export function insertRecordedNodeRows(
-  target: OperationBackend,
+  target: StatementSource,
   table: SqlFragment,
   inserts: readonly RecordedInsert<NodeRow>[],
   recordedRevision: number,
@@ -365,7 +370,7 @@ export function insertRecordedNodeRows(
 }
 
 export function insertRecordedEdgeRows(
-  target: OperationBackend,
+  target: StatementSource,
   table: SqlFragment,
   inserts: readonly RecordedInsert<EdgeRow>[],
   recordedRevision: number,
@@ -382,7 +387,7 @@ export function insertRecordedEdgeRows(
 }
 
 export function insertRecordedIdentityAssertionRows(
-  target: OperationBackend,
+  target: StatementSource,
   table: SqlFragment,
   inserts: readonly RecordedInsert<IdentityAssertionStorageRow>[],
   recordedRevision: number,
