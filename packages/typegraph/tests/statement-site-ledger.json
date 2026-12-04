@@ -182,7 +182,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 3
+      "b": 2
     },
     "src/identity/service-interchange-write.ts": {
       "s": 0,
@@ -190,7 +190,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 2
+      "b": 0
     },
     "src/identity/service-maintenance.ts": {
       "s": 1,
@@ -198,7 +198,7 @@
       "d": 0,
       "o": 1,
       "v": 0,
-      "b": 10
+      "b": 0
     },
     "src/identity/service-mutation.ts": {
       "s": 0,
@@ -214,7 +214,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 2
+      "b": 0
     },
     "src/identity/service-types.ts": {
       "s": 0,
@@ -558,7 +558,7 @@
       "d": 0,
       "o": 1,
       "v": 0,
-      "b": 3
+      "b": 2
     },
     "src/store/claims/composition-windows.ts": {
       "s": 0,
@@ -847,7 +847,7 @@
       "d": 0,
       "o": 0,
       "v": 1,
-      "b": 58
+      "b": 50
     },
     "src/store/operations/node-row-locks.ts": {
       "s": 0,
@@ -935,7 +935,7 @@
       "d": 1,
       "o": 3,
       "v": 0,
-      "b": 11,
+      "b": 7,
       "projectionMembers": ["createRecordedBackend"]
     },
     "src/store/recorded-capture/clock.ts": {
@@ -944,7 +944,7 @@
       "d": 1,
       "o": 0,
       "v": 0,
-      "b": 7
+      "b": 6
     },
     "src/store/recorded-capture/flush.ts": {
       "s": 0,
@@ -1068,7 +1068,7 @@
       "d": 5,
       "o": 16,
       "v": 3,
-      "b": 89
+      "b": 82
     },
     "src/store/subgraph.ts": {
       "s": 0,

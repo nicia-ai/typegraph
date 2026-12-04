@@ -53,6 +53,7 @@ export const PGLITE_TEST_FILES = [
   "tests/graph-templates.test.ts",
   "tests/guarded-edge-cardinality-claim.test.ts",
   "tests/heterogeneous-node-upsert-batch-composition-pglite.test.ts",
+  "tests/identity-statement-source.test.ts",
   "tests/import-edge-match-identity-atomicity.test.ts",
   "tests/lazy-transaction-backends.test.ts",
   "tests/lineage-fork-clear-epoch.test.ts",
