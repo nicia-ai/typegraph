@@ -6121,7 +6121,6 @@ async function applyWireMergeWrites<G extends GraphDef>(
   deleteNodeWithPolicy: TransactionDeleteNodeWithPolicy,
   decision: IdentityDecisionProvenance | undefined,
 ): Promise<MergedCounts> {
-  const txBackend = operation.backend;
   const identityAssertions = artifact.writes
     .identityAssertions as readonly IdentityTransferAssertion[];
   const identityRetractions = artifact.writes
@@ -6185,7 +6184,7 @@ async function applyWireMergeWrites<G extends GraphDef>(
     !forceWriteTransactionRevision(operation)
   ) {
     await advanceRevisionClock(
-      txBackend,
+      operation,
       target.revisionSchema,
       target.graphId,
       true,
