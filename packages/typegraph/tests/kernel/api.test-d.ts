@@ -262,3 +262,24 @@ export const validation = kernel.withOverrides(
 );
 // @ts-expect-error -- the attestation is required.
 kernel.withOverrides(operation, { lockNodes });
+
+// KT-5(t5): schema-write members retain their own argument and result types.
+export function schemaWriteDispatchTypes(): {
+  exists: Promise<boolean>;
+  ddl: Promise<void>;
+} {
+  const exists: Promise<boolean> = kernel.dispatch(
+    operation,
+    "tableExists",
+    "t",
+  );
+  const ddl: Promise<void> = kernel.dispatch(
+    operation,
+    "executeSchemaDdl",
+    "d",
+  );
+  kernel.hasStatement(operation, "deleteSchemaVectorSlotContribution");
+  // @ts-expect-error -- DDL is a string, not a number.
+  void kernel.dispatch(operation, "executeSchemaDdl", 1);
+  return { exists, ddl };
+}
