@@ -28,6 +28,8 @@ import path from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
+import { isBundleBindingReceiver } from "../scripts/bundle-member-access-scan";
+
 const PACKAGE_ROOT = path.resolve(import.meta.dirname, "..");
 const SOURCE_ROOT = path.join(PACKAGE_ROOT, "src");
 const BACKEND_LAYER = path.join(SOURCE_ROOT, "backend");
@@ -276,6 +278,13 @@ function scanStatementSites(ledger: Ledger): SiteScan {
         if (excluded.has(name)) return;
       }
       if (ts.isPropertyAccessExpression(node)) {
+        const receiverType = checker.getNonNullableType(
+          checker.getTypeAtLocation(node.expression),
+        );
+        if (isBundleBindingReceiver(checker, receiverType)) {
+          ts.forEachChild(node, visit);
+          return;
+        }
         const symbol = checker.getSymbolAtLocation(node.name);
         const member = classify(symbol);
         if (member !== undefined && member.kind !== "fact") {
@@ -287,6 +296,13 @@ function scanStatementSites(ledger: Ledger): SiteScan {
         ts.isBindingElement(node) &&
         ts.isObjectBindingPattern(node.parent)
       ) {
+        const receiverType = checker.getNonNullableType(
+          checker.getTypeAtLocation(node.parent),
+        );
+        if (isBundleBindingReceiver(checker, receiverType)) {
+          ts.forEachChild(node, visit);
+          return;
+        }
         const propertyName = node.propertyName ?? node.name;
         if (ts.isIdentifier(propertyName)) {
           const property = checker
@@ -387,6 +403,11 @@ function ledgerFindings(ledger: Ledger, scan: SiteScan): string[] {
 }
 
 describe("statement-site ledger", () => {
+  it("uses the shared brand skip", () => {
+    expect(readFileSync(import.meta.filename, "utf8")).not.toContain(
+      "BUNDLE" + "_BINDING",
+    );
+  });
   it(
     "every file's statement sites equal its ledger row",
     { timeout: SCAN_TIMEOUT_MS },
