@@ -106,10 +106,14 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   store: 28,
 } as const satisfies Record<StoreFamily, number>;
 
-/** The forge sites `src` may contain: one assertion per mint. */
+/**
+ * The forge sites `src` may contain: one assertion per mint, and the keyed
+ * source's one way back to its unkeyed arm.
+ */
 const MINT_SITES = [
   { file: MINT_MODULE, function: "sessionGateway", route: "assertion" },
   { file: MINT_MODULE, function: "scopeWriteFrameTarget", route: "assertion" },
+  { file: MINT_MODULE, function: "unkeyedSource", route: "assertion" },
 ] as const;
 
 /**
@@ -325,6 +329,28 @@ export function forgeRenamedImport() { return executeEdgeCreate(ctx, input, raw 
     route: "as unknown as the brand",
     code: `export function forgeDoubleAssertion() { return executeEdgeCreate(ctx, input, raw as unknown as StatementBackend); }`,
     refusal: refusal([], ["brand-ban"], ["assertion"]),
+  },
+  {
+    route: "as, from a union every arm of which carries the brand",
+    code: `type SelectedHandle = OperationBackend;
+export function assertAmongBrands(either: OperationBackend | scope.OperationScoped<GraphBackend>) { return executeEdgeCreate(ctx, input, either as SelectedHandle); }`,
+    refusal: refusal([], [], []),
+    gap: "Not a forge: every arm of the operand already carries the brand, so the assertion only selects among branded values.",
+  },
+  {
+    route: "as, from a union one arm of which is unbranded",
+    code: `type MixedHandle = OperationBackend;
+export function forgeFromMixedUnion(mixed: OperationBackend | TransactionBackend) { return executeEdgeCreate(ctx, input, mixed as MixedHandle); }`,
+    refusal: refusal([], [], ["assertion"]),
+  },
+  {
+    route: "as, to a union one arm of which is the brand",
+    code: `type MaybeHandle = StatementBackend | undefined;
+export function forgeToMixedUnion() {
+  const handle: MaybeHandle = raw as MaybeHandle;
+  return handle === undefined ? undefined : executeEdgeCreate(ctx, input, handle);
+}`,
+    refusal: refusal([], [], ["assertion"]),
   },
   {
     route: "an any-typed value into a branded parameter",
