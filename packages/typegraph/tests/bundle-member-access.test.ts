@@ -81,7 +81,9 @@ const STATICALLY_REQUIRED_COUNT = 2;
 // Session capture through override tables deletes the recorded write
 // overlay's own reads of the schema-fenced node inserts and the
 // heterogeneous node upsert: 166 -> 162.
-const REASONED_FLOOR = 162;
+// The node write pipeline's statement-facade conversion probes and then
+// dispatches `findEdgesConnectedToNodes`: 162 -> 163.
+const REASONED_FLOOR = 163;
 // Cached projection/relation rows and scalar terminals use executeRaw through
 // the rawStatementReuse bundle; bulk import also adds one endpoint-set read.
 // Adopted vector evolution checks the root capability before fencing and
@@ -139,8 +141,12 @@ const REASONED_FLOOR = 162;
 // Session capture through override tables deletes the recorded write
 // overlay's destructured and wrapped write members and the raw write guard's
 // executeDdl read, within the existing ceilings: 266 -> 244 live.
-const DEFERRED_LIVE_TOTAL = 244;
-const DEFERRED_DECLARED_TOTAL = 277;
+// The edge and node write-path conversions probe and then dispatch the
+// heterogeneous endpoint-set read (three sites, ceiling 10 -> 13) and the
+// optional batch delete, hard delete and resolved-node update members within
+// their ceilings: 244 -> 251 live, 277 -> 280 declared.
+const DEFERRED_LIVE_TOTAL = 251;
+const DEFERRED_DECLARED_TOTAL = 280;
 const EXCLUDED_COUNT = 5;
 // Lineage source selection reads the backend's own `lineage` once instead of
 // twice (the read-set fence binds it for its key-delta filter): 387 -> 386.
@@ -159,7 +165,9 @@ const EXCLUDED_COUNT = 5;
 // deferred and one guarded-facade read: 423 -> 447. Session capture through
 // override tables removes the recorded write overlay's 25 member reads and
 // the raw write guard's executeStatement and executeDdl reads: 447 -> 420.
-const TOTAL_ROW_COUNT = 420;
+// The edge and node write-path conversions add one reasoned and seven
+// deferred probe reads: 420 -> 428.
+const TOTAL_ROW_COUNT = 428;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",

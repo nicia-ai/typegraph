@@ -110,7 +110,7 @@ describe("capability bundle totality (T9)", () => {
     }
   });
 
-  it("43 reasoned entries sum to 162 accesses; 51 deferred entries sum to 277", () => {
+  it("43 reasoned entries sum to 163 accesses; 51 deferred entries sum to 280", () => {
     const entries = Object.values(UNBUNDLED_OPTIONAL_MEMBERS);
     const reasoned = entries.filter((entry) => entry.kind === "reasoned");
     const deferred = entries.filter((entry) => entry.kind === "deferred");
@@ -190,7 +190,8 @@ describe("capability bundle totality (T9)", () => {
     // statement-facade conversions probe and then dispatch: 139 -> 152.
     // The Store, materialization and graph-merge conversions: 152 -> 166.
     // Session capture through override tables: 166 -> 162.
-    expect(reasoned.reduce((sum, entry) => sum + entry.accesses, 0)).toBe(162);
+    // The node write pipeline's findEdgesConnectedToNodes probe: 162 -> 163.
+    expect(reasoned.reduce((sum, entry) => sum + entry.accesses, 0)).toBe(163);
     // Compiled projection/relation templates add four raw-statement reuse
     // sites (row and scalar terminals), while import adds one heterogeneous
     // endpoint-set prefetch: 218 -> 223.
@@ -212,6 +213,8 @@ describe("capability bundle totality (T9)", () => {
     // import statement-facade conversions probe and then dispatch, and read
     // `compileSql` through `operationFacts` on each template path: 254 -> 272.
     // The Store, materialization and namespace-fork conversions: 272 -> 277.
-    expect(deferred.reduce((sum, entry) => sum + entry.ceiling, 0)).toBe(277);
+    // The edge, node and composition-cascade conversions probe and then
+    // dispatch the heterogeneous endpoint-set read: 277 -> 280.
+    expect(deferred.reduce((sum, entry) => sum + entry.ceiling, 0)).toBe(280);
   });
 });

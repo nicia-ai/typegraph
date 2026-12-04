@@ -899,7 +899,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "Optional kind-blind set read of the live edges connected to one kind's nodes, judged by node bulkHardDelete. Custom backends retain one findEdgesConnectedTo per node with identical row semantics.",
-    accesses: 1,
+    accesses: 2,
   },
   findEdgesByMatchIdentity: {
     kind: "reasoned",
@@ -1297,7 +1297,10 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     // `composition-create.ts`'s `readCompositionUnattachedParts` reads one
     // page's attachment candidates per orientation instead of one connected-edges
     // read per row.
-    ceiling: 10,
+    // The edge, node and composition-cascade statement-facade conversions
+    // probe the member with hasStatement and then dispatch it by key, adding
+    // one read at each of three hoisted sites.
+    ceiling: 13,
   },
   fulltextSearch: {
     kind: "deferred",

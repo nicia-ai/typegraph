@@ -4519,7 +4519,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     readonly findEdgesConnectedToNodes: {
         readonly kind: "reasoned";
         readonly reason: "Optional kind-blind set read of the live edges connected to one kind's nodes, judged by node bulkHardDelete. Custom backends retain one findEdgesConnectedTo per node with identical row semantics.";
-        readonly accesses: 1;
+        readonly accesses: 2;
     };
     readonly findEdgesByMatchIdentity: {
         readonly kind: "reasoned";
@@ -4858,7 +4858,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "heterogeneousEndpointSetRead";
-        readonly ceiling: 10;
+        readonly ceiling: 13;
     };
     readonly fulltextSearch: {
         readonly kind: "deferred";
