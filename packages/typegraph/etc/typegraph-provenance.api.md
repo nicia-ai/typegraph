@@ -7410,7 +7410,7 @@ type StoreRuntime<G extends GraphDef> = Readonly<{
     uniqueSidecarBatch?: BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH> | undefined;
     batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>;
     endpointSetRead: BundleVerdictOf<typeof ENDPOINT_SET_READ>;
-    queryBackend: (target?: OperationEntry) => GraphBackend;
+    queryBackend: () => GraphBackend;
     sealedQuery: (coordinate: ReadCoordinate) => InitialQueryBuilder<G, "sealed">;
     recordedNodeGetById: <N extends AnyNodeType>(kind: string, id: NodeId<N>, coordinate: ReadCoordinate) => Promise<Node<N> | undefined>;
     recordedNodeGetByIds: <N extends AnyNodeType>(kind: string, ids: readonly NodeId<N>[], coordinate: ReadCoordinate) => Promise<readonly (Node<N> | undefined)[]>;

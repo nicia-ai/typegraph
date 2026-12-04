@@ -98,6 +98,13 @@ import {
 } from "../../backend/command-contract";
 import { assertEdgeMatchIdentityBackendSupport } from "../../backend/edge-match-identity";
 import {
+  dispatch,
+  hasStatement,
+  type LegacyStatementSource,
+  operationFacts,
+  type StatementSource,
+} from "../../backend/statements";
+import {
   type ClaimEdgeCardinalityParams,
   type EdgeConvergeCreateCommand,
   type EdgeCreateCommand,
@@ -530,7 +537,7 @@ export async function validateAndPrepareEdgeCreate<G extends GraphDef>(
   });
   assertEdgeMatchIdentityBackendSupport(
     registration.matchIdentity,
-    backend.capabilities,
+    operationFacts(backend).capabilities,
     kind,
   );
 
@@ -1064,13 +1071,13 @@ class EdgeMatchKeyMoved extends Error {
  * selection.
  */
 async function findConvergenceMatch(
-  target: Pick<GraphReadBackend, "findEdgesByKind">,
+  source: StatementSource,
   graphId: string,
   kind: string,
   input: Pick<CreateEdgeInput, "fromKind" | "fromId" | "toKind" | "toId">,
   convergeOn: EdgeConvergenceGuard,
 ): Promise<BackendEdgeRow | undefined> {
-  const candidateRows = await target.findEdgesByKind({
+  const candidateRows = await dispatch(source, "findEdgesByKind", {
     graphId,
     kind,
     fromKind: input.fromKind,
@@ -1098,13 +1105,13 @@ async function findConvergenceMatch(
  * the public durable-identity conflict contract (including tombstones).
  */
 async function durableIdentityIdConflict(
-  target: Pick<GraphReadBackend, "getEdge">,
+  source: StatementSource,
   graphId: string,
   id: string,
   identity: Readonly<{ name: string; key: string }>,
   kind: string,
 ): Promise<EdgeMatchIdentityConflictError | undefined> {
-  const row = await target.getEdge(graphId, id);
+  const row = await dispatch(source, "getEdge", graphId, id);
   if (
     row?.kind === kind &&
     row.match_identity_name === identity.name &&
@@ -1152,7 +1159,7 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
   // opening its delegated transaction must not silently widen them again.
   assertEdgeMatchIdentityBackendSupport(
     registration.matchIdentity,
-    backend.capabilities,
+    operationFacts(backend).capabilities,
     kind,
   );
   const opContext = ctx.createOperationContext("create", "edge", kind, id);
@@ -1259,7 +1266,8 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
         const directInteractiveAutocommit =
           autocommitSingleStatement &&
           transactionMode === "none" &&
-          targetBackend.capabilities.execution.interactiveTransactions;
+          operationFacts(targetBackend).capabilities.execution
+            .interactiveTransactions;
         if (directInteractiveAutocommit) {
           throw new AutocommitWriteRequiresTransaction();
         }
@@ -1945,7 +1953,7 @@ function collectEdgeEndpointIdsByKind(
 async function readAtomicEdgeBatchEndpointRows<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,
   inputs: readonly EdgeEndpointInput[],
-  backend: WriteTarget,
+  source: StatementSource,
   readNodes: BoundBatchNodeRead | undefined,
 ): Promise<
   Readonly<{
@@ -1973,7 +1981,9 @@ async function readAtomicEdgeBatchEndpointRows<G extends GraphDef>(
         return;
       }
       const rows = await settleAll(
-        orderedIds.map((id) => () => backend.getNode(ctx.graphId, kind, id)),
+        orderedIds.map(
+          (id) => () => dispatch(source, "getNode", ctx.graphId, kind, id),
+        ),
       );
       for (const [index, id] of orderedIds.entries()) {
         rowsByEndpoint.set(edgeEndpointRowKey(kind, id), rows[index]);
@@ -2349,7 +2359,7 @@ export async function executeEdgeCreateNoReturnBatch<G extends GraphDef>(
       if (durableWork.length > 0) {
         if (
           durableWork.length !== batchInsertWork.length ||
-          target.insertEdgesDurableBatchReturning === undefined
+          !hasStatement(target, "insertEdgesDurableBatchReturning")
         ) {
           // The row-by-row legs below would probe each row against stored
           // state only, so the batch is decided whole first: a refusal must
@@ -2544,7 +2554,7 @@ async function executeDecidedEdgeCreateBatch<G extends GraphDef>(
       if (durableWork.length > 0) {
         if (
           durableWork.length !== batchInsertWork.length ||
-          target.insertEdgesDurableBatchReturning === undefined
+          !hasStatement(target, "insertEdgesDurableBatchReturning")
         ) {
           // See the non-returning fallback: decide the whole batch (and the
           // updates paired with it) before its first row is written, and let
@@ -2996,7 +3006,8 @@ async function prepareEdgeUpdate<G extends GraphDef>(
     id,
   });
 
-  const existing = resolvedExisting ?? (await target.getEdge(ctx.graphId, id));
+  const existing =
+    resolvedExisting ?? (await dispatch(target, "getEdge", ctx.graphId, id));
   if (!existing || (!options?.clearDeleted && existing.deleted_at)) {
     throw new EdgeNotFoundError(input.identity.kind, id);
   }
@@ -3537,7 +3548,8 @@ async function prepareEdgeUpdateSet<G extends GraphDef>(
     const projection = projected.get(id);
     const stored =
       projection === undefined ?
-        (sources.storedRows?.get(id) ?? (await target.getEdge(ctx.graphId, id)))
+        (sources.storedRows?.get(id) ??
+        (await dispatch(target, "getEdge", ctx.graphId, id)))
       : undefined;
     const update = await prepareEdgeUpdate(
       ctx,
@@ -3756,7 +3768,7 @@ export async function executeEdgeUpdate<G extends GraphDef>(
   // bind this preimage to one guarded atomic program. The portable body
   // re-reads inside its transaction, so a concurrent delete between this gate
   // and the write lock is still handled correctly.
-  const gate = await backend.getEdge(ctx.graphId, id);
+  const gate = await dispatch(backend, "getEdge", ctx.graphId, id);
   if (!gate || gate.deleted_at) {
     throw new EdgeNotFoundError(input.identity.kind, id);
   }
@@ -3895,9 +3907,9 @@ async function executeEdgeUpsertUpdateWithOutcome<G extends GraphDef>(
       if (options?.coalesceUnchanged === true && !options.clearDeleted) {
         const existing =
           options.matchOn !== undefined && options.matchProps !== undefined ?
-            await target.getEdge(ctx.graphId, input.id)
+            await dispatch(target, "getEdge", ctx.graphId, input.id)
           : (options.coalesceCandidate ??
-            (await target.getEdge(ctx.graphId, input.id)));
+            (await dispatch(target, "getEdge", ctx.graphId, input.id)));
         if (existing !== undefined && existing.deleted_at === undefined) {
           assertEdgeIdentityMatches(
             input.id,
@@ -4170,8 +4182,8 @@ export async function executeEdgeUpsertUpdateBatch<G extends GraphDef>(
     async (session, target, _overlaidSession, lock) => {
       const resolvedRows =
         (
-          target.capabilities.execution.interactiveTransactions &&
-          distinctIds.size === entries.length
+          operationFacts(target).capabilities.execution
+            .interactiveTransactions && distinctIds.size === entries.length
         ) ?
           await getEdgeRowsByIds(target, ctx.batchPointRead, ctx.graphId, [
             ...distinctIds,
@@ -4305,7 +4317,7 @@ async function executeAtomicEdgeResolvedUpdates<G extends GraphDef>(
  */
 async function readEdgeDetachVerdictRow<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,
-  target: WriteTarget,
+  source: StatementSource,
   gate: BackendEdgeRow,
   expectedKind: string,
 ): Promise<BackendEdgeRow | undefined> {
@@ -4314,7 +4326,7 @@ async function readEdgeDetachVerdictRow<G extends GraphDef>(
   ) {
     return gate;
   }
-  const current = await target.getEdge(ctx.graphId, gate.id);
+  const current = await dispatch(source, "getEdge", ctx.graphId, gate.id);
   return current?.kind === expectedKind ? current : undefined;
 }
 
@@ -4332,7 +4344,7 @@ export async function executeEdgeDelete<G extends GraphDef>(
   // submits a write; the gate row also supplies and verifies the hook kind.
   // Eligible deletes then carry that kind into one atomic program. Other
   // shapes retain the ordinary transaction path.
-  const gate = await backend.getEdge(ctx.graphId, id);
+  const gate = await dispatch(backend, "getEdge", ctx.graphId, id);
   if (!gate) return;
   assertEdgeIdentityMatches(
     id,
@@ -4546,7 +4558,7 @@ export async function executeEdgeHardDelete<G extends GraphDef>(
   const backend = operationEntryBackend(entry);
   // Gate outside the transaction so an absent edge never opens an empty one;
   // hooks wrap the transaction (see executeEdgeDelete).
-  const gate = await backend.getEdge(ctx.graphId, id);
+  const gate = await dispatch(backend, "getEdge", ctx.graphId, id);
   if (!gate) return;
   assertEdgeIdentityMatches(
     id,
@@ -4878,7 +4890,7 @@ export async function executeEdgeFindByEndpoints<G extends GraphDef>(
   fromId: string,
   toKind: string,
   toId: string,
-  backend: GraphReadBackend,
+  source: StatementSource,
   options?: Readonly<{
     matchOn?: readonly string[];
     props?: Record<string, unknown>;
@@ -4902,7 +4914,7 @@ export async function executeEdgeFindByEndpoints<G extends GraphDef>(
     validateMatchOnFields(edgeKind.schema, matchOn, kind);
   }
 
-  const candidateRows = await backend.findEdgesByKind({
+  const candidateRows = await dispatch(source, "findEdgesByKind", {
     graphId: ctx.graphId,
     kind,
     fromKind,
@@ -5021,9 +5033,9 @@ export async function executeEdgeGetOrCreateByEndpoints<G extends GraphDef>(
   }
 
   const findCandidates = async (
-    target: StatementBackend,
+    target: StatementSource,
   ): Promise<readonly BackendEdgeRow[]> =>
-    target.findEdgesByKind({
+    dispatch(target, "findEdgesByKind", {
       graphId: ctx.graphId,
       kind,
       fromKind,
@@ -5364,7 +5376,7 @@ export async function executeEdgeBulkGetOrCreateByEndpoints<G extends GraphDef>(
   const edgeKind = registration.type;
   assertEdgeMatchIdentityBackendSupport(
     registration.matchIdentity,
-    backend.capabilities,
+    operationFacts(backend).capabilities,
     kind,
   );
   const matchOn = resolveEdgeMatchFields(
@@ -5626,11 +5638,11 @@ export async function executeEdgeBulkGetOrCreateByEndpoints<G extends GraphDef>(
   // outside-transaction probe (reading the root backend) and the
   // transactional body (re-reading through the transaction target).
   async function fetchRowsByEndpoint(
-    reader: GraphReadBackend,
+    reader: LegacyStatementSource &
+      Pick<GraphReadBackend, "findEdgesByHeterogeneousEndpointSet">,
   ): Promise<ReadonlyMap<string, readonly BackendEdgeRow[]>> {
     const rowsByEndpoint = new Map<string, readonly BackendEdgeRow[]>();
-    const setRead = reader.findEdgesByHeterogeneousEndpointSet;
-    if (setRead !== undefined) {
+    if (hasStatement(reader, "findEdgesByHeterogeneousEndpointSet")) {
       for (const endpointKey of uniqueEndpoints.keys()) {
         rowsByEndpoint.set(endpointKey, []);
       }
@@ -5657,14 +5669,18 @@ export async function executeEdgeBulkGetOrCreateByEndpoints<G extends GraphDef>(
           },
         );
       }
-      const rows = await setRead({
-        graphId: ctx.graphId,
-        side: "from",
-        endpoints: [...sourceEndpoints.values()],
-        edgeKinds: [kind],
-        excludeDeleted: false,
-        temporalMode: "includeTombstones",
-      });
+      const rows = await dispatch(
+        reader,
+        "findEdgesByHeterogeneousEndpointSet",
+        {
+          graphId: ctx.graphId,
+          side: "from",
+          endpoints: [...sourceEndpoints.values()],
+          edgeKinds: [kind],
+          excludeDeleted: false,
+          temporalMode: "includeTombstones",
+        },
+      );
       const mutableRows = new Map<string, BackendEdgeRow[]>();
       for (const row of rows) {
         const endpointKey = buildEndpointPairKey(
@@ -5684,7 +5700,7 @@ export async function executeEdgeBulkGetOrCreateByEndpoints<G extends GraphDef>(
       return rowsByEndpoint;
     }
     for (const [endpointKey, endpoint] of uniqueEndpoints) {
-      const rows = await reader.findEdgesByKind({
+      const rows = await dispatch(reader, "findEdgesByKind", {
         graphId: ctx.graphId,
         kind,
         fromKind: endpoint.fromKind,

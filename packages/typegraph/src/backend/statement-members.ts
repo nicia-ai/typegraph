@@ -21,6 +21,10 @@ import {
   ENTITY_WRITE_MEMBERS,
   SIDECAR_WRITE_MEMBERS,
 } from "./member-classes";
+import {
+  isAdmittedOverride,
+  registerAdmittedMember,
+} from "./no-change-receipt";
 
 const BAG_KEY_SEPARATOR = ".";
 
@@ -174,22 +178,36 @@ export function overrideTableMembers<B extends object>(
       ]);
     const separator = key.indexOf(BAG_KEY_SEPARATOR);
     if (separator === -1) {
-      members[key] = (...args: readonly unknown[]) =>
+      const member = (...args: readonly unknown[]) =>
         overridden(undefined, args);
+      members[key] = member;
+      if (isAdmittedOverride(override)) {
+        registerAdmittedMember(member, Reflect.get(base, key, base) as object);
+      }
       continue;
     }
     const bagKey = key.slice(0, separator);
     const bag: unknown = members[bagKey] ?? Reflect.get(base, bagKey, base);
+    const member =
+      SESSION_PARAMETER_KEY_SET.has(key) ?
+        (session: object, ...args: readonly unknown[]) =>
+          overridden(session, args)
+      : (...args: readonly unknown[]) => overridden(undefined, args);
+    if (isAdmittedOverride(override)) {
+      registerAdmittedMember(
+        member,
+        Reflect.get(
+          Reflect.get(base, bagKey, base) as object,
+          key.slice(separator + 1),
+        ) as object,
+      );
+    }
     members[bagKey] = {
       ...(bag as object),
       // A session-taking member receives its session first; the override
       // sees only what a dispatch of the key passes, and `next` hands the
       // session on.
-      [key.slice(separator + 1)]:
-        SESSION_PARAMETER_KEY_SET.has(key) ?
-          (session: object, ...args: readonly unknown[]) =>
-            overridden(session, args)
-        : (...args: readonly unknown[]) => overridden(undefined, args),
+      [key.slice(separator + 1)]: member,
     };
   }
   return members as Partial<B>;

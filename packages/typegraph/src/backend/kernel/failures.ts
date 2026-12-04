@@ -6,6 +6,7 @@
  */
 import type { FailureClass } from "./api";
 import { removeSessionOverrides } from "./overrides";
+import { generationRefusal } from "./predicates";
 import type { GenerationRecord, KernelState, UnitRecord } from "./records";
 
 /** A generation with no statements of its own has no receipts to read: the failure changes nothing. */
@@ -35,13 +36,7 @@ export function stepFailedAfterEffect(
   generation: GenerationRecord,
   unit: UnitRecord,
 ): void {
-  if (
-    generation.outcome !== "open" ||
-    generation.gen !== "live" ||
-    generation.doomed
-  ) {
-    return;
-  }
+  if (generationRefusal(generation) !== undefined) return;
   switch (
     kernel.predicates.observeStatementFailure(generation, unit.id, true)
   ) {

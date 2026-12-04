@@ -14,7 +14,7 @@
  * the transaction has ended: never the live row without its history, and
  * never part of the failed delete.
  */
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
@@ -36,6 +36,7 @@ import { createSqliteTables } from "../../../src/backend/drizzle/schema/sqlite";
 import { createPostgresBackend } from "../../../src/backend/postgres";
 import { SavepointRecoveryFailure } from "../../../src/backend/session-savepoint";
 import { createSqliteBackend } from "../../../src/backend/sqlite";
+import { withOverrides } from "../../../src/backend/statements";
 import type {
   AdapterBackend,
   EngineRevision,
@@ -45,25 +46,19 @@ import { TransactionDoomedError } from "../../../src/errors";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql, type SqlFragment } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
-import type * as OperationScopeModule from "../../../src/store/operation-scope";
 import {
   enterOperation,
   enterTransactionOperation,
   openRootTransaction,
   openTransactionSession,
   type Operation,
-  portOperationEntry,
   type StoreTransactionBackend,
 } from "../../../src/store/operation-scope";
 import {
   createRecordedTransactionScope,
   runRecordedTransactionSavepoint,
 } from "../../../src/store/recorded-capture";
-import {
-  storeBackend,
-  storeRuntime,
-  transactionAcquireReadFences,
-} from "../../../src/store/runtime-port";
+import { transactionAcquireReadFences } from "../../../src/store/runtime-port";
 import { requireDefined } from "../../../src/utils/presence";
 import { savepointUnitChild } from "../../helpers/savepoint-unit";
 import {
@@ -177,10 +172,15 @@ async function openFixture(
       batchPointReadVerdict(root),
       schema,
     );
+    const captured = withOverrides(
+      operation,
+      scope.captureOverrides,
+      "restate",
+    ).backend;
     // Captured before the unit opens: this live row survives a rollback to
     // the savepoint, while the history row the flush writes for it inside the
     // unit does not.
-    await scope.backend.insertNode(doomNote("captured-before"));
+    await captured.insertNode(doomNote("captured-before"));
     try {
       await runRecordedTransactionSavepoint(
         unitOperation,
@@ -188,7 +188,7 @@ async function openFixture(
         unitStatements,
         "test_doomed_unit",
         async () => {
-          await scope.backend.insertNode(doomNote("inside-unit"));
+          await captured.insertNode(doomNote("inside-unit"));
           await scope.flush();
           return {
             action: "rollback",
@@ -233,6 +233,11 @@ async function openFixture(
       batchPointReadVerdict(root),
       schema,
     );
+    const captured = withOverrides(
+      operation,
+      scope.captureOverrides,
+      "restate",
+    ).backend;
     try {
       await runRecordedTransactionSavepoint(
         operation,
@@ -240,7 +245,7 @@ async function openFixture(
         unitStatements,
         "test_first_capture_unit",
         async () => {
-          await scope.backend.insertNode(doomNote("inside-unit"));
+          await captured.insertNode(doomNote("inside-unit"));
           await scope.flush();
           return {
             action: "rollback",
@@ -1056,98 +1061,6 @@ export function registerDoomedTransactionIntegrationTests(
           statements: 0,
         });
         expect(await observe()).toEqual({ live: ["s1", "s2"], recorded: 0 });
-      });
-    });
-
-    it("refuses a runtime port call another copy of TypeGraph enters over the doomed session's capture surface, before any statement", async () => {
-      await withFixture(context, async ({ connection, root, observe }) => {
-        const faulted = refusingSavepointRollback(root);
-        const [history] = await createAdapterStoreWithSchema(
-          doomGraph,
-          faulted.backend,
-          { history: true },
-        );
-        await history.nodes.DoomNote.create({ body: "kept" }, { id: "kept" });
-        const statements = statementExecutionVerdict(root);
-        if (!statements.supported) {
-          throw new Error(
-            "Every integration lane provides statement execution.",
-          );
-        }
-        // Another copy's operation mint: the registry is reset so the module
-        // evaluates afresh, as an ES module and a CommonJS build of one
-        // release do in one process. Its operation carries that copy's keys,
-        // so this copy reads only the capture surface it was opened over.
-        vi.resetModules();
-        const foreign: typeof OperationScopeModule =
-          await import("../../../src/store/operation-scope");
-        expect(foreign.portOperationEntry).not.toBe(portOperationEntry);
-        const runtime = storeRuntime(history);
-        let inside: Readonly<Record<string, unknown>> | undefined;
-        const outcome = await storeBackend(history)
-          .transaction(async (surface) => {
-            const foreignOperation = foreign.enterTargetOperation(
-              surface,
-            ) as Operation;
-            // This copy's session of the surface runs a unit whose savepoint
-            // rollback the adapter refuses: the session's transaction is
-            // doomed.
-            const owned = portOperationEntry(foreignOperation) as Operation;
-            faulted.armRollback();
-            const unit = await runRecordedTransactionSavepoint(
-              owned,
-              owned.control,
-              statements,
-              "test_foreign_unit",
-              () =>
-                Promise.resolve({
-                  action: "rollback",
-                  value: undefined,
-                  cause: new Error("refused"),
-                }),
-            ).then(
-              () => "recovered",
-              (error: unknown) => rejectionName(error),
-            );
-            connection.reset();
-            const write = await doomOutcomeOf(() =>
-              runtime.deleteNodeWithPolicy(foreignOperation, {
-                kind: "DoomNote",
-                id: "kept",
-              }),
-            );
-            inside = {
-              unit,
-              refusedRollbacks: faulted.refused().length,
-              write,
-              statements: connection.statements().length,
-            };
-            connection.reset();
-            return "returned normally";
-          })
-          .then(
-            () => "committed",
-            (error: unknown) => doomRejectionOf(error),
-          );
-        const { live } = await observe();
-        expect({
-          ...inside,
-          outcome,
-          // The overlay's commit path issues no flush on the doomed
-          // transaction before it rolls back.
-          flushStatements: connection
-            .statements()
-            .filter((statement) => /\bINSERT\b/i.test(statement.text)).length,
-          live,
-        }).toEqual({
-          unit: "SavepointRecoveryFailure",
-          refusedRollbacks: 1,
-          write: DOOMED_BY_RECOVERY,
-          statements: 0,
-          outcome: DOOMED_BY_RECOVERY,
-          flushStatements: 0,
-          live: ["kept"],
-        });
       });
     });
 

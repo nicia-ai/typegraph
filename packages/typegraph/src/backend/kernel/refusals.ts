@@ -27,7 +27,7 @@ const REFUSAL_MESSAGES = {
   UNIT_BESIDE_SIBLING:
     "No work can run beside another call's savepoint unit, and a unit cannot open beside an active sibling call or a child unit not yet closed.",
   RELEASE_WITH_PENDING:
-    "A savepoint unit with a pending failure or a statement in flight cannot be released.",
+    "A savepoint unit with a pending failure, or one a statement error aborted, cannot be released.",
   MEMBER_ABSENT: "The backend has no member to dispatch this key to.",
   CAPTURE_TABLE_KEY: "A capture override table may carry capture keys only.",
   SESSION_BACKEND_NOT_DERIVED:

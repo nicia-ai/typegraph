@@ -4519,7 +4519,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     readonly findEdgesConnectedToNodes: {
         readonly kind: "reasoned";
         readonly reason: "Optional kind-blind set read of the live edges connected to one kind's nodes, judged by node bulkHardDelete. Custom backends retain one findEdgesConnectedTo per node with identical row semantics.";
-        readonly accesses: 1;
+        readonly accesses: 2;
     };
     readonly findEdgesByMatchIdentity: {
         readonly kind: "reasoned";
@@ -4534,7 +4534,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     readonly upsertHeterogeneousNodes: {
         readonly kind: "reasoned";
         readonly reason: "Exact-session PostgreSQL heterogeneous node upsert program.";
-        readonly accesses: 7;
+        readonly accesses: 5;
     };
     readonly adoptBaseSchema: {
         readonly kind: "reasoned";
@@ -4559,12 +4559,12 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     readonly insertNodeIfAbsentWithSchemaFence: {
         readonly kind: "reasoned";
         readonly reason: "First-party schema-managed insert fast path selected only by the node create session; a missing member retains the ordinary fence then insert path. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.";
-        readonly accesses: 6;
+        readonly accesses: 5;
     };
     readonly insertNodeWithSchemaFence: {
         readonly kind: "reasoned";
         readonly reason: "Same first-party schema-fenced node insert family; generated ids use it only when no earlier lock-bearing work is required. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.";
-        readonly accesses: 7;
+        readonly accesses: 6;
     };
     readonly bootstrapTables: {
         readonly kind: "reasoned";
@@ -4858,7 +4858,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "heterogeneousEndpointSetRead";
-        readonly ceiling: 10;
+        readonly ceiling: 13;
     };
     readonly fulltextSearch: {
         readonly kind: "deferred";

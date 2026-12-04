@@ -603,7 +603,11 @@ async function closeRecordedAndDeleteLiveRows(
   // Same tolerance `clearGraph` gives the relation: a database bootstrapped
   // before edge claims existed has no such table, and reaping a removed kind's
   // housekeeping rows must not be the operation that fails on it.
-  const reapsEdgeClaims = await target.tableExists(ctx.edgeClaimsTable);
+  const reapsEdgeClaims = await dispatch(
+    target,
+    "tableExists",
+    ctx.edgeClaimsTable,
+  );
   const deleteStatements = buildRemovedKindLiveDeleteStatements(
     ctx,
     row,
@@ -622,7 +626,7 @@ async function closeRecordedAndDeleteLiveRows(
   ];
   const recordedTablesExist = await settleAll(
     requiredRecordedTables.map(
-      (tableName) => () => target.tableExists(tableName),
+      (tableName) => () => dispatch(target, "tableExists", tableName),
     ),
   );
   if (recordedTablesExist.some((exists) => !exists)) {
@@ -752,12 +756,14 @@ async function dropEmbeddingTableStorage(
   const vectorStrategy = operationFacts(ctx.backend).vectorStrategy;
   if (vectorStrategy === undefined) return;
 
-  const executeDdl = target.executeSchemaDdl;
-  const deleteContribution = target.deleteSchemaVectorSlotContribution;
   const slots = await resolveRemovedKindEmbeddingSlots(target, row);
   for (const slot of slots) {
-    await dropVectorSlotStorage(vectorStrategy, executeDdl, slot);
-    await deleteContribution(slot);
+    await dropVectorSlotStorage(
+      vectorStrategy,
+      (ddl) => dispatch(target, "executeSchemaDdl", ddl),
+      slot,
+    );
+    await dispatch(target, "deleteSchemaVectorSlotContribution", slot);
   }
 }
 
@@ -988,10 +994,14 @@ async function reclaimRemovedVectorFieldTables(
 
           await dropVectorSlotStorage(
             vectorStrategy,
-            target.executeSchemaDdl,
+            (ddl) => dispatch(target, "executeSchemaDdl", ddl),
             field.slot,
           );
-          await target.deleteSchemaVectorSlotContribution(field.slot);
+          await dispatch(
+            target,
+            "deleteSchemaVectorSlotContribution",
+            field.slot,
+          );
           return true;
         },
         ownSchemaDdl(),

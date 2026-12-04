@@ -13,6 +13,7 @@ import {
   getEmbeddingFields,
   resolveNodeEmbeddingProjectionTransitions,
   syncEmbeddings,
+  syncEmbeddingsBatchForKind,
 } from "../src/store/embedding-sync";
 
 // ============================================================
@@ -392,6 +393,38 @@ describe("syncEmbeddings", () => {
 
     expect(backend.upsertEmbedding).not.toHaveBeenCalled();
     expect(backend.deleteEmbedding).not.toHaveBeenCalled();
+  });
+});
+
+// ============================================================
+// syncEmbeddingsBatchForKind
+// ============================================================
+
+describe("syncEmbeddingsBatchForKind", () => {
+  const schema = z.object({
+    name: z.string(),
+    embedding: embedding(3),
+  });
+
+  it("does nothing when backend lacks the per-row embedding members", async () => {
+    const backendWithBatchOnly = { upsertEmbeddingBatch: vi.fn() };
+
+    await syncEmbeddingsBatchForKind(
+      {
+        graphId: "test-graph",
+        nodeKind: "Document",
+        backend: backendWithBatchOnly as never,
+      },
+      schema,
+      [
+        {
+          nodeId: "doc-123",
+          props: { name: "Test", embedding: [0.1, 0.2, 0.3] },
+        },
+      ],
+    );
+
+    expect(backendWithBatchOnly.upsertEmbeddingBatch).not.toHaveBeenCalled();
   });
 });
 

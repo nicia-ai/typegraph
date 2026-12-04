@@ -38,6 +38,11 @@ import {
   backendDerivationChain,
   backendDerivationRoot,
 } from "../../backend/derive-backend";
+import {
+  dispatch,
+  type LegacyStatementSource,
+  type StatementSource,
+} from "../../backend/statements";
 import { gatewaySessionBackend } from "../../backend/transaction-gateway";
 import {
   type EdgeRow,
@@ -396,7 +401,7 @@ function findCompositionWindowConflict(
  */
 async function readCompositionWindowRows(
   registry: KindRegistry,
-  backend: GraphReadBackend,
+  backend: GraphReadBackend & LegacyStatementSource,
   graphId: string,
   parts: readonly CompositionNodeRef[],
 ): Promise<ReadonlyMap<string, readonly CompositionWindowEdge[]>> {
@@ -430,14 +435,14 @@ async function readCompositionWindowRows(
 
 /** The per-part fallback when the set-read port is absent. */
 async function readConnectedRowsPerPart(
-  backend: GraphReadBackend,
+  source: StatementSource,
   graphId: string,
   parts: readonly CompositionNodeRef[],
 ): Promise<readonly EdgeRow[]> {
   const perPart = await settleAll(
     parts.map(
       (part) => () =>
-        backend.findEdgesConnectedTo({
+        dispatch(source, "findEdgesConnectedTo", {
           graphId,
           nodeKind: part.kind,
           nodeId: part.id,
@@ -462,7 +467,7 @@ async function readConnectedRowsPerPart(
  */
 export async function readCompositionWindowConflict(
   registry: KindRegistry,
-  backend: GraphReadBackend,
+  backend: GraphReadBackend & LegacyStatementSource,
   graphId: string,
   writes: CompositionWindowWrites,
   options: Readonly<{
@@ -536,6 +541,7 @@ function wholeOf(
 
 /** The surface the fenced decision reads through and fences on. */
 export type CompositionWindowTarget = GraphReadBackend &
+  LegacyStatementSource &
   Pick<GraphBackend, "capabilities" | "commands" | "dialect" | "execute">;
 
 declare const COMPOSITION_WINDOW_VERDICT_BRAND: unique symbol;

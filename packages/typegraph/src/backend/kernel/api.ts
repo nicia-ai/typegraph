@@ -800,7 +800,9 @@ export type Kernel = Readonly<{
   ) => Promise<KernelOperation<B>>;
   /**
    * [Release] (N10) `open` → `RELEASE`; `pending` / `aborted` →
-   * `RELEASE_WITH_PENDING`; `failed` → closes with no statement and stays
+   * `RELEASE_WITH_PENDING` (the unit's state, never its in-flight count
+   * `pending`; an open unit with invocations in flight closes and stays in
+   * `units` until they settle); `failed` → closes with no statement and stays
    * `failed` (the spec's `Release` after `RollbackToFailed`); released /
    * rolled back / closed `failed` → `UNIT_CLOSED`. Under a `failed` ancestor
    * a unit refuses `UNIT_CLOSED` by path currency, before its own state is
@@ -853,7 +855,12 @@ export type Kernel = Readonly<{
    * boundary: marks unchanged since `since` → nothing; else `pending` on the
    * innermost unit opened before `since`; else doom. `"unknown"` is the
    * fused-command reply lost. Enabled from `pending` / `aborted` units,
-   * where `dispatch` is refused.
+   * where `dispatch` is refused. Refuses first, in N11 order,
+   * `GENERATION_ENDED` → `ENGINE_ENDED` → `CALL_ENDED` → `GENERATION_DOOMED`
+   * (a `"refusing"` call: its admission code), before any mark is read: the
+   * spec's `StepFailedAfterEffect` needs a live, undoomed generation. A
+   * refusal means the failure is already decided; the caller rethrows its
+   * own error.
    */
   failStep: (operation: KernelOperation, since: EffectMark | "unknown") => void;
   /**
@@ -896,6 +903,14 @@ export type Kernel = Readonly<{
   /**
    * [Commit] Waits while `drainBeforeSettle` is `true` (the spec's
    * `Settled`), then applies its own guards. Outcome from COMMIT's reply.
+   * `commit` after `settle(session, "threw")` is owner misuse, not a
+   * refusal: the owner knows its callback threw and calls `reject`. It throws
+   * `CompilerInvariantError` after the drain and the `GENERATION_ENDED`
+   * check, before every other guard, with no statement and `outcome` still
+   * `"open"`. A doomed or dead generation is refused (`GENERATION_DOOMED` /
+   * `ENGINE_ENDED`) with no statement and `outcome` still `"open"`. The owner
+   * cannot know about an orphan's doom in advance, so it catches the refusal
+   * and then calls `reject`, which issues `ROLLBACK`.
    */
   commit: (session: KernelSession) => Promise<void>;
   /** [Reject] Waits as `commit` does, then applies its own guards. */

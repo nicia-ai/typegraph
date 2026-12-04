@@ -11,6 +11,7 @@
  * decides who may skip it. Answering "participates" for a node that does not
  * costs that node the single path, never correctness.
  */
+import { dispatch } from "../../backend/statements";
 import {
   identityChunkSize,
   type IdentityTarget,
@@ -52,9 +53,11 @@ export async function readIdentityParticipants(
       idChunk.map((id) => sql`${id}`),
       sql`, `,
     );
-    const asserted = await target.execute<
+    const asserted = await dispatch<
       Readonly<{ a_kind: string; a_id: string; b_kind: string; b_id: string }>
     >(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT a_kind, a_id, b_kind, b_id
         FROM ${ctx.schema.identityAssertionsTable}
@@ -69,7 +72,9 @@ export async function readIdentityParticipants(
       if (row.a_kind === kind) participants.add(row.a_id);
       if (row.b_kind === kind) participants.add(row.b_id);
     }
-    const materialized = await target.execute<Readonly<{ member_id: string }>>(
+    const materialized = await dispatch<Readonly<{ member_id: string }>>(
+      target,
+      "execute",
       asCompiledSelectSql(sql`
         SELECT member_id
         FROM ${ctx.schema.identityClosureTable}

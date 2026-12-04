@@ -7,6 +7,7 @@
 import { describe, expect, it } from "vitest";
 
 import { batchPointReadVerdict } from "../src/backend/capabilities/resolve";
+import { withOverrides } from "../src/backend/statements";
 import type { GraphBackend } from "../src/backend/types";
 import { ConfigurationError } from "../src/errors";
 import { createSqlSchema } from "../src/query/compiler/schema";
@@ -41,15 +42,23 @@ describe("recorded capture scope flush target", () => {
       captured.transaction(async (capturedTransaction) => {
         await foreign.transaction(async (foreignTransaction) => {
           try {
+            const foreignSession = openTransactionSession(foreignTransaction);
+            const foreignOperation = enterOperation(foreignSession);
+            const capturedSession = openTransactionSession(capturedTransaction);
+            const capturedOperation = enterOperation(capturedSession);
             const scope = createRecordedTransactionScope(
-              enterOperation(openTransactionSession(foreignTransaction)),
-              enterOperation(openTransactionSession(capturedTransaction))
-                .backend,
+              foreignOperation,
+              capturedOperation.backend,
               batchPointReadVerdict(captured),
               createSqlSchema(captured.tableNames),
               false,
             );
-            await scope.backend.insertNode({
+            const captureSurface = withOverrides(
+              capturedOperation,
+              scope.captureOverrides,
+              "restate",
+            ).backend;
+            await captureSurface.insertNode({
               graphId: GRAPH_ID,
               kind: "Person",
               id: "captured",
@@ -77,14 +86,20 @@ describe("recorded capture scope flush target", () => {
     const backend = createTestBackend();
     await backend.transaction(async (transaction) => {
       const session = openTransactionSession(transaction);
+      const operation = enterOperation(session);
       const scope = createRecordedTransactionScope(
-        enterOperation(session),
-        enterOperation(session).backend,
+        operation,
+        operation.backend,
         batchPointReadVerdict(backend),
         createSqlSchema(backend.tableNames),
         false,
       );
-      await scope.backend.insertNode({
+      const captured = withOverrides(
+        operation,
+        scope.captureOverrides,
+        "restate",
+      ).backend;
+      await captured.insertNode({
         graphId: GRAPH_ID,
         kind: "Person",
         id: "own",

@@ -67,6 +67,7 @@ const SEAM_CONSTRUCTORS = [
 const SEAM_QUERIES = [
   "backendDerivationChain",
   "backendDerivationRoot",
+  "backendKeys",
   "isBackendDerivedFrom",
 ] as const;
 
@@ -111,13 +112,13 @@ const INVENTORY: readonly InventoryEntry[] = [
     file: "store/operation-scope.ts",
     line: "deriveBackend(base, overrideTableMembers(base, table, restates)),",
     reason:
-      "A transaction operation with an override table in front of its handle (the statement facade's withOverrides): a derivation of the call's own handle, so decorateOperation accepts it and its statements stay charged to the call.",
+      "A transaction operation with an override table in front of its handle (the statement facade's withOverrides): a derivation of the call's own handle whose statements stay charged to the call.",
   },
   {
     file: "store/operation-scope.ts",
-    line: "const surface = deriveBackend(",
+    line: "const surface = deriveBackend(held, overrideTableMembers(held, table, true));",
     reason:
-      "A session capture table installed on the session's surface (recorded capture, the mutation witness): the same derivation openBoundTransactionSession takes over a capture overlay, restating capabilities and marked as the session's surface.",
+      "A session capture table installed on the session's surface (recorded capture, the mutation witness): the derivation remains on the session, which openBoundTransactionSession never reassigns, restating capabilities.",
   },
   {
     file: "store/execution-lifetime.ts",
@@ -160,12 +161,6 @@ const INVENTORY: readonly InventoryEntry[] = [
     line: "return deriveBackend(backend, closeOverlay);",
     reason:
       "The seam composing itself: managed close is an overlay of one member, so the idempotent `close` decorates rather than copies.",
-  },
-  {
-    file: "backend/drizzle/contribution-materializations.ts",
-    line: "return deriveTransactionSessionBackend<TransactionBackend>(",
-    reason:
-      "Gates the fulltext members of a transaction-scoped backend until the graph's contributions are materialized while preserving the already-open session declaration; the PostgreSQL factory immediately binds fresh exact transport and semantic registrations to the wrapper.",
   },
   {
     file: "backend/kernel/surface.ts",
@@ -265,12 +260,6 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "store/recorded-capture.ts",
-    line: "const overlay = deriveBackend(",
-    reason:
-      "Recorded capture intercepts the write members of a transaction target to append recorded rows in the same frame as the write they record.",
-  },
-  {
-    file: "store/recorded-capture.ts",
     line: "const projectedBackend = projectGraphBackend(backend);",
     reason:
       "The capture decorator overrides members on a projection rather than on the source, because a store backend may be frozen and a Proxy cannot answer for a frozen own property.",
@@ -280,12 +269,6 @@ const INVENTORY: readonly InventoryEntry[] = [
     line: "return deriveBackend(projectedBackend, {",
     reason:
       "The capture backend itself: write members forward through the recorded-write path, every other member through the projection.",
-  },
-  {
-    file: "store/recorded-capture/write-touch.ts",
-    line: "return deriveBackend(",
-    reason:
-      "The engine-native mutation witness: the same write-member overlay recorded-time capture installs, wrapping a transaction target so every write member is observed at the point it changed a row (or did not), reported through a boolean sink instead of capture's after-image one.",
   },
   {
     file: "store/recorded-read-service.ts",

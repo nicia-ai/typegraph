@@ -247,6 +247,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "other",
     reason: "Cycle guard over Zod schemas.",
   },
+  "store/operation-scope.ts#handedOutSessions": {
+    keyedBy: "other",
+    reason:
+      "Marks a TransactionSession whose surface sessionSurface handed out, so installSessionCaptureOverrides refuses a later install (SESSION_SURFACE_HANDED_OUT). Keyed by the session object itself, never by a backend or target.",
+  },
   "store/savepoint-state.ts#checkpoints": {
     keyedBy: "other",
     reason:

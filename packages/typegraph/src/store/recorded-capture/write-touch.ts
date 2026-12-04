@@ -1,18 +1,18 @@
 /**
  * The one place that decides, per graph-entity write member, whether a
- * wrapped backend call actually changed a row — rather than merely having
+ * captured backend call actually changed a row — rather than merely having
  * been called. TypeGraph-owned recorded-time capture and the engine-native
  * mutation witness both need this exact decision (insertNodeIfAbsent's
  * `undefined` result is not a write, a `compareAndSetNode`/`updateNodeSet`
  * whose `rows` come back empty coalesced to nothing, and so on), so both
- * read it through this shared wrapper instead of re-deriving it — a second,
+ * read it through this shared override table instead of re-deriving it — a second,
  * independent spelling of "did this member write" is exactly the kind of
  * drift `AGENTS.md`'s "one predicate, one owner" rule exists to prevent.
  *
- * `buildRecordedWriteMembers` covers every member in
+ * `recordedWriteOverrides` covers every member in
  * `RECORDED_REQUIRED_WRITE_METHODS` ∪ `RECORDED_OPTIONAL_WRITE_METHODS`
  * (`./write-surface.ts`) except `commands`, which
- * {@link buildRecordedCommandsPort} covers separately because it is a
+ * {@link recordedCommandOverride} covers separately because it is a
  * nested port rather than a plain method. `_writeTouchOverlayMatchesChecklist`
  * below pins the returned member set to that same checklist at compile
  * time, so a write surface changed in one place cannot silently narrow the
@@ -28,14 +28,13 @@
  * single boolean flip).
  */
 import { assertCommandResultMatchesCommand } from "../../backend/command-contract";
-import { deriveBackend } from "../../backend/derive-backend";
-import { registerAdmittedMember } from "../../backend/no-change-receipt";
+import type { CaptureOverrideTable } from "../../backend/kernel/api";
+import { markAdmittedOverride } from "../../backend/no-change-receipt";
 import {
   type DeleteEdgesBatchParams,
   type EdgeRow,
   type GraphCommand,
   type GraphCommandExecutionContext,
-  type GraphCommandPort,
   type GraphCommandResult,
   type HardDeleteNodeParams,
   type HardDeleteNodesBatchParams,
@@ -52,15 +51,7 @@ import { type IdentityAssertionStorageRow } from "../../identity/storage-types";
 import { requireDefined } from "../../utils/presence";
 import { type Assert, type Equal } from "../../utils/type-assert";
 import {
-  edgeInsertDispatch,
-  nodeInsertDispatch,
-  runInsertBatch,
-  runInsertBatchReturning,
-  runInsertNoReturn,
-} from "../insert-dispatch";
-import {
-  type OperationBackend,
-  sessionSurfaceMembers,
+  installSessionCaptureOverrides,
   type TransactionSession,
 } from "../operation-scope";
 import {
@@ -77,7 +68,7 @@ import type {
  * `touchIdentity` is not called by anything in this module — identity
  * assertions run through `withRecordedIdentityMutationTarget`
  * (`../recorded-capture.ts`), a wholly separate seam from
- * `buildRecordedWriteMembers`'s overlay — but both consumers of this sink
+ * `recordedWriteOverrides`'s overlay — but both consumers of this sink
  * (capture and the engine-native mutation witness) report identity touches
  * through the same object, so a caller reading "did this transaction write"
  * off one sink sees node, edge, AND identity writes rather than only two of
@@ -158,49 +149,52 @@ function edgeRowIdentityKey(row: EdgeIdentityRow): EdgeIdentityKey {
   return edgeIdentityKey(row.graph_id, row.id);
 }
 
-/** The member set {@link buildRecordedWriteMembers} returns. */
-export type RecordedWriteMembersOverlay = Pick<
-  OperationBackend,
-  | "insertNode"
-  | "updateNode"
-  | "deleteNode"
-  | "hardDeleteNode"
-  | "insertEdge"
-  | "updateEdge"
-  | "deleteEdge"
-  | "hardDeleteEdge"
+/** The capture table's graph-entity write overrides. */
+type RecordedWriteOverrides = Required<
+  Pick<
+    CaptureOverrideTable,
+    | "insertNode"
+    | "updateNode"
+    | "deleteNode"
+    | "hardDeleteNode"
+    | "insertEdge"
+    | "updateEdge"
+    | "deleteEdge"
+    | "hardDeleteEdge"
+  >
 > &
-  Partial<
-    Pick<
-      OperationBackend,
-      | "insertNodeIfAbsent"
-      | "insertNodeIfAbsentWithSchemaFence"
-      | "insertNodeWithSchemaFence"
-      | "insertNodeNoReturn"
-      | "insertNodesBatch"
-      | "insertNodesBatchReturning"
-      | "updateResolvedNodesBatch"
-      | "updateNodeSet"
-      | "upsertHeterogeneousNodes"
-      | "compareAndSetNode"
-      | "insertEdgeNoReturn"
-      | "insertEdgesBatch"
-      | "insertEdgesBatchReturning"
-      | "insertEdgesDurableBatchReturning"
-      | "deleteEdgesBatch"
-      | "hardDeleteEdgesBatch"
-      | "hardDeleteNodesBatch"
-    >
+  Pick<
+    CaptureOverrideTable,
+    | "insertNodeIfAbsent"
+    | "insertNodeIfAbsentWithSchemaFence"
+    | "insertNodeWithSchemaFence"
+    | "insertNodeNoReturn"
+    | "insertNodesBatch"
+    | "insertNodesBatchReturning"
+    | "updateResolvedNodesBatch"
+    | "updateNodeSet"
+    | "upsertHeterogeneousNodes"
+    | "compareAndSetNode"
+    | "insertEdgeNoReturn"
+    | "insertEdgesBatch"
+    | "insertEdgesBatchReturning"
+    | "insertEdgesDurableBatchReturning"
+    | "deleteEdgesBatch"
+    | "hardDeleteEdgesBatch"
+    | "hardDeleteNodesBatch"
   >;
 
-// Pins `RecordedWriteMembersOverlay` to the write-surface checklist minus
-// `commands` (covered by `buildRecordedCommandsPort`): if either side gains
+export type RecordedCaptureOverrides = RecordedWriteOverrides &
+  Required<Pick<CaptureOverrideTable, "commands.execute">>;
+
+// Pins `RecordedWriteOverrides` to the write-surface checklist minus
+// `commands` (covered by `recordedCommandOverride`): if either side gains
 // or loses a member without the other, this fails to compile rather than
-// silently leaving one consumer of this wrapper short a member.
+// silently leaving one consumer of this table short a member.
 // eslint-disable-next-line @typescript-eslint/no-unused-vars -- compile-time assertion
 type _writeTouchOverlayMatchesChecklist = Assert<
   Equal<
-    keyof RecordedWriteMembersOverlay,
+    keyof RecordedWriteOverrides,
     Exclude<
       | (typeof RECORDED_REQUIRED_WRITE_METHODS)[number]
       | (typeof RECORDED_OPTIONAL_WRITE_METHODS)[number],
@@ -217,242 +211,189 @@ type _writeTouchOverlayMatchesChecklist = Assert<
  * caught refusal through a recorded member then keeps the transaction exactly
  * as the bundled member's own refusal would.
  */
-function admitted<Wrapper extends object>(
-  wrapper: Wrapper,
-  delegate: object,
-): Wrapper {
-  registerAdmittedMember(wrapper, delegate);
-  return wrapper;
+function admittedOverride<Override extends object>(
+  override: Override,
+): Override {
+  markAdmittedOverride(override);
+  return override;
 }
 
 /**
- * Builds the graph-entity write member overlay both recorded-time capture and
+ * Builds the graph-entity write member override table both recorded-time capture and
  * the engine-native mutation witness install on a transaction backend. See
  * the module doc comment for the division of responsibility between this
  * function, `sink`, and `hooks`.
  */
-export function buildRecordedWriteMembers(
-  target: OperationBackend,
+function recordedWriteOverrides(
   sink: WriteTouchSink,
   hooks: WriteMemberHooks = {},
-): RecordedWriteMembersOverlay {
-  const nodeDispatch = nodeInsertDispatch(target);
-  const edgeDispatch = edgeInsertDispatch(target);
-
-  const {
-    insertNode,
-    insertNodeIfAbsent,
-    insertNodeIfAbsentWithSchemaFence,
-    insertNodeWithSchemaFence,
-    insertNodeNoReturn,
-    insertNodesBatch,
-    insertNodesBatchReturning,
-    updateNode,
-    insertEdge,
-    insertEdgeNoReturn,
-    insertEdgesBatch,
-    insertEdgesBatchReturning,
-    updateEdge,
-  } = target;
-
+): RecordedWriteOverrides {
   return {
-    insertNode: admitted(async function insertNodeMember(
-      params: InsertNodeParams,
-    ) {
+    insertNode: admittedOverride<
+      NonNullable<CaptureOverrideTable["insertNode"]>
+    >(async function insertNodeMember(next, params: InsertNodeParams) {
       await hooks.beforeOne?.(params.graphId);
-      const row = await insertNode(params);
+      const row = await next(params);
       sink.touchNode(params.graphId, params.kind, params.id, row);
       return row;
-    }, insertNode),
+    }),
 
-    ...(insertNodeIfAbsent === undefined ?
-      {}
-    : {
-        insertNodeIfAbsent: admitted(async function insertNodeIfAbsentMember(
-          params: InsertNodeParams,
-        ): Promise<NodeRow | undefined> {
-          await hooks.beforeOne?.(params.graphId);
-          const row = await insertNodeIfAbsent(params);
-          if (row !== undefined) {
-            sink.touchNode(params.graphId, params.kind, params.id, row);
-          }
-          return row;
-        }, insertNodeIfAbsent),
-      }),
+    insertNodeIfAbsent: admittedOverride<
+      NonNullable<CaptureOverrideTable["insertNodeIfAbsent"]>
+    >(async function insertNodeIfAbsentMember(
+      next,
+      params: InsertNodeParams,
+    ): Promise<NodeRow | undefined> {
+      await hooks.beforeOne?.(params.graphId);
+      const row = await next(params);
+      if (row !== undefined) {
+        sink.touchNode(params.graphId, params.kind, params.id, row);
+      }
+      return row;
+    }),
 
-    ...(insertNodeIfAbsentWithSchemaFence === undefined ?
-      {}
-    : {
-        insertNodeIfAbsentWithSchemaFence: admitted(
-          async function insertNodeIfAbsentWithSchemaFenceMember(
-            params: InsertNodeParams,
-            schemaFence: SchemaWriteFenceParams,
-          ): Promise<NodeRow | undefined> {
-            await hooks.beforeOne?.(params.graphId);
-            const row = await insertNodeIfAbsentWithSchemaFence(
-              params,
-              schemaFence,
-            );
-            if (row !== undefined) {
-              sink.touchNode(params.graphId, params.kind, params.id, row);
-            }
-            return row;
-          },
-          insertNodeIfAbsentWithSchemaFence,
-        ),
-      }),
+    insertNodeIfAbsentWithSchemaFence: admittedOverride<
+      NonNullable<CaptureOverrideTable["insertNodeIfAbsentWithSchemaFence"]>
+    >(async function insertNodeIfAbsentWithSchemaFenceMember(
+      next,
+      params: InsertNodeParams,
+      schemaFence: SchemaWriteFenceParams,
+    ): Promise<NodeRow | undefined> {
+      await hooks.beforeOne?.(params.graphId);
+      const row = await next(params, schemaFence);
+      if (row !== undefined) {
+        sink.touchNode(params.graphId, params.kind, params.id, row);
+      }
+      return row;
+    }),
 
-    ...(insertNodeWithSchemaFence === undefined ?
-      {}
-    : {
-        insertNodeWithSchemaFence: admitted(
-          async function insertNodeWithSchemaFenceMember(
-            params: InsertNodeParams,
-            schemaFence: SchemaWriteFenceParams,
-          ): Promise<NodeRow | undefined> {
-            await hooks.beforeOne?.(params.graphId);
-            const row = await insertNodeWithSchemaFence(params, schemaFence);
-            if (row !== undefined) {
-              sink.touchNode(params.graphId, params.kind, params.id, row);
-            }
-            return row;
-          },
-          insertNodeWithSchemaFence,
-        ),
-      }),
+    insertNodeWithSchemaFence: admittedOverride<
+      NonNullable<CaptureOverrideTable["insertNodeWithSchemaFence"]>
+    >(async function insertNodeWithSchemaFenceMember(
+      next,
+      params: InsertNodeParams,
+      schemaFence: SchemaWriteFenceParams,
+    ): Promise<NodeRow | undefined> {
+      await hooks.beforeOne?.(params.graphId);
+      const row = await next(params, schemaFence);
+      if (row !== undefined) {
+        sink.touchNode(params.graphId, params.kind, params.id, row);
+      }
+      return row;
+    }),
 
-    ...(insertNodeNoReturn === undefined ?
-      {}
-    : {
-        insertNodeNoReturn: admitted(async function insertNodeNoReturnMember(
-          params: InsertNodeParams,
-        ): Promise<void> {
-          await hooks.beforeOne?.(params.graphId);
-          await runInsertNoReturn(nodeDispatch, params);
-          sink.touchNode(params.graphId, params.kind, params.id);
-        }, insertNodeNoReturn),
-      }),
+    insertNodeNoReturn: admittedOverride<
+      NonNullable<CaptureOverrideTable["insertNodeNoReturn"]>
+    >(async function insertNodeNoReturnMember(
+      next,
+      params: InsertNodeParams,
+    ): Promise<void> {
+      await hooks.beforeOne?.(params.graphId);
+      await next(params);
+      sink.touchNode(params.graphId, params.kind, params.id);
+    }),
 
-    ...(insertNodesBatch === undefined ?
-      {}
-    : {
-        insertNodesBatch: admitted(async function insertNodesBatchMember(
-          params: readonly InsertNodeParams[],
-        ): Promise<void> {
-          await hooks.beforeMany?.(params);
-          await runInsertBatch(nodeDispatch, params);
-          for (const node of params) {
-            sink.touchNode(node.graphId, node.kind, node.id);
-          }
-        }, insertNodesBatch),
-      }),
+    insertNodesBatch: admittedOverride<
+      NonNullable<CaptureOverrideTable["insertNodesBatch"]>
+    >(async function insertNodesBatchMember(
+      next,
+      params: readonly InsertNodeParams[],
+    ): Promise<void> {
+      await hooks.beforeMany?.(params);
+      if (params.length === 0) return;
+      await next(params);
+      for (const node of params) {
+        sink.touchNode(node.graphId, node.kind, node.id);
+      }
+    }),
 
-    ...(insertNodesBatchReturning === undefined ?
-      {}
-    : {
-        insertNodesBatchReturning: admitted(
-          async function insertNodesBatchReturningMember(
-            params: readonly InsertNodeParams[],
-          ): Promise<readonly NodeRow[]> {
-            await hooks.beforeMany?.(params);
-            const rows = await runInsertBatchReturning(nodeDispatch, params);
-            const rowsByIdentity = new Map(
-              rows.map((row) => [nodeRowIdentityKey(row), row] as const),
-            );
-            for (const node of params) {
-              sink.touchNode(
-                node.graphId,
-                node.kind,
-                node.id,
-                rowsByIdentity.get(nodeParamsIdentityKey(node)),
-              );
-            }
-            return rows;
-          },
-          insertNodesBatchReturning,
-        ),
-      }),
+    insertNodesBatchReturning: admittedOverride<
+      NonNullable<CaptureOverrideTable["insertNodesBatchReturning"]>
+    >(async function insertNodesBatchReturningMember(
+      next,
+      params: readonly InsertNodeParams[],
+    ): Promise<readonly NodeRow[]> {
+      await hooks.beforeMany?.(params);
+      if (params.length === 0) return [];
+      const rows = await next(params);
+      const rowsByIdentity = new Map(
+        rows.map((row) => [nodeRowIdentityKey(row), row] as const),
+      );
+      for (const node of params) {
+        sink.touchNode(
+          node.graphId,
+          node.kind,
+          node.id,
+          rowsByIdentity.get(nodeParamsIdentityKey(node)),
+        );
+      }
+      return rows;
+    }),
 
-    updateNode: admitted(async function updateNodeMember(
+    updateNode: admittedOverride<
+      NonNullable<CaptureOverrideTable["updateNode"]>
+    >(async function updateNodeMember(
+      next,
       params: UpdateNodeParams,
     ): Promise<NodeRow> {
       await hooks.beforeOne?.(params.graphId);
-      const row = await updateNode(params);
+      const row = await next(params);
       sink.touchNode(params.graphId, params.kind, params.id, row);
       return row;
-    }, updateNode),
+    }),
 
-    ...(target.upsertHeterogeneousNodes === undefined ?
-      {}
-    : {
-        async upsertHeterogeneousNodes(
-          params: HeterogeneousNodeUpsertParams,
-        ): Promise<readonly NodeRow[]> {
-          await hooks.beforeOne?.(params.schemaFence.graphId);
-          const rows = await requireDefined(target.upsertHeterogeneousNodes)(
-            params,
-          );
-          for (const row of rows) {
-            sink.touchNode(row.graph_id, row.kind, row.id, row);
-          }
-          return rows;
-        },
-      }),
+    async upsertHeterogeneousNodes(
+      next,
+      params: HeterogeneousNodeUpsertParams,
+    ): Promise<readonly NodeRow[]> {
+      await hooks.beforeOne?.(params.schemaFence.graphId);
+      const rows = await next(params);
+      for (const row of rows) {
+        sink.touchNode(row.graph_id, row.kind, row.id, row);
+      }
+      return rows;
+    },
 
-    ...(target.updateResolvedNodesBatch === undefined ?
-      {}
-    : {
-        async updateResolvedNodesBatch(params) {
-          if (params.entries.length === 0) return [];
-          const first = requireDefined(params.entries[0]);
-          await hooks.beforeOne?.(first.graphId);
-          const rows = await requireDefined(target.updateResolvedNodesBatch)(
-            params,
-          );
-          for (const row of rows) {
-            sink.touchNode(row.graph_id, row.kind, row.id, row);
-          }
-          return rows;
-        },
-      }),
+    async updateResolvedNodesBatch(next, params) {
+      if (params.entries.length === 0) return [];
+      const first = requireDefined(params.entries[0]);
+      await hooks.beforeOne?.(first.graphId);
+      const rows = await next(params);
+      for (const row of rows) {
+        sink.touchNode(row.graph_id, row.kind, row.id, row);
+      }
+      return rows;
+    },
 
-    ...(target.updateNodeSet === undefined ?
-      {}
-    : {
-        async updateNodeSet(params) {
-          await hooks.beforeOne?.(params.graphId);
-          const result = await requireDefined(target.updateNodeSet)(params);
-          for (const row of result.rows) {
-            sink.touchNode(row.graph_id, row.kind, row.id, row);
-          }
-          return result;
-        },
-      }),
-
-    ...(target.compareAndSetNode === undefined ?
-      {}
-    : {
-        async compareAndSetNode(params) {
-          await hooks.beforeOne?.(params.graphId);
-          const result = await requireDefined(target.compareAndSetNode)(params);
-          for (const row of result.rows) {
-            sink.touchNode(row.graph_id, row.kind, row.id, row);
-          }
-          return result;
-        },
-      }),
-
-    async deleteNode(params) {
+    async updateNodeSet(next, params) {
       await hooks.beforeOne?.(params.graphId);
-      await target.deleteNode(params);
+      const result = await next(params);
+      for (const row of result.rows) {
+        sink.touchNode(row.graph_id, row.kind, row.id, row);
+      }
+      return result;
+    },
+
+    async compareAndSetNode(next, params) {
+      await hooks.beforeOne?.(params.graphId);
+      const result = await next(params);
+      for (const row of result.rows) {
+        sink.touchNode(row.graph_id, row.kind, row.id, row);
+      }
+      return result;
+    },
+
+    async deleteNode(next, params) {
+      await hooks.beforeOne?.(params.graphId);
+      await next(params);
       sink.touchNode(params.graphId, params.kind, params.id);
     },
 
-    async hardDeleteNode(params) {
+    async hardDeleteNode(next, params) {
       await hooks.beforeOne?.(params.graphId);
       const connectedEdgeIds =
         (await hooks.connectedEdgeIdsForHardDelete?.(params)) ?? [];
-      await target.hardDeleteNode(params);
+      await next(params);
       sink.touchNode(params.graphId, params.kind, params.id);
       for (const edgeId of connectedEdgeIds) {
         sink.touchEdge(params.graphId, edgeId);
@@ -462,201 +403,192 @@ export function buildRecordedWriteMembers(
     // The batch reports what it removed, so — unlike `hardDeleteNode` — no
     // connected-edge read precedes it: the removed incident edges are touched
     // from its own result.
-    ...(target.hardDeleteNodesBatch === undefined ?
-      {}
-    : {
-        async hardDeleteNodesBatch(
-          params: HardDeleteNodesBatchParams,
-        ): Promise<HardDeleteNodesBatchResult> {
-          await hooks.beforeOne?.(params.graphId);
-          const removed = await requireDefined(target.hardDeleteNodesBatch)(
-            params,
-          );
-          for (const id of removed.removedNodeIds) {
-            sink.touchNode(params.graphId, params.kind, id);
-          }
-          for (const id of removed.removedEdgeIds) {
-            sink.touchEdge(params.graphId, id);
-          }
-          return removed;
-        },
-      }),
-
-    insertEdge: admitted(async function insertEdgeMember(
-      params: InsertEdgeParams,
-    ) {
+    async hardDeleteNodesBatch(
+      next,
+      params: HardDeleteNodesBatchParams,
+    ): Promise<HardDeleteNodesBatchResult> {
       await hooks.beforeOne?.(params.graphId);
-      const row = await insertEdge(params);
+      const removed = await next(params);
+      for (const id of removed.removedNodeIds) {
+        sink.touchNode(params.graphId, params.kind, id);
+      }
+      for (const id of removed.removedEdgeIds) {
+        sink.touchEdge(params.graphId, id);
+      }
+      return removed;
+    },
+
+    insertEdge: admittedOverride<
+      NonNullable<CaptureOverrideTable["insertEdge"]>
+    >(async function insertEdgeMember(next, params: InsertEdgeParams) {
+      await hooks.beforeOne?.(params.graphId);
+      const row = await next(params);
       sink.touchEdge(params.graphId, params.id, row);
       return row;
-    }, insertEdge),
+    }),
 
-    ...(insertEdgeNoReturn === undefined ?
-      {}
-    : {
-        insertEdgeNoReturn: admitted(async function insertEdgeNoReturnMember(
-          params: InsertEdgeParams,
-        ): Promise<void> {
-          await hooks.beforeOne?.(params.graphId);
-          await runInsertNoReturn(edgeDispatch, params);
-          sink.touchEdge(params.graphId, params.id);
-        }, insertEdgeNoReturn),
-      }),
+    insertEdgeNoReturn: admittedOverride<
+      NonNullable<CaptureOverrideTable["insertEdgeNoReturn"]>
+    >(async function insertEdgeNoReturnMember(
+      next,
+      params: InsertEdgeParams,
+    ): Promise<void> {
+      await hooks.beforeOne?.(params.graphId);
+      await next(params);
+      sink.touchEdge(params.graphId, params.id);
+    }),
 
-    ...(insertEdgesBatch === undefined ?
-      {}
-    : {
-        insertEdgesBatch: admitted(async function insertEdgesBatchMember(
-          params: readonly InsertEdgeParams[],
-        ): Promise<void> {
-          await hooks.beforeMany?.(params);
-          await runInsertBatch(edgeDispatch, params);
-          for (const edge of params) {
-            sink.touchEdge(edge.graphId, edge.id);
-          }
-        }, insertEdgesBatch),
-      }),
+    insertEdgesBatch: admittedOverride<
+      NonNullable<CaptureOverrideTable["insertEdgesBatch"]>
+    >(async function insertEdgesBatchMember(
+      next,
+      params: readonly InsertEdgeParams[],
+    ): Promise<void> {
+      await hooks.beforeMany?.(params);
+      if (params.length === 0) return;
+      await next(params);
+      for (const edge of params) {
+        sink.touchEdge(edge.graphId, edge.id);
+      }
+    }),
 
-    ...(insertEdgesBatchReturning === undefined ?
-      {}
-    : {
-        insertEdgesBatchReturning: admitted(
-          async function insertEdgesBatchReturningMember(
-            params: readonly InsertEdgeParams[],
-          ): Promise<readonly EdgeRow[]> {
-            await hooks.beforeMany?.(params);
-            const rows = await runInsertBatchReturning(edgeDispatch, params);
-            const rowsByIdentity = new Map(
-              rows.map((row) => [edgeRowIdentityKey(row), row] as const),
-            );
-            for (const edge of params) {
-              sink.touchEdge(
-                edge.graphId,
-                edge.id,
-                rowsByIdentity.get(edgeParamsIdentityKey(edge)),
-              );
-            }
-            return rows;
-          },
-          insertEdgesBatchReturning,
-        ),
-      }),
+    insertEdgesBatchReturning: admittedOverride<
+      NonNullable<CaptureOverrideTable["insertEdgesBatchReturning"]>
+    >(async function insertEdgesBatchReturningMember(
+      next,
+      params: readonly InsertEdgeParams[],
+    ): Promise<readonly EdgeRow[]> {
+      await hooks.beforeMany?.(params);
+      if (params.length === 0) return [];
+      const rows = await next(params);
+      const rowsByIdentity = new Map(
+        rows.map((row) => [edgeRowIdentityKey(row), row] as const),
+      );
+      for (const edge of params) {
+        sink.touchEdge(
+          edge.graphId,
+          edge.id,
+          rowsByIdentity.get(edgeParamsIdentityKey(edge)),
+        );
+      }
+      return rows;
+    }),
 
-    ...(target.insertEdgesDurableBatchReturning === undefined ?
-      {}
-    : {
-        async insertEdgesDurableBatchReturning(
-          params: readonly InsertEdgeParams[],
-        ): Promise<readonly EdgeRow[]> {
-          await hooks.beforeMany?.(params);
-          const rows = await requireDefined(
-            target.insertEdgesDurableBatchReturning,
-          )(params);
-          for (const row of rows) {
-            sink.touchEdge(row.graph_id, row.id, row);
-          }
-          return rows;
-        },
-      }),
+    async insertEdgesDurableBatchReturning(
+      next,
+      params: readonly InsertEdgeParams[],
+    ): Promise<readonly EdgeRow[]> {
+      await hooks.beforeMany?.(params);
+      const rows = await next(params);
+      for (const row of rows) {
+        sink.touchEdge(row.graph_id, row.id, row);
+      }
+      return rows;
+    },
 
-    updateEdge: admitted(async function updateEdgeMember(
+    updateEdge: admittedOverride<
+      NonNullable<CaptureOverrideTable["updateEdge"]>
+    >(async function updateEdgeMember(
+      next,
       params: UpdateEdgeParams,
     ): Promise<EdgeRow> {
       await hooks.beforeOne?.(params.graphId);
-      const row = await updateEdge(params);
+      const row = await next(params);
       sink.touchEdge(params.graphId, params.id, row);
       return row;
-    }, updateEdge),
+    }),
 
-    async deleteEdge(params) {
+    async deleteEdge(next, params) {
       await hooks.beforeOne?.(params.graphId);
-      await target.deleteEdge(params);
+      await next(params);
       sink.touchEdge(params.graphId, params.id);
     },
 
-    async hardDeleteEdge(params) {
+    async hardDeleteEdge(next, params) {
       await hooks.beforeOne?.(params.graphId);
-      const removed = await target.hardDeleteEdge(params);
+      const removed = await next(params);
       sink.touchEdge(params.graphId, params.id);
       return removed;
     },
 
-    ...(target.deleteEdgesBatch === undefined ?
-      {}
-    : {
-        async deleteEdgesBatch(params: DeleteEdgesBatchParams): Promise<void> {
-          await hooks.beforeOne?.(params.graphId);
-          await requireDefined(target.deleteEdgesBatch)(params);
-          for (const id of params.ids) {
-            sink.touchEdge(params.graphId, id);
-          }
-        },
-      }),
+    async deleteEdgesBatch(
+      next,
+      params: DeleteEdgesBatchParams,
+    ): Promise<void> {
+      await hooks.beforeOne?.(params.graphId);
+      await next(params);
+      for (const id of params.ids) {
+        sink.touchEdge(params.graphId, id);
+      }
+    },
 
-    ...(target.hardDeleteEdgesBatch === undefined ?
-      {}
-    : {
-        async hardDeleteEdgesBatch(
-          params: DeleteEdgesBatchParams,
-        ): Promise<readonly string[]> {
-          await hooks.beforeOne?.(params.graphId);
-          const removedIds = await requireDefined(target.hardDeleteEdgesBatch)(
-            params,
-          );
-          for (const id of params.ids) {
-            sink.touchEdge(params.graphId, id);
-          }
-          return removedIds;
-        },
-      }),
+    async hardDeleteEdgesBatch(
+      next,
+      params: DeleteEdgesBatchParams,
+    ): Promise<readonly string[]> {
+      await hooks.beforeOne?.(params.graphId);
+      const removedIds = await next(params);
+      for (const id of params.ids) {
+        sink.touchEdge(params.graphId, id);
+      }
+      return removedIds;
+    },
   };
 }
 
 /**
  * Builds the `commands` port override both consumers install alongside
- * {@link buildRecordedWriteMembers} — a nested port rather than a plain
+ * {@link recordedWriteOverrides} — a nested port rather than a plain
  * method, so it cannot join that function's returned object literal.
  */
-export function buildRecordedCommandsPort(
-  target: OperationBackend,
+function recordedCommandOverride(
   sink: WriteTouchSink,
   hooks: WriteMemberHooks = {},
-): GraphCommandPort {
-  const { session, execute } = target.commands;
-  return {
-    session,
-    execute: admitted(async function executeRecordedCommand(
-      command: GraphCommand,
-      context: GraphCommandExecutionContext,
-    ): Promise<GraphCommandResult> {
-      await hooks.beforeOne?.(command.plan.params.graphId);
-      const result = await execute(command, context);
-      assertCommandResultMatchesCommand(command, result);
-      if (result.outcome === "created") {
-        if (result.entity === "node") {
-          sink.touchNode(
-            command.plan.params.graphId,
-            command.plan.params.kind,
-            command.plan.params.id,
-            result.row,
-          );
-        } else {
-          sink.touchEdge(
-            command.plan.params.graphId,
-            command.plan.params.id,
-            result.row,
-          );
-        }
+): NonNullable<CaptureOverrideTable["commands.execute"]> {
+  return admittedOverride<
+    NonNullable<CaptureOverrideTable["commands.execute"]>
+  >(async function executeRecordedCommand(
+    next,
+    command: GraphCommand,
+    context: GraphCommandExecutionContext,
+  ): Promise<GraphCommandResult> {
+    await hooks.beforeOne?.(command.plan.params.graphId);
+    const result = await next(command, context);
+    assertCommandResultMatchesCommand(command, result);
+    if (result.outcome === "created") {
+      if (result.entity === "node") {
+        sink.touchNode(
+          command.plan.params.graphId,
+          command.plan.params.kind,
+          command.plan.params.id,
+          result.row,
+        );
+      } else {
+        sink.touchEdge(
+          command.plan.params.graphId,
+          command.plan.params.id,
+          result.row,
+        );
       }
-      return result;
-    }, execute),
+    }
+    return result;
+  });
+}
+
+export function recordedCaptureOverrides(
+  sink: WriteTouchSink,
+  hooks: WriteMemberHooks = {},
+): RecordedCaptureOverrides {
+  return {
+    ...recordedWriteOverrides(sink, hooks),
+    "commands.execute": recordedCommandOverride(sink, hooks),
   };
 }
 
 /**
  * An engine-native transaction's counterpart to a TypeGraph-owned capture
- * session: `wrap` installs the same write-member overlay
- * {@link buildRecordedWriteMembers} builds for capture, but its sink flips
+ * session: `install` installs the same write-member override table
+ * {@link recordedWriteOverrides} builds for capture, but its sink flips
  * one boolean instead of collecting after-images, and it takes no
  * `WriteMemberHooks` — engine-native writes no recorded relation, so there
  * is neither a session to keep open nor an advisory lock to take. `mutated`
@@ -667,9 +599,9 @@ export function buildRecordedCommandsPort(
  * `insertNodeIfAbsent` that found the row, or a coalesced unchanged upsert
  * all reach the collection surface without a single row having changed.
  *
- * `wrap`'s overlay alone only observes the graph-entity write surface
- * {@link buildRecordedWriteMembers} covers — a real identity assertion needs
- * the returned `sink` separately registered against the SAME wrapped target
+ * `install`'s table alone only observes the graph-entity write surface
+ * {@link recordedWriteOverrides} covers — a real identity assertion needs
+ * the returned `sink` separately registered against the SAME session
  * through `registerRecordedIdentityMutationWitness`
  * (`../recorded-capture.ts`), the identical binding seam TypeGraph-owned
  * capture registers its own session-backed sink through for
@@ -681,10 +613,10 @@ export function buildRecordedCommandsPort(
  * `apps/docs/src/content/docs/queries/temporal.md`'s engine-native paragraph
  * for the same boundary stated for readers.
  *
- * `wrap` uses {@link deriveBackend}, not `deriveTransactionSessionBackend`,
+ * The session installer uses `deriveBackend`, not `deriveTransactionSessionBackend`,
  * so a source session that declared session-scoped atomic-batch authority
  * (`capabilities.execution.atomicBatch === "session"`) loses it on the
- * wrapped object. This is deliberate, not an oversight: an atomic batch
+ * captured session surface. This is deliberate, not an oversight: an atomic batch
  * program executes as one opaque unit the backend runs without calling back
  * into any of the overlay's individual write members, so a write issued
  * through it would commit unobserved — silently invalidating `mutated`
@@ -693,18 +625,15 @@ export function buildRecordedCommandsPort(
  * routed through a member this witness can see.
  */
 export function createMutationWitness(): Readonly<{
-  wrap: (
-    target: OperationBackend,
-    owner: TransactionSession,
-  ) => OperationBackend;
+  install: (owner: TransactionSession) => void;
   /**
-   * Withdraws what `wrap` registered on `owner`'s native transaction, once
+   * Withdraws what `install` registered on `owner`'s native transaction, once
    * the transaction context it wrapped has ended: a native transaction state
    * can outlive one adoption of it (`native-transaction-state.ts`).
    */
   release: (owner: TransactionSession) => void;
   readonly mutated: boolean;
-  /** The sink `wrap` installs, for `registerRecordedIdentityMutationWitness`
+  /** The sink `install` installs, for `registerRecordedIdentityMutationWitness`
    * to register against the same wrapped target so an identity assertion
    * also flips `mutated`. */
   readonly sink: WriteTouchSink;
@@ -728,19 +657,9 @@ export function createMutationWitness(): Readonly<{
     };
   };
   return {
-    wrap(
-      target: OperationBackend,
-      owner: TransactionSession,
-    ): OperationBackend {
+    install(owner: TransactionSession): void {
       registerSavepointState(owner.native, checkpoint);
-      return deriveBackend(
-        target,
-        sessionSurfaceMembers(owner, {
-          capabilities: target.capabilities,
-          ...buildRecordedWriteMembers(target, sink),
-          commands: buildRecordedCommandsPort(target, sink),
-        }),
-      );
+      installSessionCaptureOverrides(owner, recordedCaptureOverrides(sink));
     },
     release(owner: TransactionSession): void {
       releaseSavepointState(owner.native, checkpoint);

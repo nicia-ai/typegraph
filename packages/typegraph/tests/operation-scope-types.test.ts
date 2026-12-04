@@ -1,5 +1,6 @@
-import { describe, expectTypeOf, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 
+import { withOverrides } from "../src/backend/statements";
 import type {
   GraphBackend,
   SchemaCommitPreflightBackend,
@@ -12,6 +13,7 @@ import {
   enterOperation,
   enterTargetOperation,
   type EntryScope,
+  isRootBackend,
   openTransactionSession,
   type Operation,
   type OperationBackend,
@@ -28,6 +30,7 @@ import {
   type TransactionSession,
 } from "../src/store/operation-scope";
 import type { executeEdgeCreate } from "../src/store/operations/edge-operations";
+import { createTestBackend } from "./test-utils";
 
 type EdgeCreateBackend = Parameters<typeof executeEdgeCreate>[2];
 
@@ -77,6 +80,11 @@ function enteredFromSession(session: TransactionSession) {
   return enterOperation(session);
 }
 
+/** Never called: a session overlay must retain its session operation arm. */
+function overriddenSessionOperation(operation: Operation) {
+  return withOverrides(operation, {}, "restate");
+}
+
 /** Never called: the operation of a session opened over `transaction`. */
 function enteredFromOpenedSession<Engine extends TransactionBackend>(
   transaction: StoreTransactionBackend<Engine>,
@@ -90,6 +98,19 @@ function enteredFromEngineTransaction(transaction: TransactionBackend) {
 }
 
 describe("operation-scoped statement targets", () => {
+  it("recognizes only a root backend", async () => {
+    expectTypeOf(isRootBackend).guards.toEqualTypeOf<GraphBackend>();
+    const backend = createTestBackend();
+    expect(isRootBackend(backend)).toBe(true);
+    await backend.transaction((tx) => {
+      expect(isRootBackend(tx)).toBe(false);
+      expect(isRootBackend(enterOperation(openTransactionSession(tx)))).toBe(
+        false,
+      );
+      return Promise.resolve();
+    });
+  });
+
   it("refuses a raw transaction backend on the edge-create path", () => {
     expectTypeOf<TransactionBackend>().not.toExtend<EdgeCreateBackend>();
     expectTypeOf<GraphBackend>().toExtend<EdgeCreateBackend>();
@@ -111,6 +132,10 @@ describe("operation-scoped statement targets", () => {
     expectTypeOf(enteredFromSession).returns.toEqualTypeOf<Operation>();
     expectTypeOf<TransactionBackend>().not.toExtend<EntryScope>();
     expectTypeOf<StoreTransactionBackend>().not.toExtend<EntryScope>();
+  });
+
+  it("keeps a session operation's type when overriding statements", () => {
+    expectTypeOf(overriddenSessionOperation).returns.toEqualTypeOf<Operation>();
   });
 });
 

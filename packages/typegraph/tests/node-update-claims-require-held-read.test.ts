@@ -23,7 +23,7 @@ import {
   defineNode,
   type GraphBackend,
 } from "../src";
-import { deriveBackend } from "../src/backend/derive-backend";
+import { backendKeys, deriveBackend } from "../src/backend/derive-backend";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 
 const Tag = defineNode("Tag", {
@@ -77,7 +77,8 @@ function weakerLevel<B extends object>(target: B, calls: Calls): B {
       nodeUpdatePrecondition: "version-and-props",
     },
   };
-  for (const key of Object.keys(target)) {
+  for (const key of backendKeys(target)) {
+    if (typeof key !== "string") continue;
     const member = (target as unknown as Record<string, unknown>)[key];
     if (typeof member !== "function" || key === "transaction") continue;
     overlay[key] = (...args: unknown[]): unknown => {

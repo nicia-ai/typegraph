@@ -59,7 +59,6 @@ const PORT_FACT_MEMBERS: ReadonlyMap<string, string> = new Map([
 ]);
 const OPERATION_HANDLES: ReadonlySet<string> = new Set(["backend", "control"]);
 const OVERLAY_CALLEES: ReadonlySet<string> = new Set([
-  "decorateOperation",
   "deriveBackend",
   "projectBackend",
   "projectBackendWithout",

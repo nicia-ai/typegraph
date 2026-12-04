@@ -34,6 +34,7 @@ import {
   projectGraphBackend,
 } from "../../../src/backend/derive-backend";
 import { SavepointRecoveryFailure } from "../../../src/backend/session-savepoint";
+import { withOverrides } from "../../../src/backend/statements";
 import { type GraphBackend } from "../../../src/backend/types";
 import { TransactionDoomedError } from "../../../src/errors";
 import { type GraphData, importGraph } from "../../../src/interchange";
@@ -44,6 +45,7 @@ import {
   enterOperation,
   openTransactionSession,
   type Operation,
+  type OperationBackend,
 } from "../../../src/store/operation-scope";
 import {
   createRecordedTransactionScope,
@@ -619,6 +621,7 @@ export function registerSavepointRecoveryIntegrationTests(
         await prepareFlushedScopeFixture(context);
       const before = await recordedCount();
       let scope: RecordedTransactionScope | undefined;
+      let captured: OperationBackend | undefined;
       await backend.transaction(async (transaction) => {
         const operation = enterOperation(openTransactionSession(transaction));
         await operation.backend.insertNode(savepointNote("kept-before"));
@@ -629,7 +632,13 @@ export function registerSavepointRecoveryIntegrationTests(
           "test_flushed_scope_rollback",
           async () => {
             scope = openScope(operation);
-            await scope.backend.insertNode(savepointNote("rolled-back"));
+            const captureSurface = withOverrides(
+              operation,
+              scope.captureOverrides,
+              "restate",
+            ).backend;
+            captured = captureSurface;
+            await captureSurface.insertNode(savepointNote("rolled-back"));
             await scope.flush();
             return {
               action: "rollback",
@@ -648,9 +657,7 @@ export function registerSavepointRecoveryIntegrationTests(
         // write through its surface is refused as it was right after the
         // flush, before any statement.
         await expect(
-          requireDefined(scope).backend.insertNode(
-            savepointNote("after-rollback"),
-          ),
+          requireDefined(captured).insertNode(savepointNote("after-rollback")),
         ).rejects.toThrow(/capture session is sealed/);
         await operation.backend.insertNode(savepointNote("kept-after"));
       });
@@ -681,17 +688,22 @@ export function registerSavepointRecoveryIntegrationTests(
         backend.transaction(async (transaction) => {
           const operation = enterOperation(openTransactionSession(transaction));
           const scope = openScope(operation);
+          const captured = withOverrides(
+            operation,
+            scope.captureOverrides,
+            "restate",
+          ).backend;
           // Captured by the scope before the unit opens: this live row
           // survives a rollback to the savepoint, while the history row the
           // flush writes for it inside the unit does not.
-          await scope.backend.insertNode(savepointNote("captured-before"));
+          await captured.insertNode(savepointNote("captured-before"));
           await runRecordedTransactionSavepoint(
             operation,
             operation.backend,
             statements,
             "test_flushed_scope_rollback",
             async () => {
-              await scope.backend.insertNode(savepointNote("rolled-back"));
+              await captured.insertNode(savepointNote("rolled-back"));
               await scope.flush();
               return {
                 action: "rollback",

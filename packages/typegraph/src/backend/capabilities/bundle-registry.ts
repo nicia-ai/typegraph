@@ -899,7 +899,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "Optional kind-blind set read of the live edges connected to one kind's nodes, judged by node bulkHardDelete. Custom backends retain one findEdgesConnectedTo per node with identical row semantics.",
-    accesses: 1,
+    accesses: 2,
   },
   findEdgesByMatchIdentity: {
     kind: "reasoned",
@@ -916,7 +916,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   upsertHeterogeneousNodes: {
     kind: "reasoned",
     reason: "Exact-session PostgreSQL heterogeneous node upsert program.",
-    accesses: 7,
+    accesses: 5,
   },
   adoptBaseSchema: {
     kind: "reasoned",
@@ -946,13 +946,13 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "First-party schema-managed insert fast path selected only by the node create session; a missing member retains the ordinary fence then insert path. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.",
-    accesses: 6,
+    accesses: 5,
   },
   insertNodeWithSchemaFence: {
     kind: "reasoned",
     reason:
       "Same first-party schema-fenced node insert family; generated ids use it only when no earlier lock-bearing work is required. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.",
-    accesses: 7,
+    accesses: 6,
   },
   bootstrapTables: {
     kind: "reasoned",
@@ -1297,7 +1297,10 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     // `composition-create.ts`'s `readCompositionUnattachedParts` reads one
     // page's attachment candidates per orientation instead of one connected-edges
     // read per row.
-    ceiling: 10,
+    // The edge, node and composition-cascade statement-facade conversions
+    // probe the member with hasStatement and then dispatch it by key, adding
+    // one read at each of three hoisted sites.
+    ceiling: 13,
   },
   fulltextSearch: {
     kind: "deferred",

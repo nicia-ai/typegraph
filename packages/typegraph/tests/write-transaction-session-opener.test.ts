@@ -7,10 +7,10 @@
 import { describe, expect, it } from "vitest";
 
 import { deriveBackend } from "../src/backend/derive-backend";
+import { withOverrides } from "../src/backend/statements";
 import type { TransactionBackend } from "../src/backend/types";
 import { createSqlSchema } from "../src/query/compiler/schema";
 import {
-  decorateOperation,
   enterOperation,
   openTransactionSession,
   type OperationBackend,
@@ -53,10 +53,26 @@ describe("write transaction session opener", () => {
       const openedSession = openTransactionSession(transaction);
       const operation = enterOperation(openedSession);
       const held = operation.backend;
-      const surface = decorateOperation(
+      const surface = withOverrides(
         operation,
-        counting(held, counts, "surface"),
+        {
+          execute: (next, query) => {
+            counts["surface"] = (counts["surface"] ?? 0) + 1;
+            return next(query);
+          },
+          executeStatement: (next, query) => {
+            counts["surface"] = (counts["surface"] ?? 0) + 1;
+            return next(query);
+          },
+          executeRaw: (next, sqlText, params) => {
+            counts["surface"] = (counts["surface"] ?? 0) + 1;
+            return next(sqlText, params);
+          },
+        },
+        "restate",
       );
+      if (!("backend" in surface))
+        throw new Error("Expected a transaction operation");
       const opener = counting(held, counts, "opener");
       await withWriteTransactionSession(
         openedSession,

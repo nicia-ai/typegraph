@@ -27,6 +27,7 @@
  */
 import type { BATCH_POINT_READ } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
+import { operationFacts } from "../../backend/statements";
 import type {
   ClaimEdgeCardinalityParams,
   ConstraintFenceViolationRows,
@@ -774,8 +775,8 @@ export async function verifyConstraintFences(
         {
           graphId: context.graphId,
           registry: context.registry,
-          schema: createSqlSchema(context.backend.tableNames),
-          dialect: getDialect(context.backend.dialect),
+          schema: createSqlSchema(operationFacts(context.backend).tableNames),
+          dialect: getDialect(operationFacts(context.backend).dialect),
           target: context.backend,
           operation: "verifyConstraintFences",
         },

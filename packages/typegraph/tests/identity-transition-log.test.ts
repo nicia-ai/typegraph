@@ -25,6 +25,7 @@ import {
   statementExecutionVerdict,
 } from "../src/backend/capabilities/resolve";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
+import { withOverrides } from "../src/backend/statements";
 import {
   type RecordedInstant,
   recordedInstantRevision,
@@ -428,15 +429,20 @@ describe("identity transition log", () => {
         batchPointReadVerdict(backend),
         schema,
       );
+      const captured = withOverrides(
+        captureOperation,
+        scope.captureOverrides,
+        "restate",
+      ).backend;
       await runRecordedTransactionSavepoint(
         captureOperation,
-        scope.backend,
+        captured,
         statementExecution,
         "typegraph_identity_transition_checkpoint_test",
         async () => {
           await withRecordedIdentityMutationTarget(
             captureOperation,
-            scope.backend,
+            captured,
             (_rawTarget, _touch, noteTransition) => {
               noteTransition(graphId, rolledBackDraft);
               return Promise.resolve();
@@ -451,7 +457,7 @@ describe("identity transition log", () => {
       );
       await withRecordedIdentityMutationTarget(
         captureOperation,
-        scope.backend,
+        captured,
         (_rawTarget, _touch, noteTransition) => {
           noteTransition(graphId, releasedDraft);
           return Promise.resolve();
@@ -484,12 +490,17 @@ describe("identity transition log", () => {
         batchPointReadVerdict(backend),
         schema,
       );
+      const captured = withOverrides(
+        captureOperation,
+        scope.captureOverrides,
+        "restate",
+      ).backend;
       expect(
         hasPendingIdentityTransitionNotes(captureOperation, notedGraphId),
       ).toBe(false);
       await withRecordedIdentityMutationTarget(
         captureOperation,
-        scope.backend,
+        captured,
         (_rawTarget, _touch, noteTransition) => {
           noteTransition(notedGraphId, {
             cause: "fold",
@@ -541,12 +552,17 @@ describe("identity transition log", () => {
         batchPointReadVerdict(backend),
         schema,
       );
+      const captured = withOverrides(
+        captureOperation,
+        scope.captureOverrides,
+        "restate",
+      ).backend;
       await scope.flush();
       let caught: unknown;
       try {
         await withRecordedIdentityMutationTarget(
           captureOperation,
-          scope.backend,
+          captured,
           (_rawTarget, _touch, noteTransition) => {
             noteTransition(graphId, {
               cause: "fold",

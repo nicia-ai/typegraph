@@ -27,7 +27,7 @@ import { hasOwnKey } from "../../utils/object";
 import { edgeKindIsInAcyclicRelation } from "../acyclicity";
 import { edgeCardinalityAxisReferences } from "../claims/edge-claims";
 import { edgeKindFenceReason } from "../constraints";
-import { getEmbeddingFields } from "../embedding-sync";
+import { schemaHasEmbeddingFields } from "../embedding-sync";
 import { getSearchableFields } from "../fulltext-sync";
 import type { StatementBackend } from "../operation-scope";
 import type { CreateEdgeInput, CreateNodeInput } from "../types";
@@ -84,9 +84,9 @@ export function nodeProjectionFamilies(
   registration: NonNullable<GraphDef["nodes"][string]>,
 ): readonly ("embedding" | "fulltext")[] {
   return [
-    ...(getEmbeddingFields(registration.type.schema).length === 0 ?
-      []
-    : (["embedding"] as const)),
+    ...(schemaHasEmbeddingFields(registration.type.schema) ?
+      (["embedding"] as const)
+    : []),
     ...(getSearchableFields(registration.type.schema).length === 0 ?
       []
     : (["fulltext"] as const)),

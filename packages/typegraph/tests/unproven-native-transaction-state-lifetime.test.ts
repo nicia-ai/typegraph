@@ -31,7 +31,7 @@ import {
   defineGraph,
   defineNode,
 } from "../src";
-import { deriveBackend } from "../src/backend/derive-backend";
+import { backendKeys, deriveBackend } from "../src/backend/derive-backend";
 import { generateSqliteDDL } from "../src/backend/drizzle/ddl";
 import { createSqliteBackend } from "../src/backend/drizzle/sqlite";
 import { resolveNativeTransactionHandle } from "../src/backend/native-transaction-handle";
@@ -85,7 +85,7 @@ function reusingBackend(): Readonly<{
     get: (_target, key) =>
       Reflect.get(requireDefined(liveTarget), key) as unknown,
     has: (_target, key) => Reflect.has(requireDefined(liveTarget), key),
-    ownKeys: () => Reflect.ownKeys(requireDefined(liveTarget)),
+    ownKeys: () => [...backendKeys(requireDefined(liveTarget))],
     getOwnPropertyDescriptor: (_target, key) =>
       Reflect.getOwnPropertyDescriptor(requireDefined(liveTarget), key),
   });
