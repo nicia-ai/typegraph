@@ -9322,7 +9322,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // opens here, and the refill is its one operation.
         const result = await repopulateFulltextInTransaction(
           { graphId, registry },
-          enterOperation(openTransactionSession(transaction)).backend,
+          enterOperation(openTransactionSession(transaction)),
           options?.pageSize === undefined ? {} : { pageSize: options.pageSize },
         );
         return {

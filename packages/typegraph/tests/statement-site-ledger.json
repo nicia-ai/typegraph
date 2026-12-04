@@ -297,12 +297,12 @@
       "b": 0
     },
     "src/provenance/support-read.ts": {
-      "s": 3,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 10
+      "b": 5
     },
     "src/provenance/transition.ts": {
       "s": 0,
@@ -566,7 +566,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 2
     },
     "src/store/claims/edge-claims.ts": {
       "s": 4,
@@ -598,7 +598,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 2
     },
     "src/store/clear-graph-command.ts": {
       "s": 0,
@@ -676,9 +676,9 @@
       "s": 0,
       "p": 0,
       "d": 0,
-      "o": 1,
+      "o": 0,
       "v": 0,
-      "b": 5
+      "b": 1
     },
     "src/store/fulltext-sync.ts": {
       "s": 0,
@@ -786,20 +786,20 @@
       "b": 3
     },
     "src/store/operations/composition-cascade.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 2
     },
     "src/store/operations/composition-create.ts": {
-      "s": 3,
+      "s": 2,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 13
+      "b": 8
     },
     "src/store/operations/edge-batch-validation.ts": {
       "s": 0,
@@ -971,12 +971,12 @@
       "b": 16
     },
     "src/store/recorded-capture/relations.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 9
+      "b": 8
     },
     "src/store/recorded-capture/schema-version.ts": {
       "s": 1,
@@ -1015,7 +1015,7 @@
       "b": 2
     },
     "src/store/row-fetch.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -1066,7 +1066,7 @@
       "s": 12,
       "p": 0,
       "d": 5,
-      "o": 18,
+      "o": 17,
       "v": 3,
       "b": 89
     },

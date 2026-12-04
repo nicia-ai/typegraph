@@ -15,7 +15,13 @@ export type DeclaredParameter = Readonly<{
 
 function nameText(name: ts.PropertyName | undefined): string | undefined {
   if (name === undefined) return undefined;
-  if (ts.isIdentifier(name) || ts.isStringLiteral(name)) return name.text;
+  if (
+    ts.isIdentifier(name) ||
+    ts.isPrivateIdentifier(name) ||
+    ts.isStringLiteral(name)
+  ) {
+    return name.text;
+  }
   return undefined;
 }
 
@@ -28,9 +34,9 @@ function isFunctionInitializer(node: ts.Node | undefined): boolean {
 
 /**
  * The name a ledger row gives `node` as a declaration, or `undefined` when
- * `node` names none: a function, a function-valued variable or property, a
- * type alias, an interface, a class, or a method (`Class#method` inside a
- * class).
+ * `node` names none: a function, a function-valued variable or property
+ * (a function-typed property signature included), a type alias, an
+ * interface, a class, or a method (`Class#method` inside a class).
  */
 function declarationName(node: ts.Node): string | undefined {
   if (
@@ -61,6 +67,26 @@ function declarationName(node: ts.Node): string | undefined {
     isFunctionInitializer(node.initializer)
   ) {
     return node.name.text;
+  }
+  if (
+    ts.isPropertyDeclaration(node) &&
+    isFunctionInitializer(node.initializer)
+  ) {
+    const property = nameText(node.name);
+    const owner = node.parent;
+    return (
+      property === undefined ? undefined
+      : ts.isClassLike(owner) && owner.name !== undefined ?
+        `${owner.name.text}#${property}`
+      : property
+    );
+  }
+  if (
+    ts.isPropertySignature(node) &&
+    node.type !== undefined &&
+    ts.isFunctionTypeNode(node.type)
+  ) {
+    return nameText(node.name);
   }
   return undefined;
 }
