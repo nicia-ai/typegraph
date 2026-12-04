@@ -10,6 +10,7 @@ import { createKernel, kernelRefusalOf } from "../../src/backend/kernel";
 import type {
   Kernel,
   KernelOperation,
+  KernelPredicates,
   KernelSession,
 } from "../../src/backend/kernel/api";
 import { createFakeBackend } from "./fake-backend";
@@ -68,9 +69,9 @@ const MODULES = {
 const CHARGE = { effect: () => 0 };
 const SLOTS: readonly Slot[] = ["c1", "c2", "c3"];
 
-export function createRun(engine: Engine): Run {
+export function createRun(engine: Engine, predicates?: KernelPredicates): Run {
   const fake = createFakeBackend({ engine });
-  const kernel = createKernel({});
+  const kernel = createKernel(predicates === undefined ? {} : { predicates });
   const session = kernel.openGeneration(
     fake.backend,
     "transaction",
@@ -369,8 +370,9 @@ export async function apply(
 async function replay(
   engine: Engine,
   trace: readonly SpecAttempt[],
+  predicates?: KernelPredicates,
 ): Promise<Run> {
-  const run = createRun(engine);
+  const run = createRun(engine, predicates);
   for (const attempt of trace) {
     const taken = await apply(run, attempt);
     if (taken === undefined)
@@ -414,9 +416,10 @@ function mismatchDetails(
 export async function exploreKernelGraph(
   engine: Engine,
   graph: SpecGraph,
+  predicates?: KernelPredicates,
 ): Promise<KernelGraphResult> {
   const started = performance.now();
-  const initialRun = createRun(engine);
+  const initialRun = createRun(engine, predicates);
   const initialState = project(initialRun);
   const initialKey = stateKey(initialState, EMPTY_HISTORY);
   if (initialKey !== stateKey(INITIAL_STATE, EMPTY_HISTORY))
@@ -436,7 +439,7 @@ export async function exploreKernelGraph(
   let maxDepth = 0;
   for (const node of queue) {
     for (const attempt of attempts(node.state, engine)) {
-      const run = await replay(engine, node.trace);
+      const run = await replay(engine, node.trace, predicates);
       const taken = await apply(run, attempt);
       if (taken === undefined) continue;
       const state = project(run);

@@ -108,3 +108,18 @@ export function minimalDoom(
 ): boolean {
   return result !== "ok" && net === "yes";
 }
+
+export const PREDICATE_MUTANT_CASES = [
+  ["admit-when-doomed", "admissionRefusal", admitWhenDoomed],
+  ["admit-after-settle", "admissionRefusal", admitAfterSettle],
+  ["ignore-engine-abort", "admissionRefusal", ignoreEngineAbort],
+  ["open-unit-beside-sibling", "unitOpenRefusal", openUnitBesideSibling],
+  ["ignore-recovery-failure", "recoveryFailureDooms", ignoreRecoveryFailure],
+  ["ignore-partial-write", "doomOnCallEnd", ignorePartialWrite],
+  ["ignore-late-failure", "doomOnCallEnd", ignoreLateFailure],
+  ["doom-refusals", "doomOnCallEnd", doomRefusals],
+  ["skip-drain", "drainBeforeSettle", skipDrain],
+  ["release-with-pending", "releaseRefusal", releaseWithPending],
+  ["swallow-row-failure", "observeStatementFailure", swallowRowFailure],
+  ["minimal-doom", "doomOnCallEnd", minimalDoom],
+] as const;
