@@ -142,7 +142,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 5
+      "b": 1
     },
     "src/identity/lineage-evidence.ts": {
       "s": 0,
@@ -150,7 +150,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 0
     },
     "src/identity/schema-transition.ts": {
       "s": 1,
@@ -166,7 +166,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 15
+      "b": 0
     },
     "src/identity/service-components.ts": {
       "s": 0,
@@ -174,7 +174,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 7
+      "b": 0
     },
     "src/identity/service-facade.ts": {
       "s": 0,
@@ -182,7 +182,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 11
+      "b": 3
     },
     "src/identity/service-interchange-write.ts": {
       "s": 0,
@@ -190,7 +190,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 3
+      "b": 2
     },
     "src/identity/service-maintenance.ts": {
       "s": 1,
@@ -198,7 +198,7 @@
       "d": 0,
       "o": 1,
       "v": 0,
-      "b": 24
+      "b": 10
     },
     "src/identity/service-mutation.ts": {
       "s": 0,
@@ -206,7 +206,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 20
+      "b": 0
     },
     "src/identity/service-read.ts": {
       "s": 0,
@@ -214,7 +214,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 11
+      "b": 2
     },
     "src/identity/service-types.ts": {
       "s": 0,
@@ -230,7 +230,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 3
+      "b": 0
     },
     "src/identity/transition-log.ts": {
       "s": 0,
@@ -238,7 +238,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 8
+      "b": 0
     },
     "src/indexes/physical-name.ts": {
       "s": 0,
@@ -839,7 +839,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/store/operations/node-operations.ts": {
       "s": 6,
