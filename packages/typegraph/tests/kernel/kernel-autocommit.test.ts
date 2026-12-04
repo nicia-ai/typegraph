@@ -41,7 +41,8 @@ describe("KT-5(u) autocommit generations", () => {
     } catch (error_) {
       failure = error_;
     }
-    expect(failure).toBeInstanceOf(Error);
+    expect(fake.failures.get(1)).toBeInstanceOf(Error);
+    expect(failure).toBe(fake.failures.get(1));
     expect(kernel.view(root)).toEqual(before);
     kernel.endCall(operation, "failure", "unknown");
     expect(kernel.view(root).doomed).toBe(false);
