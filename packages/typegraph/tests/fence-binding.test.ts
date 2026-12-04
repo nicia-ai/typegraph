@@ -15,6 +15,7 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
+  asNodeId,
   createStore,
   createStoreWithSchema,
   defineGraph,
@@ -33,10 +34,20 @@ import {
 } from "../src/backend/derive-backend";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import { operationFacts } from "../src/backend/statements";
+import type { BackendCapabilities } from "../src/backend/types";
 import { CompilerInvariantError, ConfigurationError } from "../src/errors";
+import { branch } from "../src/graph-merge/branch";
+import {
+  applyMergePlanInTransaction,
+  planMerge,
+} from "../src/graph-merge/merge";
+import { openProvenanceStore } from "../src/graph-merge/provenance-store";
+import { unwrap } from "../src/graph-merge/result";
+import { asBranchId } from "../src/graph-merge/types";
 import { lockStoreWriteFence } from "../src/store/operations/write-fence-prelude";
 import { lockRecordedGraphWrite } from "../src/store/recorded-capture/clock";
 import { withRootWrite } from "../src/store/statements";
+import { requireDefined } from "../src/utils/presence";
 import {
   createLoggedPostgresBackend,
   createLoggedSqliteBackend,
@@ -202,8 +213,72 @@ const IDENTITY_BOUND_GRAPH = defineGraph({
  * removed: only the factory mark on this very object plans it fenced.
  */
 function withoutDeclaredWriteFence(backend: GraphBackend): GraphBackend {
-  const { writeFence: _declared, ...undeclared } = backend.capabilities;
-  return deriveBackend(backend, { capabilities: undeclared });
+  return deriveBackend(backend, {
+    capabilities: undeclaredWriteFence(backend.capabilities),
+  });
+}
+
+function undeclaredWriteFence(
+  capabilities: BackendCapabilities,
+): BackendCapabilities {
+  const { writeFence: _declared, ...undeclared } = capabilities;
+  return undeclared;
+}
+
+/**
+ * {@link withoutDeclaredWriteFence}, carried into every transaction the
+ * backend opens: each transaction-scoped object a factory builds carries the
+ * factory's own declared `writeFence`, so the root's removal alone never
+ * reaches a statement issued inside a transaction. Each opener hands its
+ * callback the transaction derived without it, which keeps the factory mark.
+ */
+function withoutDeclaredSessionWriteFence(backend: GraphBackend): GraphBackend {
+  const schemaWriteTransaction = requireDefined(backend.schemaWriteTransaction);
+  const commitSchemaVersionWithPreflight = requireDefined(
+    backend.commitSchemaVersionWithPreflight,
+  );
+  const setActiveVersionWithPreflight = requireDefined(
+    backend.setActiveVersionWithPreflight,
+  );
+  return deriveBackend(withoutDeclaredWriteFence(backend), {
+    transaction: (fn, options) =>
+      backend.transaction(
+        (transaction) =>
+          fn(
+            deriveBackend(transaction, {
+              capabilities: undeclaredWriteFence(transaction.capabilities),
+            }),
+          ),
+        options,
+      ),
+    schemaWriteTransaction: (graphId, fn, options) =>
+      schemaWriteTransaction(
+        graphId,
+        (transaction) =>
+          fn(
+            deriveBackend(transaction, {
+              capabilities: undeclaredWriteFence(transaction.capabilities),
+            }),
+          ),
+        options,
+      ),
+    commitSchemaVersionWithPreflight: (params, preflight) =>
+      commitSchemaVersionWithPreflight(params, (transaction) =>
+        preflight(
+          deriveBackend(transaction, {
+            capabilities: undeclaredWriteFence(transaction.capabilities),
+          }),
+        ),
+      ),
+    setActiveVersionWithPreflight: (params, preflight) =>
+      setActiveVersionWithPreflight(params, (transaction) =>
+        preflight(
+          deriveBackend(transaction, {
+            capabilities: undeclaredWriteFence(transaction.capabilities),
+          }),
+        ),
+      ),
+  });
 }
 
 /**
@@ -335,9 +410,10 @@ type IdentityDdlBackendCase = Readonly<{
   name: string;
   identityDdlLocks: number;
   open: () => Promise<LoggedBackend>;
+  fixture: (backend: GraphBackend) => GraphBackend;
 }>;
 
-const IDENTITY_DDL_BACKEND_CASES: readonly IdentityDdlBackendCase[] = [
+const IDENTITY_DDL_BACKENDS = [
   {
     name: "SQLite",
     identityDdlLocks: 0,
@@ -348,15 +424,30 @@ const IDENTITY_DDL_BACKEND_CASES: readonly IdentityDdlBackendCase[] = [
     identityDdlLocks: 1,
     open: () => createLoggedPostgresBackend(),
   },
-];
+] as const;
+
+const IDENTITY_DDL_BACKEND_CASES: readonly IdentityDdlBackendCase[] =
+  IDENTITY_DDL_BACKENDS.flatMap((backendCase) => [
+    {
+      ...backendCase,
+      name: `${backendCase.name}, root writeFence removed`,
+      fixture: (backend: GraphBackend) => withoutDeclaredWriteFence(backend),
+    },
+    {
+      ...backendCase,
+      name: `${backendCase.name}, every transaction's writeFence removed`,
+      fixture: (backend: GraphBackend) =>
+        withoutDeclaredSessionWriteFence(backend),
+    },
+  ]);
 
 describe("the identity DDL lock of a schema transition", () => {
   it.each(IDENTITY_DDL_BACKEND_CASES)(
     "plans from the identity-bound decision ($name)",
-    async ({ open, identityDdlLocks: expectedLocks }) => {
+    async ({ open, fixture: undeclare, identityDdlLocks: expectedLocks }) => {
       const logged = await open();
       try {
-        const fixture = withoutDeclaredWriteFence(logged.backend);
+        const fixture = undeclare(logged.backend);
         const [seeded] = await createStoreWithSchema(
           IDENTITY_DDL_GRAPH,
           fixture,
@@ -384,4 +475,88 @@ describe("the identity DDL lock of a schema transition", () => {
       }
     },
   );
+});
+
+const MergedNode = defineNode("MergedNode", {
+  schema: z.object({ name: z.string() }),
+});
+
+const MERGE_FENCE_GRAPH = defineGraph({
+  id: "graph-merge-fence-binding",
+  nodes: { MergedNode: { type: MergedNode } },
+  edges: {},
+});
+
+const ENGINE_WRITER_SLOT = "SET graph_id = graph_id WHERE 0";
+
+function writerSlotStatements(logged: LoggedBackend): number {
+  return logged.statements.filter((statement) =>
+    statement.query.includes(ENGINE_WRITER_SLOT),
+  ).length;
+}
+
+describe("a graph-merge fence over transactions without a declared writeFence", () => {
+  it("takes the engine writer slot before an adopted merge applies (SQLite)", async () => {
+    const logged = createLoggedSqliteBackend();
+    const branchBackends: GraphBackend[] = [];
+    try {
+      const fixture = withoutDeclaredSessionWriteFence(logged.backend);
+      const [target] = await createStoreWithSchema(MERGE_FENCE_GRAPH, fixture, {
+        revisionTracking: true,
+      });
+      await target.nodes.MergedNode.create({ name: "kept" }, { id: "kept" });
+      const source = unwrap(
+        await branch(
+          target,
+          () => {
+            const { backend } = createLocalSqliteBackend();
+            branchBackends.push(backend);
+            return Promise.resolve(backend);
+          },
+          { id: asBranchId("merge-fence") },
+        ),
+      );
+      await source.store.nodes.MergedNode.create(
+        { name: "merged" },
+        { id: "merged" },
+      );
+      const artifact = unwrap(await planMerge(target, [source]));
+      logged.reset();
+
+      await target.transaction(async (tx) => {
+        expect(writerSlotStatements(logged)).toBe(0);
+        await applyMergePlanInTransaction(target, tx, artifact);
+      });
+
+      expect(writerSlotStatements(logged)).toBeGreaterThan(0);
+      expect(
+        await target.nodes.MergedNode.getById(asNodeId("merged")),
+      ).toBeDefined();
+    } finally {
+      for (const backend of branchBackends) await backend.close();
+      await logged.close();
+    }
+  });
+
+  it("drains unfenced row writers before claiming a provenance sidecar (PGlite)", async () => {
+    const logged = await createLoggedPostgresBackend();
+    try {
+      const fixture = withoutDeclaredSessionWriteFence(logged.backend);
+      logged.reset();
+
+      await expect(
+        openProvenanceStore(fixture, "graph-merge-fence-binding"),
+      ).resolves.toBeDefined();
+
+      expect(
+        logged.statements
+          .map((statement) => statement.query)
+          .filter((query) => query.includes("LOCK TABLE")),
+      ).toEqual([
+        'LOCK TABLE "typegraph_nodes", "typegraph_edges" IN SHARE ROW EXCLUSIVE MODE',
+      ]);
+    } finally {
+      await logged.close();
+    }
+  });
 });
