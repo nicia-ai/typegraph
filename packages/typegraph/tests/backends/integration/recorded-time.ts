@@ -86,6 +86,7 @@ import type { StoreSearch } from "../../../src/store-entry";
 import { requireDefined } from "../../../src/utils/presence";
 import { createGate } from "../../concurrency-utils";
 import {
+  enterTransactionOperation,
   recordedInstantFromDriver,
   recordedRevisionFromDriver,
 } from "../../test-utils";
@@ -1688,7 +1689,11 @@ export function registerRecordedTimeIntegrationTests(
         const reached = createGate();
         const release = createGate();
         const writing = base.transaction(async (target) => {
-          await lockRecordedGraphWrite(target, store.graphId, undefined);
+          await lockRecordedGraphWrite(
+            enterTransactionOperation(target),
+            store.graphId,
+            undefined,
+          );
           await advanceRevisionClock(
             target,
             store.revisionSchema,

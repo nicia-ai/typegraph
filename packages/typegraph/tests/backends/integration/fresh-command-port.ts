@@ -32,13 +32,13 @@ import { z } from "zod";
 import { createStoreWithSchema, defineGraph, defineNode } from "../../../src";
 import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../../../src/backend/advisory-lock-namespaces";
 import { resolveWriteFencePlan } from "../../../src/backend/capabilities/write-fence";
-import type {
-  GraphBackend,
-  TransactionBackend,
-} from "../../../src/backend/types";
+import type { GraphBackend } from "../../../src/backend/types";
 import { CompilerInvariantError } from "../../../src/errors";
 import { isSqlFragment } from "../../../src/query/sql-fragment";
-import { openTransactionSession } from "../../../src/store/operation-scope";
+import {
+  type Operation,
+  operationSession,
+} from "../../../src/store/operation-scope";
 import {
   createRecordedGraphLockMemo,
   fenceLockOnlyDecision,
@@ -47,6 +47,7 @@ import {
   type RecordedGraphLockMemo,
 } from "../../../src/store/recorded-capture/clock";
 import { requireDefined } from "../../../src/utils/presence";
+import { enterTransactionOperation } from "../../test-utils";
 import type { IntegrationTestContext } from "./test-context";
 
 const FreshPortItem = defineNode("FreshPortItem", {
@@ -281,8 +282,8 @@ async function decisionOutcome(
 }
 
 /** A memo created for a new session over `transaction`. */
-function sessionMemo(transaction: TransactionBackend): RecordedGraphLockMemo {
-  return createRecordedGraphLockMemo(openTransactionSession(transaction));
+function sessionMemo(operation: Operation): RecordedGraphLockMemo {
+  return createRecordedGraphLockMemo(operationSession(operation));
 }
 
 export function registerFreshCommandPortIntegrationTests(
@@ -360,9 +361,10 @@ export function registerFreshCommandPortIntegrationTests(
       const graphId = "fresh_command_port_decision";
       // A memo and a lock another transaction filled, by a decision of its own.
       const other = await wrapped.transaction(async (transaction) => {
-        const memo = sessionMemo(transaction);
+        const operation = enterTransactionOperation(transaction);
+        const memo = sessionMemo(operation);
         const lock = await lockRecordedGraphDecision(
-          transaction,
+          operation,
           graphId,
           undefined,
           memo,
@@ -370,21 +372,22 @@ export function registerFreshCommandPortIntegrationTests(
         return { memo, lock };
       });
       const observed = await wrapped.transaction(async (transaction) => {
-        const memo = sessionMemo(transaction);
+        const operation = enterTransactionOperation(transaction);
+        const memo = sessionMemo(operation);
         counts.graphFences = 0;
         counts.commandReads = 0;
         const own = await decisionOutcome(
-          lockRecordedGraphDecision(transaction, graphId, undefined, memo),
+          lockRecordedGraphDecision(operation, graphId, undefined, memo),
         );
         const initialReads = counts.commandReads;
         const held = await lockRecordedGraphDecision(
-          transaction,
+          operation,
           graphId,
           undefined,
           memo,
         );
         const memoReads = counts.commandReads - initialReads;
-        await fenceLockOnlyDecision(transaction, graphId, held, {
+        await fenceLockOnlyDecision(operation, graphId, held, {
           code: "SESSION_FENCE_UNAVAILABLE",
           subject: "fresh command port",
         });
@@ -393,15 +396,10 @@ export function registerFreshCommandPortIntegrationTests(
         counts.statements = 0;
         counts.graphFences = 0;
         const otherMemo = await decisionOutcome(
-          lockRecordedGraphDecision(
-            transaction,
-            graphId,
-            undefined,
-            other.memo,
-          ),
+          lockRecordedGraphDecision(operation, graphId, undefined, other.memo),
         );
         const otherLock = await decisionOutcome(
-          lockRecordedGraphDecision(transaction, graphId, other.lock),
+          lockRecordedGraphDecision(operation, graphId, other.lock),
         );
         return {
           own,

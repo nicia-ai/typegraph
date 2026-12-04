@@ -322,7 +322,6 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
       "insertNodeIfAbsent",
       "insertNodeIfAbsentWithSchemaFence",
       "insertNodeWithSchemaFence",
-      "commands",
       "updateNode",
       "upsertHeterogeneousNodes",
       "updateResolvedNodesBatch",
@@ -381,13 +380,6 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
     allowedMembers: ["trustedImport"],
   },
   {
-    path: "src/store/operations/edge-operations.ts",
-    reason:
-      "The edge operation owns convergence command dispatch and passes graph-lock evidence to the authoritative port before the session executes row work.",
-    permanent: true,
-    allowedMembers: ["commands"],
-  },
-  {
     path: "src/store/operations/edge-write-pipeline.ts",
     reason:
       "The edge step bodies themselves (updateEdge, deleteEdge/deleteEdgesBatch, hardDeleteEdge/hardDeleteEdgesBatch, including the edge rows a node delete cascade removes), reachable only through the session.",
@@ -408,7 +400,6 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
     allowedMembers: [
       "insertNodeIfAbsentWithSchemaFence",
       "insertNodeWithSchemaFence",
-      "commands",
       "insertEdgesDurableBatchReturning",
     ],
     allowedImports: WRITE_PIPELINE_INTERNAL_IMPORT_NAMES,

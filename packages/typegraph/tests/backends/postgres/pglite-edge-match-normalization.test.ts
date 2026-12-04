@@ -23,6 +23,7 @@ import type {
 } from "../../../src/backend/types";
 import { createStore } from "../../../src/store";
 import { lockRecordedGraphWrite } from "../../../src/store/recorded-capture";
+import { enterTransactionOperation } from "../../test-utils";
 import {
   setupSharedPgliteEngine,
   type SharedPgliteEngine,
@@ -202,7 +203,7 @@ async function executeConvergence(
 ): Promise<EdgeConvergeCreateCommandResult> {
   return backend.transaction(async (transaction) => {
     const lock = await lockRecordedGraphWrite(
-      transaction,
+      enterTransactionOperation(transaction),
       command.plan.params.graphId,
       undefined,
     );

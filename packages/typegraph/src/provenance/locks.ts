@@ -112,7 +112,7 @@ export async function acquireCapabilityReadLock(
   graphId: string,
 ): Promise<void> {
   await lockRecordedGraphWrite(
-    operation.backend,
+    operation,
     graphId,
     recordedGraphLockMemoOf(operation),
   );

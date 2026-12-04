@@ -6,6 +6,7 @@
  * over today's call layer, and `StatementSource` keeps a legacy arm for
  * backend-typed values that call sites have not converted yet.
  */
+import { CompilerInvariantError } from "../errors";
 import type { CompiledRowsSql } from "../query/sql-intent";
 import type * as SessionScope from "../store/operation-scope";
 import {
@@ -31,6 +32,7 @@ import { callStatementMember, hasStatementMember } from "./statement-members";
 import type {
   BackendIdentity,
   GraphBackend,
+  GraphCommandPort,
   GraphCommandSession,
   SqlCompilationBackend,
   TrustedImportSession,
@@ -161,6 +163,38 @@ export function operationFacts(source: BackendFactsSource): BackendFacts {
       return target.recordedTime?.source;
     },
   };
+}
+
+/**
+ * The object graph-write fence evidence on a source is bound to, with the two
+ * facts the fence plan reads: the backend the source's statements go through,
+ * the same object a caller passing `operation.backend` hands the fence chain
+ * today. `clock.ts` only. C6b replaces it with kernel evidence.
+ */
+export type FenceTarget = Readonly<
+  Pick<GraphBackend, "capabilities" | "dialect">
+>;
+
+/** The backend `source`'s statements go through, as fence evidence binds to it. */
+export function fenceTargetOf(source: StatementSource): FenceTarget {
+  return statementHandle(source);
+}
+
+/**
+ * The command port of the backend `source`'s statements go through. Read it
+ * once per command: a backend may hand out a new transparent wrapper on every
+ * read. `clock.ts` only.
+ */
+export function graphCommandPortOf(source: StatementSource): GraphCommandPort {
+  const target: FactsTarget = statementHandle(source);
+  const port = target.commands;
+  if (port === undefined) {
+    throw new CompilerInvariantError(
+      "A graph-write fence source has no graph command port.",
+      { dialect: target.dialect },
+    );
+  }
+  return port;
 }
 
 /**
