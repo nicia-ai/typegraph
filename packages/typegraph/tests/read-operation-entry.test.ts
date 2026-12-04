@@ -44,7 +44,7 @@ import {
   operationEntrySession,
   type TransactionSession,
 } from "../src/store/operation-scope";
-import { TRANSACTION_RUNTIME } from "../src/store/types";
+import { transactionRuntime } from "../src/store/operation-scope";
 import { requireDefined } from "../src/utils/presence";
 import { createTestBackend } from "./test-utils";
 
@@ -491,7 +491,7 @@ describe("a read enters its operation at execution", () => {
         );
         clearMints();
         expect(
-          await query.executeOn(tx[TRANSACTION_RUNTIME].backend),
+          await query.executeOn(requireDefined(transactionRuntime(tx)).backend),
         ).toContainEqual({ name: "Frank" });
         const [entry] = targetEntries();
         if (entry === undefined) throw new Error("no entry");

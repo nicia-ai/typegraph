@@ -20,9 +20,16 @@
  *     SQLite's closed node-delete program, J25 hard delete's lock read, J26
  *     import's skipped-node endpoint read, J27 a composition cascade's
  *     member locks, J28 a node update's planning read), J29 SQLite adopted
- *     read-set writer-slot witness, and the PostgreSQL exclusive schema-clear
- *     / unversioned-write fence (J30) — enumerated in both directions, keyed
- *     on `(file, trimmed line)` so line drift cannot rot the pin.
+ *     read-set writer-slot witness, the PostgreSQL exclusive schema-clear
+ *     / unversioned-write fence (J30), and the statement facade's
+ *     identity-bound `operationFacts(source).writeFencePlan` getter (J31) —
+ *     enumerated in both directions, keyed on `(file, trimmed line)` so line
+ *     drift cannot rot the pin. A Store site that holds a source rather than
+ *     a backend reads that getter instead of calling the resolver (J6, J20,
+ *     J21): the resolver tests the backend's identity, so a facts object
+ *     handed to it would plan `unfenced`. Each such `.writeFencePlan` read is
+ *     a site here too, so moving a decision behind the facade keeps it
+ *     enumerated.
  *
  *     J18 is not one of J1-J8: those eight sites are the ones that used to
  *     spell `dialect === "postgres"` inline before this ratchet, while
@@ -112,7 +119,7 @@ type InventoryEntry = Readonly<{
   reason: string;
 }>;
 
-/** The 26 `resolveWriteFencePlan` call sites (Contract J, I8). */
+/** The 29 write-fence plan sites (Contract J, I8): resolver calls and facade reads. */
 const CALL_SITES: readonly InventoryEntry[] = [
   {
     file: "backend/drizzle/postgres.ts",
@@ -151,14 +158,14 @@ const CALL_SITES: readonly InventoryEntry[] = [
   },
   {
     file: "identity/schema-transition.ts",
-    line: "const plan = resolveWriteFencePlan(target);",
+    line: "const plan = operationFacts(source).writeFencePlan;",
     site: "J5",
     reason:
-      "lockIdentityDdl resolves the plan for the database-scoped identity DDL advisory lock.",
+      "lockIdentityDdl reads the identity-bound plan for the database-scoped identity DDL advisory lock.",
   },
   {
     file: "graph-merge/provenance-store.ts",
-    line: "const plan = resolveWriteFencePlan(tx);",
+    line: "const plan = tx.writeFencePlan;",
     site: "J6",
     reason:
       "drainUnfencedRowWriters resolves the plan for the sidecar-claim relation lock.",
@@ -249,14 +256,14 @@ const CALL_SITES: readonly InventoryEntry[] = [
   },
   {
     file: "graph-merge/adopted-transaction.ts",
-    line: 'if (resolveWriteFencePlan(txBackend).kind !== "engine-serialized") return;',
+    line: 'if (operationFacts(operation).writeFencePlan.kind !== "engine-serialized") {',
     site: "J20",
     reason:
       "Adopted merge application acquires the engine writer slot before plan decision reads, using the same writer-slot helper as constrained writes.",
   },
   {
     file: "store/operations/write-fence-prelude.ts",
-    line: "const plan = resolveWriteFencePlan(txBackend);",
+    line: "const plan = operationFacts(source).writeFencePlan;",
     site: "J21",
     reason:
       "The store write-fence prelude's one freshness decision (composed merge application, durable store operations, the read-set fence, and provenance's support reads) admits a plan that serializes writers per its caller's rule (engine-serialized always; caller-serialized for provenance only) and otherwise requires observed read-committed isolation; missing coordination evidence is refused.",
@@ -309,6 +316,13 @@ const CALL_SITES: readonly InventoryEntry[] = [
     site: "J30",
     reason:
       "resolveClearFencePlan resolves the PostgreSQL clear fence plan (exclusive schema-clear fence with read_committed check, advisory lock / FOR UPDATE or nonblocking upgrade, portable fence row, and unversioned clear table drain).",
+  },
+  {
+    file: "backend/statements.ts",
+    line: "return resolveWriteFencePlan(target);",
+    site: "J31",
+    reason:
+      "operationFacts' writeFencePlan getter resolves the plan on the backend a source's statements go through, the object the factory marked, so a Store site holding a source reads the identity-bound decision (J6, J20, J21) without handing a facts object to the resolver.",
   },
 ];
 
@@ -381,7 +395,10 @@ function collectTypeScriptFiles(directory: string): readonly string[] {
   return found;
 }
 
-/** Every bare `resolveWriteFencePlan(...)` call in `source`. */
+/**
+ * Every bare `resolveWriteFencePlan(...)` call in `source`, and every
+ * `.writeFencePlan` read of a facts view (the facade's resolution, J31).
+ */
 function scanForResolveCalls(
   file: string,
   source: string,
@@ -392,9 +409,11 @@ function scanForResolveCalls(
 
   function visit(node: ts.Node): void {
     if (
-      ts.isCallExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      node.expression.text === "resolveWriteFencePlan"
+      (ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "resolveWriteFencePlan") ||
+      (ts.isPropertyAccessExpression(node) &&
+        node.name.text === "writeFencePlan")
     ) {
       // Key on the ENCLOSING STATEMENT's line, not the call expression's own
       // line: J9a/J9b call it inside an `if (...)` condition, where the call
@@ -471,19 +490,19 @@ function scanSourceTree<T>(
   );
 }
 
-describe("T17 — resolveWriteFencePlan has exactly 28 call sites", () => {
+describe("T17 — the write-fence plan has exactly 29 sites", () => {
   const found = scanSourceTree(scanForResolveCalls);
   const diff = diffAgainstInventory(found, CALL_SITES);
 
-  it("has exactly the 28 declared call sites, both directions", () => {
-    expect(found).toHaveLength(28);
-    expect(CALL_SITES).toHaveLength(28);
+  it("has exactly the 29 declared sites, both directions", () => {
+    expect(found).toHaveLength(29);
+    expect(CALL_SITES).toHaveLength(29);
     const undeclaredReport = diff.undeclared.map(
       (site) => `${site.file}:${String(site.lineNumber)}  ${site.line}`,
     );
     if (undeclaredReport.length > 0) {
       throw new Error(
-        `A resolveWriteFencePlan call exists at a site CALL_SITES does not declare:\n\n${undeclaredReport.join("\n")}`,
+        `A write-fence plan site exists that CALL_SITES does not declare:\n\n${undeclaredReport.join("\n")}`,
       );
     }
     const staleReport = diff.stale.map(
@@ -491,7 +510,7 @@ describe("T17 — resolveWriteFencePlan has exactly 28 call sites", () => {
     );
     if (staleReport.length > 0) {
       throw new Error(
-        `These CALL_SITES entries match no resolveWriteFencePlan call in src — the code moved or the site was removed:\n\n${staleReport.join("\n")}`,
+        `These CALL_SITES entries match no write-fence plan site in src — the code moved or the site was removed:\n\n${staleReport.join("\n")}`,
       );
     }
     expect(undeclaredReport).toEqual([]);

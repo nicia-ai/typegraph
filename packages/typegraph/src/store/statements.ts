@@ -14,12 +14,12 @@ import {
 import {
   type STORE_RUNTIME,
   storeBackend,
-  type StoreRuntime,
+  type StoreRuntimeHandle,
 } from "./runtime-port";
 
 /** A Store, as its root entries read it. */
 export type StoreRoot<G extends GraphDef = GraphDef> = Readonly<{
-  [STORE_RUNTIME]?: StoreRuntime<G>;
+  [STORE_RUNTIME]?: StoreRuntimeHandle<G>;
 }>;
 
 /** Runs `fn` as one root read of `store`. */

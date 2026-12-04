@@ -17,6 +17,12 @@ const config: KnipConfig = {
         // Run in a child process by lazy-backend-heap.test.ts, so its heap
         // is measured apart from the test runner's; never imported.
         "tests/fixtures/lazy-backend-heap-probe.ts",
+        // Run in a child process by kernel-heap.test.ts, so its heap is
+        // measured apart from the test runner's; never imported.
+        "tests/kernel/kernel-heap-child.ts",
+        // transitional: imported by the KT-3 predicate-mutant sweep (KT round
+        // 4); remove this entry when that test lands.
+        "tests/kernel/predicate-mutants.ts",
       ],
       // `cloudflare:test` / `cloudflare:workers` are workerd virtual
       // modules provided by the pool at runtime, not npm packages.

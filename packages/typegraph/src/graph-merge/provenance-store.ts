@@ -144,10 +144,8 @@ import {
 } from "../backend/statements";
 import type { SchemaWriteTransactionBackend } from "../backend/types";
 import {
-  enterOperation,
-  openTransactionSession,
+  type Operation,
   storeSchemaWriteTransaction,
-  type StoreTransactionBackend,
 } from "../store/operation-scope";
 import { settleAll } from "../utils/settle-all";
 import { encodeTupleKey } from "../utils/tuple-key";
@@ -175,7 +173,6 @@ import {
   requireFenceLockTables,
   requireWriteFence,
   resolveGraphRelationNames,
-  resolveWriteFencePlan,
   REVISION_JOURNAL_ENTITY,
   serializeSchema,
   sha256Hex,
@@ -386,14 +383,9 @@ async function claimSidecarOwnership(
   }
   return fence(
     graph.id,
-    async (
-      transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
-    ) => {
-      // The claim opened this transaction: its session opens here, and the
-      // claim is its one operation.
-      const operation = enterOperation(
-        openTransactionSession<SchemaWriteTransactionBackend>(transaction),
-      );
+    // The claim opened this transaction: its session opened with it, and the
+    // claim is its one operation.
+    async (operation: Operation<SchemaWriteTransactionBackend>) => {
       // Before the re-inspection, not after it: the drain is only worth anything
       // if no row can land between the read it authorizes and this transaction's
       // commit.
@@ -490,13 +482,13 @@ type TableExistsProbe = (tableName: string) => Promise<boolean>;
  * always one TypeGraph opened itself, never one adopted from a caller's
  * `DEFERRED` transaction, so that premise holds unconditionally.
  *
- * Resolves a {@link resolveWriteFencePlan}: the `lock` arm takes the relation
+ * Reads the source's `writeFencePlan`: the `lock` arm takes the relation
  * lock below (needs `drain: "table-lock"`), and the `engine-serialized` arm
  * is the SQLite writer-slot case this doc already describes.
  */
 async function drainUnfencedRowWriters(source: StatementSource): Promise<void> {
   const tx = operationFacts(source);
-  const plan = resolveWriteFencePlan(tx);
+  const plan = tx.writeFencePlan;
   const fence = requireWriteFence(
     plan,
     "graph-merge provenance fence",

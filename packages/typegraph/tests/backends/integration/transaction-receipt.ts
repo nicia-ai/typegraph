@@ -23,7 +23,7 @@ import {
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql, type SqlFragment } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
-import { STORE_RUNTIME } from "../../../src/store/runtime-port";
+import { storeRuntime } from "../../../src/store/runtime-port";
 import type { TransactionReceipt } from "../../../src/store-entry";
 import { requireDefined } from "../../../src/utils/presence";
 import { recordedRevisionFromDriver } from "../../test-utils";
@@ -142,7 +142,7 @@ async function readOpenRecordedFrom(
   kind: string,
   id: string,
 ): Promise<number> {
-  const backend = store[STORE_RUNTIME].backend;
+  const backend = storeRuntime(store).backend;
   const rows = await backend.execute<RecordedFromRow>(
     asCompiledRowsSql(sql`
       SELECT recorded_from
@@ -167,7 +167,7 @@ async function readOpenRecordedNodeFrom(
 ): Promise<number> {
   return readOpenRecordedFrom(
     store,
-    createSqlSchema(store[STORE_RUNTIME].backend.tableNames).recordedNodesTable,
+    createSqlSchema(storeRuntime(store).backend.tableNames).recordedNodesTable,
     kind,
     id,
   );
@@ -180,7 +180,7 @@ async function readOpenRecordedEdgeFrom(
 ): Promise<number> {
   return readOpenRecordedFrom(
     store,
-    createSqlSchema(store[STORE_RUNTIME].backend.tableNames).recordedEdgesTable,
+    createSqlSchema(storeRuntime(store).backend.tableNames).recordedEdgesTable,
     kind,
     id,
   );

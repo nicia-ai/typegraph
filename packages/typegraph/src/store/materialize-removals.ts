@@ -47,11 +47,9 @@ import {
 } from "./claims/removal-sql";
 import { ensureFocusedStatusTable } from "./materialize-shared";
 import {
-  enterOperation,
-  openTransactionSession,
+  type Operation,
   type OperationScoped,
   storeSchemaWriteTransaction,
-  type StoreTransactionBackend,
 } from "./operation-scope";
 import { closeRecordedHardDeletedKind } from "./recorded-capture";
 
@@ -512,11 +510,9 @@ async function materializeOne(
     const outcome = await schemaWriteTransaction(
       ctx.graphId,
       async (
-        transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
+        operation: Operation<SchemaWriteTransactionBackend>,
       ): Promise<"removed" | "skipped"> => {
-        const target = enterOperation(
-          openTransactionSession(transaction),
-        ).backend;
+        const target = operation.backend;
         const activeRow = await dispatch(
           target,
           "getActiveSchema",
@@ -531,7 +527,7 @@ async function materializeOne(
         }
 
         await closeRecordedAndDeleteLiveRows(ctx, row, target);
-        await dropEmbeddingTableStorage(ctx, row, target);
+        await dropEmbeddingTableStorage(ctx, row, operation);
         return "removed";
       },
       ownSchemaDdl(),
@@ -751,19 +747,19 @@ async function dropEmbeddingTableStorage(
     graphId: string;
   }>,
   row: KindRemovalRow,
-  target: OperationScoped<SchemaWriteTransactionBackend>,
+  operation: Operation<SchemaWriteTransactionBackend>,
 ): Promise<void> {
   const vectorStrategy = operationFacts(ctx.backend).vectorStrategy;
   if (vectorStrategy === undefined) return;
 
-  const slots = await resolveRemovedKindEmbeddingSlots(target, row);
+  const slots = await resolveRemovedKindEmbeddingSlots(operation, row);
   for (const slot of slots) {
     await dropVectorSlotStorage(
       vectorStrategy,
-      (ddl) => dispatch(target, "executeSchemaDdl", ddl),
+      (ddl) => dispatch(operation, "executeSchemaDdl", ddl),
       slot,
     );
-    await dispatch(target, "deleteSchemaVectorSlotContribution", slot);
+    await dispatch(operation, "deleteSchemaVectorSlotContribution", slot);
   }
 }
 
@@ -968,13 +964,10 @@ async function reclaimRemovedVectorFieldTables(
       const reclaimed = await requireDefined(schemaWriteTransaction)(
         graphId,
         async (
-          transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
+          operation: Operation<SchemaWriteTransactionBackend>,
         ): Promise<boolean> => {
-          const target = enterOperation(
-            openTransactionSession(transaction),
-          ).backend;
           const lockedActiveRow = await dispatch(
-            target,
+            operation,
             "getActiveSchema",
             graphId,
           );
@@ -994,11 +987,11 @@ async function reclaimRemovedVectorFieldTables(
 
           await dropVectorSlotStorage(
             vectorStrategy,
-            (ddl) => dispatch(target, "executeSchemaDdl", ddl),
+            (ddl) => dispatch(operation, "executeSchemaDdl", ddl),
             field.slot,
           );
           await dispatch(
-            target,
+            operation,
             "deleteSchemaVectorSlotContribution",
             field.slot,
           );

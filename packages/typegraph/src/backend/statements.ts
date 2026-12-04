@@ -14,11 +14,18 @@ import {
   overlayOperation,
   overlayStatementOperation,
   statementHandle,
+  type StatementKeys,
   type StatementOperation,
+  unkeyedSource,
   unoverlaidStatementOperation,
 } from "../store/operation-scope";
 import type { CatalogIndexBehavior } from "./capabilities/catalog";
 import type { EngineRecordedTimeMembers } from "./capabilities/recorded-time";
+import {
+  isFirstPartyFactory,
+  resolveWriteFencePlan,
+  type WriteFencePlan,
+} from "./capabilities/write-fence";
 import type {
   CapabilityAttestation,
   // eslint-disable-next-line unicorn/name-replacements -- the frozen kernel API's name
@@ -28,6 +35,7 @@ import type {
   OverrideTable,
   PlainDispatchKey,
 } from "./kernel/api";
+import type { ReadDispatchKey } from "./member-access";
 import { callStatementMember, hasStatementMember } from "./statement-members";
 import type {
   BackendIdentity,
@@ -58,6 +66,19 @@ export type LegacyStatementSource = Readonly<
 /** What a statement is sent through. */
 export type StatementSource = Operation | LegacyStatementSource;
 
+/**
+ * A source that may dispatch or test only `K`. A whole operation (and, until
+ * C6b, a legacy backend value) is admitted as is. Inside a body typed
+ * `KeyedSource<K>`, the phantom arm is what refuses any key outside `K`: a
+ * union is assignable only if every arm is, and `StatementKeys<K>` is not
+ * assignable to `StatementKeys<K2>` unless `K2 ⊆ K`.
+ */
+export type KeyedSource<K extends DispatchKey> =
+  StatementSource | StatementKeys<K>;
+
+/** A source that may dispatch or test only the read members. */
+export type ReadSource = KeyedSource<ReadDispatchKey>;
+
 /** What facts are read from. */
 export type BackendFactsSource = StatementSource | GraphBackend;
 
@@ -73,6 +94,10 @@ export type BackendFacts = Readonly<{
   commandSession: GraphCommandSession | undefined;
   catalogIndexBehavior: CatalogIndexBehavior | undefined;
   recordedTimeSource: EngineRecordedTimeMembers["source"] | undefined;
+  /** `resolveWriteFencePlan` on the backend the source's statements go through. */
+  writeFencePlan: WriteFencePlan;
+  /** `isFirstPartyFactory` on the same object. */
+  firstPartyFactory: boolean;
 }>;
 
 type TrustedImportOptions = Parameters<
@@ -87,33 +112,33 @@ type FactsTarget = Readonly<
 
 /** Sends `key`'s statement through `source`. */
 export function dispatch<Row>(
-  source: StatementSource,
+  source: KeyedSource<"execute">,
   key: "execute",
   query: CompiledRowsSql,
 ): Promise<readonly Row[]>;
 export function dispatch<Row>(
-  source: StatementSource,
+  source: KeyedSource<"executeRaw">,
   key: "executeRaw",
   sqlText: string,
   params: readonly unknown[],
 ): Promise<readonly Row[]>;
 export function dispatch<T>(
-  source: StatementSource,
+  source: KeyedSource<"trustedImport">,
   key: "trustedImport",
   fn: (session: TrustedImportSession) => Promise<T>,
   options?: TrustedImportOptions,
 ): Promise<T>;
 export function dispatch<K extends PlainDispatchKey>(
-  source: StatementSource,
+  source: KeyedSource<NoInfer<K>>,
   key: K,
   ...args: DispatchArgs<K>
 ): DispatchResult<K>;
 export function dispatch(
-  source: StatementSource,
+  source: KeyedSource<never>,
   key: DispatchKey,
   ...args: readonly unknown[]
 ): unknown {
-  return callStatementMember(statementHandle(source), key, args);
+  return callStatementMember(statementHandle(unkeyedSource(source)), key, args);
 }
 
 /**
@@ -121,16 +146,18 @@ export function dispatch(
  * a function, read once. Bag keys read the bag, then the member. Overrides
  * never make a key present.
  */
-export function hasStatement(
-  source: StatementSource,
-  key: DispatchKey,
+export function hasStatement<K extends DispatchKey>(
+  source: KeyedSource<NoInfer<K>>,
+  key: K,
 ): boolean {
-  return hasStatementMember(statementHandle(source), key);
+  return hasStatementMember(statementHandle(unkeyedSource(source)), key);
 }
 
 /** The facts of the backend `source`'s statements go through, read when each is read. */
-export function operationFacts(source: BackendFactsSource): BackendFacts {
-  const target: FactsTarget = statementHandle(source);
+export function operationFacts(
+  source: BackendFactsSource | KeyedSource<never>,
+): BackendFacts {
+  const target: FactsTarget = statementHandle(unkeyedSource(source));
   return {
     get dialect() {
       return target.dialect;
@@ -161,6 +188,12 @@ export function operationFacts(source: BackendFactsSource): BackendFacts {
     },
     get recordedTimeSource() {
       return target.recordedTime?.source;
+    },
+    get writeFencePlan() {
+      return resolveWriteFencePlan(target);
+    },
+    get firstPartyFactory() {
+      return isFirstPartyFactory(target);
     },
   };
 }

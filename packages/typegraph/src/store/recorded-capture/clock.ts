@@ -626,10 +626,11 @@ function keyedRecordedGraphFence(
  * advisory lock, the engine's writer slot or the caller's serialization.
  */
 export function recordedGraphWriteLockWrites(
-  target: Pick<GraphBackend, "capabilities" | "dialect">,
+  source: ScopedStatementSource,
 ): boolean {
   return (
-    keyedRecordedGraphFence(target, "recorded graph write")?.kind === "row"
+    keyedRecordedGraphFence(fenceTargetOf(source), "recorded graph write")
+      ?.kind === "row"
   );
 }
 

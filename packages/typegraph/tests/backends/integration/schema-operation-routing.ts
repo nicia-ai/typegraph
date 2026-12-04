@@ -9,10 +9,11 @@
  * holds, so a path that kept a whole-transaction handle and never opened a
  * session would be indistinguishable by its rows. These cases make every
  * layer distinguishable: the backend's schema-channel members hand their
- * callbacks a recording derivation of the transaction, `enterOperation` is
- * wrapped so each operation carries a recording derivation of its session's
- * transaction, and each statement the transaction receives is attributed to
- * the operation handle it came through. Each case checks, on every backend,
+ * callbacks a recording derivation of the transaction, every operation the
+ * Store enters (through `enterOperation`, or handed to a boundary mint's
+ * callback) carries a recording derivation of its session's transaction, and
+ * each statement the transaction receives is attributed to the operation
+ * handle it came through. Each case checks, on every backend,
  * that every transaction the engine handed the Store got exactly one session
  * (by identity), that ONE operation was entered from that session, and that
  * every statement it received came through that operation's handle.
@@ -100,10 +101,11 @@ function deriveWithWrappedMembers<T extends object>(
 /**
  * Routes the Store's schema channel through recording layers: `backend`'s
  * schema-write, preflight and adoption members hand out a recording
- * derivation of each transaction, `openTransactionSession` records what it
- * opened a session over, and `enterOperation` gives every operation a handle
- * of its own that tags the calls it carries with its session. Restore with
- * the returned `restore()`.
+ * derivation of each transaction, `openTransactionSession` and each boundary
+ * mint's callback record what a session was opened over, and every operation
+ * entered (by `enterOperation` or handed to a boundary mint's callback) gets
+ * a handle of its own that tags the calls it carries with its session.
+ * Restore with the returned `restore()`.
  */
 function recordSchemaChannel(base: AdapterBackend<unknown>) {
   const recording: Recording = {
@@ -117,8 +119,15 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
   // transaction, so no await separates the tag from the call it attributes.
   let throughSession: operationScope.TransactionSession | undefined;
   let throughOperation: object | undefined;
+  // The transaction a schema-channel member handed out last. A boundary
+  // mint opens its session over the transaction the engine passes and calls
+  // the Store's callback synchronously, so that callback starts before
+  // anything else is handed out.
+  let lastHanded: Pick<operationScope.OperationBackend, "dialect"> | undefined;
 
-  function handOut<T extends object>(transaction: T): T {
+  function handOut<T extends Pick<operationScope.OperationBackend, "dialect">>(
+    transaction: T,
+  ): T {
     const recorded = deriveWithWrappedMembers(
       transaction,
       (member, call) =>
@@ -133,6 +142,7 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
         },
     );
     recording.handed.push(recorded);
+    lastHanded = recorded;
     return recorded;
   }
 
@@ -188,12 +198,13 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
       return session;
     });
 
-  const enterOperation = operationScope.enterOperation;
-  function routedEnter(
-    scope: operationScope.EntryScope,
-    parent?: operationScope.Operation,
-  ): operationScope.OperationEntry {
-    const entry = enterOperation(scope, parent);
+  /**
+   * `entry` with a handle of its own that tags the calls it carries with its
+   * session, recorded as entered from that session.
+   */
+  function routeEntry<Entry extends operationScope.OperationEntry>(
+    entry: Entry,
+  ): Entry {
     const session = operationScope.operationEntrySession(entry);
     if (session === undefined) return entry;
     const routed: { backend?: unknown } = { ...(entry as object) };
@@ -215,16 +226,86 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
     );
     routed.backend = handle;
     recording.entered.push({ session, operation: routed });
-    return routed as operationScope.OperationEntry;
+    return routed as Entry;
   }
+  const enterOperation = operationScope.enterOperation;
   const entered = vi
     .spyOn(operationScope, "enterOperation")
-    .mockImplementation(routedEnter);
+    .mockImplementation((scope, parent) =>
+      routeEntry(enterOperation(scope, parent)),
+    );
+
+  /**
+   * The operation a boundary mint handed the Store's callback, recorded as
+   * the mint opened and entered it: its session, opened over the
+   * transaction the engine passed (checked by identity, so a session over
+   * anything else records none), and the operation routed as
+   * `enterOperation` routes every other.
+   */
+  function mintedOperation<Entry extends operationScope.OperationEntry>(
+    operation: Entry,
+  ): Entry {
+    const session = requireDefined(
+      operationScope.operationEntrySession(operation),
+    );
+    if (
+      lastHanded !== undefined &&
+      operationScope.isSessionStatementSurface(session, lastHanded)
+    ) {
+      recording.opened.push({ transaction: lastHanded, session });
+    }
+    return routeEntry(operation);
+  }
+  // The boundary mints open their session and enter its operation inside
+  // `operation-scope.ts`, where a spy on the module's exports cannot see
+  // them; the callback each mint hands the Store is observed instead. That
+  // each mint opens exactly one session per transaction is pinned on its
+  // source by the operation-scope ratchet.
+  const storeSchemaWriteTransaction =
+    operationScope.storeSchemaWriteTransaction;
+  const mintedSchemaWrite = vi
+    .spyOn(operationScope, "storeSchemaWriteTransaction")
+    .mockImplementation((open) => {
+      const member = storeSchemaWriteTransaction(open);
+      return member === undefined ? undefined : (
+          (graphId, fn, options) =>
+            member(
+              graphId,
+              (operation) => fn(mintedOperation(operation)),
+              options,
+            )
+        );
+    });
+  const storeCommitSchemaVersionWithPreflight =
+    operationScope.storeCommitSchemaVersionWithPreflight;
+  const mintedCommitPreflight = vi
+    .spyOn(operationScope, "storeCommitSchemaVersionWithPreflight")
+    .mockImplementation((commit) => {
+      const member = storeCommitSchemaVersionWithPreflight(commit);
+      return member === undefined ? undefined : (
+          (params, preflight) =>
+            member(params, (operation) => preflight(mintedOperation(operation)))
+        );
+    });
+  const storeSetActiveVersionWithPreflight =
+    operationScope.storeSetActiveVersionWithPreflight;
+  const mintedActivatePreflight = vi
+    .spyOn(operationScope, "storeSetActiveVersionWithPreflight")
+    .mockImplementation((activate) => {
+      const member = storeSetActiveVersionWithPreflight(activate);
+      return member === undefined ? undefined : (
+          (params, preflight) =>
+            member(params, (operation) => preflight(mintedOperation(operation)))
+        );
+    });
 
   return {
     backend,
     recording,
     restore: () => {
+      mintedActivatePreflight.mockRestore();
+      mintedCommitPreflight.mockRestore();
+      mintedSchemaWrite.mockRestore();
       entered.mockRestore();
       opened.mockRestore();
     },

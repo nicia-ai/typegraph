@@ -22,7 +22,7 @@ import { withAtomicMutationProgramDispatchObserver } from "../src/backend/capabi
 import { createPostgresBackend } from "../src/backend/drizzle/postgres";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
 import { createStoreWithSchema } from "../src/store";
-import { STORE_RUNTIME } from "../src/store/runtime-port";
+import { storeRuntime } from "../src/store/runtime-port";
 import { advisoryOnlyBackend } from "./advisory-only-backend";
 
 const Podcast = defineNode("Podcast", { schema: z.object({}) });
@@ -61,7 +61,7 @@ describe("composition whole delete is statically ineligible for the fused atomic
         backend,
         (variant) => dispatched.push(variant),
         () =>
-          store[STORE_RUNTIME].deleteNodeWithPolicy(backend, {
+          storeRuntime(store).deleteNodeWithPolicy(backend, {
             kind: "Podcast",
             id: podcast.id,
           }),
@@ -125,7 +125,7 @@ describe("a composition PART declared onDelete: 'restrict' is statically ineligi
         backend,
         (variant) => dispatched.push(variant),
         () =>
-          store[STORE_RUNTIME].deleteNodeWithPolicy(backend, {
+          storeRuntime(store).deleteNodeWithPolicy(backend, {
             kind: "Episode",
             id: episode.id,
           }),
