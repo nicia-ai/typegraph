@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
-import { check } from "everystate";
+import { check, conform } from "everystate";
 import { describe, expect, it } from "vitest";
 
 const SPEC_DIR = path.resolve(import.meta.dirname, "../../specs");
@@ -86,4 +86,74 @@ describe("KernelGenerations spec (KT-4)", () => {
       expect(mutant.status).toBe("ok");
     });
   }
+});
+
+describe("KernelGenerations named paths", () => {
+  const config = configFor("sqlite");
+  function stateAfter(
+    actions: readonly string[],
+  ): Readonly<Record<string, string>> {
+    const verdict = conform({
+      root: "KernelGenerations",
+      modules: MODULES,
+      config,
+      trace: actions.map((action) => ({ action })),
+      behavior: true,
+    });
+    expect(verdict.status).toBe("conforms");
+    const state = verdict.behavior?.at(-1)?.state;
+    if (state === undefined) throw new Error("No model successor state");
+    return state;
+  }
+
+  it("refuses an old child operation after V advances its epoch", () => {
+    const state = stateAfter([
+      "KOpenUOperation",
+      "KOpenV",
+      "KOpenVOperation",
+      "KRollbackV",
+      "KDispatchStaleV",
+    ]);
+    expect(state).toMatchObject({ epochV: "1", opEpochV: "0", sent: "0" });
+  });
+
+  it("refuses an N operation while N+1 is live", () => {
+    const state = stateAfter([
+      "KEndGeneration",
+      "KStartNextGeneration",
+      "KDispatchOldGeneration",
+    ]);
+    expect(state).toMatchObject({
+      generation: "2",
+      opGeneration: "1",
+      sent: "0",
+    });
+  });
+
+  it("dooms a held unit on call end without sending a statement", () => {
+    const state = stateAfter(["KOpenUOperation", "KEndCallHoldingUnit"]);
+    expect(state).toMatchObject({
+      u: '"failed"',
+      unitDoomed: "TRUE",
+      sent: "0",
+    });
+  });
+
+  it("keeps one base hit and charge through session, capture and operation overlays", () => {
+    const state = stateAfter([
+      "KInstallSessionOverride",
+      "KInstallCaptureOverride",
+      "KInstallOperationOverride",
+      "KUnoverlay",
+      "KOpenUOperation",
+      "KDispatchCurrent",
+    ]);
+    expect(state).toMatchObject({
+      sent: "1",
+      charged: "1",
+      baseHits: "1",
+      unoverlaid: "TRUE",
+      overrideStack: '<<"session", "capture", "operation">>',
+    });
+  });
 });
