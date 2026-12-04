@@ -28,7 +28,13 @@ export type FakeBackendOptions = Readonly<{
   engine?: "sqlite" | "pg";
   atomicBatch?: "session" | "none";
   schemaWrite?: boolean;
-  optionalInsert?: "present" | "absent" | "own-undefined" | "getter" | "true";
+  optionalInsert?:
+    | "present"
+    | "absent"
+    | "own-undefined"
+    | "getter"
+    | "getter-then-undefined"
+    | "true";
 }>;
 
 class FakeStatementFailure extends Error {
@@ -184,11 +190,13 @@ export function createFakeBackend(options: FakeBackendOptions = {}) {
   if (optional === "own-undefined")
     backendMembers["insertNodeIfAbsent"] = undefined;
   if (optional === "true") backendMembers["insertNodeIfAbsent"] = true;
-  if (optional === "getter")
+  if (optional === "getter" || optional === "getter-then-undefined")
     Object.defineProperty(backendMembers, "insertNodeIfAbsent", {
       get() {
         decoys.optionalGetter += 1;
-        return optionalInsertMember;
+        return optional === "getter" || decoys.optionalGetter === 1 ?
+            optionalInsertMember
+          : undefined;
       },
       enumerable: true,
     });

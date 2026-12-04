@@ -283,3 +283,8 @@ export function schemaWriteDispatchTypes(): {
   void kernel.dispatch(operation, "executeSchemaDdl", 1);
   return { exists, ddl };
 }
+
+// KT-5(j): required statement keys are accepted; transaction control is not dispatched.
+kernel.hasStatement(operation, "getNode");
+// @ts-expect-error -- transaction is a non-dispatched backend entry.
+kernel.hasStatement(operation, "transaction");
