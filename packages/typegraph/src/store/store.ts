@@ -6433,7 +6433,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           throw new UnsupportedBackendCapabilityError(
             "tx.writeNodeUpsertBatch()",
             "exact-session heterogeneous node upsert program",
-            { dialect: target.dialect },
+            { dialect: operationFacts(target).dialect },
           );
         }
         return dispatch(target, "upsertHeterogeneousNodes", {

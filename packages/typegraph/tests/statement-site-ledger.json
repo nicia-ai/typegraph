@@ -933,9 +933,9 @@
       "s": 1,
       "p": 0,
       "d": 1,
-      "o": 6,
+      "o": 3,
       "v": 0,
-      "b": 12,
+      "b": 11,
       "projectionMembers": ["createRecordedBackend"]
     },
     "src/store/recorded-capture/clock.ts": {
