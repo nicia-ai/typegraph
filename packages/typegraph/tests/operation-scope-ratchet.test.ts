@@ -100,7 +100,8 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   "operations/write": 2,
   "recorded-capture": 22,
   claims: 16,
-  "search-sync": 0,
+  // transitional: owner L, removed by the legacy-arm deletion
+  "search-sync": 8,
   collections: 0,
   // Iterative algorithms hold a root or operation-scoped statement target.
   store: 16,

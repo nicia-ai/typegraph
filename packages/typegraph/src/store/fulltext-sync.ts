@@ -12,7 +12,12 @@
 import { type z } from "zod";
 
 import { resolveBackendFulltext } from "../backend/capabilities/fulltext";
-import { dispatch, hasStatement, operationFacts } from "../backend/statements";
+import {
+  dispatch,
+  hasStatement,
+  type KeyedSource,
+  operationFacts,
+} from "../backend/statements";
 import {
   type GraphBackend,
   type NodeFulltextSync,
@@ -28,15 +33,17 @@ import {
   UnsupportedBackendCapabilityError,
 } from "../errors";
 import { readOwnProperty } from "../utils/object";
-import type { StatementBackend } from "./operation-scope";
 
 export { getSearchableFields } from "../core/searchable";
+
+/** What a fulltext sync writes through: the fulltext members alone. */
+type FulltextSyncSource = KeyedSource<FulltextMemberKey>;
 
 export type FulltextSyncContext = Readonly<{
   graphId: string;
   nodeKind: string;
   nodeId: string;
-  backend: StatementBackend;
+  backend: FulltextSyncSource;
 }>;
 
 const FIELD_SEPARATOR = "\n";
@@ -56,14 +63,14 @@ const FIELD_SEPARATOR = "\n";
  * without duplicating its error shape.
  */
 export function refuseFulltextUnavailable(
-  backend: StatementBackend,
+  source: KeyedSource<never>,
   nodeKind: string,
 ): never {
   throw new UnsupportedBackendCapabilityError(
     `Node kind "${nodeKind}" declares searchable() fields`,
     "fulltext",
     {
-      backend: operationFacts(backend).dialect,
+      backend: operationFacts(source).dialect,
       nodeKind,
       reason: "fulltext_unsupported",
     },
@@ -246,7 +253,7 @@ export async function syncFulltextBatchForKind(
   args: Readonly<{
     graphId: string;
     nodeKind: string;
-    backend: StatementBackend;
+    backend: FulltextSyncSource;
   }>,
   schema: z.ZodType,
   items: readonly Readonly<{
