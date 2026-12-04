@@ -1,6 +1,9 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 
-import { withOverrides } from "../src/backend/statements";
+import {
+  type Operation as FacadeOperation,
+  withOverrides,
+} from "../src/backend/statements";
 import type {
   GraphBackend,
   SchemaCommitPreflightBackend,
@@ -30,6 +33,7 @@ import {
   type TransactionSession,
 } from "../src/store/operation-scope";
 import type { executeEdgeCreate } from "../src/store/operations/edge-operations";
+import { withEntryOperation } from "../src/store/statements";
 import { createTestBackend } from "./test-utils";
 
 type EdgeCreateBackend = Parameters<typeof executeEdgeCreate>[2];
@@ -136,6 +140,16 @@ describe("operation-scoped statement targets", () => {
 
   it("keeps a session operation's type when overriding statements", () => {
     expectTypeOf(overriddenSessionOperation).returns.toEqualTypeOf<Operation>();
+  });
+
+  it("hands an entry's callback the operation its call runs under", () => {
+    expectTypeOf(withEntryOperation)
+      .parameter(0)
+      .toEqualTypeOf<OperationEntry>();
+    expectTypeOf(withEntryOperation)
+      .parameter(1)
+      .parameter(0)
+      .toEqualTypeOf<FacadeOperation>();
   });
 });
 
@@ -248,19 +262,19 @@ describe("a specialised Store transaction", () => {
     >();
     expectTypeOf<
       Parameters<Parameters<StoreSchemaWriteTransaction>[1]>[0]
-    >().toEqualTypeOf<StoreTransactionBackend<SchemaWriteTransactionBackend>>();
+    >().toEqualTypeOf<Operation<SchemaWriteTransactionBackend>>();
     expectTypeOf(storeCommitSchemaVersionWithPreflight).returns.toEqualTypeOf<
       StoreCommitSchemaVersionWithPreflight | undefined
     >();
     expectTypeOf<
       Parameters<Parameters<StoreCommitSchemaVersionWithPreflight>[1]>[0]
-    >().toEqualTypeOf<StoreTransactionBackend<SchemaCommitPreflightBackend>>();
+    >().toEqualTypeOf<Operation<SchemaCommitPreflightBackend>>();
     expectTypeOf(storeSetActiveVersionWithPreflight).returns.toEqualTypeOf<
       StoreSetActiveVersionWithPreflight | undefined
     >();
     expectTypeOf<
       Parameters<Parameters<StoreSetActiveVersionWithPreflight>[1]>[0]
-    >().toEqualTypeOf<StoreTransactionBackend<SchemaCommitPreflightBackend>>();
+    >().toEqualTypeOf<Operation<SchemaCommitPreflightBackend>>();
   });
 
   // The schema-write and preflight callbacks open their session over the

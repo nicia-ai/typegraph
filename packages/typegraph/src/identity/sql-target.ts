@@ -6,7 +6,13 @@
  * Extracted so the derived-relation writers (`separation.ts`) and the identity
  * service can both use them without importing each other.
  */
-import { dispatch, hasStatement } from "../backend/statements";
+import {
+  type BackendFactsSource,
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import {
   type BackendIdentity,
   type GraphBackend,
@@ -69,14 +75,14 @@ export const MAX_REFERENCE_CHUNK_SIZE = 200;
  * @throws {ConfigurationError} when even a single item cannot fit.
  */
 export function identityChunkSize(
-  target: IdentityTarget,
+  target: BackendFactsSource,
   input: Readonly<{
     fixedParameters: number;
     maxItems: number;
     parametersPerItem: number;
   }>,
 ): number {
-  const parameterLimit = recordedBindParamBudget(target);
+  const parameterLimit = recordedBindParamBudget(operationFacts(target));
   const chunkSize = Math.floor(
     (parameterLimit - input.fixedParameters) / input.parametersPerItem,
   );
@@ -94,7 +100,7 @@ export function identityChunkSize(
   return Math.min(input.maxItems, chunkSize);
 }
 
-function requireStatementTarget(target: IdentityTarget): void {
+function requireStatementTarget(target: StatementSource): void {
   if (!hasStatement(target, "executeStatement")) {
     throw new ConfigurationError(
       "Operational Identity requires statement execution support.",
@@ -144,7 +150,7 @@ function identityWriterSlotError(cause: unknown): ConfigurationError {
 
 /** Runs one write statement against an identity target. */
 export async function executeIdentityStatement(
-  target: IdentityTarget,
+  target: StatementSource,
   statement: SqlFragment,
 ): Promise<void> {
   requireStatementTarget(target);

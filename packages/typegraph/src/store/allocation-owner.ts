@@ -105,7 +105,7 @@ export async function rotateGraphAllocationOwner(
           assertGraphAllocationOwner(expectedOwner, previous, { graphId });
           const origin = generateId();
           await executeStatement(
-            target,
+            operation,
             sql`UPDATE ${schema.revisionOriginsTable} SET origin=${origin} WHERE graph_id=${graphId} AND origin=${expectedOwner.origin}`,
           );
           const owner = await recordedAnchorOwner(schema, origin);
@@ -116,7 +116,7 @@ export async function rotateGraphAllocationOwner(
           );
           if (backend.capabilities.recordedAnchorLookup === true)
             await executeStatement(
-              target,
+              operation,
               sql`UPDATE ${recordedAnchorsTable(schema)} SET origin=${origin} WHERE graph_id=${graphId} AND origin=${expectedOwner.origin}`,
             );
           // Durable operation evidence is deliberately not rebound: a fork cannot replay its parent's caller keys.

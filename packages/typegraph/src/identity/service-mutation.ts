@@ -3,7 +3,11 @@ import {
   type RecursiveTraversalVerdict,
   resolveRecursiveTraversal,
 } from "../backend/capabilities/recursive-traversal";
-import { dispatch, operationFacts } from "../backend/statements";
+import {
+  dispatch,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import {
   IdentityContradictionError,
@@ -48,7 +52,6 @@ import {
   selfAssertionError,
 } from "./service-components";
 import type {
-  Backend,
   IdentitySnapshot,
   IdentityTouch,
   RawSeedClassAnchorRow,
@@ -141,7 +144,7 @@ export async function validateCurrentRelation(
     IdentityServiceContext<GraphDef>,
     "graphId" | "registry" | "schema"
   >,
-  target: Backend,
+  target: StatementSource,
   relation: IdentityRelation,
   operation: IdentityContradictionErrorDetails["operation"],
   a: PlainNodeRef,
@@ -206,7 +209,7 @@ export async function validateCurrentRelation(
 }
 
 export async function currentAssertionForPair(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   relation: IdentityRelation,
@@ -236,7 +239,7 @@ export async function currentAssertionForPair(
 }
 
 export async function assertionForExactWindow(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   relation: IdentityRelation,
@@ -272,7 +275,7 @@ export async function assertionForExactWindow(
 }
 
 export async function insertAssertion(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   relation: IdentityRelation,
@@ -335,7 +338,7 @@ function canonicalEndpointTimestamp(value: unknown): string | undefined {
 }
 
 export async function requireEndpointsCoverIdentityWindow(
-  target: Backend,
+  target: StatementSource,
   graphId: string,
   references: readonly PlainNodeRef[],
   window: ResolvedIdentityValidityWindow,
@@ -424,7 +427,7 @@ function windowOverlapSql(
  * verdict is REQUIRED here. Not re-exported from any entrypoint.
  */
 export type IdentityWindowLedgerInput = Readonly<{
-  target: Backend;
+  target: StatementSource;
   schema: SqlSchema;
   graphId: string;
   requests: readonly IdentityWindowValidationRequest[];
@@ -749,7 +752,7 @@ type IdentityWindowLedgerContext = Pick<
  */
 export async function readIdentityWindowLedger(
   ctx: IdentityWindowLedgerContext,
-  target: Backend,
+  target: StatementSource,
   requests: readonly IdentityWindowValidationRequest[],
   operationInstant: string,
 ): ReturnType<typeof loadIdentityWindowLedger> {
@@ -771,7 +774,7 @@ export async function createIdentityWindowValidator(
     IdentityServiceContext<GraphDef>,
     "graphId" | "registry" | "sameIdAcrossKinds" | "schema"
   >,
-  target: Backend,
+  target: StatementSource,
   requests: readonly IdentityWindowValidationRequest[],
   operationInstant: string,
   ignoredAssertionIds: ReadonlySet<string> = new Set(),
@@ -813,7 +816,7 @@ async function validateRelationThroughoutIdentityWindow(
     IdentityServiceContext<GraphDef>,
     "graphId" | "registry" | "sameIdAcrossKinds" | "schema"
   >,
-  target: Backend,
+  target: StatementSource,
   relation: IdentityRelation,
   operation: IdentityContradictionErrorDetails["operation"],
   a: PlainNodeRef,
@@ -840,7 +843,7 @@ function nullableAssertionValue(value: string | undefined): SqlFragment {
 }
 
 export async function insertAssertionRows(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   rows: readonly IdentityAssertionStorageRow[],
 ): Promise<void> {
@@ -876,7 +879,7 @@ export async function insertAssertionRows(
 }
 
 export async function loadAssertionsByIds(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ids: readonly string[],
@@ -919,7 +922,7 @@ export async function loadAssertionsByIds(
  * only the label, so this stops at the anchor join.
  */
 async function loadCurrentClassAnchors(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -998,7 +1001,7 @@ export function snapshotClassKey(
  * are reachable only through the member it used to label.
  */
 async function replaceSeparationForMembers(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   members: readonly PlainNodeRef[],
@@ -1048,7 +1051,7 @@ async function replaceSeparationForMembers(
  * affected members are simply the members of the endpoints' current classes.
  */
 export async function replaceSeparationForReferences(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -1069,7 +1072,7 @@ export async function replaceSeparationForReferences(
 }
 
 export async function replaceClosure(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   allowedKinds?: ReadonlySet<string>,
@@ -1100,7 +1103,7 @@ export async function replaceClosure(
 }
 
 async function insertClosureComponents(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   components: ReadonlyMap<string, readonly PlainNodeRef[]>,
@@ -1147,7 +1150,7 @@ async function insertClosureComponents(
  * opposite membership effects.
  */
 export async function replaceAffectedClosure(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -1236,7 +1239,7 @@ export async function replaceAffectedClosure(
  * no real closure row to absorb).
  */
 async function mergeCurrentClasses(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   a: PlainNodeRef,
@@ -1323,7 +1326,7 @@ async function mergeCurrentClasses(
  */
 export async function applyPairRelationEffect(
   ctx: Pick<IdentityServiceContext<GraphDef>, "graphId" | "schema">,
-  target: Backend,
+  target: StatementSource,
   relation: IdentityRelation,
   a: PlainNodeRef,
   b: PlainNodeRef,
@@ -1429,7 +1432,7 @@ export function identityAssertionRequests<G extends GraphDef>(
 
 export async function assertPair<G extends GraphDef>(
   ctx: IdentityServiceContext<G>,
-  target: Backend,
+  target: StatementSource,
   relation: IdentityRelation,
   request: IdentityAssertionRequest,
   touch: IdentityTouch,

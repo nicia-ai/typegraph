@@ -12,9 +12,9 @@
       "s": 1,
       "p": 0,
       "d": 0,
-      "o": 2,
+      "o": 0,
       "v": 0,
-      "b": 2
+      "b": 0
     },
     "src/graph-merge/branch.ts": {
       "s": 1,
@@ -44,7 +44,7 @@
       "s": 0,
       "p": 0,
       "d": 0,
-      "o": 1,
+      "o": 0,
       "v": 0,
       "b": 0
     },
@@ -52,9 +52,9 @@
       "s": 1,
       "p": 0,
       "d": 0,
-      "o": 8,
+      "o": 5,
       "v": 0,
-      "b": 5
+      "b": 4
     },
     "src/graph-merge/mutation-plan.ts": {
       "s": 0,
@@ -68,9 +68,9 @@
       "s": 6,
       "p": 0,
       "d": 0,
-      "o": 2,
+      "o": 0,
       "v": 0,
-      "b": 5
+      "b": 4
     },
     "src/graph-merge/plan-structure.ts": {
       "s": 0,
@@ -118,7 +118,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 6
+      "b": 2
     },
     "src/graph-merge/store-operation.ts": {
       "s": 0,
@@ -142,7 +142,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 5
+      "b": 1
     },
     "src/identity/lineage-evidence.ts": {
       "s": 0,
@@ -150,15 +150,15 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 0
     },
     "src/identity/schema-transition.ts": {
       "s": 1,
       "p": 0,
       "d": 0,
-      "o": 4,
+      "o": 3,
       "v": 0,
-      "b": 8
+      "b": 5
     },
     "src/identity/separation.ts": {
       "s": 0,
@@ -166,7 +166,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 15
+      "b": 0
     },
     "src/identity/service-components.ts": {
       "s": 0,
@@ -174,7 +174,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 7
+      "b": 0
     },
     "src/identity/service-facade.ts": {
       "s": 0,
@@ -182,7 +182,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 11
+      "b": 3
     },
     "src/identity/service-interchange-write.ts": {
       "s": 0,
@@ -190,7 +190,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 3
+      "b": 2
     },
     "src/identity/service-maintenance.ts": {
       "s": 1,
@@ -198,7 +198,7 @@
       "d": 0,
       "o": 1,
       "v": 0,
-      "b": 24
+      "b": 10
     },
     "src/identity/service-mutation.ts": {
       "s": 0,
@@ -206,7 +206,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 20
+      "b": 0
     },
     "src/identity/service-read.ts": {
       "s": 0,
@@ -214,7 +214,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 11
+      "b": 2
     },
     "src/identity/service-types.ts": {
       "s": 0,
@@ -230,7 +230,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 3
+      "b": 0
     },
     "src/identity/transition-log.ts": {
       "s": 0,
@@ -238,7 +238,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 8
+      "b": 0
     },
     "src/indexes/physical-name.ts": {
       "s": 0,
@@ -297,12 +297,12 @@
       "b": 0
     },
     "src/provenance/support-read.ts": {
-      "s": 3,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 10
+      "b": 5
     },
     "src/provenance/transition.ts": {
       "s": 0,
@@ -566,7 +566,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 2
     },
     "src/store/claims/edge-claims.ts": {
       "s": 4,
@@ -598,7 +598,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 2
     },
     "src/store/clear-graph-command.ts": {
       "s": 0,
@@ -673,12 +673,12 @@
       "b": 2
     },
     "src/store/fulltext-rebuild.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
-      "o": 1,
+      "o": 0,
       "v": 0,
-      "b": 5
+      "b": 1
     },
     "src/store/fulltext-sync.ts": {
       "s": 0,
@@ -686,7 +686,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 3
     },
     "src/store/history-store-backend.ts": {
       "s": 0,
@@ -711,7 +711,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/store/materialize-graph.ts": {
       "s": 0,
@@ -722,20 +722,20 @@
       "b": 0
     },
     "src/store/materialize-indexes.ts": {
-      "s": 3,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 14
+      "b": 9
     },
     "src/store/materialize-removals.ts": {
-      "s": 3,
+      "s": 2,
       "p": 0,
       "d": 0,
-      "o": 2,
+      "o": 1,
       "v": 0,
-      "b": 6
+      "b": 5
     },
     "src/store/materialize-shared.ts": {
       "s": 0,
@@ -743,7 +743,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 2
+      "b": 1
     },
     "src/store/neighbors.ts": {
       "s": 0,
@@ -786,20 +786,20 @@
       "b": 3
     },
     "src/store/operations/composition-cascade.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 3
+      "b": 1
     },
     "src/store/operations/composition-create.ts": {
-      "s": 3,
+      "s": 2,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 13
+      "b": 8
     },
     "src/store/operations/edge-batch-validation.ts": {
       "s": 0,
@@ -839,7 +839,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/store/operations/node-operations.ts": {
       "s": 6,
@@ -866,7 +866,7 @@
       "b": 3
     },
     "src/store/operations/node-write-pipeline.ts": {
-      "s": 7,
+      "s": 2,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -885,9 +885,9 @@
       "s": 0,
       "p": 0,
       "d": 0,
-      "o": 1,
+      "o": 0,
       "v": 0,
-      "b": 2
+      "b": 0
     },
     "src/store/operations/write-session.ts": {
       "s": 0,
@@ -909,7 +909,7 @@
       "s": 0,
       "p": 0,
       "d": 0,
-      "o": 2,
+      "o": 1,
       "v": 0,
       "b": 1
     },
@@ -919,7 +919,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/store/recorded-anchor-log.ts": {
       "s": 1,
@@ -933,18 +933,18 @@
       "s": 1,
       "p": 0,
       "d": 1,
-      "o": 6,
+      "o": 3,
       "v": 0,
-      "b": 12,
+      "b": 11,
       "projectionMembers": ["createRecordedBackend"]
     },
     "src/store/recorded-capture/clock.ts": {
-      "s": 4,
+      "s": 1,
       "p": 0,
       "d": 1,
       "o": 0,
       "v": 0,
-      "b": 17
+      "b": 7
     },
     "src/store/recorded-capture/flush.ts": {
       "s": 0,
@@ -952,15 +952,15 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 10
+      "b": 6
     },
     "src/store/recorded-capture/guards.ts": {
-      "s": 2,
-      "p": 1,
+      "s": 0,
+      "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 3
     },
     "src/store/recorded-capture/lineage.ts": {
       "s": 8,
@@ -971,12 +971,12 @@
       "b": 16
     },
     "src/store/recorded-capture/relations.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 9
+      "b": 7
     },
     "src/store/recorded-capture/schema-version.ts": {
       "s": 1,
@@ -1000,7 +1000,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 5,
+      "b": 4,
       "projectionMembers": [
         "recordedReadExecutionMembers",
         "createRecordedReadBackend"
@@ -1015,7 +1015,7 @@
       "b": 2
     },
     "src/store/row-fetch.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -1055,18 +1055,18 @@
       "b": 1
     },
     "src/store/store-analysis.ts": {
-      "s": 3,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/store/store.ts": {
-      "s": 14,
+      "s": 12,
       "p": 0,
       "d": 5,
-      "o": 18,
+      "o": 16,
       "v": 3,
       "b": 89
     },

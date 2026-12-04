@@ -14,6 +14,7 @@ import {
 import { RECORDED_ANCHOR_RETENTION_COLUMN } from "../backend/recorded-storage";
 import { asControlSql } from "../backend/statement-class";
 import {
+  type BackendFactsSource,
   dispatch,
   hasStatement,
   operationFacts,
@@ -44,7 +45,7 @@ import {
 import {
   enterOperation,
   openTransactionSession,
-  type OperationBackend,
+  type Operation,
   type StoreTransactionBackend,
 } from "../store/operation-scope";
 import { createStore, type Store } from "../store/store";
@@ -62,8 +63,8 @@ import {
 import { BranchError } from "./errors";
 import {
   isBackendDerivedFrom,
-  readRecordedClock,
-  readRevisionOrigin,
+  readRecordedClockFrom,
+  readRevisionOriginFrom,
   sharesSerializedTransactionResource,
   storeBackend,
 } from "./typegraph-internal";
@@ -83,7 +84,7 @@ const CONTRIBUTION_MATERIALIZATIONS_TABLE =
   FORK_RELATION_NAMES.contributionMaterializations;
 const FULLTEXT_TABLE = FORK_RELATION_NAMES.fulltext;
 
-function hasFulltextStorage(source: StatementSource): boolean {
+function hasFulltextStorage(source: BackendFactsSource): boolean {
   return operationFacts(source).fulltextStrategy !== undefined;
 }
 
@@ -208,7 +209,7 @@ function queryRows<T>(
 
 /** The only vector storage a fork can copy is bundled pgvector. */
 function vectorStorageOf(
-  source: StatementSource,
+  source: BackendFactsSource,
 ): "none" | "pgvector" | "custom" {
   const strategy = operationFacts(source).vectorStrategy;
   if (strategy === undefined) return "none";
@@ -711,15 +712,16 @@ function targetStoreOptions<G extends GraphDef>(
 }
 
 async function assertRecordedAnchor<G extends GraphDef>(
-  session: OperationBackend,
+  operation: Operation,
   store: Store<G>,
   expectedBase: BaseVersion,
   message: string,
 ): Promise<void> {
   const [origin, revision, activeVersion] = await settleAll([
-    () => readRevisionOrigin(session, store.revisionSchema, store.graphId),
-    () => readRecordedClock(session, store.revisionSchema, store.graphId),
-    () => readActiveSchemaVersion(session, store.graphId),
+    () =>
+      readRevisionOriginFrom(operation, store.revisionSchema, store.graphId),
+    () => readRecordedClockFrom(operation, store.revisionSchema, store.graphId),
+    () => readActiveSchemaVersion(operation, store.graphId),
   ]);
   if (
     origin !== revisionOriginOf(expectedBase) ||
@@ -1013,7 +1015,7 @@ export async function forkGraphNamespace<G extends GraphDef>(
           );
         const proof = proofFromLedger(row, operationKey);
         await assertRecordedAnchor(
-          targetOp.backend,
+          targetOp,
           targetStore,
           proof.sourceBase,
           "Namespace fork retry found an invalid source base token on target.",
@@ -1061,7 +1063,7 @@ export async function forkGraphNamespace<G extends GraphDef>(
         );
       }
       await assertRecordedAnchor(
-        sourceOp.backend,
+        sourceOp,
         source,
         stampedBase,
         "Source advanced before the namespace fork snapshot; retry with the same operation key.",

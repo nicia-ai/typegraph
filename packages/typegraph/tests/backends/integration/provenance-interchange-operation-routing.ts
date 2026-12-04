@@ -31,7 +31,10 @@ import {
   type WriteFenceTarget,
 } from "../../../src/backend/capabilities/write-fence";
 import { deriveBackend } from "../../../src/backend/derive-backend";
-import type { GraphBackend } from "../../../src/backend/types";
+import type {
+  GraphBackend,
+  TransactionBackend,
+} from "../../../src/backend/types";
 import { openProvenanceStore } from "../../../src/graph-merge";
 import { exportGraphStream } from "../../../src/interchange";
 import { createRetractionCapability } from "../../../src/provenance";
@@ -77,9 +80,12 @@ type Recording = Readonly<{
 
 /**
  * Wraps the entry mints (`enterOperation`, and `enterTransactionOperation`,
- * which a transaction-bound internal enters through) so every operation of a
- * session gets a handle of its own: a derivation of the session's transaction
- * that records each listed member call it carries, then calls through.
+ * which a transaction-bound internal enters through) and the boundary mints
+ * whose callback receives an operation (the schema-write transaction and the
+ * two schema preflights, which enter it inside `operation-scope.ts`, out of a
+ * spy's reach) so every operation of a session gets a handle of its own: a
+ * derivation of the session's transaction that records each listed member
+ * call it carries, then calls through.
  */
 function routeOperationsThroughRecordingHandles(): Recording {
   const calls: RoutedCall[] = [];
@@ -87,6 +93,12 @@ function routeOperationsThroughRecordingHandles(): Recording {
   const transactionEntries: number[] = [];
   const enterOperation = operationScope.enterOperation;
   const enterTransactionOperation = operationScope.enterTransactionOperation;
+  const storeSchemaWriteTransaction =
+    operationScope.storeSchemaWriteTransaction;
+  const storeCommitSchemaVersionWithPreflight =
+    operationScope.storeCommitSchemaVersionWithPreflight;
+  const storeSetActiveVersionWithPreflight =
+    operationScope.storeSetActiveVersionWithPreflight;
   // How many recorded calls are on the stack: a handle forwards to the handle
   // beneath it synchronously, so a call made while one is already running is
   // that call passing through a lower operation's handle, not a new one.
@@ -151,6 +163,12 @@ function routeOperationsThroughRecordingHandles(): Recording {
     const routed: object = { ...entry, backend: handle };
     return routed as operationScope.OperationEntry;
   }
+  /** The operation a boundary mint handed its callback, as {@link recordingEntry} routes it. */
+  function recordingMinted<Engine extends TransactionBackend>(
+    operation: operationScope.Operation<Engine>,
+  ): operationScope.Operation<Engine> {
+    return recordingEntry(operation) as operationScope.Operation<Engine>;
+  }
   const spies = [
     vi
       .spyOn(operationScope, "enterOperation")
@@ -165,6 +183,41 @@ function routeOperationsThroughRecordingHandles(): Recording {
         return recordingEntry(
           enterTransactionOperation(transaction),
         ) as operationScope.Operation;
+      }),
+    vi
+      .spyOn(operationScope, "storeSchemaWriteTransaction")
+      .mockImplementation((open) => {
+        const member = storeSchemaWriteTransaction(open);
+        return member === undefined ? undefined : (
+            (graphId, fn, options) =>
+              member(
+                graphId,
+                (operation) => fn(recordingMinted(operation)),
+                options,
+              )
+          );
+      }),
+    vi
+      .spyOn(operationScope, "storeCommitSchemaVersionWithPreflight")
+      .mockImplementation((commit) => {
+        const member = storeCommitSchemaVersionWithPreflight(commit);
+        return member === undefined ? undefined : (
+            (params, preflight) =>
+              member(params, (operation) =>
+                preflight(recordingMinted(operation)),
+              )
+          );
+      }),
+    vi
+      .spyOn(operationScope, "storeSetActiveVersionWithPreflight")
+      .mockImplementation((activate) => {
+        const member = storeSetActiveVersionWithPreflight(activate);
+        return member === undefined ? undefined : (
+            (params, preflight) =>
+              member(params, (operation) =>
+                preflight(recordingMinted(operation)),
+              )
+          );
       }),
   ];
   return {

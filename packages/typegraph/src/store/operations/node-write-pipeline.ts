@@ -30,6 +30,7 @@ import {
 } from "../../backend/statements";
 import {
   type EdgeRow,
+  type GraphBackend,
   type LiveNodeRow,
   type NodePropertyExpectation,
   type NodeRow,
@@ -312,7 +313,12 @@ async function enforceNodeDeleteBehavior(
   backend: Backend,
   policy?: NodeDeletePolicy,
 ): Promise<void> {
-  const verdict = await judgeNodeDeleteBehavior(ctx, args, backend, policy);
+  const verdict = await judgeNodeDeleteBehavior(
+    ctx,
+    args,
+    (params) => dispatch(backend, "findEdgesConnectedTo", params),
+    policy,
+  );
   if (verdict.removedEdgeIds.length === 0) return;
   await deleteEdgesById(ctx, backend, args.mode, verdict.removedEdgeIds);
 }
@@ -327,6 +333,15 @@ type NodeDeleteBehaviorVerdict = Readonly<{
 }>;
 
 const NO_EDGES_REMOVED: NodeDeleteBehaviorVerdict = { removedEdgeIds: [] };
+
+/**
+ * How {@link judgeNodeDeleteBehavior} reads the live edges connected to a
+ * node: through a statement source in the Store, through the merge plan's
+ * own structure in graph-merge.
+ */
+export type ConnectedEdgesLookup = (
+  params: Parameters<GraphBackend["findEdgesConnectedTo"]>[0],
+) => ReturnType<GraphBackend["findEdgesConnectedTo"]>;
 
 /**
  * THE delete-behavior decision, read-only: what {@link enforceNodeDeleteBehavior}
@@ -349,16 +364,16 @@ export async function judgeNodeDeleteBehavior(
     id: string;
     onDelete: DeleteBehavior | undefined;
   }>,
-  backend: Pick<Backend, "findEdgesConnectedTo">,
+  connectedEdges: ConnectedEdgesLookup,
   policy?: NodeDeletePolicy,
 ): Promise<NodeDeleteBehaviorVerdict> {
   if (policy?.enforceDeleteBehavior === false) return NO_EDGES_REMOVED;
-  const connectedEdges = await backend.findEdgesConnectedTo({
+  const edges = await connectedEdges({
     graphId: ctx.graphId,
     nodeKind: args.kind,
     nodeId: args.id,
   });
-  return decideNodeDeleteBehavior(ctx, args, connectedEdges, policy);
+  return decideNodeDeleteBehavior(ctx, args, edges, policy);
 }
 
 /**
@@ -1229,17 +1244,26 @@ export function assertNodeSetUpdateSidecars(
     // Fulltext is available, so a missing batch member here is not an
     // availability decision but a backend contract violation — the same
     // invariant `syncFulltextBatchForKind` asserts on its own members.
-    assertFulltextMember(backend.upsertFulltext, "upsertFulltext", backend);
-    assertFulltextMember(backend.deleteFulltext, "deleteFulltext", backend);
+    const { dialect } = operationFacts(backend);
     assertFulltextMember(
-      backend.upsertFulltextBatch,
-      "upsertFulltextBatch",
-      backend,
+      hasStatement(backend, "upsertFulltext"),
+      "upsertFulltext",
+      dialect,
     );
     assertFulltextMember(
-      backend.deleteFulltextBatch,
+      hasStatement(backend, "deleteFulltext"),
+      "deleteFulltext",
+      dialect,
+    );
+    assertFulltextMember(
+      hasStatement(backend, "upsertFulltextBatch"),
+      "upsertFulltextBatch",
+      dialect,
+    );
+    assertFulltextMember(
+      hasStatement(backend, "deleteFulltextBatch"),
       "deleteFulltextBatch",
-      backend,
+      dialect,
     );
   }
   if (
