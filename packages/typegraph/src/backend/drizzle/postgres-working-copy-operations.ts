@@ -66,6 +66,7 @@ import { sql, type SqlFragment } from "../../query/sql-fragment";
 import {
   enterTransactionOperation,
   type Operation,
+  withOpenerExtent,
 } from "../../store/operation-scope";
 import {
   lockRecordedGraphWrite,
@@ -443,26 +444,27 @@ async function operateInAllocation<G extends GraphDef>(
     // whose members enter their own.
     const operation = enterTransactionOperation(transaction);
     const target = operation.backend;
-    await allocation.lockSealed(target, expectedOrigin);
-    const existing = await readEvidence(
-      target,
-      evidenceRelation,
-      request.idempotencyKey,
-    );
-    if (existing !== undefined) {
-      attempt.outcome = replayOrConflict(existing, request);
-      return;
-    }
-    // The write fence comes BEFORE the coordinate read: a writer that takes
-    // this lock cannot commit between `before` and `apply` once we hold it.
-    // Into the session's single-flight memo, so the host's captured writes
-    // in this transaction find the lock already held.
-    await lockRecordedGraphWrite(
-      target,
-      store.graphId,
-      recordedGraphLockMemoOf(operation),
-    );
-    attempt.before = await coordinatesAt(store, operation);
+    const replayed = await withOpenerExtent(operation, async () => {
+      await allocation.lockSealed(target, expectedOrigin);
+      const existing = await readEvidence(
+        target,
+        evidenceRelation,
+        request.idempotencyKey,
+      );
+      if (existing !== undefined) {
+        attempt.outcome = replayOrConflict(existing, request);
+        return true;
+      }
+      // The write fence precedes the coordinate read and holds through apply.
+      await lockRecordedGraphWrite(
+        target,
+        store.graphId,
+        recordedGraphLockMemoOf(operation),
+      );
+      attempt.before = await coordinatesAt(store, operation);
+      return false;
+    });
+    if (replayed) return;
     await operations.apply(transaction, request.mutation);
   };
 

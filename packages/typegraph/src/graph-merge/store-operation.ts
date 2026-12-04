@@ -26,9 +26,9 @@ import {
 } from "../query/sql-intent";
 import {
   enterTransactionOperation,
-  type Operation,
   type OperationBackend,
   type StatementBackend,
+  withOpenerExtent,
 } from "../store/operation-scope";
 import { lockStoreWriteFence } from "../store/operations/write-fence-prelude";
 import { recordedAnchorOwner } from "../store/recorded-anchor-origin";
@@ -512,21 +512,17 @@ export async function operateStore<G extends GraphDef>(
       result: JsonValue;
       receipt: TransactionReceipt;
       before: string | undefined;
-      /** The operation this attempt's callback entered. */
-      operation: Operation;
     }>;
     let pending: Pending | undefined;
     const options = withTransactionPreCommitHook(
       store,
       { isolationLevel: "read_committed" },
-      async () => {
+      async (operation) => {
         if (pending === undefined) return;
-        // The evidence is this call's own statement: it goes through the
-        // operation the callback entered, beneath any surface its session
-        // hands out (a history Store's capture surface refuses raw SQL), as
-        // every recorded control statement does.
-        const control = unoverlaid(pending.operation);
-        const controlBackend = pending.operation.control;
+        // The firing layer hands the hook its opener's operation. Charge the
+        // evidence to that live call on the same transaction session.
+        const control = unoverlaid(operation);
+        const controlBackend = operation.control;
         const recorded =
           store.historyEnabled ?
             await readRecordedClockFrom(
@@ -574,19 +570,31 @@ export async function operateStore<G extends GraphDef>(
       const operation = enterTransactionOperation(tx);
       const backend: OperationBackend = operation.backend;
       requireOperationStatementMembers(backend);
-      await lockStoreWriteFence(operation, {
-        graphId: store.graphId,
-        schemaVersion: activeSchema?.version,
-        graphLock: "required",
-        requireFreshSnapshot: true,
-        freshSnapshotError: mergeCallbackIsolationError,
-        staleSchemaError: (cause) =>
-          new DurableOperationRequestError(
-            "The Store schema changed before the durable operation.",
-            { cause },
-          ),
+      const preflight = await withOpenerExtent(operation, async () => {
+        await lockStoreWriteFence(operation, {
+          graphId: store.graphId,
+          schemaVersion: activeSchema?.version,
+          graphLock: "required",
+          requireFreshSnapshot: true,
+          freshSnapshotError: mergeCallbackIsolationError,
+          staleSchemaError: (cause) =>
+            new DurableOperationRequestError(
+              "The Store schema changed before the durable operation.",
+              { cause },
+            ),
+        });
+        const previous = await readOperation(store, operation, request);
+        const before =
+          previous === undefined && store.historyEnabled ?
+            await readRecordedClockFrom(
+              operation,
+              store.revisionSchema,
+              store.graphId,
+            )
+          : undefined;
+        return { previous, before };
       });
-      const previous = await readOperation(store, operation, request);
+      const { previous, before } = preflight;
       if (previous !== undefined) {
         assertOperationPayload(
           operationDigest,
@@ -597,14 +605,6 @@ export async function operateStore<G extends GraphDef>(
         attemptState.commitBoundary = true;
         return { outcome: "replayed" as const, evidence: previous };
       }
-      const before =
-        store.historyEnabled ?
-          await readRecordedClockFrom(
-            operation,
-            store.revisionSchema,
-            store.graphId,
-          )
-        : undefined;
       attemptState.phase = "callback";
       const measured = await tx.measure(async (scoped) =>
         apply(scoped, structuredClone(request.mutation)),
@@ -616,7 +616,6 @@ export async function operateStore<G extends GraphDef>(
         result,
         receipt: measured.receipt,
         before,
-        operation,
       };
       pending = attempt;
       attemptState.phase = "evidence";
