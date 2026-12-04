@@ -231,10 +231,18 @@ async function runFulltextRebuild(
     );
   }
   if (!hasStatement(backend, "upsertFulltext")) {
-    assertFulltextMember(undefined, "upsertFulltext", backend);
+    assertFulltextMember(
+      false,
+      "upsertFulltext",
+      operationFacts(backend).dialect,
+    );
   }
   if (!hasStatement(backend, "deleteFulltext")) {
-    assertFulltextMember(undefined, "deleteFulltext", backend);
+    assertFulltextMember(
+      false,
+      "deleteFulltext",
+      operationFacts(backend).dialect,
+    );
   }
 
   const pageSize = validatePageSize(options.pageSize);
@@ -303,9 +311,9 @@ async function runFulltextRebuild(
             }
           } else {
             assertFulltextMember(
-              target.upsertFulltext,
+              hasStatement(target, "upsertFulltext"),
               "upsertFulltext",
-              target,
+              operationFacts(target).dialect,
             );
           }
         }
@@ -326,9 +334,9 @@ async function runFulltextRebuild(
             }
           } else {
             assertFulltextMember(
-              target.deleteFulltext,
+              hasStatement(target, "deleteFulltext"),
               "deleteFulltext",
-              target,
+              operationFacts(target).dialect,
             );
           }
         }

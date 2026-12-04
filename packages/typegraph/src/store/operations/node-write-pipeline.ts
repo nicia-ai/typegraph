@@ -1229,17 +1229,26 @@ export function assertNodeSetUpdateSidecars(
     // Fulltext is available, so a missing batch member here is not an
     // availability decision but a backend contract violation — the same
     // invariant `syncFulltextBatchForKind` asserts on its own members.
-    assertFulltextMember(backend.upsertFulltext, "upsertFulltext", backend);
-    assertFulltextMember(backend.deleteFulltext, "deleteFulltext", backend);
+    const { dialect } = operationFacts(backend);
     assertFulltextMember(
-      backend.upsertFulltextBatch,
-      "upsertFulltextBatch",
-      backend,
+      hasStatement(backend, "upsertFulltext"),
+      "upsertFulltext",
+      dialect,
     );
     assertFulltextMember(
-      backend.deleteFulltextBatch,
+      hasStatement(backend, "deleteFulltext"),
+      "deleteFulltext",
+      dialect,
+    );
+    assertFulltextMember(
+      hasStatement(backend, "upsertFulltextBatch"),
+      "upsertFulltextBatch",
+      dialect,
+    );
+    assertFulltextMember(
+      hasStatement(backend, "deleteFulltextBatch"),
       "deleteFulltextBatch",
-      backend,
+      dialect,
     );
   }
   if (

@@ -14,6 +14,7 @@ import { type z } from "zod";
 import { resolveBackendFulltext } from "../backend/capabilities/fulltext";
 import { dispatch, hasStatement, operationFacts } from "../backend/statements";
 import {
+  type GraphBackend,
   type NodeFulltextSync,
   type NodeInsertProjection,
 } from "../backend/types";
@@ -71,28 +72,36 @@ export function refuseFulltextUnavailable(
   );
 }
 
+/** The fulltext members a write plan calls, as {@link assertFulltextMember} names them. */
+export type FulltextMemberKey =
+  | "upsertFulltext"
+  | "deleteFulltext"
+  | "upsertFulltextBatch"
+  | "deleteFulltextBatch";
+
 /**
- * Narrows an optional fulltext member to defined. Called only after
+ * Refuses a missing fulltext member. Called only after
  * `resolveBackendFulltext` has already confirmed the backend declares
  * fulltext support, so a member missing at this point is not an
  * availability decision but a backend contract violation — a bundled
  * backend never reaches this, and a third-party one that declares the
  * capability without the member gets a `ConfigurationError` naming exactly
  * which member is missing, not `refuseFulltextUnavailable`'s
- * capability-absent error.
+ * capability-absent error. Takes the caller's presence decision
+ * (`hasStatement(source, key)`) and the dialect, so it fits every source.
  */
-export function assertFulltextMember<T>(
-  member: T | undefined,
-  memberName: string,
-  backend: StatementBackend,
-): asserts member is T {
-  if (member !== undefined) return;
+export function assertFulltextMember(
+  present: boolean,
+  key: FulltextMemberKey,
+  dialect: GraphBackend["dialect"],
+): void {
+  if (present) return;
   throw new ConfigurationError(
-    `Backend declares a fulltext capability but is missing the "${memberName}" member`,
+    `Backend declares a fulltext capability but is missing the "${key}" member`,
     {
-      backend: operationFacts(backend).dialect,
+      backend: dialect,
       capability: "fulltext",
-      missingMember: memberName,
+      missingMember: key,
     },
   );
 }
@@ -193,10 +202,18 @@ export async function syncFulltext(
     refuseFulltextUnavailable(backend, ctx.nodeKind);
   }
   if (!hasStatement(backend, "upsertFulltext")) {
-    assertFulltextMember(undefined, "upsertFulltext", backend);
+    assertFulltextMember(
+      false,
+      "upsertFulltext",
+      operationFacts(backend).dialect,
+    );
   }
   if (!hasStatement(backend, "deleteFulltext")) {
-    assertFulltextMember(undefined, "deleteFulltext", backend);
+    assertFulltextMember(
+      false,
+      "deleteFulltext",
+      operationFacts(backend).dialect,
+    );
   }
 
   const sync = resolveNodeFulltextSync(schema, props, ctx);
@@ -247,10 +264,18 @@ export async function syncFulltextBatchForKind(
     refuseFulltextUnavailable(backend, nodeKind);
   }
   if (!hasStatement(backend, "upsertFulltext")) {
-    assertFulltextMember(undefined, "upsertFulltext", backend);
+    assertFulltextMember(
+      false,
+      "upsertFulltext",
+      operationFacts(backend).dialect,
+    );
   }
   if (!hasStatement(backend, "deleteFulltext")) {
-    assertFulltextMember(undefined, "deleteFulltext", backend);
+    assertFulltextMember(
+      false,
+      "deleteFulltext",
+      operationFacts(backend).dialect,
+    );
   }
 
   // The bail-out above guarantees the schema has searchable fields for
@@ -331,7 +356,11 @@ export async function deleteNodeFulltext(
   if (resolveBackendFulltext(operationFacts(backend)) === false) return;
 
   if (!hasStatement(backend, "deleteFulltext")) {
-    assertFulltextMember(undefined, "deleteFulltext", backend);
+    assertFulltextMember(
+      false,
+      "deleteFulltext",
+      operationFacts(backend).dialect,
+    );
   }
 
   await dispatch(backend, "deleteFulltext", {

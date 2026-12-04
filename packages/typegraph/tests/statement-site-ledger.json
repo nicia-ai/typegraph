@@ -673,7 +673,7 @@
       "b": 2
     },
     "src/store/fulltext-rebuild.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 1,
@@ -686,7 +686,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 3
     },
     "src/store/history-store-backend.ts": {
       "s": 0,
@@ -866,7 +866,7 @@
       "b": 3
     },
     "src/store/operations/node-write-pipeline.ts": {
-      "s": 7,
+      "s": 3,
       "p": 0,
       "d": 0,
       "o": 0,
