@@ -9,6 +9,7 @@
  * performs today.
  */
 import { ConfigurationError } from "../../errors";
+import { legacyBundleSource } from "../../store/operation-scope";
 import { createDataKeyedBag } from "../../utils/object";
 import { type Assert, type Equal } from "../../utils/type-assert";
 import type { PlainDispatchKey } from "../kernel/api";
@@ -62,18 +63,6 @@ export type LegacyBundlePort<M extends BundleMemberKey> = Readonly<
 /** What a bundle binds off. */
 export type BundleSource<M extends BundleMemberKey> =
   StatementSource | LegacyBundlePort<M>;
-
-/**
- * The source a binding dispatches through. A legacy bundle port is a backend
- * object at run time, and `dispatch` reads a backend object's member exactly
- * as it reads a legacy source's, so the assertion changes no behavior.
- * Deleted with `LegacyBundlePort` (C6b-L), when it becomes the identity.
- */
-function bundleStatementSource<M extends BundleMemberKey>(
-  port: BundleSource<M>,
-): StatementSource {
-  return port as StatementSource;
-}
 
 /**
  * I21. The brand is what makes a BOUND member type-distinguishable from a
@@ -132,7 +121,7 @@ function bindNames<const M extends BundleMemberKey>(
   names: readonly M[],
   bundle: CapabilityBundleId,
 ): Record<string, unknown> {
-  const resolved = resolveMembers(bundleStatementSource(port), names);
+  const resolved = resolveMembers(legacyBundleSource(port), names);
   if ("missing" in resolved) {
     throw new ConfigurationError(
       `The port passed to capability bundle "${bundle}" is missing "${resolved.missing}", which the resolved verdict says is present.`,
@@ -220,7 +209,7 @@ export function bindExtraIfReachable<const M extends BundleMemberKey>(
 ): BundleBinding<M> | undefined {
   if (!extraVerdict.present) return undefined;
   const resolved = resolveMembers(
-    bundleStatementSource(source),
+    legacyBundleSource(source),
     extraVerdict.members,
   );
   return "bound" in resolved ? (resolved.bound as BundleBinding<M>) : undefined;
@@ -259,9 +248,7 @@ export function statementExecutionMembersReachable(
     { supported: true }
   >,
 ): boolean {
-  return (
-    "bound" in resolveMembers(bundleStatementSource(source), verdict.members)
-  );
+  return "bound" in resolveMembers(legacyBundleSource(source), verdict.members);
 }
 
 export function statementExecutionMembers(
