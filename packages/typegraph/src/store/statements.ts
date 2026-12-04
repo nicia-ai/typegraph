@@ -6,7 +6,11 @@
  */
 import type { Operation } from "../backend/statements";
 import type { GraphDef } from "../core/define-graph";
-import { rootStatementOperation } from "./operation-scope";
+import {
+  isRootBackend,
+  type OperationEntry,
+  rootStatementOperation,
+} from "./operation-scope";
 import {
   type STORE_RUNTIME,
   storeBackend,
@@ -32,4 +36,16 @@ export function withRootWrite<T, G extends GraphDef>(
   fn: (operation: Operation) => Promise<T>,
 ): Promise<T> {
   return fn(rootStatementOperation(storeBackend(store)));
+}
+
+/**
+ * Runs `fn` with the operation `entry`'s call already runs under: a session
+ * operation as it is; a root backend as that root call's operation, the same
+ * mint `withRootWrite` uses. C6 replaces the root arm with a kernel root call.
+ */
+export function withEntryOperation<T>(
+  entry: OperationEntry,
+  fn: (operation: Operation) => Promise<T>,
+): Promise<T> {
+  return fn(isRootBackend(entry) ? rootStatementOperation(entry) : entry);
 }
