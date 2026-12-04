@@ -212,7 +212,7 @@ import {
   type STORE_RUNTIME,
   storeBackend,
   storeCaptureEnabled,
-  type StoreRuntime,
+  type StoreRuntimeHandle,
 } from "../runtime-port";
 import { readRecordedClock, readRevisionOrigin } from "./clock";
 import { recordedBindParamBudget } from "./relations";
@@ -251,7 +251,7 @@ export type RecordedLineageStore<G extends GraphDef = GraphDef> = Readonly<{
    * reason that has nothing to do with this row.
    */
   allocationOwner: () => Promise<GraphAllocationOwner>;
-  [STORE_RUNTIME]?: StoreRuntime<G>;
+  [STORE_RUNTIME]?: StoreRuntimeHandle<G>;
 }>;
 
 /**

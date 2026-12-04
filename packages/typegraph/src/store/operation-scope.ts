@@ -131,7 +131,31 @@ import type { ManagedWriteState } from "./operations/managed-write-state";
 import type { GraphWriteLock } from "./recorded-capture/clock";
 import type { RecordedSessionState } from "./recorded-capture/session-state";
 import { nativeTransactionStartRefusal } from "./root-savepoint-units";
-import { TRANSACTION_RUNTIME } from "./types";
+import { TRANSACTION_RUNTIME, type TransactionRuntime } from "./types";
+
+declare const TRANSACTION_RUNTIME_HANDLE: unique symbol;
+
+/** @internal A transaction context's opaque runtime port. */
+export type TransactionRuntimeHandle = Readonly<{
+  [TRANSACTION_RUNTIME_HANDLE]: true;
+}>;
+
+/** Erases a transaction runtime to its published handle. */
+export function transactionRuntimeHandle(
+  runtime: Readonly<{ backend: StoreTransactionBackend }>,
+): TransactionRuntimeHandle {
+  // STORE-RUNTIME-handle-spec.md §2: preserve the runtime object's shape behind the handle.
+  return runtime as unknown as TransactionRuntimeHandle;
+}
+
+/** The one read of a transaction context's runtime port. */
+export function transactionRuntime<Runtime = TransactionRuntime>(
+  transaction: Readonly<{ [TRANSACTION_RUNTIME]?: TransactionRuntimeHandle }>,
+): Runtime | undefined {
+  const handle = transaction[TRANSACTION_RUNTIME];
+  // STORE-RUNTIME-handle-spec.md §2: widen only in this one owner.
+  return handle as unknown as Runtime | undefined;
+}
 
 // Declared only and never exported: the brand cannot be spelled outside this
 // module. The ratchet test asserts both properties.
@@ -1391,10 +1415,10 @@ const RUNTIME_SESSION: unique symbol = Symbol("typegraph.runtimeSession");
  * THE refusal of a transaction context that carries no runtime port: a
  * context this copy of TypeGraph cannot read at all.
  */
-export function requireTransactionRuntime<Runtime>(
-  transaction: Readonly<{ [TRANSACTION_RUNTIME]?: Runtime }>,
+export function requireTransactionRuntime<Runtime = TransactionRuntime>(
+  transaction: Readonly<{ [TRANSACTION_RUNTIME]?: TransactionRuntimeHandle }>,
 ): Runtime {
-  const runtime = transaction[TRANSACTION_RUNTIME];
+  const runtime = transactionRuntime<Runtime>(transaction);
   if (runtime === undefined) {
     throw new TypeError(
       "Cannot access this transaction's runtime port. The transaction may come from an incompatible TypeGraph version.",
@@ -1423,10 +1447,12 @@ export function transactionRuntimeSession(
  * carries when this module's carrier put one there.
  */
 type SessionCarryingContext = Readonly<{
-  [TRANSACTION_RUNTIME]?: Readonly<{
-    backend: StoreTransactionBackend;
-    [RUNTIME_SESSION]?: TransactionSession;
-  }>;
+  [TRANSACTION_RUNTIME]?: TransactionRuntimeHandle;
+}>;
+
+type SessionCarryingRuntime = Readonly<{
+  backend: StoreTransactionBackend;
+  [RUNTIME_SESSION]?: TransactionSession;
 }>;
 
 /**
@@ -1444,7 +1470,8 @@ type SessionCarryingContext = Readonly<{
 export function enterTransactionOperation(
   transaction: SessionCarryingContext,
 ): Operation {
-  const runtime = requireTransactionRuntime(transaction);
+  const runtime =
+    requireTransactionRuntime<SessionCarryingRuntime>(transaction);
   return enterOperation(
     runtime[RUNTIME_SESSION] ?? openTransactionSession(runtime.backend),
   );
@@ -1462,7 +1489,8 @@ export function enterTransactionOperation(
 export function transactionContextNativeState(
   transaction: SessionCarryingContext,
 ): NativeTransactionState {
-  const runtime = requireTransactionRuntime(transaction);
+  const runtime =
+    requireTransactionRuntime<SessionCarryingRuntime>(transaction);
   return (
     runtime[RUNTIME_SESSION]?.native ??
     resolveNativeTransactionState(runtime.backend)
