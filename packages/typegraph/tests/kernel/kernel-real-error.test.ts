@@ -2,6 +2,8 @@
 import { afterAll, beforeAll, expect, it } from "vitest";
 
 import { createKernel } from "../../src/backend/kernel";
+import { createLocalSqliteBackend } from "../../src/backend/sqlite/local";
+import type { TransactionBackend } from "../../src/backend/types";
 import { ConfigurationError } from "../../src/errors";
 import {
   setupSharedPgliteEngine,
@@ -59,4 +61,26 @@ it("KT-5(h) propagates the transaction catalog ConfigurationError unchanged", as
     await kernel.settle(session, "returned");
     await kernel.commit(session);
   });
+});
+
+// Mutant: LZ memoizes a callable member across transaction backend objects.
+it("KT-5(d) refuses a closed SQLite transaction backend during N+1", async () => {
+  const { backend } = createLocalSqliteBackend();
+  let prior: TransactionBackend | undefined;
+  try {
+    await backend.transaction(async (transaction) => {
+      prior = transaction;
+      await transaction.getNode("g", "Person", "prior");
+    });
+    await backend.transaction(async (current) => {
+      await current.getNode("g", "Person", "current");
+      await expect(
+        prior?.getNode("g", "Person", "orphan"),
+      ).rejects.toMatchObject({
+        code: "TRANSACTION_CLOSED",
+      });
+    });
+  } finally {
+    await backend.close();
+  }
 });
