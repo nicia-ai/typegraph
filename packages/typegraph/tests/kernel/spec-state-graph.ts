@@ -27,7 +27,7 @@ const HISTORY_FLAGS = [
   "lostRecovery",
   "stray",
 ] as const;
-export type HistoryFlag = (typeof HISTORY_FLAGS)[number];
+type HistoryFlag = (typeof HISTORY_FLAGS)[number];
 export type SpecHistory = Readonly<Record<HistoryFlag, boolean>>;
 export type SpecState = Readonly<{
   gen: "live" | "aborted" | "ended";
@@ -213,7 +213,7 @@ export function stateKey(state: SpecState, history: SpecHistory): string {
 }
 
 /** Parse the native everystate dump. Duplicate disjuncts must have one target. */
-export function parseSpecDump(dot: string): SpecGraph {
+function parseSpecDump(dot: string): SpecGraph {
   const nodePattern = /^(-?\d+) \[label=("(?:[^"\\]|\\.)*")/u;
   const edgePattern = /^(-?\d+) -> (-?\d+) \[label=("(?:[^"\\]|\\.)*")/u;
   const nodes = new Map<

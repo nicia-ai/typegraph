@@ -27,7 +27,7 @@ import {
 
 export type Engine = "sqlite" | "pg";
 export type Slot = "c1" | "c2" | "c3";
-export interface CallSlot {
+interface CallSlot {
   call: KernelOperation | undefined;
   current: KernelOperation | undefined;
   parent: KernelOperation | undefined;

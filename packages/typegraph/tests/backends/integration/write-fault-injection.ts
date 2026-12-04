@@ -484,7 +484,7 @@ function itemFamily(
   };
 }
 
-export const ITEM_FAMILIES: readonly ItemFamily[] = [
+const ITEM_FAMILIES: readonly ItemFamily[] = [
   itemFamily("node create", (w) =>
     w.nodes.FaultItem.create({ name: "n", born: day(9) }, { id: "n" }),
   ),
@@ -618,7 +618,7 @@ export const ITEM_FAMILIES: readonly ItemFamily[] = [
   ),
 ];
 
-export const IMPORT_GRAPH_FAMILY: ItemFamily = {
+const IMPORT_GRAPH_FAMILY: ItemFamily = {
   name: "importGraph update and create",
   standalone: (store) =>
     importGraph(store, importDocument(), {
@@ -660,7 +660,7 @@ function provenanceSource(id: string) {
   return { kind: "FaultSource" as const, id };
 }
 
-export const PROVENANCE_FAMILIES: readonly ProvenanceFamily[] = [
+const PROVENANCE_FAMILIES: readonly ProvenanceFamily[] = [
   {
     name: "provenance retract",
     inTransaction: (store, tx) =>
@@ -681,7 +681,7 @@ export const PROVENANCE_FAMILIES: readonly ProvenanceFamily[] = [
  * Refusals TypeGraph can decide before its first mutating statement. Named
  * `refusal: …` so their ledger keys sort apart from the faulted families.
  */
-export const ITEM_REFUSALS: readonly ItemFamily[] = [
+const ITEM_REFUSALS: readonly ItemFamily[] = [
   itemFamily("refusal: node create failing validation", (w) =>
     w.nodes.FaultItem.create({ name: 7 } as never, { id: "n" }),
   ),
@@ -819,7 +819,7 @@ const FORMS: readonly Form[] = [
   "adopted",
   "derived-root",
 ];
-export const KT8_EXCLUSIONS = [
+const KT8_EXCLUSIONS = [
   {
     family: "importGraph update and create",
     form: "transaction",

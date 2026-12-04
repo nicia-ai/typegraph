@@ -21,14 +21,14 @@ type Outcome =
   | "engine-ended"
   | "no-transaction"
   | "hold";
-export type FakeWireEntry = Readonly<{
+type FakeWireEntry = Readonly<{
   seq: number;
   key: string;
   args: readonly unknown[];
   phase: "start" | "settle";
   outcome?: "resolve" | "reject";
 }>;
-export type FakeEffect = Readonly<{ key: string; args: readonly unknown[] }>;
+type FakeEffect = Readonly<{ key: string; args: readonly unknown[] }>;
 export type FakeBackendOptions = Readonly<{
   engine?: "sqlite" | "pg";
   atomicBatch?: "session" | "none";
