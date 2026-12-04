@@ -97,6 +97,14 @@ function readStatementMember(target: object, key: DispatchKey): MemberRead {
   };
 }
 
+/** The value `key`'s member has on `target`, read as a dispatch reads it (bag, then member). */
+export function statementMemberValue(
+  target: object,
+  key: DispatchKey,
+): unknown {
+  return readStatementMember(target, key).member;
+}
+
 /** THE presence test: `key`'s member on `target` is a function, read once. */
 export function hasStatementMember(target: object, key: DispatchKey): boolean {
   return typeof readStatementMember(target, key).member === "function";

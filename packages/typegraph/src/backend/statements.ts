@@ -33,7 +33,15 @@ import type {
   OverrideTable,
   PlainDispatchKey,
 } from "./kernel/api";
-import { callStatementMember, hasStatementMember } from "./statement-members";
+import {
+  type BundledNodeSetUpdateKey,
+  isBundledNodeSetUpdateMember,
+} from "./node-set-update-bindings";
+import {
+  callStatementMember,
+  hasStatementMember,
+  statementMemberValue,
+} from "./statement-members";
 import type {
   BackendIdentity,
   GraphBackend,
@@ -135,6 +143,19 @@ export function hasStatement(
   key: DispatchKey,
 ): boolean {
   return hasStatementMember(statementHandle(source), key);
+}
+
+/**
+ * Whether the member `dispatch(source, key, …)` would call is the bundled
+ * adapter's own set-update member: false for a custom backend's member, and
+ * false when an override replaces it on `source`.
+ */
+export function isBundledStatement(
+  source: StatementSource,
+  key: BundledNodeSetUpdateKey,
+): boolean {
+  const member = statementMemberValue(statementHandle(source), key);
+  return typeof member === "function" && isBundledNodeSetUpdateMember(member);
 }
 
 /** The facts of the backend `source`'s statements go through, read when each is read. */
