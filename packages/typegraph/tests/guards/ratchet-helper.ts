@@ -1,0 +1,1095 @@
+/**
+ * Shared ratchet and transitional-ledger helper for guard suites.
+ *
+ * Every count ratchet reads its committed floor and baseline from data files
+ * (`tests/guards/ratchet-baselines.json` and `tests/statement-site-ledger.json`)
+ * and checks row accounting against `tests/guards/transitional-ledger.yaml`:
+ *
+ *   baseline === floor + sum(row.count for rows targeting this family)
+ *
+ * Semantics, identical for every count ratchet:
+ * - measured > baseline: always fails, naming the family and instructing the
+ *   caller to revert or add a ledger row. Update mode NEVER raises anything.
+ * - measured < baseline: fails in normal mode with the exact update command
+ *   (`pnpm --filter @nicia-ai/typegraph guards:update`). Under update mode
+ *   (`TYPEGRAPH_RATCHET_UPDATE=1`), rewrites the data down in documented order:
+ *     1. Shrink transitional ledger rows for the family in reverse declaration
+ *        order (LIFO — newest row first), deleting rows whose count hits 0.
+ *     2. Apply any remaining decrease to the family's floor.
+ *     3. Recompute baseline = floor + sum(remaining row counts) === measured.
+ */
+import fs from "node:fs";
+import path from "node:path";
+
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+
+export const GUARDS_DIR = import.meta.dirname;
+export const PACKAGE_ROOT = path.resolve(GUARDS_DIR, "..", "..");
+export const REPO_ROOT = path.resolve(PACKAGE_ROOT, "..", "..");
+
+export const DEFAULT_LEDGER_PATH = path.join(
+  GUARDS_DIR,
+  "transitional-ledger.yaml",
+);
+export const DEFAULT_BASELINES_PATH = path.join(
+  GUARDS_DIR,
+  "ratchet-baselines.json",
+);
+export const DEFAULT_STATEMENT_SITE_LEDGER_PATH = path.join(
+  PACKAGE_ROOT,
+  "tests",
+  "statement-site-ledger.json",
+);
+
+export const UPDATE_ENV_VAR = "TYPEGRAPH_RATCHET_UPDATE";
+export const LEDGER_STAGE_ENV_VAR = "TYPEGRAPH_LEDGER_STAGE";
+export const UPDATE_COMMAND = "pnpm --filter @nicia-ai/typegraph guards:update";
+
+export const STATEMENT_SITE_CATEGORIES = [
+  "s",
+  "p",
+  "d",
+  "o",
+  "v",
+  "b",
+] as const;
+export type StatementSiteCategory = (typeof STATEMENT_SITE_CATEGORIES)[number];
+export type StatementSiteCounts = Readonly<
+  Record<StatementSiteCategory, number>
+>;
+
+export type LedgerStage = "L" | "C7";
+
+export type RemovalCheckRoot = "package" | "repo";
+
+export type RemovalCheck =
+  | Readonly<{
+      kind: "pattern-absent";
+      pattern: string;
+      paths: readonly string[];
+      root?: RemovalCheckRoot;
+    }>
+  | Readonly<{
+      kind: "pattern-present";
+      pattern: string;
+      paths: readonly string[];
+      root?: RemovalCheckRoot;
+    }>
+  | Readonly<{
+      kind: "family-at-or-below-floor";
+      family: string;
+    }>
+  | Readonly<{
+      kind: "all";
+      checks: readonly RemovalCheck[];
+    }>;
+
+export type TransitionalLedgerRow = Readonly<{
+  id: string;
+  family: string;
+  count: number;
+  owner: string;
+  stage: LedgerStage;
+  reason: string;
+  removal: RemovalCheck;
+}>;
+
+export type TransitionalLedger = Readonly<{
+  version: 1;
+  later_than_L: readonly string[];
+  rows: readonly TransitionalLedgerRow[];
+}>;
+
+export type RatchetEntry = Readonly<{
+  floor: number;
+  baseline: number;
+}>;
+
+export type RatchetBaselinesFile = Readonly<{
+  families: Readonly<Record<string, RatchetEntry>>;
+}>;
+
+export type StatementSiteFileEntry = Readonly<{
+  floor: StatementSiteCounts;
+  baseline: StatementSiteCounts;
+  projectionMembers?: readonly string[];
+}>;
+
+export type StatementSiteLedgerFile = Readonly<{
+  files: Readonly<Record<string, StatementSiteFileEntry>>;
+}>;
+
+export type RatchetPaths = Readonly<{
+  ledgerPath?: string;
+  baselinesPath?: string;
+  statementSiteLedgerPath?: string;
+}>;
+
+export type RemovalCheckContext = Readonly<{
+  packageRoot: string;
+  repoRoot: string;
+  families: ReadonlyMap<string, RatchetEntry>;
+  ledger: TransitionalLedger;
+}>;
+
+export type LedgerRowFailure = Readonly<{
+  id: string;
+  owner: string;
+  stage: LedgerStage;
+  failures: readonly string[];
+}>;
+
+export type LedgerEvaluation = Readonly<{
+  accountingErrors: readonly string[];
+  staleRows: readonly string[];
+  deferredRows: readonly string[];
+  stageFailures: readonly LedgerRowFailure[];
+  floorFailures: readonly string[];
+}>;
+
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function assertNonEmptyString(value: unknown, label: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  return value;
+}
+
+function assertNonNegativeInteger(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new Error(`${label} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function parseRemovalCheck(raw: unknown, label: string): RemovalCheck {
+  if (!isRecord(raw)) {
+    throw new Error(`${label} must be an object`);
+  }
+  const kind = raw["kind"];
+  switch (kind) {
+    case "pattern-absent":
+    case "pattern-present": {
+      const pattern = assertNonEmptyString(raw["pattern"], `${label}.pattern`);
+      try {
+        // Validate regex syntax eagerly so a malformed pattern fails loudly.
+        void new RegExp(pattern);
+      } catch (error) {
+        throw new Error(`${label}.pattern is not a valid RegExp: ${pattern}`, {
+          cause: error,
+        });
+      }
+      const rawPaths = raw["paths"];
+      if (!Array.isArray(rawPaths) || rawPaths.length === 0) {
+        throw new Error(`${label}.paths must be a non-empty string array`);
+      }
+      const paths = rawPaths.map((entry, index) =>
+        assertNonEmptyString(entry, `${label}.paths[${index}]`),
+      );
+      const rawRoot = raw["root"];
+      if (
+        rawRoot !== undefined &&
+        rawRoot !== "package" &&
+        rawRoot !== "repo"
+      ) {
+        throw new Error(`${label}.root must be "package" or "repo"`);
+      }
+      return rawRoot === undefined ?
+          { kind, pattern, paths }
+        : { kind, pattern, paths, root: rawRoot };
+    }
+    case "family-at-or-below-floor": {
+      const family = assertNonEmptyString(raw["family"], `${label}.family`);
+      return { kind, family };
+    }
+    case "all": {
+      const rawChecks = raw["checks"];
+      if (!Array.isArray(rawChecks) || rawChecks.length === 0) {
+        throw new Error(`${label}.checks must be a non-empty array`);
+      }
+      const checks = rawChecks.map((child, index) =>
+        parseRemovalCheck(child, `${label}.checks[${index}]`),
+      );
+      return { kind, checks };
+    }
+    default: {
+      throw new Error(
+        `${label}.kind must be one of "pattern-absent", "pattern-present", "family-at-or-below-floor", "all"`,
+      );
+    }
+  }
+}
+
+export function parseTransitionalLedger(yamlText: string): TransitionalLedger {
+  const parsed: unknown = parseYaml(yamlText);
+  if (!isRecord(parsed)) {
+    throw new Error("transitional-ledger.yaml must parse to a YAML mapping");
+  }
+  if (parsed["version"] !== 1) {
+    throw new Error("transitional-ledger.yaml version must be 1");
+  }
+  const rawLater = parsed["later_than_L"];
+  if (!Array.isArray(rawLater)) {
+    throw new TypeError(
+      "transitional-ledger.yaml later_than_L must be an array",
+    );
+  }
+  const laterThanL = rawLater.map((entry, index) =>
+    assertNonEmptyString(entry, `later_than_L[${index}]`),
+  );
+
+  const rawRows = parsed["rows"];
+  if (!Array.isArray(rawRows)) {
+    throw new TypeError("transitional-ledger.yaml rows must be an array");
+  }
+
+  const seenIds = new Set<string>();
+  const rows = rawRows.map((entry, index): TransitionalLedgerRow => {
+    const label = `rows[${index}]`;
+    if (!isRecord(entry)) {
+      throw new Error(`${label} must be an object`);
+    }
+    const id = assertNonEmptyString(entry["id"], `${label}.id`);
+    if (seenIds.has(id)) {
+      throw new Error(`Duplicate ledger row id "${id}"`);
+    }
+    seenIds.add(id);
+
+    const family = assertNonEmptyString(entry["family"], `${label}.family`);
+    const count = assertNonNegativeInteger(entry["count"], `${label}.count`);
+    if (family === "none" && count !== 0) {
+      throw new Error(
+        `Ledger row "${id}" has family "none" so count must be 0 (got ${count})`,
+      );
+    }
+    if (family !== "none" && count === 0) {
+      throw new Error(
+        `Ledger row "${id}" targets family "${family}" so count must be > 0`,
+      );
+    }
+    const owner = assertNonEmptyString(entry["owner"], `${label}.owner`);
+    const rawStage = entry["stage"];
+    if (rawStage !== "L" && rawStage !== "C7") {
+      throw new Error(`Ledger row "${id}" stage must be "L" or "C7"`);
+    }
+    const reason = assertNonEmptyString(entry["reason"], `${label}.reason`);
+    if (reason.includes("\n")) {
+      throw new Error(`Ledger row "${id}" reason must be a single line`);
+    }
+    const removal = parseRemovalCheck(entry["removal"], `${label}.removal`);
+    return {
+      id,
+      family,
+      count,
+      owner,
+      stage: rawStage,
+      reason,
+      removal,
+    };
+  });
+
+  return {
+    version: 1,
+    later_than_L: laterThanL,
+    rows,
+  };
+}
+
+export function loadTransitionalLedger(
+  ledgerPath: string = DEFAULT_LEDGER_PATH,
+): TransitionalLedger {
+  return parseTransitionalLedger(fs.readFileSync(ledgerPath, "utf8"));
+}
+
+export function serializeTransitionalLedger(
+  ledger: TransitionalLedger,
+): string {
+  return stringifyYaml(ledger, { lineWidth: 0 });
+}
+
+export function writeTransitionalLedger(
+  ledger: TransitionalLedger,
+  ledgerPath: string = DEFAULT_LEDGER_PATH,
+): void {
+  fs.writeFileSync(ledgerPath, serializeTransitionalLedger(ledger), "utf8");
+}
+
+export function parseRatchetBaselines(jsonText: string): RatchetBaselinesFile {
+  const parsed: unknown = JSON.parse(jsonText);
+  if (!isRecord(parsed) || !isRecord(parsed["families"])) {
+    throw new Error("ratchet-baselines.json must contain a families object");
+  }
+  const families: Record<string, RatchetEntry> = {};
+  for (const [family, rawEntry] of Object.entries(parsed["families"])) {
+    if (!isRecord(rawEntry)) {
+      throw new Error(
+        `ratchet-baselines.json family "${family}" must be an object`,
+      );
+    }
+    const floor = assertNonNegativeInteger(
+      rawEntry["floor"],
+      `families.${family}.floor`,
+    );
+    const baseline = assertNonNegativeInteger(
+      rawEntry["baseline"],
+      `families.${family}.baseline`,
+    );
+    families[family] = { floor, baseline };
+  }
+  return { families };
+}
+
+export function loadRatchetBaselines(
+  baselinesPath: string = DEFAULT_BASELINES_PATH,
+): RatchetBaselinesFile {
+  return parseRatchetBaselines(fs.readFileSync(baselinesPath, "utf8"));
+}
+
+export function writeRatchetBaselines(
+  data: RatchetBaselinesFile,
+  baselinesPath: string = DEFAULT_BASELINES_PATH,
+): void {
+  const sortedFamilies = Object.fromEntries(
+    Object.entries(data.families).toSorted(([left], [right]) =>
+      left.localeCompare(right),
+    ),
+  );
+  fs.writeFileSync(
+    baselinesPath,
+    `${JSON.stringify({ families: sortedFamilies }, undefined, 2)}\n`,
+    "utf8",
+  );
+}
+
+function parseStatementSiteCounts(
+  raw: unknown,
+  label: string,
+): StatementSiteCounts {
+  if (!isRecord(raw)) {
+    throw new Error(`${label} must be an object`);
+  }
+  return {
+    s: assertNonNegativeInteger(raw["s"], `${label}.s`),
+    p: assertNonNegativeInteger(raw["p"], `${label}.p`),
+    d: assertNonNegativeInteger(raw["d"], `${label}.d`),
+    o: assertNonNegativeInteger(raw["o"], `${label}.o`),
+    v: assertNonNegativeInteger(raw["v"], `${label}.v`),
+    b: assertNonNegativeInteger(raw["b"], `${label}.b`),
+  };
+}
+
+export function parseStatementSiteLedger(
+  jsonText: string,
+): StatementSiteLedgerFile {
+  const parsed: unknown = JSON.parse(jsonText);
+  if (!isRecord(parsed) || !isRecord(parsed["files"])) {
+    throw new Error("statement-site-ledger.json must contain a files object");
+  }
+  const files: Record<string, StatementSiteFileEntry> = {};
+  for (const [file, rawEntry] of Object.entries(parsed["files"])) {
+    if (!isRecord(rawEntry)) {
+      throw new Error(
+        `statement-site-ledger.json entry "${file}" must be an object`,
+      );
+    }
+    const rawProjectionMembers = rawEntry["projectionMembers"];
+    let projectionMembers: readonly string[] | undefined;
+    if (rawProjectionMembers !== undefined) {
+      if (!Array.isArray(rawProjectionMembers)) {
+        throw new TypeError(
+          `statement-site-ledger.json "${file}".projectionMembers must be an array`,
+        );
+      }
+      projectionMembers = rawProjectionMembers.map((member, index) =>
+        assertNonEmptyString(
+          member,
+          `files["${file}"].projectionMembers[${index}]`,
+        ),
+      );
+    }
+
+    if ("floor" in rawEntry || "baseline" in rawEntry) {
+      const floor = parseStatementSiteCounts(
+        rawEntry["floor"],
+        `files["${file}"].floor`,
+      );
+      const baseline = parseStatementSiteCounts(
+        rawEntry["baseline"],
+        `files["${file}"].baseline`,
+      );
+      files[file] =
+        projectionMembers === undefined ?
+          { floor, baseline }
+        : { floor, baseline, projectionMembers };
+    } else {
+      const counts = parseStatementSiteCounts(rawEntry, `files["${file}"]`);
+      files[file] =
+        projectionMembers === undefined ?
+          { floor: counts, baseline: counts }
+        : { floor: counts, baseline: counts, projectionMembers };
+    }
+  }
+  return { files };
+}
+
+export function loadStatementSiteLedger(
+  statementSiteLedgerPath: string = DEFAULT_STATEMENT_SITE_LEDGER_PATH,
+): StatementSiteLedgerFile {
+  return parseStatementSiteLedger(
+    fs.readFileSync(statementSiteLedgerPath, "utf8"),
+  );
+}
+
+export function writeStatementSiteLedger(
+  data: StatementSiteLedgerFile,
+  statementSiteLedgerPath: string = DEFAULT_STATEMENT_SITE_LEDGER_PATH,
+): void {
+  const sortedFiles = Object.fromEntries(
+    Object.entries(data.files).toSorted(([left], [right]) =>
+      left.localeCompare(right),
+    ),
+  );
+  fs.writeFileSync(
+    statementSiteLedgerPath,
+    `${JSON.stringify({ files: sortedFiles }, undefined, 2)}\n`,
+    "utf8",
+  );
+}
+
+export function statementSiteFamilyKey(
+  file: string,
+  category: StatementSiteCategory,
+): string {
+  return `statement-site:${file}#${category}`;
+}
+
+export function loadAllRatchetFamilies(
+  paths: RatchetPaths = {},
+): ReadonlyMap<string, RatchetEntry> {
+  const baselines = loadRatchetBaselines(paths.baselinesPath);
+  const statementSites = loadStatementSiteLedger(paths.statementSiteLedgerPath);
+  const families = new Map<string, RatchetEntry>();
+
+  for (const [family, entry] of Object.entries(baselines.families)) {
+    families.set(family, entry);
+  }
+  for (const [file, fileEntry] of Object.entries(statementSites.files)) {
+    for (const category of STATEMENT_SITE_CATEGORIES) {
+      const key = statementSiteFamilyKey(file, category);
+      if (families.has(key)) {
+        throw new Error(`Duplicate ratchet family key "${key}"`);
+      }
+      families.set(key, {
+        floor: fileEntry.floor[category],
+        baseline: fileEntry.baseline[category],
+      });
+    }
+  }
+  return families;
+}
+
+export function ledgerCountForFamily(
+  ledger: TransitionalLedger,
+  family: string,
+): number {
+  let total = 0;
+  for (const row of ledger.rows) {
+    if (row.family === family) total += row.count;
+  }
+  return total;
+}
+
+function collectCheckedFamilies(check: RemovalCheck): readonly string[] {
+  switch (check.kind) {
+    case "family-at-or-below-floor": {
+      return [check.family];
+    }
+    case "all": {
+      return check.checks.flatMap((child) => collectCheckedFamilies(child));
+    }
+    case "pattern-absent":
+    case "pattern-present": {
+      return [];
+    }
+  }
+}
+
+export function validateLedgerAccounting(
+  ledger: TransitionalLedger,
+  families: ReadonlyMap<string, RatchetEntry>,
+): readonly string[] {
+  const errors: string[] = [];
+
+  for (const row of ledger.rows) {
+    if (row.family !== "none" && !families.has(row.family)) {
+      errors.push(
+        `Ledger row "${row.id}" references unknown family "${row.family}"`,
+      );
+    }
+    for (const checkedFamily of collectCheckedFamilies(row.removal)) {
+      if (!families.has(checkedFamily)) {
+        errors.push(
+          `Ledger row "${row.id}" removal check references unknown family "${checkedFamily}"`,
+        );
+      }
+    }
+  }
+
+  for (const [family, entry] of families) {
+    const ledgerTotal = ledgerCountForFamily(ledger, family);
+    const expectedBaseline = entry.floor + ledgerTotal;
+    if (entry.baseline !== expectedBaseline) {
+      errors.push(
+        `Family "${family}": baseline (${entry.baseline}) !== floor (${entry.floor}) + ledger rows (${ledgerTotal}); expected ${expectedBaseline}`,
+      );
+    }
+  }
+
+  return errors;
+}
+
+function collectFilesForCheck(
+  targetPath: string,
+  skipGuardsDir: boolean,
+  guardsDirResolved: string,
+): readonly string[] {
+  if (!fs.existsSync(targetPath)) return [];
+  const stat = fs.statSync(targetPath);
+  if (stat.isFile()) return [targetPath];
+  if (!stat.isDirectory()) return [];
+
+  const resolvedTarget = path.resolve(targetPath);
+  const files: string[] = [];
+  for (const entry of fs.readdirSync(resolvedTarget, { withFileTypes: true })) {
+    const full = path.join(resolvedTarget, entry.name);
+    if (entry.isDirectory()) {
+      if (skipGuardsDir && path.resolve(full) === guardsDirResolved) continue;
+      if (entry.name === "node_modules" || entry.name === "dist") continue;
+      files.push(
+        ...collectFilesForCheck(full, skipGuardsDir, guardsDirResolved),
+      );
+    } else if (entry.isFile()) {
+      files.push(full);
+    }
+  }
+  return files;
+}
+
+function findPatternHits(
+  pattern: string,
+  relativePaths: readonly string[],
+  baseRoot: string,
+  packageRoot: string,
+): readonly string[] {
+  const regex = new RegExp(pattern);
+  const guardsDirResolved = path.resolve(packageRoot, "tests", "guards");
+  const hits: string[] = [];
+
+  for (const relativePath of relativePaths) {
+    const resolved = path.resolve(baseRoot, relativePath);
+    const skipGuardsDir =
+      !resolved.startsWith(guardsDirResolved + path.sep) &&
+      resolved !== guardsDirResolved;
+    for (const filePath of collectFilesForCheck(
+      resolved,
+      skipGuardsDir,
+      guardsDirResolved,
+    )) {
+      const content = fs.readFileSync(filePath, "utf8");
+      const lines = content.split("\n");
+      for (const [index, line] of lines.entries()) {
+        if (regex.test(line)) {
+          const displayPath = path
+            .relative(baseRoot, filePath)
+            .split(path.sep)
+            .join("/");
+          hits.push(`${displayPath}:${index + 1}:${line.trim()}`);
+        }
+      }
+    }
+  }
+  return hits;
+}
+
+export function evaluateRemovalCheck(
+  check: RemovalCheck,
+  context: RemovalCheckContext,
+): readonly string[] {
+  switch (check.kind) {
+    case "pattern-absent": {
+      const baseRoot =
+        check.root === "repo" ? context.repoRoot : context.packageRoot;
+      const hits = findPatternHits(
+        check.pattern,
+        check.paths,
+        baseRoot,
+        context.packageRoot,
+      );
+      return hits.map((hit) => `\`${check.pattern}\` still present: ${hit}`);
+    }
+    case "pattern-present": {
+      const baseRoot =
+        check.root === "repo" ? context.repoRoot : context.packageRoot;
+      const hits = findPatternHits(
+        check.pattern,
+        check.paths,
+        baseRoot,
+        context.packageRoot,
+      );
+      return hits.length > 0 ?
+          []
+        : [`\`${check.pattern}\` not found in ${check.paths.join(", ")}`];
+    }
+    case "family-at-or-below-floor": {
+      const entry = context.families.get(check.family);
+      if (entry === undefined) {
+        return [`Unknown family "${check.family}"`];
+      }
+      const ledgerTotal = ledgerCountForFamily(context.ledger, check.family);
+      if (entry.baseline > entry.floor || ledgerTotal > 0) {
+        return [
+          `Family "${check.family}": baseline ${entry.baseline} > floor ${entry.floor} (ledger rows: ${ledgerTotal})`,
+        ];
+      }
+      return [];
+    }
+    case "all": {
+      return check.checks.flatMap((child) =>
+        evaluateRemovalCheck(child, context),
+      );
+    }
+  }
+}
+
+export function isRowDeferredAtStage(
+  row: TransitionalLedgerRow,
+  ledger: TransitionalLedger,
+  stage: LedgerStage,
+): boolean {
+  if (stage === "C7") return false;
+  return ledger.later_than_L.some((lane) => row.owner.includes(lane));
+}
+
+export function evaluateTransitionalLedger(
+  options: Readonly<{
+    stage?: LedgerStage;
+    paths?: RatchetPaths;
+    packageRoot?: string;
+    repoRoot?: string;
+  }> = {},
+): LedgerEvaluation {
+  const paths = options.paths ?? {};
+  const packageRoot = options.packageRoot ?? PACKAGE_ROOT;
+  const repoRoot = options.repoRoot ?? REPO_ROOT;
+  const ledger = loadTransitionalLedger(paths.ledgerPath);
+  const families = loadAllRatchetFamilies(paths);
+  const accountingErrors = validateLedgerAccounting(ledger, families);
+  const context: RemovalCheckContext = {
+    packageRoot,
+    repoRoot,
+    families,
+    ledger,
+  };
+
+  const staleRows: string[] = [];
+  const deferredRows: string[] = [];
+  const stageFailures: LedgerRowFailure[] = [];
+  const floorFailures: string[] = [];
+
+  if (options.stage === undefined) {
+    for (const row of ledger.rows) {
+      const failures = evaluateRemovalCheck(row.removal, context);
+      if (failures.length === 0) {
+        staleRows.push(
+          `Stale ledger row "${row.id}" (owner ${row.owner}): its removal check already passes — remove the row from transitional-ledger.yaml`,
+        );
+      }
+    }
+    return {
+      accountingErrors,
+      staleRows,
+      deferredRows,
+      stageFailures,
+      floorFailures,
+    };
+  }
+
+  const stage = options.stage;
+  const deferredFamilies = new Set<string>();
+  for (const row of ledger.rows) {
+    if (isRowDeferredAtStage(row, ledger, stage)) {
+      deferredRows.push(`DEFERRED to ${row.owner}: ${row.id} (${row.reason})`);
+      if (row.family !== "none") deferredFamilies.add(row.family);
+      continue;
+    }
+    const removalFailures = evaluateRemovalCheck(row.removal, context);
+    const failures =
+      stage === "C7" && removalFailures.length === 0 ?
+        ["Row still present in transitional-ledger.yaml (must be empty at C7)"]
+      : removalFailures;
+    if (failures.length > 0) {
+      stageFailures.push({
+        id: row.id,
+        owner: row.owner,
+        stage: row.stage,
+        failures,
+      });
+    } else if (stage === "L") {
+      // At stage L, a non-deferred row whose removal check passes is still an
+      // unremoved row in the ledger.
+      stageFailures.push({
+        id: row.id,
+        owner: row.owner,
+        stage: row.stage,
+        failures: [
+          "Removal check passes but row is still present in transitional-ledger.yaml",
+        ],
+      });
+    }
+  }
+
+  for (const [family, entry] of families) {
+    if (stage === "L" && deferredFamilies.has(family)) continue;
+    if (entry.baseline > entry.floor) {
+      floorFailures.push(
+        `Family "${family}": baseline ${entry.baseline} > floor ${entry.floor}`,
+      );
+    }
+  }
+
+  return {
+    accountingErrors,
+    staleRows,
+    deferredRows,
+    stageFailures,
+    floorFailures,
+  };
+}
+
+export function isRatchetUpdateMode(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  return env[UPDATE_ENV_VAR] === "1";
+}
+
+export function resolveLedgerStageFromEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): LedgerStage | undefined {
+  const raw = env[LEDGER_STAGE_ENV_VAR];
+  if (raw === undefined || raw === "") return undefined;
+  if (raw === "L" || raw === "C7") return raw;
+  throw new Error(
+    `${LEDGER_STAGE_ENV_VAR} must be "L" or "C7" (got ${JSON.stringify(raw)})`,
+  );
+}
+
+/**
+ * Pure update step for shrinking a single family's committed numbers down to
+ * `measured`. Never raises anything.
+ *
+ * Shrinking order (documented):
+ *   1. Transitional ledger rows targeting `family`, in reverse declaration
+ *      order (LIFO — newest row first). A row whose count reaches 0 is deleted.
+ *   2. Any remaining decrease lowers the family's floor.
+ *   3. Baseline is recomputed as `floor + sum(remaining row counts)` === `measured`.
+ */
+export function shrinkFamilyLedgerAndFloor(
+  family: string,
+  entry: RatchetEntry,
+  measured: number,
+  ledger: TransitionalLedger,
+): Readonly<{
+  entry: RatchetEntry;
+  ledger: TransitionalLedger;
+  ledgerChanged: boolean;
+}> {
+  if (measured >= entry.baseline) {
+    throw new Error(
+      `shrinkFamilyLedgerAndFloor only lowers counts: family "${family}" measured ${measured} >= baseline ${entry.baseline}`,
+    );
+  }
+  if (measured < 0 || !Number.isInteger(measured)) {
+    throw new Error(
+      `Measured count for "${family}" must be a non-negative integer (got ${measured})`,
+    );
+  }
+
+  let remaining = entry.baseline - measured;
+  let ledgerChanged = false;
+  const updatedRows: TransitionalLedgerRow[] = [...ledger.rows];
+
+  for (
+    let index = updatedRows.length - 1;
+    index >= 0 && remaining > 0;
+    index -= 1
+  ) {
+    const row = updatedRows[index];
+    if (row?.family !== family) continue;
+    const reduction = Math.min(row.count, remaining);
+    remaining -= reduction;
+    ledgerChanged = true;
+    const nextCount = row.count - reduction;
+    if (nextCount === 0) {
+      updatedRows.splice(index, 1);
+    } else {
+      updatedRows[index] = { ...row, count: nextCount };
+    }
+  }
+
+  const nextFloor = entry.floor - remaining;
+  if (nextFloor < 0) {
+    throw new Error(
+      `Accounting error while shrinking "${family}": floor would become ${nextFloor}`,
+    );
+  }
+
+  const nextLedger: TransitionalLedger = {
+    ...ledger,
+    rows: updatedRows,
+  };
+  const nextBaseline = nextFloor + ledgerCountForFamily(nextLedger, family);
+
+  return {
+    entry: { floor: nextFloor, baseline: nextBaseline },
+    ledger: nextLedger,
+    ledgerChanged,
+  };
+}
+
+export type RatchetAssertOptions = Readonly<{
+  paths?: RatchetPaths;
+  updateMode?: boolean;
+  detailsByFamily?: Readonly<Record<string, readonly string[]>>;
+}>;
+
+export function assertRatchetCounts(
+  measuredByFamily: Readonly<Record<string, number>>,
+  options: RatchetAssertOptions = {},
+): void {
+  const paths = options.paths ?? {};
+  const updateMode = options.updateMode ?? isRatchetUpdateMode();
+  const detailsByFamily = options.detailsByFamily ?? {};
+
+  const baselines = loadRatchetBaselines(paths.baselinesPath);
+  let ledger = loadTransitionalLedger(paths.ledgerPath);
+  const nextFamilies: Record<string, RatchetEntry> = { ...baselines.families };
+
+  const failures: string[] = [];
+  let baselinesDirty = false;
+  let ledgerDirty = false;
+
+  for (const [family, measured] of Object.entries(measuredByFamily)) {
+    const entry = nextFamilies[family];
+    if (entry === undefined) {
+      failures.push(
+        `Unknown ratchet family "${family}" (measured ${measured}): register it in tests/guards/ratchet-baselines.json.`,
+      );
+      continue;
+    }
+
+    const ledgerTotal = ledgerCountForFamily(ledger, family);
+    const expectedBaseline = entry.floor + ledgerTotal;
+    if (entry.baseline !== expectedBaseline) {
+      failures.push(
+        `Ratchet "${family}": baseline (${entry.baseline}) !== floor (${entry.floor}) + ledger rows (${ledgerTotal}). Fix ratchet-baselines.json or transitional-ledger.yaml so baseline == floor + Σ row.count.`,
+      );
+      continue;
+    }
+
+    if (measured > entry.baseline) {
+      const details = detailsByFamily[family];
+      const detailBlock =
+        details !== undefined && details.length > 0 ?
+          `\n  Sites:\n${details.map((line) => `    ${line}`).join("\n")}`
+        : "";
+      failures.push(
+        `Ratchet "${family}": measured ${measured} > baseline ${entry.baseline} (floor ${entry.floor} + ${ledgerTotal} ledger rows). Revert the increase or add a ledger row in tests/guards/transitional-ledger.yaml.${detailBlock}`,
+      );
+      continue;
+    }
+
+    if (measured < entry.baseline) {
+      if (!updateMode) {
+        failures.push(
+          `Ratchet "${family}": measured ${measured} < baseline ${entry.baseline} (floor ${entry.floor}). Tighten the baseline by running: ${UPDATE_COMMAND}`,
+        );
+        continue;
+      }
+      const shrunk = shrinkFamilyLedgerAndFloor(
+        family,
+        entry,
+        measured,
+        ledger,
+      );
+      nextFamilies[family] = shrunk.entry;
+      ledger = shrunk.ledger;
+      baselinesDirty = true;
+      if (shrunk.ledgerChanged) ledgerDirty = true;
+    }
+  }
+
+  if (failures.length > 0) {
+    throw new Error(failures.join("\n\n"));
+  }
+
+  if (baselinesDirty) {
+    writeRatchetBaselines({ families: nextFamilies }, paths.baselinesPath);
+  }
+  if (ledgerDirty) {
+    writeTransitionalLedger(ledger, paths.ledgerPath);
+  }
+}
+
+export type StatementSiteAssertOptions = Readonly<{
+  paths?: RatchetPaths;
+  updateMode?: boolean;
+  declaredFunctionsByFile?: ReadonlyMap<string, ReadonlySet<string>>;
+  sitesByFileAndCategory?: ReadonlyMap<string, readonly string[]>;
+}>;
+
+export function assertStatementSiteRatchet(
+  measuredByFile: ReadonlyMap<string, StatementSiteCounts>,
+  options: StatementSiteAssertOptions = {},
+): void {
+  const paths = options.paths ?? {};
+  const updateMode = options.updateMode ?? isRatchetUpdateMode();
+  const statementLedger = loadStatementSiteLedger(
+    paths.statementSiteLedgerPath,
+  );
+  let transitionalLedger = loadTransitionalLedger(paths.ledgerPath);
+
+  const nextFiles: Record<string, StatementSiteFileEntry> = {
+    ...statementLedger.files,
+  };
+  const failures: string[] = [];
+  let statementLedgerDirty = false;
+  let transitionalLedgerDirty = false;
+
+  const allFiles = new Set<string>([
+    ...Object.keys(statementLedger.files),
+    ...measuredByFile.keys(),
+  ]);
+
+  for (const file of [...allFiles].toSorted((left, right) =>
+    left.localeCompare(right),
+  )) {
+    const measured = measuredByFile.get(file) ?? {
+      s: 0,
+      p: 0,
+      d: 0,
+      o: 0,
+      v: 0,
+      b: 0,
+    };
+    const recorded = nextFiles[file];
+    if (recorded === undefined) {
+      const nonZero = STATEMENT_SITE_CATEGORIES.filter(
+        (category) => measured[category] > 0,
+      );
+      if (nonZero.length > 0) {
+        const siteList = nonZero
+          .flatMap((category) => {
+            const key = `${file}#${category}`;
+            const sites = options.sitesByFileAndCategory?.get(key);
+            return sites !== undefined && sites.length > 0 ?
+                sites
+              : [`${category}:${measured[category]}`];
+          })
+          .join(", ");
+        failures.push(
+          `Ratchet "statement-site:${file}": file has statement sites (${siteList}) but no ledger row. Convert them or add a ledger row in tests/guards/transitional-ledger.yaml and tests/statement-site-ledger.json.`,
+        );
+      }
+      continue;
+    }
+
+    const nextFloor = { ...recorded.floor };
+    const nextBaseline = { ...recorded.baseline };
+
+    for (const category of STATEMENT_SITE_CATEGORIES) {
+      const family = statementSiteFamilyKey(file, category);
+      const entry: RatchetEntry = {
+        floor: recorded.floor[category],
+        baseline: recorded.baseline[category],
+      };
+      const ledgerTotal = ledgerCountForFamily(transitionalLedger, family);
+      const expectedBaseline = entry.floor + ledgerTotal;
+      if (entry.baseline !== expectedBaseline) {
+        failures.push(
+          `Ratchet "${family}": baseline (${entry.baseline}) !== floor (${entry.floor}) + ledger rows (${ledgerTotal}). Fix statement-site-ledger.json or transitional-ledger.yaml.`,
+        );
+        continue;
+      }
+
+      const actual = measured[category];
+      if (actual > entry.baseline) {
+        const sites = options.sitesByFileAndCategory?.get(
+          `${file}#${category}`,
+        );
+        const detail = sites?.length ? ` Sites: ${sites.join(", ")}` : "";
+        failures.push(
+          `Ratchet "${family}": measured ${actual} > baseline ${entry.baseline} (floor ${entry.floor} + ${ledgerTotal} ledger rows). Revert the increase or add a ledger row in tests/guards/transitional-ledger.yaml.${detail}`,
+        );
+        continue;
+      }
+
+      if (actual < entry.baseline) {
+        if (!updateMode) {
+          failures.push(
+            `Ratchet "${family}": measured ${actual} < baseline ${entry.baseline} (floor ${entry.floor}). Tighten the baseline by running: ${UPDATE_COMMAND}`,
+          );
+          continue;
+        }
+        const shrunk = shrinkFamilyLedgerAndFloor(
+          family,
+          entry,
+          actual,
+          transitionalLedger,
+        );
+        nextFloor[category] = shrunk.entry.floor;
+        nextBaseline[category] = shrunk.entry.baseline;
+        transitionalLedger = shrunk.ledger;
+        statementLedgerDirty = true;
+        if (shrunk.ledgerChanged) transitionalLedgerDirty = true;
+      }
+    }
+
+    nextFiles[file] =
+      recorded.projectionMembers === undefined ?
+        { floor: nextFloor, baseline: nextBaseline }
+      : {
+          floor: nextFloor,
+          baseline: nextBaseline,
+          projectionMembers: recorded.projectionMembers,
+        };
+
+    if (options.declaredFunctionsByFile !== undefined) {
+      const declared =
+        options.declaredFunctionsByFile.get(file) ?? new Set<string>();
+      for (const name of recorded.projectionMembers ?? []) {
+        if (!declared.has(name)) {
+          failures.push(
+            `${file}: projection member ${name} is not a function in the file.`,
+          );
+        }
+      }
+    }
+  }
+
+  if (failures.length > 0) {
+    throw new Error(failures.join("\n"));
+  }
+
+  if (statementLedgerDirty) {
+    writeStatementSiteLedger(
+      { files: nextFiles },
+      paths.statementSiteLedgerPath,
+    );
+  }
+  if (transitionalLedgerDirty) {
+    writeTransitionalLedger(transitionalLedger, paths.ledgerPath);
+  }
+}

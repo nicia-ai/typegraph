@@ -1,0 +1,88 @@
+version: 1
+later_than_L:
+  - K2b-2
+rows:
+  - id: stop8-overlay
+    family: none
+    count: 0
+    owner: O1/O2
+    stage: L
+    reason: "Transitional WriteTargetReadOverlay / mintOverlaidSession overlay in write-executor.ts"
+    removal:
+      kind: pattern-absent
+      pattern: "[W]riteTargetReadOverlay|[m]intOverlaidSession"
+      paths:
+        - src
+  - id: c6b-carries-and-legacy-arm
+    family: none
+    count: 0
+    owner: C6b
+    stage: L
+    reason: "Carry tables and legacy StatementSource arm remain until the legacy-arm deletion"
+    removal:
+      kind: all
+      checks:
+        - kind: pattern-absent
+          pattern: "[L]egacyStatementSource|[L]egacyBundlePort|[l]egacyBundleSource|[b]undleStatementSource"
+          paths:
+            - src
+            - tests
+        - kind: pattern-absent
+          pattern: "[o]perationEntryBackend"
+          paths:
+            - src
+        - kind: pattern-present
+          pattern: "^export type [S]tatementSource = Operation;$"
+          paths:
+            - src/backend/statements.ts
+  - id: legacy-bundle-source-mint
+    family: none
+    count: 0
+    owner: L
+    stage: L
+    reason: "Legacy statement-source arm and legacyBundleSource mint remain until L deletes them"
+    removal:
+      kind: all
+      checks:
+        - kind: pattern-absent
+          pattern: "[L]egacyStatementSource|[L]egacyBundlePort|[l]egacyBundleSource|[b]undleStatementSource"
+          paths:
+            - src
+            - tests
+        - kind: pattern-absent
+          pattern: "[o]perationEntryBackend"
+          paths:
+            - src
+        - kind: pattern-present
+          pattern: "^export type [S]tatementSource = Operation;$"
+          paths:
+            - src/backend/statements.ts
+  - id: knip-predicate-mutants
+    family: none
+    count: 0
+    owner: KT-4
+    stage: L
+    reason: "Transitional knip entry for tests/kernel/predicate-mutants.ts until KT round 4 imports it"
+    removal:
+      kind: pattern-absent
+      pattern: "[p]redicate-mutants"
+      root: repo
+      paths:
+        - knip.config.ts
+  - id: k1-direct-callback-generations
+    family: none
+    count: 0
+    owner: K2b-2
+    stage: C7
+    reason: "Direct-callback generations not ended via withDirectSession; E1 native-end hook deferred past L to K2b-2"
+    removal:
+      kind: all
+      checks:
+        - kind: pattern-present
+          pattern: "function [w]ithDirectSession"
+          paths:
+            - src/store/kernel-binding.ts
+        - kind: pattern-present
+          pattern: "[K]-O27"
+          paths:
+            - tests
