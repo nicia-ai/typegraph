@@ -147,6 +147,7 @@ import {
   type Operation,
   storeSchemaWriteTransaction,
 } from "../store/operation-scope";
+import { withBackendRead } from "../store/statements";
 import { settleAll } from "../utils/settle-all";
 import { encodeTupleKey } from "../utils/tuple-key";
 import { parseRowProps } from "./canonical-props";
@@ -295,7 +296,9 @@ export async function openProvenanceStore<G extends GraphDef>(
   // all (an already-owned sidecar needs none, so read-only use stays available
   // on a backend with no schema fence) and refuses early. It authorizes no
   // write — the claim below re-takes the decision inside its fence.
-  const preflight = await inspectSidecarGraphId(backend, graph, targetGraphId);
+  const preflight = await withBackendRead(backend, (operation) =>
+    inspectSidecarGraphId(operation, graph, targetGraphId),
+  );
   if (preflight.state === "refuse") {
     throw provenanceGraphIdCollision(graph.id, targetGraphId, preflight.reason);
   }
@@ -335,10 +338,8 @@ export async function readProvenanceStore(
   targetGraphId: string,
 ): Promise<Store<ProvenanceGraph> | undefined> {
   const graph = buildOwnedProvenanceGraph(targetGraphId);
-  const disposition = await inspectSidecarGraphId(
-    backend,
-    graph,
-    targetGraphId,
+  const disposition = await withBackendRead(backend, (operation) =>
+    inspectSidecarGraphId(operation, graph, targetGraphId),
   );
   if (disposition.state === "refuse") {
     throw provenanceGraphIdCollision(

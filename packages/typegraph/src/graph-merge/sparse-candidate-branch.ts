@@ -9,7 +9,7 @@ import {
   edgeCardinalitySpec,
 } from "../store/claims/edge-claims";
 import { resolveEdgeMatchIdentityStorage } from "../store/edge-match-key";
-import { withRootRead } from "../store/statements";
+import { entryOperation, withRootRead } from "../store/statements";
 import {
   type CandidateIdentityScope,
   readCandidateIdentityClosure,
@@ -113,13 +113,14 @@ export function candidatePlanningScope<G extends GraphDef>(
   )
     return fullPlanningScope("target-side-cardinality");
   const backend = storeBackend(target);
+  const operation = entryOperation(backend);
   if (
-    !hasStatement(backend, "findActiveEdgesBySourceV1") &&
+    !hasStatement(operation, "findActiveEdgesBySourceV1") &&
     edges.some((edge) => edge.cardinality === "oneActive")
   )
     return fullPlanningScope("missing-active-source-read");
   if (
-    !hasStatement(backend, "findEdgesByMatchIdentity") &&
+    !hasStatement(operation, "findEdgesByMatchIdentity") &&
     edges.some((edge) => edge.matchIdentity !== undefined)
   )
     return fullPlanningScope("missing-match-identity-read");
@@ -276,12 +277,14 @@ export function matchIdentityOwnerReader<G extends GraphDef>(
     ) => Promise<readonly EdgeRow[]>)
   | undefined {
   const backend = storeBackend(target);
-  return hasStatement(backend, "findEdgesByMatchIdentity") ?
+  return hasStatement(entryOperation(backend), "findEdgesByMatchIdentity") ?
       (identities) =>
-        dispatch(backend, "findEdgesByMatchIdentity", {
-          graphId: target.graphId,
-          identities,
-        })
+        withRootRead(target, (operation) =>
+          dispatch(operation, "findEdgesByMatchIdentity", {
+            graphId: target.graphId,
+            identities,
+          }),
+        )
     : undefined;
 }
 
@@ -393,12 +396,10 @@ async function sparseBaseDocument<G extends GraphDef>(
     ))
       relevantEdgesById.set(edge.id, edge);
   }
-  if (hasStatement(backend, "findActiveEdgesBySourceV1")) {
+  if (hasStatement(entryOperation(backend), "findActiveEdgesBySourceV1")) {
     for (const read of activeReads.values()) {
-      for (const edge of await dispatch(
-        backend,
-        "findActiveEdgesBySourceV1",
-        read,
+      for (const edge of await withRootRead(target, (operation) =>
+        dispatch(operation, "findActiveEdgesBySourceV1", read),
       ))
         relevantEdgesById.set(edge.id, edge);
     }
@@ -429,26 +430,27 @@ async function sparseBaseDocument<G extends GraphDef>(
   }
   if (target.graph.ontology.length > 0 && target.graph.identity === undefined) {
     const ids = [...new Set([...references.values()].map((ref) => ref.id))];
-    for (const peer of await storeRuntime(target).liveNodesSharingIds(
-      ids,
-      backend,
+    for (const peer of await withRootRead(target, (operation) =>
+      storeRuntime(target).liveNodesSharingIds(ids, operation),
     ))
       add(peer);
   }
   const identityClosure =
     target.graph.identity === undefined ?
       undefined
-    : await readCandidateIdentityClosure(target, backend, {
-        references: [...references.values()],
-        ...(writeSet.identity === undefined ?
-          {}
-        : {
-            assertionIds: writeSet.identity.assertions.map(
-              (assertion) => assertion.id,
-            ),
-          }),
-        includeArchival: false,
-      });
+    : await withRootRead(target, (operation) =>
+        readCandidateIdentityClosure(target, operation, {
+          references: [...references.values()],
+          ...(writeSet.identity === undefined ?
+            {}
+          : {
+              assertionIds: writeSet.identity.assertions.map(
+                (assertion) => assertion.id,
+              ),
+            }),
+          includeArchival: false,
+        }),
+      );
   for (const reference of identityClosure?.cloneReferences ?? [])
     add(reference);
   const idsByKind = new Map<string, string[]>();
