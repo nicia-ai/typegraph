@@ -203,3 +203,13 @@ Audited when merging batches 12–16 into `phase0/g0`:
 | `tests/search-sync-source-types.test.ts` | behavioural | no | Compile-time `expectTypeOf` / `@ts-expect-error` type pins for `FulltextSyncContext`, `EmbeddingSyncContext`, and `ensureFocusedStatusTable`. |
 | `tests/search-sync-source.test.ts` | behavioural | no | SQLite + PGlite runtime suite verifying fulltext and embedding sync route writes through keyed sources. |
 | `tests/write-guard-source-types.test.ts` | behavioural | no | Compile-time `expectTypeOf` type pins for `ConstraintContext["backend"]` and `AcyclicityProbeContext["target"]` ("write guard" = runtime constraint/acyclicity check, not a static ratchet/inventory/allowlist). |
+
+## Post-base upstream test files merged from `origin/feat/write-gateway` (`06185738`) (3)
+
+Audited when merging batches 17–18 (C5b final, R-b1) into `phase0/g0`:
+
+| File | Class | Guard | Evidence |
+| --- | --- | --- | --- |
+| `tests/backends/postgres/search-hydration-transaction.test.ts` | behavioural | no | Server-PostgreSQL hydration oracle verifying boundary overlap and wire serialization on a single `pg` client (skipped when `POSTGRES_URL` unset). |
+| `tests/read-path-source-types.test.ts` | behavioural | no | Compile-time `expectTypeOf` / `@ts-expect-error` type pins for keyed read-path sources (`lineageSessionOf`, `readRecordedAdjacency`, `graphCapturesRecordedHistory`, `recordedNodeChunkSize`). |
+| `tests/search-hydration.test.ts` | behavioural | no | SQLite + PGlite runtime suite (`pglite`) verifying search hydration batch-or-point-read policy and soft-deleted hit filtering. |

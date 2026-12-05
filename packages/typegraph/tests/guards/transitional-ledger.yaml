@@ -11,6 +11,15 @@ rows:
     removal:
       kind: family-at-or-below-floor
       family: raw:recorded-capture
+  - id: raw-recorded-capture-r-b1
+    family: raw:recorded-capture
+    count: 9
+    owner: L
+    stage: L
+    reason: "recorded read helpers take KeyedSource whose legacy arm is counted as raw until legacy-arm deletion (C6b R-b1)"
+    removal:
+      kind: family-at-or-below-floor
+      family: raw:recorded-capture
   - id: raw-search-sync-w2a
     family: raw:search-sync
     count: 8
@@ -26,6 +35,15 @@ rows:
     owner: L
     stage: L
     reason: "store KeyedSource legacy arm counted as raw until legacy-arm deletion (C6b W2a)"
+    removal:
+      kind: family-at-or-below-floor
+      family: raw:store
+  - id: raw-store-r-b1
+    family: raw:store
+    count: 1
+    owner: L
+    stage: L
+    reason: "store read helper takes KeyedSource whose legacy arm is counted as raw until legacy-arm deletion (C6b R-b1)"
     removal:
       kind: family-at-or-below-floor
       family: raw:store

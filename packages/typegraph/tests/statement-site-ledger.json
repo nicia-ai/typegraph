@@ -1139,17 +1139,17 @@
         "s": 0,
         "p": 0,
         "d": 0,
-        "o": 2,
+        "o": 1,
         "v": 0,
-        "b": 4
+        "b": 0
       },
       "baseline": {
         "s": 0,
         "p": 0,
         "d": 0,
-        "o": 2,
+        "o": 1,
         "v": 0,
-        "b": 4
+        "b": 0
       }
     },
     "src/store/algorithms/label-propagation.ts": {
@@ -2187,7 +2187,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 7
+        "b": 0
       },
       "baseline": {
         "s": 0,
@@ -2195,7 +2195,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 7
+        "b": 0
       }
     },
     "src/store/recorded-capture/schema-version.ts": {
@@ -2330,7 +2330,7 @@
     },
     "src/store/search.ts": {
       "floor": {
-        "s": 1,
+        "s": 0,
         "p": 0,
         "d": 0,
         "o": 0,
@@ -2338,7 +2338,7 @@
         "b": 3
       },
       "baseline": {
-        "s": 1,
+        "s": 0,
         "p": 0,
         "d": 0,
         "o": 0,
@@ -2353,7 +2353,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 0
       },
       "baseline": {
         "s": 0,
@@ -2361,7 +2361,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 0
       }
     },
     "src/store/statements.ts": {
