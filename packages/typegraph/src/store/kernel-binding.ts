@@ -25,6 +25,7 @@ import {
   TransactionClosedError,
   TransactionDoomedError,
 } from "../errors";
+import type { NativeTransactionState } from "./native-transaction-state";
 import { recordNativeGenerationEnd } from "./native-transaction-state";
 import {
   kernelSessionOf,
@@ -117,7 +118,14 @@ export function classifyStoreFailure(
   session: TransactionSession,
   error: unknown,
 ): FailureClass {
-  const native = session.native;
+  return classifyNativeStoreFailure(session.native, error);
+}
+
+/** The one Store failure decision, also installed on each kernel generation. */
+function classifyNativeStoreFailure(
+  native: NativeTransactionState,
+  error: unknown,
+): FailureClass {
   const effect = failedStatementEffect(error);
   if (
     error instanceof TransactionClosedError ||
@@ -137,6 +145,16 @@ export function classifyStoreFailure(
       : "unit",
     effect,
     engineEnded: native.generation.end !== undefined,
+  };
+}
+
+/** The generation's live failure classifier, sharing the Store's one decision. */
+export function storeGenerationStatements(
+  native: NativeTransactionState,
+): GenerationStatements {
+  return {
+    ...UNROUTED_GENERATION_STATEMENTS,
+    classifyFailure: (error) => classifyNativeStoreFailure(native, error),
   };
 }
 

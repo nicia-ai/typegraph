@@ -12,10 +12,13 @@ import {
   classifyStoreFailure,
   kernelDriftCounts,
   recordProbedAbort,
+  STORE_KERNEL,
 } from "../../src/store/kernel-binding";
 import {
+  enterOperation,
   openTransactionSession,
   sessionBackendForNarrowing,
+  withKernelStep,
 } from "../../src/store/operation-scope";
 import { createTestBackend } from "../test-utils";
 
@@ -74,6 +77,23 @@ async function expectGatewayClassification(
       engineEnded: false,
     });
     expect(gatewayFailureCounted(read)).toBe("uncounted");
+
+    const kernelRead = await failureOf(() =>
+      withKernelStep(enterOperation(session), (_source, operation) => {
+        if (operation === undefined) {
+          throw new Error("The transaction read has no kernel operation.");
+        }
+        return STORE_KERNEL.dispatch(
+          operation,
+          "getNode",
+          "graph",
+          "Person",
+          "missing",
+        );
+      }),
+    );
+    expect(kernelRead).toBe(readError);
+    expect(kernelDriftCounts()).toEqual(before);
 
     const write = await failureOf(() =>
       binding.insertNode({

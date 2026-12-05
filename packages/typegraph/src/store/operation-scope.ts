@@ -133,7 +133,7 @@ import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
   rootCallCharge,
   STORE_KERNEL,
-  UNROUTED_GENERATION_STATEMENTS,
+  storeGenerationStatements,
 } from "./kernel-binding";
 import {
   assertNativeTransactionLive,
@@ -595,7 +595,7 @@ function openSession<Engine extends TransactionBackend>(
       gateway,
       owner,
       kind,
-      UNROUTED_GENERATION_STATEMENTS,
+      storeGenerationStatements(liveness.native),
     ),
     [SESSION_UNBRACKETED]: new Set<SessionKernelOperation>(),
     [SESSION_ENDING]: false,
