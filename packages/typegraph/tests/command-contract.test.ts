@@ -1,15 +1,14 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  assertFencedSnapshotIsFresh,
   assertGraphCommandConvergenceIsolation,
   assertGraphCommandExecutionContext,
   executeAuthoritativeGraphCommand,
-  graphCommandCoordinationAcquisition,
   graphCommandExecutionContext,
   mintGraphCommandCoordination,
   observesEveryEarlierFenceHolder,
   observesPostFenceCommits,
+  presentFenceEvidence,
   readGraphWriteFenceAcquisition,
 } from "../src/backend/command-contract";
 import type {
@@ -126,17 +125,29 @@ describe("authoritative graph command contract", () => {
         fenceRow: "none",
       });
       expect(
-        graphCommandCoordinationAcquisition(port, coordination, "graph")
-          .isolation,
-      ).toBe(isolation);
+        presentFenceEvidence(port, coordination, "graph", "post-fence-commits"),
+      ).toEqual({
+        decision:
+          isolation === "read_committed" ? "admitted" : "stale-snapshot",
+        acquisition: { isolation, fenceRow: "none" },
+      });
       expect(
-        graphCommandCoordinationAcquisition(port, coordination, "other")
-          .isolation,
-      ).toBe("unknown");
+        presentFenceEvidence(port, coordination, "other", "post-fence-commits"),
+      ).toEqual({
+        decision: "evidence-refused",
+        refusal: { code: "EVIDENCE_OTHER_GRAPH", unit: undefined },
+      });
       expect(
-        graphCommandCoordinationAcquisition(otherPort, coordination, "graph")
-          .isolation,
-      ).toBe("unknown");
+        presentFenceEvidence(
+          otherPort,
+          coordination,
+          "graph",
+          "post-fence-commits",
+        ),
+      ).toEqual({
+        decision: "evidence-refused",
+        refusal: { code: "EVIDENCE_OTHER_GENERATION", unit: undefined },
+      });
     },
   );
 
@@ -351,10 +362,9 @@ describe("a fenced decision observes the fence's previous holders", () => {
     session: "transaction",
     execute: () => Promise.resolve(RESULT),
   };
-  const refusal = { code: "LOCK_ONLY_REQUIRES_FRESH_SNAPSHOT", subject: "It" };
 
   // The two consumers read the SAME verdict off the coordination the
-  // acquisition minted: a lock-only read and match-key convergence.
+  // acquisition minted: port-level fence presentation and match-key convergence.
   it.each(FENCE_ACQUISITIONS.filter((entry) => entry.observesWinner))(
     "$acquisition.isolation with fence row $acquisition.fenceRow is trusted",
     ({ acquisition }) => {
@@ -364,9 +374,12 @@ describe("a fenced decision observes the fence's previous holders", () => {
         "graph",
         acquisition,
       );
-      expect(() => {
-        assertFencedSnapshotIsFresh(port, "graph", coordination, refusal);
-      }).not.toThrow();
+      expect(
+        presentFenceEvidence(port, coordination, "graph", "post-fence-commits"),
+      ).toEqual({
+        decision: "admitted",
+        acquisition,
+      });
       expect(() => {
         assertGraphCommandConvergenceIsolation(port, "graph", coordination);
       }).not.toThrow();
@@ -382,16 +395,12 @@ describe("a fenced decision observes the fence's previous holders", () => {
         "graph",
         acquisition,
       );
-      expect(() => {
-        assertFencedSnapshotIsFresh(port, "graph", coordination, refusal);
-      }).toThrow(
-        expect.objectContaining({
-          details: expect.objectContaining({
-            code: refusal.code,
-            ...acquisition,
-          }) as unknown,
-        }),
-      );
+      expect(
+        presentFenceEvidence(port, coordination, "graph", "post-fence-commits"),
+      ).toEqual({
+        decision: "stale-snapshot",
+        acquisition,
+      });
       expect(() => {
         assertGraphCommandConvergenceIsolation(port, "graph", coordination);
       }).toThrow(
@@ -405,22 +414,23 @@ describe("a fenced decision observes the fence's previous holders", () => {
     },
   );
 
-  it("needs no evidence where no keyed fence exists to wait on", () => {
-    expect(() => {
-      assertFencedSnapshotIsFresh(port, "graph", undefined, refusal);
-    }).not.toThrow();
-  });
-
-  it("refuses coordination earned for another graph as unobserved", () => {
+  it("refuses coordination earned for another graph", () => {
     const coordination = mintGraphCommandCoordination(port, "other-graph", {
       isolation: "read_committed",
       fenceRow: "advanced",
     });
+    expect(
+      presentFenceEvidence(port, coordination, "graph", "post-fence-commits"),
+    ).toEqual({
+      decision: "evidence-refused",
+      refusal: { code: "EVIDENCE_OTHER_GRAPH", unit: undefined },
+    });
     expect(() => {
-      assertFencedSnapshotIsFresh(port, "graph", coordination, refusal);
+      assertGraphCommandConvergenceIsolation(port, "graph", coordination);
     }).toThrow(
       expect.objectContaining({
         details: expect.objectContaining({
+          code: "MATCH_KEY_CONVERGENCE_REQUIRES_FRESH_SNAPSHOT",
           isolation: "unknown",
           fenceRow: "none",
         }) as unknown,

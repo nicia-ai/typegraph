@@ -9,6 +9,8 @@
  * - E-O6: Error parity against BASE fixture (`tests/fixtures/fence-evidence-error-parity.json`).
  * - E-O7: One convergence-error owner (`matchKeyConvergenceError`).
  * - E-O8: Port token derived per exact port on every command.
+ * - E-O9: Deletions (`assertFencedSnapshotIsFresh`, `graphWriteLockAcquisitionFor`, unexported `graphCommandCoordinationAcquisition`, `fenceAcquisitionOn` legacy-arm only).
+ * - E-O10: Static importer pin (no `kernelOperationOf` or direct kernel value imports).
  * - E-O11: Nested minting starts no second step call (K1-S7), dynamic + static.
  * - E-O12: ECORE-S3 kernel decision is final (M1 shape).
  */
@@ -21,6 +23,7 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { createStoreWithSchema, defineGraph, defineNode } from "../src";
+import * as commandContract from "../src/backend/command-contract";
 import {
   assertGraphCommandConvergenceIsolation,
   assertGraphCommandCoordination,
@@ -54,6 +57,7 @@ import {
   freshSnapshotUnprovableError,
   refuseWriterBetweenSnapshotAndGraphLock,
 } from "../src/store/operations/write-fence-prelude";
+import * as clockModule from "../src/store/recorded-capture/clock";
 import {
   acquiredGraphWriteLockFromCombinedFence,
   assertGraphWriteLockConverges,
@@ -1237,5 +1241,115 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
     } finally {
       await backend.close();
     }
+  });
+
+  it("E-O9: deleted and module-private fence helpers are absent from exports and src", () => {
+    // Type-level pins: re-exporting any of these breaks tsc via unused @ts-expect-error.
+    const noCoordinationExport: unknown =
+      // @ts-expect-error -- graphCommandCoordinationAcquisition is module-private (E-O9)
+      commandContract.graphCommandCoordinationAcquisition;
+    const noAssertFencedExport: unknown =
+      // @ts-expect-error -- assertFencedSnapshotIsFresh is deleted (E-O9)
+      commandContract.assertFencedSnapshotIsFresh;
+    const noLockAcquisitionExport: unknown =
+      // @ts-expect-error -- graphWriteLockAcquisitionFor is deleted (E-O9)
+      clockModule.graphWriteLockAcquisitionFor;
+    expect([
+      noCoordinationExport,
+      noAssertFencedExport,
+      noLockAcquisitionExport,
+    ]).toEqual([undefined, undefined, undefined]);
+
+    expect("graphCommandCoordinationAcquisition" in commandContract).toBe(
+      false,
+    );
+    expect("assertFencedSnapshotIsFresh" in commandContract).toBe(false);
+    expect("graphWriteLockAcquisitionFor" in clockModule).toBe(false);
+
+    // Static scan: fenceAcquisitionOn matches only inside clock.ts's legacy arm doc comment;
+    // graphWriteLockCoordinationFor has 0 matches across src.
+    const sourceRoot = path.join(PACKAGE_ROOT, "src");
+    const fenceAcquisitionMatches: string[] = [];
+    const coordinationForMatches: string[] = [];
+    for (const file of collectSourceFiles(sourceRoot)) {
+      const relative = path.relative(PACKAGE_ROOT, file);
+      const lines = fs.readFileSync(file, "utf8").split("\n");
+      for (const [index, line] of lines.entries()) {
+        if (line.includes("fenceAcquisitionOn")) {
+          fenceAcquisitionMatches.push(
+            `${relative}:${index + 1}:${line.trim()}`,
+          );
+        }
+        if (line.includes("graphWriteLockCoordinationFor")) {
+          coordinationForMatches.push(`${relative}:${index + 1}`);
+        }
+      }
+    }
+    expect(coordinationForMatches).toEqual([]);
+    for (const match of fenceAcquisitionMatches) {
+      expect(match.startsWith("src/store/recorded-capture/clock.ts:")).toBe(
+        true,
+      );
+      expect(match).toContain("LP):");
+    }
+  });
+
+  it("E-O10: clock.ts, write-fence-prelude.ts, and command-contract.ts never import kernelOperationOf or kernel values directly", () => {
+    const ownedFiles = [
+      "src/store/recorded-capture/clock.ts",
+      "src/store/operations/write-fence-prelude.ts",
+      "src/backend/command-contract.ts",
+    ];
+    const violations: string[] = [];
+
+    for (const relativePath of ownedFiles) {
+      const fullPath = path.join(PACKAGE_ROOT, relativePath);
+      const sourceFile = ts.createSourceFile(
+        fullPath,
+        fs.readFileSync(fullPath, "utf8"),
+        ts.ScriptTarget.Latest,
+        true,
+      );
+      for (const statement of sourceFile.statements) {
+        if (!ts.isImportDeclaration(statement)) continue;
+        const specifier =
+          ts.isStringLiteral(statement.moduleSpecifier) ?
+            statement.moduleSpecifier.text
+          : "";
+        const clause = statement.importClause;
+        if (clause === undefined) continue;
+
+        // Disallow any value import from backend/kernel/**.
+        if (
+          (specifier.includes("backend/kernel") ||
+            specifier.startsWith("./kernel")) &&
+          clause.phaseModifier !== ts.SyntaxKind.TypeKeyword
+        ) {
+          const bindings = clause.namedBindings;
+          if (
+            bindings !== undefined &&
+            ts.isNamedImports(bindings) &&
+            bindings.elements.some((element) => !element.isTypeOnly)
+          ) {
+            violations.push(
+              `${relativePath} imports a kernel value from ${specifier}`,
+            );
+          }
+        }
+
+        // Disallow importing kernelOperationOf anywhere in owned files.
+        const bindings = clause.namedBindings;
+        if (bindings !== undefined && ts.isNamedImports(bindings)) {
+          for (const element of bindings.elements) {
+            const imported = (element.propertyName ?? element.name).text;
+            if (imported === "kernelOperationOf") {
+              violations.push(`${relativePath} imports kernelOperationOf`);
+            }
+          }
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
   });
 });
