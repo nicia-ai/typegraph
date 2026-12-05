@@ -26,7 +26,7 @@ import {
   type NodeId,
 } from "../core/types";
 import { ConfigurationError } from "../errors";
-import { type IdentityServiceContext } from "../identity/service-types";
+import { type IdentityCallContext } from "../identity/service-types";
 import {
   type IdentityDecisionProvenance,
   type IdentityTransitionCursor,
@@ -247,11 +247,11 @@ export type StoreRuntime<G extends GraphDef> = Readonly<{
    * reads against — reached by the transition-log/replay module functions
    * (`pruneIdentityTransitions`, and `store.identity.replay` /
    * `transitionsOf`), which are plain functions over
-   * `IdentityServiceContext<G>` like every other identity algorithm, rather
+   * `IdentityCallContext<G>` like every other identity algorithm, rather
    * than Store methods. Throws when the graph never declared `identity: {}`,
    * the same guard `identityAtCoordinate` applies.
    */
-  identityContext: () => IdentityServiceContext<G>;
+  identityContext: () => IdentityCallContext<G>;
   rebuildIdentityClosure: () => Promise<void>;
   validateIdentity: () => Promise<void>;
   /**

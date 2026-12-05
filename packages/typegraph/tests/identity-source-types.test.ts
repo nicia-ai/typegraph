@@ -5,8 +5,11 @@
 import { describe, expectTypeOf, it } from "vitest";
 
 import type { StatementSource } from "../src/backend/statements";
+import type { GraphDef } from "../src/core/define-graph";
+import type { IdentityRebuildContext } from "../src/identity/service-maintenance";
 import type { lockIdentityGraph } from "../src/identity/service-read";
 import { type Backend } from "../src/identity/service-read";
+import type { IdentityCallContext } from "../src/identity/service-types";
 import type { IdentityTarget } from "../src/identity/sql-target";
 import type { readGraphAllocationOwner } from "../src/store/allocation-owner";
 import type { StatementOperation } from "../src/store/operation-scope";
@@ -30,5 +33,16 @@ describe("the identity lock and the clock readers identity calls", () => {
     expectTypeOf<
       Parameters<typeof readGraphAllocationOwner>[0]
     >().toEqualTypeOf<StatementSource>();
+  });
+});
+
+describe("IdentityCallContext and IdentityRebuildContext", () => {
+  it("carries a StatementSource on IdentityCallContext and drops backend from IdentityRebuildContext", () => {
+    expectTypeOf<
+      IdentityCallContext<GraphDef>["backend"]
+    >().toEqualTypeOf<StatementSource>();
+    expectTypeOf<"backend">().not.toExtend<
+      keyof IdentityRebuildContext<GraphDef>
+    >();
   });
 });

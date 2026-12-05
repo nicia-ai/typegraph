@@ -709,7 +709,7 @@ async function bindSchemaCommitCapture<Engine extends TransactionBackend>(
  * fold scan and miss the closure.
  */
 export function identitySchemaCommitPreflight<G extends GraphDef>(
-  ctx: Omit<IdentityRebuildContext<G>, "backend">,
+  ctx: IdentityRebuildContext<G>,
   options: Readonly<{
     enablement: boolean;
     droppedNodeKinds?: readonly string[];
@@ -791,10 +791,7 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
               ),
           )
         : [];
-      await rebuildIdentityClosureForContext(
-        { ...ctx, backend: operation.backend },
-        operation,
-      );
+      await rebuildIdentityClosureForContext(ctx, operation);
       const transitions = await diffFullRebuildTransitions(
         operation,
         ctx,
