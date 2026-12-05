@@ -72,6 +72,7 @@ export const PGLITE_TEST_FILES = [
   "tests/node-replacement-lock-order-pglite.test.ts",
   "tests/node-row-lock-plan.test.ts",
   "tests/node-vector-write-fusion.test.ts",
+  "tests/opener-extent-brackets.test.ts",
   "tests/optimistic-tier.test.ts",
   "tests/projection-prepare-checked-statement.test.ts",
   "tests/provenance-lock-order.test.ts",
