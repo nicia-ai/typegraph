@@ -63,22 +63,63 @@ it("KT-5(h) propagates the transaction catalog ConfigurationError unchanged", as
   });
 });
 
-// Mutant: LZ memoizes a callable member across transaction backend objects.
-it("KT-5(d) refuses a closed SQLite transaction backend during N+1", async () => {
+// Mutant: kernel dispatch memoizes a callable member by key across transaction backend objects.
+it("KT-5(d) refuses a closed SQLite transaction backend during N+1 through kernel dispatch", async () => {
   const { backend } = createLocalSqliteBackend();
+  const fake = createFakeBackend();
+  const kernel = createKernel({});
   let prior: TransactionBackend | undefined;
   try {
     await backend.transaction(async (transaction) => {
       prior = transaction;
-      await transaction.getNode("g", "Person", "prior");
+      const first = kernel.openGeneration(
+        transaction,
+        "transaction",
+        "caller",
+        "adopted",
+        fake.statements,
+      );
+      const firstOp = kernel.startCall(first, CHARGE, "read");
+      await expect(
+        kernel.dispatch(firstOp, "getNode", "g", "Person", "prior"),
+      ).resolves.toBeUndefined();
+      kernel.endCall(firstOp, "ok", "no");
+      await kernel.settle(first, "returned");
+      await kernel.commit(first);
     });
     await backend.transaction(async (current) => {
-      await current.getNode("g", "Person", "current");
+      const second = kernel.openGeneration(
+        current,
+        "transaction",
+        "caller",
+        "adopted",
+        fake.statements,
+      );
+      const secondOp = kernel.startCall(second, CHARGE, "read");
       await expect(
-        prior?.getNode("g", "Person", "orphan"),
+        kernel.dispatch(secondOp, "getNode", "g", "Person", "current"),
+      ).resolves.toBeUndefined();
+      if (prior === undefined)
+        throw new Error("Expected prior transaction backend");
+      const stale = kernel.openGeneration(
+        prior,
+        "transaction",
+        "caller",
+        "adopted",
+        fake.statements,
+      );
+      const staleOp = kernel.startCall(stale, CHARGE, "read");
+      await expect(
+        kernel.dispatch(staleOp, "getNode", "g", "Person", "orphan"),
       ).rejects.toMatchObject({
         code: "TRANSACTION_CLOSED",
       });
+      kernel.endCall(staleOp, "failure", "no");
+      await kernel.settle(stale, "threw");
+      await kernel.reject(stale);
+      kernel.endCall(secondOp, "ok", "no");
+      await kernel.settle(second, "returned");
+      await kernel.commit(second);
     });
   } finally {
     await backend.close();
