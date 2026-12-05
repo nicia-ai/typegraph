@@ -4229,15 +4229,6 @@
       "narrowedType": "StatementSource"
     },
     {
-      "file": "src/store/recorded-capture/relations.ts",
-      "declaration": "graphCapturesRecordedHistory",
-      "parameter": "session",
-      "line": 36,
-      "droppedType": "Pick<OperationBackend, \"execute\">",
-      "members": ["execute"],
-      "narrowedType": "StatementSource"
-    },
-    {
       "file": "src/store/store-analysis.ts",
       "declaration": "AnalysisContext",
       "parameter": "backend",

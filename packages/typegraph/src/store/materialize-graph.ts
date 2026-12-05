@@ -186,8 +186,8 @@ export async function materializeGraph<G extends GraphDef>(
     return await openRootTransaction(
       backend,
       async (session) => {
-        const target = enterOperation(session);
-        await assertSnapshotIsolation(target, graphId, "materializeGraph()");
+        const operation = enterOperation(session);
+        await assertSnapshotIsolation(operation, graphId, "materializeGraph()");
         const temporal = resolveTemporalReadParams(
           undefined,
           graph.defaults.temporalMode,
@@ -214,7 +214,10 @@ export async function materializeGraph<G extends GraphDef>(
           graph.nodes,
           nodeKinds,
           (params) =>
-            dispatch(target, "findNodesByKind", { ...readParams, ...params }),
+            dispatch(operation, "findNodesByKind", {
+              ...readParams,
+              ...params,
+            }),
           rowToNode,
           pageLimit,
           countRows,
@@ -223,7 +226,10 @@ export async function materializeGraph<G extends GraphDef>(
           graph.edges,
           edgeKinds,
           (params) =>
-            dispatch(target, "findEdgesByKind", { ...readParams, ...params }),
+            dispatch(operation, "findEdgesByKind", {
+              ...readParams,
+              ...params,
+            }),
           rowToEdge,
           pageLimit,
           countRows,
