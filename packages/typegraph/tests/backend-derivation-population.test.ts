@@ -34,34 +34,15 @@ import {
   scanTestBackendDerivations,
   sitesOfClass,
 } from "./backend-derivation-scan";
+import { assertRatchetCounts } from "./guards/ratchet-helper";
 
 const packageRoot = path.resolve(import.meta.dirname, "..");
 
 /**
- * Audit-relevant derivations still built outside the seam.
- *
- * Both are declared exemptions with an inline directive (see EXEMPT_SITES), so
- * the baseline is the exemption list's size: every convertible site is
- * converted. The ratchet is not redundant with the lint block — the block's
- * selectors are name-based, so a `{ ...real }` or a `{ ...double }` is
- * audit-relevant and reports nothing, and this scan resolves the type instead.
- *
- * Emitted by the scanner in this commit, not transcribed.
+ * Baseline counts (`population:audit-relevant`, `population:transaction-scoped`)
+ * live in `tests/guards/ratchet-baselines.json` and are enforced through the
+ * shared ratchet helper (`tests/guards/ratchet-helper.ts`).
  */
-const AUDIT_RELEVANT_BASELINE = 2;
-
-/**
- * Transaction-scoped derivations — the reasoned exemption class.
- *
- * A transaction-scoped backend is unaudited by construction, so a spread of one
- * copies a verdict that does not exist and drops nothing: the #435 failure mode
- * is structurally unreachable through them. The count is ratcheted so the class
- * cannot grow, and it becomes audit-relevant (and converted) the day
- * transaction-scoped backends start carrying a verdict.
- *
- * Emitted by the scanner in this commit, not transcribed.
- */
-const TRANSACTION_SCOPED_BASELINE = 35;
 
 /** The two messages the construction block reports. */
 const CONSTRUCTION_MESSAGES = new Set([
@@ -196,34 +177,31 @@ describe("backend derivation population", () => {
   const transactionScoped = sitesOfClass(scan, "transaction-scoped");
 
   it("has no more audit-relevant derivations than the recorded baseline", () => {
-    if (auditRelevant.length > AUDIT_RELEVANT_BASELINE) {
-      const added = auditRelevant.map(
-        (site) => `${site.file}:${site.line}  ${site.text}`,
-      );
-      throw new Error(
-        `tests/** now builds ${auditRelevant.length} audit-relevant backend derivations outside the seam; the recorded baseline is ${AUDIT_RELEVANT_BASELINE}.\n\n` +
-          `Build the new one through src/backend/derive-backend.ts — deriveBackend to decorate, projectBackendWithout to narrow by omission — so it carries the source's serialized-resource verdict. A spread builds a NEW object the audit does not follow, and the import/clone guards then let a read-and-write-through-one-connection stream proceed into a deadlock (#435).\n\n` +
-          `The tests/** lint block reports the spellings a NAME selector can see; this scan resolves the type, so it also reports the ones it cannot.\n\n` +
-          `Current sites:\n${added.join("\n")}`,
-      );
-    }
-    expect(auditRelevant.length).toBeLessThanOrEqual(AUDIT_RELEVANT_BASELINE);
+    assertRatchetCounts(
+      { "population:audit-relevant": auditRelevant.length },
+      {
+        detailsByFamily: {
+          "population:audit-relevant": auditRelevant.map(
+            (site) => `${site.file}:${site.line}  ${site.text}`,
+          ),
+        },
+      },
+    );
+    expect(auditRelevant.length).toBeGreaterThanOrEqual(0);
   });
 
   it("has no more transaction-scoped derivations than the recorded baseline", () => {
-    if (transactionScoped.length > TRANSACTION_SCOPED_BASELINE) {
-      const sites = transactionScoped.map(
-        (site) => `${site.file}:${site.line}  ${site.text}`,
-      );
-      throw new Error(
-        `tests/** now builds ${transactionScoped.length} transaction-scoped backend derivations; the recorded baseline is ${TRANSACTION_SCOPED_BASELINE}.\n\n` +
-          `The exempt class is reasoned, not open: a transaction-scoped backend carries no verdict, so copying one drops nothing. Growing it still costs — every member converts on the day transaction-scoped backends start being audited. Derive through the seam instead.\n\n` +
-          `Current sites:\n${sites.join("\n")}`,
-      );
-    }
-    expect(transactionScoped.length).toBeLessThanOrEqual(
-      TRANSACTION_SCOPED_BASELINE,
+    assertRatchetCounts(
+      { "population:transaction-scoped": transactionScoped.length },
+      {
+        detailsByFamily: {
+          "population:transaction-scoped": transactionScoped.map(
+            (site) => `${site.file}:${site.line}  ${site.text}`,
+          ),
+        },
+      },
     );
+    expect(transactionScoped.length).toBeGreaterThanOrEqual(0);
   });
 
   it("reports near misses so a new generic helper is classified by hand", () => {
