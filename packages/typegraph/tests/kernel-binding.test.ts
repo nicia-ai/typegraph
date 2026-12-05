@@ -14,6 +14,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { UniquenessError } from "../src";
+import { deriveBackend } from "../src/backend/derive-backend";
 import { kernelRefusalOf } from "../src/backend/kernel";
 import type { CallId } from "../src/backend/kernel/api";
 import {
@@ -45,6 +46,7 @@ import {
   exitCall,
   kernelOperationOf,
   kernelViewOf,
+  narrowSessionSurface,
   observeOperationEffectMarks,
   type Operation,
   operationEffectMarks,
@@ -52,6 +54,7 @@ import {
   operationSession,
   resumeAdoptionForFlush,
   rowOutcome,
+  sessionBackendForNarrowing,
   settleCall,
   type TransactionSession,
   withKernelStep,
@@ -381,6 +384,28 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
           "absent",
         );
         expect(overrideCalls).toBe(1);
+      });
+    });
+  });
+
+  describe("kernel session narrowing", () => {
+    it("starts later kernel calls on the narrowed session backend", async () => {
+      const graph = nextGraph();
+      const store = await createInitializedStore(graph, await engine.backend());
+
+      await store.transaction((tx) => {
+        const earlier = enterTransactionOperation(tx);
+        const session = operationSession(earlier);
+        const earlierKernel = requireDefined(kernelOperationOf(earlier));
+        const held = sessionBackendForNarrowing(session);
+        const projection = deriveBackend(held, {});
+        narrowSessionSurface(session, projection);
+        const laterKernel = requireDefined(
+          kernelOperationOf(enterOperation(session)),
+        );
+        expect(earlierKernel.scope.backend).toBe(held);
+        expect(laterKernel.scope.backend).toBe(projection);
+        return Promise.resolve();
       });
     });
   });

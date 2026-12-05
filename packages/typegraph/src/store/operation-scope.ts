@@ -772,6 +772,7 @@ export function narrowSessionSurface<Engine extends TransactionBackend>(
       "A session's statement surface cannot be narrowed to a derivation of one root call's write-gateway layer.",
     );
   }
+  STORE_KERNEL.narrowSessionBackend(session[SESSION_KERNEL], surface);
   session[SESSION_TRANSACTION] = sessionGateway(
     surface,
     sessionLiveness(session),
