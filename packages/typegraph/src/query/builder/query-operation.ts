@@ -64,7 +64,7 @@ export type QueryOperationSource<Backend = GraphBackend> = Readonly<{
   exit: (read: ReadCall) => void;
 }>;
 
-export type QueryExecution<Backend> = Readonly<{
+type QueryExecution<Backend> = Readonly<{
   backend: Backend;
   read: ReadCall | undefined;
 }>;

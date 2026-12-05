@@ -186,7 +186,7 @@ function unroutedGenerationStatement(
  * route through the kernel yet: every member refuses, so a kernel call that
  * would issue one fails loudly instead of issuing nothing.
  */
-export const UNROUTED_GENERATION_STATEMENTS: GenerationStatements = {
+const UNROUTED_GENERATION_STATEMENTS: GenerationStatements = {
   savepoint: unroutedGenerationStatement("savepoint"),
   release: unroutedGenerationStatement("release"),
   rollbackTo: unroutedGenerationStatement("rollbackTo"),
