@@ -13,11 +13,7 @@
  * another copy of TypeGraph cannot carry (§16.9: `isKernelOperation` is a
  * brand, never structural).
  */
-import type {
-  BackendCapabilities,
-  GraphCommandSession,
-  TransactionBackend,
-} from "../types";
+import type { BackendCapabilities, TransactionBackend } from "../types";
 import type {
   CallId,
   ChargeSink,
@@ -167,7 +163,6 @@ export class GenerationRecord<B extends TransactionBackend = TransactionBackend>
   backend: B;
   readonly owner: GenerationOwner;
   readonly kind: GenerationKind;
-  readonly commandSession: GraphCommandSession;
   readonly statements: GenerationStatements | undefined;
   gen: "live" | "aborted" | "ended" = "live";
   doomed = false;
@@ -189,7 +184,6 @@ export class GenerationRecord<B extends TransactionBackend = TransactionBackend>
   constructor(
     kernel: KernelState,
     backend: B,
-    commandSession: GraphCommandSession,
     owner: GenerationOwner,
     kind: GenerationKind,
     statements: GenerationStatements | undefined,
@@ -199,7 +193,6 @@ export class GenerationRecord<B extends TransactionBackend = TransactionBackend>
     this.backend = backend;
     this.owner = owner;
     this.kind = kind;
-    this.commandSession = commandSession;
     this.statements = statements;
     this.root = createUnit(undefined, undefined, 0);
     this.units.set(this.root.id, this.root);
@@ -282,7 +275,6 @@ export function unitScope(
 ): KernelScope {
   return {
     backend,
-    session: call.session,
     generation: call.generation,
     unit: unit.id,
     call: call.call,

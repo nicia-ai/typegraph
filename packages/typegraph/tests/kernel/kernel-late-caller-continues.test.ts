@@ -20,7 +20,6 @@ async function runCase(engine: "sqlite" | "pg", gateIndex: 1 | 2) {
   const kernel = createKernel({});
   const session = kernel.openGeneration(
     fake.backend,
-    "transaction",
     "typegraph",
     "begin",
     fake.statements,
