@@ -11,6 +11,7 @@ import { resolveGraphVectorSlots } from "../core/embedding";
 import { ConfigurationError } from "../errors";
 import { buildKindRegistry } from "../registry";
 import { assertGraphUniquenessScopesCompatible } from "../store/claims/uniqueness-scope-conflict";
+import { withBackendWrite } from "../store/statements";
 import { type ReconciledSchema } from "../store/store";
 import { storedSchemaHashMatches } from "./manager";
 import { computeSchemaHash, serializeSchema } from "./serializer";
@@ -47,60 +48,65 @@ export async function registerGraphTemplate<G extends GraphDef>(
   backend: GraphBackend,
   params: Readonly<{ templateId: string; reconciled: ReconciledSchema<G> }>,
 ): Promise<GraphTemplate<G>> {
-  if (!hasStatement(backend, "registerGraphTemplate"))
-    throw graphTemplatesUnsupportedError(backend);
-  if (hasStatement(backend, "assertBaseSchemaCurrent"))
-    await dispatch(backend, "assertBaseSchemaCurrent");
-  const { reconciled } = params;
-  if (reconciled.version === undefined || reconciled.hash === undefined) {
-    throw new ConfigurationError(
-      "A graph template requires a reconciled schema from a managed or verified Store.",
-      { code: "GRAPH_TEMPLATE_REQUIRES_RECONCILED_SCHEMA" },
+  return withBackendWrite(backend, async (operation) => {
+    if (!hasStatement(operation, "registerGraphTemplate"))
+      throw graphTemplatesUnsupportedError(operation);
+    if (hasStatement(operation, "assertBaseSchemaCurrent"))
+      await dispatch(operation, "assertBaseSchemaCurrent");
+    const { reconciled } = params;
+    if (reconciled.version === undefined || reconciled.hash === undefined) {
+      throw new ConfigurationError(
+        "A graph template requires a reconciled schema from a managed or verified Store.",
+        { code: "GRAPH_TEMPLATE_REQUIRES_RECONCILED_SCHEMA" },
+      );
+    }
+    if (
+      resolveGraphVectorSlots(reconciled.graph).length > 0 &&
+      operationFacts(operation).capabilities.vector?.supported === true
+    ) {
+      throw new ConfigurationError(
+        "Graph templates do not support embedding fields because vector storage is graph-scoped and cannot be instantiated schema-only.",
+        {
+          code: "GRAPH_TEMPLATE_VECTOR_UNSUPPORTED",
+          graphId: reconciled.graph.id,
+        },
+        {
+          suggestion:
+            "Provision the graph through createStoreWithSchema until template instantiation can atomically materialize vector contributions.",
+        },
+      );
+    }
+    const schemaDocument = serializeSchema(
+      reconciled.graph,
+      reconciled.version,
     );
-  }
-  if (
-    resolveGraphVectorSlots(reconciled.graph).length > 0 &&
-    operationFacts(backend).capabilities.vector?.supported === true
-  ) {
-    throw new ConfigurationError(
-      "Graph templates do not support embedding fields because vector storage is graph-scoped and cannot be instantiated schema-only.",
-      {
-        code: "GRAPH_TEMPLATE_VECTOR_UNSUPPORTED",
-        graphId: reconciled.graph.id,
-      },
-      {
-        suggestion:
-          "Provision the graph through createStoreWithSchema until template instantiation can atomically materialize vector contributions.",
-      },
-    );
-  }
-  const schemaDocument = serializeSchema(reconciled.graph, reconciled.version);
-  const schemaHash = await computeSchemaHash(schemaDocument);
-  if (schemaHash !== reconciled.hash) {
-    throw new ConfigurationError(
-      "Reconciled schema hash does not match its graph snapshot.",
-      { code: "GRAPH_TEMPLATE_RECONCILED_HASH_MISMATCH" },
-    );
-  }
-  const stored = await dispatch(backend, "registerGraphTemplate", {
-    templateId: params.templateId,
-    schemaHash,
-    schemaDoc: schemaDocument,
-  });
-  if (!(await storedSchemaHashMatches(stored, schemaHash))) {
-    throw new ConfigurationError(
-      `Graph template "${params.templateId}" already exists with different schema content.`,
-      {
-        code: "GRAPH_TEMPLATE_CONTENT_CONFLICT",
-        templateId: params.templateId,
-      },
-    );
-  }
-  return Object.freeze({
-    id: params.templateId,
-    reconciled,
-    schemaHash,
-    registryHash: stored.schema_hash,
+    const schemaHash = await computeSchemaHash(schemaDocument);
+    if (schemaHash !== reconciled.hash) {
+      throw new ConfigurationError(
+        "Reconciled schema hash does not match its graph snapshot.",
+        { code: "GRAPH_TEMPLATE_RECONCILED_HASH_MISMATCH" },
+      );
+    }
+    const stored = await dispatch(operation, "registerGraphTemplate", {
+      templateId: params.templateId,
+      schemaHash,
+      schemaDoc: schemaDocument,
+    });
+    if (!(await storedSchemaHashMatches(stored, schemaHash))) {
+      throw new ConfigurationError(
+        `Graph template "${params.templateId}" already exists with different schema content.`,
+        {
+          code: "GRAPH_TEMPLATE_CONTENT_CONFLICT",
+          templateId: params.templateId,
+        },
+      );
+    }
+    return Object.freeze({
+      id: params.templateId,
+      reconciled,
+      schemaHash,
+      registryHash: stored.schema_hash,
+    });
   });
 }
 
@@ -113,86 +119,92 @@ export async function instantiateGraphTemplate<G extends GraphDef>(
   backend: GraphBackend,
   params: Readonly<{ template: GraphTemplate<G>; graphId: string }>,
 ): Promise<InstantiateGraphTemplateResult<G>> {
-  if (!hasStatement(backend, "instantiateGraphTemplate"))
-    throw graphTemplatesUnsupportedError(backend);
-  if (hasStatement(backend, "assertBaseSchemaCurrent"))
-    await dispatch(backend, "assertBaseSchemaCurrent");
-  const sourceVersion = params.template.reconciled.version;
-  const reconciledHash = params.template.reconciled.hash;
-  if (sourceVersion === undefined || reconciledHash === undefined) {
-    throw graphTemplateHandleMismatchError(params.template.id);
-  }
-  const sourceHash = await computeSchemaHash(
-    serializeSchema(params.template.reconciled.graph, sourceVersion),
-  );
-  if (
-    sourceHash !== params.template.schemaHash ||
-    reconciledHash !== params.template.schemaHash
-  ) {
-    throw graphTemplateHandleMismatchError(params.template.id);
-  }
-  const targetGraph: G = Object.freeze({
-    ...params.template.reconciled.graph,
-    id: params.graphId,
-  });
-  // A registered template can outlive the activation rules it was created
-  // under. Source graphs using legacy scopes stay readable, but a template
-  // must meet the same scope rule as a fresh installation.
-  assertGraphUniquenessScopesCompatible(
-    targetGraph,
-    buildKindRegistry(targetGraph),
-  );
-  const targetHash = await computeSchemaHash(serializeSchema(targetGraph, 1));
-  const instantiateUnder = (schemaHash: string) =>
-    dispatch(backend, "instantiateGraphTemplate", {
-      templateId: params.template.id,
-      templateSchemaHash:
-        params.template.registryHash ?? params.template.schemaHash,
-      graphId: params.graphId,
-      schemaHash,
+  return withBackendWrite(backend, async (operation) => {
+    if (!hasStatement(operation, "instantiateGraphTemplate"))
+      throw graphTemplatesUnsupportedError(operation);
+    if (hasStatement(operation, "assertBaseSchemaCurrent"))
+      await dispatch(operation, "assertBaseSchemaCurrent");
+    const sourceVersion = params.template.reconciled.version;
+    const reconciledHash = params.template.reconciled.hash;
+    if (sourceVersion === undefined || reconciledHash === undefined) {
+      throw graphTemplateHandleMismatchError(params.template.id);
+    }
+    const sourceHash = await computeSchemaHash(
+      serializeSchema(params.template.reconciled.graph, sourceVersion),
+    );
+    if (
+      sourceHash !== params.template.schemaHash ||
+      reconciledHash !== params.template.schemaHash
+    ) {
+      throw graphTemplateHandleMismatchError(params.template.id);
+    }
+    const targetGraph: G = Object.freeze({
+      ...params.template.reconciled.graph,
+      id: params.graphId,
     });
-  const firstResult = await instantiateUnder(targetHash);
-  // An idempotent retry against a target an earlier release instantiated is
-  // refused by the hash key alone: that target's v1 row carries the hash the
-  // earlier release computed. Judge its document, and retry under its own
-  // stored key when it holds this target's schema.
-  const earlierReleaseTargetHash =
-    firstResult.status === "refused" ?
-      await earlierReleaseTargetSchemaHash(backend, params.graphId, targetHash)
-    : undefined;
-  const boundTargetHash = earlierReleaseTargetHash ?? targetHash;
-  const result =
-    earlierReleaseTargetHash === undefined ? firstResult : (
-      await instantiateUnder(earlierReleaseTargetHash)
+    // A registered template can outlive the activation rules it was created
+    // under. Source graphs using legacy scopes stay readable, but a template
+    // must meet the same scope rule as a fresh installation.
+    assertGraphUniquenessScopesCompatible(
+      targetGraph,
+      buildKindRegistry(targetGraph),
     );
-  if (result.status === "refused") {
-    throw new ConfigurationError(
-      `Graph template instantiation was refused for graph "${params.graphId}". The template may be absent, or the graph already has a different schema.`,
-      {
-        code: "GRAPH_TEMPLATE_INSTANTIATION_REFUSED",
-        graphId: params.graphId,
+    const targetHash = await computeSchemaHash(serializeSchema(targetGraph, 1));
+    const instantiateUnder = (schemaHash: string) =>
+      dispatch(operation, "instantiateGraphTemplate", {
         templateId: params.template.id,
-      },
-    );
-  }
-  if (
-    result.row.graph_id !== params.graphId ||
-    result.row.version !== 1 ||
-    result.row.schema_hash !== boundTargetHash
-  ) {
-    throw new ConfigurationError(
-      "Graph template backend returned a schema row that does not match the requested target.",
-      { code: "GRAPH_TEMPLATE_INVALID_RESULT", graphId: params.graphId },
-    );
-  }
-  return Object.freeze({
-    status: "ready",
-    reconciled: Object.freeze({
-      graph: targetGraph,
-      version: result.row.version,
-      hash: targetHash,
-    }),
-    schema: result.row,
+        templateSchemaHash:
+          params.template.registryHash ?? params.template.schemaHash,
+        graphId: params.graphId,
+        schemaHash,
+      });
+    const firstResult = await instantiateUnder(targetHash);
+    // An idempotent retry against a target an earlier release instantiated is
+    // refused by the hash key alone: that target's v1 row carries the hash the
+    // earlier release computed. Judge its document, and retry under its own
+    // stored key when it holds this target's schema.
+    const earlierReleaseTargetHash =
+      firstResult.status === "refused" ?
+        await earlierReleaseTargetSchemaHash(
+          operation,
+          params.graphId,
+          targetHash,
+        )
+      : undefined;
+    const boundTargetHash = earlierReleaseTargetHash ?? targetHash;
+    const result =
+      earlierReleaseTargetHash === undefined ? firstResult : (
+        await instantiateUnder(earlierReleaseTargetHash)
+      );
+    if (result.status === "refused") {
+      throw new ConfigurationError(
+        `Graph template instantiation was refused for graph "${params.graphId}". The template may be absent, or the graph already has a different schema.`,
+        {
+          code: "GRAPH_TEMPLATE_INSTANTIATION_REFUSED",
+          graphId: params.graphId,
+          templateId: params.template.id,
+        },
+      );
+    }
+    if (
+      result.row.graph_id !== params.graphId ||
+      result.row.version !== 1 ||
+      result.row.schema_hash !== boundTargetHash
+    ) {
+      throw new ConfigurationError(
+        "Graph template backend returned a schema row that does not match the requested target.",
+        { code: "GRAPH_TEMPLATE_INVALID_RESULT", graphId: params.graphId },
+      );
+    }
+    return Object.freeze({
+      status: "ready",
+      reconciled: Object.freeze({
+        graph: targetGraph,
+        version: result.row.version,
+        hash: targetHash,
+      }),
+      schema: result.row,
+    });
   });
 }
 
