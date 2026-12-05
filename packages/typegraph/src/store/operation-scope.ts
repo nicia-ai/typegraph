@@ -1026,6 +1026,34 @@ export function exitCall(entry: OperationEntry): void {
   }
 }
 
+/**
+ * Runs `work`, an extent in which `operation`'s root issues statements and no
+ * sibling root call of its session is admitted, as one bracketed call of that
+ * root: its kernel call starts here ({@link enterCall}, adopting a call a
+ * lookup already started) and ends when `work` settles ({@link exitCall}), so
+ * it never spans a sibling's units. Refuses a child operation or a root whose
+ * bracket is already running: a nested exit would end the outer bracket's call.
+ */
+export async function withOpenerExtent<T>(
+  operation: Operation,
+  work: () => Promise<T>,
+): Promise<T> {
+  if (
+    operation[OPERATION_PARENT] !== undefined ||
+    operation[OPERATION_ROOT][OPERATION_IN_FLIGHT]
+  ) {
+    throw new CompilerInvariantError(
+      "An opener extent brackets a root operation whose call is not already running.",
+    );
+  }
+  enterCall(operation);
+  try {
+    return await work();
+  } finally {
+    exitCall(operation);
+  }
+}
+
 /** The kernel call `root`'s running bracket started or adopted. */
 function bracketedKernelCall(root: Operation): SessionKernelOperation {
   const call = root[OPERATION_KERNEL];

@@ -29,6 +29,7 @@ import {
   type Operation,
   type OperationBackend,
   type StatementBackend,
+  withOpenerExtent,
 } from "../store/operation-scope";
 import { lockStoreWriteFence } from "../store/operations/write-fence-prelude";
 import { recordedAnchorOwner } from "../store/recorded-anchor-origin";
@@ -574,19 +575,31 @@ export async function operateStore<G extends GraphDef>(
       const operation = enterTransactionOperation(tx);
       const backend: OperationBackend = operation.backend;
       requireOperationStatementMembers(backend);
-      await lockStoreWriteFence(operation, {
-        graphId: store.graphId,
-        schemaVersion: activeSchema?.version,
-        graphLock: "required",
-        requireFreshSnapshot: true,
-        freshSnapshotError: mergeCallbackIsolationError,
-        staleSchemaError: (cause) =>
-          new DurableOperationRequestError(
-            "The Store schema changed before the durable operation.",
-            { cause },
-          ),
+      const preflight = await withOpenerExtent(operation, async () => {
+        await lockStoreWriteFence(operation, {
+          graphId: store.graphId,
+          schemaVersion: activeSchema?.version,
+          graphLock: "required",
+          requireFreshSnapshot: true,
+          freshSnapshotError: mergeCallbackIsolationError,
+          staleSchemaError: (cause) =>
+            new DurableOperationRequestError(
+              "The Store schema changed before the durable operation.",
+              { cause },
+            ),
+        });
+        const previous = await readOperation(store, operation, request);
+        const before =
+          previous === undefined && store.historyEnabled ?
+            await readRecordedClockFrom(
+              operation,
+              store.revisionSchema,
+              store.graphId,
+            )
+          : undefined;
+        return { previous, before };
       });
-      const previous = await readOperation(store, operation, request);
+      const { previous, before } = preflight;
       if (previous !== undefined) {
         assertOperationPayload(
           operationDigest,
@@ -597,14 +610,6 @@ export async function operateStore<G extends GraphDef>(
         attemptState.commitBoundary = true;
         return { outcome: "replayed" as const, evidence: previous };
       }
-      const before =
-        store.historyEnabled ?
-          await readRecordedClockFrom(
-            operation,
-            store.revisionSchema,
-            store.graphId,
-          )
-        : undefined;
       attemptState.phase = "callback";
       const measured = await tx.measure(async (scoped) =>
         apply(scoped, structuredClone(request.mutation)),
