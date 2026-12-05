@@ -29,6 +29,14 @@ export function ignoreEngineAbort(
     : DEFAULT_KERNEL_PREDICATES.admissionRefusal(generation);
 }
 
+export function ignoreEngineEnd(
+  generation: Parameters<KernelPredicates["admissionRefusal"]>[0],
+): KernelRefusal | undefined {
+  return generation.gen === "ended" ?
+      undefined
+    : DEFAULT_KERNEL_PREDICATES.admissionRefusal(generation);
+}
+
 export function openUnitBesideSibling(
   generation: Parameters<KernelPredicates["unitOpenRefusal"]>[0],
   call: Parameters<KernelPredicates["unitOpenRefusal"]>[1],
@@ -113,6 +121,7 @@ export const PREDICATE_MUTANT_CASES = [
   ["admit-when-doomed", "admissionRefusal", admitWhenDoomed],
   ["admit-after-settle", "admissionRefusal", admitAfterSettle],
   ["ignore-engine-abort", "admissionRefusal", ignoreEngineAbort],
+  ["ignore-engine-end", "admissionRefusal", ignoreEngineEnd],
   ["open-unit-beside-sibling", "unitOpenRefusal", openUnitBesideSibling],
   ["ignore-recovery-failure", "recoveryFailureDooms", ignoreRecoveryFailure],
   ["ignore-partial-write", "doomOnCallEnd", ignorePartialWrite],
