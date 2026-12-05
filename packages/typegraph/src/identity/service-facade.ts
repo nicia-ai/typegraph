@@ -620,7 +620,8 @@ export async function runIdentityMutation<G extends GraphDef, T>(
       revisionSchema: ctx.schema,
     },
     entry,
-    async (target, _lock, _transactionMode, frame) => {
+    async (_operation, _lock, _transactionMode, frame) => {
+      const target = operationEntryBackend(frame);
       touchedBox.touched = false;
       markNativeTransactionLowerOrderLock(
         operationEntrySession(frame)?.native,

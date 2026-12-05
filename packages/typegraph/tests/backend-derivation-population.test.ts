@@ -98,6 +98,11 @@ const EXEMPT_SITES: readonly ExemptSite[] = [
     text: "...backend,",
     derivationClass: "audit-relevant",
   },
+  {
+    file: "tests/kernel/kernel-session-boundaries.test.ts",
+    text: "const copy = { ...run.fake.backend };",
+    derivationClass: "transaction-scoped",
+  },
 ];
 
 /**

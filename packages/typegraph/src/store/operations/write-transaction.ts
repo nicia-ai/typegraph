@@ -82,7 +82,11 @@ import {
 import { isSavepointlessSession } from "../../backend/session-savepoint";
 import { engineSerializedWriterSlotStatement } from "../../backend/sqlite-writer-slot";
 import { asControlSql } from "../../backend/statement-class";
-import { dispatch, hasStatement } from "../../backend/statements";
+import {
+  dispatch,
+  hasStatement,
+  type Operation,
+} from "../../backend/statements";
 import { type GraphBackend } from "../../backend/types";
 import {
   CompilerInvariantError,
@@ -110,6 +114,7 @@ import {
 import {
   enterOperation,
   failAtBoundary,
+  isRootBackend,
   openRootTransaction,
   type OperationBackend,
   operationEffectMarks,
@@ -135,6 +140,7 @@ import {
   uncapturedGraphWriteLock,
 } from "../recorded-capture/clock";
 import { registerSavepointState } from "../savepoint-state";
+import { withEntryOperation } from "../statements";
 import {
   type OperationHookContext,
   type OperationOutcomeFacts,
@@ -917,11 +923,11 @@ const NO_TRANSACTION_BOUNDARY: WriteTransactionBoundary = { mode: "none" };
 
 /** The one owner of the {@link WriteTransactionBoundary} decision. */
 function resolveWriteTransactionBoundary(
-  backend: StatementBackend,
+  source: StatementBackend | OperationEntry,
 ): WriteTransactionBoundary {
-  if (!("transaction" in backend)) return EXISTING_TRANSACTION_BOUNDARY;
-  return backend.capabilities.execution.interactiveTransactions ?
-      { mode: "opened", root: backend }
+  if (!isRootBackend(source)) return EXISTING_TRANSACTION_BOUNDARY;
+  return source.capabilities.execution.interactiveTransactions ?
+      { mode: "opened", root: source }
     : NO_TRANSACTION_BOUNDARY;
 }
 
@@ -960,9 +966,7 @@ export async function runInWriteEntryTransaction<T>(
   fn: (frame: OperationEntry) => Promise<T>,
   options?: WriteEntryTransactionOptions,
 ): Promise<T> {
-  const boundary =
-    options?.boundary ??
-    resolveWriteTransactionBoundary(operationEntryBackend(entry));
+  const boundary = options?.boundary ?? resolveWriteTransactionBoundary(entry);
   if (boundary.mode !== "opened") return fn(entry);
   return openRootTransaction(
     boundary.root,
@@ -1187,7 +1191,7 @@ export function runInWriteTransaction<T>(
  * handed, so that write joins this frame's session instead of opening its own.
  */
 export type WriteFrame<T> = (
-  target: StatementBackend,
+  operation: Operation,
   lock: GraphWriteLock,
   transactionMode: WriteTransactionMode,
   frame: OperationEntry,
@@ -1399,8 +1403,7 @@ async function runWriteFrameBody<T>(
   const fenceReason = options?.fencesConstraintProbe;
   const needsGraphWriteLock = writeNeedsGraphWriteFence(ctx, fenceReason);
   const decidesUnderLockOnly = writeDecidesUnderLockOnly(fenceReason);
-  const target = operationEntryBackend(frame);
-  options?.preflight?.(target, transactionMode);
+  options?.preflight?.(operationEntryBackend(frame), transactionMode);
   await ensureAdoptedWriterSlot(
     ctx,
     frame,
@@ -1450,9 +1453,9 @@ async function runWriteFrameBody<T>(
       !options?.schemaFenceInFirstWrite &&
       expectedSchemaVersion !== undefined &&
       acquiresLock &&
-      !("transaction" in target) &&
+      !isRootBackend(frame) &&
       !hasLeasedSchemaFence(ctx, frame) &&
-      hasStatement(target, "lockSchemaVersionAndGraphWrite")
+      hasStatement(frame, "lockSchemaVersionAndGraphWrite")
     ) ?
       {
         params: {
@@ -1484,7 +1487,7 @@ async function runWriteFrameBody<T>(
         lock =
           decidesUnderLockOnly ?
             await lockRecordedGraphDecision(
-              target,
+              frame,
               ctx.graphId,
               heldEvidence,
               recordedGraphLockMemoOf(frame),
@@ -1492,14 +1495,14 @@ async function runWriteFrameBody<T>(
           : heldEvidence;
       } else if (decidesUnderLockOnly) {
         lock = await lockRecordedGraphDecision(
-          target,
+          frame,
           ctx.graphId,
           undefined,
           recordedGraphLockMemoOf(frame),
         );
       } else {
         lock = await lockRecordedGraphWrite(
-          target,
+          frame,
           ctx.graphId,
           recordedGraphLockMemoOf(frame),
         );
@@ -1510,13 +1513,13 @@ async function runWriteFrameBody<T>(
       // one statement only when THIS frame owes both acquisitions; a held
       // graph lock must never suppress the per-write schema fence.
       const fenceParams = combinedSchemaGraphFence.params;
-      const fenceAcquisition = await acquiringGraphWriteFence(target, () =>
-        dispatch(target, "lockSchemaVersionAndGraphWrite", fenceParams),
+      const fenceAcquisition = await acquiringGraphWriteFence(frame, () =>
+        dispatch(frame, "lockSchemaVersionAndGraphWrite", fenceParams),
       );
       // The combined statement acquired the real advisory lock, so mint
       // graph/port-bound command coordination only after it returns.
       lock = acquiredGraphWriteLockFromCombinedFence(
-        target,
+        frame,
         ctx.graphId,
         fenceAcquisition,
         recordedGraphLockMemoOf(frame),
@@ -1539,7 +1542,7 @@ async function runWriteFrameBody<T>(
     ) ?
       async () => {
         await advanceRevisionClock(
-          target,
+          frame,
           ctx.revisionSchema,
           ctx.graphId,
           ownsWriteLock,
@@ -1549,11 +1552,13 @@ async function runWriteFrameBody<T>(
   const insideUnit =
     options?.advanceRevisionInsideUnit ? revisionAdvance : undefined;
   async function apply(): Promise<T> {
+    const runFrame = (): Promise<T> =>
+      withEntryOperation(frame, (operation) =>
+        fn(operation, lock, transactionMode, frame, insideUnit),
+      );
     const result = await (acquiresLock ?
-      fn(target, lock, transactionMode, frame, insideUnit).finally(() =>
-        held?.delete(ctx.graphId),
-      )
-    : fn(target, lock, transactionMode, frame, insideUnit));
+      runFrame().finally(() => held?.delete(ctx.graphId))
+    : runFrame());
     if (session !== undefined) {
       session.wrote ||= options?.didWrite?.(result) ?? true;
       return result;
@@ -1606,10 +1611,10 @@ export function acquireManagedWriteFences(
   return runInWriteTransaction(
     ctx,
     entry,
-    async (target, lock, _transactionMode, frame) => {
+    async (_operation, lock, _transactionMode, frame) => {
       if (lock.coordination !== undefined) return lock;
       return lockRecordedGraphWrite(
-        target,
+        frame,
         ctx.graphId,
         recordedGraphLockMemoOf(frame),
       );
