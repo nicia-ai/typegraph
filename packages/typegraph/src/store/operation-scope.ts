@@ -317,9 +317,6 @@ const OPERATION_KERNEL_SINCE: unique symbol = Symbol(
 const OPERATION_KERNEL_OVERLAY: unique symbol = Symbol(
   "typegraph.operationKernelOverlay",
 );
-const OPERATION_KERNEL_RESOLVED: unique symbol = Symbol(
-  "typegraph.operationKernelResolved",
-);
 
 type KernelOverlay =
   | Readonly<{
@@ -334,6 +331,11 @@ type ResolvedKernelOperation = Readonly<{
   base: SessionKernelOperation;
   operation: KernelOperation;
 }>;
+
+const resolvedKernelOperations = new WeakMap<
+  Operation,
+  ResolvedKernelOperation
+>();
 
 /**
  * One native transaction as one Store binding opened or joined it: the value
@@ -496,7 +498,6 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
        * none carries a copy of its root's.
        */
       [OPERATION_KERNEL]: SessionKernelOperation | undefined;
-      [OPERATION_KERNEL_RESOLVED]: (() => ResolvedKernelOperation) | undefined;
       /**
        * On a root call: its kernel call's effect mark when that call started,
        * what the call's net effect is judged against when it ends
@@ -862,7 +863,6 @@ export function enterOperation(
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
     [OPERATION_KERNEL]: undefined,
-    [OPERATION_KERNEL_RESOLVED]: undefined,
     [OPERATION_KERNEL_OVERLAY]: undefined,
     [OPERATION_KERNEL_SINCE]: undefined,
     [OPERATION_SURFACE]: session[SESSION_TRANSACTION],
@@ -1145,11 +1145,10 @@ export function kernelOperationOf(
     holdRootCall(root, base);
     root[OPERATION_SESSION][SESSION_UNBRACKETED].add(base);
   }
-  const cached = source[OPERATION_KERNEL_RESOLVED]?.();
+  const cached = resolvedKernelOperations.get(source);
   if (cached?.base === base) return cached.operation;
   const resolved = resolveKernelOverlay(source, base);
-  const record = { base, operation: resolved };
-  source[OPERATION_KERNEL_RESOLVED] = () => record;
+  resolvedKernelOperations.set(source, { base, operation: resolved });
   return resolved;
 }
 
@@ -1977,7 +1976,6 @@ function rebindOperation<Engine extends TransactionBackend>(
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
     [OPERATION_KERNEL]: undefined,
-    [OPERATION_KERNEL_RESOLVED]: undefined,
     [OPERATION_KERNEL_OVERLAY]: kernelOverlay,
     [OPERATION_KERNEL_SINCE]: undefined,
     backend,
@@ -2004,7 +2002,6 @@ function withOwnCall(
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
     [OPERATION_KERNEL]: ownCall,
-    [OPERATION_KERNEL_RESOLVED]: undefined,
     [OPERATION_KERNEL_SINCE]: undefined,
   } as unknown as Operation;
   /* eslint-enable no-restricted-syntax */

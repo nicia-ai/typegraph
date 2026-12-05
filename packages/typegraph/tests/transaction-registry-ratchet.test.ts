@@ -252,6 +252,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     reason:
       "Marks a TransactionSession whose surface sessionSurface handed out, so installSessionCaptureOverrides refuses a later install (SESSION_SURFACE_HANDED_OUT). Keyed by the session object itself, never by a backend or target.",
   },
+  "store/operation-scope.ts#resolvedKernelOperations": {
+    keyedBy: "other",
+    reason:
+      "K1b kernel overlay cache: a per-operation resolved kernel overlay, weakly keyed by Operation and never iterated.",
+  },
   "store/operation-scope.ts#settledBoundSessions": {
     keyedBy: "other",
     reason:
