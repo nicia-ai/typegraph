@@ -21,7 +21,6 @@ function setup() {
   const kernel = createKernel({});
   const session = kernel.openGeneration(
     fake.backend,
-    "transaction",
     "typegraph",
     "begin",
     fake.statements,
@@ -65,6 +64,18 @@ describe("KT-5(i-ab) atomic batch withdrawal", () => {
     }
     expect(operation.capabilities.execution.atomicBatch).toBe("session");
     expect(run.fake.wire).toEqual([]);
+  });
+
+  // Mutant: operation-level withdrawal is restricted to write calls.
+  it("withdraws atomicBatch when a read call pushes an override table", () => {
+    const run = setup();
+    const operation = run.kernel.startCall(run.session, CHARGE, "read");
+    expect(operation.capabilities.execution.atomicBatch).toBe("session");
+    const overlaid = run.kernel.withOverrides(operation, READ, "restate");
+    expect(overlaid.capabilities.execution.atomicBatch).toBe("none");
+    expect(operation.capabilities.execution.atomicBatch).toBe("session");
+    expect(run.fake.wire).toEqual([]);
+    run.kernel.endCall(operation, "ok", "no");
   });
 
   // Mutants: session/capture installs miss the downgrade or rewrite prior calls.

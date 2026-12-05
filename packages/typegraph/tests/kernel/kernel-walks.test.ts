@@ -7,15 +7,22 @@ import { check, conform } from "everystate";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
+import { DEFAULT_KERNEL_PREDICATES } from "../../src/backend/kernel";
+import type { KernelPredicates } from "../../src/backend/kernel/api";
 import {
   apply,
   createRun,
   type Engine,
   type Slot,
 } from "./kernel-graph-driver";
+import { PREDICATE_MUTANT_CASES } from "./predicate-mutants";
 import type { SpecAttempt } from "./spec-state-graph";
 
-type Choice = Readonly<{ slot: 0 | 1 | 2; action: number; variant: number }>;
+type Choice = Readonly<{
+  slot: 0 | 1 | 2;
+  action: number;
+  variant: number;
+}>;
 const SLOTS = ["c1", "c2", "c3"] as const satisfies readonly Slot[];
 const RESULTS = ["ok", "refusal", "failure", "refused"] as const;
 const NETS = ["yes", "no", "unknown"] as const;
@@ -99,6 +106,7 @@ function attemptFor(choice: Choice): SpecAttempt {
 async function walk(
   engine: Engine,
   choices: readonly Choice[],
+  predicates?: KernelPredicates,
 ): Promise<
   readonly Readonly<{
     action: string;
@@ -106,7 +114,7 @@ async function walk(
     state: Readonly<Record<string, string | boolean>>;
   }>[]
 > {
-  const run = createRun(engine);
+  const run = createRun(engine, predicates);
   const observations: {
     action: string;
     params?: string[];
@@ -210,3 +218,60 @@ describe("KT-2 three-call random walks", () => {
     }, 45_000);
   }
 });
+
+describe.skipIf(process.env["TYPEGRAPH_KT3_SWEEP"] !== "1")(
+  "KT-3 mutant three-call walks",
+  () => {
+    for (const engine of ["sqlite", "pg"] as const) {
+      const config = configFor(engine);
+      for (const [name, predicate, mutant] of PREDICATE_MUTANT_CASES) {
+        it(`${engine} ${name}`, async () => {
+          const predicates = {
+            ...DEFAULT_KERNEL_PREDICATES,
+            [predicate]: mutant,
+          } as KernelPredicates;
+          const choices = fc.sample(
+            fc.array(
+              fc.record({
+                slot: fc.constantFrom(0, 1, 2),
+                action: fc.integer({ min: 0, max: 13 }),
+                variant: fc.integer({ min: 0, max: 11 }),
+              }),
+              { minLength: 40, maxLength: 40 },
+            ),
+            { seed: SEED, numRuns: RUNS },
+          );
+          for (const [index, steps] of choices.entries()) {
+            const trace = await walk(engine, steps, predicates);
+            const verdict = conform({
+              root: "KernelCoverage",
+              modules: MODULES,
+              config,
+              trace: [...trace],
+            });
+            if (verdict.status !== "conforms") {
+              console.log(
+                JSON.stringify({
+                  engine,
+                  name,
+                  killed: true,
+                  run: index,
+                  firstFailure: trace.map(({ action, params }) =>
+                    params === undefined ? action : (
+                      `${action}(${params.join(",")})`
+                    ),
+                  ),
+                  verdict: verdict.status,
+                }),
+              );
+              return;
+            }
+          }
+          console.log(
+            JSON.stringify({ engine, name, killed: false, runs: RUNS }),
+          );
+        }, 45_000);
+      }
+    }
+  },
+);

@@ -164,7 +164,6 @@ export function openFixture(
   const transport = createFakeTransport(atomicBatch);
   const session = kernel.openGeneration(
     transport.backend,
-    "transaction",
     "typegraph",
     "begin",
     transport.statements,
