@@ -3,7 +3,14 @@
  * - I-tail-O-facade: identity reads and mutations inside `store.transaction` and
  *   through `withOverrides(operation, { execute: record }, "restate")` reach
  *   the entered transaction/overlay backend, never the Store's root.
+ * - I-tail-O-root: each converted root-arm family in `schema-transition.ts`
+ *   (provisioning and kind-cascade probe) sends its statements through
+ *   `withBackendRead` / `withBackendWrite` to the same root backend as BASE.
  */
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
+import ts from "typescript";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
@@ -13,6 +20,10 @@ import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import { withOverrides } from "../src/backend/statements";
 import type { AdapterBackend, TransactionBackend } from "../src/backend/types";
+import {
+  ensureIdentitySchemaStorage,
+  identityKindCascadeNeeded,
+} from "../src/identity/schema-transition";
 import { createIdentityFacade } from "../src/identity/service-facade";
 import { createSqlSchema } from "../src/query/compiler/schema";
 import { renderPostgres, type SqlFragment } from "../src/query/sql-fragment";
@@ -20,6 +31,7 @@ import type {
   CompiledRowsSql,
   CompiledStatementSql,
 } from "../src/query/sql-intent";
+import { buildKindRegistry } from "../src/registry/builders";
 import { openTransactionSession } from "../src/store/operation-scope";
 import { storeRuntime } from "../src/store/runtime-port";
 import { requireDefined } from "../src/utils/presence";
@@ -248,6 +260,162 @@ describe("I-tail-O-facade: identity facade reads and mutations route through the
         mutationRecordedOnOverlay: true,
         readRecordedOnOverlay: true,
       });
+    },
+  );
+});
+
+const CONVERTED_ROOT_ARM_FUNCTIONS = new Set([
+  "ensureIdentitySchemaStorage",
+  "provisioningForCommit",
+  "provisionDerivedRelations",
+  "identityKindCascadeNeeded",
+]);
+
+const ROOT_STATEMENT_CALLS = new Set([
+  "dispatch",
+  "hasStatement",
+  "separationRebuildRequired",
+  "hasAssertionsTouchingKinds",
+]);
+
+function directRootBackendCallsInSchemaTransition(): readonly string[] {
+  const filePath = path.resolve(
+    import.meta.dirname,
+    "../src/identity/schema-transition.ts",
+  );
+  const sourceFile = ts.createSourceFile(
+    filePath,
+    readFileSync(filePath, "utf8"),
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  const directCalls: string[] = [];
+  const visitFunction = (functionName: string, node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      ROOT_STATEMENT_CALLS.has(node.expression.text) &&
+      node.arguments.length > 0 &&
+      node.arguments[0]?.getText(sourceFile) === "backend"
+    ) {
+      const { line } = sourceFile.getLineAndCharacterOfPosition(
+        node.getStart(sourceFile),
+      );
+      directCalls.push(
+        `${functionName}:${String(line + 1)} ${node.expression.text}(backend, ...)`,
+      );
+    }
+    ts.forEachChild(node, (child) => {
+      visitFunction(functionName, child);
+    });
+  };
+  for (const statement of sourceFile.statements) {
+    if (
+      ts.isFunctionDeclaration(statement) &&
+      statement.name !== undefined &&
+      CONVERTED_ROOT_ARM_FUNCTIONS.has(statement.name.text)
+    ) {
+      visitFunction(statement.name.text, statement);
+    }
+  }
+  return directCalls;
+}
+
+describe("I-tail-O-root: schema-transition root arms route through withBackendRead / withBackendWrite", () => {
+  it("routes every root-arm dispatch/hasStatement in schema-transition.ts through a backend bracket", () => {
+    expect(directRootBackendCallsInSchemaTransition()).toEqual([]);
+  });
+
+  it.each(ENGINES)(
+    "%s: provisioning root arms reach the wrapped root backend through the brackets",
+    async (engine) => {
+      const base = await openBackend(engine);
+      const schema = createSqlSchema(base.tableNames);
+      const registry = buildKindRegistry(identityGraph);
+      const calls: string[] = [];
+      const baseEnsure = requireDefined(base.ensureIdentityTables);
+      const baseDdl = requireDefined(base.identityTableDdl);
+      let reportSeparationMissing = false;
+
+      const wrapped = deriveBackend(base, {
+        ensureIdentityTables: (tables, options) => {
+          calls.push(
+            `ensureIdentityTables:${String(options.provisionMissing)}`,
+          );
+          if (reportSeparationMissing && !options.provisionMissing) {
+            return Promise.resolve(["identitySeparation"]);
+          }
+          return baseEnsure(tables, options);
+        },
+        identityTableDdl: (tables) => {
+          calls.push("identityTableDdl");
+          return baseDdl(tables);
+        },
+        execute: <T>(query: CompiledRowsSql): Promise<readonly T[]> => {
+          calls.push("execute");
+          return base.execute<T>(query);
+        },
+      });
+
+      const enableOutcome = await ensureIdentitySchemaStorage(wrapped, schema, {
+        graphId: GRAPH_ID,
+        enablement: true,
+        registry,
+      });
+      expect(enableOutcome).toEqual({ provisionInCommit: [] });
+      expect(calls).toEqual(["ensureIdentityTables:true"]);
+
+      calls.length = 0;
+      reportSeparationMissing = true;
+      const upgradeOutcome = await ensureIdentitySchemaStorage(
+        wrapped,
+        schema,
+        {
+          graphId: GRAPH_ID,
+          enablement: false,
+          registry,
+        },
+      );
+      expect(upgradeOutcome.provisionInCommit.length).toBeGreaterThan(0);
+      expect(calls).toContain("ensureIdentityTables:false");
+      expect(calls).toContain("execute");
+      expect(calls).toContain("identityTableDdl");
+    },
+  );
+
+  it.each(ENGINES)(
+    "%s: kind-cascade probe root arms reach the wrapped root backend through withBackendRead",
+    async (engine) => {
+      const base = await openBackend(engine);
+      const store = await createInitializedStore(identityGraph, base);
+      const alice = await store.nodes.Person.create({ name: "Alice" });
+      const bob = await store.nodes.Person.create({ name: "Bob" });
+      await store.identity.assertSame(alice, bob);
+
+      const schema = createSqlSchema(base.tableNames);
+      const calls: string[] = [];
+      const baseEnsure = requireDefined(base.ensureIdentityTables);
+      const wrapped = deriveBackend(base, {
+        ensureIdentityTables: (tables, options) => {
+          calls.push(
+            `ensureIdentityTables:${String(options.provisionMissing)}`,
+          );
+          return baseEnsure(tables, options);
+        },
+        execute: <T>(query: CompiledRowsSql): Promise<readonly T[]> => {
+          calls.push("execute");
+          return base.execute<T>(query);
+        },
+      });
+
+      const needed = await identityKindCascadeNeeded(
+        wrapped,
+        schema,
+        GRAPH_ID,
+        ["Person"],
+      );
+      expect(needed).toBe(true);
+      expect(calls).toEqual(["ensureIdentityTables:false", "execute"]);
     },
   );
 });
