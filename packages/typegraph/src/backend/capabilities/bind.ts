@@ -9,7 +9,10 @@
  * performs today.
  */
 import { ConfigurationError } from "../../errors";
-import { legacyBundleSource } from "../../store/operation-scope";
+import {
+  legacyBundleSource,
+  statementHandle,
+} from "../../store/operation-scope";
 import { createDataKeyedBag } from "../../utils/object";
 import { type Assert, type Equal } from "../../utils/type-assert";
 import type { PlainDispatchKey } from "../kernel/api";
@@ -18,6 +21,7 @@ import {
   statementMember,
   type StatementSource,
 } from "../statements";
+import { isDerivedFromGatewayCallLayer } from "../transaction-gateway";
 import { type GraphBackend } from "../types";
 import {
   BATCH_POINT_READ,
@@ -93,6 +97,33 @@ export type BundleBinding<M extends OptionalGraphBackendMember> = Required<
 export type PartialBundleBinding<M extends OptionalGraphBackendMember> =
   Readonly<Partial<Pick<GraphBackend, M>>> &
     Readonly<{ [BUNDLE_BINDING]: true }>;
+
+let claimsResolutionObserver: (() => void) | undefined;
+
+type ClaimsBinding = BundleBinding<(typeof CLAIMS)["core"][number]>;
+type ClaimsVerdict = Extract<
+  BundleVerdictOf<typeof CLAIMS>,
+  { supported: true }
+>;
+type ClaimsCacheEntry = Readonly<{
+  verdict: ClaimsVerdict;
+  target: object;
+  binding: ClaimsBinding;
+}>;
+
+/** Bound members live only as long as the received call-scoped source. */
+const CLAIMS_BINDINGS = new WeakMap<object, ClaimsCacheEntry>();
+
+/** @internal Observes each claims-member resolution, on a cache miss. */
+export function observeClaimsMemberResolution(
+  observer: () => void,
+): () => void {
+  const previous = claimsResolutionObserver;
+  claimsResolutionObserver = observer;
+  return () => {
+    claimsResolutionObserver = previous;
+  };
+}
 
 function portSurfaceCodeFor(bundle: CapabilityBundleId): string {
   const definition = CAPABILITY_BUNDLES.find(
@@ -241,7 +272,17 @@ export function claimsMembers(
   source: BundleSource<(typeof CLAIMS)["core"][number]>,
   verdict: Extract<BundleVerdictOf<typeof CLAIMS>, { supported: true }>,
 ): BundleBinding<(typeof CLAIMS)["core"][number]> {
-  return bindCore(source, verdict, CLAIMS);
+  const target = statementHandle(legacyBundleSource(source));
+  const cached = CLAIMS_BINDINGS.get(source);
+  if (cached?.verdict === verdict && cached.target === target) {
+    return Object.assign(createDataKeyedBag<unknown>(), cached.binding);
+  }
+  claimsResolutionObserver?.();
+  const binding = bindCore(source, verdict, CLAIMS);
+  if (isDerivedFromGatewayCallLayer(target)) {
+    CLAIMS_BINDINGS.set(source, { verdict, target, binding });
+  }
+  return binding;
 }
 
 /** Whether a supported statement-execution verdict can bind to this port. */
