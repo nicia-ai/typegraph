@@ -4,11 +4,21 @@
  * this module centralizes focused bootstrap dispatch plus the bucketed
  * orchestration used by index materialization.
  */
-import { dispatch, hasStatement } from "../backend/statements";
+import {
+  dispatch,
+  hasStatement,
+  type KeyedSource,
+} from "../backend/statements";
 import { type GraphBackend } from "../backend/types";
 import { settleAll } from "../utils/settle-all";
-import type { OperationEntry } from "./operation-scope";
 import { rootAdmitsConcurrentCalls } from "./root-savepoint-units";
+
+/** What a status-table ensure goes through: the focused ensures and the full bootstrap. */
+type StatusTableSource = KeyedSource<
+  | "ensureKindRemovalsTable"
+  | "ensureIndexMaterializationsTable"
+  | "bootstrapTables"
+>;
 
 /**
  * Idempotently ensure a per-verb status table exists, preferring the
@@ -24,7 +34,7 @@ import { rootAdmitsConcurrentCalls } from "./root-savepoint-units";
  * PostgreSQL focused ensures retry their catalog uniqueness race.
  */
 export async function ensureFocusedStatusTable(
-  source: OperationEntry,
+  source: StatusTableSource,
   key: "ensureKindRemovalsTable" | "ensureIndexMaterializationsTable",
 ): Promise<void> {
   switch (key) {

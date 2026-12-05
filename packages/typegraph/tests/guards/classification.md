@@ -183,3 +183,17 @@ which remain in the `pglite` project):
   (`tests/guards/transitional-ledger.test.ts`,
   `tests/guards/guards-project-completeness.test.ts`,
   `tests/guards/ratchet-helper.test.ts`).
+
+## Post-base upstream test files merged from `origin/feat/write-gateway` (`dcf32156`) (7)
+
+Audited when merging batches 12–16 into `phase0/g0`:
+
+| File | Class | Guard | Evidence |
+| --- | --- | --- | --- |
+| `tests/api-report-normalize.test.ts` | behavioural | no | Unit tests `scripts/api-report-normalize.ts` ZodEnum normalization rules on synthetic strings. |
+| `tests/identity-source-types.test.ts` | behavioural | no | Compile-time `expectTypeOf` type pins on `IdentityTarget`, `lockIdentityGraph`, and clock/owner readers (no static scan or committed baseline/allowlist). |
+| `tests/identity-statement-source.test.ts` | behavioural | no | SQLite + PGlite runtime suite verifying identity statements and locks execute through `StatementSource`. |
+| `tests/root-entry-brackets.test.ts` | behavioural | no | SQLite + PGlite runtime suite (`K2-O6`, `K2-O7`) for `entryOperation`, `withEntryOperation`, `withBackendRead`, and `withBackendWrite`. |
+| `tests/search-sync-source-types.test.ts` | behavioural | no | Compile-time `expectTypeOf` / `@ts-expect-error` type pins for `FulltextSyncContext`, `EmbeddingSyncContext`, and `ensureFocusedStatusTable`. |
+| `tests/search-sync-source.test.ts` | behavioural | no | SQLite + PGlite runtime suite verifying fulltext and embedding sync route writes through keyed sources. |
+| `tests/write-guard-source-types.test.ts` | behavioural | no | Compile-time `expectTypeOf` type pins for `ConstraintContext["backend"]` and `AcyclicityProbeContext["target"]` ("write guard" = runtime constraint/acyclicity check, not a static ratchet/inventory/allowlist). |

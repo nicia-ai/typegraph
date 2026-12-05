@@ -12,6 +12,7 @@ import {
 } from "@microsoft/api-extractor";
 
 import { reportNameForExport } from "./api-report-names";
+import { normalizeZodEnumMemberOrder } from "./api-report-normalize";
 
 type PackageExport = Readonly<{ types: string }>;
 type PackageManifest = Readonly<{
@@ -1596,8 +1597,8 @@ async function verifyReport(reportFileName: string): Promise<boolean> {
     readFile(path.join(REPORT_FOLDER, reportFileName), "utf8"),
     readFile(path.join(VERIFY_REPORT_FOLDER, reportFileName), "utf8"),
   ]);
-  const stableExpected = stableApiReport(expected);
-  const stableActual = stableApiReport(actual);
+  const stableExpected = normalizeZodEnumMemberOrder(stableApiReport(expected));
+  const stableActual = normalizeZodEnumMemberOrder(stableApiReport(actual));
   if (stableExpected === stableActual) return true;
   await printReportDifference(reportFileName, stableExpected, stableActual);
   return false;

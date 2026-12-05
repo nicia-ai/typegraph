@@ -160,20 +160,20 @@ const CALL_SITES: readonly InventoryEntry[] = [
   {
     file: "identity/service-read.ts",
     symbol: "lockIdentityGraph",
-    kind: "resolve-call",
+    kind: "facade-read",
     ordinal: 1,
     site: "J3",
     reason:
-      "lockIdentityGraph resolves the plan for the per-graph identity advisory lock.",
+      "lockIdentityGraph reads the identity-bound plan for the per-graph identity advisory lock.",
   },
   {
     file: "identity/service-read.ts",
     symbol: "lockIdentityEnablementNodes",
-    kind: "resolve-call",
+    kind: "facade-read",
     ordinal: 1,
     site: "J4",
     reason:
-      "lockIdentityEnablementNodes resolves the plan for the enablement drain's relation lock.",
+      "lockIdentityEnablementNodes reads the identity-bound plan for the enablement drain's relation lock.",
   },
   {
     file: "identity/schema-transition.ts",

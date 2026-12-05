@@ -16,9 +16,10 @@ import { asCompiledSelectSql } from "../query/sql-intent";
 import { type KindRegistry } from "../registry/kind-registry";
 import {
   enterOperation,
+  isRootBackend,
   openTransactionSession,
+  type Operation,
   type OperationEntry,
-  operationEntryBackend,
   type StoreTransactionBackend,
 } from "../store/operation-scope";
 import {
@@ -134,17 +135,15 @@ function requireAtomicIdentityBackend(
  */
 async function runOnTransactionIfSupported(
   entry: OperationEntry,
-  fn: (operation: OperationEntry, target: Backend) => Promise<void>,
+  fn: (operation: Operation) => Promise<void>,
 ): Promise<void> {
-  const backend = operationEntryBackend(entry);
-  if ("transaction" in backend) {
-    await backend.transaction(async (transaction: StoreTransactionBackend) => {
-      const operation = enterOperation(openTransactionSession(transaction));
-      await fn(operation, operation.backend);
+  if (isRootBackend(entry)) {
+    await entry.transaction(async (transaction: StoreTransactionBackend) => {
+      await fn(enterOperation(openTransactionSession(transaction)));
     });
     return;
   }
-  await fn(entry, backend);
+  await fn(entry);
 }
 
 /**
@@ -158,16 +157,13 @@ export async function rebuildIdentityClosureForContext<G extends GraphDef>(
   // Where `ctx.backend` came from: the root, or the operation whose handle it is.
   entry: OperationEntry,
 ): Promise<void> {
-  requireAtomicIdentityBackend(ctx.backend, ctx.graphId);
+  requireAtomicIdentityBackend(entry, ctx.graphId);
 
-  async function rebuildAtTarget(
-    operation: OperationEntry,
-    target: Backend,
-  ): Promise<void> {
-    await lockIdentityGraph(target, ctx.graphId);
+  async function rebuildAtTarget(operation: Operation): Promise<void> {
+    await lockIdentityGraph(operation, ctx.graphId);
     await withRecordedIdentityMutationTarget(
       operation,
-      target,
+      operation,
       async (rawTarget) => {
         const activeKinds = identityActiveKinds(ctx.registry);
         const snapshot = await loadSnapshot(
@@ -190,8 +186,8 @@ export async function rebuildIdentityClosureForContext<G extends GraphDef>(
     );
   }
 
-  await runOnTransactionIfSupported(entry, async (operation, target) =>
-    rebuildAtTarget(operation, target),
+  await runOnTransactionIfSupported(entry, async (operation) =>
+    rebuildAtTarget(operation),
   );
 }
 
@@ -200,13 +196,13 @@ export async function validateIdentityForContext<G extends GraphDef>(
   // Where `ctx.backend` came from: the root, or the operation whose handle it is.
   entry: OperationEntry,
 ): Promise<void> {
-  requireAtomicIdentityBackend(ctx.backend, ctx.graphId);
+  requireAtomicIdentityBackend(entry, ctx.graphId);
 
-  async function validateAtTarget(target: Backend): Promise<void> {
-    await lockIdentityGraph(target, ctx.graphId);
+  async function validateAtTarget(operation: Operation): Promise<void> {
+    await lockIdentityGraph(operation, ctx.graphId);
     const activeKinds = identityActiveKinds(ctx.registry);
     const snapshot = await loadSnapshot(
-      target,
+      operation,
       ctx.schema,
       ctx.graphId,
       undefined,
@@ -215,22 +211,22 @@ export async function validateIdentityForContext<G extends GraphDef>(
     );
     validateSnapshotIntegrity(snapshot, ctx.registry, ctx.graphId);
     await assertClosureMatchesComponents(
-      target,
+      operation,
       ctx.schema,
       ctx.graphId,
       snapshot.components,
     );
     assertSeparationMatchesProjection(
       ctx.graphId,
-      await readSeparationForGraph(target, ctx.schema, ctx.graphId),
+      await readSeparationForGraph(operation, ctx.schema, ctx.graphId),
       buildSeparationProjection(snapshot.assertions, (ref) =>
         snapshotClassKey(snapshot, ref),
       ),
     );
   }
 
-  await runOnTransactionIfSupported(entry, async (_operation, target) =>
-    validateAtTarget(target),
+  await runOnTransactionIfSupported(entry, async (operation) =>
+    validateAtTarget(operation),
   );
 }
 

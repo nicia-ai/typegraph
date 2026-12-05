@@ -118,27 +118,27 @@
     },
     "raw:recorded-capture": {
       "floor": 22,
-      "baseline": 22
+      "baseline": 23
     },
     "raw:search-sync": {
       "floor": 0,
-      "baseline": 0
+      "baseline": 8
     },
     "raw:store": {
       "floor": 16,
-      "baseline": 16
+      "baseline": 17
     },
     "read-only-guarantee:rows": {
-      "floor": 127,
-      "baseline": 127
+      "floor": 124,
+      "baseline": 124
     },
     "registry:transaction-binding-keyed": {
       "floor": 2,
       "baseline": 2
     },
     "registry:transaction-member-probes": {
-      "floor": 2,
-      "baseline": 2
+      "floor": 1,
+      "baseline": 1
     },
     "write-pipeline:managed-write-entry-points": {
       "floor": 2,

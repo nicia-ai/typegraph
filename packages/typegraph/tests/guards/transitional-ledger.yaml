@@ -2,6 +2,33 @@ version: 1
 later_than_L:
   - K2b-2
 rows:
+  - id: raw-recorded-capture-i-early
+    family: raw:recorded-capture
+    count: 1
+    owner: L
+    stage: L
+    reason: "readRevisionOriginFrom takes StatementSource whose legacy arm admits a raw transaction (C6b I-early)"
+    removal:
+      kind: family-at-or-below-floor
+      family: raw:recorded-capture
+  - id: raw-search-sync-w2a
+    family: raw:search-sync
+    count: 8
+    owner: L
+    stage: L
+    reason: "search-sync KeyedSource legacy arm counted as raw until legacy-arm deletion (C6b W2a)"
+    removal:
+      kind: family-at-or-below-floor
+      family: raw:search-sync
+  - id: raw-store-w2a
+    family: raw:store
+    count: 1
+    owner: L
+    stage: L
+    reason: "store KeyedSource legacy arm counted as raw until legacy-arm deletion (C6b W2a)"
+    removal:
+      kind: family-at-or-below-floor
+      family: raw:store
   - id: stop8-overlay
     family: none
     count: 0

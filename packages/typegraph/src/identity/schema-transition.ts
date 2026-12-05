@@ -27,7 +27,6 @@ import { asCompiledRowsSql } from "../query/sql-intent";
 import { type KindRegistry } from "../registry/kind-registry";
 import {
   type Operation,
-  type OperationBackend,
   type OperationEntry,
   storeSchemaWriteTransaction,
 } from "../store/operation-scope";
@@ -672,19 +671,18 @@ async function bindSchemaCommitCapture<Engine extends TransactionBackend>(
   capture: SchemaCommitCapture | undefined,
 ): Promise<RecordedTransactionScope | undefined> {
   if (capture === undefined) return;
-  const target: OperationBackend = operation.backend;
   if (
     capture.source === "database" &&
-    !(await graphCapturesRecordedHistory(target, schema, graphId))
+    !(await graphCapturesRecordedHistory(operation, schema, graphId))
   ) {
     return;
   }
   return createRecordedTransactionScope(
     operation,
-    target,
+    operation.backend,
     capture.batchPointRead,
     schema,
-    transactionOwnsSqliteWriteLock(target),
+    transactionOwnsSqliteWriteLock(operation.backend),
   );
 }
 
@@ -721,7 +719,6 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
   }>,
 ): (operation: Operation<SchemaCommitPreflightBackend>) => Promise<void> {
   return async (operation: Operation<SchemaCommitPreflightBackend>) => {
-    const target = operation.backend;
     await provisionDerivedRelationsInCommit(
       operation,
       ctx.graphId,
@@ -729,8 +726,8 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
     );
     // Taken before this step binds its capture scope, and on the transaction
     // itself: no memo of this session covers it yet.
-    await lockRecordedGraphWrite(target, ctx.graphId, undefined);
-    await lockIdentityGraph(target, ctx.graphId);
+    await lockRecordedGraphWrite(operation, ctx.graphId, undefined);
+    await lockIdentityGraph(operation, ctx.graphId);
     const captureScope = await bindSchemaCommitCapture(
       operation,
       ctx.schema,
@@ -748,12 +745,12 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
       // note to what actually changed rather than fabricating a boundary on a
       // commit that changed nothing.
       const before = await snapshotIdentityClosureClasses(
-        target,
+        operation,
         ctx.schema,
         ctx.graphId,
       );
       if (options.enablement) {
-        await lockIdentityEnablementNodes(target, ctx.schema);
+        await lockIdentityEnablementNodes(operation, ctx.schema);
         // Enablement must not ADOPT rows the rebuild below cannot see. A database
         // that was identity-enabled before, disabled, and then evolved can hold
         // assertions for kinds this schema never registers; they would stay
@@ -761,7 +758,7 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
         // On a true first enablement the ledger is empty and this is one scan.
         await withRecordedIdentityMutationTarget(
           operation,
-          target,
+          operation,
           (rawTarget, touch) =>
             purgeAssertionsWithUnregisteredKinds(
               rawTarget,
@@ -783,7 +780,7 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
         droppedNodeKinds.length > 0 ?
           await withRecordedIdentityMutationTarget(
             operation,
-            target,
+            operation,
             (rawTarget, touch) =>
               deleteAssertionsTouchingKinds(
                 rawTarget,
@@ -795,11 +792,11 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
           )
         : [];
       await rebuildIdentityClosureForContext(
-        { ...ctx, backend: target },
+        { ...ctx, backend: operation.backend },
         operation,
       );
       const transitions = await diffFullRebuildTransitions(
-        target,
+        operation,
         ctx,
         before,
         true,
@@ -807,7 +804,7 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
       if (transitions.length > 0) {
         await withRecordedIdentityMutationTarget(
           operation,
-          target,
+          operation,
           (_rawTarget, _touch, noteTransition) => {
             noteClassTransitions(ctx.graphId, noteTransition, transitions, {
               cause:
@@ -890,11 +887,10 @@ export function identityKindCascadePreflight(
   return async <Engine extends TransactionBackend>(
     operation: Operation<Engine>,
   ) => {
-    const target: OperationBackend = operation.backend;
     // Taken before this step binds its capture scope, and on the transaction
     // itself: no memo of this session covers it yet.
-    await lockRecordedGraphWrite(target, ctx.graphId, undefined);
-    await lockIdentityGraph(target, ctx.graphId);
+    await lockRecordedGraphWrite(operation, ctx.graphId, undefined);
+    await lockIdentityGraph(operation, ctx.graphId);
     const captureScope = await bindSchemaCommitCapture(
       operation,
       ctx.schema,
@@ -907,7 +903,7 @@ export function identityKindCascadePreflight(
     try {
       await withRecordedIdentityMutationTarget(
         operation,
-        target,
+        operation,
         (rawTarget, touch) =>
           deleteAssertionsTouchingKinds(
             rawTarget,

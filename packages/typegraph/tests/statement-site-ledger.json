@@ -403,7 +403,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 3
+        "b": 2
       },
       "baseline": {
         "s": 0,
@@ -411,7 +411,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 3
+        "b": 2
       }
     },
     "src/identity/service-interchange-write.ts": {
@@ -421,7 +421,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 2
+        "b": 0
       },
       "baseline": {
         "s": 0,
@@ -429,7 +429,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 2
+        "b": 0
       }
     },
     "src/identity/service-maintenance.ts": {
@@ -437,17 +437,17 @@
         "s": 1,
         "p": 0,
         "d": 0,
-        "o": 1,
+        "o": 0,
         "v": 0,
-        "b": 10
+        "b": 0
       },
       "baseline": {
         "s": 1,
         "p": 0,
         "d": 0,
-        "o": 1,
+        "o": 0,
         "v": 0,
-        "b": 10
+        "b": 0
       }
     },
     "src/identity/service-mutation.ts": {
@@ -475,7 +475,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 2
+        "b": 0
       },
       "baseline": {
         "s": 0,
@@ -483,7 +483,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 2
+        "b": 0
       }
     },
     "src/identity/service-types.ts": {
@@ -1015,7 +1015,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 0
       },
       "baseline": {
         "s": 0,
@@ -1023,7 +1023,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 0
       }
     },
     "src/store/algorithms/breadth-first.ts": {
@@ -1249,7 +1249,7 @@
         "d": 0,
         "o": 1,
         "v": 0,
-        "b": 3
+        "b": 2
       },
       "baseline": {
         "s": 1,
@@ -1257,7 +1257,7 @@
         "d": 0,
         "o": 1,
         "v": 0,
-        "b": 3
+        "b": 2
       }
     },
     "src/store/claims/composition-windows.ts": {
@@ -1465,7 +1465,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 4
+        "b": 0
       },
       "baseline": {
         "s": 0,
@@ -1473,7 +1473,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 4
+        "b": 0
       }
     },
     "src/store/execution-lifetime.ts": {
@@ -1537,7 +1537,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 3
+        "b": 0
       },
       "baseline": {
         "s": 0,
@@ -1545,7 +1545,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 3
+        "b": 0
       }
     },
     "src/store/history-store-backend.ts": {
@@ -1898,7 +1898,7 @@
         "d": 0,
         "o": 0,
         "v": 1,
-        "b": 58
+        "b": 50
       },
       "baseline": {
         "s": 6,
@@ -1906,7 +1906,7 @@
         "d": 0,
         "o": 0,
         "v": 1,
-        "b": 58
+        "b": 50
       }
     },
     "src/store/operations/node-row-locks.ts": {
@@ -2096,7 +2096,7 @@
         "d": 1,
         "o": 3,
         "v": 0,
-        "b": 11
+        "b": 7
       },
       "baseline": {
         "s": 1,
@@ -2104,7 +2104,7 @@
         "d": 1,
         "o": 3,
         "v": 0,
-        "b": 11
+        "b": 7
       },
       "projectionMembers": ["createRecordedBackend"]
     },
@@ -2115,7 +2115,7 @@
         "d": 1,
         "o": 0,
         "v": 0,
-        "b": 7
+        "b": 6
       },
       "baseline": {
         "s": 1,
@@ -2123,7 +2123,7 @@
         "d": 1,
         "o": 0,
         "v": 0,
-        "b": 7
+        "b": 6
       }
     },
     "src/store/recorded-capture/flush.ts": {
@@ -2364,6 +2364,24 @@
         "b": 1
       }
     },
+    "src/store/statements.ts": {
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      }
+    },
     "src/store/store-analysis.ts": {
       "floor": {
         "s": 0,
@@ -2389,7 +2407,7 @@
         "d": 5,
         "o": 16,
         "v": 3,
-        "b": 89
+        "b": 82
       },
       "baseline": {
         "s": 12,
@@ -2397,7 +2415,7 @@
         "d": 5,
         "o": 16,
         "v": 3,
-        "b": 89
+        "b": 82
       }
     },
     "src/store/subgraph.ts": {
