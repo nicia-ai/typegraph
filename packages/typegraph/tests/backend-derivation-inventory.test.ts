@@ -164,7 +164,7 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "backend/kernel/surface.ts",
-    line: "generation.surface = deriveTransactionSessionBackend<TransactionBackend>(",
+    line: "const surface = deriveTransactionSessionBackend<TransactionBackend>(",
     reason:
       "the kernel's session surface, built once per session; §15 ruling 2 / N15",
   },
