@@ -1,11 +1,29 @@
-import { dispatch, hasStatement } from "../backend/statements";
+import {
+  dispatch,
+  hasStatement,
+  type KeyedSource,
+} from "../backend/statements";
 import {
   type EdgeRow,
   type InsertEdgeParams,
   type InsertNodeParams,
   type NodeRow,
 } from "../backend/types";
-import { type StatementBackend } from "./operation-scope";
+
+type NodeInsertSource = KeyedSource<
+  | "insertNode"
+  | "insertNodeIfAbsent"
+  | "insertNodeNoReturn"
+  | "insertNodesBatch"
+  | "insertNodesBatchReturning"
+>;
+
+type EdgeInsertSource = KeyedSource<
+  | "insertEdge"
+  | "insertEdgeNoReturn"
+  | "insertEdgesBatch"
+  | "insertEdgesBatchReturning"
+>;
 
 export type InsertDispatch<Params, Row> = Readonly<{
   one: (params: Params) => Promise<Row>;
@@ -17,7 +35,7 @@ export type InsertDispatch<Params, Row> = Readonly<{
 }>;
 
 export function nodeInsertDispatch(
-  source: StatementBackend,
+  source: NodeInsertSource,
 ): InsertDispatch<InsertNodeParams, NodeRow> {
   return {
     one: (params) => dispatch(source, "insertNode", params),
@@ -49,7 +67,7 @@ export async function runInsertIfAbsent<Params, Row>(
 }
 
 export function edgeInsertDispatch(
-  source: StatementBackend,
+  source: EdgeInsertSource,
 ): InsertDispatch<InsertEdgeParams, EdgeRow> {
   return {
     one: (params) => dispatch(source, "insertEdge", params),

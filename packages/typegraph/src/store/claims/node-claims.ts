@@ -43,11 +43,7 @@ import {
 import { type KindRegistry } from "../../registry/kind-registry";
 import { requireDefined } from "../../utils/presence";
 import { encodeTupleKey } from "../../utils/tuple-key";
-import {
-  type OperationEntry,
-  operationEntrySession,
-  type StatementBackend,
-} from "../operation-scope";
+import { type OperationEntry, operationEntrySession } from "../operation-scope";
 import { constraintFenceRefusal } from "../operations/write-transaction";
 import { type GraphWriteLock } from "../recorded-capture/clock";
 import {
@@ -76,7 +72,7 @@ export type UniquenessContext = Readonly<{
   graph: GraphDef;
   graphId: string;
   registry: KindRegistry;
-  backend: StatementBackend;
+  backend: StatementSource;
   /** The threaded `uniqueSidecarBatch` verdict — never re-resolved here. */
   uniqueSidecarBatch: BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH>;
 }>;
@@ -395,7 +391,7 @@ async function issuingClaims(
  */
 function claimFenceRefusal(
   ctx: Readonly<{ graphId: string }>,
-  backend: StatementBackend,
+  backend: StatementSource,
   entries: readonly NodeClaimEntry[],
 ): ConfigurationError | undefined {
   const gating = entries.find((entry) => entry.placement === "pre-insert");
@@ -941,7 +937,7 @@ async function giveBackClaims(
 async function withNodeCreateClaimsIssuedBy<T>(
   ctx: NodeClaimContext,
   items: readonly NodeClaimItem[],
-  backend: StatementBackend,
+  backend: StatementSource,
   issue: ClaimIssuer,
   gatedInsert: () => Promise<T>,
 ): Promise<T> {
@@ -980,7 +976,7 @@ async function withNodeCreateClaimsIssuedBy<T>(
 export function withNodeCreateClaims<T>(
   ctx: NodeClaimContext,
   item: NodeClaimItem,
-  backend: StatementBackend,
+  backend: StatementSource,
   gatedInsert: () => Promise<T>,
 ): Promise<T> {
   return withNodeCreateClaimsIssuedBy(
@@ -999,7 +995,7 @@ export function withNodeCreateClaims<T>(
 export function withNodeCreateClaimsBatch<T>(
   ctx: NodeClaimContext,
   items: readonly NodeClaimItem[],
-  backend: StatementBackend,
+  backend: StatementSource,
   gatedInsert: () => Promise<T>,
 ): Promise<T> {
   return withNodeCreateClaimsIssuedBy(

@@ -615,7 +615,7 @@ export function classifyAccess(
 }
 
 /** The BUNDLE_BINDING brand skip (I21) — see the docblock's §The brand skip. */
-function isBrandSkipped(
+export function isBundleBindingReceiver(
   checker: ts.TypeChecker,
   receiverType: ts.Type,
 ): boolean {
@@ -831,7 +831,7 @@ export function scanBundleMemberAccesses(): BundleMemberAccessScan {
         );
         if (
           candidate.facade === true ||
-          !isBrandSkipped(checker, nonNullableReceiver)
+          !isBundleBindingReceiver(checker, nonNullableReceiver)
         ) {
           const arm =
             candidate.facade === true ?

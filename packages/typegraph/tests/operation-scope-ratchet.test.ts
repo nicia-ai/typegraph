@@ -95,20 +95,36 @@ import {
  */
 const RAW_STATEMENT_TARGET_BASELINE = {
   "operations/edge": 9,
-  "operations/node": 7,
+  // Transitional +2 (owner: L): `assertNodeUpdatePreconditionSupported` and
+  // `nodeRowPrecondition` take `StatementSource`, whose legacy arm admits a
+  // raw transaction.
+  "operations/node": 9,
   "operations/composition": 15,
-  "operations/write": 2,
+  // Transitional +6 (owner: L): `bundledRootAutocommitBackendOf`,
+  // `isSchemaFencedInsertEligibleSource`, `canFuseSchemaFenceInFirstWrite`,
+  // `isAutocommitSingleStatementWrite`, `resolveWriteTransactionMode`, and
+  // `constraintFenceRefusal` take `StatementSource`/`BoundarySource`, whose
+  // legacy arm admits a raw transaction.
+  "operations/write": 8,
   // Transitional +1 (owner: L): `readRevisionOriginFrom` takes a
   // `StatementSource`, whose legacy arm admits a raw transaction. Deleting
   // that arm returns this family to 22.
   "recorded-capture": 23,
-  claims: 16,
+  // Transitional +8 (owner: L): `withNodeCreateClaims`,
+  // `withNodeCreateClaimsBatch`, `releaseNodeClaims`,
+  // `hardDeleteClaimsByNodeIds`, `withNodeClaimTransition`,
+  // `requireBatchProbe`, `validateResolvedNodeClaims`, and
+  // `applyResolvedNodeClaims` take `StatementSource` (directly or via
+  // `UniquenessContext`), whose legacy arm admits a raw transaction.
+  claims: 24,
   // transitional: owner L, removed by the legacy-arm deletion
   "search-sync": 8,
   collections: 0,
   // Iterative algorithms hold a root or operation-scoped statement target.
-  // The 17th is transitional: owner L, removed by the legacy-arm deletion.
-  store: 17,
+  // Transitional +4 (owner: L, removed by the legacy-arm deletion): the 17th
+  // plus `nodeInsertDispatch`, `edgeInsertDispatch`, and
+  // `assertClearValidToSupported`.
+  store: 20,
 } as const satisfies Record<StoreFamily, number>;
 
 /**
@@ -130,6 +146,7 @@ const MINT_SITES = [
     route: "generic-instantiation",
   },
   { file: MINT_MODULE, function: "scopeWriteFrameTarget", route: "assertion" },
+  { file: MINT_MODULE, function: "legacyBundleSource", route: "assertion" },
   { file: MINT_MODULE, function: "unkeyedSource", route: "assertion" },
 ] as const;
 

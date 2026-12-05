@@ -1,6 +1,6 @@
+import { isRootBackend } from "../../store/operation-scope";
+import { operationFacts, type StatementSource } from "../statements";
 import type {
-  BackendIdentity,
-  GraphBackend,
   ManagedNodeCreatePlan,
   NodeInsertClaim,
   NodeInsertProjection,
@@ -10,8 +10,7 @@ import {
   supportsAtomicNodeClaims,
 } from "./atomic-mutation-program";
 
-export type NodeProjectionInsertTarget = BackendIdentity &
-  Pick<GraphBackend, "commands">;
+export type NodeProjectionInsertTarget = StatementSource;
 
 export type NodeInsertProjectionRequirements = Readonly<{
   fulltext: boolean;
@@ -22,11 +21,12 @@ export function supportsNodeInsertProjectionRequirements(
   target: NodeProjectionInsertTarget,
   requirements: NodeInsertProjectionRequirements,
 ): boolean {
+  const facts = operationFacts(target);
   return (
     (!requirements.fulltext ||
-      target.fulltextStrategy?.buildSyncFromInsertedNode !== undefined) &&
+      facts.fulltextStrategy?.buildSyncFromInsertedNode !== undefined) &&
     (!requirements.embedding ||
-      target.vectorStrategy?.buildUpsertFromInsertedNode !== undefined)
+      facts.vectorStrategy?.buildUpsertFromInsertedNode !== undefined)
   );
 }
 
@@ -64,8 +64,8 @@ export function supportsNodeInsertProjections(
  */
 function supportsNodeInsertClaims(target: NodeProjectionInsertTarget): boolean {
   return (
-    !("transaction" in target) &&
-    target.capabilities.atomicNodeInsertClaims === true
+    !isRootBackend(target) &&
+    operationFacts(target).capabilities.atomicNodeInsertClaims === true
   );
 }
 
@@ -192,12 +192,12 @@ export function supportsNodeCreatePlan(
       };
   const rootClaimFusion =
     input.allowNonTransactionalClaims === true &&
-    target.capabilities.atomicNodeInsertClaims === true &&
+    operationFacts(target).capabilities.atomicNodeInsertClaims === true &&
     ordinaryPlan !== undefined &&
     supportsNonTransactionalNodeClaimPlan(ordinaryPlan);
   return (
     (supportsNodeInsertClaims(target) ||
-      ("transaction" in target && rootClaimFusion)) &&
+      (isRootBackend(target) && rootClaimFusion)) &&
     supportsNodeInsertProjectionRequirements(target, {
       fulltext: input.projections.some(
         (projection) => projection.kind === "fulltext",
