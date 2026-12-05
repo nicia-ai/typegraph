@@ -6,7 +6,11 @@ import {
   DEFAULT_KERNEL_PREDICATES,
   kernelRefusalOf,
 } from "../../src/backend/kernel";
-import type { CallResult, NetEffect } from "../../src/backend/kernel/api";
+import type {
+  CallResult,
+  KernelOperation,
+  NetEffect,
+} from "../../src/backend/kernel/api";
 import { createFakeBackend } from "./fake-backend";
 
 const CHARGE = { effect: () => 0 };
@@ -25,7 +29,6 @@ function setup(optionalInsert: "present" | "absent" = "present") {
   });
   const session = kernel.openGeneration(
     fake.backend,
-    "transaction",
     "typegraph",
     "begin",
     fake.statements,
@@ -172,5 +175,137 @@ describe("KT-5(q) query bracket", () => {
       { result: "ok", net: "no" },
       { result: "ok", net: "no" },
     ]);
+  });
+});
+
+/**
+ * KT-5(q) through `startCall` + `endCallSettled`: a write call's bracket,
+ * which the Store opens and settles itself, ends with the result `runQuery`
+ * derives.
+ */
+async function settledBracket<T>(
+  run: ReturnType<typeof setup>,
+  body: (operation: KernelOperation) => Promise<T>,
+): Promise<T> {
+  const operation = run.kernel.startCall(run.session, CHARGE, "write");
+  let value: T;
+  try {
+    value = await body(operation);
+  } catch (error) {
+    run.kernel.endCallSettled(operation, "threw", "no");
+    throw error;
+  }
+  run.kernel.endCallSettled(operation, "returned", "no");
+  return value;
+}
+
+describe("KT-5(q) through endCallSettled", () => {
+  it("(q1) records a returned call as ok/no", async () => {
+    const run = setup();
+    await expect(settledBracket(run, () => Promise.resolve(42))).resolves.toBe(
+      42,
+    );
+    expect(run.seen).toEqual([{ result: "ok", net: "no" }]);
+    expect(run.kernel.view(run.session).calls.size).toBe(0);
+  });
+
+  it("(q2) records a live MEMBER_ABSENT refusal as failure/no", async () => {
+    const run = setup("absent");
+    let error: unknown;
+    try {
+      await settledBracket(run, (operation) =>
+        run.kernel.dispatch(operation, "insertNodeIfAbsent", {
+          graphId: "g",
+          kind: "Person",
+          id: "p",
+          props: {},
+        }),
+      );
+    } catch (error_) {
+      error = error_;
+    }
+    expect(kernelRefusalOf(error)?.code).toBe("MEMBER_ABSENT");
+    expect(run.seen).toEqual([{ result: "failure", net: "no" }]);
+    expect(run.kernel.view(run.session).doomed).toBe(false);
+  });
+
+  it("(q3a) records a call started on a doomed generation as refused/no, whether it threw or returned", async () => {
+    const run = setup();
+    const failer = run.kernel.startCall(run.session, CHARGE, "write");
+    run.kernel.endCall(failer, "failure", "yes");
+    let error: unknown;
+    try {
+      await settledBracket(run, (operation) =>
+        run.kernel.dispatch(operation, "getNode", "g", "Person", "p"),
+      );
+    } catch (error_) {
+      error = error_;
+    }
+    expect(kernelRefusalOf(error)?.code).toBe("GENERATION_DOOMED");
+    await expect(
+      settledBracket(run, () => Promise.resolve("caught")),
+    ).resolves.toBe("caught");
+    expect(run.seen.slice(-2)).toEqual([
+      { result: "refused", net: "no" },
+      { result: "refused", net: "no" },
+    ]);
+    expect(run.kernel.view(run.session).calls.size).toBe(0);
+  });
+
+  it("(q3b) records a mid-call doom as refused/no", async () => {
+    const run = setup();
+    const failer = run.kernel.startCall(run.session, CHARGE, "write");
+    let error: unknown;
+    try {
+      await settledBracket(run, async (operation) => {
+        await run.kernel.dispatch(operation, "getNode", "g", "Person", "p");
+        run.kernel.endCall(failer, "failure", "yes");
+        await run.kernel.dispatch(operation, "getNode", "g", "Person", "p");
+      });
+    } catch (error_) {
+      error = error_;
+    }
+    expect(kernelRefusalOf(error)?.code).toBe("GENERATION_DOOMED");
+    expect(run.seen.at(-1)).toEqual({ result: "refused", net: "no" });
+  });
+
+  it("(q3c) records a mid-call engine end as refused/no", async () => {
+    const run = setup();
+    let error: unknown;
+    try {
+      await settledBracket(run, async (operation) => {
+        await run.kernel.dispatch(operation, "getNode", "g", "Person", "p");
+        run.kernel.engineEnded(run.session, "ended");
+        await run.kernel.dispatch(operation, "getNode", "g", "Person", "p");
+      });
+    } catch (error_) {
+      error = error_;
+    }
+    expect(kernelRefusalOf(error)?.code).toBe("ENGINE_ENDED");
+    expect(run.seen.at(-1)).toEqual({ result: "refused", net: "no" });
+  });
+
+  it("(q4) records a thrown ordinary error as failure/no", async () => {
+    const run = setup();
+    const failure = new Error("write failure");
+    await expect(
+      settledBracket(run, () => Promise.reject(failure)),
+    ).rejects.toBe(failure);
+    expect(run.seen).toEqual([{ result: "failure", net: "no" }]);
+    expect(run.kernel.view(run.session).doomed).toBe(false);
+  });
+
+  it("(q6) refuses to end a call twice", () => {
+    const run = setup();
+    const operation = run.kernel.startCall(run.session, CHARGE, "write");
+    run.kernel.endCallSettled(operation, "returned", "no");
+    let error: unknown;
+    try {
+      run.kernel.endCallSettled(operation, "returned", "no");
+    } catch (error_) {
+      error = error_;
+    }
+    expect(kernelRefusalOf(error)?.code).toBe("CALL_ENDED");
+    expect(run.seen).toEqual([{ result: "ok", net: "no" }]);
   });
 });

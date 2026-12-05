@@ -13,13 +13,7 @@ function open(
   owner: "typegraph" | "caller" = "typegraph",
   kind: "begin" | "adopted" = "begin",
 ) {
-  return kernel.openGeneration(
-    fake.backend,
-    "transaction",
-    owner,
-    kind,
-    fake.statements,
-  );
+  return kernel.openGeneration(fake.backend, owner, kind, fake.statements);
 }
 
 async function expectEndedRefusal(

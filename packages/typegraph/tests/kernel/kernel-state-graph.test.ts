@@ -14,7 +14,6 @@ describe("KT-1 kernel state graph", () => {
       const kernel = createKernel({});
       const session = kernel.openGeneration(
         fake.backend,
-        "transaction",
         "typegraph",
         "begin",
         fake.statements,

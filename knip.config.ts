@@ -20,9 +20,9 @@ const config: KnipConfig = {
         // Run in a child process by kernel-heap.test.ts, so its heap is
         // measured apart from the test runner's; never imported.
         "tests/kernel/kernel-heap-child.ts",
-        // transitional: imported by the KT-3 predicate-mutant sweep (KT round
-        // 4); remove this entry when that test lands.
-        "tests/kernel/predicate-mutants.ts",
+        // Opt-in KT-4 model walk and its spawned corpus builder.
+        "tests/kernel/kt4-exhaustive.ts",
+        "tests/kernel/kt4-corpus.ts",
       ],
       // `cloudflare:test` / `cloudflare:workers` are workerd virtual
       // modules provided by the pool at runtime, not npm packages.
