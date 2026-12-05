@@ -9,11 +9,17 @@ import { ConfigurationError } from "../../errors";
 import { dispatchStatementClass } from "../statement-class";
 import { callStatementMember, hasStatementMember } from "../statement-members";
 import type {
+  Dispatch,
+  // eslint-disable-next-line unicorn/name-replacements -- the frozen kernel API's type name
+  DispatchArgs,
   DispatchKey,
+  DispatchResult,
   EpochPath,
   GenerationView,
   KernelOperation,
   KernelRefusal,
+  KernelStatementCallable,
+  PlainDispatchKey,
 } from "./api";
 import { observeFailure } from "./failures";
 import { notifyDrain } from "./generation";
@@ -199,4 +205,17 @@ export function operationHasStatement(
     ownedOperation(kernel, operation).scope.backend,
     key,
   );
+}
+
+/** Bind once; every call uses the dispatch path and its current refusal decision. */
+export function operationStatementMember<K extends PlainDispatchKey>(
+  kernel: KernelState,
+  operation: KernelOperation,
+  key: K,
+  dispatch: Dispatch,
+): KernelStatementCallable<K> | undefined {
+  if (!operationHasStatement(kernel, operation, key)) return undefined;
+  return (...args: DispatchArgs<K>): DispatchResult<K> =>
+    // eslint-disable-next-line no-restricted-syntax -- a bound kernel member re-enters the same dynamic-key dispatch as an unbound call
+    dispatch(operation, key, ...args);
 }

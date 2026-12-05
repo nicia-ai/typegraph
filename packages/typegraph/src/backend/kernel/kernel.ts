@@ -8,6 +8,8 @@ import type {
   Kernel,
   KernelOperation,
   KernelOptions,
+  KernelStatementCallable,
+  PlainDispatchKey,
 } from "./api";
 import {
   effectMark,
@@ -17,7 +19,11 @@ import {
   runQuery,
   startCall,
 } from "./calls";
-import { dispatchOperation, operationHasStatement } from "./dispatch";
+import {
+  dispatchOperation,
+  operationHasStatement,
+  operationStatementMember,
+} from "./dispatch";
 import { checkEvidence, mintEvidence, presentFenceEvidence } from "./evidence";
 import {
   commit,
@@ -46,7 +52,7 @@ export function createKernel(options?: KernelOptions): Kernel {
     }),
     rootSessions: new WeakMap(),
   };
-  return Object.freeze({
+  const api: Kernel = Object.freeze({
     openGeneration: (backend, owner, kind, statements) =>
       openGeneration(kernel, backend, owner, kind, statements),
     rootSession: (backend) => rootSession(kernel, backend),
@@ -63,6 +69,11 @@ export function createKernel(options?: KernelOptions): Kernel {
       key: DispatchKey,
       ...args: unknown[]
     ) => dispatchOperation(kernel, operation, key, args)) as Dispatch,
+    statementMember: <K extends PlainDispatchKey>(
+      operation: KernelOperation,
+      key: K,
+    ): KernelStatementCallable<K> | undefined =>
+      operationStatementMember(kernel, operation, key, api.dispatch),
     hasStatement: (operation, key) =>
       operationHasStatement(kernel, operation, key),
     withOverrides: (operation, table, attestation) =>
@@ -112,4 +123,5 @@ export function createKernel(options?: KernelOptions): Kernel {
       presentFenceEvidence(kernel, operation, evidence, graphId, question),
     view: (session) => view(kernel, session),
   } satisfies Kernel);
+  return api;
 }

@@ -146,6 +146,11 @@ export type DispatchArgs<K extends PlainDispatchKey> =
 export type DispatchResult<K extends PlainDispatchKey> =
   MemberOf<K> extends (...args: never[]) => infer R ? R : never;
 
+/** A bound plain member whose calls follow kernel dispatch. */
+export type KernelStatementCallable<K extends PlainDispatchKey> = (
+  ...args: DispatchArgs<K>
+) => DispatchResult<K>;
+
 type TrustedImportOptions = Parameters<
   NonNullable<GraphBackend["trustedImport"]>
 >[1];
@@ -708,6 +713,11 @@ export type Kernel = Readonly<{
    * refused.
    */
   dispatch: Dispatch;
+  /** A bound member that re-enters `dispatch` on every invocation. */
+  statementMember: <K extends PlainDispatchKey>(
+    operation: KernelOperation,
+    key: K,
+  ) => KernelStatementCallable<K> | undefined;
   /**
    * `typeof <member> === "function"` on the operation's own backend object,
    * read once (§15 ruling 5). Bag keys read the bag, then the member. Any
