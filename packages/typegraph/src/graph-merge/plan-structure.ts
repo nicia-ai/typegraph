@@ -21,6 +21,7 @@
  */
 import { dispatch } from "../backend/statements";
 import { RestrictedDeleteError } from "../errors";
+import { type EdgeBatchReadSource } from "../store/edge-fetch";
 import { withRootRead } from "../store/statements";
 import { nowIso, validityWindowCovers } from "../utils/date";
 import { hasOwnKey } from "../utils/object";
@@ -60,7 +61,6 @@ import {
   type EdgeRow,
   getDialect,
   getEdgeRowsByIds,
-  type GraphBackend,
   type GraphDef,
   type InsertEdgeParams,
   isNonEmptyId,
@@ -240,7 +240,7 @@ async function capturePlanStructure<G extends GraphDef>(
  */
 export async function readPlannedEdgeRows<G extends GraphDef>(
   target: Store<G>,
-  reader: Readonly<Pick<GraphBackend, "getEdge" | "getEdges">>,
+  reader: EdgeBatchReadSource,
   writes: MergePlanWrites,
 ): Promise<PlannedEdgeRows> {
   const constrained = writes.edgeUpserts.filter((upsert) =>

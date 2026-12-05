@@ -10,28 +10,29 @@
 import { bindExtraIfReachable } from "../backend/capabilities/bind";
 import { BATCH_POINT_READ } from "../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../backend/capabilities/resolve";
-import {
-  type GraphBackend,
-  type NodeRow as BackendNodeRow,
-} from "../backend/types";
+import { dispatch, type KeyedSource } from "../backend/statements";
+import { type NodeRow as BackendNodeRow } from "../backend/types";
 import { getRowsByIds } from "./row-fetch";
 
+/** The keyed statement source {@link getNodeRowsByIds} reads through. */
+export type NodeBatchReadSource = KeyedSource<"getNode" | "getNodes">;
+
 /**
- * Fetches node rows by id into a Map keyed by id. Uses `backend.getNodes`
- * when available, otherwise issues parallel `getNode` calls for the distinct
- * ids. Missing ids are simply absent from the returned Map. `verdict` is the
+ * Fetches node rows by id into a Map keyed by id. Uses `getNodes` when
+ * available, otherwise issues parallel `getNode` calls for the distinct ids.
+ * Missing ids are simply absent from the returned Map. `verdict` is the
  * threaded `batchPointRead` verdict (`"node batch fetch"` operation) — bound
- * off `backend`, the port the call executes on, never re-resolved here.
+ * off `source`, the source the call executes through, never re-resolved here.
  */
 export async function getNodeRowsByIds(
-  backend: Readonly<Pick<GraphBackend, "getNode" | "getNodes">>,
+  source: NodeBatchReadSource,
   verdict: BundleVerdictOf<typeof BATCH_POINT_READ>,
   graphId: string,
   kind: string,
   ids: readonly string[],
 ): Promise<Map<string, BackendNodeRow>> {
   const bound = bindExtraIfReachable(
-    backend,
+    source,
     verdict.extras.getNodes,
     BATCH_POINT_READ.id,
   );
@@ -40,6 +41,6 @@ export async function getNodeRowsByIds(
       bound === undefined ? undefined : (
         (batchIds) => bound.getNodes(graphId, kind, batchIds)
       ),
-    one: (id) => backend.getNode(graphId, kind, id),
+    one: (id) => dispatch(source, "getNode", graphId, kind, id),
   });
 }
