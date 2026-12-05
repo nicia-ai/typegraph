@@ -18,7 +18,6 @@ export const PGLITE_TEST_FILES = [
   "tests/atomic-transport-conformance.test.ts",
   "tests/base-schema-adoption.test.ts",
   "tests/batch-engine-semantics.test.ts",
-  "tests/bind-resolution-cache.test.ts",
   "tests/bundle-binding-dispatch.test.ts",
   "tests/bundled-statement.test.ts",
   "tests/caller-serialized-queue.test.ts",
