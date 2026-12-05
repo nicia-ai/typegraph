@@ -1585,6 +1585,11 @@ function callRefusal(
   });
 }
 
+/** @internal Today's call-level refusal for a statement on this operation. */
+export function operationCallRefusal(operation: Operation): Error | undefined {
+  return callRefusal(operation[OPERATION_SESSION], operation[OPERATION_ROOT]);
+}
+
 /**
  * Counts a root call as running on `session`'s native transaction: in
  * {@link NativeTransactionCalls.inFlight}, which a Store unit reads, and at
