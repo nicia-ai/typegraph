@@ -475,6 +475,7 @@ async function createSite5Fixture(
   options: Readonly<{
     history?: boolean;
     failInLockSealed?: boolean;
+    onLockSealed?: () => void;
     onApply?: (
       tx: Parameters<PostgresWorkingCopyOperations<ItemGraph>["apply"]>[0],
     ) => Promise<void>;
@@ -520,6 +521,7 @@ async function createSite5Fixture(
       recording.backend.transaction(use, txOptions),
     evidenceRelation,
     lockSealed: async () => {
+      options.onLockSealed?.();
       if (options.failInLockSealed) {
         throw new Error("site 5 lockSealed failure");
       }
@@ -583,14 +585,27 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
             metadata: {},
             mutation: { name: "item-1" },
           };
+          recording.clear();
+          recording.setPhase("o1-site1-A");
           const applied = unwrap(
             await operateStore(store, input, async (tx) => {
+              recording.setPhase("o1-site1-callback");
               callsInCallback = registeredCalls(enterTransactionOperation(tx));
               const node = await tx.nodes.Item.create({ name: "item-1" });
               return { id: node.id };
             }),
           );
           expect(applied.outcome).toBe("applied");
+          const site1ACalls = recording.sessionStatements.filter(
+            (entry) =>
+              entry.phase === "o1-site1-A" &&
+              entry.member === "execute" &&
+              entry.calls !== undefined,
+          );
+          expect(site1ACalls.length).toBeGreaterThan(0);
+          for (const entry of site1ACalls) {
+            expect(entry.calls).toHaveLength(1);
+          }
           expect(callsInCallback).toEqual([]);
           expect(registeredCalls(spy.lastProbe())).toEqual([]);
         } finally {
@@ -609,12 +624,18 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
         );
         let probe: Operation | undefined;
         let callsInCallback: readonly CallId[] | undefined;
+        let callsInHookB: readonly CallId[] | undefined;
+        const options = withTransactionPreCommitHook(store, {}, (operation) => {
+          callsInHookB = registeredCalls(operation);
+          return Promise.resolve();
+        });
         await store.transaction(async (tx) => {
           probe = enterTransactionOperation(tx);
           callsInCallback = registeredCalls(probe);
           await tx.nodes.Item.create({ name: `o1-tx-${String(history)}` });
-        });
+        }, options);
         expect(callsInCallback).toEqual([]);
+        expect(callsInHookB).toHaveLength(1);
         expect(registeredCalls(requireDefined(probe))).toEqual([]);
       }
     });
@@ -624,6 +645,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
       const fixture = await createSite5Fixture(engine, {
         history: false,
         onApply: (tx) => {
+          fixture.recording.setPhase("o1-site5-apply");
           callsInApply = registeredCalls(enterTransactionOperation(tx));
           return Promise.resolve();
         },
@@ -633,6 +655,8 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
         fixture.recording.setProbe,
       );
       try {
+        fixture.recording.clear();
+        fixture.recording.setPhase("o1-site5-A");
         const outcome = await fixture.capability.operate({
           descriptor: fixture.locator,
           descriptorVersion: 1,
@@ -645,6 +669,16 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
           },
         });
         expect(outcome.outcome).toBe("applied");
+        const site5ACalls = fixture.recording.sessionStatements.filter(
+          (entry) =>
+            entry.phase === "o1-site5-A" &&
+            entry.member === "execute" &&
+            entry.calls !== undefined,
+        );
+        expect(site5ACalls.length).toBeGreaterThan(0);
+        for (const entry of site5ACalls) {
+          expect(entry.calls).toHaveLength(1);
+        }
         expect(callsInApply).toEqual([]);
         expect(registeredCalls(spy.lastProbe())).toEqual([]);
       } finally {
@@ -663,13 +697,17 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
       try {
         let callsInBeforeApply: readonly CallId[] | undefined;
         let callsInAfterApply: readonly CallId[] | undefined;
+        recording.clear();
+        recording.setPhase("o1-site6-A");
         const applied = unwrap(
           await applyMergePlan(target, plan, {
             beforeApply: () => {
               callsInBeforeApply = registeredCalls(spy.lastProbe());
+              recording.setPhase("o1-site6-B");
               return Promise.resolve();
             },
             afterApply: (tx) => {
+              recording.setPhase("o1-site6-after");
               callsInAfterApply = registeredCalls(
                 enterTransactionOperation(tx),
               );
@@ -678,6 +716,25 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
           }),
         );
         expect(applied.merged.nodes).toBe(1);
+        const aCalls = recording.sessionStatements.filter(
+          (entry) =>
+            entry.phase === "o1-site6-A" &&
+            entry.calls !== undefined &&
+            (entry.member === "execute" || entry.member === "getActiveSchema"),
+        );
+        const bCalls = recording.sessionStatements.filter(
+          (entry) =>
+            entry.phase === "o1-site6-B" &&
+            entry.calls !== undefined &&
+            (entry.member === "execute" ||
+              entry.member === "getNode" ||
+              entry.member === "insertNode"),
+        );
+        expect(aCalls.length).toBeGreaterThan(0);
+        expect(bCalls.length).toBeGreaterThan(0);
+        for (const entry of [...aCalls, ...bCalls]) {
+          expect(entry.calls).toHaveLength(1);
+        }
         expect(callsInBeforeApply).toEqual([]);
         expect(callsInAfterApply).toEqual([]);
         expect(registeredCalls(spy.lastProbe())).toEqual([]);
@@ -695,12 +752,15 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
       );
       await store.transaction(async (tx) => {
         const operation = enterTransactionOperation(tx);
+        let callsDuringWork: readonly CallId[] | undefined;
         try {
           await expect(
-            withOpenerExtent(operation, () =>
-              Promise.reject(new Error("boom inside A")),
-            ),
+            withOpenerExtent(operation, () => {
+              callsDuringWork = registeredCalls(operation);
+              return Promise.reject(new Error("boom inside A"));
+            }),
           ).rejects.toThrow("boom inside A");
+          expect(callsDuringWork).toHaveLength(1);
           expect(registeredCalls(operation)).toEqual([]);
         } finally {
           // Idempotent on the fixed path; prevents a leaked call under the
@@ -712,14 +772,24 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
     });
 
     it("ends site 5's opener call when lockSealed throws inside extent A", async () => {
+      let callsInLockSealed: readonly CallId[] | undefined;
+      const spyHolder: {
+        spy: ReturnType<typeof spyStoreTransactions> | undefined;
+      } = { spy: undefined };
       const failingSite5 = await createSite5Fixture(engine, {
         history: false,
         failInLockSealed: true,
+        onLockSealed: () => {
+          callsInLockSealed = registeredCalls(
+            requireDefined(spyHolder.spy).lastProbe(),
+          );
+        },
       });
       const spy = spyStoreTransactions(
         failingSite5.store,
         failingSite5.recording.setProbe,
       );
+      spyHolder.spy = spy;
       try {
         await expect(
           failingSite5.capability.operate({
@@ -734,6 +804,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
             },
           }),
         ).rejects.toThrow("site 5 lockSealed failure");
+        expect(callsInLockSealed).toHaveLength(1);
         expect(registeredCalls(spy.lastProbe())).toEqual([]);
       } finally {
         spy.restore();

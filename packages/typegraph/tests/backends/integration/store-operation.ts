@@ -12,6 +12,7 @@ import {
   deriveBackend,
   projectBackendWithout,
 } from "../../../src/backend/derive-backend";
+import type { TransactionBackend } from "../../../src/backend/types";
 import type { JsonValue } from "../../../src/core";
 import {
   applyMergePlanInTransaction,
@@ -26,7 +27,11 @@ import {
 } from "../../../src/graph-merge";
 import { isErr, unwrap } from "../../../src/graph-merge/result";
 import { storeOperationsTableName } from "../../../src/query/compiler/schema";
-import { asCompiledStatementSql } from "../../../src/query/sql-intent";
+import { renderSql } from "../../../src/query/sql-fragment";
+import {
+  asCompiledStatementSql,
+  type CompiledStatementSql,
+} from "../../../src/query/sql-intent";
 import {
   enterTransactionOperation,
   isRootBackend,
@@ -672,10 +677,67 @@ export function registerStoreOperationIntegrationTests(
 
     for (const arm of ["history", "plain"] as const) {
       it(`charges the evidence write to the firing layer on the same session (K2-O4b, ${arm})`, async () => {
-        const store =
-          arm === "history" ?
-            await context.createHistoryStore(graph)
-          : await context.createStore(graph, { revisionTracking: true });
+        let lastDispatched:
+          Readonly<{ member: string; sql: string | undefined }> | undefined;
+        const base = context.getBackend();
+        const wrapTx = (tx: TransactionBackend): TransactionBackend =>
+          deriveBackend(tx, {
+            ...(tx.executeStatement === undefined ?
+              {}
+            : {
+                executeStatement: (query: CompiledStatementSql) => {
+                  lastDispatched = {
+                    member: "executeStatement",
+                    sql: renderSql(query, tx.dialect).sql,
+                  };
+                  return requireDefined(tx.executeStatement)(query);
+                },
+              }),
+            ...(tx.executeDdl === undefined ?
+              {}
+            : {
+                executeDdl: (ddl: string) => {
+                  lastDispatched = {
+                    member: "executeDdl",
+                    sql: ddl,
+                  };
+                  return requireDefined(tx.executeDdl)(ddl);
+                },
+              }),
+            insertNode: (params) => {
+              lastDispatched = { member: "insertNode", sql: undefined };
+              return tx.insertNode(params);
+            },
+            updateNode: (params) => {
+              lastDispatched = { member: "updateNode", sql: undefined };
+              return tx.updateNode(params);
+            },
+            deleteNode: (params) => {
+              lastDispatched = { member: "deleteNode", sql: undefined };
+              return tx.deleteNode(params);
+            },
+            insertEdge: (params) => {
+              lastDispatched = { member: "insertEdge", sql: undefined };
+              return tx.insertEdge(params);
+            },
+            updateEdge: (params) => {
+              lastDispatched = { member: "updateEdge", sql: undefined };
+              return tx.updateEdge(params);
+            },
+            deleteEdge: (params) => {
+              lastDispatched = { member: "deleteEdge", sql: undefined };
+              return tx.deleteEdge(params);
+            },
+          });
+        const recordingBackend = deriveBackend(base, {
+          transaction: (fn, txOptions) =>
+            base.transaction((tx) => fn(wrapTx(tx)), txOptions),
+        });
+        const [store] = await createStoreWithSchema(
+          graph,
+          recordingBackend,
+          arm === "history" ? { history: true } : { revisionTracking: true },
+        );
         const input = request(
           await captureStoreOperationTarget(store),
           `hook-charge-${arm}`,
@@ -684,6 +746,8 @@ export function registerStoreOperationIntegrationTests(
           root: OperationEntry;
           callActive: boolean;
           duringApply: boolean;
+          member: string | undefined;
+          sql: string | undefined;
         }[] = [];
         let inApply = false;
         let callbackSession: TransactionSession | undefined;
@@ -692,7 +756,15 @@ export function registerStoreOperationIntegrationTests(
           const view = kernelViewOf(root);
           const callActive =
             call !== undefined && view?.calls.get(call.scope.call) === "active";
-          marks.push({ root, callActive, duringApply: inApply });
+          const dispatched = lastDispatched;
+          lastDispatched = undefined;
+          marks.push({
+            root,
+            callActive,
+            duringApply: inApply,
+            member: dispatched?.member,
+            sql: dispatched?.sql,
+          });
         });
         try {
           const applied = unwrap(
@@ -720,6 +792,10 @@ export function registerStoreOperationIntegrationTests(
           postApplyMarks.at(-1),
           `expected final post-apply evidence mark on ${arm} arm`,
         );
+        const ledger = storeOperationsTableName(store.revisionSchema);
+        expect(last.member).toBe("executeStatement");
+        expect(last.sql?.trimStart().startsWith("INSERT INTO ")).toBe(true);
+        expect(last.sql).toContain(ledger);
         expect(last.callActive).toBe(true);
         expect(isRootBackend(last.root)).toBe(false);
         if (isRootBackend(last.root)) {

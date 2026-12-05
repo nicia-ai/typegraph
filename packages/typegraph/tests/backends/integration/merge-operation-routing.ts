@@ -270,7 +270,7 @@ export function registerMergeOperationRoutingIntegrationTests(
       expect(names).toEqual(["added", "kept"]);
     });
 
-    it("a durable Store operation sends its own statements through the operation it entered in the session it opened", async () => {
+    it("a durable Store operation routes its statements in its session, writing evidence on the firing layer's operation", async () => {
       const store = await context.createHistoryStore(graph);
       if (store.backend.capabilities.durableStoreOperations !== true) return;
       const request = {
