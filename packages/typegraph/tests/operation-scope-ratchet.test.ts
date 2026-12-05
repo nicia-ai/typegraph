@@ -98,7 +98,8 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   "operations/node": 7,
   "operations/composition": 15,
   "operations/write": 2,
-  "recorded-capture": 22,
+  // +1 transitional (FOLD-C6b R1: lockRecordedGraphWrite widened to StatementSource for B2b; owner L).
+  "recorded-capture": 23,
   claims: 16,
   "search-sync": 0,
   collections: 0,
