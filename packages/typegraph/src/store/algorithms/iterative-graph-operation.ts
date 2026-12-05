@@ -51,8 +51,8 @@ import {
 import {
   enterOperation,
   openRootTransaction,
-  type OperationBackend,
-  type StatementBackend,
+  type Operation,
+  type OperationEntry,
 } from "../operation-scope";
 import type { AlgorithmContext, InternalTraversalOptions } from "./context";
 import { resolveReadSchema, resolveTemporalOptions } from "./context";
@@ -62,7 +62,7 @@ type WorkingTableIdentifier = ReturnType<typeof sql.identifier>;
 type CapturedFailure = Readonly<{ error: unknown }>;
 
 export type IterativeGraphOperation = Readonly<{
-  backend: StatementBackend;
+  backend: OperationEntry;
   ctx: AlgorithmContext;
   edgeKindChunks: readonly (readonly string[])[];
   direction: TraversalDirection;
@@ -97,7 +97,7 @@ export type NodeExpansion = Readonly<{
 
 export type IterativeGraphRunContext = Readonly<{
   operation: IterativeGraphOperation;
-  backend: OperationBackend;
+  backend: Operation;
   workingTable: WorkingTableIdentifier;
   graphId: string;
   runId: string;
@@ -374,7 +374,7 @@ export async function withInlineIterativeGraphOperation<T>(
     return openRootTransaction(
       ctx.backend,
       async (session) =>
-        run(createOperation(ctx, options, enterOperation(session).backend)),
+        run(createOperation(ctx, options, enterOperation(session))),
       {
         isolationLevel: "repeatable_read",
         accessMode: "read_only",
@@ -425,7 +425,7 @@ export async function runIterativeGraphOperation<
           ctx,
           options,
           plan,
-          enterOperation(session).backend,
+          enterOperation(session),
         );
       },
       transactionOptions,
@@ -477,23 +477,23 @@ async function runWorkingTableRounds<State extends IterativeGraphState, Result>(
   ctx: AlgorithmContext,
   options: InternalTraversalOptions,
   plan: IterativeGraphPlan<State, Result>,
-  backend: OperationBackend,
+  operation: Operation,
 ): Promise<Result> {
-  requireTemporaryStatements(backend);
+  requireTemporaryStatements(operation);
   const runId = generateId();
   const workingTable = iterativeWorkingRelationIdentifier(
     runId,
     (runToken) => runToken,
   );
   const context: IterativeGraphRunContext = {
-    operation: createOperation(ctx, options, backend),
-    backend,
+    operation: createOperation(ctx, options, operation),
+    backend: operation,
     workingTable,
     graphId: ctx.graphId,
     runId,
     executeTemporary: async (query) => {
       await dispatch(
-        backend,
+        operation,
         "executeTemporaryStatement",
         asCompiledTemporaryStatementSql(query),
       );
@@ -515,9 +515,9 @@ async function runWorkingTableRounds<State extends IterativeGraphState, Result>(
   return withTransactionLocalSettings(
     {
       execute: <Row>(query: SqlFragment) =>
-        dispatch<Row>(backend, "execute", asCompiledRowsSql(query)),
+        dispatch<Row>(operation, "execute", asCompiledRowsSql(query)),
     },
-    settingScopeOfTransaction(backend),
+    settingScopeOfTransaction(operation.backend),
     async (settings) => {
       await settings.set(workingMemory);
       return runWorkingTableRoundsInContext(ctx, plan, context);
@@ -974,7 +974,7 @@ function chunkValues<T>(
 function createOperation(
   ctx: AlgorithmContext,
   options: InternalTraversalOptions,
-  backend: StatementBackend,
+  backend: OperationEntry,
 ): IterativeGraphOperation {
   const temporal = resolveTemporalOptions(ctx, options);
   const currentTimestamp = currentReadInstant();

@@ -28,6 +28,11 @@ import {
   type GraphRelationNames,
   resolveGraphRelationNames,
 } from "./graph-relations";
+import {
+  type BackendFactsSource,
+  graphCommandPortOf,
+  operationFacts,
+} from "./statements";
 import { DEPLOYMENT_CONTRIBUTION_GRAPH_ID } from "./table-contribution";
 import {
   type GraphBackend,
@@ -127,7 +132,7 @@ export type GraphStorageRelationTarget = Pick<
   "relation" | "table"
 >;
 
-export type ReadTarget = GraphBackend | TransactionBackend;
+type ReadTarget = GraphBackend | TransactionBackend;
 type CountRow = Readonly<{ cnt: unknown; transaction_isolation?: unknown }>;
 type GraphIdRow = Readonly<{ graph_id: string }>;
 
@@ -474,34 +479,38 @@ export function inventoryRelationTargets(
  * no session isolation read), where the counts are reported per statement.
  */
 export function sessionIsolationExpression(
-  target: ReadTarget,
+  source: BackendFactsSource,
   execution: OptionalTransactionExecution,
 ): SqlFragment | undefined {
-  if (!isInteractiveTransactionSession(target, execution)) return undefined;
-  if (getDialect(target.dialect).capabilities.transactionReadsShareOneSnapshot)
+  if (!isInteractiveTransactionSession(source, execution)) return undefined;
+  const facts = operationFacts(source);
+  if (getDialect(facts.dialect).capabilities.transactionReadsShareOneSnapshot)
     return undefined;
-  return target.fenceSql?.isolationFactExpression?.();
+  return facts.fenceSql?.isolationFactExpression?.();
 }
 
 /** A callback alone cannot turn a command port bound to autocommit into a session. */
 export function isInteractiveTransactionSession(
-  target: ReadTarget,
+  source: BackendFactsSource,
   execution: OptionalTransactionExecution,
 ): boolean {
   return (
     execution.mode === "interactive-transaction" &&
-    target.commands.session === "transaction"
+    graphCommandPortOf(source).session === "transaction"
   );
 }
 
 /** One snapshot decision for storage inspection and recorded read ownership. */
 export function sessionReadsShareOneSnapshot(
-  target: ReadTarget,
+  source: BackendFactsSource,
   execution: OptionalTransactionExecution,
   observedIsolation: GraphCommandIsolation | undefined,
 ): boolean {
-  if (!isInteractiveTransactionSession(target, execution)) return false;
-  if (getDialect(target.dialect).capabilities.transactionReadsShareOneSnapshot)
+  if (!isInteractiveTransactionSession(source, execution)) return false;
+  if (
+    getDialect(operationFacts(source).dialect).capabilities
+      .transactionReadsShareOneSnapshot
+  )
     return true;
   return (
     observedIsolation === "repeatable_read" ||

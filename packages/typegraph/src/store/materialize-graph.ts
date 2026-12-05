@@ -21,11 +21,7 @@ import {
 import { compareCodePoints } from "../utils/compare";
 import { requireDefined } from "../utils/presence";
 import { resolveTemporalReadParams } from "./collections/temporal-read-params";
-import {
-  enterOperation,
-  openRootTransaction,
-  operationEntryBackend,
-} from "./operation-scope";
+import { enterOperation, openRootTransaction } from "./operation-scope";
 import { rowToEdge, rowToNode } from "./row-mappers";
 import { storeBackend } from "./runtime-port";
 import { assertSnapshotIsolation } from "./snapshot-isolation";
@@ -190,7 +186,7 @@ export async function materializeGraph<G extends GraphDef>(
     return await openRootTransaction(
       backend,
       async (session) => {
-        const target = operationEntryBackend(enterOperation(session));
+        const target = enterOperation(session);
         await assertSnapshotIsolation(target, graphId, "materializeGraph()");
         const temporal = resolveTemporalReadParams(
           undefined,
