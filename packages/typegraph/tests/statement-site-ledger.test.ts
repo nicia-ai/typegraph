@@ -22,11 +22,18 @@
  * layer beneath dispatch (a projection's member bodies): they are not
  * counted, and each name must exist in the file.
  */
-import { readFileSync } from "node:fs";
 import path from "node:path";
 
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
+
+import {
+  assertStatementSiteRatchet,
+  loadStatementSiteLedger,
+  type StatementSiteCategory,
+  type StatementSiteCounts,
+  type StatementSiteLedgerFile,
+} from "./guards/ratchet-helper";
 
 const PACKAGE_ROOT = path.resolve(import.meta.dirname, "..");
 const SOURCE_ROOT = path.join(PACKAGE_ROOT, "src");
@@ -39,8 +46,7 @@ const LEDGER_PATH = path.join(
 );
 const SCAN_TIMEOUT_MS = 180_000;
 
-const CATEGORIES = ["s", "p", "d", "o", "v", "b"] as const;
-type Category = (typeof CATEGORIES)[number];
+type Category = StatementSiteCategory;
 
 const FACT_MEMBERS: ReadonlySet<string> = new Set([
   "dialect",
@@ -79,18 +85,13 @@ const SHORT_CIRCUIT_OPERATORS: ReadonlySet<ts.SyntaxKind> = new Set([
   ts.SyntaxKind.QuestionQuestionToken,
 ]);
 
-type LedgerRow = Readonly<
-  Record<Category, number> & { projectionMembers?: readonly string[] }
->;
-type Ledger = Readonly<{ files: Readonly<Record<string, LedgerRow>> }>;
-
 type Site = Readonly<{ file: string; line: number; category: Category }>;
 
 /** A `GraphBackend` fact, a top-level member, or a callable member of one of its bags. */
 type MemberClass = Readonly<{ kind: "fact" | "top" | "bag" }>;
 
-function readLedger(): Ledger {
-  return JSON.parse(readFileSync(LEDGER_PATH, "utf8")) as Ledger;
+function readLedger(): StatementSiteLedgerFile {
+  return loadStatementSiteLedger(LEDGER_PATH);
 }
 
 function createSourceProgram(): ts.Program {
@@ -239,7 +240,7 @@ type SiteScan = Readonly<{
   functionNames: ReadonlyMap<string, ReadonlySet<string>>;
 }>;
 
-function scanStatementSites(ledger: Ledger): SiteScan {
+function scanStatementSites(ledger: StatementSiteLedgerFile): SiteScan {
   const program = createSourceProgram();
   const checker = program.getTypeChecker();
   const classify = backendMemberIndex(program, checker);
@@ -320,9 +321,7 @@ function scanStatementSites(ledger: Ledger): SiteScan {
   return { sites, functionNames };
 }
 
-function countsOf(
-  sites: readonly Site[],
-): Map<string, Record<Category, number>> {
+function countsOf(sites: readonly Site[]): Map<string, StatementSiteCounts> {
   const counts = new Map<string, Record<Category, number>>();
   for (const site of sites) {
     const row = counts.get(site.file) ?? { s: 0, p: 0, d: 0, o: 0, v: 0, b: 0 };
@@ -332,58 +331,17 @@ function countsOf(
   return counts;
 }
 
-/** Every disagreement between the tree and the ledger, as the fix it needs. */
-function ledgerFindings(ledger: Ledger, scan: SiteScan): string[] {
-  const counts = countsOf(scan.sites);
-  const findings: string[] = [];
-  for (const [file, row] of counts) {
-    const recorded = ledger.files[file];
-    if (recorded === undefined) {
-      const lines = scan.sites
-        .filter((site) => site.file === file)
-        .map((site) => `${site.category}@${file}:${site.line}`);
-      findings.push(
-        `${file} has statement sites but no ledger row (convert them, or add the row in a reviewed commit): ${lines.join(", ")}`,
-      );
-      continue;
-    }
-    for (const category of CATEGORIES) {
-      const actual = row[category];
-      const allowed = recorded[category];
-      if (actual > allowed) {
-        const lines = scan.sites
-          .filter((site) => site.file === file && site.category === category)
-          .map((site) => `${file}:${site.line}`);
-        findings.push(
-          `${file} ${category}: ${actual} sites, ledger allows ${allowed}. A count only falls; the sites: ${lines.join(", ")}`,
-        );
-      } else if (actual < allowed) {
-        findings.push(
-          `${file} ${category}: ${actual} sites, ledger says ${allowed}. Lower the row to ${actual}.`,
-        );
-      }
-    }
+function sitesByFileAndCategory(
+  sites: readonly Site[],
+): ReadonlyMap<string, readonly string[]> {
+  const grouped = new Map<string, string[]>();
+  for (const site of sites) {
+    const key = `${site.file}#${site.category}`;
+    const list = grouped.get(key) ?? [];
+    list.push(`${site.file}:${site.line}`);
+    grouped.set(key, list);
   }
-  for (const [file, recorded] of Object.entries(ledger.files)) {
-    if (!counts.has(file)) {
-      for (const category of CATEGORIES) {
-        if (recorded[category] > 0) {
-          findings.push(
-            `${file} ${category}: 0 sites, ledger says ${recorded[category]}. Lower the row to 0.`,
-          );
-        }
-      }
-    }
-    const declared = scan.functionNames.get(file) ?? new Set<string>();
-    for (const name of recorded.projectionMembers ?? []) {
-      if (!declared.has(name)) {
-        findings.push(
-          `${file}: projection member ${name} is not a function in the file.`,
-        );
-      }
-    }
-  }
-  return findings;
+  return grouped;
 }
 
 describe("statement-site ledger", () => {
@@ -392,7 +350,13 @@ describe("statement-site ledger", () => {
     { timeout: SCAN_TIMEOUT_MS },
     () => {
       const ledger = readLedger();
-      expect(ledgerFindings(ledger, scanStatementSites(ledger))).toEqual([]);
+      const scan = scanStatementSites(ledger);
+      assertStatementSiteRatchet(countsOf(scan.sites), {
+        paths: { statementSiteLedgerPath: LEDGER_PATH },
+        declaredFunctionsByFile: scan.functionNames,
+        sitesByFileAndCategory: sitesByFileAndCategory(scan.sites),
+      });
+      expect(scan.sites.length).toBeGreaterThanOrEqual(0);
     },
   );
 });

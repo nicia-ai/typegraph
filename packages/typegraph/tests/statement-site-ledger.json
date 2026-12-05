@@ -1,1098 +1,2462 @@
 {
   "files": {
     "src/graph-merge/adopted-transaction.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 1,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 1,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 1,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/graph-merge/base-version.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/graph-merge/branch.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/graph-merge/candidate-write-set.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/graph-merge/historical-base.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/graph-merge/merge-identity.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/graph-merge/merge.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 5,
-      "v": 0,
-      "b": 4
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 5,
+        "v": 0,
+        "b": 4
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 5,
+        "v": 0,
+        "b": 4
+      }
     },
     "src/graph-merge/mutation-plan.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/graph-merge/namespace-fork.ts": {
-      "s": 6,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 4
+      "floor": {
+        "s": 6,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 4
+      },
+      "baseline": {
+        "s": 6,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 4
+      }
     },
     "src/graph-merge/plan-structure.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/graph-merge/provenance-store.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 3
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      }
     },
     "src/graph-merge/similarity.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/graph-merge/sparse-candidate-branch.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 2
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      }
     },
     "src/graph-merge/staging.ts": {
-      "s": 2,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 2,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 2,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/graph-merge/state-diff.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 2
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      }
     },
     "src/graph-merge/store-operation.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 2,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 2,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 2,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/graph-merge/working-copy.ts": {
-      "s": 3,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 3,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 3,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/identity/interchange-read.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/identity/lineage-evidence.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/identity/schema-transition.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 3,
-      "v": 0,
-      "b": 5
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 3,
+        "v": 0,
+        "b": 5
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 3,
+        "v": 0,
+        "b": 5
+      }
     },
     "src/identity/separation.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/identity/service-components.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/identity/service-facade.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 3
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      }
     },
     "src/identity/service-interchange-write.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 2
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      }
     },
     "src/identity/service-maintenance.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 1,
-      "v": 0,
-      "b": 10
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 1,
+        "v": 0,
+        "b": 10
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 1,
+        "v": 0,
+        "b": 10
+      }
     },
     "src/identity/service-mutation.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/identity/service-read.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 2
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      }
     },
     "src/identity/service-types.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 2
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      }
     },
     "src/identity/sql-target.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/identity/transition-log.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/indexes/physical-name.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 5
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 5
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 5
+      }
     },
     "src/interchange/export.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 4
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 4
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 4
+      }
     },
     "src/interchange/import.ts": {
-      "s": 2,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 4
+      "floor": {
+        "s": 2,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 4
+      },
+      "baseline": {
+        "s": 2,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 4
+      }
     },
     "src/interchange/stream-source.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/interchange/trusted-import.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/provenance/holds.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 2,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 2,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 2,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/provenance/locks.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/provenance/support-read.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 5
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 5
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 5
+      }
     },
     "src/provenance/transition.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/query/builder/compile-options.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/query/builder/executable-aggregate-query.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/query/builder/executable-projection-query.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/query/builder/executable-query.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/query/builder/one-statement-batch.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/query/builder/prepared-query.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/query/builder/relation.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/query/builder/render-query-sql.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/query/builder/terminal-query.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/query/builder/types.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 3
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      }
     },
     "src/query/builder/unionable-query.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/query/compiler/schema.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 2
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      }
     },
     "src/query/execution/schema-checked-read.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/schema/graph-templates.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 3
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      }
     },
     "src/schema/manager.ts": {
-      "s": 3,
-      "p": 0,
-      "d": 0,
-      "o": 3,
-      "v": 0,
-      "b": 21
+      "floor": {
+        "s": 3,
+        "p": 0,
+        "d": 0,
+        "o": 3,
+        "v": 0,
+        "b": 21
+      },
+      "baseline": {
+        "s": 3,
+        "p": 0,
+        "d": 0,
+        "o": 3,
+        "v": 0,
+        "b": 21
+      }
     },
     "src/schema/tightening-preflight.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 4
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 4
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 4
+      }
     },
     "src/schema/uniqueness-claim-gate.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/store/acyclicity.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/store/algorithms/breadth-first.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/algorithms/context.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/store/algorithms/degree.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/algorithms/directed-working-graph.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/algorithms/edge-weight-audit.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/algorithms/index.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/store/algorithms/iterative-graph-operation.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 2,
-      "v": 0,
-      "b": 4
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 2,
+        "v": 0,
+        "b": 4
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 2,
+        "v": 0,
+        "b": 4
+      }
     },
     "src/store/algorithms/label-propagation.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/algorithms/page-rank.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/algorithms/weakly-connected-components.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/algorithms/weighted-shortest-path.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/algorithms/widest-path-scores.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/allocation-owner.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 1,
-      "v": 0,
-      "b": 3
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 1,
+        "v": 0,
+        "b": 3
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 1,
+        "v": 0,
+        "b": 3
+      }
     },
     "src/store/claims/composition-windows.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 2
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      }
     },
     "src/store/claims/edge-claims.ts": {
-      "s": 4,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 4,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 4,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/claims/node-claims.ts": {
-      "s": 2,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 5
+      "floor": {
+        "s": 2,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 5
+      },
+      "baseline": {
+        "s": 2,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 5
+      }
     },
     "src/store/claims/resolved-node-claims.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 1,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 1,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 1,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/store/claims/verify.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 2
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      }
     },
     "src/store/clear-graph-command.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/store/collection-factory.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 7
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 7
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 7
+      }
     },
     "src/store/collections/edge-collection.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 4
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 4
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 4
+      }
     },
     "src/store/collections/node-collection.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 5
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 5
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 5
+      }
     },
     "src/store/constraints.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/edge-fetch.ts": {
-      "s": 4,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 4,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 4,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/embedding-sync.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 4
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 4
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 4
+      }
     },
     "src/store/execution-lifetime.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 1,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 1,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 1,
+        "b": 0
+      }
     },
     "src/store/fixed-schema-working-copy.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 2
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      }
     },
     "src/store/fulltext-rebuild.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/store/fulltext-sync.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 3
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      }
     },
     "src/store/history-store-backend.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0,
-      "projectionMembers": ["createHistoryStoreBackendProjection"]
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "projectionMembers": [
+        "createHistoryStoreBackendProjection"
+      ]
     },
     "src/store/insert-dispatch.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 2
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      }
     },
     "src/store/inspect-graph-storage.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/materialize-graph.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/materialize-indexes.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 9
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 9
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 9
+      }
     },
     "src/store/materialize-removals.ts": {
-      "s": 2,
-      "p": 0,
-      "d": 0,
-      "o": 1,
-      "v": 0,
-      "b": 5
+      "floor": {
+        "s": 2,
+        "p": 0,
+        "d": 0,
+        "o": 1,
+        "v": 0,
+        "b": 5
+      },
+      "baseline": {
+        "s": 2,
+        "p": 0,
+        "d": 0,
+        "o": 1,
+        "v": 0,
+        "b": 5
+      }
     },
     "src/store/materialize-shared.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/store/neighbors.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/store/node-fetch.ts": {
-      "s": 2,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 2,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 2,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/store/operation-scope.ts": {
-      "s": 2,
-      "p": 0,
-      "d": 0,
-      "o": 9,
-      "v": 3,
-      "b": 14
+      "floor": {
+        "s": 2,
+        "p": 0,
+        "d": 0,
+        "o": 9,
+        "v": 3,
+        "b": 14
+      },
+      "baseline": {
+        "s": 2,
+        "p": 0,
+        "d": 0,
+        "o": 9,
+        "v": 3,
+        "b": 14
+      }
     },
     "src/store/operations/atomic-mutation-program.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 2
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      }
     },
     "src/store/operations/autocommit-single-statement.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 3
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      }
     },
     "src/store/operations/composition-cascade.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/store/operations/composition-create.ts": {
-      "s": 2,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 8
+      "floor": {
+        "s": 2,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 8
+      },
+      "baseline": {
+        "s": 2,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 8
+      }
     },
     "src/store/operations/edge-batch-validation.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 3,
-      "b": 5
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 3,
+        "b": 5
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 3,
+        "b": 5
+      }
     },
     "src/store/operations/edge-operations.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 28
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 28
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 28
+      }
     },
     "src/store/operations/edge-write-fences.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/operations/edge-write-pipeline.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 7
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 7
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 7
+      }
     },
     "src/store/operations/identity-participation.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/operations/node-operations.ts": {
-      "s": 6,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 1,
-      "b": 58
+      "floor": {
+        "s": 6,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 1,
+        "b": 58
+      },
+      "baseline": {
+        "s": 6,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 1,
+        "b": 58
+      }
     },
     "src/store/operations/node-row-locks.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 4
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 4
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 4
+      }
     },
     "src/store/operations/node-row-precondition.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 3
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      }
     },
     "src/store/operations/node-write-pipeline.ts": {
-      "s": 2,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 18
+      "floor": {
+        "s": 2,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 18
+      },
+      "baseline": {
+        "s": 2,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 18
+      }
     },
     "src/store/operations/write-executor.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 1,
-      "b": 5
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 1,
+        "b": 5
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 1,
+        "b": 5
+      }
     },
     "src/store/operations/write-fence-prelude.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/operations/write-session.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 5
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 5
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 5
+      }
     },
     "src/store/operations/write-transaction.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 1,
-      "o": 0,
-      "v": 0,
-      "b": 15
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 1,
+        "o": 0,
+        "v": 0,
+        "b": 15
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 1,
+        "o": 0,
+        "v": 0,
+        "b": 15
+      }
     },
     "src/store/read-set-fence.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 1,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 1,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 1,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/store/recorded-adjacency.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/recorded-anchor-log.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/store/recorded-capture.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 1,
-      "o": 3,
-      "v": 0,
-      "b": 11,
-      "projectionMembers": ["createRecordedBackend"]
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 1,
+        "o": 3,
+        "v": 0,
+        "b": 11
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 1,
+        "o": 3,
+        "v": 0,
+        "b": 11
+      },
+      "projectionMembers": [
+        "createRecordedBackend"
+      ]
     },
     "src/store/recorded-capture/clock.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 1,
-      "o": 0,
-      "v": 0,
-      "b": 7
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 1,
+        "o": 0,
+        "v": 0,
+        "b": 7
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 1,
+        "o": 0,
+        "v": 0,
+        "b": 7
+      }
     },
     "src/store/recorded-capture/flush.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 6
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 6
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 6
+      }
     },
     "src/store/recorded-capture/guards.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 3
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      }
     },
     "src/store/recorded-capture/lineage.ts": {
-      "s": 8,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 16
+      "floor": {
+        "s": 8,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 16
+      },
+      "baseline": {
+        "s": 8,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 16
+      }
     },
     "src/store/recorded-capture/relations.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 7
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 7
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 7
+      }
     },
     "src/store/recorded-capture/schema-version.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/recorded-capture/write-touch.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/recorded-read-service.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 4,
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 4
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 4
+      },
       "projectionMembers": [
         "recordedReadExecutionMembers",
         "createRecordedReadBackend"
       ]
     },
     "src/store/resolved-mutation-set.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 2
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      }
     },
     "src/store/row-fetch.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/runtime-port.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 2
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      }
     },
     "src/store/search-facade.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/store/search.ts": {
-      "s": 1,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 3
+      "floor": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      },
+      "baseline": {
+        "s": 1,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 3
+      }
     },
     "src/store/snapshot-isolation.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/store/store-analysis.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 0
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 0
+      }
     },
     "src/store/store.ts": {
-      "s": 12,
-      "p": 0,
-      "d": 5,
-      "o": 16,
-      "v": 3,
-      "b": 89
+      "floor": {
+        "s": 12,
+        "p": 0,
+        "d": 5,
+        "o": 16,
+        "v": 3,
+        "b": 89
+      },
+      "baseline": {
+        "s": 12,
+        "p": 0,
+        "d": 5,
+        "o": 16,
+        "v": 3,
+        "b": 89
+      }
     },
     "src/store/subgraph.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     },
     "src/store/types.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 2
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 2
+      }
     },
     "src/store/validity-end.ts": {
-      "s": 0,
-      "p": 0,
-      "d": 0,
-      "o": 0,
-      "v": 0,
-      "b": 1
+      "floor": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      },
+      "baseline": {
+        "s": 0,
+        "p": 0,
+        "d": 0,
+        "o": 0,
+        "v": 0,
+        "b": 1
+      }
     }
   }
 }
