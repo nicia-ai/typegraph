@@ -33,147 +33,16 @@ import {
   type ReasonedUnbundledMember,
   UNBUNDLED_OPTIONAL_MEMBERS,
 } from "../src/backend/capabilities/bundle-registry";
+import { assertRatchetCounts } from "./guards/ratchet-helper";
 
-const PILOT_COUNT = 0;
-const GUARDED_FACADE_COUNT = 1;
+/**
+ * Per-class and total counts (`bundle-access:*`) live in
+ * `tests/guards/ratchet-baselines.json` and are enforced through the shared
+ * ratchet helper (`tests/guards/ratchet-helper.ts`).
+ */
 const GUARDED_FACADE_KEYS = [
   "graph-merge/store-operation.ts:553#executeStatement",
 ] as const;
-const ANNOTATED_RESIDUE_COUNT = 6;
-const ANNOTATED_RESIDUE_PAIR_COUNT = 3;
-const STATICALLY_REQUIRED_COUNT = 2;
-// Adopted identity evolution adds a Store DDL-factory handoff and a same-session
-// catalog-driven provisioning decision, both guarded before schema commit.
-// Exact-session heterogeneous node upserts add six guarded accesses across
-// Store dispatch and recorded wrappers: 96 -> 102.
-// Namespace forks inspect the backend's physical table names once before
-// creating an isolated schema, raising the reasoned floor to 103.
-// Readiness-first journal installation adds one guarded backend member access.
-// The managed PostgreSQL copy checks target names and guards five optional
-// schema-writing ports before handing its backend to a fixed-schema Store.
-// Candidate one-active and durable edge identity planning add four accesses.
-// The graph storage inventory resolves the graph-relation names once and reads
-// the session isolation expression once: 123 -> 125.
-// `rollbackSchema` reads the optional preflight flip once; edge acyclicity
-// and composition tightening add four table-name reads: 125 -> 130.
-// The managed PostgreSQL copy guards the preflight-carrying version flip
-// beside its five other schema-writing ports: 130 -> 131.
-// Reopening a durable working copy below the current base schema checks and
-// calls adoptBaseSchema (+2), and the tightening probe reads its acyclic and
-// composition relations through one table-name read (-1): 131 -> 132.
-// Recorded pruning requires one backend-owned base-schema assertion: 132 -> 133.
-// Lineage source selection reads the backend's own `lineage` once: 133 -> 132.
-// Node bulkHardDelete (#460) reads the optional `findEdgesConnectedToNodes`
-// once, in its connected-edge read: 132 -> 133.
-// The recorded write overlay reads each schema-fenced node insert member once,
-// to register it as the delegate its wrapper admits: 133 -> 131.
-// The statement facade's facts forwarder reads `tableNames`, `fenceSql`,
-// `catalog` and `recordedTime` once each for its callers: 131 -> 135.
-// The CORE statement-facade conversion probes and then dispatches four members
-// a hoisted local read once (the two schema-fenced node inserts and the two
-// schema write locks): 135 -> 139.
-// The schema, graph-template, recorded-anchor and identity-provisioning
-// statement-facade conversions probe each optional member with hasStatement
-// and then dispatch it by key, two reads where one was: 139 -> 152.
-// The Store, materialization and graph-merge statement-facade conversions
-// probe and then dispatch the same way, and the Store's clear decisions and
-// index materialization dispatch `catalog.*` ports by key: 152 -> 166.
-// Session capture through override tables deletes the recorded write
-// overlay's own reads of the schema-fenced node inserts and the
-// heterogeneous node upsert: 166 -> 162.
-// The node write pipeline's statement-facade conversion probes and then
-// dispatches `findEdgesConnectedToNodes`: 162 -> 163.
-// Kind-removal provisioning moves behind the shared focused status-table
-// provisioner, and the recorded-capture isolation guard reads `fenceSql` from
-// its source's facts once: 163 -> 161.
-const REASONED_FLOOR = 161;
-// Cached projection/relation rows and scalar terminals use executeRaw through
-// the rawStatementReuse bundle; bulk import also adds one endpoint-set read.
-// Adopted vector evolution checks the root capability before fencing and
-// invokes the adopted same-session facet only when the plan owes a slot.
-// The resolved-node batch update reads its optional port at five guarded call
-// sites and reserves one additional access in its declared ceiling.
-// Namespace fork provisioning probes the fulltext/vector strategy and DDL
-// executor once each, within their existing declared ceilings.
-// IVFFlat materialization drops an unrecorded leftover index before building
-// it, one guarded dropVectorIndex read: 228 -> 229 live, 229 -> 230 declared.
-// The managed PostgreSQL copy uses its own ledger DDL executor, validates the
-// source and reopened allocation vector strategies, and verifies allocation
-// vector operations before exposing either copy.
-// Ledger creation and its legacy-column migration now use one transaction
-// session, removing two optional executeDdl accesses from the live scan. The
-// control backend no longer needs an executeDdl gate, removing a third.
-// The managed PostgreSQL copy decides "binds its allocation vector strategy"
-// in one predicate shared by clone, reopen, and makeBackend connections, so the
-// two inline copies collapse and makeBackend adds one disabled-vector probe.
-// The graph storage inventory and the namespace fork's fulltext provisioning
-// check each add one guarded strategy access: 236 -> 238 live, 241 -> 243
-// declared.
-// The composition cascade and unattached-part read each add one heterogeneous
-// endpoint-set read: 238 -> 240 live, 243 -> 245 declared.
-// Same-kind soft-delete sets go through one dispatcher, so the edge write
-// pipeline reads the optional `deleteEdgesBatch` once instead of twice:
-// 240 -> 239 live; its declared ceiling is unchanged.
-// Node bulkHardDelete (#460) adds `hardDeleteNodesBatch`: its one call site
-// in the node write pipeline plus a guard and a call in each recorded-capture
-// write overlay, declared at its live count: 239 -> 244 live, 245 -> 250
-// declared. Its batch embedding delete shares the batch sync's
-// `deleteEmbedding`/`deleteEmbeddingBatch` choice, so those counts hold.
-// Set updates share one sidecar preflight between entry and execution.
-// That removes one duplicate access to each of the four fulltext and four
-// vector members, without widening their individual ceilings.
-// The insert dispatcher captures each optional node insert member once and
-// calls that exact member for refusal proof: 236 -> 232 live.
-// The recorded write overlay reads its optional delegate member once to
-// register the wrapper that admits it: 232 -> 231 live.
-// The statement facade's facts forwarder reads `compileSql`,
-// `fulltextStrategy` and `vectorStrategy` once each for its callers, declared
-// at one each: 231 -> 234 live, 250 -> 253 declared.
-// The insert dispatcher probes and then dispatches each optional node insert
-// member (four reads become eight), and the write session probes and then
-// dispatches the durable edge batch insert (ceiling 8 -> 9): 234 -> 239 live,
-// 253 -> 254 declared.
-// The query-builder and schema statement-facade conversions probe and then
-// dispatch `executeRaw` and the three contribution/vector-slot assertions, and
-// read `compileSql` through `operationFacts` on each template path; import
-// probes and dispatches the heterogeneous endpoint-set read and trusted
-// import: 239 -> 257 live, 254 -> 272 declared.
-// The Store boot and provisioning, embedding-sync, index-materialization and
-// namespace-fork conversions probe and then dispatch their optional members:
-// 257 -> 266 live, 272 -> 277 declared.
-// Session capture through override tables deletes the recorded write
-// overlay's destructured and wrapped write members and the raw write guard's
-// executeDdl read, within the existing ceilings: 266 -> 244 live.
-// The edge and node write-path conversions probe and then dispatch the
-// heterogeneous endpoint-set read (three sites, ceiling 10 -> 13) and the
-// optional batch delete, hard delete and resolved-node update members within
-// their ceilings: 244 -> 251 live, 277 -> 280 declared.
-// The lineage session over a source dispatches `executeRaw` by key, and the
-// composition-cascade endpoint-set read probes and then dispatches its member:
-// 251 -> 253 live, 280 -> 282 declared.
-const DEFERRED_LIVE_TOTAL = 253;
-const DEFERRED_DECLARED_TOTAL = 282;
-const EXCLUDED_COUNT = 5;
-// Lineage source selection reads the backend's own `lineage` once instead of
-// twice (the read-set fence binds it for its key-delta filter): 387 -> 386.
-// One `deleteEdgesBatch` read left the edge write pipeline: 386 -> 385.
-// Node bulkHardDelete (#460): one `findEdgesConnectedToNodes` and five
-// `hardDeleteNodesBatch` reads: 385 -> 391.
-// The shared set-update preflight removes eight duplicate reads: 391 -> 383.
-// Capturing the four optional node insert members removes four duplicate reads.
-// The recorded write overlay reads three optional members once each: 379 -> 376.
-// The statement facade's facts forwarder reads seven members once each:
-// 376 -> 383. The CORE statement-facade conversion adds one probe read at
-// each of nine hoisted sites: 383 -> 392. The query-builder, schema,
-// recorded-anchor and identity/interchange statement-facade conversions add
-// thirteen reasoned and eighteen deferred reads: 392 -> 423. The Store,
-// materialization and graph-merge conversions add fourteen reasoned, nine
-// deferred and one guarded-facade read: 423 -> 447. Session capture through
-// override tables removes the recorded write overlay's 25 member reads and
-// the raw write guard's executeStatement and executeDdl reads: 447 -> 420.
-// The edge and node write-path conversions add one reasoned and seven
-// deferred probe reads: 420 -> 428.
-const TOTAL_ROW_COUNT = 428;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",
@@ -288,7 +157,9 @@ describe("live bundle member access scan (I6, T21)", () => {
     const guardedRows = scan.rows.filter(
       (row) => row.class === "guarded-facade",
     );
-    expect(guardedRows).toHaveLength(GUARDED_FACADE_COUNT);
+    assertRatchetCounts({
+      "bundle-access:guarded-facade": guardedRows.length,
+    });
     expect(guardedRows.map((row) => rowKey(row))).toEqual(GUARDED_FACADE_KEYS);
     expect(
       guardedRows.every(
@@ -334,20 +205,29 @@ describe("live bundle member access scan (I6, T21)", () => {
 
   it("reports zero pilot-class accesses (I6 target, T22(d))", () => {
     const pilotRows = scan.rows.filter((row) => row.class === "pilot");
+    assertRatchetCounts(
+      { "bundle-access:pilot": scan.byClass.pilot },
+      {
+        detailsByFamily: {
+          "bundle-access:pilot": pilotRows.map((row) => rowKey(row)),
+        },
+      },
+    );
     expect(
       pilotRows.map((row) => rowKey(row)),
       "every pilot-class row must be rewired or annotated away; none remain",
     ).toEqual([]);
-    expect(scan.byClass.pilot).toBe(PILOT_COUNT);
   });
 
   it("the annotated pilot residue is exactly 6 rows over 3 (file, member) pairs", () => {
     const annotatedRows = scan.rows.filter(
       (row) => row.class === "annotated-residue",
     );
-    expect(annotatedRows.length).toBe(ANNOTATED_RESIDUE_COUNT);
     const pairs = new Set(annotatedRows.map((row) => pairKey(row)));
-    expect(pairs.size).toBe(ANNOTATED_RESIDUE_PAIR_COUNT);
+    assertRatchetCounts({
+      "bundle-access:annotated-residue": annotatedRows.length,
+      "bundle-access:annotated-residue-pairs": pairs.size,
+    });
     expect([...pairs].toSorted()).toEqual(
       [
         "identity/sql-target.ts#executeStatement",
@@ -413,8 +293,8 @@ describe("live bundle member access scan (I6, T21)", () => {
       }
     }
     expect(mismatches).toEqual([]);
-    expect(reasonedTotal).toBe(REASONED_FLOOR);
-    expect(scan.byClass.reasoned).toBe(REASONED_FLOOR);
+    expect(scan.byClass.reasoned).toBe(reasonedTotal);
+    assertRatchetCounts({ "bundle-access:reasoned-floor": reasonedTotal });
   });
 
   it("counts each optional node insert member's probe and dispatch through the facade", () => {
@@ -457,9 +337,11 @@ describe("live bundle member access scan (I6, T21)", () => {
       }
     }
     expect(overages).toEqual([]);
-    expect(deferredLiveTotal).toBe(DEFERRED_LIVE_TOTAL);
-    expect(deferredDeclaredTotal).toBe(DEFERRED_DECLARED_TOTAL);
-    expect(scan.byClass.deferred).toBe(DEFERRED_LIVE_TOTAL);
+    expect(scan.byClass.deferred).toBe(deferredLiveTotal);
+    assertRatchetCounts({
+      "bundle-access:deferred-live-total": deferredLiveTotal,
+      "bundle-access:deferred-declared-total": deferredDeclaredTotal,
+    });
   });
 
   it("the class partition covers every scanned row", () => {
@@ -478,7 +360,6 @@ describe("live bundle member access scan (I6, T21)", () => {
         `expected at least one statically-required row for ${site.file}#${site.member} (${site.declaringType})`,
       ).toBeGreaterThan(0);
     }
-    expect(scan.byClass["statically-required"]).toBe(STATICALLY_REQUIRED_COUNT);
 
     const sum =
       scan.byClass.pilot +
@@ -489,7 +370,10 @@ describe("live bundle member access scan (I6, T21)", () => {
       scan.byClass.deferred +
       scan.byClass.excluded;
     expect(sum).toBe(scan.rows.length);
-    expect(scan.rows.length).toBe(TOTAL_ROW_COUNT);
+    assertRatchetCounts({
+      "bundle-access:statically-required": scan.byClass["statically-required"],
+      "bundle-access:total-rows": scan.rows.length,
+    });
 
     const knownClasses = new Set<string>([
       "pilot",
@@ -510,11 +394,10 @@ describe("live bundle member access scan (I6, T21)", () => {
   });
 
   it("the excluded-access inventory is exactly five sites, both directions", () => {
-    expect(EXCLUDED_ACCESS_SITES).toHaveLength(5);
-    expect(scan.byClass.excluded).toBe(EXCLUDED_COUNT);
-
     const excludedRows = scan.rows.filter((row) => row.class === "excluded");
-    expect(excludedRows).toHaveLength(EXCLUDED_COUNT);
+    expect(EXCLUDED_ACCESS_SITES).toHaveLength(excludedRows.length);
+    expect(scan.byClass.excluded).toBe(excludedRows.length);
+    assertRatchetCounts({ "bundle-access:excluded": excludedRows.length });
 
     for (const site of EXCLUDED_ACCESS_SITES) {
       // (i) every inventory row's snippet occurs verbatim in the file (a
@@ -561,6 +444,6 @@ describe("live bundle member access scan (I6, T21)", () => {
       (sum, count) => sum + count,
       0,
     );
-    expect(perMemberTotal).toBe(TOTAL_ROW_COUNT - EXCLUDED_COUNT);
+    expect(perMemberTotal).toBe(scan.rows.length - excludedRows.length);
   });
 });
