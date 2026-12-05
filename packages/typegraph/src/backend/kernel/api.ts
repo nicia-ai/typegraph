@@ -568,6 +568,9 @@ declare const EFFECT_MARK: unique symbol;
 /** A call's effect-bearing statement count at a point, for `failStep` (N6). */
 export type EffectMark = number & Readonly<{ [EFFECT_MARK]: true }>;
 
+/** The decision made at a failed step's effect boundary. */
+export type FailStepOutcome = "unchanged" | "unit-pending" | "doomed";
+
 /** Supplied by the transaction entry that owns the native transaction (today's dialect code, unchanged). */
 export type GenerationStatements = Readonly<{
   savepoint: (name: string) => Promise<void>;
@@ -794,6 +797,7 @@ export type Kernel = Readonly<{
    */
   openUnit: <B extends TransactionBackend>(
     operation: KernelOperation<B>,
+    name?: string,
   ) => Promise<KernelOperation<B>>;
   /**
    * [Release] (N10) `open` → `RELEASE`; `pending` / `aborted` →
@@ -859,7 +863,10 @@ export type Kernel = Readonly<{
    * refusal means the failure is already decided; the caller rethrows its
    * own error.
    */
-  failStep: (operation: KernelOperation, since: EffectMark | "unknown") => void;
+  failStep: (
+    operation: KernelOperation,
+    since: EffectMark | "unknown",
+  ) => FailStepOutcome;
   /**
    * [CallEnd] At most once per call; a second `endCall` or a dispatch after
    * it refuses `CALL_ENDED`. Refuses `CALL_RESULT_CONTRADICTED`, leaving the

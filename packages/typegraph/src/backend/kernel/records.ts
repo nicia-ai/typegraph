@@ -96,6 +96,7 @@ export function createUnit(
   parent: UnitRecord | undefined,
   holder: CallId | undefined,
   openedAt: number,
+  name?: string,
 ): UnitRecord {
   const id = nextUnitId();
   return {
@@ -106,7 +107,7 @@ export function createUnit(
     epoch: 0,
     pending: 0,
     parentRecord: parent,
-    name: `typegraph_unit_${id}`,
+    name: name ?? `typegraph_unit_${id}`,
     path: Object.freeze([
       ...(parent?.path ?? []),
       Object.freeze({ unit: id, epoch: 0 }),

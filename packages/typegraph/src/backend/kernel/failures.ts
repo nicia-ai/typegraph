@@ -4,7 +4,7 @@
  * decides among engine end (TLA `EngineEnded`), statement error
  * (`StatementError`) and failure after effect (`StepFailedAfterEffect`).
  */
-import type { FailureClass } from "./api";
+import type { FailStepOutcome, FailureClass } from "./api";
 import { removeSessionOverrides } from "./overrides";
 import { generationRefusal } from "./predicates";
 import type { GenerationRecord, KernelState, UnitRecord } from "./records";
@@ -35,21 +35,21 @@ export function stepFailedAfterEffect(
   kernel: KernelState,
   generation: GenerationRecord,
   unit: UnitRecord,
-): void {
-  if (generationRefusal(generation) !== undefined) return;
+): FailStepOutcome {
+  if (generationRefusal(generation) !== undefined) return "unchanged";
   switch (
     kernel.predicates.observeStatementFailure(generation, unit.id, true)
   ) {
     case "doom": {
       generation.doomed = true;
-      return;
+      return "doomed";
     }
     case "unit-pending": {
       unit.state = "pending";
-      return;
+      return "unit-pending";
     }
     case "none": {
-      return;
+      return "unchanged";
     }
   }
 }

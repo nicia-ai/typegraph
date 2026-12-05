@@ -97,6 +97,7 @@ function operationOnUnit(
 export async function openUnit(
   kernel: KernelState,
   operation: KernelOperation,
+  name?: string,
 ): Promise<KernelOperation> {
   const owned = ownedOperation(kernel, operation);
   const {
@@ -113,7 +114,7 @@ export async function openUnit(
     parent.id,
   );
   if (beside !== undefined) refuse(beside);
-  const child = createUnit(parent, call.call, call.effects);
+  const child = createUnit(parent, call.call, call.effects, name);
   generation.units.set(child.id, child);
   // The root never closes, so it tracks no children: a top-level unit's
   // full cycle leaves nothing behind.

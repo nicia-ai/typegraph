@@ -9,6 +9,7 @@ import type {
   CallResult,
   ChargeSink,
   EffectMark,
+  FailStepOutcome,
   KernelOperation,
   KernelSession,
   NetEffect,
@@ -185,14 +186,18 @@ export function failStep(
   kernel: KernelState,
   operation: KernelOperation,
   since: EffectMark | "unknown",
-): void {
+): FailStepOutcome {
   const owned = ownedOperation(kernel, operation);
   const { callRecord: call, generationRecord: generation } = owned;
   const refusal = callRefusal(owned, generationRefusal);
   if (refusal !== undefined) refuse(refusal);
-  if (generation.kind === "autocommit") return;
-  if (since !== "unknown" && call.effects === since) return;
-  stepFailedAfterEffect(kernel, generation, unitCovering(generation, since));
+  if (generation.kind === "autocommit") return "unchanged";
+  if (since !== "unknown" && call.effects === since) return "unchanged";
+  return stepFailedAfterEffect(
+    kernel,
+    generation,
+    unitCovering(generation, since),
+  );
 }
 
 /** How a thrown call ends (N7): refused only once the generation cannot continue. */

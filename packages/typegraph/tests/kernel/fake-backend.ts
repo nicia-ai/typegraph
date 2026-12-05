@@ -75,6 +75,7 @@ export function createFakeBackend(options: FakeBackendOptions = {}) {
   const effects: FakeEffect[] = [];
   const committed: FakeEffect[] = [];
   const scripts = new Map<number, Outcome>();
+  const failures = new Map<number, Error>();
   const held = new Map<number, () => void>();
   const savepoints: { name: string; mark: number }[] = [];
   const decoys = { catalogTableExists: 0, executeDdl: 0, optionalGetter: 0 };
@@ -101,11 +102,13 @@ export function createFakeBackend(options: FakeBackendOptions = {}) {
           outcome !== "statement-error" || engine === "sqlite" ? "none"
           : savepoints.length > 0 ? "unit"
           : "transaction";
-        throw new FakeStatementFailure({
+        const failure = new FakeStatementFailure({
           abort,
           effect: outcome === "after-effect" ? "possible" : "none",
           engineEnded: outcome === "engine-ended",
         });
+        failures.set(seq, failure);
+        throw failure;
       }
       wire.push({ seq, key, args: [], phase: "settle", outcome: "resolve" });
       return value;
@@ -230,6 +233,7 @@ export function createFakeBackend(options: FakeBackendOptions = {}) {
     effects,
     committed,
     scripts,
+    failures,
     held,
     decoys,
     idle: fakeIdle,

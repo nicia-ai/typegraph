@@ -81,8 +81,8 @@ export function createKernel(options?: KernelOptions): Kernel {
       OperationRecord.isOwnedBy(value, kernel),
     unoverlaid: (operation) =>
       unoverlaid(kernel, operation) as typeof operation,
-    openUnit: async (operation) =>
-      (await openUnit(kernel, operation)) as typeof operation,
+    openUnit: async (operation, name) =>
+      (await openUnit(kernel, operation, name)) as typeof operation,
     releaseUnit: (child) => releaseUnit(kernel, child),
     rollbackUnit: async (child) => {
       const outcome = await rollbackUnit(kernel, child);
@@ -91,9 +91,7 @@ export function createKernel(options?: KernelOptions): Kernel {
         : outcome;
     },
     effectMark: (operation) => effectMark(kernel, operation),
-    failStep: (operation, since) => {
-      failStep(kernel, operation, since);
-    },
+    failStep: (operation, since) => failStep(kernel, operation, since),
     runQuery: (session, charge, run) => runQuery(kernel, session, charge, run),
     // Records at once; a misuse rejects rather than throwing synchronously.
     settle: (session, how) =>
