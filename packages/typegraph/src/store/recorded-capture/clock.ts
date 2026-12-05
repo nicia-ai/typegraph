@@ -804,10 +804,13 @@ async function lockGraphWriteOn(
   graphId: string,
   graphLocks: RecordedGraphLockMemo | undefined,
 ): Promise<GraphWriteLock> {
+  const fence = keyedRecordedGraphFence(
+    fenceTargetOf(source),
+    "recorded graph write",
+  );
+  if (fence === undefined) return uncapturedGraphWriteLock();
   return withKernelStep(source, async (stepSource, operation) => {
     const target = fenceTargetOf(stepSource);
-    const fence = keyedRecordedGraphFence(target, "recorded graph write");
-    if (fence === undefined) return uncapturedGraphWriteLock();
     const port = graphCommandPortOf(stepSource);
     const memo = ownGraphLockMemo(target, graphId, graphLocks);
     const acquire = (): Promise<GraphWriteFenceAcquisition> =>

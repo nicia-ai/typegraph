@@ -22,7 +22,13 @@ import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { createStoreWithSchema, defineGraph, defineNode } from "../src";
+import {
+  createStore,
+  createStoreWithSchema,
+  defineGraph,
+  defineNode,
+} from "../src";
+import { statementExecutionVerdict } from "../src/backend/capabilities/resolve";
 import * as commandContract from "../src/backend/command-contract";
 import {
   assertGraphCommandConvergenceIsolation,
@@ -33,8 +39,9 @@ import {
 import { deriveBackend } from "../src/backend/derive-backend";
 import { postgresFenceSql } from "../src/backend/drizzle/postgres-fence-sql";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
-import { fenceTargetOf, graphCommandPortOf } from "../src/backend/statements";
+import { graphCommandPortOf } from "../src/backend/statements";
 import type {
+  GraphBackend,
   GraphCommandCoordination,
   GraphCommandPort,
   GraphWriteFenceAcquisition,
@@ -49,14 +56,18 @@ import {
 } from "../src/graph-merge";
 import {
   enterOperation,
+  enterTransactionOperation,
   kernelViewOf,
   openTransactionSession,
-  withKernelStep,
+  type Operation,
+  operationSession,
+  type TransactionSession,
 } from "../src/store/operation-scope";
 import {
   freshSnapshotUnprovableError,
   refuseWriterBetweenSnapshotAndGraphLock,
 } from "../src/store/operations/write-fence-prelude";
+import { runRecordedTransactionSavepoint } from "../src/store/recorded-capture";
 import * as clockModule from "../src/store/recorded-capture/clock";
 import {
   acquiredGraphWriteLockFromCombinedFence,
@@ -64,6 +75,8 @@ import {
   createRecordedGraphLockMemo,
   executeGraphCommand,
   fenceLockOnlyDecision,
+  type GraphWriteLock,
+  graphWriteLockRefusedError,
   isKeyedGraphWriteLock,
   lockRecordedGraphDecision,
   lockRecordedGraphWrite,
@@ -86,6 +99,9 @@ const REFUSAL = {
 type KeyedTxOptions = Readonly<{
   isolation?: string;
   hasFencesTable?: boolean;
+  freshPortPerRead?: boolean;
+  delegateNonFenceSql?: boolean;
+  preserveBaseCommands?: boolean;
   onFenceStatement?: () => void;
   onPortRead?: (port: GraphCommandPort) => void;
   onCommand?: (coordination: unknown) => void;
@@ -180,6 +196,34 @@ function collectSourceFiles(directory: string): readonly string[] {
   });
 }
 
+function sessionUnbracketedSet(
+  session: TransactionSession,
+): ReadonlySet<unknown> {
+  const symbol = Object.getOwnPropertySymbols(session).find(
+    (key) => key.description === "typegraph.sessionUnbracketed",
+  );
+  expect(symbol).toBeDefined();
+  const unbracketed: unknown = Reflect.get(session, requireDefined(symbol));
+  expect(unbracketed).toBeInstanceOf(Set);
+  return unbracketed as ReadonlySet<unknown>;
+}
+
+function makeRecordingPort(
+  onCommand?: (coordination: unknown) => void,
+): GraphCommandPort {
+  return {
+    session: "transaction",
+    execute(_command, context) {
+      onCommand?.(context.coordination);
+      return Promise.resolve({
+        outcome: "rejected",
+        entity: "node",
+        reason: "unknown",
+      });
+    },
+  };
+}
+
 /**
  * Derives a keyed advisory-fence transaction backend over a SQLite transaction
  * so E-core unit oracles exercise real kernel generations and fence statements
@@ -191,17 +235,7 @@ function createKeyedAdvisoryTx(
 ): TransactionBackend {
   const isolation = options.isolation ?? "read committed";
   const hasFencesTable = options.hasFencesTable ?? true;
-  const port: GraphCommandPort = {
-    session: "transaction",
-    execute(_command, context) {
-      options.onCommand?.(context.coordination);
-      return Promise.resolve({
-        outcome: "rejected",
-        entity: "node",
-        reason: "unknown",
-      });
-    },
-  };
+  const sharedPort = makeRecordingPort(options.onCommand);
   const baseTableNames = requireDefined(baseTx.tableNames);
   const tableNames =
     hasFencesTable ?
@@ -215,9 +249,21 @@ function createKeyedAdvisoryTx(
     },
     fenceSql: postgresFenceSql,
     tableNames,
-    commands: port,
-    execute: <Row>(): Promise<readonly Row[]> => {
-      options.onFenceStatement?.();
+    ...(options.preserveBaseCommands === true ? {} : { commands: sharedPort }),
+    execute: <Row>(
+      query: Parameters<TransactionBackend["execute"]>[0],
+    ): Promise<readonly Row[]> => {
+      if (options.delegateNonFenceSql === true) {
+        const compiled = requireDefined(baseTx.compileSql)(query);
+        if (!compiled.sql.includes("pg_advisory_xact_lock")) {
+          return baseTx.execute<Row>(query);
+        }
+        if (compiled.params.includes("typegraph:recorded-graph-write")) {
+          options.onFenceStatement?.();
+        }
+      } else {
+        options.onFenceStatement?.();
+      }
       const row =
         hasFencesTable ?
           { transaction_isolation: isolation, generation: 1 }
@@ -226,14 +272,28 @@ function createKeyedAdvisoryTx(
     },
   });
 
-  if (options.onPortRead !== undefined) {
-    const onPortRead = options.onPortRead;
+  if (options.freshPortPerRead === true) {
     Object.defineProperty(derived, "commands", {
       configurable: true,
       enumerable: true,
       get(): GraphCommandPort {
-        onPortRead(port);
-        return port;
+        const freshPort = makeRecordingPort(options.onCommand);
+        options.onPortRead?.(freshPort);
+        return freshPort;
+      },
+    });
+  } else if (options.onPortRead !== undefined) {
+    const onPortRead = options.onPortRead;
+    const portToReturn =
+      options.preserveBaseCommands === true ?
+        requireDefined(baseTx.commands)
+      : sharedPort;
+    Object.defineProperty(derived, "commands", {
+      configurable: true,
+      enumerable: true,
+      get(): GraphCommandPort {
+        onPortRead(portToReturn);
+        return portToReturn;
       },
     });
   }
@@ -241,42 +301,117 @@ function createKeyedAdvisoryTx(
   return derived;
 }
 
+/**
+ * Derives a root `GraphBackend` over local SQLite whose transactions expose a
+ * keyed advisory fence while delegating non-fence SQL and commands to SQLite.
+ */
+function createKeyedAdvisoryBackend(
+  baseBackend: GraphBackend,
+  options: KeyedTxOptions = {},
+): GraphBackend {
+  const hasFencesTable = options.hasFencesTable ?? true;
+  const baseTableNames = requireDefined(baseBackend.tableNames);
+  const tableNames =
+    hasFencesTable ?
+      { ...baseTableNames, fences: "typegraph_fences" }
+    : { ...baseTableNames, fences: undefined };
+  return deriveBackend(baseBackend, {
+    capabilities: {
+      ...baseBackend.capabilities,
+      writeFence: { mechanism: "advisory", drain: "none" },
+    },
+    fenceSql: postgresFenceSql,
+    tableNames,
+    transaction: (fn, txOptions) =>
+      baseBackend.transaction(
+        (rawTx) =>
+          fn(
+            createKeyedAdvisoryTx(rawTx, {
+              delegateNonFenceSql: true,
+              preserveBaseCommands: true,
+              ...options,
+            }),
+          ),
+        txOptions,
+      ),
+  });
+}
+
 describe("kernel fence evidence unit oracles (C6b E-core)", () => {
   it("E-O2: refuses a lock minted in transaction A when presented in transaction B", async () => {
-    const { backend: backendA } = createLocalSqliteBackend();
-    const { backend: backendB } = createLocalSqliteBackend();
+    const { backend: baseBackend } = createLocalSqliteBackend();
     try {
-      await backendA.transaction(async (rawTxA) => {
-        await backendB.transaction(async (rawTxB) => {
-          const opA = enterOperation(
-            openTransactionSession(createKeyedAdvisoryTx(rawTxA)),
-          );
-          const opB = enterOperation(
-            openTransactionSession(createKeyedAdvisoryTx(rawTxB)),
-          );
+      let fenceStatements = 0;
+      const Item = defineNode("Eo2Item", {
+        schema: z.object({ name: z.string() }),
+      });
+      const graph = defineGraph({
+        id: "eo2_generation_binding",
+        nodes: { Eo2Item: { type: Item } },
+        edges: {},
+      });
+      await createStoreWithSchema(graph, baseBackend);
+      const keyedBackend = createKeyedAdvisoryBackend(baseBackend, {
+        onFenceStatement: () => {
+          fenceStatements += 1;
+        },
+      });
+      const store = createStore(graph, keyedBackend);
 
-          const lockA = await lockRecordedGraphWrite(opA, "graph-a", undefined);
-          expect(isKeyedGraphWriteLock(lockA)).toBe(true);
-          expect(isKeyedGraphWriteLock(uncapturedGraphWriteLock())).toBe(false);
+      let lockA: GraphWriteLock | undefined;
+      await store.transaction(async (txA) => {
+        const opA = enterTransactionOperation(txA);
+        lockA = await lockRecordedGraphWrite(opA, graph.id, undefined);
+        expect(isKeyedGraphWriteLock(lockA)).toBe(true);
+        expect(isKeyedGraphWriteLock(uncapturedGraphWriteLock())).toBe(false);
+      });
+      expect(fenceStatements).toBe(1);
 
-          await expect(
-            fenceLockOnlyDecision(opB, "graph-a", lockA, REFUSAL),
-          ).rejects.toThrow(
-            expect.objectContaining({
-              name: CompilerInvariantError.name,
-              message:
-                "A keyed graph write lock cannot serve another graph or transaction.",
-              details: expect.objectContaining({
-                graphId: "graph-a",
-                refusal: "EVIDENCE_OTHER_GENERATION",
-              }) as unknown,
-            }),
-          );
+      const minted = requireDefined(lockA);
+      await store.transaction(async (txB) => {
+        const opB = enterTransactionOperation(txB);
+        await expect(
+          fenceLockOnlyDecision(opB, graph.id, minted, REFUSAL),
+        ).rejects.toThrow(
+          expect.objectContaining({
+            name: CompilerInvariantError.name,
+            message:
+              "A keyed graph write lock cannot serve another graph or transaction.",
+            details: expect.objectContaining({
+              graphId: graph.id,
+              refusal: "EVIDENCE_OTHER_GENERATION",
+            }) as unknown,
+          }),
+        );
+
+        // Distinguish kernel arm from legacy arm via N11 precedence when both
+        // generation and graph disagree: kernel checks generation first
+        // (EVIDENCE_OTHER_GENERATION); legacy checks graph first (EVIDENCE_OTHER_GRAPH).
+        expect(
+          presentGraphWriteLock(
+            opB,
+            "other-graph",
+            minted,
+            "post-fence-commits",
+          ),
+        ).toEqual({
+          decision: "evidence-refused",
+          refusal: { code: "EVIDENCE_OTHER_GENERATION", unit: undefined },
+        });
+        expect(
+          presentGraphWriteLock(
+            opB.backend,
+            "other-graph",
+            minted,
+            "post-fence-commits",
+          ),
+        ).toEqual({
+          decision: "evidence-refused",
+          refusal: { code: "EVIDENCE_OTHER_GRAPH", unit: undefined },
         });
       });
     } finally {
-      await backendA.close();
-      await backendB.close();
+      await baseBackend.close();
     }
   });
 
@@ -315,7 +450,10 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
       await backend.transaction(async (rawTx) => {
         let fenceStatements = 0;
         const portsSeen: GraphCommandPort[] = [];
+        // Every read of `commands` returns a brand-new port wrapper with its
+        // own session identity so no port check passes by construction.
         const keyedTx = createKeyedAdvisoryTx(rawTx, {
+          freshPortPerRead: true,
           onFenceStatement: () => {
             fenceStatements += 1;
           },
@@ -324,49 +462,215 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
           },
         });
         const session = openTransactionSession(keyedTx);
+        const siblingSession = openTransactionSession(keyedTx);
         const memo = createRecordedGraphLockMemo(session);
         const op = enterOperation(session);
+        const siblingOp = enterOperation(siblingSession);
 
-        const expectedTarget = fenceTargetOf(op);
-        const expectedPort = graphCommandPortOf(op);
-        const stepIdentities = withKernelStep(op, (stepSource) => ({
-          target: fenceTargetOf(stepSource),
-          port: graphCommandPortOf(stepSource),
-        }));
-        expect(stepIdentities.target).toBe(expectedTarget);
-        expect(stepIdentities.port).toBe(expectedPort);
-
+        // 1. Production `lockRecordedGraphWrite` (first write): acquires once,
+        // reads `commands` once, binds `lock.coordination` to that exact port,
+        // carries kernel evidence (refused on siblingOp over same native tx).
         const firstLock = await lockRecordedGraphWrite(op, "graph-id", memo);
-        const secondLock = await lockRecordedGraphWrite(op, "graph-id", memo);
-
-        // Two writes in one transaction issue exactly one fence acquisition.
         expect(fenceStatements).toBe(1);
+        expect(portsSeen).toHaveLength(1);
         expect(firstLock.graphLocks).toBe(memo);
-        expect(secondLock.graphLocks).toBe(memo);
-        expect(fenceTargetOf(op)).toBe(expectedTarget);
-        expect(graphCommandPortOf(op)).toBe(expectedPort);
-        expect(portsSeen.length).toBeGreaterThanOrEqual(2);
-        for (const seen of portsSeen) {
-          expect(seen).toBe(portsSeen[0]);
-        }
+        const port1 = requireDefined(portsSeen[0]);
+        const firstCoord = requireDefined(firstLock.coordination);
+        expect(
+          presentFenceEvidence(
+            port1,
+            firstCoord,
+            "graph-id",
+            "post-fence-commits",
+          ).decision,
+        ).toBe("admitted");
+        expect(
+          presentFenceEvidence(
+            makeRecordingPort(),
+            firstCoord,
+            "graph-id",
+            "post-fence-commits",
+          ).decision,
+        ).toBe("evidence-refused");
+        expect(
+          presentGraphWriteLock(
+            siblingOp,
+            "graph-id",
+            firstLock,
+            "post-fence-commits",
+          ),
+        ).toEqual({
+          decision: "evidence-refused",
+          refusal: { code: "EVIDENCE_OTHER_GENERATION", unit: undefined },
+        });
 
-        // Combined fence seeds the same memo and keeps memo identity.
+        // 2. Second `lockRecordedGraphWrite`: memo hit (still 1 acquisition),
+        // fresh port read bound to the second lock's coordination, kernel evidence present.
+        const secondLock = await lockRecordedGraphWrite(op, "graph-id", memo);
+        expect(fenceStatements).toBe(1);
+        expect(portsSeen).toHaveLength(2);
+        const port2 = requireDefined(portsSeen[1]);
+        expect(port2).not.toBe(port1);
+        expect(secondLock.graphLocks).toBe(memo);
+        const secondCoord = requireDefined(secondLock.coordination);
+        expect(
+          presentFenceEvidence(
+            port2,
+            secondCoord,
+            "graph-id",
+            "post-fence-commits",
+          ).decision,
+        ).toBe("admitted");
+        expect(
+          presentFenceEvidence(
+            port1,
+            secondCoord,
+            "graph-id",
+            "post-fence-commits",
+          ).decision,
+        ).toBe("evidence-refused");
+        expect(
+          presentGraphWriteLock(
+            siblingOp,
+            "graph-id",
+            secondLock,
+            "post-fence-commits",
+          ),
+        ).toEqual({
+          decision: "evidence-refused",
+          refusal: { code: "EVIDENCE_OTHER_GENERATION", unit: undefined },
+        });
+
+        // 3. Production `lockRecordedGraphDecision`: hits memo (advanced row),
+        // reads `commands` once, binds coordination to that exact port, kernel evidence present.
+        const decisionLock = await lockRecordedGraphDecision(
+          op,
+          "graph-id",
+          undefined,
+          memo,
+        );
+        expect(fenceStatements).toBe(1);
+        expect(portsSeen).toHaveLength(3);
+        const port3 = requireDefined(portsSeen[2]);
+        expect(port3).not.toBe(port2);
+        expect(decisionLock.graphLocks).toBe(memo);
+        const decisionCoord = requireDefined(decisionLock.coordination);
+        expect(
+          presentFenceEvidence(
+            port3,
+            decisionCoord,
+            "graph-id",
+            "post-fence-commits",
+          ).decision,
+        ).toBe("admitted");
+        expect(
+          presentFenceEvidence(
+            port2,
+            decisionCoord,
+            "graph-id",
+            "post-fence-commits",
+          ).decision,
+        ).toBe("evidence-refused");
+        expect(
+          presentGraphWriteLock(
+            siblingOp,
+            "graph-id",
+            decisionLock,
+            "post-fence-commits",
+          ),
+        ).toEqual({
+          decision: "evidence-refused",
+          refusal: { code: "EVIDENCE_OTHER_GENERATION", unit: undefined },
+        });
+
+        // 4. Production `acquiredGraphWriteLockFromCombinedFence`: seeds the
+        // same memo, reads `commands` once, binds coordination to that exact port.
         const combinedLock = acquiredGraphWriteLockFromCombinedFence(
           op,
           "graph-combined",
           { isolation: "read_committed", fenceRow: "advanced" },
           memo,
         );
+        expect(portsSeen).toHaveLength(4);
+        const port4 = requireDefined(portsSeen[3]);
+        expect(port4).not.toBe(port3);
         expect(combinedLock.graphLocks).toBe(memo);
+        const combinedCoord = requireDefined(combinedLock.coordination);
+        expect(
+          presentFenceEvidence(
+            port4,
+            combinedCoord,
+            "graph-combined",
+            "post-fence-commits",
+          ).decision,
+        ).toBe("admitted");
+        expect(
+          presentFenceEvidence(
+            port3,
+            combinedCoord,
+            "graph-combined",
+            "post-fence-commits",
+          ).decision,
+        ).toBe("evidence-refused");
+        expect(
+          presentGraphWriteLock(
+            siblingOp,
+            "graph-combined",
+            combinedLock,
+            "post-fence-commits",
+          ),
+        ).toEqual({
+          decision: "evidence-refused",
+          refusal: { code: "EVIDENCE_OTHER_GENERATION", unit: undefined },
+        });
+
+        // 5. Follow-up `lockRecordedGraphWrite` on "graph-combined" hits the
+        // memo seeded by combined fence (still 1 acquisition total).
         const followUpLock = await lockRecordedGraphWrite(
           op,
           "graph-combined",
           memo,
         );
-        expect(followUpLock.graphLocks).toBe(memo);
-        // Still only the one acquisition for "graph-id"; combined seeded "graph-combined".
         expect(fenceStatements).toBe(1);
+        expect(portsSeen).toHaveLength(5);
+        const port5 = requireDefined(portsSeen[4]);
+        expect(followUpLock.graphLocks).toBe(memo);
+        expect(
+          presentFenceEvidence(
+            port5,
+            requireDefined(followUpLock.coordination),
+            "graph-combined",
+            "post-fence-commits",
+          ).decision,
+        ).toBe("admitted");
       });
+
+      // Two captured writes in one `store.transaction` on a keyed history Store
+      // issue exactly one fence acquisition (memo single-flight end-to-end).
+      let txFenceStatements = 0;
+      const Eo4Item = defineNode("Eo4Item", {
+        schema: z.object({ name: z.string() }),
+      });
+      const eo4Graph = defineGraph({
+        id: "eo4_captured_memo",
+        nodes: { Eo4Item: { type: Eo4Item } },
+        edges: {},
+      });
+      await createStoreWithSchema(eo4Graph, backend, { history: true });
+      const keyedStore = createStore(
+        eo4Graph,
+        createKeyedAdvisoryBackend(backend, {
+          onFenceStatement: () => {
+            txFenceStatements += 1;
+          },
+        }),
+        { history: true },
+      );
+      await keyedStore.transaction(async (tx) => {
+        await tx.nodes.Eo4Item.create({ name: "first" });
+        await tx.nodes.Eo4Item.create({ name: "second" });
+      });
+      expect(txFenceStatements).toBe(1);
     } finally {
       await backend.close();
     }
@@ -375,16 +679,19 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
   it("E-O5: leaves no extent call or unbracketed entry after fence steps and store-operation writes", async () => {
     const { backend } = createLocalSqliteBackend();
     try {
-      // Unbracketed opener: every E-core step ends its call before returning.
+      // Unbracketed opener: every E-core step ends its call before returning
+      // and leaves `[SESSION_UNBRACKETED]` empty.
       await backend.transaction(async (rawTx) => {
         const session = openTransactionSession(createKeyedAdvisoryTx(rawTx));
         const opener = enterOperation(session);
         const memo = createRecordedGraphLockMemo(session);
 
         expect(kernelViewOf(opener)?.calls.size).toBe(0);
+        expect(sessionUnbracketedSet(session).size).toBe(0);
 
         const lock = await lockRecordedGraphWrite(opener, "g-eo5", memo);
         expect(kernelViewOf(opener)?.calls.size).toBe(0);
+        expect(sessionUnbracketedSet(session).size).toBe(0);
 
         const decisionLock = await lockRecordedGraphDecision(
           opener,
@@ -393,9 +700,11 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
           memo,
         );
         expect(kernelViewOf(opener)?.calls.size).toBe(0);
+        expect(sessionUnbracketedSet(session).size).toBe(0);
 
         await fenceLockOnlyDecision(opener, "g-eo5", decisionLock, REFUSAL);
         expect(kernelViewOf(opener)?.calls.size).toBe(0);
+        expect(sessionUnbracketedSet(session).size).toBe(0);
 
         const decision = presentGraphWriteLock(
           opener,
@@ -405,6 +714,7 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
         );
         expect(decision?.decision).toBe("admitted");
         expect(kernelViewOf(opener)?.calls.size).toBe(0);
+        expect(sessionUnbracketedSet(session).size).toBe(0);
 
         const combined = acquiredGraphWriteLockFromCombinedFence(
           opener,
@@ -414,9 +724,11 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
         );
         expect(isKeyedGraphWriteLock(combined)).toBe(true);
         expect(kernelViewOf(opener)?.calls.size).toBe(0);
+        expect(sessionUnbracketedSet(session).size).toBe(0);
       });
 
-      // Store-operation opener path with two public writes in callback.
+      // Store-operation opener path on a keyed-fence backend with two public
+      // writes in the callback: no extent call left open and empty `[SESSION_UNBRACKETED]`.
       const Item = defineNode("Eo5Item", {
         schema: z.object({ name: z.string() }),
       });
@@ -425,10 +737,17 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
         nodes: { Eo5Item: { type: Item } },
         edges: {},
       });
-      const [store] = await createStoreWithSchema(graph, backend, {
-        history: true,
+      let storeOpFenceStatements = 0;
+      await createStoreWithSchema(graph, backend, { history: true });
+      const keyedBackend = createKeyedAdvisoryBackend(backend, {
+        onFenceStatement: () => {
+          storeOpFenceStatements += 1;
+        },
       });
+      const store = createStore(graph, keyedBackend, { history: true });
       const target = await captureStoreOperationTarget(store);
+      let capturedProbe: Operation | undefined;
+      let capturedSession: TransactionSession | undefined;
       const applied = unwrap(
         await operateStore(
           store,
@@ -441,11 +760,24 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
           async (tx) => {
             await tx.nodes.Eo5Item.create({ name: "a" });
             await tx.nodes.Eo5Item.create({ name: "b" });
+            const probe = enterTransactionOperation(tx);
+            const txSession = operationSession(probe);
+            capturedProbe = probe;
+            capturedSession = txSession;
+            expect(requireDefined(kernelViewOf(probe)).calls.size).toBe(0);
+            expect(sessionUnbracketedSet(txSession).size).toBe(0);
             return { ok: true };
           },
         ),
       );
       expect(applied.outcome).toBe("applied");
+      expect(storeOpFenceStatements).toBeGreaterThanOrEqual(1);
+      expect(
+        requireDefined(kernelViewOf(requireDefined(capturedProbe))).calls.size,
+      ).toBe(0);
+      expect(sessionUnbracketedSet(requireDefined(capturedSession)).size).toBe(
+        0,
+      );
     } finally {
       await backend.close();
     }
@@ -1051,6 +1383,107 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
     } finally {
       await backendA.close();
       await backendB.close();
+    }
+  });
+
+  it("E-O6 (savepoint rollback): kernel-arm lock minted inside a rolled-back savepoint matches BASE outcome and maps kernel refusals", async () => {
+    const { backend } = createLocalSqliteBackend();
+    try {
+      const verdict = statementExecutionVerdict(backend);
+      expect(verdict.supported).toBe(true);
+      if (!verdict.supported) return;
+      await backend.transaction(async (rawTx) => {
+        const keyedTx = createKeyedAdvisoryTx(rawTx);
+
+        const session = openTransactionSession(keyedTx);
+        const op = enterOperation(session);
+
+        let lockInsideSavepoint: GraphWriteLock | undefined;
+        await runRecordedTransactionSavepoint(
+          op,
+          op.backend,
+          verdict,
+          "eo6_sp_rollback",
+          async () => {
+            lockInsideSavepoint = await lockRecordedGraphWrite(
+              op,
+              "graph-a",
+              undefined,
+            );
+            return {
+              action: "rollback",
+              value: undefined,
+              cause: new Error("rollback savepoint"),
+            };
+          },
+        );
+        const minted = requireDefined(lockInsideSavepoint);
+        expect(isKeyedGraphWriteLock(minted)).toBe(true);
+
+        // BASE 2417841c outcome: all five §3.4 consumers return { outcome: "ok" }
+        // on SQLite (keyed) and PGlite; K1 at 50833c89 has not yet routed units
+        // through the kernel (spec §5), so HEAD matches BASE identically.
+        const outcomes = {
+          fenceLockOnlyDecision: await captureParityOutcome(async () => {
+            await fenceLockOnlyDecision(op, "graph-a", minted, PARITY_REFUSAL);
+            return { outcome: "ok" };
+          }),
+          lockRecordedGraphDecision: await captureParityOutcome(async () => {
+            await lockRecordedGraphDecision(op, "graph-a", minted);
+            return { outcome: "ok" };
+          }),
+          requireFreshSnapshotAfterGraphLock: await captureParityOutcome(() => {
+            refuseWriterBetweenSnapshotAndGraphLock(
+              op,
+              "graph-a",
+              minted,
+              parityFreshSnapshotError,
+            );
+            return { outcome: "ok" };
+          }),
+          assertGraphWriteLockConverges: await captureParityOutcome(() => {
+            assertGraphWriteLockConverges(op, "graph-a", minted);
+            return { outcome: "ok" };
+          }),
+          executeGraphCommand: await captureParityOutcome(async () => {
+            await executeGraphCommand(op, PARITY_NODE_COMMAND, {
+              graphId: "graph-a",
+              lock: minted,
+            });
+            return { outcome: "ok" };
+          }),
+        };
+        expect(outcomes).toEqual({
+          fenceLockOnlyDecision: { outcome: "ok" },
+          lockRecordedGraphDecision: { outcome: "ok" },
+          requireFreshSnapshotAfterGraphLock: { outcome: "ok" },
+          assertGraphWriteLockConverges: { outcome: "ok" },
+          executeGraphCommand: { outcome: "ok" },
+        });
+      });
+
+      // Verify `graphWriteLockRefusedError` maps every kernel-only refusal code
+      // (reachable once K1-4 routes units, spec §5) to the BASE CompilerInvariantError
+      // shape carrying `details.refusal`.
+      const kernelOnlyCodes = [
+        "EVIDENCE_UNIT_ROLLED_BACK",
+        "EVIDENCE_EPOCH_ADVANCED",
+        "EVIDENCE_NOT_ON_PATH",
+        "EVIDENCE_GENERATION_ENDED",
+      ] as const;
+      for (const code of kernelOnlyCodes) {
+        const mapped = graphWriteLockRefusedError("graph-a", {
+          code,
+          unit: undefined,
+        });
+        expect(mapped).toBeInstanceOf(CompilerInvariantError);
+        expect(mapped.message).toBe(
+          "A keyed graph write lock cannot serve another graph or transaction.",
+        );
+        expect(mapped.details).toEqual({ graphId: "graph-a", refusal: code });
+      }
+    } finally {
+      await backend.close();
     }
   });
 
