@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { configDefaults, defineConfig } from "vitest/config";
 
 import { propertyTestTimeout } from "./tests/property/run-budget";
+import { GUARDS_GLOBS } from "./vitest.guards-project";
 import { PGLITE_GLOBS } from "./vitest.pglite-project";
 import { DurationBalancedSequencer } from "./vitest.shard-sequencer";
 
@@ -156,8 +157,18 @@ export default defineConfig({
             ...SHARED_EXCLUDE,
             ...GRAPH_MERGE_GLOBS,
             ...PGLITE_GLOBS,
+            ...GUARDS_GLOBS,
             ...UNIT_PROPERTY_EXCLUDE,
           ],
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "guards",
+          include: [...GUARDS_GLOBS],
+          exclude: SHARED_EXCLUDE,
+          testTimeout: propertyTestTimeout(120_000),
         },
       },
       {

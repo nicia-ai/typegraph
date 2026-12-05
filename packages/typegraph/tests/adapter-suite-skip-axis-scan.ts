@@ -32,7 +32,7 @@ import {
 const ADAPTER_SUITE_FILE = "tests/backends/adapter-test-suite.ts";
 
 /** One symbol-keyed site in `tests/backends/adapter-test-suite.ts`. */
-export type SkipAxisSite = Readonly<{
+type SkipAxisSite = Readonly<{
   file: string;
   symbol: string;
   kind: string;
@@ -41,7 +41,7 @@ export type SkipAxisSite = Readonly<{
 }>;
 
 /** One member-presence guard: the compared members, and whether they are `||`-joined. */
-export type MemberGuard = Readonly<{
+type MemberGuard = Readonly<{
   file: string;
   symbol: string;
   kind: "single" | "conjunction";

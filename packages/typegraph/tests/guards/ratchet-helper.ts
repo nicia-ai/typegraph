@@ -23,36 +23,23 @@ import path from "node:path";
 
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
-export const GUARDS_DIR = import.meta.dirname;
-export const PACKAGE_ROOT = path.resolve(GUARDS_DIR, "..", "..");
-export const REPO_ROOT = path.resolve(PACKAGE_ROOT, "..", "..");
+const GUARDS_DIR = import.meta.dirname;
+const PACKAGE_ROOT = path.resolve(GUARDS_DIR, "..", "..");
+const REPO_ROOT = path.resolve(PACKAGE_ROOT, "..", "..");
 
-export const DEFAULT_LEDGER_PATH = path.join(
-  GUARDS_DIR,
-  "transitional-ledger.yaml",
-);
-export const DEFAULT_BASELINES_PATH = path.join(
-  GUARDS_DIR,
-  "ratchet-baselines.json",
-);
-export const DEFAULT_STATEMENT_SITE_LEDGER_PATH = path.join(
+const DEFAULT_LEDGER_PATH = path.join(GUARDS_DIR, "transitional-ledger.yaml");
+const DEFAULT_BASELINES_PATH = path.join(GUARDS_DIR, "ratchet-baselines.json");
+const DEFAULT_STATEMENT_SITE_LEDGER_PATH = path.join(
   PACKAGE_ROOT,
   "tests",
   "statement-site-ledger.json",
 );
 
-export const UPDATE_ENV_VAR = "TYPEGRAPH_RATCHET_UPDATE";
-export const LEDGER_STAGE_ENV_VAR = "TYPEGRAPH_LEDGER_STAGE";
+const UPDATE_ENV_VAR = "TYPEGRAPH_RATCHET_UPDATE";
+const LEDGER_STAGE_ENV_VAR = "TYPEGRAPH_LEDGER_STAGE";
 export const UPDATE_COMMAND = "pnpm --filter @nicia-ai/typegraph guards:update";
 
-export const STATEMENT_SITE_CATEGORIES = [
-  "s",
-  "p",
-  "d",
-  "o",
-  "v",
-  "b",
-] as const;
+const STATEMENT_SITE_CATEGORIES = ["s", "p", "d", "o", "v", "b"] as const;
 export type StatementSiteCategory = (typeof STATEMENT_SITE_CATEGORIES)[number];
 export type StatementSiteCounts = Readonly<
   Record<StatementSiteCategory, number>
@@ -60,9 +47,9 @@ export type StatementSiteCounts = Readonly<
 
 export type LedgerStage = "L" | "C7";
 
-export type RemovalCheckRoot = "package" | "repo";
+type RemovalCheckRoot = "package" | "repo";
 
-export type RemovalCheck =
+type RemovalCheck =
   | Readonly<{
       kind: "pattern-absent";
       pattern: string;
@@ -84,7 +71,7 @@ export type RemovalCheck =
       checks: readonly RemovalCheck[];
     }>;
 
-export type TransitionalLedgerRow = Readonly<{
+type TransitionalLedgerRow = Readonly<{
   id: string;
   family: string;
   count: number;
@@ -100,7 +87,7 @@ export type TransitionalLedger = Readonly<{
   rows: readonly TransitionalLedgerRow[];
 }>;
 
-export type RatchetEntry = Readonly<{
+type RatchetEntry = Readonly<{
   floor: number;
   baseline: number;
 }>;
@@ -109,7 +96,7 @@ export type RatchetBaselinesFile = Readonly<{
   families: Readonly<Record<string, RatchetEntry>>;
 }>;
 
-export type StatementSiteFileEntry = Readonly<{
+type StatementSiteFileEntry = Readonly<{
   floor: StatementSiteCounts;
   baseline: StatementSiteCounts;
   projectionMembers?: readonly string[];
@@ -125,14 +112,14 @@ export type RatchetPaths = Readonly<{
   statementSiteLedgerPath?: string;
 }>;
 
-export type RemovalCheckContext = Readonly<{
+type RemovalCheckContext = Readonly<{
   packageRoot: string;
   repoRoot: string;
   families: ReadonlyMap<string, RatchetEntry>;
   ledger: TransitionalLedger;
 }>;
 
-export type LedgerRowFailure = Readonly<{
+type LedgerRowFailure = Readonly<{
   id: string;
   owner: string;
   stage: LedgerStage;
@@ -317,7 +304,7 @@ export function writeTransitionalLedger(
   fs.writeFileSync(ledgerPath, serializeTransitionalLedger(ledger), "utf8");
 }
 
-export function parseRatchetBaselines(jsonText: string): RatchetBaselinesFile {
+function parseRatchetBaselines(jsonText: string): RatchetBaselinesFile {
   const parsed: unknown = JSON.parse(jsonText);
   if (!isRecord(parsed) || !isRecord(parsed["families"])) {
     throw new Error("ratchet-baselines.json must contain a families object");
@@ -381,9 +368,7 @@ function parseStatementSiteCounts(
   };
 }
 
-export function parseStatementSiteLedger(
-  jsonText: string,
-): StatementSiteLedgerFile {
+function parseStatementSiteLedger(jsonText: string): StatementSiteLedgerFile {
   const parsed: unknown = JSON.parse(jsonText);
   if (!isRecord(parsed) || !isRecord(parsed["files"])) {
     throw new Error("statement-site-ledger.json must contain a files object");
@@ -459,14 +444,14 @@ export function writeStatementSiteLedger(
   );
 }
 
-export function statementSiteFamilyKey(
+function statementSiteFamilyKey(
   file: string,
   category: StatementSiteCategory,
 ): string {
   return `statement-site:${file}#${category}`;
 }
 
-export function loadAllRatchetFamilies(
+function loadAllRatchetFamilies(
   paths: RatchetPaths = {},
 ): ReadonlyMap<string, RatchetEntry> {
   const baselines = loadRatchetBaselines(paths.baselinesPath);
@@ -491,7 +476,7 @@ export function loadAllRatchetFamilies(
   return families;
 }
 
-export function ledgerCountForFamily(
+function ledgerCountForFamily(
   ledger: TransitionalLedger,
   family: string,
 ): number {
@@ -517,7 +502,7 @@ function collectCheckedFamilies(check: RemovalCheck): readonly string[] {
   }
 }
 
-export function validateLedgerAccounting(
+function validateLedgerAccounting(
   ledger: TransitionalLedger,
   families: ReadonlyMap<string, RatchetEntry>,
 ): readonly string[] {
@@ -614,7 +599,7 @@ function findPatternHits(
   return hits;
 }
 
-export function evaluateRemovalCheck(
+function evaluateRemovalCheck(
   check: RemovalCheck,
   context: RemovalCheckContext,
 ): readonly string[] {
@@ -664,7 +649,7 @@ export function evaluateRemovalCheck(
   }
 }
 
-export function isRowDeferredAtStage(
+function isRowDeferredAtStage(
   row: TransitionalLedgerRow,
   ledger: TransitionalLedger,
   stage: LedgerStage,
@@ -769,7 +754,7 @@ export function evaluateTransitionalLedger(
   };
 }
 
-export function isRatchetUpdateMode(
+function isRatchetUpdateMode(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean {
   return env[UPDATE_ENV_VAR] === "1";
@@ -796,7 +781,7 @@ export function resolveLedgerStageFromEnv(
  *   2. Any remaining decrease lowers the family's floor.
  *   3. Baseline is recomputed as `floor + sum(remaining row counts)` === `measured`.
  */
-export function shrinkFamilyLedgerAndFloor(
+function shrinkFamilyLedgerAndFloor(
   family: string,
   entry: RatchetEntry,
   measured: number,
