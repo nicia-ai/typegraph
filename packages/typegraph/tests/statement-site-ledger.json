@@ -508,9 +508,9 @@
       "s": 0,
       "p": 0,
       "d": 0,
-      "o": 2,
+      "o": 1,
       "v": 0,
-      "b": 4
+      "b": 0
     },
     "src/store/algorithms/label-propagation.ts": {
       "s": 0,
@@ -1052,7 +1052,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/store/statements.ts": {
       "s": 0,
