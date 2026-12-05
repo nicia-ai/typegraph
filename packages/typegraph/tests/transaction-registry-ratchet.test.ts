@@ -252,6 +252,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     reason:
       "Marks a TransactionSession whose surface sessionSurface handed out, so installSessionCaptureOverrides refuses a later install (SESSION_SURFACE_HANDED_OUT). Keyed by the session object itself, never by a backend or target.",
   },
+  "store/operation-scope.ts#settledBoundSessions": {
+    keyedBy: "other",
+    reason:
+      "Marks the TransactionSession whose bound-session binder settled, even on rejection, so a capture table cannot be installed after the session escaped that binder. Keyed by the session itself, never by a backend or native handle.",
+  },
   "store/operation-scope.ts#openSession": {
     keyedBy: "other",
     reason:

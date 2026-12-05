@@ -670,8 +670,12 @@ export async function openBoundTransactionSession<
   Readonly<{ session: TransactionSession<Engine>; binding: Binding }>
 > {
   const session = openTransactionSession(transaction);
-  const binding = await bind(session, session[SESSION_TRANSACTION]);
-  return { session, binding };
+  try {
+    const binding = await bind(session, session[SESSION_TRANSACTION]);
+    return { session, binding };
+  } finally {
+    settledBoundSessions.add(session);
+  }
 }
 
 // Module-private: only `withSessionOpener` puts an opener on a backend's
@@ -2466,6 +2470,15 @@ export function installSessionCaptureOverrides<T extends CaptureOverrideTable>(
       { code: "SESSION_SURFACE_HANDED_OUT" },
     );
   }
+  if (settledBoundSessions.has(session)) {
+    const activeCalls = [...STORE_KERNEL.view(session[SESSION_KERNEL]).calls]
+      .map(([id, state]) => `${id} (${state})`)
+      .join(", ");
+    throw new CompilerInvariantError(
+      `A session capture table cannot be installed after its binder settled; active calls: ${activeCalls.length === 0 ? "none" : activeCalls}.`,
+      { code: "SESSION_CAPTURE_LATE_INSTALL" },
+    );
+  }
   assertCaptureTable(table);
   const held = session[SESSION_TRANSACTION];
   const surface = deriveBackend(held, overrideTableMembers(held, table, true));
@@ -2476,6 +2489,7 @@ export function installSessionCaptureOverrides<T extends CaptureOverrideTable>(
 }
 
 const handedOutSessions = new WeakSet<TransactionSession>();
+const settledBoundSessions = new WeakSet<TransactionSession>();
 
 /** @internal The session's stored backend, without a handed-out surface or call layer. */
 export function sessionBackendForNarrowing<Engine extends TransactionBackend>(
