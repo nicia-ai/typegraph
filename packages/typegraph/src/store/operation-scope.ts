@@ -2301,6 +2301,20 @@ export type StatementKeys<K extends DispatchKey> = Readonly<{
 export type StatementOperation = Operation | RootOperation;
 
 /**
+ * The statement source a capability-bundle binding dispatches through, for a
+ * port a caller has not narrowed to a source yet. At run time the port is a
+ * backend object, whose members the facade's legacy arm reads one by one, so
+ * this only renames its type. Deleted with the legacy arm (C6b-L).
+ */
+export function legacyBundleSource(
+  port:
+    StatementSource | StatementKeys<never> | Readonly<Partial<GraphBackend>>,
+): StatementSource {
+  // eslint-disable-next-line no-restricted-syntax -- This module is the mint: a legacy bundle port is a backend object, and it is named a source here and nowhere else.
+  return port as StatementSource;
+}
+
+/**
  * A keyed source as the statement it is: at run time every keyed source is an
  * operation or a legacy backend value. The phantom arm has no run-time
  * inhabitant, so this only erases it.
