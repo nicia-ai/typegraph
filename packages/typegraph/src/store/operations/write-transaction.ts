@@ -84,6 +84,7 @@ import { engineSerializedWriterSlotStatement } from "../../backend/sqlite-writer
 import { asControlSql } from "../../backend/statement-class";
 import {
   dispatch,
+  fenceTargetOf,
   hasStatement,
   type Operation,
 } from "../../backend/statements";
@@ -807,18 +808,19 @@ export type WriteUnitRefusalState =
  */
 export function resolveWriteUnitRefusal(
   ctx: Pick<WriteTransactionContext, "statementExecution">,
-  backend: StatementBackend,
+  source: StatementBackend | OperationEntry,
 ): WriteUnitRefusalState | undefined {
-  const boundary = resolveWriteTransactionBoundary(backend);
+  const boundary = resolveWriteTransactionBoundary(source);
   if (boundary.mode === "opened") return undefined;
   if (boundary.mode === "none") return "no-transaction";
   if (
     ctx.statementExecution?.supported !== true ||
-    !statementExecutionMembersReachable(backend, ctx.statementExecution)
+    !statementExecutionMembersReachable(source, ctx.statementExecution)
   ) {
     return "transaction-without-statement-execution";
   }
-  if (isSavepointlessSession(backend)) return "transaction-without-savepoints";
+  if (isSavepointlessSession(fenceTargetOf(source)))
+    return "transaction-without-savepoints";
   return undefined;
 }
 
@@ -831,11 +833,9 @@ export function runBulkHardDeleteWrites<T>(
   kind: string,
   writes: () => Promise<T>,
 ): Promise<T> {
-  const target = operationEntryBackend(frame);
   return runWritesAsRollbackUnit(
     ctx,
     frame,
-    target,
     mode,
     FRAME_WRITES_SAVEPOINT,
     writes,
@@ -845,7 +845,7 @@ export function runBulkHardDeleteWrites<T>(
         ctx.statementExecution?.supported === true
       ) {
         // Keep the binding diagnostic when only the target declined.
-        statementExecutionMembers(target, ctx.statementExecution);
+        statementExecutionMembers(frame, ctx.statementExecution);
       }
       throw new UnsupportedBackendCapabilityError(
         operation,
@@ -880,7 +880,6 @@ export function runBulkHardDeleteWrites<T>(
 export async function runWritesAsRollbackUnit<T>(
   ctx: Pick<WriteTransactionContext, "statementExecution">,
   frame: OperationEntry,
-  target: StatementBackend,
   transactionMode: WriteTransactionMode,
   savepoint: string,
   writes: () => Promise<T>,
@@ -888,7 +887,7 @@ export async function runWritesAsRollbackUnit<T>(
 ): Promise<T> {
   if (transactionMode === "opened") return writes();
   if (transactionMode === "none") refuse("no-transaction");
-  const refusal = resolveWriteUnitRefusal(ctx, target);
+  const refusal = resolveWriteUnitRefusal(ctx, frame);
   if (refusal !== undefined) refuse(refusal);
   const statementExecution = ctx.statementExecution;
   if (statementExecution?.supported !== true) {
@@ -896,7 +895,7 @@ export async function runWritesAsRollbackUnit<T>(
   }
   return runRecordedTransactionSavepoint(
     frame,
-    target,
+    frame,
     statementExecution,
     savepoint,
     async () => ({ action: "release", value: await writes() }),

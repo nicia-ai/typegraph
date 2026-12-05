@@ -855,7 +855,6 @@ export function createWriteSession(
           runWritesAsRollbackUnit(
             ctx,
             frame,
-            target,
             transactionMode,
             NODE_SET_UPDATE_SAVEPOINT,
             async () => {

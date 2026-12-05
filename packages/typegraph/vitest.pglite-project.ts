@@ -100,6 +100,7 @@ export const PGLITE_TEST_FILES = [
   "tests/transaction-session-write-locks-pglite.test.ts",
   "tests/write-plan-fence-threading.test.ts",
   "tests/write-plan-statement-order.test.ts",
+  "tests/write-session-operation.test.ts",
   "tests/write-shape-golden-pglite.test.ts",
 ] as const;
 
