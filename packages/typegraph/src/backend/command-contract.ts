@@ -358,6 +358,26 @@ export function assertFenceAcquisitionIsFresh(
 }
 
 /**
+ * THE one constructor of `MATCH_KEY_CONVERGENCE_REQUIRES_FRESH_SNAPSHOT`:
+ * shared by the Store path (`assertGraphWriteLockConverges`) and the backend
+ * path (`assertGraphCommandConvergenceIsolation`).
+ */
+export function matchKeyConvergenceError(
+  acquisition: GraphWriteFenceAcquisition,
+): ConfigurationError {
+  return new ConfigurationError(
+    "Match-key convergence requires a transaction isolation that observes " +
+      "writes committed while this session waited for the per-graph write fence.",
+    {
+      code: "MATCH_KEY_CONVERGENCE_REQUIRES_FRESH_SNAPSHOT",
+      isolation: acquisition.isolation,
+      fenceRow: acquisition.fenceRow,
+    },
+    { suggestion: FRESH_SNAPSHOT_SUGGESTION },
+  );
+}
+
+/**
  * A match-key convergence must observe the winner after waiting for its graph
  * lock. A snapshot isolation can do that only when its acquisition advanced
  * the graph's fence row; adopted/custom transaction ports without an audited
@@ -374,16 +394,7 @@ export function assertGraphCommandConvergenceIsolation(
     graphId,
   );
   if (observesPostFenceCommits(acquisition)) return;
-  throw new ConfigurationError(
-    "Match-key convergence requires a transaction isolation that observes " +
-      "writes committed while this session waited for the per-graph write fence.",
-    {
-      code: "MATCH_KEY_CONVERGENCE_REQUIRES_FRESH_SNAPSHOT",
-      isolation: acquisition.isolation,
-      fenceRow: acquisition.fenceRow,
-    },
-    { suggestion: FRESH_SNAPSHOT_SUGGESTION },
-  );
+  throw matchKeyConvergenceError(acquisition);
 }
 
 /** Assert that a coordination token belongs to this port and command graph. */

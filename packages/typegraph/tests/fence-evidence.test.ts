@@ -6,6 +6,8 @@
  * - E-O4: Identity preservation through `withKernelStep` and memo single-flight.
  * - E-O5: No extent call left in `[SESSION_UNBRACKETED]`.
  * - E-O5b: ECORE-S3 mixed-arm pairs keep BASE's decision.
+ * - E-O6: Error parity against BASE fixture (`tests/fixtures/fence-evidence-error-parity.json`).
+ * - E-O7: One convergence-error owner (`matchKeyConvergenceError`).
  * - E-O11: Nested minting starts no second step call (K1-S7), dynamic + static.
  * - E-O12: ECORE-S3 kernel decision is final (M1 shape).
  */
@@ -18,15 +20,21 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { createStoreWithSchema, defineGraph, defineNode } from "../src";
+import {
+  assertGraphCommandConvergenceIsolation,
+  mintGraphCommandCoordination,
+} from "../src/backend/command-contract";
 import { deriveBackend } from "../src/backend/derive-backend";
 import { postgresFenceSql } from "../src/backend/drizzle/postgres-fence-sql";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import { fenceTargetOf, graphCommandPortOf } from "../src/backend/statements";
 import type {
   GraphCommandPort,
+  GraphWriteFenceAcquisition,
+  NodeCreateCommand,
   TransactionBackend,
 } from "../src/backend/types";
-import { CompilerInvariantError } from "../src/errors";
+import { CompilerInvariantError, TypeGraphError } from "../src/errors";
 import {
   captureStoreOperationTarget,
   operateStore,
@@ -39,8 +47,14 @@ import {
   withKernelStep,
 } from "../src/store/operation-scope";
 import {
+  freshSnapshotUnprovableError,
+  refuseWriterBetweenSnapshotAndGraphLock,
+} from "../src/store/operations/write-fence-prelude";
+import {
   acquiredGraphWriteLockFromCombinedFence,
+  assertGraphWriteLockConverges,
   createRecordedGraphLockMemo,
+  executeGraphCommand,
   fenceLockOnlyDecision,
   isKeyedGraphWriteLock,
   lockRecordedGraphDecision,
@@ -49,6 +63,7 @@ import {
   uncapturedGraphWriteLock,
 } from "../src/store/recorded-capture/clock";
 import { requireDefined } from "../src/utils/presence";
+import baseErrorParityFixture from "./fixtures/fence-evidence-error-parity.json";
 
 const PACKAGE_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -65,7 +80,97 @@ type KeyedTxOptions = Readonly<{
   hasFencesTable?: boolean;
   onFenceStatement?: () => void;
   onPortRead?: (port: GraphCommandPort) => void;
+  onCommand?: (coordination: unknown) => void;
 }>;
+
+const PARITY_NODE_COMMAND: NodeCreateCommand = {
+  kind: "node.create",
+  plan: {
+    entity: "node",
+    params: {
+      graphId: "graph-a",
+      kind: "Person",
+      id: "p1",
+      props: {},
+    },
+    idGenerated: true,
+    mode: { kind: "ordinary" },
+    claims: [],
+    projections: [],
+  },
+};
+
+const PARITY_REFUSAL = {
+  code: "ACYCLICITY_REQUIRES_FRESH_SNAPSHOT",
+  subject: "Acyclic edge check",
+} as const;
+
+type ParityRecord =
+  | Readonly<{ outcome: "ok"; coordination?: "none" | "token" }>
+  | Readonly<{
+      outcome: "threw";
+      errorClass: string;
+      name: string;
+      message: string;
+      code: string | undefined;
+      details: Readonly<Record<string, unknown>> | undefined;
+      detailKeys: readonly string[];
+      suggestion: string | undefined;
+    }>;
+
+function describeParityError(error: unknown): ParityRecord {
+  if (!(error instanceof Error)) {
+    throw new Error(`Expected Error, got ${String(error)}`);
+  }
+  const rawDetails =
+    error instanceof TypeGraphError ? error.details : undefined;
+  const serializedDetails =
+    rawDetails === undefined ? undefined : (
+      Object.fromEntries(
+        Object.entries(rawDetails).filter(([, value]) => value !== undefined),
+      )
+    );
+  return {
+    outcome: "threw",
+    errorClass: error.constructor.name,
+    name: error.name,
+    message: error.message,
+    code: error instanceof TypeGraphError ? error.code : undefined,
+    details: serializedDetails,
+    detailKeys:
+      rawDetails === undefined ? [] : Object.keys(rawDetails).toSorted(),
+    suggestion: error instanceof TypeGraphError ? error.suggestion : undefined,
+  };
+}
+
+async function captureParityOutcome(
+  run: () => Promise<ParityRecord> | ParityRecord,
+): Promise<ParityRecord> {
+  try {
+    return await run();
+  } catch (error) {
+    return describeParityError(error);
+  }
+}
+
+function parityFreshSnapshotError(
+  isolation: Parameters<typeof freshSnapshotUnprovableError>[2],
+) {
+  return freshSnapshotUnprovableError(
+    "parity-check",
+    "graph-a",
+    isolation,
+    "evidence",
+  );
+}
+
+function collectSourceFiles(directory: string): readonly string[] {
+  return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const entryPath = path.join(directory, entry.name);
+    if (entry.isDirectory()) return collectSourceFiles(entryPath);
+    return entry.name.endsWith(".ts") ? [entryPath] : [];
+  });
+}
 
 /**
  * Derives a keyed advisory-fence transaction backend over a SQLite transaction
@@ -80,7 +185,8 @@ function createKeyedAdvisoryTx(
   const hasFencesTable = options.hasFencesTable ?? true;
   const port: GraphCommandPort = {
     session: "transaction",
-    execute() {
+    execute(_command, context) {
+      options.onCommand?.(context.coordination);
       return Promise.resolve({
         outcome: "rejected",
         entity: "node",
@@ -424,6 +530,39 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
         expect(observedCallCounts).toEqual([1]);
         expect(kernelViewOf(opener)?.calls.size).toBe(0);
       });
+
+      // Nested pair 2: fenceLockOnlyDecision -> lockGraphDecisionOn (upgrading a non-advanced lock).
+      await backend.transaction(async (rawTx) => {
+        const observedCallCounts: number[] = [];
+        const activeOpener: {
+          current: ReturnType<typeof enterOperation> | undefined;
+        } = { current: undefined };
+
+        const keyedTx = createKeyedAdvisoryTx(rawTx, {
+          hasFencesTable: true,
+          onFenceStatement: () => {
+            const view = kernelViewOf(requireDefined(activeOpener.current));
+            observedCallCounts.push(requireDefined(view).calls.size);
+          },
+        });
+        const session = openTransactionSession(keyedTx);
+        const opener = enterOperation(session);
+        activeOpener.current = opener;
+
+        // Seed a lock whose fenceRow is "none" so fenceLockOnlyDecision's
+        // nested lockGraphDecisionOn must execute acquireKeyedSnapshotFence.
+        const initialLock = acquiredGraphWriteLockFromCombinedFence(
+          opener,
+          "g-upgrade",
+          { isolation: "read_committed", fenceRow: "none" },
+          undefined,
+        );
+        expect(observedCallCounts).toEqual([]);
+
+        await fenceLockOnlyDecision(opener, "g-upgrade", initialLock, REFUSAL);
+        expect(observedCallCounts).toEqual([1]);
+        expect(kernelViewOf(opener)?.calls.size).toBe(0);
+      });
     } finally {
       await backend.close();
     }
@@ -616,5 +755,360 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
     } finally {
       await backend.close();
     }
+  });
+
+  it("E-O6: matches BASE error parity fixture across all five §3.4 consumers", async () => {
+    const { backend: backendA } = createLocalSqliteBackend();
+    const { backend: backendB } = createLocalSqliteBackend();
+    try {
+      const observed: Record<string, ParityRecord> = {};
+
+      await backendA.transaction(async (rawTxA) => {
+        await backendB.transaction(async (rawTxB) => {
+          const txA = createKeyedAdvisoryTx(rawTxA, {
+            isolation: "read committed",
+            hasFencesTable: true,
+          });
+          const txAStaleNoRow = createKeyedAdvisoryTx(rawTxA, {
+            isolation: "repeatable read",
+            hasFencesTable: false,
+          });
+          const txAStaleWithRow = createKeyedAdvisoryTx(rawTxA, {
+            isolation: "repeatable read",
+            hasFencesTable: true,
+          });
+          const commandCapture: { coordination: unknown } = {
+            coordination: undefined,
+          };
+          const txACmd = createKeyedAdvisoryTx(rawTxA, {
+            isolation: "repeatable read",
+            hasFencesTable: false,
+            onCommand: (coord) => {
+              commandCapture.coordination = coord;
+            },
+          });
+          const txB = createKeyedAdvisoryTx(rawTxB, {
+            isolation: "read committed",
+            hasFencesTable: true,
+          });
+
+          const opA = enterOperation(openTransactionSession(txA));
+          const opAStaleNoRow = enterOperation(
+            openTransactionSession(txAStaleNoRow),
+          );
+          const opAStaleWithRow = enterOperation(
+            openTransactionSession(txAStaleWithRow),
+          );
+          const opACmd = enterOperation(openTransactionSession(txACmd));
+          const opB = enterOperation(openTransactionSession(txB));
+
+          const lockA = await lockRecordedGraphWrite(opA, "graph-a", undefined);
+          const lockAStaleNoRow = await lockRecordedGraphWrite(
+            opAStaleNoRow,
+            "graph-a",
+            undefined,
+          );
+          const lockAStaleWithRow = await lockRecordedGraphWrite(
+            opAStaleWithRow,
+            "graph-a",
+            undefined,
+          );
+          const lockACmdStale = await lockRecordedGraphWrite(
+            opACmd,
+            "graph-a",
+            undefined,
+          );
+          const unkeyed = uncapturedGraphWriteLock();
+
+          observed["fenceLockOnlyDecision:other-graph"] =
+            await captureParityOutcome(async () => {
+              await fenceLockOnlyDecision(
+                opA,
+                "graph-b",
+                lockA,
+                PARITY_REFUSAL,
+              );
+              return { outcome: "ok" };
+            });
+          observed["fenceLockOnlyDecision:other-transaction"] =
+            await captureParityOutcome(async () => {
+              await fenceLockOnlyDecision(
+                opB,
+                "graph-a",
+                lockA,
+                PARITY_REFUSAL,
+              );
+              return { outcome: "ok" };
+            });
+          observed["fenceLockOnlyDecision:stale-snapshot"] =
+            await captureParityOutcome(async () => {
+              await fenceLockOnlyDecision(
+                opAStaleNoRow,
+                "graph-a",
+                lockAStaleNoRow,
+                PARITY_REFUSAL,
+              );
+              return { outcome: "ok" };
+            });
+          observed["fenceLockOnlyDecision:unkeyed"] =
+            await captureParityOutcome(async () => {
+              await fenceLockOnlyDecision(
+                opA,
+                "graph-a",
+                unkeyed,
+                PARITY_REFUSAL,
+              );
+              return { outcome: "ok" };
+            });
+
+          observed["lockGraphDecisionOn:other-graph"] =
+            await captureParityOutcome(async () => {
+              await lockRecordedGraphDecision(opA, "graph-b", lockA);
+              return { outcome: "ok" };
+            });
+          observed["lockGraphDecisionOn:other-transaction"] =
+            await captureParityOutcome(async () => {
+              await lockRecordedGraphDecision(opB, "graph-a", lockA);
+              return { outcome: "ok" };
+            });
+          observed["lockGraphDecisionOn:stale-snapshot"] =
+            await captureParityOutcome(async () => {
+              await lockRecordedGraphDecision(
+                opAStaleNoRow,
+                "graph-a",
+                lockAStaleNoRow,
+              );
+              return { outcome: "ok" };
+            });
+          observed["lockGraphDecisionOn:unkeyed"] = await captureParityOutcome(
+            async () => {
+              await lockRecordedGraphDecision(opA, "graph-a", unkeyed);
+              return { outcome: "ok" };
+            },
+          );
+
+          observed["requireFreshSnapshotAfterGraphLock:other-graph"] =
+            await captureParityOutcome(() => {
+              refuseWriterBetweenSnapshotAndGraphLock(
+                opA,
+                "graph-b",
+                lockA,
+                parityFreshSnapshotError,
+              );
+              return { outcome: "ok" };
+            });
+          observed["requireFreshSnapshotAfterGraphLock:other-transaction"] =
+            await captureParityOutcome(() => {
+              refuseWriterBetweenSnapshotAndGraphLock(
+                opB,
+                "graph-a",
+                lockA,
+                parityFreshSnapshotError,
+              );
+              return { outcome: "ok" };
+            });
+          observed["requireFreshSnapshotAfterGraphLock:stale-snapshot"] =
+            await captureParityOutcome(() => {
+              refuseWriterBetweenSnapshotAndGraphLock(
+                opAStaleWithRow,
+                "graph-a",
+                lockAStaleWithRow,
+                parityFreshSnapshotError,
+              );
+              return { outcome: "ok" };
+            });
+          observed["requireFreshSnapshotAfterGraphLock:unkeyed"] =
+            await captureParityOutcome(() => {
+              refuseWriterBetweenSnapshotAndGraphLock(
+                opA,
+                "graph-a",
+                unkeyed,
+                parityFreshSnapshotError,
+              );
+              return { outcome: "ok" };
+            });
+
+          observed["assertGraphWriteLockConverges:other-graph"] =
+            await captureParityOutcome(() => {
+              assertGraphWriteLockConverges(opA, "graph-b", lockA);
+              return { outcome: "ok" };
+            });
+          observed["assertGraphWriteLockConverges:other-transaction"] =
+            await captureParityOutcome(() => {
+              assertGraphWriteLockConverges(opB, "graph-a", lockA);
+              return { outcome: "ok" };
+            });
+          observed["assertGraphWriteLockConverges:stale-snapshot"] =
+            await captureParityOutcome(() => {
+              assertGraphWriteLockConverges(
+                opAStaleNoRow,
+                "graph-a",
+                lockAStaleNoRow,
+              );
+              return { outcome: "ok" };
+            });
+          observed["assertGraphWriteLockConverges:unkeyed"] =
+            await captureParityOutcome(() => {
+              assertGraphWriteLockConverges(opA, "graph-a", unkeyed);
+              return { outcome: "ok" };
+            });
+
+          observed["executeGraphCommand:other-graph"] =
+            await captureParityOutcome(async () => {
+              await executeGraphCommand(opA, PARITY_NODE_COMMAND, {
+                graphId: "graph-b",
+                lock: lockA,
+              });
+              return { outcome: "ok" };
+            });
+          observed["executeGraphCommand:other-transaction"] =
+            await captureParityOutcome(async () => {
+              await executeGraphCommand(opB, PARITY_NODE_COMMAND, {
+                graphId: "graph-a",
+                lock: lockA,
+              });
+              return { outcome: "ok" };
+            });
+          observed["executeGraphCommand:stale-snapshot"] =
+            await captureParityOutcome(async () => {
+              commandCapture.coordination = undefined;
+              await executeGraphCommand(opACmd, PARITY_NODE_COMMAND, {
+                graphId: "graph-a",
+                lock: lockACmdStale,
+              });
+              return {
+                outcome: "ok",
+                coordination:
+                  commandCapture.coordination === "none" ? "none" : "token",
+              };
+            });
+          observed["executeGraphCommand:unkeyed"] = await captureParityOutcome(
+            async () => {
+              commandCapture.coordination = undefined;
+              await executeGraphCommand(opACmd, PARITY_NODE_COMMAND, {
+                graphId: "graph-a",
+                lock: unkeyed,
+              });
+              return {
+                outcome: "ok",
+                coordination:
+                  commandCapture.coordination === "none" ? "none" : "token",
+              };
+            },
+          );
+        });
+      });
+
+      const expectedCases: Readonly<Record<string, ParityRecord>> =
+        baseErrorParityFixture.cases as Readonly<Record<string, ParityRecord>>;
+      expect(Object.keys(observed).toSorted()).toEqual(
+        Object.keys(expectedCases).toSorted(),
+      );
+
+      // Spec §3.4: E-core adds exactly one detail key (`refusal`) to the
+      // CompilerInvariantError only; every other field matches BASE verbatim.
+      const normalizedObserved: Record<string, ParityRecord> = {};
+      const observedRefusals: Record<string, unknown> = {};
+      const expectedRefusals: Record<string, string> = {};
+
+      for (const [caseName, expected] of Object.entries(expectedCases)) {
+        const actual = requireDefined(observed[caseName]);
+        if (
+          expected.outcome === "threw" &&
+          expected.errorClass === CompilerInvariantError.name
+        ) {
+          expectedRefusals[caseName] =
+            caseName.endsWith(":other-graph") ?
+              "EVIDENCE_OTHER_GRAPH"
+            : "EVIDENCE_OTHER_GENERATION";
+          if (actual.outcome === "threw") {
+            observedRefusals[caseName] = actual.details?.["refusal"];
+            const { refusal: _refusal, ...detailsWithoutRefusal } =
+              actual.details ?? {};
+            normalizedObserved[caseName] = {
+              ...actual,
+              details: detailsWithoutRefusal,
+              detailKeys: actual.detailKeys.filter((key) => key !== "refusal"),
+            };
+          } else {
+            normalizedObserved[caseName] = actual;
+          }
+        } else {
+          normalizedObserved[caseName] = actual;
+        }
+      }
+
+      expect(observedRefusals).toEqual(expectedRefusals);
+      expect(normalizedObserved).toEqual(expectedCases);
+    } finally {
+      await backendA.close();
+      await backendB.close();
+    }
+  });
+
+  it("E-O7: Store and backend convergence paths share one MATCH_KEY_CONVERGENCE_REQUIRES_FRESH_SNAPSHOT owner", async () => {
+    const staleAcquisitions: readonly GraphWriteFenceAcquisition[] = [
+      { isolation: "repeatable_read", fenceRow: "none" },
+      { isolation: "serializable", fenceRow: "none" },
+      { isolation: "unknown", fenceRow: "advanced" },
+      { isolation: "unknown", fenceRow: "none" },
+    ];
+
+    const { backend } = createLocalSqliteBackend();
+    try {
+      await backend.transaction(async (rawTx) => {
+        const keyedTx = createKeyedAdvisoryTx(rawTx);
+        const op = enterOperation(openTransactionSession(keyedTx));
+        const port = graphCommandPortOf(op);
+
+        for (const acquisition of staleAcquisitions) {
+          const lock = acquiredGraphWriteLockFromCombinedFence(
+            op,
+            "graph-conv",
+            acquisition,
+            undefined,
+          );
+          const coordination = mintGraphCommandCoordination(
+            port,
+            "graph-conv",
+            acquisition,
+          );
+
+          const storeError = await captureParityOutcome(() => {
+            assertGraphWriteLockConverges(op, "graph-conv", lock);
+            return { outcome: "ok" };
+          });
+          const backendError = await captureParityOutcome(() => {
+            assertGraphCommandConvergenceIsolation(
+              port,
+              "graph-conv",
+              coordination,
+            );
+            return { outcome: "ok" };
+          });
+
+          expect(storeError.outcome).toBe("threw");
+          expect(storeError).toEqual(backendError);
+        }
+      });
+    } finally {
+      await backend.close();
+    }
+
+    // Static check: the literal appears exactly once across all of src/.
+    const literal = '"MATCH_KEY_CONVERGENCE_REQUIRES_FRESH_SNAPSHOT"';
+    const sourceRoot = path.join(PACKAGE_ROOT, "src");
+    const hits: string[] = [];
+    for (const file of collectSourceFiles(sourceRoot)) {
+      const content = fs.readFileSync(file, "utf8");
+      for (
+        let index = content.indexOf(literal);
+        index !== -1;
+        index = content.indexOf(literal, index + literal.length)
+      ) {
+        hits.push(path.relative(PACKAGE_ROOT, file));
+      }
+    }
+    expect(hits).toEqual(["src/backend/command-contract.ts"]);
   });
 });

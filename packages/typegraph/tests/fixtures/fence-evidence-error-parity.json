@@ -1,0 +1,246 @@
+{
+  "recordedOnBase": "2417841c85d45ef2ba90a98ad0c1fb47940dcb55",
+  "cases": {
+    "fenceLockOnlyDecision:other-graph": {
+      "outcome": "threw",
+      "errorClass": "CompilerInvariantError",
+      "name": "CompilerInvariantError",
+      "message": "A keyed graph write lock cannot serve another graph or transaction.",
+      "code": "COMPILER_INVARIANT_ERROR",
+      "details": {
+        "graphId": "graph-b"
+      },
+      "detailKeys": [
+        "graphId"
+      ],
+      "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
+    },
+    "fenceLockOnlyDecision:other-transaction": {
+      "outcome": "threw",
+      "errorClass": "CompilerInvariantError",
+      "name": "CompilerInvariantError",
+      "message": "A keyed graph write lock cannot serve another graph or transaction.",
+      "code": "COMPILER_INVARIANT_ERROR",
+      "details": {
+        "graphId": "graph-a"
+      },
+      "detailKeys": [
+        "graphId"
+      ],
+      "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
+    },
+    "fenceLockOnlyDecision:stale-snapshot": {
+      "outcome": "threw",
+      "errorClass": "ConfigurationError",
+      "name": "ConfigurationError",
+      "message": "Acyclic edge check requires a transaction isolation that observes writes committed while this session waited for the per-graph write fence.",
+      "code": "CONFIGURATION_ERROR",
+      "details": {
+        "code": "ACYCLICITY_REQUIRES_FRESH_SNAPSHOT",
+        "graphId": "graph-a",
+        "isolation": "repeatable_read",
+        "fenceRow": "none"
+      },
+      "detailKeys": [
+        "code",
+        "fenceRow",
+        "graphId",
+        "isolation"
+      ],
+      "suggestion": "Use read_committed transaction isolation. Snapshot isolation levels (repeatable_read, serializable) are supported only on a backend whose graph-write fence advances the graph's fence row (`tableNames.fences`) and reports the effective transaction isolation."
+    },
+    "fenceLockOnlyDecision:unkeyed": {
+      "outcome": "ok"
+    },
+    "lockGraphDecisionOn:other-graph": {
+      "outcome": "threw",
+      "errorClass": "CompilerInvariantError",
+      "name": "CompilerInvariantError",
+      "message": "A keyed graph write lock cannot serve another graph or transaction.",
+      "code": "COMPILER_INVARIANT_ERROR",
+      "details": {
+        "graphId": "graph-b"
+      },
+      "detailKeys": [
+        "graphId"
+      ],
+      "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
+    },
+    "lockGraphDecisionOn:other-transaction": {
+      "outcome": "threw",
+      "errorClass": "CompilerInvariantError",
+      "name": "CompilerInvariantError",
+      "message": "A keyed graph write lock cannot serve another graph or transaction.",
+      "code": "COMPILER_INVARIANT_ERROR",
+      "details": {
+        "graphId": "graph-a"
+      },
+      "detailKeys": [
+        "graphId"
+      ],
+      "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
+    },
+    "lockGraphDecisionOn:stale-snapshot": {
+      "outcome": "ok"
+    },
+    "lockGraphDecisionOn:unkeyed": {
+      "outcome": "ok"
+    },
+    "requireFreshSnapshotAfterGraphLock:other-graph": {
+      "outcome": "threw",
+      "errorClass": "CompilerInvariantError",
+      "name": "CompilerInvariantError",
+      "message": "A keyed graph write lock cannot serve another graph or transaction.",
+      "code": "COMPILER_INVARIANT_ERROR",
+      "details": {
+        "graphId": "graph-b"
+      },
+      "detailKeys": [
+        "graphId"
+      ],
+      "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
+    },
+    "requireFreshSnapshotAfterGraphLock:other-transaction": {
+      "outcome": "threw",
+      "errorClass": "CompilerInvariantError",
+      "name": "CompilerInvariantError",
+      "message": "A keyed graph write lock cannot serve another graph or transaction.",
+      "code": "COMPILER_INVARIANT_ERROR",
+      "details": {
+        "graphId": "graph-a"
+      },
+      "detailKeys": [
+        "graphId"
+      ],
+      "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
+    },
+    "requireFreshSnapshotAfterGraphLock:stale-snapshot": {
+      "outcome": "threw",
+      "errorClass": "UnsupportedBackendCapabilityError",
+      "name": "UnsupportedBackendCapabilityError",
+      "message": "parity-check requires backend capability 'observedReadCommittedIsolation'.",
+      "code": "UNSUPPORTED_BACKEND_CAPABILITY",
+      "details": {
+        "operation": "parity-check",
+        "capability": "observedReadCommittedIsolation",
+        "graphId": "graph-a",
+        "isolation": "repeatable_read"
+      },
+      "detailKeys": [
+        "capability",
+        "graphId",
+        "isolation",
+        "operation"
+      ],
+      "suggestion": "On PostgreSQL, run the transaction at read committed isolation so reads after the graph write lock observe every earlier writer. A backend whose write fence is caller-serialized cannot provide this evidence; use an engine-serialized or advisory-lock write fence."
+    },
+    "requireFreshSnapshotAfterGraphLock:unkeyed": {
+      "outcome": "threw",
+      "errorClass": "UnsupportedBackendCapabilityError",
+      "name": "UnsupportedBackendCapabilityError",
+      "message": "parity-check requires backend capability 'observedReadCommittedIsolation'.",
+      "code": "UNSUPPORTED_BACKEND_CAPABILITY",
+      "details": {
+        "operation": "parity-check",
+        "capability": "observedReadCommittedIsolation",
+        "graphId": "graph-a"
+      },
+      "detailKeys": [
+        "capability",
+        "graphId",
+        "isolation",
+        "operation"
+      ],
+      "suggestion": "On PostgreSQL, run the transaction at read committed isolation so reads after the graph write lock observe every earlier writer. A backend whose write fence is caller-serialized cannot provide this evidence; use an engine-serialized or advisory-lock write fence."
+    },
+    "assertGraphWriteLockConverges:other-graph": {
+      "outcome": "threw",
+      "errorClass": "CompilerInvariantError",
+      "name": "CompilerInvariantError",
+      "message": "A keyed graph write lock cannot serve another graph or transaction.",
+      "code": "COMPILER_INVARIANT_ERROR",
+      "details": {
+        "graphId": "graph-b"
+      },
+      "detailKeys": [
+        "graphId"
+      ],
+      "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
+    },
+    "assertGraphWriteLockConverges:other-transaction": {
+      "outcome": "threw",
+      "errorClass": "CompilerInvariantError",
+      "name": "CompilerInvariantError",
+      "message": "A keyed graph write lock cannot serve another graph or transaction.",
+      "code": "COMPILER_INVARIANT_ERROR",
+      "details": {
+        "graphId": "graph-a"
+      },
+      "detailKeys": [
+        "graphId"
+      ],
+      "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
+    },
+    "assertGraphWriteLockConverges:stale-snapshot": {
+      "outcome": "threw",
+      "errorClass": "ConfigurationError",
+      "name": "ConfigurationError",
+      "message": "Match-key convergence requires a transaction isolation that observes writes committed while this session waited for the per-graph write fence.",
+      "code": "CONFIGURATION_ERROR",
+      "details": {
+        "code": "MATCH_KEY_CONVERGENCE_REQUIRES_FRESH_SNAPSHOT",
+        "isolation": "repeatable_read",
+        "fenceRow": "none"
+      },
+      "detailKeys": [
+        "code",
+        "fenceRow",
+        "isolation"
+      ],
+      "suggestion": "Use read_committed transaction isolation. Snapshot isolation levels (repeatable_read, serializable) are supported only on a backend whose graph-write fence advances the graph's fence row (`tableNames.fences`) and reports the effective transaction isolation."
+    },
+    "assertGraphWriteLockConverges:unkeyed": {
+      "outcome": "threw",
+      "errorClass": "TypeError",
+      "name": "TypeError",
+      "message": "Expected a defined value.",
+      "detailKeys": []
+    },
+    "executeGraphCommand:other-graph": {
+      "outcome": "threw",
+      "errorClass": "CompilerInvariantError",
+      "name": "CompilerInvariantError",
+      "message": "A keyed graph write lock cannot serve another graph or transaction.",
+      "code": "COMPILER_INVARIANT_ERROR",
+      "details": {
+        "graphId": "graph-b"
+      },
+      "detailKeys": [
+        "graphId"
+      ],
+      "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
+    },
+    "executeGraphCommand:other-transaction": {
+      "outcome": "threw",
+      "errorClass": "CompilerInvariantError",
+      "name": "CompilerInvariantError",
+      "message": "A keyed graph write lock cannot serve another graph or transaction.",
+      "code": "COMPILER_INVARIANT_ERROR",
+      "details": {
+        "graphId": "graph-a"
+      },
+      "detailKeys": [
+        "graphId"
+      ],
+      "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
+    },
+    "executeGraphCommand:stale-snapshot": {
+      "outcome": "ok",
+      "coordination": "token"
+    },
+    "executeGraphCommand:unkeyed": {
+      "outcome": "ok",
+      "coordination": "none"
+    }
+  }
+}
