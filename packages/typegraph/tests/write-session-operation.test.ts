@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { defineGraph, defineNode } from "../src";
+import { defineEdge, defineGraph, defineNode } from "../src";
 import {
+  claimsVerdict,
   statementExecutionVerdict,
   uniqueSidecarBatchVerdict,
 } from "../src/backend/capabilities/resolve";
@@ -17,11 +18,19 @@ import {
   registerSavepointlessSession,
 } from "../src/backend/session-savepoint";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
-import type { GraphBackend } from "../src/backend/types";
+import type {
+  EdgeCreateCommandResult,
+  GraphBackend,
+} from "../src/backend/types";
 import { ConfigurationError } from "../src/errors";
 import { sql } from "../src/query/sql-fragment";
 import { asCompiledSelectSql } from "../src/query/sql-intent";
 import { buildKindRegistry } from "../src/registry";
+import { createStore } from "../src/store";
+import {
+  claimEdgeCardinalities,
+  edgeCardinalityClaimMode,
+} from "../src/store/claims/edge-claims";
 import {
   enterOperation,
   openTransactionSession,
@@ -40,6 +49,14 @@ const graph = defineGraph({
   edges: {},
 });
 const registry = buildKindRegistry(graph);
+const one = defineEdge("one", { schema: z.object({}) });
+const claimGraph = defineGraph({
+  id: "write_session_claim_fallback",
+  nodes: { Person: { type: Person } },
+  edges: {
+    one: { type: one, from: [Person], to: [Person], cardinality: "one" },
+  },
+});
 const work = {
   kind: "Person",
   schema: Person.schema,
@@ -132,6 +149,140 @@ describe.each([
     });
     const execute = refuseNodeSetUpdateTarget(context, work, custom);
     await expect(execute()).resolves.toEqual({ affectedCount: 0, rows: [] });
+  });
+
+  it("chooses the guarded claim only when its statement is present", async () => {
+    const backend = await makeBackend();
+    backends.push(backend);
+    const verdict = claimsVerdict(backend);
+    const guardedCalls: string[] = [];
+    const ordinaryCalls: string[] = [];
+    const claim = {
+      direction: "source",
+      cardinality: "one",
+      graphId: graph.id,
+      edgeKind: "knows",
+      edgeId: "edge-one",
+      fromKind: "Person",
+      fromId: "from",
+      toKind: "Person",
+      toId: "to",
+    } as const;
+    const recording = deriveBackend(backend, {
+      claimEdgeCardinalityGuarded: (params) => {
+        guardedCalls.push(params.edgeId);
+        return Promise.resolve({ status: "claimed" });
+      },
+    });
+    expect(edgeCardinalityClaimMode(recording, verdict).kind).toBe("guarded");
+    await claimEdgeCardinalities(recording, verdict, [claim]);
+    expect(guardedCalls).toEqual(["edge-one"]);
+
+    const projected = projectBackendWithout(backend, [
+      "claimEdgeCardinalityGuarded",
+    ]);
+    const fallback = deriveBackend(projected, {
+      claimEdgeCardinality: (params) => {
+        ordinaryCalls.push(params.edgeId);
+        return Promise.resolve({ status: "claimed" });
+      },
+    });
+    expect(edgeCardinalityClaimMode(fallback, verdict).kind).toBe(
+      "probeThenClaim",
+    );
+    await claimEdgeCardinalities(fallback, verdict, [claim]);
+    expect(ordinaryCalls).toEqual(["edge-one"]);
+  });
+
+  it("probes once then claims once when the guarded statement is projected away", async () => {
+    const backend = await makeBackend();
+    backends.push(backend);
+    const seed = createStore(claimGraph, backend);
+    const from = await seed.nodes.Person.create({ name: "from" });
+    const to = await seed.nodes.Person.create({ name: "to" });
+    const probes: string[] = [];
+    const claims: string[] = [];
+    const events: string[] = [];
+    const projected = deriveBackend(backend, {
+      transaction: (run, options) =>
+        backend.transaction(async (transaction) => {
+          const target = projectBackendWithout(transaction, [
+            "claimEdgeCardinalityGuarded",
+          ]);
+          return run(
+            deriveBackend(target, {
+              countEdgesAtEndpoint: async (params) => {
+                probes.push(params.edgeKind);
+                events.push("probe");
+                return requireDefined(transaction.countEdgesAtEndpoint)(params);
+              },
+              claimEdgeCardinality: async (params) => {
+                claims.push(params.edgeId);
+                events.push("claim");
+                return requireDefined(transaction.claimEdgeCardinality)(params);
+              },
+            }),
+          );
+        }, options),
+    });
+    const store = createStore(claimGraph, projected);
+    const created = await store.edges.one.create(from, to, {});
+    expect(probes).toEqual(["one"]);
+    expect(claims).toEqual([created.id]);
+    expect(events).toEqual(["probe", "claim"]);
+  });
+
+  it("claims once without a probe when the guarded statement is present", async () => {
+    const backend = await makeBackend();
+    backends.push(backend);
+    const seed = createStore(claimGraph, backend);
+    const from = await seed.nodes.Person.create({ name: "from" });
+    const to = await seed.nodes.Person.create({ name: "to" });
+    const probes: string[] = [];
+    const guardedClaims: string[] = [];
+    const recording = deriveBackend(backend, {
+      transaction: (run, options) =>
+        backend.transaction(
+          async (transaction) =>
+            run(
+              deriveBackend(transaction, {
+                countEdgesAtEndpoint: async (params) => {
+                  probes.push(params.edgeKind);
+                  return requireDefined(transaction.countEdgesAtEndpoint)(
+                    params,
+                  );
+                },
+                claimEdgeCardinalityGuarded: async (params) => {
+                  guardedClaims.push(params.edgeId);
+                  return requireDefined(
+                    transaction.claimEdgeCardinalityGuarded,
+                  )(params);
+                },
+                commands: {
+                  session: transaction.commands.session,
+                  execute(command, context) {
+                    if (
+                      command.kind === "edge.create" &&
+                      (command.plan.cardinalityClaims ?? []).length > 0
+                    ) {
+                      return Promise.resolve({
+                        outcome: "unsupported",
+                        entity: "edge",
+                        dimensions: ["cardinalityClaim"],
+                      } satisfies EdgeCreateCommandResult);
+                    }
+                    return transaction.commands.execute(command, context);
+                  },
+                },
+              }),
+            ),
+          options,
+        ),
+    });
+    const store = createStore(claimGraph, recording);
+    const created = await store.edges.one.create(from, to, {});
+    expect(probes).toEqual([]);
+    expect(guardedClaims).toEqual([created.id]);
   });
 
   it("sends control through the frame backend and preserves its guards", async () => {

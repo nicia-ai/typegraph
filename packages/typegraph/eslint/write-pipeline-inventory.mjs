@@ -285,7 +285,6 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
     permanent: true,
     allowedMembers: [
       "claimEdgeCardinality",
-      "claimEdgeCardinalityGuarded",
       "claimEdgeCardinalityBatch",
       "purgeEdgeClaims",
     ],

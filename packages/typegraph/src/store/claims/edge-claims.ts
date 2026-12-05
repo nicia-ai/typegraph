@@ -16,9 +16,10 @@
  */
 import type { CLAIMS } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
+import { type KeyedSource, statementMember } from "../../backend/statements";
 import {
   type ClaimEdgeCardinalityParams,
-  type GraphBackend,
+  type EdgeClaimOutcome,
   type InsertEdgeParams,
 } from "../../backend/types";
 import { type Cardinality, type TargetCardinality } from "../../core/types";
@@ -680,13 +681,8 @@ async function withEdgeClaimRelationPrecondition<T>(
   }
 }
 
-type ClaimModeTarget = Readonly<
-  Partial<
-    Pick<
-      GraphBackend,
-      (typeof CLAIMS)["core"][number] | "claimEdgeCardinalityGuarded"
-    >
-  >
+type ClaimModeTarget = KeyedSource<
+  (typeof CLAIMS)["core"][number] | "claimEdgeCardinalityGuarded"
 >;
 
 /** The narrow backend facet an edge claim is written through. */
@@ -705,14 +701,14 @@ export function edgeCardinalityClaimMode(
 ):
   | Readonly<{
       kind: "guarded";
-      claim: NonNullable<GraphBackend["claimEdgeCardinalityGuarded"]>;
+      claim: (params: ClaimEdgeCardinalityParams) => Promise<EdgeClaimOutcome>;
     }>
   | Readonly<{
       kind: "probeThenClaim";
       support: ReturnType<typeof claimSupport>;
     }> {
   const support = claimSupport(backend, verdict);
-  const guardedClaim = backend.claimEdgeCardinalityGuarded;
+  const guardedClaim = statementMember(backend, "claimEdgeCardinalityGuarded");
   return !support.supported || guardedClaim === undefined ?
       { kind: "probeThenClaim", support }
     : { kind: "guarded", claim: guardedClaim };

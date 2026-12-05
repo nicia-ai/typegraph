@@ -177,10 +177,13 @@ export type StatementCallable<K extends BindableStatementKey> = (
  * K1-3 re-points this with `dispatch`.
  */
 export function statementMember<K extends BindableStatementKey>(
-  source: StatementSource,
+  source: KeyedSource<NoInfer<K>>,
   key: K,
 ): StatementCallable<K> | undefined {
-  const member = statementMemberValue(statementHandle(source), key);
+  const member = statementMemberValue(
+    statementHandle(unkeyedSource(source)),
+    key,
+  );
   // This module is the mint: a plain key's member is the function dispatch
   // calls, and its type is the key's dispatch signature.
   return typeof member === "function" ?

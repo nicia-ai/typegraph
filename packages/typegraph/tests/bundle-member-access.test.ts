@@ -232,6 +232,30 @@ describe("live bundle member access scan (I6, T21)", () => {
   // itself memoizes.
   const scan = scanBundleMemberAccesses();
 
+  it("counts a literal statementMember key but ignores a variable bundle key", () => {
+    const guardedClaimReads = scan.rows.filter(
+      (row) =>
+        row.file === "store/claims/edge-claims.ts" &&
+        row.member === "claimEdgeCardinalityGuarded",
+    );
+    expect(guardedClaimReads).toHaveLength(1);
+    expect(guardedClaimReads[0]?.arm).toBe("facade");
+
+    const bindingLine =
+      readSourceFile("backend/capabilities/bind.ts")
+        .split("\n")
+        .findIndex((line) => line.includes("statementMember(source, name)")) +
+      1;
+    expect(bindingLine).toBeGreaterThan(0);
+    expect(
+      scan.rows.filter(
+        (row) =>
+          row.file === "backend/capabilities/bind.ts" &&
+          row.line === bindingLine,
+      ),
+    ).toEqual([]);
+  });
+
   it("guards only declared facade sites whose enclosing function calls the guard", () => {
     expect(GUARDED_FACADE_SITES).toEqual([
       expect.objectContaining({

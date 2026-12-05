@@ -1,0 +1,36 @@
+import { describe, expect, expectTypeOf, it } from "vitest";
+
+import type { CLAIMS } from "../src/backend/capabilities/bundle-registry";
+import type { BundleVerdictOf } from "../src/backend/capabilities/resolve";
+import type { KeyedSource } from "../src/backend/statements";
+import { claimEdgeCardinalities } from "../src/store/claims/edge-claims";
+import type { StatementKeys } from "../src/store/operation-scope";
+
+function rejectIncompleteClaimSource(
+  keys: StatementKeys<"claimEdgeCardinality">,
+  verdict: BundleVerdictOf<typeof CLAIMS>,
+): void {
+  // @ts-expect-error one claim member cannot supply the whole claims bundle
+  void claimEdgeCardinalities(keys, verdict, []);
+}
+
+type CompleteClaimKeys = KeyedSource<
+  (typeof CLAIMS)["core"][number] | "claimEdgeCardinalityGuarded"
+>;
+const completeClaimKeysAreAccepted: CompleteClaimKeys extends (
+  Parameters<typeof claimEdgeCardinalities>[0]
+) ?
+  true
+: false = true;
+
+describe("write session source types", () => {
+  it("keeps incomplete claim keys out of the claim writer", () => {
+    expect(rejectIncompleteClaimSource).toBeTypeOf("function");
+    expect(completeClaimKeysAreAccepted).toBe(true);
+    expectTypeOf<Parameters<typeof claimEdgeCardinalities>[0]>().toEqualTypeOf<
+      KeyedSource<
+        (typeof CLAIMS)["core"][number] | "claimEdgeCardinalityGuarded"
+      >
+    >();
+  });
+});
