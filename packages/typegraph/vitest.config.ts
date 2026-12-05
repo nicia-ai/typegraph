@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { configDefaults, defineConfig } from "vitest/config";
 
 import { propertyTestTimeout } from "./tests/property/run-budget";
-import { GUARDS_GLOBS } from "./vitest.guards-project";
+import { GUARDS_GLOBS, GUARDS_PGLITE_GLOBS } from "./vitest.guards-project";
 import { PGLITE_GLOBS } from "./vitest.pglite-project";
 import { DurationBalancedSequencer } from "./vitest.shard-sequencer";
 
@@ -158,6 +158,7 @@ export default defineConfig({
             ...GRAPH_MERGE_GLOBS,
             ...PGLITE_GLOBS,
             ...GUARDS_GLOBS,
+            ...GUARDS_PGLITE_GLOBS,
             ...UNIT_PROPERTY_EXCLUDE,
           ],
         },
@@ -174,9 +175,20 @@ export default defineConfig({
       {
         extends: true,
         test: {
+          name: "guards-pglite",
+          include: [...GUARDS_PGLITE_GLOBS],
+          exclude: SHARED_EXCLUDE,
+          fileParallelism: process.env.TYPEGRAPH_HEAVY_FILE_PARALLELISM === "1",
+          testTimeout: propertyTestTimeout(60_000),
+          hookTimeout: 60_000,
+        },
+      },
+      {
+        extends: true,
+        test: {
           name: "pglite",
           include: PGLITE_GLOBS,
-          exclude: SHARED_EXCLUDE,
+          exclude: [...SHARED_EXCLUDE, ...GUARDS_PGLITE_GLOBS],
           // These suites provision in-process Postgres instances and exercise
           // persistence plus bulk-write paths. Keep their normal startup and
           // teardown latency from competing with file-parallel unit tests or

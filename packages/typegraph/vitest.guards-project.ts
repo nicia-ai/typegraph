@@ -1,7 +1,9 @@
 /**
- * Explicit inventory of static guard, ratchet, inventory, allowlist, and
- * ledger suites. Running `pnpm --filter @nicia-ai/typegraph test:guards`
- * executes this project directly instead of scraping `tests/` with a regex.
+ * Explicit inventories of guard, ratchet, inventory, allowlist, and ledger
+ * suites. Running `pnpm --filter @nicia-ai/typegraph test:guards` executes
+ * both the `guards` project (pure static/unit guards) and the `guards-pglite`
+ * project (guards that also boot an in-process PGlite instance and therefore
+ * require the PGlite serialization/timeout budget).
  *
  * Kept disjoint from `main`, `pglite`, and `graph-merge` so a full `vitest run`
  * never executes any guard twice. Completeness is enforced by
@@ -36,6 +38,7 @@ export const GUARDS_TEST_FILES = [
   "tests/guards/transitional-ledger.test.ts",
   "tests/identity-transition-log-ratchet.test.ts",
   "tests/integration-suite-slices.test.ts",
+  "tests/kernel/frozen-keys.test.ts",
   "tests/lock-fence-plan-inventory.test.ts",
   "tests/missing-peer-refusal.test.ts",
   "tests/no-change-receipt-ratchet.test.ts",
@@ -60,4 +63,16 @@ export const GUARDS_TEST_FILES = [
   "tests/write-pipeline-ratchet.test.ts",
 ] as const;
 
+/**
+ * Guard suites that also boot an in-process PGlite instance. They remain in
+ * `PGLITE_TEST_FILES` so `pglite-project-inventory.test.ts` continues to track
+ * every PGlite-booting file, and are excluded from the `pglite` project so
+ * `vitest run` executes them exclusively under `guards-pglite`.
+ */
+export const GUARDS_PGLITE_TEST_FILES = [
+  "tests/engine-profile-derivable-keys.test.ts",
+  "tests/fence-binding.test.ts",
+] as const;
+
 export const GUARDS_GLOBS = [...GUARDS_TEST_FILES] as const;
+export const GUARDS_PGLITE_GLOBS = [...GUARDS_PGLITE_TEST_FILES] as const;

@@ -1,20 +1,26 @@
 /**
- * Completeness meta-guard for the `guards` vitest project.
+ * Completeness meta-guard for the `guards` and `guards-pglite` vitest projects.
  *
  * Ensures that:
  * 1. Every test file under `tests/` that reads a committed baseline, ledger,
- *    inventory, guard scanner, allowlist config, or the shared ratchet/symbol
- *    helpers belongs to `GUARDS_TEST_FILES` (`vitest.guards-project.ts`).
- * 2. Every `tests/guards/*.test.ts` file belongs to `GUARDS_TEST_FILES`.
- * 3. `GUARDS_TEST_FILES` has no missing files, no duplicates, is sorted, and
- *    does not overlap `PGLITE_TEST_FILES` or `tests/graph-merge/**`.
+ *    inventory, guard scanner, allowlist config, shared guard helper, or
+ *    statically scans `src/` belongs to `GUARDS_TEST_FILES` or
+ *    `GUARDS_PGLITE_TEST_FILES` (`vitest.guards-project.ts`).
+ * 2. Every `tests/guards/*.test.ts` file belongs to the guard projects.
+ * 3. `GUARDS_TEST_FILES` and `GUARDS_PGLITE_TEST_FILES` have no missing files,
+ *    no duplicates, are sorted, do not overlap each other, and do not overlap
+ *    non-guard projects (`GUARDS_PGLITE_TEST_FILES` must be a subset of
+ *    `PGLITE_TEST_FILES` and excluded from `pglite` in `vitest.config.ts`).
  */
 import fs from "node:fs";
 import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { GUARDS_TEST_FILES } from "../../vitest.guards-project";
+import {
+  GUARDS_PGLITE_TEST_FILES,
+  GUARDS_TEST_FILES,
+} from "../../vitest.guards-project";
 import { PGLITE_TEST_FILES } from "../../vitest.pglite-project";
 
 const PACKAGE_ROOT = path.resolve(import.meta.dirname, "../..");
@@ -34,7 +40,7 @@ const GUARD_SIGNALS: readonly GuardSignal[] = [
   {
     name: "guard scanner module import",
     pattern:
-      /from\s+["'][^"']*\/(?:dialect-literal-scan|backend-derivation-scan|adapter-suite-skip-axis-scan|bundle-member-access-scan|drizzle-claim-inventory)["']/u,
+      /from\s+["'][^"']*\/(?:dialect-literal-scan|backend-derivation-scan|adapter-suite-skip-axis-scan|bundle-member-access-scan|drizzle-claim-inventory|operation-scope-scan)["']/u,
   },
   {
     name: "committed baseline/ledger/inventory data file read",
@@ -44,7 +50,21 @@ const GUARD_SIGNALS: readonly GuardSignal[] = [
   {
     name: "ESLint/Vitest allowlist or inventory import",
     pattern:
-      /\b(?:DIALECT_LITERAL_EXEMPTIONS|DRIZZLE_ZONE|WRITE_PIPELINE_EXEMPTIONS|DOOM_CALL_ALLOWLIST|EFFECT_COUNTER_ALLOWLIST|PGLITE_TEST_FILES|GUARDS_TEST_FILES)\b/u,
+      /\b(?:DIALECT_LITERAL_EXEMPTIONS|DRIZZLE_ZONE|WRITE_PIPELINE_EXEMPTIONS|DOOM_CALL_ALLOWLIST|EFFECT_COUNTER_ALLOWLIST|PGLITE_TEST_FILES|GUARDS_TEST_FILES|GUARDS_PGLITE_TEST_FILES)\b/u,
+  },
+  {
+    name: "TypeScript compiler static scan",
+    pattern:
+      /from\s+["']typescript["']|\bts\.(?:createProgram|createSourceFile|readConfigFile)\b/u,
+  },
+  {
+    name: "src/ directory static walker",
+    pattern: /\bSOURCE_ROOT\b/u,
+  },
+  {
+    name: "pinned key/export/surface/lane inventory",
+    pattern:
+      /\b(?:DERIVABLE_KEY_REASONS|NON_DERIVABLE_KEY_REASONS|MISSING_PEER_LEDGER|BASE_SCHEMA_RELEASES|GRAPH_RELATIONS|NOT_GRAPH_SCOPED|ROOT_VALUE_EXPORTS|PENDING_BACKEND_CONTRACT_LEAKS|PUBLISHED_HANDLES|PRE_SR_DEBT_CEILINGS|ALLOWED_MODEL_IMPORTS|MODULE_ALLOWLIST|EXPECTED_LANES|RECORDED_CLASSIFICATIONS|LANE_SCRIPT_RELATIVE_PATH|ALIAS_PREFIX)\b/u,
   },
 ];
 
@@ -67,23 +87,39 @@ function collectTestFiles(directory: string): readonly string[] {
 
 describe("guards vitest project completeness", () => {
   const guardsSet = new Set<string>(GUARDS_TEST_FILES);
+  const guardsPgliteSet = new Set<string>(GUARDS_PGLITE_TEST_FILES);
+  const allGuardsSet = new Set<string>([
+    ...GUARDS_TEST_FILES,
+    ...GUARDS_PGLITE_TEST_FILES,
+  ]);
   const pgliteSet = new Set<string>(PGLITE_TEST_FILES);
 
   it("lists only existing files, sorted and without duplicates", () => {
-    const sorted = [...GUARDS_TEST_FILES].toSorted((left, right) =>
+    const sortedGuards = [...GUARDS_TEST_FILES].toSorted((left, right) =>
       left.localeCompare(right),
     );
-    expect([...GUARDS_TEST_FILES]).toEqual(sorted);
+    expect([...GUARDS_TEST_FILES]).toEqual(sortedGuards);
     expect(guardsSet.size).toBe(GUARDS_TEST_FILES.length);
 
-    const missing = GUARDS_TEST_FILES.filter(
+    const sortedGuardsPglite = [...GUARDS_PGLITE_TEST_FILES].toSorted(
+      (left, right) => left.localeCompare(right),
+    );
+    expect([...GUARDS_PGLITE_TEST_FILES]).toEqual(sortedGuardsPglite);
+    expect(guardsPgliteSet.size).toBe(GUARDS_PGLITE_TEST_FILES.length);
+
+    const missing = [...allGuardsSet].filter(
       (relativePath) => !fs.existsSync(path.join(PACKAGE_ROOT, relativePath)),
     );
     expect(missing).toEqual([]);
   });
 
-  it("does not overlap pglite, graph-merge, or do-sqlite projects", () => {
-    const overlaps = GUARDS_TEST_FILES.filter(
+  it("keeps guards and guards-pglite disjoint from each other and non-guard projects", () => {
+    const crossGuardOverlap = GUARDS_TEST_FILES.filter((relativePath) =>
+      guardsPgliteSet.has(relativePath),
+    );
+    expect(crossGuardOverlap).toEqual([]);
+
+    const guardsOverlaps = GUARDS_TEST_FILES.filter(
       (relativePath) =>
         pgliteSet.has(relativePath) ||
         relativePath.startsWith("tests/graph-merge/") ||
@@ -91,7 +127,12 @@ describe("guards vitest project completeness", () => {
         relativePath.startsWith("tests/backends/postgres/pglite-") ||
         relativePath.startsWith("tests/do-sqlite/"),
     );
-    expect(overlaps).toEqual([]);
+    expect(guardsOverlaps).toEqual([]);
+
+    const nonPgliteEntries = GUARDS_PGLITE_TEST_FILES.filter(
+      (relativePath) => !pgliteSet.has(relativePath),
+    );
+    expect(nonPgliteEntries).toEqual([]);
   });
 
   it("includes every test file under tests/guards/", () => {
@@ -99,16 +140,16 @@ describe("guards vitest project completeness", () => {
       path.join(TESTS_ROOT, "guards"),
     );
     const missing = guardDirectoryTests.filter(
-      (relativePath) => !guardsSet.has(relativePath),
+      (relativePath) => !allGuardsSet.has(relativePath),
     );
     expect(missing).toEqual([]);
   });
 
-  it("includes every test file that reads a baseline, ledger, inventory, or shared guard helper", () => {
+  it("includes every test file that reads a baseline, ledger, inventory, static scan, or shared guard helper", () => {
     const violations: string[] = [];
     for (const relativePath of collectTestFiles(TESTS_ROOT)) {
       if (relativePath.startsWith("tests/do-sqlite/")) continue;
-      if (guardsSet.has(relativePath)) continue;
+      if (allGuardsSet.has(relativePath)) continue;
       const source = fs.readFileSync(
         path.join(PACKAGE_ROOT, relativePath),
         "utf8",
@@ -125,8 +166,8 @@ describe("guards vitest project completeness", () => {
 
     if (violations.length > 0) {
       throw new Error(
-        `Guard test file(s) found outside vitest.guards-project.ts (GUARDS_TEST_FILES):\n\n${violations.join("\n")}\n\n` +
-          `Add each guard test file to GUARDS_TEST_FILES in packages/typegraph/vitest.guards-project.ts so \`pnpm --filter @nicia-ai/typegraph test:guards\` runs it.`,
+        `Guard test file(s) found outside vitest.guards-project.ts (GUARDS_TEST_FILES / GUARDS_PGLITE_TEST_FILES):\n\n${violations.join("\n")}\n\n` +
+          `Add each guard test file to GUARDS_TEST_FILES (or GUARDS_PGLITE_TEST_FILES if it boots PGlite) in packages/typegraph/vitest.guards-project.ts so \`pnpm --filter @nicia-ai/typegraph test:guards\` runs it.`,
       );
     }
     expect(violations).toEqual([]);

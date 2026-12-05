@@ -72,7 +72,7 @@ inventory, allowlist, or ledger. Categories:
 | `tests/drizzle-claim-sites.test.ts` | inventory | yes | Pins 13 claim sites across 11 files repo-wide against `scripts/drizzle-claim-inventory.ts` (line-numbered; convert to text/symbol anchors). |
 | `tests/drizzle-reachability.test.ts` | inventory | yes | Pins `RECORDED_CLASSIFICATIONS`, `RECORDED_SOURCE_VERDICTS`, `RECORDED_DIST_VERDICTS`, `RECORDED_STAGE_DIRTY_COUNTS`, and empty `PORTABILITY_EXEMPTIONS`. |
 | `tests/drizzle-zone-inventory.test.ts` | allowlist | yes | Pins `DRIZZLE_ZONE` (35 files) in `eslint.config.mjs` both directions against module-graph scan. |
-| `tests/engine-profile-derivable-keys.test.ts` | behavioural | no | PGlite suite verifying `SqlEngineProfile` derivable/non-derivable key partition against a live Postgres profile (stays in `pglite` project). |
+| `tests/engine-profile-derivable-keys.test.ts` | inventory | yes | Pins `DERIVABLE_KEY_REASONS` and `NON_DERIVABLE_KEY_REASONS` both directions against `DERIVABLE_ENGINE_PROFILE_KEYS` and a live bundled Postgres profile (`guards-pglite` project). |
 | `tests/engine-profile-parity.test.ts` | behavioural | no | PGlite + SQLite suite verifying engine-profile member parity; doc comment mentions construction `ratchet`. |
 | `tests/engine-profile-refusals.test.ts` | behavioural | no | PGlite + SQLite suite verifying `createSqlBackend` refusals; doc comment mentions construction `ratchet`. |
 | `tests/entrypoint-rendering-parity.test.ts` | inventory | yes | Pins exact parity across `package.json#exports`, `tsconfig.json#paths`, and `vitest.config.ts#resolve.alias`. |
@@ -148,12 +148,10 @@ inventory, allowlist, or ledger. Categories:
 | `tests/write-pipeline-ratchet.test.ts` | count ratchet | yes | Pins `WRITE_PIPELINE_EXEMPTIONS`, `RATCHET` counts (`0`, `2`, `5`), `UNFENCED_TARGET_ESCAPE_INVENTORY`, and `MEMBER_COUNT = 144` (convert counts). |
 | `tests/write-plan-fence-threading.test.ts` | behavioural | no | PGlite + SQLite behavioural test for write-plan fence threading; comment mentions active `population`. |
 
-## Additional guard files outside the legacy `rg` selector (14)
+## Additional guard files outside the legacy `rg` selector (16)
 
-Discovered via static-scan audit of `tests/**/*.test.ts`; included in the new
-`guards` vitest project (excluding PGlite-booting mixed suites such as
-`tests/fence-binding.test.ts` and `tests/engine-profile-derivable-keys.test.ts`,
-which remain in the `pglite` project):
+Discovered via static-scan audit of `tests/**/*.test.ts` (R3); included in the
+`guards` and `guards-pglite` vitest projects:
 
 | File | Class | Guard | Evidence |
 | --- | --- | --- | --- |
@@ -163,7 +161,9 @@ which remain in the `pglite` project):
 | `tests/claim-key-owner-ratchet.test.ts` | allowlist | yes | Pins `computeUniqueKey`/`claimKeyValue` callers in `src/**` to `constraints/index.ts`. |
 | `tests/claim-props-identity-ratchet.test.ts` | allowlist | yes | Asserts zero `{ ...props }` / `Object.assign` / `structuredClone` copies in `src/store/claims` and `src/constraints`. |
 | `tests/composite-children-ratchet.test.ts` | allowlist | yes | Pins `ALLOWED_USES` of root-form transaction write members in `src/**`. |
+| `tests/fence-binding.test.ts` | allowlist | yes | AST-scans `src/**/*.ts` to pin exact importer lists for `unkeyedSource`, `fenceTargetOf`, and `graphCommandPortOf`, plus PGlite fence-refusal tests (`guards-pglite` project). |
 | `tests/integration-suite-slices.test.ts` | inventory | yes | Pins `EXPECTED_LANES`, slice file completeness, and `INTEGRATION_REGISTRATIONS` coverage. |
+| `tests/kernel/frozen-keys.test.ts` | inventory | yes | Builds a TypeScript program over `src/backend/kernel/api.ts` to pin `DispatchKey`, `OptionalDispatchKey`, and `GenericDispatchKey` against `FROZEN_*_KEYS`. |
 | `tests/operation-scope-review-edits.test.ts` | inventory | yes | Pins four virtual-file review-edit mutations against `src/**` to exact TypeScript error codes. |
 | `tests/postgres-lane-coverage.test.ts` | inventory | yes | Pins `scripts/test-postgres.sh` targets and exclusions against every Postgres-provisioning test file. |
 | `tests/public-type-reachability.test.ts` | allowlist | yes | Pins `PENDING_BACKEND_CONTRACT_LEAKS` and `DECLARATION_LOADS` necessity over `etc/*.api.md`. |
@@ -174,15 +174,17 @@ which remain in the `pglite` project):
 
 ## Summary counts
 
-- Legacy `rg` selector: **123** files total -> **33** guards (**8** count
-  ratchets, **14** inventories, **1** empty-ledger, **10** allowlists) and
-  **90** behavioural (non-guard) files.
-- Additional guards outside legacy `rg` selector: **14** files (**1** count
-  ratchet, **8** inventories, **5** allowlists).
+- Legacy `rg` selector: **123** files total -> **34** guards (**8** count
+  ratchets, **15** inventories, **1** empty-ledger, **10** allowlists) and
+  **89** behavioural (non-guard) files.
+- Additional guards outside legacy `rg` selector: **16** files (**1** count
+  ratchet, **9** inventories, **6** allowlists).
 - New guards added by G0: **3** files
   (`tests/guards/transitional-ledger.test.ts`,
   `tests/guards/guards-project-completeness.test.ts`,
   `tests/guards/ratchet-helper.test.ts`).
+- Total guard suites selected by `test:guards`: **53** files (**51** in
+  `guards`, **2** PGlite-booting guards in `guards-pglite`).
 
 ## Post-base upstream test files merged from `origin/feat/write-gateway` (`dcf32156`) (7)
 
