@@ -11,6 +11,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { UniquenessError } from "../src";
+import { kernelRefusalOf } from "../src/backend/kernel";
 import type { CallId } from "../src/backend/kernel/api";
 import {
   createLocalPgliteBackend,
@@ -31,6 +32,7 @@ import {
   UnsupportedBackendCapabilityError,
   ValidationError,
 } from "../src/errors";
+import { STORE_KERNEL } from "../src/store/kernel-binding";
 import {
   enterCall,
   enterOperation,
@@ -667,6 +669,122 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
         ).toBe(kernelOperationOf(extent));
         expect(registeredCalls(extent)).toEqual([extentCall]);
         return Promise.resolve();
+      });
+    });
+  });
+
+  describe("nested kernel steps (K-O21)", () => {
+    it("runs a nested step on its outer step's call and source, sync and async", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+
+      await store.transaction(async (tx) => {
+        const session = operationSession(enterTransactionOperation(tx));
+        const opener = enterOperation(session);
+        const nestedSync = withKernelStep(opener, (outerSource, outer) =>
+          withKernelStep(outerSource, (innerSource, inner) => ({
+            sameSource: innerSource === outerSource,
+            sameOperation: inner === outer,
+            registered: registeredCalls(opener).length,
+          })),
+        );
+        const afterSync = registeredCalls(opener);
+        const nestedAsync = await withKernelStep(
+          opener,
+          async (outerSource, outer) =>
+            withKernelStep(outerSource, async (innerSource, inner) => {
+              await Promise.resolve();
+              return {
+                sameSource: innerSource === outerSource,
+                sameOperation: inner === outer,
+                registered: registeredCalls(opener).length,
+              };
+            }),
+        );
+
+        for (const nested of [nestedSync, nestedAsync]) {
+          expect(nested).toEqual({
+            sameSource: true,
+            sameOperation: true,
+            registered: 1,
+          });
+        }
+        expect(afterSync).toEqual([]);
+        expect(registeredCalls(opener)).toEqual([]);
+      });
+    });
+
+    it("ends the outer step's call when a nested step throws", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+
+      await store.transaction(async (tx) => {
+        const session = operationSession(enterTransactionOperation(tx));
+        const opener = enterOperation(session);
+
+        expect(() =>
+          withKernelStep(opener, (outerSource) =>
+            withKernelStep(outerSource, () => {
+              throw new StepFailure("nested sync step failed");
+            }),
+          ),
+        ).toThrow(StepFailure);
+        expect(registeredCalls(opener)).toEqual([]);
+
+        await expect(
+          withKernelStep(opener, async (outerSource) =>
+            withKernelStep(outerSource, async () => {
+              await Promise.resolve();
+              throw new StepFailure("nested async step failed");
+            }),
+          ),
+        ).rejects.toBeInstanceOf(StepFailure);
+        expect(registeredCalls(opener)).toEqual([]);
+      });
+    });
+
+    // The kernel's statement entries refuse an ended call (N11); evidence
+    // binds the generation and path, not the call, so minting is not one of
+    // them.
+    it("runs a step on an escaped step source on its ended call, whose statements the kernel refuses", async () => {
+      const graph = nextGraph();
+      const store = await createInitializedStore(graph, await engine.backend());
+
+      await store.transaction(async (tx) => {
+        const session = operationSession(enterTransactionOperation(tx));
+        const opener = enterOperation(session);
+        const escaped = withKernelStep(opener, (stepSource) => stepSource);
+
+        const seen = await withKernelStep(
+          escaped,
+          async (stepSource, operation) => {
+            const registered = registeredCalls(opener).length;
+            const refusal = await Promise.resolve()
+              .then(() =>
+                STORE_KERNEL.dispatch(
+                  requireDefined(operation),
+                  "getNode",
+                  graph.id,
+                  "Person",
+                  "absent",
+                ),
+              )
+              .then(
+                () => "dispatched",
+                (error: unknown) => kernelRefusalOf(error)?.code,
+              );
+            return { stepSource, registered, refusal };
+          },
+        );
+
+        expect(seen.stepSource).toBe(escaped);
+        expect(seen.registered).toBe(0);
+        expect(seen.refusal).toBe("CALL_ENDED");
+        expect(registeredCalls(opener)).toEqual([]);
       });
     });
   });

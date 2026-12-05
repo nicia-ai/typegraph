@@ -1061,15 +1061,21 @@ export function kernelOperationOf(
 }
 
 /**
- * Runs `step` on a kernel operation whose call is live for exactly the step:
- * its root call's, when a bracket or an earlier lookup started it and it has
- * not ended; otherwise a step call started here and ended when `step`
- * settles, which never becomes the root's. `step` issues its statements on
- * `stepSource`: `source` itself, or, on a step call, the same call's
- * operation over `source`'s own handles, carrying the step call. A root
- * backend or any other legacy source runs `step` on itself with no kernel
- * operation. Throws a `CompilerInvariantError` rather than start a step call
- * once the session's end handshake has begun.
+ * Runs `step` on a kernel operation whose call is live for exactly the step,
+ * by the first of these that applies:
+ * - a root backend or any other legacy source: `step` runs on itself with no
+ *   kernel operation;
+ * - `source` carries its own call (a step's operation, so this step is nested
+ *   in that one): `step` runs on `source` and that call, and nothing starts or
+ *   ends here. Once that call ended, the kernel refuses its entries;
+ * - its root call is live (a bracket or an earlier lookup started it, and it
+ *   has not ended): `step` runs on `source` and that call;
+ * - otherwise a step call is started here and ended when `step` settles, and
+ *   never becomes the root's: `step` runs on the same call's operation over
+ *   `source`'s own handles, carrying the step call.
+ *
+ * Throws a `CompilerInvariantError` rather than start a step call once the
+ * session's end handshake has begun.
  */
 export function withKernelStep<T>(
   source: StatementSource,
@@ -1094,13 +1100,15 @@ export function withKernelStep(
 ): unknown {
   if (!(OPERATION_SESSION in source)) return step(source, undefined);
   const root = source[OPERATION_ROOT];
+  const own = source === root ? undefined : source[OPERATION_KERNEL];
+  if (own !== undefined) return step(source, own);
   const live = liveRootCall(root);
   if (live !== undefined) return step(source, live);
   const call = startSessionCall(root[OPERATION_SESSION]);
   const endStep = (): void => {
     STORE_KERNEL.endCall(call, "ok", "no");
   };
-  const stepSource = rebindOperation(source, source.backend, call);
+  const stepSource = withOwnCall(source, call);
   const result = runEndingOnThrow(() => step(stepSource, call), endStep);
   if (!isPromiseLike(result)) {
     endStep();
@@ -1742,7 +1750,6 @@ export function transactionContextNativeState(
 function rebindOperation<Engine extends TransactionBackend>(
   operation: Operation<Engine>,
   backend: OperationBackend,
-  ownCall?: SessionKernelOperation,
 ): Operation {
   const session: TransactionSession = operation[OPERATION_SESSION];
   const control: OperationBackend = operation.control;
@@ -1756,10 +1763,32 @@ function rebindOperation<Engine extends TransactionBackend>(
     [OPERATION_SINCE]: operation[OPERATION_SINCE],
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
-    [OPERATION_KERNEL]: ownCall,
+    [OPERATION_KERNEL]: undefined,
     backend,
     control,
   } as Operation;
+  /* eslint-enable no-restricted-syntax */
+}
+
+/**
+ * The same call's operation as `operation`, carrying `ownCall` as its own
+ * kernel call ({@link withKernelStep}): every handle `operation` holds, or
+ * binds through its root call, is inherited from it rather than read, so
+ * the step's statements go through exactly what `operation`'s go through.
+ */
+function withOwnCall(
+  operation: Operation,
+  ownCall: SessionKernelOperation,
+): Operation {
+  /* eslint-disable no-restricted-syntax -- This module is the mint: an operation of a session is built here and nowhere else. */
+  return {
+    __proto__: operation,
+    [OPERATION_IN_FLIGHT]: false,
+    [OPERATION_UNITS]: undefined,
+    [OPERATION_MARKS]: 0,
+    [OPERATION_BINDINGS]: undefined,
+    [OPERATION_KERNEL]: ownCall,
+  } as unknown as Operation;
   /* eslint-enable no-restricted-syntax */
 }
 
