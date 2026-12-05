@@ -131,7 +131,10 @@ export function classifyStoreFailure(
       abortedSavepointUnit(native, evidence.level)
     : undefined;
   return {
-    abort: abortedUnit === undefined ? "none" : "unit",
+    abort:
+      native.generation.end?.state === "aborted" ? "transaction"
+      : abortedUnit === undefined ? "none"
+      : "unit",
     effect,
     engineEnded: native.generation.end !== undefined,
   };

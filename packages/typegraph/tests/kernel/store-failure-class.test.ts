@@ -11,6 +11,7 @@ import type { GraphBackend } from "../../src/backend/types";
 import {
   classifyStoreFailure,
   kernelDriftCounts,
+  recordProbedAbort,
 } from "../../src/store/kernel-binding";
 import {
   openTransactionSession,
@@ -122,6 +123,13 @@ async function expectGatewayClassification(
     expect(kernelDriftCounts().failureUnreceipted).toBe(
       before.failureUnreceipted + 1,
     );
+
+    recordProbedAbort(session, write);
+    expect(classifyStoreFailure(session, write)).toEqual({
+      abort: "transaction",
+      effect: "possible",
+      engineEnded: true,
+    });
   });
 }
 
