@@ -2,12 +2,20 @@
  * Search hydration on one node-postgres client, on a real PostgreSQL server.
  *
  * Without a reachable `getNodes`, hydration issues its point reads
- * concurrently (`getNodeRowsByIds`' fallback). A transaction session shares
- * one client for every statement, and node-postgres deprecates (pg@9 removes)
- * calling `client.query()` while another query is in flight. This suite runs
- * the search on a Store over ONE `pg` client (never a pool) with the batch
- * point read projected away, requires that the reads really overlapped, and
- * requires correct hits and no overlapping-query warning.
+ * concurrently (`getNodeRowsByIds`' fallback). A single-client session shares
+ * one connection for every statement, and node-postgres deprecates (pg@9
+ * removes) calling `client.query()` while another query is in flight. On a
+ * bare `pg` client, `createPostgresBackend` wraps execution in
+ * `createSerialExecutionAdapter` so concurrent backend calls serialize on the
+ * wire. This suite runs the search on a Store over ONE `pg` client (never a
+ * pool) with the batch point read projected away, and requires both:
+ *
+ * 1. `backendInFlight.peak > 1` on `getNode` (hydration overlaps its point
+ *    reads at the backend boundary), and
+ * 2. `driverInFlight.peak === 1` on `client.query()` (the serial execution
+ *    adapter keeps the wire strictly serialized, pg@9-safe),
+ *
+ * alongside correct hits and no overlapping-query warning.
  *
  * `store.search` always reads through the Store's root backend (the
  * transaction context exposes no `search`), so a single client is the only
@@ -21,7 +29,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { createStoreWithSchema, defineGraph, defineNode } from "../../../src";
-import { projectBackendWithout } from "../../../src/backend/derive-backend";
+import {
+  deriveBackend,
+  projectBackendWithout,
+} from "../../../src/backend/derive-backend";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../../src/backend/postgres";
 import { searchable } from "../../../src/core/searchable";
@@ -44,16 +55,16 @@ const graph = defineGraph({
   edges: {},
 });
 
-/** The most `client.query()` calls that were in flight on the client at once. */
-const inFlight = { current: 0, peak: 0 };
+/** The most `client.query()` calls in flight on the wire at once. */
+const driverInFlight = { current: 0, peak: 0 };
 
-function trackOverlap(client: PoolClient): void {
+function trackDriverOverlap(client: PoolClient): void {
   const original = client.query.bind(client) as (...args: unknown[]) => unknown;
   (client as { query: unknown }).query = (...args: unknown[]) => {
-    inFlight.current += 1;
-    inFlight.peak = Math.max(inFlight.peak, inFlight.current);
+    driverInFlight.current += 1;
+    driverInFlight.peak = Math.max(driverInFlight.peak, driverInFlight.current);
     const settled = (): void => {
-      inFlight.current -= 1;
+      driverInFlight.current -= 1;
     };
     const result = original(...args);
     if (result instanceof Promise) void result.then(settled, settled);
@@ -88,7 +99,7 @@ beforeAll(async () => {
     async () => {
       await created.query(generatePostgresMigrationSQL());
       const checkedOut = await created.connect();
-      trackOverlap(checkedOut);
+      trackDriverOverlap(checkedOut);
       client = checkedOut;
       pool = created;
     },
@@ -103,14 +114,32 @@ afterAll(async () => {
 describe.runIf(process.env["POSTGRES_URL"])(
   "search hydration on one node-postgres client",
   () => {
-    it("overlaps its point reads without a driver overlap warning", async () => {
+    it("overlaps point reads at the backend boundary while serializing them on the wire", async () => {
       const backend = createPostgresBackend(drizzle(requireClient()));
       const portless = projectBackendWithout(backend, ["getNodes"]);
       expect("getNodes" in portless).toBe(false);
-      const [store] = await createStoreWithSchema(graph, portless);
+
+      const backendInFlight = { current: 0, peak: 0 };
+      const tracked = deriveBackend(portless, {
+        getNode: async (graphId, kind, id) => {
+          backendInFlight.current += 1;
+          backendInFlight.peak = Math.max(
+            backendInFlight.peak,
+            backendInFlight.current,
+          );
+          try {
+            return await portless.getNode(graphId, kind, id);
+          } finally {
+            backendInFlight.current -= 1;
+          }
+        },
+      });
+
+      const [store] = await createStoreWithSchema(graph, tracked);
       for (const title of TITLES) await store.nodes.Document.create({ title });
 
-      inFlight.peak = 0;
+      backendInFlight.peak = 0;
+      driverInFlight.peak = 0;
       const warnings: string[] = [];
       const onWarning = (warning: Error): void => {
         warnings.push(warning.message);
@@ -124,7 +153,8 @@ describe.runIf(process.env["POSTGRES_URL"])(
         await new Promise((resolve) => setImmediate(resolve));
 
         expect(hits.map((hit) => hit.node.title).toSorted()).toEqual(TITLES);
-        expect(inFlight.peak).toBeGreaterThan(1);
+        expect(backendInFlight.peak).toBeGreaterThan(1);
+        expect(driverInFlight.peak).toBe(1);
         expect(
           warnings.filter((message) => message.includes(OVERLAP_WARNING)),
         ).toEqual([]);
