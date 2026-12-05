@@ -1218,6 +1218,85 @@ function sortedUnique<T extends string>(values: readonly T[]): readonly T[] {
 
 // ---------------------------------------------------------------------------
 
+const KERNEL_ROOT = path.join(PACKAGE_ROOT, "src", "backend", "kernel");
+const KERNEL_API = path.join(KERNEL_ROOT, "api");
+
+/**
+ * The modules that may import a value from the kernel (its `index.ts`, or any
+ * kernel file but the type-only `api.ts`) from outside it: the Store's one
+ * kernel. The statement facade joins them when operations dispatch through the
+ * kernel.
+ */
+const KERNEL_VALUE_IMPORTERS = ["src/store/kernel-binding.ts"] as const;
+
+/** Whether `specifier`, imported by `file`, names a kernel module other than `api.ts`. */
+function isKernelValueModule(file: string, specifier: string): boolean {
+  if (!specifier.startsWith(".")) return false;
+  const resolved = path.resolve(path.dirname(file), specifier);
+  const inKernel =
+    resolved === KERNEL_ROOT || resolved.startsWith(KERNEL_ROOT + path.sep);
+  return inKernel && resolved !== KERNEL_API && resolved !== `${KERNEL_API}.ts`;
+}
+
+/** Whether an import or re-export brings in a value, not only types. */
+function importsValue(
+  statement: ts.ImportDeclaration | ts.ExportDeclaration,
+): boolean {
+  if (ts.isExportDeclaration(statement)) {
+    if (statement.isTypeOnly) return false;
+    const clause = statement.exportClause;
+    return (
+      clause === undefined ||
+      !ts.isNamedExports(clause) ||
+      clause.elements.some((element) => !element.isTypeOnly)
+    );
+  }
+  const clause = statement.importClause;
+  if (clause === undefined) return true;
+  if (clause.phaseModifier === ts.SyntaxKind.TypeKeyword) return false;
+  if (clause.name !== undefined) return true;
+  const bindings = clause.namedBindings;
+  return (
+    bindings === undefined ||
+    ts.isNamespaceImport(bindings) ||
+    bindings.elements.some((element) => !element.isTypeOnly)
+  );
+}
+
+/** Every `src` module outside the kernel that imports a value from it. */
+function kernelValueImporters(scan: ScanProgram): readonly string[] {
+  return scan.sourceFiles
+    .filter((file) => !file.startsWith(KERNEL_ROOT + path.sep))
+    .filter((file) => {
+      const source = scan.program.getSourceFile(file);
+      if (source === undefined) throw new Error(`${file} is not in program`);
+      return source.statements.some(
+        (statement) =>
+          (ts.isImportDeclaration(statement) ||
+            ts.isExportDeclaration(statement)) &&
+          statement.moduleSpecifier !== undefined &&
+          ts.isStringLiteral(statement.moduleSpecifier) &&
+          isKernelValueModule(file, statement.moduleSpecifier.text) &&
+          importsValue(statement),
+      );
+    })
+    .map((file) => path.relative(PACKAGE_ROOT, file))
+    .toSorted();
+}
+
+/** Every `src` module whose source names the identifier `name`. */
+function modulesNaming(scan: ScanProgram, name: string): readonly string[] {
+  const spelled = new RegExp(String.raw`\b${name}\b`, "u");
+  return scan.sourceFiles
+    .filter((file) => {
+      const source = scan.program.getSourceFile(file);
+      if (source === undefined) throw new Error(`${file} is not in program`);
+      return spelled.test(source.text);
+    })
+    .map((file) => path.relative(PACKAGE_ROOT, file))
+    .toSorted();
+}
+
 describe("operation-scope ratchet", () => {
   let scan: ScanProgram;
 
@@ -1363,6 +1442,20 @@ describe("operation-scope ratchet", () => {
       );
     });
     expect(exporters).toEqual([]);
+  });
+
+  it("only the Store's kernel binding imports a value from the kernel", () => {
+    expect(kernelValueImporters(scan)).toEqual([...KERNEL_VALUE_IMPORTERS]);
+  });
+
+  it("only the operation-scope module names the kernel view test seam", () => {
+    expect(modulesNaming(scan, "kernelViewOf")).toEqual([MINT_MODULE]);
+  });
+
+  // The statement facade joins it when operations dispatch through the
+  // kernel; every other caller reaches the kernel through `withKernelStep`.
+  it("only the operation-scope module names the root call's kernel lookup", () => {
+    expect(modulesNaming(scan, "kernelOperationOf")).toEqual([MINT_MODULE]);
   });
 
   it(

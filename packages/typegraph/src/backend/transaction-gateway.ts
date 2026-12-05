@@ -145,7 +145,8 @@ export function observeGatewayDispatches(
   };
 }
 
-function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+/** Whether `value` is a thenable: a result the caller must await to see settle. */
+export function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return (
     (typeof value === "object" || typeof value === "function") &&
     value !== null &&
