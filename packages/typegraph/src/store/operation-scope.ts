@@ -1334,26 +1334,76 @@ export async function rowOutcome<T, Failure>(
  * {@link countReadCall} instead, by the same decision. A read with a
  * `parent` (merge apply's own collection reads) is that call's child:
  * checked against the parent's root, and not counted, as it runs within its
- * root call's extent. Call
- * {@link exitReadCall} with the same arguments in a `finally` once the read
- * has settled; a stream admits each page on its own.
+ * root call's extent. Call {@link exitReadCall} with the returned handle in a
+ * `finally` once the read has settled; a stream admits each page on its own.
  */
+const READ_CALL: unique symbol = Symbol("typegraph.readCall");
+
+interface ReadCallRecord {
+  session: TransactionSession | undefined;
+  operation: KernelOperation | undefined;
+  counted: boolean;
+  ownsOperation: boolean;
+  exited: boolean;
+}
+
+/** One admitted read, with the exact call and native count its exit releases. */
+export type ReadCall<Backend = StatementBackend> = Readonly<{
+  backend: Backend;
+  [READ_CALL]: ReadCallRecord;
+}>;
+
+function readCall<Backend>(
+  backend: Backend,
+  record: ReadCallRecord,
+): ReadCall<Backend> {
+  return { backend, [READ_CALL]: record };
+}
+
 export function enterReadCall<Engine extends TransactionBackend>(
   scope: TransactionSession<Engine>,
   parent?: Operation,
-): OperationScoped<Engine>;
-export function enterReadCall(
-  scope: EntryScope,
-  parent?: Operation,
-): StatementBackend;
-export function enterReadCall(
-  scope: EntryScope,
-  parent?: Operation,
-): StatementBackend {
+): ReadCall<OperationScoped<Engine>>;
+export function enterReadCall(scope: EntryScope, parent?: Operation): ReadCall;
+export function enterReadCall(scope: EntryScope, parent?: Operation): ReadCall {
   const admission = admitCall(scope, parent, "read");
-  if (admission.root !== undefined) return admission.root;
-  if (parent === undefined) countRootCall(admission.session);
-  return admission.session[SESSION_TRANSACTION];
+  if (admission.root !== undefined) {
+    return readCall(admission.root, {
+      session: undefined,
+      operation: undefined,
+      counted: false,
+      ownsOperation: false,
+      exited: false,
+    });
+  }
+  const session = admission.session;
+  if (parent !== undefined) {
+    return readCall(session[SESSION_TRANSACTION], {
+      session,
+      operation: undefined,
+      counted: false,
+      ownsOperation: false,
+      exited: false,
+    });
+  }
+  countRootCall(session);
+  try {
+    const operation = STORE_KERNEL.startCall(
+      session[SESSION_KERNEL],
+      ROOT_CALL_CHARGE,
+      "read",
+    );
+    return readCall(session[SESSION_TRANSACTION], {
+      session,
+      operation,
+      counted: true,
+      ownsOperation: true,
+      exited: false,
+    });
+  } catch (error) {
+    releaseRootCall(session);
+    throw error;
+  }
 }
 
 /**
@@ -1407,21 +1457,60 @@ export function admitCall(
  * `tx.backend` member), admitted by the same decision as
  * {@link enterReadCall}. A child, or the pooled root, is not counted.
  */
-export function countReadCall(entry: OperationEntry): void {
+export function countReadCall<Engine extends TransactionBackend>(
+  entry: Operation<Engine>,
+): ReadCall<OperationScoped<Engine>>;
+export function countReadCall(entry: OperationEntry): ReadCall;
+export function countReadCall(entry: OperationEntry): ReadCall {
   if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
-    return;
+    return readCall(operationEntryBackend(entry), {
+      session: operationEntrySession(entry),
+      operation: undefined,
+      counted: false,
+      ownsOperation: false,
+      exited: false,
+    });
   }
-  countRootCall(entry[OPERATION_SESSION]);
+  const session = entry[OPERATION_SESSION];
+  countRootCall(session);
+  try {
+    const operation = kernelOperationOf(entry);
+    return readCall(operationEntryBackend(entry), {
+      session,
+      operation,
+      counted: true,
+      ownsOperation: true,
+      exited: false,
+    });
+  } catch (error) {
+    releaseRootCall(session);
+    throw error;
+  }
 }
 
-/**
- * Releases a read {@link enterReadCall} admitted with the same arguments, or
- * one {@link countReadCall} counted on `scope` (its entry's session, no
- * parent).
- */
-export function exitReadCall(scope: EntryScope, parent?: Operation): void {
-  if (!(SESSION_TRANSACTION in scope) || parent !== undefined) return;
-  releaseRootCall(scope);
+/** Releases exactly the read handle's call and native count, at most once. */
+export function exitReadCall<Backend>(read: ReadCall<Backend>): void {
+  const record = read[READ_CALL];
+  if (record.exited) return;
+  record.exited = true;
+  try {
+    if (record.ownsOperation && record.operation !== undefined) {
+      STORE_KERNEL.endCallSettled(record.operation, "returned", "no");
+      if (record.session !== undefined) {
+        const unbracketed = record.session[SESSION_UNBRACKETED];
+        for (const call of unbracketed) {
+          if (call === record.operation) {
+            unbracketed.delete(call);
+            break;
+          }
+        }
+      }
+    }
+  } finally {
+    if (record.counted && record.session !== undefined) {
+      releaseRootCall(record.session);
+    }
+  }
 }
 
 // Only the lifetime helpers see this view of the session. The key still
@@ -1676,12 +1765,11 @@ export type EnteredRead = Readonly<{
  * here ({@link runTargetRead}), after their own refusals.
  */
 export function enterTargetRead(entry: OperationEntry): EnteredRead {
-  countReadCall(entry);
-  const session = operationEntrySession(entry);
+  const read = countReadCall(entry);
   return {
     backend: operationEntryBackend(entry),
     release: () => {
-      if (session !== undefined) exitReadCall(session);
+      exitReadCall(read);
     },
   };
 }

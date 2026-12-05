@@ -50,6 +50,8 @@ import {
 } from "../src/query/builder/query-operation";
 import {
   enterOperation,
+  enterReadCall,
+  exitReadCall,
   installSessionCaptureOverrides,
   openTransactionSession,
   sessionSurface,
@@ -107,9 +109,10 @@ function tracedConfig(backend: GraphBackend) {
     {
       enter: () => {
         events.push("enter");
-        return backend;
+        return { backend, read: enterReadCall(backend) };
       },
-      exit: () => {
+      exit: (read) => {
+        exitReadCall(read);
         events.push("exit");
       },
     },

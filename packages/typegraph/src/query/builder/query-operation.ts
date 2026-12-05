@@ -46,6 +46,7 @@
 import { type StatementSource } from "../../backend/statements";
 import { type GraphBackend } from "../../backend/types";
 import { CompilerInvariantError } from "../../errors";
+import type { ReadCall } from "../../store/operation-scope";
 
 const QUERY_OPERATION_SOURCE: unique symbol = Symbol(
   "typegraph.queryOperationSource",
@@ -59,8 +60,13 @@ const QUERY_OPERATION_SOURCE: unique symbol = Symbol(
  * it once the execution has settled.
  */
 export type QueryOperationSource<Backend = GraphBackend> = Readonly<{
-  enter: () => Backend;
-  exit: () => void;
+  enter: () => Readonly<{ backend: Backend; read: ReadCall }>;
+  exit: (read: ReadCall) => void;
+}>;
+
+export type QueryExecution<Backend> = Readonly<{
+  backend: Backend;
+  read: ReadCall | undefined;
 }>;
 
 type CarriesQueryOperationSource<Backend> = Readonly<{
@@ -113,17 +119,11 @@ export function queryOperationSourceOf<Backend>(
  * {@link exitQueryExecution} in a `finally` once the execution has settled.
  */
 export function enterQueryExecution<Backend>(
-  value: Readonly<{ backend: Backend }>,
-): Backend;
-export function enterQueryExecution<Backend>(
   value: Readonly<{ backend?: Backend | undefined }>,
-): Backend | undefined;
-export function enterQueryExecution<Backend>(
-  value: Readonly<{ backend?: Backend | undefined }>,
-): Backend | undefined {
+): QueryExecution<Backend | undefined> {
   return carriesQueryOperationSource(value) ?
       value[QUERY_OPERATION_SOURCE].enter()
-    : value.backend;
+    : { backend: value.backend, read: undefined };
 }
 
 /**
@@ -132,8 +132,11 @@ export function enterQueryExecution<Backend>(
  */
 export function exitQueryExecution(
   value: Readonly<{ backend?: unknown }>,
+  execution: QueryExecution<unknown>,
 ): void {
-  if (carriesQueryOperationSource(value)) value[QUERY_OPERATION_SOURCE].exit();
+  if (carriesQueryOperationSource(value) && execution.read !== undefined) {
+    value[QUERY_OPERATION_SOURCE].exit(execution.read);
+  }
 }
 
 /**
@@ -148,7 +151,8 @@ export async function runQueryExecution<T>(
   run: (source: StatementSource) => Promise<T>,
   fallback?: StatementSource,
 ): Promise<T> {
-  const source = enterQueryExecution(config) ?? fallback;
+  const execution = enterQueryExecution(config);
+  const source = execution.backend ?? fallback;
   if (source === undefined) {
     throw new CompilerInvariantError(
       "A query execution started with no backend: its caller must refuse a missing backend first.",
@@ -157,6 +161,6 @@ export async function runQueryExecution<T>(
   try {
     return await run(source);
   } finally {
-    exitQueryExecution(config);
+    exitQueryExecution(config, execution);
   }
 }

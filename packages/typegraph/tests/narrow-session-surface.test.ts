@@ -17,9 +17,9 @@ import { createTestBackend } from "./test-utils";
 
 /** The statement surface `session` hands out now, beneath every root call's layer. */
 function sessionSurface(session: TransactionSession) {
-  const surface = enterReadCall(session);
-  exitReadCall(session);
-  return surface;
+  const read = enterReadCall(session);
+  exitReadCall(read);
+  return read.backend;
 }
 
 /**

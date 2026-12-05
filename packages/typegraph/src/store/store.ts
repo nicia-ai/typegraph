@@ -6909,11 +6909,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       backend: createTransactionReadBackend(txBackend, {
         enter: () => {
           const operation = enterOperation(session);
-          countReadCall(operation);
-          return operation.backend;
+          return countReadCall(operation);
         },
-        exit: () => {
-          exitReadCall(session);
+        exit: (read) => {
+          exitReadCall(read);
         },
       }),
       [TRANSACTION_RUNTIME]: transactionRuntimeHandle(outerSurface.runtime),
@@ -10344,11 +10343,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // Counted once nothing left can throw: a read whose handle failed to
         // build rejects without ever being running, so it leaves no count
         // behind for its `exit` to miss.
-        countReadCall(operation);
-        return entered;
+        const read = countReadCall(operation);
+        return { backend: entered, read };
       },
-      exit: () => {
-        exitReadCall(session);
+      exit: (read) => {
+        exitReadCall(read);
       },
     };
   }

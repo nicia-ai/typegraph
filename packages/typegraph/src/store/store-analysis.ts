@@ -18,6 +18,7 @@ import {
 import {
   enterQueryExecution,
   exitQueryExecution,
+  type QueryExecution,
 } from "../query/builder/query-operation";
 import type { SqlSchema } from "../query/compiler/schema";
 import { compileTemporalFilter } from "../query/compiler/temporal";
@@ -162,19 +163,26 @@ type AnalysisContext<G extends GraphDef> = Readonly<{
   introspect: () => SchemaIntrospection;
 }>;
 
+function enteredAnalysisContext<G extends GraphDef>(
+  analysis: AnalysisContext<G>,
+): Readonly<{
+  ctx: AnalysisContext<G>;
+  execution: QueryExecution<StatementSource | undefined>;
+}> {
+  const execution = enterQueryExecution(analysis);
+  const backend = execution.backend ?? analysis.backend;
+  const ctx =
+    backend === analysis.backend ? analysis : { ...analysis, backend };
+  return { ctx, execution };
+}
+
 /**
  * `analysis` with its statement target for one call: the session a
  * transaction's analysis read was built in, admitted as a read call, or its
  * backend. Call it once per public call, after the call's refusals, and
- * release it with `exitQueryExecution(analysis)` once the call has settled.
+ * release it with `exitQueryExecution(analysis, execution)` once the call has
+ * settled.
  */
-function enteredAnalysisContext<G extends GraphDef>(
-  analysis: AnalysisContext<G>,
-): AnalysisContext<G> {
-  const backend = enterQueryExecution(analysis);
-  return backend === analysis.backend ? analysis : { ...analysis, backend };
-}
-
 type ValidationCursor = Readonly<{
   entity: KindEntity;
   kind: string;
@@ -559,11 +567,11 @@ export async function describeStore<G extends GraphDef>(
 ): Promise<StoreDescription> {
   // Nothing to refuse: the call enters its execution before its first read,
   // and is in flight until its last one has settled.
-  const ctx = enteredAnalysisContext(analysis);
+  const { ctx, execution } = enteredAnalysisContext(analysis);
   try {
     return await describeEntered(ctx);
   } finally {
-    exitQueryExecution(analysis);
+    exitQueryExecution(analysis, execution);
   }
 }
 
@@ -638,11 +646,11 @@ export async function validateStore<G extends GraphDef>(
   // Every refusal above needs no statement: the call enters its execution
   // here, each read below goes through it, and it is in flight until the last
   // one has settled.
-  const ctx = enteredAnalysisContext(analysis);
+  const { ctx, execution } = enteredAnalysisContext(analysis);
   try {
     return await validateEntered(ctx, options, cursor, registration, pageSize);
   } finally {
-    exitQueryExecution(analysis);
+    exitQueryExecution(analysis, execution);
   }
 }
 
