@@ -22,6 +22,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { ESLint } from "eslint";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -30,10 +31,15 @@ import {
 } from "../eslint.config.mjs";
 import {
   type BackendDerivationClass,
+  type BackendDerivationSite,
   scanSelectorVisibleLines,
   scanTestBackendDerivations,
   sitesOfClass,
 } from "./backend-derivation-scan";
+import {
+  enclosingSymbolPath,
+  formatSymbolSiteKey,
+} from "./guards/ast-symbol-key";
 import { assertRatchetCounts } from "./guards/ratchet-helper";
 
 const packageRoot = path.resolve(import.meta.dirname, "..");
@@ -53,8 +59,11 @@ const CONSTRUCTION_MESSAGES = new Set([
 type ExemptSite = Readonly<{
   /** Package-relative, POSIX-separated. */
   file: string;
-  /** The offending source line, trimmed. */
-  text: string;
+  /** Enclosing AST symbol path (outermost to innermost, `/`-joined). */
+  symbol: string;
+  kind: "spread" | "rest-omission";
+  /** 1-based ordinal within `(file, symbol, kind)` in source order. */
+  ordinal: number;
   derivationClass: BackendDerivationClass;
 }>;
 
@@ -71,30 +80,57 @@ type ExemptSite = Readonly<{
 const EXEMPT_SITES: readonly ExemptSite[] = [
   {
     file: "tests/transaction-surface-honesty.test.ts",
-    text: "const { executeRaw: omittedExecuteRaw, ...backendWithoutExecuteRaw } =",
+    symbol:
+      'describe("portable runtime capability boundaries")/it("preserves the absence of optional members in backend projections")',
+    kind: "rest-omission",
+    ordinal: 1,
     derivationClass: "audit-relevant",
   },
   {
     file: "tests/test-utils.ts",
-    text: "...backend,",
+    symbol: "disableTransactions",
+    kind: "spread",
+    ordinal: 1,
     derivationClass: "audit-relevant",
   },
   {
     file: "tests/kernel/kernel-session-boundaries.test.ts",
-    text: "const copy = { ...run.fake.backend };",
+    symbol:
+      'describe("KT-5 session boundaries")/it("(s) accepts a registered projection but refuses a spread copy")/copy',
+    kind: "spread",
+    ordinal: 1,
     derivationClass: "transaction-scoped",
   },
 ];
 
-/**
- * `file` and `text` joined on a separator neither can contain.
- *
- * Written as the six-character ESCAPE, never as the byte itself: a literal NUL
- * makes the whole file binary to Git, which then refuses to diff it and hides
- * every future edit to this ratchet from review.
- */
-function siteKey(site: Readonly<{ file: string; text: string }>): string {
-  return `${site.file}\u0000${site.text}`;
+function suppressionSiteKey(
+  suppression: ReportedSuppression,
+  sites: readonly BackendDerivationSite[],
+): string {
+  const matched = sites.find(
+    (site) => site.file === suppression.file && site.line === suppression.line,
+  );
+  if (matched !== undefined) return formatSymbolSiteKey(matched);
+  const fullPath = path.join(packageRoot, suppression.file);
+  const source = fs.readFileSync(fullPath, "utf8");
+  const parsed = ts.createSourceFile(
+    suppression.file,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  let targetNode: ts.Node = parsed;
+  function visit(node: ts.Node): void {
+    const startLine =
+      parsed.getLineAndCharacterOfPosition(node.getStart(parsed)).line + 1;
+    if (startLine === suppression.line && targetNode === parsed) {
+      targetNode = node;
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(parsed);
+  return `${suppression.file}#${enclosingSymbolPath(targetNode, parsed)}[suppression#${String(suppression.line)}]`;
 }
 
 /** Every `tests/**` module, as a package-relative POSIX path. */
@@ -222,19 +258,27 @@ describe("backend derivation population", () => {
   it("has no stale exemption entry", () => {
     // An exemption that outlives the code it excuses is how the class comes
     // back: the next reader trusts a list that no longer describes the tree.
-    const present = new Set(scan.sites.map((site) => siteKey(site)));
-    const stale = EXEMPT_SITES.filter((entry) => !present.has(siteKey(entry)));
-    expect(stale.map((entry) => `${entry.file}  ${entry.text}`)).toEqual([]);
+    const present = new Set(
+      scan.sites.map((site) => formatSymbolSiteKey(site)),
+    );
+    const stale = EXEMPT_SITES.filter(
+      (entry) => !present.has(formatSymbolSiteKey(entry)),
+    );
+    expect(stale.map((entry) => formatSymbolSiteKey(entry))).toEqual([]);
   });
 
   it("keeps every exemption in the class it was filed under", () => {
     const classByKey = new Map(
-      scan.sites.map((site) => [siteKey(site), site.derivationClass]),
+      scan.sites.map((site) => [
+        formatSymbolSiteKey(site),
+        site.derivationClass,
+      ]),
     );
     const misfiled = EXEMPT_SITES.filter(
-      (entry) => classByKey.get(siteKey(entry)) !== entry.derivationClass,
+      (entry) =>
+        classByKey.get(formatSymbolSiteKey(entry)) !== entry.derivationClass,
     );
-    expect(misfiled.map((entry) => `${entry.file}  ${entry.text}`)).toEqual([]);
+    expect(misfiled.map((entry) => formatSymbolSiteKey(entry))).toEqual([]);
   });
 
   it(
@@ -250,9 +294,12 @@ describe("backend derivation population", () => {
         modulesWithInlineSuppression(),
       );
 
-      const declared = new Set(EXEMPT_SITES.map((entry) => siteKey(entry)));
+      const declared = new Set(
+        EXEMPT_SITES.map((entry) => formatSymbolSiteKey(entry)),
+      );
       const undeclared = suppressions.filter(
-        (suppression) => !declared.has(siteKey(suppression)),
+        (suppression) =>
+          !declared.has(suppressionSiteKey(suppression, scan.sites)),
       );
       expect(
         undeclared.map(
@@ -262,14 +309,16 @@ describe("backend derivation population", () => {
       ).toEqual([]);
 
       const suppressed = new Set(
-        suppressions.map((suppression) => siteKey(suppression)),
+        suppressions.map((suppression) =>
+          suppressionSiteKey(suppression, scan.sites),
+        ),
       );
       const unsuppressed = EXEMPT_SITES.filter(
-        (entry) => !suppressed.has(siteKey(entry)),
+        (entry) => !suppressed.has(formatSymbolSiteKey(entry)),
       );
-      expect(
-        unsuppressed.map((entry) => `${entry.file}  ${entry.text}`),
-      ).toEqual([]);
+      expect(unsuppressed.map((entry) => formatSymbolSiteKey(entry))).toEqual(
+        [],
+      );
 
       // A suppression with no justification is an exemption with no reason.
       const unreasoned = suppressions.filter(

@@ -24,8 +24,28 @@ import { fileURLToPath } from "node:url";
 
 import * as ts from "typescript";
 
+import {
+  assignSymbolOrdinals,
+  enclosingSymbolPath,
+} from "./guards/ast-symbol-key";
+
+const ADAPTER_SUITE_FILE = "tests/backends/adapter-test-suite.ts";
+
+/** One symbol-keyed site in `tests/backends/adapter-test-suite.ts`. */
+export type SkipAxisSite = Readonly<{
+  file: string;
+  symbol: string;
+  kind: string;
+  ordinal: number;
+  line: number;
+}>;
+
 /** One member-presence guard: the compared members, and whether they are `||`-joined. */
 export type MemberGuard = Readonly<{
+  file: string;
+  symbol: string;
+  kind: "single" | "conjunction";
+  ordinal: number;
   line: number;
   members: readonly string[];
   form: "single" | "conjunction";
@@ -34,8 +54,8 @@ export type MemberGuard = Readonly<{
 /** The full skip-axis population of the adapter suite. */
 export type SkipAxisInventory = Readonly<{
   guards: readonly MemberGuard[];
-  /** 1-indexed lines where the `skipRawQueries` identifier occurs. */
-  optionAxisSites: readonly number[];
+  /** Symbol-keyed sites where the `skipRawQueries` identifier occurs. */
+  optionAxisSites: readonly SkipAxisSite[];
   /**
    * 1-indexed lines where a capability MEMBER is read off
    * `backend.capabilities` — a further property/element access chained off
@@ -53,8 +73,8 @@ export type SkipAxisInventory = Readonly<{
    * by matching the literal substring `capabilities.` alone.
    */
   capabilityReadLines: readonly number[];
-  /** 1-indexed lines of every `backend.transaction(` call. */
-  unguardedTransactionCallLines: readonly number[];
+  /** Symbol-keyed sites of every `backend.transaction(` call. */
+  unguardedTransactionCallSites: readonly SkipAxisSite[];
 }>;
 
 const ADAPTER_SUITE_PATH = path.resolve(
@@ -125,8 +145,8 @@ function isBareReturn(statement: ts.Statement): boolean {
   return false;
 }
 
-function scanMemberGuards(sourceFile: ts.SourceFile): MemberGuard[] {
-  const guards: MemberGuard[] = [];
+function scanMemberGuards(sourceFile: ts.SourceFile): readonly MemberGuard[] {
+  const guards: Omit<MemberGuard, "ordinal">[] = [];
 
   function visit(node: ts.Node): void {
     if (
@@ -140,10 +160,14 @@ function scanMemberGuards(sourceFile: ts.SourceFile): MemberGuard[] {
         members.length > 0 &&
         members.every((member) => member !== undefined)
       ) {
+        const form = members.length > 1 ? "conjunction" : "single";
         guards.push({
+          file: ADAPTER_SUITE_FILE,
+          symbol: enclosingSymbolPath(node, sourceFile),
+          kind: form,
           line: lineOf(sourceFile, node.expression),
-          members: members,
-          form: members.length > 1 ? "conjunction" : "single",
+          members,
+          form,
         });
       }
     }
@@ -151,21 +175,28 @@ function scanMemberGuards(sourceFile: ts.SourceFile): MemberGuard[] {
   }
   visit(sourceFile);
 
-  return guards;
+  return assignSymbolOrdinals(guards);
 }
 
-function scanOptionAxisSites(sourceFile: ts.SourceFile): number[] {
-  const lines: number[] = [];
+function scanOptionAxisSites(
+  sourceFile: ts.SourceFile,
+): readonly SkipAxisSite[] {
+  const sites: Omit<SkipAxisSite, "ordinal">[] = [];
 
   function visit(node: ts.Node): void {
     if (ts.isIdentifier(node) && node.text === "skipRawQueries") {
-      lines.push(lineOf(sourceFile, node));
+      sites.push({
+        file: ADAPTER_SUITE_FILE,
+        symbol: enclosingSymbolPath(node, sourceFile),
+        kind: "skipRawQueries",
+        line: lineOf(sourceFile, node),
+      });
     }
     ts.forEachChild(node, visit);
   }
   visit(sourceFile);
 
-  return lines;
+  return assignSymbolOrdinals(sites);
 }
 
 /** Whether `expression` is exactly `backend.capabilities`, optional-chained or not. */
@@ -282,8 +313,10 @@ function scanCapabilityReadLines(sourceFile: ts.SourceFile): number[] {
   return lines;
 }
 
-function scanTransactionCallLines(sourceFile: ts.SourceFile): number[] {
-  const lines: number[] = [];
+function scanTransactionCallSites(
+  sourceFile: ts.SourceFile,
+): readonly SkipAxisSite[] {
+  const sites: Omit<SkipAxisSite, "ordinal">[] = [];
 
   function visit(node: ts.Node): void {
     if (
@@ -293,13 +326,18 @@ function scanTransactionCallLines(sourceFile: ts.SourceFile): number[] {
       node.expression.expression.text === "backend" &&
       node.expression.name.text === "transaction"
     ) {
-      lines.push(lineOf(sourceFile, node));
+      sites.push({
+        file: ADAPTER_SUITE_FILE,
+        symbol: enclosingSymbolPath(node, sourceFile),
+        kind: "backend.transaction",
+        line: lineOf(sourceFile, node),
+      });
     }
     ts.forEachChild(node, visit);
   }
   visit(sourceFile);
 
-  return lines;
+  return assignSymbolOrdinals(sites);
 }
 
 /** The adapter suite's full skip-axis inventory, scanned fresh from its source. */
@@ -317,6 +355,6 @@ export function scanAdapterSuiteSkipAxes(): SkipAxisInventory {
     guards: scanMemberGuards(sourceFile),
     optionAxisSites: scanOptionAxisSites(sourceFile),
     capabilityReadLines: scanCapabilityReadLines(sourceFile),
-    unguardedTransactionCallLines: scanTransactionCallLines(sourceFile),
+    unguardedTransactionCallSites: scanTransactionCallSites(sourceFile),
   };
 }

@@ -41,10 +41,21 @@
  */
 import ts from "typescript";
 
+import {
+  assignSymbolOrdinals,
+  enclosingSymbolPath,
+} from "./guards/ast-symbol-key";
+
 /** A site found by scanning source text. */
 export type FoundSite = Readonly<{
   /** Path relative to `packages/typegraph/src`, POSIX-separated. */
   file: string;
+  /** Enclosing AST symbol path (outermost to innermost, `/`-joined). */
+  symbol: string;
+  /** Site kind within the enclosing symbol. */
+  kind: string;
+  /** 1-based ordinal within `(file, symbol, kind)` in source order. */
+  ordinal: number;
   lineNumber: number;
   /** The site's own source line, trimmed. */
   line: string;
@@ -55,7 +66,7 @@ export function parseFile(file: string, source: string): ts.SourceFile {
     file,
     source,
     ts.ScriptTarget.Latest,
-    /* setParentNodes */ false,
+    /* setParentNodes */ true,
     ts.ScriptKind.TS,
   );
 }
@@ -96,12 +107,15 @@ export function scanForDialectLiterals(
 ): readonly FoundSite[] {
   const parsed = parseFile(file, source);
   const lines = source.split("\n");
-  const sites: FoundSite[] = [];
+  const rawSites: Omit<FoundSite, "ordinal">[] = [];
 
-  function recordAt(start: number): void {
+  function recordAt(node: ts.Node, kind: string): void {
+    const start = node.getStart(parsed);
     const { line } = parsed.getLineAndCharacterOfPosition(start);
-    sites.push({
+    rawSites.push({
       file,
+      symbol: enclosingSymbolPath(node, parsed),
+      kind,
       lineNumber: line + 1,
       line: (lines[line] ?? "").trim(),
     });
@@ -109,10 +123,10 @@ export function scanForDialectLiterals(
 
   function visit(node: ts.Node): void {
     if (dialectLiteralComparison(node)) {
-      recordAt(node.getStart(parsed));
+      recordAt(node, "dialect-binary");
     }
     if (ts.isCaseClause(node) && isDialectStringLiteral(node.expression)) {
-      recordAt(node.getStart(parsed));
+      recordAt(node, "dialect-case");
     }
     ts.forEachChild(node, (child) => {
       visit(child);
@@ -120,5 +134,5 @@ export function scanForDialectLiterals(
   }
 
   visit(parsed);
-  return sites;
+  return assignSymbolOrdinals(rawSites);
 }

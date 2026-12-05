@@ -43,6 +43,13 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
+import {
+  assignSymbolOrdinals,
+  diffSymbolInventory,
+  enclosingSymbolPath,
+  formatSymbolSiteKey,
+} from "./guards/ast-symbol-key";
+
 const SOURCE_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../src",
@@ -77,8 +84,12 @@ type SeamConstructor = (typeof SEAM_CONSTRUCTORS)[number];
 type InventoryEntry = Readonly<{
   /** Path relative to `packages/typegraph/src`. */
   file: string;
-  /** The call's own source line, trimmed. */
-  line: string;
+  /** Enclosing AST symbol path (outermost to innermost, `/`-joined). */
+  symbol: string;
+  /** Seam constructor name invoked at this site. */
+  kind: SeamConstructor;
+  /** 1-based ordinal within `(file, symbol, kind)` in source order. */
+  ordinal: number;
   /** What this wrapper is for. Mandatory. */
   reason: string;
 }>;
@@ -86,223 +97,298 @@ type InventoryEntry = Readonly<{
 const INVENTORY: readonly InventoryEntry[] = [
   {
     file: "backend/drizzle/engine/root-call-admission.ts",
-    line: "return deriveTransactionSessionBackend(backend, overlay as Backend);",
+    symbol: "holdBindingMembers",
+    kind: "deriveTransactionSessionBackend",
+    ordinal: 1,
     reason:
       "The transaction backend an adapter's adoptTransaction returns, with each member held as running at its bound handle from its call until it settles; deriving keeps its session, resource and native-transaction records.",
   },
   {
     file: "backend/transaction-gateway.ts",
-    line: "const gateway = deriveTransactionSessionBackendByMember(base, (key, value) =>",
+    symbol: "deriveTransactionGateway",
+    kind: "deriveTransactionSessionBackendByMember",
+    ordinal: 1,
     reason:
       "The write gateway's session layer: every member, nested port function and atomic executor of a transaction session is classified (read, control, effect) at one wrapper; deriving per member keeps the session declaration, the atomic-session evidence and every resource proof without wrapping members no call reaches.",
   },
   {
     file: "backend/transaction-gateway.ts",
-    line: "const binding = deriveTransactionSessionBackendByMember(",
+    symbol: "bindGatewayCharge",
+    kind: "deriveTransactionSessionBackendByMember",
+    ordinal: 1,
     reason:
       "The write gateway's call layer, minted lazily per root call over the session layer: the same session, each settled effect-bearing dispatch charged to the root call's own counter rather than to the session its sibling calls share.",
   },
   {
     file: "store/operation-scope.ts",
-    line: "return deriveBackend(",
+    symbol: "overlayStatementOperation",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "A root call's operation with an override table in front of the root (the statement facade's withOverrides): deriving keeps the root's connection, resource and audit records, and attenuates capabilities for the overridden keys unless the table restates them.",
   },
   {
     file: "store/operation-scope.ts",
-    line: "deriveBackend(base, overrideTableMembers(base, table, restates)),",
+    symbol: "overlayOperation",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "A transaction operation with an override table in front of its handle (the statement facade's withOverrides): a derivation of the call's own handle whose statements stay charged to the call.",
   },
   {
     file: "store/operation-scope.ts",
-    line: "const surface = deriveBackend(held, overrideTableMembers(held, table, true));",
+    symbol: "installSessionCaptureOverrides",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "A session capture table installed on the session's surface (recorded capture, the mutation witness): the derivation remains on the session, which openBoundTransactionSession never reassigns, restating capabilities.",
   },
   {
     file: "store/execution-lifetime.ts",
-    line: "const backend = deriveBackend(sourceBackend, guardedMembers as T);",
+    symbol: "scopeBackendExecution",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "The evolved callback guards every execution member while preserving its transaction/resource provenance, and its session's recorded binding takes the same lifetime.",
   },
   {
     file: "backend/drizzle/engine/create-sql-backend.ts",
-    line: "return deriveBackend(backend, buildQueuedWriteUnits(backend, queue));",
+    symbol: "buildCallerSerializedBackend",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "A caller-serialized root decorates its own write members and transaction openers with the per-backend serialized queue; deriving keeps every mark and proof the assembled root already carries.",
   },
   {
     file: "backend/drizzle/engine/create-sql-backend.ts",
-    line: "deriveBackend(",
+    symbol: "createSqlBackend",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "An engine built over a caller's transaction admits every member as a call of that transaction; deriving keeps every mark and proof the assembled root already carries, the native-transaction record among them.",
   },
   {
     file: "backend/derive-backend.ts",
-    line: "return deriveBackend(base, overrides);",
+    symbol: "decorateBackend",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "The public custom-backend decorator delegates to the same internal construction seam so provenance lineage and every carried backend proof have one owner.",
   },
   {
     file: "backend/derive-backend.ts",
-    line: "return projectBackend(base, retained);",
+    symbol: "projectBackendWithout",
+    kind: "projectBackend",
+    ordinal: 1,
     reason:
       "The seam composing itself: narrowing by omission is a projection of every retained key, so it inherits the carry rather than repeating it.",
   },
   {
     file: "backend/derive-backend.ts",
-    line: "return projectBackend<GraphBackend, ProjectedGraphBackendKey>(",
+    symbol: "projectGraphBackend",
+    kind: "projectBackend",
+    ordinal: 1,
     reason:
       "The seam composing itself: the portable port projection is the key allowlist applied through the one copying constructor.",
   },
   {
     file: "backend/derive-backend.ts",
-    line: "return deriveBackend(backend, closeOverlay);",
+    symbol: "wrapWithManagedClose",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "The seam composing itself: managed close is an overlay of one member, so the idempotent `close` decorates rather than copies.",
   },
   {
     file: "backend/kernel/surface.ts",
-    line: "generation.surface = deriveTransactionSessionBackend<TransactionBackend>(",
+    symbol: "sessionSurface",
+    kind: "deriveTransactionSessionBackend",
+    ordinal: 1,
     reason:
       "the kernel's session surface, built once per session; §15 ruling 2 / N15",
   },
   {
     file: "backend/drizzle/postgres.ts",
-    line: "deriveBackend(txBackend, {",
+    symbol:
+      "buildPostgresEngineProfileInternal/lateMembers/runSchemaWriteTransaction/attempt",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "The control-releasing view of a schema-write transaction, handed to a preflight and to a public schemaWriteTransaction callback: executeSchemaDdl is overridden to release control of the transaction first (that port forwards arbitrary SQL); every other member, and the transaction's connection, stays the same.",
   },
   {
     file: "backend/drizzle/postgres.ts",
-    line: "const trustedTx = deriveBackend(tx, {",
+    symbol: "buildPostgresEngineProfileInternal/lateMembers/trustedImport",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "Trusted import runs its bulk path against the caller's transaction with the temporary-write members overridden; the rest of the transaction backend must stay reachable.",
   },
   {
     file: "backend/drizzle/postgres-working-copy.ts",
-    line: "const guarded = deriveBackend(backend, {",
+    symbol: "fixedSchemaBackend",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "A table-backed working copy guards its exact allocated backend before exposing it as a Store while retaining the backend's transaction and resource identity.",
   },
   {
     file: "backend/drizzle/postgres-working-copy.ts",
-    line: "return deriveBackend(backend, { bootstrapTables: () => Promise.resolve() });",
+    symbol: "withoutBootstrapDdl",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "The allocator installs owned tables before Store bootstrap; this derived backend suppresses only repeat bootstrap while retaining the allocated connection and its backend proofs.",
   },
   {
     file: "backend/drizzle/postgres-working-copy.ts",
-    line: "const disposableBackend = wrapWithManagedClose(",
+    symbol: "createPostgresWorkingCopyManager/makeBackend",
+    kind: "wrapWithManagedClose",
+    ordinal: 1,
     reason:
       "A makeBackend allocation closes its derived connection and then discards the empty, schema-mutable table set it owns, including vector tables created after allocation.",
   },
   {
     file: "backend/drizzle/postgres-working-copy.ts",
-    line: "const disposableBackend = wrapWithManagedClose(created.backend, () =>",
+    symbol: "createPostgresWorkingCopyManager/ephemeral/create",
+    kind: "wrapWithManagedClose",
+    ordinal: 1,
     reason:
       "An ephemeral working copy closes its derived connection and then discards only the tables owned by its allocation.",
   },
   {
     file: "backend/postgres/pglite.ts",
-    line: "const managedBackend = wrapWithManagedClose(backend, async () => {",
+    symbol: "createLocalPgliteBackend",
+    kind: "wrapWithManagedClose",
+    ordinal: 1,
     reason:
       "The batteries-included PGlite factory owns the instance it created, so closing the backend must also close it — once, however many times close is called.",
   },
   {
     file: "backend/sqlite/local.ts",
-    line: "const managedBackend = wrapWithManagedClose(backend, () => {",
+    symbol: "createLocalSqliteBackend",
+    kind: "wrapWithManagedClose",
+    ordinal: 1,
     reason:
       "The batteries-included better-sqlite3 factory owns the handle it opened, so closing the backend must also close it.",
   },
   {
     file: "graph-merge/working-copy.ts",
-    line: "const backend = wrapWithManagedClose(connectedBackend, async () => {",
+    symbol: "forkedWorkingCopyStrategy/create",
+    kind: "wrapWithManagedClose",
+    ordinal: 1,
     reason:
       "A forked working copy owns both the connection `connect()` opened and the host-level fork it opened it on, so closing the working copy's backend must release both — once, however many times close is called.",
   },
   {
     file: "store/history-store-backend.ts",
-    line: "return Object.freeze(projectBackend(backend, HISTORY_STORE_BACKEND_KEYS));",
+    symbol: "createHistoryStoreBackendProjection",
+    kind: "projectBackend",
+    ordinal: 1,
     reason:
       "A history store exposes a deliberately narrower port than a live one; the allowlist is what makes the narrowing a decision rather than an omission.",
   },
   {
     file: "store/operations/edge-batch-validation.ts",
-    line: "const validationBackend = deriveBackend(backend, {",
+    symbol: "createEdgeBatchValidationBackend",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "In-batch cardinality accounting reads through the caller's write target, so the reads it issues must see that target's uncommitted rows.",
   },
   {
     file: "store/operations/edge-batch-validation.ts",
-    line: "return deriveBackend(target, {",
+    symbol: "createRetiringEdgeValidationBackend",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "A reparent prepares its replacement edge before retiring the incumbent, so its cardinality reads go through the frame's own target with the retiring row already subtracted from the counts it holds.",
   },
   {
     file: "store/operations/edge-batch-validation.ts",
-    line: "const backend = deriveBackend(target, {",
+    symbol: "createEdgeTransitionValidationBackend",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "A batch decides every update, resurrection and window reopen before its first write, so each later item's cardinality and existence reads go through the frame's own target with the earlier items' transitions already applied to the counts.",
   },
   {
     file: "store/operations/node-operations.ts",
-    line: "reader: deriveBackend(backend, reads),",
+    symbol: "createNodeBatchValidationSeams",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "Node constraint validation reads through the caller's write target, so the reads it issues must see that target's uncommitted rows. The same read spec is ALSO handed to the write executor, which decorates its own frame target with it; both applications are the one overlay this seam publishes.",
   },
   {
     file: "store/operations/write-executor.ts",
-    line: "mintSessionOver(deriveBackend(target, reads)) as WriteSessionFor<K>;",
+    symbol: "planFrame/mintOverlaidSession",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "The write frame owns the ONE decoration row work may ask for: a second session over a read overlay of THIS frame's target, so a fused step's uniqueness pre-check sees the pending state its own slice created while the write still lands on the real backend.",
   },
   {
     file: "store/recorded-capture.ts",
-    line: "const projectedBackend = projectGraphBackend(backend);",
+    symbol: "createRecordedBackend",
+    kind: "projectGraphBackend",
+    ordinal: 1,
     reason:
       "The capture decorator overrides members on a projection rather than on the source, because a store backend may be frozen and a Proxy cannot answer for a frozen own property.",
   },
   {
     file: "store/recorded-capture.ts",
-    line: "return deriveBackend(projectedBackend, {",
+    symbol: "createRecordedBackend",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "The capture backend itself: write members forward through the recorded-write path, every other member through the projection.",
   },
   {
     file: "store/recorded-read-service.ts",
-    line: "const projectedBackend = projectGraphBackend(backend);",
+    symbol: "createRecordedReadBackend",
+    kind: "projectGraphBackend",
+    ordinal: 1,
     reason:
       "Same re-boxing as recorded capture: the recorded-read binding decorates a fresh projection so a frozen source stays decoratable.",
   },
   {
     file: "store/recorded-read-service.ts",
-    line: "const guarded = deriveBackend(",
+    symbol: "createRecordedReadBackend/runRecordedReadTransaction",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "Recorded algorithms inherit the actual transaction resource while checking allocation ownership around every session read.",
   },
   {
     file: "store/recorded-read-service.ts",
-    line: "return deriveBackend(projectedBackend, {",
+    symbol: "createRecordedReadBackend",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "Recorded reads rewrite the read members to target the recorded relation at a coordinate; the write members forward untouched.",
   },
   {
     file: "store/store.ts",
-    line: "const projected = projectGraphBackend(backend as GraphBackend);",
+    symbol: "StoreImplementation/#createHookedQueryBackend",
+    kind: "projectGraphBackend",
+    ordinal: 1,
     reason:
       "The hooked query backend decorates a projection because store backends are frozen — and this is the site whose spread construction dropped the mark in #435.",
   },
   {
     file: "store/store.ts",
-    line: "return deriveBackend(projected, {",
+    symbol: "StoreImplementation/#createHookedQueryBackend",
+    kind: "deriveBackend",
+    ordinal: 1,
     reason:
       "The hooked query backend: `execute`/`executeRaw` are wrapped in the query hooks, and the object must still answer the serialized-connection question its source answers.",
   },
   {
     file: "store/store.ts",
-    line: ": Object.freeze(projectGraphBackend(storeRuntime(this).backend));",
+    symbol: "AdapterStoreImplementation/constructor",
+    kind: "projectGraphBackend",
+    ordinal: 1,
     reason:
       "`store.backend` is the portable port a caller may hold, frozen so a consumer cannot decorate the store's own backend in place.",
   },
@@ -311,6 +397,9 @@ const INVENTORY: readonly InventoryEntry[] = [
 /** A seam call found in the tree. */
 type FoundSite = Readonly<{
   file: string;
+  symbol: string;
+  kind: SeamConstructor;
+  ordinal: number;
   lineNumber: number;
   line: string;
   constructor: SeamConstructor;
@@ -341,11 +430,11 @@ function scanForSeamCalls(file: string, source: string): readonly FoundSite[] {
     file,
     source,
     ts.ScriptTarget.Latest,
-    /* setParentNodes */ false,
+    /* setParentNodes */ true,
     ts.ScriptKind.TS,
   );
   const lines = source.split("\n");
-  const sites: FoundSite[] = [];
+  const rawSites: Omit<FoundSite, "ordinal">[] = [];
 
   function visit(node: ts.Node): void {
     if (ts.isCallExpression(node)) {
@@ -354,8 +443,10 @@ function scanForSeamCalls(file: string, source: string): readonly FoundSite[] {
         const { line } = parsed.getLineAndCharacterOfPosition(
           node.expression.getStart(parsed),
         );
-        sites.push({
+        rawSites.push({
           file,
+          symbol: enclosingSymbolPath(node, parsed),
+          kind: name,
           lineNumber: line + 1,
           line: (lines[line] ?? "").trim(),
           constructor: name,
@@ -368,7 +459,7 @@ function scanForSeamCalls(file: string, source: string): readonly FoundSite[] {
   }
 
   visit(parsed);
-  return sites;
+  return assignSymbolOrdinals(rawSites);
 }
 
 function collectTypeScriptFiles(directory: string): readonly string[] {
@@ -393,25 +484,14 @@ function scanSourceTree(): readonly FoundSite[] {
   );
 }
 
-/**
- * `file` and `line` joined on a separator neither can contain, written as the
- * six-character escape and never as the byte: a literal NUL makes the file
- * binary to Git, which then hides every future edit to this ratchet from
- * review.
- */
-function siteKey(site: Readonly<{ file: string; line: string }>): string {
-  return `${site.file}\u0000${site.line}`;
-}
-
 describe("derived-backend inventory ratchet", () => {
   const sites = scanSourceTree();
+  const diff = diffSymbolInventory(sites, INVENTORY);
 
   it("has no derived-backend construction in src outside the inventory", () => {
-    const declared = new Set(INVENTORY.map((entry) => siteKey(entry)));
-    const undeclared = sites.filter((site) => !declared.has(siteKey(site)));
-
-    const reported = undeclared.map(
-      (site) => `${site.file}:${site.lineNumber}  ${site.line}`,
+    const reported = diff.undeclared.map(
+      (site) =>
+        `${formatSymbolSiteKey(site)} (${site.file}:${site.lineNumber})  ${site.line}`,
     );
     if (reported.length > 0) {
       throw new Error(
@@ -425,10 +505,7 @@ describe("derived-backend inventory ratchet", () => {
   it("has no stale inventory entry", () => {
     // An inventory that outlives the code it describes is worse than none: the
     // next reader trusts a list that no longer matches the tree.
-    const present = new Set(sites.map((site) => siteKey(site)));
-    const stale = INVENTORY.filter((entry) => !present.has(siteKey(entry)));
-
-    const reported = stale.map((entry) => `${entry.file}  ${entry.line}`);
+    const reported = diff.stale.map((entry) => formatSymbolSiteKey(entry));
     if (reported.length > 0) {
       throw new Error(
         `These inventory entries match no call in src — the code moved or the derivation was removed. Delete them:\n\n${reported.join("\n")}`,

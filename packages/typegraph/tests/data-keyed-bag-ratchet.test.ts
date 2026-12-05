@@ -42,7 +42,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
+
+import {
+  assignSymbolOrdinals,
+  diffSymbolInventory,
+  enclosingSymbolPath,
+  formatSymbolSiteKey,
+} from "./guards/ast-symbol-key";
 
 const SOURCE_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -51,14 +59,17 @@ const SOURCE_ROOT = path.resolve(
 
 /**
  * A site the sweep classified as STATICALLY-KEYED (or otherwise not an
- * accumulator), keyed by file plus the exact source line rather than a line
- * number so unrelated edits to the same file do not invalidate it.
+ * accumulator), keyed by AST symbol identity `(file, symbol, kind, ordinal)`
+ * so moving or reformatting code inside the symbol does not invalidate it.
  */
 type AllowedSite = Readonly<{
   /** Path relative to `packages/typegraph/src`. */
   file: string;
-  /** The offending source line, trimmed. */
-  line: string;
+  /** Enclosing AST symbol path (outermost to innermost, `/`-joined). */
+  symbol: string;
+  kind: "empty-object-literal";
+  /** 1-based ordinal within `(file, symbol, kind)` in source order. */
+  ordinal: number;
   /** Why a `{}` literal is correct here. Mandatory. */
   reason: string;
 }>;
@@ -66,64 +77,153 @@ type AllowedSite = Readonly<{
 const ALLOWLIST: readonly AllowedSite[] = [
   {
     file: "backend/session-savepoint.ts",
-    line: "const decided: { release?: ReleaseDecision<T> } = {};",
+    symbol: "decideInsideDriverScope",
+    kind: "empty-object-literal",
+    ordinal: 1,
     reason:
       "A one-slot holder with the single static key `release`, set from inside the driver scope; never keyed by data.",
   },
   {
     file: "backend/drizzle/contribution-materializations.ts",
-    line: "} = {};",
+    symbol: "gateFulltextMethods",
+    kind: "empty-object-literal",
+    ordinal: 1,
     reason:
       "`gated` is keyed by `keyof GatableFulltextBackend` — a closed set of method names written in this file, not data.",
   },
   {
     file: "backend/serialized-execution-queue.ts",
-    line: "const taskMarker: object = {};",
+    symbol: "createSerializedExecutionQueue",
+    kind: "empty-object-literal",
+    ordinal: 1,
     reason:
       "An identity sentinel compared by reference; no key is ever assigned to it.",
   },
   {
     file: "backend/graph-backend-keys.ts",
-    line: "> = {};",
+    symbol: "<module>",
+    kind: "empty-object-literal",
+    ordinal: 1,
     reason:
       "A compile-time exhaustiveness witness (`Record<Exclude<keyof GraphBackend, …>, never>`); never read, never assigned.",
   },
   {
     file: "graph-extension/validation.ts",
-    line: "searchable = {};",
+    symbol: "validatePropertyModifiers",
+    kind: "empty-object-literal",
+    ordinal: 1,
     reason:
       "The `{ language?: string }` modifier struct in its default form — a fixed shape, not a bag.",
   },
   {
     file: "interchange/export.ts",
-    line: "terminal = {};",
+    symbol: "createRendezvousChannel/finish",
+    kind: "empty-object-literal",
+    ordinal: 1,
     reason:
       "A `{ error?: unknown }` discriminator marking the channel closed; its one key is written by name in this file.",
   },
   {
     file: "utils/object.ts",
-    line: "const result: Record<string, unknown> = {};",
+    symbol: "compactUndefined",
+    kind: "empty-object-literal",
+    ordinal: 1,
     reason:
       "`compactUndefined` rebuilds an OPTION/STRUCT literal whose keys the caller writes out by name (every call site passes a literal). Its result is a public struct compared with `toStrictEqual`, so it must keep `Object.prototype`.",
   },
   {
     file: "backend/lazy-backend.ts",
-    line: "const members: Record<PropertyKey, unknown> = {};",
+    symbol: "buildBackendMembers",
+    kind: "empty-object-literal",
+    ordinal: 1,
     reason:
       "`buildBackendMembers` assembles a backend from its groups; every key is a backend member name a group returns, written by name in the backend files, not data. The backend keeps `Object.prototype`, as a lazily built one does.",
   },
 ];
 
-/**
- * Statement-position `= {}` (`const x = {};`, `x = {};`, or the `> = {};` tail
- * of a multi-line type annotation), plus the `{} as Record<…>` cast form.
- * Default parameter values (`options: Foo = {},` / `= {})`) are excluded by
- * construction: they never end the line at `;`.
- */
-const EMPTY_LITERAL_STATEMENT = /=\s*\{\}\s*;\s*$/;
-const EMPTY_LITERAL_CAST = /=\s*\{\}\s*as\s/;
+type FoundSite = Readonly<{
+  file: string;
+  symbol: string;
+  kind: "empty-object-literal";
+  ordinal: number;
+  lineNumber: number;
+  line: string;
+}>;
 
-type FoundSite = Readonly<{ file: string; lineNumber: number; line: string }>;
+function isEmptyObjectLiteralExpression(expression: ts.Expression): boolean {
+  let unwrapped: ts.Expression = expression;
+  while (
+    ts.isParenthesizedExpression(unwrapped) ||
+    ts.isAsExpression(unwrapped) ||
+    ts.isSatisfiesExpression(unwrapped)
+  ) {
+    unwrapped = unwrapped.expression;
+  }
+  return (
+    ts.isObjectLiteralExpression(unwrapped) && unwrapped.properties.length === 0
+  );
+}
+
+/**
+ * Sound pre-filter: a statement-position assignment or variable initializer
+ * whose RHS unwraps to an empty `ObjectLiteralExpression` (`= {}`, `= ({})`,
+ * `= {} as ...`, `= {} satisfies ...`) must contain `=` followed by optional
+ * whitespace/open-parens and an empty `{}` brace pair. Skipping files that
+ * fail this check avoids parsing files with only empty function bodies while
+ * preserving exact AST semantics.
+ */
+const POSSIBLE_EMPTY_OBJECT_ASSIGNMENT_PATTERN =
+  /=\s*\(*\s*\{(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*\}/;
+
+function scanSourceForEmptyObjectAccumulators(
+  file: string,
+  source: string,
+): readonly FoundSite[] {
+  if (!POSSIBLE_EMPTY_OBJECT_ASSIGNMENT_PATTERN.test(source)) return [];
+  const parsed = ts.createSourceFile(
+    file,
+    source,
+    ts.ScriptTarget.Latest,
+    /* setParentNodes */ true,
+    ts.ScriptKind.TS,
+  );
+  const lines = source.split("\n");
+  const rawSites: Omit<FoundSite, "ordinal">[] = [];
+
+  function recordAt(node: ts.Node, literal: ts.Expression): void {
+    const { line } = parsed.getLineAndCharacterOfPosition(
+      literal.getStart(parsed),
+    );
+    rawSites.push({
+      file,
+      symbol: enclosingSymbolPath(node, parsed),
+      kind: "empty-object-literal",
+      lineNumber: line + 1,
+      line: (lines[line] ?? "").trim(),
+    });
+  }
+
+  function visit(node: ts.Node): void {
+    if (
+      ts.isVariableDeclaration(node) &&
+      node.initializer !== undefined &&
+      isEmptyObjectLiteralExpression(node.initializer)
+    ) {
+      recordAt(node, node.initializer);
+    } else if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isExpressionStatement(node.parent) &&
+      isEmptyObjectLiteralExpression(node.right)
+    ) {
+      recordAt(node, node.right);
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(parsed);
+  return assignSymbolOrdinals(rawSites);
+}
 
 function collectTypeScriptFiles(directory: string): readonly string[] {
   const found: string[] = [];
@@ -139,47 +239,22 @@ function collectTypeScriptFiles(directory: string): readonly string[] {
 }
 
 function scanForEmptyObjectAccumulators(): readonly FoundSite[] {
-  const sites: FoundSite[] = [];
-  for (const file of collectTypeScriptFiles(SOURCE_ROOT)) {
-    const lines = fs.readFileSync(file, "utf8").split("\n");
-    for (const [index, rawLine] of lines.entries()) {
-      const line = rawLine.trim();
-      // Doc-comment and comment bodies routinely quote `{}` while explaining
-      // this very rule.
-      if (line.startsWith("*") || line.startsWith("//")) continue;
-      if (!EMPTY_LITERAL_STATEMENT.test(line) && !EMPTY_LITERAL_CAST.test(line))
-        continue;
-      sites.push({
-        file: path.relative(SOURCE_ROOT, file).replaceAll(path.sep, "/"),
-        lineNumber: index + 1,
-        line,
-      });
-    }
-  }
-  return sites;
-}
-
-/**
- * `file` and `line` joined on a separator neither can contain.
- *
- * Written as the six-character ESCAPE `\u0000`, never as the byte itself: a
- * literal NUL makes the whole file binary to Git, which then refuses to diff it
- * and hides every future edit to this ratchet from review — the failure mode the
- * file exists to prevent, applied to the file itself.
- */
-function siteKey(site: Readonly<{ file: string; line: string }>): string {
-  return `${site.file}\u0000${site.line}`;
+  return collectTypeScriptFiles(SOURCE_ROOT).flatMap((file) =>
+    scanSourceForEmptyObjectAccumulators(
+      path.relative(SOURCE_ROOT, file).replaceAll(path.sep, "/"),
+      fs.readFileSync(file, "utf8"),
+    ),
+  );
 }
 
 describe("data-keyed bag ratchet", () => {
   const sites = scanForEmptyObjectAccumulators();
+  const diff = diffSymbolInventory(sites, ALLOWLIST);
 
   it("has no empty-object-literal accumulator outside the allowlist", () => {
-    const allowed = new Set(ALLOWLIST.map((entry) => siteKey(entry)));
-    const violations = sites.filter((site) => !allowed.has(siteKey(site)));
-
-    const reported = violations.map(
-      (site) => `${site.file}:${site.lineNumber}  ${site.line}`,
+    const reported = diff.undeclared.map(
+      (site) =>
+        `${formatSymbolSiteKey(site)} (${site.file}:${site.lineNumber})  ${site.line}`,
     );
     if (reported.length > 0) {
       // Thrown rather than asserted so the remediation instructions lead the
@@ -196,13 +271,10 @@ describe("data-keyed bag ratchet", () => {
   it("has no stale allowlist entry", () => {
     // An allowlist that outlives the code it excuses is how the class comes
     // back: the next reader trusts a list that no longer describes the tree.
-    const present = new Set(sites.map((site) => siteKey(site)));
-    const stale = ALLOWLIST.filter((entry) => !present.has(siteKey(entry)));
-
-    const reported = stale.map((entry) => `${entry.file}  ${entry.line}`);
+    const reported = diff.stale.map((entry) => formatSymbolSiteKey(entry));
     if (reported.length > 0) {
       throw new Error(
-        `These allowlist entries no longer match any source line — the code moved or was fixed. Delete them:\n\n${reported.join("\n")}`,
+        `These allowlist entries no longer match any source site — the code moved or was fixed. Delete them:\n\n${reported.join("\n")}`,
       );
     }
     expect(reported).toEqual([]);
@@ -213,21 +285,30 @@ describe("data-keyed bag ratchet", () => {
     // line `defineGraph`'s edge accumulator had before the fix. Without this,
     // a scanner that silently matched nothing would still pass both tests
     // above.
-    const regressed = "const result: Record<string, EdgeRegistration> = {};";
-    expect(EMPTY_LITERAL_STATEMENT.test(regressed)).toBe(true);
-    expect(new Set(ALLOWLIST.map((entry) => entry.line))).not.toContain(
+    const regressed =
+      "function defineGraph() { const result: Record<string, EdgeRegistration> = {}; return result; }";
+    const found = scanSourceForEmptyObjectAccumulators(
+      "core/define-graph.ts",
       regressed,
     );
-
-    // …and against the shapes it must NOT flag: default parameter values.
+    expect(found).toHaveLength(1);
+    expect(found[0]?.symbol).toBe("defineGraph");
     expect(
-      EMPTY_LITERAL_STATEMENT.test("options: SqliteBackendOptions = {},"),
-    ).toBe(false);
-    expect(
-      EMPTY_LITERAL_STATEMENT.test(
-        "export function createSqlSchema(names: Partial<SqlTableNames> = {}): SqlSchema {",
+      ALLOWLIST.some(
+        (entry) =>
+          entry.file === "core/define-graph.ts" &&
+          entry.symbol === "defineGraph",
       ),
     ).toBe(false);
+
+    // …and against the shapes it must NOT flag: default parameter values.
+    const defaultParams = [
+      "export function open(options: SqliteBackendOptions = {}) { return options; }",
+      "export function createSqlSchema(names: Partial<SqlTableNames> = {}): SqlSchema { return names; }",
+    ].join("\n");
+    expect(
+      scanSourceForEmptyObjectAccumulators("fixture.ts", defaultParams),
+    ).toEqual([]);
   });
 
   it("scans the tree cheaply enough to stay in the unit suite", () => {

@@ -107,6 +107,10 @@ import {
   UNBUNDLED_OPTIONAL_MEMBERS,
   type UnbundledOptionalMember,
 } from "../src/backend/capabilities/bundle-registry";
+import {
+  assignSymbolOrdinals,
+  enclosingSymbolPath,
+} from "../tests/guards/ast-symbol-key";
 
 /** How one live access classifies, per §Classification above. */
 export type BundleMemberAccessClass =
@@ -122,6 +126,10 @@ export type BundleMemberAccessClass =
 export type BundleMemberAccessRow = Readonly<{
   /** Package-relative, POSIX-separated, relative to `src/`. */
   file: string;
+  /** Enclosing AST symbol path (outermost to innermost, `/`-joined). */
+  symbol: string;
+  /** 1-based ordinal within `(file, symbol, member)` in source order. */
+  ordinal: number;
   /** 1-based line of the access node. */
   line: number;
   member: OptionalGraphBackendMember;
@@ -533,7 +541,7 @@ function collectBundledMembers(): ReadonlySet<string> {
 }
 
 export function rewiringKey(file: string, member: string): string {
-  return `${file} ${member}`;
+  return `${file}\u0000${member}`;
 }
 
 /**
@@ -809,7 +817,8 @@ export function scanBundleMemberAccesses(): BundleMemberAccessScan {
   const bundledMembers = collectBundledMembers();
   const rewiredMemberKeys = collectRewiredMemberKeys();
 
-  const rows: BundleMemberAccessRow[] = [];
+  const rawRows: (Omit<BundleMemberAccessRow, "ordinal"> &
+    Readonly<{ kind: string }>)[] = [];
   const sourceRootWithSeparator = `${sourceRoot}${path.sep}`;
 
   for (const sourceFile of program.getSourceFiles()) {
@@ -843,8 +852,10 @@ export function scanBundleMemberAccesses(): BundleMemberAccessScan {
                 typesSourceFile,
               );
           if (arm !== undefined) {
-            rows.push({
+            rawRows.push({
               file,
+              symbol: enclosingSymbolPath(node, sourceFile),
+              kind: candidate.member,
               line: candidate.line,
               member: candidate.member as OptionalGraphBackendMember,
               class: classifyAccess(
@@ -865,6 +876,10 @@ export function scanBundleMemberAccesses(): BundleMemberAccessScan {
     };
     ts.forEachChild(sourceFile, visit);
   }
+
+  const rows: readonly BundleMemberAccessRow[] = assignSymbolOrdinals(
+    rawRows,
+  ).map(({ kind: _kind, ...row }) => row);
 
   const byClass: Record<BundleMemberAccessClass, number> = {
     ...EMPTY_BY_CLASS,

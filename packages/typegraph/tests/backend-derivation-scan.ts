@@ -24,6 +24,10 @@ import { ESLint, Linter } from "eslint";
 import * as ts from "typescript";
 
 import { BACKEND_CONSTRUCTION_RESTRICTIONS } from "../eslint.config.mjs";
+import {
+  assignSymbolOrdinals,
+  enclosingSymbolPath,
+} from "./guards/ast-symbol-key";
 
 /** The three members every whole-backend type in this tree carries. */
 const BACKEND_MARKER_PROPERTIES = ["dialect", "capabilities", "getNode"];
@@ -46,13 +50,13 @@ type BackendDerivationKind = "spread" | "rest-omission";
 export type BackendDerivationSite = Readonly<{
   /** Package-relative, POSIX-separated. */
   file: string;
+  /** Enclosing AST symbol path (outermost to innermost, `/`-joined). */
+  symbol: string;
+  /** 1-based ordinal within `(file, symbol, kind)` in source order. */
+  ordinal: number;
   /** 1-indexed line of the spread element or rest element. */
   line: number;
-  /**
-   * The offending source line, trimmed. Exemption entries are keyed by this
-   * rather than by line number so unrelated edits above a site do not
-   * invalidate them — the same identification the data-keyed-bag ratchet uses.
-   */
+  /** The offending source line, trimmed (for diagnostics). */
   text: string;
   kind: BackendDerivationKind;
   derivationClass: BackendDerivationClass;
@@ -160,8 +164,11 @@ export function scanTestBackendDerivations(): BackendDerivationScan {
   const checker = program.getTypeChecker();
   const testsRoot = `${path.join(packageRoot, "tests")}${path.sep}`;
 
-  const sites: BackendDerivationSite[] = [];
-  const nearMisses: Omit<BackendDerivationSite, "derivationClass">[] = [];
+  const rawSites: Omit<BackendDerivationSite, "ordinal">[] = [];
+  const rawNearMisses: Omit<
+    BackendDerivationSite,
+    "derivationClass" | "ordinal"
+  >[] = [];
 
   for (const sourceFile of program.getSourceFiles()) {
     if (sourceFile.isDeclarationFile) continue;
@@ -180,6 +187,7 @@ export function scanTestBackendDerivations(): BackendDerivationScan {
         const line =
           sourceFile.getLineAndCharacterOfPosition(node.getStart()).line + 1;
         const text = (sourceFile.text.split("\n")[line - 1] ?? "").trim();
+        const symbol = enclosingSymbolPath(node, sourceFile);
         // Marker test, UNIVERSAL: a union with one non-backend arm is not a
         // backend derivation.
         const isBackend = constituents.every((constituent) =>
@@ -196,8 +204,9 @@ export function scanTestBackendDerivations(): BackendDerivationScan {
               hasProperty(checker, constituent, property),
             ),
           );
-          sites.push({
+          rawSites.push({
             file,
+            symbol,
             line,
             text,
             kind: candidate.kind,
@@ -209,7 +218,13 @@ export function scanTestBackendDerivations(): BackendDerivationScan {
             hasProperty(checker, constituent, "getNode"),
           )
         ) {
-          nearMisses.push({ file, line, text, kind: candidate.kind });
+          rawNearMisses.push({
+            file,
+            symbol,
+            line,
+            text,
+            kind: candidate.kind,
+          });
         }
       }
       ts.forEachChild(node, visit);
@@ -217,7 +232,10 @@ export function scanTestBackendDerivations(): BackendDerivationScan {
     ts.forEachChild(sourceFile, visit);
   }
 
-  cachedScan = { sites, nearMisses };
+  cachedScan = {
+    sites: assignSymbolOrdinals(rawSites),
+    nearMisses: assignSymbolOrdinals(rawNearMisses),
+  };
   return cachedScan;
 }
 

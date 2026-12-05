@@ -10,48 +10,193 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  type MemberGuard,
   scanAdapterSuiteSkipAxes,
   scanCapabilityReadLinesFromSource,
 } from "./adapter-suite-skip-axis-scan";
+import { type SymbolSiteSpec } from "./guards/ast-symbol-key";
+
+const ADAPTER_SUITE_FILE = "tests/backends/adapter-test-suite.ts";
+
+type RecordedMemberGuard = SymbolSiteSpec &
+  Readonly<{
+    members: readonly string[];
+    form: "single" | "conjunction";
+  }>;
 
 /**
- * Recorded at `29d63ec` by {@link scanAdapterSuiteSkipAxes}.
- *
- * **Provenance pins, not the population ratchet.** These three
- * `RECORDED_*` constants (and the three `it` cases below that assert them
- * verbatim) pin absolute line numbers in `tests/backends/adapter-test-suite.ts`.
- * WS6's B4 will edit that file and shift every line, failing these three
- * cases with line-drift noise rather than a population change — when that
- * happens, re-baseline the line numbers here rather than relaxing the
- * assertion. The line-INSENSITIVE case that actually carries the invariant
- * is "names exactly ten distinct guarded members, both directions", below:
- * that one is the population ratchet.
+ * Symbol-keyed skip-axis inventory for `tests/backends/adapter-test-suite.ts`.
+ * Keyed by `(file, enclosing symbol path, site kind, ordinal)` so line-number
+ * drift does not rot the pin while adding, removing, or renaming a site fails.
  */
-const RECORDED_GUARDS: readonly MemberGuard[] = [
-  { line: 141, members: ["insertNodeIfAbsent"], form: "single" },
-  { line: 171, members: ["insertNodeNoReturn"], form: "single" },
-  { line: 190, members: ["insertNodesBatch"], form: "single" },
-  { line: 222, members: ["insertNodesBatchReturning"], form: "single" },
-  { line: 247, members: ["getNodes"], form: "single" },
-  { line: 494, members: ["insertEdgeNoReturn"], form: "single" },
-  { line: 513, members: ["insertEdgesBatch"], form: "single" },
-  { line: 545, members: ["insertEdgesBatchReturning"], form: "single" },
-  { line: 578, members: ["getEdges"], form: "single" },
-  { line: 1221, members: ["compileSql"], form: "single" },
-  { line: 1232, members: ["compileSql", "executeRaw"], form: "conjunction" },
+const RECORDED_GUARDS: readonly RecordedMemberGuard[] = [
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol:
+      'createAdapterTestSuite/describe("Node Operations")/it("keeps a transaction usable after insertNodeIfAbsent finds an occupied slot")',
+    kind: "single",
+    ordinal: 1,
+    members: ["insertNodeIfAbsent"],
+    form: "single",
+  },
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol:
+      'createAdapterTestSuite/describe("Node Operations")/it("supports insertNodeNoReturn when available")',
+    kind: "single",
+    ordinal: 1,
+    members: ["insertNodeNoReturn"],
+    form: "single",
+  },
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol:
+      'createAdapterTestSuite/describe("Node Operations")/it("supports insertNodesBatch when available")',
+    kind: "single",
+    ordinal: 1,
+    members: ["insertNodesBatch"],
+    form: "single",
+  },
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol:
+      'createAdapterTestSuite/describe("Node Operations")/it("supports insertNodesBatchReturning when available")',
+    kind: "single",
+    ordinal: 1,
+    members: ["insertNodesBatchReturning"],
+    form: "single",
+  },
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol:
+      'createAdapterTestSuite/describe("Node Operations")/it("supports getNodes when available")',
+    kind: "single",
+    ordinal: 1,
+    members: ["getNodes"],
+    form: "single",
+  },
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol:
+      'createAdapterTestSuite/describe("Edge Operations")/it("supports insertEdgeNoReturn when available")',
+    kind: "single",
+    ordinal: 1,
+    members: ["insertEdgeNoReturn"],
+    form: "single",
+  },
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol:
+      'createAdapterTestSuite/describe("Edge Operations")/it("supports insertEdgesBatch when available")',
+    kind: "single",
+    ordinal: 1,
+    members: ["insertEdgesBatch"],
+    form: "single",
+  },
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol:
+      'createAdapterTestSuite/describe("Edge Operations")/it("supports insertEdgesBatchReturning when available")',
+    kind: "single",
+    ordinal: 1,
+    members: ["insertEdgesBatchReturning"],
+    form: "single",
+  },
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol:
+      'createAdapterTestSuite/describe("Edge Operations")/it("supports getEdges when available")',
+    kind: "single",
+    ordinal: 1,
+    members: ["getEdges"],
+    form: "single",
+  },
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol:
+      'createAdapterTestSuite/describe("Query Execution")/it("supports compileSql when available")',
+    kind: "single",
+    ordinal: 1,
+    members: ["compileSql"],
+    form: "single",
+  },
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol:
+      'createAdapterTestSuite/describe("Query Execution")/it("supports executeRaw with compiled SQL when available")',
+    kind: "conjunction",
+    ordinal: 1,
+    members: ["compileSql", "executeRaw"],
+    form: "conjunction",
+  },
 ];
 
-const RECORDED_OPTION_AXIS_SITES = [71, 90, 1191];
-const RECORDED_UNGUARDED_TRANSACTION_CALL_LINES = [151, 1065, 1091, 1112, 1126];
+const RECORDED_OPTION_AXIS_SITES: readonly SymbolSiteSpec[] = [
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol: "TestSuiteOptions",
+    kind: "skipRawQueries",
+    ordinal: 1,
+  },
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol: "createAdapterTestSuite",
+    kind: "skipRawQueries",
+    ordinal: 1,
+  },
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol: "createAdapterTestSuite",
+    kind: "skipRawQueries",
+    ordinal: 2,
+  },
+];
+
+const RECORDED_UNGUARDED_TRANSACTION_CALL_SITES: readonly SymbolSiteSpec[] = [
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol:
+      'createAdapterTestSuite/describe("Node Operations")/it("keeps a transaction usable after insertNodeIfAbsent finds an occupied slot")',
+    kind: "backend.transaction",
+    ordinal: 1,
+  },
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol:
+      'createAdapterTestSuite/describe("Transaction Operations")/it("commits successful transactions")',
+    kind: "backend.transaction",
+    ordinal: 1,
+  },
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol:
+      'createAdapterTestSuite/describe("Transaction Operations")/it("rolls back failed transactions")',
+    kind: "backend.transaction",
+    ordinal: 1,
+  },
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol:
+      'createAdapterTestSuite/describe("Transaction Operations")/it("returns value from successful transaction")',
+    kind: "backend.transaction",
+    ordinal: 1,
+  },
+  {
+    file: ADAPTER_SUITE_FILE,
+    symbol:
+      'createAdapterTestSuite/describe("Transaction Operations")/it("supports mixed operations in transaction")',
+    kind: "backend.transaction",
+    ordinal: 1,
+  },
+];
 
 describe("adapter suite skip axes", () => {
-  // Provenance pin — see the comment on RECORDED_GUARDS above.
   it("has the recorded eleven guards (ten single, one conjunction), both directions", () => {
     const inventory = scanAdapterSuiteSkipAxes();
 
     expect(inventory.guards.length).toBe(11);
-    expect(inventory.guards).toEqual(RECORDED_GUARDS);
+    expect(inventory.guards.map(({ line: _line, ...guard }) => guard)).toEqual(
+      RECORDED_GUARDS,
+    );
 
     const singleGuards = inventory.guards.filter(
       (guard) => guard.form === "single",
@@ -63,8 +208,7 @@ describe("adapter suite skip axes", () => {
     expect(conjunctionGuards.length).toBe(1);
   });
 
-  // The population ratchet — line-insensitive; see the comment on
-  // RECORDED_GUARDS above.
+  // The population ratchet — line-insensitive.
   it("names exactly eleven distinct guarded members, both directions", () => {
     const inventory = scanAdapterSuiteSkipAxes();
     const scannedMembers = new Set(
@@ -89,10 +233,11 @@ describe("adapter suite skip axes", () => {
     }
   });
 
-  // Provenance pin — see the comment on RECORDED_GUARDS above.
   it("has the recorded skipRawQueries option-axis sites", () => {
     const inventory = scanAdapterSuiteSkipAxes();
-    expect(inventory.optionAxisSites).toEqual(RECORDED_OPTION_AXIS_SITES);
+    expect(
+      inventory.optionAxisSites.map(({ line: _line, ...site }) => site),
+    ).toEqual(RECORDED_OPTION_AXIS_SITES);
   });
 
   it("reads no capability member (AST-scanned property access off backend.capabilities)", () => {
@@ -100,12 +245,13 @@ describe("adapter suite skip axes", () => {
     expect(inventory.capabilityReadLines).toEqual([]);
   });
 
-  // Provenance pin — see the comment on RECORDED_GUARDS above.
   it("has the recorded unguarded transaction call lines", () => {
     const inventory = scanAdapterSuiteSkipAxes();
-    expect(inventory.unguardedTransactionCallLines).toEqual(
-      RECORDED_UNGUARDED_TRANSACTION_CALL_LINES,
-    );
+    expect(
+      inventory.unguardedTransactionCallSites.map(
+        ({ line: _line, ...site }) => site,
+      ),
+    ).toEqual(RECORDED_UNGUARDED_TRANSACTION_CALL_SITES);
   });
 });
 

@@ -33,6 +33,7 @@ import {
   type ReasonedUnbundledMember,
   UNBUNDLED_OPTIONAL_MEMBERS,
 } from "../src/backend/capabilities/bundle-registry";
+import { formatSymbolSiteKey } from "./guards/ast-symbol-key";
 import { assertRatchetCounts } from "./guards/ratchet-helper";
 
 /**
@@ -41,21 +42,31 @@ import { assertRatchetCounts } from "./guards/ratchet-helper";
  * ratchet helper (`tests/guards/ratchet-helper.ts`).
  */
 const GUARDED_FACADE_KEYS = [
-  "graph-merge/store-operation.ts:553#executeStatement",
+  "graph-merge/store-operation.ts#operateStore[executeStatement#1]",
 ] as const;
 const ANNOTATED_RESIDUE_KEYS = [
-  "backend/migrate-recorded-time.ts:171#executeStatement",
-  "backend/migrate-recorded-time.ts:178#executeStatement",
-  "identity/sql-target.ts:104#executeStatement",
-  "identity/sql-target.ts:158#executeStatement",
-  "store/recorded-capture/guards.ts:78#executeStatement",
-  "store/recorded-capture/guards.ts:99#executeStatement",
+  "backend/migrate-recorded-time.ts#requireStatements[executeStatement#1]",
+  "backend/migrate-recorded-time.ts#requireStatements[executeStatement#2]",
+  "identity/sql-target.ts#requireStatementTarget[executeStatement#1]",
+  "identity/sql-target.ts#executeIdentityStatement[executeStatement#1]",
+  "store/recorded-capture/guards.ts#requireCaptureStatements[executeStatement#1]",
+  "store/recorded-capture/guards.ts#executeStatement[executeStatement#1]",
 ] as const;
 
 function rowKey(
-  row: Readonly<{ file: string; line: number; member: string }>,
+  row: Readonly<{
+    file: string;
+    symbol: string;
+    member: string;
+    ordinal: number;
+  }>,
 ): string {
-  return `${row.file}:${row.line}#${row.member}`;
+  return formatSymbolSiteKey({
+    file: row.file,
+    symbol: row.symbol,
+    kind: row.member,
+    ordinal: row.ordinal,
+  });
 }
 
 function pairKey(row: Readonly<{ file: string; member: string }>): string {
@@ -238,12 +249,18 @@ describe("live bundle member access scan (I6, T21)", () => {
     const liveKeys = new Set(annotatedRows.map((row) => rowKey(row)));
     expect(
       ANNOTATED_RESIDUE_KEYS.filter((key) => !liveKeys.has(key)),
-      "line-pinned annotated residue absent from the live scan",
+      "symbol-pinned annotated residue absent from the live scan",
+    ).toEqual([]);
+    const declaredKeys = new Set<string>(ANNOTATED_RESIDUE_KEYS);
+    expect(
+      annotatedRows
+        .map((row) => rowKey(row))
+        .filter((key) => !declaredKeys.has(key)),
+      "undeclared annotated residue present in the live scan",
     ).toEqual([]);
   });
 
   it("a name match on a non-port receiver is not an access", () => {
-    const scannedKeys = new Set(scan.rows.map((row) => rowKey(row)));
     for (const site of NOT_AN_ACCESS_SITES) {
       // (ii) the snippet still occurs verbatim in the file, so this assertion
       // cannot pass vacuously after an unrelated edit moves the line — and it
@@ -273,9 +290,12 @@ describe("live bundle member access scan (I6, T21)", () => {
     // The fixture row the accepted mutation forces into the scan: a
     // verdict-record receiver reported as pilot only when the receiver test
     // is broken (Mutation B). Under the real receiver test it must be absent.
-    expect(scannedKeys.has("store/store.ts:4373#verifyContributions")).toBe(
-      false,
-    );
+    expect(
+      scan.rows.some(
+        (row) =>
+          row.file === "store/store.ts" && row.member === "verifyContributions",
+      ),
+    ).toBe(false);
   });
 
   it("every reasoned member's live count equals its declared `accesses`", () => {

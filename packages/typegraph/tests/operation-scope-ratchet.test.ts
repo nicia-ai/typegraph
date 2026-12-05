@@ -1448,7 +1448,7 @@ describe("operation-scope ratchet", () => {
       for (const target of targets) {
         const key = `raw:${target.family}`;
         const list = detailsByFamily[key] ?? [];
-        list.push(`${target.file}:${target.line} ${target.function}`);
+        list.push(`${target.file}#${target.function}`);
         detailsByFamily[key] = list;
       }
       assertRatchetCounts(measuredByFamily, { detailsByFamily });
