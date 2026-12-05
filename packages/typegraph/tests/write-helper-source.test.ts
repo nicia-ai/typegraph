@@ -1,12 +1,21 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { defineNode, searchable } from "../src";
+import {
+  createStoreWithSchema,
+  defineGraph,
+  defineNode,
+  searchable,
+} from "../src";
 import { isBundledRootAutocommitEligible } from "../src/backend/capabilities/autocommit-single-statement";
 import {
   supportsNodeCreatePlan,
   supportsNodeInsertProjections,
 } from "../src/backend/capabilities/node-insert-projections";
+import {
+  createClaimsVerdictThunk,
+  uniqueSidecarBatchVerdict,
+} from "../src/backend/capabilities/resolve";
 import { deriveBackend } from "../src/backend/derive-backend";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
@@ -20,6 +29,12 @@ import type {
   NodeInsertClaim,
   NodeInsertProjection,
 } from "../src/backend/types";
+import { ConfigurationError, UniquenessError } from "../src/errors";
+import { buildKindRegistry } from "../src/registry";
+import {
+  alreadyAppliedRowWrite,
+  withNodeCreateClaims,
+} from "../src/store/claims/node-claims";
 import {
   bundledRootAutocommitBackendOf,
   canFuseSchemaFenceInFirstWrite,
@@ -27,7 +42,21 @@ import {
   isSchemaFencedInsertEligibleSource,
   type NodeAutocommitSingleStatementCandidate,
 } from "../src/store/operations/autocommit-single-statement";
-import { enterRootOperation, enterTransactionOperation } from "./test-utils";
+import {
+  assertNodeUpdatePreconditionSupported,
+  nodeUpdateClaimReads,
+} from "../src/store/operations/node-row-precondition";
+import {
+  constraintFenceRefusal,
+  resolveWriteTransactionMode,
+} from "../src/store/operations/write-transaction";
+import { uncapturedGraphWriteLock } from "../src/store/recorded-capture/clock";
+import { requireDefined } from "../src/utils/presence";
+import {
+  disableTransactions,
+  enterRootOperation,
+  enterTransactionOperation,
+} from "./test-utils";
 
 const backends: GraphBackend[] = [];
 
@@ -305,6 +334,255 @@ describe("write helper sources — fused-plan predicates (W-O2)", () => {
           supportsNodeCreatePlan(tx, claimPlan),
         );
         expect(supportsNodeCreatePlan(sessionOp, claimPlan)).toBe(true);
+        return Promise.resolve();
+      });
+    },
+  );
+});
+
+const UniqueUser = defineNode("UniqueUser", {
+  schema: z.object({
+    email: z.string(),
+  }),
+});
+
+const UNIQUE_USER_GRAPH = defineGraph({
+  id: "write_helper_source_claims",
+  nodes: {
+    UniqueUser: {
+      type: UniqueUser,
+      unique: [
+        {
+          name: "unique_email",
+          fields: ["email"],
+          scope: "kind",
+          collation: "binary",
+        },
+      ],
+    },
+  },
+  edges: {},
+});
+
+const UNIQUE_USER_CONSTRAINTS = UNIQUE_USER_GRAPH.nodes.UniqueUser.unique;
+
+describe("write helper sources — node claims reach the transaction (W-O3)", () => {
+  it.each(BACKENDS)(
+    "records insertUnique on the transaction backend and refuses duplicates (%s)",
+    async (_name, makeBackend) => {
+      const baseRoot = await makeBackend();
+      backends.push(baseRoot);
+      await createStoreWithSchema(UNIQUE_USER_GRAPH, baseRoot);
+
+      const rootInserts: string[] = [];
+      const txInserts: string[] = [];
+      const recordingRoot = deriveBackend(baseRoot, {
+        insertUnique: (params) => {
+          rootInserts.push(params.key);
+          return baseRoot.insertUnique(params);
+        },
+        transaction: (fn, options) =>
+          baseRoot.transaction(
+            (tx) =>
+              fn(
+                deriveBackend(tx, {
+                  insertUnique: (params) => {
+                    txInserts.push(params.key);
+                    return tx.insertUnique(params);
+                  },
+                }),
+              ),
+            options,
+          ),
+      });
+
+      const registry = buildKindRegistry(UNIQUE_USER_GRAPH);
+      const claimsVerdict = createClaimsVerdictThunk(recordingRoot);
+      const uniqueSidecarBatch = uniqueSidecarBatchVerdict(recordingRoot);
+
+      await recordingRoot.transaction(async (tx) => {
+        const sessionOp = enterTransactionOperation(tx);
+        await withNodeCreateClaims(
+          {
+            graph: UNIQUE_USER_GRAPH,
+            graphId: UNIQUE_USER_GRAPH.id,
+            registry,
+            lock: uncapturedGraphWriteLock(),
+            operation: sessionOp,
+            claimsVerdict,
+            uniqueSidecarBatch,
+          },
+          {
+            kind: UniqueUser.kind,
+            id: "user-1",
+            props: { email: "alice@example.com" },
+            constraints: UNIQUE_USER_CONSTRAINTS,
+          },
+          sessionOp,
+          alreadyAppliedRowWrite,
+        );
+      });
+
+      expect(rootInserts).toEqual([]);
+      expect(txInserts).toHaveLength(1);
+
+      await expect(
+        recordingRoot.transaction(async (tx) => {
+          const sessionOp = enterTransactionOperation(tx);
+          await withNodeCreateClaims(
+            {
+              graph: UNIQUE_USER_GRAPH,
+              graphId: UNIQUE_USER_GRAPH.id,
+              registry,
+              lock: uncapturedGraphWriteLock(),
+              operation: sessionOp,
+              claimsVerdict,
+              uniqueSidecarBatch,
+            },
+            {
+              kind: UniqueUser.kind,
+              id: "user-2",
+              props: { email: "alice@example.com" },
+              constraints: UNIQUE_USER_CONSTRAINTS,
+            },
+            sessionOp,
+            alreadyAppliedRowWrite,
+          );
+        }),
+      ).rejects.toThrow(UniquenessError);
+
+      expect(rootInserts).toEqual([]);
+      expect(txInserts).toHaveLength(2);
+    },
+  );
+});
+
+describe("write helper sources — boundary decision and precondition (W-O4)", () => {
+  it.each(BACKENDS)(
+    "matches opened, existing, none, constraintFenceRefusal, and precondition refusals (%s)",
+    async (_name, makeBackend) => {
+      const root = await makeBackend();
+      backends.push(root);
+      const rootOp = enterRootOperation(root);
+
+      expect(resolveWriteTransactionMode(root)).toBe("opened");
+      expect(resolveWriteTransactionMode(rootOp)).toBe("opened");
+      expect(
+        constraintFenceRefusal(
+          { graphId: UNIQUE_USER_GRAPH.id },
+          root,
+          "nodeUniquenessClaim",
+        ),
+      ).toBeUndefined();
+      expect(
+        constraintFenceRefusal(
+          { graphId: UNIQUE_USER_GRAPH.id },
+          rootOp,
+          "nodeUniquenessClaim",
+        ),
+      ).toBeUndefined();
+
+      const nonTxRoot = disableTransactions(root);
+      const nonTxRootOp = enterRootOperation(nonTxRoot);
+      expect(resolveWriteTransactionMode(nonTxRoot)).toBe("none");
+      expect(resolveWriteTransactionMode(nonTxRootOp)).toBe("none");
+
+      const baseRefusal = requireDefined(
+        constraintFenceRefusal(
+          { graphId: UNIQUE_USER_GRAPH.id },
+          nonTxRoot,
+          "nodeUniquenessClaim",
+        ),
+      );
+      const opRefusal = requireDefined(
+        constraintFenceRefusal(
+          { graphId: UNIQUE_USER_GRAPH.id },
+          nonTxRootOp,
+          "nodeUniquenessClaim",
+        ),
+      );
+      expect(baseRefusal).toBeInstanceOf(ConfigurationError);
+      expect(opRefusal).toBeInstanceOf(ConfigurationError);
+      expect(opRefusal.details).toEqual(baseRefusal.details);
+      expect(opRefusal.details["code"]).toBe(
+        "CONSTRAINT_WRITE_FENCE_UNSUPPORTED",
+      );
+
+      const registry = buildKindRegistry(UNIQUE_USER_GRAPH);
+      const claimReads = requireDefined(
+        nodeUpdateClaimReads(
+          UNIQUE_USER_GRAPH.id,
+          registry,
+          UniqueUser.kind,
+          UNIQUE_USER_CONSTRAINTS,
+        ),
+      );
+
+      expect(() => {
+        assertNodeUpdatePreconditionSupported(nonTxRootOp, claimReads);
+      }).toThrow(
+        expect.objectContaining({
+          name: ConfigurationError.name,
+          details: expect.objectContaining({
+            code: "CONSTRAINT_WRITE_FENCE_UNSUPPORTED",
+          }) as unknown,
+        }),
+      );
+
+      await root.transaction((tx) => {
+        const sessionOp = enterTransactionOperation(tx);
+        expect(resolveWriteTransactionMode(sessionOp.backend)).toBe("existing");
+        expect(resolveWriteTransactionMode(sessionOp)).toBe("existing");
+        expect(
+          constraintFenceRefusal(
+            { graphId: UNIQUE_USER_GRAPH.id },
+            sessionOp.backend,
+            "nodeUniquenessClaim",
+          ),
+        ).toBeUndefined();
+        expect(
+          constraintFenceRefusal(
+            { graphId: UNIQUE_USER_GRAPH.id },
+            sessionOp,
+            "nodeUniquenessClaim",
+          ),
+        ).toBeUndefined();
+
+        expect(() => {
+          assertNodeUpdatePreconditionSupported(sessionOp, claimReads);
+        }).not.toThrow();
+
+        const versionAndPropsTx = deriveBackend(tx, {
+          capabilities: {
+            ...tx.capabilities,
+            nodeUpdatePrecondition: "version-and-props",
+          },
+        });
+        const versionAndPropsOp = enterTransactionOperation(versionAndPropsTx);
+
+        expect(() => {
+          assertNodeUpdatePreconditionSupported(
+            versionAndPropsOp.backend,
+            claimReads,
+          );
+        }).toThrow(
+          expect.objectContaining({
+            name: ConfigurationError.name,
+            details: expect.objectContaining({
+              code: "NODE_UPDATE_CLAIMS_REQUIRE_HELD_READ",
+            }) as unknown,
+          }),
+        );
+        expect(() => {
+          assertNodeUpdatePreconditionSupported(versionAndPropsOp, claimReads);
+        }).toThrow(
+          expect.objectContaining({
+            name: ConfigurationError.name,
+            details: expect.objectContaining({
+              code: "NODE_UPDATE_CLAIMS_REQUIRE_HELD_READ",
+            }) as unknown,
+          }),
+        );
         return Promise.resolve();
       });
     },

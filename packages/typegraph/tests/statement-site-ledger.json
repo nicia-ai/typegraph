@@ -582,7 +582,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 5
+      "b": 0
     },
     "src/store/claims/resolved-node-claims.ts": {
       "s": 0,
@@ -590,7 +590,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/store/claims/verify.ts": {
       "s": 0,
@@ -705,7 +705,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 2
+      "b": 0
     },
     "src/store/inspect-graph-storage.ts": {
       "s": 0,
@@ -865,7 +865,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 3
+      "b": 0
     },
     "src/store/operations/node-write-pipeline.ts": {
       "s": 2,
@@ -905,7 +905,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 15
+      "b": 13
     },
     "src/store/read-set-fence.ts": {
       "s": 0,
@@ -1094,7 +1094,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     }
   }
 }
