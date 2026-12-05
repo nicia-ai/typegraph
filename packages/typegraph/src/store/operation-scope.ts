@@ -2477,6 +2477,13 @@ export function installSessionCaptureOverrides<T extends CaptureOverrideTable>(
 
 const handedOutSessions = new WeakSet<TransactionSession>();
 
+/** @internal The session's stored backend, without a handed-out surface or call layer. */
+export function sessionBackendForNarrowing<Engine extends TransactionBackend>(
+  session: TransactionSession<Engine>,
+): OperationScoped<Engine> {
+  return session[SESSION_TRANSACTION];
+}
+
 /** The current statement surface for code the kernel does not run: a transaction callback a backend layer hands out, or a surface a binder derives from. */
 export function sessionSurface<Engine extends TransactionBackend>(
   session: TransactionSession<Engine>,

@@ -8,7 +8,8 @@
  * call is settled and its capture released, and the caller's transaction
  * rolls back. The refusal is forced here by handing the binder a session
  * surface built over one root call's write-gateway layer, which
- * `narrowSessionSurface` refuses.
+ * `narrowSessionSurface` refuses. O1 projects from the stored session backend,
+ * so the injection replaces that source while preserving the refusal.
  */
 import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
@@ -56,8 +57,8 @@ describe("a refusal while withEvolvedTransaction binds its session", () => {
       const plan = await store.planEvolution(extension);
       if (plan.status !== "change") throw new Error("Expected a change plan.");
 
-      const sessionSurface = vi
-        .spyOn(operationScope, "sessionSurface")
+      const sessionBackend = vi
+        .spyOn(operationScope, "sessionBackendForNarrowing")
         .mockImplementation((session) =>
           deriveBackend(operationScope.enterOperation(session).backend, {}),
         );
@@ -77,8 +78,8 @@ describe("a refusal while withEvolvedTransaction binds its session", () => {
             REFUSAL_BUDGET_MS,
           );
         } finally {
-          forcedSurfaces = sessionSurface.mock.calls.length;
-          sessionSurface.mockRestore();
+          forcedSurfaces = sessionBackend.mock.calls.length;
+          sessionBackend.mockRestore();
         }
       })();
 

@@ -431,6 +431,7 @@ import {
   portOperationEntry,
   resumeAdoptionForFlush,
   runSettledCall,
+  sessionBackendForNarrowing,
   sessionSurface,
   settleCall,
   settleStoreTransactionCallback,
@@ -5913,7 +5914,6 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         const mutationWitness =
           this.#engineNativeHistory ? createMutationWitness() : undefined;
         mutationWitness?.install(opened);
-        const writeTarget = sessionSurface(opened);
         if (mutationWitness !== undefined) {
           // Same registration as the other engine-native receipt site: identity
           // assertions bypass the witness table entirely, so its sink
@@ -5922,7 +5922,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         }
         const executionScope =
           originalStore === undefined ? undefined : (
-            scopeBackendExecution(writeTarget, opened)
+            scopeBackendExecution(sessionBackendForNarrowing(opened), opened)
           );
         if (executionScope !== undefined) {
           // Inside this `try`: a refused narrowing settles this binder's call
