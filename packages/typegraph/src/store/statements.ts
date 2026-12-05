@@ -5,6 +5,7 @@
  * dispatches a write; `withRootRead` for every other.
  */
 import type { Operation } from "../backend/statements";
+import type { GraphBackend } from "../backend/types";
 import type { GraphDef } from "../core/define-graph";
 import {
   isRootBackend,
@@ -38,6 +39,22 @@ export function withRootWrite<T, G extends GraphDef>(
   return fn(rootStatementOperation(storeBackend(store)));
 }
 
+/** Runs `fn` as one read of a backend without a Store owner. */
+export function withBackendRead<T>(
+  backend: GraphBackend,
+  fn: (operation: Operation) => Promise<T>,
+): Promise<T> {
+  return fn(rootStatementOperation(backend));
+}
+
+/** Runs `fn` as one write of a backend without a Store owner. */
+export function withBackendWrite<T>(
+  backend: GraphBackend,
+  fn: (operation: Operation) => Promise<T>,
+): Promise<T> {
+  return fn(rootStatementOperation(backend));
+}
+
 /**
  * Runs `fn` with the operation `entry`'s call already runs under: a session
  * operation as it is; a root backend as that root call's operation, the same
@@ -47,5 +64,10 @@ export function withEntryOperation<T>(
   entry: OperationEntry,
   fn: (operation: Operation) => Promise<T>,
 ): Promise<T> {
-  return fn(isRootBackend(entry) ? rootStatementOperation(entry) : entry);
+  return fn(entryOperation(entry));
+}
+
+/** Returns the operation already held by a session, or enters this root call. */
+export function entryOperation(entry: OperationEntry): Operation {
+  return isRootBackend(entry) ? rootStatementOperation(entry) : entry;
 }
