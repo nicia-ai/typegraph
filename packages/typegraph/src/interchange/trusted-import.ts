@@ -1,5 +1,11 @@
 import { assertEdgeMatchIdentityBackendSupport } from "../backend/edge-match-identity";
 import { serializedStreamRefusal } from "../backend/serialized-stream-refusal";
+import {
+  dispatch,
+  hasStatement,
+  type Operation,
+  operationFacts,
+} from "../backend/statements";
 import { snapshotExportContention } from "../backend/transaction-resource";
 import type {
   InsertEdgeParams,
@@ -29,6 +35,7 @@ import {
   storeBackend,
   storeCaptureEnabled,
 } from "../store/runtime-port";
+import { withRootWrite } from "../store/statements";
 import type { Store } from "../store/store";
 import {
   CANONICAL_DATE_OPERAND_EXPECTATION,
@@ -680,13 +687,22 @@ export async function trustedImportGraphStream<G extends GraphDef>(
     return owningCopy.trustedImportGraphStream(chunks);
   }
   rejectUnsupportedStoreFeatures(store);
-  const backend = storeBackend(store);
-  const trustedImport = backend.trustedImport;
-  if (trustedImport === undefined) {
+  return withRootWrite(store, (operation) =>
+    trustedImportOn(store, operation, chunks),
+  );
+}
+
+async function trustedImportOn<G extends GraphDef>(
+  store: Store<G>,
+  operation: Operation,
+  chunks:
+    AsyncIterable<GraphInterchangeChunk> | Iterable<GraphInterchangeChunk>,
+): Promise<TrustedImportResult> {
+  if (!hasStatement(operation, "trustedImport")) {
     throw new TrustedImportError(
-      `The ${backend.dialect} backend does not support trusted import.`,
+      `The ${operationFacts(operation).dialect} backend does not support trusted import.`,
       "backend_unsupported",
-      { dialect: backend.dialect },
+      { dialect: operationFacts(operation).dialect },
     );
   }
   // The same pre-flight `importGraphStream` runs, through the same owner of
@@ -697,7 +713,7 @@ export async function trustedImportGraphStream<G extends GraphDef>(
     Symbol.asyncIterator in chunks ? exportStreamBackend(chunks) : undefined;
   const contention =
     sourceBackend === undefined ? undefined : (
-      snapshotExportContention(sourceBackend, backend)
+      snapshotExportContention(sourceBackend, storeBackend(store))
     );
   if (contention !== undefined) {
     throw serializedStreamRefusal({
@@ -718,7 +734,9 @@ export async function trustedImportGraphStream<G extends GraphDef>(
       }
     );
   return withImportStreamLease(store, () =>
-    trustedImport(
+    dispatch(
+      operation,
+      "trustedImport",
       (session) => consumeTrustedChunks(store, session, chunks),
       options,
     ),

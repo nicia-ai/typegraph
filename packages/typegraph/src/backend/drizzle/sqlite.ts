@@ -151,6 +151,7 @@ import {
   engineSerializedWriterSlotStatement,
   withOwnedSqliteWriterSlot,
 } from "../sqlite-writer-slot";
+import { registerTransactionEndProbe } from "../transaction-end-probe";
 import {
   type AdapterBackend,
   type AdoptedSchemaWriteTransaction,
@@ -199,6 +200,11 @@ import {
 } from "./graph-template-sql";
 import { isLibsqlTransaction, isLocalLibsqlClient } from "./libsql-client";
 import { adoptSqliteColumns } from "./sqlite-column-adoption";
+import {
+  isLibsqlTransactionOpen,
+  readSqliteInTransaction,
+  sqliteTransactionEndProbe,
+} from "./sqlite-transaction-end-probe";
 import {
   EMBEDDING_UPSERT_PARAM_COUNT,
   mapVectorWriteError,
@@ -3061,6 +3067,13 @@ function createTransactionBackend(
     }),
   );
   recordSqliteNativeTransaction(txBackend, options);
+  registerTransactionEndProbe(
+    txBackend,
+    sqliteTransactionEndProbe({
+      client: sqliteHandleClient(options.db),
+      libsqlTransaction: pinnedLibsqlTransaction(options.db),
+    }),
+  );
   return {
     backend:
       options.isFirstParty ? markFirstPartyFactory(txBackend) : txBackend,
@@ -3169,20 +3182,8 @@ function sqliteNativeHandle(
     kind: "pinned",
     handle: db,
     pinned,
-    // A libSQL transaction handle reports `closed` once its transaction
-    // has ended, committed, rolled back or ended by the engine, and
-    // refuses every statement from then on.
-    isOpen: () => (pinned as Readonly<{ closed?: unknown }>).closed !== true,
+    isOpen: () => isLibsqlTransactionOpen(pinned),
   };
-}
-
-/** Reads the native flag. An unavailable flag cannot confirm an idle connection. */
-function readSqliteInTransaction(client: object): boolean {
-  const open: unknown = Reflect.get(client, "inTransaction");
-  if (typeof open !== "boolean") {
-    throw new TypeError("SQLite did not report a transaction state.");
-  }
-  return open;
 }
 
 /**

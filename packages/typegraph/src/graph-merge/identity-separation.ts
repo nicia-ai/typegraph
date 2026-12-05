@@ -39,6 +39,7 @@
  */
 import { identityReferenceKey } from "../identity/reference";
 import { isCurrentIdentityAssertion } from "../identity/validity-window";
+import { withRootRead } from "../store/statements";
 import { groupBy } from "../utils/array";
 import { requireDefined } from "../utils/presence";
 import { entityRef } from "./evidence";
@@ -58,7 +59,6 @@ import {
   loadSpanningDifferentAssertion,
   separationClassPairKey,
   separationFactsEmpty,
-  storeBackend,
   storeRuntime,
 } from "./typegraph-internal";
 import { UnionFind } from "./union-find";
@@ -180,130 +180,131 @@ export async function captureIdentitySeparationFacts<G extends GraphDef>(
   );
   const ctx = storeRuntime(target).identityContext();
   // The Store's identity context is built on its root backend.
-  const backend = storeBackend(target);
-  // A graph holding no `different` assertion can separate nothing, so the whole
-  // capture — the class resolution AND the within-component pair enumeration,
-  // which is quadratic in component size — is skipped for one existence probe.
-  // That is the STEADY state of every graph that uses only `assertSame`, and
-  // the state where the veto's cost would otherwise be pure waste.
-  //
-  // The probe is the ledger's answer NOW (`separationFactsEmpty`), paid on
-  // every plan. A fact an earlier call on this Store handle settled cannot
-  // stand in for it: a `different` asserted since — by this handle or any
-  // other — is exactly what the veto exists to honor.
-  //
-  // Consequence, deliberately: a legacy store whose separation relation was
-  // never provisioned is not refused when it holds no `different` assertion
-  // either. Refusing there would be a false alarm — there is nothing for the
-  // veto to read, and the identity module already treats "no live `different`
-  // assertion" as proof that an empty relation is correct. A store that does
-  // hold one still reaches the refusal below.
-  const ledgerSeparatesNothing = await separationFactsEmpty(
-    backend,
-    ctx.schema,
-    ctx.graphId,
-    ctx.registry,
-  );
-  if (ledgerSeparatesNothing && stagedDifferent.length === 0) {
-    return NO_IDENTITY_SEPARATION_FACTS;
-  }
-  const stagedEndpoints = [...stagedDifferent, ...stagedSame].flatMap(
-    (assertion) => [mergeKeyOf(assertion.a), mergeKeyOf(assertion.b)],
-  );
-  const resolved = [...new Set([...participants, ...stagedEndpoints])];
-  const resolvedEntries = resolved.map((key) => ({
-    key,
-    ref: entityRef(key),
-  }));
-  const targetClasses = await loadCurrentStructuralClasses(
-    backend,
-    ctx.schema,
-    ctx.graphId,
-    resolvedEntries.map(({ ref }) => ref),
-  );
-  const targetClassKeyOf = new Map<MergeKey, string>();
-  const membersByTargetClassKey = new Map<string, readonly PlainNodeRef[]>();
-  for (const { key, ref } of resolvedEntries) {
-    // `loadCurrentStructuralClasses` keys on the identity module's OWN
-    // reference key — reached here rather than re-spelled — and coalesces an
-    // unclosed node onto itself, so a node belonging to no class is still
-    // answered, as its own singleton class.
-    const members = targetClasses.get(identityReferenceKey(ref)) ?? [ref];
-    const classKey = currentClassKey(members);
-    targetClassKeyOf.set(key, classKey);
-    membersByTargetClassKey.set(classKey, members);
-  }
-  const mergedClasses = new UnionFind<string>(compareCodePoints);
-  for (const classKey of membersByTargetClassKey.keys()) {
-    mergedClasses.add(classKey);
-  }
-  for (const assertion of stagedSame) {
-    mergedClasses.union(
-      requireDefined(targetClassKeyOf.get(mergeKeyOf(assertion.a))),
-      requireDefined(targetClassKeyOf.get(mergeKeyOf(assertion.b))),
-    );
-  }
-  const classKeyOf = new Map<MergeKey, string>();
-  for (const [key, targetClassKey] of targetClassKeyOf) {
-    classKeyOf.set(key, mergedClasses.find(targetClassKey));
-  }
-  const targetClassKeysByClassKey = groupBy(
-    membersByTargetClassKey.keys(),
-    (targetClassKey) => mergedClasses.find(targetClassKey),
-  );
-
-  const separatedClassPairs = new Set<string>();
-  const separatingAssertionIdOf = new Map<string, string>();
-  const pairs = ledgerSeparatesNothing ? [] : fusionPairs(groups, classKeyOf);
-  // The ledger holds TARGET classes apart. A resulting class a staged `same`
-  // joined is separated from another when any target class inside the one is
-  // separated from any target class inside the other.
-  const targetPairs = pairs.flatMap((pair) =>
-    (targetClassKeysByClassKey.get(pair.first) ?? []).flatMap((first) =>
-      (targetClassKeysByClassKey.get(pair.second) ?? []).map((second) => ({
-        pairKey: separationClassPairKey(pair.first, pair.second),
-        first,
-        second,
-      })),
-    ),
-  );
-  if (targetPairs.length > 0) {
-    const verdicts = await bulkIsSeparated(
-      backend,
+  return withRootRead(target, async (operation) => {
+    // A graph holding no `different` assertion can separate nothing, so the whole
+    // capture — the class resolution AND the within-component pair enumeration,
+    // which is quadratic in component size — is skipped for one existence probe.
+    // That is the STEADY state of every graph that uses only `assertSame`, and
+    // the state where the veto's cost would otherwise be pure waste.
+    //
+    // The probe is the ledger's answer NOW (`separationFactsEmpty`), paid on
+    // every plan. A fact an earlier call on this Store handle settled cannot
+    // stand in for it: a `different` asserted since — by this handle or any
+    // other — is exactly what the veto exists to honor.
+    //
+    // Consequence, deliberately: a legacy store whose separation relation was
+    // never provisioned is not refused when it holds no `different` assertion
+    // either. Refusing there would be a false alarm — there is nothing for the
+    // veto to read, and the identity module already treats "no live `different`
+    // assertion" as proof that an empty relation is correct. A store that does
+    // hold one still reaches the refusal below.
+    const ledgerSeparatesNothing = await separationFactsEmpty(
+      operation,
       ctx.schema,
       ctx.graphId,
-      targetPairs.map(({ first, second }) => ({ first, second })),
       ctx.registry,
     );
-    for (const [index, targetPair] of targetPairs.entries()) {
-      if (verdicts[index] !== true) continue;
-      if (separatedClassPairs.has(targetPair.pairKey)) continue;
-      separatedClassPairs.add(targetPair.pairKey);
-      const witness = await loadSpanningDifferentAssertion(
-        backend,
+    if (ledgerSeparatesNothing && stagedDifferent.length === 0) {
+      return NO_IDENTITY_SEPARATION_FACTS;
+    }
+    const stagedEndpoints = [...stagedDifferent, ...stagedSame].flatMap(
+      (assertion) => [mergeKeyOf(assertion.a), mergeKeyOf(assertion.b)],
+    );
+    const resolved = [...new Set([...participants, ...stagedEndpoints])];
+    const resolvedEntries = resolved.map((key) => ({
+      key,
+      ref: entityRef(key),
+    }));
+    const targetClasses = await loadCurrentStructuralClasses(
+      operation,
+      ctx.schema,
+      ctx.graphId,
+      resolvedEntries.map(({ ref }) => ref),
+    );
+    const targetClassKeyOf = new Map<MergeKey, string>();
+    const membersByTargetClassKey = new Map<string, readonly PlainNodeRef[]>();
+    for (const { key, ref } of resolvedEntries) {
+      // `loadCurrentStructuralClasses` keys on the identity module's OWN
+      // reference key — reached here rather than re-spelled — and coalesces an
+      // unclosed node onto itself, so a node belonging to no class is still
+      // answered, as its own singleton class.
+      const members = targetClasses.get(identityReferenceKey(ref)) ?? [ref];
+      const classKey = currentClassKey(members);
+      targetClassKeyOf.set(key, classKey);
+      membersByTargetClassKey.set(classKey, members);
+    }
+    const mergedClasses = new UnionFind<string>(compareCodePoints);
+    for (const classKey of membersByTargetClassKey.keys()) {
+      mergedClasses.add(classKey);
+    }
+    for (const assertion of stagedSame) {
+      mergedClasses.union(
+        requireDefined(targetClassKeyOf.get(mergeKeyOf(assertion.a))),
+        requireDefined(targetClassKeyOf.get(mergeKeyOf(assertion.b))),
+      );
+    }
+    const classKeyOf = new Map<MergeKey, string>();
+    for (const [key, targetClassKey] of targetClassKeyOf) {
+      classKeyOf.set(key, mergedClasses.find(targetClassKey));
+    }
+    const targetClassKeysByClassKey = groupBy(
+      membersByTargetClassKey.keys(),
+      (targetClassKey) => mergedClasses.find(targetClassKey),
+    );
+
+    const separatedClassPairs = new Set<string>();
+    const separatingAssertionIdOf = new Map<string, string>();
+    const pairs = ledgerSeparatesNothing ? [] : fusionPairs(groups, classKeyOf);
+    // The ledger holds TARGET classes apart. A resulting class a staged `same`
+    // joined is separated from another when any target class inside the one is
+    // separated from any target class inside the other.
+    const targetPairs = pairs.flatMap((pair) =>
+      (targetClassKeysByClassKey.get(pair.first) ?? []).flatMap((first) =>
+        (targetClassKeysByClassKey.get(pair.second) ?? []).map((second) => ({
+          pairKey: separationClassPairKey(pair.first, pair.second),
+          first,
+          second,
+        })),
+      ),
+    );
+    if (targetPairs.length > 0) {
+      const verdicts = await bulkIsSeparated(
+        operation,
         ctx.schema,
         ctx.graphId,
-        membersByTargetClassKey.get(targetPair.first) ?? [],
-        membersByTargetClassKey.get(targetPair.second) ?? [],
+        targetPairs.map(({ first, second }) => ({ first, second })),
+        ctx.registry,
       );
-      if (witness !== undefined) {
-        separatingAssertionIdOf.set(targetPair.pairKey, witness.id);
+      for (const [index, targetPair] of targetPairs.entries()) {
+        if (verdicts[index] !== true) continue;
+        if (separatedClassPairs.has(targetPair.pairKey)) continue;
+        separatedClassPairs.add(targetPair.pairKey);
+        const witness = await loadSpanningDifferentAssertion(
+          operation,
+          ctx.schema,
+          ctx.graphId,
+          membersByTargetClassKey.get(targetPair.first) ?? [],
+          membersByTargetClassKey.get(targetPair.second) ?? [],
+        );
+        if (witness !== undefined) {
+          separatingAssertionIdOf.set(targetPair.pairKey, witness.id);
+        }
       }
     }
-  }
-  for (const assertion of stagedDifferent) {
-    const first = requireDefined(classKeyOf.get(mergeKeyOf(assertion.a)));
-    const second = requireDefined(classKeyOf.get(mergeKeyOf(assertion.b)));
-    // An assertion inside one class is a contradiction, not a separation; the
-    // plan's identity reconciliation owns that refusal.
-    if (first === second) continue;
-    const pairKey = separationClassPairKey(first, second);
-    separatedClassPairs.add(pairKey);
-    if (!separatingAssertionIdOf.has(pairKey)) {
-      separatingAssertionIdOf.set(pairKey, assertion.id);
+    for (const assertion of stagedDifferent) {
+      const first = requireDefined(classKeyOf.get(mergeKeyOf(assertion.a)));
+      const second = requireDefined(classKeyOf.get(mergeKeyOf(assertion.b)));
+      // An assertion inside one class is a contradiction, not a separation; the
+      // plan's identity reconciliation owns that refusal.
+      if (first === second) continue;
+      const pairKey = separationClassPairKey(first, second);
+      separatedClassPairs.add(pairKey);
+      if (!separatingAssertionIdOf.has(pairKey)) {
+        separatingAssertionIdOf.set(pairKey, assertion.id);
+      }
     }
-  }
-  return { classKeyOf, separatedClassPairs, separatingAssertionIdOf };
+    return { classKeyOf, separatedClassPairs, separatingAssertionIdOf };
+  });
 }
 
 /** The class-pair key for two participants, or undefined when either is unresolved or both share a class. */

@@ -42,6 +42,12 @@ import { BATCH_POINT_READ } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
 import { backendDerivationChain } from "../../backend/derive-backend";
 import {
+  dispatch,
+  type LegacyStatementSource,
+  type StatementSource,
+} from "../../backend/statements";
+import { gatewaySessionBackend } from "../../backend/transaction-gateway";
+import {
   type EdgeRow,
   type GraphBackend,
   type GraphReadBackend,
@@ -664,20 +670,21 @@ export async function withDeferredCompositionExistence<Output>(
   write: () => Promise<Output>,
 ): Promise<Output> {
   if (parts.length === 0) return write();
-  if (deferredExistenceFrames.has(target)) {
+  const transaction = gatewaySessionBackend(target);
+  if (deferredExistenceFrames.has(transaction)) {
     throw new ConfigurationError(
       "A composition existence deferral is already open on this transaction.",
       { code: "COMPOSITION_EXISTENCE_DEFERRAL_NESTED" },
     );
   }
   deferredExistenceFrames.set(
-    target,
+    transaction,
     new Set(parts.map((part) => nodeRefKey(part))),
   );
   try {
     return await write();
   } finally {
-    deferredExistenceFrames.delete(target);
+    deferredExistenceFrames.delete(transaction);
   }
 }
 
@@ -907,6 +914,7 @@ export function compositionEdgeAttachesPart(
  * ({@link fenceCompositionExistenceDecision}).
  */
 type CompositionExistenceTarget = GraphReadBackend &
+  LegacyStatementSource &
   Pick<GraphBackend, "capabilities" | "commands" | "execute">;
 
 /**
@@ -1004,7 +1012,13 @@ export async function assertCompositionExistencePreserved(
   if (!compositionEdgeAttachesPart(ctx.registry, part.kind, edge)) return;
 
   await fenceCompositionExistenceDecision(backend, ctx.graphId, ctx.lock);
-  const partRow = await backend.getNode(ctx.graphId, part.kind, part.id);
+  const partRow = await dispatch(
+    backend,
+    "getNode",
+    ctx.graphId,
+    part.kind,
+    part.id,
+  );
   if (!isLiveNodeRowPresent(partRow)) return;
 
   throw new CompositionExistenceError({
@@ -1058,14 +1072,14 @@ export function edgeWriteEndsOpenWindow(
  */
 export async function findLiveCompositionAttachment(
   registry: KindRegistry,
-  backend: Pick<GraphReadBackend, "findEdgesConnectedTo">,
+  backend: StatementSource,
   graphId: string,
   concreteKind: string,
   concreteId: string,
   excludeEdgeIds?: ReadonlySet<string>,
 ): Promise<Readonly<{ edge: EdgeRow; whole: CompositionNodeRef }> | undefined> {
   if (!registry.isCompositionPart(concreteKind)) return undefined;
-  const connected = await backend.findEdgesConnectedTo({
+  const connected = await dispatch(backend, "findEdgesConnectedTo", {
     graphId,
     nodeKind: concreteKind,
     nodeId: concreteId,
@@ -1662,7 +1676,7 @@ export function assertCompositionWholeEndpointLive(
  */
 export async function decideCompositionAttachmentUnderFence(
   registry: KindRegistry,
-  target: GraphReadBackend,
+  target: StatementSource,
   graphId: string,
   partId: string,
   request: CompositionAttachmentRequest,
@@ -1685,7 +1699,13 @@ export async function decideCompositionAttachmentUnderFence(
   );
   if (disposition !== "satisfied" || frame.partRowRestoredByUpdate) {
     const { whole } = request.work;
-    const wholeRow = await target.getNode(graphId, whole.kind, whole.id);
+    const wholeRow = await dispatch(
+      target,
+      "getNode",
+      graphId,
+      whole.kind,
+      whole.id,
+    );
     assertCompositionWholeEndpointLive(request.work, wholeRow);
   }
   return {
@@ -1704,7 +1724,7 @@ export async function decideCompositionAttachmentUnderFence(
  */
 export async function findLiveCompositionWhole(
   registry: KindRegistry,
-  backend: GraphReadBackend,
+  backend: StatementSource,
   graphId: string,
   concreteKind: string,
   concreteId: string,
@@ -1758,7 +1778,13 @@ export async function assertRestoredRequiredPartsAttached(
     if (ctx.registry.compositionExistence(part.kind) !== "required") continue;
     if (compositionExistenceDeferred(target, part)) continue;
     await fenceCompositionExistenceDecision(target, ctx.graphId, ctx.lock);
-    const row = await target.getNode(ctx.graphId, part.kind, part.id);
+    const row = await dispatch(
+      target,
+      "getNode",
+      ctx.graphId,
+      part.kind,
+      part.id,
+    );
     if (isLiveNodeRowPresent(row)) continue;
     const attachment = await findLiveCompositionAttachment(
       ctx.registry,
@@ -1873,7 +1899,7 @@ export const COMPOSITION_ATTACHMENT_PAGE_SIZE = 500;
  */
 async function readPageAttachmentCandidateEdges(
   registry: KindRegistry,
-  backend: GraphReadBackend,
+  backend: StatementSource,
   graphId: string,
   parts: readonly CompositionNodeRef[],
 ): Promise<ReadonlyMap<string, readonly EdgeRow[]> | undefined> {
@@ -1917,7 +1943,7 @@ async function readPageAttachmentCandidateEdges(
  */
 export async function readCompositionAttachmentsForPage(
   registry: KindRegistry,
-  backend: GraphReadBackend,
+  backend: StatementSource,
   graphId: string,
   parts: readonly CompositionNodeRef[],
 ): Promise<
@@ -2037,7 +2063,7 @@ export async function readNodeRowsByRef(
  * while a consumer asking "is this part still held up" composes the two.
  */
 export async function readLiveCompositionWholes(
-  backend: GraphReadBackend,
+  backend: GraphReadBackend & LegacyStatementSource,
   graphId: string,
   wholes: readonly CompositionNodeRef[],
   batchPointRead?: BundleVerdictOf<typeof BATCH_POINT_READ>,
@@ -2084,7 +2110,7 @@ export type CompositionPartStanding = Readonly<{
  */
 export async function readCompositionPartStandings(
   registry: KindRegistry,
-  backend: GraphReadBackend,
+  backend: GraphReadBackend & LegacyStatementSource,
   graphId: string,
   parts: readonly CompositionNodeRef[],
   batchPointRead?: BundleVerdictOf<typeof BATCH_POINT_READ>,
@@ -2120,7 +2146,7 @@ export async function readCompositionPartStandings(
  */
 export async function readCompositionUnattachedParts(
   registry: KindRegistry,
-  backend: GraphReadBackend,
+  backend: GraphReadBackend & LegacyStatementSource,
   graphId: string,
   partKinds: readonly string[],
   batchPointRead?: BundleVerdictOf<typeof BATCH_POINT_READ>,
@@ -2163,7 +2189,7 @@ export async function readCompositionUnattachedParts(
  * kinds of the pairs a commit adds).
  */
 export async function readCompositionFutureWindowEdges(
-  backend: GraphReadBackend,
+  backend: StatementSource,
   graphId: string,
   edgeKinds: readonly string[],
   operationInstant: string,

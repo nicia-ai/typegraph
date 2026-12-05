@@ -11,14 +11,14 @@
  * decides who may skip it. Answering "participates" for a node that does not
  * costs that node the single path, never correctness.
  */
+import { dispatch, type StatementSource } from "../../backend/statements";
 import {
   identityChunkSize,
-  type IdentityTarget,
   MAX_REFERENCE_CHUNK_SIZE,
 } from "../../identity/sql-target";
 import { type SqlSchema } from "../../query/compiler/schema";
 import { sql } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import { asCompiledSelectSql } from "../../query/sql-intent";
 import { chunk } from "../../utils/array";
 
 /**
@@ -35,7 +35,7 @@ const ASSERTION_PROBE_FIXED_PARAMETERS = 3;
  */
 export async function readIdentityParticipants(
   ctx: Readonly<{ graphId: string; schema: SqlSchema }>,
-  target: IdentityTarget,
+  target: StatementSource,
   kind: string,
   ids: readonly string[],
 ): Promise<ReadonlySet<string>> {
@@ -52,10 +52,12 @@ export async function readIdentityParticipants(
       idChunk.map((id) => sql`${id}`),
       sql`, `,
     );
-    const asserted = await target.execute<
+    const asserted = await dispatch<
       Readonly<{ a_kind: string; a_id: string; b_kind: string; b_id: string }>
     >(
-      asCompiledRowsSql(sql`
+      target,
+      "execute",
+      asCompiledSelectSql(sql`
         SELECT a_kind, a_id, b_kind, b_id
         FROM ${ctx.schema.identityAssertionsTable}
         WHERE graph_id = ${ctx.graphId}
@@ -69,8 +71,10 @@ export async function readIdentityParticipants(
       if (row.a_kind === kind) participants.add(row.a_id);
       if (row.b_kind === kind) participants.add(row.b_id);
     }
-    const materialized = await target.execute<Readonly<{ member_id: string }>>(
-      asCompiledRowsSql(sql`
+    const materialized = await dispatch<Readonly<{ member_id: string }>>(
+      target,
+      "execute",
+      asCompiledSelectSql(sql`
         SELECT member_id
         FROM ${ctx.schema.identityClosureTable}
         WHERE graph_id = ${ctx.graphId}

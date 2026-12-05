@@ -13,6 +13,13 @@ import {
   resolveFenceStatements,
 } from "../../backend/capabilities/write-fence";
 import { normalizeGraphCommandIsolation } from "../../backend/command-contract";
+import type { CaptureOverrideTable } from "../../backend/kernel/api";
+import {
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../../backend/statements";
 import {
   type GraphBackend,
   type TransactionOptions,
@@ -26,11 +33,9 @@ import { createSqlSchema, type SqlSchema } from "../../query/compiler/schema";
 import type { SqlDialect } from "../../query/dialect/types";
 import { type SqlFragment } from "../../query/sql-fragment";
 import {
-  asCompiledRowsSql,
+  asCompiledSelectSql,
   asCompiledWriteStatementSql,
-  type CompiledStatementSql,
 } from "../../query/sql-intent";
-import type { OperationBackend } from "../operation-scope";
 export { withRecordedRelationsPrecondition } from "../../utils/sql-errors";
 
 type IsolationRow = Readonly<{ transaction_isolation: unknown }>;
@@ -69,16 +74,11 @@ export function requireRecordedSchema(
  * `assertCapturableBackend` only validates the outer backend, and a custom
  * backend's transaction target can differ from it.
  */
-export function requireCaptureStatements(
-  target: Pick<GraphBackend, "dialect" | "executeStatement">,
-): asserts target is Pick<GraphBackend, "dialect" | "executeStatement"> &
-  Readonly<{
-    executeStatement: NonNullable<GraphBackend["executeStatement"]>;
-  }> {
-  if (target.executeStatement === undefined) {
+export function requireCaptureStatements(source: StatementSource): void {
+  if (!hasStatement(source, "executeStatement")) {
     throw new ConfigurationError(
       "Recorded-time capture requires backend.executeStatement support on the transaction backend.",
-      { dialect: target.dialect },
+      { dialect: operationFacts(source).dialect },
       {
         suggestion:
           "Use the built-in SQLite/PostgreSQL backends or provide executeStatement on the custom backend's transaction target.",
@@ -92,11 +92,15 @@ export function requireCaptureStatements(
  * anchor) on `target`, marked as a write for the read-only write gate.
  */
 export async function executeStatement(
-  target: Pick<GraphBackend, "dialect" | "executeStatement">,
+  source: StatementSource,
   query: SqlFragment,
 ): Promise<void> {
-  requireCaptureStatements(target);
-  await target.executeStatement(asCompiledWriteStatementSql(query));
+  requireCaptureStatements(source);
+  await dispatch(
+    source,
+    "executeStatement",
+    asCompiledWriteStatementSql(query),
+  );
 }
 
 function unsupportedPostgresIsolationError(
@@ -135,10 +139,11 @@ export function assertRequestedRecordedIsolation(
 }
 
 export async function assertRecordedCaptureTransactionIsolation(
-  target: Pick<OperationBackend, "dialect" | "execute" | "fenceSql">,
+  source: StatementSource,
   options?: TransactionOptions,
 ): Promise<void> {
-  if (!RECORDED_ISOLATION_REQUIRES_POSTGRES_CHECK[target.dialect]) return;
+  const { dialect, fenceSql } = operationFacts(source);
+  if (!RECORDED_ISOLATION_REQUIRES_POSTGRES_CHECK[dialect]) return;
   if (options?.accessMode === "read_only") return;
 
   // This check is gated purely on `dialect`, not on a resolved write-fence
@@ -150,11 +155,15 @@ export async function assertRecordedCaptureTransactionIsolation(
   // naming the session-fact read it cannot spell, rather than having the
   // bundled spelling substituted under it or being told to fix a lock
   // declaration this path never consults.
-  if (target.fenceSql === undefined) {
-    refuseFenceSqlSessionFactUnavailable(target.dialect);
+  if (fenceSql === undefined) {
+    refuseFenceSqlSessionFactUnavailable(dialect);
   }
-  const rows = await target.execute<IsolationRow>(
-    asCompiledRowsSql(resolveFenceStatements(target.fenceSql).isolationFact()),
+  // A read by the `isolationFactExpression` contract, so it is never charged
+  // as an effect: a refusal after it is judged as one that wrote nothing.
+  const rows = await dispatch<IsolationRow>(
+    source,
+    "execute",
+    asCompiledSelectSql(resolveFenceStatements(fenceSql).isolationFact()),
   );
   const isolationLevel = normalizeGraphCommandIsolation(
     rows[0]?.transaction_isolation,
@@ -236,29 +245,18 @@ export function throwRevisionTrackingUnsafeSqlAccess(): never {
  * identically, and must not be used to route writes (e.g. `DELETE ...
  * RETURNING`); that invariant is documented, not policed by inspecting SQL text.
  */
-export function rawWriteGuards(
-  target: Pick<GraphBackend, "executeStatement" | "executeDdl">,
+export function rawWriteGuardOverrides(
   prefix: string,
-): Pick<Partial<GraphBackend>, "executeStatement" | "executeDdl"> {
+): Required<Pick<CaptureOverrideTable, "executeStatement" | "executeDdl">> {
   return {
-    ...(target.executeStatement === undefined ?
-      {}
-    : {
-        executeStatement(_query: CompiledStatementSql): Promise<void> {
-          return Promise.reject(
-            historyUnsafeRawWriteError(`${prefix}.executeStatement`),
-          );
-        },
-      }),
-    ...(target.executeDdl === undefined ?
-      {}
-    : {
-        executeDdl(_ddl: string): Promise<void> {
-          return Promise.reject(
-            historyUnsafeRawWriteError(`${prefix}.executeDdl`),
-          );
-        },
-      }),
+    executeStatement(): Promise<void> {
+      return Promise.reject(
+        historyUnsafeRawWriteError(`${prefix}.executeStatement`),
+      );
+    },
+    executeDdl(): Promise<void> {
+      return Promise.reject(historyUnsafeRawWriteError(`${prefix}.executeDdl`));
+    },
   };
 }
 

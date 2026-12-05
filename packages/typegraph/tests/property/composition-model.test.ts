@@ -46,6 +46,7 @@ import { createLocalPgliteBackend } from "../../src/backend/postgres/pglite";
 import {
   EdgeAcyclicityError,
   NodeDeletePlanMismatchError,
+  TransactionDoomedError,
 } from "../../src/errors-entry";
 import { sql } from "../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../src/query/sql-intent";
@@ -1875,20 +1876,41 @@ class TransactionCommand implements fc.AsyncCommand<Model, Real> {
 
   async run(model: Model, real: Real): Promise<void> {
     advanceClock(model, this.tick);
-    await real.store.transaction(async (tx) => {
-      const surface = surfaceOf(tx);
-      for (const factory of this.factories) {
-        const built = factory(model);
-        if (built === undefined) continue;
-        const step = withWindowRule(model, built);
-        const before =
-          step.refusals.length === 0 ? undefined : await rowsThrough(surface);
-        const error = await outcomeOf(step.perform(surface, real));
-        assertVerdict(step, error);
-        if (error === undefined) step.apply?.(model);
-        else await assertNothingWrittenThrough(surface, step, before);
-      }
-    });
+    const rows = {
+      nodes: structuredClone(model.nodes),
+      edges: structuredClone(model.edges),
+    };
+    let doomedBy: unknown;
+    const committed = await outcomeOf(
+      real.store.transaction(async (tx) => {
+        const surface = surfaceOf(tx);
+        for (const factory of this.factories) {
+          const built = factory(model);
+          if (built === undefined) continue;
+          const step = withWindowRule(model, built);
+          const before =
+            step.refusals.length === 0 ? undefined : await rowsThrough(surface);
+          const error = await outcomeOf(step.perform(surface, real));
+          assertVerdict(step, error);
+          if (error === undefined) {
+            step.apply?.(model);
+            continue;
+          }
+          const doomed = await refusalDoomedThrough(surface, step, error);
+          if (doomed) {
+            doomedBy = error;
+            return;
+          }
+          await assertNothingWrittenThrough(surface, step, before);
+        }
+      }),
+    );
+    assertTransactionSettled(committed, doomedBy);
+    if (doomedBy !== undefined) {
+      // A doomed transaction rolls back: none of its steps happened.
+      model.nodes = rows.nodes;
+      model.edges = rows.edges;
+    }
     await assertStoreMatchesModel(real, model);
   }
 
@@ -1912,6 +1934,44 @@ async function rowsThrough(surface: Surface): Promise<unknown> {
     EDGE_KINDS.map((kind) => surface.edges[kind].find({}, tombstones)),
   );
   return { nodes, edges };
+}
+
+/**
+ * Whether the refusal `error` of `step` doomed the transaction `surface`
+ * reads through. Only a refusal decided after the write's first statement
+ * may (contract G2): an edge's endpoint fence, which runs after the write's
+ * claim or command statement. Every other refusal is decided before the
+ * write's first effect and leaves the transaction usable (contract G1).
+ */
+async function refusalDoomedThrough(
+  surface: Surface,
+  step: Step,
+  error: unknown,
+): Promise<boolean> {
+  try {
+    await rowsThrough(surface);
+    return false;
+  } catch (readError) {
+    if (!(readError instanceof TransactionDoomedError)) throw readError;
+    expect({
+      refused: step.label,
+      doomed: error instanceof EndpointNotFoundError,
+      cause: readError.cause === error,
+    }).toEqual({ refused: step.label, doomed: true, cause: true });
+    return true;
+  }
+}
+
+/**
+ * A transaction commits unless a refusal doomed it (`doomedBy`), when it
+ * rejects with {@link TransactionDoomedError} caused by that refusal.
+ */
+function assertTransactionSettled(committed: unknown, doomedBy: unknown): void {
+  expect({
+    committed: committed === undefined,
+    doomedBy:
+      committed instanceof TransactionDoomedError ? committed.cause : undefined,
+  }).toEqual({ committed: doomedBy === undefined, doomedBy });
 }
 
 async function assertNothingWrittenThrough(

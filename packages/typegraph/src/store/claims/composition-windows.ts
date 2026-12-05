@@ -39,6 +39,12 @@ import {
   backendDerivationRoot,
 } from "../../backend/derive-backend";
 import {
+  dispatch,
+  type LegacyStatementSource,
+  type StatementSource,
+} from "../../backend/statements";
+import { gatewaySessionBackend } from "../../backend/transaction-gateway";
+import {
   type EdgeRow,
   type GraphBackend,
   type GraphReadBackend,
@@ -395,7 +401,7 @@ function findCompositionWindowConflict(
  */
 async function readCompositionWindowRows(
   registry: KindRegistry,
-  backend: GraphReadBackend,
+  backend: StatementSource,
   graphId: string,
   parts: readonly CompositionNodeRef[],
 ): Promise<ReadonlyMap<string, readonly CompositionWindowEdge[]>> {
@@ -429,14 +435,14 @@ async function readCompositionWindowRows(
 
 /** The per-part fallback when the set-read port is absent. */
 async function readConnectedRowsPerPart(
-  backend: GraphReadBackend,
+  source: StatementSource,
   graphId: string,
   parts: readonly CompositionNodeRef[],
 ): Promise<readonly EdgeRow[]> {
   const perPart = await settleAll(
     parts.map(
       (part) => () =>
-        backend.findEdgesConnectedTo({
+        dispatch(source, "findEdgesConnectedTo", {
           graphId,
           nodeKind: part.kind,
           nodeId: part.id,
@@ -461,7 +467,7 @@ async function readConnectedRowsPerPart(
  */
 export async function readCompositionWindowConflict(
   registry: KindRegistry,
-  backend: GraphReadBackend,
+  backend: StatementSource,
   graphId: string,
   writes: CompositionWindowWrites,
   options: Readonly<{
@@ -535,6 +541,7 @@ function wholeOf(
 
 /** The surface the fenced decision reads through and fences on. */
 export type CompositionWindowTarget = GraphReadBackend &
+  LegacyStatementSource &
   Pick<GraphBackend, "capabilities" | "commands" | "dialect" | "execute">;
 
 declare const COMPOSITION_WINDOW_VERDICT_BRAND: unique symbol;
@@ -734,17 +741,18 @@ export async function withDecidedCompositionWindows<Output>(
   verdict: CompositionWindowVerdict,
   write: () => Promise<Output>,
 ): Promise<Output> {
-  if (openCompositionWindowVerdicts.has(target)) {
+  const transaction = gatewaySessionBackend(target);
+  if (openCompositionWindowVerdicts.has(transaction)) {
     throw new ConfigurationError(
       "A composition window verdict is already open on this transaction.",
       { code: "COMPOSITION_WINDOW_VERDICT_NESTED" },
     );
   }
-  openCompositionWindowVerdicts.set(target, verdict);
+  openCompositionWindowVerdicts.set(transaction, verdict);
   try {
     return await write();
   } finally {
-    openCompositionWindowVerdicts.delete(target);
+    openCompositionWindowVerdicts.delete(transaction);
   }
 }
 
@@ -907,7 +915,7 @@ function compositionWholeOf(
  */
 export async function readCompositionWindowOverlaps(
   registry: KindRegistry,
-  backend: Pick<GraphReadBackend, "findEdgesByKind">,
+  backend: StatementSource,
   graphId: string,
   edgeKinds: readonly string[],
 ): Promise<

@@ -20,6 +20,7 @@ import {
   createStoreWithSchema,
   defineGraph,
   defineNode,
+  type Store,
 } from "../src";
 import { generateVectorlessPostgresMigrationSQL } from "../src/backend/drizzle/ddl";
 import {
@@ -31,16 +32,21 @@ import {
   createPostgresBackend,
 } from "../src/backend/drizzle/postgres";
 import { postgresFenceSql } from "../src/backend/drizzle/postgres-fence-sql";
+import { isClearTableDrainConflictError } from "../src/backend/schema-clear-fence";
 import { SavepointRecoveryFailure } from "../src/backend/session-savepoint";
+import { postgresServerSqlState } from "../src/backend/statement-failure-evidence";
 import {
   TransactionCallRefusedError,
+  TransactionConflictError,
   TransactionDoomedError,
+  TransactionRolledBackError,
 } from "../src/errors";
 import {
   ConfigurationError,
   UnsupportedBackendCapabilityError,
 } from "../src/errors-entry";
 import { requireDefined } from "../src/utils/presence";
+import { isRetryableConflictError } from "../src/utils/sql-errors";
 import { createGate } from "./concurrency-utils";
 
 const Person = defineNode("Person", {
@@ -162,7 +168,11 @@ function instrumentPgliteRejectingPostgresLockPrimitives(
 
 function instrumentPgliteTxQueries(
   client: PGlite,
-  onQuery: (sqlText: string, run: () => Promise<unknown>) => Promise<unknown>,
+  onQuery: (
+    sqlText: string,
+    run: () => Promise<unknown>,
+    runInstead: (replacementSql: string) => Promise<unknown>,
+  ) => Promise<unknown>,
 ): void {
   function wrapTx(tx: PgliteTransactionHandle): PgliteTransactionHandle {
     return new Proxy(tx, {
@@ -173,7 +183,11 @@ function instrumentPgliteTxQueries(
         if (property !== "query") return bound;
         return (...args: unknown[]) => {
           const sqlText = typeof args[0] === "string" ? args[0] : "";
-          return onQuery(sqlText, () => bound(...args) as Promise<unknown>);
+          return onQuery(
+            sqlText,
+            () => bound(...args) as Promise<unknown>,
+            (replacementSql) => bound(replacementSql) as Promise<unknown>,
+          );
         };
       },
     });
@@ -1724,6 +1738,280 @@ describe("adopted tx.clear() on a schema-managed Store", () => {
       ).resolves.toMatchObject({ name: "After" });
     } finally {
       await client.close();
+    }
+  });
+});
+
+/**
+ * A statement the server rejects with `sqlState`, sent in place of the one
+ * the driver was asked to run: a real server error, so it aborts the
+ * transaction, or the savepoint it runs in, as a lock timeout or a deadlock
+ * on that statement would.
+ */
+function serverErrorStatement(sqlState: string): string {
+  return `DO $$ BEGIN RAISE EXCEPTION 'injected server error' USING ERRCODE = '${sqlState}'; END $$`;
+}
+
+const CLEAR_TABLE_DRAIN_NOWAIT = /LOCK TABLE[\s\S]*EXCLUSIVE MODE NOWAIT/i;
+const CLEAR_TABLE_DRAIN_SAVEPOINT =
+  /^SAVEPOINT\s+"?typegraph_clear_table_drain/i;
+const SAVEPOINT_OPEN = /^\s*SAVEPOINT\b/i;
+const SAVEPOINT_CLOSE = /^\s*(RELEASE|ROLLBACK\s+TO)\b/i;
+
+/** One statement a call sent, by its text and which occurrence of it it was. */
+type SentStatement = Readonly<{ text: string; occurrence: number }>;
+
+type ClearFenceFixture = Readonly<{
+  store: Store<ClearFenceGraph>;
+  /** Every statement the store's transactions sent, in order. */
+  sent: string[];
+  /**
+   * Makes the server reject the first statement after this call that
+   * `matches`, with `sqlState`, in place of running it; returns whether that
+   * happened, readable once the call under test settled.
+   */
+  rejectNext: (
+    matches: (sqlText: string) => boolean,
+    sqlState: string,
+  ) => () => boolean;
+  disarm: () => void;
+  close: () => Promise<void>;
+}>;
+
+type ClearFenceMechanism = "advisory" | "row";
+
+function clearFenceGraph(mechanism: ClearFenceMechanism) {
+  return defineGraph({
+    id: `pg_clear_fence_gateway_${mechanism}`,
+    nodes: { Person: { type: Person } },
+    edges: {},
+  });
+}
+
+type ClearFenceGraph = ReturnType<typeof clearFenceGraph>;
+
+async function openClearFenceFixture(
+  mechanism: ClearFenceMechanism,
+): Promise<ClearFenceFixture> {
+  const client = await PGlite.create();
+  await client.exec(generateVectorlessPostgresMigrationSQL());
+  const sent: string[] = [];
+  let rejection:
+    | Readonly<{
+        matches: (sqlText: string) => boolean;
+        sqlState: string;
+        fired: { value: boolean };
+      }>
+    | undefined;
+  instrumentPgliteTxQueries(client, (sqlText, run, runInstead) => {
+    sent.push(sqlText);
+    if (rejection?.matches(sqlText) !== true) return run();
+    const { sqlState, fired } = rejection;
+    rejection = undefined;
+    fired.value = true;
+    return runInstead(serverErrorStatement(sqlState));
+  });
+  const backend = createPostgresBackend(drizzlePglite(client), {
+    vector: false,
+    ...(mechanism === "row" ?
+      {
+        capabilities: {
+          writeFence: {
+            mechanism: "row",
+            drain: "table-lock",
+            conflict: "wait",
+          },
+        },
+      }
+    : {}),
+  });
+  const store = createAdapterStore(clearFenceGraph(mechanism), backend);
+  await store.nodes.Person.create({ email: "seed@example.com", name: "Seed" });
+  return {
+    store,
+    sent,
+    rejectNext: (matches, sqlState) => {
+      const fired = { value: false };
+      rejection = { matches, sqlState, fired };
+      return () => fired.value;
+    },
+    disarm: () => {
+      rejection = undefined;
+    },
+    close: () => client.close(),
+  };
+}
+
+/** The name of `error`'s class, or what settled when nothing was thrown. */
+function outcomeName(error: unknown): string {
+  if (error === undefined) return "settled";
+  return error instanceof Error ? error.constructor.name : typeof error;
+}
+
+/**
+ * Every statement `statements`, those a fresh `tx.clear()` sent, sent outside
+ * any savepoint before it opened its table drain's savepoint: the statements
+ * whose server error aborts the whole transaction.
+ */
+function statementsOutsideSavepointsBeforeDrain(
+  statements: readonly string[],
+): readonly SentStatement[] {
+  const seen = new Map<string, number>();
+  const outside: SentStatement[] = [];
+  let depth = 0;
+  for (const text of statements) {
+    if (CLEAR_TABLE_DRAIN_SAVEPOINT.test(text.trim())) break;
+    const occurrence = (seen.get(text) ?? 0) + 1;
+    seen.set(text, occurrence);
+    if (SAVEPOINT_OPEN.test(text)) {
+      depth += 1;
+      continue;
+    }
+    if (SAVEPOINT_CLOSE.test(text)) {
+      if (/^\s*RELEASE\b/i.test(text)) depth -= 1;
+      continue;
+    }
+    if (depth === 0) outside.push({ text, occurrence });
+  }
+  return outside;
+}
+
+class RollBackClear extends Error {}
+
+describe("tx.clear() fence statements through the write gateway (PostgreSQL)", () => {
+  it("leaves the transaction usable and the clear retryable after a NOWAIT table-drain conflict (G1)", async () => {
+    for (const mechanism of ["advisory", "row"] as const) {
+      const fixture = await openClearFenceFixture(mechanism);
+      try {
+        const outcome = await fixture.store.transaction(async (tx) => {
+          const injected = fixture.rejectNext(
+            (sqlText) => CLEAR_TABLE_DRAIN_NOWAIT.test(sqlText),
+            "55P03",
+          );
+          const conflict = await captureRejection(tx.clear());
+          fixture.disarm();
+          const visible = await tx.nodes.Person.find();
+          await tx.clear();
+          await tx.nodes.Person.create({
+            email: "after-retry@example.com",
+            name: "After Retry",
+          });
+          return {
+            mechanism,
+            injected: injected(),
+            conflict: outcomeName(conflict),
+            retryable: isRetryableConflictError(conflict),
+            drainConflict: isClearTableDrainConflictError(conflict),
+            conflictCause: postgresServerSqlState(conflict),
+            visible: visible.map((person) => person.name),
+          };
+        });
+
+        expect(outcome).toEqual({
+          mechanism,
+          injected: true,
+          conflict: TransactionConflictError.name,
+          retryable: true,
+          drainConflict: true,
+          conflictCause: "55P03",
+          visible: ["Seed"],
+        });
+        const committed = await fixture.store.nodes.Person.find();
+        expect({
+          mechanism,
+          committed: committed.map((person) => person.name),
+        }).toEqual({ mechanism, committed: ["After Retry"] });
+      } finally {
+        await fixture.close();
+      }
+    }
+  });
+
+  it("refuses the next call without sending a statement once a statement a fresh tx.clear() sends outside a savepoint aborts the transaction (G3)", async () => {
+    for (const mechanism of ["advisory", "row"] as const) {
+      const fixture = await openClearFenceFixture(mechanism);
+      try {
+        const cleanRun: string[] = [];
+        await captureRejection(
+          fixture.store.transaction(async (tx) => {
+            const from = fixture.sent.length;
+            await tx.clear();
+            cleanRun.push(...fixture.sent.slice(from));
+            throw new RollBackClear();
+          }),
+        );
+        const candidates = statementsOutsideSavepointsBeforeDrain(cleanRun);
+        // The fence's own statements are among them: the isolation probe and
+        // the blocking Position 0, 1 and 2 locks of a fresh ("acquire") clear.
+        const fenceStatements = candidates.filter(({ text }) =>
+          /transaction_isolation|pg_advisory_xact_lock|typegraph_fences|FOR UPDATE/i.test(
+            text,
+          ),
+        );
+        expect({
+          mechanism,
+          fenceStatementsCovered: fenceStatements.length >= 4,
+          cleanRun,
+        }).toMatchObject({ mechanism, fenceStatementsCovered: true });
+
+        const observed: Readonly<Record<string, unknown>>[] = [];
+        const expected: Readonly<Record<string, unknown>>[] = [];
+        for (const candidate of candidates) {
+          for (const sqlState of ["55P03", "40P01"]) {
+            const at = `${mechanism} ${sqlState} at #${String(candidate.occurrence)} ${candidate.text.replaceAll(/\s+/g, " ").trim()}`;
+            let occurrences = 0;
+            const injected = fixture.rejectNext((sqlText) => {
+              if (sqlText !== candidate.text) return false;
+              occurrences += 1;
+              return occurrences === candidate.occurrence;
+            }, sqlState);
+            let clearFailure: unknown;
+            let nextCall: unknown;
+            let sentAfterAbort: readonly string[] = [];
+            const transaction = await captureRejection(
+              fixture.store.transaction(async (tx) => {
+                clearFailure = await captureRejection(tx.clear());
+                fixture.disarm();
+                const from = fixture.sent.length;
+                nextCall = await captureRejection(tx.nodes.Person.find());
+                sentAfterAbort = fixture.sent.slice(from);
+              }),
+            );
+
+            observed.push({
+              at,
+              injected: injected(),
+              clear: postgresServerSqlState(clearFailure),
+              nextCall: outcomeName(nextCall),
+              nextCallCause: postgresServerSqlState(nextCall),
+              sentAfterAbort,
+              transaction: outcomeName(transaction),
+              transactionCause: postgresServerSqlState(transaction),
+            });
+            expected.push({
+              at,
+              injected: true,
+              clear: sqlState,
+              nextCall: TransactionDoomedError.name,
+              nextCallCause: sqlState,
+              sentAfterAbort: [],
+              // The closing COMMIT is answered with ROLLBACK: the outcome
+              // comes from that reply (G4), with the abort as its cause, and
+              // a deadlock is reported as the retryable conflict it is.
+              transaction:
+                sqlState === "40P01" ?
+                  TransactionConflictError.name
+                : TransactionRolledBackError.name,
+              transactionCause: sqlState,
+            });
+          }
+        }
+        expect(observed).toEqual(expected);
+        const surviving = await fixture.store.nodes.Person.find();
+        expect(surviving.map((person) => person.name)).toEqual(["Seed"]);
+      } finally {
+        await fixture.close();
+      }
     }
   });
 });

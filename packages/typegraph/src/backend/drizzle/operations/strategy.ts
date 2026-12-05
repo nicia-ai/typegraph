@@ -680,9 +680,9 @@ export type CommonOperationStrategy = Readonly<{
   buildCheckUniqueBatch: (params: CheckUniqueBatchParams) => SQL;
   /**
    * The edge-claim statements, in the order the driver issues them: the
-   * decision-free lock that reports the committed holder, the incumbent read
-   * for claims no read probe covers, then — only for a foreign holder — the
-   * conditional takeover. Members of this interface rather than dialect
+   * incumbent read for claims no read probe covers, the decision-free lock
+   * that reports the committed holder of every claim no incumbent refused,
+   * then — only for a foreign holder — the conditional takeover. Members of this interface rather than dialect
    * helpers, so the type checker forces both dialects to have them.
    */
   buildLockEdgeClaims: (
@@ -1592,7 +1592,7 @@ function createCommonOperationStrategy(
       params: ClaimEdgeCardinalityParams,
       timestamp: string,
     ): SQL {
-      return buildLockEdgeClaimGuarded(tables, dialect, params, timestamp);
+      return buildLockEdgeClaimGuarded(tables, params, timestamp);
     },
     buildTakeOverEdgeClaim(
       params: ClaimEdgeCardinalityParams,

@@ -1,4 +1,8 @@
-import { type GraphBackend } from "../backend/types";
+import {
+  dispatch,
+  type KeyedSource,
+  operationFacts,
+} from "../backend/statements";
 import { parseRecordedInstant, type ReadCoordinate } from "../core/temporal";
 import { ConfigurationError, ValidationError } from "../errors";
 import {
@@ -9,7 +13,7 @@ import { compileTemporalFilter } from "../query/compiler/temporal";
 import { decodeCursor, encodeCursor } from "../query/cursor";
 import { getDialect } from "../query/dialect";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { compareCodePoints } from "../utils/compare";
 import { sha256Hex } from "../utils/hash";
 import { requireDefined } from "../utils/presence";
@@ -104,7 +108,7 @@ function adjacencyDirection(value: unknown): "out" | "in" | "both" {
 export async function readRecordedAdjacency(
   params: Readonly<{
     graphId: string;
-    backend: GraphBackend;
+    backend: KeyedSource<"execute">;
     binding: RecordedReadBinding | undefined;
     origin: () => Promise<RecordedAnchorOwner | undefined>;
     root: Reference;
@@ -186,7 +190,7 @@ export async function readRecordedAdjacency(
       : ["out", "in"]
     : [direction];
   const candidates: Candidate[] = [];
-  const binaryText = getDialect(backend.dialect).binaryText;
+  const binaryText = getDialect(operationFacts(backend).dialect).binaryText;
   const temporal = (alias: string) =>
     compileTemporalFilter({
       mode: coordinate.valid.mode,
@@ -220,8 +224,10 @@ export async function readRecordedAdjacency(
     return empty;
   }
   const roots = await withRecordedRelationsPrecondition(
-    backend.execute(
-      asCompiledRowsSql(
+    dispatch(
+      backend,
+      "execute",
+      asCompiledSelectSql(
         sql`SELECT 1 WHERE ${nodeVisible(sql`${root.kind}`, sql`${root.id}`)}`,
       ),
     ),
@@ -240,8 +246,10 @@ export async function readRecordedAdjacency(
         after?.phase === phase && after.kind === kind ? after : undefined;
       const remaining = candidateLimit + 1 - candidates.length;
       const rows = await withRecordedRelationsPrecondition(
-        backend.execute<Record<string, unknown>>(
-          asCompiledRowsSql(sql`
+        dispatch<Record<string, unknown>>(
+          backend,
+          "execute",
+          asCompiledSelectSql(sql`
             SELECT e.*,
               CASE WHEN ${temporal("e")}
                 ${direction === "both" && phase === "in" ? sql`AND NOT (e.from_kind = ${root.kind} AND e.from_id = ${root.id})` : sql.raw("")}

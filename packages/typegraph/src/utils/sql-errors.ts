@@ -66,15 +66,54 @@ const POSTGRES_UNDEFINED_RELATION_PATTERN =
  * `.message` with the query text.
  */
 const POSTGRES_UNDEFINED_TABLE_CODE = "42P01";
-const POSTGRES_UNIQUE_VIOLATION_CODE = "23505";
+export const POSTGRES_UNIQUE_VIOLATION_CODE = "23505";
 const POSTGRES_NOT_NULL_VIOLATION_CODE = "23502";
 const POSTGRES_FAILED_TRANSACTION_CODE = "25P02";
 
-/** A later statement was refused because an earlier PostgreSQL statement failed. */
+// Refusals TypeGraph raised in place of a statement it did not send, because
+// the evidence of an earlier failure proved the engine had aborted the level
+// the statement would run in.
+// Shared across package copies (ESM and CJS): the refusal one copy's gateway
+// raised is classified by another copy's caller.
+const REFUSED_AS_ABORTED_KEY: unique symbol = typeGraphGlobalSymbol(
+  "refused-as-aborted-v1",
+);
+const globalWithRefusedAsAborted = globalThis as typeof globalThis &
+  Readonly<{ [REFUSED_AS_ABORTED_KEY]?: WeakSet<object> }>;
+const REFUSED_AS_ABORTED =
+  globalWithRefusedAsAborted[REFUSED_AS_ABORTED_KEY] ??
+  (() => {
+    const refusals = new WeakSet<object>();
+    Object.defineProperty(globalWithRefusedAsAborted, REFUSED_AS_ABORTED_KEY, {
+      configurable: false,
+      enumerable: false,
+      value: refusals,
+      writable: false,
+    });
+    return refusals;
+  })();
+
+/**
+ * Marks `refusal`, raised in place of a statement TypeGraph did not send to a
+ * PostgreSQL transaction (or savepoint unit) the engine had already aborted,
+ * as the refusal the engine would have answered that statement with: `25P02`
+ * ({@link isPostgresFailedTransactionError}). Returns it.
+ */
+export function refusedAsAbortedTransaction<E extends object>(refusal: E): E {
+  REFUSED_AS_ABORTED.add(refusal);
+  return refusal;
+}
+
+/**
+ * A later statement was refused because an earlier PostgreSQL statement
+ * failed: by the server (`25P02`), or by TypeGraph before sending it, on the
+ * evidence that the server had aborted ({@link refusedAsAbortedTransaction}).
+ */
 export function isPostgresFailedTransactionError(error: unknown): boolean {
   for (const link of errorChain(error)) {
+    if (!canReadProperty(link)) continue;
     if (
-      canReadProperty(link) &&
+      REFUSED_AS_ABORTED.has(link) ||
       Reflect.get(link, "code") === POSTGRES_FAILED_TRANSACTION_CODE
     )
       return true;
@@ -92,7 +131,9 @@ export function isPostgresFailedTransactionError(error: unknown): boolean {
  * waits for the winner and is then handed the conflict the winner's commit
  * produced — `unique_violation` (23505) from `pg_type`/`pg_class` for a racing
  * CREATE, `duplicate_column` (42701) for a racing `ALTER TABLE ... ADD COLUMN
- * IF NOT EXISTS`, and `duplicate_object` (42710) for a racing named constraint.
+ * IF NOT EXISTS`, `duplicate_object` (42710) for a racing named constraint, and
+ * `duplicate_table` (42P07) when the racing CREATE TABLE's relation commits
+ * before the loser's catalog insert reaches `pg_type`.
  * Retrying once after that wait observes the committed object and succeeds; a
  * failure the retry cannot clear stays loud.
  */
@@ -100,6 +141,7 @@ const POSTGRES_CONCURRENT_DDL_RACE_SQL_STATES = [
   POSTGRES_UNIQUE_VIOLATION_CODE,
   "42701",
   "42710",
+  "42P07",
 ] as const;
 
 /**

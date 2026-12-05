@@ -26,7 +26,7 @@ import type {
 } from "../../../src/backend/types";
 import type { InitialQueryBuilder } from "../../../src/query";
 import type { BatchableQuery } from "../../../src/query/builder/types";
-import { TRANSACTION_RUNTIME } from "../../../src/store/types";
+import { transactionRuntime } from "../../../src/store/operation-scope";
 import { requireDefined } from "../../../src/utils/presence";
 import { type IntegrationStore, integrationTestGraph } from "./fixtures";
 import type { IntegrationTestContext } from "./test-context";
@@ -275,7 +275,7 @@ export function registerReadEntryPointIntegrationTests(
         "executeOn(Store transaction)": {
           run: (read) =>
             store.transaction((tx) =>
-              read.executeOn(tx[TRANSACTION_RUNTIME].backend),
+              read.executeOn(requireDefined(transactionRuntime(tx)).backend),
             ),
           rows: "this database",
         },
@@ -437,7 +437,7 @@ export function registerReadEntryPointIntegrationTests(
           const cells: Record<string, () => Promise<unknown>> = {
             execute: () => read.execute(),
             "executeOn(its transaction)": () =>
-              read.executeOn(tx[TRANSACTION_RUNTIME].backend),
+              read.executeOn(requireDefined(transactionRuntime(tx)).backend),
             ...(embeds &&
               read.compileOneStatementBatchItem !== undefined && {
                 "tx.batchOnce": () =>

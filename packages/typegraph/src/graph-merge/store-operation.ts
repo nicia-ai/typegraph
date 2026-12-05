@@ -4,6 +4,11 @@ import { z } from "zod";
 import { statementExecutionMembers } from "../backend/capabilities/bind";
 import { statementExecutionVerdict } from "../backend/capabilities/resolve";
 import { isOptimisticRetryTier } from "../backend/capabilities/retried-unit";
+import {
+  dispatch,
+  type StatementSource,
+  unoverlaid,
+} from "../backend/statements";
 import { type GraphBackend } from "../backend/types";
 import {
   assertGraphAllocationOwner,
@@ -16,7 +21,7 @@ import { type JsonValue } from "../core/types";
 import { storeOperationsTableName } from "../query/compiler/schema";
 import { sql } from "../query/sql-fragment";
 import {
-  asCompiledRowsSql,
+  asCompiledSelectSql,
   asCompiledWriteStatementSql,
 } from "../query/sql-intent";
 import {
@@ -28,9 +33,10 @@ import {
 import { lockStoreWriteFence } from "../store/operations/write-fence-prelude";
 import { recordedAnchorOwner } from "../store/recorded-anchor-origin";
 import {
-  readRecordedClock,
+  readRecordedClockFrom,
   withTransactionPreCommitHook,
 } from "../store/recorded-capture";
+import { withRootRead } from "../store/statements";
 import { resolveTransactionReceipt } from "../store/transaction-receipt";
 import {
   type MeasurableTransactionContext,
@@ -415,11 +421,13 @@ async function decodeEvidence(
 
 async function readOperation<G extends GraphDef>(
   store: Store<G>,
-  backend: Pick<GraphBackend, "execute">,
+  source: StatementSource,
   lookup: StoreOperationLookup,
 ): Promise<StoreOperationEvidence | undefined> {
-  const rows = await backend.execute<StoredOperationRow>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<StoredOperationRow>(
+    source,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT origins.origin, operations.operation_digest, operations.evidence
       FROM ${store.revisionSchema.revisionOriginsTable} origins
       LEFT JOIN ${sql.identifier(storeOperationsTableName(store.revisionSchema))} operations
@@ -451,7 +459,9 @@ export async function getStoreOperation<G extends GraphDef>(
     assertStoreOperationSupport(store);
     const lookup = await validateLookup(input);
     await assertTargetScope(store, lookup.target);
-    const evidence = await readOperation(store, storeBackend(store), lookup);
+    const evidence = await withRootRead(store, (operation) =>
+      readOperation(store, operation, lookup),
+    );
     if (evidence !== undefined && lookup.expectedDigest !== undefined)
       assertOperationPayload(
         lookup.expectedDigest,
@@ -495,8 +505,8 @@ export async function operateStore<G extends GraphDef>(
     const { operationDigest, ...payload } = normalized.data;
     const request = { ...payload, target: validated.data.target };
     await assertTargetScope(store, request.target);
-    const activeSchema = await storeBackend(store).getActiveSchema(
-      store.graphId,
+    const activeSchema = await withRootRead(store, (operation) =>
+      dispatch(operation, "getActiveSchema", store.graphId),
     );
     type Pending = { evidence?: StoreOperationEvidence } & Readonly<{
       result: JsonValue;
@@ -515,11 +525,12 @@ export async function operateStore<G extends GraphDef>(
         // operation the callback entered, beneath any surface its session
         // hands out (a history Store's capture surface refuses raw SQL), as
         // every recorded control statement does.
-        const backend = pending.operation.control;
+        const control = unoverlaid(pending.operation);
+        const controlBackend = pending.operation.control;
         const recorded =
           store.historyEnabled ?
-            await readRecordedClock(
-              backend,
+            await readRecordedClockFrom(
+              control,
               store.revisionSchema,
               store.graphId,
             )
@@ -538,8 +549,10 @@ export async function operateStore<G extends GraphDef>(
         };
         // Serialize before executing SQL; a failure still rolls back native rows and sidecars.
         const serialized = JSON.stringify(evidence);
-        const { executeStatement } = requireOperationStatementMembers(backend);
-        await executeStatement(
+        requireOperationStatementMembers(controlBackend);
+        await dispatch(
+          control,
+          "executeStatement",
           asCompiledWriteStatementSql(sql`
             INSERT INTO ${sql.identifier(storeOperationsTableName(store.revisionSchema))}
               (graph_id, origin, scope, idempotency_key, operation_digest, evidence)
@@ -573,7 +586,7 @@ export async function operateStore<G extends GraphDef>(
             { cause },
           ),
       });
-      const previous = await readOperation(store, backend, request);
+      const previous = await readOperation(store, operation, request);
       if (previous !== undefined) {
         assertOperationPayload(
           operationDigest,
@@ -586,7 +599,11 @@ export async function operateStore<G extends GraphDef>(
       }
       const before =
         store.historyEnabled ?
-          await readRecordedClock(backend, store.revisionSchema, store.graphId)
+          await readRecordedClockFrom(
+            operation,
+            store.revisionSchema,
+            store.graphId,
+          )
         : undefined;
       attemptState.phase = "callback";
       const measured = await tx.measure(async (scoped) =>

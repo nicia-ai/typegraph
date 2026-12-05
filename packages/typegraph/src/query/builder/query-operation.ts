@@ -43,7 +43,9 @@
  *   own execution: nothing is held in flight across the awaits between pages,
  *   so a unit may open between pages, and the next page is then refused.
  */
+import { type StatementSource } from "../../backend/statements";
 import { type GraphBackend } from "../../backend/types";
+import { CompilerInvariantError } from "../../errors";
 
 const QUERY_OPERATION_SOURCE: unique symbol = Symbol(
   "typegraph.queryOperationSource",
@@ -110,13 +112,13 @@ export function queryOperationSourceOf<Backend>(
  * its refusal), and hand the result to everything the call runs. Pair it with
  * {@link exitQueryExecution} in a `finally` once the execution has settled.
  */
-export function enterQueryExecution<Backend>(
+function enterQueryExecution<Backend>(
   value: Readonly<{ backend: Backend }>,
 ): Backend;
-export function enterQueryExecution<Backend>(
+function enterQueryExecution<Backend>(
   value: Readonly<{ backend?: Backend | undefined }>,
 ): Backend | undefined;
-export function enterQueryExecution<Backend>(
+function enterQueryExecution<Backend>(
   value: Readonly<{ backend?: Backend | undefined }>,
 ): Backend | undefined {
   return carriesQueryOperationSource(value) ?
@@ -128,8 +130,31 @@ export function enterQueryExecution<Backend>(
  * Releases the execution {@link enterQueryExecution} admitted on `value`,
  * once that execution has settled; nothing for a read without a source.
  */
-export function exitQueryExecution(
-  value: Readonly<{ backend?: unknown }>,
-): void {
+function exitQueryExecution(value: Readonly<{ backend?: unknown }>): void {
   if (carriesQueryOperationSource(value)) value[QUERY_OPERATION_SOURCE].exit();
+}
+
+/**
+ * THE bracket of one execution (once per public terminal call, once per page
+ * of a stream): `run` receives the execution's statement source, the session
+ * the read was built in, admitted as a read call, or the configured backend,
+ * or `fallback`; and the execution is released once `run` settles. Call it
+ * after the call's refusals, a missing backend among them.
+ */
+export async function runQueryExecution<T>(
+  config: Readonly<{ backend?: StatementSource | undefined }>,
+  run: (source: StatementSource) => Promise<T>,
+  fallback?: StatementSource,
+): Promise<T> {
+  const source = enterQueryExecution(config) ?? fallback;
+  if (source === undefined) {
+    throw new CompilerInvariantError(
+      "A query execution started with no backend: its caller must refuse a missing backend first.",
+    );
+  }
+  try {
+    return await run(source);
+  } finally {
+    exitQueryExecution(config);
+  }
 }

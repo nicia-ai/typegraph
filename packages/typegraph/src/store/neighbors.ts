@@ -3,14 +3,12 @@ import {
   normalizeRequiredRowTimestamp,
   normalizeRowTimestamp,
 } from "../backend/row-mappers";
+import { dispatch, operationFacts } from "../backend/statements";
 import type { GraphBackend, RowProps } from "../backend/types";
 import type { AllNodeTypes, EdgeKinds, GraphDef } from "../core/define-graph";
 import type { TemporalMode } from "../core/types";
 import { ValidationError } from "../errors";
-import {
-  enterQueryExecution,
-  exitQueryExecution,
-} from "../query/builder/query-operation";
+import { runQueryExecution } from "../query/builder/query-operation";
 import type { ExecutableOneStatementRead } from "../query/builder/types";
 import { compileKindFilter } from "../query/compiler/predicate-utils";
 import type { SqlSchema } from "../query/compiler/schema";
@@ -24,7 +22,7 @@ import { jsonPointer } from "../query/json-pointer";
 import type { FieldTypeInfo } from "../query/schema-introspector";
 import { createSchemaIntrospector } from "../query/schema-introspector";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import type { KindRegistry } from "../registry";
 import { rowToEdge, rowToNode } from "./row-mappers";
 import type {
@@ -150,17 +148,18 @@ export function createNeighborRead<G extends GraphDef, K extends EdgeKinds<G>>(
   return {
     execute: async () => {
       if (options.edges.length === 0) return [];
-      const target = enterQueryExecution(ctx);
-      try {
-        return mapRows(
-          await target.execute<NeighborRow>(asCompiledRowsSql(query)),
-        );
-      } finally {
-        exitQueryExecution(ctx);
-      }
+      return runQueryExecution(ctx, async (source) =>
+        mapRows(
+          await dispatch<NeighborRow>(
+            source,
+            "execute",
+            asCompiledSelectSql(query),
+          ),
+        ),
+      );
     },
     compileOneStatementBatchItem: () => ({
-      query: asCompiledRowsSql(query),
+      query: asCompiledSelectSql(query),
       provenance: {
         graphId: ctx.graphId,
         executionTarget: backendDerivationRoot(ctx.backend),
@@ -204,17 +203,18 @@ export function createNeighborCountRead<
   return {
     execute: async () => {
       if (options.edges.length === 0) return 0;
-      const target = enterQueryExecution(ctx);
-      try {
-        return mapNeighborCountRows(
-          await target.execute<NeighborRow>(asCompiledRowsSql(query)),
-        );
-      } finally {
-        exitQueryExecution(ctx);
-      }
+      return runQueryExecution(ctx, async (source) =>
+        mapNeighborCountRows(
+          await dispatch<NeighborRow>(
+            source,
+            "execute",
+            asCompiledSelectSql(query),
+          ),
+        ),
+      );
     },
     compileOneStatementBatchItem: () => ({
-      query: asCompiledRowsSql(query),
+      query: asCompiledSelectSql(query),
       provenance: {
         graphId: ctx.graphId,
         executionTarget: backendDerivationRoot(ctx.backend),
@@ -326,7 +326,7 @@ function buildOrderValue(
   }
   return compileTypedJsonExtract({
     column: sql.raw("n.props"),
-    dialect: getDialect(ctx.backend.dialect),
+    dialect: getDialect(operationFacts(ctx.backend).dialect),
     fallback: "text",
     pointer: jsonPointer([orderBy.field]),
     valueType: resolveNodeOrderFieldType(ctx, orderBy.field)?.valueType,

@@ -3,6 +3,12 @@
 import { createLibraryConfig } from "@typegraph/eslint-config/library";
 
 import {
+  DECLARED_REFUSAL_CATCH_ALLOWLIST,
+  declaredRefusalCatchPlugin,
+  DOOM_CALL_ALLOWLIST,
+  EFFECT_COUNTER_ALLOWLIST,
+} from "./eslint/declared-refusal-catch.mjs";
+import {
   profileCovers,
   WRITE_PIPELINE_EXEMPTIONS,
   writePipelineBlocks,
@@ -26,6 +32,14 @@ const LOCALE_API_MESSAGE =
   "cross-process deadlocks and making result ordering flap between " +
   "environments. Use compareStrings from src/utils/compare (or toSorted() " +
   "with no comparator) for deterministic code-unit ordering.";
+
+const GC_OBSERVER_GLOBALS = ["FinalizationRegistry", "WeakRef"];
+
+const GC_OBSERVER_MESSAGE =
+  "FinalizationRegistry and WeakRef do not exist on Cloudflare workerd, so " +
+  "the library fails to load there, and collection timing is unspecified " +
+  "everywhere else. Release a lifetime from an explicit owner (an eviction, " +
+  "a dispose, or the extent of the call that holds it) instead.";
 
 const GLOBAL_SYMBOL_MESSAGE =
   "Register TypeGraph process-wide symbols through typeGraphGlobalSymbol so " +
@@ -274,7 +288,7 @@ const OPERATION_BRAND_MESSAGE =
   "type, to the mints.";
 
 const OPERATION_BRAND_TYPE_NAMES =
-  "/^(OperationScoped|OperationBackend|StatementBackend|Operation|TransactionSession|OperationEntry|EntryScope|StoreTransactionBackend|StoreSchemaWriteTransaction|StoreSchemaPreflightMember|StoreCommitSchemaVersionWithPreflight|StoreSetActiveVersionWithPreflight|StoreAdoptSchemaWriteTransaction|StoreAdoptedSchemaWriteTransaction)$/";
+  "/^(OperationScoped|OperationBackend|StatementBackend|Operation|TransactionSession|OperationEntry|EntryScope|StoreTransactionBackend|StoreSchemaWriteTransaction|StoreSchemaPreflightMember|StoreCommitSchemaVersionWithPreflight|StoreSetActiveVersionWithPreflight|StoreAdoptSchemaWriteTransaction|StoreAdoptedSchemaWriteTransaction|GrantedSchemaWriteTransaction|GrantedCommitSchemaVersionWithPreflight|GrantedSetActiveVersionWithPreflight|StatementKeys|KeyedSource|ReadSource|StatementOperation|StatementSource)$/";
 const OPERATION_MINT_NAMES =
   "/^(enterOperation|openTransactionSession|scopeWriteFrameTarget|storeSchemaWriteTransaction|storeCommitSchemaVersionWithPreflight|storeSetActiveVersionWithPreflight|storeAdoptSchemaWriteTransaction)$/";
 const OPERATION_BRAND_CONTEXT =
@@ -341,6 +355,29 @@ const SETTLE_BRANCH_RESTRICTIONS = [
   },
 ];
 
+// The statement facade's key is read by the write-pipeline and bundle-member
+// scanners to see which backend member a `dispatch` runs or a `hasStatement`
+// probes. A computed key, a renamed import or a namespace import would hide
+// the member from both, so the key is a string literal and the two facade
+// functions are called by their own names.
+const STATEMENT_KEY_MESSAGE =
+  'Call dispatch / hasStatement by name with a string-literal key (dispatch(source, "insertNode", params)): the write-pipeline and bundle-member scanners read the key to see which backend member runs.';
+const STATEMENT_FACADE_FUNCTIONS = "/^(dispatch|hasStatement)$/";
+export const STATEMENT_KEY_RESTRICTIONS = [
+  {
+    selector: `CallExpression[callee.name=${STATEMENT_FACADE_FUNCTIONS}]:not([arguments.1.type="Literal"][arguments.1.value=/./])`,
+    message: STATEMENT_KEY_MESSAGE,
+  },
+  {
+    selector: `ImportDeclaration[source.value=/(^|\\/)statements$/] ImportSpecifier[imported.name=${STATEMENT_FACADE_FUNCTIONS}]:not([local.name=${STATEMENT_FACADE_FUNCTIONS}])`,
+    message: STATEMENT_KEY_MESSAGE,
+  },
+  {
+    selector: `ImportDeclaration[source.value=/(^|\\/)statements$/] ImportNamespaceSpecifier`,
+    message: STATEMENT_KEY_MESSAGE,
+  },
+];
+
 // Every no-restricted-syntax block below starts from this list: these
 // guardrails apply to the whole library source, and a block that set only some
 // of them would silently switch the others off for its files.
@@ -349,6 +386,7 @@ export const SOURCE_WIDE_RESTRICTIONS = [
   ...INTEROP_PROBE_RESTRICTIONS,
   ...OPERATION_BRAND_RESTRICTIONS,
   ...SETTLE_BRANCH_RESTRICTIONS,
+  ...STATEMENT_KEY_RESTRICTIONS,
 ];
 
 // The dialect ban, named once so every block that also needs it can respell
@@ -953,6 +991,27 @@ const WRITE_PIPELINE_PROFILES = [
   },
 ];
 
+/**
+ * The block lifting `rule` for the files `allowlist` names, or none when it
+ * names none (flat config refuses an empty `files`).
+ *
+ * @param {string} name
+ * @param {string} rule
+ * @param {Readonly<Record<string, string>>} allowlist
+ */
+function writeBoundaryAllowlistBlocks(name, rule, allowlist) {
+  const files = Object.keys(allowlist);
+  return files.length === 0 ?
+      []
+    : [
+        {
+          name: `typegraph/write-boundary/${name}`,
+          files,
+          rules: { [rule]: "off" },
+        },
+      ];
+}
+
 const LINT_BLOCKS = [
   ...createLibraryConfig(import.meta.dirname, {
     ignores: [
@@ -1062,6 +1121,13 @@ const LINT_BLOCKS = [
   // Whether a fan-out runs inside such a call is its caller's extent, which
   // no rule can see, so the ban covers the whole library source. No other
   // block sets this rule.
+  //
+  // The same block bans garbage-collection observers. Cloudflare workerd has
+  // no `FinalizationRegistry` or `WeakRef`, so a module that touches either
+  // fails to load there, and on every other runtime collection timing is
+  // unspecified: a lifetime the library depends on is released by an explicit
+  // owner (see `executeReadTemplate` in src/query/sql-intent.ts). No file is
+  // exempt.
   {
     files: ["src/**/*.ts"],
     rules: {
@@ -1072,6 +1138,18 @@ const LINT_BLOCKS = [
           property,
           message:
             "Use settleAll (src/utils/settle-all.ts): it starts every branch itself and settles every branch before it rejects, so a call counted as running on a transaction session stays in flight until its last statement settles.",
+        })),
+        ...GC_OBSERVER_GLOBALS.map((property) => ({
+          object: "globalThis",
+          property,
+          message: GC_OBSERVER_MESSAGE,
+        })),
+      ],
+      "no-restricted-globals": [
+        "error",
+        ...GC_OBSERVER_GLOBALS.map((name) => ({
+          name,
+          message: GC_OBSERVER_MESSAGE,
         })),
       ],
     },
@@ -1107,10 +1185,12 @@ const LINT_BLOCKS = [
       "src/backend/capabilities/catalog.ts",
       "src/backend/capabilities/lineage.ts",
       "src/backend/capabilities/recorded-time.ts",
+      "src/backend/kernel/api.ts",
       "src/backend/types.ts",
       "src/query/dialect/fulltext-strategy.ts",
       "src/query/dialect/types.ts",
       "src/query/dialect/vector-strategy.ts",
+      "tests/kernel/api.test-d.ts",
     ],
     rules: {
       "@typescript-eslint/no-invalid-void-type": [
@@ -1302,6 +1382,37 @@ const LINT_BLOCKS = [
       "no-restricted-syntax": ["error", ...BACKEND_CONSTRUCTION_RESTRICTIONS],
     },
   },
+
+  // The write boundary has one owner (`failAtBoundary`,
+  // `src/store/operation-scope.ts`). A declared refusal turned into a value
+  // outside `rowOutcome`, and a doom outside the boundary rule, are each a
+  // second spelling of its decision; the allowlists name, file by file, the
+  // sites that are not, with the reason (`eslint/declared-refusal-catch.mjs`).
+  {
+    name: "typegraph/write-boundary",
+    files: ["src/**/*.ts"],
+    plugins: { "typegraph-boundary": declaredRefusalCatchPlugin },
+    rules: {
+      "typegraph-boundary/no-declared-refusal-catch": "error",
+      "typegraph-boundary/no-unlisted-doom": "error",
+      "typegraph-boundary/no-unlisted-effect-counter": "error",
+    },
+  },
+  ...writeBoundaryAllowlistBlocks(
+    "refusal-catch-allowlist",
+    "typegraph-boundary/no-declared-refusal-catch",
+    DECLARED_REFUSAL_CATCH_ALLOWLIST,
+  ),
+  ...writeBoundaryAllowlistBlocks(
+    "doom-allowlist",
+    "typegraph-boundary/no-unlisted-doom",
+    DOOM_CALL_ALLOWLIST,
+  ),
+  ...writeBoundaryAllowlistBlocks(
+    "effect-counter-allowlist",
+    "typegraph-boundary/no-unlisted-effect-counter",
+    EFFECT_COUNTER_ALLOWLIST,
+  ),
 
   // The reference-backend tree (B5's `tests/reference/**`, not yet created):
   // the zone ban plus the construction ratchet. B5 EXTENDS this block's

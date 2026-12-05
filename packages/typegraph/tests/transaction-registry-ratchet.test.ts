@@ -247,6 +247,16 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "other",
     reason: "Cycle guard over Zod schemas.",
   },
+  "store/operation-scope.ts#handedOutSessions": {
+    keyedBy: "other",
+    reason:
+      "Marks a TransactionSession whose surface sessionSurface handed out, so installSessionCaptureOverrides refuses a later install (SESSION_SURFACE_HANDED_OUT). Keyed by the session object itself, never by a backend or target.",
+  },
+  "store/operation-scope.ts#openSession": {
+    keyedBy: "other",
+    reason:
+      "A TransactionSession's root calls whose kernel call no bracket started (SESSION_UNBRACKETED): held on the session itself and keyed by the kernel call objects, so the session's generation end can end them. No backend, target or native handle keys it.",
+  },
   "store/savepoint-state.ts#checkpoints": {
     keyedBy: "other",
     reason:
@@ -285,7 +295,11 @@ const TRANSACTION_BINDING_KEYED_BASELINE = 2;
 /** `"transaction" in x` probes in the Store layers. May only decrease. */
 // Portable node creation now takes its transaction disposition from the
 // admitted write frame rather than probing the backend surface.
-const TRANSACTION_MEMBER_PROBE_BASELINE = 4;
+// The write frame's combined-fence decision and the write-transaction
+// boundary decide a root through `isRootBackend` rather than probing the
+// backend surface: 4 -> 2. Identity maintenance tests its entry with
+// `isRootBackend` rather than probing the entry's handle: 2 -> 1.
+const TRANSACTION_MEMBER_PROBE_BASELINE = 1;
 
 const PRIMITIVE_FLAGS =
   ts.TypeFlags.StringLike |

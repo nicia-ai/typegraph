@@ -1,3 +1,4 @@
+import { dispatch, type StatementSource } from "../backend/statements";
 import { type ReadCoordinate } from "../core/temporal";
 import {
   ConfigurationError,
@@ -6,17 +7,13 @@ import {
 } from "../errors";
 import { type SqlSchema } from "../query/compiler/schema";
 import { sql } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { type KindRegistry } from "../registry/kind-registry";
 import { chunk } from "../utils/array";
 import { nowIso } from "../utils/date";
 import { requireDefined } from "../utils/presence";
 import { settleAll } from "../utils/settle-all";
-import type {
-  Backend,
-  IdentitySnapshot,
-  RawClosureClassRow,
-} from "./service-read";
+import type { IdentitySnapshot, RawClosureClassRow } from "./service-read";
 import {
   compareReferences,
   containsRef,
@@ -214,7 +211,7 @@ export function identityActiveKinds(
 }
 
 export async function loadSnapshot(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   coordinate?: ReadCoordinate,
@@ -430,12 +427,14 @@ type RawClosureMemberClassRow = RawClosureClassRow &
  * projection while the other is updated.
  */
 export async function readClosureRowsForGraph(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<readonly RawClosureMemberClassRow[]> {
-  return target.execute<RawClosureMemberClassRow>(
-    asCompiledRowsSql(sql`
+  return dispatch<RawClosureMemberClassRow>(
+    target,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT member_kind, member_id, class_kind, class_id
       FROM ${schema.identityClosureTable}
       WHERE graph_id = ${graphId}
@@ -475,7 +474,7 @@ export function closureMismatchError(
  * singletons carry none.
  */
 export async function assertClosureMatchesComponents(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   components: ReadonlyMap<string, readonly PlainNodeRef[]>,
@@ -545,18 +544,18 @@ export function selfAssertionError(
 }
 
 export async function requireLiveEndpoint(
-  target: Backend,
+  target: StatementSource,
   graphId: string,
   ref: PlainNodeRef,
 ): Promise<void> {
-  const row = await target.getNode(graphId, ref.kind, ref.id);
+  const row = await dispatch(target, "getNode", graphId, ref.kind, ref.id);
   if (row === undefined || row.deleted_at !== undefined) {
     throw new NodeNotFoundError(ref.kind, ref.id);
   }
 }
 
 export async function loadLiveReferences(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -576,8 +575,10 @@ export async function loadLiveReferences(
     return [...byKey.values()];
   }
   const matches = referenceCondition(sql`kind`, sql`id`, references);
-  const rows = await target.execute<Readonly<{ kind: string; id: string }>>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<Readonly<{ kind: string; id: string }>>(
+    target,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT kind, id
       FROM ${schema.nodesTable}
       WHERE graph_id = ${graphId}
@@ -589,7 +590,7 @@ export async function loadLiveReferences(
 }
 
 export async function requireLiveEndpoints(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -614,7 +615,7 @@ export async function requireLiveEndpoints(
  * documents are refused.
  */
 export async function requireStructuralEndpoints(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -631,8 +632,10 @@ export async function requireStructuralEndpoints(
   const presentKeys = new Set<string>();
   for (const refChunk of chunk(unique, chunkSize)) {
     const matches = referenceCondition(sql`kind`, sql`id`, refChunk);
-    const rows = await target.execute<Readonly<{ kind: string; id: string }>>(
-      asCompiledRowsSql(sql`
+    const rows = await dispatch<Readonly<{ kind: string; id: string }>>(
+      target,
+      "execute",
+      asCompiledSelectSql(sql`
         SELECT kind, id
         FROM ${schema.nodesTable}
         WHERE graph_id = ${graphId}

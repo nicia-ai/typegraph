@@ -271,8 +271,10 @@ type BrandAnalysis = Readonly<{
   widens: (source: ts.Type, target: ts.Type) => boolean;
   /** The signature returns the brand or hands it to a callback. */
   handsOutBrand: (signature: ts.Signature) => boolean;
-  /** A value of the type carries the brand or hands it to a callback. */
+  /** A value of the type can carry the brand or hand it to a callback. */
   supplies: (type: ts.Type) => boolean;
+  /** Every value of the type does: for a union, each arm. */
+  alwaysSupplies: (type: ts.Type) => boolean;
 }>;
 
 /** A member declared with an ECMAScript private name (`#name`). */
@@ -548,22 +550,48 @@ function brandAnalysis(scan: ScanProgram, phantom: Phantom): BrandAnalysis {
   }
 
   /**
-   * A value of the type hands the brand to a reader: it carries it, or it is
-   * a function that hands it to a callback (an opener whose callback receives
-   * the specialised transaction).
+   * A value of the type can hand the brand to a reader: it carries it, or it
+   * is a function that hands it to a callback (an opener whose callback
+   * receives the specialised transaction). A union can when any arm can, so
+   * producing one from an unbranded value is a forge.
    */
   function supplies(type: ts.Type): boolean {
     const target = resolved(type);
     if (target.isUnion()) {
       return target.types.some((constituent) => supplies(constituent));
     }
+    return suppliesItself(target);
+  }
+
+  /**
+   * Every value of the type hands the brand to a reader: a union only when
+   * each of its arms does. An operand this holds for already has the brand,
+   * so asserting it to a branded type forges nothing; an operand with even
+   * one unbranded arm could be that arm.
+   */
+  function alwaysSupplies(type: ts.Type): boolean {
+    const target = resolved(type);
+    if (target.isUnion()) {
+      return target.types.every((constituent) => alwaysSupplies(constituent));
+    }
+    return suppliesItself(target);
+  }
+
+  function suppliesItself(target: ts.Type): boolean {
     return (
       carries(target) ||
       signatures(target).some((signature) => handsOutBrand(signature))
     );
   }
 
-  return { hasBrand, carries, widens, handsOutBrand, supplies };
+  return {
+    hasBrand,
+    carries,
+    widens,
+    handsOutBrand,
+    supplies,
+    alwaysSupplies,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -735,7 +763,7 @@ export function forgeSites(
       if (
         (brand.supplies(asserted) ||
           (context !== undefined && brand.supplies(context))) &&
-        !brand.supplies(operand)
+        !brand.alwaysSupplies(operand)
       ) {
         routes.push("assertion");
       }

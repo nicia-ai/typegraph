@@ -3,14 +3,15 @@ import {
   sessionIsolationExpression,
   sessionReadsShareOneSnapshot,
 } from "../backend/graph-storage";
+import { dispatch, operationFacts } from "../backend/statements";
 import { UnsupportedBackendCapabilityError } from "../errors";
 import { sql } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
-import type { StatementBackend } from "./operation-scope";
+import { asCompiledSelectSql } from "../query/sql-intent";
+import type { OperationEntry } from "./operation-scope";
 
 /** Assert that reads through this transaction-bound target share one snapshot. */
 export async function assertSnapshotIsolation(
-  target: StatementBackend,
+  target: OperationEntry,
   graphId: string,
   operation: string,
 ): Promise<void> {
@@ -19,8 +20,12 @@ export async function assertSnapshotIsolation(
   const isolationRows =
     expression === undefined ?
       []
-    : await target.execute<Readonly<{ transaction_isolation: unknown }>>(
-        asCompiledRowsSql(sql`SELECT ${expression} AS "transaction_isolation"`),
+    : await dispatch<Readonly<{ transaction_isolation: unknown }>>(
+        target,
+        "execute",
+        asCompiledSelectSql(
+          sql`SELECT ${expression} AS "transaction_isolation"`,
+        ),
       );
   const isolation = normalizeGraphCommandIsolation(
     isolationRows[0]?.transaction_isolation,
@@ -29,7 +34,7 @@ export async function assertSnapshotIsolation(
     throw new UnsupportedBackendCapabilityError(
       operation,
       "repeatableReadSnapshot",
-      { graphId, dialect: target.dialect, isolation },
+      { graphId, dialect: operationFacts(target).dialect, isolation },
       "Use a backend that provides a snapshot transaction, and on PostgreSQL exposes its effective isolation through fenceSql.",
     );
   }

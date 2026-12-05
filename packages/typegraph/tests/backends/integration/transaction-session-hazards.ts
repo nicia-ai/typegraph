@@ -2836,15 +2836,20 @@ export function registerTransactionSessionHazardTests(
         const statements = savepointStatements(backend);
         const [store] = await createStoreWithSchema(graph, backend);
         // The moment a call is released is the earliest a unit beside it can
-        // open: the sibling unit is opened there, synchronously, once the
-        // create's call releases the session, before anything else runs.
-        const exitCall = operationScope.exitCall;
+        // open: the sibling unit is opened there, once the create's call has
+        // settled and released the session (`runSettledCall`), in the first
+        // reaction to its settlement, before anything awaiting it runs.
+        const runSettledCall = operationScope.runSettledCall;
         let onRelease: (() => void) | undefined;
         const released = vi
-          .spyOn(operationScope, "exitCall")
-          .mockImplementation((entry) => {
-            exitCall(entry);
-            onRelease?.();
+          .spyOn(operationScope, "runSettledCall")
+          .mockImplementation((entry, run) => {
+            const settled = runSettledCall(entry, run);
+            settled.then(
+              () => onRelease?.(),
+              () => onRelease?.(),
+            );
+            return settled;
           });
         try {
           const { result, receipt } = await store.transactionWithReceipt(

@@ -68,10 +68,12 @@ import { settingScopeOfTransaction } from "../backend/transaction-local-settings
 import {
   ConfigurationError,
   TransactionCallRefusedError,
+  TransactionClosedError,
   TransactionDoomedError,
   UnsupportedBackendCapabilityError,
 } from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
+import { refusedAsAbortedTransaction } from "../utils/sql-errors";
 import {
   createSavepointRegistry,
   type SavepointRegistry,
@@ -240,6 +242,25 @@ export type NativeTransactionState = Readonly<{
     failure: Readonly<{ cause: unknown }> | undefined;
   }[];
   /**
+   * The savepoints established on the transaction's connection, outermost
+   * first: one entry from the moment its `SAVEPOINT` statement succeeded
+   * until its `RELEASE` or `ROLLBACK TO` is issued. A unit held for admission
+   * (`calls.unitDepth`) is not one until its savepoint is established. Read
+   * and written only by `src/backend/statement-failure-evidence.ts`.
+   */
+  establishedSavepoints: (
+    | Readonly<{
+        /** A Store unit's, or a member's own (`runSessionSavepoint`). */
+        owner: "store" | "member";
+        savepoint: string;
+      }>
+    | Readonly<{
+        /** An engine savepoint unit's, which the driver names. */
+        owner: "engine";
+        recovery: { failure: Readonly<{ cause: unknown }> | undefined };
+      }>
+  )[];
+  /**
    * The handles of this transaction on which a read of an engine built over
    * that handle is in flight, one entry per read, from its call until its
    * promise settles. Written only by `root-savepoint-units.ts`.
@@ -286,6 +307,42 @@ export type NativeTransactionState = Readonly<{
    * on every entrypoint that renders the port.
    */
   doom: { failure: Readonly<{ cause: unknown }> | undefined };
+  /**
+   * Whether the engine itself has ended this generation, as the evidence of
+   * a failed statement proved it (`end`, with that statement's failure as
+   * its cause): `"aborted"` once PostgreSQL aborted the whole transaction,
+   * `"ended"` once a SQLite session's end probe reported the transaction
+   * gone. Written only by {@link recordNativeGenerationEnd}; read by the
+   * statement refusal (`nativeStatementRefusal`). Unlike
+   * {@link doom} it does not refuse the commit of a transaction TypeGraph
+   * owns: that outcome is its `COMMIT`'s own reply.
+   */
+  generation: {
+    end: Readonly<{ state: "aborted" | "ended"; cause: unknown }> | undefined;
+    /**
+     * A statement PostgreSQL aborted at a level TypeGraph cannot name: a
+     * caller holding raw SQL may have its own savepoint open, so the server
+     * may have aborted only that savepoint, which the caller can roll back.
+     * Written by {@link recordUndeterminedNativeAbort}; read once, by the
+     * probe that ends a managed write session (`write-transaction.ts`).
+     */
+    undeterminedAbort: Readonly<{ cause: unknown }> | undefined;
+  };
+  /**
+   * The savepoint units no statement but the owned `ROLLBACK TO` may reach
+   * until they are rolled back, innermost last: one the engine aborted, and
+   * one a failure after an effect left pending. `unit` is its entry of
+   * {@link establishedSavepoints}, held past the end of that record (which
+   * ends before the unit's `ROLLBACK TO` is issued), and `depth` how many
+   * savepoints were established, it included. Read and written only by
+   * `src/backend/statement-failure-evidence.ts`.
+   */
+  failedUnits: Readonly<{
+    unit: object;
+    depth: number;
+    state: "aborted" | "pending";
+    cause: unknown;
+  }>[];
 }>;
 
 function createNativeTransactionState(): NativeTransactionState {
@@ -295,12 +352,15 @@ function createNativeTransactionState(): NativeTransactionState {
     savepoints: createSavepointRegistry(),
     engineSavepointLevels: [],
     engineSavepointRecoveries: [],
+    establishedSavepoints: [],
     engineReadsInFlight: [],
     engineCallsInFlight: [],
     storeCallsInFlight: [],
     schemaWriteAdoptingCalls: [],
     bindingStatementsInFlight: [],
     doom: { failure: undefined },
+    generation: { end: undefined, undeterminedAbort: undefined },
+    failedUnits: [],
   };
 }
 
@@ -324,6 +384,73 @@ export function doomNativeTransaction(
   cause: unknown,
 ): void {
   native.doom.failure ??= { cause };
+}
+
+/**
+ * Records that the engine ended the generation `native` belongs to, with the
+ * failed statement's error as `cause`: PostgreSQL aborted the transaction
+ * (`"aborted"`), or SQLite ended it (`"ended"`). Every later statement on
+ * the generation is then refused
+ * ({@link nativeGenerationEndRefusal}). The first end is kept. Called by the
+ * write gateway, on the evidence of the statement that failed
+ * (`src/backend/transaction-gateway.ts`), and by a write session's settle
+ * once its probe confirms an undetermined abort
+ * ({@link takeUndeterminedNativeAbort}) still holds.
+ */
+export function recordNativeGenerationEnd(
+  native: NativeTransactionState,
+  state: "aborted" | "ended",
+  cause: unknown,
+): void {
+  native.generation.end ??= { state, cause };
+}
+
+/**
+ * Records that PostgreSQL aborted a statement on `native`'s generation at a
+ * level TypeGraph cannot name ({@link NativeTransactionState}'s
+ * `generation.undeterminedAbort`), with the failed statement's error as
+ * `cause`. The first is kept. Called only by the write gateway.
+ */
+export function recordUndeterminedNativeAbort(
+  native: NativeTransactionState,
+  cause: unknown,
+): void {
+  native.generation.undeterminedAbort ??= { cause };
+}
+
+/**
+ * Takes the undetermined abort recorded on `native`
+ * ({@link recordUndeterminedNativeAbort}), clearing it: the reader probes the
+ * session to decide it.
+ */
+export function takeUndeterminedNativeAbort(
+  native: NativeTransactionState,
+): Readonly<{ cause: unknown }> | undefined {
+  const recorded = native.generation.undeterminedAbort;
+  native.generation.undeterminedAbort = undefined;
+  return recorded;
+}
+
+/**
+ * THE end decision: the refusal a statement on the generation of
+ * `native` gets once the engine ended it ({@link recordNativeGenerationEnd}),
+ * `undefined` while it has not. An aborted PostgreSQL transaction refuses
+ * with {@link TransactionDoomedError}, marked as the `25P02` the server would
+ * have answered (`refusedAsAbortedTransaction`), so the commit outcome of a
+ * transaction TypeGraph owns still reads it as rolled back; a SQLite
+ * transaction the engine ended refuses with {@link TransactionClosedError}.
+ * The failed statement's error is the refusal's cause.
+ */
+export function nativeGenerationEndRefusal(
+  native: NativeTransactionState,
+): TransactionClosedError | TransactionDoomedError | undefined {
+  const end = native.generation.end;
+  if (end === undefined) return undefined;
+  return end.state === "ended" ?
+      new TransactionClosedError({ cause: end.cause })
+    : refusedAsAbortedTransaction(
+        new TransactionDoomedError({ cause: end.cause }),
+      );
 }
 
 /**
@@ -486,10 +613,16 @@ function stateKeyedBy(
   return created;
 }
 
-/** A doomed state nothing runs on any more: no call, unit or engine member. */
+/**
+ * A state that refuses statements, doomed, ended or aborted by the engine, or
+ * holding a unit failure nothing rolled back, that nothing runs on any more:
+ * no call, unit or engine member.
+ */
 function isRetiredDoomedState(state: NativeTransactionState): boolean {
   return (
-    state.doom.failure !== undefined &&
+    (state.doom.failure !== undefined ||
+      state.generation.end !== undefined ||
+      state.failedUnits.length > 0) &&
     state.calls.inFlight === 0 &&
     state.calls.unitDepth === 0 &&
     (state.calls.adoptionsInFlight ?? 0) === 0 &&
@@ -533,6 +666,26 @@ function hasNativeTransactionExternalSqlExposed(
   state: NativeTransactionState | undefined,
 ): boolean {
   return state?.calls.externalSqlExposed === true;
+}
+
+/**
+ * THE decision of whether every savepoint open on the connection of the
+ * native transaction `state`, which `target` runs on, is one TypeGraph
+ * established (`NativeTransactionState.establishedSavepoints`): true only for
+ * a transaction TypeGraph opened itself whose raw SQL handle no caller has
+ * obtained (`tx.sql`). Anywhere else a caller may hold a savepoint of its
+ * own, so a PostgreSQL error that aborted "the transaction" as TypeGraph
+ * counts its savepoints may only have aborted the caller's savepoint, which
+ * the caller can still roll back.
+ */
+export function nativeTransactionAccountsForSavepoints(
+  state: NativeTransactionState,
+  target: object,
+): boolean {
+  return (
+    !hasNativeTransactionExternalSqlExposed(state) &&
+    settingScopeOfTransaction(target) === "transaction"
+  );
 }
 
 /**

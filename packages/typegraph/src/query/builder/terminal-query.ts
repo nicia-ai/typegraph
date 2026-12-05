@@ -1,4 +1,5 @@
 /** Scalar SQL terminals preserve the relation without evaluating result selectors. */
+import { dispatch, operationFacts } from "../../backend/statements";
 import { ConfigurationError } from "../../errors";
 import { withRecordedRelationsPrecondition } from "../../utils/sql-errors";
 import type { QueryAst } from "../ast";
@@ -11,7 +12,7 @@ import { buildQueryAst } from "./ast-builder";
 import { buildCompileOptions } from "./compile-options";
 import { getQueryBuilderInternalContext } from "./internal-context";
 import { hasParameterReferences } from "./prepared-query";
-import { enterQueryExecution, exitQueryExecution } from "./query-operation";
+import { runQueryExecution } from "./query-operation";
 import type { QueryBuilderConfig, QueryBuilderState } from "./types";
 
 /** COUNT operates on groups when grouping is present, otherwise on match rows. */
@@ -75,27 +76,28 @@ export async function executeQueryTerminal(
   const { orderBy: _orderBy, ...unorderedAst } = ast;
   // Entered once the terminal can no longer refuse: its one statement runs on
   // it. `backend` is what the configuration names, defined here.
-  const target = enterQueryExecution(config) ?? backend;
-  try {
-    const rowsPromise =
-      checked === undefined ?
-        target.execute<Record<string, unknown>>(statement)
-      : executeSchemaCheckedRead({
-          backend: target,
-          ast: unorderedAst,
-          graphId: config.graphId,
-          expectedVersion: checked.value,
-          rowIdentityColumn: column,
-          compile: () => statement,
-        });
-    const rows = await (state.recordedAsOf === undefined ?
-      rowsPromise
-    : withRecordedRelationsPrecondition(rowsPromise, {
-        dialect: target.dialect,
-        surface: `recorded-query-${operation}`,
-      }));
-    return Number(rows[0]?.[column] ?? 0);
-  } finally {
-    exitQueryExecution(config);
-  }
+  return runQueryExecution(
+    config,
+    async (source) => {
+      const rowsPromise =
+        checked === undefined ?
+          dispatch<Record<string, unknown>>(source, "execute", statement)
+        : executeSchemaCheckedRead({
+            source,
+            ast: unorderedAst,
+            graphId: config.graphId,
+            expectedVersion: checked.value,
+            rowIdentityColumn: column,
+            compile: () => statement,
+          });
+      const rows = await (state.recordedAsOf === undefined ?
+        rowsPromise
+      : withRecordedRelationsPrecondition(rowsPromise, {
+          dialect: operationFacts(source).dialect,
+          surface: `recorded-query-${operation}`,
+        }));
+      return Number(rows[0]?.[column] ?? 0);
+    },
+    backend,
+  );
 }

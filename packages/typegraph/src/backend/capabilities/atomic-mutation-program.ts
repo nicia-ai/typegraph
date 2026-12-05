@@ -784,7 +784,8 @@ export async function withAtomicMutationProgramDispatchObserver<TResult>(
   }
 }
 
-const ATOMIC_MUTATION_PROGRAM_FAMILIES = [
+/** Every semantic family a mutation program registration may implement. */
+export const ATOMIC_MUTATION_PROGRAM_FAMILIES = [
   "createNodes",
   "replaceNodes",
   "createEdges",
@@ -1050,7 +1051,27 @@ export function resolveAtomicMutationPrograms(
 }
 
 /**
- * Re-registers exact-session evidence on a transparent transaction wrapper.
+ * What a transparent transaction wrapper puts in place of one executor of the
+ * base session's atomic registration: `seam` names it (the batch transport,
+ * or a mutation program family). It must forward its arguments unchanged and
+ * keep the executor's metadata (a `Proxy` with an `apply` trap does both).
+ */
+export type AtomicSessionExecutorWrapper = <Executor extends object>(
+  seam:
+    "executeAtomicBatch" | (typeof ATOMIC_MUTATION_PROGRAM_FAMILIES)[number],
+  executor: Executor,
+) => Executor;
+
+function forwardAtomicSessionExecutor<Executor extends object>(
+  _seam: string,
+  executor: Executor,
+): Executor {
+  return executor;
+}
+
+/**
+ * Re-registers exact-session evidence on a transparent transaction wrapper,
+ * each executor put through `wrapExecutor` (forwarded as it is by default).
  *
  * Session authority is never inherited implicitly: the wrapper seam calls
  * this only after deriving a backend that forwards to the same pinned command
@@ -1060,7 +1081,11 @@ export function resolveAtomicMutationPrograms(
  */
 export function carryAtomicMutationSessionRegistration<
   T extends TransactionBackend,
->(base: TransactionBackend, derived: T): T {
+>(
+  base: TransactionBackend,
+  derived: T,
+  wrapExecutor: AtomicSessionExecutorWrapper = forwardAtomicSessionExecutor,
+): T {
   if (
     base.capabilities.execution.atomicBatch !== "session" ||
     derived.capabilities.execution.atomicBatch !== "session"
@@ -1070,8 +1095,20 @@ export function carryAtomicMutationSessionRegistration<
   const executeAtomicBatch = resolveRegisteredAtomicSqlBatchExecutor(base);
   const profile = resolveAtomicMutationPrograms(base);
   if (executeAtomicBatch === undefined || profile === undefined) return derived;
-  registerAtomicSqlProgram(derived, executeAtomicBatch);
-  registerAtomicMutationPrograms(derived, profile);
+  registerAtomicSqlProgram(
+    derived,
+    wrapExecutor("executeAtomicBatch", executeAtomicBatch),
+  );
+  const families = ATOMIC_MUTATION_PROGRAM_FAMILIES.flatMap((family) => {
+    const executor = profile[family];
+    return executor === undefined ?
+        []
+      : [[family, wrapExecutor(family, executor)] as const];
+  });
+  registerAtomicMutationPrograms(
+    derived,
+    Object.fromEntries(families) as AtomicMutationProgramRegistration,
+  );
   return derived;
 }
 

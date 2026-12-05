@@ -822,6 +822,48 @@ export function registerTransactionRootAdmissionTests(
         expect(observed).toEqual(expected);
       });
 
+      // `lockNodes` among them: a control member that locks the rows it reads
+      // and writes none, admitted as a read.
+      it("admits every read that starts while another read is in flight, and refuses neither", async () => {
+        const lane = await openLane();
+        const observed: Record<string, unknown> = {};
+        const expected: Record<string, unknown> = {};
+        try {
+          for (const call of CALL_PATHS.filter(
+            (entry) => entry.kind === "read",
+          )) {
+            await inCallerTransaction(lane, async (overCaller, fixture) => {
+              if (!memberPathsOf(overCaller).includes(call.path)) return;
+              const inFlight = readOf(overCaller, fixture);
+              // Started in the same turn, while the first read has not settled.
+              const beside = invocationOf(() =>
+                invokeMember(
+                  overCaller,
+                  call.path,
+                  argumentsOf(call.path, fixture),
+                ),
+              );
+              const [settledInFlight, settledBeside] = await Promise.all([
+                inFlight,
+                beside,
+              ]);
+              observed[call.path] = {
+                inFlightRefused: isCallRefusal(settledInFlight.outcome),
+                besideRefused: isCallRefusal(settledBeside.outcome),
+              };
+              expected[call.path] = {
+                inFlightRefused: false,
+                besideRefused: false,
+              };
+            });
+          }
+        } finally {
+          await lane.connection.close();
+        }
+        expect(observed).toHaveProperty("lockNodes");
+        expect(observed).toEqual(expected);
+      });
+
       it("refuses every call that starts while a read is in flight, before any statement", async () => {
         const lane = await openLane();
         const observed: Record<string, unknown> = {};

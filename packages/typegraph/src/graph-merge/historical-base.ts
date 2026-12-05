@@ -1,4 +1,5 @@
 /** Raw, tombstone-preserving ancestor reads for an incremental merge. */
+import { dispatch, operationFacts } from "../backend/statements";
 import { parseRecordedInstant, type RecordedInstant } from "../core/temporal";
 import { ConfigurationError } from "../errors";
 import { refuseEngineNativeRecordedIdentityRead } from "../identity/historical-sql";
@@ -10,7 +11,8 @@ import {
 import type { IdentityTransferAssertion } from "../identity/service-types";
 import { getDialect } from "../query/dialect";
 import { sql } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
+import { withRootRead } from "../store/statements";
 import { requireDefined } from "../utils/presence";
 import type { EdgeRow, NodeRow, StateDiffBaseReader } from "./state-diff";
 import type { GraphDef, Store } from "./typegraph-internal";
@@ -98,8 +100,9 @@ export function createRecordedBaseReader<G extends GraphDef>(
   }
   const readBinding = binding;
   const revision = parseRecordedInstant(recorded, "forkPoint.recorded");
-  const backend = storeBackend(target);
-  const idOrder = getDialect(backend.dialect).binaryText(sql`r.id`);
+  const idOrder = getDialect(
+    operationFacts(storeBackend(target)).dialect,
+  ).binaryText(sql`r.id`);
   const sourceFor = (table: "nodes" | "edges" | "identityAssertions") =>
     readBinding.source(table, revision);
   const recordedPredicate = readBinding.predicate(sql`r.`, revision);
@@ -139,13 +142,17 @@ export function createRecordedBaseReader<G extends GraphDef>(
               )})`;
           const afterFilter =
             after === undefined ? sql`` : sql`AND ${idOrder} > ${after}`;
-          return backend.execute<T>(
-            asCompiledRowsSql(sql`
-              SELECT r.* FROM ${table} r
-              WHERE r.graph_id = ${target.graphId} AND r.kind = ${kind}
-                ${intervalFilter} ${idFilter} ${afterFilter}
-              ORDER BY ${idOrder} ASC LIMIT ${PAGE_SIZE}
-            `),
+          return withRootRead(target, (operation) =>
+            dispatch<T>(
+              operation,
+              "execute",
+              asCompiledSelectSql(sql`
+                SELECT r.* FROM ${table} r
+                WHERE r.graph_id = ${target.graphId} AND r.kind = ${kind}
+                  ${intervalFilter} ${idFilter} ${afterFilter}
+                ORDER BY ${idOrder} ASC LIMIT ${PAGE_SIZE}
+              `),
+            ),
           );
         })),
       );
@@ -165,14 +172,18 @@ export function createRecordedBaseReader<G extends GraphDef>(
     const rows = await collectPages<RawIdentityAssertionRow>(async (after) => {
       const afterFilter =
         after === undefined ? sql`` : sql`AND ${idOrder} > ${after}`;
-      return backend.execute<RawIdentityAssertionRow>(
-        asCompiledRowsSql(sql`
-          SELECT r.* FROM ${table} r
-          WHERE r.graph_id = ${target.graphId}
-            AND r.deleted_at IS NULL ${stateFilter}
-            ${intervalFilter} ${afterFilter}
-          ORDER BY ${idOrder} ASC LIMIT ${PAGE_SIZE}
-        `),
+      return withRootRead(target, (operation) =>
+        dispatch<RawIdentityAssertionRow>(
+          operation,
+          "execute",
+          asCompiledSelectSql(sql`
+            SELECT r.* FROM ${table} r
+            WHERE r.graph_id = ${target.graphId}
+              AND r.deleted_at IS NULL ${stateFilter}
+              ${intervalFilter} ${afterFilter}
+            ORDER BY ${idOrder} ASC LIMIT ${PAGE_SIZE}
+          `),
+        ),
       );
     });
     return uniqueRowsById(rows, "identity assertion").map((row) =>

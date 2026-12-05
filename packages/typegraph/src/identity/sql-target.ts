@@ -7,14 +7,12 @@
  * service can both use them without importing each other.
  */
 import {
-  type BackendIdentity,
-  type GraphBackend,
-  type GraphEntityReadBackend,
-  type QueryExecutionBackend,
-  type RawQueryExecutionBackend,
-  type SchemaReadBackend,
-  type SqlCompilationBackend,
-} from "../backend/types";
+  type BackendFactsSource,
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import { ConfigurationError } from "../errors";
 import { type SqlFragment } from "../query/sql-fragment";
 import { asCompiledWriteStatementSql } from "../query/sql-intent";
@@ -24,32 +22,12 @@ import { isSqliteStaleSnapshotError } from "../utils/sql-errors";
 /**
  * @internal
  *
- * What an identity statement runs against: reads, compiled execution, and the
- * optional raw-statement port {@link executeIdentityStatement} refuses without.
- *
- * An EXPLICIT FACET COMPOSITION rather than `GraphBackend | TransactionBackend`,
- * for the same reason `TransactionBackend` is one: identity writes touch the
- * identity relations through `executeStatement`, never through a graph-entity
- * write member, so naming the members states what identity may reach instead of
- * inheriting every mutation port a backend happens to expose.
- *
- * Both backend shapes are still assignable to it, so no existing caller
- * changes. What the composition additionally admits is the write pipeline's
- * row-work projection (`WriteTarget`): the store's identity fold and detach run
- * inside a write frame, whose handle exposes reads only, and `executeStatement`
- * is optional here exactly as it is on `GraphBackend` — so a target that cannot
- * run statements is refused by {@link executeIdentityStatement} with a named
- * error rather than excluded by a type nobody in row work can produce.
+ * What an identity statement runs against: a statement source, resolved by
+ * the facade to the handle its statements go through. Raw statements are
+ * refused by {@link executeIdentityStatement} when that handle has no
+ * `executeStatement`, as before.
  */
-export type IdentityTarget = Readonly<
-  BackendIdentity &
-    GraphEntityReadBackend &
-    SchemaReadBackend &
-    QueryExecutionBackend &
-    SqlCompilationBackend &
-    RawQueryExecutionBackend &
-    Pick<GraphBackend, "executeStatement">
->;
+export type IdentityTarget = StatementSource;
 
 /** A node reference stripped to the two columns identity relations store. */
 export type PlainNodeRef = Readonly<{ kind: string; id: string }>;
@@ -68,14 +46,14 @@ export const MAX_REFERENCE_CHUNK_SIZE = 200;
  * @throws {ConfigurationError} when even a single item cannot fit.
  */
 export function identityChunkSize(
-  target: IdentityTarget,
+  target: BackendFactsSource,
   input: Readonly<{
     fixedParameters: number;
     maxItems: number;
     parametersPerItem: number;
   }>,
 ): number {
-  const parameterLimit = recordedBindParamBudget(target);
+  const parameterLimit = recordedBindParamBudget(operationFacts(target));
   const chunkSize = Math.floor(
     (parameterLimit - input.fixedParameters) / input.parametersPerItem,
   );
@@ -93,12 +71,8 @@ export function identityChunkSize(
   return Math.min(input.maxItems, chunkSize);
 }
 
-function requireStatementTarget(
-  target: IdentityTarget,
-): asserts target is IdentityTarget & {
-  executeStatement: NonNullable<GraphBackend["executeStatement"]>;
-} {
-  if (target.executeStatement === undefined) {
+function requireStatementTarget(target: StatementSource): void {
+  if (!hasStatement(target, "executeStatement")) {
     throw new ConfigurationError(
       "Operational Identity requires statement execution support.",
       { code: "IDENTITY_REQUIRES_STATEMENT_EXECUTION" },
@@ -147,12 +121,16 @@ function identityWriterSlotError(cause: unknown): ConfigurationError {
 
 /** Runs one write statement against an identity target. */
 export async function executeIdentityStatement(
-  target: IdentityTarget,
+  target: StatementSource,
   statement: SqlFragment,
 ): Promise<void> {
   requireStatementTarget(target);
   try {
-    await target.executeStatement(asCompiledWriteStatementSql(statement));
+    await dispatch(
+      target,
+      "executeStatement",
+      asCompiledWriteStatementSql(statement),
+    );
   } catch (error) {
     // Every identity relation writer runs through here, so translating at this
     // one seam covers the whole surface — the fold, the derived-relation

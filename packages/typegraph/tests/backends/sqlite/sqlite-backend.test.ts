@@ -1345,19 +1345,19 @@ describe("SQLite Backend - business transaction write lock", () => {
     const txDone = backend.transaction(async (tx) => {
       await requireDefined(tx.executeTemporaryStatement)(
         asCompiledTemporaryStatementSql(
-          portableSql`CREATE TEMP TABLE iterative_probe (value INTEGER)`,
+          portableSql`CREATE TEMP TABLE typegraph_iterative_probe (value INTEGER)`,
         ),
       );
       await requireDefined(tx.executeTemporaryStatement)(
         asCompiledTemporaryStatementSql(
-          portableSql`INSERT INTO iterative_probe (value) VALUES (1)`,
+          portableSql`INSERT INTO typegraph_iterative_probe (value) VALUES (1)`,
         ),
       );
       signalInside();
       await barrier;
       await requireDefined(tx.executeTemporaryStatement)(
         asCompiledTemporaryStatementSql(
-          portableSql`DROP TABLE iterative_probe`,
+          portableSql`DROP TABLE typegraph_iterative_probe`,
         ),
       );
     }, transactionOptions);

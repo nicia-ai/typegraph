@@ -136,13 +136,18 @@
 
 import { z } from "zod";
 
+import { asControlSql } from "../backend/statement-class";
+import {
+  dispatch,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import type { SchemaWriteTransactionBackend } from "../backend/types";
 import {
-  enterOperation,
-  openTransactionSession,
+  type Operation,
   storeSchemaWriteTransaction,
-  type StoreTransactionBackend,
 } from "../store/operation-scope";
+import { withBackendRead } from "../store/statements";
 import { settleAll } from "../utils/settle-all";
 import { encodeTupleKey } from "../utils/tuple-key";
 import { parseRowProps } from "./canonical-props";
@@ -169,7 +174,6 @@ import {
   requireFenceLockTables,
   requireWriteFence,
   resolveGraphRelationNames,
-  resolveWriteFencePlan,
   REVISION_JOURNAL_ENTITY,
   serializeSchema,
   sha256Hex,
@@ -292,7 +296,9 @@ export async function openProvenanceStore<G extends GraphDef>(
   // all (an already-owned sidecar needs none, so read-only use stays available
   // on a backend with no schema fence) and refuses early. It authorizes no
   // write — the claim below re-takes the decision inside its fence.
-  const preflight = await inspectSidecarGraphId(backend, graph, targetGraphId);
+  const preflight = await withBackendRead(backend, (operation) =>
+    inspectSidecarGraphId(operation, graph, targetGraphId),
+  );
   if (preflight.state === "refuse") {
     throw provenanceGraphIdCollision(graph.id, targetGraphId, preflight.reason);
   }
@@ -332,10 +338,8 @@ export async function readProvenanceStore(
   targetGraphId: string,
 ): Promise<Store<ProvenanceGraph> | undefined> {
   const graph = buildOwnedProvenanceGraph(targetGraphId);
-  const disposition = await inspectSidecarGraphId(
-    backend,
-    graph,
-    targetGraphId,
+  const disposition = await withBackendRead(backend, (operation) =>
+    inspectSidecarGraphId(operation, graph, targetGraphId),
   );
   if (disposition.state === "refuse") {
     throw provenanceGraphIdCollision(
@@ -380,24 +384,24 @@ async function claimSidecarOwnership(
   }
   return fence(
     graph.id,
-    async (
-      transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
-    ) => {
-      // The claim opened this transaction: its session opens here, and the
-      // claim is its one operation.
-      const tx = enterOperation(
-        openTransactionSession<SchemaWriteTransactionBackend>(transaction),
-      ).backend;
+    // The claim opened this transaction: its session opened with it, and the
+    // claim is its one operation.
+    async (operation: Operation<SchemaWriteTransactionBackend>) => {
       // Before the re-inspection, not after it: the drain is only worth anything
       // if no row can land between the read it authorizes and this transaction's
       // commit.
-      await drainUnfencedRowWriters(tx);
-      const verdict = await inspectSidecarGraphId(tx, graph, targetGraphId);
+      await drainUnfencedRowWriters(operation);
+      const verdict = await inspectSidecarGraphId(
+        operation,
+        graph,
+        targetGraphId,
+        (name) => dispatch(operation, "tableExists", name),
+      );
       // `owned`: a concurrent opener claimed the id first. Nothing to write, and
       // its marker is the same durable claim this one would have made.
       if (verdict.state === "refuse" || verdict.state === "owned")
         return verdict;
-      await tx.insertNode({
+      await dispatch(operation, "insertNode", {
         graphId: graph.id,
         kind: PROVENANCE_OWNER_KIND,
         id: PROVENANCE_OWNER_ID,
@@ -412,16 +416,8 @@ async function claimSidecarOwnership(
   );
 }
 
-/**
- * The claim's own port: the fenced transaction, plus the two members the drain
- * needs beyond the inspection reads.
- */
-type SidecarClaimPort = SidecarInspectionPort &
-  Readonly<{
-    capabilities: GraphBackend["capabilities"];
-    dialect: GraphBackend["dialect"];
-    executeStatement: NonNullable<GraphBackend["executeStatement"]>;
-  }>;
+/** Optional table-existence probe carried by a fenced schema-write transaction. */
+type TableExistsProbe = (tableName: string) => Promise<boolean>;
 
 /**
  * Drains — and holds off — the writers the per-graph fence cannot reach, so the
@@ -487,12 +483,13 @@ type SidecarClaimPort = SidecarInspectionPort &
  * always one TypeGraph opened itself, never one adopted from a caller's
  * `DEFERRED` transaction, so that premise holds unconditionally.
  *
- * Resolves a {@link resolveWriteFencePlan}: the `lock` arm takes the relation
+ * Reads the source's `writeFencePlan`: the `lock` arm takes the relation
  * lock below (needs `drain: "table-lock"`), and the `engine-serialized` arm
  * is the SQLite writer-slot case this doc already describes.
  */
-async function drainUnfencedRowWriters(tx: SidecarClaimPort): Promise<void> {
-  const plan = resolveWriteFencePlan(tx);
+async function drainUnfencedRowWriters(source: StatementSource): Promise<void> {
+  const tx = operationFacts(source);
+  const plan = tx.writeFencePlan;
   const fence = requireWriteFence(
     plan,
     "graph-merge provenance fence",
@@ -511,11 +508,15 @@ async function drainUnfencedRowWriters(tx: SidecarClaimPort): Promise<void> {
       // physical names `lockTables` needs) name the same relations
       // `schema.nodesTable/.edgesTable` would.
       const schema = createSqlSchema(tx.tableNames);
-      await tx.executeStatement(
-        asCompiledStatementSql(
-          requireFenceLockTables(fence, "drainUnfencedRowWriters")(
-            [schema.tables.nodes, schema.tables.edges],
-            "share-row-exclusive",
+      await dispatch(
+        source,
+        "executeStatement",
+        asControlSql(
+          asCompiledStatementSql(
+            requireFenceLockTables(fence, "drainUnfencedRowWriters")(
+              [schema.tables.nodes, schema.tables.edges],
+              "share-row-exclusive",
+            ),
           ),
         ),
       );
@@ -561,51 +562,29 @@ type SidecarContents =
   "empty" | "provenance" | "unrecognized-provenance" | "foreign-rows";
 
 /**
- * The reads every sidecar probe needs, and nothing else. Satisfied by both a
- * top-level {@link GraphBackend} and a transaction-scoped backend, so the SAME
- * inspection runs as the unfenced preflight and again inside the claim's fence —
- * two callers of one decision rather than two decisions that can disagree.
- *
- * `tableExists` is the one member only the fenced port has, and it exists so the
- * two callers can run that one decision the same way: a secondary relation a
- * database has never materialized must be skipped, and inside a PostgreSQL
- * transaction a failed statement aborts the whole transaction, so the fenced
- * caller cannot learn that by attempting the read. See
- * {@link hasRowsInSecondaryTable}.
- */
-type SidecarInspectionPort = Readonly<
-  Pick<
-    GraphBackend,
-    "getActiveSchema" | "findNodesByKind" | "execute" | "tableNames"
-  > &
-    Readonly<{
-      tableExists?: (tableName: string) => Promise<boolean>;
-    }>
->;
-
-/**
  * Decides — WITHOUT writing anything — whether the sidecar graph id is this
  * module's to open. The module doc states the rule this implements.
  */
 async function inspectSidecarGraphId(
-  port: SidecarInspectionPort,
+  source: StatementSource,
   graph: ReturnType<typeof buildOwnedProvenanceGraph>,
   targetGraphId: string,
+  tableExists?: TableExistsProbe,
 ): Promise<SidecarDisposition> {
-  const activeSchema = await port.getActiveSchema(graph.id);
+  const activeSchema = await dispatch(source, "getActiveSchema", graph.id);
   // An unregistered graph id is NOT evidence of a free namespace: a store booted
   // with plain `createStore` writes rows and registers no schema row. Only an id
   // with no schema row AND no durable row of any kind is free.
   if (
     activeSchema === undefined &&
-    !(await hasRowsUnderGraphId(port, graph.id, "any"))
+    !(await hasRowsUnderGraphId(source, graph.id, "any", tableExists))
   ) {
     return { state: "create" };
   }
 
   // The id holds something. The ownership marker is the only evidence that can
   // say it is OURS, and it is consulted the same way on every schema state.
-  const marker = await inspectOwnerMarker(port, graph.id, targetGraphId);
+  const marker = await inspectOwnerMarker(source, graph.id, targetGraphId);
   if (marker === "foreign") {
     return { state: "refuse", reason: "corrupt-ownership-marker" };
   }
@@ -641,7 +620,7 @@ async function inspectSidecarGraphId(
     return { state: "refuse", reason: "application-graph" };
   }
   return LEGACY_SCHEMA_DISPOSITION[
-    await inspectSidecarContents(port, graph.id, targetGraphId)
+    await inspectSidecarContents(source, graph.id, targetGraphId, tableExists)
   ];
 }
 
@@ -779,13 +758,13 @@ function isOwnedMarkerRow(row: NodeRow, targetGraphId: string): boolean {
 type OwnerMarkerState = "ours" | "absent" | "foreign";
 
 async function inspectOwnerMarker(
-  port: SidecarInspectionPort,
+  source: StatementSource,
   graphId: string,
   targetGraphId: string,
 ): Promise<OwnerMarkerState> {
   let ours = false;
   for await (const row of readRowsOfKind(
-    port,
+    source,
     graphId,
     PROVENANCE_OWNER_KIND,
   )) {
@@ -804,13 +783,13 @@ const SIDECAR_PAGE_SIZE = 500;
  * occupancy whether or not it is currently live.
  */
 async function* readRowsOfKind(
-  port: SidecarInspectionPort,
+  source: StatementSource,
   graphId: string,
   kind: string,
 ): AsyncGenerator<NodeRow> {
   let after: string | undefined;
   for (;;) {
-    const rows = await port.findNodesByKind({
+    const rows = await dispatch(source, "findNodesByKind", {
       graphId,
       kind,
       temporalMode: "includeTombstones",
@@ -865,19 +844,20 @@ type SidecarProbeRow = Readonly<{ present: number }>;
  * `getActiveSchema` in {@link inspectSidecarGraphId}.
  */
 async function hasRowsUnderGraphId(
-  port: SidecarInspectionPort,
+  source: StatementSource,
   graphId: string,
   scope: "any" | "foreign",
+  tableExists?: TableExistsProbe,
 ): Promise<boolean> {
-  const schema = createSqlSchema(port.tableNames);
+  const schema = createSqlSchema(operationFacts(source).tableNames);
   const kindFilter =
     scope === "any" ? sql.empty() : sql` AND kind <> ${PROVENANCE_KIND}`;
   // The entity tables first: every backend has them, so a failure here is a real
   // failure and propagates, and they are where an occupant is likeliest to be.
-  if (await hasRowsInTable(port, schema.tables.nodes, graphId, kindFilter)) {
+  if (await hasRowsInTable(source, schema.tables.nodes, graphId, kindFilter)) {
     return true;
   }
-  if (await hasRowsInTable(port, schema.tables.edges, graphId, sql.empty())) {
+  if (await hasRowsInTable(source, schema.tables.edges, graphId, sql.empty())) {
     return true;
   }
   const journal = resolveGraphRelationNames(schema.tables).revisionChanges;
@@ -886,7 +866,15 @@ async function hasRowsUnderGraphId(
       scope === "foreign" && tableName === journal ?
         unaccountedJournalEntryFilter(journal, schema.tables.nodes)
       : sql.empty();
-    if (await hasRowsInSecondaryTable(port, tableName, graphId, filter)) {
+    if (
+      await hasRowsInSecondaryTable(
+        source,
+        tableName,
+        graphId,
+        filter,
+        tableExists,
+      )
+    ) {
       return true;
     }
   }
@@ -951,12 +939,14 @@ function secondaryRowTableNames(
 
 /** One `LIMIT 1` existence lookup for one graph id in one table. */
 async function hasRowsInTable(
-  port: SidecarInspectionPort,
+  source: StatementSource,
   tableName: string,
   graphId: string,
   filter: ReturnType<typeof sql.empty>,
 ): Promise<boolean> {
-  const rows = await port.execute<SidecarProbeRow>(
+  const rows = await dispatch<SidecarProbeRow>(
+    source,
+    "execute",
     asCompiledRowsSql(
       sql`SELECT 1 AS present FROM ${sql.identifier(tableName)} WHERE graph_id = ${graphId}${filter} LIMIT 1`,
     ),
@@ -980,20 +970,20 @@ async function hasRowsInTable(
  * instead of being mistaken for a free id.
  */
 async function hasRowsInSecondaryTable(
-  port: SidecarInspectionPort,
+  source: StatementSource,
   tableName: string,
   graphId: string,
   filter: ReturnType<typeof sql.empty>,
+  tableExists?: TableExistsProbe,
 ): Promise<boolean> {
-  const tableExists = port.tableExists;
   if (tableExists !== undefined) {
     return (
       (await tableExists(tableName)) &&
-      (await hasRowsInTable(port, tableName, graphId, filter))
+      (await hasRowsInTable(source, tableName, graphId, filter))
     );
   }
   try {
-    return await hasRowsInTable(port, tableName, graphId, filter);
+    return await hasRowsInTable(source, tableName, graphId, filter);
   } catch {
     return false;
   }
@@ -1009,16 +999,17 @@ async function hasRowsInSecondaryTable(
  * not have written a marker beside them.
  */
 async function inspectSidecarContents(
-  port: SidecarInspectionPort,
+  source: StatementSource,
   graphId: string,
   targetGraphId: string,
+  tableExists?: TableExistsProbe,
 ): Promise<SidecarContents> {
-  if (await hasRowsUnderGraphId(port, graphId, "foreign")) {
+  if (await hasRowsUnderGraphId(source, graphId, "foreign", tableExists)) {
     return "foreign-rows";
   }
 
   let rowCount = 0;
-  for await (const row of readRowsOfKind(port, graphId, PROVENANCE_KIND)) {
+  for await (const row of readRowsOfKind(source, graphId, PROVENANCE_KIND)) {
     if (!(await isOwnedProvenanceRow(row, targetGraphId))) {
       return "unrecognized-provenance";
     }

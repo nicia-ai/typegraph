@@ -881,42 +881,42 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "Versioned active-only source read for bounded oneActive candidate planning. Custom backends without it keep the complete-clone path.",
-    accesses: 2,
+    accesses: 3,
   },
   findNodesAcrossKinds: {
     kind: "reasoned",
     reason:
       "Optional graph-wide merge enumeration. Custom backends retain the per-kind keyset path with identical row semantics.",
-    accesses: 2,
+    accesses: 3,
   },
   findEdgesAcrossKinds: {
     kind: "reasoned",
     reason:
       "Optional graph-wide merge enumeration. Custom backends retain the per-kind keyset path with identical row semantics.",
-    accesses: 2,
+    accesses: 3,
   },
   findEdgesConnectedToNodes: {
     kind: "reasoned",
     reason:
       "Optional kind-blind set read of the live edges connected to one kind's nodes, judged by node bulkHardDelete. Custom backends retain one findEdgesConnectedTo per node with identical row semantics.",
-    accesses: 1,
+    accesses: 2,
   },
   findEdgesByMatchIdentity: {
     kind: "reasoned",
     reason:
       "Optional exact lookup for durable edge identity owners, including tombstones. Candidate planning uses it to seed active owners and falls back to full clone when the capability is absent or the owner is tombstoned.",
-    accesses: 2,
+    accesses: 3,
   },
   clearGraphPreservingContributionMaterializations: {
     kind: "reasoned",
     reason:
       "First-party Store.clear lifecycle path that preserves contribution attestations while clearing graph data; custom backends without it retain their clearGraph behavior.",
-    accesses: 1,
+    accesses: 2,
   },
   upsertHeterogeneousNodes: {
     kind: "reasoned",
     reason: "Exact-session PostgreSQL heterogeneous node upsert program.",
-    accesses: 6,
+    accesses: 5,
   },
   adoptBaseSchema: {
     kind: "reasoned",
@@ -928,13 +928,13 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "SELECT-only sibling of base adoption, consulted by verified and graph-template entry points plus recorded pruning and the managed libSQL installation postcondition so incompatible storage fails before use. Custom backends may omit it only when they own base-schema compatibility themselves; lookup preserves the legacy no-gate contract, while pruning explicitly refuses a missing lifecycle assertion.",
-    accesses: 5,
+    accesses: 9,
   },
   ensureEdgeMatchIdentityStorage: {
     kind: "reasoned",
     reason:
       "Focused privileged base-schema adoption hook. The versioned base-schema lifecycle calls it only while adopting an unstamped release because all edge writes name the nullable columns; runtime stores never consult it. Custom backends may omit it only when their durableEdgeMatchIdentity declaration promises independently provisioned storage.",
-    accesses: 1,
+    accesses: 2,
   },
   claimEdgeCardinalityGuarded: {
     kind: "reasoned",
@@ -945,20 +945,20 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   insertNodeIfAbsentWithSchemaFence: {
     kind: "reasoned",
     reason:
-      "First-party schema-managed insert fast path selected only by the node create session; a missing member retains the ordinary fence then insert path.",
-    accesses: 6,
+      "First-party schema-managed insert fast path selected only by the node create session; a missing member retains the ordinary fence then insert path. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.",
+    accesses: 5,
   },
   insertNodeWithSchemaFence: {
     kind: "reasoned",
     reason:
-      "Same first-party schema-fenced node insert family; generated ids use it only when no earlier lock-bearing work is required.",
-    accesses: 7,
+      "Same first-party schema-fenced node insert family; generated ids use it only when no earlier lock-bearing work is required. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.",
+    accesses: 6,
   },
   bootstrapTables: {
     kind: "reasoned",
     reason:
       "One-shot provisioning hook consulted by createStore and the managed libSQL legacy fallback before any capability question exists; it has no operation that could refuse or degrade.",
-    accesses: 4,
+    accesses: 5,
   },
   tableNames: {
     kind: "reasoned",
@@ -968,22 +968,25 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     // accesses on one physical line, which a line-keyed grep counts once but
     // the type-aware scanner counts as two access nodes (§Baselines). The
     // forked working-copy strategy and managed PostgreSQL copy read the
-    // connected backend's names to fence physical target bindings.
-    accesses: 31,
+    // connected backend's names to fence physical target bindings. One more
+    // is the statement facade's facts forwarder (`operationFacts` in backend/statements.ts) reads it once on behalf of its callers.
+    accesses: 32,
   },
   // The session expression is shared by inventory counts and recorded owner
   // reads; both use the session snapshot predicate in backend/graph-storage.ts.
   fenceSql: {
     kind: "reasoned",
     reason:
-      "The write-fence lock spelling a backend's `writeFence: { mechanism: \"advisory\" }` declaration requires. Every lock site reads it exclusively through the resolved `WriteFencePlan`'s `sql` field (`resolveWriteFencePlan`/`requireWriteFence` in `backend/capabilities/write-fence.ts`). The exceptions are the two session-isolation reads, which take the bare `isolationFactExpression` and are gated on `dialect`, not on a resolved fence plan, so there is no plan to read it through: `assertRecordedCaptureTransactionIsolation` (`store/recorded-capture/guards.ts`) reads `target.fenceSql` directly, and the graph storage inventory (`backend/graph-storage.ts`) folds the expression into its first count statement to report whether its counts shared one snapshot.",
+      "The write-fence lock spelling a backend's `writeFence: { mechanism: \"advisory\" }` declaration requires. Every lock site reads it exclusively through the resolved `WriteFencePlan`'s `sql` field (`resolveWriteFencePlan`/`requireWriteFence` in `backend/capabilities/write-fence.ts`). The exceptions are the two session-isolation reads, which take the bare `isolationFactExpression` and are gated on `dialect`, not on a resolved fence plan, so there is no plan to read it through. Its three accesses are these two and the facade forwarder: `assertRecordedCaptureTransactionIsolation` (`store/recorded-capture/guards.ts`) reads it once from its source's facts (`operationFacts`), and the graph storage inventory (`backend/graph-storage.ts`) folds the expression into its first count statement to report whether its counts shared one snapshot. The third is the statement facade's facts forwarder (`operationFacts` in `backend/statements.ts`), which reads it on behalf of its callers.",
+    // The recorded-capture isolation guard reads its source's facts once
+    // instead of the target's member twice: 4 -> 3.
     accesses: 3,
   },
   commitSchemaVersionIfKindsEmpty: {
     kind: "reasoned",
     reason:
       "Schema-version write fence, a SchemaCommitBackend role member. Its absence is dispositioned by the schema manager's own gate, which is a write-pipeline decision, not a feature-family one.",
-    accesses: 3,
+    accesses: 5,
   },
   commitSchemaVersionWithPreflight: {
     kind: "reasoned",
@@ -1000,14 +1003,14 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   lockSchemaVersionForWrite: {
     kind: "reasoned",
     reason:
-      "Same family; also the one schema member on TransactionBackend, so bundling it would re-open the accessor's B-1 port-typing question for no pilot consumer.",
-    accesses: 1,
+      "Same family; also the one schema member on TransactionBackend, so bundling it would re-open the accessor's B-1 port-typing question for no pilot consumer. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.",
+    accesses: 2,
   },
   lockSchemaVersionAndGraphWrite: {
     kind: "reasoned",
     reason:
-      "PostgreSQL/PGlite transaction-only latency seam which preserves the existing schema-then-graph lock order in one dependent-CTE statement; SQLite and custom backends retain the two portable lock operations.",
-    accesses: 1,
+      "PostgreSQL/PGlite transaction-only latency seam which preserves the existing schema-then-graph lock order in one dependent-CTE statement; SQLite and custom backends retain the two portable lock operations. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.",
+    accesses: 2,
   },
   schemaWriteTransaction: {
     kind: "reasoned",
@@ -1019,31 +1022,27 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "Administrative template registration is gated by the graph-template facade, which refuses absent backends rather than treating a missing registry as an empty template set.",
-    accesses: 2,
+    accesses: 3,
   },
   instantiateGraphTemplate: {
     kind: "reasoned",
     reason:
       "Administrative schema bootstrap operation, gated by the graph-template facade; it is not a runtime feature family because absence is a typed refusal before any graph write.",
-    accesses: 2,
+    accesses: 3,
   },
   ensureIdentityTables: {
     kind: "reasoned",
     reason:
       "Identity DDL, gated by the identity construction gate (store.ts:918-935), which is the write-fence design's decision and must stay one owner there.",
-    // 4, not the grep tier's 3: identity/schema-transition.ts:228 accesses
-    // `input.ensureIdentityTables` through a derived (arm-b) receiver whose
-    // property name never matches the grep receiver-name filter
-    // (backend|Backend|target|Target|tx|port|source). The type-aware scanner
-    // resolves it via the receiver's declared type node, which textually
-    // references `GraphBackend["ensureIdentityTables"]` (§Baselines).
-    accesses: 4,
+    // All statement-facade reads in identity/schema-transition.ts: two
+    // hasStatement probes and four dispatches by key.
+    accesses: 6,
   },
   identityTableDdl: {
     kind: "reasoned",
     reason:
       "Same identity-DDL family as ensureIdentityTables. Adopted evolution adds one Store handoff of the DDL factory and one same-session catalog inspection before the fenced schema commit; both refuse absent DDL rather than skipping required storage.",
-    accesses: 4,
+    accesses: 6,
   },
   recordedTableDdl: {
     kind: "reasoned",
@@ -1054,8 +1053,10 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   ensureKindRemovalsTable: {
     kind: "reasoned",
     reason:
-      "Kind-removal provisioning; the removal path's own gate is a schema-lifecycle decision with a single consumer (materialize-removals.ts) and no second theory to consolidate.",
-    accesses: 3,
+      "Kind-removal provisioning; the removal path's own gate is a schema-lifecycle decision with a single consumer (the focused status-table provisioner in materialize-shared.ts) and no second theory to consolidate.",
+    // Provisioning moved behind `ensureFocusedStatusTable`, which probes and
+    // dispatches it by key for both the Store and the removal path: 3 -> 2.
+    accesses: 2,
   },
   getAllKindRemovals: {
     kind: "reasoned",
@@ -1070,7 +1071,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   recordKindRemoval: {
     kind: "reasoned",
     reason: "Same kind-removal family as ensureKindRemovalsTable.",
-    accesses: 4,
+    accesses: 5,
   },
   ensureReconciliationMarkersTable: {
     kind: "reasoned",
@@ -1129,25 +1130,25 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "contributionProvisioning",
-    ceiling: 1,
+    ceiling: 2,
   },
   assertVectorSlotInitialized: {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "vectorSlotContributions",
-    ceiling: 1,
+    ceiling: 2,
   },
   assertVectorSlotsInitialized: {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "vectorSlotContributions",
-    ceiling: 1,
+    ceiling: 2,
   },
   catalog: {
     kind: "reasoned",
     reason:
-      "Physical-schema introspection (table/index presence, PostgreSQL's invalid-index leftover state, normalized column types) a store path consults directly rather than through a bundle disposition; its own absence has one typed refusal naming it, not a per-operation fallback. That refusal lives in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory), so its access count is measured as zero even though the refusal reads the member.",
-    accesses: 0,
+      "Physical-schema introspection (table/index presence, PostgreSQL's invalid-index leftover state, normalized column types) a store path consults directly rather than through a bundle disposition; its own absence has one typed refusal naming it, not a per-operation fallback. That refusal lives in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory), so that refusal is not counted. The seven counted accesses are the statement facade's facts forwarder (`operationFacts` in backend/statements.ts), which reads `catalog.indexBehavior` on behalf of its callers; the Store's graph clear, which probes `catalog.tablesExist` before deciding whether it can clear vector tables inside its transaction and dispatches it for the revision-origin relation and for those vector tables; and index materialization (store/materialize-indexes.ts), which dispatches `catalog.indexStates` twice and `catalog.tablesExist` once.",
+    accesses: 7,
   },
   lineage: {
     kind: "reasoned",
@@ -1158,8 +1159,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   recordedTime: {
     kind: "reasoned",
     reason:
-      "The engine's own recorded (system-time) read source and revision clock. Present only when a backend's engine declares it, and consulted only through resolveRecordedTimeOwnership/requireRecordedTime, both of which live in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory). createSqlBackend's co-requirement check against `lineage` and both dialects' transaction-scoped threading all read `.recordedTime` off `EngineProvisioning`, not off a `GraphBackend`/`TransactionBackend`-typed receiver, so none of them add to this count either.",
-    accesses: 0,
+      "The engine's own recorded (system-time) read source and revision clock. Present only when a backend's engine declares it, and consulted only through resolveRecordedTimeOwnership/requireRecordedTime, both of which live in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory). createSqlBackend's co-requirement check against `lineage` and both dialects' transaction-scoped threading all read `.recordedTime` off `EngineProvisioning`, not off a `GraphBackend`/`TransactionBackend`-typed receiver, so none of them add to this count either. The one counted access is the statement facade's facts forwarder (`operationFacts` in backend/statements.ts), which reads `recordedTime.source` on behalf of its callers.",
+    accesses: 1,
   },
   claimIndexMaterialization: {
     kind: "deferred",
@@ -1171,7 +1172,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "rawStatementReuse",
-    ceiling: 9,
+    // Includes the statement facade's facts forwarder (`operationFacts` in backend/statements.ts) reads it once on behalf of its callers.
+    ceiling: 14,
   },
   createVectorIndex: {
     kind: "deferred",
@@ -1219,7 +1221,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "vectorOperations",
-    ceiling: 1,
+    ceiling: 2,
   },
   ensureExtension: {
     kind: "deferred",
@@ -1231,7 +1233,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "fulltextProvisioning",
-    ceiling: 1,
+    ceiling: 2,
   },
   ensureIndexMaterializationsTable: {
     kind: "deferred",
@@ -1255,7 +1257,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "vectorSlotContributions",
-    ceiling: 4,
+    ceiling: 5,
   },
   ensureVectorSlotContributions: {
     kind: "deferred",
@@ -1263,7 +1265,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     bundle: "vectorSlotContributions",
     // Adopted evolution adds a pre-fence capability refusal and a same-session
     // provision invocation. The existing boot consumer remains the third read.
-    ceiling: 3,
+    ceiling: 4,
   },
   executeDdl: {
     kind: "deferred",
@@ -1279,7 +1281,9 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     bundle: "rawStatementReuse",
     // Query projections and derived relations now share the compiled-SQL
     // template path for row and scalar terminals.
-    ceiling: 11,
+    // The lineage session over a source (`lineageSessionOf`,
+    // `store/recorded-capture/lineage.ts`) dispatches it by key: 19 -> 20.
+    ceiling: 20,
   },
   executeTemporaryStatement: {
     kind: "deferred",
@@ -1299,7 +1303,12 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     // `composition-create.ts`'s `readCompositionUnattachedParts` reads one
     // page's attachment candidates per orientation instead of one connected-edges
     // read per row.
-    ceiling: 7,
+    // The edge, node and composition-cascade statement-facade conversions
+    // probe the member with hasStatement and then dispatch it by key, adding
+    // one read at each of three hoisted sites.
+    // `readCompositionEdgesAtRole` (composition-cascade.ts) takes a statement
+    // source, so it probes the member and dispatches it by key: 13 -> 14.
+    ceiling: 14,
   },
   fulltextSearch: {
     kind: "deferred",
@@ -1313,8 +1322,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     bundle: "fulltextOperations",
     // The managed PostgreSQL copy refuses unsupported custom strategies, and
     // the namespace fork reads it once to know whether the fulltext relation
-    // is provisioned.
-    ceiling: 4,
+    // is provisioned. Also the statement facade's facts forwarder (`operationFacts` in backend/statements.ts) reads it once on behalf of its callers.
+    ceiling: 5,
   },
   getIndexMaterialization: {
     kind: "deferred",
@@ -1370,7 +1379,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "batchEntityWrite",
-    ceiling: 8,
+    // The write session probes it with hasStatement and dispatches it by key.
+    ceiling: 9,
   },
   insertNodeNoReturn: {
     kind: "deferred",
@@ -1412,7 +1422,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "trustedImport",
-    ceiling: 1,
+    ceiling: 2,
   },
   compareAndSetNode: {
     kind: "deferred",
@@ -1470,8 +1480,9 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     bundle: "vectorOperations",
     // Managed copies require the bundled strategy on the source and verify
     // the allocation-scoped strategy before cloning or reopening. The graph
-    // storage inventory reads it once to name a graph's vector tables.
-    ceiling: 15,
+    // storage inventory reads it once to name a graph's vector tables. Also
+    // the statement facade's facts forwarder (`operationFacts` in backend/statements.ts) reads it once on behalf of its callers.
+    ceiling: 16,
   },
 } as const satisfies Record<string, UnbundledOptionalMember>;
 

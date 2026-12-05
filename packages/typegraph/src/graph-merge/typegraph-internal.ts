@@ -8,7 +8,6 @@ export { runRetriedUnit } from "../backend/capabilities/retried-unit";
 export {
   requireFenceLockTables,
   requireWriteFence,
-  resolveWriteFencePlan,
 } from "../backend/capabilities/write-fence";
 export {
   isBackendDerivedFrom,
@@ -26,7 +25,6 @@ export type {
   EngineRevision,
   EntityKey,
   GraphBackend,
-  GraphReadBackend,
   InsertEdgeParams,
   LineageDelta,
   NodeRow,
@@ -153,8 +151,8 @@ export {
   ensureRevisionOriginRow,
   forceRecordedGraphRevision,
   mintsOriginNamespacedAnchor,
-  readRecordedClock,
-  readRevisionOrigin,
+  readRecordedClockFrom,
+  readRevisionOriginFrom,
   recordedGraphLockMemoOf,
   recordedRelationsLineage,
   resolveLineage,
@@ -175,7 +173,6 @@ export {
   transactionAssertWritable,
   transactionChildSurface,
   type TransactionDeleteNodeWithPolicy,
-  transactionDeleteNodeWithPolicy,
 } from "../store/runtime-port";
 export type { Store } from "../store/store";
 export { createStore, createStoreWithSchema } from "../store/store";

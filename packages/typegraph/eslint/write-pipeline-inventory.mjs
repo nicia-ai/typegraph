@@ -84,6 +84,12 @@ export const WRITE_PIPELINE_MESSAGE =
  * set-update path legitimately probes eleven of these names. Banning member
  * ACCESS instead of member CALLS would flag every probe in the tree.
  *
+ * A call through the statement facade, `dispatch(source, "insertNode", …)`,
+ * is the same call as `source.insertNode(…)` and is matched as one; a
+ * `hasStatement` probe is not. The facade key is a string literal
+ * (`STATEMENT_KEY_RESTRICTIONS` in `eslint.config.mjs`), so the key names
+ * the member.
+ *
  * Known-uncovered spellings, recorded so the next reader does not mistake this
  * for closure over the language: destructuring an arbitrary expression,
  * passing `target.insertNode` as a callback to anything other than
@@ -121,6 +127,12 @@ export function writePipelineMemberRestrictions(memberNames) {
           selector: `CallExpression[callee.name="requireDefined"] > MemberExpression[property.name=/^(${memberPattern})$/]`,
           message: WRITE_PIPELINE_MESSAGE,
         },
+        {
+          // 4. the statement facade: dispatch(source, "insertNode", params)
+          //    (its key is a string literal, enforced source-wide)
+          selector: `CallExpression[callee.name="dispatch"][arguments.1.value=/^(${memberPattern})$/]`,
+          message: WRITE_PIPELINE_MESSAGE,
+        },
       ];
   const commandRestrictions =
     memberNames.includes("commands") ?
@@ -141,6 +153,12 @@ export function writePipelineMemberRestrictions(memberNames) {
           // requireDefined(target.commands).execute(command)
           selector:
             'CallExpression[callee.name="requireDefined"] > MemberExpression[property.name="commands"]',
+          message: WRITE_PIPELINE_MESSAGE,
+        },
+        {
+          // The statement facade: dispatch(source, "commands.execute", command)
+          selector:
+            'CallExpression[callee.name="dispatch"][arguments.1.value=/^commands\\./]',
           message: WRITE_PIPELINE_MESSAGE,
         },
         {
@@ -304,42 +322,6 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
       "insertNodeIfAbsent",
       "insertNodeIfAbsentWithSchemaFence",
       "insertNodeWithSchemaFence",
-      "commands",
-      "updateNode",
-      "upsertHeterogeneousNodes",
-      "updateResolvedNodesBatch",
-      "compareAndSetNode",
-      "updateNodeSet",
-      "deleteNode",
-      "hardDeleteNode",
-      "hardDeleteNodesBatch",
-      "insertEdge",
-      "insertEdgesDurableBatchReturning",
-      "updateEdge",
-      "deleteEdge",
-      "deleteEdgesBatch",
-      "hardDeleteEdge",
-      "hardDeleteEdgesBatch",
-    ],
-    allowedImports: [
-      "nodeInsertDispatch",
-      "edgeInsertDispatch",
-      "runInsertNoReturn",
-      "runInsertBatch",
-      "runInsertBatchReturning",
-    ],
-  },
-  {
-    path: "src/store/recorded-capture/write-touch.ts",
-    reason:
-      "The write-member overlay recorded-time capture's transaction backend AND the engine-native mutation witness both install; it wraps every write member and sits BELOW the session, so it cannot route through one.",
-    permanent: true,
-    allowedMembers: [
-      "insertNode",
-      "insertNodeIfAbsent",
-      "insertNodeIfAbsentWithSchemaFence",
-      "insertNodeWithSchemaFence",
-      "commands",
       "updateNode",
       "upsertHeterogeneousNodes",
       "updateResolvedNodesBatch",
@@ -398,13 +380,6 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
     allowedMembers: ["trustedImport"],
   },
   {
-    path: "src/store/operations/edge-operations.ts",
-    reason:
-      "The edge operation owns convergence command dispatch and passes graph-lock evidence to the authoritative port before the session executes row work.",
-    permanent: true,
-    allowedMembers: ["commands"],
-  },
-  {
     path: "src/store/operations/edge-write-pipeline.ts",
     reason:
       "The edge step bodies themselves (updateEdge, deleteEdge/deleteEdgesBatch, hardDeleteEdge/hardDeleteEdgesBatch, including the edge rows a node delete cascade removes), reachable only through the session.",
@@ -425,7 +400,6 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
     allowedMembers: [
       "insertNodeIfAbsentWithSchemaFence",
       "insertNodeWithSchemaFence",
-      "commands",
       "insertEdgesDurableBatchReturning",
     ],
     allowedImports: WRITE_PIPELINE_INTERNAL_IMPORT_NAMES,

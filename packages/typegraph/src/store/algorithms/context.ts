@@ -1,3 +1,4 @@
+import { operationFacts } from "../../backend/statements";
 import { type GraphBackend } from "../../backend/types";
 import { type GraphDef } from "../../core/define-graph";
 import {
@@ -253,9 +254,9 @@ export function assertGraphAnalyticsSupported(
   algorithm: string,
   options: Readonly<{ requiresWindowFunctions?: boolean }> = {},
 ): void {
-  const graphAnalytics =
-    ctx.backend.capabilities.graphAnalytics?.supported === true;
-  const windowFunctions = ctx.backend.capabilities.windowFunctions;
+  const facts = operationFacts(ctx.backend);
+  const graphAnalytics = facts.capabilities.graphAnalytics?.supported === true;
+  const windowFunctions = facts.capabilities.windowFunctions;
   if (
     graphAnalytics &&
     (options.requiresWindowFunctions !== true || windowFunctions)
@@ -267,7 +268,7 @@ export function assertGraphAnalyticsSupported(
     algorithm,
     "graphAnalytics",
     {
-      dialect: ctx.backend.dialect,
+      dialect: facts.dialect,
       supported: graphAnalytics,
       ...(options.requiresWindowFunctions === true ? { windowFunctions } : {}),
     },

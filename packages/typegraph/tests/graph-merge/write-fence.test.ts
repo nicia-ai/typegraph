@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 
 import { postgresFenceSql } from "../../src/backend/drizzle/postgres-fence-sql";
-import { type TransactionBackend } from "../../src/backend/types";
+import {
+  type GraphCommandPort,
+  type TransactionBackend,
+} from "../../src/backend/types";
 import { StaleVersionError } from "../../src/errors";
 import { BaseVersionMismatchError } from "../../src/graph-merge/errors";
 import {
@@ -9,6 +12,17 @@ import {
   openTransactionSession,
 } from "../../src/store/operation-scope";
 import { lockStoreWriteFence } from "../../src/store/operations/write-fence-prelude";
+
+/**
+ * The transaction's command port. A graph-write fence mints its coordination
+ * against the port, so a transaction without one is refused before its fence
+ * statement; no command runs in these cases.
+ */
+const UNUSED_COMMAND_PORT: GraphCommandPort = {
+  session: "transaction",
+  execute: () =>
+    Promise.reject(new Error("graph-merge write fence cases run no command")),
+};
 
 function makeBackend(
   events: string[],
@@ -25,6 +39,7 @@ function makeBackend(
       writeFence: { mechanism: "advisory", drain: "table-lock" },
     },
     fenceSql: postgresFenceSql,
+    commands: UNUSED_COMMAND_PORT,
     lockSchemaVersionForWrite: async () => {
       events.push("schema");
       if (staleSchema) {

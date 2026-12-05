@@ -10,20 +10,43 @@ import {
 } from "../../backend/capabilities/write-fence";
 import {
   assertFenceAcquisitionIsFresh,
+  assertGraphCommandConvergenceIsolation,
+  executeAuthoritativeGraphCommand,
   graphCommandCoordinationAcquisition,
   mintGraphCommandCoordination,
   normalizeGraphCommandIsolation,
   readGraphWriteFenceAcquisition,
 } from "../../backend/command-contract";
-import { isBackendDerivedFrom } from "../../backend/derive-backend";
 import { postgresFenceSql } from "../../backend/drizzle/postgres-fence-sql";
 import { resolveNativeTransactionHandle } from "../../backend/native-transaction-handle";
+import { asControlSql } from "../../backend/statement-class";
+import {
+  dispatch,
+  type FenceTarget,
+  fenceTargetOf,
+  graphCommandPortOf,
+  type LegacyStatementSource,
+  operationFacts,
+  type StatementSource,
+} from "../../backend/statements";
+import {
+  gatewaySessionBackend,
+  isSameSessionBackend,
+} from "../../backend/transaction-gateway";
 import type {
+  EdgeConvergeCreateCommand,
+  EdgeConvergeCreateCommandResult,
+  EdgeCreateCommand,
+  EdgeCreateCommandResult,
   GraphBackend,
+  GraphCommand,
   GraphCommandCoordination,
   GraphCommandIsolation,
   GraphCommandPort,
+  GraphCommandResult,
   GraphWriteFenceAcquisition,
+  NodeCreateCommand,
+  NodeCreateCommandResult,
 } from "../../backend/types";
 import {
   createRecordedInstant,
@@ -42,9 +65,14 @@ import {
   type SqlSchema,
 } from "../../query/compiler/schema";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import {
+  asCompiledRowsSql,
+  asCompiledSelectSql,
+  type CompiledRowsSql,
+} from "../../query/sql-intent";
 import { canonicalizeDatabaseTimestamp, nowIso } from "../../utils/date";
 import { generateId } from "../../utils/id";
+import { requireDefined } from "../../utils/presence";
 import { decodeRevisionColumn } from "../../utils/revision-column";
 import {
   isSerializationFailure,
@@ -56,6 +84,8 @@ import {
 } from "../native-transaction-state";
 import {
   isSessionStatementSurface,
+  type OperationEntry,
+  type ScopedStatementSource,
   type TransactionSession,
 } from "../operation-scope";
 import { recordedAnchorOwner } from "../recorded-anchor-origin";
@@ -75,13 +105,27 @@ type RecordedClockState = Readonly<{
   originRow: RevisionOriginRow | undefined;
 }>;
 
+/** How a clock or origin read sends its one `SELECT`. */
+type RowsExecutor = <Row>(query: CompiledRowsSql) => Promise<readonly Row[]>;
+
+/** The executor for a port-shaped reader: a `LineageSession` or a backend. */
+function portExecutor(target: Pick<GraphBackend, "execute">): RowsExecutor {
+  return <Row>(query: CompiledRowsSql) => target.execute<Row>(query);
+}
+
+/** The executor for a statement source. */
+function sourceExecutor(source: StatementSource): RowsExecutor {
+  return <Row>(query: CompiledRowsSql) =>
+    dispatch<Row>(source, "execute", query);
+}
+
 /** One clock/origin observation; presence is separate from persisted values. */
-async function readRecordedClockState(
-  target: Pick<GraphBackend, "execute">,
+async function runRecordedClockState(
+  execute: RowsExecutor,
   schema: SqlSchema,
   graphId: string,
 ): Promise<RecordedClockState> {
-  const [row] = await target.execute<
+  const [row] = await execute<
     ClockRow &
       RevisionOriginRow &
       Readonly<{
@@ -89,7 +133,7 @@ async function readRecordedClockState(
         origin_graph_id: unknown;
       }>
   >(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at,
         origins.graph_id AS origin_graph_id, origins.origin
       FROM (SELECT 1) seed
@@ -102,11 +146,6 @@ async function readRecordedClockState(
     originRow: typeof row?.origin_graph_id === "string" ? row : undefined,
   };
 }
-
-type RecordedClockBackend = Pick<
-  GraphBackend,
-  "capabilities" | "dialect" | "execute" | "executeStatement"
->;
 
 type RevisionOriginBackend = Pick<
   GraphBackend,
@@ -213,7 +252,8 @@ type OwnedGraphWriteLock = GraphWriteLock &
  * backend and its direct derivation chain are trusted.
  */
 function acquiredGraphWriteLock(
-  target: Pick<GraphBackend, "commands">,
+  target: FenceTarget,
+  port: GraphCommandPort,
   graphId: string,
   acquisition: GraphWriteFenceAcquisition,
   graphLocks: RecordedGraphLockMemo | undefined,
@@ -225,11 +265,7 @@ function acquiredGraphWriteLock(
     acquisition,
   });
   const lock = {
-    coordination: mintGraphCommandCoordination(
-      target.commands,
-      graphId,
-      acquisition,
-    ),
+    coordination: mintGraphCommandCoordination(port, graphId, acquisition),
     graphLocks,
   } as GraphWriteLock;
   Object.defineProperty(lock, "evidence", { value: evidence });
@@ -238,16 +274,24 @@ function acquiredGraphWriteLock(
 
 /** Reads the acquisition only on the graph and native transaction that earned it. */
 export function graphWriteLockAcquisitionFor(
-  target: object,
+  source: ScopedStatementSource,
+  graphId: string,
+  lock: GraphWriteLock,
+): GraphWriteFenceAcquisition | undefined {
+  return fenceAcquisitionOn(source, graphId, lock);
+}
+
+function fenceAcquisitionOn(
+  source: StatementSource,
   graphId: string,
   lock: OwnedGraphWriteLock,
 ): GraphWriteFenceAcquisition | undefined {
   if (lock.coordination === undefined) return undefined;
+  const target = fenceTargetOf(source);
   const evidence = lock.evidence;
   const owner =
     evidence?.nativeTransaction === undefined ?
-      target === evidence?.target ||
-      (evidence !== undefined && isBackendDerivedFrom(target, evidence.target))
+      evidence !== undefined && isSameSessionBackend(target, evidence.target)
     : resolveNativeTransactionHandle(target) === evidence.nativeTransaction;
   if (evidence?.graphId !== graphId || !owner) {
     throw new CompilerInvariantError(
@@ -262,13 +306,13 @@ export function graphWriteLockAcquisitionFor(
  * Bind verified evidence to the exact port read by this command. A getter
  * may provide a different transparent wrapper for every dispatch.
  */
-export function graphWriteLockCoordinationFor(
-  target: object,
+function coordinationOnPort(
+  source: StatementSource,
   graphId: string,
   lock: GraphWriteLock,
   port: GraphCommandPort,
 ): GraphCommandCoordination | undefined {
-  const acquisition = graphWriteLockAcquisitionFor(target, graphId, lock);
+  const acquisition = fenceAcquisitionOn(source, graphId, lock);
   const coordination = lock.coordination;
   if (acquisition === undefined || coordination === undefined) return undefined;
   return (
@@ -279,15 +323,89 @@ export function graphWriteLockCoordinationFor(
     : mintGraphCommandCoordination(port, graphId, acquisition);
 }
 
-/** Record a graph write fence acquired by a combined backend primitive. */
+/** The fence a graph command runs under: the graph and the lock held on it. */
+export type GraphWriteFence = Readonly<{
+  graphId: string;
+  lock: GraphWriteLock;
+}>;
+
+/**
+ * THE Store's route to a graph command: the command port of the backend
+ * `source`'s statements go through, read once, executed under `fence`'s
+ * coordination bound to that same port, or under none.
+ */
+export function executeGraphCommand(
+  source: ScopedStatementSource,
+  command: NodeCreateCommand,
+  fence?: GraphWriteFence,
+): Promise<NodeCreateCommandResult>;
+export function executeGraphCommand(
+  source: ScopedStatementSource,
+  command: EdgeCreateCommand,
+  fence?: GraphWriteFence,
+): Promise<EdgeCreateCommandResult>;
+export function executeGraphCommand(
+  source: ScopedStatementSource,
+  command: EdgeConvergeCreateCommand,
+  fence?: GraphWriteFence,
+): Promise<EdgeConvergeCreateCommandResult>;
+export function executeGraphCommand(
+  source: ScopedStatementSource,
+  command: GraphCommand,
+  fence?: GraphWriteFence,
+): Promise<GraphCommandResult>;
+export function executeGraphCommand(
+  source: ScopedStatementSource,
+  command: GraphCommand,
+  fence?: GraphWriteFence,
+): Promise<GraphCommandResult> {
+  const port = graphCommandPortOf(source);
+  const coordination =
+    fence === undefined ? "none" : (
+      (coordinationOnPort(source, fence.graphId, fence.lock, port) ?? "none")
+    );
+  return executeAuthoritativeGraphCommand(port, command, coordination);
+}
+
+/**
+ * Refuses a convergence decision `lock` cannot serve at its session's
+ * isolation, on the command port of the backend `source`'s statements go
+ * through, read once.
+ */
+export function assertGraphWriteLockConverges(
+  source: ScopedStatementSource,
+  graphId: string,
+  lock: GraphWriteLock,
+): void {
+  const port = graphCommandPortOf(source);
+  assertGraphCommandConvergenceIsolation(
+    port,
+    graphId,
+    requireDefined(coordinationOnPort(source, graphId, lock, port)),
+  );
+}
+
+/**
+ * Record a graph write fence acquired by a combined backend primitive: seeds
+ * the session's memo (`graphLocks`, when a capture scope bound one) with the
+ * acquisition, then mints the lock.
+ */
 export function acquiredGraphWriteLockFromCombinedFence(
-  target: Pick<GraphBackend, "commands" | "dialect">,
+  source: ScopedStatementSource,
   graphId: string,
   acquisition: GraphWriteFenceAcquisition,
   graphLocks: RecordedGraphLockMemo | undefined,
 ): GraphWriteLock {
+  const target = fenceTargetOf(source);
+  memoizeAcquiredRecordedGraphWriteLock(
+    target,
+    graphLocks,
+    graphId,
+    acquisition,
+  );
   return acquiredGraphWriteLock(
     target,
+    graphCommandPortOf(source),
     graphId,
     acquisition,
     ownGraphLockMemo(target, graphId, graphLocks),
@@ -378,7 +496,7 @@ export function createRecordedGraphLockMemo(
  * port wrapper on every read of the same pinned transaction.
  */
 function ownGraphLockMemo(
-  target: Pick<GraphBackend, "dialect">,
+  target: FenceTarget,
   graphId: string,
   memo: OwnedGraphLockMemo | undefined,
 ): RecordedGraphLockMemo | undefined {
@@ -398,13 +516,14 @@ function ownGraphLockMemo(
  * one) after another statement acquired the same transaction-scoped graph
  * lock.
  *
- * The combined schema/graph fence is the only caller: it invokes this only
- * after its statement succeeds. An existing entry is never replaced — it may
- * be an in-flight acquisition whose rejection must retain the ordinary
+ * The combined schema/graph fence is the only caller
+ * ({@link acquiredGraphWriteLockFromCombinedFence}): it is reached only after
+ * its statement succeeds. An existing entry is never replaced — it may be an
+ * in-flight acquisition whose rejection must retain the ordinary
  * eviction/error semantics.
  */
-export function memoizeAcquiredRecordedGraphWriteLock(
-  target: Pick<GraphBackend, "dialect">,
+function memoizeAcquiredRecordedGraphWriteLock(
+  target: FenceTarget,
   graphLocks: RecordedGraphLockMemo | undefined,
   graphId: string,
   acquisition: GraphWriteFenceAcquisition,
@@ -433,7 +552,14 @@ const GRAPH_WRITE_FENCE_OPERATION = "per-graph write fence";
  * other failure propagates unchanged.
  */
 export async function acquiringGraphWriteFence<T>(
-  target: object,
+  source: ScopedStatementSource,
+  acquire: () => Promise<T>,
+): Promise<T> {
+  return acquiringOn(fenceTargetOf(source), acquire);
+}
+
+async function acquiringOn<T>(
+  target: FenceTarget,
   acquire: () => Promise<T>,
 ): Promise<T> {
   try {
@@ -447,20 +573,18 @@ export async function acquiringGraphWriteFence<T>(
   }
 }
 
-type GraphWriteFenceTarget = Pick<
-  GraphBackend,
-  "capabilities" | "commands" | "dialect" | "execute"
->;
-
 type KeyedGraphWriteFence = Extract<WriteFencePlan, { kind: "lock" | "row" }>;
 
 async function executeGraphWriteFenceStatement(
-  target: Pick<GraphBackend, "execute">,
+  source: StatementSource,
+  target: FenceTarget,
   statement: SqlFragment,
 ): Promise<GraphWriteFenceAcquisition> {
-  const rows = await acquiringGraphWriteFence(target, () =>
-    target.execute<Readonly<Record<string, unknown>>>(
-      asCompiledRowsSql(statement),
+  const rows = await acquiringOn(target, () =>
+    dispatch<Readonly<Record<string, unknown>>>(
+      source,
+      "execute",
+      asControlSql(asCompiledRowsSql(statement)),
     ),
   );
   return readGraphWriteFenceAcquisition(rows[0]);
@@ -474,7 +598,7 @@ async function executeGraphWriteFenceStatement(
  * this graph/port, and it cannot authorize the PostgreSQL convergence command.
  */
 function keyedRecordedGraphFence(
-  target: Pick<GraphBackend, "capabilities" | "dialect">,
+  target: FenceTarget,
   operation: string,
 ): KeyedGraphWriteFence | undefined {
   const plan = resolveWriteFencePlan(target);
@@ -502,10 +626,11 @@ function keyedRecordedGraphFence(
  * advisory lock, the engine's writer slot or the caller's serialization.
  */
 export function recordedGraphWriteLockWrites(
-  target: Pick<GraphBackend, "capabilities" | "dialect">,
+  source: ScopedStatementSource,
 ): boolean {
   return (
-    keyedRecordedGraphFence(target, "recorded graph write")?.kind === "row"
+    keyedRecordedGraphFence(fenceTargetOf(source), "recorded graph write")
+      ?.kind === "row"
   );
 }
 
@@ -519,15 +644,26 @@ export function recordedGraphWriteLockWrites(
  * top of this.
  */
 export async function lockRecordedGraphWrite(
-  target: GraphWriteFenceTarget,
+  source: ScopedStatementSource,
   graphId: string,
   graphLocks: RecordedGraphLockMemo | undefined,
 ): Promise<GraphWriteLock> {
+  return lockGraphWriteOn(source, graphId, graphLocks);
+}
+
+async function lockGraphWriteOn(
+  source: StatementSource,
+  graphId: string,
+  graphLocks: RecordedGraphLockMemo | undefined,
+): Promise<GraphWriteLock> {
+  const target = fenceTargetOf(source);
   const fence = keyedRecordedGraphFence(target, "recorded graph write");
   if (fence === undefined) return uncapturedGraphWriteLock();
+  const port = graphCommandPortOf(source);
   const memo = ownGraphLockMemo(target, graphId, graphLocks);
   const acquire = (): Promise<GraphWriteFenceAcquisition> =>
     executeGraphWriteFenceStatement(
+      source,
       target,
       fence.sql.acquireKeyedWithIsolation(
         RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
@@ -535,7 +671,13 @@ export async function lockRecordedGraphWrite(
       ),
     );
   if (memo === undefined) {
-    return acquiredGraphWriteLock(target, graphId, await acquire(), undefined);
+    return acquiredGraphWriteLock(
+      target,
+      port,
+      graphId,
+      await acquire(),
+      undefined,
+    );
   }
   let pending = memo.get(graphId);
   if (pending === undefined) {
@@ -546,7 +688,7 @@ export async function lockRecordedGraphWrite(
     memo.set(graphId, pending);
   }
   const acquisition = await pending;
-  return acquiredGraphWriteLock(target, graphId, acquisition, memo);
+  return acquiredGraphWriteLock(target, port, graphId, acquisition, memo);
 }
 
 /**
@@ -586,7 +728,7 @@ function assertDecisionLockOfSession(
  * acquisitions it never made.
  */
 function decisionGraphLockMemo(
-  target: GraphWriteFenceTarget,
+  target: FenceTarget,
   graphId: string,
   held: GraphWriteLock | undefined,
   sessionGraphLocks: RecordedGraphLockMemo | undefined,
@@ -626,19 +768,27 @@ function decisionGraphLockMemo(
  * unchanged rather than fenced late, out of lock order.
  */
 export async function lockRecordedGraphDecision(
-  target: GraphWriteFenceTarget,
+  source: ScopedStatementSource,
   graphId: string,
   held?: GraphWriteLock,
   // The memo of the caller's session; defaults to the one `held` was taken
   // into, and must be that one when both are present.
   sessionGraphLocks?: RecordedGraphLockMemo,
 ): Promise<GraphWriteLock> {
+  return lockGraphDecisionOn(source, graphId, held, sessionGraphLocks);
+}
+
+async function lockGraphDecisionOn(
+  source: StatementSource,
+  graphId: string,
+  held: GraphWriteLock | undefined,
+  sessionGraphLocks: RecordedGraphLockMemo | undefined,
+): Promise<GraphWriteLock> {
   // A frame that holds no keyed fence cannot acquire one out of lock order.
   if (held !== undefined && held.coordination === undefined) return held;
   const heldAcquisition =
-    held === undefined ? undefined : (
-      graphWriteLockAcquisitionFor(target, graphId, held)
-    );
+    held === undefined ? undefined : fenceAcquisitionOn(source, graphId, held);
+  const target = fenceTargetOf(source);
   const fence = keyedRecordedGraphFence(target, "recorded graph write");
   if (fence === undefined) return held ?? uncapturedGraphWriteLock();
   assertDecisionLockOfSession(graphId, held, sessionGraphLocks);
@@ -649,14 +799,24 @@ export async function lockRecordedGraphDecision(
   if (memoized !== undefined) {
     const acquisition = await memoized;
     if (acquisition.fenceRow === "advanced") {
-      return acquiredGraphWriteLock(target, graphId, acquisition, memo);
+      return acquiredGraphWriteLock(
+        target,
+        graphCommandPortOf(source),
+        graphId,
+        acquisition,
+        memo,
+      );
     }
   }
   const { acquireKeyedSnapshotFence } = fence.sql;
   if (acquireKeyedSnapshotFence === undefined) {
-    return held ?? lockRecordedGraphWrite(target, graphId, memo);
+    return held ?? lockGraphWriteOn(source, graphId, memo);
   }
+  // Read before the fence statement: a source without a port is refused
+  // before anything runs.
+  const port = graphCommandPortOf(source);
   const pending = executeGraphWriteFenceStatement(
+    source,
     target,
     acquireKeyedSnapshotFence(
       RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
@@ -664,7 +824,13 @@ export async function lockRecordedGraphDecision(
     ),
   );
   if (memo === undefined) {
-    return acquiredGraphWriteLock(target, graphId, await pending, undefined);
+    return acquiredGraphWriteLock(
+      target,
+      port,
+      graphId,
+      await pending,
+      undefined,
+    );
   }
   // The memo is what a later frame of this transaction reads, and what the
   // recorded savepoint coordinator checkpoints: a rollback to a savepoint
@@ -678,7 +844,13 @@ export async function lockRecordedGraphDecision(
     throw error;
   });
   memo.set(graphId, memoizedPending);
-  return acquiredGraphWriteLock(target, graphId, await memoizedPending, memo);
+  return acquiredGraphWriteLock(
+    target,
+    port,
+    graphId,
+    await memoizedPending,
+    memo,
+  );
 }
 
 /**
@@ -699,13 +871,13 @@ export async function lockRecordedGraphDecision(
  *   show this session's snapshot to be fresh
  */
 export async function fenceLockOnlyDecision(
-  target: GraphWriteFenceTarget,
+  source: StatementSource,
   graphId: string,
   held: GraphWriteLock,
   refusal: Readonly<{ code: string; subject: string }>,
 ): Promise<void> {
-  const lock = await lockRecordedGraphDecision(target, graphId, held);
-  const acquisition = graphWriteLockAcquisitionFor(target, graphId, lock);
+  const lock = await lockGraphDecisionOn(source, graphId, held, undefined);
+  const acquisition = fenceAcquisitionOn(source, graphId, lock);
   if (acquisition !== undefined) {
     assertFenceAcquisitionIsFresh(graphId, acquisition, refusal);
   }
@@ -761,11 +933,15 @@ function revisionAfter(clockRevision: number | undefined): number {
  * the allocation itself and for every reader that reasons about that floor.
  */
 export async function readNextRecordedRevision(
-  target: Pick<GraphBackend, "execute">,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<number> {
-  const clock = await readRecordedClockParts(target, schema, graphId);
+  const clock = await runRecordedClockParts(
+    sourceExecutor(target),
+    schema,
+    graphId,
+  );
   return revisionAfter(clock?.revision);
 }
 
@@ -801,7 +977,31 @@ export async function readRecordedClock(
   schema: SqlSchema,
   graphId: string,
 ): Promise<RecordedInstant | undefined> {
-  const state = await readRecordedClockState(target, schema, graphId);
+  return recordedClockFromState(
+    await runRecordedClockState(portExecutor(target), schema, graphId),
+    schema,
+    graphId,
+  );
+}
+
+/** {@link readRecordedClock}, sent through `source`. */
+export async function readRecordedClockFrom(
+  source: OperationEntry,
+  schema: SqlSchema,
+  graphId: string,
+): Promise<RecordedInstant | undefined> {
+  return recordedClockFromState(
+    await runRecordedClockState(sourceExecutor(source), schema, graphId),
+    schema,
+    graphId,
+  );
+}
+
+async function recordedClockFromState(
+  state: RecordedClockState,
+  schema: SqlSchema,
+  graphId: string,
+): Promise<RecordedInstant | undefined> {
   if (state.clock === undefined || state.originRow === undefined)
     return undefined;
   const parts = recordedClockParts(state.clock);
@@ -814,13 +1014,13 @@ export async function readRecordedClock(
   );
 }
 
-async function readRecordedClockParts(
-  target: Pick<GraphBackend, "execute">,
+async function runRecordedClockParts(
+  execute: RowsExecutor,
   schema: SqlSchema,
   graphId: string,
 ): Promise<RecordedClockParts | undefined> {
-  const rows = await target.execute<ClockRow>(
-    asCompiledRowsSql(sql`
+  const rows = await execute<ClockRow>(
+    asCompiledSelectSql(sql`
       SELECT revision, recorded_at
       FROM ${schema.recordedClockTable}
       WHERE graph_id = ${graphId}
@@ -840,21 +1040,68 @@ export async function readRevisionOrigin(
   schema: SqlSchema,
   graphId: string,
 ): Promise<string | undefined> {
-  const state = await readRevisionOriginState(target, schema, graphId);
+  const state = await runRevisionOriginState(
+    portExecutor(target),
+    schema,
+    graphId,
+  );
+  return state.origin;
+}
+
+/** {@link readRevisionOrigin}, sent through `source`. */
+export async function readRevisionOriginFrom(
+  source: StatementSource,
+  schema: SqlSchema,
+  graphId: string,
+): Promise<string | undefined> {
+  const state = await runRevisionOriginState(
+    sourceExecutor(source),
+    schema,
+    graphId,
+  );
   return state.origin;
 }
 
 /** Return the origin and any requested isolation evidence from the same session SELECT. */
-export async function readRevisionOriginState(
+export function readRevisionOriginState(
   target: Pick<GraphBackend, "execute">,
   schema: SqlSchema,
   graphId: string,
   isolationExpression?: SqlFragment,
 ): Promise<RevisionOriginState> {
-  const rows = await target.execute<
+  return runRevisionOriginState(
+    portExecutor(target),
+    schema,
+    graphId,
+    isolationExpression,
+  );
+}
+
+/** {@link readRevisionOriginState}, sent through `source`. */
+export function readRevisionOriginStateFrom(
+  source: OperationEntry,
+  schema: SqlSchema,
+  graphId: string,
+  isolationExpression?: SqlFragment,
+): Promise<RevisionOriginState> {
+  return runRevisionOriginState(
+    sourceExecutor(source),
+    schema,
+    graphId,
+    isolationExpression,
+  );
+}
+
+async function runRevisionOriginState(
+  execute: RowsExecutor,
+  schema: SqlSchema,
+  graphId: string,
+  isolationExpression?: SqlFragment,
+): Promise<RevisionOriginState> {
+  const rows = await execute<
     RevisionOriginRow & Readonly<{ transaction_isolation: unknown }>
   >(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT origin${isolationExpression === undefined ? sql`` : sql`, ${isolationExpression} AS transaction_isolation`}
       FROM ${schema.revisionOriginsTable}
       WHERE graph_id = ${graphId}
@@ -914,17 +1161,20 @@ export async function ensureRevisionOriginsRelation(
       },
     );
   }
-  if (ENSURED_ORIGINS_RELATIONS.has(target)) return;
+  const relationOwner = gatewaySessionBackend(target);
+  if (ENSURED_ORIGINS_RELATIONS.has(relationOwner)) return;
   const { ensureRevisionOriginsTable: ensureTable } =
     recordedRevisionOriginsMembers(target, verdict);
   await ensureTable();
-  ENSURED_ORIGINS_RELATIONS.add(target);
+  ENSURED_ORIGINS_RELATIONS.add(relationOwner);
 }
 
 /**
  * Backends whose origins relation this process has already ensured. The
  * relation is DDL (`CREATE TABLE IF NOT EXISTS`) and a table never goes
- * away once created, so ensuring it once per backend object is enough; the
+ * away once created, so ensuring it once per backend object is enough (once
+ * per session backend under the write gateway, whose call layers are minted
+ * per root call: `gatewaySessionBackend`); the
  * origin ROW is read fresh on every call because `Store.clear()` rotates
  * it, and that freshness is what callers of {@link ensureRevisionOrigin}
  * pay for — not a DDL round trip per mint.
@@ -937,14 +1187,18 @@ const ENSURED_ORIGINS_RELATIONS = new WeakSet<object>();
  * winner's origin rather than manufacturing incompatible anchors.
  */
 export async function ensureRevisionOrigin(
-  target: RevisionOriginBackend,
+  target: RevisionOriginBackend & LegacyStatementSource,
   verdict: BundleVerdictOf<typeof RECORDED_REVISION_ORIGINS>,
   schema: SqlSchema,
   graphId: string,
 ): Promise<string> {
   const readOnlyGraph = nativeBackendReadOnlyGraph(target);
   if (readOnlyGraph !== undefined) {
-    const existing = await readRevisionOrigin(target, schema, graphId);
+    const { origin: existing } = await runRevisionOriginState(
+      sourceExecutor(target),
+      schema,
+      graphId,
+    );
     if (existing !== undefined) return existing;
     throw transactionWriteAccessRefusal(
       "store.allocationOwner()",
@@ -963,18 +1217,22 @@ export async function ensureRevisionOrigin(
  * base schema). The unique graph-id row still makes concurrent minters converge.
  */
 export async function ensureRevisionOriginRow(
-  target: Pick<GraphBackend, "dialect" | "execute" | "executeStatement">,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<string> {
-  const existing = await readRevisionOrigin(target, schema, graphId);
+  const { origin: existing } = await runRevisionOriginState(
+    sourceExecutor(target),
+    schema,
+    graphId,
+  );
   if (existing !== undefined) return existing;
   return initializeRevisionOriginRow(target, schema, graphId);
 }
 
 /** Mint after an observed absence, then reread the winner of concurrent initialization. */
 async function initializeRevisionOriginRow(
-  target: Pick<GraphBackend, "dialect" | "execute" | "executeStatement">,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<string> {
@@ -986,11 +1244,15 @@ async function initializeRevisionOriginRow(
       ON CONFLICT (graph_id) DO NOTHING
     `,
   );
-  const origin = await readRevisionOrigin(target, schema, graphId);
+  const { origin } = await runRevisionOriginState(
+    sourceExecutor(target),
+    schema,
+    graphId,
+  );
   if (origin !== undefined) return origin;
   throw new ConfigurationError(
     "Revision origin was not persisted after initialization.",
-    { graphId, dialect: target.dialect },
+    { graphId, dialect: operationFacts(target).dialect },
   );
 }
 
@@ -1017,7 +1279,7 @@ async function initializeRevisionOriginRow(
  * one minted before the clear.
  */
 export async function resetRevisionOrigin(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<void> {
@@ -1048,7 +1310,7 @@ export async function resetRevisionOrigin(
  * to resolve a bare `revision` against two candidate rows.
  */
 async function writeRecordedClock(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   parts: RecordedClockParts,
@@ -1077,7 +1339,7 @@ async function writeRecordedClock(
  *
  * WHY THE OTHER ARM NEEDS NO RE-READ, and why that is a property rather than an
  * assumption: when `previousRevision` is absent the value is read by
- * {@link readRecordedClockState} AFTER {@link lockRecordedClock}, inside the
+ * {@link runRecordedClockState} AFTER {@link lockRecordedClock}, inside the
  * same transaction that then writes — a real fence on both dialects
  * (`pg_advisory_xact_lock`; SQLite's seed-UPSERT or the enclosing
  * `BEGIN IMMEDIATE`). Those constructs are transaction-scoped, so the fence
@@ -1088,12 +1350,16 @@ async function writeRecordedClock(
  * that arm would put an unfalsifiable extra SELECT on every captured write.
  */
 async function assertRecordedClockAdvanced(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   revision: number,
 ): Promise<void> {
-  const stored = await readRecordedClockParts(target, schema, graphId);
+  const stored = await runRecordedClockParts(
+    sourceExecutor(target),
+    schema,
+    graphId,
+  );
   if (stored?.revision === revision) return;
   throw new ConfigurationError(
     "Recorded commit allocation was refused: the supplied previous revision was stale, so the write would have moved the graph's revision clock backward.",
@@ -1106,7 +1372,7 @@ async function assertRecordedClockAdvanced(
 }
 
 async function lockRecordedClock(
-  target: RecordedClockBackend,
+  source: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,
@@ -1114,16 +1380,21 @@ async function lockRecordedClock(
   // Serialize the read/advance/write sequence per graph. Without this,
   // concurrent transactions can read the same previous clock value and
   // allocate the same recorded instant.
+  const target = fenceTargetOf(source);
   const plan = resolveWriteFencePlan(target);
   const fence = requireWriteFence(plan, "recorded clock allocation", "keyed");
   switch (fence.kind) {
     case "lock":
     case "row": {
-      await target.execute(
-        asCompiledRowsSql(
-          fence.sql.acquireKeyed(
-            RECORDED_CLOCK_ADVISORY_LOCK_NAMESPACE,
-            graphId,
+      await dispatch(
+        source,
+        "execute",
+        asControlSql(
+          asCompiledRowsSql(
+            fence.sql.acquireKeyed(
+              RECORDED_CLOCK_ADVISORY_LOCK_NAMESPACE,
+              graphId,
+            ),
           ),
         ),
       );
@@ -1135,7 +1406,7 @@ async function lockRecordedClock(
       // Bundled transactions open BEGIN IMMEDIATE, so the lock is already held.
       if (ownsWriteLock) return;
       await executeStatement(
-        target,
+        source,
         sql`
           INSERT INTO ${schema.recordedClockTable} (graph_id, revision, recorded_at)
           VALUES (${graphId}, ${RECORDED_MIN_REVISION}, ${RECORDED_MIN_TIME})
@@ -1181,7 +1452,7 @@ function requireTypeGraphClockParts(
 }
 
 async function allocateRecordedCommitInternal(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,
@@ -1189,7 +1460,11 @@ async function allocateRecordedCommitInternal(
   retainAnchor = false,
 ): Promise<AllocatedRecordedCommit> {
   await lockRecordedClock(target, schema, graphId, ownsWriteLock);
-  const state = await readRecordedClockState(target, schema, graphId);
+  const state = await runRecordedClockState(
+    sourceExecutor(target),
+    schema,
+    graphId,
+  );
   const previous =
     previousRevision === undefined ?
       state.clock === undefined ?
@@ -1218,7 +1493,10 @@ async function allocateRecordedCommitInternal(
     await recordedAnchorOwner(schema, origin),
   );
   await writeRecordedClock(target, schema, graphId, { revision, recordedAt });
-  if (retainAnchor && target.capabilities.recordedAnchorLookup === true) {
+  if (
+    retainAnchor &&
+    operationFacts(target).capabilities.recordedAnchorLookup === true
+  ) {
     await executeStatement(
       target,
       sql`
@@ -1246,7 +1524,7 @@ async function allocateRecordedCommitInternal(
  * remains one revision rather than being advanced twice.
  */
 export async function advanceRevisionClock(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,
@@ -1264,7 +1542,7 @@ export async function advanceRevisionClock(
 
 /** All allocator entry points translate missing upgraded relations consistently. */
 export function allocateRecordedCommit(
-  target: RecordedClockBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,
@@ -1280,6 +1558,6 @@ export function allocateRecordedCommit(
       previousRevision,
       retainAnchor,
     ),
-    { dialect: target.dialect, surface: "recorded-allocation" },
+    { dialect: operationFacts(target).dialect, surface: "recorded-allocation" },
   );
 }

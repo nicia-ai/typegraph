@@ -50,7 +50,10 @@ import {
   type NativeHandle,
   resolveBoundTransactionHandle,
 } from "../backend/native-transaction-handle";
-import { takeOwnedSavepointCleanup } from "../backend/session-savepoint";
+import {
+  ownedSavepointCleanup,
+  takeOwnedSavepointCleanup,
+} from "../backend/session-savepoint";
 import {
   TransactionCallRefusedError,
   TransactionClosedError,
@@ -61,8 +64,10 @@ import {
   type SettleBranch,
   type SettledValues,
 } from "../utils/settle-all";
+import { refusedAsAbortedTransaction } from "../utils/sql-errors";
 import {
   isNativeTransactionEnding,
+  nativeGenerationEndRefusal,
   nativeReadOnlyWriteRefusal,
   nativeTransactionDoomRefusal,
   type NativeTransactionState,
@@ -136,6 +141,10 @@ export type NativeTransactionStart =
  *    adoption is not refused by is the call running it as its own work
  *    ({@link NativeTransactionState.schemaWriteAdoptingCalls}). A Store unit
  *    is refused while another root call is running on the transaction.
+ *
+ * A start a recorded abort or engine end of the generation refuses, or a
+ * failed TypeGraph unit, is not refused here: every statement it would send
+ * is, by {@link nativeStatementRefusal}.
  *
  * What a start cannot tell is which running call it belongs to, so these
  * are not checked: an engine unit against Store calls and transaction
@@ -211,10 +220,81 @@ export function nativeTransactionStartRefusal(
     })
   )
     return new TransactionCallRefusedError("siblings-in-flight");
-  const pending = state.engineSavepointRecoveries.at(-1)?.failure;
-  return pending === undefined || admittedCleanup ?
-      undefined
-    : new TransactionDoomedError({ cause: pending.cause });
+  return admittedCleanup ? undefined : engineUnitFailureRefusal(state);
+}
+
+/**
+ * An engine savepoint unit whose recovery holds a failure Drizzle has yet to
+ * roll back: refused with {@link TransactionDoomedError}, the failure as its
+ * cause.
+ */
+function engineUnitFailureRefusal(
+  state: NativeTransactionState,
+): TransactionDoomedError | undefined {
+  const failure = state.engineSavepointRecoveries.at(-1)?.failure;
+  return failure === undefined ? undefined : (
+      new TransactionDoomedError({ cause: failure.cause })
+    );
+}
+
+/**
+ * The unit half of the statement refusal: a savepoint unit failed and has not
+ * been rolled back. An engine unit ({@link engineUnitFailureRefusal}), or a
+ * TypeGraph unit the engine aborted or a failure left pending
+ * (`NativeTransactionState.failedUnits`). Refused with
+ * {@link TransactionDoomedError}, the failure as its cause; an aborted unit's
+ * refusal is marked as the `25P02` the server would have answered
+ * (`refusedAsAbortedTransaction`).
+ */
+function failedUnitRefusal(state: NativeTransactionState): Error | undefined {
+  const engineFailure = engineUnitFailureRefusal(state);
+  if (engineFailure !== undefined) return engineFailure;
+  const unitFailure = state.failedUnits.at(-1);
+  if (unitFailure === undefined) return undefined;
+  const refusal = new TransactionDoomedError({ cause: unitFailure.cause });
+  return unitFailure.state === "aborted" ?
+      refusedAsAbortedTransaction(refusal)
+    : refusal;
+}
+
+/**
+ * THE decision of whether one statement may be sent now on the native
+ * transaction with `state`, through `target`, a session bound over the
+ * caller's handle `at` (`undefined` for none): every statement a Store
+ * session dispatches through the write gateway
+ * (`src/backend/transaction-gateway.ts`), reads included. `undefined` sends
+ * it; otherwise the error the dispatch is refused with, before the
+ * statement:
+ *
+ * 1. {@link TransactionClosedError} once the driver transaction at `at` has
+ *    ended, and the end refusal once the engine ended or aborted the
+ *    generation (`nativeGenerationEndRefusal`): no statement reaches it.
+ * 2. {@link TransactionDoomedError} once the transaction is doomed, but for
+ *    the owned cleanup of a TypeGraph unit (`executeOwnedSavepointCleanup`,
+ *    as `query`), which a doomed transaction still rolls back and releases.
+ * 3. While a savepoint unit failed and has not been rolled back
+ *    (`failedUnitRefusal`), the unit refusal, but for the owned
+ *    `ROLLBACK TO` of a TypeGraph unit, the one statement that recovers it.
+ *
+ * A live transaction with no failed unit is decided in a handful of field
+ * reads, before anything else is looked up.
+ */
+export function nativeStatementRefusal(
+  state: NativeTransactionState,
+  at: object | undefined,
+  query: unknown,
+  target: object,
+): Error | undefined {
+  if (at !== undefined && hasWitnessedTransactionEnded(at))
+    return new TransactionClosedError();
+  const ended = nativeGenerationEndRefusal(state);
+  if (ended !== undefined) return ended;
+  const doomed = nativeTransactionDoomRefusal(state);
+  const failedUnit = failedUnitRefusal(state);
+  if (doomed === undefined && failedUnit === undefined) return undefined;
+  const cleanup = ownedSavepointCleanup(query, target, state);
+  if (cleanup === "rollback") return undefined;
+  return failedUnit ?? (cleanup === "release" ? undefined : doomed);
 }
 
 /** How many entries of `inFlight` are `at`. */

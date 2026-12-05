@@ -481,10 +481,10 @@ export function registerCompositionTighteningIntegrationTests(
       });
     });
     // MUTATION CHECK: in `claimEdgeCardinalityGuarded`
-    // (src/backend/drizzle/operation-backend-core.ts), report the lock's
-    // `holder_edge_id` instead of `incumbent_edge_id`. For the unclaimed
-    // incumbent the lock inserted the writing edge's own claim, so the
-    // refusal names the refused edge rather than `unclaimed.id`.
+    // (src/backend/drizzle/operation-backend-core.ts), name the refusal by the
+    // lock's `holder_edge_id` instead of the incumbent read. For the unclaimed
+    // incumbent the lock would have inserted the writing edge's own claim, so
+    // the refusal names the refused edge rather than `unclaimed.id`.
 
     it("names the same incumbent on every backend when several live edges occupy the axis", async () => {
       const store = await context.createStore(
@@ -527,7 +527,7 @@ export function registerCompositionTighteningIntegrationTests(
       });
     });
     // MUTATION CHECK: drop `incumbentOrder` from the `ORDER BY` of
-    // `buildLockEdgeClaimGuarded` and `buildReadEdgeClaimIncumbents`
+    // `buildReadEdgeClaimIncumbents`
     // (src/backend/drizzle/operations/edge-claims.ts). A PostgreSQL database
     // whose collation sorts case-insensitively then names "a-ordered-incumbent".
 

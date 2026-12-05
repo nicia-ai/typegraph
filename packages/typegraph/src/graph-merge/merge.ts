@@ -1,5 +1,6 @@
 import type { z } from "zod";
 
+import { dispatch, type StatementSource } from "../backend/statements";
 import { validateEdgeEndpoints } from "../constraints";
 import {
   assertGraphAllocationOwner,
@@ -17,11 +18,10 @@ import type { EvolutionPlan } from "../schema/evolution-plan";
 import {
   enterCall,
   enterTransactionOperation,
-  exitCall,
-  failWriteCall,
   type Operation,
   type OperationBackend,
   runOperationUnit,
+  runSettledCall,
   type StatementBackend,
 } from "../store/operation-scope";
 import { lockStoreWriteFence } from "../store/operations/write-fence-prelude";
@@ -29,6 +29,7 @@ import { storeWritersTakeGraphWriteFence } from "../store/operations/write-trans
 import { recordedAnchorOwner } from "../store/recorded-anchor-origin";
 import { settleRootCalls } from "../store/root-savepoint-units";
 import { resolveEvolvedTransactionStore } from "../store/runtime-port";
+import { withRootRead } from "../store/statements";
 import { reviveStoredDateProps } from "../store/stored-date-revival";
 import type { TransactionContext } from "../store/types";
 import { groupBy } from "../utils/array";
@@ -292,7 +293,6 @@ import type {
   EdgeId,
   GraphBackend,
   GraphDef,
-  GraphReadBackend,
   IdentityTransferAssertion,
   JsonValue,
   KindRegistry,
@@ -326,8 +326,8 @@ import {
   lockRecordedGraphWrite,
   orientCompositionEndpoints,
   planCompositionCascade,
-  readRecordedClock,
-  readRevisionOrigin,
+  readRecordedClockFrom,
+  readRevisionOriginFrom,
   recordedGraphLockMemoOf,
   runRetriedUnit,
   storeBackend,
@@ -335,7 +335,6 @@ import {
   storeRuntime,
   transactionAssertWritable,
   transactionChildSurface,
-  transactionDeleteNodeWithPolicy,
   TypeGraphError,
   uncapturedGraphWriteLock,
   withDecidedCompositionWindows,
@@ -2384,7 +2383,7 @@ function plannedNodeUpserts<G extends GraphDef>(
  * itself — rather than re-derived from `target`: the outer Store's hook runner
  * reports a delete's `onOperationEnd` the instant it runs, so a context built
  * from `target` here would report success for a delete inside a merge that
- * later rolls back. See {@link transactionDeleteNodeWithPolicy}.
+ * later rolls back. See {@link transactionChildSurface}.
  */
 /**
  * For each node the plan deletes, the instant each of its assertions the plan
@@ -2778,7 +2777,7 @@ async function applyGraphRows<G extends GraphDef>(
   // endpoints are read while it is still live in `txBackend`.
   const unattachedCandidates = await requiredExistenceOrphanCandidates(
     { graphId: target.graphId, registry: target.registry },
-    txBackend,
+    operation,
     rows.writes,
   );
 
@@ -3100,13 +3099,14 @@ export async function commitPlan<G extends GraphDef>(
           // that claimed a planned id in the window and was then ended would pass
           // the token check and fail generically inside the applier.
           await assertPlannedIdentityIdsFresh(target, operation, plan);
+          const child = transactionChildSurface(tx, operation);
           return applyInternalMergePlan(
             plan,
-            tx.nodes as unknown as TxNodes,
-            tx.edges as unknown as TxEdges,
+            child.nodes as unknown as TxNodes,
+            child.edges as unknown as TxEdges,
             target,
             operation,
-            (work, policy) => transactionDeleteNodeWithPolicy(tx, work, policy),
+            (work, policy) => child.deleteNodeWithPolicy(work, policy),
             decision,
           );
         }, mergeCommitTransactionOptions(target)),
@@ -3545,7 +3545,10 @@ export async function captureMergePlanTargetFence<G extends GraphDef>(
   const [activeSchema, schemaHash, owner, revision] = await settleRootCalls(
     storeBackend(target),
     [
-      () => storeBackend(target).getActiveSchema(target.graphId),
+      () =>
+        withRootRead(target, (operation) =>
+          dispatch(operation, "getActiveSchema", target.graphId),
+        ),
       () => computeSchemaComponent(target),
       () => target.allocationOwner(),
       () => target.revisionNow(),
@@ -3769,7 +3772,7 @@ function plannedCompositionState(
  */
 async function plannedEdgeUpsertAttachesPart(
   ctx: Readonly<{ graphId: string; registry: KindRegistry }>,
-  backend: GraphReadBackend,
+  source: StatementSource,
   part: MergePlanEntityRef,
   planned: PlannedCompositionState,
 ): Promise<boolean> {
@@ -3779,7 +3782,7 @@ async function plannedEdgeUpsertAttachesPart(
     const validTo =
       statesValidityEnd(upsert) ?
         upsert.validTo
-      : (await backend.getEdge(ctx.graphId, upsert.id))?.valid_to;
+      : (await dispatch(source, "getEdge", ctx.graphId, upsert.id))?.valid_to;
     if (
       liveCompositionEdgeAttaches(ctx.registry, part.kind, upsert.kind, validTo)
     ) {
@@ -3875,7 +3878,7 @@ async function compositionOrphansAmong(
  */
 async function compositionMovedPartsAmong(
   ctx: Readonly<{ graphId: string; registry: KindRegistry }>,
-  backend: GraphReadBackend,
+  backend: StatementBackend,
   parts: readonly MergePlanEntityRef[],
   planned: PlannedCompositionState,
 ): Promise<readonly MergePlanCompositionOrphan[]> {
@@ -3892,7 +3895,13 @@ async function compositionMovedPartsAmong(
     if (attachment === undefined) continue;
     const { whole } = attachment;
     if (planned.deletedNodes.has(mergeKey(whole.kind, whole.id))) continue;
-    const wholeRow = await backend.getNode(ctx.graphId, whole.kind, whole.id);
+    const wholeRow = await dispatch(
+      backend,
+      "getNode",
+      ctx.graphId,
+      whole.kind,
+      whole.id,
+    );
     if (wholeRow === undefined || !isLiveNodeRow(wholeRow)) continue;
     moved.push({
       part,
@@ -4157,7 +4166,7 @@ async function refuseFirstOrphan<G extends GraphDef>(
   ) => Promise<readonly MergePlanCompositionOrphan[]>,
 ): Promise<void> {
   const lock = await lockRecordedGraphWrite(
-    operation.backend,
+    operation,
     target.graphId,
     recordedGraphLockMemoOf(operation),
   );
@@ -4210,7 +4219,7 @@ async function refuseFirstOrphan<G extends GraphDef>(
  */
 export async function requiredExistenceOrphanCandidates(
   ctx: Readonly<{ graphId: string; registry: KindRegistry }>,
-  backend: GraphReadBackend,
+  source: StatementSource,
   writes: MergePlanWrites,
 ): Promise<readonly MergePlanEntityRef[]> {
   const candidates = new Map<MergeKey, MergePlanEntityRef>();
@@ -4235,7 +4244,7 @@ export async function requiredExistenceOrphanCandidates(
 
   for (const deletion of writes.edgeDeletes) {
     if (!ctx.registry.isCompositionEdge(deletion.kind)) continue;
-    const edgeRow = await backend.getEdge(ctx.graphId, deletion.id);
+    const edgeRow = await dispatch(source, "getEdge", ctx.graphId, deletion.id);
     if (edgeRow === undefined) continue;
     addPartSide(
       edgeRow.kind,
@@ -4301,7 +4310,7 @@ async function unattachedRequiredPartOrphansAmong(
     registry: KindRegistry;
     lock: GraphWriteLock;
   }>,
-  backend: GraphReadBackend,
+  backend: StatementBackend,
   candidates: readonly MergePlanEntityRef[],
   getNodes: BatchedNodeReader | undefined,
   planned?: PlannedCompositionState,
@@ -4379,7 +4388,7 @@ function batchedNodeReader<G extends GraphDef>(
  */
 async function liveOrphanCandidates(
   ctx: Readonly<{ graphId: string }>,
-  backend: GraphReadBackend,
+  source: StatementSource,
   candidates: readonly MergePlanEntityRef[],
   getNodes: BatchedNodeReader | undefined,
   planned: PlannedCompositionState | undefined,
@@ -4390,7 +4399,9 @@ async function liveOrphanCandidates(
   );
   if (getNodes === undefined) {
     for (const candidate of unresolved) {
-      const row = await backend.getNode(
+      const row = await dispatch(
+        source,
+        "getNode",
         ctx.graphId,
         candidate.kind,
         candidate.id,
@@ -4602,8 +4613,8 @@ async function resolveMerge<G extends GraphDef, Output>(
   // without an anchor fall back to hash equality against the fork source
   // (which also keeps unmanaged, row-less sources mergeable).
   for (const branch of branches) {
-    const branchSchemaRow = await storeBackend(branch.store).getActiveSchema(
-      branch.store.graphId,
+    const branchSchemaRow = await withRootRead(branch.store, (operation) =>
+      dispatch(operation, "getActiveSchema", branch.store.graphId),
     );
     let drifted: boolean;
     if ("schemaAnchor" in branch) {
@@ -4614,8 +4625,8 @@ async function resolveMerge<G extends GraphDef, Output>(
         : branchSchemaRow?.version !== anchor.version ||
           (await activeSchemaHash(branchSchemaRow)) !== anchor.hash;
     } else {
-      const sourceSchemaRow = await storeBackend(store).getActiveSchema(
-        store.graphId,
+      const sourceSchemaRow = await withRootRead(store, (operation) =>
+        dispatch(operation, "getActiveSchema", store.graphId),
       );
       drifted =
         (await optionalActiveSchemaHash(branchSchemaRow)) !==
@@ -5487,8 +5498,8 @@ async function planMergeIncrementalWithPruning<G extends GraphDef>(
     () => computeSchemaComponent(target),
   ]);
   if (forkSchema !== targetSchema) return err(incrementalSchemaError());
-  const forkActiveSchema = await storeBackend(forkStore).getActiveSchema(
-    forkStore.graphId,
+  const forkActiveSchema = await withRootRead(forkStore, (operation) =>
+    dispatch(operation, "getActiveSchema", forkStore.graphId),
   );
   const targetBranch: GraphBranch<G> = {
     id: COMMITTED_TARGET_BRANCH,
@@ -5988,7 +5999,6 @@ async function assertMergePlanFenceInsideTransaction<G extends GraphDef>(
   artifact: MergePlanArtifactV3,
   requireFreshSnapshot: boolean,
 ): Promise<void> {
-  const txBackend = operation.backend;
   await lockStoreWriteFence(operation, {
     graphId: target.graphId,
     schemaVersion:
@@ -6008,7 +6018,11 @@ async function assertMergePlanFenceInsideTransaction<G extends GraphDef>(
         { cause, details: { expected: artifact.target.schema } },
       ),
   });
-  const activeSchema = await txBackend.getActiveSchema(target.graphId);
+  const activeSchema = await dispatch(
+    operation,
+    "getActiveSchema",
+    target.graphId,
+  );
   const liveSchema = {
     managed: activeSchema !== undefined,
     version: activeSchema?.version ?? 1,
@@ -6027,8 +6041,8 @@ async function assertMergePlanFenceInsideTransaction<G extends GraphDef>(
       { details: { expected: artifact.target.schema, live: liveSchema } },
     );
   }
-  const liveOrigin = await readRevisionOrigin(
-    txBackend,
+  const liveOrigin = await readRevisionOriginFrom(
+    operation,
     target.revisionSchema,
     target.graphId,
   );
@@ -6051,8 +6065,8 @@ async function assertMergePlanFenceInsideTransaction<G extends GraphDef>(
     );
   }
   const liveRevision =
-    (await readRecordedClock(
-      txBackend,
+    (await readRecordedClockFrom(
+      operation,
       target.revisionSchema,
       target.graphId,
     )) ?? null;
@@ -6107,7 +6121,6 @@ async function applyWireMergeWrites<G extends GraphDef>(
   deleteNodeWithPolicy: TransactionDeleteNodeWithPolicy,
   decision: IdentityDecisionProvenance | undefined,
 ): Promise<MergedCounts> {
-  const txBackend = operation.backend;
   const identityAssertions = artifact.writes
     .identityAssertions as readonly IdentityTransferAssertion[];
   const identityRetractions = artifact.writes
@@ -6171,7 +6184,7 @@ async function applyWireMergeWrites<G extends GraphDef>(
     !forceWriteTransactionRevision(operation)
   ) {
     await advanceRevisionClock(
-      txBackend,
+      operation,
       target.revisionSchema,
       target.graphId,
       true,
@@ -6482,8 +6495,8 @@ export async function applyMergePlanInTransaction<G extends GraphDef>(
     // artifact's validation): a unit another call holds open, or a call
     // still running beside it, refuses the apply before it awaits anything.
     const operation = enterCall(enterTransactionOperation(tx));
-    try {
-      return await runOperationUnit(operation, async () => {
+    return await runSettledCall(operation, () =>
+      runOperationUnit(operation, async () => {
         const artifact = await validateMergePlanForTarget(
           effectiveTarget,
           input,
@@ -6516,13 +6529,8 @@ export async function applyMergePlanInTransaction<G extends GraphDef>(
             ),
         );
         return reportFromArtifact(artifact, applied, artifact.review.warnings);
-      });
-    } catch (error) {
-      failWriteCall(operation, error);
-      throw error;
-    } finally {
-      exitCall(operation);
-    }
+      }),
+    );
   } catch (error) {
     // The transaction state's refusal of the apply as a call (an overlapping
     // unit, or a doomed transaction) crosses this boundary as itself, so a
@@ -7657,10 +7665,10 @@ async function assertInheritedEdgesUnchanged<G extends GraphDef>(
  */
 async function assertForkPointUnchanged<G extends GraphDef>(
   precondition: ForkPointPrecondition<G>,
-  session?: OperationBackend,
+  operation?: Operation,
 ): Promise<void> {
   if ("point" in precondition) {
-    if (session === undefined) {
+    if (operation === undefined) {
       await assertRecordedForkPointAvailable(
         precondition.target,
         precondition.point,
@@ -7669,9 +7677,18 @@ async function assertForkPointUnchanged<G extends GraphDef>(
       const { target, point } = precondition;
       const [origin, recorded, version] = await settleAll([
         () =>
-          readRevisionOrigin(session, target.revisionSchema, target.graphId),
-        () => readRecordedClock(session, target.revisionSchema, target.graphId),
-        () => readActiveSchemaVersion(session, target.graphId),
+          readRevisionOriginFrom(
+            operation,
+            target.revisionSchema,
+            target.graphId,
+          ),
+        () =>
+          readRecordedClockFrom(
+            operation,
+            target.revisionSchema,
+            target.graphId,
+          ),
+        () => readActiveSchemaVersion(operation, target.graphId),
       ]);
       const pointParts = parseRecordedInstant(point.recorded);
       const recordedParts =
@@ -7749,7 +7766,6 @@ async function commitIncrementalPlan<G extends GraphDef>(
           // The commit is one operation of the session of the transaction
           // it opened; the collection writes it drives enter their own.
           const operation = enterTransactionOperation(tx);
-          const txBackend = operation.backend;
           // The fork point carries no target base version to anchor on.
           await lockMergeCommitFence(operation, target, undefined);
           // Fork-point TOCTOU guard: the ancestor the whole plan was diffed
@@ -7758,9 +7774,10 @@ async function commitIncrementalPlan<G extends GraphDef>(
           // that has moved. Runs first: it is the premise every later guard's
           // baseline was derived under, and on a revision-anchored fork point it
           // is an O(1) read.
-          await assertForkPointUnchanged(guard.forkPoint, txBackend);
-          const nodesApi = tx.nodes as unknown as TxNodes;
-          const edgesApi = tx.edges as unknown as TxEdges;
+          await assertForkPointUnchanged(guard.forkPoint, operation);
+          const child = transactionChildSurface(tx, operation);
+          const nodesApi = child.nodes as unknown as TxNodes;
+          const edgesApi = child.edges as unknown as TxEdges;
           // Identity-resolution TOCTOU guard: the base-source lookups ran OUTSIDE
           // this transaction, so re-derive them here (tx snapshot) and refuse the
           // plan if a matching committed row appeared in the window. `tx` exposes
@@ -7792,7 +7809,7 @@ async function commitIncrementalPlan<G extends GraphDef>(
             edgesApi,
             target,
             operation,
-            (work, policy) => transactionDeleteNodeWithPolicy(tx, work, policy),
+            (work, policy) => child.deleteNodeWithPolicy(work, policy),
             decision,
           );
         }, mergeCommitTransactionOptions(target)),

@@ -11,16 +11,19 @@ import type {
   ConnectionTransactionProbe,
   NativeHandle,
 } from "./native-transaction-handle";
+import type { SavepointCleanup } from "./session-savepoint";
 
 const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
 // Bump when the shared record or any of its payloads changes incompatibly.
 // That includes NativeTransactionState as later slices add or reinterpret
 // fields, as well as the kind and meaning of the identity evidence in each map.
-const REGISTRY_LAYOUT = 9;
+const REGISTRY_LAYOUT = 10;
 
 type SavepointCleanupEvidence = Readonly<{
   binding: object;
   generation: object;
+  /** Which cleanup statement the grant is for (`session-savepoint.ts`). */
+  cleanup: SavepointCleanup;
 }>;
 
 /**

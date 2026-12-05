@@ -24,6 +24,7 @@ import {
   defineGraph,
   defineNode,
 } from "../src";
+import { gatewaySessionBackend } from "../src/backend/transaction-gateway";
 import { UnsupportedBackendCapabilityError } from "../src/errors";
 import { createRetractionCapability } from "../src/provenance";
 import type * as OperationScopeModule from "../src/store/operation-scope";
@@ -36,6 +37,7 @@ import {
   operationEntrySession,
   type TransactionSession,
 } from "../src/store/operation-scope";
+import { transactionRuntimeHandle } from "../src/store/operation-scope";
 import { transactionBackend } from "../src/store/runtime-port";
 import { TRANSACTION_RUNTIME } from "../src/store/types";
 import { requireDefined } from "../src/utils/presence";
@@ -320,12 +322,16 @@ describe("a transaction-bound internal enters an operation of its transaction's 
       // The runtime port as another copy of TypeGraph builds it: the public
       // runtime members, no session.
       const foreign = {
-        [TRANSACTION_RUNTIME]: { backend: transactionBackend(tx) },
+        [TRANSACTION_RUNTIME]: transactionRuntimeHandle({
+          backend: transactionBackend(tx),
+        }),
       };
       const operation = enterTransactionOperation(foreign);
       const joined = requireDefined(operationEntrySession(operation));
       expect(joined).not.toBe(session);
-      expect(operation.backend).toBe(transactionBackend(tx));
+      expect(gatewaySessionBackend(operation.backend)).toBe(
+        transactionBackend(tx),
+      );
       // Two entries from the foreign context are two operations of two
       // bindings: nothing is looked up from the transaction object.
       const again = enterTransactionOperation(foreign);

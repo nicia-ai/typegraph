@@ -4,6 +4,7 @@ type TypeGraphGlobalSymbolName =
   | "sql-fragment"
   | "sql-placeholder"
   | "sql-intent-registry"
+  | "control-intent-queries-v1"
   | "batch-paged-search-v1"
   | "internal-temporary-writes-v1"
   | "internal-deferred-native-handle-v1"
@@ -12,7 +13,7 @@ type TypeGraphGlobalSymbolName =
   | "native-transaction-registry"
   | "native-transaction-state"
   | "native-transaction-release-v1"
-  | "node-insert-statement-refusal-v3"
+  | "no-change-receipt-v1"
   | "serialized-stream-leases-v1"
   | "backend-resource-audits-v1"
   | "external-recorded-read-source-v1"
@@ -27,7 +28,9 @@ type TypeGraphGlobalSymbolName =
   | "clear-table-drain-conflict-v1"
   | "transaction-callback-end-v1"
   | "transaction-runtime-v1"
-  | "transaction-view-lifetime-v1";
+  | "transaction-view-lifetime-v1"
+  | "statement-failure-evidence-v1"
+  | "refused-as-aborted-v1";
 
 /** Returns a process-wide symbol shared across ESM/CJS package instances. */
 export function typeGraphGlobalSymbol<TSymbol extends symbol>(

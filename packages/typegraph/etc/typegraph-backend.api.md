@@ -3986,7 +3986,10 @@ export function resolveRepeatableApproximateSearch(capabilities: VectorCapabilit
 export function resolveStampedValidityLowerBound(statedValidFrom: string | null | undefined, validTo: string | undefined, writeInstant: string): string | undefined;
 
 // @public
-export function resolveWriteFencePlan(target: WriteFenceTarget): WriteFencePlan;
+export function resolveWriteFencePlan(target: WriteFenceTarget & Readonly<{
+    writeFencePlan?: never;
+    firstPartyFactory?: never;
+}>): WriteFencePlan;
 
 // @public
 export type RowProps = string | Readonly<Record<string, unknown>>;
@@ -4504,37 +4507,37 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     readonly findActiveEdgesBySourceV1: {
         readonly kind: "reasoned";
         readonly reason: "Versioned active-only source read for bounded oneActive candidate planning. Custom backends without it keep the complete-clone path.";
-        readonly accesses: 2;
+        readonly accesses: 3;
     };
     readonly findNodesAcrossKinds: {
         readonly kind: "reasoned";
         readonly reason: "Optional graph-wide merge enumeration. Custom backends retain the per-kind keyset path with identical row semantics.";
-        readonly accesses: 2;
+        readonly accesses: 3;
     };
     readonly findEdgesAcrossKinds: {
         readonly kind: "reasoned";
         readonly reason: "Optional graph-wide merge enumeration. Custom backends retain the per-kind keyset path with identical row semantics.";
-        readonly accesses: 2;
+        readonly accesses: 3;
     };
     readonly findEdgesConnectedToNodes: {
         readonly kind: "reasoned";
         readonly reason: "Optional kind-blind set read of the live edges connected to one kind's nodes, judged by node bulkHardDelete. Custom backends retain one findEdgesConnectedTo per node with identical row semantics.";
-        readonly accesses: 1;
+        readonly accesses: 2;
     };
     readonly findEdgesByMatchIdentity: {
         readonly kind: "reasoned";
         readonly reason: "Optional exact lookup for durable edge identity owners, including tombstones. Candidate planning uses it to seed active owners and falls back to full clone when the capability is absent or the owner is tombstoned.";
-        readonly accesses: 2;
+        readonly accesses: 3;
     };
     readonly clearGraphPreservingContributionMaterializations: {
         readonly kind: "reasoned";
         readonly reason: "First-party Store.clear lifecycle path that preserves contribution attestations while clearing graph data; custom backends without it retain their clearGraph behavior.";
-        readonly accesses: 1;
+        readonly accesses: 2;
     };
     readonly upsertHeterogeneousNodes: {
         readonly kind: "reasoned";
         readonly reason: "Exact-session PostgreSQL heterogeneous node upsert program.";
-        readonly accesses: 6;
+        readonly accesses: 5;
     };
     readonly adoptBaseSchema: {
         readonly kind: "reasoned";
@@ -4544,12 +4547,12 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     readonly assertBaseSchemaCurrent: {
         readonly kind: "reasoned";
         readonly reason: "SELECT-only sibling of base adoption, consulted by verified and graph-template entry points plus recorded pruning and the managed libSQL installation postcondition so incompatible storage fails before use. Custom backends may omit it only when they own base-schema compatibility themselves; lookup preserves the legacy no-gate contract, while pruning explicitly refuses a missing lifecycle assertion.";
-        readonly accesses: 5;
+        readonly accesses: 9;
     };
     readonly ensureEdgeMatchIdentityStorage: {
         readonly kind: "reasoned";
         readonly reason: "Focused privileged base-schema adoption hook. The versioned base-schema lifecycle calls it only while adopting an unstamped release because all edge writes name the nullable columns; runtime stores never consult it. Custom backends may omit it only when their durableEdgeMatchIdentity declaration promises independently provisioned storage.";
-        readonly accesses: 1;
+        readonly accesses: 2;
     };
     readonly claimEdgeCardinalityGuarded: {
         readonly kind: "reasoned";
@@ -4558,33 +4561,33 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     };
     readonly insertNodeIfAbsentWithSchemaFence: {
         readonly kind: "reasoned";
-        readonly reason: "First-party schema-managed insert fast path selected only by the node create session; a missing member retains the ordinary fence then insert path.";
-        readonly accesses: 6;
+        readonly reason: "First-party schema-managed insert fast path selected only by the node create session; a missing member retains the ordinary fence then insert path. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.";
+        readonly accesses: 5;
     };
     readonly insertNodeWithSchemaFence: {
         readonly kind: "reasoned";
-        readonly reason: "Same first-party schema-fenced node insert family; generated ids use it only when no earlier lock-bearing work is required.";
-        readonly accesses: 7;
+        readonly reason: "Same first-party schema-fenced node insert family; generated ids use it only when no earlier lock-bearing work is required. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.";
+        readonly accesses: 6;
     };
     readonly bootstrapTables: {
         readonly kind: "reasoned";
         readonly reason: "One-shot provisioning hook consulted by createStore and the managed libSQL legacy fallback before any capability question exists; it has no operation that could refuse or degrade.";
-        readonly accesses: 4;
+        readonly accesses: 5;
     };
     readonly tableNames: {
         readonly kind: "reasoned";
         readonly reason: "Physical names read by the compiler and schema-checked reads. The optional schema-version binding is required only by checked reads; its absence refuses that operation. Edge acyclicity adds three readers; the schema-commit tightening probe reads the proposed acyclic and composition relations through one of them.";
-        readonly accesses: 31;
+        readonly accesses: 32;
     };
     readonly fenceSql: {
         readonly kind: "reasoned";
-        readonly reason: "The write-fence lock spelling a backend's `writeFence: { mechanism: \"advisory\" }` declaration requires. Every lock site reads it exclusively through the resolved `WriteFencePlan`'s `sql` field (`resolveWriteFencePlan`/`requireWriteFence` in `backend/capabilities/write-fence.ts`). The exceptions are the two session-isolation reads, which take the bare `isolationFactExpression` and are gated on `dialect`, not on a resolved fence plan, so there is no plan to read it through: `assertRecordedCaptureTransactionIsolation` (`store/recorded-capture/guards.ts`) reads `target.fenceSql` directly, and the graph storage inventory (`backend/graph-storage.ts`) folds the expression into its first count statement to report whether its counts shared one snapshot.";
+        readonly reason: "The write-fence lock spelling a backend's `writeFence: { mechanism: \"advisory\" }` declaration requires. Every lock site reads it exclusively through the resolved `WriteFencePlan`'s `sql` field (`resolveWriteFencePlan`/`requireWriteFence` in `backend/capabilities/write-fence.ts`). The exceptions are the two session-isolation reads, which take the bare `isolationFactExpression` and are gated on `dialect`, not on a resolved fence plan, so there is no plan to read it through. Its three accesses are these two and the facade forwarder: `assertRecordedCaptureTransactionIsolation` (`store/recorded-capture/guards.ts`) reads it once from its source's facts (`operationFacts`), and the graph storage inventory (`backend/graph-storage.ts`) folds the expression into its first count statement to report whether its counts shared one snapshot. The third is the statement facade's facts forwarder (`operationFacts` in `backend/statements.ts`), which reads it on behalf of its callers.";
         readonly accesses: 3;
     };
     readonly commitSchemaVersionIfKindsEmpty: {
         readonly kind: "reasoned";
         readonly reason: "Schema-version write fence, a SchemaCommitBackend role member. Its absence is dispositioned by the schema manager's own gate, which is a write-pipeline decision, not a feature-family one.";
-        readonly accesses: 3;
+        readonly accesses: 5;
     };
     readonly commitSchemaVersionWithPreflight: {
         readonly kind: "reasoned";
@@ -4598,13 +4601,13 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     };
     readonly lockSchemaVersionForWrite: {
         readonly kind: "reasoned";
-        readonly reason: "Same family; also the one schema member on TransactionBackend, so bundling it would re-open the accessor's B-1 port-typing question for no pilot consumer.";
-        readonly accesses: 1;
+        readonly reason: "Same family; also the one schema member on TransactionBackend, so bundling it would re-open the accessor's B-1 port-typing question for no pilot consumer. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.";
+        readonly accesses: 2;
     };
     readonly lockSchemaVersionAndGraphWrite: {
         readonly kind: "reasoned";
-        readonly reason: "PostgreSQL/PGlite transaction-only latency seam which preserves the existing schema-then-graph lock order in one dependent-CTE statement; SQLite and custom backends retain the two portable lock operations.";
-        readonly accesses: 1;
+        readonly reason: "PostgreSQL/PGlite transaction-only latency seam which preserves the existing schema-then-graph lock order in one dependent-CTE statement; SQLite and custom backends retain the two portable lock operations. A statement-facade site probes the member with hasStatement and then dispatches it by key: two reads where a hoisted local was one.";
+        readonly accesses: 2;
     };
     readonly schemaWriteTransaction: {
         readonly kind: "reasoned";
@@ -4614,22 +4617,22 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     readonly registerGraphTemplate: {
         readonly kind: "reasoned";
         readonly reason: "Administrative template registration is gated by the graph-template facade, which refuses absent backends rather than treating a missing registry as an empty template set.";
-        readonly accesses: 2;
+        readonly accesses: 3;
     };
     readonly instantiateGraphTemplate: {
         readonly kind: "reasoned";
         readonly reason: "Administrative schema bootstrap operation, gated by the graph-template facade; it is not a runtime feature family because absence is a typed refusal before any graph write.";
-        readonly accesses: 2;
+        readonly accesses: 3;
     };
     readonly ensureIdentityTables: {
         readonly kind: "reasoned";
         readonly reason: "Identity DDL, gated by the identity construction gate (store.ts:918-935), which is the write-fence design's decision and must stay one owner there.";
-        readonly accesses: 4;
+        readonly accesses: 6;
     };
     readonly identityTableDdl: {
         readonly kind: "reasoned";
         readonly reason: "Same identity-DDL family as ensureIdentityTables. Adopted evolution adds one Store handoff of the DDL factory and one same-session catalog inspection before the fenced schema commit; both refuse absent DDL rather than skipping required storage.";
-        readonly accesses: 4;
+        readonly accesses: 6;
     };
     readonly recordedTableDdl: {
         readonly kind: "reasoned";
@@ -4638,8 +4641,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     };
     readonly ensureKindRemovalsTable: {
         readonly kind: "reasoned";
-        readonly reason: "Kind-removal provisioning; the removal path's own gate is a schema-lifecycle decision with a single consumer (materialize-removals.ts) and no second theory to consolidate.";
-        readonly accesses: 3;
+        readonly reason: "Kind-removal provisioning; the removal path's own gate is a schema-lifecycle decision with a single consumer (the focused status-table provisioner in materialize-shared.ts) and no second theory to consolidate.";
+        readonly accesses: 2;
     };
     readonly getAllKindRemovals: {
         readonly kind: "reasoned";
@@ -4654,7 +4657,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     readonly recordKindRemoval: {
         readonly kind: "reasoned";
         readonly reason: "Same kind-removal family as ensureKindRemovalsTable.";
-        readonly accesses: 4;
+        readonly accesses: 5;
     };
     readonly ensureReconciliationMarkersTable: {
         readonly kind: "reasoned";
@@ -4705,24 +4708,24 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "contributionProvisioning";
-        readonly ceiling: 1;
+        readonly ceiling: 2;
     };
     readonly assertVectorSlotInitialized: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "vectorSlotContributions";
-        readonly ceiling: 1;
+        readonly ceiling: 2;
     };
     readonly assertVectorSlotsInitialized: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "vectorSlotContributions";
-        readonly ceiling: 1;
+        readonly ceiling: 2;
     };
     readonly catalog: {
         readonly kind: "reasoned";
-        readonly reason: "Physical-schema introspection (table/index presence, PostgreSQL's invalid-index leftover state, normalized column types) a store path consults directly rather than through a bundle disposition; its own absence has one typed refusal naming it, not a per-operation fallback. That refusal lives in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory), so its access count is measured as zero even though the refusal reads the member.";
-        readonly accesses: 0;
+        readonly reason: "Physical-schema introspection (table/index presence, PostgreSQL's invalid-index leftover state, normalized column types) a store path consults directly rather than through a bundle disposition; its own absence has one typed refusal naming it, not a per-operation fallback. That refusal lives in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory), so that refusal is not counted. The seven counted accesses are the statement facade's facts forwarder (`operationFacts` in backend/statements.ts), which reads `catalog.indexBehavior` on behalf of its callers; the Store's graph clear, which probes `catalog.tablesExist` before deciding whether it can clear vector tables inside its transaction and dispatches it for the revision-origin relation and for those vector tables; and index materialization (store/materialize-indexes.ts), which dispatches `catalog.indexStates` twice and `catalog.tablesExist` once.";
+        readonly accesses: 7;
     };
     readonly lineage: {
         readonly kind: "reasoned";
@@ -4731,8 +4734,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     };
     readonly recordedTime: {
         readonly kind: "reasoned";
-        readonly reason: "The engine's own recorded (system-time) read source and revision clock. Present only when a backend's engine declares it, and consulted only through resolveRecordedTimeOwnership/requireRecordedTime, both of which live in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory). createSqlBackend's co-requirement check against `lineage` and both dialects' transaction-scoped threading all read `.recordedTime` off `EngineProvisioning`, not off a `GraphBackend`/`TransactionBackend`-typed receiver, so none of them add to this count either.";
-        readonly accesses: 0;
+        readonly reason: "The engine's own recorded (system-time) read source and revision clock. Present only when a backend's engine declares it, and consulted only through resolveRecordedTimeOwnership/requireRecordedTime, both of which live in backend/capabilities/, which the live access scanner excludes wholesale (it is the registry's own directory). createSqlBackend's co-requirement check against `lineage` and both dialects' transaction-scoped threading all read `.recordedTime` off `EngineProvisioning`, not off a `GraphBackend`/`TransactionBackend`-typed receiver, so none of them add to this count either. The one counted access is the statement facade's facts forwarder (`operationFacts` in backend/statements.ts), which reads `recordedTime.source` on behalf of its callers.";
+        readonly accesses: 1;
     };
     readonly claimIndexMaterialization: {
         readonly kind: "deferred";
@@ -4744,7 +4747,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "rawStatementReuse";
-        readonly ceiling: 9;
+        readonly ceiling: 14;
     };
     readonly createVectorIndex: {
         readonly kind: "deferred";
@@ -4792,7 +4795,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "vectorOperations";
-        readonly ceiling: 1;
+        readonly ceiling: 2;
     };
     readonly ensureExtension: {
         readonly kind: "deferred";
@@ -4804,7 +4807,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "fulltextProvisioning";
-        readonly ceiling: 1;
+        readonly ceiling: 2;
     };
     readonly ensureIndexMaterializationsTable: {
         readonly kind: "deferred";
@@ -4828,13 +4831,13 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "vectorSlotContributions";
-        readonly ceiling: 4;
+        readonly ceiling: 5;
     };
     readonly ensureVectorSlotContributions: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "vectorSlotContributions";
-        readonly ceiling: 3;
+        readonly ceiling: 4;
     };
     readonly executeDdl: {
         readonly kind: "deferred";
@@ -4846,7 +4849,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "rawStatementReuse";
-        readonly ceiling: 11;
+        readonly ceiling: 20;
     };
     readonly executeTemporaryStatement: {
         readonly kind: "deferred";
@@ -4858,7 +4861,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "heterogeneousEndpointSetRead";
-        readonly ceiling: 7;
+        readonly ceiling: 14;
     };
     readonly fulltextSearch: {
         readonly kind: "deferred";
@@ -4870,7 +4873,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "fulltextOperations";
-        readonly ceiling: 4;
+        readonly ceiling: 5;
     };
     readonly getIndexMaterialization: {
         readonly kind: "deferred";
@@ -4924,7 +4927,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "batchEntityWrite";
-        readonly ceiling: 8;
+        readonly ceiling: 9;
     };
     readonly insertNodeNoReturn: {
         readonly kind: "deferred";
@@ -4966,7 +4969,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "trustedImport";
-        readonly ceiling: 1;
+        readonly ceiling: 2;
     };
     readonly compareAndSetNode: {
         readonly kind: "deferred";
@@ -5020,7 +5023,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "vectorOperations";
-        readonly ceiling: 15;
+        readonly ceiling: 16;
     };
 };
 

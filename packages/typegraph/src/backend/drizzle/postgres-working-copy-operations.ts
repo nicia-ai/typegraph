@@ -75,6 +75,7 @@ import {
 import type { Store } from "../../store/store";
 import type { TransactionContext } from "../../store/types";
 import { isMissingTableError } from "../../utils/sql-errors";
+import { gatewaySessionBackend } from "../transaction-gateway";
 import type { TransactionBackend, TransactionOptions } from "../types";
 import { quoteDdlIdentifier } from "./ddl";
 import type { PostgresWorkingCopyLocator } from "./postgres-working-copy";
@@ -342,7 +343,14 @@ async function coordinatesAt<G extends GraphDef>(
   const lineage = resolveLineage(store);
   return lineage === undefined ?
       { base }
-    : { base, revision: await lineage.revision(operation.backend) };
+    : {
+        base,
+        // A backend's own lineage reads on the session object it is handed:
+        // the session backend itself, never a write-gateway layer over it.
+        revision: await lineage.revision(
+          gatewaySessionBackend(operation.backend),
+        ),
+      };
 }
 
 async function readEvidence(

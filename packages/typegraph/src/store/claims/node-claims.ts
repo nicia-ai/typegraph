@@ -21,11 +21,11 @@ import {
   type BundleVerdictOf,
   type ClaimsVerdictThunk,
 } from "../../backend/capabilities/resolve";
+import { dispatch, type StatementSource } from "../../backend/statements";
 import {
   type InsertUniqueParams,
   type KeptUniqueClaim,
   type NodeInsertClaim,
-  type UniqueConstraintBackend,
   type UniqueRow,
 } from "../../backend/types";
 import {
@@ -42,17 +42,13 @@ import {
 } from "../../errors";
 import { type KindRegistry } from "../../registry/kind-registry";
 import { requireDefined } from "../../utils/presence";
-import { isPostgresFailedTransactionError } from "../../utils/sql-errors";
 import { encodeTupleKey } from "../../utils/tuple-key";
 import {
-  observeOperationEffectDispatch,
   type OperationEntry,
+  operationEntrySession,
   type StatementBackend,
 } from "../operation-scope";
-import {
-  constraintFenceRefusal,
-  markWriteTransactionAborted,
-} from "../operations/write-transaction";
+import { constraintFenceRefusal } from "../operations/write-transaction";
 import { type GraphWriteLock } from "../recorded-capture/clock";
 import {
   type ClaimOwner,
@@ -97,7 +93,7 @@ export type UniquenessProbeContext = Readonly<{
   graph: GraphDef;
   graphId: string;
   registry: KindRegistry;
-  backend: Pick<UniqueConstraintBackend, "checkUnique">;
+  backend: StatementSource;
 }>;
 
 /**
@@ -108,9 +104,7 @@ export type UniquenessProbeContext = Readonly<{
  * a read-only projection produces a {@link UniquenessProbeContext}, which is
  * all the probe needs and all row work can offer.
  */
-export function createUniquenessContext<
-  T extends Pick<UniqueConstraintBackend, "checkUnique">,
->(
+export function createUniquenessContext<T extends StatementSource>(
   {
     graph,
     graphId,
@@ -522,7 +516,7 @@ export async function probeUniqueKey(
     nodeKind,
     claimEntry,
   ) =>
-    ctx.backend.checkUnique({
+    dispatch(ctx.backend, "checkUnique", {
       graphId: ctx.graphId,
       nodeKind,
       constraintName: claimEntry.constraintName,
@@ -630,9 +624,9 @@ export type NodeClaimContext = Readonly<{
   registry: KindRegistry;
   lock: GraphWriteLock;
   /**
-   * The operation the claims run in: the write frame's. A compensation that
-   * finds the transaction failed marks the managed write session of that
-   * operation's session (`markWriteTransactionAborted`).
+   * The operation the claims run in: the write frame's. Its session decides
+   * whether a failed write's reservations are given back (no transaction)
+   * or left to the boundary rule (`giveBackClaims`).
    */
   operation: OperationEntry;
   claimsVerdict: ClaimsVerdictThunk;
@@ -822,7 +816,11 @@ async function issueClaimsIndividually(
 ): Promise<void> {
   for (const claim of claims) {
     await issuingClaims([claim.entry], () =>
-      ctx.backend.insertUnique(claimInsertParams(ctx.graphId, claim)),
+      dispatch(
+        ctx.backend,
+        "insertUnique",
+        claimInsertParams(ctx.graphId, claim),
+      ),
     );
     onIssued?.([claim]);
   }
@@ -879,22 +877,13 @@ async function claimGroupThenWrite<T>(
   gatedWrite: () => Promise<T>,
 ): Promise<T> {
   const issued: PlacedClaim[] = [];
-  let issuing = true;
   try {
     await issue(ctx, gating, (landed) => {
       issued.push(...landed);
     });
-    issuing = false;
     return await gatedWrite();
   } catch (error) {
-    // A classified claim refusal leaves no new reservation. A lost reply
-    // during issuance can leave a reservation missing from `issued`.
-    if (
-      issuing &&
-      !(error instanceof UniquenessError || error instanceof DisjointError)
-    )
-      observeOperationEffectDispatch(operation);
-    try {
+    await giveBackClaims(operation, async () => {
       for (const claim of issued.toReversed()) {
         await releaseClaimedUniqueKeys(ctx, claim.item.kind, claim.item.id, [
           {
@@ -904,16 +893,25 @@ async function claimGroupThenWrite<T>(
           },
         ]);
       }
-    } catch (compensationError) {
-      observeOperationEffectDispatch(operation);
-      // PostgreSQL has already doomed the transaction. Rollback removes the
-      // reservations, and its 25P02 must not replace the insert's diagnosis.
-      if (!isPostgresFailedTransactionError(compensationError))
-        throw compensationError;
-      markWriteTransactionAborted(operation, error);
-    }
+    });
     throw error;
   }
+}
+
+/**
+ * Gives back the reservations a failed write took, on a backend without
+ * transactions, where the give-back is the only restoration. Inside a
+ * transaction the boundary rule decides instead (`failAtBoundary`,
+ * `operation-scope.ts`): the reservations were effects, so the savepoint unit
+ * the write ran in rolls them back or the transaction is doomed, and a
+ * give-back would only send statements the session may refuse.
+ */
+async function giveBackClaims(
+  operation: OperationEntry,
+  giveBack: () => Promise<void>,
+): Promise<void> {
+  if (operationEntrySession(operation) !== undefined) return;
+  await giveBack();
 }
 
 /**
@@ -1061,7 +1059,7 @@ async function releaseOwnerClaims(
   release: OwnerClaimRelease,
 ): Promise<void> {
   if (release.constraintNames.length === 0) return;
-  await ctx.backend.releaseUniquesByOwner({
+  await dispatch(ctx.backend, "releaseUniquesByOwner", {
     graphId: ctx.graphId,
     concreteKind: kind,
     nodeId: id,
@@ -1231,6 +1229,10 @@ function transitionConstraints(
 export async function planNodeClaimTransition(
   ctx: UniquenessProbeContext,
   transition: NodeClaimTransition,
+  lookup?: (
+    nodeKind: string,
+    entry: UniquenessClaimEntry,
+  ) => UniqueRow | undefined | Promise<UniqueRow | undefined>,
 ): Promise<UniquenessUpdatePlan> {
   const { kind, id, props } = transition;
   const constraints = transitionConstraints(ctx.registry, transition);
@@ -1249,7 +1251,9 @@ export async function planNodeClaimTransition(
       continue;
     }
     keep.push({ constraintName: entry.constraintName, key: entry.key });
-    if (!(await probeUniqueKey(ctx, kind, id, entry))) claims.push(entry);
+    if (!(await probeUniqueKey(ctx, kind, id, entry, lookup))) {
+      claims.push(entry);
+    }
   }
   return {
     claims,
@@ -1294,24 +1298,27 @@ export async function assertNodeClaimTransitionsAvailable(
     const kept = released.get(ownerKey(row));
     return kept !== undefined && !kept.has(row.key);
   };
-  const pendingContext: UniquenessProbeContext = {
-    ...ctx,
-    backend: {
-      checkUnique: async (params) => {
-        const pending = claimed.get(
-          encodeTupleKey([params.nodeKind, params.constraintName, params.key]),
-        );
-        if (pending !== undefined) return pending;
-        const stored = await ctx.backend.checkUnique(params);
-        if (stored === undefined) return;
-        return releasedByOwner(stored) ? undefined : stored;
-      },
-    },
+  const pendingLookup = async (
+    nodeKind: string,
+    claimEntry: UniquenessClaimEntry,
+  ): Promise<UniqueRow | undefined> => {
+    const pending = claimed.get(
+      encodeTupleKey([nodeKind, claimEntry.constraintName, claimEntry.key]),
+    );
+    if (pending !== undefined) return pending;
+    const stored = await dispatch(ctx.backend, "checkUnique", {
+      graphId: ctx.graphId,
+      nodeKind,
+      constraintName: claimEntry.constraintName,
+      key: claimEntry.key,
+    });
+    if (stored === undefined) return;
+    return releasedByOwner(stored) ? undefined : stored;
   };
 
   for (const transition of transitions) {
     const { kind, id } = transition;
-    const plan = await planNodeClaimTransition(pendingContext, transition);
+    const plan = await planNodeClaimTransition(ctx, transition, pendingLookup);
     // A disjointness claim's key is this row's own id at its pair's axis:
     // registered like any other, it can only ever answer this row.
     for (const claim of plan.claims) {
@@ -1389,7 +1396,7 @@ async function releaseClaimedUniqueKeys(
   keys: readonly ClaimedKey[],
 ): Promise<void> {
   for (const entry of keys) {
-    await ctx.backend.deleteUnique({
+    await dispatch(ctx.backend, "deleteUnique", {
       graphId: ctx.graphId,
       nodeKind: entry.axis,
       constraintName: entry.constraintName,
@@ -1457,9 +1464,8 @@ async function claimUniqueKeysThen<T>(
   const claimed: ClaimedKey[] = [];
   try {
     for (const claim of plan.claims) {
-      observeOperationEffectDispatch(operation);
       await issuingClaims([claim], () =>
-        ctx.backend.insertUnique({
+        dispatch(ctx.backend, "insertUnique", {
           graphId: ctx.graphId,
           nodeKind: claim.axis,
           constraintName: claim.constraintName,
@@ -1500,20 +1506,16 @@ async function claimUniqueKeysThen<T>(
     // consistent. Which tombstone that lookup revives can differ. If the
     // compensation itself fails the row is genuinely half-written, and the
     // error that then surfaces is a raw backend failure no per-row consumer
-    // catches — the enclosing transaction aborts, which is the only honest
+    // catches — the enclosing transaction is doomed, which is the only honest
     // outcome left.
-    try {
+    await giveBackClaims(operation, async () => {
       await releaseClaimedUniqueKeys(
         ctx,
         kind,
         id,
         await claimsToGiveBack(claimed, heldByRow),
       );
-    } catch (compensationError) {
-      if (!isPostgresFailedTransactionError(compensationError))
-        throw compensationError;
-      markWriteTransactionAborted(operation, error);
-    }
+    });
     throw error;
   }
 }

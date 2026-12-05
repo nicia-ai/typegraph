@@ -34,7 +34,9 @@ import {
   projectGraphBackend,
 } from "../../../src/backend/derive-backend";
 import { SavepointRecoveryFailure } from "../../../src/backend/session-savepoint";
+import { withOverrides } from "../../../src/backend/statements";
 import { type GraphBackend } from "../../../src/backend/types";
+import { TransactionDoomedError } from "../../../src/errors";
 import { type GraphData, importGraph } from "../../../src/interchange";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
@@ -43,6 +45,7 @@ import {
   enterOperation,
   openTransactionSession,
   type Operation,
+  type OperationBackend,
 } from "../../../src/store/operation-scope";
 import {
   createRecordedTransactionScope,
@@ -52,6 +55,7 @@ import {
 } from "../../../src/store/recorded-capture";
 import { type MeasurableTransactionContext } from "../../../src/store/types";
 import { requireDefined } from "../../../src/utils/presence";
+import { replacesNodesThroughAtomicProgram } from "../../helpers/atomic-node-replacement";
 import {
   savepointUnitChild,
   savepointUnitEntry,
@@ -519,28 +523,40 @@ export function registerSavepointRecoveryIntegrationTests(
       const second = await store.nodes.SavepointStamp.create({ label: "two" });
       await store.nodes.SavepointStamp.create({ label: "taken" });
 
-      await store.transaction(async (tx) => {
-        await tx.nodes.SavepointNote.create(
-          { body: "written before the refusal" },
-          { id: "savepoint-note-before" },
+      // The fused replacement program answers its refused claim fence with
+      // no proof that it changed nothing, so where it runs the refusal dooms
+      // the transaction instead.
+      const dooms = replacesNodesThroughAtomicProgram(context.getBackend());
+      const commit = await store
+        .transaction(async (tx) => {
+          await tx.nodes.SavepointNote.create(
+            { body: "written before the refusal" },
+            { id: "savepoint-note-before" },
+          );
+          await expect(
+            tx.nodes.SavepointStamp.bulkReplaceById([
+              { id: second.id, props: { label: "taken" } },
+              { id: first.id, props: { label: "renamed" } },
+            ]),
+          ).rejects.toThrow(UniquenessError);
+          await tx.nodes.SavepointNote.create(
+            { body: "written after the refusal" },
+            { id: "savepoint-note-after" },
+          );
+        })
+        .then(
+          () => "committed",
+          (error: unknown) => error,
         );
-        await expect(
-          tx.nodes.SavepointStamp.bulkReplaceById([
-            { id: second.id, props: { label: "taken" } },
-            { id: first.id, props: { label: "renamed" } },
-          ]),
-        ).rejects.toThrow(UniquenessError);
-        await tx.nodes.SavepointNote.create(
-          { body: "written after the refusal" },
-          { id: "savepoint-note-after" },
-        );
-      });
 
+      const doomed = expect.any(TransactionDoomedError) as unknown;
+      expect(commit).toEqual(dooms ? doomed : "committed");
       const notes = await store.nodes.SavepointNote.find();
-      expect(notes.map((note) => note.body).toSorted()).toEqual([
-        "written after the refusal",
-        "written before the refusal",
-      ]);
+      expect(notes.map((note) => note.body).toSorted()).toEqual(
+        dooms ?
+          []
+        : ["written after the refusal", "written before the refusal"],
+      );
       const stamps = await store.nodes.SavepointStamp.find();
       expect(stamps.map((stamp) => stamp.label).toSorted()).toEqual([
         "one",
@@ -605,6 +621,7 @@ export function registerSavepointRecoveryIntegrationTests(
         await prepareFlushedScopeFixture(context);
       const before = await recordedCount();
       let scope: RecordedTransactionScope | undefined;
+      let captured: OperationBackend | undefined;
       await backend.transaction(async (transaction) => {
         const operation = enterOperation(openTransactionSession(transaction));
         await operation.backend.insertNode(savepointNote("kept-before"));
@@ -615,7 +632,13 @@ export function registerSavepointRecoveryIntegrationTests(
           "test_flushed_scope_rollback",
           async () => {
             scope = openScope(operation);
-            await scope.backend.insertNode(savepointNote("rolled-back"));
+            const captureSurface = withOverrides(
+              operation,
+              scope.captureOverrides,
+              "restate",
+            ).backend;
+            captured = captureSurface;
+            await captureSurface.insertNode(savepointNote("rolled-back"));
             await scope.flush();
             return {
               action: "rollback",
@@ -634,9 +657,7 @@ export function registerSavepointRecoveryIntegrationTests(
         // write through its surface is refused as it was right after the
         // flush, before any statement.
         await expect(
-          requireDefined(scope).backend.insertNode(
-            savepointNote("after-rollback"),
-          ),
+          requireDefined(captured).insertNode(savepointNote("after-rollback")),
         ).rejects.toThrow(/capture session is sealed/);
         await operation.backend.insertNode(savepointNote("kept-after"));
       });
@@ -667,17 +688,22 @@ export function registerSavepointRecoveryIntegrationTests(
         backend.transaction(async (transaction) => {
           const operation = enterOperation(openTransactionSession(transaction));
           const scope = openScope(operation);
+          const captured = withOverrides(
+            operation,
+            scope.captureOverrides,
+            "restate",
+          ).backend;
           // Captured by the scope before the unit opens: this live row
           // survives a rollback to the savepoint, while the history row the
           // flush writes for it inside the unit does not.
-          await scope.backend.insertNode(savepointNote("captured-before"));
+          await captured.insertNode(savepointNote("captured-before"));
           await runRecordedTransactionSavepoint(
             operation,
             operation.backend,
             statements,
             "test_flushed_scope_rollback",
             async () => {
-              await scope.backend.insertNode(savepointNote("rolled-back"));
+              await captured.insertNode(savepointNote("rolled-back"));
               await scope.flush();
               return {
                 action: "rollback",

@@ -1,5 +1,6 @@
 import { type BATCH_POINT_READ } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
+import { dispatch, type StatementSource } from "../../backend/statements";
 import {
   type EdgeRow,
   type HardDeleteNodeParams,
@@ -19,7 +20,7 @@ import { sqlValueList } from "../../query/compiler/predicate-utils";
 import { type SqlSchema } from "../../query/compiler/schema";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
 import {
-  asCompiledRowsSql,
+  asCompiledSelectSql,
   asCompiledWriteRowsSql,
 } from "../../query/sql-intent";
 import { chunk } from "../../utils/array";
@@ -91,7 +92,7 @@ export function entityKey(entity: TouchedEntity): string {
  * returns, per id, whether the row it just closed was a soft-delete tombstone.
  */
 async function closeOpenReturning(
-  target: OperationBackend,
+  target: StatementSource,
   table: SqlFragment,
   graphId: string,
   ids: readonly string[],
@@ -99,7 +100,9 @@ async function closeOpenReturning(
   kind?: string,
 ): Promise<ReadonlyMap<string, boolean>> {
   const kindFilter = kind === undefined ? sql`` : sql`AND kind = ${kind}`;
-  const rows = await target.execute<ClosedRow>(
+  const rows = await dispatch<ClosedRow>(
+    target,
+    "execute",
     asCompiledWriteRowsSql(sql`
       UPDATE ${table}
       SET recorded_to = ${recordedRevision}
@@ -230,14 +233,16 @@ export async function flushEdges(
 }
 
 async function getIdentityAssertionRowsByIds(
-  target: OperationBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ids: readonly string[],
 ): Promise<ReadonlyMap<string, IdentityAssertionStorageRow>> {
   if (ids.length === 0) return new Map();
-  const rows = await target.execute<IdentityAssertionStorageRow>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<IdentityAssertionStorageRow>(
+    target,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM ${schema.identityAssertionsTable}
       WHERE graph_id = ${graphId}
@@ -324,7 +329,7 @@ export async function flushIdentityTransitions(
 }
 
 async function closeOpenByKind(
-  target: OperationBackend,
+  target: StatementSource,
   table: SqlFragment,
   graphId: string,
   kind: string,
@@ -343,7 +348,7 @@ async function closeOpenByKind(
 }
 
 async function closeOpenEdgesByNodeKind(
-  target: OperationBackend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   nodeKind: string,
@@ -418,8 +423,10 @@ export async function queryConnectedEdgeIds(
   schema: SqlSchema,
   params: HardDeleteNodeParams,
 ): Promise<readonly string[]> {
-  const rows = await target.execute<IdRow>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<IdRow>(
+    target,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT id
       FROM ${schema.edgesTable}
       WHERE (graph_id = ${params.graphId} AND from_kind = ${params.kind} AND from_id = ${params.id})

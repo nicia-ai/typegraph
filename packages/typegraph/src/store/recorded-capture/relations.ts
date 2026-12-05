@@ -1,4 +1,10 @@
 import {
+  dispatch,
+  type KeyedSource,
+  operationFacts,
+  type StatementSource,
+} from "../../backend/statements";
+import {
   type EdgeRow,
   type NodeRow,
   rowPropsToJsonText,
@@ -9,7 +15,7 @@ import { type IdentityAssertionStorageRow } from "../../identity/storage-types";
 import { IDENTITY_TRANSITION_COLUMN_NAMES } from "../../identity/transition-log";
 import { type SqlSchema } from "../../query/compiler/schema";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import { asCompiledSelectSql } from "../../query/sql-intent";
 import { generateId } from "../../utils/id";
 import type { OperationBackend } from "../operation-scope";
 import { executeStatement } from "./guards";
@@ -32,12 +38,14 @@ export type RecordedOperation = "create" | "update" | "delete";
  * the transition log's own refusal under that ownership.
  */
 export async function graphCapturesRecordedHistory(
-  session: Pick<OperationBackend, "execute">,
+  session: KeyedSource<"execute">,
   schema: SqlSchema,
   graphId: string,
 ): Promise<boolean> {
-  const rows = await session.execute<Readonly<{ captured: unknown }>>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<Readonly<{ captured: unknown }>>(
+    session,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT 1 AS captured
       FROM ${schema.recordedNodesTable}
       WHERE graph_id = ${graphId}
@@ -167,10 +175,10 @@ export function recordedBindParamBudget(
  * divided by the per-row column count.
  */
 function recordedChunkSize(
-  target: Pick<OperationBackend, "capabilities">,
+  target: KeyedSource<never>,
   columnCount: number,
 ): number {
-  const budget = recordedBindParamBudget(target);
+  const budget = recordedBindParamBudget(operationFacts(target));
   return Math.max(1, Math.floor(budget / columnCount));
 }
 
@@ -297,7 +305,7 @@ function recordedValuesTuple<Row, Column extends string>(
 }
 
 async function insertRecordedRows<Row, Column extends string>(
-  target: OperationBackend,
+  target: StatementSource,
   table: SqlFragment,
   columnList: SqlFragment,
   columns: readonly Column[],
@@ -324,28 +332,28 @@ async function insertRecordedRows<Row, Column extends string>(
   );
 }
 
-export function recordedNodeChunkSize(target: OperationBackend): number {
+export function recordedNodeChunkSize(target: KeyedSource<never>): number {
   return recordedChunkSize(target, RECORDED_NODE_COLUMNS.length);
 }
 
-export function recordedEdgeChunkSize(target: OperationBackend): number {
+export function recordedEdgeChunkSize(target: KeyedSource<never>): number {
   return recordedChunkSize(target, RECORDED_EDGE_COLUMNS.length);
 }
 
 export function recordedIdentityAssertionChunkSize(
-  target: OperationBackend,
+  target: KeyedSource<never>,
 ): number {
   return recordedChunkSize(target, RECORDED_IDENTITY_ASSERTION_COLUMNS.length);
 }
 
 export function recordedIdentityTransitionChunkSize(
-  target: OperationBackend,
+  target: KeyedSource<never>,
 ): number {
   return recordedChunkSize(target, IDENTITY_TRANSITION_COLUMN_NAMES.length);
 }
 
 export function insertRecordedNodeRows(
-  target: OperationBackend,
+  target: StatementSource,
   table: SqlFragment,
   inserts: readonly RecordedInsert<NodeRow>[],
   recordedRevision: number,
@@ -362,7 +370,7 @@ export function insertRecordedNodeRows(
 }
 
 export function insertRecordedEdgeRows(
-  target: OperationBackend,
+  target: StatementSource,
   table: SqlFragment,
   inserts: readonly RecordedInsert<EdgeRow>[],
   recordedRevision: number,
@@ -379,7 +387,7 @@ export function insertRecordedEdgeRows(
 }
 
 export function insertRecordedIdentityAssertionRows(
-  target: OperationBackend,
+  target: StatementSource,
   table: SqlFragment,
   inserts: readonly RecordedInsert<IdentityAssertionStorageRow>[],
   recordedRevision: number,

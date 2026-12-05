@@ -1,3 +1,4 @@
+import type { StatementSource } from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import {
   ConfigurationError,
@@ -6,7 +7,7 @@ import {
   ValidationError,
 } from "../errors";
 import { type SqlSchema } from "../query/compiler/schema";
-import { type OperationEntry } from "../store/operation-scope";
+import { type OperationEntry, rowOutcome } from "../store/operation-scope";
 import {
   withRecordedIdentityDecision,
   withRecordedIdentityMutationTarget,
@@ -233,6 +234,14 @@ export const IDENTITY_IMPORT_PROGRESS: unique symbol = Symbol(
   "typegraph.identity.importProgress",
 );
 
+/**
+ * Every failure applying an assertion is that assertion's: the coordinator
+ * stops at it and reports it, attributed, to its caller.
+ */
+function isAssertionFailure(_error: unknown): _error is unknown {
+  return true;
+}
+
 function rethrowTaggedWithAssertion(
   error: unknown,
   assertionId: string,
@@ -265,7 +274,7 @@ function rethrowTaggedWithAssertion(
  */
 export async function loadIdentityWindowHistory(
   ctx: IdentityAssertionImportContext,
-  target: Backend,
+  target: StatementSource,
   assertions: readonly IdentityTransferAssertion[],
   operationInstant: string,
 ): Promise<readonly IdentityTransferAssertion[]> {
@@ -396,59 +405,114 @@ export async function importIdentityAssertionsIntoTarget(
 
       for (const { assertion, endpoints, window } of normalized) {
         const [a, b] = endpoints;
-        try {
-          const sameId = existingById.get(assertion.id);
-          if (sameId !== undefined) {
-            const exact =
-              sameId.rel === assertion.relation &&
-              sameId.a_kind === a.kind &&
-              sameId.a_id === a.id &&
-              sameId.b_kind === b.kind &&
-              sameId.b_id === b.id &&
-              sameId.valid_from === assertion.validFrom &&
-              sameId.valid_to === assertion.validTo &&
-              sameId.ended_by_kind === assertion.endedBy?.kind &&
-              sameId.ended_by_id === assertion.endedBy?.id;
-            if (exact) {
-              skipped += 1;
-              continue;
+        // Each assertion is one row of the import: its failure is reported
+        // back as a value only when it wrote nothing (`rowOutcome`); a
+        // failure after its write has already failed the caller's boundary.
+        const outcome = await rowOutcome(
+          entry,
+          async (): Promise<"created" | "skipped"> => {
+            const sameId = existingById.get(assertion.id);
+            if (sameId !== undefined) {
+              const exact =
+                sameId.rel === assertion.relation &&
+                sameId.a_kind === a.kind &&
+                sameId.a_id === a.id &&
+                sameId.b_kind === b.kind &&
+                sameId.b_id === b.id &&
+                sameId.valid_from === assertion.validFrom &&
+                sameId.valid_to === assertion.validTo &&
+                sameId.ended_by_kind === assertion.endedBy?.kind &&
+                sameId.ended_by_id === assertion.endedBy?.id;
+              if (exact) {
+                return "skipped";
+              }
+              throw new ConfigurationError(
+                `Identity assertion id ${assertion.id} already identifies different truth.`,
+                {
+                  code: "IDENTITY_IMPORT_ID_CONFLICT",
+                  graphId: ctx.graphId,
+                  assertionId: assertion.id,
+                },
+              );
             }
-            throw new ConfigurationError(
-              `Identity assertion id ${assertion.id} already identifies different truth.`,
-              {
-                code: "IDENTITY_IMPORT_ID_CONFLICT",
-                graphId: ctx.graphId,
-                assertionId: assertion.id,
-              },
-            );
-          }
 
-          const exactWindow = await assertionForExactWindow(
-            rawTarget,
-            ctx.schema,
-            ctx.graphId,
-            assertion.relation,
-            a,
-            b,
-            window,
-          );
-          if (exactWindow !== undefined) {
-            skipped += 1;
-            continue;
-          }
-          if (window.effective === "current") {
-            const current = await currentAssertionForPair(
+            const exactWindow = await assertionForExactWindow(
               rawTarget,
               ctx.schema,
               ctx.graphId,
               assertion.relation,
               a,
               b,
+              window,
             );
-            if (current !== undefined) {
-              skipped += 1;
-              continue;
+            if (exactWindow !== undefined) {
+              return "skipped";
             }
+            if (window.effective === "current") {
+              const current = await currentAssertionForPair(
+                rawTarget,
+                ctx.schema,
+                ctx.graphId,
+                assertion.relation,
+                a,
+                b,
+              );
+              if (current !== undefined) {
+                return "skipped";
+              }
+              await requireEndpointsCoverIdentityWindow(
+                rawTarget,
+                ctx.graphId,
+                [a, b],
+                window,
+              );
+              windowValidator.validate(
+                assertion.relation,
+                "import",
+                a,
+                b,
+                window,
+              );
+              // The temporal check owns historical correctness. The current check
+              // also exercises the materialized separation backstop/readiness guard
+              // before this row changes current derived state.
+              await validateCurrentRelation(
+                ctx,
+                rawTarget,
+                assertion.relation,
+                "import",
+                a,
+                b,
+              );
+              const inserted = await insertAssertion(
+                rawTarget,
+                ctx.schema,
+                ctx.graphId,
+                assertion.relation,
+                a,
+                b,
+                operationInstant,
+                touch,
+                { id: assertion.id, validFrom: window.validFrom },
+              );
+              existingById.set(inserted.id, inserted);
+              windowValidator.record(inserted);
+              await applyPairRelationEffect(
+                ctx,
+                rawTarget,
+                assertion.relation,
+                a,
+                b,
+                noteTransition,
+                {
+                  cause,
+                  assertions: [inserted],
+                  validAt: operationInstant,
+                },
+              );
+              return "created";
+            }
+
             await requireEndpointsCoverIdentityWindow(
               rawTarget,
               ctx.graphId,
@@ -462,80 +526,42 @@ export async function importIdentityAssertionsIntoTarget(
               b,
               window,
             );
-            // The temporal check owns historical correctness. The current check
-            // also exercises the materialized separation backstop/readiness guard
-            // before this row changes current derived state.
-            await validateCurrentRelation(
-              ctx,
-              rawTarget,
-              assertion.relation,
-              "import",
-              a,
-              b,
-            );
-            const inserted = await insertAssertion(
-              rawTarget,
-              ctx.schema,
-              ctx.graphId,
-              assertion.relation,
-              a,
-              b,
-              operationInstant,
-              touch,
-              { id: assertion.id, validFrom: window.validFrom },
-            );
-            existingById.set(inserted.id, inserted);
-            windowValidator.record(inserted);
-            created += 1;
-            await applyPairRelationEffect(
-              ctx,
-              rawTarget,
-              assertion.relation,
-              a,
-              b,
-              noteTransition,
-              {
-                cause,
-                assertions: [inserted],
-                validAt: operationInstant,
-              },
-            );
-            continue;
-          }
 
-          await requireEndpointsCoverIdentityWindow(
-            rawTarget,
-            ctx.graphId,
-            [a, b],
-            window,
-          );
-          windowValidator.validate(assertion.relation, "import", a, b, window);
-
-          const timestamp = window.validFrom;
-          const row: IdentityAssertionStorageRow = {
-            graph_id: ctx.graphId,
-            id: assertion.id,
-            rel: assertion.relation,
-            a_kind: a.kind,
-            a_id: a.id,
-            b_kind: b.kind,
-            b_id: b.id,
-            valid_from: window.validFrom,
-            valid_to: window.validTo,
-            created_at: timestamp,
-            updated_at: window.validTo ?? window.validFrom,
-            deleted_at: undefined,
-            ended_by_kind: assertion.endedBy?.kind,
-            ended_by_id: assertion.endedBy?.id,
-          };
-          await insertAssertionRows(rawTarget, ctx.schema, [row]);
-          touch(ctx.graphId, row.id, row);
-          existingById.set(row.id, row);
-          windowValidator.record(row);
-          created += 1;
-        } catch (error) {
-          rethrowTaggedWithAssertion(error, assertion.id, { created, skipped });
+            const timestamp = window.validFrom;
+            const row: IdentityAssertionStorageRow = {
+              graph_id: ctx.graphId,
+              id: assertion.id,
+              rel: assertion.relation,
+              a_kind: a.kind,
+              a_id: a.id,
+              b_kind: b.kind,
+              b_id: b.id,
+              valid_from: window.validFrom,
+              valid_to: window.validTo,
+              created_at: timestamp,
+              updated_at: window.validTo ?? window.validFrom,
+              deleted_at: undefined,
+              ended_by_kind: assertion.endedBy?.kind,
+              ended_by_id: assertion.endedBy?.id,
+            };
+            await insertAssertionRows(rawTarget, ctx.schema, [row]);
+            touch(ctx.graphId, row.id, row);
+            existingById.set(row.id, row);
+            windowValidator.record(row);
+            return "created";
+          },
+          isAssertionFailure,
+        ).catch((error: unknown) =>
+          rethrowTaggedWithAssertion(error, assertion.id, { created, skipped }),
+        );
+        if (!outcome.ok) {
+          rethrowTaggedWithAssertion(outcome.failure, assertion.id, {
+            created,
+            skipped,
+          });
         }
+        if (outcome.value === "created") created += 1;
+        else skipped += 1;
       }
     },
   );

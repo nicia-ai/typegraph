@@ -3,6 +3,11 @@ import {
   type RecursiveTraversalVerdict,
   resolveRecursiveTraversal,
 } from "../backend/capabilities/recursive-traversal";
+import {
+  dispatch,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import {
   IdentityContradictionError,
@@ -13,7 +18,7 @@ import {
 } from "../errors";
 import { type SqlSchema } from "../query/compiler/schema";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { type IdentityTransitionNoteFunction } from "../store/recorded-capture";
 import { chunk } from "../utils/array";
 import { canonicalizeDatabaseTimestamp } from "../utils/date";
@@ -47,7 +52,6 @@ import {
   selfAssertionError,
 } from "./service-components";
 import type {
-  Backend,
   IdentitySnapshot,
   IdentityTouch,
   RawSeedClassAnchorRow,
@@ -140,7 +144,7 @@ export async function validateCurrentRelation(
     IdentityServiceContext<GraphDef>,
     "graphId" | "registry" | "schema"
   >,
-  target: Backend,
+  target: StatementSource,
   relation: IdentityRelation,
   operation: IdentityContradictionErrorDetails["operation"],
   a: PlainNodeRef,
@@ -205,15 +209,17 @@ export async function validateCurrentRelation(
 }
 
 export async function currentAssertionForPair(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   relation: IdentityRelation,
   a: PlainNodeRef,
   b: PlainNodeRef,
 ): Promise<IdentityAssertionStorageRow | undefined> {
-  const rows = await target.execute<RawIdentityAssertionRow>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<RawIdentityAssertionRow>(
+    target,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM ${schema.identityAssertionsTable}
       WHERE graph_id = ${graphId}
@@ -233,7 +239,7 @@ export async function currentAssertionForPair(
 }
 
 export async function assertionForExactWindow(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   relation: IdentityRelation,
@@ -245,8 +251,10 @@ export async function assertionForExactWindow(
     window.validTo === undefined ?
       sql`valid_to IS NULL`
     : sql`valid_to = ${window.validTo}`;
-  const rows = await target.execute<RawIdentityAssertionRow>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<RawIdentityAssertionRow>(
+    target,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM ${schema.identityAssertionsTable}
       WHERE graph_id = ${graphId}
@@ -267,7 +275,7 @@ export async function assertionForExactWindow(
 }
 
 export async function insertAssertion(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   relation: IdentityRelation,
@@ -330,13 +338,13 @@ function canonicalEndpointTimestamp(value: unknown): string | undefined {
 }
 
 export async function requireEndpointsCoverIdentityWindow(
-  target: Backend,
+  target: StatementSource,
   graphId: string,
   references: readonly PlainNodeRef[],
   window: ResolvedIdentityValidityWindow,
 ): Promise<void> {
   for (const ref of references) {
-    const row = await target.getNode(graphId, ref.kind, ref.id);
+    const row = await dispatch(target, "getNode", graphId, ref.kind, ref.id);
     if (row === undefined) throw new NodeNotFoundError(ref.kind, ref.id);
     if (window.effective === "empty") continue;
     const validFrom = canonicalEndpointTimestamp(row.valid_from);
@@ -419,7 +427,7 @@ function windowOverlapSql(
  * verdict is REQUIRED here. Not re-exported from any entrypoint.
  */
 export type IdentityWindowLedgerInput = Readonly<{
-  target: Backend;
+  target: StatementSource;
   schema: SqlSchema;
   graphId: string;
   requests: readonly IdentityWindowValidationRequest[];
@@ -546,8 +554,10 @@ async function loadIdentityWindowLedger(
         )
       `;
     rows.push(
-      ...(await target.execute<RawIdentityWindowLedgerRow>(
-        asCompiledRowsSql(sql`
+      ...(await dispatch<RawIdentityWindowLedgerRow>(
+        target,
+        "execute",
+        asCompiledSelectSql(sql`
           WITH RECURSIVE
           seeds(seed_kind, seed_id) AS (VALUES ${seedRows}),
           ${component},
@@ -742,7 +752,7 @@ type IdentityWindowLedgerContext = Pick<
  */
 export async function readIdentityWindowLedger(
   ctx: IdentityWindowLedgerContext,
-  target: Backend,
+  target: StatementSource,
   requests: readonly IdentityWindowValidationRequest[],
   operationInstant: string,
 ): ReturnType<typeof loadIdentityWindowLedger> {
@@ -753,7 +763,9 @@ export async function readIdentityWindowLedger(
     requests,
     operationInstant,
     sameIdAcrossKinds: ctx.sameIdAcrossKinds,
-    recursiveTraversal: resolveRecursiveTraversal(target.capabilities),
+    recursiveTraversal: resolveRecursiveTraversal(
+      operationFacts(target).capabilities,
+    ),
   });
 }
 
@@ -762,7 +774,7 @@ export async function createIdentityWindowValidator(
     IdentityServiceContext<GraphDef>,
     "graphId" | "registry" | "sameIdAcrossKinds" | "schema"
   >,
-  target: Backend,
+  target: StatementSource,
   requests: readonly IdentityWindowValidationRequest[],
   operationInstant: string,
   ignoredAssertionIds: ReadonlySet<string> = new Set(),
@@ -804,7 +816,7 @@ async function validateRelationThroughoutIdentityWindow(
     IdentityServiceContext<GraphDef>,
     "graphId" | "registry" | "sameIdAcrossKinds" | "schema"
   >,
-  target: Backend,
+  target: StatementSource,
   relation: IdentityRelation,
   operation: IdentityContradictionErrorDetails["operation"],
   a: PlainNodeRef,
@@ -831,7 +843,7 @@ function nullableAssertionValue(value: string | undefined): SqlFragment {
 }
 
 export async function insertAssertionRows(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   rows: readonly IdentityAssertionStorageRow[],
 ): Promise<void> {
@@ -867,7 +879,7 @@ export async function insertAssertionRows(
 }
 
 export async function loadAssertionsByIds(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   ids: readonly string[],
@@ -885,8 +897,10 @@ export async function loadAssertionsByIds(
       idChunk.map((id) => sql`${id}`),
       sql`, `,
     );
-    const rows = await target.execute<RawIdentityAssertionRow>(
-      asCompiledRowsSql(sql`
+    const rows = await dispatch<RawIdentityAssertionRow>(
+      target,
+      "execute",
+      asCompiledSelectSql(sql`
         SELECT ${IDENTITY_ASSERTION_COLUMNS}
         FROM ${schema.identityAssertionsTable}
         WHERE graph_id = ${graphId} AND id IN (${idList})
@@ -908,7 +922,7 @@ export async function loadAssertionsByIds(
  * only the label, so this stops at the anchor join.
  */
 async function loadCurrentClassAnchors(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -928,8 +942,10 @@ async function loadCurrentClassAnchors(
       refChunk.map((ref) => sql`(${ref.kind}, ${ref.id})`),
       sql`, `,
     );
-    const rows = await target.execute<RawSeedClassAnchorRow>(
-      asCompiledRowsSql(sql`
+    const rows = await dispatch<RawSeedClassAnchorRow>(
+      target,
+      "execute",
+      asCompiledSelectSql(sql`
         WITH seeds(seed_kind, seed_id) AS (
           VALUES ${seedRows}
         )
@@ -985,7 +1001,7 @@ export function snapshotClassKey(
  * are reachable only through the member it used to label.
  */
 async function replaceSeparationForMembers(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   members: readonly PlainNodeRef[],
@@ -1035,7 +1051,7 @@ async function replaceSeparationForMembers(
  * affected members are simply the members of the endpoints' current classes.
  */
 export async function replaceSeparationForReferences(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -1056,7 +1072,7 @@ export async function replaceSeparationForReferences(
 }
 
 export async function replaceClosure(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   allowedKinds?: ReadonlySet<string>,
@@ -1087,7 +1103,7 @@ export async function replaceClosure(
 }
 
 async function insertClosureComponents(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   components: ReadonlyMap<string, readonly PlainNodeRef[]>,
@@ -1134,7 +1150,7 @@ async function insertClosureComponents(
  * opposite membership effects.
  */
 export async function replaceAffectedClosure(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -1223,7 +1239,7 @@ export async function replaceAffectedClosure(
  * no real closure row to absorb).
  */
 async function mergeCurrentClasses(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   a: PlainNodeRef,
@@ -1310,7 +1326,7 @@ async function mergeCurrentClasses(
  */
 export async function applyPairRelationEffect(
   ctx: Pick<IdentityServiceContext<GraphDef>, "graphId" | "schema">,
-  target: Backend,
+  target: StatementSource,
   relation: IdentityRelation,
   a: PlainNodeRef,
   b: PlainNodeRef,
@@ -1416,7 +1432,7 @@ export function identityAssertionRequests<G extends GraphDef>(
 
 export async function assertPair<G extends GraphDef>(
   ctx: IdentityServiceContext<G>,
-  target: Backend,
+  target: StatementSource,
   relation: IdentityRelation,
   request: IdentityAssertionRequest,
   touch: IdentityTouch,

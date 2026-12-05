@@ -1,5 +1,9 @@
+import { dispatch } from "../../backend/statements";
 import { sql } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import {
+  asCompiledScratchRowsSql,
+  asCompiledSelectSql,
+} from "../../query/sql-intent";
 import { requireDefined } from "../../utils/presence";
 import type { AlgorithmContext, InternalTraversalOptions } from "./context";
 import {
@@ -254,8 +258,10 @@ async function seedWorkingSide(
   side: WorkingSide,
 ): Promise<readonly SeededRow[]> {
   const { operation, workingTable, graphId, runId } = context;
-  return context.backend.execute<SeededRow>(
-    asCompiledRowsSql(sql`
+  return dispatch<SeededRow>(
+    context.backend,
+    "execute",
+    asCompiledScratchRowsSql(sql`
       INSERT INTO ${workingTable}
         (graph_id, run_id, side, node_id, node_kind, depth,
          predecessor_id, predecessor_kind)
@@ -336,8 +342,10 @@ async function expandWorkingTableRound(
       direction,
       edgeKinds,
     );
-    const rows = await context.backend.execute<InsertedFrontierRow>(
-      asCompiledRowsSql(sql`
+    const rows = await dispatch<InsertedFrontierRow>(
+      context.backend,
+      "execute",
+      asCompiledScratchRowsSql(sql`
         INSERT INTO ${context.workingTable}
           (graph_id, run_id, side, node_id, node_kind, depth,
            predecessor_id, predecessor_kind, meeting_depth)
@@ -451,8 +459,10 @@ async function expandReachableWorkingTableRound(
       direction,
       edgeKinds,
     );
-    const rows = await context.backend.execute<InsertedRow>(
-      asCompiledRowsSql(sql`
+    const rows = await dispatch<InsertedRow>(
+      context.backend,
+      "execute",
+      asCompiledScratchRowsSql(sql`
         INSERT INTO ${context.workingTable}
           (graph_id, run_id, side, node_id, node_kind, depth,
            predecessor_id, predecessor_kind)
@@ -492,8 +502,10 @@ async function readWorkingRows(
   side?: WorkingSide,
 ): Promise<readonly WorkingRow[]> {
   const sideFilter = side === undefined ? sql`TRUE` : sql`side = ${side}`;
-  return context.backend.execute<WorkingRow>(
-    asCompiledRowsSql(sql`
+  return dispatch<WorkingRow>(
+    context.backend,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT side, node_id, node_kind, depth,
         predecessor_id, predecessor_kind
       FROM ${context.workingTable}

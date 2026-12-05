@@ -2,10 +2,11 @@
 import { type z } from "zod";
 
 import {
-  type GraphBackend,
-  type RowProps,
-  rowPropsToObject,
-} from "../backend/types";
+  dispatch,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
+import { type RowProps, rowPropsToObject } from "../backend/types";
 import type { GraphDef } from "../core/define-graph";
 import type { KindEntity } from "../core/types";
 import {
@@ -14,10 +15,7 @@ import {
   TypeGraphError,
   ValidationError,
 } from "../errors";
-import {
-  enterQueryExecution,
-  exitQueryExecution,
-} from "../query/builder/query-operation";
+import { runQueryExecution } from "../query/builder/query-operation";
 import type { SqlSchema } from "../query/compiler/schema";
 import { compileTemporalFilter } from "../query/compiler/temporal";
 import { decodeCursor, encodeCursor } from "../query/cursor";
@@ -27,7 +25,7 @@ import {
   type JsonPointer,
 } from "../query/json-pointer";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { sortedReplacer } from "../schema/canonical";
 import { activeSchemaHash } from "../schema/manager";
 import { serializeSchemaProperties } from "../schema/serializer";
@@ -156,21 +154,19 @@ export class StoreAnalysisCursorStaleError extends TypeGraphError {
 type AnalysisContext<G extends GraphDef> = Readonly<{
   graph: G;
   graphId: string;
-  backend: Pick<GraphBackend, "dialect" | "execute" | "getActiveSchema">;
+  backend: StatementSource;
   schema: SqlSchema;
   introspect: () => SchemaIntrospection;
 }>;
 
 /**
- * `analysis` with its statement target for one call: the session a
- * transaction's analysis read was built in, admitted as a read call, or its
- * backend. Call it once per public call, after the call's refusals, and
- * release it with `exitQueryExecution(analysis)` once the call has settled.
+ * `analysis` with the target admitted for this call. Preserve the original
+ * context when the target is its configured backend.
  */
-function enteredAnalysisContext<G extends GraphDef>(
+function analysisContextWithBackend<G extends GraphDef>(
   analysis: AnalysisContext<G>,
+  backend: StatementSource,
 ): AnalysisContext<G> {
-  const backend = enterQueryExecution(analysis);
   return backend === analysis.backend ? analysis : { ...analysis, backend };
 }
 
@@ -288,7 +284,7 @@ function encodeValidationCursor(cursor: ValidationCursor): string {
 async function schemaCoordinateFor<G extends GraphDef>(
   ctx: AnalysisContext<G>,
 ): Promise<SchemaCoordinate> {
-  const active = await ctx.backend.getActiveSchema(ctx.graphId);
+  const active = await dispatch(ctx.backend, "getActiveSchema", ctx.graphId);
   const activeHash =
     active === undefined ? undefined : await activeSchemaHash(active);
   const declaration = ctx.introspect();
@@ -403,7 +399,7 @@ function populationSelect<G extends GraphDef>(
 ): SqlFragment {
   const table =
     entity === "node" ? ctx.schema.nodesTable : ctx.schema.edgesTable;
-  const dialect = getDialect(ctx.backend.dialect);
+  const dialect = getDialect(operationFacts(ctx.backend).dialect);
   const temporal = compileTemporalFilter({
     mode: "current",
     currentTimestamp: sql`${currentTimestamp}`,
@@ -439,8 +435,12 @@ async function readEntityPopulation<G extends GraphDef>(
   >();
   const batches = pathBatches(paths);
   for (const [batchIndex, batch] of batches.entries()) {
-    const rows = await ctx.backend.execute<PopulationRow>(
-      asCompiledRowsSql(populationSelect(ctx, entity, batch, currentTimestamp)),
+    const rows = await dispatch<PopulationRow>(
+      ctx.backend,
+      "execute",
+      asCompiledSelectSql(
+        populationSelect(ctx, entity, batch, currentTimestamp),
+      ),
     );
     for (const row of rows) {
       const aggregate = aggregates.get(row.kind) ?? {
@@ -542,7 +542,11 @@ async function readValidationRows<G extends GraphDef>(
   });
   const keyset = afterId === undefined ? sql`` : sql` AND id > ${afterId}`;
   const query = sql`SELECT id, props FROM ${table} WHERE graph_id = ${ctx.graphId} AND kind = ${options.kind} AND ${temporal}${keyset} ORDER BY id LIMIT ${limit}`;
-  return ctx.backend.execute<ValidationRow>(asCompiledRowsSql(query));
+  return dispatch<ValidationRow>(
+    ctx.backend,
+    "execute",
+    asCompiledSelectSql(query),
+  );
 }
 
 export async function describeStore<G extends GraphDef>(
@@ -550,12 +554,9 @@ export async function describeStore<G extends GraphDef>(
 ): Promise<StoreDescription> {
   // Nothing to refuse: the call enters its execution before its first read,
   // and is in flight until its last one has settled.
-  const ctx = enteredAnalysisContext(analysis);
-  try {
-    return await describeEntered(ctx);
-  } finally {
-    exitQueryExecution(analysis);
-  }
+  return runQueryExecution(analysis, (backend) =>
+    describeEntered(analysisContextWithBackend(analysis, backend)),
+  );
 }
 
 /** {@link describeStore}'s reads, through the call's entered context. */
@@ -629,12 +630,15 @@ export async function validateStore<G extends GraphDef>(
   // Every refusal above needs no statement: the call enters its execution
   // here, each read below goes through it, and it is in flight until the last
   // one has settled.
-  const ctx = enteredAnalysisContext(analysis);
-  try {
-    return await validateEntered(ctx, options, cursor, registration, pageSize);
-  } finally {
-    exitQueryExecution(analysis);
-  }
+  return runQueryExecution(analysis, (backend) =>
+    validateEntered(
+      analysisContextWithBackend(analysis, backend),
+      options,
+      cursor,
+      registration,
+      pageSize,
+    ),
+  );
 }
 
 /** {@link validateStore}'s reads, through the call's entered context. */

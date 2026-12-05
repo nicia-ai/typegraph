@@ -65,6 +65,7 @@ import {
 } from "../backend/capabilities/write-fence";
 import { assertEdgeMatchIdentityBackendSupport } from "../backend/edge-match-identity";
 import { serializedStreamRefusal } from "../backend/serialized-stream-refusal";
+import { dispatch, hasStatement, operationFacts } from "../backend/statements";
 import {
   acquireSerializedStreamLease,
   type SnapshotExportContention,
@@ -153,7 +154,7 @@ import {
   edgeMatchIdentityUpdateRefusal,
   resolveEdgeMatchIdentityStorage,
 } from "../store/edge-match-key";
-import { type OperationEntry } from "../store/operation-scope";
+import { type OperationEntry, rowOutcome } from "../store/operation-scope";
 import { compositionRowEndpoints } from "../store/operations/composition-cascade";
 import {
   assertCompositionExistencePreserved,
@@ -767,7 +768,7 @@ async function importGraphData<G extends GraphDef>(
   for (const [kind, entry] of edgeSchemas) {
     assertEdgeMatchIdentityBackendSupport(
       entry.registration.matchIdentity,
-      backend.capabilities,
+      operationFacts(backend).capabilities,
       kind,
     );
   }
@@ -1570,7 +1571,10 @@ function isIdentityAssertionValidationError(
  * thrown import — discarding the valid node and edge work alongside it.
  *
  * Assertions the coordinator applied before the failing one stay committed,
- * exactly as rows accepted before a failing node do. The tagged error carries
+ * exactly as rows accepted before a failing node do. The coordinator judges
+ * each assertion as one row (`rowOutcome`), so a failure caught here wrote
+ * nothing; one that followed the assertion's write has already failed the
+ * import's transaction, whatever this section records. The tagged error carries
  * the coordinator's completed counts so the returned result describes those
  * durable partial effects accurately.
  */
@@ -2184,7 +2188,9 @@ async function processNodeSlice(
   for (const candidate of candidates) {
     const { node, schemaEntry, props } = candidate;
     const uniqueConstraints = schemaEntry.registration.unique ?? [];
-    const existing = await validationBackend.getNode(
+    const existing = await dispatch(
+      validationBackend,
+      "getNode",
       graphId,
       node.kind,
       node.id,
@@ -2291,20 +2297,23 @@ async function processNodeSlice(
     // the SECOND row while the first commits. The claim behind these probes is
     // the fence for a concurrent violation, and that one aborts the import;
     // this is the half that must not.
-    const constraintResult = await catchDeclaredConstraintRefusal(async () => {
-      await checkUniquenessConstraints(
-        { graph: frame.graph, graphId, registry, backend: validationBackend },
-        node.kind,
-        node.id,
-        props,
-        uniqueConstraints,
-      );
-      await checkDisjointnessConstraint(
-        { graphId, registry, backend: validationBackend },
-        node.kind,
-        node.id,
-      );
-    });
+    const constraintResult = await catchDeclaredConstraintRefusal(
+      frame.operation,
+      async () => {
+        await checkUniquenessConstraints(
+          { graph: frame.graph, graphId, registry, backend: validationBackend },
+          node.kind,
+          node.id,
+          props,
+          uniqueConstraints,
+        );
+        await checkDisjointnessConstraint(
+          { graphId, registry, backend: validationBackend },
+          node.kind,
+          node.id,
+        );
+      },
+    );
     if (!constraintResult.ok) {
       record(node, { status: "error", error: constraintResult.error });
       continue;
@@ -2450,28 +2459,30 @@ type PerRowGuardResult<T> =
  * whole batch where the contract promises a refused ROW.
  */
 async function catchDeclaredConstraintRefusal<T>(
+  operation: OperationEntry,
   fn: () => T | Promise<T>,
 ): Promise<PerRowGuardResult<T>> {
-  try {
-    return { ok: true, value: await fn() };
-  } catch (error) {
-    if (isDeclaredConstraintRefusal(error)) {
-      return { ok: false, error: error.message };
-    }
-    throw error;
-  }
+  const outcome = await rowOutcome(
+    operation,
+    async () => fn(),
+    isDeclaredConstraintRefusal,
+  );
+  return outcome.ok ? outcome : { ok: false, error: outcome.failure.message };
 }
 
-function isDeclaredConstraintRefusal(
-  error: unknown,
-): error is
+/** The refusals a declared constraint produces, which a row reports. */
+type DeclaredConstraintRefusal =
   | UniquenessError
   | DisjointError
   | CardinalityError
   | CompositionError
   | CompositionExistenceError
   | EdgeMatchIdentityConflictError
-  | EdgeAcyclicityError {
+  | EdgeAcyclicityError;
+
+function isDeclaredConstraintRefusal(
+  error: unknown,
+): error is DeclaredConstraintRefusal {
   return (
     error instanceof UniquenessError ||
     error instanceof DisjointError ||
@@ -2503,21 +2514,27 @@ type EdgeCreateGuardAttempt<T> = Readonly<{
   rollbackProtection: "savepoint" | "none";
 }>;
 
+function isEdgeCreateRefusal(
+  error: unknown,
+): error is DeclaredConstraintRefusal | ConfigurationError {
+  return (
+    isDeclaredConstraintRefusal(error) || isEdgeMatchIdentityValueRefusal(error)
+  );
+}
+
 /** Converts one row's durable-identity refusal into an import result. */
 async function catchEdgeCreateRefusal<T>(
+  operation: OperationEntry,
   fn: () => T | Promise<T>,
 ): Promise<EdgeCreateGuardResult<T>> {
-  try {
-    return { ok: true, value: await fn() };
-  } catch (error) {
-    if (
-      isDeclaredConstraintRefusal(error) ||
-      isEdgeMatchIdentityValueRefusal(error)
-    ) {
-      return { ok: false, error: error.message, cause: error };
-    }
-    throw error;
-  }
+  const outcome = await rowOutcome(
+    operation,
+    async () => fn(),
+    isEdgeCreateRefusal,
+  );
+  return outcome.ok ? outcome : (
+      { ok: false, error: outcome.failure.message, cause: outcome.failure }
+    );
 }
 
 /**
@@ -2526,6 +2543,11 @@ async function catchEdgeCreateRefusal<T>(
  * error, so the failed statement must be isolated behind a savepoint. Pure
  * preparation and validation stay outside this helper: they cannot poison the
  * transaction and need no extra round trips.
+ *
+ * The refusal is reported as the row's outcome by `rowOutcome`, outside the
+ * savepoint: the unit's rollback has rewound what the row wrote by then.
+ * Where no savepoint can be taken, a refusal after the row's first effect is
+ * not a row outcome, and the import stops there.
  */
 async function catchEdgeCreateRefusalWithSavepoint<T>(
   frame: Pick<
@@ -2538,46 +2560,22 @@ async function catchEdgeCreateRefusalWithSavepoint<T>(
   >,
   fn: () => T | Promise<T>,
 ): Promise<EdgeCreateGuardAttempt<T>> {
-  const { target } = frame;
-  if (frame.transactionMode === "none") {
+  const { target, operation } = frame;
+  if (frame.transactionMode === "none" || !frame.statementExecution.supported) {
     return {
-      result: await catchEdgeCreateRefusal(fn),
+      result: await catchEdgeCreateRefusal(operation, fn),
       rollbackProtection: "none",
     };
   }
-  if (!frame.statementExecution.supported) {
-    // Preserve compatibility for transactional custom backends that expose no
-    // raw statement member. A successful row remains successful; a refusal
-    // that may have poisoned the transaction is deliberately propagated.
-    try {
-      return {
-        result: { ok: true, value: await fn() },
-        rollbackProtection: "none",
-      };
-    } catch (error) {
-      if (isEdgeMatchIdentityValueRefusal(error)) {
-        return {
-          result: { ok: false, error: error.message, cause: error },
-          rollbackProtection: "none",
-        };
-      }
-      throw error;
-    }
-  }
   const statementExecution = frame.statementExecution;
-  const result = await runRecordedTransactionSavepoint<
-    EdgeCreateGuardResult<T>
-  >(
-    frame.operation,
-    target,
-    statementExecution,
-    frame.allocateEdgeSavepoint(),
-    async () => {
-      const guarded = await catchEdgeCreateRefusal(fn);
-      return guarded.ok ?
-          { action: "release", value: guarded }
-        : { action: "rollback", value: guarded, cause: guarded.cause };
-    },
+  const result = await catchEdgeCreateRefusal(operation, () =>
+    runRecordedTransactionSavepoint<T>(
+      operation,
+      target,
+      statementExecution,
+      frame.allocateEdgeSavepoint(),
+      async () => ({ action: "release", value: await fn() }),
+    ),
   );
   return { result, rollbackProtection: "savepoint" };
 }
@@ -2633,16 +2631,23 @@ type NodeWindowEndFrame = Pick<
  * pair therefore runs behind a savepoint, which restores the recorded state it
  * noted along with the SQL.
  *
- * A row that states no end has no identity half and takes no savepoint. Where
+ * The same savepoint is what lets a row that owes claims (`issuesClaims`) fail
+ * as a per-row error: its claims are written before the update they gate, so a
+ * refusal that follows them is a failure after an effect, which only the
+ * savepoint's rollback proves undone (`rowOutcome`).
+ *
+ * A row that states no end and owes no claim takes no savepoint: its one
+ * write is the update, and an update that matches no row leaves none. Where
  * the target takes none either (no transaction, or no raw statement member)
  * the pair runs unguarded; no transaction means no recorded capture to leave a
- * note in.
+ * note in, and no transaction for a failure to doom.
  */
 async function updateNodeUnderWindowEnd(
   frame: NodeWindowEndFrame,
   node: InterchangeNode,
-  write: () => Promise<string | undefined>,
-): Promise<string | undefined> {
+  issuesClaims: boolean,
+  write: () => Promise<unknown>,
+): Promise<void> {
   const applyWindowEnd = (): Promise<void> =>
     frame.applyNodeWindowEnd({
       kind: node.kind,
@@ -2650,25 +2655,51 @@ async function updateNodeUnderWindowEnd(
       ...(node.validTo !== undefined && { validTo: node.validTo }),
     });
   if (
-    node.validTo === undefined ||
+    (node.validTo === undefined && !issuesClaims) ||
     frame.transactionMode === "none" ||
     !frame.statementExecution.supported
   ) {
     await applyWindowEnd();
-    return write();
+    await write();
+    return;
   }
-  return runRecordedTransactionSavepoint<string | undefined>(
+  await runRecordedTransactionSavepoint<undefined>(
     frame.operation,
     frame.target,
     frame.statementExecution,
     frame.allocateEdgeSavepoint(),
     async () => {
       await applyWindowEnd();
-      const rowError = await write();
-      return rowError === undefined ?
-          { action: "release", value: undefined }
-        : { action: "rollback", value: rowError, cause: new Error(rowError) };
+      await write();
+      return { action: "release", value: undefined };
     },
+  );
+}
+
+/**
+ * The refusals of one import node update that are the row's outcome rather
+ * than the import's: a declared constraint, an identity endpoint whose window
+ * the update would break, and a target that changed under the import.
+ */
+function isImportedNodeUpdateRefusal(
+  error: unknown,
+): error is
+  | DeclaredConstraintRefusal
+  | IdentityEndpointValidityError
+  | DatabaseOperationError {
+  return (
+    isDeclaredConstraintRefusal(error) ||
+    error instanceof IdentityEndpointValidityError ||
+    isUpdateTargetChanged(error)
+  );
+}
+
+function isUpdateTargetChanged(
+  error: unknown,
+): error is DatabaseOperationError {
+  return (
+    error instanceof DatabaseOperationError &&
+    error.details.reason === "no_row_returned"
   );
 }
 
@@ -2711,19 +2742,21 @@ async function updateImportedNode(
     windowEndFrame: NodeWindowEndFrame;
   }>,
 ): Promise<ImportedNodeUpdate> {
-  try {
-    // The widened guard wraps a WRITE here, not a probe, so what it recovers
-    // from is worth stating: `reviseNode` raises neither a `DisjointError` nor a
-    // `CardinalityError` — an in-place update cannot change a node's kind, so it
-    // re-derives no disjointness verdict, and it writes no edges — and the update
-    // path's claim set carries uniqueness entries only. Widening the guard
-    // therefore changes nothing here today; it is listed because a changed
-    // contract re-audits its consumers.
-    const rowError = await updateNodeUnderWindowEnd(
-      args.windowEndFrame,
-      node,
-      async () => {
-        const result = await catchDeclaredConstraintRefusal(() =>
+  // The row's outcome is decided outside the window end's savepoint, once
+  // its rollback has undone what the row wrote (`rowOutcome`). What a declared
+  // constraint can refuse here is stated because a changed contract re-audits
+  // its consumers: `reviseNode` raises neither a `DisjointError` nor a
+  // `CardinalityError` — an in-place update cannot change a node's kind, so it
+  // re-derives no disjointness verdict, and it writes no edges — and the
+  // update path's claim set carries uniqueness entries only.
+  const outcome = await rowOutcome(
+    args.windowEndFrame.operation,
+    () =>
+      updateNodeUnderWindowEnd(
+        args.windowEndFrame,
+        node,
+        args.uniqueConstraints.length > 0,
+        () =>
           // The fence is an ARGUMENT the method requires, not a spread the call
           // site may forget: the guard's verdict travels to the statement that
           // honors it, and an empty fence (`{}`) is the stated decision to
@@ -2738,33 +2771,22 @@ async function updateImportedNode(
             },
             { validityLowerBound: args.windowFence },
           ),
-        );
-        return result.ok ? undefined : result.error;
-      },
-    );
-    return rowError === undefined ?
-        { outcome: "updated" }
-      : { outcome: "refused", error: rowError };
-  } catch (error) {
-    if (error instanceof IdentityEndpointValidityError) {
-      return { outcome: "refused", error: error.message };
-    }
-    if (
-      !(error instanceof DatabaseOperationError) ||
-      error.details.reason !== "no_row_returned"
-    ) {
-      throw error;
-    }
-    return {
-      outcome: "target-changed",
-      error:
-        `${NODE_UPDATE_TARGET_CHANGED_CODE}: Node "${node.kind}:${node.id}" was ` +
-        "not updated: no live node matching the id, the version and props it " +
-        "was read with, and the validity bound this import checked remained " +
-        "when the write ran, so the row changed or was removed after it was " +
-        "checked. Re-export the source and retry.",
-    };
+      ),
+    isImportedNodeUpdateRefusal,
+  );
+  if (outcome.ok) return { outcome: "updated" };
+  if (!isUpdateTargetChanged(outcome.failure)) {
+    return { outcome: "refused", error: outcome.failure.message };
   }
+  return {
+    outcome: "target-changed",
+    error:
+      `${NODE_UPDATE_TARGET_CHANGED_CODE}: Node "${node.kind}:${node.id}" was ` +
+      "not updated: no live node matching the id, the version and props it " +
+      "was read with, and the validity bound this import checked remained " +
+      "when the write ran, so the row changed or was removed after it was " +
+      "checked. Re-export the source and retry.",
+  };
 }
 
 /**
@@ -2913,91 +2935,108 @@ async function updateImportedEdge(
   // window: a document's `validTo` must not detach a live required part —
   // unless this update is the first half of a move that attaches the part
   // again before the frame's savepoint is released.
+  const { operation } = frame;
   if (edgeWriteEndsOpenWindow(existing, edge.validTo)) {
-    try {
-      await assertCompositionExistencePreserved(
-        {
-          graphId,
-          registry,
-          lock: frame.lock,
-          ...(move === undefined ?
-            {}
-          : { reattachedPart: move.reattachedPart }),
-        },
-        existing,
-        frame.target,
-      );
-    } catch (error) {
-      if (!(error instanceof CompositionExistenceError)) throw error;
-      return `${error.code}: ${error.message}`;
+    const existence = await rowOutcome(
+      operation,
+      () =>
+        assertCompositionExistencePreserved(
+          {
+            graphId,
+            registry,
+            lock: frame.lock,
+            ...(move === undefined ?
+              {}
+            : { reattachedPart: move.reattachedPart }),
+          },
+          existing,
+          frame.target,
+        ),
+      isCompositionExistenceError,
+    );
+    if (!existence.ok) {
+      return `${existence.failure.code}: ${existence.failure.message}`;
     }
   }
   // A document's later `validTo` on an already-ended row widens its window.
-  try {
-    await assertCompositionWindowsDisjoint(
-      { graphId, registry, lock: frame.lock },
-      frame.target,
-      {
-        revisions: [
-          {
-            before: existing,
-            after: { ...existing, valid_to: edge.validTo ?? existing.valid_to },
-          },
-        ],
-      },
-    );
-  } catch (error) {
-    if (!(error instanceof CompositionError)) throw error;
-    return `${error.code}: ${error.message}`;
+  const windows = await rowOutcome(
+    operation,
+    () =>
+      assertCompositionWindowsDisjoint(
+        { graphId, registry, lock: frame.lock },
+        frame.target,
+        {
+          revisions: [
+            {
+              before: existing,
+              after: {
+                ...existing,
+                valid_to: edge.validTo ?? existing.valid_to,
+              },
+            },
+          ],
+        },
+      ),
+    isCompositionError,
+  );
+  if (!windows.ok) {
+    return `${windows.failure.code}: ${windows.failure.message}`;
   }
   const { session } = frame;
-  try {
+  const revised = await rowOutcome(
+    operation,
     // Both halves of the predicate are stated as FENCES — required keys of the
     // method's fence record, applied into the statement's own `WHERE` by their
     // appliers — rather than assembled into the params here. The five identity
     // components because they are immutable and this import checked them; the
     // stored lower bound because the window guard read it.
-    await session.reviseEdge(
-      {
-        id: edge.id,
-        props,
-        ...(edge.validTo !== undefined && { validTo: edge.validTo }),
-        // Import re-admits no row to a counted population here (see below),
-        // so it owes no claim.
-        claims: [],
-      },
-      {
-        validityLowerBound: windowFence,
-        // Import re-admits no row to a counted population — it never resurrects
-        // and never clears an end — so it reads no stored `valid_to` and asserts
-        // none. `{}` is the stated decision, not an omission.
-        validityUpperBound: {},
-        edgeIdentity: {
-          kind: edge.kind,
-          fromKind: edge.from.kind,
-          fromId: edge.from.id,
-          toKind: edge.to.kind,
-          toId: edge.to.id,
+    () =>
+      session.reviseEdge(
+        {
+          id: edge.id,
+          props,
+          ...(edge.validTo !== undefined && { validTo: edge.validTo }),
+          // Import re-admits no row to a counted population here (see below),
+          // so it owes no claim.
+          claims: [],
         },
-      },
-    );
-    return undefined;
-  } catch (error) {
-    if (
-      !(error instanceof DatabaseOperationError) ||
-      error.details.reason !== "no_row_returned"
-    ) {
-      throw error;
-    }
-    return (
-      `${EDGE_IDENTITY_CONFLICT_CODE}: Edge "${edge.id}" of kind "${edge.kind}" ` +
-      `from "${edge.from.kind}:${edge.from.id}" to "${edge.to.kind}:${edge.to.id}" ` +
-      "was not updated: no live edge matching the identity and the validity " +
-      "bound this import checked remained when the write ran, so the row " +
-      "changed or was removed after it was checked. Re-export the source and " +
-      "retry."
-    );
-  }
+        {
+          validityLowerBound: windowFence,
+          // Import re-admits no row to a counted population — it never
+          // resurrects and never clears an end — so it reads no stored
+          // `valid_to` and asserts none. `{}` is the stated decision, not an
+          // omission.
+          validityUpperBound: {},
+          edgeIdentity: {
+            kind: edge.kind,
+            fromKind: edge.from.kind,
+            fromId: edge.from.id,
+            toKind: edge.to.kind,
+            toId: edge.to.id,
+          },
+        },
+      ),
+    isUpdateTargetChanged,
+  );
+  if (revised.ok) return undefined;
+  return (
+    `${EDGE_IDENTITY_CONFLICT_CODE}: Edge "${edge.id}" of kind "${edge.kind}" ` +
+    `from "${edge.from.kind}:${edge.from.id}" to "${edge.to.kind}:${edge.to.id}" ` +
+    "was not updated: no live edge matching the identity and the validity " +
+    "bound this import checked remained when the write ran, so the row " +
+    "changed or was removed after it was checked. Re-export the source and " +
+    "retry."
+  );
+}
+
+function isCompositionError(error: unknown): error is CompositionError {
+  return error instanceof CompositionError;
+}
+
+function isCompositionExistenceError(
+  error: unknown,
+): error is CompositionExistenceError {
+  return error instanceof CompositionExistenceError;
 }
 
 /**
@@ -3230,7 +3269,7 @@ async function processNode(
   const existing =
     options.onConflict === "update" ?
       await lockNodeRow(frame.target, graphId, node.kind, node.id, "update")
-    : await frame.target.getNode(graphId, node.kind, node.id);
+    : await dispatch(frame.target, "getNode", graphId, node.kind, node.id);
 
   if (existing) {
     switch (options.onConflict) {
@@ -3295,20 +3334,23 @@ async function processNode(
   // and the sync fans a raw insert would bypass. No pending state is needed
   // here: this path writes each row as it goes, so the next row's probe reads
   // the previous one from the same transaction.
-  const constraintResult = await catchDeclaredConstraintRefusal(async () => {
-    await checkUniquenessConstraints(
-      { graph: frame.graph, graphId, registry, backend: frame.target },
-      node.kind,
-      node.id,
-      propsResult.data,
-      uniqueConstraints,
-    );
-    await checkDisjointnessConstraint(
-      { graphId, registry, backend: frame.target },
-      node.kind,
-      node.id,
-    );
-  });
+  const constraintResult = await catchDeclaredConstraintRefusal(
+    frame.operation,
+    async () => {
+      await checkUniquenessConstraints(
+        { graph: frame.graph, graphId, registry, backend: frame.target },
+        node.kind,
+        node.id,
+        propsResult.data,
+        uniqueConstraints,
+      );
+      await checkDisjointnessConstraint(
+        { graphId, registry, backend: frame.target },
+        node.kind,
+        node.id,
+      );
+    },
+  );
   if (!constraintResult.ok) {
     return { status: "error", error: constraintResult.error };
   }
@@ -3867,7 +3909,7 @@ async function purgeUnattachedRequiredPart<G extends GraphDef>(
   if (registration === undefined) return false;
   // Read BEFORE the purge, which removes them with the node: every edge
   // touching the part, whichever import wrote it.
-  const removedEdges = await frame.target.findEdgesConnectedTo({
+  const removedEdges = await dispatch(frame.target, "findEdgesConnectedTo", {
     graphId,
     nodeKind: part.kind,
     nodeId: part.id,
@@ -4063,8 +4105,11 @@ async function readEdgeMatchIdentityOwnerKeys(
   const graphId = requireDefined(durableCandidates[0]).params.graphId;
 
   const rows: EdgeRow[] = [];
-  const setRead = target.findEdgesByHeterogeneousEndpointSet;
-  if (setRead === undefined) {
+  const setReadAbsent = !hasStatement(
+    target,
+    "findEdgesByHeterogeneousEndpointSet",
+  );
+  if (setReadAbsent) {
     const exactPairs = new Map<
       string,
       Readonly<{
@@ -4096,7 +4141,7 @@ async function readEdgeMatchIdentityOwnerKeys(
     }
     for (const pair of exactPairs.values()) {
       rows.push(
-        ...(await target.findEdgesByKind({
+        ...(await dispatch(target, "findEdgesByKind", {
           graphId,
           ...pair,
           excludeDeleted: false,
@@ -4131,7 +4176,7 @@ async function readEdgeMatchIdentityOwnerKeys(
       edgeKinds.add(candidate.edge.kind);
     }
     rows.push(
-      ...(await setRead({
+      ...(await dispatch(target, "findEdgesByHeterogeneousEndpointSet", {
         graphId,
         side: "from",
         endpoints: [...endpointPairs.values()],
@@ -4411,7 +4456,7 @@ async function classifyEdges(
     const existingById = new Map<string, EdgeRow>();
     if (boundGetEdges === undefined) {
       for (const { edge } of candidates) {
-        const row = await frame.target.getEdge(graphId, edge.id);
+        const row = await dispatch(frame.target, "getEdge", graphId, edge.id);
         if (row !== undefined) existingById.set(edge.id, row);
       }
     } else {
@@ -5645,7 +5690,7 @@ async function readEdgesById(
   );
   if (boundGetEdges === undefined) {
     for (const id of ids) {
-      const row = await frame.target.getEdge(graphId, id);
+      const row = await dispatch(frame.target, "getEdge", graphId, id);
       if (row !== undefined) rows.set(id, row);
     }
     return rows;
@@ -5667,7 +5712,7 @@ async function createClassifiedEdge(
     registration: EdgeRegistration;
   }>,
 ): Promise<ProcessResult> {
-  const preparation = await catchEdgeCreateRefusal(() =>
+  const preparation = await catchEdgeCreateRefusal(frame.operation, () =>
     prepareEdgeImportCreate(registry, graphId, row, row.registration),
   );
   if (!preparation.ok) {
@@ -5705,7 +5750,7 @@ async function createEdgeSlice(
 
   const preparedCreates: PreparedEdgeImportCreate[] = [];
   for (const row of slice) {
-    const preparation = await catchEdgeCreateRefusal(() =>
+    const preparation = await catchEdgeCreateRefusal(frame.operation, () =>
       prepareEdgeImportCreate(registry, graphId, row, row.registration),
     );
     if (!preparation.ok) {
@@ -5795,17 +5840,24 @@ async function createEdgeSlice(
       );
     }
   }
-  const setRead = frame.target.findEdgesByHeterogeneousEndpointSet;
-  if (setRead !== undefined && sourceEndpoints.size > 0 && edgeKinds.size > 0) {
+  if (
+    hasStatement(frame.target, "findEdgesByHeterogeneousEndpointSet") &&
+    sourceEndpoints.size > 0 &&
+    edgeKinds.size > 0
+  ) {
     try {
-      const rows = await setRead({
-        graphId,
-        side: "from",
-        endpoints: [...sourceEndpoints.values()],
-        edgeKinds: [...edgeKinds],
-        excludeDeleted: false,
-        temporalMode: "includeTombstones",
-      });
+      const rows = await dispatch(
+        frame.target,
+        "findEdgesByHeterogeneousEndpointSet",
+        {
+          graphId,
+          side: "from",
+          endpoints: [...sourceEndpoints.values()],
+          edgeKinds: [...edgeKinds],
+          excludeDeleted: false,
+          temporalMode: "includeTombstones",
+        },
+      );
       seedCardinalityRows(
         [...cardinalityCounts.values()],
         [...uniquePairs.values()],
@@ -5841,11 +5893,13 @@ async function createEdgeSlice(
     // two edges declaring the same axis from/to one node IN ONE SLICE refuse
     // the second row instead of both passing and colliding at the batch claim
     // — which runs once for the whole slice, outside every per-row recovery.
-    const cardinalityResult = await catchDeclaredConstraintRefusal(() =>
-      checkEdgeCardinalityConstraints(
-        { graphId, registry, backend: cardinalityValidationBackend },
-        work.claims,
-      ),
+    const cardinalityResult = await catchDeclaredConstraintRefusal(
+      frame.operation,
+      () =>
+        checkEdgeCardinalityConstraints(
+          { graphId, registry, backend: cardinalityValidationBackend },
+          work.claims,
+        ),
     );
     if (!cardinalityResult.ok) {
       record(edge, { status: "error", error: cardinalityResult.error });
@@ -5915,7 +5969,7 @@ async function createEdgeSlice(
       hasDurableIdentity &&
       durableIdentityCount === accepted.length &&
       !hasClaims &&
-      frame.target.insertEdgesDurableBatchReturning !== undefined
+      hasStatement(frame.target, "insertEdgesDurableBatchReturning")
     ) {
       const rows = await requireDefined(frame.session.createEdgesDurable)(
         acceptedWork,
@@ -6006,11 +6060,13 @@ async function createEdgeRow(
   const { params, work } = prepared;
   // Probe first (for the error text), then create through the session, which
   // claims before it writes — the same order the collection create uses.
-  const cardinalityResult = await catchDeclaredConstraintRefusal(() =>
-    checkEdgeCardinalityConstraints(
-      { graphId, registry, backend: frame.target },
-      work.claims,
-    ),
+  const cardinalityResult = await catchDeclaredConstraintRefusal(
+    frame.operation,
+    () =>
+      checkEdgeCardinalityConstraints(
+        { graphId, registry, backend: frame.target },
+        work.claims,
+      ),
   );
   if (!cardinalityResult.ok) {
     return { status: "error", error: cardinalityResult.error };
@@ -6020,15 +6076,21 @@ async function createEdgeRow(
   // path writes each edge as it goes, so a document's earlier history rows of
   // the same part are among them, and an archive whose history does not
   // overlap restores whatever order it lists the rows in.
-  try {
-    await assertCompositionWindowsDisjoint(
-      { graphId, registry, lock: frame.lock },
-      frame.target,
-      { inserts: [params] },
-    );
-  } catch (error) {
-    if (!(error instanceof CompositionError)) throw error;
-    return { status: "error", error: `${error.code}: ${error.message}` };
+  const windows = await rowOutcome(
+    frame.operation,
+    () =>
+      assertCompositionWindowsDisjoint(
+        { graphId, registry, lock: frame.lock },
+        frame.target,
+        { inserts: [params] },
+      ),
+    isCompositionError,
+  );
+  if (!windows.ok) {
+    return {
+      status: "error",
+      error: `${windows.failure.code}: ${windows.failure.message}`,
+    };
   }
 
   // Acyclicity is checked AFTER the row lands, inside the same
@@ -6121,7 +6183,7 @@ async function processEdge(
     if (endpointError !== undefined) return refused(endpointError);
   }
 
-  const existing = await frame.target.getEdge(graphId, edge.id);
+  const existing = await dispatch(frame.target, "getEdge", graphId, edge.id);
   return {
     row: documentRow,
     outcome:

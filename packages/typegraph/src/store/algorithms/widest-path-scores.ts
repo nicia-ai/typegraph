@@ -1,3 +1,4 @@
+import { dispatch, operationFacts } from "../../backend/statements";
 import type { GraphDef } from "../../core/define-graph";
 import {
   CompilerInvariantError,
@@ -6,7 +7,10 @@ import {
   UnsupportedBackendCapabilityError,
 } from "../../errors";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import {
+  asCompiledScratchRowsSql,
+  asCompiledSelectSql,
+} from "../../query/sql-intent";
 import { assertSnapshotIsolation } from "../snapshot-isolation";
 import {
   type AlgorithmContext,
@@ -23,6 +27,7 @@ import {
   frontierIndexIdentifier,
   type IterativeGraphOperation,
   type IterativeGraphRunContext,
+  iterativeWorkingRelationIdentifier,
   type NodeIdentityKey,
   nodeIdentityKey,
   reduceExpandedWorkingSet,
@@ -76,11 +81,12 @@ export async function executeWidestPathScores<G extends GraphDef>(
       { direction },
     );
   }
-  if (!ctx.backend.capabilities.execution.interactiveTransactions) {
+  const facts = operationFacts(ctx.backend);
+  if (!facts.capabilities.execution.interactiveTransactions) {
     throw new UnsupportedBackendCapabilityError(
       ALGORITHM,
       "interactiveTransactions",
-      { dialect: ctx.backend.dialect, supported: false },
+      { dialect: facts.dialect, supported: false },
       "Use a backend that can pin a read transaction for all graph relaxation rounds.",
     );
   }
@@ -157,8 +163,9 @@ function scoreWithWorkingTable(
             CREATE INDEX ${frontierIndexIdentifier(context)}
             ON ${context.workingTable} (graph_id, run_id, improved_round)
           `);
-          const pendingIndex = sql.identifier(
-            `typegraph_widest_pending_${context.runId.replaceAll("-", "_")}`,
+          const pendingIndex = iterativeWorkingRelationIdentifier(
+            context.runId,
+            (runToken) => `${runToken}_pending`,
           );
           await context.executeTemporary(sql`
             CREATE INDEX ${pendingIndex}
@@ -180,8 +187,10 @@ async function seedWorkingTable(
   source: PathNode,
 ): Promise<number> {
   const { operation, workingTable, graphId, runId } = context;
-  const seeded = await context.backend.execute<Readonly<{ node_id: string }>>(
-    asCompiledRowsSql(sql`
+  const seeded = await dispatch<Readonly<{ node_id: string }>>(
+    context.backend,
+    "execute",
+    asCompiledScratchRowsSql(sql`
       INSERT INTO ${workingTable}
         (graph_id, run_id, node_id, node_kind, improved_round)
       SELECT ${graphId}, ${runId}, visible.id, visible.kind, 0
@@ -210,8 +219,10 @@ async function relaxWorkingTableRound(
     await stageWorkingTableCandidates(context, iteration - 1, edgeKinds);
   }
 
-  const improved = await context.backend.execute<Readonly<{ node_id: string }>>(
-    asCompiledRowsSql(sql`
+  const improved = await dispatch<Readonly<{ node_id: string }>>(
+    context.backend,
+    "execute",
+    asCompiledScratchRowsSql(sql`
       UPDATE ${workingTable}
       SET score = pending_score, pending_score = NULL, improved_round = ${iteration}
       WHERE graph_id = ${graphId}
@@ -276,8 +287,10 @@ async function readWorkingTableScores({
   graphId,
   runId,
 }: IterativeGraphRunContext): Promise<readonly WidestPathScore[]> {
-  const rows = await backend.execute<ScoreRow>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<ScoreRow>(
+    backend,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT node_id, node_kind, score
       FROM ${workingTable}
       WHERE graph_id = ${graphId} AND run_id = ${runId} AND score IS NOT NULL
@@ -298,8 +311,10 @@ function scoreInline(
 ): Promise<readonly WidestPathScore[]> {
   return withInlineIterativeGraphOperation(ctx, options, async (operation) => {
     await auditWeightsInSnapshot(operation, options);
-    const sourceRows = await operation.backend.execute<PathNode>(
-      asCompiledRowsSql(selectVisibleSource(operation, source)),
+    const sourceRows = await dispatch<PathNode>(
+      operation.backend,
+      "execute",
+      asCompiledSelectSql(selectVisibleSource(operation, source)),
     );
     if (sourceRows.length === 0) return [];
 

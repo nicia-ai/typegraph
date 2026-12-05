@@ -58,7 +58,10 @@
  * order) as `statically-required` (the `(file, member)` pair is named in
  * {@link STATICALLY_REQUIRED_SITES}), `annotated-residue` (SOME registry
  * operation `sites[]` entry with the same `(file, member)` — lines are never
- * read — carries a `rewiring` annotation) or `pilot` (neither). A member
+ * read — carries a `rewiring` annotation), `guarded-facade` (a statement
+ * facade access at a {@link GUARDED_FACADE_SITES} pair whose enclosing
+ * function calls the declared guard) or `pilot` (none of these). A listed
+ * pair's class holds for every access arm, the facade included. A member
  * that is instead in `UNBUNDLED_OPTIONAL_MEMBERS` classifies by its own
  * `kind` (`reasoned`/`deferred`). A member in neither partition is a hard
  * error naming it — the registry's totality proof is compile-time; this is
@@ -108,6 +111,7 @@ import {
 /** How one live access classifies, per §Classification above. */
 export type BundleMemberAccessClass =
   | "pilot"
+  | "guarded-facade"
   | "annotated-residue"
   | "reasoned"
   | "deferred"
@@ -124,8 +128,12 @@ export type BundleMemberAccessRow = Readonly<{
   class: BundleMemberAccessClass;
   /** `checker.typeToString` of the receiver expression's own type. */
   receiverType: string;
-  /** Which arm of the receiver test accepted this candidate. */
-  arm: "declared" | "derived";
+  /**
+   * Which arm of the receiver test accepted this candidate; `"facade"` is a
+   * statement-facade call (`dispatch` / `hasStatement`), whose key names the
+   * member.
+   */
+  arm: "declared" | "derived" | "facade";
 }>;
 
 export type BundleMemberAccessScan = Readonly<{
@@ -164,6 +172,70 @@ export const STATICALLY_REQUIRED_SITES: readonly Readonly<{
       "SidecarClaimPort's own executeStatement field is typed NonNullable<GraphBackend[\"executeStatement\"]> (arm b) — the claim's fenced transaction is required to run the drain statement.",
   },
 ];
+
+/** Facade accesses admitted by a guard in the same enclosing function. */
+export const GUARDED_FACADE_SITES: readonly Readonly<{
+  file: string;
+  member: string;
+  guard: string;
+  reason: string;
+}>[] = [
+  {
+    file: "graph-merge/store-operation.ts",
+    member: "executeStatement",
+    guard: "requireOperationStatementMembers",
+    reason:
+      "The durable-operation transaction requires its statement bundle before dispatching the evidence insert.",
+  },
+];
+
+function isEnclosingFunction(
+  node: ts.Node,
+): node is ts.FunctionLikeDeclaration {
+  return (
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isConstructorDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node)
+  );
+}
+
+/** Only a call in the nearest enclosing function earns a declared facade guard. */
+export function isGuardedFacadeSite(
+  file: string,
+  member: string,
+  node: ts.Node,
+): boolean {
+  const site = GUARDED_FACADE_SITES.find(
+    (entry) => entry.file === file && entry.member === member,
+  );
+  if (site === undefined) return false;
+
+  const enclosingFunction = ts.findAncestor(node.parent, isEnclosingFunction);
+  if (enclosingFunction?.body === undefined) {
+    return false;
+  }
+  const guard = site.guard;
+
+  function callsGuard(current: ts.Node): boolean {
+    if (isEnclosingFunction(current) && current !== enclosingFunction) {
+      return false;
+    }
+    if (
+      ts.isCallExpression(current) &&
+      ts.isIdentifier(current.expression) &&
+      current.expression.text === guard
+    ) {
+      return true;
+    }
+    return ts.forEachChild(current, callsGuard) === true;
+  }
+
+  return callsGuard(enclosingFunction.body);
+}
 
 /**
  * Candidates a naive (grep- or name-shaped) scanner would count that the
@@ -342,6 +414,13 @@ const BACKEND_TYPE_REFERENCE_PATTERN =
 const packageRoot = path.resolve(import.meta.dirname, "..");
 const sourceRoot = path.join(packageRoot, "src");
 
+/** The statement facade, and its two functions that name a member by key. */
+const STATEMENT_FACADE_FILE = path.join(sourceRoot, "backend/statements.ts");
+const STATEMENT_FACADE_FUNCTIONS: ReadonlySet<string> = new Set([
+  "dispatch",
+  "hasStatement",
+]);
+
 function toSourceRelativePosixPath(fileName: string): string {
   return path.relative(sourceRoot, fileName).split(path.sep).join("/");
 }
@@ -453,7 +532,7 @@ function collectBundledMembers(): ReadonlySet<string> {
   return members;
 }
 
-function rewiringKey(file: string, member: string): string {
+export function rewiringKey(file: string, member: string): string {
   return `${file} ${member}`;
 }
 
@@ -488,9 +567,11 @@ const EXCLUDED_ACCESS_KEYS: ReadonlySet<string> = new Set(
   ),
 );
 
-function classifyAccess(
+export function classifyAccess(
   file: string,
   member: string,
+  arm: BundleMemberAccessRow["arm"],
+  node: ts.Node,
   bundledMembers: ReadonlySet<string>,
   rewiredMemberKeys: ReadonlySet<string>,
 ): BundleMemberAccessClass {
@@ -503,6 +584,10 @@ function classifyAccess(
     return "excluded";
   }
   if (bundledMembers.has(member)) {
+    // A listed (file, member) pair keeps its class whatever the access arm:
+    // converting a listed site to the statement facade does not make it a
+    // new bundle bypass. Only an unlisted facade access can be excused, and
+    // only by its declared guard.
     if (
       STATICALLY_REQUIRED_SITES.some(
         (site) => site.file === file && site.member === member,
@@ -512,6 +597,9 @@ function classifyAccess(
     }
     if (rewiredMemberKeys.has(rewiringKey(file, member))) {
       return "annotated-residue";
+    }
+    if (arm === "facade" && isGuardedFacadeSite(file, member, node)) {
+      return "guarded-facade";
     }
     return "pilot";
   }
@@ -571,7 +659,31 @@ type Candidate = Readonly<{
   member: string;
   receiverType: ts.Type;
   line: number;
+  /** A statement-facade call: its key names the member, no receiver test. */
+  facade?: true;
 }>;
+
+/**
+ * `node` calls the statement facade's `dispatch` or `hasStatement` (resolved
+ * through the checker, so a local function of the same name is not one).
+ */
+function isStatementFacadeCall(
+  checker: ts.TypeChecker,
+  node: ts.CallExpression,
+): boolean {
+  if (!ts.isIdentifier(node.expression)) return false;
+  if (!STATEMENT_FACADE_FUNCTIONS.has(node.expression.text)) return false;
+  const symbol = checker.getSymbolAtLocation(node.expression);
+  if (symbol === undefined) return false;
+  const resolved =
+    (symbol.flags & ts.SymbolFlags.Alias) === 0 ?
+      symbol
+    : checker.getAliasedSymbol(symbol);
+  return (resolved.declarations ?? []).some(
+    (declaration) =>
+      declaration.getSourceFile().fileName === STATEMENT_FACADE_FILE,
+  );
+}
 
 function lineOf(sourceFile: ts.SourceFile, node: ts.Node): number {
   return sourceFile.getLineAndCharacterOfPosition(node.getStart()).line + 1;
@@ -629,6 +741,24 @@ function candidateFromNode(
       line: lineOf(sourceFile, node),
     };
   }
+  // `dispatch(source, "insertNodesBatch", ...)` reads the member as
+  // `source.insertNodesBatch(...)` does, and `hasStatement(source, "...")` as
+  // a presence probe does. The key is a string literal (enforced by
+  // STATEMENT_KEY_RESTRICTIONS in eslint.config.mjs); a bag key
+  // ("catalog.listIndexes") reads its bag.
+  if (ts.isCallExpression(node) && isStatementFacadeCall(checker, node)) {
+    const [receiver, key] = node.arguments;
+    if (receiver === undefined || key === undefined) return undefined;
+    if (!ts.isStringLiteralLike(key)) return undefined;
+    const member = key.text.split(".")[0] ?? key.text;
+    if (!optionalMemberNames.has(member)) return undefined;
+    return {
+      member,
+      receiverType: checker.getTypeAtLocation(receiver),
+      line: lineOf(sourceFile, node),
+      facade: true,
+    };
+  }
   if (ts.isBindingElement(node)) {
     const propertyNameNode = node.propertyName ?? node.name;
     const member =
@@ -650,6 +780,7 @@ function candidateFromNode(
 
 const EMPTY_BY_CLASS: Readonly<Record<BundleMemberAccessClass, number>> = {
   pilot: 0,
+  "guarded-facade": 0,
   "annotated-residue": 0,
   reasoned: 0,
   deferred: 0,
@@ -698,13 +829,19 @@ export function scanBundleMemberAccesses(): BundleMemberAccessScan {
         const nonNullableReceiver = checker.getNonNullableType(
           candidate.receiverType,
         );
-        if (!isBrandSkipped(checker, nonNullableReceiver)) {
-          const arm = receiverArm(
-            checker,
-            nonNullableReceiver,
-            candidate.member,
-            typesSourceFile,
-          );
+        if (
+          candidate.facade === true ||
+          !isBrandSkipped(checker, nonNullableReceiver)
+        ) {
+          const arm =
+            candidate.facade === true ?
+              "facade"
+            : receiverArm(
+                checker,
+                nonNullableReceiver,
+                candidate.member,
+                typesSourceFile,
+              );
           if (arm !== undefined) {
             rows.push({
               file,
@@ -713,6 +850,8 @@ export function scanBundleMemberAccesses(): BundleMemberAccessScan {
               class: classifyAccess(
                 file,
                 candidate.member,
+                arm,
+                node,
                 bundledMembers,
                 rewiredMemberKeys,
               ),

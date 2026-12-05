@@ -1,4 +1,5 @@
 import { CompilerInvariantError } from "../../../errors";
+import type { NativeTransactionState } from "../../../store/native-transaction-state";
 import type {
   AtomicSqlBatchExecutor,
   CompiledAtomicSqlStatement,
@@ -23,6 +24,13 @@ type SessionAtomicBatchExecution = Readonly<{
    * that ran before its failure.
    */
   doom?: ((failure: SavepointRecoveryFailure) => void) | undefined;
+  /**
+   * The native transaction the session runs on, resolved when a program
+   * starts: the program's savepoint is recorded as established on it, and a
+   * program failure rethrown after its savepoint was restored carries
+   * restoration evidence bound to it (`runSessionSavepoint`).
+   */
+  nativeTransaction?: (() => NativeTransactionState) | undefined;
 }>;
 
 type SessionAtomicBatchAdapter = Readonly<{
@@ -53,8 +61,9 @@ export function createSessionAtomicBatchAdapter(
     enterDriverScope,
     guardSavepoint,
     doom,
+    nativeTransaction,
   } = execution;
-  const port = {
+  const control = {
     executeControl: (statement: string) =>
       executeCompiled({ sql: statement, params: [] }),
     enterDriverScope,
@@ -71,8 +80,13 @@ export function createSessionAtomicBatchAdapter(
           // PostgreSQL protocol- and SQL-level prepared statements survive
           // ROLLBACK TO SAVEPOINT (verified on PostgreSQL 18), so recovery
           // restores data state without invalidating the session's cache.
+          const native = nativeTransaction?.();
           return await runSessionSavepoint(
-            port,
+            {
+              ...control,
+              establishment:
+                native === undefined ? undefined : { native, owner: "member" },
+            },
             ATOMIC_PROGRAM_SAVEPOINT,
             async () => {
               const results: (readonly TRow[])[] = [];

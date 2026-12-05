@@ -1,4 +1,5 @@
 /** Refines the backend taxonomy into read-only admission semantics. */
+import type { DispatchKey } from "./kernel/api";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "./member-classes";
 import type {
   AdapterBackend,
@@ -13,10 +14,13 @@ type ExtraMember = Exclude<
 >;
 
 // A new backend class must choose its default access rule. Provisioning,
-// maintenance and schema members can mutate even when they do not write rows.
+// maintenance and schema members can mutate even when they do not write rows;
+// a control member takes a write lock, or advances a fence row, that a
+// read-only transaction must not take.
 const CLASS_ACCESS = {
   identity: "read",
   read: "read",
+  control: "write",
   entityWrite: "write",
   sidecarWrite: "write",
   bulkWrite: "write",
@@ -43,7 +47,6 @@ const EXTRA_ACCESS = {
 } as const satisfies Record<ExtraMember, BackendMemberAccess>;
 
 const MEMBER_ACCESS_REFINEMENTS = {
-  lockNodes: "write",
   assertBaseSchemaCurrent: "read",
   assertRuntimeContributionsInitialized: "read",
   assertVectorSlotInitialized: "read",
@@ -74,3 +77,30 @@ export function backendMemberAccess(
 ): BackendMemberAccess | undefined {
   return BACKEND_MEMBER_ACCESS.get(member);
 }
+
+type MemberAccessOf<M> =
+  M extends keyof typeof EXTRA_ACCESS ? (typeof EXTRA_ACCESS)[M]
+  : M extends keyof typeof MEMBER_ACCESS_REFINEMENTS ?
+    (typeof MEMBER_ACCESS_REFINEMENTS)[M]
+  : {
+      [C in keyof typeof GRAPH_BACKEND_MEMBER_CLASSES]: M extends (
+        (typeof GRAPH_BACKEND_MEMBER_CLASSES)[C][number]
+      ) ?
+        (typeof CLASS_ACCESS)[C]
+      : never;
+    }[keyof typeof GRAPH_BACKEND_MEMBER_CLASSES];
+type RootMemberOf<K extends string> =
+  K extends `${infer Bag}.${string}` ? Bag : K;
+type ReadIfRead<K, A> =
+  [A] extends [never] ? never
+  : A extends "read" ? K
+  : never;
+
+/**
+ * The dispatch keys whose member {@link backendMemberAccess} classifies
+ * `read`; raw members excluded. Precedence follows `BACKEND_MEMBER_ACCESS`'s
+ * insertion order: an extra member over a refinement over its class.
+ */
+export type ReadDispatchKey = {
+  [K in DispatchKey]: ReadIfRead<K, MemberAccessOf<RootMemberOf<K>>>;
+}[DispatchKey];

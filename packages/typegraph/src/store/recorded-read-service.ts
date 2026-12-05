@@ -1,4 +1,5 @@
 import { deriveBackend, projectGraphBackend } from "../backend/derive-backend";
+import { dispatch, operationFacts } from "../backend/statements";
 import {
   type EdgeRow,
   type GraphBackend,
@@ -31,17 +32,19 @@ import {
 } from "../query/compiler/temporal";
 import { decodeCursor, encodeCursor } from "../query/cursor";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql, type CompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql, type CompiledRowsSql } from "../query/sql-intent";
 import { chunk } from "../utils/array";
 import { requireDefined } from "../utils/presence";
 import { settleAll } from "../utils/settle-all";
 import { withRecordedRelationsPrecondition } from "../utils/sql-errors";
 import { type GraphAllocationOwnerRead } from "./allocation-owner";
 import {
-  enterOperation,
+  enterReadCall,
+  exitReadCall,
   narrowSessionSurface,
   openRootTransaction,
   type OperationBackend,
+  type OperationEntry,
   type StatementBackend,
   type TransactionSession,
   withSessionOpener,
@@ -150,8 +153,8 @@ export type RecordedReadService = Readonly<{
  * bound-parameter ceiling less the statement's fixed binds, so Postgres point
  * reads page thousands of ids per round-trip instead of a dialect-blind 900.
  */
-function recordedPointReadIdChunk(backend: GraphBackend): number {
-  const budget = recordedBindParamBudget(backend);
+function recordedPointReadIdChunk(backend: OperationEntry): number {
+  const budget = recordedBindParamBudget(operationFacts(backend));
   return Math.max(1, budget - RECORDED_POINT_READ_FIXED_BIND_PARAMS);
 }
 
@@ -218,8 +221,9 @@ function createRecordedReadBackend(
   /**
    * The overlay's transaction: it opens the transaction with its one session
    * (`openRootTransaction`, the capture overlay's beneath a history Store),
-   * runs its origin checks as one operation of it, narrows the session to the
-   * guarded surface, and hands `fn` that session and surface. A caller that
+   * runs its origin checks as one read call of it, narrows the session to a
+   * guard built over the session's own surface (beneath every root call's
+   * write-gateway layer), and hands `fn` that session and surface. A caller that
    * opens through `openRootTransaction` (an iterative algorithm) receives the
    * session itself and opens no second one over the surface.
    */
@@ -231,11 +235,13 @@ function createRecordedReadBackend(
     const result = await openRootTransaction(
       backend,
       async (session) => {
-        const target = enterOperation(session).backend;
+        const target = enterReadCall(session);
         // The owner read resolves snapshot evidence on THIS target. A confirmed
         // snapshot covers every subsequent read until this callback ends;
         // the root check below still rejects retirement outside that snapshot.
-        const pinned = await assertSnapshotOrigin(target);
+        const pinned = await assertSnapshotOrigin(target).finally(() => {
+          exitReadCall(session);
+        });
         const guarded = deriveBackend(
           target,
           recordedReadExecutionMembers(
@@ -502,8 +508,10 @@ export function createRecordedReadService(
       settleAll(
         chunk(uniqueIds, recordedPointReadIdChunk(backend)).map(
           (idChunk) => () =>
-            backend.execute<Record<string, unknown>>(
-              asCompiledRowsSql(sql`
+            dispatch<Record<string, unknown>>(
+              backend,
+              "execute",
+              asCompiledSelectSql(sql`
                 SELECT * FROM ${table} ${aliasSql}
                 WHERE ${aliasSql}.graph_id = ${graphId}
                   AND ${aliasSql}.kind = ${kind}
@@ -557,8 +565,10 @@ export function createRecordedReadService(
     const orderBy = recordedScanOrderBy(binding, aliasSql);
     const rows = await withRelationsPrecondition(
       backend,
-      backend.execute<Record<string, unknown>>(
-        asCompiledRowsSql(sql`
+      dispatch<Record<string, unknown>>(
+        backend,
+        "execute",
+        asCompiledSelectSql(sql`
           SELECT * FROM ${table} ${aliasSql}
           WHERE ${aliasSql}.graph_id = ${graphId}
             AND ${aliasSql}.kind = ${kind}

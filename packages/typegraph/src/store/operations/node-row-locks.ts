@@ -20,10 +20,13 @@ import {
   resolveWriteFencePlan,
   type WriteFenceTarget,
 } from "../../backend/capabilities/write-fence";
+import { dispatch } from "../../backend/statements";
 import {
+  type BackendIdentity,
   type GraphBackend,
   type NodeRow,
   type NodeRowLock,
+  type SqlCompilationBackend,
 } from "../../backend/types";
 import { compareCodePoints } from "../../utils/compare";
 import {
@@ -34,11 +37,9 @@ import { getNodeRowsByIds } from "../node-fetch";
 import { type OperationEntry, operationEntryBackend } from "../operation-scope";
 import { getRowsByIds } from "../row-fetch";
 
-type NodeRowLockMembers = Pick<
-  GraphBackend,
-  "lockNodes" | "getNode" | "getNodes"
-> &
-  WriteFenceTarget;
+type NodeRowLockMembers = BackendIdentity &
+  SqlCompilationBackend &
+  Pick<GraphBackend, "lockNodes" | "getNode" | "getNodes">;
 
 type BatchPointRead = BundleVerdictOf<typeof BATCH_POINT_READ>;
 
@@ -92,7 +93,7 @@ export async function lockNodeRows(
   batchPointRead?: BatchPointRead,
 ): Promise<readonly NodeRow[]> {
   if (ids.length === 0) return [];
-  const rows = await backend.lockNodes(graphId, kind, ids, lock);
+  const rows = await dispatch(backend, "lockNodes", graphId, kind, ids, lock);
   if (lock !== "update") return rows;
   const found = new Set(rows.map((row) => row.id));
   const missed = [...new Set(ids)].filter((id) => !found.has(id));
@@ -115,7 +116,10 @@ export async function lockNodeRows(
       )
     : missed;
   if (retry.length === 0) return rows;
-  return [...rows, ...(await backend.lockNodes(graphId, kind, retry, lock))];
+  return [
+    ...rows,
+    ...(await dispatch(backend, "lockNodes", graphId, kind, retry, lock)),
+  ];
 }
 
 /** Never wait for a row that sorts behind a lock this transaction holds. */
@@ -137,7 +141,7 @@ async function forwardRowLockMisses(
   const visible =
     batchPointRead === undefined ?
       await getRowsByIds(lower, {
-        one: (id) => backend.getNode(graphId, kind, id),
+        one: (id) => dispatch(backend, "getNode", graphId, kind, id),
       })
     : await getNodeRowsByIds(backend, batchPointRead, graphId, kind, lower);
   if (visible.size === 0) return higher;
@@ -168,7 +172,9 @@ export async function lockNodeRow(
   id: string,
   lock: NodeRowLock,
 ): Promise<NodeRow | undefined> {
-  if (readsUnlocked(backend, lock)) return backend.getNode(graphId, kind, id);
+  if (readsUnlocked(backend, lock)) {
+    return dispatch(backend, "getNode", graphId, kind, id);
+  }
   const rows = await lockNodeRows(backend, graphId, kind, [id], lock);
   return rows.find((row) => row.id === id);
 }

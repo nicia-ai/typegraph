@@ -164,8 +164,8 @@ function items(tx: AdContext) {
 function heldTransaction(tx: AdContext): TransactionBackend {
   const runtime = requireTransactionRuntime(
     tx as Parameters<typeof requireTransactionRuntime>[0],
-  ) as Readonly<{ backend: unknown }>;
-  return runtime.backend as TransactionBackend;
+  );
+  return runtime.backend;
 }
 
 function selected(tx: AdContext) {

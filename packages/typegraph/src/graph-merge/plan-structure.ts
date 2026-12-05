@@ -19,7 +19,9 @@
  * inside its own transaction; these are previews of certain refusals, never
  * the write gate.
  */
+import { dispatch } from "../backend/statements";
 import { RestrictedDeleteError } from "../errors";
+import { withRootRead } from "../store/statements";
 import { nowIso, validityWindowCovers } from "../utils/date";
 import { hasOwnKey } from "../utils/object";
 import { requireDefined } from "../utils/presence";
@@ -217,11 +219,13 @@ async function capturePlanStructure<G extends GraphDef>(
       const key = mergeKey(kind, id);
       const cached = connected.get(key);
       if (cached !== undefined) return cached;
-      const rows = await backend.findEdgesConnectedTo({
-        graphId: target.graphId,
-        nodeKind: kind,
-        nodeId: id,
-      });
+      const rows = await withRootRead(target, (operation) =>
+        dispatch(operation, "findEdgesConnectedTo", {
+          graphId: target.graphId,
+          nodeKind: kind,
+          nodeId: id,
+        }),
+      );
       connected.set(key, rows);
       return rows;
     },
@@ -395,7 +399,9 @@ export async function emptyEdgeIdConflict<G extends GraphDef>(
   if (emptyIdUpserts.length === 0) return undefined;
 
   const { target } = structure;
-  const stored = await storeBackend(target).getEdge(target.graphId, "");
+  const stored = await withRootRead(target, (operation) =>
+    dispatch(operation, "getEdge", target.graphId, ""),
+  );
   if (stored !== undefined) return undefined;
 
   const [first] = emptyIdUpserts;
@@ -835,11 +841,6 @@ export async function restrictedDeleteConflict<G extends GraphDef>(
   const consumedEdgeIds = new Set(
     structure.writes.edgeDeletes.map((deletion) => deletion.id),
   );
-  const connectedEdgesReader = {
-    findEdgesConnectedTo: (
-      params: Readonly<{ nodeKind: string; nodeId: string }>,
-    ) => structure.connectedEdges(params.nodeKind, params.nodeId),
-  };
   for (const deletion of mergeNodeDeleteSequence(
     structure.writes.nodeDeletes,
     structure.writes.nodeUpserts,
@@ -855,7 +856,7 @@ export async function restrictedDeleteConflict<G extends GraphDef>(
               target.graph.nodes[deletion.kind]?.onDelete
             : undefined,
         },
-        connectedEdgesReader,
+        (params) => structure.connectedEdges(params.nodeKind, params.nodeId),
         { ...MERGE_NODE_DELETE_POLICY, consumedEdgeIds },
       );
       for (const edgeId of verdict.removedEdgeIds) consumedEdgeIds.add(edgeId);

@@ -23,7 +23,14 @@ import {
   nodeSetUpdateBindParameterCount,
 } from "../../backend/node-set-update-bindings";
 import {
+  dispatch,
+  hasStatement,
+  type LegacyStatementSource,
+  operationFacts,
+} from "../../backend/statements";
+import {
   type EdgeRow,
+  type GraphBackend,
   type LiveNodeRow,
   type NodePropertyExpectation,
   type NodeRow,
@@ -83,7 +90,6 @@ import {
   syncFulltextBatchForKind,
 } from "../fulltext-sync";
 import {
-  observeOperationEffectDispatch,
   type OperationEntry,
   operationEntryBackend,
   type StatementBackend,
@@ -307,9 +313,13 @@ async function enforceNodeDeleteBehavior(
   backend: Backend,
   policy?: NodeDeletePolicy,
 ): Promise<void> {
-  const verdict = await judgeNodeDeleteBehavior(ctx, args, backend, policy);
+  const verdict = await judgeNodeDeleteBehavior(
+    ctx,
+    args,
+    (params) => dispatch(backend, "findEdgesConnectedTo", params),
+    policy,
+  );
   if (verdict.removedEdgeIds.length === 0) return;
-  observeOperationEffectDispatch(ctx.operation);
   await deleteEdgesById(ctx, backend, args.mode, verdict.removedEdgeIds);
 }
 
@@ -323,6 +333,15 @@ type NodeDeleteBehaviorVerdict = Readonly<{
 }>;
 
 const NO_EDGES_REMOVED: NodeDeleteBehaviorVerdict = { removedEdgeIds: [] };
+
+/**
+ * How {@link judgeNodeDeleteBehavior} reads the live edges connected to a
+ * node: through a statement source in the Store, through the merge plan's
+ * own structure in graph-merge.
+ */
+export type ConnectedEdgesLookup = (
+  params: Parameters<GraphBackend["findEdgesConnectedTo"]>[0],
+) => ReturnType<GraphBackend["findEdgesConnectedTo"]>;
 
 /**
  * THE delete-behavior decision, read-only: what {@link enforceNodeDeleteBehavior}
@@ -345,16 +364,16 @@ export async function judgeNodeDeleteBehavior(
     id: string;
     onDelete: DeleteBehavior | undefined;
   }>,
-  backend: Pick<Backend, "findEdgesConnectedTo">,
+  connectedEdges: ConnectedEdgesLookup,
   policy?: NodeDeletePolicy,
 ): Promise<NodeDeleteBehaviorVerdict> {
   if (policy?.enforceDeleteBehavior === false) return NO_EDGES_REMOVED;
-  const connectedEdges = await backend.findEdgesConnectedTo({
+  const edges = await connectedEdges({
     graphId: ctx.graphId,
     nodeKind: args.kind,
     nodeId: args.id,
   });
-  return decideNodeDeleteBehavior(ctx, args, connectedEdges, policy);
+  return decideNodeDeleteBehavior(ctx, args, edges, policy);
 }
 
 /**
@@ -470,17 +489,16 @@ export async function deleteEdgesById(
  */
 export async function readEdgesConnectedToNodes(
   graphId: string,
-  backend: Pick<Backend, "findEdgesConnectedTo" | "findEdgesConnectedToNodes">,
+  backend: LegacyStatementSource & Pick<Backend, "findEdgesConnectedToNodes">,
   kind: string,
   ids: readonly string[],
 ): Promise<ReadonlyMap<string, readonly EdgeRow[]>> {
   const connected = new Map<string, EdgeRow[]>(ids.map((id) => [id, []]));
   if (ids.length === 0) return connected;
-  const setRead = backend.findEdgesConnectedToNodes;
-  if (setRead === undefined) {
+  if (!hasStatement(backend, "findEdgesConnectedToNodes")) {
     for (const id of ids) {
       connected.set(id, [
-        ...(await backend.findEdgesConnectedTo({
+        ...(await dispatch(backend, "findEdgesConnectedTo", {
           graphId,
           nodeKind: kind,
           nodeId: id,
@@ -489,7 +507,11 @@ export async function readEdgesConnectedToNodes(
     }
     return connected;
   }
-  const rows = await setRead({ graphId, nodeKind: kind, nodeIds: ids });
+  const rows = await dispatch(backend, "findEdgesConnectedToNodes", {
+    graphId,
+    nodeKind: kind,
+    nodeIds: ids,
+  });
   for (const row of rows) {
     if (row.from_kind === kind) connected.get(row.from_id)?.push(row);
   }
@@ -565,9 +587,8 @@ async function hardDeleteNodeRows(
 ): Promise<readonly string[]> {
   const graphId = ctx.graphId;
   const releaseEdgeClaims = cascadeReleasesEdgeClaims(ctx, backend);
-  const hardDeleteNodesBatch = backend.hardDeleteNodesBatch;
-  if (hardDeleteNodesBatch !== undefined) {
-    const removed = await hardDeleteNodesBatch({
+  if (hasStatement(backend, "hardDeleteNodesBatch")) {
+    const removed = await dispatch(backend, "hardDeleteNodesBatch", {
       graphId,
       kind,
       ids,
@@ -576,7 +597,12 @@ async function hardDeleteNodeRows(
     return removed.removedNodeIds;
   }
   for (const id of ids) {
-    await backend.hardDeleteNode({ graphId, kind, id, releaseEdgeClaims });
+    await dispatch(backend, "hardDeleteNode", {
+      graphId,
+      kind,
+      id,
+      releaseEdgeClaims,
+    });
   }
   return ids;
 }
@@ -675,7 +701,9 @@ function claimsTheRowHolds(
   uniqueConstraints: readonly UniqueConstraint[],
 ): ClaimsTheRowHolds {
   return async () => {
-    const current = await operationEntryBackend(ctx.operation).getNode(
+    const current = await dispatch(
+      operationEntryBackend(ctx.operation),
+      "getNode",
       ctx.graphId,
       kind,
       id,
@@ -848,8 +876,7 @@ export async function applyNodeUpdate(
     () => {
       // A rejected reply can follow an applied UPDATE. Record the dispatch
       // after claim checks and immediately before the row member runs.
-      observeOperationEffectDispatch(ctx.operation);
-      return backend.updateNode({
+      return dispatch(backend, "updateNode", {
         ...updateParams,
         ...precondition,
         ...(args.clearValidTo === true ? { clearValidTo: true as const }
@@ -859,7 +886,7 @@ export async function applyNodeUpdate(
     },
     claimsTheRowHolds(ctx, kind, id, args.uniqueConstraints),
   );
-  assertRowVersionHonored(ctx.operation, args.existing, row);
+  assertRowVersionHonored(args.existing, row);
 
   const syncContext = nodeSyncContext(ctx, kind, id, backend);
   await syncEmbeddings(syncContext, args.schema, args.validatedProps);
@@ -893,9 +920,10 @@ export async function applyResolvedNodeUpdateBatch(
       { code: "RESOLVED_NODE_UNIQUENESS_UNSUPPORTED" },
     );
   }
-  const updateResolvedNodesBatch = backend.updateResolvedNodesBatch;
-  if (updateResolvedNodesBatch === undefined) return;
-  const rows = await updateResolvedNodesBatch({ entries: args.entries });
+  if (!hasStatement(backend, "updateResolvedNodesBatch")) return;
+  const rows = await dispatch(backend, "updateResolvedNodesBatch", {
+    entries: args.entries,
+  });
   if (rows.length === 0) return;
   if (rows.length !== args.entries.length) {
     throw new ConfigurationError(
@@ -974,8 +1002,7 @@ export async function applyNodeSoftDelete(
     backend,
     policy,
   );
-  observeOperationEffectDispatch(ctx.operation);
-  await backend.deleteNode({
+  await dispatch(backend, "deleteNode", {
     graphId: ctx.graphId,
     kind,
     id,
@@ -1025,8 +1052,7 @@ export async function applyNodeHardDelete(
     backend,
     policy,
   );
-  observeOperationEffectDispatch(ctx.operation);
-  await backend.hardDeleteNode({
+  await dispatch(backend, "hardDeleteNode", {
     graphId: ctx.graphId,
     kind: args.kind,
     id: args.id,
@@ -1092,8 +1118,7 @@ export async function applyNodeResurrect(
     id,
     plan,
     () => {
-      observeOperationEffectDispatch(ctx.operation);
-      return backend.updateNode({
+      return dispatch(backend, "updateNode", {
         graphId: ctx.graphId,
         kind,
         id,
@@ -1116,7 +1141,7 @@ export async function applyNodeResurrect(
     },
     claimsTheRowHolds(ctx, kind, id, args.uniqueConstraints),
   );
-  assertRowVersionHonored(ctx.operation, args.existing, row);
+  assertRowVersionHonored(args.existing, row);
   const syncContext = nodeSyncContext(ctx, kind, id, backend);
   await syncEmbeddings(syncContext, args.schema, props);
   await syncFulltext(syncContext, args.schema, props);
@@ -1219,25 +1244,34 @@ export function assertNodeSetUpdateSidecars(
     // Fulltext is available, so a missing batch member here is not an
     // availability decision but a backend contract violation — the same
     // invariant `syncFulltextBatchForKind` asserts on its own members.
-    assertFulltextMember(backend.upsertFulltext, "upsertFulltext", backend);
-    assertFulltextMember(backend.deleteFulltext, "deleteFulltext", backend);
+    const { dialect } = operationFacts(backend);
     assertFulltextMember(
-      backend.upsertFulltextBatch,
-      "upsertFulltextBatch",
-      backend,
+      hasStatement(backend, "upsertFulltext"),
+      "upsertFulltext",
+      dialect,
     );
     assertFulltextMember(
-      backend.deleteFulltextBatch,
+      hasStatement(backend, "deleteFulltext"),
+      "deleteFulltext",
+      dialect,
+    );
+    assertFulltextMember(
+      hasStatement(backend, "upsertFulltextBatch"),
+      "upsertFulltextBatch",
+      dialect,
+    );
+    assertFulltextMember(
+      hasStatement(backend, "deleteFulltextBatch"),
       "deleteFulltextBatch",
-      backend,
+      dialect,
     );
   }
   if (
     schemaHasEmbeddingFields(schema) &&
-    (backend.upsertEmbedding === undefined ||
-      backend.deleteEmbedding === undefined ||
-      backend.upsertEmbeddingBatch === undefined ||
-      backend.deleteEmbeddingBatch === undefined)
+    (!hasStatement(backend, "upsertEmbedding") ||
+      !hasStatement(backend, "deleteEmbedding") ||
+      !hasStatement(backend, "upsertEmbeddingBatch") ||
+      !hasStatement(backend, "deleteEmbeddingBatch"))
   ) {
     throw new ConfigurationError(
       "The transaction backend lacks batched vector operations",
@@ -1343,7 +1377,8 @@ export function refuseNodeSetUpdateTarget(
     }
   }
   assertNodeSetUpdateSidecars(kind, schema, backend);
-  const bindBudget = backend.capabilities.maxBindParameters;
+  const facts = operationFacts(backend);
+  const bindBudget = facts.capabilities.maxBindParameters;
   // The count describes TypeGraph's own statement, so it is held only on a
   // target a bundled adapter bound, an adopted caller transaction included; a
   // custom port compiles a statement of its own.
@@ -1353,7 +1388,7 @@ export function refuseNodeSetUpdateTarget(
   ) {
     return executeStatement;
   }
-  const bindCount = nodeSetUpdateBindParameterCount(backend.dialect, {
+  const bindCount = nodeSetUpdateBindParameterCount(facts.dialect, {
     candidateIds: args.candidateIds,
     patch: args.patch,
     unsetProperties: args.unsetProperties,

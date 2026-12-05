@@ -11,7 +11,7 @@
  */
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import { backendDerivationChain } from "./derive-backend";
-import type { GraphWriteFenceAcquisition } from "./types";
+import type { GraphBackend, GraphWriteFenceAcquisition } from "./types";
 
 /**
  * How the clear fence should acquire the exclusive schema-deletion lock:
@@ -142,7 +142,29 @@ export type SchemaClearFence = (
   params: SchemaClearFenceParams,
 ) => Promise<SchemaClearFenceSession>;
 
-const SCHEMA_CLEAR_FENCES = new WeakMap<object, SchemaClearFence>();
+/**
+ * The members every statement of a clear fence is dispatched through: those
+ * of the transaction target the fence was resolved on, which is the Store
+ * call's write gateway (`transaction-gateway.ts`). The gateway refuses a
+ * fence statement once the transaction can no longer take it, and records
+ * what a failed one did to it, so a lock that aborts the transaction is
+ * known as an abort before the next statement is sent.
+ */
+export type SchemaClearFenceTarget = Pick<
+  GraphBackend,
+  "catalog" | "execute" | "getActiveSchema"
+>;
+
+/**
+ * The fence a backend registers: the clear fence of the transaction backend
+ * it is registered for, run with every statement through `target`.
+ */
+export type RegisteredSchemaClearFence = (
+  target: SchemaClearFenceTarget,
+  params: SchemaClearFenceParams,
+) => Promise<SchemaClearFenceSession>;
+
+const SCHEMA_CLEAR_FENCES = new WeakMap<object, RegisteredSchemaClearFence>();
 
 /**
  * Registers the transaction-scoped schema-clear fence for one transaction
@@ -150,23 +172,23 @@ const SCHEMA_CLEAR_FENCES = new WeakMap<object, SchemaClearFence>();
  */
 export function registerSchemaClearFence(
   backend: object,
-  fence: SchemaClearFence,
+  fence: RegisteredSchemaClearFence,
 ): void {
   SCHEMA_CLEAR_FENCES.set(backend, fence);
 }
 
 /**
  * Resolves the transaction-scoped schema-clear fence along `target`'s
- * derivation chain, or `undefined` when the backend needs no separate
- * exclusive schema-clear fence (e.g. engine-serialized SQLite or a custom
- * backend).
+ * derivation chain, bound to dispatch every statement through `target`
+ * itself, or `undefined` when the backend needs no separate exclusive
+ * schema-clear fence (e.g. engine-serialized SQLite or a custom backend).
  */
 export function resolveSchemaClearFence(
-  target: object,
+  target: SchemaClearFenceTarget & object,
 ): SchemaClearFence | undefined {
   for (const link of backendDerivationChain(target)) {
     const fence = SCHEMA_CLEAR_FENCES.get(link);
-    if (fence !== undefined) return fence;
+    if (fence !== undefined) return (params) => fence(target, params);
   }
   return undefined;
 }

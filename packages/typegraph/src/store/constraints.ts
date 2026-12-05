@@ -34,11 +34,11 @@
  * are what the write paths ask so they take that same per-graph lock whenever
  * one of these probes is in play, and only then.
  */
+import { dispatch, type StatementSource } from "../backend/statements";
 import {
   type ClaimEdgeCardinalityParams,
   type CompositionClaimScope,
   type EdgeRow,
-  type GraphEntityReadBackend,
   isLiveNodeRowPresent,
 } from "../backend/types";
 import { checkDisjointness } from "../constraints";
@@ -86,7 +86,7 @@ export { type ConstraintFenceReason } from "./claims/backing";
 export type ConstraintContext = Readonly<{
   graphId: string;
   registry: KindRegistry;
-  backend: GraphEntityReadBackend;
+  backend: StatementSource;
 }>;
 
 /**
@@ -409,7 +409,13 @@ export async function checkDisjointnessConstraint(
 
   // For each disjoint kind, check if a node with this ID exists
   for (const disjointKind of disjointKinds) {
-    const existing = await ctx.backend.getNode(ctx.graphId, disjointKind, id);
+    const existing = await dispatch(
+      ctx.backend,
+      "getNode",
+      ctx.graphId,
+      disjointKind,
+      id,
+    );
     if (isLiveNodeRowPresent(existing)) {
       const error = checkDisjointness(id, kind, [disjointKind], ctx.registry);
       if (error) throw error;
@@ -473,7 +479,7 @@ export async function checkEdgeCardinalityConstraints(
 
     const spec = edgeCardinalitySpec(claim);
     if (spec.keyShape === "fromAndTo") {
-      const exists = await ctx.backend.edgeExistsBetween({
+      const exists = await dispatch(ctx.backend, "edgeExistsBetween", {
         graphId: ctx.graphId,
         edgeKind: claim.edgeKind,
         fromKind: claim.fromKind,
@@ -496,7 +502,7 @@ export async function checkEdgeCardinalityConstraints(
       endpoint === "from" ?
         { endpointKind: claim.fromKind, endpointId: claim.fromId }
       : { endpointKind: claim.toKind, endpointId: claim.toId };
-    const count = await ctx.backend.countEdgesAtEndpoint({
+    const count = await dispatch(ctx.backend, "countEdgesAtEndpoint", {
       graphId: ctx.graphId,
       edgeKind: claim.edgeKind,
       endpoint,
@@ -539,7 +545,7 @@ async function namedIncumbentEdgeId(
 ): Promise<string | undefined> {
   const { keyShape } = edgeCardinalitySpec(claim);
   const keyedOnTarget = keyShape === "to";
-  const incident = await ctx.backend.findEdgesConnectedTo({
+  const incident = await dispatch(ctx.backend, "findEdgesConnectedTo", {
     graphId: ctx.graphId,
     nodeKind: keyedOnTarget ? claim.toKind : claim.fromKind,
     nodeId: keyedOnTarget ? claim.toId : claim.fromId,
@@ -590,7 +596,7 @@ async function compositionAttachmentViolation(
   const activeOnly =
     edgeCardinalitySpec(claim).holderLiveness === "liveAndActive";
   for (const holder of scope.holders) {
-    const count = await ctx.backend.countEdgesAtEndpoint({
+    const count = await dispatch(ctx.backend, "countEdgesAtEndpoint", {
       graphId: ctx.graphId,
       edgeKind: holder.edgeKind,
       endpoint: holder.partSide,

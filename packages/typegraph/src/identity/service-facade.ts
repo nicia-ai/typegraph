@@ -1,3 +1,8 @@
+import {
+  dispatch,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import {
   ConfigurationError,
@@ -7,17 +12,16 @@ import {
 import { type SqlSchema } from "../query/compiler/schema";
 import { getDialect } from "../query/dialect";
 import { sql } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { markNativeTransactionLowerOrderLock } from "../store/native-transaction-state";
 import {
   enterCall,
   enterOperation,
   type EntryScope,
-  exitCall,
-  failWriteCall,
   type OperationEntry,
   operationEntryBackend,
   operationEntrySession,
+  runSettledCall,
   type StatementBackend,
 } from "../store/operation-scope";
 import { runInWriteTransaction } from "../store/operations/write-transaction";
@@ -132,7 +136,7 @@ function assertionSemanticKey(
 
 async function bulkAssertPairs<G extends GraphDef>(
   ctx: IdentityServiceContext<G>,
-  target: Backend,
+  target: StatementSource,
   relation: IdentityRelation,
   requests: readonly IdentityAssertionRequest[],
   touch: IdentityTouch,
@@ -335,7 +339,7 @@ async function bulkAssertPairs<G extends GraphDef>(
 
 async function bulkAssertWindowedPairs<G extends GraphDef>(
   ctx: IdentityServiceContext<G>,
-  target: Backend,
+  target: StatementSource,
   relation: IdentityRelation,
   requests: readonly IdentityAssertionRequest[],
   touch: IdentityTouch,
@@ -371,13 +375,15 @@ async function bulkAssertWindowedPairs<G extends GraphDef>(
 }
 
 async function findCurrentAssertionById(
-  target: Backend,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   id: string,
 ): Promise<IdentityAssertionStorageRow | undefined> {
-  const rows = await target.execute<RawIdentityAssertionRow>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<RawIdentityAssertionRow>(
+    target,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM ${schema.identityAssertionsTable}
       WHERE graph_id = ${graphId}
@@ -399,7 +405,7 @@ async function findCurrentAssertionById(
  */
 async function retractById(
   ctx: IdentityServiceContext<GraphDef>,
-  target: Backend,
+  target: StatementSource,
   id: string,
   touch: IdentityTouch,
 ): Promise<IdentityAssertionStorageRow | undefined> {
@@ -429,7 +435,7 @@ async function retractById(
 
 async function retractCurrentAssertions(
   ctx: IdentityServiceContext<GraphDef>,
-  target: Backend,
+  target: StatementSource,
   ids: readonly string[],
   touch: IdentityTouch,
   resolveValidTo: (
@@ -450,8 +456,10 @@ async function retractCurrentAssertions(
       idChunk.map((id) => sql`${id}`),
       sql`, `,
     );
-    const rows = await target.execute<RawIdentityAssertionRow>(
-      asCompiledRowsSql(sql`
+    const rows = await dispatch<RawIdentityAssertionRow>(
+      target,
+      "execute",
+      asCompiledSelectSql(sql`
         SELECT ${IDENTITY_ASSERTION_COLUMNS}
         FROM ${ctx.schema.identityAssertionsTable}
         WHERE graph_id = ${ctx.graphId}
@@ -519,7 +527,7 @@ async function retractCurrentAssertions(
 
 async function retractByIds(
   ctx: IdentityServiceContext<GraphDef>,
-  target: Backend,
+  target: StatementSource,
   ids: readonly string[],
   touch: IdentityTouch,
 ): Promise<readonly IdentityAssertionStorageRow[]> {
@@ -535,7 +543,7 @@ async function retractByIds(
 /** Ends merge assertions at the exact valid-time boundaries in the reviewed plan. */
 export async function retractPlannedAssertions(
   ctx: IdentityServiceContext<GraphDef>,
-  target: Backend,
+  target: StatementSource,
   retractions: readonly IdentityTransferAssertion[],
   touch: IdentityTouch,
 ): Promise<readonly IdentityAssertionStorageRow[]> {
@@ -612,7 +620,8 @@ export async function runIdentityMutation<G extends GraphDef, T>(
       revisionSchema: ctx.schema,
     },
     entry,
-    async (target, _lock, _transactionMode, frame) => {
+    async (_operation, _lock, _transactionMode, frame) => {
+      const target = operationEntryBackend(frame);
       touchedBox.touched = false;
       markNativeTransactionLowerOrderLock(
         operationEntrySession(frame)?.native,
@@ -660,7 +669,7 @@ async function loadCurrentIdentityClassPage<G extends GraphDef>(
   after: PlainNodeRef | undefined,
 ): Promise<IdentityClassPage<G>> {
   const coordinate = identitySqlCoordinate(ctx.coordinate, nowIso());
-  const dialect = getDialect(ctx.backend.dialect);
+  const dialect = getDialect(operationFacts(ctx.backend).dialect);
   const kindValues = sql.join(
     kinds.map((kind) => sql`${kind}`),
     sql`, `,
@@ -690,8 +699,10 @@ async function loadCurrentIdentityClassPage<G extends GraphDef>(
   // Ranking, kind eligibility, and page expansion all consume class_members.
   // Without MATERIALIZED, SQLite may inline its node scan into the correlated
   // eligibility check for every representative.
-  const rows = await ctx.backend.execute<CurrentIdentityClassPageRow>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<CurrentIdentityClassPageRow>(
+    ctx.backend,
+    "execute",
+    asCompiledSelectSql(sql`
       WITH node_snapshot AS (${nodeSource}), visible_nodes AS (
         SELECT n.kind, n.id
         FROM node_snapshot n
@@ -854,14 +865,9 @@ async function runIdentityRead<G extends GraphDef, T>(
   run: (call: IdentityCall<G>) => Promise<T>,
 ): Promise<T> {
   const entry = enterCall(enterOperation(source.scope));
-  try {
-    return await run({
-      entry,
-      ctx: source.callContext(operationEntryBackend(entry)),
-    });
-  } finally {
-    exitCall(entry);
-  }
+  return runSettledCall(entry, () =>
+    run({ entry, ctx: source.callContext(operationEntryBackend(entry)) }),
+  );
 }
 
 export function createIdentityReadFacade<G extends GraphDef>(
@@ -937,8 +943,10 @@ export function createIdentityReadFacade<G extends GraphDef>(
           ctx.graphId,
           coordinate,
         );
-        const rows = await call.backend.execute<PlainNodeRef>(
-          asCompiledRowsSql(sql`
+        const rows = await dispatch<PlainNodeRef>(
+          call.backend,
+          "execute",
+          asCompiledSelectSql(sql`
             WITH node_snapshot AS (${nodeSource})
             SELECT n.kind, n.id
             FROM node_snapshot n
@@ -1410,7 +1418,7 @@ type RetractionAftermathNote = Omit<ClassTransitionNoteContext, "assertions">;
  */
 export async function applyRetractionAftermath<G extends GraphDef>(
   ctx: IdentityServiceContext<G>,
-  target: Backend,
+  target: StatementSource,
   retracted: readonly IdentityAssertionStorageRow[],
   noteTransition: IdentityTransitionNoteFunction,
   common: RetractionAftermathNote,
@@ -1481,7 +1489,7 @@ export function createIdentityFacade<G extends GraphDef>(
     fn: IdentityMutationBody<T>,
   ): Promise<T> {
     const entry = enterCall(enterOperation(source.scope));
-    try {
+    return runSettledCall(entry, async () => {
       await source.beforeMutation?.(operationEntryBackend(entry));
       const result = await runIdentityMutation(
         source.callContext(operationEntryBackend(entry)),
@@ -1490,12 +1498,7 @@ export function createIdentityFacade<G extends GraphDef>(
       );
       recordWrite?.(counter, count(result));
       return result;
-    } catch (error) {
-      failWriteCall(entry, error);
-      throw error;
-    } finally {
-      exitCall(entry);
-    }
+    });
   }
   return {
     ...createIdentityReadFacade(source),

@@ -1,3 +1,4 @@
+import { dispatch } from "../../backend/statements";
 import {
   ConfigurationError,
   InvalidEdgeWeightError,
@@ -10,7 +11,7 @@ import {
   unaddressableObjectKeyReason,
 } from "../../query/json-pointer";
 import { sql } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import { asCompiledSelectSql } from "../../query/sql-intent";
 import { compareCodePoints } from "../../utils/compare";
 import type { IterativeGraphOperation } from "./iterative-graph-operation";
 
@@ -170,8 +171,10 @@ export async function assertValidEdgeWeights(
   let firstInvalidRow: WeightAuditRow | undefined;
   for (const edgeKinds of operation.edgeKindChunks) {
     const edgeKindFilter = compileKindFilter(sql.raw("e.kind"), edgeKinds);
-    const rows = await operation.backend.execute<WeightAuditRow>(
-      asCompiledRowsSql(sql`
+    const rows = await dispatch<WeightAuditRow>(
+      operation.backend,
+      "execute",
+      asCompiledSelectSql(sql`
         SELECT audited.edge_id, audited.edge_kind, audited.weight_text,
           audited.is_number, audited.is_missing
         FROM (

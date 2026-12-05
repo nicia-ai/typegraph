@@ -129,6 +129,7 @@ import { lockRecordedGraphWrite } from "../../../src/store/recorded-capture";
 import { generateId } from "../../../src/utils/id";
 import { requireDefined } from "../../../src/utils/presence";
 import { createLoggedPgliteClient } from "../../lock-fence-test-utils";
+import { enterTransactionOperation } from "../../test-utils";
 import { type IntegrationTestContext } from "./test-context";
 
 function delay(milliseconds: number): Promise<void> {
@@ -574,7 +575,11 @@ export function registerWriteFenceConformanceIntegrationTests(
             );
             const graphId = `write-fence-conformance-${generateId()}`;
             await backend.transaction(async (tx) => {
-              const lock = await lockRecordedGraphWrite(tx, graphId, undefined);
+              const lock = await lockRecordedGraphWrite(
+                enterTransactionOperation(tx),
+                graphId,
+                undefined,
+              );
               const coordination = requireDefined(
                 lock.coordination,
                 "an advisory-mechanism lock always mints coordination",
@@ -601,7 +606,7 @@ export function registerWriteFenceConformanceIntegrationTests(
           );
           await backend.transaction(async (tx) => {
             const lock = await lockRecordedGraphWrite(
-              tx,
+              enterTransactionOperation(tx),
               `write-fence-conformance-${generateId()}`,
               undefined,
             );
@@ -929,7 +934,11 @@ export function registerWriteFenceConformanceIntegrationTests(
             // mechanism's `isolationFactExpression` rides the SAME acquisition
             // statement `postgresFenceSql` already supplies.
             await backend.transaction(async (tx) => {
-              const lock = await lockRecordedGraphWrite(tx, graphId, undefined);
+              const lock = await lockRecordedGraphWrite(
+                enterTransactionOperation(tx),
+                graphId,
+                undefined,
+              );
               const coordination = requireDefined(
                 lock.coordination,
                 "a row-mechanism lock always mints coordination",
@@ -1003,7 +1012,11 @@ export function registerWriteFenceConformanceIntegrationTests(
           ).resolves.toBeUndefined();
 
           await backend.transaction(async (tx) => {
-            const lock = await lockRecordedGraphWrite(tx, graphId, undefined);
+            const lock = await lockRecordedGraphWrite(
+              enterTransactionOperation(tx),
+              graphId,
+              undefined,
+            );
             const coordination = requireDefined(
               lock.coordination,
               "a row-mechanism lock always mints coordination",

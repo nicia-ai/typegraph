@@ -5,6 +5,7 @@
  */
 import { resolveBackendFulltext } from "../../backend/capabilities/fulltext";
 import { resolveRecursiveTraversal } from "../../backend/capabilities/recursive-traversal";
+import { operationFacts } from "../../backend/statements";
 import { resolveEmbeddingFields } from "../../core/embedding";
 import { resolveDeclaredFulltextLanguage } from "../../core/searchable";
 import { identityActiveKinds } from "../../identity/service-components";
@@ -24,24 +25,24 @@ import { type QueryBuilderConfig } from "./types";
 export function buildCompileOptions(
   config: QueryBuilderConfig,
 ): CompileQueryOptions {
+  const facts =
+    config.backend === undefined ? undefined : operationFacts(config.backend);
   const fulltextStrategy =
-    config.backend === undefined ?
-      undefined
-    : resolveBackendFulltext(config.backend);
-  const vectorStrategy = config.backend?.vectorStrategy;
+    facts === undefined ? undefined : resolveBackendFulltext(facts);
+  const vectorStrategy = facts?.vectorStrategy;
   const { recordedReadBinding } = getQueryBuilderInternalContext(config);
   return {
     dialect: config.dialect ?? "sqlite",
     schema: config.schema,
-    windowFunctions: config.backend?.capabilities.windowFunctions ?? true,
+    windowFunctions: facts?.capabilities.windowFunctions ?? true,
     orderedAggregates:
-      config.backend === undefined ?
-        false
-      : config.backend.capabilities.orderedAggregates === true,
+      facts === undefined ? false : (
+        facts.capabilities.orderedAggregates === true
+      ),
     recursiveTraversal:
-      config.backend === undefined ?
+      facts === undefined ?
         COMPILER_DEFAULT_RECURSIVE_TRAVERSAL
-      : resolveRecursiveTraversal(config.backend.capabilities),
+      : resolveRecursiveTraversal(facts.capabilities),
     identitySameIdAcrossKinds: config.identitySameIdAcrossKinds,
     identityRegisteredKinds: [...identityActiveKinds(config.registry)],
     ...(fulltextStrategy === undefined ?

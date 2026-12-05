@@ -1,3 +1,4 @@
+import { operationFacts } from "../backend/statements";
 import type { KindEntity } from "../core/types";
 import { ConfigurationError, ValidationError } from "../errors";
 import type { StatementBackend } from "./operation-scope";
@@ -45,7 +46,7 @@ export function assertClearValidToSupported(
   backend: StatementBackend,
   entityType: KindEntity,
 ): void {
-  if (backend.capabilities.clearValidTo === true) return;
+  if (operationFacts(backend).capabilities.clearValidTo === true) return;
   throw new ConfigurationError(
     `This backend does not support clearing ${entityType} validTo`,
     {

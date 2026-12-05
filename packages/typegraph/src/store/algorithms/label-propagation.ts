@@ -1,7 +1,11 @@
+import { dispatch } from "../../backend/statements";
 import type { GraphDef } from "../../core/define-graph";
 import { GraphAlgorithmConvergenceError } from "../../errors";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import {
+  asCompiledScratchRowsSql,
+  asCompiledSelectSql,
+} from "../../query/sql-intent";
 import {
   type AlgorithmContext,
   assertEdgeKinds,
@@ -16,6 +20,7 @@ import {
   countWorkingTableRows,
   frontierIndexIdentifier,
   type IterativeGraphRunContext,
+  iterativeWorkingRelationIdentifier,
   type NodeIdentityKey,
   nodeIdentityKey,
   runIterativeGraphOperation,
@@ -170,14 +175,16 @@ function createWorkingTable(context: IterativeGraphRunContext): SqlFragment {
 // names aligned and clearly grouped per run; every name stays well inside
 // PostgreSQL's 63-byte identifier cap.
 function neighborTableIdentifier(context: IterativeGraphRunContext) {
-  return sql.identifier(
-    `typegraph_iterative_n_${context.runId.replaceAll("-", "_")}`,
+  return iterativeWorkingRelationIdentifier(
+    context.runId,
+    (runToken) => `n_${runToken}`,
   );
 }
 
 function activeIndexIdentifier(context: IterativeGraphRunContext) {
-  return sql.identifier(
-    `typegraph_iterative_a_${context.runId.replaceAll("-", "_")}`,
+  return iterativeWorkingRelationIdentifier(
+    context.runId,
+    (runToken) => `a_${runToken}`,
   );
 }
 
@@ -442,8 +449,10 @@ function applyNextLabels(
   // Only rows selectWinningLabels staged this round can diverge, and it stages
   // active rows exclusively, so the active index bounds this scan by the
   // frontier instead of the whole working table.
-  return context.backend.execute<ChangedRow>(
-    asCompiledRowsSql(sql`
+  return dispatch<ChangedRow>(
+    context.backend,
+    "execute",
+    asCompiledScratchRowsSql(sql`
       UPDATE ${context.workingTable}
       SET label_id = next_label_id,
           label_kind = next_label_kind,
@@ -467,8 +476,10 @@ async function extractMemberships(
   const labelKind = operation.ctx.dialect.binaryText(sql`label_kind`);
   const nodeId = operation.ctx.dialect.binaryText(sql`node_id`);
   const nodeKind = operation.ctx.dialect.binaryText(sql`node_kind`);
-  const rows = await context.backend.execute<MembershipRow>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<MembershipRow>(
+    context.backend,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT
         node_id,
         node_kind,
