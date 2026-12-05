@@ -37,7 +37,7 @@ import {
 const PILOT_COUNT = 0;
 const GUARDED_FACADE_COUNT = 1;
 const GUARDED_FACADE_KEYS = [
-  "graph-merge/store-operation.ts:553#executeStatement",
+  "graph-merge/store-operation.ts:551#executeStatement",
 ] as const;
 const ANNOTATED_RESIDUE_COUNT = 6;
 const ANNOTATED_RESIDUE_PAIR_COUNT = 3;

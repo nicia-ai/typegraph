@@ -312,8 +312,9 @@ export function registerMergeOperationRoutingIntegrationTests(
         routedThroughItsOperation: true,
         ofThisSession: true,
       });
-      // The evidence row is written at pre-commit, by the operation the
-      // durable call entered, beneath the capture surface of its session.
+      // The evidence row is written at pre-commit through the firing layer's
+      // operation (C6b K2a §2.4 / K2a-S2 / K2A-S7), beneath the capture surface
+      // of the same host session.
       const ledger = storeOperationsTableName(store.revisionSchema);
       expect({
         evidenceInserts: calls
@@ -327,7 +328,7 @@ export function registerMergeOperationRoutingIntegrationTests(
               routeOf(call, hostSession)
             ),
           ),
-      }).toEqual({ evidenceInserts: ["its operation"] });
+      }).toEqual({ evidenceInserts: ["another operation of its session"] });
     });
 
     it("a history-enabled adopted merge apply takes and releases its savepoint through the operation it entered", async () => {
