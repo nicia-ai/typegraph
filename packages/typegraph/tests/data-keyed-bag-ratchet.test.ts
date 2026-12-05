@@ -166,14 +166,14 @@ function isEmptyObjectLiteralExpression(expression: ts.Expression): boolean {
 
 /**
  * Sound pre-filter: a statement-position assignment or variable initializer
- * whose RHS unwraps to an empty `ObjectLiteralExpression` (`= {}`, `= ({})`,
- * `= {} as ...`, `= {} satisfies ...`) must contain `=` followed by optional
- * whitespace/open-parens and an empty `{}` brace pair. Skipping files that
- * fail this check avoids parsing files with only empty function bodies while
- * preserving exact AST semantics.
+ * whose RHS unwraps to an empty `ObjectLiteralExpression` (`= {};`,
+ * `= {} as ...`, `= {} satisfies ...`, or ASI end-of-line `= {}`) must match
+ * this pattern, whereas default parameter values (`options = {},` / `= {})`)
+ * do not. Skipping non-matching files avoids parsing large files that only
+ * have default-parameter `{}` while preserving exact AST semantics.
  */
 const POSSIBLE_EMPTY_OBJECT_ASSIGNMENT_PATTERN =
-  /=\s*\(*\s*\{(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*\}/;
+  /=\s*\(*\s*\{(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*\}\s*\)*\s*(?:;|as\b|satisfies\b|\r?$)/m;
 
 function scanSourceForEmptyObjectAccumulators(
   file: string,

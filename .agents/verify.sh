@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+export NODE_OPTIONS="--max-old-space-size=12288"
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: .agents/verify.sh <fast|full|pg> [args...]
+
+Modes:
+  fast  Run typecheck, lint, guards project, and vitest related on changed files
+        since merge-base with $VERIFY_BASE (default: origin/feat/write-gateway).
+  full  Run format check (no writes), docs lint, eslint, typecheck, pnpm test,
+        test:api-report, test:api-surface, and test:unused.
+  pg    Run PostgreSQL suites against $POSTGRES_URL (refuses if unset or on
+        port 5432; TYPEGRAPH_PG_MAX_WORKERS defaults to 2 and is capped at 4;
+        never starts or removes containers).
+EOF
+}
+
+resolve_verify_base() {
+  local requested="${VERIFY_BASE:-origin/feat/write-gateway}"
+  if git rev-parse --verify --quiet "$requested" >/dev/null; then
+    printf '%s\n' "$requested"
+    return 0
+  fi
+  if [[ -z "${VERIFY_BASE:-}" ]] && git rev-parse --verify --quiet origin/main >/dev/null; then
+    printf '%s\n' "origin/main"
+    return 0
+  fi
+  echo "ERROR: VERIFY_BASE ref '$requested' does not exist." >&2
+  return 1
+}
+
+ensure_docs_types() {
+  if [[ -d "$REPO_ROOT/apps/docs" && ! -f "$REPO_ROOT/apps/docs/.astro/types.d.ts" ]]; then
+    echo "==> [verify] syncing Astro generated types for docs lint"
+    pnpm --filter @nicia-ai/typegraph-docs exec astro sync
+  fi
+}
+
+run_fast() {
+  echo "==> [verify:fast] typecheck"
+  pnpm typecheck
+
+  ensure_docs_types
+  echo "==> [verify:fast] lint"
+  pnpm lint
+
+  echo "==> [verify:fast] test:guards"
+  pnpm --filter @nicia-ai/typegraph test:guards
+
+  local base_ref
+  base_ref="$(resolve_verify_base)"
+  local merge_base
+  merge_base="$(git merge-base "$base_ref" HEAD)"
+
+  local -a changed_files=()
+  while IFS= read -r rel_path; do
+    [[ -n "$rel_path" ]] || continue
+    [[ "$rel_path" == packages/typegraph/* ]] || continue
+    [[ -f "$REPO_ROOT/$rel_path" ]] || continue
+    local pkg_rel="${rel_path#packages/typegraph/}"
+    case "$pkg_rel" in
+      tests/do-sqlite/* | tests/backends/postgres/*)
+        continue
+        ;;
+      src/*.ts | src/**/*.ts | tests/*.ts | tests/**/*.ts | scripts/*.ts | scripts/**/*.ts)
+        changed_files+=("$pkg_rel")
+        ;;
+    esac
+  done < <(
+    {
+      git diff --name-only "$merge_base"
+      git ls-files --others --exclude-standard
+    } | sort -u
+  )
+
+  if [[ "${#changed_files[@]}" -eq 0 ]]; then
+    echo "==> [verify:fast] vitest related (no changed source/test/script files under packages/typegraph)"
+  else
+    echo "==> [verify:fast] vitest related (${#changed_files[@]} changed file(s) since $merge_base)"
+    pnpm --filter @nicia-ai/typegraph exec vitest related --run \
+      --project main --project pglite --project graph-merge \
+      --passWithNoTests "${changed_files[@]}"
+  fi
+}
+
+run_full() {
+  echo "==> [verify:full] prettier check (no writes)"
+  pnpm prettier
+
+  echo "==> [verify:full] docs lint (no writes)"
+  pnpm test:docs
+
+  ensure_docs_types
+  echo "==> [verify:full] lint"
+  pnpm lint
+
+  echo "==> [verify:full] typecheck"
+  pnpm typecheck
+
+  echo "==> [verify:full] test"
+  pnpm test
+
+  echo "==> [verify:full] test:api-report"
+  pnpm --filter @nicia-ai/typegraph test:api-report
+
+  echo "==> [verify:full] test:api-surface"
+  pnpm --filter @nicia-ai/typegraph test:api-surface
+
+  echo "==> [verify:full] test:unused"
+  pnpm test:unused
+}
+
+run_pg() {
+  if [[ -z "${POSTGRES_URL:-}" ]]; then
+    echo "ERROR: verify.sh pg requires POSTGRES_URL to be set (never starts or removes containers)." >&2
+    return 1
+  fi
+
+  local parsed_port
+  if ! parsed_port="$(
+    node -e '
+      const raw = process.env.POSTGRES_URL ?? "";
+      let parsed;
+      try {
+        parsed = new URL(raw);
+      } catch {
+        console.error("ERROR: POSTGRES_URL is not a valid URL.");
+        process.exit(1);
+      }
+      if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
+        console.error(`ERROR: POSTGRES_URL must use postgres:// or postgresql:// (got ${parsed.protocol}).`);
+        process.exit(1);
+      }
+      const port = parsed.port === "" ? "5432" : parsed.port;
+      if (!/^\d+$/.test(port)) {
+        console.error(`ERROR: POSTGRES_URL has an invalid port: ${port}`);
+        process.exit(1);
+      }
+      process.stdout.write(port);
+    '
+  )"; then
+    return 1
+  fi
+
+  if [[ "$parsed_port" == "5432" ]]; then
+    echo "ERROR: verify.sh pg refuses POSTGRES_URL on port 5432 (explicit or default). Point POSTGRES_URL at an isolated test port." >&2
+    return 1
+  fi
+
+  local workers="${TYPEGRAPH_PG_MAX_WORKERS:-2}"
+  if [[ ! "$workers" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: TYPEGRAPH_PG_MAX_WORKERS must be a positive integer (got '$workers')." >&2
+    return 1
+  fi
+  if (( workers > 4 )); then
+    workers=4
+  fi
+
+  echo "==> [verify:pg] running PostgreSQL suites (port=$parsed_port, maxWorkers=$workers)"
+  TYPEGRAPH_PG_MAX_WORKERS="$workers" POSTGRES_URL="$POSTGRES_URL" \
+    "$REPO_ROOT/packages/typegraph/scripts/test-postgres.sh" "$@"
+}
+
+if [[ "$#" -lt 1 ]]; then
+  usage
+  exit 1
+fi
+
+mode="$1"
+shift
+
+case "$mode" in
+  fast)
+    run_fast "$@"
+    ;;
+  full)
+    run_full "$@"
+    ;;
+  pg)
+    run_pg "$@"
+    ;;
+  *)
+    echo "ERROR: unknown verify mode '$mode'." >&2
+    usage
+    exit 1
+    ;;
+esac
