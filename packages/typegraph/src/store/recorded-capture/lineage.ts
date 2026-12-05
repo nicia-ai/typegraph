@@ -168,7 +168,11 @@ import {
   assertRevisionChangesJournalReady,
   REVISION_JOURNAL_ENTITY,
 } from "../../backend/revision-journal";
-import { dispatch, operationFacts } from "../../backend/statements";
+import {
+  dispatch,
+  type KeyedSource,
+  operationFacts,
+} from "../../backend/statements";
 import {
   type EngineRevision,
   type EntityKey,
@@ -209,7 +213,7 @@ import {
 import { groupBy } from "../../utils/array";
 import { compareCodePoints } from "../../utils/compare";
 import { settleAll } from "../../utils/settle-all";
-import type { OperationBackend, OperationEntry } from "../operation-scope";
+import type { OperationBackend } from "../operation-scope";
 import { type ReadSetDelta } from "../read-set";
 import { settleRootCalls } from "../root-savepoint-units";
 import {
@@ -523,8 +527,11 @@ export type ReadSetRegion = Readonly<{ index: number }> &
 export type ReadSetSession = LineageSession &
   Pick<OperationBackend, "capabilities" | "dialect">;
 
+/** What a lineage session sends its statements through: the two executes alone. */
+type LineageSessionSource = KeyedSource<"execute" | "executeRaw">;
+
 /** The session a lineage port member reads on, sent through `source`. */
-export function lineageSessionOf(source: OperationEntry): LineageSession {
+export function lineageSessionOf(source: LineageSessionSource): LineageSession {
   return {
     execute: <Row>(query: CompiledRowsSql) =>
       dispatch<Row>(source, "execute", query),
@@ -534,7 +541,7 @@ export function lineageSessionOf(source: OperationEntry): LineageSession {
 }
 
 /** A read-set session over `source`: its statements and its facts. */
-export function readSetSessionOf(source: OperationEntry): ReadSetSession {
+export function readSetSessionOf(source: LineageSessionSource): ReadSetSession {
   const facts = operationFacts(source);
   return {
     ...lineageSessionOf(source),

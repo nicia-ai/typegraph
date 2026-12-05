@@ -98,12 +98,14 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   "operations/node": 7,
   "operations/composition": 15,
   "operations/write": 2,
-  "recorded-capture": 22,
+  // transitional: owner L, removed by the legacy-arm deletion
+  "recorded-capture": 31,
   claims: 16,
   "search-sync": 0,
   collections: 0,
   // Iterative algorithms hold a root or operation-scoped statement target.
-  store: 16,
+  // transitional: owner L, removed by the legacy-arm deletion
+  store: 17,
 } as const satisfies Record<StoreFamily, number>;
 
 /**

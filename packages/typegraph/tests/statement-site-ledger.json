@@ -976,7 +976,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 7
+      "b": 0
     },
     "src/store/recorded-capture/schema-version.ts": {
       "s": 1,
