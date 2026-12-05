@@ -47,5 +47,10 @@ export function withEntryOperation<T>(
   entry: OperationEntry,
   fn: (operation: Operation) => Promise<T>,
 ): Promise<T> {
-  return fn(isRootBackend(entry) ? rootStatementOperation(entry) : entry);
+  return fn(entryOperation(entry));
+}
+
+/** Returns the operation already held by a session, or enters this root call. */
+export function entryOperation(entry: OperationEntry): Operation {
+  return isRootBackend(entry) ? rootStatementOperation(entry) : entry;
 }
