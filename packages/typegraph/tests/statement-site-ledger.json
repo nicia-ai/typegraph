@@ -454,7 +454,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/store/algorithms/breadth-first.ts": {
       "s": 0,
@@ -654,7 +654,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 0
     },
     "src/store/execution-lifetime.ts": {
       "s": 0,
@@ -686,7 +686,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 3
+      "b": 0
     },
     "src/store/history-store-backend.ts": {
       "s": 0,

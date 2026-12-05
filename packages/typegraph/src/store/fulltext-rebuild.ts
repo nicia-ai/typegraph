@@ -15,6 +15,7 @@ import { resolveBackendFulltext } from "../backend/capabilities/fulltext";
 import {
   dispatch,
   hasStatement,
+  type KeyedSource,
   type Operation,
   operationFacts,
 } from "../backend/statements";
@@ -32,13 +33,10 @@ import { type KindRegistry } from "../registry";
 import {
   assertFulltextMember,
   computeFulltextContent,
+  type FulltextMemberKey,
   getSearchableFields,
 } from "./fulltext-sync";
-import {
-  enterOperation,
-  openRootTransaction,
-  type OperationEntry,
-} from "./operation-scope";
+import { enterOperation, openRootTransaction } from "./operation-scope";
 
 /**
  * Default page size. Fits under SQLite's ~32766 placeholder limit with
@@ -99,6 +97,14 @@ type RebuildContext = Readonly<{
   registry: KindRegistry;
 }>;
 
+/** What the rebuild's paged reads and its availability checks go through. */
+type FulltextRebuildReadSource = KeyedSource<
+  "findNodesByKind" | "upsertFulltext" | "deleteFulltext"
+>;
+
+/** What one page's writes go through. */
+type FulltextPageWriteSource = KeyedSource<FulltextMemberKey>;
+
 /**
  * How the rebuild frames its writes. The paging, content computation, and
  * accounting are identical whichever way a caller drives it; only the
@@ -114,10 +120,12 @@ type RebuildContext = Readonly<{
  *   answers queries with nothing.
  */
 type FulltextRebuildDriver = Readonly<{
-  /** Backend the paged node reads go through. */
-  read: OperationEntry;
+  /** Source the paged node reads go through. */
+  read: FulltextRebuildReadSource;
   /** Runs one page's writes under whatever framing the caller wants. */
-  runPage: (write: (target: OperationEntry) => Promise<void>) => Promise<void>;
+  runPage: (
+    write: (target: FulltextPageWriteSource) => Promise<void>,
+  ) => Promise<void>;
 }>;
 
 function validatePageSize(value: number | undefined): number {
@@ -288,7 +296,9 @@ async function runFulltextRebuild(
         skippedIds.push(...pageResult.skippedIds.slice(0, remaining));
       }
 
-      const writePage = async (target: OperationEntry): Promise<void> => {
+      const writePage = async (
+        target: FulltextPageWriteSource,
+      ): Promise<void> => {
         if (pageResult.toUpsert.length > 0) {
           if (hasStatement(target, "upsertFulltextBatch")) {
             await dispatch(target, "upsertFulltextBatch", {

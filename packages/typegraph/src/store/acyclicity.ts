@@ -33,11 +33,9 @@
 import { resolveRecursiveTraversal } from "../backend/capabilities/recursive-traversal";
 import {
   dispatch,
-  type LegacyStatementSource,
   operationFacts,
   type StatementSource,
 } from "../backend/statements";
-import { type GraphBackend } from "../backend/types";
 import { type GraphDef } from "../core/define-graph";
 import {
   ConfigurationError,
@@ -535,11 +533,9 @@ export type AcyclicityAuditContext = Readonly<{
   operation: string;
 }>;
 
-export type AcyclicityProbeContext = Omit<AcyclicityAuditContext, "target"> &
+export type AcyclicityProbeContext = AcyclicityAuditContext &
   Readonly<{
     graph: GraphDef;
-    /** The transaction target the frame's row work runs on. */
-    target: LegacyStatementSource & Pick<GraphBackend, "commands" | "execute">;
     /** Compile-time evidence the per-graph fence was taken before any read. */
     lock: GraphWriteLock;
   }>;
