@@ -41,7 +41,8 @@ describe("KT-5(u) autocommit generations", () => {
     } catch (error_) {
       failure = error_;
     }
-    expect(failure).toBeInstanceOf(Error);
+    expect(fake.failures.get(1)).toBeInstanceOf(Error);
+    expect(failure).toBe(fake.failures.get(1));
     expect(kernel.view(root)).toEqual(before);
     kernel.endCall(operation, "failure", "unknown");
     expect(kernel.view(root).doomed).toBe(false);
@@ -71,18 +72,11 @@ describe("KT-5(u) autocommit generations", () => {
     }).toThrow(CompilerInvariantError);
     expect(fake.wire).toHaveLength(wireBefore);
     expect(() =>
-      kernel.openGeneration(
-        fake.backend,
-        "transaction",
-        "typegraph",
-        "begin",
-        undefined,
-      ),
+      kernel.openGeneration(fake.backend, "typegraph", "begin", undefined),
     ).toThrow(CompilerInvariantError);
     expect(() =>
       kernel.openGeneration(
         fake.backend,
-        "transaction",
         "typegraph",
         "autocommit",
         fake.statements,

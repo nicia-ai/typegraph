@@ -11,7 +11,6 @@ function setup() {
   const kernel = createKernel({});
   const session = kernel.openGeneration(
     fake.backend,
-    "transaction",
     "typegraph",
     "begin",
     fake.statements,

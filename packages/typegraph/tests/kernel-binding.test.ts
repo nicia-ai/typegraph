@@ -7,6 +7,9 @@
  * returns: which generation an operation belongs to, which call, and which
  * calls are still registered once a public call has settled.
  */
+import fs, { readFileSync } from "node:fs";
+import path from "node:path";
+
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
@@ -34,6 +37,7 @@ import {
 } from "../src/errors";
 import { STORE_KERNEL } from "../src/store/kernel-binding";
 import {
+  callFailed,
   enterCall,
   enterOperation,
   enterTransactionOperation,
@@ -46,6 +50,7 @@ import {
   operationSession,
   resumeAdoptionForFlush,
   rowOutcome,
+  settleCall,
   type TransactionSession,
   withKernelStep,
 } from "../src/store/operation-scope";
@@ -179,6 +184,22 @@ function seeStep(
     call: operation?.scope.call,
     whileRunning: registeredCalls(entry),
   };
+}
+
+/**
+ * Settles one effect-class statement on `operation` through the kernel, so
+ * its call's effect mark passes the mark it started with: a soft delete of a
+ * node that is absent, which matches no row.
+ */
+async function settleEffect(
+  operation: NonNullable<ReturnType<typeof kernelOperationOf>>,
+  graphId: string,
+): Promise<void> {
+  await STORE_KERNEL.dispatch(operation, "deleteNode", {
+    graphId,
+    kind: "Person",
+    id: "absent",
+  });
 }
 
 class StepFailure extends Error {}
@@ -462,6 +483,78 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
       expect(seen.resumed).not.toBe(seen.lazy);
       expect(seen.whileResumed).toEqual([seen.resumed]);
       expect(seen.afterResumed).toEqual([]);
+    });
+  });
+
+  describe("call settlement (K-O5)", () => {
+    it("leaves a live generation undoomed when a write throws with no effect settled", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+      await store.nodes.Person.create({ name: "Ada" });
+
+      await store.transaction(async (tx) => {
+        const opener = enterTransactionOperation(tx);
+        await expect(
+          tx.nodes.Person.create({ name: "Ada" }),
+        ).rejects.toBeInstanceOf(UniquenessError);
+        expect(requireDefined(kernelViewOf(opener)).doomed).toBe(false);
+        await tx.nodes.Person.create({ name: "Grace" });
+      });
+    });
+
+    it("ends a step call that threw as a failure, leaving the generation undoomed", async () => {
+      const store = await createInitializedStore(
+        nextGraph(),
+        await engine.backend(),
+      );
+
+      await store.transaction((tx) => {
+        const opener = enterTransactionOperation(tx);
+        expect(() =>
+          withKernelStep(enterOperation(operationSession(opener)), () => {
+            throw new StepFailure("step failed");
+          }),
+        ).toThrow(StepFailure);
+        expect(requireDefined(kernelViewOf(opener)).doomed).toBe(false);
+        return Promise.resolve();
+      });
+    });
+
+    it("ends a root call that failed after a settled effect as a failure, dooming the generation", async () => {
+      const graph = nextGraph();
+      const store = await createInitializedStore(graph, await engine.backend());
+
+      const doomed = await store.transaction(async (tx) => {
+        const session = operationSession(enterTransactionOperation(tx));
+        const call = enterCall(enterOperation(session));
+        await settleEffect(requireDefined(kernelOperationOf(call)), graph.id);
+        settleCall(call, callFailed(new StepFailure("call failed")));
+        return requireDefined(kernelViewOf(call)).doomed;
+      });
+
+      expect(doomed).toBe(true);
+    });
+
+    it("ends a step call that rejected after a settled effect as a failure, dooming the generation", async () => {
+      const graph = nextGraph();
+      const store = await createInitializedStore(graph, await engine.backend());
+
+      const doomed = await store.transaction(async (tx) => {
+        const opener = enterOperation(
+          operationSession(enterTransactionOperation(tx)),
+        );
+        await expect(
+          withKernelStep(opener, async (_stepSource, operation) => {
+            await settleEffect(requireDefined(operation), graph.id);
+            throw new StepFailure("step failed");
+          }),
+        ).rejects.toBeInstanceOf(StepFailure);
+        return requireDefined(kernelViewOf(opener)).doomed;
+      });
+
+      expect(doomed).toBe(true);
     });
   });
 
@@ -787,5 +880,39 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
         expect(registeredCalls(opener)).toEqual([]);
       });
     });
+  });
+});
+
+const PACKAGE_ROOT = path.resolve(import.meta.dirname, "..");
+
+/** The `src` files below `directory` (relative to the package), recursively. */
+function sourceFiles(directory: string): readonly string[] {
+  return fs
+    .readdirSync(path.join(PACKAGE_ROOT, directory), {
+      recursive: true,
+      withFileTypes: true,
+    })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".ts"))
+    .map((entry) =>
+      path.relative(PACKAGE_ROOT, path.join(entry.parentPath, entry.name)),
+    );
+}
+
+// The command session belongs to the port, which declares it; the kernel and
+// the Store's binding of it keep no copy (K-O19).
+describe("no command session in the kernel (K-O19)", () => {
+  it("names no command session in the kernel or the Store's kernel binding", () => {
+    const files = [
+      ...sourceFiles("src/backend/kernel"),
+      "src/store/kernel-binding.ts",
+      "src/store/operation-scope.ts",
+    ];
+    const naming = files.filter((file) =>
+      /commandSession|scope\.session/u.test(
+        readFileSync(path.join(PACKAGE_ROOT, file), "utf8"),
+      ),
+    );
+
+    expect(naming).toEqual([]);
   });
 });

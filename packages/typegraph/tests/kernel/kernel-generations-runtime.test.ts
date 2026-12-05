@@ -20,6 +20,16 @@ const MODULES = {
   ),
 };
 const CHARGE = { effect: () => 0 };
+const DEPTH12_SAMPLE_SEED = 20_261_204;
+const DEPTH12_SAMPLE = readFileSync(
+  path.join(import.meta.dirname, "kt4-depth12-sample.jsonl"),
+  "utf8",
+)
+  .trim()
+  .split("\n")
+  .map(
+    (line) => JSON.parse(line) as Readonly<{ index: number; trace: string[] }>,
+  );
 
 function configFor(engine: "sqlite" | "pg"): string {
   return readFileSync(
@@ -50,13 +60,31 @@ function checkTrace(
 
 describe("KT-4 kernel generation traces", () => {
   for (const engine of ["sqlite", "pg"] as const) {
+    it(`${engine} conforms on 2,000 seeded depth-12 model traces`, () => {
+      expect(DEPTH12_SAMPLE).toHaveLength(2000);
+      expect(new Set(DEPTH12_SAMPLE.map(({ index }) => index)).size).toBe(2000);
+      const config = configFor(engine);
+      for (const { index, trace } of DEPTH12_SAMPLE) {
+        expect(trace).toHaveLength(12);
+        const verdict = conform({
+          root: "KernelGenerations",
+          modules: MODULES,
+          config,
+          trace: trace.map((action) => ({ action })),
+        });
+        if (verdict.status !== "conforms")
+          throw new Error(
+            `${engine} seed=${DEPTH12_SAMPLE_SEED} edge=${index} trace=${trace.join(" -> ")} verdict=${JSON.stringify(verdict)}`,
+          );
+      }
+    }, 180_000);
+
     // Mutant: stale V operations pass statement path-currency checks.
     it(`${engine} refuses a V operation from before V's rollback`, async () => {
       const fake = createFakeBackend({ engine });
       const kernel = createKernel({});
       const session = kernel.openGeneration(
         fake.backend,
-        "transaction",
         "typegraph",
         "begin",
         fake.statements,
@@ -91,7 +119,6 @@ describe("KT-4 kernel generation traces", () => {
       const kernel = createKernel({});
       const session = kernel.openGeneration(
         fake.backend,
-        "transaction",
         "typegraph",
         "begin",
         fake.statements,
@@ -120,7 +147,6 @@ describe("KT-4 kernel generation traces", () => {
       const kernel = createKernel({});
       const first = kernel.openGeneration(
         fake.backend,
-        "transaction",
         "typegraph",
         "begin",
         fake.statements,
@@ -131,7 +157,6 @@ describe("KT-4 kernel generation traces", () => {
       await kernel.reject(first);
       const second = kernel.openGeneration(
         fake.backend,
-        "transaction",
         "typegraph",
         "begin",
         fake.statements,
