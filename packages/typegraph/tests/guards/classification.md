@@ -1,0 +1,185 @@
+# Guard Classification (Step 0)
+
+Classification of every test file matched by the legacy selector
+`rg -l "ratchet|population|inventory|ledger" tests --glob '*.test.ts'` at base
+commit `ddc8d29c8` (123 files), plus guards outside that selector discovered by
+static-scan audit.
+
+A file is a **guard** when it reads or enforces a committed count, set,
+inventory, allowlist, or ledger. Categories:
+
+- `count ratchet` — pins one or more numeric baselines/ceilings over a scan or
+  registry.
+- `inventory` — asserts an enumerated set of sites, symbols, or files in both
+  directions (undeclared and stale).
+- `empty-ledger` — asserts a committed defect/nonconformance ledger is empty.
+- `allowlist` — pins an exempted file/import/site set (often paired with ESLint
+  or a static scan).
+- `behavioural` — not a guard; tests runtime, query, store, merge, identity, or
+  property behaviour and matched the legacy regex only via domain vocabulary
+  (`population`, `ledger`, `inventory`, or comments citing the construction
+  ratchet).
+
+## Legacy `rg` selector files (123)
+
+| File | Class | Guard | Evidence |
+| --- | --- | --- | --- |
+| `tests/adapter-suite-skip-axes.test.ts` | inventory | yes | Pins 11 member guards, 3 option-axis sites, and 5 transaction call lines in `adapter-test-suite.ts` (line-numbered; convert to symbol keys). |
+| `tests/algorithms.test.ts` | behavioural | no | Tests graph algorithm execution and temporary table cleanup; mentions working-table `population`. |
+| `tests/api-surface-compat.test.ts` | behavioural | no | Unit tests `scripts/api-surface-compat.ts` rules against synthetic fixtures; mentions exception `ledger`. |
+| `tests/api-surface-exceptions-ledger.test.ts` | allowlist | yes | Validates `etc/api-surface-exceptions.json` structure and stale-entry rejection against `etc/*.api.md`. |
+| `tests/atomic-durable-convergence-program-ratchets.test.ts` | behavioural | no | Executes SQLite/libSQL atomic durable edge convergence batches; graph id contains `ratchets`. |
+| `tests/atomic-edge-claim-relation.test.ts` | behavioural | no | Tests atomic edge claim SQL statements; comments refer to target `population`. |
+| `tests/backend-construction-lint.test.ts` | allowlist | yes | Pins per-column ESLint `no-restricted-syntax` exemption sets across all `src/**` modules. |
+| `tests/backend-contracts.test.ts` | behavioural | no | Tests serialized transaction resource ownership at runtime; comment mentions driver `population`. |
+| `tests/backend-derivation-inventory.test.ts` | inventory | yes | Pins every `deriveBackend`/`projectBackend`/`wrapWithManagedClose` call site in `src/**` by `(file, line)` (convert to symbol keys). |
+| `tests/backend-derivation-population.test.ts` | count ratchet | yes | Pins `AUDIT_RELEVANT_BASELINE = 2` and `TRANSACTION_SCOPED_BASELINE = 35` over `tests/**`, plus `EXEMPT_SITES` (convert counts + symbol keys). |
+| `tests/backend-key-enumeration-ratchet.test.ts` | allowlist | yes | Pins `ALLOWED_FILES` and `NOT_A_BACKEND_TYPES` for `Object.keys`/`Reflect.ownKeys`/`for..in` on backend types. |
+| `tests/backends/postgres/concurrent-claim-fence.test.ts` | behavioural | no | Server-PG concurrency test for cardinality claim fencing; comment mentions active `population`. |
+| `tests/backends/postgres/concurrent-edge-acyclicity.test.ts` | behavioural | no | Server-PG concurrency test for edge acyclicity; comment mentions relation `population`. |
+| `tests/backends/postgres/filtered-ann-recall.test.ts` | behavioural | no | Server-PG vector recall test; comment mentions materialization `ledger`. |
+| `tests/backends/postgres/graph-storage-consistency.test.ts` | behavioural | no | Server-PG test for `inspectGraphStorage`; graph id contains `inventory`. |
+| `tests/backends/postgres/identity-interchange-order.test.ts` | behavioural | no | Server-PG interchange ordering test over the identity assertion `ledger`. |
+| `tests/backends/postgres/namespace-fork-operation-entry.test.ts` | behavioural | no | Server-PG namespace fork test; comment mentions `ledger` check. |
+| `tests/backends/postgres/pglite-identity-upgrade-fence.test.ts` | behavioural | no | PGlite test for Operational Identity upgrade fencing; comment mentions assertion `ledger`. |
+| `tests/backends/postgres/pglite-interchange-roundtrip.test.ts` | behavioural | no | PGlite interchange export/import roundtrip test; test name mentions identity `ledger`. |
+| `tests/backends/postgres/postgres-working-copy-allocation-schema.test.ts` | behavioural | no | Server-PG working-copy allocation schema test; helper reads allocation `ledger` rows. |
+| `tests/backends/postgres/postgres-working-copy-base-schema-reopen.test.ts` | behavioural | no | Server-PG working-copy reopen test; queries allocation `ledger`. |
+| `tests/backends/postgres/postgres-working-copy-make-backend.test.ts` | behavioural | no | Server-PG `makeBackend` working-copy test; helper counts `ledgerRows`. |
+| `tests/backends/postgres/postgres-working-copy-operations.test.ts` | behavioural | no | Server-PG working-copy operations test; helper named `population` and queries `ledger`. |
+| `tests/backends/postgres/postgres-working-copy.test.ts` | behavioural | no | Server-PG working-copy lifecycle test; queries table `inventory` and allocation `ledger`. |
+| `tests/backends/postgres/transaction-clear.test.ts` | behavioural | no | Server-PG transaction clear test; mentions `population` in comments. |
+| `tests/backends/sqlite/edge-acyclicity-query-plan.test.ts` | behavioural | no | SQLite EXPLAIN QUERY PLAN test for edge acyclicity; comment mentions live `population`. |
+| `tests/base-schema-lifecycle.test.ts` | behavioural | no | Tests base schema adoption state machine; test name mentions release `ledger`. |
+| `tests/base-schema-shape-ratchet.test.ts` | inventory | yes | Pins SHA-256 DDL shape digests of base schema contributions against `BASE_SCHEMA_RELEASES`. |
+| `tests/bundle-member-access.test.ts` | count ratchet | yes | Pins live optional-member access counts (`REASONED_FLOOR`, `DEFERRED_LIVE_TOTAL`, `TOTAL_ROW_COUNT`, etc.) and line-pinned residue keys (convert counts + symbol keys). |
+| `tests/caller-serialized-queue.test.ts` | behavioural | no | PGlite + SQLite behavioural suite for caller-serialized queue with an inline member totality check. |
+| `tests/capability-bundle-totality.test.ts` | count ratchet | yes | Pins bundled=16, unbundled=94, total=110, reasoned=43/161, deferred=51/282 counts over `bundle-registry.ts` (convert counts). |
+| `tests/capability-decision-threading.test.ts` | allowlist | yes | Contains the one-owner ratchet pinning `ONE_OWNER_MINTING_ALLOWLIST` `(file#name -> count)` across `src/store`, `src/interchange`, `src/provenance`. |
+| `tests/composition-cascade.test.ts` | behavioural | no | Tests composition cascade delete behaviour; comments mention `population` predicate. |
+| `tests/composition-reparent-instant.test.ts` | behavioural | no | Tests composition reparenting; uses `population: "one"` ontology option. |
+| `tests/composition-row-membership.test.ts` | behavioural | no | Tests composition row membership; uses `population` ontology option. |
+| `tests/composition-window-decision.test.ts` | behavioural | no | Tests composition window decision predicate; uses `population: "one"`. |
+| `tests/constraint-claim-inventory.test.ts` | behavioural | no | PGlite + SQLite behavioural test asserting constrained edge writes write claim rows; edge named `inventoryReportsTo`. |
+| `tests/constraint-enforcement.test.ts` | behavioural | no | Tests cardinality and uniqueness constraint enforcement; comment mentions `population`. |
+| `tests/constraint-fence-capability.test.ts` | behavioural | no | Tests constrained write refusals on unfenced backends; comment mentions `population` cardinality. |
+| `tests/constraint-write-fence.test.ts` | behavioural | no | PGlite + SQLite behavioural suite verifying constrained writes acquire the per-graph write fence. |
+| `tests/contribution-health.test.ts` | behavioural | no | Tests `rebuildContribution` refusals; imports `ContributionRepopulationStats`. |
+| `tests/custom-table-names.test.ts` | behavioural | no | Tests custom table name wiring across store operations; test name mentions storage `inventory`. |
+| `tests/data-keyed-bag-ratchet.test.ts` | allowlist | yes | Pins `ALLOWLIST` of statement-position `{}` literals in `src/**` by `(file, line)` (convert to symbol keys) plus NUL-byte check. |
+| `tests/dialect-literal-inventory.test.ts` | allowlist | yes | Pins `DIALECT_LITERAL_EXEMPTIONS` file list and per-file `sites` counts in `eslint.config.mjs` against AST scan. |
+| `tests/do-sqlite/do-sqlite-transactions.test.ts` | behavioural | no | Workerd DO-SQLite transaction test (excluded from Node suite); comment mentions product `ledger`. |
+| `tests/drizzle-claim-sites.test.ts` | inventory | yes | Pins 13 claim sites across 11 files repo-wide against `scripts/drizzle-claim-inventory.ts` (line-numbered; convert to text/symbol anchors). |
+| `tests/drizzle-reachability.test.ts` | inventory | yes | Pins `RECORDED_CLASSIFICATIONS`, `RECORDED_SOURCE_VERDICTS`, `RECORDED_DIST_VERDICTS`, `RECORDED_STAGE_DIRTY_COUNTS`, and empty `PORTABILITY_EXEMPTIONS`. |
+| `tests/drizzle-zone-inventory.test.ts` | allowlist | yes | Pins `DRIZZLE_ZONE` (35 files) in `eslint.config.mjs` both directions against module-graph scan. |
+| `tests/engine-profile-derivable-keys.test.ts` | behavioural | no | PGlite suite verifying `SqlEngineProfile` derivable/non-derivable key partition against a live Postgres profile (stays in `pglite` project). |
+| `tests/engine-profile-parity.test.ts` | behavioural | no | PGlite + SQLite suite verifying engine-profile member parity; doc comment mentions construction `ratchet`. |
+| `tests/engine-profile-refusals.test.ts` | behavioural | no | PGlite + SQLite suite verifying `createSqlBackend` refusals; doc comment mentions construction `ratchet`. |
+| `tests/entrypoint-rendering-parity.test.ts` | inventory | yes | Pins exact parity across `package.json#exports`, `tsconfig.json#paths`, and `vitest.config.ts#resolve.alias`. |
+| `tests/graph-merge/candidate-identity-closure.test.ts` | behavioural | no | Graph-merge PGlite/SQLite behavioural test for identity closure; mentions assertion `ledger`. |
+| `tests/graph-merge/cascade-retraction.test.ts` | behavioural | no | Graph-merge behavioural test for cascade retraction; mentions `ledger` column. |
+| `tests/graph-merge/composition-orphan-cross-branch.test.ts` | behavioural | no | Graph-merge behavioural test for cross-branch composition orphans; uses `population`. |
+| `tests/graph-merge/durable-branch.test.ts` | behavioural | no | Graph-merge behavioural test for durable branches; mentions identity `ledger`. |
+| `tests/graph-merge/identity-commit-closure.test.ts` | behavioural | no | Graph-merge behavioural test for identity commit closure; mentions `ledger`. |
+| `tests/graph-merge/identity-key.test.ts` | behavioural | no | Graph-merge unit test for identity assertion key ordering; mentions `ledger` tuples. |
+| `tests/graph-merge/identity-merge.test.ts` | behavioural | no | Graph-merge behavioural test for identity merge planning; mentions assertion `ledger`. |
+| `tests/graph-merge/identity-separation-storage-missing.test.ts` | behavioural | no | Graph-merge behavioural test for missing separation storage; mentions `ledger`. |
+| `tests/graph-merge/identity-separation-veto.test.ts` | behavioural | no | Graph-merge behavioural test for identity separation veto; mentions `ledger` truth. |
+| `tests/graph-merge/identity-target-history.test.ts` | behavioural | no | Graph-merge behavioural test for target history; mentions `ledger`. |
+| `tests/graph-merge/identity-three-way.test.ts` | behavioural | no | Graph-merge behavioural test for three-way identity merge; mentions `ledger`. |
+| `tests/graph-merge/identity-universe-guards.test.ts` | behavioural | no | Graph-merge behavioural test for identity universe guards; mentions `ledger`. |
+| `tests/graph-merge/namespace-fork.test.ts` | behavioural | no | Graph-merge behavioural test for `forkGraphNamespace`; mentions `inventory` and `ledger`. |
+| `tests/graph-merge/provenance-store.test.ts` | behavioural | no | Graph-merge behavioural test for `readProvenanceStore`; comment mentions shared `inventory`. |
+| `tests/graph-relations.test.ts` | inventory | yes | Pins `GRAPH_RELATIONS` and `NOT_GRAPH_SCOPED` against every bundled SQLite/Postgres Drizzle table. |
+| `tests/graph-storage-consistency.test.ts` | behavioural | no | Tests `inspectGraphStorage` consistency; imports `inventoryRelationTargets`. |
+| `tests/identity-frontier-bounded.test.ts` | behavioural | no | Tests frontier-bounded identity expansion; comment mentions identity `population`. |
+| `tests/identity-import-hardening.test.ts` | behavioural | no | Tests archival identity import window bounds; comment mentions `ledger`. |
+| `tests/identity-review-fixes.test.ts` | behavioural | no | Tests identity closure mismatch diagnostics; comment mentions `ledger`. |
+| `tests/identity-separation-probe-cost.test.ts` | behavioural | no | Tests separation probe cost bounds; comment mentions `ledger`. |
+| `tests/identity-separation-upgrade-heal.test.ts` | behavioural | no | Tests separation relation under refused identity migration; comment mentions assertion `ledger`. |
+| `tests/identity-standalone-migrate-capture.test.ts` | behavioural | no | Tests standalone `migrateSchema` recorded capture; comment mentions `ledger` pre-images. |
+| `tests/identity-transition-log-ratchet.test.ts` | allowlist | yes | Pins `MODULE_ALLOWLIST` of `src/**` files permitted to reference `typegraph_identity_transitions`. |
+| `tests/identity-traversal-sql.test.ts` | behavioural | no | Tests identity traversal SQL shape; mentions assertion `ledger` and `population`. |
+| `tests/identity.test.ts` | behavioural | no | Core Operational Identity store tests; test names mention identity `ledger`. |
+| `tests/interchange/composition-existence-import.test.ts` | behavioural | no | Tests interchange import composition existence validation; parameter named `population`. |
+| `tests/lock-fence-plan-inventory.test.ts` | inventory | yes | Pins 29 `CALL_SITES`, 5 `NON_LOCK_EXEMPTIONS`, and 2 `FENCE_TOKEN_PROSE_EXEMPTIONS` by `(file, line)` (convert to symbol keys). |
+| `tests/lock-fence-plan.test.ts` | behavioural | no | PGlite + SQLite behavioural tests for J1-J8 lock-fence plans; comment mentions defect `population`. |
+| `tests/migrate-recorded-time.test.ts` | behavioural | no | Tests `migrateLegacyRecordedTime`; mentions `ledger` and `population`. |
+| `tests/missing-peer-refusal.test.ts` | inventory | yes | Pins `MISSING_PEER_LEDGER` arms against `classifyEntrypoints()` and checks dynamic-import wrapping in store entrypoints. |
+| `tests/no-change-receipt-ratchet.test.ts` | inventory | yes | Pins `mintNoChangeReceipt(` calls to `operation-backend-core.ts` and asserts every `NO_CHANGE_BRANCHES` member is minted. |
+| `tests/ontology-composition-declaration.test.ts` | behavioural | no | Tests `validateOntologyRelations` composition shape checks; mentions `population`. |
+| `tests/operation-scope-ratchet.test.ts` | count ratchet | yes | Pins `RAW_STATEMENT_TARGET_BASELINE` (9 families), `MINT_SITES`, `BOUNDARY_MINT_SITES`, `BOUNDARY_MINT_CALLS`, `RAW_TRANSACTION_DECLARATIONS` (convert counts). |
+| `tests/perf/identity-current-traversal-scaling.test.ts` | behavioural | no | Scaling benchmark/perf test; comment mentions identity `population`. |
+| `tests/pglite-project-inventory.test.ts` | inventory | yes | Pins `PGLITE_TEST_FILES` in `vitest.pglite-project.ts` against discovered PGlite-booting test suites. |
+| `tests/postgres-working-copy-name-seams.test.ts` | behavioural | no | Tests allocation-schema vector DDL and `ledger` prefix recovery. |
+| `tests/prepared-bindings.test.ts` | behavioural | no | Tests prepared query binding validation; test name mentions expression `inventory`. |
+| `tests/property/composition-model.test.ts` | behavioural | no | Property test for composition model; field named `population`. |
+| `tests/property/constraint-claims.test.ts` | behavioural | no | Property test for constraint claims; comment mentions `population`. |
+| `tests/property/graph-merge/identity-laws.test.ts` | behavioural | no | Property test for identity merge laws; mentions `ledger` and `population`. |
+| `tests/property/identity-ledger-model.test.ts` | behavioural | no | Model-based property test for live identity `ledger`. |
+| `tests/property/identity-separation-probe.test.ts` | behavioural | no | Property test comparing separation probe against assertion `ledger`. |
+| `tests/property/interchange-composition-roundtrip.test.ts` | behavioural | no | Property test for interchange roundtrip over composition (`population`) and identity (`ledger`). |
+| `tests/property/schema-serialization.test.ts` | behavioural | no | Property test for schema serialization; mentions whole-side `population`. |
+| `tests/property/subgraph.test.ts` | behavioural | no | Property test for subgraph queries; uses `population: "one"`. |
+| `tests/provenance-composition.test.ts` | behavioural | no | Tests provenance composition existence; comment mentions `ledger`. |
+| `tests/read-only-guarantee-ledger.test.ts` | count ratchet | yes | Pins `read-only-guarantee-ledger.json` rows and `READ_ONLY_GUARANTEE_CEILING = 127` (convert ceiling to shared helper + data). |
+| `tests/recursive-traversal-inventory.test.ts` | inventory | yes | Pins 10 `EMISSION_SITES` and 1 `ASSUME_CALL_SITES` by `(file, line)` (convert to symbol keys). |
+| `tests/schema-composition-load.test.ts` | behavioural | no | Tests persisted composition relation loading; uses `population: "one"`. |
+| `tests/search-filter-pushdown.test.ts` | behavioural | no | Tests search filter pushdown; comment mentions filtered `population`. |
+| `tests/session-sidecar-completeness.test.ts` | behavioural | no | Tests write session sidecar completeness; comment mentions counted `population`. |
+| `tests/statement-brand-soundness.test.ts` | behavioural | no | Unit tests `statement-brand-soundness.ts` SQL classifier predicates on synthetic strings; doc comment mentions `ratchet`. |
+| `tests/statement-site-ledger.test.ts` | count ratchet | yes | Pins per-file `(s, p, d, o, v, b)` statement-site counts in `statement-site-ledger.json` (convert to shared helper + update mode). |
+| `tests/store-clear.test.ts` | behavioural | no | Tests `store.clear()` runtime semantics; comment mentions `inventory`. |
+| `tests/store-identity-lifecycle.test.ts` | behavioural | no | Tests identity lifecycle across Store operations; comment mentions assertion `ledger`. |
+| `tests/store-identity-provisioning.test.ts` | behavioural | no | Tests Operational Identity provisioning; comment mentions `ledger`-driven rebuild. |
+| `tests/store-materialize-indexes.test.ts` | behavioural | no | Tests `Store.materializeIndexes`; comment cites AGENTS.md construction `ratchet`. |
+| `tests/strict-consumer-fixture-contract.test.ts` | inventory | yes | Pins `MISSING_PEER_LEDGER` + portable entrypoint partition of `package.json#exports` for the strict consumer fixture. |
+| `tests/structural-subsumption-enforcement.test.ts` | allowlist | yes | Pins `EXPECTED_UNENFORCED_CALL_SITES` and `EXPECTED_DIRECT_CALL_SITES` for `buildValidatedKindRegistry` in `src/**`. |
+| `tests/structural-subtype.test.ts` | behavioural | no | Tests structural subtype verdicts and Zod JSON-Schema keyword projection coverage (`ratchet` in comment). |
+| `tests/temporal-builder-inventory.test.ts` | inventory | yes | Pins `WRITER_INVENTORY` call counts, `LEAK_ALLOWLIST` lines, and `BACKEND_COLUMN_FILES` (16 files) under `src/backend/**`. |
+| `tests/temporal-oracle-imports.test.ts` | allowlist | yes | Pins `ALLOWED_MODEL_IMPORTS` for `temporal-oracle-model.ts` and `TEMPORAL_OP_SHAPES` coverage. |
+| `tests/temporal-repair.test.ts` | behavioural | no | Tests `repairInvertedValidityWindows` runtime repair; comment mentions `ledger`. |
+| `tests/transaction-gateway.test.ts` | behavioural | no | Runtime write-gateway suite with inline member-class checks over fake and SQLite stores. |
+| `tests/transaction-receipt.test.ts` | behavioural | no | Tests transaction receipts; comment mentions `ledger` truth rows. |
+| `tests/transaction-registry-ratchet.test.ts` | count ratchet | yes | Pins `OBJECT_KEYED_COLLECTIONS`, `TRANSACTION_BINDING_KEYED_BASELINE = 2`, and `TRANSACTION_MEMBER_PROBE_BASELINE = 2` (convert counts). |
+| `tests/vector-cross-backend-parity.test.ts` | behavioural | no | Tests vector + hybrid cross-backend parity; comment mentions `population`. |
+| `tests/write-exchange-inventory.test.ts` | behavioural | no | Tests managed write exchange counts on SQLite/libSQL backends; graph id contains `inventory`. |
+| `tests/write-ledgers-empty.test.ts` | empty-ledger | yes | Asserts `write-fault-injection.ledger.json` is `{}` and `KNOWN_NONCONFORMANCE` is empty on both engines. |
+| `tests/write-pipeline-ratchet.test.ts` | count ratchet | yes | Pins `WRITE_PIPELINE_EXEMPTIONS`, `RATCHET` counts (`0`, `2`, `5`), `UNFENCED_TARGET_ESCAPE_INVENTORY`, and `MEMBER_COUNT = 144` (convert counts). |
+| `tests/write-plan-fence-threading.test.ts` | behavioural | no | PGlite + SQLite behavioural test for write-plan fence threading; comment mentions active `population`. |
+
+## Additional guard files outside the legacy `rg` selector (14)
+
+Discovered via static-scan audit of `tests/**/*.test.ts`; included in the new
+`guards` vitest project (excluding PGlite-booting mixed suites such as
+`tests/fence-binding.test.ts` and `tests/engine-profile-derivable-keys.test.ts`,
+which remain in the `pglite` project):
+
+| File | Class | Guard | Evidence |
+| --- | --- | --- | --- |
+| `tests/api-report-internal-reachability.test.ts` | count ratchet | yes | Pins `PUBLISHED_HANDLES`, `PRE_SR_DEBT_CEILINGS` against `scripts/api-report.ts`, and runtime-symbol read discipline. |
+| `tests/backend-facts-source.test.ts` | inventory | yes | Pins `BackendFactsSource` union members in `src/backend/statements.ts` to `["StatementSource", "GraphBackend"]`. |
+| `tests/capability-operation-cover.test.ts` | inventory | yes | Reads `tests/fixtures/bundle-member-access-baseline.json` and verifies 1-to-1 cover of all 59 pilot keys. |
+| `tests/claim-key-owner-ratchet.test.ts` | allowlist | yes | Pins `computeUniqueKey`/`claimKeyValue` callers in `src/**` to `constraints/index.ts`. |
+| `tests/claim-props-identity-ratchet.test.ts` | allowlist | yes | Asserts zero `{ ...props }` / `Object.assign` / `structuredClone` copies in `src/store/claims` and `src/constraints`. |
+| `tests/composite-children-ratchet.test.ts` | allowlist | yes | Pins `ALLOWED_USES` of root-form transaction write members in `src/**`. |
+| `tests/integration-suite-slices.test.ts` | inventory | yes | Pins `EXPECTED_LANES`, slice file completeness, and `INTEGRATION_REGISTRATIONS` coverage. |
+| `tests/operation-scope-review-edits.test.ts` | inventory | yes | Pins four virtual-file review-edit mutations against `src/**` to exact TypeScript error codes. |
+| `tests/postgres-lane-coverage.test.ts` | inventory | yes | Pins `scripts/test-postgres.sh` targets and exclusions against every Postgres-provisioning test file. |
+| `tests/public-type-reachability.test.ts` | allowlist | yes | Pins `PENDING_BACKEND_CONTRACT_LEAKS` and `DECLARATION_LOADS` necessity over `etc/*.api.md`. |
+| `tests/recorded-scope-release-ratchet.test.ts` | inventory | yes | Pins every `createRecordedTransactionScope` call site in `src/**` by symbol (`file#enclosingMember`). |
+| `tests/root-export-surface.test.ts` | inventory | yes | Pins `ROOT_VALUE_EXPORTS`, `ROOT_TYPE_EXPORTS`, `EXPECTED_ROOT_EXPORT_COUNT = 114`, and `etc/root-export-moves.json`. |
+| `tests/root-savepoint-unit-ratchet.test.ts` | inventory | yes | Pins `SAVEPOINT_SITES` (every `.transaction` call and savepoint SQL literal under `src/backend/**`). |
+| `tests/write-boundary-allowlist-ratchet.test.ts` | allowlist | yes | Pins `DOOM_CALL_ALLOWLIST` and `EFFECT_COUNTER_ALLOWLIST` in `eslint/declared-refusal-catch.mjs` both directions. |
+
+## Summary counts
+
+- Legacy `rg` selector: **123** files total -> **33** guards (**8** count
+  ratchets, **14** inventories, **1** empty-ledger, **10** allowlists) and
+  **90** behavioural (non-guard) files.
+- Additional guards outside legacy `rg` selector: **14** files (**1** count
+  ratchet, **8** inventories, **5** allowlists).
+- New guards added by G0: **3** files
+  (`tests/guards/transitional-ledger.test.ts`,
+  `tests/guards/guards-project-completeness.test.ts`,
+  `tests/guards/ratchet-helper.test.ts`).
