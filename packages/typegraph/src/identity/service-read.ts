@@ -3,7 +3,6 @@ import { resolveRecursiveTraversal } from "../backend/capabilities/recursive-tra
 import {
   requireFenceLockTables,
   requireWriteFence,
-  resolveWriteFencePlan,
 } from "../backend/capabilities/write-fence";
 import { asControlSql } from "../backend/statement-class";
 import {
@@ -257,8 +256,8 @@ export function publicNodeRef<G extends GraphDef>(
  * refused with a typed error naming the cause and the remedy — see
  * `executeIdentityStatement` (#447).
  *
- * The dialect check above is now the `resolveWriteFencePlan`/
- * `requireWriteFence` pair: the `lock` arm takes the advisory lock,
+ * The dialect check above is now the source's `writeFencePlan` fact and
+ * `requireWriteFence`: the `lock` arm takes the advisory lock,
  * and the `engine-serialized` arm is the SQLite writer-slot case this doc
  * already describes.
  */
@@ -266,7 +265,7 @@ export async function lockIdentityGraph(
   target: Backend,
   graphId: string,
 ): Promise<void> {
-  const plan = resolveWriteFencePlan(target);
+  const plan = operationFacts(target).writeFencePlan;
   const fence = requireWriteFence(plan, "identity graph lock", "keyed");
   switch (fence.kind) {
     case "lock":
@@ -299,7 +298,7 @@ export async function lockIdentityGraph(
 
 /**
  * Drains in-flight legacy node writes before the first identity snapshot.
- * Resolves a {@link resolveWriteFencePlan}; the `lock` arm takes the relation
+ * Reads the source's `writeFencePlan` fact; the `lock` arm takes the relation
  * lock (needs `drain: "table-lock"`), and the `engine-serialized` arm is the SQLite
  * writer-slot case, which has already drained every writer.
  *
@@ -314,7 +313,7 @@ export async function lockIdentityEnablementNodes(
   target: Backend,
   schema: SqlSchema,
 ): Promise<void> {
-  const plan = resolveWriteFencePlan(target);
+  const plan = operationFacts(target).writeFencePlan;
   const fence = requireWriteFence(plan, "identity enablement drain", "drain");
   switch (fence.kind) {
     case "lock":

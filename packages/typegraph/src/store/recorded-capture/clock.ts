@@ -933,12 +933,12 @@ function revisionAfter(clockRevision: number | undefined): number {
  * the allocation itself and for every reader that reasons about that floor.
  */
 export async function readNextRecordedRevision(
-  target: Pick<GraphBackend, "execute">,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<number> {
   const clock = await runRecordedClockParts(
-    portExecutor(target),
+    sourceExecutor(target),
     schema,
     graphId,
   );
@@ -1050,7 +1050,7 @@ export async function readRevisionOrigin(
 
 /** {@link readRevisionOrigin}, sent through `source`. */
 export async function readRevisionOriginFrom(
-  source: OperationEntry,
+  source: StatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<string | undefined> {

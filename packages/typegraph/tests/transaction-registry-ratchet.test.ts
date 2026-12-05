@@ -297,8 +297,9 @@ const TRANSACTION_BINDING_KEYED_BASELINE = 2;
 // admitted write frame rather than probing the backend surface.
 // The write frame's combined-fence decision and the write-transaction
 // boundary decide a root through `isRootBackend` rather than probing the
-// backend surface: 4 -> 2.
-const TRANSACTION_MEMBER_PROBE_BASELINE = 2;
+// backend surface: 4 -> 2. Identity maintenance tests its entry with
+// `isRootBackend` rather than probing the entry's handle: 2 -> 1.
+const TRANSACTION_MEMBER_PROBE_BASELINE = 1;
 
 const PRIMITIVE_FLAGS =
   ts.TypeFlags.StringLike |
