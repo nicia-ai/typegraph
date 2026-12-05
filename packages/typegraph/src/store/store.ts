@@ -11270,9 +11270,9 @@ function rebuildIdentityClosureWithSchemaFence<G extends GraphDef>(
   return runInWriteTransaction(
     writeContext,
     entry,
-    async (target, _lock, _transactionMode, frame) =>
+    async (_operation, _lock, _transactionMode, frame) =>
       rebuildIdentityClosureForContext(
-        { ...identityContext, backend: target },
+        { ...identityContext, backend: operationEntryBackend(frame) },
         frame,
       ),
     { didWrite: () => false },

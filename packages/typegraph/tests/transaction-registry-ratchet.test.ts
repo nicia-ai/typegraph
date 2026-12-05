@@ -295,7 +295,10 @@ const TRANSACTION_BINDING_KEYED_BASELINE = 2;
 /** `"transaction" in x` probes in the Store layers. May only decrease. */
 // Portable node creation now takes its transaction disposition from the
 // admitted write frame rather than probing the backend surface.
-const TRANSACTION_MEMBER_PROBE_BASELINE = 4;
+// The write frame's combined-fence decision and the write-transaction
+// boundary decide a root through `isRootBackend` rather than probing the
+// backend surface: 4 -> 2.
+const TRANSACTION_MEMBER_PROBE_BASELINE = 2;
 
 const PRIMITIVE_FLAGS =
   ts.TypeFlags.StringLike |
