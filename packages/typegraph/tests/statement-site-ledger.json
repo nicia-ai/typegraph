@@ -49,7 +49,7 @@
       "b": 0
     },
     "src/graph-merge/merge.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 5,
@@ -257,7 +257,7 @@
       "b": 4
     },
     "src/interchange/import.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -569,7 +569,7 @@
       "b": 2
     },
     "src/store/claims/edge-claims.ts": {
-      "s": 4,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -577,7 +577,7 @@
       "b": 0
     },
     "src/store/claims/node-claims.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -585,9 +585,9 @@
       "b": 5
     },
     "src/store/claims/resolved-node-claims.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
-      "d": 1,
+      "d": 0,
       "o": 0,
       "v": 0,
       "b": 1
@@ -617,7 +617,7 @@
       "b": 7
     },
     "src/store/collections/edge-collection.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -625,7 +625,7 @@
       "b": 4
     },
     "src/store/collections/node-collection.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -641,7 +641,7 @@
       "b": 0
     },
     "src/store/edge-fetch.ts": {
-      "s": 4,
+      "s": 2,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -695,7 +695,9 @@
       "o": 0,
       "v": 0,
       "b": 0,
-      "projectionMembers": ["createHistoryStoreBackendProjection"]
+      "projectionMembers": [
+        "createHistoryStoreBackendProjection"
+      ]
     },
     "src/store/insert-dispatch.ts": {
       "s": 0,
@@ -754,7 +756,7 @@
       "b": 1
     },
     "src/store/node-fetch.ts": {
-      "s": 2,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -794,7 +796,7 @@
       "b": 1
     },
     "src/store/operations/composition-create.ts": {
-      "s": 2,
+      "s": 1,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -810,7 +812,7 @@
       "b": 5
     },
     "src/store/operations/edge-operations.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -842,7 +844,7 @@
       "b": 0
     },
     "src/store/operations/node-operations.ts": {
-      "s": 6,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -900,7 +902,7 @@
     "src/store/operations/write-transaction.ts": {
       "s": 0,
       "p": 0,
-      "d": 1,
+      "d": 0,
       "o": 0,
       "v": 0,
       "b": 15
@@ -932,7 +934,7 @@
     "src/store/recorded-capture.ts": {
       "s": 1,
       "p": 0,
-      "d": 1,
+      "d": 0,
       "o": 3,
       "v": 0,
       "b": 7,
@@ -941,7 +943,7 @@
     "src/store/recorded-capture/clock.ts": {
       "s": 1,
       "p": 0,
-      "d": 1,
+      "d": 0,
       "o": 0,
       "v": 0,
       "b": 6
@@ -1039,7 +1041,7 @@
       "b": 1
     },
     "src/store/search.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -1071,9 +1073,9 @@
       "b": 0
     },
     "src/store/store.ts": {
-      "s": 12,
+      "s": 11,
       "p": 0,
-      "d": 5,
+      "d": 0,
       "o": 16,
       "v": 3,
       "b": 82

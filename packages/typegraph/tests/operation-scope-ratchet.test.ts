@@ -130,6 +130,7 @@ const MINT_SITES = [
     route: "generic-instantiation",
   },
   { file: MINT_MODULE, function: "scopeWriteFrameTarget", route: "assertion" },
+  { file: MINT_MODULE, function: "legacyBundleSource", route: "assertion" },
   { file: MINT_MODULE, function: "unkeyedSource", route: "assertion" },
 ] as const;
 
