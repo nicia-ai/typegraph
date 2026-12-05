@@ -28,11 +28,7 @@ import {
   type GraphRelationNames,
   resolveGraphRelationNames,
 } from "./graph-relations";
-import {
-  type BackendFactsSource,
-  graphCommandPortOf,
-  operationFacts,
-} from "./statements";
+import { type BackendFactsSource, operationFacts } from "./statements";
 import { DEPLOYMENT_CONTRIBUTION_GRAPH_ID } from "./table-contribution";
 import {
   type GraphBackend,
@@ -496,7 +492,7 @@ export function isInteractiveTransactionSession(
 ): boolean {
   return (
     execution.mode === "interactive-transaction" &&
-    graphCommandPortOf(source).session === "transaction"
+    operationFacts(source).commandSession === "transaction"
   );
 }
 
